@@ -124,7 +124,7 @@ class TestBuildOptionsFields(unittest.TestCase):
     """Field/default snapshots for the options owned by build_options."""
 
     def test_compile_config_fields(self):
-        """CompileConfig field order and defaults stay unchanged after the move."""
+        """CompileConfig keeps stable defaults, with ACLGraph explicitly opt-in."""
         self.assertEqual(
             _field_snapshot(CompileConfig),
             [
@@ -143,6 +143,9 @@ class TestBuildOptionsFields(unittest.TestCase):
                 ("offload_budget_gb", "64.0"),
                 ("offload_prefetch_n_layers", "1"),
                 ("dvm", "False"),
+                ("aclgraph_mode", "'off'"),
+                ("aclgraph_max_capture_regions", "0"),
+                ("aclgraph_min_capture_nodes", "0"),
             ],
         )
 
