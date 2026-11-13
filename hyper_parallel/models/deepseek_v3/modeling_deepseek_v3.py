@@ -51,6 +51,7 @@ from hyper_parallel.components.modules import (
     RotaryEmbedding,
     SharedExpert,
 )
+from hyper_parallel.components.modules.moe.chunked_moe import chunked_moe, validate_chunk_config
 from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import (
     GroupedExpertsConfig,
     GroupedExpertsModule,
@@ -188,13 +189,20 @@ class DeepseekV3MoE(nn.Module):
         """Keep the HF correction buffer and select local or EP experts from context."""
         super().__init__()
         self.config = config
+        self.chunk_size = getattr(config, "moe_chunk_size", None)
+        self.chunk_overlap = getattr(config, "moe_chunk_overlap", "none")
+        self.chunk_overlap_grad = getattr(config, "moe_chunk_overlap_grad", False)
+        self.chunk_return_overlap = getattr(config, "moe_chunk_return_overlap", "none")
+        self.chunk_cache_bytes = getattr(config, "moe_chunk_cache_bytes", 0)
+        validate_chunk_config(self.chunk_size, self.chunk_overlap, chunk_overlap_grad=self.chunk_overlap_grad,
+                              chunk_return_overlap=self.chunk_return_overlap, chunk_cache_bytes=self.chunk_cache_bytes)
         self.gate = DeepseekV3TopkRouter(config)
         self.experts = GroupedExperts(config=GroupedExpertsConfig(
             num_experts=config.n_routed_experts, hidden_size=config.hidden_size,
             intermediate_size=config.moe_intermediate_size, routing_weight_mode="output",
             init_method_std=config.initializer_range, num_layers=config.num_hidden_layers,
             top_k=config.num_experts_per_tok,
-        ), context=context, overlap_shared_expert=False)
+        ), context=context, overlap_shared_expert=self.chunk_overlap in ("forward", "both"))
         # TP-extended EP assigns different tokens to each rank, even without sequence parallelism.
         self.shared_experts = SharedExpert(
             config=_SharedExpertConfig(
@@ -216,6 +224,8 @@ class DeepseekV3MoE(nn.Module):
         """
         shape = hidden_states.shape
         _, weights, indices = self.gate(hidden_states)
+        if self.training and self.chunk_size is not None:
+            return chunked_moe(self, hidden_states, indices, weights)
         routed = self.experts(hidden_states.reshape(-1, shape[-1]), indices, weights)
         return routed.reshape(shape) + self.shared_experts(hidden_states)
 

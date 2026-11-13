@@ -21,6 +21,7 @@ from typing import Any
 import torch
 from torch import nn
 
+from hyper_parallel.components.modules.moe.chunked_moe import chunked_moe, validate_chunk_config
 from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import (
     GroupedExpertsConfig,
     GroupedExpertsModule,
@@ -36,14 +37,26 @@ class MoE(nn.Module):
         router_config: Configuration accepted by :class:`GateModule`.
         experts_config: Configuration for the routed experts.
         shared_expert_config: Optional configuration accepted by :class:`SharedExpertModule`.
+        chunk_size: Optional number of local source tokens per training block.
+        chunk_overlap: Bounded schedule (none, forward, backward, both).
+        chunk_overlap_grad: Overlap the output gradient exchange with the NPU expert replay.
+        chunk_return_overlap: Use "shared" to overlap gradient returns with the shared backward.
+        chunk_cache_bytes: Maximum bytes per EP rank for one cached expert input in this layer.
     """
 
     def __init__(
         self, *, router_config: Any, experts_config: GroupedExpertsConfig,
-        shared_expert_config: Any = None,
+        shared_expert_config: Any = None, chunk_size: int | None = None, chunk_overlap: str = "none",
+        chunk_overlap_grad: bool = False, chunk_return_overlap: str = "none", chunk_cache_bytes: int = 0,
     ) -> None:
         """Construct the local members from their algorithm configuration."""
         super().__init__()
+        validate_chunk_config(chunk_size, chunk_overlap, chunk_overlap_grad=chunk_overlap_grad,
+                              chunk_return_overlap=chunk_return_overlap, chunk_cache_bytes=chunk_cache_bytes)
+        self.chunk_size, self.chunk_overlap = chunk_size, chunk_overlap
+        self.chunk_overlap_grad = chunk_overlap_grad
+        self.chunk_return_overlap = chunk_return_overlap
+        self.chunk_cache_bytes = chunk_cache_bytes
         self.gate = GateModule(config=router_config)
         self.experts = GroupedExpertsModule(config=experts_config)
         self.shared_experts = (
@@ -73,6 +86,8 @@ class MoE(nn.Module):
             sequence_ids=sequence_ids, num_sequences=num_sequences,
             global_partition_groups=global_partition_groups,
         )
+        if self.training and self.chunk_size is not None:
+            return chunked_moe(self, hidden_states, indices, weights)
         routed = self.experts(hidden_states, indices, weights)
         if self.shared_experts is None:
             return routed
