@@ -50,7 +50,7 @@ models/deepseek_v32/
 
 ## 环境要求
 
-- Transformers 需要包含 `deepseek_v32`：`requirements.txt` 要求 `transformers>=5.11.0`，既有原生模型验证记录为
+- Transformers 需要包含 `deepseek_v32`：`requirements.txt` 要求 `transformers>=5.11.0,<5.20`，既有原生模型验证记录为
   5.13.1；本轮新专家族核对了 5.13.1 源码接口，尚未重跑硬件数值和多卡验收。
 - 昇腾 NPU，DSA 算子依赖 CANN 与 `cann_ops_transformer`，见
   [functional README](../../components/functional/README.md#deepseek-v32-dsa)。

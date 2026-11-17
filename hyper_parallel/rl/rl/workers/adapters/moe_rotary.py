@@ -34,7 +34,8 @@ def rebuild_qwen3_moe_rotary_state(model: nn.Module) -> None:
         device = module.inv_freq.device
         if device.type == "meta":
             raise ValueError("Qwen3-MoE RoPE recovery requires a materialized model")
-        reference = Qwen3MoeRotaryEmbedding(config=module.config, device=device)
+        with torch.device(device):
+            reference = Qwen3MoeRotaryEmbedding(config=module.config)
         for name, buffer in reference.named_buffers(recurse=False):
             module.register_buffer(name, buffer.to(dtype=torch.float32), persistent=False)
         module.attention_scaling = reference.attention_scaling
