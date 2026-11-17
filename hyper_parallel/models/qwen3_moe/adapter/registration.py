@@ -36,7 +36,7 @@ def _register_rotary_materialization(model: nn.Module) -> None:
         if type(module).__name__ != "Qwen3MoeRotaryEmbedding":
             continue
         with torch.device("cpu"):
-            reference = type(module)(module.config, device="cpu")
+            reference = type(module)(module.config)
         for name, value in reference.named_buffers(recurse=False):
             register_rebuildable_buffer(
                 module, name, value=value.to(dtype=module.get_buffer(name).dtype), persistent=False,

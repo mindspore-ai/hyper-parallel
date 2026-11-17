@@ -49,19 +49,18 @@ PyTorch、torch-npu、算子编译依赖及本仓库。版本组合见
 cd /path/to/hyper-parallel
 source /home/chaoran/cann/cann-9.1.0/set_env.sh
 
-python3 -m pip download --no-deps \
+pip download --no-deps \
   --index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi \
   -d /tmp/qwen3_8-wheels triton-ascend==3.2.2
 sed '/^psutil==/d' examples/qwen3_8/requirements.txt > /tmp/qwen3_8-resolved.txt
-python3 -m pip install --index-url=https://repo.huaweicloud.com/repository/pypi/simple \
+pip install --index-url=https://repo.huaweicloud.com/repository/pypi/simple \
   --find-links=/tmp/qwen3_8-wheels -r /tmp/qwen3_8-resolved.txt
-python3 -m pip install --no-deps psutil==7.2.2
-python3 -m pip install -e . --no-deps
+pip install --no-deps psutil==7.2.2
+pip install -e . --no-deps
 ```
 
 `requirements.txt` 固定了 PyTorch 2.9.0、torch-npu 2.9.0.post6、Triton-Ascend 3.2.2、
-Transformers 5.13.0 等 Python 依赖。`pip install -e . --no-deps` 安装当前仓库，避免根目录可选
-`[torch]` extra 的不同 PyTorch 版本覆盖本示例的版本组合。融合算子源码已在
+Transformers 5.13.0 等 Python 依赖。`pip install -e . --no-deps` 以可编辑模式安装当前仓库，沿用本示例固定的版本组合。融合算子源码已在
 [`components/functional/_triton/gated_delta_net`](../../hyper_parallel/components/functional/_triton/gated_delta_net)；不需要另装 FLA、
 AscendC GDN 扩展或 `causal-conv1d`。Triton-Ascend 与普通 Triton 共用 `triton` 包路径，安装后不要再
 单独升级普通 Triton；相关说明见[官方安装指南](https://github.com/triton-lang/triton-ascend/blob/main/docs/en/installation_guide.md)。
@@ -117,7 +116,7 @@ python examples/qwen3_8/tools/analyze_data_distribution.py \
 
 脚本生成 `decif_length_distribution.png`、逐样本 CSV 和汇总 JSON。`--max-seq-len` 必须与实际训练
 覆盖值一致；默认使用 `enable_thinking=true` 和 `reasoning_effort=medium`。绘图环境缺少 Matplotlib 时，
-先执行 `python -m pip install matplotlib`。统计保留零监督样本并单独计数；当前训练 transform 会过滤
+先执行 `pip install matplotlib`。统计保留零监督样本并单独计数；当前训练 transform 会过滤
 这类样本，因此源数据长度分布不等于训练实际采样后的分布。
 
 脚本默认使用 8 张 NPU、`MASTER_ADDR=127.0.0.1`、`MASTER_PORT=29500`；可用同名环境变量覆盖。

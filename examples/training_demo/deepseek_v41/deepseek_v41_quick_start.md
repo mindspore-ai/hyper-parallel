@@ -19,7 +19,7 @@ VLM 额外保留 32 层视觉网络。
 | CANN | 9.1.0 |
 | Python | 3.11.14 |
 | PyTorch / TorchNPU | 2.12.0 CPU wheel / 2.12.0 |
-| Transformers | >=5.11.0 |
+| Transformers | `>=5.11.0,<5.20` |
 
 ### 1.1 Python 环境
 
@@ -34,10 +34,10 @@ export HP_REPO_ROOT="$PWD"
 export CANN_ROOT=/usr/local/Ascend/cann-9.1.0
 source "${CANN_ROOT}/set_env.sh"
 
-python -m pip install 'torch==2.12.0' --index-url https://download.pytorch.org/whl/cpu
-python -m pip install 'torch-npu==2.12.0'
-python -m pip install -r requirements.txt
-python -m pip install --no-deps --no-build-isolation -e .
+pip install 'torch==2.12.0' --index-url https://download.pytorch.org/whl/cpu
+pip install 'torch-npu==2.12.0'
+pip install -r requirements.txt
+pip install --no-deps --no-build-isolation -e .
 ```
 
 ### 1.2 安装 HyperMulticore
@@ -105,7 +105,7 @@ source "${OPS_TRANSFORMER_ROOT}/install/vendors/custom_transformer/bin/set_env.b
 
 # Keep the standard Python package name: cann_ops_transformer.
 bash build.sh --torch_extension
-python -m pip install --no-deps ./build_out/cann_ops_transformer-1.0.0-py3-none-any.whl
+pip install --no-deps ./build_out/cann_ops_transformer-1.0.0-py3-none-any.whl
 ```
 
 重新打开终端后，激活 Conda，依次加载 CANN、Omni、Multicore、ops-transformer 环境，最后设置
