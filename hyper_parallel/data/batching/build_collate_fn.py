@@ -420,7 +420,7 @@ def build_omni_collate_fn(
     """
     alignment_size = _get_token_alignment_size(mesh_context)
     collate_fn = OmniCollator(alignment_size=alignment_size, max_seq_len=max_seq_len,
-                             pad_to_length=_get_pad_length(pad_to_length, max_seq_len))
+                              pad_to_length=_get_pad_length(pad_to_length, max_seq_len))
 
     return collate_fn
 
