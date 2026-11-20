@@ -20,7 +20,6 @@ DTensor/Layout and distributed calls; no NPU required.
 """
 from contextlib import nullcontext
 import copy
-import os
 from types import SimpleNamespace
 import unittest
 import weakref
@@ -29,12 +28,14 @@ from unittest.mock import patch, MagicMock
 import numpy as np
 import torch
 from torch import nn
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.utils.weak import WeakIdKeyDictionary
 
 from hyper_parallel.core.fully_shard.hsdp_param import (
     HSDPParamV2,
     _copy_without_bumping_version,
+    _same_storage_location,
 )
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh, clear_device_mesh_cache
@@ -94,7 +95,9 @@ class TestHSDPParamV2(unittest.TestCase):
         self.device = torch.device("cpu")
         self.param = torch.nn.Parameter(torch.randn(16, 16).to(self.device))
         sharded_shape = (self.param.shape[0] // self.mesh_info.shard_mesh_size, self.param.shape[1])
-        self.sharded_param_data = Tensor(np.random.randn(*sharded_shape).astype(np.float32))
+        self.sharded_param_data = Tensor(
+            np.random.randn(*sharded_shape).astype(np.float32)  # pylint: disable=no-member
+        )
 
         # Create module information
         self.module = MagicMock()
@@ -211,7 +214,7 @@ class TestHSDPParamV2(unittest.TestCase):
         self, mock_dtensor_from_local
     ):
         """Verify DDPMeshInfo keeps replicate_params unsharded on the explicit mesh."""
-        mock_dtensor_from_local.return_value = self.param.detach()
+        mock_dtensor_from_local.return_value = self.param.detach()  # pylint: disable=not-callable
         replicate_mesh_info = MagicMock(spec=DDPMeshInfo)
         replicate_mesh_info.mesh = self.mesh_info.mesh
         replicate_mesh_info.shard_mesh_dim = None
@@ -404,6 +407,7 @@ class TestHSDPParamV2(unittest.TestCase):
             mock_layout: Mock for Layout class
             mock_dtensor_from_layout: Mock for DTensor layout constructor
         """
+        del mock_layout
         sharded_param_data = self.sharded_param_data
         self._create_mock_dtensor(mock_dtensor_from_layout, sharded_param_data)
 
@@ -428,6 +432,7 @@ class TestHSDPParamV2(unittest.TestCase):
             mock_layout: Mock for Layout class
             mock_dtensor_from_local: Mock for DTensor class
         """
+        del mock_layout
         mock_dtensor_instance = self._create_mock_dtensor(mock_dtensor_from_local, self.sharded_param_data)
 
         # Create parameter
@@ -457,6 +462,23 @@ class TestHSDPParamV2(unittest.TestCase):
         mock_preserve.assert_called_once_with(dst)
         dst.copy_.assert_called_once_with(src)
 
+    def test_same_storage_location_distinguishes_offsets(self):
+        """Views of one storage at different offsets are different locations."""
+        base = torch.empty(8)
+
+        self.assertTrue(_same_storage_location(base, base))
+        self.assertFalse(_same_storage_location(base[0:4], base[4:8]))
+
+    def test_same_storage_location_compares_fake_tensors_by_storage(self):
+        """FakeTensors carry no address, so storage identity decides."""
+        with FakeTensorMode():
+            tensor = torch.empty(4)
+            alias = tensor.view(4)
+            other = torch.empty(4)
+
+        self.assertTrue(_same_storage_location(tensor, alias))
+        self.assertFalse(_same_storage_location(tensor, other))
+
     @patch.object(DTensor, "from_local")
     @patch('hyper_parallel.core.dtensor.layout.Layout')
     def test_to_sharded_post_forward(self, mock_layout, mock_dtensor_from_local):
@@ -470,6 +492,7 @@ class TestHSDPParamV2(unittest.TestCase):
             mock_layout: Mock for Layout class.
             mock_dtensor_from_local: Mock for DTensor.from_local.
         """
+        del mock_layout
         self._create_mock_dtensor(mock_dtensor_from_local, self.sharded_param_data)
         param_v2 = self._create_param_v2()
         self._simulate_unsharded_state(param_v2)
@@ -771,6 +794,7 @@ class TestFullyShardMeshUtils(unittest.TestCase):
     @patch("hyper_parallel.core.dtensor.device_mesh.dist.get_rank", return_value=0)
     def test_device_mesh_concatenate_concatenates_explicit_dp_and_tp_meshes(self, mock_get_rank):
         """Verify concatenate rebuilds the original root mesh from DP and TP sub-meshes."""
+        del mock_get_rank
         root_mesh = DeviceMesh(
             "cpu",
             np.array([[0, 1], [2, 3]]),
@@ -946,6 +970,7 @@ class TestFullyShardMeshUtils(unittest.TestCase):
     @patch("hyper_parallel.core.dtensor.device_mesh.dist.get_rank", return_value=0)
     def test_get_rank_list_for_axes_honors_explicit_rank(self, mock_get_rank):
         """Verify get_rank_list_for_axes uses the provided rank instead of mesh.rank."""
+        del mock_get_rank
         mesh = DeviceMesh(
             "cpu",
             np.array([[0, 1], [2, 3]]),
@@ -961,6 +986,7 @@ class TestFullyShardMeshUtils(unittest.TestCase):
     @patch("hyper_parallel.core.dtensor.device_mesh.dist.get_rank", return_value=0)
     def test_state_builds_param_metadata_per_parameter(self, mock_get_rank, mock_hsdp_param_cls):
         """Verify managed parameters receive parameter-specific DP and source-layout metadata."""
+        del mock_get_rank
         mesh = DeviceMesh(
             "cpu",
             np.array([0, 1]),
@@ -1028,6 +1054,7 @@ class TestFullyShardMeshUtils(unittest.TestCase):
     @patch("hyper_parallel.core.dtensor.device_mesh.dist.get_rank", return_value=0)
     def test_state_passes_source_shard_info_to_each_parameter(self, mock_get_rank, mock_hsdp_param_cls):
         """The state should pass parameter-identity metadata into each Torch wrapper."""
+        del mock_get_rank
         mesh = DeviceMesh(
             "cpu",
             np.array([0, 1]),
@@ -1370,6 +1397,7 @@ class TestFullyShardMeshUtils(unittest.TestCase):
     @patch("hyper_parallel.core.dtensor.device_mesh.dist.get_rank", return_value=0)
     def test_device_mesh_concatenate_rejects_mismatched_root_meshes(self, mock_get_rank):
         """Verify concatenate rejects meshes coming from different root rank sets."""
+        del mock_get_rank
         dp_mesh = DeviceMesh(
             "cpu",
             np.array([[0, 1], [2, 3]]),
@@ -1393,6 +1421,7 @@ class TestFullyShardMeshUtils(unittest.TestCase):
     @patch("hyper_parallel.core.dtensor.device_mesh.dist.get_rank", return_value=0)
     def test_device_mesh_concatenate_rejects_root_mesh_without_dp_prefix_order(self, mock_get_rank):
         """Verify concatenate rejects sub-meshes that violate the root mesh dimension order."""
+        del mock_get_rank
         root_mesh = DeviceMesh(
             "cpu",
             np.array([[0, 1], [2, 3]]),
@@ -1408,6 +1437,7 @@ class TestFullyShardMeshUtils(unittest.TestCase):
     @patch("hyper_parallel.core.dtensor.device_mesh.dist.get_rank", return_value=0)
     def test_layout_deepcopy_preserves_submesh_root_for_concatenate(self, mock_get_rank):
         """Verify deepcopy keeps sub-mesh root references usable by concatenate."""
+        del mock_get_rank
         root_mesh = DeviceMesh(
             "cpu",
             np.array([[0, 1], [2, 3]]),

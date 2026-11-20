@@ -80,6 +80,10 @@ def _load_indexer_op() -> Callable[..., Any]:
             "See hyper_parallel/components/functional/README.md for ops-transformer installation, "
             "environment setup and tested versions."
         ) from err
+    if callable(lightning_indexer_op):
+        dispatcher_op = getattr(torch.ops.cann_ops_transformer, "lightning_indexer", None)
+        if dispatcher_op is not None:
+            return dispatcher_op
     return lightning_indexer_op
 
 
@@ -95,6 +99,10 @@ def _load_indexer_metadata_op() -> Callable[..., Any]:
             "See hyper_parallel/components/functional/README.md for ops-transformer installation, "
             "environment setup and tested versions."
         ) from err
+    if callable(lightning_indexer_metadata):
+        dispatcher_op = getattr(torch.ops.cann_ops_transformer, "lightning_indexer_metadata", None)
+        if dispatcher_op is not None:
+            return dispatcher_op
     return lightning_indexer_metadata
 
 

@@ -139,6 +139,18 @@ def _load_attention_ops() -> tuple[Callable[..., Any], Callable[..., Any], Calla
             "See hyper_parallel/components/functional/README.md for ops-transformer installation, "
             "environment setup and tested versions."
         ) from err
+    if (
+        callable(sparse_flash_mla_op)
+        and callable(sparse_flash_mla_grad)
+        and callable(sparse_flash_mla_metadata)
+    ):
+        namespace = torch.ops.cann_ops_transformer
+        ops = tuple(
+            getattr(namespace, name, None)
+            for name in ("sparse_flash_mla", "sparse_flash_mla_grad", "sparse_flash_mla_metadata")
+        )
+        if all(op is not None for op in ops):
+            return ops  # type: ignore[return-value]
     return sparse_flash_mla_op, sparse_flash_mla_grad, sparse_flash_mla_metadata
 
 

@@ -32,6 +32,8 @@ from torch import Tensor
 from torch._C._distributed_c10d import ProcessGroup
 from torch.distributed import _functional_collectives
 
+from hyper_parallel.tools.dryrun.simulation import simulated_accelerator
+
 
 def _resolve_functional_collective(operation, *, autograd=True):
     """Prefer the current API name while retaining older Torch support."""
@@ -92,6 +94,26 @@ def get_device_handle(device_type: str = "npu"):
     except AttributeError as e:
         raise RuntimeError(f"Failed to resolve device handle: 'torch.{device_type}'.") from e
     return handle
+
+
+def comm_device_type(backend: Optional[str]) -> Optional[str]:
+    """Return the device type a collective backend stages on, if any.
+
+    Collective backends run on accelerator devices; CPU-offload paths stage
+    scalars and buffers on the backend's device before the collective. Under
+    logical simulation the group is a fake backend and the simulated
+    accelerator plays that role, so simulated runs allocate communication
+    buffers where real runs do.
+
+    Args:
+        backend: Collective backend name (``nccl``/``hccl``/``fake``/...).
+
+    Returns:
+        Device type name (``cuda``/``npu``), or ``None`` for backends with no
+        accelerator staging target (``gloo``, ``None``, or a fake backend with
+        no simulated accelerator).
+    """
+    return {"nccl": "cuda", "hccl": "npu", "fake": simulated_accelerator()}.get(backend)
 
 
 def get_world_size() -> int:
@@ -431,7 +453,7 @@ def differentiable_all_gather_concat(data: Tensor, group, concat_size: int, conc
         raise IndexError("All-gather concatenation dimension is out of range")
     concat_dim %= data.ndim
     if hasattr(_functional_collectives, "all_gather_single"):
-        return _functional_collectives.all_gather_single(data, concat_dim, group)
+        return _functional_collectives.all_gather_single(data, concat_dim, group)  # pylint: disable=no-member
     # Older Torch needs an explicit autograd API and gather-on-zero reshape.
     # Functional all-gather only reliably supports gather_dim=0; for other dims we
     # gather on dim 0 then reshape to avoid _maybe_view_chunk_cat view() bugs
@@ -543,7 +565,9 @@ def differentiable_reduce_scatter(data: Tensor, dev_num: int, axis: int,
         return output_tensor
 
     if hasattr(_functional_collectives, "reduce_scatter_single"):
-        result = _functional_collectives.reduce_scatter_single(data, _reduce_op_to_str(reduce_op), axis, group)
+        result = _functional_collectives.reduce_scatter_single(  # pylint: disable=no-member
+            data, _reduce_op_to_str(reduce_op), axis, group
+        )
         return result / dev_num if isinstance(op, str) and op == "avg" else result
     # The legacy autograd API supports SUM; string 'avg' uses SUM then divides below.
     # ReduceOp equality/hash methods are not traceable in older Dynamo versions.

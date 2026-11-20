@@ -102,6 +102,7 @@ from hyper_parallel.trainer.runtime.memory_profiler import memory_profiler
 from hyper_parallel.trainer.runtime.random import enable_high_precision_for_bf16, set_seed
 from hyper_parallel.trainer.runtime.device import (  # pylint: disable=syntax-error
     get_device_type,
+    is_device_runtime_simulated,
     get_torch_device,
     synchronize,
 )
@@ -404,6 +405,10 @@ class BaseTrainer(Stateful, ABC):
             # item 5); the Trainer no longer patches it afterwards.
             model_init_dtype=self.config.model_init_dtype,
         )
+        self._finalize_model_build()
+
+    def _finalize_model_build(self) -> None:
+        """Validate parameter dtypes and derive Trainer-owned model runtime state."""
         _validate_optimize_dtype(
             self.model,
             fp32_main_params=self.config.optimizer.fp32_main_params,
@@ -468,8 +473,16 @@ class BaseTrainer(Stateful, ABC):
         self.dataloader_context = create_dataloader_parallel_context(
             self.mesh,
             data_index_cache=bool(data_config.get("data_index_cache", False)),
-            shared_storage=not bool(data_config.get("no_shared_storage", False)),
-            tp_source_rank=None if self.config.dataloader.load_balance is not None else 0,
+            shared_storage=(
+                False if is_device_runtime_simulated()
+                else not bool(data_config.get("no_shared_storage", False))
+            ),
+            tp_source_rank=(
+                None
+                if is_device_runtime_simulated()
+                or self.config.dataloader.load_balance is not None
+                else 0
+            ),
         )
         dataset_result = self.config.dataset.build(
             transform=self.data_transform,
