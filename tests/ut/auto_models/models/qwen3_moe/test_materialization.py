@@ -22,7 +22,7 @@ from transformers.models.qwen3_moe.configuration_qwen3_moe import Qwen3MoeConfig
 from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeRotaryEmbedding
 
 from hyper_parallel.models.materialization import MaterializationContext, rebuild_materialized_state
-from hyper_parallel.models.qwen3_moe.adapter.registration import QWEN3_MOE_ADAPTER_SPEC
+from hyper_parallel.models.qwen3_moe.qwen3_moe_spec import MODEL_SPEC
 
 
 class TestRotaryMaterialization(unittest.TestCase):
@@ -31,14 +31,15 @@ class TestRotaryMaterialization(unittest.TestCase):
     def test_rotary_buffers_rebuilt_without_changing_parameters(self) -> None:
         """Restore both frequency buffers and native RoPE output after to_empty."""
         config = Qwen3MoeConfig(hidden_size=128, num_attention_heads=4, head_dim=32)
-        reference = Qwen3MoeRotaryEmbedding(config, device="cpu")
-        hook = QWEN3_MOE_ADAPTER_SPEC.materialization
+        reference = Qwen3MoeRotaryEmbedding(config)
+        hook = MODEL_SPEC.materialization
         self.assertTrue(callable(hook), "Qwen3-MoE must register its rotary materialization hook")
         for dtype in (torch.float32, torch.bfloat16):
             for reason in ("checkpoint_load", "random_init"):
                 with self.subTest(dtype=dtype, reason=reason):
                     model = nn.Module()
-                    model.rotary_emb = Qwen3MoeRotaryEmbedding(config, device="meta").to(dtype=dtype)
+                    with torch.device("meta"):
+                        model.rotary_emb = Qwen3MoeRotaryEmbedding(config).to(dtype=dtype)
                     model.weight = nn.Parameter(torch.empty(2, device="meta", dtype=dtype))
                     hook(model)
                     model.to_empty(device="cpu")
@@ -58,7 +59,7 @@ class TestRotaryMaterialization(unittest.TestCase):
                         torch.testing.assert_close(actual, expected.to(dtype), rtol=0, atol=0)
                     positions = torch.tensor([[0, 1, 7, 31]])
                     hidden = torch.zeros(1, 4, 128, dtype=dtype)
-                    expected_module = Qwen3MoeRotaryEmbedding(config, device="cpu").to(dtype=dtype)
+                    expected_module = Qwen3MoeRotaryEmbedding(config).to(dtype=dtype)
                     actual_cos, actual_sin = model.rotary_emb(hidden, positions)
                     expected_cos, expected_sin = expected_module(hidden, positions)
                     torch.testing.assert_close(actual_cos, expected_cos, rtol=0, atol=0)

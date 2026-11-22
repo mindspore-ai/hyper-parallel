@@ -18,7 +18,6 @@ import ast
 from collections.abc import Callable
 from functools import partial
 import inspect
-from importlib import import_module
 import sys
 from types import ModuleType, SimpleNamespace
 import unittest
@@ -26,6 +25,8 @@ from unittest.mock import Mock, patch
 
 import torch
 from torch import nn
+
+from hyper_parallel.models.qwen3_5_moe.modeling_qwen3_5_moe import bind_qwen_vlm_parallel
 
 from hyper_parallel.codegen.emit.modeling import _verify_replacement_records
 from hyper_parallel.codegen.emit.patches import emission_patches_from_meta
@@ -270,15 +271,15 @@ class TestObservedWrapperBindings(unittest.TestCase):
 
     def test_qwen_native_state_publication_keeps_parameter_ownership(self):
         """Publishing the bridge adds no registered modules or parameter aliases."""
-        adapter = import_module("hyper_parallel.models.qwen3_5_moe.adapter.vlm")
         model = _Model()
         model.config = SimpleNamespace(image_token_id=3)
         model.model = nn.Module()
         model.model.visual = nn.Linear(2, 2)
         model.model.visual.spatial_merge_size = 2
         before = {name: id(value) for name, value in model.named_parameters()}
-        adapter.install_qwen_vlm_cp_forward(model)
+        model._forward_unpartitioned = model.forward
+        bind_qwen_vlm_parallel(model)
         after = {name: id(value) for name, value in model.named_parameters()}
         self.assertEqual(after, before)
-        self.assertIs(model._hp_qwen_vlm_bridge.model, model)  # pylint: disable=protected-access
+        self.assertTrue(model._hp_vlm_cp_enabled)  # pylint: disable=protected-access
         self.assertEqual(model.forward(3, token=7), (model.marker, (3,), {"token": 7}))

@@ -19,7 +19,7 @@ r2 按每篇文档独立构造完整压缩块，文档边界和 local Q 可以�
 ```yaml
 plan_overrides:
   - match: "model.layers.*.self_attn"
-    module_type: hyper_parallel.models.deepseek_v41.modeling_deepseek_v41.DeepseekV41Attention
+    module_type: hyper_parallel.components.modules.attention.compressed_sparse_attention2.CompressedSparseAttention2Module
     replace_module:
       _target_: hyper_parallel.components.modules.CompressedSparseAttention2
       use_fused_ops: true

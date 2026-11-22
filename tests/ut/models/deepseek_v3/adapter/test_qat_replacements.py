@@ -33,9 +33,7 @@ from hyper_parallel.components.quantization.functional.mxfp8_linear_func import 
     MXFP8LinearStrategy,
 )
 from hyper_parallel.components.quantization.tensor import QuantizedTensorStorage
-from hyper_parallel.models.deepseek_v3.adapter.conversion.module_replacement import (
-    replace_linear,
-)
+from hyper_parallel.components.quantization.modules.replacement import replace_linear
 
 
 class _ContractStrategy(LinearStrategy):

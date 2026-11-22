@@ -19,7 +19,6 @@ from pathlib import Path
 from tests.common.distributed_launcher import torchrun_case
 from tests.common.mark_utils import arg_mark
 
-
 _HERE = Path(__file__).resolve().parent
 
 
@@ -74,10 +73,6 @@ def test_parent_nosp():
 
 
 @arg_mark(plat_marks=["cpu_linux"], level_mark="level1", card_mark="allcards", essential_mark="essential")
-def test_packed_input_overlap():
-    """Feature: two-rank packed input overlap.
-
-    Description: Compare combined and split QKV with and without checkpointing.
-    Expectation: Outputs and first-order input/parameter gradients agree.
-    """
-    torchrun_case(str(_HERE / "_test_ulysses.py"), "test_packed_input_overlap", num_proc=2)
+def test_encoder_domain_precision():
+    """Compare DeepSeek cross-decoder pooling and Qwen global pooling in one launch."""
+    torchrun_case(str(_HERE / "_test_encoder_runtime.py"), "test_encoder_domain_precision", num_proc=4)

@@ -45,10 +45,16 @@ import pytest
 import torch
 from torch import nn
 
-import hyper_parallel
+from hyper_parallel.codegen.inline.component_source import render_component_source
+from hyper_parallel.models.qwen3_vl_moe.qwen3_vl_moe_spec import MODEL_SPEC as QWEN_VL_SPEC
+from hyper_parallel.components.modules.module_family import FamilyRequest, resolve_family
 from hyper_parallel.distributed.recipe_spec import inner_wrapper
 from hyper_parallel.distributed._builder.forward_rewriter import _ForwardRewriteRequest
-from hyper_parallel.components.modules import GatedDeltaNet, RMSNormModule
+from hyper_parallel.components.modules import GatedDeltaNet, GroupedQueryAttention, RMSNormModule
+from hyper_parallel.components.modules.vision.axial_vision_transformer import AxialVisionTransformer
+from hyper_parallel.components.modules.attention.grouped_query_attention.cp_grouped_query_attention import (
+    CPGroupedQueryAttentionModule,
+)
 
 from hyper_parallel.codegen.emit.modeling import _verify_recorded_patch_materialization
 from hyper_parallel.codegen.emit.patches import emission_patches_from_meta
@@ -680,56 +686,19 @@ class Host:
         assert calls[-1] == (host, (3, (4, 5), None, None), mesh, {"token": 7})
 
 
-def test_native_text_input_closure_shards_each_rank(monkeypatch, tmp_path):
-    """The real VL closure preserves slicing and empty input independently of the working directory."""
+def test_native_vl_components_use_public_cp_without_text_forward_rewrite(monkeypatch, tmp_path):
+    """Whole attention and vision families replace the removed model-specific CP wrappers."""
     monkeypatch.chdir(tmp_path)
-    owner = "hyper_parallel.models.qwen3_vl_moe.adapter.distributed.context_parallel"
-    package_root = Path(hyper_parallel.__file__).resolve().parent
-    wrapper_file = package_root / "models/qwen3_vl_moe/adapter/distributed/context_parallel.py"
-    helper = next(node for node in ast.parse(wrapper_file.read_text(encoding="utf-8")).body
-                  if isinstance(node, ast.FunctionDef) and node.name == "_slice_dense_visual_features")
-    helper_path = tmp_path / "visual_helper.py"
-    helper_path.write_text("import torch\n" + ast.unparse(helper), encoding="utf-8")
-    helper_spec = util.spec_from_file_location("visual_helper", helper_path)
-    helper_module = util.module_from_spec(helper_spec)
-    helper_spec.loader.exec_module(helper_module)
-    monkeypatch.setitem(sys.modules, owner, helper_module)
-    spec = _cp_strategy_spec(owner + ".qwen3_vl_moe_text_input_cp_wrapper")
-    source = """
-import torch
-class Host:
-    def forward(self, input_ids=None, attention_mask=None, position_ids=None, past_key_values=None,
-                inputs_embeds=None, use_cache=None, visual_pos_masks=None, deepstack_visual_embeds=None, **kwargs):
-        return inputs_embeds, position_ids, visual_pos_masks, deepstack_visual_embeds, kwargs
-"""
-    patches = InlinePatchSet(imports=list(spec.imports), forward_extracts=[
-        ForwardExtractPatch("Host", "forward", spec.subclass_shell),
-    ])
-    path = tmp_path / "text_input.py"
-    path.write_text(apply_patch_set(source, patches), encoding="utf-8")
-    module_spec = util.spec_from_file_location("text_input", path)
-    module = util.module_from_spec(module_spec)
-    module_spec.loader.exec_module(module)
-    host = module.Host()
-    mesh = SimpleNamespace(size=lambda: 2, get_local_rank=lambda: 0)
-    host._hp_boundary = SimpleNamespace(compiled=SimpleNamespace(mesh={"cp": mesh}, mesh_dim_names=("cp",)))
-    values = torch.arange(8).reshape(1, 4, 2)
-    positions = torch.arange(4).reshape(1, 4)
-    mask = torch.tensor([[True, False, True, False]])
-    features = torch.tensor([[10], [20]])
-    for rank in (0, 1):
-        mesh.get_local_rank = lambda value=rank: value
-        output = host.forward(inputs_embeds=values, position_ids=positions, visual_pos_masks=mask,
-                              deepstack_visual_embeds=[features], token=7)
-        assert torch.equal(output[0], values[:, rank * 2:(rank + 1) * 2])
-        assert torch.equal(output[1], positions[:, rank * 2:(rank + 1) * 2])
-        assert torch.equal(output[2], mask[:, rank * 2:(rank + 1) * 2])
-        assert torch.equal(output[3][0], features[rank:rank + 1])
-        assert output[4] == {"token": 7}
-    assert host.forward()[0] is None
-    with pytest.raises(ValueError, match="divisible"):
-        host.forward(inputs_embeds=values[:, :3])
-
+    model = SimpleNamespace(config=SimpleNamespace(vision_config=object()))
+    requests = QWEN_VL_SPEC.replacements(model=model, context={"cp_size": 2})
+    attention = next(request for request in requests if request.target is GroupedQueryAttention)
+    assert any(request.target is AxialVisionTransformer for request in requests)
+    assert QWEN_VL_SPEC.context_parallel is None
+    member = resolve_family(FamilyRequest(attention.target, attention.kwargs), context={"cp_size": 2})
+    assert member.constructor.__name__ == "build_cp_grouped_query_attention"
+    rendered = render_component_source(CPGroupedQueryAttentionModule)
+    assert all("models.qwen3_vl_moe.adapter" not in statement for statement in rendered.imports)
+    assert "super().forward" in rendered.source
 
 
 def test_helper_keyword_does_not_leak_factory_module_globals(monkeypatch):
@@ -838,7 +807,7 @@ class Host(Base):
 
 def test_native_packed_decoder_lowering_runs_at_cp1(tmp_path):
     """The actual Qwen packed branch must work without CP or an inherited forward."""
-    target = "hyper_parallel.models.qwen3_5.adapter.linear_attention_decoder.qwen3_5_linear_attention_decoder_wrapper"
+    target = "hyper_parallel.distributed.context_parallel.wrappers.packed_linear_decoder_wrapper"
     patches = build_strategy_patches(
         (SourceObservation(match=("layer",), inner_wrapper_target=target),),
         boundary_classes={"layer": "Layer"},
@@ -2128,7 +2097,7 @@ def test_explicit_replacement_verification_requires_each_observed_layer(missing_
 
 @pytest.mark.parametrize("partial", [False, True])
 def test_observed_norm_constructor_preserves_epsilon_and_instance_scope(partial):
-    """Obsolete options are filtered and partial selection never rewrites the shared class."""
+    """Retain scalar norm policies and scope partial replacements by instance."""
     source = """class OriginalNorm(nn.Module):
     def __init__(self, hidden_size, eps=1e-6):
         super().__init__()
@@ -2153,14 +2122,14 @@ class Root(nn.Module):
     patches = replacement_pass.build_replacement_patches((rule,))
     rendered = apply_patch_set(source, patches, root_class_name="Root")
     ast.parse(rendered)
-    assert "cast_order=" not in rendered, f"Removed argument leaked into generated code: {rendered}"
-    assert "fp32_weight=" not in rendered, f"Removed argument leaked into generated code: {rendered}"
+    assert "cast_order='before_weight'" in rendered
+    assert "fp32_weight=False" in rendered
     if partial:
         assert "self.norm = OriginalNorm(" in rendered
         assert "getattr(self.model, '0').norm = RMSNormModule(" in rendered
         assert "getattr(self.model, '1').norm =" not in rendered
     else:
-        assert "self.norm = RMSNormModule(hidden_size=config.hidden_size, eps=config.rms_norm_eps)" in rendered
+        assert "self.norm = RMSNormModule(hidden_size=config.hidden_size, eps=config.rms_norm_eps," in rendered
         assert "getattr(self.model" not in rendered
     scope = {"nn": nn, "torch": torch}
     exec(compile(rendered, "generated_scoped_norm.py", "exec"), scope)  # pylint: disable=exec-used

@@ -22,7 +22,7 @@ from hyper_parallel.core.fully_shard.utils import apply_to_tensors
 from hyper_parallel.data.batching import FixedBatchDataLoader, TextParallelBatch, build_online_text_collate_fn
 from hyper_parallel.data.constants import IGNORE_INDEX
 from hyper_parallel.data.parallel.dataloader_parallel import DataLoaderParallelContext
-from hyper_parallel.models.qwen3_5.adapter.data.runtime import Qwen35PackedRuntime
+from hyper_parallel.data.batching.packed_sequence_dataset_adapter import PackedSequenceDatasetAdapter
 from hyper_parallel.models.qwen3_5.cp_batch import GDNCPDataCollator, GDNCPParallelBatch
 from tests.common.mark_utils import arg_mark
 
@@ -58,7 +58,7 @@ class TestGDNCPBatch(TestCase):
                     mesh_context=mesh, device="cpu", tokenizer=None, data_config=_DATA_CONFIG,
                     pp_shared_data=False, dataloader_context=context,
                     source_type="online", attention_mode="compressed", reset_position_ids=True,
-                    runtime_input_adapter=Qwen35PackedRuntime(),
+                    runtime_input_adapter=PackedSequenceDatasetAdapter(),
                 )
                 model, loss = runtime(iter((batch,)))
                 model = apply_to_tensors(lambda tensor: tensor.clone(), model)

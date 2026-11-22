@@ -256,10 +256,13 @@ class _CPGroupedQueryAttentionBase(GroupedQueryAttentionModule):
     """
 
     def __init__(self, *, module: torch.nn.Module | None = None, config: Any = None,
-                 module_fqn: str = "", context: Any = None, fuse_qkv: bool = True) -> None:
+                 module_fqn: str = "", context: Any = None, fuse_qkv: bool = True,
+                 use_fused_ops: bool = True, qk_norm_cast_order: str | None = None,
+                 qk_norm_scale_kind: str | None = None) -> None:
         """Read CP scheduling options from the attention config, outside local GQA math."""
         del module_fqn, context
-        super().__init__(config=config, module=module, fuse_qkv=fuse_qkv)
+        super().__init__(config=config, module=module, fuse_qkv=fuse_qkv, use_fused_ops=use_fused_ops,
+                         qk_norm_cast_order=qk_norm_cast_order, qk_norm_scale_kind=qk_norm_scale_kind)
         options = _gqa_cp_options(self.config)
         self.ulysses_cp_size = options["ulysses_cp_size"]
         self.ulysses_cp_strategy = options["ulysses_cp_strategy"]
@@ -442,13 +445,12 @@ class CPGroupedQueryAttentionModule(_CPGroupedQueryAttentionBase):
             key, key_pending = self._transfer_input(key, is_query=False)
             value, value_pending = self._transfer_input(value, is_query=False)
         else:
-            query = self.project_query(hidden_states, positions)
+            query, output_state = self.project_query_state(hidden_states, positions)
             query, query_pending = self._transfer_input(query, is_query=True)
             key = self.project_key(hidden_states, positions)
             key, key_pending = self._transfer_input(key, is_query=False)
             value = self.project_value(hidden_states)
             value, value_pending = self._transfer_input(value, is_query=False)
-            output_state = None
         return CPGQAPreparedInputs(
             query, key, value, query_pending, key_pending, value_pending,
             attention_mask, q_lengths, options, output_state)
@@ -475,10 +477,13 @@ class RingCPGroupedQueryAttentionModule(_CPGroupedQueryAttentionBase):
     """GQA CP member that replaces KV AllGather execution with Ring Attention."""
 
     def __init__(self, *, module: torch.nn.Module | None = None, config: Any = None,
-                 module_fqn: str = "", context: Any = None, fuse_qkv: bool = True) -> None:
+                 module_fqn: str = "", context: Any = None, fuse_qkv: bool = True,
+                 use_fused_ops: bool = True, qk_norm_cast_order: str | None = None,
+                 qk_norm_scale_kind: str | None = None) -> None:
         """Read Ring-only execution controls after initializing shared CP state."""
         super().__init__(module=module, config=config, module_fqn=module_fqn,
-                         context=context, fuse_qkv=fuse_qkv)
+                         context=context, fuse_qkv=fuse_qkv, use_fused_ops=use_fused_ops,
+                         qk_norm_cast_order=qk_norm_cast_order, qk_norm_scale_kind=qk_norm_scale_kind)
         options = _gqa_cp_options(self.config)
         self.ring_cp_load_balance = options["ring_cp_load_balance"]
         self.prune_documents = options["prune_documents"]
@@ -540,11 +545,14 @@ class RingCPGroupedQueryAttentionModule(_CPGroupedQueryAttentionBase):
 
 def build_cp_grouped_query_attention(*, module: torch.nn.Module | None = None,
                                      config: Any = None, module_fqn: str = "",
-                                     context: Any = None, fuse_qkv: bool = True) -> torch.nn.Module:
+                                     context: Any = None, fuse_qkv: bool = True, use_fused_ops: bool = True,
+                                     qk_norm_cast_order: str | None = None,
+                                     qk_norm_scale_kind: str | None = None) -> torch.nn.Module:
     """Construct the ordinary or Ring GQA CP member from configured CP factors."""
     attention_config = config if config is not None else getattr(module, "config", None)
     options = _gqa_cp_options(attention_config)
     member = (RingCPGroupedQueryAttentionModule
               if options["ring_cp_size"] > 1 else CPGroupedQueryAttentionModule)
     return member(config=config, module=module, module_fqn=module_fqn,
-                  context=context, fuse_qkv=fuse_qkv)
+                  context=context, fuse_qkv=fuse_qkv, use_fused_ops=use_fused_ops,
+                         qk_norm_cast_order=qk_norm_cast_order, qk_norm_scale_kind=qk_norm_scale_kind)

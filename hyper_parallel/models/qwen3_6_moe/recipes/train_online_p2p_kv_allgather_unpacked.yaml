@@ -2,16 +2,25 @@
 # Each conversation occupies a separate batch row.
 
 model:
+  # Source boundaries and public module families are declared by the model spec.
+  model_spec:
+    _target_: hyper_parallel.models.qwen3_5_moe.qwen3_5_moe_spec.build_model_spec
+    multimodal: false
+    backend: triton
+    conv_backend: eager
+    ulysses_degree: 1
   _target_: hyper_parallel.models.HyperAutoModelForCausalLM.from_pretrained
-  pretrained_model_name_or_path: /home/chaoran/models/Qwen3.6-35B-A3B
+  pretrained_model_name_or_path: /path/to/Qwen3.6-35B-A3B
   ignore_mismatched_sizes: true
   torch_dtype: bfloat16
-  config_overrides:
-    text_config:
-      kv_cp_size: 2
   attn_implementation:
     _target_: hyper_parallel.models._transformers.packed_attention.register_npu_packed_attention
   force_hf: true
+  config_overrides:
+    text_config:
+      kv_cp_size: 2
+
+model_init_dtype: float32
 
 training:
   epochs: 1
@@ -54,32 +63,6 @@ fsdp_config:
   forward_prefetch_depth: 1
   backward_prefetch_depth: 1
   comm_fusion: false
-
-plan_overrides:
-  - match: "*.linear_attn"
-    replace:
-      kind: module
-      source_type: transformers.models.qwen3_5_moe.modeling_qwen3_5_moe.Qwen3_5MoeGatedDeltaNet
-      exact_type: true
-      implementation:
-        _target_: hyper_parallel.components.modules.GatedDeltaNet
-        backend: triton
-        conv_backend: eager
-        ulysses_degree: 1
-  - match: "*.mlp.experts"
-    replace:
-      kind: module
-      source_type: transformers.models.qwen3_5_moe.modeling_qwen3_5_moe.Qwen3_5MoeExperts
-      exact_type: true
-      implementation:
-        _target_: hyper_parallel.components.modules.GroupedExperts
-  - match: "*.self_attn"
-    replace:
-      kind: module
-      source_type: transformers.models.qwen3_5_moe.modeling_qwen3_5_moe.Qwen3_5MoeAttention
-      exact_type: true
-      implementation:
-        _target_: hyper_parallel.components.modules.GatedGroupedQueryAttention
 
 mixed_precision:
   enabled: false

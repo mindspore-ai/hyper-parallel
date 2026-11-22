@@ -31,9 +31,10 @@ from hyper_parallel.components.checkpoint.weight_conversion import (
 
 from hyper_parallel.components.checkpoint import ConcatenateWithSections
 from hyper_parallel.models.replacement import module_replacement
-from hyper_parallel.components.modules.mlp.swiglu_mlp import (
-    SwiGLUMLPModule, _validate_mlp_config, local_swiglu, _activation_settings,
+from hyper_parallel.components.modules.mlp.gated_mlp import (
+    _activation_settings, _validate_mlp_config, local_swiglu,
 )
+from hyper_parallel.components.modules._sharding import replicated_parameter_sharding
 from hyper_parallel.components.modules.module_family import ModuleFamily, build_family, register_module_family
 
 
@@ -100,7 +101,8 @@ class SharedExpertModule(nn.Module):
         if any(not isinstance(layer, nn.Linear) for layer in source_linears):
             raise TypeError("SharedExpertModule source projections must be nn.Linear instances")
         gate_proj, up_proj, down_proj = source_linears
-        SwiGLUMLPModule._validate_projection_contract(gate_proj, up_proj, down_proj)  # pylint: disable=protected-access
+        if len({(layer.weight.device, layer.weight.dtype) for layer in source_linears}) != 1:
+            raise ValueError("Gate, Up, and Down projection weights must share device and dtype")
         if gate_proj.in_features != up_proj.in_features:
             raise ValueError("SharedExpertModule gate and up projections must have the same input size")
         if gate_proj.out_features != up_proj.out_features:
@@ -463,4 +465,5 @@ register_module_family(ModuleFamily(
     name="shared_expert", baseline=SharedExpert,
     variants={"local": "hyper_parallel.components.modules.moe.shared_expert.SharedExpertModule"},
     default_variant="local",
+    sharding=replicated_parameter_sharding,
 ))

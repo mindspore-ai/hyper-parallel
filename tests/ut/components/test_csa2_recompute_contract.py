@@ -42,7 +42,6 @@ from hyper_parallel.components.modules import CompressedSparseAttention2
 from hyper_parallel.components.modules.module_family import get_family_build_info
 from hyper_parallel.models.module_build import prepare_model_components
 from hyper_parallel.models.replacement import ModuleReplacementRequest
-from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41Attention
 
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.compressed_sparse_attention2 import (
     CompressedSparseAttention2Module, SharedCompressedAttentionState, _apply_v41_rope,
@@ -65,7 +64,7 @@ from hyper_parallel.core.activation_memory.api import (
 from hyper_parallel.core.activation_memory.wrapper import (
     CheckpointExcludeWrapper,
 )
-from hyper_parallel.models.deepseek_v41.adapter.policies.activation_checkpointing import (
+from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import (
     configure_deepseek_v41_activation_checkpointing,
 )
 
@@ -655,7 +654,7 @@ def test_attention_source_replacement_retains_norm_parameters() -> None:
         "v41_index_source_layer_ids": [0], "v41_candidate_source_layer_id": -1,
     })
     with torch.random.fork_rng(devices=[]):
-        model = nn.Sequential(DeepseekV41Attention(config, 0))
+        model = nn.Sequential(CompressedSparseAttention2Module(config=config, layer_idx=0, use_fused_ops=False))
     original = dict(model.named_parameters())
     context = {
         "cp_size": 1, "tp_size": 1,

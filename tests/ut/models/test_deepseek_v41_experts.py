@@ -28,6 +28,7 @@ from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
     DeepseekV41Model,
 )
 from tests.common.deepseek_v41_pipeline import make_config
+from tests.common.grouped_experts_family import mock_grouped_expert_kernels
 
 
 class TestDeepseekV41Experts(unittest.TestCase):
@@ -60,6 +61,7 @@ class TestDeepseekV41Experts(unittest.TestCase):
         self.assertIn(model.config._experts_implementation, ("eager", "grouped_mm"))
         self.assertEqual(model.config._experts_implementation, model.model.config._experts_implementation)
 
+    @mock_grouped_expert_kernels()
     def test_explicit_backends_preserve_logits_and_gradients(self) -> None:
         """Eager and grouped experts retain the same model outputs and gradients."""
         torch.manual_seed(71)

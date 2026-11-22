@@ -43,16 +43,17 @@ from hyper_parallel.core.fully_shard.api import fully_shard
 from hyper_parallel.core.utils.clip_grad import clip_grad_norm_
 from hyper_parallel.distributed.mesh import MeshContext
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41ForCausalLM
-from hyper_parallel.models.deepseek_v41.adapter.data.image_processor import (
+from hyper_parallel.models.deepseek_v41.dataset_preprocessing.image_processor import (
     IMAGE, IMAGE_END, IMAGE_NEW_LINE, IMAGE_START,
 )
+from hyper_parallel.models.deepseek_v41.pipeline import get_pipeline_spec
 from hyper_parallel.models.pipeline import PipelineConfig, partition_model
-from hyper_parallel.models.deepseek_v41.adapter.pipeline import get_pipeline_spec
 from hyper_parallel.trainer.base import BaseTrainer
 from hyper_parallel.trainer.runtime.distributed import destroy_process_group
 from hyper_parallel.trainer.runtime.loss_aggregation import count_loss_token
 from hyper_parallel.trainer.runtime.model_integration import DisabledModelIntegrationSession
 from tests.common.deepseek_v41_pipeline import make_config
+from tests.common.grouped_experts_family import mock_grouped_expert_kernels
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -60,7 +61,8 @@ def pipeline_group() -> Iterator[None]:
     """Keep the worker process group alive across all parametrized cases."""
     dist.init_process_group("gloo")
     try:
-        yield
+        with mock_grouped_expert_kernels():
+            yield
     finally:
         destroy_process_group()
 

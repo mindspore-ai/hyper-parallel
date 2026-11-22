@@ -34,21 +34,26 @@ from .gated_grouped_query_attention import GatedGroupedQueryAttentionModule
 
 def _build_local(
     *, config: Any = None, module: nn.Module | None = None, module_fqn: str = "", context: Any = None,
+    fuse_qkv: bool = True,
+    use_fused_ops: bool = True, qk_norm_cast_order: str | None = None, qk_norm_scale_kind: str | None = None,
 ) -> nn.Module:
     """Build gated math; shared layout binding handles TP/SP."""
     del module_fqn, context
-    return GatedGroupedQueryAttentionModule(config=config, module=module)
+    return GatedGroupedQueryAttentionModule(config=config, module=module, fuse_qkv=fuse_qkv,
+                                            use_fused_ops=use_fused_ops, qk_norm_cast_order=qk_norm_cast_order,
+                                            qk_norm_scale_kind=qk_norm_scale_kind)
 
 
 @module_replacement
 def GatedGroupedQueryAttention(  # pylint: disable=invalid-name
     *, config: Any = None, module: nn.Module | None = None, module_fqn: str = "",
-    context: Any = None, mesh: Any = None,
+    context: Any = None, mesh: Any = None, fuse_qkv: bool = True,
     ulysses_cp_size: int | None = None, ulysses_cp_strategy: str | None = None,
     kv_cp_size: int | None = None, kv_cp_strategy: str | None = None,
     ring_cp_size: int | None = None, ring_cp_strategy: str | None = None,
     ring_cp_load_balance: bool | str | None = None,
     cp_comm_overlap: bool | None = None, prune_documents: bool | None = None,
+    use_fused_ops: bool = True, qk_norm_cast_order: str | None = None, qk_norm_scale_kind: str | None = None,
 ) -> nn.Module:
     """Build gated GQA; module-level CP overrides are stored on its attention config.
 
@@ -83,7 +88,8 @@ def GatedGroupedQueryAttention(  # pylint: disable=invalid-name
         "prune_documents": prune_documents,
     })
     return build_family(GatedGroupedQueryAttention, config=config, module=module, module_fqn=module_fqn,
-                        context=context, mesh=mesh)
+                        context=context, mesh=mesh, fuse_qkv=fuse_qkv, use_fused_ops=use_fused_ops,
+                        qk_norm_cast_order=qk_norm_cast_order, qk_norm_scale_kind=qk_norm_scale_kind)
 
 
 register_module_family(ModuleFamily(

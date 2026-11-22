@@ -45,7 +45,7 @@ from pytest import importorskip
 Image = importorskip("PIL.Image")
 importorskip("transformers.models.auto.processing_auto")
 
-from hyper_parallel.models.kimi_k26.adapter.data.transform_fn import (
+from hyper_parallel.models.kimi_k26.dataset_preprocessing.transform_fn import (
     KimiVLMChatTransform,
     build_kimi_vlm_data_transform,
 )

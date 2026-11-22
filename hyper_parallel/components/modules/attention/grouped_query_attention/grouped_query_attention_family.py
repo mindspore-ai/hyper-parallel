@@ -101,6 +101,13 @@ def validate_gqa_family(*, config: Any, module: nn.Module | None, context: Any, 
         raise ValueError("GQA head counts must be positive integers")
     if not isinstance(member.arguments.get("fuse_qkv", True), bool):
         raise TypeError("GQA fuse_qkv must be boolean")
+
+    supplied = {name: member.arguments.get(name) for name in _DEFAULT_GQA_CP_OPTIONS}
+    cp_size = member.axis_sizes["cp"]
+    if cp_size > 1 and all(supplied[key] is None and not hasattr(config, key)
+                           for key in ("ulysses_cp_size", "kv_cp_size", "ring_cp_size")):
+        supplied["ulysses_cp_size"] = cp_size
+    _store_gqa_cp_options(config, None, supplied)
     options = _gqa_cp_options(config)
     if options["ulysses_cp_size"] * options["kv_cp_size"] * options["ring_cp_size"] != member.axis_sizes["cp"]:
         raise ValueError(
@@ -178,9 +185,11 @@ def gqa_local_parallel_spec(*, module: nn.Module, member: Any) -> ParallelModule
 
 def _build_local(
     *, config: Any = None, module: nn.Module | None = None, fuse_qkv: bool = True,
+    use_fused_ops: bool = True, qk_norm_cast_order: str | None = None, qk_norm_scale_kind: str | None = None,
 ) -> nn.Module:
     """Build standalone GQA math without receiving family-owned CP controls."""
-    return GroupedQueryAttentionModule(config=config, module=module, fuse_qkv=fuse_qkv)
+    return GroupedQueryAttentionModule(config=config, module=module, fuse_qkv=fuse_qkv, use_fused_ops=use_fused_ops,
+                                       qk_norm_cast_order=qk_norm_cast_order, qk_norm_scale_kind=qk_norm_scale_kind)
 
 
 @module_replacement
@@ -192,6 +201,7 @@ def GroupedQueryAttention(  # pylint: disable=invalid-name
     ring_cp_size: int | None = None, ring_cp_strategy: str | None = None,
     ring_cp_load_balance: bool | str | None = None,
     cp_comm_overlap: bool | None = None, prune_documents: bool | None = None,
+    use_fused_ops: bool = True, qk_norm_cast_order: str | None = None, qk_norm_scale_kind: str | None = None,
 ) -> nn.Module:
     """Build GQA; module-level CP overrides are stored on its attention config.
 
@@ -227,7 +237,8 @@ def GroupedQueryAttention(  # pylint: disable=invalid-name
         "prune_documents": prune_documents,
     })
     return build_family(GroupedQueryAttention, config=config, module=module, module_fqn=module_fqn,
-                        context=context, mesh=mesh, fuse_qkv=fuse_qkv)
+                        context=context, mesh=mesh, fuse_qkv=fuse_qkv, use_fused_ops=use_fused_ops,
+                        qk_norm_cast_order=qk_norm_cast_order, qk_norm_scale_kind=qk_norm_scale_kind)
 
 
 register_module_family(ModuleFamily(

@@ -84,13 +84,6 @@ fsdp_config:
   comm_fusion: false
 
 plan_overrides:
-  # The registered architecture runs without replacements. When Encoder
-  # Parallel is enabled, its runtime requires the ViT attention wrapper.
-  - match: "model.vision.blocks.*.attn"
-    replace:
-      kind: module
-      implementation:
-        _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.encoder_parallel.replace_vision_attention
   - match: "model.layers.*.engram"
     replace:
       kind: module
@@ -133,8 +126,8 @@ plan_overrides:
     replace:
       kind: module
       implementation:
-        _target_: hyper_parallel.components.modules.Gate
-        megakernel: true
+        _target_: hyper_parallel.models.deepseek_v41.components.modality_router.ModalityTopKRouter
+        use_fused_ops: true
 
 mixed_precision:
   enabled: false

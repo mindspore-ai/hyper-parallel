@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from unittest import TestCase
 
 import torch
-from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
+from transformers import Qwen3_5Config
 
 from hyper_parallel.core.dtensor.device_mesh import _DEVICE_MESH_MAP, init_device_mesh
 from hyper_parallel.data.batching.get_batch import OmniParallelBatch
@@ -24,9 +24,9 @@ from hyper_parallel.data.parallel import DataLoaderParallelContext
 from hyper_parallel.distributed.encoder_parallel.config import EncoderParallelConfig
 from hyper_parallel.distributed.encoder_parallel.runtime import EncoderParallelRuntime
 from hyper_parallel.distributed.encoder_parallel.transport import EncoderParallelBatchTransport
-from hyper_parallel.models.qwen3_5_moe.adapter.encoder_parallel import (
-    QwenEncoderAttention, get_encoder_parallel_spec,
-)
+from hyper_parallel.models.qwen3_5.qwen3_5_spec import get_encoder_parallel_spec
+from hyper_parallel.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForConditionalGeneration
+from hyper_parallel.components.modules.vision.axial_vision_transformer import AxialVisionTransformer
 from tests.common.mark_utils import arg_mark
 
 
@@ -78,8 +78,7 @@ class TestQwenEncoderTransport(TestCase):
         """
         model = _tiny_model()
         fqn = "model.visual.blocks.0.attn"
-        block = model.model.visual.blocks[0]
-        block.attn = QwenEncoderAttention(block.attn, fqn)
+        model.model.visual = AxialVisionTransformer(module=model.model.visual)
         model._hp_replaced_module_fqns = (fqn,)  # pylint: disable=protected-access
         mesh = init_device_mesh("cpu", (1, 1, 1), mesh_dim_names=("dp", "cp", "tp"),
                                 rank_list=(0,), init_backend=False)

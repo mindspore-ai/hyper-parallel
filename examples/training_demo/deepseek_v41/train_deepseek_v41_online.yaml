@@ -111,8 +111,8 @@ plan_overrides:
     replace:
       kind: module
       implementation:
-        _target_: hyper_parallel.components.modules.Gate
-        megakernel: true
+        _target_: hyper_parallel.models.deepseek_v41.components.modality_router.ModalityTopKRouter
+        use_fused_ops: true
 
 mixed_precision:
   enabled: false

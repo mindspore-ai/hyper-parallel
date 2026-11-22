@@ -26,16 +26,17 @@ from hyper_parallel.models._transformers.model_builder import (
     _prune_pipeline_parameter_contracts,
     apply_model_infrastructure,
 )
-from hyper_parallel.models.deepseek_v41.adapter.distributed.mega_mhc import DeepseekV41HyperMegaMhc
+from hyper_parallel.components.modules import PipelinedMhc
+from tests.common.grouped_experts_family import mock_grouped_expert_kernels
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41ForCausalLM
 from hyper_parallel.distributed.mesh import MeshContext
 from tests.common.deepseek_v41_pipeline import make_config
-from tests.common.mark_utils import arg_mark
 
 
 class TestPipelinePartition(unittest.TestCase):
     """Compare a segmented model's outputs and trainable gradients with its source."""
 
+    @mock_grouped_expert_kernels()
     def _check_four_stages(self, shifted: bool, vision: bool = False, dspark: bool = False) -> None:
         """Compare the complete parameter and gradient sets against the source model."""
         torch.manual_seed(71)
@@ -63,8 +64,8 @@ class TestPipelinePartition(unittest.TestCase):
             reference = DeepseekV41ForCausalLM(config)
             if shifted:
                 for layer in reference.model.layers:
-                    layer.attn_hc = DeepseekV41HyperMegaMhc(module=layer.attn_hc)
-                    layer.ffn_hc = DeepseekV41HyperMegaMhc(module=layer.ffn_hc)
+                    layer.attn_hc = PipelinedMhc(module=layer.attn_hc, shifted=True)
+                    layer.ffn_hc = PipelinedMhc(module=layer.ffn_hc, shifted=True)
             stages = [copy.deepcopy(reference) for _ in range(4)]
             for rank, model in enumerate(stages):
                 mesh = SimpleNamespace(pp_size=4, pp_rank=rank)
@@ -120,17 +121,14 @@ class TestPipelinePartition(unittest.TestCase):
         _prune_pipeline_parameter_contracts(torch.nn.Linear(2, 2), SimpleNamespace(modules={"backbone": untouched}))
         self.assertEqual(untouched.params, {"embedding": layout})
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_dspark_partition_preserves_joint_loss_and_gradients(self) -> None:
         """Keep all three drafter targets on the tail and preserve the joint objective."""
         self._check_four_stages(False, vision=True, dspark=True)
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_vision_partition_preserves_outputs_and_gradients(self) -> None:
         """Keep vision parameters unique and their gradients equal across four decoder stages."""
         self._check_four_stages(False, vision=True)
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_deepseek_shared_state_crosses_multiple_cuts(self) -> None:
         """Feature: DeepSeek V4.1 pipeline partitioning.
         Description: Cut the decoder into four stages with shared KV and index state.
@@ -138,7 +136,6 @@ class TestPipelinePartition(unittest.TestCase):
         """
         self._check_four_stages(False)
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_shifted_mhc_across_multiple_cuts(self) -> None:
         """Feature: DeepSeek V4.1 pipeline partitioning.
         Description: Replace the mHC modules and run the four-stage decoder.
@@ -146,7 +143,6 @@ class TestPipelinePartition(unittest.TestCase):
         """
         self._check_four_stages(True)
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_invalid_split_is_rejected_before_pruning(self) -> None:
         """Feature: DeepSeek V4.1 pipeline partitioning.
         Description: Provide two decreasing layer boundaries to a three-stage partition.
@@ -158,7 +154,6 @@ class TestPipelinePartition(unittest.TestCase):
                 partition_model(model, SimpleNamespace(pp_size=3, pp_rank=0), PipelineConfig(split_points=[20, 10]))
             self.assertEqual(len(model.model.layers), 40)
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_virtual_stage_configuration(self) -> None:
         """Feature: Interleaved Trainer pipeline layout.
         Description: Resolve three local chunks on two ranks and reject invalid local chunk counts.
@@ -181,7 +176,6 @@ class TestPipelinePartition(unittest.TestCase):
                     expected = range(40 * stage // 6, 40 * (stage + 1) // 6)
                     self.assertEqual(list(model.model.layers), [str(i) for i in expected])
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_pp1_build_with_pipeline_config_keeps_full_model(self) -> None:
         """Feature: Default PP1 model construction with a Trainer pipeline config.
         Description: Build through apply_model_infrastructure with pipeline_config set and pp_size=1.

@@ -82,9 +82,9 @@ def _validate_settings(num_stream: int, hidden_size: int | None = None, sinkhorn
         raise TypeError("use_gamma must be bool")
 
 
-def pipelined_mhc_sharding(*, module: nn.Module, module_fqn: str, member: Any,
-                           context: Any) -> ModuleShardingSpec:
-    """Own every coefficient matrix and keep token-local coefficient outputs aligned."""
+def mhc_sharding(*, module: nn.Module, module_fqn: str, member: Any, context: Any,
+                 inputs: tuple[str, ...], outputs: tuple[str, ...]) -> ModuleShardingSpec:
+    """Replicate coefficients and preserve token-local inputs and outputs."""
     del module_fqn, member
     replicated = {axis: Replicate() for axis in context.mesh_dim_names if axis in context.axis_sizes}
     tokens = dict(replicated)
@@ -92,12 +92,11 @@ def pipelined_mhc_sharding(*, module: nn.Module, module_fqn: str, member: Any,
         tokens["cp"] = Shard(1)
     if context.axis_sizes["tp"] > 1 and context.sequence_parallel:
         tokens["tp"] = Shard(1)
-    outputs = {name: dict(tokens) for name in ("pre", "post", "residual")}
     return ModuleShardingSpec(
         params={name: dict(replicated) for name, _ in module.named_parameters()},
-        in_src={"hidden_streams": dict(tokens)}, in_dst={"hidden_streams": dict(tokens)},
-        out_src=outputs, out_dst={name: dict(value) for name, value in outputs.items()},
-        out_names=("pre", "post", "residual"), is_boundary=True,
+        in_src={name: dict(tokens) for name in inputs}, in_dst={name: dict(tokens) for name in inputs},
+        out_src={name: dict(tokens) for name in outputs}, out_dst={name: dict(tokens) for name in outputs},
+        out_names=outputs, is_boundary=True,
     )
 
 

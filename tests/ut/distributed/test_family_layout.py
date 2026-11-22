@@ -14,11 +14,11 @@
 # ============================================================================
 """Module-owned layouts, precedence and explicit native-stage integration."""
 
-from dataclasses import replace
 import importlib
+import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
-import unittest
 from unittest.mock import patch
 
 import torch
@@ -30,11 +30,13 @@ from hyper_parallel.core.dtensor.device_mesh import clear_device_mesh_cache, ini
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.distributed._builder.planner import ShardingPlanner
 from hyper_parallel.distributed.apply import apply_sharding_plan
+from hyper_parallel.distributed.mesh import LogicalDeviceMesh
 from hyper_parallel.distributed.module_binding import NativeParallelBindingRequest, ParallelModuleSpec
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
+from hyper_parallel.distributed.tensor_parallel.param_role import ParamRole
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
-from tests.common.module_family_fixtures import LinearConfig, LinearFamily, register_linear_family
 from tests.common.mark_utils import arg_mark
+from tests.common.module_family_fixtures import LinearConfig, LinearFamily, register_linear_family
 
 
 def _linear_layout(*, module, module_fqn, member, context):
@@ -198,6 +200,27 @@ class TestFamilyLayouts(unittest.TestCase):
         registry._FAMILIES[id(LinearFamily)] = replace(family, sharding=invalid)
         with self.assertRaisesRegex(ValueError, "storage/unknown"):
             ShardingPlanner(derive=False).plan(self._model(), self._mesh(), tp_size=2)
+
+    def test_explicit_bare_state_replication(self) -> None:
+        """A declared bare parameter gets a layout without covering undeclared siblings."""
+        model = nn.Module()
+        model.config = SimpleNamespace(model_type="state_layout_probe")
+        model.anchor = nn.Parameter(torch.ones(3))
+        model.norm = nn.LayerNorm(3)
+        model._hp_model_adapter_spec = ModelAdapterSpec(
+            architecture="StateLayoutProbe", model_type="state_layout_probe",
+            sharding_rules=lambda: [("anchor", ParamRole.REPLICATED)],
+        )
+        mesh = LogicalDeviceMesh(("tp", "cp"), (2, 2))
+        planner = ShardingPlanner()
+        plan = planner.plan(model, mesh, tp_size=2, cp_size=2, sequence_parallel=False)
+        owners = [spec for spec in plan.modules.values() if "anchor" in (spec.params or {})]
+        self.assertEqual(len(owners), 1)
+        self.assertFalse(owners[0].is_boundary)
+        self.assertEqual(owners[0].params["anchor"], {"tp": Replicate(), "cp": Replicate()})
+        model.unknown_state = nn.Parameter(torch.ones(3))
+        with self.assertRaisesRegex(ValueError, "not covered"):
+            planner.plan(model, LogicalDeviceMesh(("dp",), (1,)))
 
     @arg_mark(
         plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",

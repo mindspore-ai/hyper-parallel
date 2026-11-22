@@ -37,6 +37,7 @@ class EncoderWorkItem:
     payload_stop: int
     metadata: Mapping[str, Any]
     feature_row_start: int = 0
+    source_rank: int = 0
 
 
 @dataclass(frozen=True)
@@ -50,6 +51,7 @@ class EncoderSegment:
     packed_offset: int
 
     @property
+
     def is_dummy(self) -> bool:
         """A missing image identifies the synchronization-only segment."""
         return self.item is None

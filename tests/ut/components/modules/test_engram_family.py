@@ -25,7 +25,6 @@ from hyper_parallel.components.modules.engram import EngramModule, NgramHashMapp
 from hyper_parallel.models.materialization import MaterializationContext, rebuild_materialized_state
 from hyper_parallel.models.module_build import prepare_model_components
 from hyper_parallel.models.replacement import ModuleReplacementSpec
-from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41Engram
 
 
 def assets():
@@ -168,21 +167,3 @@ class TestEngramFamily(unittest.TestCase):
             EngramConfig(assets(), 0, 8, 2, 4, padded_num_embeddings=35)
         with self.assertRaises(ValueError):
             EngramConfig(assets(), 9, 8, 2, 4)
-
-    def test_real_v41_source(self):
-        """Preserve the actual model-owned Engram state and call protocol."""
-        data = {**assets(), "head_dim": 4, "num_embeddings": [36], "padded_num_embeddings": [40]}
-        source = DeepseekV41Engram(SimpleNamespace(hidden_size=8, hc_mult=2, rms_norm_eps=1e-6), 0, data)
-        source.eval()
-        source.embed.requires_grad_(False)
-        model = torch.nn.Module()
-        model.engram = source
-        context = {"module_replacements": (ModuleReplacementSpec(("engram",), Engram),)}
-        model, _ = prepare_model_components(model, context)
-        for name, parameter in source.named_parameters():
-            self.assertIs(dict(model.engram.named_parameters())[name], parameter)
-        self.assertFalse(model.engram.training)
-        self.assertFalse(model.engram.embed.weight.requires_grad)
-        hidden = torch.randn(1, 3, 2, 8)
-        ids = torch.tensor([[1, 2, 3]])
-        torch.testing.assert_close(model.engram(hidden, ids), source(hidden, ids))

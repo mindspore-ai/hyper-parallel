@@ -12,36 +12,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""CPU tests for model-owned Qwen3-VL-MoE distributed adapter contracts."""
-# pylint: disable=protected-access
+"""Public attention masks and declarative Qwen3-VL-MoE family boundaries."""
 
+import copy
+import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
-from torch import nn
-
-from hyper_parallel.components.functional.npu_fusion_attention import npu_fusion_attention_forward
-from hyper_parallel.distributed._builder.forward_rewriter import _ForwardRewriteRequest
-from hyper_parallel.distributed.tensor_parallel.param_role import ParamRole
-from hyper_parallel.models import get_model_adapter
-from hyper_parallel.models.adapter_spec import ModelAdapterSpec
-from hyper_parallel.models.qwen3_vl_moe.adapter.distributed import (
-    context_parallel,
-    expert_parallel,
+from transformers import (
+    Qwen3VLMoeConfig, Qwen3VLMoeForConditionalGeneration, Qwen3VLMoeTextConfig, Qwen3VLMoeVisionConfig
 )
 
-
-def test_model_adapter_registers_its_distributed_providers() -> None:
-    """The family registry resolves Qwen3-VL-MoE's own CP and EP providers."""
-    spec = get_model_adapter("qwen3_vl_moe")
-
-    assert isinstance(spec, ModelAdapterSpec)
-    assert spec.architecture == "Qwen3VLMoeForConditionalGeneration"
-    assert spec.context_parallel is not None
-    assert spec.expert_parallel is not None
-    assert spec.sharding_rules is not None
-    assert spec.sharding_rules() == [("model.visual.", ParamRole.REPLICATED)]
+from hyper_parallel.components.functional.npu_fusion_attention import npu_fusion_attention_forward
+from hyper_parallel.distributed import ShardingPlanner
+from hyper_parallel.distributed.mesh import LogicalDeviceMesh
+from hyper_parallel.models.module_build import build_module_context, prepare_model_components
+from hyper_parallel.models.qwen3_vl_moe.modeling_qwen3_vl_moe import Qwen3VLMoeForConditionalGeneration as TrainingModel
+from hyper_parallel.models.qwen3_vl_moe.qwen3_vl_moe_spec import MODEL_SPEC
+from tests.common.grouped_experts_family import mock_grouped_expert_kernels
 
 
 def test_text_cp_keeps_global_2d_padding_mask() -> None:
@@ -50,13 +39,10 @@ def test_text_cp_keeps_global_2d_padding_mask() -> None:
     key = torch.empty(2, 1, 4, 4)
     padding_mask = torch.tensor([[1, 1, 1, 0], [1, 1, 0, 0]])
 
-    actual = context_parallel._prepare_attention_mask(padding_mask, query, key)
-
-    torch.testing.assert_close(actual, padding_mask.bool())
     module = SimpleNamespace(training=True, attention_dropout=0.0, scaling=0.5)
     kernel = Mock(side_effect=lambda *args, **kwargs: (args[0],))
     with patch.dict("sys.modules", {"torch_npu": SimpleNamespace(npu_fusion_attention=kernel)}):
-        output, _ = context_parallel._run_flash_attention(module, query, key, query, actual)
+        output, _ = npu_fusion_attention_forward(module, query, key, query, padding_mask)
     expected = query.transpose(1, 2) * padding_mask[:, :, None, None]
     torch.testing.assert_close(output, expected)
     assert kernel.call_args.args[4] == "TND", f"Expected TND: {kernel.call_args}"
@@ -77,7 +63,7 @@ def test_text_cp_keeps_global_2d_padding_mask() -> None:
     ):
         kernel.reset_mock()
         with patch.dict("sys.modules", {"torch_npu": SimpleNamespace(npu_fusion_attention=kernel)}):
-            output, _ = context_parallel._run_flash_attention(module, query, key, query, mask)
+            output, _ = npu_fusion_attention_forward(module, query, key, query, mask)
         torch.testing.assert_close(output, query.transpose(1, 2) * mask[:, :, None, None])
         if mask.any():
             assert kernel.call_args.args[4] == "TND", f"Expected unpadding for {mask}"
@@ -101,7 +87,7 @@ def test_text_cp_window_uses_compressed_band_mask() -> None:
         for options in ({"sliding_window": 2}, {"pre_tokens": 1}):
             kernel.reset_mock()
             with patch.dict("sys.modules", {"torch_npu": SimpleNamespace(npu_fusion_attention=kernel)}):
-                output, _ = context_parallel._run_flash_attention(module, query, query, query, mask, **options)
+                output, _ = npu_fusion_attention_forward(module, query, query, query, mask, **options)
             expected = query.transpose(1, 2)
             if mask is not None:
                 expected = expected * mask[:, :, None, None]
@@ -120,88 +106,94 @@ def test_text_cp_window_uses_compressed_band_mask() -> None:
                 assert kernel.call_args.kwargs["actual_seq_qlen"] == ends, f"Expected sequence ends {ends}"
 
 
-def test_text_input_cp_wrapper_slices_after_visual_injection() -> None:
-    """The VLM wrapper shards text tensors while retaining matching visual features."""
-    calls = []
-    target = nn.Module()
-    target.forward = lambda **kwargs: calls.append(kwargs) or kwargs
-    cp_mesh = SimpleNamespace(size=lambda: 2, get_local_rank=lambda: 1)
-    request = context_parallel.qwen3_vl_moe_text_input_cp_wrapper(
-        target, None, None, cp_mesh, None
-    )
-    assert any(getattr(module, "_hp_cp_shards_inputs", False) for module in target.modules())
+class TestQwen3VLMoeSpec(unittest.TestCase):
+    """Exercise actual media placeholders, vision deepstack and routed text experts together."""
 
-    inputs_embeds = torch.arange(16, dtype=torch.float32).reshape(1, 8, 2)
-    position_ids = torch.arange(24).reshape(3, 1, 8)
-    attention_mask = torch.ones(1, 8, dtype=torch.long)
-    visual_mask = torch.tensor([[False, True, True, False, False, True, False, True]])
-    deepstack = [torch.tensor([[10.0], [11.0], [12.0], [13.0]])]
+    text_config_class = Qwen3VLMoeTextConfig
+    vision_config_class = Qwen3VLMoeVisionConfig
+    config_class = Qwen3VLMoeConfig
+    vlm_model_class = Qwen3VLMoeForConditionalGeneration
+    vlm_spec = MODEL_SPEC
+    extra_text_fields = {"num_experts": 4, "num_experts_per_tok": 2, "moe_intermediate_size": 16}
 
-    request.forward(
-        inputs_embeds=inputs_embeds,
-        position_ids=position_ids,
-        attention_mask=attention_mask,
-        visual_pos_masks=visual_mask,
-        deepstack_visual_embeds=deepstack,
-    )
+    @mock_grouped_expert_kernels()
+    def test_complete_vlm_vision_replacement_and_fusion(self) -> None:
+        """Feature: Complete VLM default replacement.
+        Description: Execute actual media encoding, placeholder fusion, MRoPE and the hybrid decoder.
+        Expectation: Outputs and all vision/language gradients match HF without any feature bridge.
+        """
+        text = self.text_config_class(
+            hidden_size=32,
+            intermediate_size=48,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=16,
+            vocab_size=64,
+            rope_parameters={
+                "rope_type": "default",
+                "rope_theta": 10000,
+                "partial_rotary_factor": 1.0,
+                "mrope_section": [3, 3, 2],
+            },
+            **self.extra_text_fields,
+        )
+        vision = self.vision_config_class(
+            depth=2,
+            hidden_size=16,
+            intermediate_size=32,
+            num_heads=2,
+            out_hidden_size=32,
+            num_position_embeddings=16,
+            patch_size=2,
+            temporal_patch_size=2,
+            spatial_merge_size=2,
+            deepstack_visual_indexes=[0, 1],
+        )
+        config = self.config_class(
+            text_config=text,
+            vision_config=vision,
+            image_token_id=32,
+            vision_start_token_id=33,
+            vision_end_token_id=34,
+            video_token_id=35,
+        )
+        config._attn_implementation = "eager"
+        source = self.vlm_model_class(config).eval()
+        target = TrainingModel(copy.deepcopy(config)).eval()
+        target.load_state_dict(source.state_dict())
+        target, _ = prepare_model_components(target, build_module_context(model_spec=self.vlm_spec, config=config))
+        self.assertIsNotNone(ShardingPlanner().plan(target, LogicalDeviceMesh(("dp",), (1,))))
+        ids = torch.tensor([[1, 33, 32, 32, 32, 32, 34, 2, 3]])
+        pixels = torch.randn(16, 24)
+        grid = torch.tensor([[1, 4, 4]])
+        types = torch.tensor([[0, 0, 1, 1, 1, 1, 0, 0, 0]])
+        inputs = {
+            "input_ids": ids,
+            "pixel_values": pixels,
+            "image_grid_thw": grid,
+            "mm_token_type_ids": types,
+            "use_cache": False,
+        }
+        expected, actual = source(**inputs).logits, target(**inputs).logits
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+        expected.square().mean().backward()
+        actual.square().mean().backward()
+        reference = dict(source.named_parameters())
+        for name, parameter in target.named_parameters():
+            self.assertIsNotNone(parameter.grad, name)
+            torch.testing.assert_close(parameter.grad, reference[name].grad, rtol=1e-4, atol=1e-6)
 
-    forwarded = calls[0]
-    torch.testing.assert_close(forwarded["inputs_embeds"], inputs_embeds[:, 4:8])
-    torch.testing.assert_close(forwarded["position_ids"], position_ids[..., 4:8])
-    assert forwarded["attention_mask"] is attention_mask
-    torch.testing.assert_close(forwarded["visual_pos_masks"], visual_mask[:, 4:8])
-    torch.testing.assert_close(forwarded["deepstack_visual_embeds"][0], torch.tensor([[12.0], [13.0]]))
-
-
-def test_vision_cp_wrapper_keeps_replicated_forward() -> None:
-    """Vision compute remains replicated before the language sequence is sharded."""
-    class _VisionModule(nn.Module):
-        def forward(self, hidden_states):
-            return hidden_states + 1
-
-    target = _VisionModule()
-    cp_mesh = SimpleNamespace(size=lambda: 2)
-
-    request = context_parallel.qwen3_vl_moe_replicated_vision_cp_wrapper(
-        target, None, None, cp_mesh, None
-    )
-
-    inputs = torch.zeros(2, 4, 8)
-    torch.testing.assert_close(request.forward(inputs), inputs + 1)
-    torch.testing.assert_close(target(inputs), inputs + 1)
-
-
-def test_text_cp_wrapper_accepts_qwen3_vl_contract_without_sliding_window() -> None:
-    """Qwen3-VL-MoE attention has a model-owned contract without sliding_window."""
-    target = nn.Module()
-    target.q_proj = nn.Linear(4, 4)
-    target.k_proj = nn.Linear(4, 4)
-    target.v_proj = nn.Linear(4, 4)
-    target.o_proj = nn.Linear(4, 4)
-    target.q_norm = nn.LayerNorm(4)
-    target.k_norm = nn.LayerNorm(4)
-    target.head_dim = 2
-    target.scaling = 2**-0.5
-    target.config = SimpleNamespace(num_attention_heads=4, num_key_value_heads=2)
-    cp_mesh = SimpleNamespace(size=lambda: 2)
-
-    request = context_parallel.qwen3_vl_moe_async_ulysses_cp_wrapper(
-        target, None, None, cp_mesh, None
-    )
-
-    assert isinstance(request, _ForwardRewriteRequest)
-    assert request.target is target
-
-
-def test_ep_router_uses_qwen3_vl_model_outputs() -> None:
-    """The VL EP adapter preserves the model-native router weights and indices."""
-    weights = torch.tensor([[0.75, 0.25]])
-    indices = torch.tensor([[3, 1]])
-    module = SimpleNamespace(gate=lambda hidden_states: (None, weights, indices))
-
-    actual_indices, actual_weights = expert_parallel._qwen3_vl_moe_router(
-        module, torch.zeros(1, 4)
-    )
-
-    assert actual_indices is indices
-    assert actual_weights is weights
+        source.zero_grad(set_to_none=True)
+        target.zero_grad(set_to_none=True)
+        targets = torch.tensor([[33, 32, -100, -100, -100, 34, 2, 3, -100]])
+        oracle = source(**inputs, output_router_logits=True)
+        expected_loss = torch.nn.functional.cross_entropy(oracle.logits.float().flatten(0, 1), targets.flatten())
+        expected_loss = expected_loss + text.router_aux_loss_coef * oracle.aux_loss
+        chunked = target(**inputs, chunk_loss_targets=targets, chunk_loss_chunk_size=3, output_router_logits=True)
+        actual_loss = chunked.loss_sum / chunked.valid_token_count + chunked.aux_loss_coef * chunked.aux_loss
+        torch.testing.assert_close(actual_loss, expected_loss, rtol=1e-5, atol=1e-6)
+        expected_loss.backward()
+        actual_loss.backward()
+        for name, parameter in target.named_parameters():
+            torch.testing.assert_close(parameter.grad, reference[name].grad, rtol=1e-4, atol=1e-6)

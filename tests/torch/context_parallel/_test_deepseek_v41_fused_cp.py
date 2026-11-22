@@ -15,7 +15,6 @@
 """Six-layer CPU pretraining CP8 integration, using upstream AG collectives."""
 
 from datetime import timedelta
-from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import patch
 from typing import Any
@@ -103,8 +102,7 @@ def _chain():
     config.v41_indexer_loss_coeff = .01
     config.index_topk = 512
     torch.manual_seed(975)
-    attention_type = import_module("hyper_parallel.models.deepseek_v41.modeling_deepseek_v41").DeepseekV41Attention
-    modules = torch.nn.ModuleList([attention_type(config, layer) for layer in range(6)])
+    modules = torch.nn.ModuleList([CompressedSparseAttention2(config=config, layer_idx=layer) for layer in range(6)])
     with torch.no_grad():
         for name, value in modules.named_parameters():
             if name.endswith("sinks"):

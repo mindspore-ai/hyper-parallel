@@ -14,15 +14,20 @@
 # ============================================================================
 
 """MLP and shared-expert production construction parity."""
+import tempfile
 import unittest
 from collections.abc import Callable
+from pathlib import Path
 from types import SimpleNamespace
 
 import torch
+from safetensors.torch import save_file
 from torch import nn
 from torch.utils.checkpoint import DefaultDeviceType, checkpoint
 from examples.torch.module_family.config import SwiGLUMLPConfig, SharedExpertConfig
 from hyper_parallel.components.checkpoint import ConcatenateWithSections
+from hyper_parallel.components.checkpoint.huggingface_checkpointer import HuggingFaceCheckpointer
+from hyper_parallel.components.checkpoint.weight_conversion import revert_weight_conversion
 
 from hyper_parallel.components.modules import (
     SwiGLUMLP, SharedExpert, get_family_build_info,
@@ -59,6 +64,22 @@ class SourceShared(SourceMLP):
         return self.compute(hidden_states)
 
 
+class PackedSource(nn.Module):
+    """Checkpoint source exposing either historical packed key convention."""
+
+    def __init__(self, names: tuple[str, str]) -> None:
+        super().__init__()
+        self.config = SimpleNamespace(hidden_act="silu")
+        self.names = names
+        self.add_module(names[0], nn.Linear(16, 64))
+        self.add_module(names[1], nn.Linear(32, 16))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Compute the packed reference before transforming its weights."""
+        gate, up = self.get_submodule(self.names[0])(x).chunk(2, dim=-1)
+        return self.get_submodule(self.names[1])(torch.nn.functional.silu(gate) * up)
+
+
 def check_parity(factory: Callable, source_type: type[nn.Module], device: str = "cpu",
                  dtype: torch.dtype = torch.float32, bias: bool = True) -> None:
     """Compare real replacement, gradients, one update and checkpoint state."""
@@ -68,9 +89,14 @@ def check_parity(factory: Callable, source_type: type[nn.Module], device: str = 
     model = nn.Sequential(source)
     context = {"module_replacements": (ModuleReplacementSpec(("0",), factory),)}
     model, _ = prepare_model_components(model, context)
-    torch.testing.assert_close(model[0].linear_fc1.weight,
-                               torch.cat((reference.gate_proj.weight, reference.up_proj.weight)))
-    assert model[0].linear_fc2.weight is source.down_proj.weight
+    adopted = model[0]
+    if factory is SwiGLUMLP:
+        for name in ("gate_proj", "up_proj", "down_proj"):
+            assert getattr(adopted, name) is getattr(source, name)
+    else:
+        torch.testing.assert_close(adopted.linear_fc1.weight,
+                                   torch.cat((reference.gate_proj.weight, reference.up_proj.weight)))
+        assert adopted.linear_fc2.weight is source.down_proj.weight
     x = torch.randn(4, 16, device=device, dtype=dtype, requires_grad=True)
     rx = x.detach().clone().requires_grad_()
     upstream = torch.randn_like(x)
@@ -83,11 +109,16 @@ def check_parity(factory: Callable, source_type: type[nn.Module], device: str = 
     for name in ("weight", "bias"):
         if name == "bias" and not bias:
             continue
-        torch.testing.assert_close(getattr(model[0].linear_fc1, name).grad,
-                                   torch.cat((getattr(reference.gate_proj, name).grad,
-                                              getattr(reference.up_proj, name).grad)), **tolerance)
-        torch.testing.assert_close(getattr(model[0].linear_fc2, name).grad,
-                                   getattr(reference.down_proj, name).grad, **tolerance)
+        if factory is SwiGLUMLP:
+            for projection in ("gate_proj", "up_proj", "down_proj"):
+                torch.testing.assert_close(getattr(getattr(adopted, projection), name).grad,
+                                           getattr(getattr(reference, projection), name).grad, **tolerance)
+        else:
+            torch.testing.assert_close(getattr(adopted.linear_fc1, name).grad,
+                                       torch.cat((getattr(reference.gate_proj, name).grad,
+                                                  getattr(reference.up_proj, name).grad)), **tolerance)
+            torch.testing.assert_close(getattr(adopted.linear_fc2, name).grad,
+                                       getattr(reference.down_proj, name).grad, **tolerance)
     for module in (model, reference):
         torch.optim.SGD(module.parameters(), lr=0.01, foreach=False).step()
     torch.testing.assert_close(model(x.detach()), reference(rx.detach()), **tolerance)
@@ -104,6 +135,40 @@ class TestMLPFamily(unittest.TestCase):
         """Keep CPU recomputation independent of the registered accelerator default."""
         self.addCleanup(DefaultDeviceType.set_device_type, DefaultDeviceType.get_device_type())
         DefaultDeviceType.set_device_type("cpu")
+
+    def test_packed_replacement_and_checkpoint_roundtrip(self) -> None:
+        """Split each historical checkpoint layout during live replacement and both loader paths."""
+        x = torch.randn(3, 16)
+        for names in (("linear_fc1", "linear_fc2"), ("w1", "w2")):
+            for loader in ("legacy", "dcp"):
+                with self.subTest(names=names, loader=loader), tempfile.TemporaryDirectory() as directory:
+                    source = PackedSource(names)
+                    source.get_submodule(names[0]).requires_grad_(False)
+                    model = nn.Sequential(source)
+                    packed_state = {key: value.clone() for key, value in model.state_dict().items()}
+                    expected = source(x)
+                    context = {"module_replacements": (ModuleReplacementSpec(("0",), SwiGLUMLP),)}
+                    model, mapping = prepare_model_components(model, context)
+                    member = model[0]
+                    self.assertFalse(member.gate_proj.weight.requires_grad)
+                    self.assertFalse(member.up_proj.bias.requires_grad)
+                    self.assertNotEqual(member.gate_proj.weight.untyped_storage().data_ptr(),
+                                        member.up_proj.weight.untyped_storage().data_ptr())
+                    torch.testing.assert_close(model(x), expected)
+                    save_file(packed_state, str(Path(directory) / "model.safetensors"))
+                    with torch.no_grad():
+                        for parameter in member.parameters():
+                            parameter.zero_()
+                    report = HuggingFaceCheckpointer(loader=loader, weights_mapping=mapping).load(
+                        directory, {"model": model}, strict_model=True,
+                    )["load_report"]
+                    self.assertEqual(len(report.loaded_keys), 6)
+                    torch.testing.assert_close(model(x), expected)
+                    model.config = source.config
+                    exported = revert_weight_conversion(model, dict(model.state_dict()))
+                    self.assertEqual(exported.keys(), packed_state.keys())
+                    for key, value in packed_state.items():
+                        torch.testing.assert_close(exported[key], value, rtol=0, atol=0)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_model_owned_config(self) -> None:
@@ -169,7 +234,11 @@ class TestMLPFamily(unittest.TestCase):
             source.up_proj.requires_grad_(False)
             candidate = factory(module=source)
             self.assertFalse(candidate.training)
-            self.assertFalse(candidate.linear_fc1.weight.requires_grad)
+            if factory is SwiGLUMLP:
+                self.assertFalse(candidate.gate_proj.weight.requires_grad)
+                self.assertFalse(candidate.up_proj.weight.requires_grad)
+            else:
+                self.assertFalse(candidate.linear_fc1.weight.requires_grad)
             x = torch.randn(2, 16, requires_grad=True)
             y = x.detach().clone().requires_grad_()
             candidate(x).sum().backward()

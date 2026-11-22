@@ -14,16 +14,14 @@
 # ============================================================================
 """Public Dense MLP contracts and concrete member exports."""
 
-from .mlp_family import SwiGLUMLP
-from .swiglu_mlp import (
-    SeparateSwiGLUMLPModule, SwiGLUMLPModule, W1W2SwiGLUMLPModule, local_swiglu, swiglu_activation,
-)
+from .gated_mlp import SiTUMLPModule, SwiGLUMLPModule, local_swiglu, swiglu_activation
+from .mlp_family import MLP, SwiGLUMLP
 
 __all__ = [
+    "MLP",
+    "SiTUMLPModule",
     "SwiGLUMLP",
     "SwiGLUMLPModule",
-    "W1W2SwiGLUMLPModule",
-    "SeparateSwiGLUMLPModule",
     "local_swiglu",
     "swiglu_activation",
 ]

@@ -426,6 +426,10 @@ def _wrap_production_forward(
             outputs,
             as_dtensor_input=keep_output_dtensor,
         )
+        if keep_output_dtensor and isinstance(outputs, torch.Tensor) and not isinstance(outputs, DTensor):
+            # A vocabulary shard can already match out_dst, with no output op to wrap it.
+            placements = tuple(resolve_placements(spec.out_dst["output"], boundary.mesh_dim_names))
+            outputs = DTensor.from_local(outputs, boundary.mesh, placements)
         # D-22: deferred rowwise biases — added once after the exit reduction
         return _maybe_add_deferred_biases(module, spec, outputs) \
             if spec is not None else outputs

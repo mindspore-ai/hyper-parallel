@@ -25,7 +25,8 @@ from torch import nn
 from torch.utils.checkpoint import checkpoint
 
 from hyper_parallel.components.functional.attention_residuals import block_attention_residuals
-from hyper_parallel.components.modules.family import ModuleFamily
+from hyper_parallel.components.modules.family import ModuleFamily, SelectorSpec, VariantRule
+from hyper_parallel.components.modules._sharding import replicated_parameter_sharding
 from hyper_parallel.components.modules.module_family import build_family, register_module_family
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.distributed.module_binding import ParallelModuleSpec
@@ -223,9 +224,28 @@ def validate_attention_residual_layout(*, module: nn.Module, sharding: Any, cont
         raise ValueError("AttentionResidual output contract must contain only 'output'")
 
 
+def _adopt_residual_projection(*, module: nn.Module) -> nn.Linear:
+    """Keep a source projection whose weight is read by its parent's residual computation."""
+    if not isinstance(module, nn.Linear) or module.out_features != 1 or module.bias is not None:
+        raise ValueError("AttentionResidual projection requires a bias-free Linear with one output")
+    return module
+
+
+def _validate_residual_projection_layout(*, module: nn.Module, sharding: Any, context: Any) -> None:
+    """Keep the entire score vector available when the parent reads weight directly."""
+    expected = replicated_parameter_sharding(module=module, module_fqn="", member=None, context=context)
+    if (sharding.is_boundary or set(sharding.params) != {"weight"}
+            or not _same_placements(sharding.params["weight"], expected.params["weight"])):
+        raise ValueError("AttentionResidual projection requires a replicated weight and no communication boundary")
+
+
 def attention_residual_parallel_spec(*, module: nn.Module, member: Any) -> ParallelModuleSpec:
     """Expose the layout validator without binding communication resources."""
-    del module, member
+    del module
+    if member.variant == "projection":
+        return ParallelModuleSpec(
+            "common.attention_residual.projection", validate=_validate_residual_projection_layout,
+        )
     return ParallelModuleSpec(
         "common.attention_residual.local",
         validate=validate_attention_residual_layout,
@@ -240,11 +260,13 @@ def AttentionResidual(  # pylint: disable=invalid-name
     module_fqn: str = "",
     context: Mapping[str, Any] | None = None,
     mesh: Any = None,
+    projection_only: bool = False,
 ) -> nn.Module:
     """Construct Attention Residual from config or a source module.
 
     Backend and recompute choices are configured through the model config rather than
-    constructor overrides.
+    constructor overrides. Set ``projection_only`` when the source model owns
+    residual history and reads a separate score projection directly.
     """
     return build_family(
         AttentionResidual,
@@ -253,15 +275,21 @@ def AttentionResidual(  # pylint: disable=invalid-name
         module_fqn=module_fqn,
         context=context,
         mesh=mesh,
+        projection_only=projection_only,
     )
 
 
 register_module_family(ModuleFamily(
     name="attention_residual",
     baseline=AttentionResidual,
-    variants={"local": "hyper_parallel.components.modules.common.attention_residual.AttentionResidualModule"},
+    variants={
+        "local": "hyper_parallel.components.modules.common.attention_residual.AttentionResidualModule",
+        "projection": "hyper_parallel.components.modules.common.attention_residual._adopt_residual_projection",
+    },
+    selector_specs={"projection_only": SelectorSpec(bool, False)},
+    variant_rules=(VariantRule({"projection_only": True, "parallel": False}, "projection"),),
     default_variant="local",
-    sharding=attention_residual_sharding,
+    sharding={"local": attention_residual_sharding, "projection": replicated_parameter_sharding},
     parallel_spec=attention_residual_parallel_spec,
 ))
 

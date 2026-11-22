@@ -21,6 +21,7 @@ from typing import Any
 import torch
 from torch import nn
 
+from hyper_parallel.components.modules._sharding import replicated_parameter_sharding
 from hyper_parallel.components.modules.module_family import ModuleFamily, build_family, register_module_family
 from hyper_parallel.models.materialization import register_rebuildable_buffer
 from hyper_parallel.models.replacement import module_replacement
@@ -294,4 +295,5 @@ register_module_family(ModuleFamily(
     name="rotary_embedding", baseline=RotaryEmbedding,
     variants={"local": "hyper_parallel.components.modules.common.rotary_embedding.RotaryEmbeddingModule"},
     default_variant="local",
+    sharding=replicated_parameter_sharding,
 ))

@@ -46,7 +46,7 @@ from pytest import importorskip
 importorskip("transformers.models.auto.processing_auto")
 
 from hyper_parallel.data.constants import IGNORE_INDEX
-from hyper_parallel.models.kimi_k26.adapter.data.transform_fn import (
+from hyper_parallel.models.kimi_k26.dataset_preprocessing.transform_fn import (
     KimiVLMChatTransform,
     _infer_seqlen,
     build_kimi_vlm_data_transform,

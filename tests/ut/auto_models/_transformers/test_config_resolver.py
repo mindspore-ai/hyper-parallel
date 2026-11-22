@@ -40,13 +40,13 @@ class TestEmptyMappingFallback(unittest.TestCase):
     """Custom-architecture resolution and HF fallback semantics."""
 
     def test_unknown_arch_resolves_to_none(self):
-        """An unregistered architecture (e.g. Qwen3MoeForCausalLM) falls back."""
-        self.assertIsNone(registry._resolve_custom_model_cls("Qwen3MoeForCausalLM"))
+        """An unregistered architecture falls back."""
+        self.assertIsNone(registry._resolve_custom_model_cls("UnknownTestArchitecture"))
         self.assertIsNone(registry._resolve_custom_model_cls(""))
 
     def test_get_is_hf_model(self):
         """Unknown and missing architectures select the HF implementation."""
-        config = SimpleNamespace(architectures=["Qwen3MoeForCausalLM"])
+        config = SimpleNamespace(architectures=["UnknownTestArchitecture"])
         self.assertTrue(config_resolver.get_is_hf_model(config))
         self.assertTrue(config_resolver.get_is_hf_model(SimpleNamespace(architectures=[])))
         self.assertTrue(config_resolver.get_is_hf_model(SimpleNamespace(architectures=None)))

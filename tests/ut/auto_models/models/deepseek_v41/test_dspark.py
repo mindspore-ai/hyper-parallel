@@ -21,6 +21,7 @@ import json
 import re
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -30,15 +31,27 @@ from torch import nn
 
 from hyper_parallel import init_empty_weights
 from hyper_parallel.data.constants import IGNORE_INDEX
-from hyper_parallel.models.deepseek_v41.adapter.validation.cropped_model import build_layer_cropped_config
-from hyper_parallel.models.deepseek_v41.dspark import DeepseekV41DSpark
+from hyper_parallel.distributed import ShardingPlanner
+from hyper_parallel.distributed.mesh import LogicalDeviceMesh
+from hyper_parallel.models.deepseek_v41.components.dspark import DSpark, DSparkModule
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41ForCausalLM
+from hyper_parallel.models.deepseek_v41.validation.cropped_model import build_layer_cropped_config
+from tests.common.grouped_experts_family import mock_grouped_expert_kernels
 
 
 def _small_config() -> SimpleNamespace:
     """Return a CPU-sized DSpark configuration."""
     return SimpleNamespace(
         hidden_size=32,
+        intermediate_size=48,
+        num_hidden_layers=3,
+        scoring_func="sigmoid",
+        routed_scaling_factor=1.0,
+        swiglu_limit=1.5,
+        router_aux_loss_coef=0.0,
+        router_bias_update_rate=0.0,
+        v41_dspark_n_routed_experts=4,
+        v41_dspark_top_k=2,
         num_attention_heads=4,
         head_dim=16,
         partial_rotary_factor=0.5,
@@ -63,29 +76,10 @@ def _small_config() -> SimpleNamespace:
     )
 
 
-class _TinyMlp(nn.Module):
-    """Minimal MoE stand-in matching the stage FFN calling convention."""
-
-    def __init__(self, hidden: int) -> None:
-        """Create the single projection used as the stage FFN."""
-        super().__init__()
-        self.proj = nn.Linear(hidden, hidden, bias=False)
-
-    def forward(
-            self,
-            hidden_states: torch.Tensor,
-            input_ids: torch.Tensor | None = None,
-            image_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Project the flattened draft stream like the crop MoE forward."""
-        del input_ids, image_mask
-        return self.proj(hidden_states)
-
-
-def _build(config: SimpleNamespace) -> tuple[DeepseekV41DSpark, nn.Linear]:
+def _build(config: SimpleNamespace) -> tuple[DSparkModule, nn.Linear]:
     """Construct the drafter plus the tied backbone head surface."""
     torch.manual_seed(7)
-    dspark = DeepseekV41DSpark(config, mlp_factory=lambda: _TinyMlp(config.hidden_size))
+    dspark = DSpark(config=config)
     head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
     return dspark, head
 
@@ -103,6 +97,21 @@ def _batch(config: SimpleNamespace, batch: int = 2, seq: int = 10):
 
 class DSparkComponentTest(unittest.TestCase):
     """Validate structure, gradient isolation, and target alignment."""
+
+    def setUp(self) -> None:
+        """Substitute CPU kernels at the grouped expert operator boundary."""
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock_grouped_expert_kernels())
+
+    def test_complete_family_owns_draft_state_without_overlapping_child_experts(self):
+        """Every draft parameter has one layout owner, including bare state and Markov embeddings."""
+        config = _small_config()
+        target = DSpark(config=config)
+        plan = ShardingPlanner().plan(target, LogicalDeviceMesh(("dp",), (1,)))
+        self.assertIsNotNone(plan)
+        self.assertIn("markov_head.embed.weight", plan.owned_parameter_names)
+        self.assertIn("noise_embedding", plan.owned_parameter_names)
 
     def test_forward_produces_finite_losses_and_metrics(self):
         """A full forward returns finite loss values and metric entries."""
@@ -182,7 +191,7 @@ class DSparkComponentTest(unittest.TestCase):
             captured.append(target.detach().clone())
             return original(logits, target, **kwargs)
 
-        with patch("hyper_parallel.models.deepseek_v41.dspark.functional.cross_entropy",
+        with patch("hyper_parallel.models.deepseek_v41.components.dspark.functional.cross_entropy",
                    side_effect=_spy):
             _, metrics = dspark(hiddens, input_ids, labels, embeds, head)
         got = torch.cat(captured).view(batch, seq, 2)
@@ -217,12 +226,12 @@ class DSparkComponentTest(unittest.TestCase):
         _, metrics = dspark(targets, input_ids, None, embeds, head)
         self.assertEqual(int(metrics["dspark_supervised_tokens"]), (seq - 1) + (seq - 2))
 
-    def test_zero_depth_configuration_is_rejected(self):
-        """Constructing with no stages/targets is a configuration error."""
+    def test_zero_block_size_is_rejected(self):
+        """Constructing a drafter with no draft tokens is a configuration error."""
         config = _small_config()
         config.v41_dspark_block_size = 0
-        with self.assertRaises(ValueError):
-            DeepseekV41DSpark(config, mlp_factory=lambda: _TinyMlp(config.hidden_size))
+        with self.assertRaisesRegex(ValueError, "positive block size"):
+            DSpark(config=config)
 
 
 def _write_engram_assets(
@@ -423,9 +432,10 @@ class TestDrafterMatchesReleasedLayout(unittest.TestCase):
     """
 
     @staticmethod
+
     def _drafter_leaves() -> set:
         """Build the drafter on meta and collapse index positions to "N"."""
-        from hyper_parallel.models.deepseek_v41.adapter.validation.cropped_model import (  # pylint: disable=C0415
+        from hyper_parallel.models.deepseek_v41.validation.cropped_model import (  # pylint: disable=C0415
             build_deepseek_v41_validation_config,
         )
         with tempfile.TemporaryDirectory() as directory:
@@ -459,7 +469,7 @@ class TestDrafterMatchesReleasedLayout(unittest.TestCase):
             config_path = _write_released_config(directory)
             released = json.loads(config_path.read_text(encoding="utf-8"))["text_config"]
             assets = _write_engram_assets(directory, num_hidden_layers=40, head_dim=8)
-            from hyper_parallel.models.deepseek_v41.adapter.validation.cropped_model import (  # pylint: disable=C0415
+            from hyper_parallel.models.deepseek_v41.validation.cropped_model import (  # pylint: disable=C0415
                 build_deepseek_v41_validation_config,
             )
             config = build_deepseek_v41_validation_config(
@@ -476,12 +486,13 @@ class TestDSparkCropSwitches(unittest.TestCase):
     """The crop entry carries the DSpark drafter switches into the config."""
 
     @staticmethod
+
     def _build(**kwargs):
         """Build a validation config from the release-shaped fixtures."""
         with tempfile.TemporaryDirectory() as directory:
             config_path = _write_released_config(directory)
             assets = _write_engram_assets(directory, num_hidden_layers=40, head_dim=8)
-            from hyper_parallel.models.deepseek_v41.adapter.validation.cropped_model import (  # pylint: disable=C0415
+            from hyper_parallel.models.deepseek_v41.validation.cropped_model import (  # pylint: disable=C0415
                 build_deepseek_v41_validation_config,
             )
             return build_deepseek_v41_validation_config(
@@ -507,7 +518,7 @@ class TestDSparkCropSwitches(unittest.TestCase):
         A run with the drafter silently absent looks like a run with the
         drafter present but ineffective, so assert the object exists.
         """
-        from hyper_parallel.models.deepseek_v41.adapter.validation.cropped_model import (  # pylint: disable=C0415
+        from hyper_parallel.models.deepseek_v41.validation.cropped_model import (  # pylint: disable=C0415
             build_deepseek_v41_validation_config,
         )
         with tempfile.TemporaryDirectory() as directory:
@@ -519,7 +530,7 @@ class TestDSparkCropSwitches(unittest.TestCase):
                 off = DeepseekV41ForCausalLM(build())
                 on = DeepseekV41ForCausalLM(build(dspark_depth=1))
         self.assertIsNone(off.dspark)
-        self.assertIsInstance(on.dspark, DeepseekV41DSpark)
+        self.assertIsInstance(on.dspark, DSparkModule)
         self.assertGreater(on.dspark_loss_coeff, 0.0)
 
     def test_explicit_targets_override_the_default(self):
@@ -530,7 +541,6 @@ class TestDSparkCropSwitches(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
 
 
 class TestHFLayerCropConfig(unittest.TestCase):

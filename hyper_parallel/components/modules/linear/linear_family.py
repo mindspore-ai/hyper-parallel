@@ -21,6 +21,7 @@ from typing import Any
 
 from torch import nn
 
+from hyper_parallel.components.modules.family import inherit_parent_sharding
 from hyper_parallel.components.modules.linear.linear import Linear, LowPrecisionLinear
 from hyper_parallel.components.modules.module_family import (
     ModuleFamily,
@@ -120,6 +121,7 @@ def replace_hif8_linear(
 register_module_family(ModuleFamily(
     name="linear",
     baseline=Linear,
+    sharding=inherit_parent_sharding,
     variants={
         "mxfp8": "hyper_parallel.components.modules.linear.linear_family.replace_mxfp8_linear",
         "hif8": "hyper_parallel.components.modules.linear.linear_family.replace_hif8_linear",

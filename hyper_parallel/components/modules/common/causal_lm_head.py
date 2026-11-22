@@ -23,6 +23,8 @@ from torch.nn import functional as F
 
 from hyper_parallel.components.losses.chunked_cross_entropy import ChunkedCausalLMOutput, chunked_cross_entropy
 from hyper_parallel.components.modules.module_family import ModuleFamily, build_family, register_module_family
+from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
+from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.replacement import module_replacement
 
 
@@ -87,6 +89,28 @@ class CausalLMHeadModule(nn.Linear):
         return ChunkedCausalLMOutput(loss_sum=loss, valid_token_count=(targets != ignore_index).sum())
 
 
+def _lm_head_sharding(*, module: nn.Module, module_fqn: str, member: Any, context: Any) -> ModuleShardingSpec:
+    """Keep CP tokens local and let the loss consume either local vocab shards or full logits."""
+    del module, module_fqn, member
+    weight = {axis: Replicate() for axis in context.mesh_dim_names}
+    input_layout = dict(weight)
+    if "cp" in input_layout:
+        input_layout["cp"] = Shard(1)
+    local_input, local_output = dict(input_layout), dict(input_layout)
+    if "tp" in weight:
+        weight["tp"] = Shard(0)
+        local_output["tp"] = Shard(-1)
+        if context.sequence_parallel:
+            input_layout["tp"] = Shard(1)
+    return ModuleShardingSpec(
+        params={"weight": weight},
+        in_src={"input": input_layout},
+        in_dst={"input": local_input},
+        out_src={"output": local_output},
+        out_dst={"output": dict(local_output if context.loss_parallel else local_input)},
+    )
+
+
 @module_replacement
 def CausalLMHead(
     *,
@@ -106,5 +130,7 @@ register_module_family(
         baseline=CausalLMHead,
         variants={"local": "hyper_parallel.components.modules.common.causal_lm_head.CausalLMHeadModule"},
         default_variant="local",
+        sharding=_lm_head_sharding,
+        dispatch_through=True,
     )
 )

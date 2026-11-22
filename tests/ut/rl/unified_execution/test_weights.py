@@ -25,11 +25,10 @@ from transformers import Qwen3Config, Qwen3ForCausalLM
 
 from hyper_parallel.components.checkpoint.conversion_ops import ConcatenateWithSections, InterleaveQKV
 from hyper_parallel.components.checkpoint.weight_conversion import WeightConverter, WeightRenaming
-from hyper_parallel.components.modules import SwiGLUMLP
+from hyper_parallel.components.modules import GroupedQueryAttention, SwiGLUMLP
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 from hyper_parallel.core.dtensor.dtensor import _LAYOUT_CACHE, distribute_tensor
 from hyper_parallel.core.dtensor.placement_types import Shard
-from hyper_parallel.models.qwen3.adapter.conversion.module_replacement import replace_qwen3_flash_attention
 from rl.unified_execution.vllm.weight_loader import LogicalWeightLoader
 from rl.weight_sync.model_adapter import ModelWeightAdapter
 from rl.weight_sync.packed_weight import (
@@ -58,20 +57,20 @@ class _GroupedProjection(nn.Module):
 
 
 class _FusedMLP(nn.Module):
-    """Minimal storage with production SwiGLU conversion descriptors."""
+    """Minimal packed receiver and publication fixture."""
 
-    def __init__(self) -> None:
+    def __init__(self, hidden_size: int = 3, intermediate_size: int = 5) -> None:
         """Allocate fused Gate/Up and renamed Down parameters."""
         super().__init__()
-        self.linear_fc1 = nn.Linear(3, 10, bias=False)
-        self.linear_fc2 = nn.Linear(5, 3, bias=False)
+        self.intermediate_size = intermediate_size
+        self.linear_fc1 = nn.Linear(hidden_size, 2 * intermediate_size, bias=False)
+        self.linear_fc2 = nn.Linear(intermediate_size, hidden_size, bias=False)
 
-    @staticmethod
-    def make_transforms() -> list:
+    def make_transforms(self) -> list:
         """Describe the gate/up merge and down-projection rename."""
         return [
             WeightConverter(["gate_proj.weight", "up_proj.weight"], "linear_fc1.weight",
-                            [ConcatenateWithSections((5, 5))]),
+                            [ConcatenateWithSections((self.intermediate_size,) * 2)]),
             WeightRenaming("down_proj.weight", "linear_fc2.weight"),
         ]
 
@@ -228,9 +227,9 @@ class TestUnifiedPublication(unittest.TestCase):
     """The sender must recover HF names from actual HP conversion descriptors."""
 
     def test_source_conversion_uses_logical_shapes_after_tp_localization(self) -> None:
-        """Source metadata remains global when production TP exposes plain local parameters."""
+        """Packed source metadata remains global when TP exposes plain local parameters."""
         source = _source(False)
-        mlp = SwiGLUMLP(module=source.model.layers[0].mlp)
+        mlp = _FusedMLP(hidden_size=4, intermediate_size=6).to(dtype=torch.bfloat16)
         source.model.layers[0].mlp = mlp
         source._rl_logical_parameter_shapes = {  # pylint: disable=protected-access
             name: tuple(value.shape) for name, value in source.named_parameters()
@@ -246,7 +245,7 @@ class TestUnifiedPublication(unittest.TestCase):
         self.assertEqual([row["length"] for row in entry["canonical_rows"]], [6, 6])
 
     def test_qkv_bias_and_mlp_survive_source_to_receiver_publication(self) -> None:
-        """Round-trip real Qwen3 grouped QKV weights and biases alongside fused MLP."""
+        """Round-trip real Qwen3 grouped QKV weights and biases alongside separate MLP."""
         config = Qwen3Config.from_dict({
             "vocab_size": 32, "hidden_size": 16, "intermediate_size": 24, "num_hidden_layers": 1,
             "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 4, "attention_bias": True,
@@ -257,7 +256,7 @@ class TestUnifiedPublication(unittest.TestCase):
         receiver = Qwen3ForCausalLM(config).to(dtype=torch.bfloat16)
         for model in (source, receiver):
             layer = model.model.layers[0]
-            layer.self_attn = replace_qwen3_flash_attention(
+            layer.self_attn = GroupedQueryAttention(
                 module=layer.self_attn, module_fqn="model.layers.0.self_attn", context={},
             )
             layer.mlp = SwiGLUMLP(module=layer.mlp)

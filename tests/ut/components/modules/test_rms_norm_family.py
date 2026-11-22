@@ -223,8 +223,7 @@ class TestRMSNormFamily(unittest.TestCase):
             with self.assertRaisesRegex(TypeError, "unknown replacement arguments"):
                 build_family(factory, hidden_size=8, epsilon=1e-4)
             for options in ({"config": SimpleNamespace(hidden_size=8, eps=1e-5)},
-                            {"use_fused_ops": True}, {"cast_order": "before_weight"},
-                            {"fp32_weight": True}, {"source_representation": "scale"}):
+                            {"use_fused_ops": "yes"}, {"fp32_weight": "yes"}, {"source_representation": "scale"}):
                 with self.subTest(factory=factory.__name__, options=options), self.assertRaises(TypeError):
                     factory(hidden_size=8, **options)
 

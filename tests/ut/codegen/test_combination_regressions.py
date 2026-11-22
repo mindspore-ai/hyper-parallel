@@ -25,7 +25,7 @@ from hyper_parallel.codegen.planner_overlay import (
 )
 from hyper_parallel.distributed._builder.planner import _LEAF_SEGMENT_GUARD, ShardingPlanner
 from hyper_parallel.distributed.tensor_parallel.param_role import ParamRole
-from hyper_parallel.models.kimi_k3.adapter.policies.sharding import (
+from hyper_parallel.models.kimi_k3.kimi_k3_spec import (
     build_parameter_sharding_rules as kimi_rules,
 )
 from hyper_parallel.models._transformers import auto_model, model_builder
@@ -129,7 +129,7 @@ class TestModelShardingRules(unittest.TestCase):
             for pattern in ([patterns] if isinstance(patterns, str) else patterns)
         }
         self.assertTrue({
-            "A_log", "dt_bias", "q_a_proj", "output_attn_res_proj",
+            "A_log", "dt_bias", "q_a_proj",
         }.issubset(replicated))
 
     def test_kimi_sparse_gate_classifies_as_router(self):

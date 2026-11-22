@@ -16,28 +16,23 @@
 import unittest
 from copy import deepcopy
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import torch
 from torch import nn
-from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm, Qwen3MLP
+from transformers.models.deepseek_v3.modeling_deepseek_v3 import DeepseekV3MLP, DeepseekV3RMSNorm
+from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4MLP, DeepseekV4RMSNorm
+from transformers.models.deepseek_v32.modeling_deepseek_v32 import DeepseekV32MLP, DeepseekV32RMSNorm
 from transformers.models.qwen2_moe.modeling_qwen2_moe import Qwen2MoeMLP
-from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5RMSNorm, Qwen3_5MLP
+from transformers.models.qwen3.modeling_qwen3 import Qwen3MLP, Qwen3RMSNorm
+from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5MLP, Qwen3_5RMSNorm
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeMLP
-from transformers.models.deepseek_v3.modeling_deepseek_v3 import DeepseekV3RMSNorm, DeepseekV3MLP
-from transformers.models.deepseek_v32.modeling_deepseek_v32 import DeepseekV32RMSNorm, DeepseekV32MLP
-from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4RMSNorm, DeepseekV4MLP
 
 from examples.torch.module_family.config import SharedExpertConfig, SwiGLUMLPConfig
 from hyper_parallel.components.modules import RMSNorm, OffsetRMSNorm, SharedExpert, SwiGLUMLP, get_family_build_info
-from hyper_parallel.components.modules.mlp import swiglu_activation, W1W2SwiGLUMLPModule
+from hyper_parallel.components.modules.mlp import swiglu_activation, SwiGLUMLPModule
 from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
-from hyper_parallel.models.deepseek_v41.vision import (
-    DeepseekV41VisionRMSNorm as VisionRMSNormModule,
-    DeepseekV41VisionTower,
-)
 from hyper_parallel.models._transformers.model_builder import validate_model_init_dtype
-from tests.common.rms_norm_reference import rms_norm_reference
+from hyper_parallel.models.deepseek_v41.vision import DeepseekV41VisionTower
 
 
 def _mlp_config():
@@ -61,47 +56,38 @@ def _source_gradients(source, member, values, *, atol=2e-2, rtol=2e-2):
 class TestFamilySourceContracts(unittest.TestCase):
     """Exercise real source behavior rather than synthetic attribute-only wrappers."""
 
-    def setUp(self):
+    def setUp(self) -> None:
         """Keep source precision cases reproducible across environments."""
         torch.manual_seed(20261117)
-        kernel = patch("hyper_parallel.components.modules.common.rms_norm._rms_norm",
-                       side_effect=rms_norm_reference)
-        kernel.start()
-        self.addCleanup(kernel.stop)
 
-    def test_hf_direct_norm_reference_and_replacement_state(self):
-        """Matched-dtype HF sources agree numerically while replacement retains parameter ownership."""
+    def test_hf_direct_norm_cast_and_all_gradients(self):
+        """Each audited source retains its actual scale/rounding boundary and output dtype."""
         for source_type in (Qwen3RMSNorm, DeepseekV3RMSNorm, DeepseekV32RMSNorm, DeepseekV4RMSNorm):
             for weight_dtype in (torch.float32, torch.bfloat16):
                 with self.subTest(source=source_type.__name__, dtype=weight_dtype):
                     source = source_type(8, eps=1e-6).to(dtype=weight_dtype)
                     nn.init.uniform_(source.weight, 0.1, 1.9)
                     reference = deepcopy(source)
-                    member = RMSNorm(module=source)
+                    order = "after_weight" if source_type is DeepseekV4RMSNorm else "before_weight"
+                    member = RMSNorm(module=source, cast_order=order)
+                    self.assertEqual(member.rms_norm_cast_order, order)
                     self.assertIs(member.weight, source.weight)
-                    self.assertEqual(member.variance_epsilon,
-                                     getattr(source, "eps", getattr(source, "variance_epsilon", None)))
-                    adopted = RMSNorm(module=member)
-                    self.assertIs(adopted.weight, source.weight)
-                    values = torch.randn(3, 8).to(weight_dtype)
-                    tolerance = 2e-2 if weight_dtype == torch.bfloat16 else 2e-6
-                    expected, actual = _source_gradients(reference, adopted, values,
-                                                        atol=tolerance, rtol=tolerance)
+                    expected, actual = _source_gradients(reference, member, torch.randn(3, 8).bfloat16(),
+                                                         atol=0, rtol=0)
                     self.assertEqual(actual.dtype, expected.dtype)
-                    torch.testing.assert_close(member.weight.grad, reference.weight.grad,
-                                               atol=tolerance, rtol=tolerance)
+                    torch.testing.assert_close(member.weight.grad, reference.weight.grad, atol=0, rtol=0)
 
     def test_offset_source_retains_low_precision_offsets_and_state(self):
         """Offset scales add one in FP32 without storing a rounded direct-scale replacement."""
         source = Qwen3_5RMSNorm(8).bfloat16()
         nn.init.uniform_(source.weight, -0.3, 0.3)
         reference = deepcopy(source)
-        member = OffsetRMSNorm(module=source)
+        member = OffsetRMSNorm(module=source, cast_order="after_weight")
         self.assertIs(member.weight, source.weight)
         self.assertEqual(member.make_transforms(), [])
         _source_gradients(reference, member, torch.randn(3, 8).bfloat16(), atol=0, rtol=0)
         torch.testing.assert_close(member.weight.grad, reference.weight.grad, atol=0, rtol=0)
-        restored = OffsetRMSNorm(hidden_size=8, eps=member.eps).bfloat16()
+        restored = OffsetRMSNorm(hidden_size=8, eps=1e-6).bfloat16()
         restored.load_state_dict(member.state_dict())
         values = torch.randn(3, 8).bfloat16()
         torch.testing.assert_close(restored(values), member(values), atol=0, rtol=0)
@@ -109,8 +95,9 @@ class TestFamilySourceContracts(unittest.TestCase):
         self.assertIs(adopted.weight, member.weight)
 
     def test_fp32_scale_conversion_and_meta(self):
-        """Vision dtype conversion retains loaded FP32 weights and gradients without rounding."""
-        member = VisionRMSNormModule(hidden_size=8, eps=1e-5)
+        """Model dtype conversion retains loaded FP32 weights and gradients without rounding."""
+        config = SimpleNamespace(hidden_size=8, eps=1e-6, fp32_weight=True)
+        member = RMSNorm(hidden_size=config.hidden_size, eps=config.eps, fp32_weight=config.fp32_weight)
         nn.init.uniform_(member.weight, 0.1, 1.9)
         member.weight.grad = torch.rand_like(member.weight)
         weight, gradient = member.weight.detach().clone(), member.weight.grad.clone()
@@ -119,13 +106,13 @@ class TestFamilySourceContracts(unittest.TestCase):
         torch.testing.assert_close(member.weight.grad, gradient, rtol=0, atol=0)
         validate_model_init_dtype(member, "bfloat16")
         with torch.device("meta"):
-            meta = VisionRMSNormModule(hidden_size=8, eps=1e-5)
+            meta = RMSNorm(hidden_size=config.hidden_size, eps=config.eps, fp32_weight=config.fp32_weight)
         meta.to_empty(device="cpu")
         meta.reset_parameters()
         self.assertEqual(meta.weight.dtype, torch.float32)
         self.assertFalse(meta.weight.is_meta)
-        self.assertRaises(TypeError, RMSNorm,
-                          module=nn.RMSNorm(8, eps=1e-6).bfloat16(), fp32_weight=True)
+        with self.assertRaises(ValueError):
+            RMSNorm(module=nn.RMSNorm(8, eps=1e-6).bfloat16(), fp32_weight=True, cast_order="after_weight")
 
     def test_hf_mlp_and_shared_sources(self):
         """Actual Qwen/DeepSeek projection and activation contracts survive fusion."""
@@ -143,10 +130,16 @@ class TestFamilySourceContracts(unittest.TestCase):
                         _source_gradients(reference, member, torch.randn(2, 3, 8).to(dtype),
                                           atol=2e-2 if dtype == torch.bfloat16 else 2e-6,
                                           rtol=2e-2 if dtype == torch.bfloat16 else 2e-5)
-                        expected_gate = torch.cat((reference.gate_proj.weight.grad, reference.up_proj.weight.grad))
-                        torch.testing.assert_close(member.linear_fc1.weight.grad, expected_gate, atol=2e-2, rtol=2e-2)
-                        torch.testing.assert_close(member.linear_fc2.weight.grad, reference.down_proj.weight.grad,
-                                                   atol=2e-2, rtol=2e-2)
+                        if factory is SwiGLUMLP:
+                            for name in ("gate_proj", "up_proj", "down_proj"):
+                                torch.testing.assert_close(getattr(member, name).weight.grad,
+                                                           getattr(reference, name).weight.grad, atol=2e-2, rtol=2e-2)
+                        else:
+                            expected_gate = torch.cat((reference.gate_proj.weight.grad, reference.up_proj.weight.grad))
+                            torch.testing.assert_close(member.linear_fc1.weight.grad, expected_gate,
+                                                       atol=2e-2, rtol=2e-2)
+                            torch.testing.assert_close(member.linear_fc2.weight.grad, reference.down_proj.weight.grad,
+                                                       atol=2e-2, rtol=2e-2)
 
     def test_v41_shared_separate_state_and_fp32_no_clamp(self):
         """V4.1 override keeps projection names and FP32 activation even with clamp disabled."""
@@ -177,17 +170,18 @@ class TestFamilySourceContracts(unittest.TestCase):
                                  v41_vision_intermediate_size=12, v41_vision_num_hidden_layers=1)
         vision = DeepseekV41VisionTower(config)
         self.assertIsInstance(vision.norm, RMSNormModule)
-        self.assertIsInstance(vision.blocks[0].mlp, W1W2SwiGLUMLPModule)
+        self.assertIsInstance(vision.blocks[0].mlp, SwiGLUMLPModule)
         self.assertIsNone(get_family_build_info(vision.norm))
         self.assertIsNone(get_family_build_info(vision.blocks[0].mlp))
         cloned = deepcopy(vision)
         self.assertIsNot(cloned.norm.weight, vision.norm.weight)
         torch.testing.assert_close(cloned.norm.weight, vision.norm.weight)
-        self.assertIn("blocks.0.mlp.w1.weight", vision.state_dict())
-        self.assertNotIn("blocks.0.mlp.linear_fc1.weight", vision.state_dict())
+        for name in ("gate_proj", "up_proj", "down_proj"):
+            self.assertIn(f"blocks.0.mlp.{name}.weight", vision.state_dict())
+        self.assertNotIn("blocks.0.mlp.w1.weight", vision.state_dict())
         vision.bfloat16()
         self.assertEqual(vision.norm.weight.dtype, torch.float32)
-        self.assertEqual(vision.blocks[0].mlp.w1.weight.dtype, torch.bfloat16)
+        self.assertEqual(vision.blocks[0].mlp.gate_proj.weight.dtype, torch.bfloat16)
         validate_model_init_dtype(vision, "bfloat16")
 
     def test_explicit_config_and_invalid_contracts(self):
@@ -195,22 +189,23 @@ class TestFamilySourceContracts(unittest.TestCase):
         for factory in (SharedExpert, SwiGLUMLP):
             with self.subTest(factory=factory.__name__), self.assertRaises(ValueError):
                 factory(config=SharedExpertConfig(8, 12), activation_dtype="float16")
-        for factory in (RMSNorm, OffsetRMSNorm):
-            for options in ({"cast_order": "unknown"}, {"fp32_weight": True},
-                            {"source_representation": "scale"}, {"use_fused_ops": True}):
-                with self.subTest(factory=factory.__name__, options=options), self.assertRaises(TypeError):
-                    factory(hidden_size=8, **options)
-            with self.assertRaises(TypeError):
-                factory(module=nn.Module())
-            with self.assertRaises(ValueError):
-                factory(module=nn.RMSNorm((2, 4), eps=1e-6))
+        with self.assertRaises(ValueError):
+            RMSNorm(hidden_size=8, eps=1e-6, cast_order="unknown")
+        with self.assertRaises(ValueError):
+            RMSNorm(module=OffsetRMSNorm(hidden_size=8, eps=1e-6))
+        with self.assertRaises(ValueError):
+            OffsetRMSNorm(module=RMSNorm(hidden_size=8, eps=1e-6))
         low_precision = Qwen3_5RMSNorm(8).bfloat16()
-        retained = OffsetRMSNorm(module=low_precision)
+        retained = OffsetRMSNorm(module=low_precision, cast_order="after_weight")
         self.assertIs(retained.weight, low_precision.weight)
-        adopted = OffsetRMSNorm(module=retained)
-        self.assertIs(adopted.weight, retained.weight)
+        converted = OffsetRMSNorm(module=Qwen3_5RMSNorm(8), fp32_weight=True, cast_order="after_weight")
+        adopted = OffsetRMSNorm(module=converted)
+        self.assertIs(adopted.weight, converted.weight)
         self.assertEqual(adopted.make_transforms(), [])
-        self.assertEqual(adopted.weight.dtype, torch.bfloat16)
+        adopted.bfloat16()
+        self.assertEqual(adopted.weight.dtype, torch.float32)
+        eager = OffsetRMSNorm(module=converted)
+        self.assertIs(eager.weight, converted.weight)
         source = DeepseekV4MLP(_mlp_config())
         source.limit = 0
         with self.assertRaises(ValueError):
@@ -218,7 +213,8 @@ class TestFamilySourceContracts(unittest.TestCase):
         with self.assertRaises(ValueError):
             SharedExpert(config=SharedExpertConfig(8, 12, return_bias_tuple=True), preserve_source_layout=True)
         with torch.device("meta"):
-            packed = SwiGLUMLP(config=SwiGLUMLPConfig(8, 12), state_layout="w1_w2")
-        packed.to_empty(device="cpu")
-        packed.reset_parameters()
-        self.assertEqual(tuple(packed.state_dict()), ("w1.weight", "w2.weight"))
+            member = SwiGLUMLP(config=SwiGLUMLPConfig(8, 12), state_layout="w1_w2")
+        member.to_empty(device="cpu")
+        member.reset_parameters()
+        self.assertEqual(tuple(member.state_dict()), ("gate_proj.weight", "up_proj.weight", "down_proj.weight"))
+        self.assertEqual(member.make_transforms(), [])

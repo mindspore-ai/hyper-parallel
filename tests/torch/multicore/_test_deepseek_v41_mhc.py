@@ -18,6 +18,7 @@ import json
 import os
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
@@ -27,24 +28,18 @@ from hyper_parallel import init_device_mesh
 from hyper_parallel.components.modules import PipelinedMhc
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.placement_types import Shard
-from hyper_parallel.models.deepseek_v41.adapter.distributed.mega_mhc import (
-    DeepseekV41HyperMegaMhc,
-    _reference_shifted_boundary,
-)
-from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41PipelinedHyperConnection
 from tests.torch.utils import init_dist
 
 
-class _Coefficients(nn.Module):
-    """Supply source-shaped coefficient state to the actual V4.1 reference module."""
-
-    def __init__(self, hidden: int) -> None:
-        super().__init__()
-        self.input_norm = nn.RMSNorm(4 * hidden, eps=1e-6, elementwise_affine=False)
-        self.fn = nn.Parameter(torch.randn(24, 4 * hidden) / (4 * hidden) ** 0.5)
-        self.base = nn.Parameter(torch.randn(24) * 0.02)
-        self.scale = nn.Parameter(torch.ones(3))
-        self.hc_mult, self.hc_sinkhorn_iters, self.hc_eps = 4, 20, 1e-6
+def _reference_mhc(hidden: int) -> nn.Module:
+    """Build the Torch oracle with nonzero V4.1 coefficients."""
+    settings = SimpleNamespace(hidden_size=hidden, num_stream=4, sinkhorn_iters=20,
+                               norm_eps=1e-6, hc_eps=1e-6, use_gamma=False)
+    module = PipelinedMhc(config=settings, shifted=True)
+    with torch.no_grad():
+        module.fn.normal_(std=(4 * hidden) ** -0.5)
+        module.base.normal_(std=0.02)
+    return module
 
 
 def _metric(actual: torch.Tensor, expected: torch.Tensor) -> dict:
@@ -78,18 +73,17 @@ def _inputs(tokens: int, hidden: int) -> list[torch.Tensor]:
     ]
 
 
-def _run_case(tokens: int, hidden: int, implementation: str) -> dict:
+def _run_case(tokens: int, hidden: int) -> dict:
     """Run independent cloned state through CPU eager and the native NPU autograd kernel."""
     torch.manual_seed(42 + tokens + hidden)
-    reference = DeepseekV41PipelinedHyperConnection(_Coefficients(hidden))
+    reference = _reference_mhc(hidden)
     source = deepcopy(reference)
-    candidate = (PipelinedMhc(module=source, shifted=True, megakernel=True)
-                 if implementation == "family" else DeepseekV41HyperMegaMhc(module=source))
+    candidate = PipelinedMhc(module=source, shifted=True, megakernel=True)
     candidate = candidate.to("npu")
     values = _inputs(tokens, hidden)
     cpu = [value.clone().requires_grad_() for value in values]
     npu = [value.clone().to("npu").requires_grad_() for value in values]
-    expected = _reference_shifted_boundary(reference, *cpu, 1e-6)
+    expected = reference.advance(*cpu)
     actual = candidate.advance(*npu)
     output_names = ("residual", "next_pre", "next_post", "next_mix", "block_input")
     outputs = {name: _metric(a, b) for name, a, b in zip(output_names, actual, expected)}
@@ -101,19 +95,18 @@ def _run_case(tokens: int, hidden: int, implementation: str) -> dict:
     gradients = {name: _metric(a.grad, b.grad) for name, a, b in zip(input_names, npu, cpu)}
     for name, parameter in reference.named_parameters():
         gradients[name] = _metric(candidate.get_parameter(name).grad, parameter.grad)
-    return {"tokens": tokens, "hidden": hidden, "implementation": implementation,
+    return {"tokens": tokens, "hidden": hidden,
             "outputs": outputs, "gradients": gradients, "grad_fn": type(actual[0].grad_fn).__name__}
 
 
 def test_fused_mhc_native_parity() -> None:
-    """Cover cropped/full hidden sizes, CP-local token count and both supported callers."""
+    """Cover cropped/full hidden sizes and CP-local token counts."""
     torch.npu.set_device(int(os.environ.get("LOCAL_RANK", "0")))
     results = []
     for tokens, hidden in ((128, 640), (256, 640), (128, 5120)):
-        for implementation in ("family", "legacy"):
-            result = _run_case(tokens, hidden, implementation)
-            results.append(result)
-            print(json.dumps(result), flush=True)
+        result = _run_case(tokens, hidden)
+        results.append(result)
+        print(json.dumps(result), flush=True)
     output = os.environ.get("HP_FUSED_MHC_PARITY_REPORT")
     if output:
         Path(output).write_text(json.dumps({"passed": True, "cases": results}, indent=2), encoding="utf-8")
@@ -125,7 +118,7 @@ def test_fused_mhc_cp_parity() -> None:
     torch.npu.set_device(local_rank)
     world_size = dist.get_world_size()
     torch.manual_seed(942)
-    reference = DeepseekV41PipelinedHyperConnection(_Coefficients(640))
+    reference = _reference_mhc(640)
     member = PipelinedMhc(module=deepcopy(reference), context={"cp_size": world_size},
                          shifted=True, megakernel=True).to("npu")
     mesh = init_device_mesh("npu", (world_size,), mesh_dim_names=("cp",))
@@ -135,7 +128,7 @@ def test_fused_mhc_cp_parity() -> None:
     local = [value[:, interval].clone().to("npu").requires_grad_() for value in values[:5]]
     norm = values[5].clone().to("npu").requires_grad_()
     inputs = [DTensor.from_local(value, mesh, (Shard(1),)) for value in local]
-    expected = _reference_shifted_boundary(reference, *baseline, 1e-6)
+    expected = reference.advance(*baseline)
     actual = member.advance(*inputs, norm)
     for value, target in zip(actual, expected):
         if not isinstance(value, DTensor) or tuple(value.shape) != tuple(target.shape):

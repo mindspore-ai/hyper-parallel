@@ -23,7 +23,7 @@ from torch import nn
 from hyper_parallel.distributed.encoder_parallel.contracts import EncoderWorkItem
 from hyper_parallel.distributed.encoder_parallel.planning import build_segments
 from hyper_parallel.distributed.encoder_parallel.projector_dispatch import build_projector_plan
-from hyper_parallel.models.deepseek_v41.adapter.distributed.encoder_parallel import DeepseekV41VisionBridge
+from hyper_parallel.models.deepseek_v41.components.vision_transformer import DeepseekV41VisionBridge
 from hyper_parallel.models.deepseek_v41.vision import DeepseekV41VisionAligner, _vision_packed_attention
 
 

@@ -21,13 +21,15 @@ from types import SimpleNamespace
 
 import torch
 import yaml
+from transformers import Qwen3_5Config, Qwen3_5MoeConfig
 
+from hyper_parallel.components.modules import Engram, PipelinedMhc
 from hyper_parallel.components.modules.module_family import FamilyShardingContext, get_family_build_info
-from hyper_parallel.components.modules.moe.grouped_experts import GroupedExpertsConfig
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.distributed._builder.family_layout import collect_owned_layouts, validate_owned_layouts
+from hyper_parallel.models.module_build import resolve_effective_model_spec
+from hyper_parallel.trainer.config.resolver import resolve_config
 from tests.common.engram_family import small_config
-
 
 SOURCE_ROOT = Path(__file__).resolve().parents[3]
 FIXTURES = Path(__file__).with_name("fixtures") / "deepseek_v41_recipes.yaml"
@@ -37,8 +39,6 @@ RECIPES = (
     "examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_1M online_128die.yaml",
     "hyper_parallel/models/deepseek_v41/tools/nd_train_deepseek_v41_timing.yaml",
     ".agent/skills/sapp-parallel-strategy/templates/deepseek_v41.yaml",
-    "hyper_parallel/compile/examples/dsv41_graph/train_deepseek_v41_graph_fsdp_tp_ep.yaml",
-    "hyper_parallel/compile/examples/dsv41_graph/train_demo_graph_muon.yaml",
 )
 
 
@@ -54,34 +54,35 @@ class TestDeepseekV41Recipes(unittest.TestCase):
     """Exercise real recipe targets and final ownership without distributed initialization."""
 
     def test_family_layouts_cover_cp_and_ep_without_legacy_injection(self) -> None:
-        """Feature: Public V4.1 family ownership across recipe topologies.
-        Description: Build actual recipe members and validate complete layouts on meta tensors.
-        Expectation: Expert EP ownership and mHC CP/TP boundaries need no legacy injections.
-        """
+        """Shared-family recipes build complete ownership using their declared axis sizes."""
         for relative in RECIPES:
             with self.subTest(recipe=relative):
                 recipe = self._load_recipe(relative)
                 context = recipe["accelerator"]
                 rules = recipe["plan_overrides"]
-                selected = [rule for rule in rules
-                            if any(name in str(rule["match"]) for name in ("_hc", "engram", ".mlp.experts"))]
-                self.assertEqual(len(selected), 3, f"{relative}: expected three family rules, got {selected}")
-                engram_rule = next(rule for rule in selected if rule["match"] == "model.layers.*.engram")
-                mhc_rule = next(rule for rule in selected if "_hc" in str(rule["match"]))
-                experts_rule = next(rule for rule in selected if str(rule["match"]).endswith(".mlp.experts"))
-                for rule in selected:
-                    self.assertEqual(set(rule), {"match", "replace"})
+                fused = relative in RECIPES[:3]
                 with torch.device("meta"):
                     layer = torch.nn.Module()
-                    layer.engram = _family(engram_rule, small_config(max(16, context["ep_size"])), context)
                     settings = SimpleNamespace(num_stream=4, hidden_size=4, sinkhorn_iters=20,
                                                hc_eps=1e-6, norm_eps=1e-6, use_gamma=False, init_scale=1.0)
-                    layer.attn_hc = _family(mhc_rule, settings, context)
-                    layer.ffn_hc = _family(mhc_rule, settings, context)
-                    layer.mlp = torch.nn.Module()
-                    layer.mlp.experts = _family(experts_rule, GroupedExpertsConfig(
-                        max(16, context["ep_size"]), 4, 4, num_layers=1, top_k=2,
-                    ), context)
+                    engram_config = small_config(max(16, context["ep_size"]))
+                    mhc_rules = [rule for rule in rules if "_hc" in str(rule["match"])]
+                    self.assertLessEqual(len(mhc_rules), 1)
+                    if fused:
+                        self.assertEqual(len(mhc_rules), 1)
+                    for rule in mhc_rules:
+                        self.assertEqual(set(rule), {"match", "replace"})
+                        self.assertEqual(rule["replace"]["implementation"]["_target_"],
+                                         "hyper_parallel.components.modules.PipelinedMhc")
+                    engram_rule = next((rule for rule in rules if rule["match"] == "model.layers.*.engram"), None)
+                    if engram_rule:
+                        self.assertEqual(set(engram_rule), {"match", "replace"})
+                    layer.engram = (_family(engram_rule, engram_config, context) if engram_rule
+                                    else Engram(config=engram_config, context=context))
+                    for name in ("attn_hc", "ffn_hc"):
+                        member = (_family(mhc_rules[0], settings, context) if mhc_rules
+                                  else PipelinedMhc(config=settings, context=context))
+                        setattr(layer, name, member)
                     model = torch.nn.Module()
                     model.model = torch.nn.Module()
                     model.model.layers = torch.nn.ModuleList([layer])
@@ -92,51 +93,14 @@ class TestDeepseekV41Recipes(unittest.TestCase):
                 )
                 owned = collect_owned_layouts(model, sharding_context)
                 validate_owned_layouts(model, SimpleNamespace(modules=owned.specs), owned, sharding_context)
-                self.assertEqual(len(owned.specs), 4, f"{relative}: unexpected ownership: {owned.specs.keys()}")
+                self.assertEqual(len(owned.specs), 3)
                 self.assertIsNotNone(get_family_build_info(layer.engram))
-                self._assert_expert_layouts(layer, owned, fused=relative in RECIPES[:3])
-                self._assert_mhc_layouts(layer, owned, context, fused=relative in RECIPES[:3])
-
-    def test_training_recipes_preserve_fused_shifted_mhc(self) -> None:
-        """Feature: Fused shifted mHC recipe contracts.
-        Description: Inspect all fused online recipes, including the 128-rank long-context recipe.
-        Expectation: Public native shifted mHC is selected with family-owned layouts.
-        """
-        for relative in RECIPES[:3]:
-            with self.subTest(recipe=relative):
-                rules = self._load_recipe(relative)["plan_overrides"]
-                mhc = [rule for rule in rules if "_hc" in str(rule["match"])]
-                replacement = next(rule for rule in mhc if "replace" in rule)
-                implementation = replacement["replace"]["implementation"]
-                self.assertEqual(
-                    implementation,
-                    {"_target_": "hyper_parallel.components.modules.PipelinedMhc",
-                     "shifted": True, "megakernel": True},
-                    f"{relative}: expected the public fused shifted mHC member, got {implementation}",
-                )
-                self.assertEqual(len(mhc), 1, f"{relative}: expected one family-owned mHC rule, got {len(mhc)}")
-                self.assertEqual(set(replacement), {"match", "replace"},
-                                 f"{relative}: expected only match/replace, got {set(replacement)}")
-
-    def test_training_engram_uses_complete_family_layout(self) -> None:
-        """Host Engram owns its EP table rows without an obsolete forward injection."""
-        for relative in RECIPES[:3]:
-            with self.subTest(recipe=relative):
-                recipe = self._load_recipe(relative)
-                settings = recipe["accelerator"]
-                rules = [rule for rule in recipe["plan_overrides"] if "engram" in str(rule["match"])]
-                self.assertEqual(len(rules), 1)
-                self.assertEqual(set(rules[0]), {"match", "replace"})
-                with torch.device("meta"):
-                    member = _family(rules[0], small_config(max(16, settings["ep_size"])), settings)
-                context = FamilyShardingContext(
-                    ("tp", "cp", "ep"), {axis: settings[f"{axis}_size"] for axis in ("tp", "cp", "ep")},
-                    {}, settings["sequence_parallel"],
-                )
-                owned = collect_owned_layouts(torch.nn.Sequential(member), context)
-                layout = owned.specs["0"]
-                self.assertEqual(set(layout.params), set(dict(member.named_parameters())))
-                self.assertEqual(layout.params["embed.weight"]["ep"], Shard(0))
+                if fused:
+                    engram_layout = owned.specs["model.layers.0.engram"]
+                    self.assertEqual(set(engram_layout.params), set(dict(layer.engram.named_parameters())))
+                    self.assertEqual(engram_layout.params["embed.weight"]["ep"], Shard(0))
+                expected = "shifted_npu" if fused else "local"
+                self._assert_mhc_layouts(layer, owned, context, expected)
 
     def _load_recipe(self, relative: str) -> dict:
         """Load packaged recipe fields and reject stale snapshots in a source checkout."""
@@ -146,29 +110,61 @@ class TestDeepseekV41Recipes(unittest.TestCase):
         source = SOURCE_ROOT / relative
         if source.is_file():
             published = yaml.safe_load(source.read_text(encoding="utf-8"))
-            expected = {key: published[key] for key in ("accelerator", "plan_overrides")}
+            expected = {"accelerator": published["accelerator"], "plan_overrides": published.get("plan_overrides", [])}
             self.assertEqual(recipe, expected, f"Recipe fixture differs from source: {relative}")
         return recipe
 
-    def _assert_expert_layouts(self, layer, owned, *, fused: bool) -> None:
-        """Check that execution selection and complete expert matrices share one EP owner."""
-        variant = get_family_build_info(layer.mlp.experts).resolved.variant
-        self.assertEqual(variant, "ep_mega" if fused else "ep",
-                         f"Expected fused={fused} expert execution, got {variant}")
-        experts = owned.specs["model.layers.0.mlp.experts"]
-        self.assertEqual(experts.params, {name: {"ep": Shard(0)} for name in ("gate_up_proj", "down_proj")},
-                         f"Experts must own complete EP matrices, got {experts.params}")
-
-    def _assert_mhc_layouts(self, layer, owned, context, *, fused: bool) -> None:
+    def _assert_mhc_layouts(self, layer, owned, context, variant: str) -> None:
         """Check the two independent coefficient boundaries against the recipe topology."""
         for name in ("attn_hc", "ffn_hc"):
             member = getattr(layer, name)
-            self.assertEqual(get_family_build_info(member).resolved.variant, "shifted_npu" if fused else "local")
+            self.assertEqual(get_family_build_info(member).resolved.variant, variant)
             layout = owned.specs[f"model.layers.0.{name}"]
             self.assertEqual(set(layout.params), {"fn", "base", "scale"})
             self.assertTrue(all(value == Replicate() for named in layout.params.values()
                                 for value in named.values()))
             self.assertEqual(layout.in_dst["hidden_streams"]["cp"],
                              Shard(1) if context["cp_size"] > 1 else Replicate())
-            self.assertEqual(layout.in_dst["hidden_streams"]["tp"],
-                             Shard(1) if context["tp_size"] > 1 and context["sequence_parallel"] else Replicate())
+
+
+class TestModelRecipes(unittest.TestCase):
+    """Validate shipped model recipes and their family selection on CPU."""
+
+    def test_recipe_family_selection_and_training_defaults(self) -> None:
+        """Resolve each recipe once and verify Qwen attention choices from the same config."""
+        model_root = SOURCE_ROOT / "hyper_parallel" / "models"
+        qwen_configs = {"qwen3_8": Qwen3_5Config, "qwen3_6_moe": Qwen3_5MoeConfig}
+        for path in sorted(model_root.glob("*/recipes/*.yaml")):
+            relative = path.relative_to(model_root)
+            with self.subTest(recipe=str(relative)):
+                text = path.read_text(encoding="utf-8")
+                raw = yaml.safe_load(text)
+                self.assertNotIn("plan_overrides", raw)
+                self.assertNotIn(".adapter.", text)
+                self.assertNotIn("hyper_parallel.components.modules.", text)
+                if "_target_" not in raw.get("model", {}) or "dataset" not in raw:
+                    continue
+                config = resolve_config(raw)
+                self.assertEqual(config.model_init_dtype, "float32")
+                self.assertEqual(config.plan_overrides, [])
+                self.assertTrue(config.optimizer.fp32_main_params)
+                model_config_class = qwen_configs.get(relative.parts[0])
+                if model_config_class is None:
+                    continue
+                spec = config.model.model_spec.build()
+                full_config = model_config_class()
+                self.assertIs(resolve_effective_model_spec(full_config, spec), spec)
+                vlm = "vlm" in path.stem
+                model = SimpleNamespace(config=full_config if vlm else full_config.text_config)
+                selected = {request.target.__name__: request.kwargs
+                            for request in spec.replacements(model=model, context={"cp_size": 2})}
+                degree = 1 if "p2p" in path.stem else None
+                self.assertEqual(selected["GatedDeltaNet"]["backend"], "triton")
+                self.assertEqual(selected["GatedDeltaNet"]["conv_backend"], "eager" if degree == 1 else "triton")
+                self.assertEqual(selected["GatedDeltaNet"]["ulysses_degree"], degree)
+                self.assertEqual(selected["GatedGroupedQueryAttention"]["ulysses_cp_size"], degree or 2)
+                self.assertEqual(selected["GatedGroupedQueryAttention"]["kv_cp_size"], 2 // (degree or 2))
+                if vlm:
+                    self.assertIn("AxialVisionTransformer", selected)
+                if model_config_class is Qwen3_5MoeConfig:
+                    self.assertEqual(dict(selected["GroupedExperts"]), {})

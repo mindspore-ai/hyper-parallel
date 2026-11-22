@@ -30,7 +30,7 @@ from hyper_parallel.distributed.expert_parallel.collectives import (
     ep_all_to_all,
 )
 from hyper_parallel.models import HyperAutoModelForCausalLM
-from hyper_parallel.models.deepseek_v41.adapter.validation.cropped_model import build_deepseek_v41_validation_config
+from hyper_parallel.models.deepseek_v41.validation.cropped_model import build_deepseek_v41_validation_config
 
 
 def _balanced_sparse_lookup(

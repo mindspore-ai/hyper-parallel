@@ -31,6 +31,9 @@ class EncoderParallelConfig:
     work assignment. ``overlap`` splits Q/K/V projection and overlaps input
     communication in forward and backward; it requires packed attention.
     ``balance_cost`` optionally includes the model's linear projection/MLP work.
+    ``resource_domain="auto"`` selects the smallest whole-decoder domain that
+    fits Encoder-CP. ``decoder`` requires local capacity; ``global`` explicitly
+    pools the job. The execution protocol is identical for all three policies.
     """
 
     enabled: bool = False
@@ -39,8 +42,11 @@ class EncoderParallelConfig:
     projector_mode: str = "leader"
     overlap: bool = False
     balance_cost: str = "attention"
+    resource_domain: str = "auto"
 
     def __post_init__(self) -> None:
+        if self.resource_domain not in ("auto", "decoder", "global"):
+            raise ValueError("encoder resource_domain must be auto, decoder or global")
         if not isinstance(self.enabled, bool):
             raise ValueError("enabled must be a boolean")
         if not isinstance(self.packed_attention, bool):
