@@ -83,38 +83,6 @@ fsdp_config:
   comm_fusion: false
 
 plan_overrides:
-  - match: "model.layers.*.*_hc"
-    region_dispatch: false
-    params:
-      fn: {tp: replicate}
-      base: {tp: replicate}
-      scale: {tp: replicate}
-    in_src:
-      hidden_streams: {tp: replicate, cp: "shard(1)", ep: replicate}
-    in_dst:
-      hidden_streams: {tp: replicate, cp: "shard(1)", ep: replicate}
-    out_src:
-      pre: {tp: replicate, cp: "shard(1)", ep: replicate}
-      post: {tp: replicate, cp: "shard(1)", ep: replicate}
-      residual: {tp: replicate, cp: "shard(1)", ep: replicate}
-    out_dst:
-      pre: {tp: replicate, cp: "shard(1)", ep: replicate}
-      post: {tp: replicate, cp: "shard(1)", ep: replicate}
-      residual: {tp: replicate, cp: "shard(1)", ep: replicate}
-  - match: "model.layers.*.*_hc"
-    when: sequence_parallel
-    in_src:
-      hidden_streams: {tp: "shard(1)", cp: "shard(1)", ep: replicate}
-    in_dst:
-      hidden_streams: {tp: "shard(1)", cp: "shard(1)", ep: replicate}
-    out_src:
-      pre: {tp: "shard(1)", cp: "shard(1)", ep: replicate}
-      post: {tp: "shard(1)", cp: "shard(1)", ep: replicate}
-      residual: {tp: "shard(1)", cp: "shard(1)", ep: replicate}
-    out_dst:
-      pre: {tp: "shard(1)", cp: "shard(1)", ep: replicate}
-      post: {tp: "shard(1)", cp: "shard(1)", ep: replicate}
-      residual: {tp: "shard(1)", cp: "shard(1)", ep: replicate}
   # The registered architecture runs without replacements. When Encoder
   # Parallel is enabled, its runtime requires the ViT attention wrapper.
   - match: "model.vision.blocks.*.attn"
@@ -156,14 +124,16 @@ plan_overrides:
       implementation:
         _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.megamoe.DeepseekV41MegaMoeExperts
         dispatch_mode: push  # Set to pull for GET dispatch.
-  # Retain the legacy shifted adapter and explicit layouts for parallel mHC.
+  # Select fused shifted mHC. The family declares parameter and token layouts.
   - match:
       - "model.layers.*.attn_hc"
       - "model.layers.*.ffn_hc"
     replace:
       kind: module
       implementation:
-        _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.mega_mhc.DeepseekV41HyperMegaMhc
+        _target_: hyper_parallel.components.modules.PipelinedMhc
+        shifted: true
+        use_fused_ops: true
   # MegaGate fused router: requires the multicore native build.
   - match: "model.layers.*.mlp.gate"
     replace:
@@ -239,7 +209,7 @@ optimizer:
     ns_variant: asym5
     matched_adamw_rms: 0.18
     reshape_fn:
-      _target_: hyper_parallel.models.deepseek_v41.adapter.optim.headwise_muon.build_reshape_fn
+      _target_: hyper_parallel.models.deepseek_v41.deepseek_v41_spec.build_muon_reshape_fn
       attention_head_dim: 512
       indexer_head_dim: 128
   sinkhorn_config:

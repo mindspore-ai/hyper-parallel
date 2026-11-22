@@ -16,8 +16,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import torch
 from torch import nn
@@ -61,6 +64,19 @@ def cpu_grouped_matmul(
     counts = torch.diff(group_list, prepend=group_list.new_zeros(1))
     expert_ids = torch.arange(counts.numel(), device=counts.device).repeat_interleave(counts)
     return torch.bmm(inputs.unsqueeze(1), weights.index_select(0, expert_ids)).squeeze(1)
+
+
+@contextmanager
+def mock_grouped_expert_kernels() -> Iterator[None]:
+    """Run the production expert stages on CPU with substitutes for NPU kernels."""
+    with patch.multiple(
+        "hyper_parallel.components.modules.moe.grouped_experts.grouped_experts",
+        moe_token_permute=cpu_token_permute,
+        moe_token_unpermute=cpu_token_unpermute,
+        grouped_matmul=cpu_grouped_matmul,
+        npu_swiglu=cpu_swiglu,
+    ):
+        yield
 
 
 class PackedExperts(nn.Module):

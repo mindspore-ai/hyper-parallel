@@ -24,20 +24,21 @@ from torch import nn
 from torch.nn import functional as F
 
 from examples.torch.module_family.config import (
-    MegaMhcConfig, SpatialMergeProjectorConfig, RotaryEmbeddingConfig, RMSNormConfig,
-    SwiGLUMLPConfig, SharedExpertConfig, GateConfig, EngramConfig,
+    EngramConfig, GateConfig, MegaMhcConfig, RMSNormConfig, RotaryEmbeddingConfig, SharedExpertConfig,
+    SpatialMergeProjectorConfig, SwiGLUMLPConfig
 )
 from hyper_parallel.components.modules import (
-    MegaMhc, SpatialMergeProjector, RotaryEmbedding, RMSNorm, OffsetRMSNorm,
-    SwiGLUMLP, SharedExpert, Gate, Engram, get_family_build_info,
+    Engram, Gate, MegaMhc, OffsetRMSNorm, RMSNorm, RotaryEmbedding, SharedExpert, SpatialMergeProjector, SwiGLUMLP,
+    get_family_build_info
 )
-from hyper_parallel.components.modules.moe.router import GateModule
-from hyper_parallel.components.modules.mhc.mega_mhc import MegaMhcModule, FusedMegaMhcModule
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
+from hyper_parallel.components.modules.mhc.mega_mhc import FusedMegaMhcModule, MegaMhcModule
+from hyper_parallel.components.modules.moe.router import GateModule
+from hyper_parallel.components.modules.vision.spatial_patch_projection import SpatialPatchProjection
 from hyper_parallel.models.deepseek_v41.vision import DeepseekV41VisionAligner
+from hyper_parallel.models.materialization import MaterializationContext, rebuild_materialized_state
 from hyper_parallel.models.module_build import prepare_model_components
 from hyper_parallel.models.replacement import ModuleReplacementSpec
-from hyper_parallel.models.materialization import MaterializationContext, rebuild_materialized_state
 from tests.common.mark_utils import arg_mark
 
 
@@ -192,16 +193,19 @@ class TestAdditionalFamilies(unittest.TestCase):
                                 (SharedExpert, SharedExpertConfig(4, 6, swiglu_limit=0.2))):
             member = factory(config=config)
             x = torch.randn(3, 4, requires_grad=True)
-            packed = F.linear(x, member.linear_fc1.weight)
-            gate, up = packed.float().chunk(2, -1)
-            expected = F.linear(F.silu(gate.clamp(max=0.2)) * up.clamp(-0.2, 0.2), member.linear_fc2.weight)
+            if factory is SwiGLUMLP:
+                gate, up = member.gate_proj(x), member.up_proj(x)
+                first, down = member.gate_proj, member.down_proj
+                adopted = SwiGLUMLP(module=member)
+                self.assertIs(adopted.gate_proj.weight, member.gate_proj.weight)
+                self.assertEqual(adopted.make_transforms(), [])
+            else:
+                gate, up = F.linear(x, member.linear_fc1.weight).chunk(2, -1)
+                first, down = member.linear_fc1, member.linear_fc2
+            expected = F.linear(F.silu(gate.clamp(max=0.2)) * up.clamp(-0.2, 0.2), down.weight)
             torch.testing.assert_close(member(x), expected)
             member(x).sum().backward()
-            self.assertTrue(torch.isfinite(member.linear_fc1.weight.grad).all())
-            if factory is SwiGLUMLP:
-                adopted = SwiGLUMLP(module=member)
-                self.assertIs(adopted.linear_fc1.weight, member.linear_fc1.weight)
-                self.assertEqual(adopted.make_transforms(), [])
+            self.assertTrue(torch.isfinite(first.weight.grad).all())
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_router_replacement_and_metadata(self):
@@ -288,8 +292,8 @@ class TestAdditionalFamilies(unittest.TestCase):
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_packed_mlp_source_and_clamp(self):
         """Feature: Additional families.
-        Description: Packed model weights retain identity and reversible checkpoint names.
-        Expectation: Packed mlp source and clamp.
+        Description: Convert a packed source with clamped activation.
+        Expectation: Gate/up become independent parameters, and down keeps source identity.
         """
         source = nn.Module()
         source.w1, source.w2 = nn.Linear(4, 12), nn.Linear(6, 4)
@@ -300,6 +304,57 @@ class TestAdditionalFamilies(unittest.TestCase):
         gate, up = source.w1(x).float().chunk(2, -1)
         expected = source.w2(F.silu(gate.clamp(max=0.3)) * up.clamp(-0.3, 0.3))
         torch.testing.assert_close(member(x), expected)
-        self.assertIs(member.linear_fc1.weight, source.w1.weight)
+        gate_weight, up_weight = source.w1.weight.chunk(2, dim=0)
+        torch.testing.assert_close(member.gate_proj.weight, gate_weight)
+        torch.testing.assert_close(member.up_proj.weight, up_weight)
+        self.assertIs(member.down_proj.weight, source.w2.weight)
         self.assertFalse(member.training)
         self.assertEqual(len(member.make_transforms()), 4)
+
+
+class _PostProjection(nn.Module):
+    """Independent reference with the released grouped-media projection order."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.hidden_size = 32
+        self.proj = nn.Sequential(nn.Linear(32, 32, bias=False), nn.GELU(), nn.Linear(32, 12, bias=False))
+        self.post_norm = nn.RMSNorm(12, eps=1e-5)
+
+    def forward(self, x: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+        lengths = [item.shape[0] for item in x]
+        packed = torch.cat([item.reshape(item.shape[0], -1) for item in x])
+        return self.post_norm(self.proj(packed)).split(lengths)
+
+
+class TestSpatialPatchProjection(unittest.TestCase):
+    """Verify complete grouped-media computation and preservation of source initialization."""
+
+    def test_source_projection_values_and_gradients(self) -> None:
+        """Feature: Post-normalized spatial projection.
+        Description: Use variable media lengths and both floating dtypes with independent reference equations.
+        Expectation: Output, input/parameter gradients, source keys and source tensor identities are preserved.
+        """
+        for dtype in (torch.float32, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                source = _PostProjection().to(dtype)
+                adopted = deepcopy(source)
+                target = SpatialPatchProjection(module=adopted)
+                identities = dict(adopted.named_parameters())
+                for name, parameter in target.named_parameters():
+                    self.assertIs(parameter, identities[name])
+                inputs = [torch.randn(length, 4, 8, dtype=dtype, requires_grad=True) for length in (3, 2)]
+                cloned = [item.detach().clone().requires_grad_() for item in inputs]
+                expected, actual = source(inputs), target(x=cloned)
+                for left, right in zip(expected, actual):
+                    torch.testing.assert_close(left, right, atol=0, rtol=0)
+                sum(item.float().square().sum() for item in expected).backward()
+                sum(item.float().square().sum() for item in actual).backward()
+                for left, right in zip(inputs, cloned):
+                    torch.testing.assert_close(left.grad, right.grad, atol=0, rtol=0)
+                for left, right in zip(source.parameters(), target.parameters()):
+                    torch.testing.assert_close(left.grad, right.grad, atol=0, rtol=0)
+                before = {name: value.clone() for name, value in target.state_dict().items()}
+                target.reset_parameters()
+                for name, value in target.state_dict().items():
+                    torch.testing.assert_close(value, before[name], atol=0, rtol=0)

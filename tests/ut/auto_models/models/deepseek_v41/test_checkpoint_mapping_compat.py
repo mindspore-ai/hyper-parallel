@@ -17,6 +17,7 @@ import tempfile
 import unittest
 from importlib import import_module
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -24,7 +25,9 @@ from safetensors.torch import save_file
 from transformers.core_model_loading import WeightRenaming
 
 from hyper_parallel.components.checkpoint.huggingface_checkpointer import HuggingFaceCheckpointer
-from hyper_parallel.models.deepseek_v41.adapter.conversion.checkpoint_mapping import (
+from hyper_parallel.components.checkpoint.weight_conversion import revert_weight_conversion
+from hyper_parallel.models.deepseek_v41.components.vision_transformer import DeepseekV41VisionBlock
+from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import (
     build_deepseek_v41_checkpoint_mapping,
 )
 
@@ -51,6 +54,37 @@ def _native_model():
 
 class TestCheckpointMappingCompatibility(unittest.TestCase):
     """Changes to the V4 family mapping cannot rename V4.1-owned parameters."""
+
+    def test_packed_vision_checkpoint_loads_independent_projections(self):
+        """Load both packed vision blocks with and without the HF base model prefix."""
+        for loader, prefix in (("legacy", "vision"), ("dcp", "model.vision")):
+            with self.subTest(loader=loader), tempfile.TemporaryDirectory() as directory:
+                model = torch.nn.Module()
+                model.base_model_prefix = "model"
+                model.config = SimpleNamespace()
+                model.model = torch.nn.Module()
+                model.model.vision = torch.nn.Module()
+                model.model.vision.blocks = torch.nn.ModuleList([DeepseekV41VisionBlock(8, 2, 12) for _ in range(2)])
+                source = {}
+                for name, parameter in model.state_dict().items():
+                    if ".mlp." not in name:
+                        source[name.replace("model.vision", prefix, 1)] = parameter
+                for index in range(2):
+                    source[f"{prefix}.blocks.{index}.mlp.w1.weight"] = torch.randn(24, 8)
+                    source[f"{prefix}.blocks.{index}.mlp.w2.weight"] = torch.randn(8, 12)
+                save_file(source, str(Path(directory) / "model.safetensors"))
+                HuggingFaceCheckpointer(loader=loader, weights_mapping=build_deepseek_v41_checkpoint_mapping()).load(
+                    directory, {"model": model}, strict_model=True,
+                )
+                for index, block in enumerate(model.model.vision.blocks):
+                    gate, up = source[f"{prefix}.blocks.{index}.mlp.w1.weight"].chunk(2, dim=0)
+                    torch.testing.assert_close(block.mlp.gate_proj.weight, gate, rtol=0, atol=0)
+                    torch.testing.assert_close(block.mlp.up_proj.weight, up, rtol=0, atol=0)
+                exported = revert_weight_conversion(model, dict(model.state_dict()))
+                for index in range(2):
+                    for name in ("w1", "w2"):
+                        suffix = f"blocks.{index}.mlp.{name}.weight"
+                        torch.testing.assert_close(exported[f"model.vision.{suffix}"], source[f"{prefix}.{suffix}"])
 
     def test_ten_native_parameters_load_despite_generalized_v4_rules(self):
         """Feature: V4.1 conversion compatibility across Transformers versions.

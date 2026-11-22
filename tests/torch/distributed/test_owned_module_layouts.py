@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Framework-free launchers for family-owned mHC and Engram layouts."""
+"""Framework-free launchers for family-owned TP, CP and EP layouts."""
 
 from pathlib import Path
 
@@ -24,12 +24,12 @@ _WORKER = str(Path(__file__).with_name("_test_owned_module_layouts.py"))
 
 @arg_mark(plat_marks=["cpu_linux"], level_mark="level1", card_mark="allcards", essential_mark="essential")
 def test_owned_module_layouts_gloo() -> None:
-    """Compare planner-applied CP/SP mHC and EP Engram outputs and gradients on two CPU ranks."""
+    """Compare sharded vocabulary, mHC and Engram results on two CPU ranks."""
     torchrun_case(_WORKER, "test_owned_module_layouts_gloo", num_proc=2)
 
 
 @arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1",
           card_mark="allcards", essential_mark="essential")
 def test_owned_module_layouts_hccl() -> None:
-    """Compare the same planner-owned coefficient and row layouts on two NPUs."""
+    """Compare the same family-owned layouts on two NPUs."""
     torchrun_case(_WORKER, "test_owned_module_layouts_hccl", num_proc=2)

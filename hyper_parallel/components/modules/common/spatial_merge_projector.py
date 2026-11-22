@@ -20,6 +20,7 @@ from typing import Any
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from hyper_parallel.components.modules._sharding import replicated_parameter_sharding
 from hyper_parallel.components.modules.module_family import ModuleFamily, build_family, register_module_family
 from hyper_parallel.models.replacement import module_replacement
 
@@ -88,4 +89,5 @@ register_module_family(ModuleFamily(
     variants={"local":
               "hyper_parallel.components.modules.common.spatial_merge_projector.SpatialMergeProjectorModule"},
     default_variant="local",
+    sharding=replicated_parameter_sharding,
 ))

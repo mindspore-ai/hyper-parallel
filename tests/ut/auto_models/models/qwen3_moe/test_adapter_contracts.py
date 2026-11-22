@@ -13,6 +13,8 @@
 # limitations under the License.
 # ============================================================================
 """Qwen adapter contracts and class-owned GQA family integration on CPU."""
+# Transformers @strict supplies the supported keyword constructor at runtime.
+# pylint: disable=unexpected-keyword-arg
 # These per-case imports keep optional model implementations behind the CPU fixtures.
 # pylint: disable=wrong-import-position,import-outside-toplevel
 
@@ -33,114 +35,16 @@ from hyper_parallel.distributed.expert_parallel import recipes as ep_compute
 from hyper_parallel.distributed.recipe_spec import (
     LOCAL_COMPUTE,
 )
-from hyper_parallel.models.qwen3_moe.adapter.conversion import (
-    module_replacement as adapter_replacements,
-)
-from hyper_parallel.models.qwen3_moe.adapter.runtime import attention as adapter_attention
-from hyper_parallel.models.qwen3_moe.adapter.runtime.attention import (
-    run_qwen3_moe_flash_attention,
-)
-from hyper_parallel.models.qwen3_moe.adapter.distributed import (
-    expert_parallel as adapter_expert_parallel,
-)
-
-_REPLACEMENT_NAMES = (
-    "replace_qwen3_moe_rms_norm",
-    "replace_qwen3_moe_flash_attention",
-    "replace_qwen3_moe_grouped_experts",
-)
+from hyper_parallel.components.functional.npu_fusion_attention import npu_fusion_attention_forward
 
 _MESH_FAMILY = frozenset({"mesh", "tp_mesh", "cp_mesh", "ep_mesh"})
-
-
-class TestLegacyEntryPointsRemoved(unittest.TestCase):
-    """M5 gate: the legacy Qwen files and generic-surface branches are gone."""
-
-    def test_legacy_model_modules_are_deleted(self):
-        """``qwen3_moe_fusions`` / ``qwen3_moe_attention_common`` no longer exist.
-
-        Stage 8 (S8c) deleted the whole ``auto_models.components`` package;
-        asserting the package root is unresolvable subsumes the former
-        per-module checks.
-        """
-        self.assertIsNone(
-            importlib.util.find_spec("hyper_parallel.models.components")
-        )
-
-    def test_whole_block_sparse_moe_replacement_is_gone(self):
-        """``replace_qwen3_moe_sparse_moe`` is a deliberate breaking removal."""
-        self.assertFalse(hasattr(adapter_replacements, "replace_qwen3_moe_sparse_moe"))
-        from hyper_parallel.models.qwen3_moe import adapter
-        self.assertFalse(hasattr(adapter, "replace_qwen3_moe_sparse_moe"))
-
-    def test_generic_ep_surface_has_no_qwen3_branch(self):
-        """The qwen3moe archetype leaves the generic recipes/registry/exports."""
-        self.assertFalse(hasattr(ep_compute, "qwen3moe_ep_compute_fn"))
-        self.assertNotIn("qwen3moe_topk_router", ep_compute.EP_ARCHETYPES)
-        self.assertNotIn("qwen3moe", ep_compute.EP_ARCHETYPE_SUGGESTIONS)
-        self.assertNotIn("qwen3_moe", ep_compute.EP_ARCHETYPE_SUGGESTIONS)
-        from hyper_parallel.distributed import expert_parallel
-        self.assertFalse(hasattr(expert_parallel, "qwen3moe_ep_compute_fn"))
-
-    def test_cp_wrappers_replaced_by_family(self):
-        """Feature: No model-specific CP forward closures remain.
-        Description: Resolve the deleted wrapper modules without importing them.
-        Expectation: CP is selected by the family and both old modules are absent.
-        """
-        for suffix in ("context_parallel", "context_parallel_async"):
-            self.assertIsNone(importlib.util.find_spec(
-                "hyper_parallel.models.qwen3_moe.adapter.distributed." + suffix))
-
-
-class TestReplacementFactoryContracts(unittest.TestCase):
-    """``@module_replacement`` factories: mark, signature, single home."""
-
-    def test_replacement_mark_and_signature(self):
-        """Each factory carries the replacement mark and the exact signature."""
-        for name in _REPLACEMENT_NAMES:
-            with self.subTest(factory=name):
-                factory = getattr(adapter_replacements, name)
-                self.assertIs(getattr(factory, "_hp_module_replacement", None), True)
-                parameters = list(inspect.signature(factory).parameters.values())
-                self.assertEqual(
-                    [param.name for param in parameters],
-                    ["module", "module_fqn", "context"],
-                )
-                for param in parameters:
-                    self.assertIs(param.kind, inspect.Parameter.KEYWORD_ONLY)
-                    self.assertIs(param.default, inspect.Parameter.empty)
-
-    def test_adapter_package_surface_exports_the_factories(self):
-        """The adapter package surface exports the replacement objects."""
-        from hyper_parallel.models.qwen3_moe import adapter
-        for name in _REPLACEMENT_NAMES:
-            with self.subTest(factory=name):
-                self.assertIs(getattr(adapter, name), getattr(adapter_replacements, name))
-
-
-class TestAdapterHomeContracts(unittest.TestCase):
-    """Single-home pins: attention contract and lazy spec providers."""
-
-    def test_attention_contract_lives_in_the_adapter(self):
-        """The mask/cache contract and the function-form forward are callables."""
-        self.assertTrue(callable(adapter_attention.run_qwen3_moe_flash_attention))
-        # the function-form forward keeps the historical contract
-        self.assertTrue(callable(adapter_attention.qwen3_moe_flash_attention_forward))
-
-    def test_adapter_spec_providers_are_wired(self):
-        """The registered qwen3_moe spec resolves its providers lazily."""
-        from hyper_parallel.models.registry import get_model_adapter
-        spec = get_model_adapter("qwen3_moe")
-        self.assertIs(spec.replacements(), adapter_replacements)
-        self.assertIs(spec.attention(), adapter_attention)
-        self.assertIsNone(spec.context_parallel)
-        self.assertIs(spec.expert_parallel(), adapter_expert_parallel)
 
 
 class TestGQAFamilyContracts(unittest.TestCase):
     """Minimal family promotion, layout and packed-partition regressions."""
 
     @staticmethod
+
     def _source(gated: bool = False) -> nn.Module:
         """Build a minimal ordinary or gated GQA source for family contract tests."""
         source = nn.Module()
@@ -153,6 +57,7 @@ class TestGQAFamilyContracts(unittest.TestCase):
         source.q_norm = nn.LayerNorm(4)
         source.k_norm = nn.LayerNorm(4)
         return source
+
 
     def test_promotion_preserves_parameters_and_fixed_representation(self):
         """Feature: Class-owned CP with stable parameter/FSDP boundaries.
@@ -431,7 +336,7 @@ class TestGQAFamilyContracts(unittest.TestCase):
                     cp_context=SimpleNamespace(size=4),
                     ulysses_context=SimpleNamespace(launch_sequence_to_head=launch),
                     query_context=SimpleNamespace(launch_gather_sequence=gather),
-                    project_query=lambda _hidden, _positions: project("q"),
+                    project_query_state=lambda _hidden, _positions: (project("q"), None),
                     project_key=lambda _hidden, _positions: project("k"),
                     project_value=lambda _hidden: project("v"),
                     split_projection=split_projection, q_norm=None, k_norm=None,
@@ -491,11 +396,11 @@ class TestGQAFamilyContracts(unittest.TestCase):
 
 
 class TestEpFactoryContract(unittest.TestCase):
-    """``@local_compute`` EP factory at its single adapter home."""
+    """Generic routed-only recipe compatibility without a model-owned factory."""
 
     def test_local_compute_mark_and_signature(self):
         """qwen3moe_ep_compute_fn declares module + mesh family, keyword-only."""
-        factory = adapter_expert_parallel.qwen3moe_ep_compute_fn
+        factory = ep_compute.topk_router_ep_compute_fn
         meta = getattr(factory, "_injection_meta", None)
         self.assertIsNotNone(meta)
         self.assertEqual(meta.kind, LOCAL_COMPUTE)
@@ -518,7 +423,7 @@ class TestEpFactoryContract(unittest.TestCase):
     def test_ep_factory_validates_ep_mesh(self):
         """Calling the factory without an ep_mesh fails with the teaching error."""
         with self.assertRaisesRegex(ValueError, "built without an ep_mesh"):
-            adapter_expert_parallel.qwen3moe_ep_compute_fn(
+            ep_compute.topk_router_ep_compute_fn(
                 module=nn.Module(), mesh=None, tp_mesh=None, cp_mesh=None,
                 ep_mesh=None,
             )
@@ -546,7 +451,7 @@ class TestFlashAttentionMaskBranches(unittest.TestCase):
         """Run the attention helper with a recording ``torch_npu`` stub."""
         stub = _AttentionNpuStub()
         with unittest.mock.patch.dict(sys.modules, {"torch_npu": stub}):
-            output, weights = run_qwen3_moe_flash_attention(
+            output, weights = npu_fusion_attention_forward(
                 module if module is not None else nn.Module(),
                 query,
                 key,
@@ -599,21 +504,6 @@ class TestFlashAttentionMaskBranches(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "cumulative document lengths"):
                     model(torch.arange(8)[None], use_cache=False)
 
-    def test_bool_mask_is_inverted_and_sliced(self):
-        """A Transformers-convention bool mask is inverted (True = blocked) for the
-        Ascend kernel, sliced to the key length, and selects sparse_mode=0."""
-        query = torch.randn(1, 2, 4, 8)
-        key = torch.randn(1, 2, 4, 8)
-        full_mask = torch.zeros(1, 1, 4, 6, dtype=torch.bool)
-        full_mask[..., :2] = True
-        stub, _, _ = self._run(query, key, key, full_mask)
-        call = stub.calls[0]
-        self.assertEqual(call["sparse_mode"], 0)
-        self.assertTrue(torch.equal(
-            call["atten_mask"], torch.logical_not(full_mask[:, :, :, :4]) | torch.ones(4, 4, dtype=torch.bool).triu(1)
-        ))
-        # is_causal default + self-attention length match adds next_tockens=0
-        self.assertEqual(call["next_tockens"], 0)
 
     def test_float_mask_is_cast_without_inversion(self):
         """A float (additive-style) mask is cast to bool WITHOUT inversion."""

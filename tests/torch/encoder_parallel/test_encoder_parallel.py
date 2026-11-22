@@ -19,7 +19,6 @@ from pathlib import Path
 from tests.common.distributed_launcher import torchrun_case
 from tests.common.mark_utils import arg_mark
 
-
 _HERE = Path(__file__).resolve().parent
 
 
@@ -71,3 +70,9 @@ def test_parent_nosp():
     Expectation: Each CP owner receives a full record on every TP rank.
     """
     torchrun_case(str(_HERE / "_test_exchange.py"), "test_parent_nosp", num_proc=8)
+
+
+@arg_mark(plat_marks=["cpu_linux"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+def test_encoder_domain_precision():
+    """Compare DeepSeek cross-decoder pooling and Qwen global pooling in one launch."""
+    torchrun_case(str(_HERE / "_test_encoder_runtime.py"), "test_encoder_domain_precision", num_proc=4)

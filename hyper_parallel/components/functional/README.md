@@ -114,7 +114,7 @@ plan_overrides:
   - match: "model.layers.*.self_attn"
     replace:
       kind: module
-      source_type: hyper_parallel.models.deepseek_v41.modeling_deepseek_v41.DeepseekV41Attention
+      source_type: hyper_parallel.components.modules.attention.compressed_sparse_attention2.CompressedSparseAttention2Module
       implementation:
         _target_: >-
           hyper_parallel.components.modules.CompressedSparseAttention2

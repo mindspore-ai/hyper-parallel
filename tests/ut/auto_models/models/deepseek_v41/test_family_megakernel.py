@@ -28,9 +28,6 @@ from hyper_parallel.components.modules.moe.grouped_experts.ep.ep_grouped_experts
 from hyper_parallel.components.modules.moe.grouped_experts.ep.ep_mega_grouped_experts import EPMegaGroupedExperts
 from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import GroupedExpertsModule
 from hyper_parallel.components.modules import GroupedExperts
-from hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel import (
-    replace_deepseek_v41_grouped_experts,
-)
 from hyper_parallel.models.replacement import apply_module_replacements, compile_module_replacements
 from hyper_parallel.trainer.config.parallelism import entries_to_module_replacements
 from hyper_parallel.trainer.config.resolver import resolve_config
@@ -104,12 +101,12 @@ class TestV41MegaFamily(unittest.TestCase):
     def test_mega_target_warns_and_falls_back_to_ordinary_gmm_for_ep_one(self) -> None:
         """Feature: DeepSeek-V4.1 expert replacement.
         Description: EP=1 preserves the original FP32 clamped activation despite selecting the Mega target.
-        Expectation: Match the legacy FP32 clamped output and gradients exactly with CPU kernel doubles.
+        Expectation: Match the ordinary FP32 clamped output and gradients exactly with CPU kernel doubles.
         """
         config = self._config()
         source = DeepseekV4Experts(config).double()
         context = {"num_layers": 4, "module_configs": (config,), "ep_size": 1}
-        ordinary = replace_deepseek_v41_grouped_experts(module=source, module_fqn="experts", context=context)
+        ordinary = GroupedExperts(module=source, module_fqn="experts", context=context, activation_dtype="float32")
         with self.assertWarnsRegex(UserWarning, "EP=1 falls back"):
             fallback = GroupedExperts(
                 module=source, module_fqn="experts", context=context, megakernel=True, dispatch_mode="pull",

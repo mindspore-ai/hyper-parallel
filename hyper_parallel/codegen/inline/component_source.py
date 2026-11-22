@@ -136,7 +136,7 @@ def _unchanged_component_base(node: ast.AST) -> str | None:
     return module if ast.dump(node) == ast.dump(expected) else None
 
 
-__all__ = ["render_component_source", "observe_wrapper_source"]
+__all__ = ["render_component_source", "render_replacement_source", "observe_wrapper_source"]
 
 
 def observe_wrapper_source(
@@ -282,3 +282,5 @@ def _context_getattr_arguments(value: ast.expr) -> list[ast.expr]:
             and len(value.args) in (2, 3) and not value.keywords):
         return value.args
     return []
+
+render_replacement_source = render_component_source

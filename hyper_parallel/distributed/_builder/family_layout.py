@@ -230,6 +230,23 @@ def _assign_parameters(result, entries, model):
             result.aliases.append((canonical, name))
 
 
+def _delegate_nested_layouts(entries) -> None:
+    """Use the enclosing layout for members that accept its internal activation contract."""
+    by_name = {entry[0]: entry[2] for entry in entries.values()}
+    for identity, (fqn, module, layout, _) in tuple(entries.items()):
+        info = get_family_build_info(module)
+        if not fqn or info is None or not info.resolved.family.allow_parent_sharding or info.layout is not None:
+            continue
+        ancestor = fqn
+        while ancestor:
+            ancestor = ancestor.rpartition(".")[0]
+            parent = by_name.get(ancestor)
+            prefix = fqn[len(ancestor) + 1:] if ancestor else fqn
+            if parent is not None and all(f"{prefix}.{name}" in (parent.params or {}) for name in layout.params):
+                del entries[identity]
+                break
+
+
 def collect_owned_layouts(model: nn.Module, context: Any, spec: Any = None) -> OwnedLayouts:
     """Discover model/native/family providers independently of generic TP templates.
 
@@ -255,6 +272,7 @@ def collect_owned_layouts(model: nn.Module, context: Any, spec: Any = None) -> O
         parallel = cached.parallel if cached is not None else _module_parallel(boundary.module, member)
         _add_provider(entries, model, fqn, layout, parallel)
     _native_providers(entries, model, spec, context, boundaries)
+    _delegate_nested_layouts(entries)
     _validate_parallel_nesting(entries)
     result = OwnedLayouts()
     for fqn, module, layout, parallel in entries.values():
@@ -300,9 +318,9 @@ def validate_owned_layouts(model: nn.Module, plan: Any, owned: OwnedLayouts, con
             if parameter is None:
                 continue
             identity = id(parameter)
-            if identity in declarations and declarations[identity] != placement:
+            active = {axis: placement.get(axis, Replicate()) for axis, size in context.axis_sizes.items() if size > 1}
+            if declarations.setdefault(identity, active) != active:
                 raise ValueError(f"explicit overrides give shared parameter {_full(fqn, name)!r} conflicting layouts")
-            declarations[identity] = placement
             covered.add(identity)
         if fqn in owned.specs:
             local_coverage = {id(parameters[name]) for name in spec.params if name in parameters}

@@ -15,19 +15,18 @@
 
 """Unit tests for the Muon optimizer."""
 
+import copy
 from typing import Tuple, Union
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from torch import nn
 
 from hyper_parallel.components.functional import make_gram_newton_schulz
+from hyper_parallel.components.optim.headwise import build_reshape_fn
 from hyper_parallel.core.optimizer.muon import (
-    Muon,
-    NSInputTransform,
-    _NS_ASYM5_COEFFS,
-    _NS_LEGACY_COEFFS,
-    zeropower_via_newtonschulz5,
+    _NS_ASYM5_COEFFS, _NS_LEGACY_COEFFS, Muon, NSInputTransform, zeropower_via_newtonschulz5
 )
 from hyper_parallel.core.optimizer.muon_shard import build_param_shard_metadata_for_group
 from hyper_parallel.core.optimizer.optimizer import BaseDistributedOptimizer
@@ -387,3 +386,39 @@ def test_muon_rejects_invalid_stored_momentum_mode() -> None:
     with pytest.raises(ValueError, match="momentum_mode"):
         optimizer.step()
     torch.testing.assert_close(parameter, torch.ones_like(parameter), rtol=0, atol=0)
+
+
+def test_headwise_muon_resume_matches_independent_heads() -> None:
+    """Feature: Headwise Muon numerical parity.
+    Description: Compare packed head views with independently optimized heads and restored state.
+    Expectation: Parameters match within tolerance and momentum matches exactly for continued updates.
+    """
+    generator = torch.Generator().manual_seed(20261122)
+    parameter = nn.Parameter(torch.randn(6, 8, generator=generator))
+    parameter.model_name = "decoder.query.weight"
+    heads = [nn.Parameter(value.clone()) for value in torch.split(parameter, 2)]
+    optimizer = Muon([parameter], reshape_fn=build_reshape_fn({"decoder.query.weight": 2}))
+    reference = Muon(heads)
+    for step in range(4):
+        gradient = torch.randn(parameter.shape, generator=generator)
+        parameter.grad = gradient.clone()
+        for head, part in zip(heads, gradient.split(2)):
+            head.grad = part.clone()
+        optimizer.step()
+        reference.step()
+        torch.testing.assert_close(parameter, torch.cat(heads), rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(
+            optimizer.state[parameter]["momentum_buffer"],
+            torch.cat([reference.state[head]["momentum_buffer"] for head in heads]),
+            rtol=0,
+            atol=0,
+        )
+        if step == 1:
+            restored = nn.Parameter(torch.clone(parameter))
+            restored.model_name = parameter.model_name
+            restored_optimizer = Muon(
+                [restored],
+                reshape_fn=build_reshape_fn({"decoder.query.weight": 2}),
+            )
+            restored_optimizer.load_state_dict(copy.deepcopy(optimizer.state_dict()))
+            parameter, optimizer = restored, restored_optimizer

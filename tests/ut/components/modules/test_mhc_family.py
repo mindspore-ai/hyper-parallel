@@ -18,9 +18,9 @@ from types import SimpleNamespace
 
 import torch
 
-from examples.torch.module_family.config import MHCPreConfig, MHCPostConfig, PipelinedMhcConfig
+from examples.torch.module_family.config import MHCPreConfig, MHCPostConfig, MegaMhcConfig, PipelinedMhcConfig
 from hyper_parallel.components.modules import (
-    MHCPre, MHCPost, PipelinedMhc, get_family_build_info,
+    MHCPre, MHCPost, MegaMhc, PipelinedMhc, get_family_build_info,
     MhcPreModule, MhcPostModule, PipelinedMhcModule,
 )
 from hyper_parallel.models.module_build import prepare_model_components
@@ -129,34 +129,43 @@ class TestMHCFamily(unittest.TestCase):
             MHCPost(config=MHCPostConfig(4), module=MHCPost(config=MHCPostConfig(4)))
 
     def test_owned_layout_covers_normalization_and_cp_sp_tokens(self) -> None:
-        """Default ownership includes child scales and follows CP/SP without splitting coefficient matrices."""
+        """Every mHC family owns its parameters and follows CP/SP token placement."""
+        cases = (
+            (MHCPre, MHCPreConfig(4, 16, use_gamma=True), {}, ("x",),
+             ("h_in", "h_post", "h_res", "residual"), "norm_gamma"),
+            (MHCPost, MHCPostConfig(4), {}, ("x", "residual", "h_post", "h_res"), ("output",), None),
+            (PipelinedMhc, PipelinedMhcConfig(4, 16), {}, ("hidden_streams",),
+             ("pre", "post", "residual"), "input_norm.weight"),
+            (PipelinedMhc, SimpleNamespace(num_stream=4, hidden_size=16, sinkhorn_iters=20,
+                                          hc_eps=1e-6, norm_eps=1e-6, use_gamma=False),
+             {"shifted": True, "use_fused_ops": True}, ("hidden_streams",), ("pre", "post", "residual"), "fn"),
+            (MegaMhc, MegaMhcConfig(16), {},
+             ("previous_output", "residual", "previous_pre_mix", "previous_post_mix", "previous_residual_mix"),
+             ("updated", "pre", "post", "mixing", "block_input"), "norm_weight"),
+        )
         for sequence_parallel in (False, True):
-            with self.subTest(sequence_parallel=sequence_parallel):
-                member = PipelinedMhc(config=PipelinedMhcConfig(4, 16))
-                model = torch.nn.Sequential(member)
-                context = FamilyShardingContext(
-                    ("tp", "cp", "ep"), {"tp": 2, "cp": 2, "ep": 1}, {}, sequence_parallel,
-                )
-                owned = collect_owned_layouts(model, context)
-                spec = owned.specs["0"]
-                self.assertEqual(set(spec.params), set(dict(member.named_parameters())))
-                self.assertIn("input_norm.weight", spec.params)
-                for placements in spec.params.values():
-                    self.assertTrue(all(placement == Replicate() for placement in placements.values()))
-                self.assertEqual(spec.in_dst["hidden_streams"]["cp"], Shard(1))
-                self.assertEqual(spec.in_dst["hidden_streams"]["tp"],
-                                 Shard(1) if sequence_parallel else Replicate())
-                self.assertEqual(spec.out_names, ("pre", "post", "residual"))
-                plan = SimpleNamespace(modules=owned.specs)
-                validate_owned_layouts(model, plan, owned, context)
-                spec.region_dispatch = False
-                with self.assertRaisesRegex(ValueError, "legacy compute injection"):
+            axes = {"tp": 2, "cp": 2, "ep": 1}
+            context = FamilyShardingContext(tuple(axes), axes, {}, sequence_parallel)
+            settings = {f"{axis}_size": size for axis, size in axes.items()}
+            settings["sequence_parallel"] = sequence_parallel
+            replica = dict.fromkeys(axes, Replicate())
+            tokens = {**replica, "cp": Shard(1), "tp": Shard(1) if sequence_parallel else Replicate()}
+            for factory, config, selectors, inputs, outputs, parameter in cases:
+                with self.subTest(factory=factory.__name__, selectors=selectors, sequence_parallel=sequence_parallel):
+                    member = factory(config=config, context=settings, **selectors)
+                    model = torch.nn.Sequential(member)
+                    owned = collect_owned_layouts(model, context)
+                    spec = owned.specs["0"]
+                    self.assertEqual(spec.params, {name: replica for name, _ in member.named_parameters()})
+                    if parameter is not None:
+                        self.assertIn(parameter, spec.params)
+                    self.assertEqual(spec.in_src, dict.fromkeys(inputs, tokens))
+                    self.assertEqual(spec.in_dst, spec.in_src)
+                    self.assertEqual(spec.out_names, outputs)
+                    self.assertEqual(spec.out_src, dict.fromkeys(outputs, tokens))
+                    self.assertEqual(spec.out_dst, spec.out_src)
+                    plan = SimpleNamespace(modules=owned.specs)
                     validate_owned_layouts(model, plan, owned, context)
-
-    def test_fused_shifted_member_retains_explicit_parallel_limit(self) -> None:
-        """Unqualified fused advance boundaries fail before any device kernel is imported."""
-        config = SimpleNamespace(num_stream=4, hidden_size=16, sinkhorn_iters=20,
-                                 hc_eps=1e-6, norm_eps=1e-6, use_gamma=False)
-        for context in ({"tp_size": 2}, {"cp_size": 4}):
-            with self.subTest(context=context), self.assertRaisesRegex(NotImplementedError, "TP=CP=1"):
-                PipelinedMhc(config=config, context=context, shifted=True, use_fused_ops=True)
+                    spec.region_dispatch = False
+                    with self.assertRaisesRegex(ValueError, "legacy compute injection"):
+                        validate_owned_layouts(model, plan, owned, context)

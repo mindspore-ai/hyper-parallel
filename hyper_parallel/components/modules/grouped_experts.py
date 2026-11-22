@@ -30,7 +30,9 @@ from hyper_parallel.components.checkpoint.weight_conversion import (
 )
 
 from hyper_parallel.models.replacement import module_replacement
-from hyper_parallel.components.modules.family import ModuleFamily, SelectorSpec, VariantRule, register_module_family
+from hyper_parallel.components.modules.family import (
+    ModuleFamily, SelectorSpec, VariantRule, inherit_parent_sharding, register_module_family,
+)
 from hyper_parallel.components.functional import (
     grouped_matmul,
     moe_token_permute,
@@ -499,6 +501,7 @@ class GroupedExperts(nn.Module):
 register_module_family(ModuleFamily(
     name="grouped_experts",
     baseline=GroupedExperts,
+    sharding=inherit_parent_sharding,
     variants={
         "w8a8": "hyper_parallel.components.modules.low_precision_grouped_experts.replace_mxfp8_grouped_experts",
         "w4a8": "hyper_parallel.components.modules.low_precision_grouped_experts.replace_w4a8_grouped_experts",

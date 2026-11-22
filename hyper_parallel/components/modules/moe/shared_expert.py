@@ -31,9 +31,10 @@ from hyper_parallel.components.checkpoint.weight_conversion import (
 
 from hyper_parallel.components.checkpoint import ConcatenateWithSections
 from hyper_parallel.models.replacement import module_replacement
-from hyper_parallel.components.modules.mlp.swiglu_mlp import (
-    SwiGLUMLPModule, _validate_mlp_config, local_swiglu, _activation_settings,
+from hyper_parallel.components.modules.mlp.gated_mlp import (
+    _activation_settings, _validate_mlp_config, local_swiglu,
 )
+from hyper_parallel.components.modules._sharding import replicated_parameter_sharding
 from hyper_parallel.components.modules.module_family import ModuleFamily, build_family, register_module_family
 
 
@@ -99,23 +100,19 @@ class SharedExpertModule(nn.Module):
         source_linears = (module.gate_proj, module.up_proj, module.down_proj)
         if any(not isinstance(layer, nn.Linear) for layer in source_linears):
             raise TypeError("SharedExpertModule source projections must be nn.Linear instances")
-        gate_proj, up_proj, down_proj = source_linears
-        SwiGLUMLPModule._validate_projection_contract(gate_proj, up_proj, down_proj)  # pylint: disable=protected-access
-        if gate_proj.in_features != up_proj.in_features:
-            raise ValueError("SharedExpertModule gate and up projections must have the same input size")
-        if gate_proj.out_features != up_proj.out_features:
-            raise ValueError("SharedExpertModule gate and up projections must have the same output size")
-        if down_proj.in_features != gate_proj.out_features:
-            raise ValueError("SharedExpertModule down projection input size is incompatible with gate/up")
-        if down_proj.out_features != gate_proj.in_features:
-            raise ValueError("SharedExpertModule down projection output size is incompatible with gate/up")
-        if gate_proj.weight.requires_grad != up_proj.weight.requires_grad:
-            raise ValueError("SharedExpertModule gate and up weights must use the same training policy")
-        if (gate_proj.bias is None) != (up_proj.bias is None):
-            raise ValueError("SharedExpertModule gate and up projections must use the same bias policy")
-        if gate_proj.bias is not None and gate_proj.bias.requires_grad != up_proj.bias.requires_grad:
-            raise ValueError("SharedExpertModule gate and up biases must use the same training policy")
-        return gate_proj, up_proj, down_proj
+        gate, up, down = source_linears
+        if ((gate.in_features, gate.out_features, down.in_features, down.out_features)
+                != (up.in_features, up.out_features, gate.out_features, gate.in_features)):
+            raise ValueError("Gate, Up, and Down projections must describe compatible widths")
+        if len({(layer.weight.device, layer.weight.dtype) for layer in (gate, up, down)}) != 1:
+            raise ValueError("Gate, Up, and Down projection weights must share device and dtype")
+        if gate.weight.requires_grad != up.weight.requires_grad:
+            raise ValueError("Gate and Up projection weights must share a training policy")
+        if (gate.bias is None) != (up.bias is None):
+            raise ValueError("Gate and Up projections must use the same bias policy")
+        if gate.bias is not None and gate.bias.requires_grad != up.bias.requires_grad:
+            raise ValueError("Gate and Up projection biases must share a training policy")
+        return source_linears
 
     def _initialize_fused_source(self, module: nn.Module) -> None:
         """Reuse an already fused source module without converting parameters."""
@@ -463,4 +460,5 @@ register_module_family(ModuleFamily(
     name="shared_expert", baseline=SharedExpert,
     variants={"local": "hyper_parallel.components.modules.moe.shared_expert.SharedExpertModule"},
     default_variant="local",
+    sharding=replicated_parameter_sharding,
 ))

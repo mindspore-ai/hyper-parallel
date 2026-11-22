@@ -307,12 +307,7 @@ MegaMoE 没有非 EP 成员；融合入口与 runtime holder 均放在 [EP Mega 
 `close_module_runtimes()` 逐模块关闭 runtime。它不拥有专家参数、不执行 reset，也不负责 FSDP unshard/预取。
 具体 Mega executor 和共享 workspace 的实现仍在 `ep/ep_mega_grouped_experts.py`。
 
-旧实现分散在模型和 Mega adapter 中：[compute factory](../../../../models/deepseek_v41/adapter/distributed/moe_engram_expert_parallel.py)
-调用 `DeepseekV41MegaMoeExperts.configure()`，V4.1 模型首次 forward 通过
-[`_prepare_megamoe_runtime()`](../../../../models/deepseek_v41/modeling_deepseek_v41.py) 遍历旧 Mega 类并共享 workspace；
-[`megamoe.py`](../../../../models/deepseek_v41/adapter/distributed/megamoe.py) 原本就提供 `close_runtime()`。
-新分组逻辑去掉模型类型依赖，Trainer 构建器自动准备新族 runtime；独立组件需要在完成绑定和设备配置后准备，
-因为它没有模型构建器的生命周期入口。释放接口供最后一次 backward 后显式使用，不是每步训练的额外操作。
+Trainer 构建器自动准备族 runtime。独立组件需要在完成绑定和设备配置后准备。
 
 未使用 Hyper Trainer 的用户也可复用此流程：完成布局绑定、设备实例化与 dtype 转换后，调用
 `hyper_parallel.components.modules.megakernel_utils.prepare_module_runtimes(model)`；最终 backward 后调用同模块的
@@ -367,14 +362,13 @@ DeepSeek-V4.1 也直接使用上面的公共 target，无需模型专用 Mega re
 
 新专家族保留父 MoE 的原生 forward，由专家成员执行自身的通信和计算；
 不同时配置旧 `deepseek_v41_ep_compute_fn` 或 `deepseek_v41_megamoe_compute_fn`。
-旧 recipe 继续使用原生专家与普通 EP compute 的组合，或旧 `DeepseekV41MegaMoeExperts` 与 Mega compute 的组合。
-`megamoe.py` 和 `moe_engram_expert_parallel.py` 的旧实现保持不变。
+历史 Mega Experts recipe 目标解析到公共 `GroupedExperts(megakernel=True)`。
 
 ### 精度与验证边界
 
 新路径保留 router 输入输出、概率位置、pre-SiLU clamp 和共享专家的父级合并顺序；不新增随机路由或 loss hook。
 初始化沿用新专家族规则：FC1 std 为 `init_method_std`，FC2 std 为
-`init_method_std / sqrt(2 * num_layers)`。旧 `DeepseekV41MegaMoeExperts` 两层均使用 initializer_range，
+`init_method_std / sqrt(2 * num_layers)`。历史 V4.1 Mega Experts 两层均使用 initializer_range，
 且初始化存储为 EIO；因此同 seed 重新随机初始化不构成可比的二进制精度实验。
 对比时应加载同一份 canonical checkpoint，并统一输入、优化器状态、拓扑、后端数值选项。
 
@@ -589,9 +583,8 @@ Kimi-K3 的版本字段和当前接口见
 
 DeepSeek-V4.1 可通过公共 target 将来源 `limit` 转为配置 `swiglu_limit`，
 在 FP32 中执行 gate 上界 clamp、up 双边 clamp 和 SwiGLU，FC2 前恢复输入 dtype。
-该路径与 [deepseek_v41_swiglu](../../../../models/deepseek_v41/modeling_deepseek_v41.py) 复用同一个激活 helper。
-历史 [adapter](../../../../models/deepseek_v41/adapter/distributed/moe_engram_expert_parallel.py) 的
-`replace_deepseek_v41_grouped_experts` 仍保留显式 activation 回调，供旧配置使用；新配置无需经过它。
+该路径复用 [swiglu_activation](../../mlp/gated_mlp.py)。
+历史配置中的 V4.1 专家替换目标由模型 spec 解析为公共 `GroupedExperts`，并设置 `activation_dtype: float32`。
 这与 HF 原始逐专家循环未显式转 FP32 的实现存在精度路径差异，不能据此声称逐位对齐。
 
 Kimi-K3 尚未注册新专家族替换。旧 w1/w3 合并与 w2 堆叠、checkpoint 映射、SituAndMul 激活、

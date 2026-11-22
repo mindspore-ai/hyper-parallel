@@ -1,6 +1,6 @@
 # Compressed Sparse Attention 2 (CSA2)
 
-`CompressedSparseAttention2` is the complete DeepSeek-V4.1 shared attention family. It owns the raw KV, low-rank query, compressed KV and Indexer projections, selection, auxiliary KL learning, sink attention and output projection. It can be built from a V4.1 configuration or replace an existing `DeepseekV41Attention` while preserving its parameters, buffers and checkpoint names.
+`CompressedSparseAttention2` is the complete DeepSeek-V4.1 shared attention family. It owns the raw KV, low-rank query, compressed KV and Indexer projections, selection, auxiliary KL learning, sink attention and output projection. It can be built from a V4.1 configuration or replace an existing `CompressedSparseAttention2Module` while preserving its parameters, buffers and checkpoint names.
 
 The `2` identifies the V4.1 attention variant; it is not a fixed compression ratio.
 The family covers sliding-only layers and layers with compression ratios 1 and 2.
@@ -36,7 +36,7 @@ The boolean selects the existing Lightning Indexer V2, Sparse Flash MLA and spar
 ```yaml
 plan_overrides:
   - match: "model.layers.*.self_attn"
-    module_type: hyper_parallel.models.deepseek_v41.modeling_deepseek_v41.DeepseekV41Attention
+    module_type: hyper_parallel.components.modules.attention.compressed_sparse_attention2.CompressedSparseAttention2Module
     replace:
       kind: module
       implementation:

@@ -34,6 +34,7 @@ from hyper_parallel.components.modules.family import (
     _select_variant,
     get_family_selector_specs,
     get_module_family,
+    inherit_parent_sharding,
     register_module_family,
     resolve_module_family_target,
 )
@@ -91,8 +92,10 @@ class ResolvedFamily:
 
     @property
     def sharding(self) -> Callable | None:
-        """Return the selected family's layout provider."""
-        return self.family.sharding
+        """Return the layout provider for the selected member."""
+        sharding = self.family.sharding
+        provider = sharding.get(self.variant) if isinstance(sharding, Mapping) else sharding
+        return None if provider is inherit_parent_sharding else provider
 
 
 @dataclass(frozen=True)

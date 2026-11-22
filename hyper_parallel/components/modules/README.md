@@ -8,7 +8,7 @@ Python or declaratively replace existing model modules through Trainer YAML.
 | Category | Modules |
 | --- | --- |
 | Attention | `GroupedQueryAttention`, `GatedGroupedQueryAttention`, `MultiLatentAttention`, `GatedMultiLatentAttention`, `DeepseekSparseAttention` |
-| MoE and MLP | `GroupedExperts`, `SharedExpert`, `SwiGLUMLP` |
+| MoE and MLP | `GroupedExperts`, `SharedExpert`, `MLP` |
 | Normalization | `RMSNorm`, `OffsetRMSNorm` |
 | Residual | `AttentionResidual` |
 | MHC | `MhcPreModule`, `MhcPostModule` |
@@ -28,6 +28,10 @@ output = norm(hidden_states)
 
 Registered module families select an implementation from explicit configuration rules before model construction.
 The public [GroupedExperts family](moe/grouped_experts/README.md) selects local or EP execution.
+`MLP(activation="swiglu")` and `MLP(activation="situ")` use independent gate, up and down matrices.
+For SwiGLU, replacing a packed `linear_fc1/linear_fc2` or `w1/w2` source uses `SwiGLUMLPModule.make_transforms()`
+to split the gate/up weights and rename the down projection. For SiTU, use `state_layout="w1_w3_w2"`
+to construct with those independent checkpoint keys. `SwiGLUMLP` is an alias of `MLP`.
 See [Module Family](README.module_family.md) for legacy MXFP8 examples, rule semantics, and extension guidance.
 
 For attention replacement parameters, topology settings and framework-injected arguments, see

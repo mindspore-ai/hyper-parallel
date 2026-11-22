@@ -17,13 +17,14 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from functools import partial
 from typing import Any
 
 from torch import nn
 from hyper_parallel.components.modules.module_family import ModuleFamily, build_family, register_module_family
 from hyper_parallel.components.modules.family import SelectorSpec, VariantRule
 from hyper_parallel.models.replacement import module_replacement
-from ._utils import _validate_pipelined, pipelined_mhc_sharding
+from ._utils import _validate_pipelined, mhc_sharding
 
 
 @module_replacement
@@ -39,6 +40,7 @@ def MHCPre(  # pylint: disable=invalid-name
 register_module_family(ModuleFamily(
     name="mhc_pre", baseline=MHCPre,
     variants={"local": "hyper_parallel.components.modules.mhc.mhc_pre.MhcPreModule"}, default_variant="local",
+    sharding=partial(mhc_sharding, inputs=("x",), outputs=("h_in", "h_post", "h_res", "residual")),
 ))
 
 
@@ -55,6 +57,7 @@ def MHCPost(  # pylint: disable=invalid-name
 register_module_family(ModuleFamily(
     name="mhc_post", baseline=MHCPost,
     variants={"local": "hyper_parallel.components.modules.mhc.mhc_post.MhcPostModule"}, default_variant="local",
+    sharding=partial(mhc_sharding, inputs=("x", "residual", "h_post", "h_res"), outputs=("output",)),
 ))
 
 
@@ -78,7 +81,8 @@ register_module_family(ModuleFamily(
                                              "use_fused_ops": SelectorSpec(bool, False)},
     variant_rules=(VariantRule({"shifted": True, "use_fused_ops": False, "parallel": False}, "shifted"),
                    VariantRule({"shifted": True, "use_fused_ops": True, "parallel": False}, "shifted_npu")),
-    validate=_validate_pipelined, sharding=pipelined_mhc_sharding,
+    validate=_validate_pipelined,
+    sharding=partial(mhc_sharding, inputs=("hidden_streams",), outputs=("pre", "post", "residual")),
 ))
 
 
@@ -99,4 +103,9 @@ register_module_family(ModuleFamily(
     selector_specs={"backend": SelectorSpec(str, "torch")},
     default_variant="local",
     variant_rules=(VariantRule({"backend": "fused", "parallel": False}, "fused"),),
+    sharding=partial(
+        mhc_sharding,
+        inputs=("previous_output", "residual", "previous_pre_mix", "previous_post_mix", "previous_residual_mix"),
+        outputs=("updated", "pre", "post", "mixing", "block_input"),
+    ),
 ))

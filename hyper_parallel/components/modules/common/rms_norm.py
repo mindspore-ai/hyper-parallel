@@ -27,7 +27,10 @@ from hyper_parallel.components.checkpoint.weight_conversion import WeightConvert
 from hyper_parallel.components.checkpoint.conversion_ops import AddScalar
 from hyper_parallel.models.replacement import module_replacement
 from hyper_parallel.components.modules.family import SelectorSpec, VariantRule
+from hyper_parallel.components.modules._sharding import replicated_parameter_sharding
 from hyper_parallel.components.modules.module_family import ModuleFamily, build_family, register_module_family
+from hyper_parallel.core.dtensor.placement_types import Shard
+from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 
 
 def _validate_rms_settings(hidden_size: int, eps: float) -> None:
@@ -102,6 +105,8 @@ class _RMSNormPolicy(torch.nn.Module):
 
 class RMSNormModule(_RMSNormPolicy):
     """NPU-fused direct-scale RMSNorm with source-compatible precision and state."""
+
+    rms_norm_scale_kind = "scale"
 
     def __init__(
         self,
@@ -188,6 +193,8 @@ class RMSNormModule(_RMSNormPolicy):
 class OffsetRMSNormModule(_RMSNormPolicy):
     """NPU-fused unit-offset RMSNorm preserving offset checkpoint state."""
 
+    rms_norm_scale_kind = "offset"
+
     def __init__(self, *, config: Any = None, module: torch.nn.Module | None = None,
                  module_fqn: str = "", context: Any = None,
                  cast_order: str | None = None, fp32_weight: bool | None = None,
@@ -203,6 +210,9 @@ class OffsetRMSNormModule(_RMSNormPolicy):
         if config is not None and source_representation != "offset":
             raise ValueError("direct construction stores offsets; scale conversion requires a source")
         self.source_representation = source_representation
+        declared = getattr(module, "rms_norm_scale_kind", source_representation)
+        if declared != source_representation:
+            raise ValueError("source_representation conflicts with the source rms_norm_scale_kind")
         if _hf_scale_kind(module) == "direct" and source_representation != "scale":
             raise ValueError("direct-scale HF source requires RMSNorm, not OffsetRMSNorm")
         if config is not None:
@@ -286,6 +296,22 @@ class NativeOffsetRMSNormModule(OffsetRMSNormModule):
         return _native_rms_norm(x, scale, self.eps, self.rms_norm_cast_order)
 
 
+def _rms_norm_sharding(*, module: torch.nn.Module, module_fqn: str, member: Any,
+                       context: Any) -> ModuleShardingSpec:
+    """Replicate the scale and forward the caller's token layout without communication."""
+    layout = replicated_parameter_sharding(module=module, module_fqn=module_fqn, member=member, context=context)
+    tokens = dict(layout.params["weight"])
+    if "cp" in tokens:
+        tokens["cp"] = Shard(1)
+    if "tp" in tokens and context.sequence_parallel:
+        tokens["tp"] = Shard(1)
+    input_name = "x" if isinstance(module, OffsetRMSNormModule) else "hidden_states"
+    layout.in_src, layout.in_dst = {input_name: dict(tokens)}, {input_name: dict(tokens)}
+    layout.out_src, layout.out_dst = {"output": dict(tokens)}, {"output": dict(tokens)}
+    layout.is_boundary = True
+    return layout
+
+
 @module_replacement
 def RMSNorm(  # pylint: disable=invalid-name
     *, config: Any = None, module: torch.nn.Module | None = None,
@@ -311,6 +337,9 @@ register_module_family(ModuleFamily(
     selector_specs={"use_fused_ops": SelectorSpec(bool, False)},
     variant_rules=(VariantRule({"use_fused_ops": True, "parallel": False}, "npu"),),
     default_variant="local",
+    sharding=_rms_norm_sharding,
+    dispatch_through=True,
+    allow_parent_sharding=True,
 ))
 
 
@@ -334,4 +363,7 @@ register_module_family(ModuleFamily(
     selector_specs={"use_fused_ops": SelectorSpec(bool, False)},
     variant_rules=(VariantRule({"use_fused_ops": True, "parallel": False}, "npu"),),
     default_variant="local",
+    sharding=_rms_norm_sharding,
+    dispatch_through=True,
+    allow_parent_sharding=True,
 ))

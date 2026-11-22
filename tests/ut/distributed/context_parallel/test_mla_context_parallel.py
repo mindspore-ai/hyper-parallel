@@ -14,11 +14,12 @@
 # ============================================================================
 """CPU adapter contracts and real HF replacement/checkpoint coverage for MLA CP."""
 
-from copy import deepcopy
 import inspect
+import unittest
+from copy import deepcopy
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-import unittest
 from unittest.mock import Mock, patch
 
 import torch
@@ -26,37 +27,36 @@ import yaml
 from torch.nn import functional as F
 
 import hyper_parallel
-
-from hyper_parallel.components.modules import (
-    MultiLatentAttention, GatedMultiLatentAttention, MultiLatentAttentionModule,
-)
-from hyper_parallel.components.modules.module_family import get_family_build_info
 from hyper_parallel.components import functional
 from hyper_parallel.components.checkpoint.weight_conversion import revert_weight_conversion
 from hyper_parallel.components.functional.npu_fusion_attention import (
-    _prepare_fusion_attention_context, resolve_packed_sequence_lengths,
+    _prepare_fusion_attention_context, resolve_packed_sequence_lengths
 )
-from hyper_parallel.components.modules.attention.multi_latent_attention.cp_multi_latent_attention import (
-    MLADimensions, MLACPPlan, _causal_partition, _kv_exchange_ranges,
-)
-from hyper_parallel.distributed.mesh import DistributedSetup, LogicalDeviceMesh, MeshContext
-from hyper_parallel.distributed._builder.planner import ShardingPlanner
-from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
-from hyper_parallel.core.dtensor.placement_types import Partial, Replicate, Shard
-from hyper_parallel.core.fully_shard.utils import apply_to_tensors
-from hyper_parallel.components.modules.attention.multi_latent_attention.cp_mla_backward_overlap import (
-    MLAOutputProjectionState,
+from hyper_parallel.components.modules import (
+    GatedMultiLatentAttention, MultiLatentAttention, MultiLatentAttentionModule
 )
 from hyper_parallel.components.modules.attention.gated_multi_latent_attention.cp_gated_mla_backward_overlap import (
-    GatedMLAInputState, GatedMLAOutputProjectionState,
+    GatedMLAInputState, GatedMLAOutputProjectionState
 )
-from hyper_parallel.models.kimi_k3.adapter.mla import KimiMultiLatentAttention
+from hyper_parallel.components.modules.attention.multi_latent_attention.cp_mla_backward_overlap import (
+    MLAOutputProjectionState
+)
+from hyper_parallel.components.modules.attention.multi_latent_attention.cp_multi_latent_attention import (
+    MLACPPlan, MLADimensions, _causal_partition, _kv_exchange_ranges
+)
+from hyper_parallel.components.modules.module_family import get_family_build_info
+from hyper_parallel.core.dtensor.placement_types import Partial, Replicate, Shard
+from hyper_parallel.core.fully_shard.utils import apply_to_tensors
+from hyper_parallel.distributed._builder.planner import ShardingPlanner
+from hyper_parallel.distributed.mesh import DistributedSetup, LogicalDeviceMesh, MeshContext
+from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.module_build import build_module_context, prepare_model_components
-from hyper_parallel.trainer.config.resolver import resolve_config
+from hyper_parallel.models.registry import get_model_adapter
 from hyper_parallel.trainer.config.parallelism import normalize_distributed_setup_overrides
-from tests.common.mla_cp_utils import (
-    TestCPMesh, make_cp_mla, make_mla, make_deepseek_model, replace_and_load_mla,
-)
+from hyper_parallel.trainer.config.resolver import resolve_config
+from tests.common.mla_cp_utils import TestCPMesh, make_cp_mla, make_deepseek_model, make_mla, replace_and_load_mla
+
+KimiMultiLatentAttention = partial(GatedMultiLatentAttention, source_contract="tensor")
 
 
 def _reference_attention(module, query, key, value, attention_mask=None, **kwargs):
@@ -269,8 +269,7 @@ class TestMLAContextParallel(unittest.TestCase):
             ({"actual_seq_len": (3, 12), "cu_seq_lens_q": (0, 4, 12)}, "conflicting"),
             ({"position_embeddings": (torch.ones(24, 2), torch.zeros(24, 2))}, "local tokens"),
         )
-        with patch("hyper_parallel.components.modules.attention.multi_latent_attention."
-                              "cp_multi_latent_attention.mla_all_gather") as collective:
+        with patch.object(module, "_launch_latent_kv") as collective:
             for kwargs, message in cases:
                 with self.subTest(message=message):
                     with self.assertRaisesRegex(ValueError, message):
@@ -285,8 +284,7 @@ class TestMLAContextParallel(unittest.TestCase):
         query_partition = make_mla()
         mesh = unittest.mock.Mock(ndim=1, size=lambda: 8, get_local_rank=lambda: 0)
         query_partition = make_cp_mla(query_partition, mesh, "latent_kv_head", ulysses_degree=1)
-        with patch("hyper_parallel.components.modules.attention.multi_latent_attention."
-                              "cp_multi_latent_attention.mla_all_gather") as collective:
+        with patch.object(query_partition, "_launch_latent_kv") as collective:
             for options in ({"is_causal": False}, {"attention_mask": torch.ones(96, 96, dtype=torch.bool)}):
                 with self.assertRaisesRegex(ValueError, "causal attention without an explicit mask"):
                     query_partition(inputs, **options)
@@ -362,7 +360,6 @@ class TestMLAContextParallel(unittest.TestCase):
                 for actual_grad, expected_grad in zip(actual_grads, expected_grads):
                     torch.testing.assert_close(actual_grad, expected_grad)
 
-
     def test_selective_kv_routes_preserve_batch_and_sum_consumers(self) -> None:
         """Feature: Selective causal KV distribution with repeated consumers.
 
@@ -394,6 +391,33 @@ class TestMLAContextParallel(unittest.TestCase):
                                            torch.autograd.grad(expected_loss, source)[0], atol=0, rtol=0)
                 local_only = ends == (4, 8, 12, 16) and copies == 1
                 self.assertTrue(all(route[2] == local_only for route in routes))
+
+    def test_static_default_and_both_gradient_layouts(self) -> None:
+        """Both choices retain source values, storage axes and their own backward path."""
+        torch.manual_seed(20261122)
+        for layout in ("bsnd", "bnsd"):
+            with self.subTest(layout=layout):
+                content = torch.randn(2, 7, 4, 3, dtype=torch.bfloat16, requires_grad=True)
+                shared = torch.randn(2, 7, 5, dtype=torch.bfloat16, requires_grad=True)
+                left, right = content.detach().clone().requires_grad_(), shared.detach().clone().requires_grad_()
+                if layout == "bsnd":
+                    expected = torch.cat((left, right.unsqueeze(2).expand(2, 7, 4, 5)), dim=-1)
+                    actual = MultiLatentAttentionModule.assemble_key(content, shared)
+                else:
+                    expected = torch.empty(2, 4, 7, 8, dtype=torch.bfloat16)
+                    expected[..., :3] = left.transpose(1, 2)
+                    expected[..., 3:] = right[:, None].expand(2, 4, 7, 5)
+                    expected = expected.transpose(1, 2)
+                    actual = MultiLatentAttentionModule.assemble_key(content, shared, layout=layout)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                self.assertEqual(actual.stride(), expected.stride())
+                upstream = torch.randn_like(expected)
+                reference = torch.autograd.grad(expected, (left, right), upstream)
+                gradients = torch.autograd.grad(actual, (content, shared), upstream)
+                for value, target in zip(gradients, reference):
+                    torch.testing.assert_close(value, target, rtol=0, atol=0)
+        with self.assertRaisesRegex(ValueError, "layout"):
+            MultiLatentAttentionModule.assemble_key(content, shared, layout="unknown")
 
 
 class TestMLAModel(unittest.TestCase):
@@ -541,7 +565,7 @@ class TestMLAModel(unittest.TestCase):
     def test_recipe_selects_family_without_forward_rewrite(self) -> None:
         """Feature: The shipped MLA recipe uses one topology-aware family request.
 
-        Description: Resolve the actual YAML fragment and normalize the Trainer setup.
+        Description: Resolve the recipe and load its module-family defaults from the model spec.
         Expectation: Only algorithm options enter the request; no method rewrite or runtime resources leak in.
         """
         # CI runs copied tests against the installed package, outside the source tree.
@@ -551,8 +575,12 @@ class TestMLAModel(unittest.TestCase):
                    optimizer={"_target_": "torch.optim.AdamW", "lr": 1e-4})
         setup = DistributedSetup(mesh_context=MeshContext(tp_size=2, cp_size=4))
         normalize_distributed_setup_overrides(setup, resolve_config(raw))
-        self.assertEqual(len(setup.module_replacement_requests), 1)
-        request = setup.module_replacement_requests[0]
+        self.assertFalse(setup.module_replacement_requests)
+        source = make_deepseek_model()
+        spec = get_model_adapter("deepseek_v3")
+        context = build_module_context(setup, model_spec=spec, config=source.config)
+        requests = spec.replacements(model=source, context=context)
+        request = next(item for item in requests if item.target is MultiLatentAttention)
         self.assertIs(request.target, MultiLatentAttention)
         self.assertEqual(request.kwargs["strategy"], "expanded_ulysses")
         self.assertFalse({"module", "module_fqn", "context", "mesh"} & set(request.kwargs))

@@ -69,7 +69,7 @@ def validate_linear_attention_layout(*, module: nn.Module, sharding: Any, contex
         context: Logical parallel sizes or the resolved sharding context.
     """
     member = get_family_build_info(module).resolved
-    expected = member.family.sharding(module=module, module_fqn="", member=member, context=context)
+    expected = member.sharding(module=module, module_fqn="", member=member, context=context)
     validate_tp_boundary(sharding, expected, name=type(module).__name__,
                          sequence_dim=0 if module.input_layout == "TH" else 1)
 
