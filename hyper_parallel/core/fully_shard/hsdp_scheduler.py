@@ -366,10 +366,10 @@ class HSDPSchedulerV2:
         """Backward pre hook to unsharded parameter for backward process."""
         logger.debug("hook=backward_pre enter module=%s", self.hsdp_state)
         self.scheduler_state = FSDPSchedulerState.PRE_BACKWARD
-        if self.reshard_after_forward:
-            with profiler_record(f"pre_backward unshard:{self.hsdp_state.module_name}"):
-                logger.debug("hook=backward_pre action=unshard module=%s", self.hsdp_state)
-                self.hsdp_state.unshard()
+        # A previous backward invocation may have resharded a reused module.
+        with profiler_record(f"pre_backward unshard:{self.hsdp_state.module_name}"):
+            logger.debug("hook=backward_pre action=unshard module=%s", self.hsdp_state)
+            self.hsdp_state.unshard()
         for prefetch_cell in self.backward_prefetch_cells:
             prefetch_state = prefetch_cell.hsdp_scheduler.hsdp_state
             with profiler_record(f"pre_backward prefetch:"

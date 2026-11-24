@@ -28,6 +28,7 @@ from hyper_parallel.data.omni.metadata import vlm_sample_metadata
 from hyper_parallel.distributed.encoder_parallel import build_encoder_parallel_runtime
 from hyper_parallel.distributed.encoder_parallel.transport import EncoderParallelBatchTransport
 from hyper_parallel.models.registry import resolve_model_adapter
+from hyper_parallel.trainer.runtime.data_iterator import HyperIter
 from hyper_parallel.trainer.runtime.loss_aggregation import count_loss_token
 from hyper_parallel.trainer.runtime.logging import create_logger
 from hyper_parallel.trainer.runtime.memory import print_device_mem_info
@@ -322,24 +323,33 @@ class VLMTrainer:
     def _train_epoch(self, epoch: int, balanced_loader: bool) -> bool:
         """Run complete optimizer steps and report actual Dataset exhaustion."""
         train_dataloader = self.base.train_dataloader
-        data_iterator = iter(train_dataloader) if train_dataloader is not None else None
+        data_iterator = HyperIter(
+            train_dataloader,
+            use_background_prefetcher=self.base.config.dataloader.use_background_prefetcher,
+        ) if train_dataloader is not None else None
+        # Checkpoints must use the consumed cursor, rather than the prefetched loader cursor.
+        self.base.data_iterator = data_iterator
         start_step = self.base.state.global_step - epoch * self.base.train_steps
         train_steps = min(self.base.train_steps, self.base.train_iters - epoch * self.base.train_steps)
         if balanced_loader:
             start_step = 0
             train_steps = self.base.train_iters - self.base.state.global_step
-        for _ in range(start_step, train_steps):
-            try:
-                self.train_step(data_iterator)
-            except StopIteration:
-                optimizers = self.base.optimizer
-                for optimizer in optimizers if isinstance(optimizers, list) else [optimizers]:
-                    optimizer.zero_grad()
-                logger.info(
-                    "epoch:%s Dataloader finished with drop_last %s", epoch, self.base.config.dataloader.drop_last
-                )
-                return True
-        return False
+        try:
+            for _ in range(start_step, train_steps):
+                try:
+                    self.train_step(data_iterator)
+                except StopIteration:
+                    optimizers = self.base.optimizer
+                    for optimizer in optimizers if isinstance(optimizers, list) else [optimizers]:
+                        optimizer.zero_grad()
+                    logger.info(
+                        "epoch:%s Dataloader finished with drop_last %s", epoch, self.base.config.dataloader.drop_last
+                    )
+                    return True
+            return False
+        finally:
+            if data_iterator is not None:
+                data_iterator.stop(timeout=None)
 
     def train(self) -> None:
         """Run the VLM training loop."""
