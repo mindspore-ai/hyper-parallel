@@ -98,8 +98,7 @@ class TestCanonicalModuleTree(unittest.TestCase):
                     model.config = SimpleNamespace(v41_engram_layer_ids=(0,))
                     with patch.multiple(
                         model_validation_spec,
-                        DeepseekV41Attention=nn.Linear,
-                        SharedCompressedDSAAttention=nn.Linear,
+                        CompressedSparseAttention2Module=nn.Linear,
                         DeepseekV41Engram=nn.Embedding,
                         EngramModule=nn.Embedding,
                     ):

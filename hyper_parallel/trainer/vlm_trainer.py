@@ -17,7 +17,7 @@
 __all__ = ["VLMTrainer"]
 
 from itertools import count
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import torch
 
@@ -33,10 +33,16 @@ from hyper_parallel.trainer.runtime.loss_aggregation import count_loss_token
 from hyper_parallel.trainer.runtime.logging import create_logger
 from hyper_parallel.trainer.runtime.memory import print_device_mem_info
 from hyper_parallel.trainer.runtime.memory_profiler import memory_profiler
+from hyper_parallel.trainer.runtime.process_recovery import (
+    recovery_constructor,
+    recovery_epoch_initialized,
+    recovery_train_loop,
+    recovery_train_step,
+)
 from hyper_parallel.trainer.runtime.step_metrics import StepMetricAccumulator
 from hyper_parallel.trainer.runtime.device import synchronize  # pylint: disable=syntax-error
 from hyper_parallel.trainer.base import BaseTrainer
-from hyper_parallel.distributed_data import DistributedDataLoader
+from hyper_parallel.data.distributed import DistributedDataLoader
 from hyper_parallel.trainer.config import TrainerConfig
 
 logger = create_logger(__name__)
@@ -47,6 +53,7 @@ class VLMTrainer:
 
     base: BaseTrainer
 
+    @recovery_constructor
     def __init__(self, config: TrainerConfig) -> None:
         """Build the VLM Trainer in the same explicit order as VeOmni."""
         self.base = BaseTrainer.__new__(BaseTrainer)
@@ -264,6 +271,7 @@ class VLMTrainer:
 
         return loss, loss_dict
 
+    @recovery_train_step
     def train_step(self, data_iterator: Any) -> Dict[str, float]:
         """Execute one VLM training step.
 
@@ -320,15 +328,21 @@ class VLMTrainer:
         }
         return step_metrics
 
-    def _train_epoch(self, epoch: int, balanced_loader: bool) -> bool:
-        """Run complete optimizer steps and report actual Dataset exhaustion."""
-        train_dataloader = self.base.train_dataloader
+    @recovery_epoch_initialized
+    def _create_data_iterator(self) -> Optional[HyperIter]:
+        """Construct the iterator before recovery restores this epoch's pending RNG."""
+        loader = self.base.train_dataloader
         data_iterator = HyperIter(
-            train_dataloader,
+            loader,
             use_background_prefetcher=self.base.config.dataloader.use_background_prefetcher,
-        ) if train_dataloader is not None else None
+        ) if loader is not None else None
         # Checkpoints must use the consumed cursor, rather than the prefetched loader cursor.
         self.base.data_iterator = data_iterator
+        return data_iterator
+
+    def _train_epoch(self, epoch: int, balanced_loader: bool) -> bool:
+        """Run complete optimizer steps and report actual Dataset exhaustion."""
+        data_iterator = self._create_data_iterator()
         start_step = self.base.state.global_step - epoch * self.base.train_steps
         train_steps = min(self.base.train_steps, self.base.train_iters - epoch * self.base.train_steps)
         if balanced_loader:
@@ -351,6 +365,7 @@ class VLMTrainer:
             if data_iterator is not None:
                 data_iterator.stop(timeout=None)
 
+    @recovery_train_loop
     def train(self) -> None:
         """Run the VLM training loop."""
         try:

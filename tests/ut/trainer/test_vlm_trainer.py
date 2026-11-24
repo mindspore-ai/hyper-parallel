@@ -16,6 +16,7 @@
 
 from collections.abc import Iterator
 from types import SimpleNamespace
+from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 import weakref
@@ -27,6 +28,110 @@ from hyper_parallel.trainer.callbacks.environ_meter_callback import EnvironMeter
 from hyper_parallel.trainer.callbacks.logging_callback import LoggingCallback
 from hyper_parallel.trainer.state import TrainerState
 from hyper_parallel.trainer.vlm_trainer import VLMTrainer
+
+
+class _CursorLoader:
+    """Expose producer progress separately from the iterator's consumed snapshot."""
+
+    def __init__(self, length: int) -> None:
+        """Start with an empty consumed cursor and a prefetch progress event."""
+        self.length = length
+        self.position = 0
+        self.prefetched = Event()
+
+    def __iter__(self) -> "_CursorLoader":
+        """Return the stateful loader iterator."""
+        return self
+
+    def __next__(self) -> int:
+        """Advance producer state and signal when it has read ahead."""
+        if self.position >= self.length:
+            raise StopIteration
+        self.position += 1
+        if self.position >= 3:
+            self.prefetched.set()
+        return self.position
+
+    def state_dict(self) -> dict[str, int]:
+        """Return a new snapshot of the producer cursor."""
+        return {"position": self.position}
+
+
+class TestVLMDataIterator(unittest.TestCase):
+    """Keep prefetch cleanup, checkpoint cursors and recovery ordering compatible."""
+
+    @staticmethod
+    def _make_trainer(loader: object, prefetch: bool) -> VLMTrainer:
+        """Build only the epoch dependencies, without accelerator setup."""
+        trainer = VLMTrainer.__new__(VLMTrainer)
+        trainer.base = SimpleNamespace(
+            train_dataloader=loader,
+            config=SimpleNamespace(dataloader=SimpleNamespace(use_background_prefetcher=prefetch, drop_last=True)),
+            state=TrainerState(), train_steps=2, train_iters=2, optimizer=Mock(),
+        )
+        return trainer
+
+    def test_checkpoint_cursor_tracks_consumption_with_prefetch(self) -> None:
+        """A queued future batch must not advance the checkpoint's consumed cursor."""
+        loader = _CursorLoader(4)
+        trainer = self._make_trainer(loader, True)
+        iterator = trainer._create_data_iterator()  # pylint: disable=protected-access
+        self.addCleanup(iterator.stop, 2.0)
+        self.assertIs(trainer.base.data_iterator, iterator)
+        self.assertEqual(next(iterator), 1)
+        self.assertTrue(loader.prefetched.wait(timeout=2.0))
+        self.assertEqual(iterator.state_dict(), {"position": 1})
+        self.assertTrue(iterator.stop(timeout=2.0))
+        self.assertFalse(iterator.iterator.thread.is_alive())
+        self.assertEqual(iterator.state_dict(), {"position": 1})
+
+    def test_epoch_cleanup_on_completion_exhaustion_and_failure(self) -> None:
+        """Stop the worker before returning or propagating an epoch error."""
+        for prefetch in (False, True):
+            for outcome in ("complete", "exhausted", "failure"):
+                with self.subTest(prefetch=prefetch, outcome=outcome):
+                    loader = _CursorLoader(1 if outcome == "exhausted" else 4)
+                    trainer = self._make_trainer(loader, prefetch)
+
+                    def step(iterator, expected_outcome=outcome, active=trainer):
+                        """Consume one batch and optionally interrupt the optimizer step."""
+                        next(iterator)
+                        if expected_outcome == "failure":
+                            raise RuntimeError("step failed")
+                        active.base.state.global_step += 1
+
+                    trainer.train_step = Mock(side_effect=step)
+                    if outcome == "failure":
+                        with self.assertRaisesRegex(RuntimeError, "step failed"):
+                            trainer._train_epoch(0, False)  # pylint: disable=protected-access
+                    else:
+                        exhausted = trainer._train_epoch(0, False)  # pylint: disable=protected-access
+                        self.assertEqual(exhausted, outcome == "exhausted")
+                    if outcome == "exhausted":
+                        trainer.base.optimizer.zero_grad.assert_called_once_with()
+                    if prefetch:
+                        self.assertFalse(trainer.base.data_iterator.iterator.thread.is_alive())
+
+    def test_recovery_restores_rng_after_iterator_construction(self) -> None:
+        """Pending RNG must be applied after creation of the fresh iterator."""
+        trainer = self._make_trainer(_CursorLoader(2), False)
+        events = []
+        iterator = Mock()
+        trainer.base.recovery = SimpleNamespace(train_state=SimpleNamespace(
+            restore_pending_rng=Mock(side_effect=lambda: events.append("restore_rng")),
+        ))
+
+        def create(*args, **kwargs):
+            del args, kwargs
+            events.append("create_iterator")
+            return iterator
+
+        with patch("hyper_parallel.trainer.vlm_trainer.HyperIter", side_effect=create) as factory:
+            result = trainer._create_data_iterator()  # pylint: disable=protected-access
+        factory.assert_called_once_with(trainer.base.train_dataloader, use_background_prefetcher=False)
+        self.assertIs(result, iterator)
+        self.assertIs(trainer.base.data_iterator, iterator)
+        self.assertEqual(events, ["create_iterator", "restore_rng"])
 
 
 class TestVLMTrainer(unittest.TestCase):

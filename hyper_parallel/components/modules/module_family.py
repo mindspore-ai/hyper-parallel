@@ -213,15 +213,14 @@ def resolve_family(request: FamilyRequest, *, context: Mapping[str, Any] | None 
 def _constructor_arguments(
     member: ResolvedFamily, config: Any, module: nn.Module | None, fqn: str, context: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Bind source or config construction arguments accepted by the selected member."""
+    """Project validated public options onto the selected member's explicit signature."""
     signature = inspect.signature(member.constructor)
     required = "config" if module is None else "module"
     if required not in signature.parameters:
         raise TypeError(f"member {member.variant!r} must explicitly accept {required}")
-    kwargs = dict(member.arguments)
-    unknown = set(kwargs) - set(signature.parameters)
-    if unknown:
-        raise TypeError(f"member {member.variant!r} does not accept {sorted(unknown)}")
+    # FamilyRequest checks public names; family validation sees every option before this point.
+    # Members need not declare options used only by another implementation in the family.
+    kwargs = {name: value for name, value in member.arguments.items() if name in signature.parameters}
     runtime = {"config": config, "module": module, "module_fqn": fqn, "context": context}
     kwargs.update({name: value for name, value in runtime.items() if name in signature.parameters})
     signature.bind(**kwargs)
@@ -242,6 +241,28 @@ def _normalize_family_request(target, kwargs):
     return FamilyRequest(target, kwargs)
 
 
+def _validate_initialization_contract(module: nn.Module) -> bool:
+    """Require replacement-owned reset hooks to declare checkpoint conversion too.
+
+    Torch's inherited default reset is not a replacement initialization policy.
+    An empty conversion list still declares that policy and permits a later reset.
+    Conversion-only modules may rely on their ordinary children for initialization.
+    """
+    make_transforms = getattr(module, "make_transforms", None)
+    if make_transforms is not None and not callable(make_transforms):
+        raise TypeError("replacement make_transforms must be callable")
+    reset_parameters = getattr(module, "reset_parameters", None)
+    reset_owner = next((base for base in type(module).__mro__ if "reset_parameters" in vars(base)), None)
+    custom_reset = (callable(reset_parameters) and reset_owner is not None
+                    and not reset_owner.__module__.startswith("torch.nn."))
+    if custom_reset and not callable(make_transforms):
+        raise TypeError(
+            f"{type(module).__name__}.reset_parameters requires a callable make_transforms(); "
+            "return [] when checkpoint conversion is unnecessary"
+        )
+    return callable(make_transforms) and callable(reset_parameters)
+
+
 def _build_family_member(
     request: FamilyRequest,
     member: ResolvedFamily,
@@ -259,9 +280,10 @@ def _build_family_member(
     result = member.constructor(**_constructor_arguments(member, config, module, module_fqn, context))
     if not isinstance(result, nn.Module):
         raise TypeError("a family constructor must return nn.Module")
+    requires_reset = _validate_initialization_contract(result)
     info = FamilyBuildInfo(request, member, deepcopy(config), "direct" if module is None else "replacement")
     result._hp_family_build_info = info  # pylint: disable=protected-access
-    if config is not None and callable(getattr(result, "reset_parameters", None)):
+    if config is not None and requires_reset:
         result._hp_reset_after_materialization = True  # pylint: disable=protected-access
     return result
 
@@ -291,6 +313,10 @@ def build_family(
 
     Returns:
         The concrete member with construction provenance. Logical/meta builds finish physical work at runtime.
+
+    Note:
+        The family validator receives all public options. Each concrete constructor receives
+        only the options it explicitly declares; unknown public argument names still raise.
     """
     request = _normalize_family_request(target, kwargs)
     arguments = dict(request.kwargs)

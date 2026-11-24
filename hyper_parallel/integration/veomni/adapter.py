@@ -21,25 +21,27 @@ remove them after training; concurrent patch changes are unsupported.
 
 import sys
 from collections.abc import Callable
+from copy import copy
 from functools import wraps
 from importlib import import_module
 from inspect import signature
+from types import SimpleNamespace
 from typing import Any, Optional
 
 import torch
 
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.fully_shard.api import HSDPModule
-from hyper_parallel.core.utils import clip_grad_norm_
 from hyper_parallel.integration.torch import (
     DTensorAdapter,
     fully_shard,
     get_model_state_dict,
     set_model_state_dict,
 )
+from hyper_parallel.integration.torch.dtensor import to_torch_view
 from hyper_parallel.integration.veomni.extra_parallel import (
     bind_gradient_divisor,
-    parameters_for_clipping,
+    native_clipping_view,
 )
 from hyper_parallel.integration.veomni.optimizer import (
     build_optimizer_binding,
@@ -55,6 +57,30 @@ def _loaded_veomni_modules() -> list:
         for name, module in tuple(sys.modules.items())
         if (name == "veomni" or name.startswith("veomni.")) and module is not None
     ]
+
+
+def _build_chunk_loading_binding() -> tuple:
+    """Keep layout metadata when the native chunk loader reads parameter.data."""
+    loading = import_module("veomni.models.checkpoint.weights")
+    # The native chunk loader has no separate parameter-view hook.
+    original_find = loading._find_submodule  # pylint: disable=protected-access
+
+    @wraps(original_find)
+    def find_submodule(module: torch.nn.Module, name: str) -> tuple:
+        """Expose a storage-sharing checkpoint view only to loader lookups."""
+        module, local_name = original_find(module, name)
+        parameter = module._parameters.get(local_name)  # pylint: disable=protected-access
+        if not isinstance(parameter, DTensor):
+            return module, local_name
+        view = copy(module)
+        # The real module and its parameter identity stay owned by Hyper FSDP.
+        view._parameters = {  # pylint: disable=protected-access
+            **module._parameters,  # pylint: disable=protected-access
+            local_name: to_torch_view(parameter),
+        }
+        return view, local_name
+
+    return original_find, find_submodule
 
 
 @torch.no_grad()
@@ -91,7 +117,7 @@ def _build_construction_bindings(
     """Resolve the optional framework APIs and assemble independent bindings."""
     native_optimizer_module = import_module("veomni.optim.optimizer")
     bindings = [
-        build_optimizer_binding(native_optimizer_module, use_hyper_optimizer=muon)
+        build_optimizer_binding(native_optimizer_module, hyper_muon=muon)
     ]
     if fsdp or muon:
         checkpoint = import_module("veomni.checkpoint.dcp_checkpointer")
@@ -101,25 +127,22 @@ def _build_construction_bindings(
     parallel = import_module("veomni.distributed.torch_parallelize")
     options = getattr(fsdp_config, "hyper_parallel", None)
     if options is not None:
-        if options.reduce_comm_interval != 1 and not hasattr(
-            HSDPModule, "set_reduce_comm_interval"
-        ):
-            raise NotImplementedError(
-                "This Hyper version does not provide set_reduce_comm_interval."
-            )
         if fsdp_config.low_precision_reduce_scatter_comm:
-            raise NotImplementedError(
-                "VeOmni's low-precision RS transport hook is Torch FSDP-specific."
+            raise ValueError(
+                "low_precision_reduce_scatter_comm is not supported by Hyper FSDP."
             )
 
     vit_policy = (
         _ViTFusionPolicy(fsdp_config)
-        if options is not None and getattr(options, "comm_fusion_vit", None) is not None
+        if options is not None and options.comm_fusion_vit is not None
         else None
     )
     bindings.append(_build_sharding_binding(parallel, options, vit_policy))
     bindings.append((parallel.FSDPModule, (parallel.FSDPModule, HSDPModule)))
     bindings.extend(_build_checkpoint_bindings(checkpoint))
+    bindings.append(_build_lora_state_binding())
+    bindings.append(_build_weight_export_binding())
+    bindings.append(_build_forward_method_binding())
     if options is not None:
         bindings.append(_build_parallelize_binding(parallel, fsdp_config, vit_policy))
     return bindings
@@ -211,6 +234,97 @@ def _build_checkpoint_bindings(checkpoint: Any) -> list:
     return [(old_get, get_model), (old_set, set_model)]
 
 
+def _build_lora_state_binding() -> tuple:
+    """Supply checkpoint views to VeOmni's existing adapter export pipeline."""
+    lora = import_module("veomni.lora.state_dict")
+    original = lora.get_lora_state_dict
+
+    @wraps(original)
+    def get_lora_state(model: torch.nn.Module, adapter_name: str = "default", config: Any = None) -> dict:
+        """Preserve native key selection while translating Hyper tensor storage.
+
+        Args:
+            model: Live LoRA model whose parameters must remain unchanged.
+            adapter_name: Adapter-name infix removed from exported keys.
+            config: Native LoRA configuration, including the bias policy.
+
+        Returns:
+            Native state or detached Hyper checkpoint views under adapter keys.
+        """
+        selected = original(model, adapter_name=adapter_name, config=config)
+        if not uses_hyper(model):
+            return selected
+        # Keep training parameters intact. Torch checkpoint views preserve the
+        # full layout so VeOmni's EP restoration and DCP writer see real shards.
+        return {
+            lora.strip_adapter_name(name, adapter_name): tensor
+            for name, tensor in get_model_state_dict(model).items()
+            if lora.strip_adapter_name(name, adapter_name) in selected
+        }
+
+    return original, get_lora_state
+
+
+def _build_weight_export_binding() -> tuple:
+    """Reuse native expert gathering and converter export on checkpoint views."""
+    conversion = import_module("veomni.models.checkpoint.convert")
+    original = conversion.export_weights
+
+    @wraps(original)
+    def export_weights(model: torch.nn.Module) -> Any:
+        """Export Hyper master shards through the unchanged native export routine.
+
+        Args:
+            model: Live model whose parameters must remain unchanged.
+
+        Returns:
+            Native export iterator containing fully gathered tensors.
+        """
+        if not uses_hyper(model):
+            return original(model)
+        state = get_model_state_dict(model)
+        # The native helper only consumes state_dict. Its existing DTensor
+        # gather, EP broadcast and expert splitting must still run unchanged.
+        return original(SimpleNamespace(state_dict=lambda: state))
+
+    return original, export_weights
+
+
+def _build_forward_method_binding() -> tuple:
+    """Route an embedding's tied projection through its Hyper FSDP hooks."""
+    embedding = import_module("veomni.distributed.emb_parallel.sharded_embedding")
+    original = embedding.register_fsdp_forward_method
+
+    @wraps(original)
+    def register_forward_method(module: torch.nn.Module, method_name: str) -> None:
+        """Register an extra forward entry without changing native modules.
+
+        Args:
+            module: A module that owns its FSDP unit.
+            method_name: Bound method that must run inside the unit's hooks.
+        """
+        if not isinstance(module, HSDPModule):
+            return original(module, method_name)
+        if not hasattr(module, method_name):
+            raise ValueError(f"{type(module)} does not have a method {method_name}")
+        method = getattr(module, method_name)
+
+        @wraps(method)
+        def forward_method(*args: Any, **kwargs: Any) -> Any:
+            """Use the scheduler's ordinary forward and backward registration."""
+            scheduler = module.hsdp_scheduler
+            # Hyper exposes no public extra-forward registration API. Reuse the
+            # same hooks as module.__call__ so both parameter uses reduce once.
+            args, kwargs = scheduler._forward_pre_hook(module, args, kwargs)  # pylint: disable=protected-access
+            output = method(*args, **kwargs)
+            processed = scheduler._forward_hook(module, args, output)  # pylint: disable=protected-access
+            return output if processed is None else processed
+
+        setattr(module, method_name, forward_method)
+
+    return original, register_forward_method
+
+
 def _build_parallelize_binding(
     parallel: Any, config: Any, vit_policy: Optional[_ViTFusionPolicy] = None
 ) -> tuple:
@@ -236,9 +350,7 @@ def _build_parallelize_binding(
         result.set_reshard_after_backward(config.reshard_after_backward)
         interval = config.hyper_parallel.reduce_comm_interval
         for module in result.modules():
-            if isinstance(module, HSDPModule) and hasattr(
-                module, "set_reduce_comm_interval"
-            ):
+            if isinstance(module, HSDPModule):
                 module.set_reduce_comm_interval(interval)
         targets = {
             name: module
@@ -258,7 +370,7 @@ def _build_parallelize_binding(
 def _configure_block_prefetch(blocks: list, config: Any) -> None:
     """Use VeOmni's existing per-block managed units for Hyper prefetch targets."""
     depth = config.hyper_parallel.forward_prefetch_depth
-    backward_depth = getattr(config.hyper_parallel, "backward_prefetch_depth", 1)
+    backward_depth = config.hyper_parallel.backward_prefetch_depth
 
     def units(targets: list) -> list:
         """Keep the model builder's managed units in their existing order."""
@@ -319,7 +431,7 @@ class VeOmniAdapter:
         if not (self.fsdp or self.muon):
             return self
         replacements = (
-            [self._build_loading_binding(), self._build_clipping_binding()]
+            [self._build_loading_binding(), _build_chunk_loading_binding(), self._build_clipping_binding()]
             if self.fsdp
             else []
         )
@@ -343,13 +455,9 @@ class VeOmniAdapter:
         """Adapt only Hyper shard writes inside the original loading pipeline."""
         # VeOmni has no public per-shard write hook; keep this coupling local.
         # pylint: disable=protected-access
-        try:
-            loading = import_module("veomni.models.module_utils")
-        except ModuleNotFoundError as error:
-            if error.name != "veomni.models.module_utils":
-                raise
-            loading = import_module("veomni.models.checkpoint.weights")
+        loading = import_module("veomni.models.checkpoint.weights")
         original_load = loading._dispatch_parameter
+        original_find = loading._find_submodule
         load_signature = signature(original_load)
         if not {"module", "name", "tensor"}.issubset(load_signature.parameters):
             raise RuntimeError("Unsupported VeOmni parameter dispatcher signature.")
@@ -361,9 +469,7 @@ class VeOmniAdapter:
             bound = load_signature.bind(*args, **kwargs)
             bound.apply_defaults()
             arguments = bound.arguments
-            module, local_name = loading._find_submodule(
-                arguments["module"], arguments["name"]
-            )
+            module, local_name = original_find(arguments["module"], arguments["name"])
             parameter = module._parameters[local_name]
             if not isinstance(parameter, DTensor):
                 return original_load(*args, **kwargs)
@@ -383,7 +489,7 @@ class VeOmniAdapter:
         return original_load, dispatch_parameter
 
     def _build_clipping_binding(self) -> tuple:
-        """Delegate Hyper norm reduction to its existing native implementation."""
+        """Reuse VeOmni norm reduction and scaling on local Hyper gradient views."""
         clipping = import_module("veomni.distributed.fsdp2.clip_grad_norm")
         original_clip = clipping.clip_grad_norm
         clip_signature = signature(original_clip)
@@ -400,8 +506,8 @@ class VeOmniAdapter:
             parameters = arguments["model"].parameters()
             if not any(isinstance(parameter, DTensor) for parameter in parameters):
                 return original_clip(*args, **kwargs)
-            return clip_grad_norm_(
-                parameters_for_clipping(arguments["model"]),
+            return original_clip(
+                native_clipping_view(arguments["model"]),
                 arguments["max_norm"],
                 arguments.get("norm_type", 2.0),
                 arguments.get("error_if_nonfinite", False),
@@ -458,60 +564,17 @@ class VeOmniAdapter:
 _ADAPTER = VeOmniAdapter()
 
 
-def _resolve_hyper_fsdp_config(model_config: Any, modules: dict) -> Any:
-    """Select the effective wrap owner's configuration and validate consistency."""
-    fsdp_configs = [model_config.accelerator.fsdp_config]
-    if modules and (
-        model_config.accelerator.fsdp_config.fsdp_scope == "module"
-        or model_config.accelerator.fsdp_config.fsdp_mode == "eager"
-    ):
-        fsdp_configs = [
-            module.accelerator.fsdp_config
-            for module in modules.values()
-            if module.accelerator.fsdp_config.fsdp_mode == "fsdp2"
-        ]
-    config = next(
-        (item for item in fsdp_configs if item.fsdp_backend == "hyper_parallel"),
-        None,
-    )
-    if config is not None and any(item != config for item in fsdp_configs):
-        raise ValueError(
-            "Omni Hyper FSDP modules must share one FSDP backend and configuration."
-        )
-    return config
-
-
-def _resolve_hyper_muon(
-    model_config: Any, modules: dict, *, for_inference: bool
-) -> bool:
-    """Select module optimizers independently of FSDP and exclude inference."""
-    optimizers = (
-        [module.optimizer for module in modules.values()]
-        if modules
-        else [model_config.optimizer]
-    )
-    muon = not for_inference and any(
-        optimizer.use_hyper_optimizer for optimizer in optimizers
-    )
-    if not for_inference and any(
-        optimizer.use_hyper_optimizer and optimizer.type != "muon"
-        for optimizer in optimizers
-    ):
-        raise ValueError("use_hyper_optimizer requires model.optimizer.type='muon'.")
-    return muon
-
-
 def apply_hyper_parallel_patch(
     model_config: Any = None, *, for_inference: bool = False
 ) -> VeOmniAdapter:
     """Apply Hyper bindings once, before constructing VeOmni runtimes."""
     if model_config is not None:
-        modules = getattr(model_config, "modules", {})
-        config = _resolve_hyper_fsdp_config(model_config, modules)
-        muon = _resolve_hyper_muon(model_config, modules, for_inference=for_inference)
-        fsdp = config is not None
-        if fsdp and config.fsdp_mode != "fsdp2":
-            raise ValueError("hyper_parallel requires fsdp_mode='fsdp2'.")
+        config = model_config.accelerator.fsdp_config
+        fsdp = config.fsdp_mode == "hyper_fsdp2"
+        muon = model_config.optimizer.type == "hyper_muon"
+        if for_inference and (fsdp or muon):
+            raise ValueError("HyperParallel VeOmni integration supports training only.")
+        config = config if fsdp else None
         if _ADAPTER.is_patched and (_ADAPTER.fsdp, _ADAPTER.muon) != (fsdp, muon):
             raise RuntimeError(
                 "Remove the existing patch before changing backend selection."
