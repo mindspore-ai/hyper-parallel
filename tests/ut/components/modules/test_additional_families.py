@@ -16,6 +16,7 @@
 # Torch builtins are exposed as descriptors in some local type stubs.
 # pylint: disable=not-callable
 import unittest
+from unittest.mock import patch
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -181,12 +182,18 @@ class TestAdditionalFamilies(unittest.TestCase):
         Description: Ordinary norm and clamped activation retain dtype and gradient contracts.
         Expectation: Eager norm and clamped mlp shared.
         """
+        def reference_kernel(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+            """Emulate the fused kernel's output contract on CPU."""
+            return F.rms_norm(x.float(), weight.shape, weight.float(), eps).to(x.dtype)
+
         for factory in (RMSNorm, OffsetRMSNorm):
             member = factory(config=RMSNormConfig(8))
             x = torch.randn(2, 8, dtype=torch.bfloat16, requires_grad=True)
             expected = (x.float() / (x.float().square().mean(-1, keepdim=True) + 1e-5).sqrt()).to(x.dtype)
-            torch.testing.assert_close(member(x), expected)
-            member(x).sum().backward()
+            with patch("hyper_parallel.components.modules.common.rms_norm._rms_norm",
+                       side_effect=reference_kernel):
+                torch.testing.assert_close(member(x), expected)
+                member(x).sum().backward()
             self.assertTrue(torch.isfinite(x.grad).all())
         for factory, config in ((SwiGLUMLP, SwiGLUMLPConfig(4, 6, swiglu_limit=0.2)),
                                 (SharedExpert, SharedExpertConfig(4, 6, swiglu_limit=0.2))):

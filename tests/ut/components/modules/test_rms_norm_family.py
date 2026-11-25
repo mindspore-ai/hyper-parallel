@@ -16,6 +16,7 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -32,9 +33,11 @@ from hyper_parallel.components.modules.attention.multi_latent_attention.multi_la
     MultiLatentAttentionModule,
 )
 from hyper_parallel.components.modules.family import get_module_family
-from hyper_parallel.components.modules.common.rms_norm import NativeRMSNormModule, NativeOffsetRMSNormModule
+from hyper_parallel.models._transformers.model_builder import validate_model_init_dtype
+from hyper_parallel.models.deepseek_v41.vision import DeepseekV41VisionRMSNorm
 from hyper_parallel.models.module_build import prepare_model_components
 from hyper_parallel.models.replacement import ModuleReplacementSpec
+from tests.common.mark_utils import arg_mark
 
 
 class DirectSource(torch.nn.RMSNorm):
@@ -76,24 +79,34 @@ class TestRMSNormFamily(unittest.TestCase):
                     self.assertEqual(norm.eps, config.rms_norm_eps)
                     self.assertEqual(get_family_build_info(norm).origin, "direct")
 
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
+              card_mark="onecard", essential_mark="essential")
     def test_model_owned_config(self):
-        """Both normalization contracts accept model-owned configuration attributes."""
+        """Feature: RMSNorm family integration.
+        Description: Both normalization contracts accept model-owned configuration attributes.
+        Expectation: Valid configurations build and invalid normalization settings fail.
+        """
         for factory in (RMSNorm, OffsetRMSNorm):
             with self.subTest(factory=factory.__name__):
                 member = factory(config=SimpleNamespace(hidden_size=8, eps=1e-6))
-                torch.testing.assert_close(member.weight, torch.ones(8) if factory is RMSNorm else torch.zeros(8))
+                torch.testing.assert_close(member.weight, torch.ones(8))
                 self.assertEqual(member.eps, 1e-6)
                 with self.assertRaises(ValueError):
                     factory(config=SimpleNamespace(hidden_size=0, eps=1e-6))
                 with self.assertRaises(ValueError):
                     factory(config=SimpleNamespace(hidden_size=8, eps=float("nan")))
 
-    def test_direct_and_legacy(self):
-        """Tracked construction retains the original concrete type and layout."""
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
+              card_mark="onecard", essential_mark="essential")
+    def test_direct_construction(self):
+        """Feature: RMSNorm family integration.
+        Description: Tracked construction retains the original concrete type and layout.
+        Expectation: The public factory builds the configured concrete member.
+        """
         member = RMSNorm(config=RMSNormConfig(8, 1e-6))
         self.assertIsInstance(member, RMSNormModule)
         self.assertEqual(get_family_build_info(member).origin, "direct")
-        torch.testing.assert_close(member.weight, RMSNormModule(8).weight)
+        torch.testing.assert_close(member.weight, RMSNormModule(config=RMSNormConfig(8, 1e-6)).weight)
         self.assertEqual(member.eps, 1e-6)
 
     def test_source_identity(self):
@@ -119,8 +132,13 @@ class TestRMSNormFamily(unittest.TestCase):
         restored.load_state_dict(member.state_dict())
         torch.testing.assert_close(restored.weight, member.weight)
 
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
+              card_mark="onecard", essential_mark="essential")
     def test_production_replacement_and_idempotent_prepare(self):
-        """Actual model preparation installs tracked members without double conversion."""
+        """Feature: RMSNorm family integration.
+        Description: Actual model preparation installs tracked members without double conversion.
+        Expectation: Repeated model preparation preserves converted parameters.
+        """
         for factory, offset in ((RMSNorm, False), (OffsetRMSNorm, True)):
             with self.subTest(offset=offset):
                 source = (OffsetSource if offset else DirectSource)(8, eps=1e-6)
@@ -128,21 +146,28 @@ class TestRMSNormFamily(unittest.TestCase):
                 model = torch.nn.Sequential(source)
                 context = {"module_replacements": (ModuleReplacementSpec(("0",), factory),)}
                 model, _ = prepare_model_components(model, context)
-                torch.testing.assert_close(model[0].weight, original)
-                self.assertIs(model[0].weight, source.weight)
+                expected = original + 1 if offset else original
+                torch.testing.assert_close(model[0].weight, expected)
+                if not offset:
+                    self.assertIs(model[0].weight, source.weight)
                 self.assertEqual(get_family_build_info(model[0]).origin, "replacement")
                 parameter = model[0].weight
                 model, _ = prepare_model_components(model, context)
                 self.assertIs(model[0].weight, parameter)
-                torch.testing.assert_close(model[0].weight, original)
+                torch.testing.assert_close(model[0].weight, expected)
 
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
+              card_mark="onecard", essential_mark="essential")
     def test_offset_config_meta(self):
-        """Direct offset construction initializes offsets to zero on either backend."""
+        """Feature: RMSNorm family integration.
+        Description: Direct offset construction materializes the effective scale as ones.
+        Expectation: Materialized direct scales reset to ones.
+        """
         with torch.device("meta"):
             member = OffsetRMSNorm(config=RMSNormConfig(8))
         member.to_empty(device="cpu")
         member.reset_parameters()
-        torch.testing.assert_close(member.weight, torch.zeros(8))
+        torch.testing.assert_close(member.weight, torch.ones(8))
         self.assertEqual(get_family_build_info(member).origin, "direct")
 
     def test_invalid_configuration(self):
@@ -156,94 +181,122 @@ class TestRMSNormFamily(unittest.TestCase):
         with self.assertRaises(ValueError):
             RMSNorm(config=RMSNormConfig(8), module=torch.nn.RMSNorm(8))
 
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
+              card_mark="onecard", essential_mark="essential")
     def test_offset_loaded_state_and_roundtrip(self):
-        """Ordinary offset sources retain loaded values and parameter identity."""
-        source = torch.nn.RMSNorm(8, eps=1e-6)
+        """Feature: RMSNorm family integration.
+        Description: Loaded offsets convert once; checkpoint transforms support both directions.
+        Expectation: Offsets convert once and checkpoint transforms invert the conversion.
+        """
+        source = OffsetSource(8, eps=1e-6).eval()
         with torch.no_grad():
             source.weight.copy_(torch.linspace(-0.2, 0.3, 8))
         source.weight.requires_grad_(False)
-        source.eval()
-        member = NativeOffsetRMSNormModule(module=source)
-        self.assertIs(member.weight, source.weight)
-        torch.testing.assert_close(member.weight, source.weight)
+        original = torch.clone(source.weight).detach()
+        member = OffsetRMSNorm(module=source)
+        self.assertIsNot(member.weight, source.weight)
+        torch.testing.assert_close(member.weight, original + 1)
+        torch.testing.assert_close(source.weight, original)
         self.assertFalse(member.training)
         self.assertFalse(member.weight.requires_grad)
-        converted = AddScalar(1).convert({"weight": source.weight}, ["weight"], ["weight"])
-        exported = AddScalar(1).reverse_op.convert(converted, ["weight"], ["weight"])
-        torch.testing.assert_close(exported["weight"], source.weight)
-        restored = NativeOffsetRMSNormModule(module=source)
+        converter = member.make_transforms()[0].operations[0]
+        self.assertIsInstance(converter, AddScalar)
+        converted = converter.convert({"weight": original}, ["weight"], ["weight"])
+        torch.testing.assert_close(converted["weight"], member.weight)
+        exported = converter.reverse_op.convert(converted, ["weight"], ["weight"])
+        torch.testing.assert_close(exported["weight"], original)
+        restored = OffsetRMSNorm(config=RMSNormConfig(8))
         restored.load_state_dict(member.state_dict())
         torch.testing.assert_close(restored.weight, member.weight)
 
-    def test_native_and_npu_members_preserve_parameter_representation(self):
-        """Two concrete implementations share Parameters and checkpoints without importing OpSelect."""
-        pairs = ((RMSNorm, NativeRMSNormModule, RMSNormModule),
-                 (OffsetRMSNorm, NativeOffsetRMSNormModule, OffsetRMSNormModule))
-        for factory, native_type, npu_type in pairs:
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
+              card_mark="onecard", essential_mark="essential")
+    def test_families_only_register_fused_members(self):
+        """Feature: RMSNorm family integration.
+        Description: Both factories default to their sole fused member and reject native selection.
+        Expectation: Each family exposes one fused member and rejects native selection.
+        """
+        for factory, member_type in ((RMSNorm, RMSNormModule), (OffsetRMSNorm, OffsetRMSNormModule)):
             with self.subTest(factory=factory.__name__):
-                native = factory(config=RMSNormConfig(8))
-                fused = factory(module=native, use_fused_ops=True)
-                adopted = factory(module=fused, use_fused_ops=False)
-                self.assertIs(type(native), native_type)
-                self.assertIs(type(fused), npu_type)
-                self.assertIs(type(adopted), native_type)
-                self.assertIs(fused.weight, native.weight)
-                self.assertIs(adopted.weight, native.weight)
-                self.assertEqual(get_family_build_info(fused).resolved.variant, "npu")
-                self.assertEqual(get_family_build_info(adopted).resolved.variant, "local")
-                self.assertEqual(set(get_module_family(factory).variants), {"local", "npu"})
-                self.assertEqual(tuple(native.state_dict()), tuple(fused.state_dict()))
-                values = torch.randn(2, 8)
-                torch.testing.assert_close(native(values), adopted(values))
-                with self.assertRaisesRegex(ValueError, "NPU tensors"):
-                    fused(values)
-                for backend in ("auto", "torch_npu", "cann", "unknown"):
-                    with self.subTest(use_fused_ops=backend), self.assertRaises((TypeError, ValueError)):
-                        factory(config=RMSNormConfig(8), use_fused_ops=backend)
+                member = factory(config=RMSNormConfig(8))
+                self.assertIs(type(member), member_type)
+                self.assertEqual(get_family_build_info(member).resolved.variant, "base")
+                self.assertEqual(set(get_module_family(factory).variants), {"base"})
+                self.assertIs(type(factory(config=RMSNormConfig(8), use_fused_ops=True)), member_type)
+                with self.assertRaisesRegex(ValueError, "unsupported selector combination"):
+                    factory(config=RMSNormConfig(8), use_fused_ops=False)
 
-    def test_explicit_legacy_scale_conversion(self):
-        """Legacy direct-scale values are converted only with an explicit representation declaration."""
-        source = torch.nn.RMSNorm(8, eps=1e-6).eval()
-        source.weight.data.copy_(torch.linspace(0.8, 1.2, 8))
-        source.weight.requires_grad_(False)
-        member = OffsetRMSNorm(module=source, source_representation="scale")
-        torch.testing.assert_close(member.weight, source.weight - 1)
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
+              card_mark="onecard", essential_mark="essential")
+    def test_offset_source_meta(self):
+        """Feature: RMSNorm family integration.
+        Description: Meta source conversion retains freezing and supports random initialization.
+        Expectation: Meta conversion preserves freezing and supports scale initialization.
+        """
+        with torch.device("meta"):
+            source = OffsetSource(8, eps=1e-6).eval()
+            source.weight.requires_grad_(False)
+            member = OffsetRMSNorm(module=source)
+        self.assertTrue(member.weight.is_meta)
         self.assertFalse(member.training)
         self.assertFalse(member.weight.requires_grad)
-        conversion = member.make_transforms()[0].operations[0]
-        converted = conversion.convert({"weight": source.weight}, ["weight"], ["weight"])
-        torch.testing.assert_close(converted["weight"], member.weight)
-        exported = conversion.reverse_op.convert(converted, ["weight"], ["weight"])
-        torch.testing.assert_close(exported["weight"], source.weight)
-        values = torch.randn(3, 8)
-        torch.testing.assert_close(member(values), source(values))
-        target = OffsetRMSNorm(config=RMSNormConfig(8, 1e-6))
-        target.load_state_dict(member.state_dict())
-        torch.testing.assert_close(target(values), member(values))
-        self.assertEqual(target.make_transforms(), [])
-        with self.assertRaises(ValueError):
-            OffsetRMSNorm(module=target, source_representation="scale")
+        member.to_empty(device="cpu")
+        member.reset_parameters()
+        torch.testing.assert_close(member.weight, torch.ones(8))
 
-    def test_functional_cast_policies_and_all_gradients(self):
-        """An independent RMS formula checks both rounding contracts and input/scale gradients."""
-        for order in ("before_weight", "after_weight"):
-            for dtype in (torch.float32, torch.bfloat16):
-                for weight_dtype in (torch.float32, torch.bfloat16):
-                    with self.subTest(order=order, dtype=dtype, weight_dtype=weight_dtype):
-                        x = torch.randn(3, 8, dtype=dtype, requires_grad=True)
-                        scale = torch.randn(8, dtype=weight_dtype, requires_grad=True)
-                        weight = torch.nn.Parameter(scale.detach().clone())
-                        other = x.detach().clone().requires_grad_()
-                        normalized = other.float() / (other.float().square().sum(-1, keepdim=True) / 8 + 1e-6).sqrt()
-                        reference = (scale * normalized.to(dtype) if order == "before_weight"
-                                     else (normalized * scale.float()).to(dtype))
-                        member = NativeRMSNormModule(8, eps=1e-6, cast_order=order)
-                        member.weight = weight
-                        actual = member(x)
-                        tolerance = 3e-6 if dtype == weight_dtype == torch.float32 else 3e-2
-                        torch.testing.assert_close(actual, reference, atol=tolerance, rtol=tolerance)
-                        upstream = torch.randn_like(reference)
-                        actual.backward(upstream)
-                        reference.backward(upstream)
-                        torch.testing.assert_close(x.grad, other.grad, atol=tolerance, rtol=tolerance)
-                        torch.testing.assert_close(weight.grad, scale.grad, atol=tolerance, rtol=tolerance)
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
+              card_mark="onecard", essential_mark="essential")
+    def test_forward_delegation_and_module_update(self):
+        """Feature: RMSNorm family integration.
+        Description: A kernel stand-in checks forwarding, input/scale gradients and one optimizer step.
+        Expectation: Outputs, gradients and an optimizer update match the kernel stand-in.
+        """
+        def reference_kernel(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+            """Emulate the fused kernel's output contract on CPU."""
+            return torch.nn.functional.rms_norm(x.float(), weight.shape, weight.float(), eps).to(x.dtype)
+
+        for factory, source_type in ((RMSNorm, DirectSource), (OffsetRMSNorm, OffsetSource)):
+            with self.subTest(factory=factory.__name__):
+                source = source_type(8, eps=1e-6)
+                torch.nn.init.uniform_(source.weight, -0.2, 0.3)
+                member = factory(module=source)
+                values = torch.randn(3, 8, requires_grad=True)
+                other = values.detach().clone().requires_grad_()
+                source_weight = torch.clone(source.weight).detach().requires_grad_()
+                scale = source_weight + 1 if factory is OffsetRMSNorm else source_weight
+                expected = reference_kernel(other, scale, source.eps)
+                with patch("hyper_parallel.components.modules.common.rms_norm._rms_norm",
+                           side_effect=reference_kernel) as kernel:
+                    actual = member(values)
+                kernel.assert_called_once_with(values, member.weight, source.eps)
+                torch.testing.assert_close(actual, expected)
+                upstream = torch.randn_like(expected)
+                actual.backward(upstream)
+                expected.backward(upstream)
+                torch.testing.assert_close(values.grad, other.grad)
+                torch.testing.assert_close(member.weight.grad, source_weight.grad)
+                before = member.weight.detach().clone()
+                torch.optim.SGD(member.parameters(), lr=0.1).step()
+                torch.testing.assert_close(member.weight, before - 0.1 * source_weight.grad)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
+              card_mark="onecard", essential_mark="essential")
+    def test_vision_fp32_scale_conversion_and_meta(self):
+        """Feature: RMSNorm family integration.
+        Description: Vision retains its FP32 scale and gradient when using the fused member.
+        Expectation: Vision scale parameters and gradients remain FP32 during conversion.
+        """
+        member = DeepseekV41VisionRMSNorm(8)
+        torch.nn.init.uniform_(member.weight, 0.1, 1.9)
+        member.weight.grad = torch.rand_like(member.weight)
+        weight, gradient = member.weight.detach().clone(), member.weight.grad.clone()
+        member.bfloat16()
+        torch.testing.assert_close(member.weight, weight, rtol=0, atol=0)
+        torch.testing.assert_close(member.weight.grad, gradient, rtol=0, atol=0)
+        validate_model_init_dtype(member, "bfloat16")
+        with torch.device("meta"):
+            meta = DeepseekV41VisionRMSNorm(8)
+        meta.to_empty(device="cpu")
+        meta.reset_parameters()
+        self.assertEqual(meta.weight.dtype, torch.float32)
+        self.assertFalse(meta.weight.is_meta)

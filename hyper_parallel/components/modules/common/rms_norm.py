@@ -21,22 +21,22 @@ from math import isfinite
 from typing import Any
 
 import torch
-from torch._subclasses.fake_tensor import is_fake
-from hyper_parallel.components.checkpoint.weight_conversion import WeightConverter
 
 from hyper_parallel.components.checkpoint.conversion_ops import AddScalar
-from hyper_parallel.models.replacement import module_replacement
-from hyper_parallel.components.modules.family import SelectorSpec, VariantRule
+from hyper_parallel.components.checkpoint.weight_conversion import WeightConverter
+from hyper_parallel.components.modules.family import SelectorSpec
 from hyper_parallel.components.modules.module_family import ModuleFamily, build_family, register_module_family
+from hyper_parallel.models.replacement import module_replacement
 
 
 def _validate_rms_settings(hidden_size: int, eps: float) -> None:
-    """Validate normalization semantics without requiring a concrete config class."""
+    """Validate normalization dimensions and epsilon at construction."""
     if isinstance(hidden_size, bool) or not isinstance(hidden_size, int) or hidden_size <= 0:
-        raise ValueError("RMSNormModule hidden_size must be a positive integer")
+        raise ValueError("RMSNorm hidden_size must be a positive integer")
     if isinstance(eps, bool) or not isinstance(eps, (int, float)):
-        raise TypeError("RMSNormModule eps must be a real scalar")
+        raise TypeError("RMSNorm eps must be a real scalar")
     if not isfinite(eps) or eps <= 0:
+<<<<<<< HEAD
         raise ValueError("RMSNormModule eps must be finite and positive")
 
 
@@ -102,111 +102,107 @@ class _RMSNormPolicy(torch.nn.Module):
 
 class RMSNormModule(_RMSNormPolicy):
     """NPU-fused direct-scale RMSNorm with source-compatible precision and state."""
+=======
+        raise ValueError("RMSNorm eps must be finite and positive")
+
+
+def _rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """Load the optional NPU functional only when executing normalization."""
+    # CPU/meta family construction must not require the optional NPU extension.
+    from hyper_parallel.components.functional.rms_norm import rms_norm  # pylint: disable=C0415
+
+    return rms_norm(x, weight, eps)
+
+
+class RMSNormModule(torch.nn.Module):
+    """NPU-accelerated replacement for direct-scale RMSNorm."""
+>>>>>>> e50a3210 (rms_norm module refactoring)
 
     def __init__(
         self,
-        hidden_size: int | None = None,
-        eps: float = 1e-5,
         *,
         module: torch.nn.Module | None = None,
         module_fqn: str = "",
         context: Mapping[str, Any] | None = None,
         config: Any = None,
-        cast_order: str | None = None,
-        fp32_weight: bool | None = None,
     ) -> None:
-        """Build a direct-scale RMSNormModule or replace an existing module.
+        """Build a direct-scale RMSNorm or replace an existing module.
 
         Args:
-            hidden_size: Size of the normalized dimension for direct construction.
-            eps: Epsilon added to the variance.
             module: Optional source module whose parameter layout is preserved.
             module_fqn: Fully qualified source-module name supplied by replacement.
             context: Replacement context supplied by Trainer.
-            config: Complete direct construction configuration, exclusive with source arguments.
-            cast_order: Rounding boundary relative to scale multiplication.
-            fp32_weight: Keep the scale FP32 during model dtype conversion.
+            config: Model-owned configuration with hidden_size and eps.
 
         Raises:
-            TypeError: If the source module does not expose a supported RMSNormModule contract.
-            ValueError: If neither a source module nor a positive hidden size is supplied.
+            TypeError: If the source module does not expose a supported RMSNorm contract.
+            ValueError: If exactly one of config or module is not supplied.
         """
         super().__init__()
         del module_fqn, context
-        self._set_policy(config if config is not None else module, cast_order, fp32_weight)
-        if config is not None:
-            if module is not None or hidden_size is not None:
-                raise ValueError("config cannot be combined with module or hidden_size")
-            _validate_rms_settings(config.hidden_size, config.eps)
-            hidden_size, eps = config.hidden_size, config.eps
+        if (config is None) == (module is None):
+            raise ValueError("provide exactly one of config or module")
         if module is not None:
-            if _hf_scale_kind(module) == "offset" or isinstance(module, OffsetRMSNormModule):
-                raise ValueError("unit-offset source requires OffsetRMSNorm, not direct-scale RMSNorm")
             if not isinstance(getattr(module, "weight", None), torch.nn.Parameter):
-                raise TypeError("RMSNormModule source module must expose an nn.Parameter weight")
+                raise TypeError("RMSNorm source module must expose an nn.Parameter weight")
             source_eps = getattr(module, "eps", None)
             if source_eps is None:
                 source_eps = getattr(module, "variance_epsilon", None)
             if source_eps is None:
                 raise TypeError(
-                    "RMSNormModule source module must expose eps or variance_epsilon"
+                    "RMSNorm source module must expose eps or variance_epsilon"
                 )
             self.eps = float(source_eps)
             if module.weight.ndim != 1:
-                raise ValueError("RMSNormModule source weight must be one-dimensional")
+                raise ValueError("RMSNorm source weight must be one-dimensional")
             _validate_rms_settings(module.weight.numel(), self.eps)
-            if self.fp32_weight and module.weight.dtype != torch.float32:
-                raise ValueError("fp32_weight source must already own an FP32 scale")
             self.weight = module.weight
             self.train(module.training)
             return
-        _validate_rms_settings(hidden_size, eps)
-        self.eps = eps
-        self.weight = torch.nn.Parameter(torch.ones(hidden_size, dtype=torch.float32 if self.fp32_weight else None))
-
-    def _normalize(self, x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-        return _npu_rms_norm(x, scale, self.eps, self.rms_norm_cast_order)
+        _validate_rms_settings(config.hidden_size, config.eps)
+        self.eps = config.eps
+        self.weight = torch.nn.Parameter(torch.ones(config.hidden_size))
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Apply the concrete member with the declared precision contract."""
-        return self._normalize(hidden_states, self.weight)
+        """Apply NPU-accelerated RMS normalization.
+
+        Args:
+            hidden_states: Input activations normalized over their final dimension.
+
+        Returns:
+            Normalized activations scaled by the module weight.
+        """
+        return _rms_norm(hidden_states, self.weight, self.eps)
 
     def reset_parameters(self) -> None:
         """Restore the direct scale after meta materialization."""
         torch.nn.init.ones_(self.weight)
 
-    def make_transforms(self) -> list:
-        """Declare that this member keeps parameter names and layouts unchanged.
-
-        Returns:
-            An empty converter list, matching members whose initialization is
-            fully owned by ``reset_parameters``.
-        """
+    def make_transforms(self) -> list[WeightConverter]:
+        """Keep the direct-scale checkpoint representation unchanged."""
         return []
 
 
-class OffsetRMSNormModule(_RMSNormPolicy):
-    """NPU-fused unit-offset RMSNorm preserving offset checkpoint state."""
+class OffsetRMSNormModule(torch.nn.Module):
+    """High-performance replacement for RMSNorm using ``1 + weight``."""
 
-    def __init__(self, *, config: Any = None, module: torch.nn.Module | None = None,
-                 module_fqn: str = "", context: Any = None,
-                 cast_order: str | None = None, fp32_weight: bool | None = None,
-                 source_representation: str = "offset") -> None:
-        """Retain offset Parameters; checkpoints use the source's offset representation."""
+    def __init__(
+        self,
+        *,
+        module: torch.nn.Module | None = None,
+        module_fqn: str = "",
+        context: Mapping[str, Any] | None = None,
+        config: Any = None,
+    ) -> None:
+        """Build a direct-scale RMSNorm from a unit-offset source module."""
         super().__init__()
         del module_fqn, context
         if (config is None) == (module is None):
             raise ValueError("provide exactly one of config or module")
-        self._set_policy(config if config is not None else module, cast_order, fp32_weight)
-        if source_representation not in ("offset", "scale"):
-            raise ValueError("source_representation must be offset or scale")
-        if config is not None and source_representation != "offset":
-            raise ValueError("direct construction stores offsets; scale conversion requires a source")
-        self.source_representation = source_representation
-        if _hf_scale_kind(module) == "direct" and source_representation != "scale":
-            raise ValueError("direct-scale HF source requires RMSNorm, not OffsetRMSNorm")
         if config is not None:
+            _validate_rms_settings(config.hidden_size, config.eps)
             self.eps = config.eps
+<<<<<<< HEAD
             _validate_rms_settings(config.hidden_size, self.eps)
             self.weight = torch.nn.Parameter(torch.zeros(
                 config.hidden_size, dtype=torch.float32 if self.fp32_weight else None))
@@ -227,90 +223,75 @@ class OffsetRMSNormModule(_RMSNormPolicy):
                 raise ValueError("offset source must not be declared as a direct scale")
             weight = torch.nn.Parameter(weight.detach() - 1.0, requires_grad=weight.requires_grad)
         self.weight = weight
+=======
+            self.weight = torch.nn.Parameter(torch.ones(config.hidden_size))
+            return
+        if not isinstance(getattr(module, "weight", None), torch.nn.Parameter) or not hasattr(module, "eps"):
+            raise TypeError(
+                "OffsetRMSNorm source module must expose weight and eps"
+            )
+        self.eps = module.eps
+        if module.weight.ndim != 1:
+            raise ValueError("OffsetRMSNorm source weight must be one-dimensional")
+        _validate_rms_settings(module.weight.numel(), self.eps)
+        if isinstance(module, OffsetRMSNormModule):
+            self.weight = module.weight
+            self.train(module.training)
+            return
+        weight = (
+            torch.empty_like(module.weight)
+            if module.weight.is_meta
+            else module.weight.detach() + 1.0
+        )
+        self.weight = torch.nn.Parameter(
+            weight,
+            requires_grad=module.weight.requires_grad,
+        )
+>>>>>>> e50a3210 (rms_norm module refactoring)
         self.train(module.training)
 
     def reset_parameters(self) -> None:
-        """Initialize the stored offset, not the effective scale."""
-        torch.nn.init.zeros_(self.weight)
+        """Initialize the direct scale used by randomly initialized models."""
+        torch.nn.init.ones_(self.weight)
 
     def make_transforms(self) -> list[WeightConverter]:
-        """Describe only an explicitly requested legacy direct-scale conversion."""
-        if self.source_representation == "scale":
-            return [WeightConverter(source_patterns=["weight"], target_patterns="weight",
-                                    operations=[AddScalar(-1.0)])]
-        return []
-
-    def _normalize(self, x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-        return _npu_rms_norm(x, scale, self.eps, self.rms_norm_cast_order)
+        """Convert the unit-offset weight to the NPU operator's direct scale."""
+        return [
+            WeightConverter(
+                source_patterns=["weight"],
+                target_patterns="weight",
+                operations=[AddScalar(1.0)],
+            )
+        ]
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Add the offset in FP32 before applying the declared rounding order."""
-        return self._normalize(x, 1.0 + self.weight.float())
+        """Apply unit-offset RMSNorm with the NPU operator.
 
+        Args:
+            x: Input activations normalized over their final dimension.
 
-def _npu_rms_norm(x: torch.Tensor, scale: torch.Tensor, eps: float, cast_order: str) -> torch.Tensor:
-    """Execute fused NPU normalization with the declared source rounding boundary."""
-    # Census traces installed fused modules with CPU FakeTensors and operator stand-ins.
-    if x.device.type != "npu" and not is_fake(x):
-        raise ValueError("NPU RMSNorm requires NPU tensors; select use_fused_ops=False for Torch execution")
-    # Native members must not load the optional NPU package.
-    from hyper_parallel.components.functional.rms_norm import rms_norm  # pylint: disable=import-outside-toplevel
-
-    if cast_order == "before_weight":
-        # The NPU kernel accumulates internally; retain the input dtype for saved activations.
-        normalized = rms_norm(x, torch.ones_like(scale, dtype=x.dtype), eps)
-        return scale * normalized
-    return rms_norm(x.float(), scale.float(), eps).to(x.dtype)
-
-
-def _native_rms_norm(x: torch.Tensor, scale: torch.Tensor, eps: float, cast_order: str) -> torch.Tensor:
-    """Preserve FP32 accumulation and the source rounding boundary using Torch operations."""
-    values = x.float()
-    normalized = values * torch.rsqrt(values.square().mean(dim=-1, keepdim=True) + eps)
-    if cast_order == "before_weight":
-        return scale * normalized.to(x.dtype)
-    return (normalized * scale.float()).to(x.dtype)
-
-
-class NativeRMSNormModule(RMSNormModule):
-    """Ordinary Torch direct-scale member sharing the fused member's parameter contract."""
-
-    def _normalize(self, x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-        return _native_rms_norm(x, scale, self.eps, self.rms_norm_cast_order)
-
-
-class NativeOffsetRMSNormModule(OffsetRMSNormModule):
-    """Ordinary Torch unit-offset member retaining offset parameters without conversion."""
-
-    def _normalize(self, x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-        return _native_rms_norm(x, scale, self.eps, self.rms_norm_cast_order)
+        Returns:
+            Normalized activations scaled by the converted direct scale.
+        """
+        return _rms_norm(x, self.weight, self.eps)
 
 
 @module_replacement
 def RMSNorm(  # pylint: disable=invalid-name
     *, config: Any = None, module: torch.nn.Module | None = None,
     module_fqn: str = "", context: Mapping[str, Any] | None = None, mesh: Any = None,
-    cast_order: str | None = None, fp32_weight: bool | None = None, use_fused_ops: bool = False,
+    use_fused_ops: bool = True,
 ) -> torch.nn.Module:
-    """Build a tracked RMSNormModule family member from config or a direct-scale source.
-
-    ``use_fused_ops=False`` selects the ordinary Torch member by default;
-    ``use_fused_ops=True`` explicitly selects the NPU-fused member without fallback.
-    Existing RMSNormModule class construction remains available for type compatibility.
-    Offset source conversion continues through OffsetRMSNormModule.
-    """
+    """Build the fused direct-scale RMSNorm family from config or a source module."""
     return build_family(RMSNorm, config=config, module=module, module_fqn=module_fqn,
-                        context=context, mesh=mesh, cast_order=cast_order, fp32_weight=fp32_weight,
-                        use_fused_ops=use_fused_ops)
+                        context=context, mesh=mesh, use_fused_ops=use_fused_ops)
 
 
 register_module_family(ModuleFamily(
     name="rms_norm", baseline=RMSNorm,
-    variants={"local": "hyper_parallel.components.modules.common.rms_norm.NativeRMSNormModule",
-              "npu": "hyper_parallel.components.modules.common.rms_norm.RMSNormModule"},
-    selector_specs={"use_fused_ops": SelectorSpec(bool, False)},
-    variant_rules=(VariantRule({"use_fused_ops": True, "parallel": False}, "npu"),),
-    default_variant="local",
+    variants={"base": "hyper_parallel.components.modules.common.rms_norm.RMSNormModule"},
+    selector_specs={"use_fused_ops": SelectorSpec(bool, True)},
+    default_variant="base",
 ))
 
 
@@ -318,20 +299,16 @@ register_module_family(ModuleFamily(
 def OffsetRMSNorm(  # pylint: disable=invalid-name
     *, config: Any = None, module: torch.nn.Module | None = None,
     module_fqn: str = "", context: Mapping[str, Any] | None = None, mesh: Any = None,
-    cast_order: str | None = None, fp32_weight: bool | None = None,
-    source_representation: str = "offset", use_fused_ops: bool = False,
+    use_fused_ops: bool = True,
 ) -> torch.nn.Module:
-    """Select native/NPU execution while preserving the offset checkpoint representation."""
+    """Build the fused RMSNorm family, converting source offsets to direct scales."""
     return build_family(OffsetRMSNorm, config=config, module=module, module_fqn=module_fqn,
-                        context=context, mesh=mesh, cast_order=cast_order, fp32_weight=fp32_weight,
-                        source_representation=source_representation, use_fused_ops=use_fused_ops)
+                        context=context, mesh=mesh, use_fused_ops=use_fused_ops)
 
 
 register_module_family(ModuleFamily(
     name="offset_rms_norm", baseline=OffsetRMSNorm,
-    variants={"local": "hyper_parallel.components.modules.common.rms_norm.NativeOffsetRMSNormModule",
-              "npu": "hyper_parallel.components.modules.common.rms_norm.OffsetRMSNormModule"},
-    selector_specs={"use_fused_ops": SelectorSpec(bool, False)},
-    variant_rules=(VariantRule({"use_fused_ops": True, "parallel": False}, "npu"),),
-    default_variant="local",
+    variants={"base": "hyper_parallel.components.modules.common.rms_norm.OffsetRMSNormModule"},
+    selector_specs={"use_fused_ops": SelectorSpec(bool, True)},
+    default_variant="base",
 ))

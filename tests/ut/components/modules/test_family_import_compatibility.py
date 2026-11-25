@@ -32,7 +32,7 @@ class TestFamilyImportCompatibility(unittest.TestCase):
     def test_default_member_names_are_local(self) -> None:
         """Feature: Module family member names.
         Description: Inspect migrated canonical registrations.
-        Expectation: Every family retains a local default member.
+        Expectation: Every family declares an available concrete default member.
         """
         entries = (
             ("common.rms_norm", ("RMSNorm", "OffsetRMSNorm")),
@@ -52,8 +52,9 @@ class TestFamilyImportCompatibility(unittest.TestCase):
             for name in factories:
                 with self.subTest(family=name):
                     family = get_module_family(getattr(module, name))
-                    self.assertEqual(family.default_variant, "local")
-                    self.assertIn("local", family.variants)
+                    expected = "base" if module_name == "common.rms_norm" else "local"
+                    self.assertEqual(family.default_variant, expected)
+                    self.assertIn(expected, family.variants)
 
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
