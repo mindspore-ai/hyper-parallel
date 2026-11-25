@@ -28,6 +28,9 @@ Test IDs:
   LB-D02: Compare with/without all_reduce — unsynced diverge, synced match
   LB-D03: Pure EP (no dp_group) — independent update, no error
 """
+from collections.abc import Iterator
+
+import pytest
 import torch
 import torch.distributed as dist
 from torch import nn
@@ -35,6 +38,16 @@ from torch import nn
 from hyper_parallel.components.modules.moe.moe_utils import sync_and_update_expert_bias
 from hyper_parallel.core.fully_shard.hsdp_utils import GroupInfo
 from tests.torch.utils import init_dist_gloo
+
+
+@pytest.fixture(autouse=True)
+def gloo_process_group() -> Iterator[None]:
+    """Release the Gloo group before the torchrun worker exits."""
+    init_dist_gloo()
+    try:
+        yield
+    finally:
+        dist.destroy_process_group()
 
 
 def _make_dp_group() -> GroupInfo:
@@ -77,7 +90,6 @@ def test_lbd01_dp_sync_expert_bias_identical():
     Each rank starts with different token counts. After all_reduce, all ranks
     see the global sum and produce the same bias update.
     """
-    init_dist_gloo()
     dp_group = _make_dp_group()
     router = _RouterWithLoad(dist.get_rank())
 
@@ -125,7 +137,6 @@ def test_lbd02_sync_vs_nosync():
       - router_nosync: update without dp_group → rank-local bias
       - router_sync: update with dp_group → global bias (identical)
     """
-    init_dist_gloo()
     dp_group = _make_dp_group()
 
     rank = dist.get_rank()
@@ -175,8 +186,6 @@ def test_lbd03_pure_ep_no_dp_group():
     All ranks receive the same routing data in this case, so updating the
     bias from local counts gives the same result without a synchronization group.
     """
-    init_dist_gloo()
-
     router = _RouterWithLoad(0)
 
     # Update without any group
