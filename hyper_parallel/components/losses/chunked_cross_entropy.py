@@ -278,6 +278,31 @@ class ChunkedCausalLMLoss(nn.Module):
         mesh = getattr(distributed_setup, "mesh_context", None)
         return int(getattr(mesh, name, 1))
 
+    def _validate_distributed_contract(self, model: nn.Module, distributed_setup: Any) -> Any:
+        """Validate Trainer topology and return the optional pipeline partition."""
+        from hyper_parallel.data.constants import IGNORE_INDEX  # pylint: disable=import-outside-toplevel
+
+        if self.ignore_index != IGNORE_INDEX:
+            raise ValueError(
+                "ChunkedCausalLMLoss Trainer integration requires "
+                f"ignore_index={IGNORE_INDEX}, got {self.ignore_index}"
+            )
+        if not self.labels_are_shifted and self._parallel_size(distributed_setup, "cp_size") > 1:
+            raise NotImplementedError(
+                "Raw-label chunked loss requires CP1; shift global labels before CP partitioning instead"
+            )
+        tp_size = self._parallel_size(distributed_setup, "tp_size")
+        pp_size = self._parallel_size(distributed_setup, "pp_size")
+        loss_parallel = bool(getattr(getattr(distributed_setup, "mesh_context", None), "loss_parallel", False))
+        partition = getattr(model, "_hp_pipeline_partition", None)
+        if tp_size != 1 or (pp_size != 1 and partition is None) or loss_parallel:
+            raise NotImplementedError(
+                "ChunkedCausalLMLoss requires tp_size=1, pp_size=1 or a model-owned pipeline partition, "
+                f"and loss_parallel=false; got tp_size={tp_size}, "
+                f"pp_size={pp_size}, loss_parallel={loss_parallel}"
+            )
+        return partition
+
     def bind_model(self, model: nn.Module, distributed_setup: Any = None) -> None:
         """Bind the registered model-family Chunk Loss forward adapter.
 
@@ -290,33 +315,10 @@ class ChunkedCausalLMLoss(nn.Module):
                 active.
             ValueError: If the model family has no Chunk Loss adapter.
         """
-        # Trainer-side token aggregation currently follows the data contract's
-        # canonical ignore value. The model-integrated objective must use the
-        # same value or DP/CP weighting would count a different token set.
-        from hyper_parallel.data.constants import IGNORE_INDEX  # pylint: disable=import-outside-toplevel
-
-        if self.ignore_index != IGNORE_INDEX:
-            raise ValueError(
-                "ChunkedCausalLMLoss Trainer integration requires "
-                f"ignore_index={IGNORE_INDEX}, got {self.ignore_index}"
-            )
-
-        if not self.labels_are_shifted and self._parallel_size(distributed_setup, "cp_size") > 1:
-            raise NotImplementedError(
-                "Raw-label chunked loss requires CP1; shift global labels before CP partitioning instead"
-            )
-        tp_size = self._parallel_size(distributed_setup, "tp_size")
-        pp_size = self._parallel_size(distributed_setup, "pp_size")
-        loss_parallel = bool(
-            getattr(getattr(distributed_setup, "mesh_context", None), "loss_parallel", False)
-        )
-        if tp_size != 1 or pp_size != 1 or loss_parallel:
-            raise NotImplementedError(
-                "ChunkedCausalLMLoss currently requires tp_size=1, pp_size=1, "
-                f"and loss_parallel=false; got tp_size={tp_size}, "
-                f"pp_size={pp_size}, loss_parallel={loss_parallel}"
-            )
-
+        # Token aggregation and the model objective must count the same labels.
+        partition = self._validate_distributed_contract(model, distributed_setup)
+        if partition is not None and not partition.is_last:
+            return
         if getattr(model, "supports_chunked_loss", False):
             head = getattr(model, "lm_head", None)
             if not getattr(head, "supports_chunked_cross_entropy", False):
