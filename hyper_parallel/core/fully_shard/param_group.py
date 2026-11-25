@@ -635,7 +635,13 @@ class HSDPParamGroup:
             elif hsdp_param.unsharded_param.grad is not None:
                 unsharded_grad = hsdp_param.unsharded_grad_data
             else:
-                continue
+                # Params with no grad carry an exactly-zero true gradient
+                # (sparse-MoE experts unused on this rank); reduce exact
+                # zeros so bucket shapes stay rank-invariant.
+                param = hsdp_param.unsharded_param
+                unsharded_grad = torch.zeros(
+                    param.shape, dtype=param.dtype, device=param.device
+                )
             shard_group = (
                 hsdp_param.mesh_info.shard_process_group
                 if isinstance(hsdp_param.mesh_info, FSDPMeshInfo)

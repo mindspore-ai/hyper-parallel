@@ -365,10 +365,6 @@ class HSDPStateV2:
                 not hasattr(hsdp_param, "_unsharded_param")
                 or not hsdp_param.unsharded_param_buffers
                 or not hsdp_param.sharded_param.requires_grad
-                or (
-                    hsdp_param.unsharded_param.grad is None
-                    and hsdp_param.unsharded_accumulated_grad_data is None
-                )
             )
             if skip_param:
                 continue
@@ -539,7 +535,11 @@ class HSDPStateV2:
             hsdp_param.reduce_partial_output = None
             hsdp_param.unsharded_accumulated_grad = None
             hsdp_param._grad = None
-            if hsdp_param.unsharded_param_buffers:
+            # ``_unsharded_param`` only exists once the module has run forward;
+            # a never-executed module has no grad to clear.
+            if hsdp_param.unsharded_param_buffers and hasattr(
+                hsdp_param, "_unsharded_param"
+            ):
                 hsdp_param.unsharded_param.grad = None
 
     def set_requires_grad_sync(self, requires_grad_sync: bool) -> None:
