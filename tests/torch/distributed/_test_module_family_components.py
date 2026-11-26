@@ -28,7 +28,7 @@ from hyper_multicore.modules.mega_mhc.module import MegaMhc as NativeMegaMhc
 from hyper_multicore.modules.mega_gate import MegaGate as SourceMegaGate
 
 from examples.torch.module_family.config import (
-    MegaMhcConfig, RMSNormConfig, SwiGLUMLPConfig, GateConfig, MegaGateConfig,
+    MegaMhcConfig, SwiGLUMLPConfig, GateConfig, MegaGateConfig,
 )
 from hyper_parallel.components.modules import MegaMhc, RMSNorm, SwiGLUMLP, OffsetRMSNorm, SharedExpert
 from hyper_parallel.components.modules.moe.router import Gate
@@ -40,7 +40,7 @@ def test_local_families_npu() -> None:
     torch.npu.set_device(int(os.environ.get("LOCAL_RANK", "0")))
     device = torch.device("npu", torch.npu.current_device())
     for dtype in (torch.float32, torch.bfloat16):
-        norm = RMSNorm(config=RMSNormConfig(128)).to(device=device, dtype=dtype)
+        norm = RMSNorm(hidden_size=128, eps=1e-5).to(device=device, dtype=dtype)
         x = torch.randn(4, 128, device=device, dtype=dtype, requires_grad=True)
         reference = x.detach().clone().requires_grad_()
         expected = (reference.float() / (reference.float().square().mean(-1, keepdim=True) + 1e-5).sqrt()).to(dtype)

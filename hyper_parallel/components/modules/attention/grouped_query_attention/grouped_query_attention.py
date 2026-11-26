@@ -18,7 +18,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from types import SimpleNamespace
 from typing import Any
 
 import torch
@@ -296,11 +295,11 @@ class GroupedQueryAttentionModule(nn.Module):
         # Norm presence is an algorithm choice, not something inferred from model_type
         # or rms_norm_eps. Native gamma is direct scale; source Norms keep their own convention.
         self.q_norm = (
-            RMSNorm(config=SimpleNamespace(hidden_size=self.qk_head_dim, rms_norm_eps=eps)).to(dtype=dtype)
+            RMSNorm(hidden_size=self.qk_head_dim, eps=eps).to(dtype=dtype)
             if qk_norm else None
         )
         self.k_norm = (
-            RMSNorm(config=SimpleNamespace(hidden_size=self.qk_head_dim, rms_norm_eps=eps)).to(dtype=dtype)
+            RMSNorm(hidden_size=self.qk_head_dim, eps=eps).to(dtype=dtype)
             if qk_norm else None
         )
 

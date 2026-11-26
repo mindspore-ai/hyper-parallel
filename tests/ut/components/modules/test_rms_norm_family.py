@@ -14,13 +14,13 @@
 # ============================================================================
 """RMSNormModule family construction and state tests without NPU execution."""
 
+import inspect
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
-from examples.torch.module_family.config import RMSNormConfig
 from hyper_parallel.components.modules import (
     OffsetRMSNormModule, RMSNormModule, RMSNorm, get_family_build_info,
     OffsetRMSNorm,
@@ -60,7 +60,7 @@ class TestRMSNormFamily(unittest.TestCase):
     """Validate production constructors and provenance."""
 
     def test_attention_config_uses_fused_family_norms(self):
-        """Master attention constructors retain fused norms through the config-based family API."""
+        """Master attention constructors pass explicit dimensions to the fused norm family."""
         config = SimpleNamespace(
             hidden_size=16, num_attention_heads=2, num_key_value_heads=1, qk_norm=True,
             q_lora_rank=8, kv_lora_rank=4, qk_nope_head_dim=4, qk_rope_head_dim=4,
@@ -81,20 +81,22 @@ class TestRMSNormFamily(unittest.TestCase):
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
               card_mark="onecard", essential_mark="essential")
-    def test_model_owned_config(self):
+    def test_explicit_settings(self):
         """Feature: RMSNorm family integration.
-        Description: Both normalization contracts accept model-owned configuration attributes.
-        Expectation: Valid configurations build and invalid normalization settings fail.
+        Description: Both normalization contracts accept explicit dimensions and epsilon.
+        Expectation: Valid settings build and invalid normalization settings fail.
         """
         for factory in (RMSNorm, OffsetRMSNorm):
             with self.subTest(factory=factory.__name__):
-                member = factory(config=SimpleNamespace(hidden_size=8, rms_norm_eps=1e-6, eps=1e-3))
+                member = factory(hidden_size=8, eps=1e-6)
                 torch.testing.assert_close(member.weight, torch.ones(8))
                 self.assertEqual(member.eps, 1e-6)
+                self.assertEqual(member.hidden_size, 8)
                 with self.assertRaises(ValueError):
-                    factory(config=SimpleNamespace(hidden_size=0, rms_norm_eps=1e-6))
+                    factory(hidden_size=0, eps=1e-6)
                 with self.assertRaises(ValueError):
-                    factory(config=SimpleNamespace(hidden_size=8, rms_norm_eps=float("nan")))
+                    factory(hidden_size=8, eps=float("nan"))
+                self.assertNotIn("config", inspect.signature(factory).parameters)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
               card_mark="onecard", essential_mark="essential")
@@ -103,10 +105,10 @@ class TestRMSNormFamily(unittest.TestCase):
         Description: Tracked construction retains the original concrete type and layout.
         Expectation: The public factory builds the configured concrete member.
         """
-        member = RMSNorm(config=RMSNormConfig(8, 1e-6))
+        member = RMSNorm(hidden_size=8, eps=1e-6)
         self.assertIsInstance(member, RMSNormModule)
         self.assertEqual(get_family_build_info(member).origin, "direct")
-        torch.testing.assert_close(member.weight, RMSNormModule(config=RMSNormConfig(8, 1e-6)).weight)
+        torch.testing.assert_close(member.weight, RMSNormModule(hidden_size=8, eps=1e-6).weight)
         self.assertEqual(member.eps, 1e-6)
 
     def test_source_identity(self):
@@ -123,12 +125,12 @@ class TestRMSNormFamily(unittest.TestCase):
     def test_meta_and_checkpoint(self):
         """Materialization reset and state restoration preserve direct scale."""
         with torch.device("meta"):
-            member = RMSNorm(config=RMSNormConfig(8))
+            member = RMSNorm(hidden_size=8, eps=1e-5)
         self.assertTrue(member.weight.is_meta)
         member.to_empty(device="cpu")
         member.reset_parameters()
         torch.testing.assert_close(member.weight, torch.ones(8))
-        restored = RMSNorm(config=RMSNormConfig(8))
+        restored = RMSNorm(hidden_size=8, eps=1e-5)
         restored.load_state_dict(member.state_dict())
         torch.testing.assert_close(restored.weight, member.weight)
 
@@ -158,28 +160,51 @@ class TestRMSNormFamily(unittest.TestCase):
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
               card_mark="onecard", essential_mark="essential")
-    def test_offset_config_meta(self):
+    def test_offset_direct_meta(self):
         """Feature: RMSNorm family integration.
         Description: Direct offset construction materializes the effective scale as ones.
         Expectation: Materialized direct scales reset to ones.
         """
         with torch.device("meta"):
-            member = OffsetRMSNorm(config=RMSNormConfig(8))
+            member = OffsetRMSNorm(hidden_size=8, eps=1e-5)
         member.to_empty(device="cpu")
         member.reset_parameters()
         torch.testing.assert_close(member.weight, torch.ones(8))
         self.assertEqual(get_family_build_info(member).origin, "direct")
 
     def test_invalid_configuration(self):
-        """Invalid sizes, epsilons and conflicting sources fail early."""
+        """Invalid sizes and epsilons fail early."""
         for size in (0, -1, True, 1.5):
             with self.subTest(size=size), self.assertRaises(ValueError):
-                RMSNormConfig(size)
+                RMSNorm(hidden_size=size)
         for eps in (0, -1, float("nan"), float("inf")):
             with self.subTest(eps=eps), self.assertRaises(ValueError):
-                RMSNormConfig(8, eps)
+                RMSNorm(hidden_size=8, eps=eps)
         with self.assertRaises(ValueError):
-            RMSNorm(config=RMSNormConfig(8), module=torch.nn.RMSNorm(8))
+            RMSNorm()
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
+              card_mark="onecard", essential_mark="essential")
+    def test_source_overrides_explicit_settings(self):
+        """Feature: RMSNorm source settings.
+        Description: Source dimensions and epsilon override explicit construction defaults.
+        Expectation: Factories and concrete members expose the source settings and weight shape.
+        """
+        for factory in (RMSNorm, OffsetRMSNorm, RMSNormModule, OffsetRMSNormModule):
+            for explicit_width in (False, True):
+                with self.subTest(factory=factory.__name__, explicit_width=explicit_width):
+                    source = torch.nn.RMSNorm(8, eps=2e-5)
+                    if explicit_width:
+                        source.hidden_size = 8
+                    member = factory(hidden_size=16, eps=1e-3, module=source)
+                    self.assertEqual(member.hidden_size, 8)
+                    self.assertEqual(member.eps, 2e-5)
+                    self.assertEqual(member.weight.shape, (8,))
+        for factory in (RMSNorm, OffsetRMSNorm):
+            source = torch.nn.RMSNorm(8, eps=1e-6)
+            source.hidden_size = 16
+            with self.subTest(factory=factory.__name__), self.assertRaises(ValueError):
+                factory(module=source)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
               card_mark="onecard", essential_mark="essential")
@@ -205,7 +230,7 @@ class TestRMSNormFamily(unittest.TestCase):
         torch.testing.assert_close(converted["weight"], member.weight)
         exported = converter.reverse_op.convert(converted, ["weight"], ["weight"])
         torch.testing.assert_close(exported["weight"], original)
-        restored = OffsetRMSNorm(config=RMSNormConfig(8))
+        restored = OffsetRMSNorm(hidden_size=8, eps=1e-5)
         restored.load_state_dict(member.state_dict())
         torch.testing.assert_close(restored.weight, member.weight)
 
@@ -218,7 +243,7 @@ class TestRMSNormFamily(unittest.TestCase):
         """
         for factory, member_type in ((RMSNorm, RMSNormModule), (OffsetRMSNorm, OffsetRMSNormModule)):
             with self.subTest(factory=factory.__name__):
-                member = factory(config=RMSNormConfig(8))
+                member = factory(hidden_size=8, eps=1e-5)
                 self.assertIs(type(member), member_type)
                 self.assertEqual(get_family_build_info(member).resolved.variant, "base")
                 self.assertEqual(set(get_module_family(factory).variants), {"base"})

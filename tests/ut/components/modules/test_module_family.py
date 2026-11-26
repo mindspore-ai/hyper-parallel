@@ -54,6 +54,23 @@ def TunedLinear(
                         context=context, workspace_size=workspace_size)
 
 
+def ExplicitLinearFamily(
+    *, in_features: int = 4, out_features: int = 3, module: nn.Module | None = None,
+) -> nn.Module:
+    """Construct a family using public scalar arguments instead of a config object."""
+    return build_family(ExplicitLinearFamily, in_features=in_features, out_features=out_features, module=module)
+
+
+class ExplicitLinear(LocalLinear):
+    """Adapt the test linear member to an explicit-argument constructor."""
+
+    def __init__(
+        self, *, in_features: int = 4, out_features: int = 3, module: nn.Module | None = None,
+    ) -> None:
+        """Retain the existing linear mathematics and initialization contract."""
+        super().__init__(config=LinearConfig(in_features, out_features) if module is None else None, module=module)
+
+
 class TunedParallelLinear(ParallelLinear):
     """Accept an implementation-specific option without changing ordinary members."""
 
@@ -87,6 +104,32 @@ class TestModuleFamilyConstruction(unittest.TestCase):
         self.addCleanup(registry_patch.stop)
         self.addCleanup(torch.set_rng_state, torch.get_rng_state())
         register_linear_family()
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_explicit_argument_construction_preserves_lifecycle(self) -> None:
+        """Feature: Explicit family construction.
+        Description: Build and replay scalar-only requests while retaining source and reset contracts.
+        Expectation: Provenance, materialization reset and source parameter identity are preserved.
+        """
+        registry.register_module_family(registry.ModuleFamily(
+            name="explicit_linear", baseline=ExplicitLinearFamily,
+            variants={"local": f"{__name__}.ExplicitLinear"}, default_variant="local",
+        ))
+        direct = ExplicitLinearFamily(in_features=6, out_features=2)
+        info = get_family_build_info(direct)
+        self.assertEqual(info.origin, "direct")
+        self.assertIsNone(info.config_snapshot)
+        self.assertEqual(dict(info.request.kwargs), {"in_features": 6, "out_features": 2})
+        self.assertTrue(getattr(direct, "_hp_reset_after_materialization", False))
+        replay = build_family(info.request)
+        self.assertEqual(replay.weight.shape, (2, 6))
+        converted = ExplicitLinearFamily(in_features=99, out_features=99, module=direct)
+        self.assertIs(converted.weight, direct.weight)
+        self.assertEqual(get_family_build_info(converted).origin, "replacement")
+        with self.assertRaises(TypeError):
+            build_family(ExplicitLinearFamily, config=LinearConfig())
+        with self.assertRaises(ValueError):
+            LinearFamily()
 
     @arg_mark(
         plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",

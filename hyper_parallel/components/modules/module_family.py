@@ -215,8 +215,8 @@ def _constructor_arguments(
 ) -> dict[str, Any]:
     """Project validated public options onto the selected member's explicit signature."""
     signature = inspect.signature(member.constructor)
-    required = "config" if module is None else "module"
-    if required not in signature.parameters:
+    required = "module" if module is not None else "config" if config is not None else None
+    if required is not None and required not in signature.parameters:
         raise TypeError(f"member {member.variant!r} must explicitly accept {required}")
     # FamilyRequest checks public names; family validation sees every option before this point.
     # Members need not declare options used only by another implementation in the family.
@@ -283,7 +283,7 @@ def _build_family_member(
     requires_reset = _validate_initialization_contract(result)
     info = FamilyBuildInfo(request, member, deepcopy(config), "direct" if module is None else "replacement")
     result._hp_family_build_info = info  # pylint: disable=protected-access
-    if config is not None and requires_reset:
+    if module is None and requires_reset:
         result._hp_reset_after_materialization = True  # pylint: disable=protected-access
     return result
 
@@ -302,7 +302,7 @@ def build_family(
 
     Args:
         target: Public family callable, registered name, or preserved request.
-        config: Complete logical model configuration for direct construction.
+        config: Complete logical model configuration for families that accept a config.
         mesh: Prebuilt job mesh context; select, shard and bind this component when supplied.
             Active CP requires a 'cp' axis in device_mesh. Active EP requires an 'ep' axis
             in fsdp_moe_mesh, or device_mesh when no expert view is supplied.
@@ -325,7 +325,10 @@ def build_family(
             raise ValueError("config was supplied twice")
         config = arguments.pop("config")
         request = FamilyRequest(request.target, arguments)
-    if (config is None) == (module is None):
+    accepts_config = "config" in inspect.signature(request.target).parameters
+    if not accepts_config and config is not None:
+        raise TypeError("this family accepts explicit construction arguments instead of config")
+    if accepts_config and (config is None) == (module is None):
         raise ValueError("provide exactly one of config or module")
     context = _context_from_mesh(mesh, context)
     member = resolve_family(request, context=context)

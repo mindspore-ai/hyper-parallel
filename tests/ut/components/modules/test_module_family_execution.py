@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 import torch
 
-from examples.torch.module_family.config import RMSNormConfig, SwiGLUMLPConfig, SharedExpertConfig
+from examples.torch.module_family.config import SwiGLUMLPConfig, SharedExpertConfig
 from hyper_parallel.components.modules.common.rms_norm import RMSNorm, OffsetRMSNorm
 from hyper_parallel.components.modules.mlp import SwiGLUMLP
 from hyper_parallel.components.modules.moe.shared_expert import SharedExpert
@@ -35,8 +35,8 @@ class TestModuleFamilyExecution(unittest.TestCase):
         Expectation: Native components forward and backward.
         """
         modules = (
-            RMSNorm(config=RMSNormConfig(8)),
-            OffsetRMSNorm(config=RMSNormConfig(8)),
+            RMSNorm(hidden_size=8, eps=1e-5),
+            OffsetRMSNorm(hidden_size=8, eps=1e-5),
             SwiGLUMLP(config=SwiGLUMLPConfig(8, 12)),
             SharedExpert(config=SharedExpertConfig(8, 12, swiglu_limit=0.3)),
             SharedExpert(config=SharedExpertConfig(8, 12, swiglu_limit=0.3, activation_dtype="input")),

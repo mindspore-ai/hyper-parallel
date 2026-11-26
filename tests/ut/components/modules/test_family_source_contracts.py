@@ -28,7 +28,7 @@ from transformers.models.deepseek_v3.modeling_deepseek_v3 import DeepseekV3RMSNo
 from transformers.models.deepseek_v32.modeling_deepseek_v32 import DeepseekV32RMSNorm, DeepseekV32MLP
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4RMSNorm, DeepseekV4MLP
 
-from examples.torch.module_family.config import RMSNormConfig, SharedExpertConfig, SwiGLUMLPConfig
+from examples.torch.module_family.config import SharedExpertConfig, SwiGLUMLPConfig
 from hyper_parallel.components.modules import RMSNorm, OffsetRMSNorm, SharedExpert, SwiGLUMLP, get_family_build_info
 from hyper_parallel.components.modules.mlp import swiglu_activation, W1W2SwiGLUMLPModule
 from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
@@ -58,7 +58,7 @@ def _source_gradients(source, member, values, *, atol=2e-2, rtol=2e-2):
 class TestFamilySourceContracts(unittest.TestCase):
     """Exercise real source behavior rather than synthetic attribute-only wrappers."""
 
-    def setUp(self):
+    def setUp(self) -> None:
         """Keep source precision cases reproducible across environments."""
         torch.manual_seed(20261117)
 
@@ -95,7 +95,7 @@ class TestFamilySourceContracts(unittest.TestCase):
         member = OffsetRMSNorm(module=source)
         torch.testing.assert_close(member.weight, original + 1)
         torch.testing.assert_close(source.weight, original)
-        restored = OffsetRMSNorm(config=RMSNormConfig(8)).bfloat16()
+        restored = OffsetRMSNorm(hidden_size=8, eps=1e-5).bfloat16()
         restored.load_state_dict(member.state_dict())
         torch.testing.assert_close(restored.weight, member.weight)
         adopted = OffsetRMSNorm(module=member)

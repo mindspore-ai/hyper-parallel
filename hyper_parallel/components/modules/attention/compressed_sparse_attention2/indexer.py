@@ -18,7 +18,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from types import SimpleNamespace
 from typing import Any
 
 import torch
@@ -486,9 +485,7 @@ class _IndexerParameters(nn.Module):
         self.weights_proj = nn.Linear(config.hidden_size, self.num_heads, bias=False)
         if self.owns_key:
             self.wk = nn.Linear(config.head_dim, self.head_dim, bias=False)
-            self.k_norm = RMSNorm(config=SimpleNamespace(
-                hidden_size=self.head_dim, rms_norm_eps=config.rms_norm_eps,
-            ))
+            self.k_norm = RMSNorm(hidden_size=self.head_dim, eps=config.rms_norm_eps)
 
 
 class CSA2Indexer(nn.Module):

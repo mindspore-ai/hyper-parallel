@@ -25,7 +25,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from examples.torch.module_family.config import (
-    MegaMhcConfig, SpatialMergeProjectorConfig, RotaryEmbeddingConfig, RMSNormConfig,
+    MegaMhcConfig, SpatialMergeProjectorConfig, RotaryEmbeddingConfig,
     SwiGLUMLPConfig, SharedExpertConfig, GateConfig, EngramConfig,
 )
 from hyper_parallel.components.modules import (
@@ -187,7 +187,7 @@ class TestAdditionalFamilies(unittest.TestCase):
             return F.rms_norm(x.float(), weight.shape, weight.float(), eps).to(x.dtype)
 
         for factory in (RMSNorm, OffsetRMSNorm):
-            member = factory(config=RMSNormConfig(8))
+            member = factory(hidden_size=8, eps=1e-5)
             x = torch.randn(2, 8, dtype=torch.bfloat16, requires_grad=True)
             expected = (x.float() / (x.float().square().mean(-1, keepdim=True) + 1e-5).sqrt()).to(x.dtype)
             with patch("hyper_parallel.components.modules.common.rms_norm._rms_norm",

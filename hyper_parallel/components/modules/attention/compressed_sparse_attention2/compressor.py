@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from types import SimpleNamespace
 from typing import Any
 
 import torch
@@ -39,7 +38,7 @@ class CSA2Compressor(nn.Module):
         self.wkv = nn.Linear(config.hidden_size, config.head_dim, bias=False)
         if compress_ratio > 1:
             self.wgate = nn.Linear(config.hidden_size, config.head_dim, bias=False)
-        self.norm = RMSNorm(config=SimpleNamespace(hidden_size=config.head_dim, rms_norm_eps=config.rms_norm_eps))
+        self.norm = RMSNorm(hidden_size=config.head_dim, eps=config.rms_norm_eps)
 
     @staticmethod
     def pool(projected: torch.Tensor, plan: Any) -> torch.Tensor:
