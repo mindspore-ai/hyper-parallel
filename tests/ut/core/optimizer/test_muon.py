@@ -41,7 +41,13 @@ from hyper_parallel.core.optimizer.muon_shard import (
     fused_allgather_dtensor_params,
 )
 from hyper_parallel.core.optimizer.optimizer import BaseDistributedOptimizer
-from hyper_parallel.core.optimizer.sharding_category import CommDomainKey, HSDPCommGroup, ParamLayoutSpec, ParamRecord
+from hyper_parallel.core.optimizer.sharding_category import (
+    CommDomainKey,
+    HSDPCommGroup,
+    HSDPGroupAssignment,
+    ParamLayoutSpec,
+    ParamRecord,
+)
 from hyper_parallel.tools.dryrun.patches.trainer.optimizer import install_optimizer_patches
 
 
@@ -374,6 +380,51 @@ def test_muon_pad_ns_inputs_uses_fallback_only_without_real_inputs() -> None:
     reference = torch.ones((2, 2), dtype=torch.float64)
     inputs = build_pad_ns_inputs([first, second], {first: reference}, fallback_dtype=torch.bfloat16)
     torch.testing.assert_close(inputs[1], torch.zeros_like(reference))
+
+
+@pytest.mark.parametrize("param_dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_muon_serial_gather_matches_bf16_payload_without_gradients(param_dtype: torch.dtype) -> None:
+    """Feature: Stable Muon communication payloads for ranks without gradients.
+
+    Description: Pack serial shard gathers with and without a real BF16 NS input.
+    Expectation: Both payloads have the same dtype and padding, independent of parameter dtype.
+    """
+    parameter = torch.nn.Parameter(torch.ones(2, 2, dtype=param_dtype))
+    optimizer = Muon([parameter])
+    process_group = MagicMock()
+    records = [ParamRecord(0, parameter)]
+    assignment = HSDPGroupAssignment(
+        owned_records=records,
+        all_records=records,
+        owner_by_index={0: ()},
+        replicate_group_ranks=(),
+        replicate_sizes=(),
+        shard_pgs=(process_group,),
+        layout_spec=ParamLayoutSpec(2, ((0, 0),), ()),
+        is_shard=True,
+    )
+    payloads = []
+
+    def gather(output: torch.Tensor, packed: torch.Tensor, *, group: object) -> None:
+        """Record the real packed payload and simulate two identical shards."""
+        assert group is process_group, f"Expected group {process_group}, got {group}"
+        payloads.append(packed.clone())
+        output.copy_(packed.repeat(2))
+
+    with patch("hyper_parallel.core.optimizer.muon.dist") as muon_dist, \
+            patch.object(muon_shard, "dist") as shard_dist, \
+            patch.object(optimizer, "_compute_shard_updates", return_value={}):
+        muon_dist.get_world_size.return_value = shard_dist.get_world_size.return_value = 2
+        muon_dist.get_rank.return_value = 0
+        shard_dist.all_gather_into_tensor.side_effect = gather
+        for ns_inputs in ({parameter: torch.ones(2, 2, dtype=torch.bfloat16)}, {}):
+            optimizer._gather_and_compute_shard_updates(
+                [parameter], ns_inputs, assignment, {0: (0,)}, optimizer.param_groups[0], {},
+            )
+
+    assert len(payloads) == 2, f"Expected two collective payloads, got {len(payloads)}"
+    assert payloads[0].dtype == torch.bfloat16, f"Expected BF16 NS payload, got {payloads[0].dtype}"
+    torch.testing.assert_close(payloads[1], torch.zeros_like(payloads[0]), rtol=0, atol=0)
 
 
 def test_muon_gather_reuses_owner_slot_with_column_shards() -> None:

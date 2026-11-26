@@ -329,6 +329,228 @@ class PipelineSwapRuntime:
             self.end_packed_step()
         return results
 
+    def run_delayed_packed_pipeline(
+            self,
+            batches: Sequence[Sequence[UpdateUnit]],
+            step_context: Any,
+            consume_batch: Callable[[int, List[UpdateUnit], Any, Callable[[int], None]], None],
+            finish_pipeline: Callable[[Any, Callable[[int], None]], None],
+    ) -> None:
+        """Run a packed or zero-transfer pipeline whose compute may outlive one batch.
+
+        ``consume_batch`` feeds resident work into a family-specific pipeline and
+        invokes its completion callback as soon as a batch's optimizer state is
+        no longer needed. Completion must remain in batch order. When state is
+        transferred, it may not lag by more than the two staging arenas and a
+        completed batch is copied out before its same-parity ``n + 2`` batch is
+        copied in. A state-free rank runs the same callbacks without transfers.
+
+        Args:
+            batches: Logical swap batches in execution order.
+            step_context: Family-specific context for the current step.
+            consume_batch: Incrementally consume one newly resident batch and
+                report completed batch indices through the supplied callback.
+            finish_pipeline: Flush family-specific work and report the remaining
+                completed batch indices through the supplied callback.
+
+        Raises:
+            RuntimeError: If the completion protocol would reuse live staging
+                state, completes batches out of order, or omits a batch.
+        """
+        batch_lists = [list(batch) for batch in batches]
+        if not batch_lists:
+            return
+        has_packed_state = self.supports_packed_pipeline(batch_lists)
+        if not has_packed_state and not self._supports_delayed_packed_pipeline(batch_lists):
+            raise RuntimeError(
+                "Delayed optimizer pipeline requires packed swap state or a packed-enabled zero-transfer step."
+            )
+
+        submitted = set()
+        finished = set()
+        next_completion = 0
+
+        def submit_completion(completed_index: int) -> None:
+            nonlocal next_completion
+            if completed_index != next_completion:
+                raise RuntimeError(
+                    "Delayed optimizer pipeline must complete swap batches in order: "
+                    f"expected {next_completion}, got {completed_index}."
+                )
+            if completed_index >= len(batch_lists):
+                raise RuntimeError(
+                    f"Delayed optimizer pipeline completed unknown batch {completed_index}."
+                )
+            self.refresh_swappable_slots(batch_lists[completed_index])
+            if has_packed_state:
+                next_index = completed_index + 2
+                self.enqueue_packed_offload_prefetch(
+                    completed_index,
+                    next_index if next_index < len(batch_lists) else None,
+                    completed_index % 2,
+                )
+            submitted.add(completed_index)
+            next_completion += 1
+
+        if not has_packed_state:
+            for batch_index, batch in enumerate(batch_lists):
+                consume_batch(batch_index, batch, step_context, submit_completion)
+            finish_pipeline(step_context, submit_completion)
+            if next_completion != len(batch_lists):
+                raise RuntimeError(
+                    "Delayed optimizer pipeline did not complete every swap batch: "
+                    f"completed {next_completion} of {len(batch_lists)}."
+                )
+            return
+
+        try:
+            self.begin_packed_step(batch_lists)
+            self.enqueue_packed_prefetch(0, 0)
+            if len(batch_lists) > 1:
+                self.enqueue_packed_prefetch(1, 1)
+
+            for batch_index, batch in enumerate(batch_lists):
+                staging_index = batch_index % 2
+                if batch_index >= 2 and batch_index - 2 not in submitted:
+                    raise RuntimeError(
+                        "Delayed optimizer pipeline retained a swap batch for more "
+                        "than two staging windows."
+                    )
+                self.wait_packed_prefetch(batch_index, staging_index)
+                completed_index = batch_index - 2
+                if completed_index >= 0:
+                    self.wait_packed_offload(completed_index)
+                    self.finish_packed_offload(completed_index)
+                    finished.add(completed_index)
+                self.activate_packed_batch(batch_index, staging_index)
+                consume_batch(batch_index, batch, step_context, submit_completion)
+
+            finish_pipeline(step_context, submit_completion)
+            if next_completion != len(batch_lists):
+                raise RuntimeError(
+                    "Delayed optimizer pipeline did not complete every swap batch: "
+                    f"completed {next_completion} of {len(batch_lists)}."
+                )
+            for batch_index in range(len(batch_lists)):
+                if batch_index in finished:
+                    continue
+                self.wait_packed_offload(batch_index)
+                self.finish_packed_offload(batch_index)
+        finally:
+            self.end_packed_step()
+
+    def run_delayed_per_tensor_pipeline(
+            self,
+            batches: Sequence[Sequence[UpdateUnit]],
+            step_context: Any,
+            consume_batch: Callable[[int, List[UpdateUnit], Any, Callable[[int], None]], None],
+            finish_pipeline: Callable[[Any, Callable[[int], None]], None],
+    ) -> None:
+        """Run delayed compute while transferring optimizer state tensor by tensor.
+
+        Two logical swap batches are resident at most. ``consume_batch`` reports
+        completion once a batch's optimizer state is no longer read. The runtime
+        then submits that batch's D2H and, before widening the window, waits for
+        the oldest D2H to release its device storage and prefetches the following
+        batch.
+
+        Args:
+            batches: Logical swap batches in execution order.
+            step_context: Family-specific context for the current step.
+            consume_batch: Incrementally consume one newly resident batch and
+                report completed batch indices through the supplied callback.
+            finish_pipeline: Flush family-specific work and report the remaining
+                completed batch indices through the supplied callback.
+
+        Raises:
+            RuntimeError: If packed swap is enabled, completion is out of order,
+                compute retains state beyond two residency windows, or a batch is
+                not completed.
+        """
+        batch_lists = [list(batch) for batch in batches]
+        if not batch_lists:
+            return
+        if self._packed_enabled:
+            raise RuntimeError("Delayed per-tensor pipeline requires packed_swap=False.")
+        if not self.supports_delayed_pipeline(batch_lists):
+            raise RuntimeError("Delayed per-tensor pipeline does not support this swap schedule.")
+
+        submitted = set()
+        next_completion = 0
+
+        def submit_completion(completed_index: int) -> None:
+            nonlocal next_completion
+            if completed_index != next_completion:
+                raise RuntimeError(
+                    "Delayed optimizer pipeline must complete swap batches in order: "
+                    f"expected {next_completion}, got {completed_index}."
+                )
+            if completed_index >= len(batch_lists):
+                raise RuntimeError(
+                    f"Delayed optimizer pipeline completed unknown batch {completed_index}."
+                )
+            self.refresh_swappable_slots(batch_lists[completed_index])
+            self.offload(batch_lists[completed_index])
+            submitted.add(completed_index)
+            next_completion += 1
+
+        try:
+            self.prefetch(batch_lists[0])
+            if len(batch_lists) > 1:
+                self.prefetch(batch_lists[1])
+
+            for batch_index, batch in enumerate(batch_lists):
+                self.wait_prefetch(batch)
+                consume_batch(batch_index, batch, step_context, submit_completion)
+
+                next_index = batch_index + 1
+                completed_index = batch_index - 1
+                if next_index >= len(batch_lists) or completed_index < 0:
+                    continue
+                if completed_index not in submitted:
+                    raise RuntimeError(
+                        "Delayed optimizer pipeline retained a swap batch for more "
+                        "than two residency windows."
+                    )
+                self.wait_offload(batch_lists[completed_index])
+                self.prefetch(batch_lists[next_index])
+
+            finish_pipeline(step_context, submit_completion)
+            if next_completion != len(batch_lists):
+                raise RuntimeError(
+                    "Delayed optimizer pipeline did not complete every swap batch: "
+                    f"completed {next_completion} of {len(batch_lists)}."
+                )
+            for batch in batch_lists:
+                self.wait_offload(batch)
+        finally:
+            self._drain_delayed_per_tensor_pipeline(batch_lists)
+
+    def run_delayed_pipeline(
+            self,
+            batches: Sequence[Sequence[UpdateUnit]],
+            step_context: Any,
+            consume_batch: Callable[[int, List[UpdateUnit], Any, Callable[[int], None]], None],
+            finish_pipeline: Callable[[Any, Callable[[int], None]], None],
+    ) -> None:
+        """Dispatch delayed compute to the configured transfer backend."""
+        if self._packed_enabled:
+            self.run_delayed_packed_pipeline(batches, step_context, consume_batch, finish_pipeline)
+            return
+        self.run_delayed_per_tensor_pipeline(batches, step_context, consume_batch, finish_pipeline)
+
+    def _drain_delayed_per_tensor_pipeline(
+            self,
+            batch_lists: Sequence[Sequence[UpdateUnit]],
+    ) -> None:
+        """Return every delayed per-tensor slot to host residency after completion or failure."""
+        self._drain_pending_transfers(batch_lists)
+        for batch in batch_lists:
+            self.refresh_swappable_slots(batch)
+            self.offload(batch)
+        for batch in batch_lists:
+            self.wait_offload(batch)
+
     # Both hooks below are dispatched through ``self`` from the packed pipeline
     # above and are overridden per backend, so they stay instance
     # methods even though the base bodies only discard their arguments.
@@ -829,11 +1051,44 @@ class PipelineSwapRuntime:
         """Make the final, step-specific decision to use the packed pipeline."""
         if not self._packed_enabled or not batches:
             return False
-        units = itertools.chain.from_iterable(batches)
-        slots = itertools.chain.from_iterable(unit.slots for unit in units)
-        swappable_slots = [slot for slot in slots if slot.swappable]
+        swappable_slots = self._swappable_pipeline_slots(batches)
         if not swappable_slots:
             return False
+        return self._supports_packed_slots(swappable_slots)
+
+    def supports_delayed_pipeline(self, batches: Sequence[Sequence[UpdateUnit]]) -> bool:
+        """Return whether delayed compute can use the configured transfer backend.
+
+        A rank without swappable state still has to enter the optimizer family's
+        logical pipeline so its collective order matches peers that transfer
+        state. Such a rank needs no device transfer storage.
+        """
+        if not batches:
+            return False
+        swappable_slots = self._swappable_pipeline_slots(batches)
+        slot_ids = [id(slot) for slot in swappable_slots]
+        if len(slot_ids) != len(set(slot_ids)):
+            raise RuntimeError("Delayed optimizer batches contain a duplicate state slot.")
+        if not self._packed_enabled:
+            return True
+        return not swappable_slots or self._supports_packed_slots(swappable_slots)
+
+    def _supports_delayed_packed_pipeline(self, batches: Sequence[Sequence[UpdateUnit]]) -> bool:
+        """Return whether packed delayed compute can run, including without local transfers."""
+        if not self._packed_enabled or not batches:
+            return False
+        swappable_slots = self._swappable_pipeline_slots(batches)
+        return not swappable_slots or self._supports_packed_slots(swappable_slots)
+
+    @staticmethod
+    def _swappable_pipeline_slots(batches: Sequence[Sequence[UpdateUnit]]) -> List[SwapSlot]:
+        """Collect swappable slots from logical batches in execution order."""
+        units = itertools.chain.from_iterable(batches)
+        slots = itertools.chain.from_iterable(unit.slots for unit in units)
+        return [slot for slot in slots if slot.swappable]
+
+    def _supports_packed_slots(self, swappable_slots: Sequence[SwapSlot]) -> bool:
+        """Validate that every swappable slot can use one packed device layout."""
         if len({id(slot) for slot in swappable_slots}) != len(swappable_slots):
             raise RuntimeError("Packed optimizer batches contain a duplicate state slot.")
         devices = {slot.device for slot in swappable_slots}
@@ -1278,6 +1533,25 @@ class StateSwapAdapter:
         """Return optional planning costs; default to the runtime's local bytes."""
         del units, step_context
 
+    def partition_update_units(
+            self,
+            units: Sequence[SwapUpdateUnit],
+            step_context: Any,
+    ) -> List[List[SwapUpdateUnit]]:
+        """Partition update units while preserving family-specific atomic work.
+
+        Args:
+            units: Ordered algorithm update units.
+            step_context: Family-specific context for the current step.
+
+        Returns:
+            Consecutive swap batches in execution order.
+        """
+        return self.runtime.partition(
+            units,
+            unit_costs=self.partition_costs(units, step_context),
+        )
+
     def prepare_pipeline(
             self,
             batches: Sequence[Sequence[SwapUpdateUnit]],
@@ -1295,6 +1569,19 @@ class StateSwapAdapter:
         inactive_slots = [slot for slot in self._ordered_slots() if id(slot) not in active_ids]
         self.runtime.prepare_packed_host(active_slots + inactive_slots)
         self.publish_packed_state()
+
+    def run_pipeline(
+            self,
+            batches: Sequence[Sequence[SwapUpdateUnit]],
+            step_context: Any,
+    ) -> None:
+        """Run the family update through the shared swap pipeline."""
+        self.runtime.run_pipeline(batches, step_context, self.step_batch)
+
+    def step_batch(self, batch: List[SwapUpdateUnit], step_context: Any) -> Any:
+        """Update one resident batch; optimizer-family adapters must implement it."""
+        del batch, step_context
+        raise NotImplementedError
 
     def _refresh_packed_state_bindings(self) -> None:
         """Index packed slots by their live optimizer-state owner."""
@@ -2117,10 +2404,9 @@ class SwapOptimizer(torch.optim.Optimizer):
         with self._no_grad_context():
             step_context = self.adapter.prepare_step()
             units = self.adapter.iter_update_units(step_context)
-            unit_costs = self.adapter.partition_costs(units, step_context)
-            batches = self.runtime.partition(units, unit_costs=unit_costs)
+            batches = self.adapter.partition_update_units(units, step_context)
             self.adapter.prepare_pipeline(batches, step_context)
-            self.runtime.run_pipeline(batches, step_context, self.adapter.step_batch)
+            self.adapter.run_pipeline(batches, step_context)
             return self.adapter.finish_step(step_context)
 
     def _check_reset_complete(self) -> None:

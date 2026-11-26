@@ -636,6 +636,106 @@ class TestSwapRuntimePipeline(unittest.TestCase):
         self.assertEqual(slot.state, "device")
 
 
+class TestSwapRuntimeDelayedPerTensorPipeline(unittest.TestCase):
+    """Delayed compute with individually allocated optimizer-state tensors."""
+
+    @staticmethod
+    def _host_slot(name):
+        """Build a host-resident swappable slot."""
+        return SwapSlot(
+            name=name,
+            tensor=f"{name}-tensor",
+            cpu_tensor=f"cpu:{name}",
+            storage_nbytes=16,
+            state="host",
+        )
+
+    def test_completion_releases_the_oldest_batch_before_prefetching_the_next(self):
+        """A delayed batch advances through a strict two-batch residency window."""
+        runtime = _DummySwapRuntime(_DummyConfig(packed_swap=False))
+        slots = [self._host_slot(f"moment{index}") for index in range(3)]
+        batches = [[_unit(slot)] for slot in slots]
+        observed = []
+
+        def _consume(batch_index, batch, context, complete):
+            del batch, context
+            observed.append((batch_index, tuple(slot.state for slot in slots)))
+            if batch_index:
+                complete(batch_index - 1)
+
+        runtime.run_delayed_per_tensor_pipeline(
+            batches,
+            object(),
+            _consume,
+            lambda _context, complete: complete(2),
+        )
+
+        self.assertEqual(observed, [
+            (0, ("device", "h2d", "host")),
+            (1, ("device", "device", "host")),
+            (2, ("host", "device", "device")),
+        ])
+        self.assertEqual(runtime.to_device, ["moment0", "moment1", "moment2"])
+        self.assertEqual(runtime.to_cpu, ["moment0", "moment1", "moment2"])
+        self.assertEqual([slot.state for slot in slots], ["host", "host", "host"])
+
+    def test_compute_cannot_retain_state_beyond_two_residency_windows(self):
+        """The third prefetch is rejected until delayed compute releases batch zero."""
+        runtime = _DummySwapRuntime(_DummyConfig(packed_swap=False))
+        slots = [self._host_slot(f"moment{index}") for index in range(3)]
+
+        with self.assertRaisesRegex(RuntimeError, "more than two residency windows"):
+            runtime.run_delayed_per_tensor_pipeline(
+                [[_unit(slot)] for slot in slots],
+                object(),
+                lambda *_args: None,
+                lambda _context, _complete: None,
+            )
+
+        self.assertEqual(runtime.to_device, ["moment0", "moment1"])
+        self.assertEqual(runtime.to_cpu, ["moment0", "moment1"])
+        self.assertEqual([slot.state for slot in slots], ["host", "host", "host"])
+
+    def test_missing_completion_cleans_up_resident_state(self):
+        """A protocol failure still copies device state back and releases storage."""
+        runtime = _DummySwapRuntime(_DummyConfig(packed_swap=False))
+        slot = self._host_slot("moment")
+
+        with self.assertRaisesRegex(RuntimeError, "did not complete every swap batch"):
+            runtime.run_delayed_per_tensor_pipeline(
+                [[_unit(slot)]],
+                object(),
+                lambda *_args: None,
+                lambda _context, _complete: None,
+            )
+
+        self.assertEqual(slot.state, "host")
+        self.assertEqual(runtime.to_cpu, ["moment"])
+
+    def test_delayed_dispatch_uses_the_configured_transfer_backend(self):
+        """The generic entry selects per-tensor or packed without adapter branching."""
+        for packed_swap in (False, True):
+            with self.subTest(packed_swap=packed_swap):
+                runtime = _DummySwapRuntime(_DummyConfig(packed_swap=packed_swap))
+                runtime.run_delayed_per_tensor_pipeline = mock.Mock()
+                runtime.run_delayed_packed_pipeline = mock.Mock()
+
+                runtime.run_delayed_pipeline([], object(), mock.Mock(), mock.Mock())
+
+                selected = (
+                    runtime.run_delayed_packed_pipeline
+                    if packed_swap
+                    else runtime.run_delayed_per_tensor_pipeline
+                )
+                rejected = (
+                    runtime.run_delayed_per_tensor_pipeline
+                    if packed_swap
+                    else runtime.run_delayed_packed_pipeline
+                )
+                selected.assert_called_once()
+                rejected.assert_not_called()
+
+
 class TestSwapRuntimePackedPipeline(unittest.TestCase):
     """The packed two-staging-buffer schedule without a device backend."""
 
@@ -724,6 +824,91 @@ class TestSwapRuntimePackedPipeline(unittest.TestCase):
             runtime._run_packed_pipeline(self._batches(1), object(), _step)
 
         self.assertEqual(runtime.calls[-1], "end")
+
+    def test_delayed_pipeline_reuses_an_arena_only_after_completion(self):
+        """A one-batch compute delay still bounds residency to two arenas."""
+        runtime = self.runtime
+        batches = self._batches(3)
+
+        def _consume(batch_index, batch, context, complete):
+            del batch, context
+            runtime.calls.append(f"consume:{batch_index}")
+            if batch_index:
+                complete(batch_index - 1)
+                runtime.calls.append(f"resume:{batch_index}")
+
+        runtime.run_delayed_packed_pipeline(
+            batches,
+            object(),
+            _consume,
+            lambda _context, complete: complete(2),
+        )
+
+        self.assertEqual(runtime.finished, [0, 1, 2])
+        self.assertEqual(runtime.calls, [
+            "begin:3",
+            "prefetch:0:0",
+            "prefetch:1:1",
+            "wait_prefetch:0:0",
+            "activate:0:0",
+            "consume:0",
+            "wait_prefetch:1:1",
+            "activate:1:1",
+            "consume:1",
+            "chain:0:2:0",
+            "resume:1",
+            "wait_prefetch:2:0",
+            "wait_offload:0",
+            "finish_offload:0",
+            "activate:2:0",
+            "consume:2",
+            "chain:1:None:1",
+            "resume:2",
+            "chain:2:None:0",
+            "wait_offload:1",
+            "finish_offload:1",
+            "wait_offload:2",
+            "finish_offload:2",
+            "end",
+        ])
+
+    def test_delayed_pipeline_rejects_more_than_one_batch_of_compute_lag(self):
+        """Live state may not survive until its staging arena must be reused."""
+        runtime = self.runtime
+
+        with self.assertRaisesRegex(RuntimeError, "more than two staging windows"):
+            runtime.run_delayed_packed_pipeline(
+                self._batches(3),
+                object(),
+                lambda *_args: [],
+                lambda _context, complete: [complete(index) for index in range(3)],
+            )
+
+        self.assertEqual(runtime.calls[-1], "end")
+
+    def test_zero_transfer_delayed_pipeline_keeps_logical_callbacks(self):
+        """A rank without swappable state follows delayed compute without arenas."""
+        runtime = PipelineSwapRuntime(_DummyConfig(packed_swap=True))
+        batches = [[_unit([])] for _ in range(3)]
+        trace = []
+
+        def _consume(batch_index, batch, context, complete):
+            del batch, context
+            trace.append(f"consume:{batch_index}")
+            if batch_index:
+                complete(batch_index - 1)
+
+        runtime.run_delayed_packed_pipeline(
+            batches,
+            object(),
+            _consume,
+            lambda _context, complete: complete(2),
+        )
+
+        self.assertEqual(trace, ["consume:0", "consume:1", "consume:2"])
+        self.assertEqual(runtime._staging_arenas, [None, None])
+        self.assertIsNone(runtime.copy_stream)
+        self.assertEqual(runtime._packed_batch_plans, [])
 
 
 class TestSwapRuntimeOffloadWindow(unittest.TestCase):
@@ -1861,6 +2046,22 @@ class TestSwapRuntimePackedStep(unittest.TestCase):
         slot = mock.Mock(swappable=False, packed=False)
 
         self.assertFalse(runtime.supports_packed_pipeline([[_unit(slot)]]))
+
+    def test_supports_delayed_pipeline_accepts_zero_transfer_rank(self):
+        """Both transfer backends keep a state-free rank in logical delayed compute."""
+        runtime = self.runtime
+        slot = mock.Mock(swappable=False, packed=False)
+
+        self.assertTrue(runtime.supports_delayed_pipeline([[_unit(slot)]]))
+        runtime._packed_enabled = False
+        self.assertTrue(runtime.supports_delayed_pipeline([[_unit(slot)]]))
+
+    def test_supports_delayed_pipeline_accepts_per_tensor_state(self):
+        """A non-packed state layout can use delayed compute without staging arenas."""
+        runtime = PipelineSwapRuntime(_DummyConfig(packed_swap=False))
+        slot = mock.Mock(swappable=True, packed=False)
+
+        self.assertTrue(runtime.supports_delayed_pipeline([[_unit(slot)]]))
 
     def test_supports_packed_pipeline_rejects_a_partially_packed_step(self):
         """A packed slot already bound to a host view cannot fall back to per-tensor."""
