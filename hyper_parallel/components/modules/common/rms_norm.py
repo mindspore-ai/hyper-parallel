@@ -24,7 +24,6 @@ import torch
 
 from hyper_parallel.components.checkpoint.conversion_ops import AddScalar
 from hyper_parallel.components.checkpoint.weight_conversion import WeightConverter
-from hyper_parallel.components.modules.family import SelectorSpec
 from hyper_parallel.components.modules.module_family import ModuleFamily, build_family, register_module_family
 from hyper_parallel.models.replacement import module_replacement
 
@@ -132,7 +131,7 @@ class RMSNormModule(torch.nn.Module):
             module: Optional source module whose parameter layout is preserved.
             module_fqn: Fully qualified source-module name supplied by replacement.
             context: Replacement context supplied by Trainer.
-            config: Model-owned configuration with hidden_size and eps.
+            config: Model-owned configuration with hidden_size and rms_norm_eps.
 
         Raises:
             TypeError: If the source module does not expose a supported RMSNorm contract.
@@ -159,8 +158,8 @@ class RMSNormModule(torch.nn.Module):
             self.weight = module.weight
             self.train(module.training)
             return
-        _validate_rms_settings(config.hidden_size, config.eps)
-        self.eps = config.eps
+        _validate_rms_settings(config.hidden_size, config.rms_norm_eps)
+        self.eps = config.rms_norm_eps
         self.weight = torch.nn.Parameter(torch.ones(config.hidden_size))
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -200,6 +199,7 @@ class OffsetRMSNormModule(torch.nn.Module):
         if (config is None) == (module is None):
             raise ValueError("provide exactly one of config or module")
         if config is not None:
+<<<<<<< HEAD
             _validate_rms_settings(config.hidden_size, config.eps)
             self.eps = config.eps
 <<<<<<< HEAD
@@ -224,6 +224,10 @@ class OffsetRMSNormModule(torch.nn.Module):
             weight = torch.nn.Parameter(weight.detach() - 1.0, requires_grad=weight.requires_grad)
         self.weight = weight
 =======
+=======
+            _validate_rms_settings(config.hidden_size, config.rms_norm_eps)
+            self.eps = config.rms_norm_eps
+>>>>>>> 8e04b827 (refactor: remove RMSNorm use_fused_ops configuration)
             self.weight = torch.nn.Parameter(torch.ones(config.hidden_size))
             return
         if not isinstance(getattr(module, "weight", None), torch.nn.Parameter) or not hasattr(module, "eps"):
@@ -280,17 +284,15 @@ class OffsetRMSNormModule(torch.nn.Module):
 def RMSNorm(  # pylint: disable=invalid-name
     *, config: Any = None, module: torch.nn.Module | None = None,
     module_fqn: str = "", context: Mapping[str, Any] | None = None, mesh: Any = None,
-    use_fused_ops: bool = True,
 ) -> torch.nn.Module:
     """Build the fused direct-scale RMSNorm family from config or a source module."""
     return build_family(RMSNorm, config=config, module=module, module_fqn=module_fqn,
-                        context=context, mesh=mesh, use_fused_ops=use_fused_ops)
+                        context=context, mesh=mesh)
 
 
 register_module_family(ModuleFamily(
     name="rms_norm", baseline=RMSNorm,
     variants={"base": "hyper_parallel.components.modules.common.rms_norm.RMSNormModule"},
-    selector_specs={"use_fused_ops": SelectorSpec(bool, True)},
     default_variant="base",
 ))
 
@@ -299,16 +301,14 @@ register_module_family(ModuleFamily(
 def OffsetRMSNorm(  # pylint: disable=invalid-name
     *, config: Any = None, module: torch.nn.Module | None = None,
     module_fqn: str = "", context: Mapping[str, Any] | None = None, mesh: Any = None,
-    use_fused_ops: bool = True,
 ) -> torch.nn.Module:
     """Build the fused RMSNorm family, converting source offsets to direct scales."""
     return build_family(OffsetRMSNorm, config=config, module=module, module_fqn=module_fqn,
-                        context=context, mesh=mesh, use_fused_ops=use_fused_ops)
+                        context=context, mesh=mesh)
 
 
 register_module_family(ModuleFamily(
     name="offset_rms_norm", baseline=OffsetRMSNorm,
     variants={"base": "hyper_parallel.components.modules.common.rms_norm.OffsetRMSNormModule"},
-    selector_specs={"use_fused_ops": SelectorSpec(bool, True)},
     default_variant="base",
 ))

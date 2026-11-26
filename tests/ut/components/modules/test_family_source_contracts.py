@@ -177,9 +177,6 @@ class TestFamilySourceContracts(unittest.TestCase):
         for factory in (SharedExpert, SwiGLUMLP):
             with self.subTest(factory=factory.__name__), self.assertRaises(ValueError):
                 factory(config=SharedExpertConfig(8, 12), activation_dtype="float16")
-        for factory in (RMSNorm, OffsetRMSNorm):
-            with self.subTest(factory=factory.__name__), self.assertRaises(ValueError):
-                factory(config=RMSNormConfig(8), use_fused_ops=False)
         source = DeepseekV4MLP(_mlp_config())
         source.limit = 0
         with self.assertRaises(ValueError):

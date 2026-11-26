@@ -226,7 +226,7 @@ class GroupedQueryAttentionModule(nn.Module):
             if norm is not None and hasattr(norm, "variance_epsilon"):
                 if set(dict(norm.named_parameters())) != {"weight"}:
                     raise ValueError("GQA direct-scale RMSNorm requires only a weight parameter")
-                norm = RMSNorm(module=norm, use_fused_ops=True)
+                norm = RMSNorm(module=norm)
             setattr(self, name, norm)
 
     def __init__(self, *, config: Any = None, module: nn.Module | None = None,
@@ -296,11 +296,11 @@ class GroupedQueryAttentionModule(nn.Module):
         # Norm presence is an algorithm choice, not something inferred from model_type
         # or rms_norm_eps. Native gamma is direct scale; source Norms keep their own convention.
         self.q_norm = (
-            RMSNorm(config=SimpleNamespace(hidden_size=self.qk_head_dim, eps=eps), use_fused_ops=True).to(dtype=dtype)
+            RMSNorm(config=SimpleNamespace(hidden_size=self.qk_head_dim, rms_norm_eps=eps)).to(dtype=dtype)
             if qk_norm else None
         )
         self.k_norm = (
-            RMSNorm(config=SimpleNamespace(hidden_size=self.qk_head_dim, eps=eps), use_fused_ops=True).to(dtype=dtype)
+            RMSNorm(config=SimpleNamespace(hidden_size=self.qk_head_dim, rms_norm_eps=eps)).to(dtype=dtype)
             if qk_norm else None
         )
 

@@ -35,8 +35,8 @@ class TestModuleFamilyExecution(unittest.TestCase):
         Expectation: Native components forward and backward.
         """
         modules = (
-            RMSNorm(config=RMSNormConfig(8), use_fused_ops=True),
-            OffsetRMSNorm(config=RMSNormConfig(8), use_fused_ops=True),
+            RMSNorm(config=RMSNormConfig(8)),
+            OffsetRMSNorm(config=RMSNormConfig(8)),
             SwiGLUMLP(config=SwiGLUMLPConfig(8, 12)),
             SharedExpert(config=SharedExpertConfig(8, 12, swiglu_limit=0.3)),
             SharedExpert(config=SharedExpertConfig(8, 12, swiglu_limit=0.3, activation_dtype="input")),

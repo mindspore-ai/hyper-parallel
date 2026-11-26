@@ -303,10 +303,10 @@ class MultiLatentAttentionModule(nn.Module):
         )
         eps = getattr(config, "rms_norm_eps", 1e-6)
         self.q_a_layernorm = RMSNorm(
-            config=SimpleNamespace(hidden_size=self.q_lora_rank, eps=eps), use_fused_ops=True,
+            config=SimpleNamespace(hidden_size=self.q_lora_rank, rms_norm_eps=eps),
         ).to(dtype=dtype)
         self.kv_a_layernorm = RMSNorm(
-            config=SimpleNamespace(hidden_size=self.kv_lora_rank, eps=eps), use_fused_ops=True,
+            config=SimpleNamespace(hidden_size=self.kv_lora_rank, rms_norm_eps=eps),
         ).to(dtype=dtype)
         self.q_b_proj = nn.Linear(self.q_lora_rank, self.num_heads * self.qk_head_dim, bias=False, dtype=dtype)
         self.kv_b_proj = nn.Linear(

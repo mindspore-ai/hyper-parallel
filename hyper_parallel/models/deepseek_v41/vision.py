@@ -128,7 +128,7 @@ class DeepseekV41VisionRMSNorm(RMSNormModule):
 
     def __init__(self, hidden_size: int, eps: float = 1.0e-6) -> None:
         """Construct the fused vision norm with an FP32 scale."""
-        super().__init__(config=SimpleNamespace(hidden_size=hidden_size, eps=eps))
+        super().__init__(config=SimpleNamespace(hidden_size=hidden_size, rms_norm_eps=eps))
         self.fp32_parameter_names = ("weight",)
 
     def _apply(self, fn: Any, recurse: bool = True) -> DeepseekV41VisionRMSNorm:

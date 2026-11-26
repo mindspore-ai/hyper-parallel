@@ -88,13 +88,13 @@ class TestRMSNormFamily(unittest.TestCase):
         """
         for factory in (RMSNorm, OffsetRMSNorm):
             with self.subTest(factory=factory.__name__):
-                member = factory(config=SimpleNamespace(hidden_size=8, eps=1e-6))
+                member = factory(config=SimpleNamespace(hidden_size=8, rms_norm_eps=1e-6, eps=1e-3))
                 torch.testing.assert_close(member.weight, torch.ones(8))
                 self.assertEqual(member.eps, 1e-6)
                 with self.assertRaises(ValueError):
-                    factory(config=SimpleNamespace(hidden_size=0, eps=1e-6))
+                    factory(config=SimpleNamespace(hidden_size=0, rms_norm_eps=1e-6))
                 with self.assertRaises(ValueError):
-                    factory(config=SimpleNamespace(hidden_size=8, eps=float("nan")))
+                    factory(config=SimpleNamespace(hidden_size=8, rms_norm_eps=float("nan")))
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
               card_mark="onecard", essential_mark="essential")
@@ -213,8 +213,8 @@ class TestRMSNormFamily(unittest.TestCase):
               card_mark="onecard", essential_mark="essential")
     def test_families_only_register_fused_members(self):
         """Feature: RMSNorm family integration.
-        Description: Both factories default to their sole fused member and reject native selection.
-        Expectation: Each family exposes one fused member and rejects native selection.
+        Description: Both factories default to their sole fused member without a backend selector.
+        Expectation: Each family exposes one fused member and no selector configuration.
         """
         for factory, member_type in ((RMSNorm, RMSNormModule), (OffsetRMSNorm, OffsetRMSNormModule)):
             with self.subTest(factory=factory.__name__):
@@ -222,9 +222,7 @@ class TestRMSNormFamily(unittest.TestCase):
                 self.assertIs(type(member), member_type)
                 self.assertEqual(get_family_build_info(member).resolved.variant, "base")
                 self.assertEqual(set(get_module_family(factory).variants), {"base"})
-                self.assertIs(type(factory(config=RMSNormConfig(8), use_fused_ops=True)), member_type)
-                with self.assertRaisesRegex(ValueError, "unsupported selector combination"):
-                    factory(config=RMSNormConfig(8), use_fused_ops=False)
+                self.assertEqual(get_module_family(factory).selector_specs, {})
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
               card_mark="onecard", essential_mark="essential")

@@ -60,12 +60,12 @@ construction order preserves seeded initialization and checkpoint names; it does
 select the HF V4 attention algorithm.
 
 The four CSA2 normalization sites use the public `RMSNorm` family on direct construction.
-Its reference member preserves FP32 normalization, the cast before scale multiplication,
-and the existing scale Parameter. The V4.1 initializer restores these scales to one after
+Its sole member uses fused NPU normalization and reuses the existing scale Parameter
+when replacing a source norm. The V4.1 initializer restores these scales to one after
 meta materialization. Adopting a source attention preserves its existing child modules.
 
 CSA2 `use_fused_ops` controls Indexer, attention and KL, independently of normalization.
-To select fused normalization explicitly, add an RMSNorm replacement, for example:
+To replace an existing source normalization, add an RMSNorm replacement, for example:
 
 ```yaml
 plan_overrides:
@@ -74,12 +74,10 @@ plan_overrides:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.RMSNorm
-        use_fused_ops: true
 ```
 
 The same rule can target `kv_norm`, `compressor.norm` or `indexer.k_norm` where present.
-Changing normalization kernels needs its own numerical comparison; the refactor keeps
-the reference normalization default.
+Changing normalization kernels needs its own numerical comparison.
 
 ## Parameter and activation sharding
 
