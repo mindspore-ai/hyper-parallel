@@ -40,6 +40,12 @@ from typing import Any, Callable
 import torch
 
 try:
+    from transformers.utils import is_torch_available as _hf_torch_available
+
+    # Some installations expose tokenizer/config APIs without their Torch integration.
+    # The local conversion implementation only needs the directly imported Torch above.
+    if not _hf_torch_available():
+        raise ImportError("Transformers Torch conversion APIs are unavailable")
     from transformers.conversion_mapping import (
         get_model_conversion_mapping as _hf_get_model_conversion_mapping,
     )
@@ -57,9 +63,12 @@ except ImportError:
     _HFWeightRenaming = None
 
 try:
-    from transformers.core_model_loading import (
-        revert_weight_conversion as _hf_revert_weight_conversion,
-    )
+    if _HFWeightConverter is None:
+        _hf_revert_weight_conversion = None
+    else:
+        from transformers.core_model_loading import (
+            revert_weight_conversion as _hf_revert_weight_conversion,
+        )
 except ImportError:
     _hf_revert_weight_conversion = None
 

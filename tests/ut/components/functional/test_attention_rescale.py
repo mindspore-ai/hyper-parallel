@@ -60,7 +60,7 @@ class TestAttentionRescale(unittest.TestCase):
 
     def test_sparse_backward_unpacks_saved_tensors_once(self) -> None:
         """Sparse rescaling must reuse unpacked tensors for both gradient branches."""
-        saved_tensors = tuple(torch.ones(1, 1, 1, 2 if index == 0 else 1) for index in range(14))
+        saved_tensors = tuple(torch.ones(1, 1, 1, 2 if index == 0 else 1) for index in range(15))
         sparse_gradients = (
             torch.ones(1, 1, 1, 2), torch.ones(1, 1, 1, 2), torch.ones(1, 1, 1, 2),
             torch.ones(1, 1, 1, 1), torch.ones(1, 1, 1, 1),
@@ -78,12 +78,19 @@ class TestAttentionRescale(unittest.TestCase):
                              side_effect=[saved_tensors, RuntimeError("duplicate unpack")]) as unpack,
                 patch.object(sparse_module, "_sparse_attention_backward", return_value=sparse_gradients) as sparse,
                 patch.object(sparse_module, "_sink_attention_backward", return_value=sink_gradients) as sink,
+                patch.object(sparse_module, "_normalizer_backward", return_value=(
+                    torch.ones(1, 1, 1, 2), torch.ones(1, 1, 1, 2), torch.ones(1, 1, 1, 1),
+                    torch.ones(1, 1, 1, 1), torch.ones(1),
+                )) as normalizer,
             ):
                 result = sparse_module._SparseAttentionRescale.backward(context, gradient, None, None)
         unpack.assert_called_once_with()
         sparse.assert_called_once_with(context, gradient, saved_tensors)
         sink.assert_called_once_with(context, gradient, saved_tensors)
-        torch.testing.assert_close(result[0], torch.full((1, 1, 1, 2), 3.))
-        torch.testing.assert_close(result[1], torch.full((1, 1, 1, 2), 2.))
-        torch.testing.assert_close(result[2], torch.full((1, 1, 1, 1), 3.))
+        normalizer.assert_called_once_with(context, gradient, saved_tensors)
+        torch.testing.assert_close(result[0], torch.full((1, 1, 1, 2), 4.))
+        torch.testing.assert_close(result[1], torch.full((1, 1, 1, 2), 3.))
+        torch.testing.assert_close(result[2], torch.full((1, 1, 1, 1), 4.))
+        torch.testing.assert_close(result[3], torch.full((1, 1, 1, 1), 2.))
+        torch.testing.assert_close(result[4], torch.full((1,), 2.))
         self.assertEqual(len(result), 14)

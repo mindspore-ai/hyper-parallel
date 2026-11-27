@@ -56,6 +56,7 @@ from hyper_parallel.auto_parallel._layer_census import (  # pylint: disable=prot
 )
 from hyper_parallel.auto_parallel._model_spec import KindActivations, ModelSpec, ModelSpecError
 from hyper_parallel.auto_parallel._npu_contracts import npu_contracts
+from hyper_parallel.components.ops import grouped_matmul, ops as operator_selection
 from hyper_parallel.models.replacement import module_replacement
 from hyper_parallel.core.activation_memory import api as activation_memory
 from hyper_parallel.auto_parallel.sapp_nd.memory_estimation.estimate_v2 import EvaluatorV2
@@ -709,21 +710,26 @@ class TestModuleReplacements(unittest.TestCase):
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 replacement_specs([raw])
 
-    def test_a_fused_layer_keeps_less_than_an_eager_one(self):
+    def test_a_fused_layer_counts_the_selected_adapter_saves(self):
         """
         Feature: census_layer with replacements.
         Description: A Qwen3-MoE layer as Transformers builds it, and with
             the recipe's fused RMSNorm, grouped-query attention and grouped
             experts installed, at 256 tokens without checkpointing.
-        Expectation: The fused layer keeps less between its passes and its
-            backward holds less; it holds the
-            parameters its source held, so the parts count the same.
+        Expectation: Saved bytes agree with the selected adapters' operator
+            records, normalization saves less, and source parameter counts
+            are retained. Precision-preserving activation adapters can keep
+            more intermediates, so total memory need not decrease.
         """
         config, specs = _qwen3_moe(), _recipe_specs()
         eager = census_layer(config, 0, 256)
         fused = census_layer(config, 0, 256, replacements=specs)
-        self.assertLess(fused[0], eager[0])
-        self.assertLess(fused[1], eager[1])
+        eager_ops = census_saved_ops(config, 0, 256)
+        fused_ops = census_saved_ops(config, 0, 256, replacements=specs)
+        self.assertEqual(eager[0], sum(eager_ops.values()) * 256)
+        self.assertEqual(fused[0], sum(fused_ops.values()) * 256)
+        self.assertLess(fused_ops["normOp"], eager_ops["normOp"])
+        self.assertGreaterEqual(fused[1], fused[0])
         self.assertEqual(census_parameters(config, 0, replacements=specs), census_parameters(config, 0))
 
     def test_what_the_fused_kernels_save_is_named_by_op(self):
@@ -763,6 +769,27 @@ class TestModuleReplacements(unittest.TestCase):
                 self.assertIsInstance(cached["fake"], FakeTensor)
             self.assertEqual(set(cached), {"real"})
             self.assertIs(cached["real"], real_mask)
+
+    def test_contracts_restore_op_select_after_an_exception(self):
+        """Shape-only adapters must not replace runtime selection or cached real kernels."""
+        previous = operator_selection.get_backends()
+        self.addCleanup(operator_selection.set_backends, previous)
+        operator_selection.set_backends({"grouped_matmul": "native"})
+        inputs, weights, ends = torch.ones(3, 2), torch.ones(2, 2, 4), torch.tensor([1, 3])
+        expected = grouped_matmul(inputs, weights, ends)
+        used = operator_selection.used_backends()
+        implementation = importlib.import_module("hyper_parallel.components.ops.impl.grouped_matmul")
+        selector = getattr(implementation, "_select_for_call")
+        with self.assertRaisesRegex(RuntimeError, "leave contracts"):
+            with npu_contracts(), FakeTensorMode():
+                output = grouped_matmul(torch.empty(3, 2), torch.empty(2, 2, 4), torch.empty(2, dtype=torch.int64))
+                self.assertIsInstance(output, FakeTensor)
+                self.assertEqual(tuple(output.shape), (3, 4))
+                raise RuntimeError("leave contracts")
+        self.assertIs(getattr(implementation, "_select_for_call"), selector)
+        self.assertEqual(operator_selection.get_backends(), {"grouped_matmul": "native"})
+        self.assertEqual(operator_selection.used_backends(), used)
+        torch.testing.assert_close(grouped_matmul(inputs, weights, ends), expected)
 
     def test_a_replacement_this_host_cannot_build_is_refused(self):
         """
@@ -852,19 +879,19 @@ class TestModuleReplacements(unittest.TestCase):
         Feature: context.census with plan_overrides, through the parser.
         Description: A train.yaml of the Qwen3-MoE asking for a census, with
             the recipe's plan_overrides and without them.
-        Expectation: ND prices the run with what the census measured of the
-            modules the run builds, which keep less than Transformers' own.
+        Expectation: ND receives exactly the census records of the modules
+            the run builds, including precision-preserving adapter overhead.
         """
         with open(_RECIPE, encoding="utf-8") as handle:
             entries = yaml.safe_load(handle)["plan_overrides"]
-        peaks = {}
-        for name, plan in (("eager", None), ("fused", entries)):
-            with patch(_HF_CONFIG, return_value=_qwen3_moe()), tempfile.TemporaryDirectory() as folder:
+        for plan in (None, entries):
+            config = _qwen3_moe()
+            with patch(_HF_CONFIG, return_value=config), tempfile.TemporaryDirectory() as folder:
                 path = _train_yaml(folder, census=True, plan_overrides=plan)
                 ccfg = EvaluatorV2(path, framework="hyper_v2", log_level=0).ccfg
-                peaks[name] = EvaluatorV2(path, framework="hyper_v2", log_level=0).estimate_peak()
-                self.assertIsNotNone(ccfg.census)
-        self.assertLess(peaks["fused"], peaks["eager"])
+                expected = census_activations(config, [{"kind": "decoder", "count": 2}], 4096,
+                                              replacements=replacement_specs(plan))
+                self.assertEqual(ccfg.census, expected)
 
 
 class TestCensusPricing(unittest.TestCase):

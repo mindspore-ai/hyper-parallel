@@ -39,6 +39,10 @@ state it.
 
 Any other kernel raises when called, naming it.
 
+During this context, OpSelect's covered families resolve their NPU adapters
+against these contracts even for host FakeTensors. Adapter resolution stays
+local to the census and leaves the runtime selector and its caches untouched.
+
 A fused module may cache a constant the first time it runs, as the attention
 caches the compressed causal mask its sparse mode takes, one per device.
 Under the census's fake tensors that constant is a fake tensor, which a real
@@ -374,6 +378,33 @@ def _stand_in() -> types.ModuleType:
 TORCH_NPU = _stand_in()
 
 
+@contextlib.contextmanager
+def _op_select_contracts() -> Iterator[None]:
+    """Resolve fused OpSelect adapters against the stand-in without runtime cache pollution."""
+    # These imports follow model initialization to avoid its component-registration cycle.
+    registry = importlib.import_module("hyper_parallel.components.ops.registry").builtin_registry
+    families = ("rms_norm", "swiglu", "rope", "grouped_matmul", "grouped_swiglu",
+                "moe_token_permute", "moe_token_unpermute")
+    modules = [importlib.import_module(f"hyper_parallel.components.ops.impl.{family}") for family in families]
+    selectors = [getattr(module, "_select_for_call") for module in modules]
+    resolved = {}
+
+    def select(spec: Any, *, device: torch.device) -> Any:
+        """Use logical NPU contracts even when census tensors reside on the host."""
+        del device
+        if spec not in resolved:
+            resolved[spec] = registry.resolve(spec, "torch_npu", types.SimpleNamespace(type="npu"))[1]
+        return resolved[spec]
+
+    try:
+        for module in modules:
+            setattr(module, "_select_for_call", select)
+        yield
+    finally:
+        for module, selector in zip(modules, selectors):
+            setattr(module, "_select_for_call", selector)
+
+
 def _drop_fake_caches() -> None:
     """Drop the fake tensors what ran under the contracts left in the runtime's caches.
 
@@ -410,7 +441,8 @@ def npu_contracts() -> Iterator[types.ModuleType]:
     for module in _holders(previous):
         module.torch_npu = TORCH_NPU
     try:
-        yield TORCH_NPU
+        with _op_select_contracts():
+            yield TORCH_NPU
     finally:
         _drop_fake_caches()
         if previous is _ABSENT:

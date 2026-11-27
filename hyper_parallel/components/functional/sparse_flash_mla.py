@@ -165,7 +165,7 @@ def supports_fused_attention_inputs(query: torch.Tensor, ratio: int, window: int
     """
     if query.device.type != "npu" or query.dtype != torch.bfloat16:
         return False
-    if query.shape[-1] != 512 or window != 128 or ratio not in (0, 1, 2):
+    if query.shape[-1] != 512 or window != 128 or ratio not in (0, 1, 2, 4):
         return False
     if query.shape[1] not in (1, 2, 4, 8, 16, 32, 64, 128) or query.shape[2] == 0:
         return False

@@ -15,7 +15,6 @@
 """Numerical and build-contract tests for the shared Qwen3 RL integration."""
 # pylint: disable=protected-access
 
-import importlib
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -39,6 +38,7 @@ from rl.weight_sync.packed_weight import (
     build_packed_weight_buckets, materialize_packed_weight_bucket, unpack_packed_weights,
 )
 
+from hyper_parallel.components.ops import ops
 from hyper_parallel.distributed import ShardingPlanner as SharedPlanner
 from hyper_parallel.distributed._builder import parameter_sharding
 from hyper_parallel.distributed.mesh import DistributedSetup, MeshContext
@@ -75,14 +75,7 @@ def tiny_config() -> Qwen3Config:
 
 @pytest.fixture(name="cpu_kernels")
 def _cpu_kernels(monkeypatch):
-    """Use independent CPU mathematical oracles for only the NPU primitives."""
-    def rms(x: torch.Tensor, weight: torch.Tensor, epsilon: float, cast_order: str) -> torch.Tensor:
-        """Compute a CPU RMS reference with the family-specific rounding order."""
-        normalized = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + epsilon)
-        if cast_order == "before_weight":
-            return normalized.to(x.dtype) * weight
-        return (normalized * weight.float()).to(x.dtype)
-
+    """Select native normalization and replace the remaining NPU attention primitives."""
     def rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, **_kwargs: Any) -> torch.Tensor:
         """Compute the independent CPU rotary reference."""
         first, second = x.chunk(2, dim=-1)
@@ -103,11 +96,14 @@ def _cpu_kernels(monkeypatch):
         )
         return (out,)
 
-    # CPU oracles replace the family NPU boundary, including its device precondition.
-    norm_module = importlib.import_module("hyper_parallel.components.modules.common.rms_norm")
-    monkeypatch.setattr(norm_module, "_npu_rms_norm", rms)
     monkeypatch.setattr(torch_npu, "npu_rotary_mul", rotary)
     monkeypatch.setattr(torch_npu, "npu_fusion_attention", attention)
+    previous = ops.get_backends()
+    ops.set_backends({**previous, "rms_norm": "native", "rope": "native"})
+    try:
+        yield
+    finally:
+        ops.set_backends(previous)
 
 
 def replace_model(model: torch.nn.Module) -> torch.nn.Module:

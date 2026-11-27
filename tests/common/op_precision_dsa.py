@@ -22,7 +22,7 @@ import torch
 
 from hyper_parallel.components import ops as operators
 from tests.common.op_precision import PrecisionCase
-from tests.common.op_precision_cases import Inputs
+from tests.common.op_precision_inputs import Inputs
 
 
 def _compressed_bounds(layout, query, token):
@@ -238,12 +238,25 @@ def dsa_cases(dtype: torch.dtype, hardware: bool = False) -> list[PrecisionCase]
     # even when a short document has only one valid compressed candidate.
     attention_indices = torch.nn.functional.pad(indices, (0, 510), value=-1) if hardware else indices
     attention_key = torch.cat((teacher_key, inputs.tensor(1, 510, attention_width)), dim=1) if hardware else teacher_key
+    attention_layout, attention_query, attention_length = layout, teacher_query, length
+    if hardware:
+        # A2/A3 compressed TopK attention requires ratio four. Each document
+        # includes its initial empty prefix and two queries with a complete block.
+        attention_length = 10
+        attention_layout = operators.DsaQueryLayout(
+            compress_ratio=4, segments=((0, 5, 0, 1, 1), (5, 10, 1, 2, 1)),
+        )
+        attention_query = inputs.tensor(1, heads, attention_length, attention_width)
+        attention_indices = torch.full((1, attention_length, 512), -1, dtype=torch.int32)
+        attention_indices[:, 3:5, 0] = 0
+        attention_indices[:, 8:10, 0] = 1
     cases.append(PrecisionCase("deepseek_sparse_attention", "compressed_banks", "window_and_compressed",
                                operators.deepseek_sparse_attention_compressed_banks, _compressed_attention,
-                               (teacher_query, inputs.tensor(1, 1, length, attention_width),
+                               (attention_query, inputs.tensor(1, 1, attention_length, attention_width),
                                 attention_key, attention_indices, sinks),
-                               {"layout": layout, "scale": attention_width ** -0.5, "window": 128 if hardware else 2,
-                                "global_sequence_length": length, "global_key_length": attention_key.shape[1]}, dtype))
+                               {"layout": attention_layout, "scale": attention_width ** -0.5,
+                                "window": 128 if hardware else 2, "global_sequence_length": attention_length,
+                                "global_key_length": attention_key.shape[1]}, dtype))
     # A longer single document supplies multiple candidates, so the KL and its
     # three student derivatives are nonzero rather than a one-choice softmax.
     kl_layout = operators.DsaQueryLayout(compress_ratio=2, segments=((0, 6, 0, 3, 0),))

@@ -22,6 +22,8 @@ import torch_npu
 from einops import rearrange
 import omni_training_custom_ops  # noqa: F401  # pylint: disable=unused-import
 
+from hyper_parallel.components.ops._dsa_layout import packed_segments, selected_packed_keys, selected_packed_scores
+
 
 def _sparse_attention_forward(
     query_nope, compressed_kv, query_rope, key_rope, topk_indices,
@@ -78,8 +80,8 @@ def _rescale_sparse_outputs(
 ):
     """Combine the two attention outputs using stable softmax weights."""
     sink_output = rearrange(sink_output, "s b (n d) -> b s n d", n=num_heads)
-    softmax_max = softmax_max.squeeze(0).view(batch_size, sequence_length, num_heads)
-    softmax_sum = softmax_sum.squeeze(0).view(batch_size, sequence_length, num_heads)
+    softmax_max = softmax_max.transpose(0, 1).reshape(batch_size, sequence_length, num_heads)
+    softmax_sum = softmax_sum.transpose(0, 1).reshape(batch_size, sequence_length, num_heads)
     sink_softmax_max = sink_softmax_max[:, :, :, 0].transpose(1, 2)
     sink_softmax_sum = sink_softmax_sum[:, :, :, 0].transpose(1, 2)
     combined_max = torch.maximum(softmax_max, sink_softmax_max)
@@ -95,20 +97,20 @@ def _sparse_attention_backward(ctx, grad_rescaled_output, saved_tensors):
     """Compute sparse gradients and restore their BSND layout."""
     (
         query_nope, compressed_kv, query_rope, key_rope, sink_key, _, topk_indices,
-        softmax_max, softmax_sum, _, _, rescaled_output, output_scale, _,
+        softmax_max, softmax_sum, _, _, output_scale, _, output, _,
     ) = saved_tensors
     query_nope, compressed_kv, query_rope, key_rope = [
         rearrange(tensor, "b s n d -> (b s) n d")
         for tensor in (query_nope, compressed_kv, query_rope, key_rope)
     ]
     grad_output = rearrange(output_scale * grad_rescaled_output, "b s n d -> (b s) n d")
-    rescaled_output = rearrange(rescaled_output, "b s n d -> (b s) n d")
+    output = rearrange(output, "b s n d -> (b s) n d")
     if query_rope.size(-1) > 0:
         grad_output = grad_output[:, :, :-query_rope.size(-1)]
-        rescaled_output = rescaled_output[:, :, :-query_rope.size(-1)]
+        output = output[:, :, :-query_rope.size(-1)]
     gradients = torch.ops.custom.npu_sparse_flash_attention_grad_enhance(
         query_nope, compressed_kv, compressed_kv, topk_indices,
-        grad_output.to(sink_key.dtype), rescaled_output, softmax_max, softmax_sum, ctx.scale,
+        grad_output.to(sink_key.dtype), output, softmax_max, softmax_sum, ctx.scale,
         sparse_block_size=1,
         actual_seq_qlen=ctx.actual_seq_qlen,
         actual_seq_kvlen=ctx.actual_seq_kvlen,
@@ -129,7 +131,7 @@ def _sink_attention_backward(ctx, grad_rescaled_output, saved_tensors):
     """Compute sink gradients and restore their BSND layout."""
     (
         query_nope, _, query_rope, _, sink_key, sink_value, _, _, _,
-        sink_softmax_max, sink_softmax_sum, rescaled_output, _, sink_scale,
+        sink_softmax_max, sink_softmax_sum, _, sink_scale, _, sink_output,
     ) = saved_tensors
     query = rearrange(torch.cat([query_nope, query_rope], dim=-1), "b s n d -> s b (n d)")
     grad_output = rearrange(sink_scale * grad_rescaled_output, "b s n d -> s b (n d)")
@@ -143,7 +145,7 @@ def _sink_attention_backward(ctx, grad_rescaled_output, saved_tensors):
         atten_mask=None,
         softmax_max=sink_softmax_max,
         softmax_sum=sink_softmax_sum,
-        attention_in=rearrange(rescaled_output, "b s n d -> s b (n d)"),
+        attention_in=rearrange(sink_output, "b s n d -> s b (n d)"),
         scale_value=ctx.scale,
         inner_precise=0,
         keep_prob=ctx.keep_prob,
@@ -155,6 +157,56 @@ def _sink_attention_backward(ctx, grad_rescaled_output, saved_tensors):
         rearrange(grad_query, "s b (n d) -> b s n d", n=ctx.num_heads),
         rearrange(grad_key, "s b (n d) -> b s n d", n=sink_key.size(2)),
         rearrange(grad_value, "s b (n d) -> b s n d", n=sink_value.size(2)),
+    )
+
+
+def _normalizer_backward(ctx, grad_output, saved_tensors):
+    """Differentiate the two softmax masses used to merge sparse and sink attention."""
+    query, key, q_rope, k_rope, sink_key, _, indices, maximum, total = saved_tensors[:9]
+    alpha, beta, sparse_output, sink_output = saved_tensors[11:]
+    mass_gradient = (
+        (grad_output.float() * (sparse_output.float() - sink_output.float())).sum(-1)
+        * alpha.squeeze(-1) * beta.squeeze(-1)
+    )
+    query, key, q_rope, k_rope = (tensor.flatten(0, 1).float() for tensor in (query, key, q_rope, k_rope))
+    grad_query, grad_key, grad_q_rope, grad_k_rope = (
+        torch.zeros_like(tensor) for tensor in (query, key, q_rope, k_rope)
+    )
+    mass_gradient = mass_gradient.flatten(0, 1)
+    for qs, qe, ks, ke in packed_segments(ctx.actual_seq_qlen, ctx.actual_seq_kvlen):
+        for start in range(qs, qe, 32):
+            end = min(start + 32, qe)
+            selected_indices = indices[start:end]
+            causal_end = torch.arange(start, end, device=query.device) - qe + ke - ks
+            selected, valid = selected_packed_keys(key[ks:ke], selected_indices, causal_end=causal_end)
+            rotary, _ = selected_packed_keys(k_rope[ks:ke], selected_indices, causal_end=causal_end)
+            scores = (selected_packed_scores(query[start:end], selected)
+                      + selected_packed_scores(q_rope[start:end], rotary)) * ctx.scale
+            probabilities = (
+                scores.masked_fill(~valid.unsqueeze(2), -torch.inf) - maximum[:, start:end].transpose(0, 1)[..., None]
+            ).exp() / total[:, start:end].transpose(0, 1)[..., None].clamp_min(torch.finfo(torch.float32).tiny)
+            weights = probabilities * mass_gradient[start:end].unflatten(-1, scores.shape[1:3])[..., None] * ctx.scale
+            for source, selected_keys, query_grad, key_grad in (
+                (query, selected, grad_query, grad_key), (q_rope, rotary, grad_q_rope, grad_k_rope),
+            ):
+                query_grad[start:end] = torch.einsum("tngk,tnkd->tngd", weights, selected_keys).flatten(1, 2)
+                rows = torch.einsum("tngk,tngd->tnkd", weights, source[start:end].unflatten(1, scores.shape[1:3]))
+                positions = selected_indices.clamp(0, ke - ks - 1).long() + ks
+                heads = torch.arange(key.shape[1], device=key.device)[None, :, None].expand_as(positions)
+                key_grad.index_put_((positions.flatten(), heads.flatten()), rows.flatten(0, 2), accumulate=True)
+
+    full_query = torch.cat((query, q_rope), dim=-1).reshape(*saved_tensors[0].shape[:-1], -1)
+    sink_probabilities = (torch.einsum("bthd,bshd->bths", full_query, sink_key.float()) * ctx.scale).softmax(-1)
+    sink_weights = -mass_gradient.reshape_as(saved_tensors[0][..., 0])[..., None] * sink_probabilities * ctx.scale
+    sink_query_gradient = torch.einsum("bths,bshd->bthd", sink_weights, sink_key.float()).flatten(0, 1)
+    sink_key_gradient = torch.einsum("bths,bthd->bshd", sink_weights, full_query)
+    sink_q, sink_q_rope = sink_query_gradient.split((query.shape[-1], q_rope.shape[-1]), dim=-1)
+    return (
+        (grad_query + sink_q).reshape_as(saved_tensors[0]),
+        grad_key.reshape_as(saved_tensors[1]),
+        (grad_q_rope + sink_q_rope).reshape_as(saved_tensors[2]),
+        grad_k_rope.reshape_as(saved_tensors[3]),
+        sink_key_gradient,
     )
 
 
@@ -204,9 +256,10 @@ class _SparseAttentionRescale(torch.autograd.Function):
             softmax_sum,
             sink_softmax_max,
             sink_softmax_sum,
-            rescaled_output,
             output_scale,
             sink_scale,
+            output,
+            rearrange(sink_output, "s b (n d) -> b s n d", n=num_heads),
         )
         ctx.batch_size = batch_size
         ctx.sequence_length = sequence_length
@@ -215,6 +268,7 @@ class _SparseAttentionRescale(torch.autograd.Function):
         ctx.keep_prob = keep_prob
         ctx.actual_seq_qlen = actual_seq_qlen
         ctx.actual_seq_kvlen = actual_seq_kvlen
+        ctx.mark_non_differentiable(softmax_max, softmax_sum)
         return rescaled_output, softmax_max, softmax_sum
 
     @staticmethod
@@ -245,12 +299,15 @@ class _SparseAttentionRescale(torch.autograd.Function):
             [saved_tensors[0].size(-1), saved_tensors[2].size(-1)],
             dim=-1,
         )
+        # Branch kernels differentiate their own normalized outputs. The merge
+        # weights also depend on Q/K, including the sink's rotary value tail.
+        corrections = _normalizer_backward(ctx, grad_rescaled_output, saved_tensors)
         return (
-            grad_query_nope + sink_grad_query_nope,
-            grad_key + grad_value,
-            grad_query_rope + sink_grad_query_rope,
-            grad_key_rope,
-            sink_grad_key,
+            (grad_query_nope.float() + sink_grad_query_nope.float() + corrections[0]).to(saved_tensors[0].dtype),
+            (grad_key.float() + grad_value.float() + corrections[1]).to(saved_tensors[1].dtype),
+            (grad_query_rope.float() + sink_grad_query_rope.float() + corrections[2]).to(saved_tensors[2].dtype),
+            (grad_key_rope.float() + corrections[3]).to(saved_tensors[3].dtype),
+            (sink_grad_key.float() + corrections[4]).to(saved_tensors[4].dtype),
             sink_grad_value,
             *((None,) * 8),
         )

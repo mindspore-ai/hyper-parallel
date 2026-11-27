@@ -27,6 +27,7 @@ from hyper_parallel.components.functional.lightning_indexer import lightning_ind
 from hyper_parallel.components.functional.mhc_post import mhc_post
 from hyper_parallel.components.functional.mhc_pre import mhc_pre
 from hyper_parallel.components.functional.sparse_flash_mla import sparse_flash_mla
+from hyper_parallel.components.ops.impl import mhc_post as mhc_post_impl
 from hyper_parallel.tools.dryrun.ops import (
     DryRunOpRegistry,
     get_dryrun_op_registry,
@@ -242,7 +243,7 @@ def test_cann_mhc_pre_and_post_dispatch_under_fake_mode():
         alpha = torch.empty(3, dtype=torch.float32, device="npu:0", requires_grad=True)
         beta = torch.empty(24, dtype=torch.float32, device="npu:0", requires_grad=True)
         y, h_post, h_res, res = mhc_pre(x, phi, alpha, beta, 4, backend="cann")
-        out = mhc_post(y, res, h_post, h_res, 4, backend="cann")
+        out = mhc_post(y, res, h_post, h_res, 4)
         out.sum().backward()
         assert x.grad.shape == x.shape
         assert phi.grad.shape == phi.shape
@@ -323,6 +324,7 @@ def test_cann_mhc_pre_and_post_autograd_with_mocked_ops():
     )
     with (
         patch("importlib.import_module", return_value=SimpleNamespace()),
+        patch.object(mhc_post_impl, "require_package", return_value=SimpleNamespace()),
         patch.object(torch.ops, "cann_ops_transformer", fake_ops, create=True),
     ):
         x = torch.randn(2, 4, 16, requires_grad=True)
@@ -330,7 +332,7 @@ def test_cann_mhc_pre_and_post_autograd_with_mocked_ops():
         alpha = torch.randn(3, requires_grad=True)
         beta = torch.randn(24, requires_grad=True)
         y, h_post, h_res, res = mhc_pre(x, phi, alpha, beta, 4, backend="cann")
-        out = mhc_post(y, res, h_post, h_res, 4, backend="cann")
+        out = mhc_post_impl._CannMhcPost.apply(res.reshape(2, 4, 4, 4), h_res, y, h_post).flatten(2)
         out.sum().backward()
         assert x.grad.shape == x.shape
         assert phi.grad.shape == phi.shape
