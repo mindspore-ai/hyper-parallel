@@ -129,6 +129,7 @@ class MultiLatentAttentionModule(nn.Module):
         *,
         module: nn.Module | None = None,
         config: Any = None,
+        layer_idx: int | None = None,
         attention_interface: Callable[..., tuple[torch.Tensor, torch.Tensor | None]] = (
             npu_fusion_attention_forward
         ),
@@ -140,6 +141,7 @@ class MultiLatentAttentionModule(nn.Module):
                 An already-fused MLA reuses all child modules and their Parameters.
             config: Direct construction dimensions and attention options; exclusive with module.
                 Uses the DeepSeek parameter layout: optional down/output bias, bias-free up projections.
+            layer_idx: Cache-layer index for direct construction; overrides the source index when supplied.
             attention_interface: Local FA implementation returning BSND output and optional weights.
 
         Note:
@@ -147,16 +149,21 @@ class MultiLatentAttentionModule(nn.Module):
             initializes native Linear weights and unit RMSNorm scales, without creating an HF model.
         """
         super().__init__()
+        if layer_idx is not None and (
+            isinstance(layer_idx, bool) or not isinstance(layer_idx, int) or layer_idx < 0
+        ):
+            raise ValueError("MLA layer_idx must be a nonnegative integer")
         self.attention_interface = attention_interface
+        self.layer_idx = layer_idx
         self._config_initialization = module is None or getattr(module, "_config_initialization", False)
         if module is None:
             if config is None:
                 raise ValueError("MLA construction requires config or a source module")
             self._initialize_config(config)
-            return
-        if config is not None:
-            raise ValueError("MLA construction accepts config or module, not both")
-        self._initialize_source(module)
+        else:
+            if config is not None:
+                raise ValueError("MLA construction accepts config or module, not both")
+            self._initialize_source(module)
 
     def _initialize_source(self, module: nn.Module) -> None:
         """Read source math options and reuse its managed projection children."""
@@ -263,7 +270,6 @@ class MultiLatentAttentionModule(nn.Module):
     def _initialize_config(self, config: Any) -> None:
         """Construct the same parameter tree directly, without an intermediate HF model."""
         self.config = config
-        self.layer_idx = getattr(config, "layer_idx", None)
         dimensions = {
             "num_heads": config.num_attention_heads,
             "q_lora_rank": config.q_lora_rank,

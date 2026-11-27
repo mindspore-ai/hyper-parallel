@@ -37,7 +37,7 @@ from hyper_parallel.components.functional.npu_fusion_attention import (
     _prepare_fusion_attention_context, resolve_packed_sequence_lengths,
 )
 from hyper_parallel.components.modules.attention.multi_latent_attention.cp_multi_latent_attention import (
-    MLADimensions, MLACPPlan, _causal_partition, _kv_exchange_ranges,
+    CPMultiLatentAttentionModule, MLADimensions, MLACPPlan, _causal_partition, _kv_exchange_ranges,
 )
 from hyper_parallel.distributed.mesh import DistributedSetup, LogicalDeviceMesh, MeshContext
 from hyper_parallel.distributed._builder.planner import ShardingPlanner
@@ -110,6 +110,91 @@ def _reference_rotary_single(tensor, cos, sin, *, rotary_interleaved, use_fused_
 
 class TestMLAContextParallel(unittest.TestCase):
     """Keep focused adapter contracts; distributed score math lives in the ST worker."""
+
+    def test_local_constructor_layer_index_routes_compressed_cache(self) -> None:
+        """Feature: Local MLA cache ownership.
+        Description: Use explicit layer indices, ignore config.layer_idx and retain source metadata on replacement.
+        Expectation: Cache updates use constructor or source indices without mutating configuration or parameters.
+        """
+        source = make_mla()
+        source.layer_idx = 5
+        source.config.layer_idx = 11
+        config = SimpleNamespace(**vars(source.config), hidden_size=source.linear_qkv.in_features,
+                                 dtype=source.linear_qkv.weight.dtype)
+        hidden = torch.randn(1, 2, config.hidden_size, dtype=config.dtype)
+        state, _ = source.prepare_attention_inputs(hidden)
+        for constructor, origin in (
+            (MultiLatentAttentionModule, "config"), (MultiLatentAttentionModule, "module"),
+            (MultiLatentAttention, "config"), (MultiLatentAttention, "module"),
+        ):
+            for requested in (None, 0, 3):
+                with self.subTest(constructor=constructor.__name__, origin=origin, layer_idx=requested):
+                    arguments = {origin: config if origin == "config" else source}
+                    member = constructor(**arguments, layer_idx=requested)
+                    cache = Mock()
+                    cache.update.side_effect = lambda key, value, index: (key, value)
+                    member.exchange_attention(state, past_key_values=cache)
+                    expected = (None if origin == "config" else 5) if requested is None else requested
+                    self.assertEqual(cache.update.call_args.args[2], expected)
+                    self.assertEqual(config.layer_idx, 11)
+                    self.assertEqual(source.layer_idx, 5)
+                    if origin == "module":
+                        self.assertIs(member.linear_qkv.weight, source.linear_qkv.weight)
+
+    def test_local_constructor_rejects_invalid_explicit_layer_index(self) -> None:
+        """Feature: Local MLA cache index validation.
+        Description: Reject malformed explicit indices before executing the attention layer.
+        Expectation: Negative, Boolean and fractional indices fail at construction.
+        """
+        source = make_mla()
+        for constructor in (MultiLatentAttentionModule, CPMultiLatentAttentionModule, MultiLatentAttention):
+            for layer_idx in (-1, True, 1.5):
+                with self.subTest(constructor=constructor.__name__, layer_idx=layer_idx):
+                    with self.assertRaises(ValueError):
+                        constructor(module=source, layer_idx=layer_idx)
+
+    def test_cp_constructor_retains_explicit_and_source_layer_indices(self) -> None:
+        """Feature: CP MLA construction.
+        Description: Construct CP members through both the class and the public family.
+        Expectation: Explicit indices override source metadata; config indices are ignored.
+        """
+        source = make_mla()
+        source.layer_idx = 5
+        source.config.layer_idx = 11
+        config = SimpleNamespace(**vars(source.config), hidden_size=source.linear_qkv.in_features,
+                                 dtype=source.linear_qkv.weight.dtype)
+        for constructor in (CPMultiLatentAttentionModule, MultiLatentAttention):
+            for origin in ("config", "module"):
+                for requested in (None, 0, 3):
+                    with self.subTest(constructor=constructor.__name__, origin=origin, layer_idx=requested):
+                        arguments = {origin: config if origin == "config" else source}
+                        member = constructor(**arguments, layer_idx=requested, context={"cp_size": 2})
+                        expected = (None if origin == "config" else 5) if requested is None else requested
+                        self.assertEqual(member.layer_idx, expected)
+                        self.assertEqual(member.cp_plan.cp_degree, 2)
+                        self.assertEqual(config.layer_idx, 11)
+                        self.assertEqual(source.layer_idx, 5)
+                        if origin == "module":
+                            self.assertIs(member.linear_qkv.weight, source.linear_qkv.weight)
+
+    def test_family_promotion_preserves_explicit_layer_indices(self) -> None:
+        """Feature: Deferred CP family selection.
+        Description: Promote local members with independent layer indices under a shared config.
+        Expectation: CP preparation preserves each index, request and parameter identity.
+        """
+        config = make_deepseek_model().config
+        config.layer_idx = 11
+        mesh = MeshContext(device_mesh=LogicalDeviceMesh(("cp",), (2,)), cp_size=2)
+        with torch.device("meta"):
+            members = [MultiLatentAttention(config=config, layer_idx=index) for index in (0, 3)]
+        for index, member in zip((0, 3), members):
+            identities = {name: id(parameter) for name, parameter in member.named_parameters()}
+            member, _ = prepare_model_components(member, build_module_context(DistributedSetup(mesh_context=mesh)))
+            self.assertEqual(member.layer_idx, index)
+            self.assertEqual(get_family_build_info(member).request.kwargs["layer_idx"], index)
+            self.assertEqual(get_family_build_info(member).resolved.variant, "cp")
+            self.assertEqual(identities, {name: id(parameter) for name, parameter in member.named_parameters()})
+        self.assertEqual(config.layer_idx, 11)
 
     def test_local_callback_arguments(self) -> None:
         """

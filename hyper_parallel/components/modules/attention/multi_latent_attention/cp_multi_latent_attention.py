@@ -372,6 +372,7 @@ class CPMultiLatentAttentionModule(MultiLatentAttentionModule):
     """
 
     def __init__(self, *, module: nn.Module | None = None, config: Any = None,
+                 layer_idx: int | None = None,
                  module_fqn: str = "", context: Any = None,
                  strategy: str = "expanded_ulysses", overlap: bool = False,
                  ulysses_degree: int | None = None, kv_exchange: str = "all_gather",
@@ -381,6 +382,7 @@ class CPMultiLatentAttentionModule(MultiLatentAttentionModule):
         Args:
             module: Optional source attention with parameters to retain.
             config: Native mathematical configuration, exclusive with module.
+            layer_idx: Cache-layer index; overrides the source index when supplied.
             module_fqn: Construction context supplied by the family framework.
             context: Logical CP and TP sizes before resources are bound.
             strategy: Expanded QKV or latent KV representation for communication.
@@ -394,7 +396,7 @@ class CPMultiLatentAttentionModule(MultiLatentAttentionModule):
         for name, callback in (("rotary_fn", rotary_fn), ("attention_interface", attention_interface)):
             if callback is not None and not callable(callback):
                 raise TypeError(f"{name} must be callable")
-        super().__init__(module=module, config=config)
+        super().__init__(module=module, config=config, layer_idx=layer_idx)
         self.rotary_fn = rotary_fn
         if attention_interface is not None:
             self.attention_interface = attention_interface

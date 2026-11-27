@@ -119,6 +119,7 @@ def mla_local_parallel_spec(*, module: nn.Module, member: Any) -> ParallelModule
 
 def _build_local(
     *, config: Any = None, module: nn.Module | None = None, module_fqn: str = "", context: Any = None,
+    layer_idx: int | None = None,
     strategy: str = "expanded_ulysses", overlap: bool = False,
     ulysses_degree: int | None = None, kv_exchange: str = "all_gather",
 ) -> nn.Module:
@@ -127,12 +128,13 @@ def _build_local(
     implementation = import_module('.multi_latent_attention', __package__).MultiLatentAttentionModule
 
     del module_fqn, context, strategy, overlap, ulysses_degree, kv_exchange
-    return implementation(config=config, module=module)
+    return implementation(config=config, module=module, layer_idx=layer_idx)
 
 
 @module_replacement
 def MultiLatentAttention(  # pylint: disable=invalid-name
     *, config: Any = None, module: nn.Module | None = None,
+    layer_idx: int | None = None,
     module_fqn: str = "", context: Any = None, mesh: Any = None,
     strategy: str = "expanded_ulysses", overlap: bool = False,
     ulysses_degree: int | None = None, kv_exchange: str = "all_gather",
@@ -142,6 +144,7 @@ def MultiLatentAttention(  # pylint: disable=invalid-name
     Args:
         config: Full model dimensions and attention options for direct construction.
         module: Optional source attention; exclusive with config.
+        layer_idx: Cache-layer index; overrides the source index when supplied.
         module_fqn: Source path supplied by model replacement.
         context: Logical build constraints. Topology selects the local or CP implementation.
         mesh: Optional existing job mesh used by the shared layout planner.
@@ -154,7 +157,7 @@ def MultiLatentAttention(  # pylint: disable=invalid-name
         The concrete MLA algorithm with family provenance and unchanged parameter FQNs.
     """
     return build_family(MultiLatentAttention, config=config, module=module,
-                        module_fqn=module_fqn, context=context, mesh=mesh,
+                        module_fqn=module_fqn, context=context, mesh=mesh, layer_idx=layer_idx,
                         strategy=strategy, overlap=overlap, ulysses_degree=ulysses_degree, kv_exchange=kv_exchange)
 
 

@@ -34,15 +34,17 @@ class GatedMultiLatentAttentionModule(MultiLatentAttentionModule):
     NoPE disables their rotation. Model adapters only preserve forward APIs.
     """
 
-    def __init__(self, *, module: nn.Module | None = None, config: Any = None) -> None:
+    def __init__(self, *, module: nn.Module | None = None, config: Any = None,
+                 layer_idx: int | None = None) -> None:
         """Construct mandatory-gate NoPE MLA with the ordinary MLA parameter layout.
 
         Args:
             module: Optional NoPE source with an enabled plain Linear output gate.
             config: Direct construction dimensions, exclusive with module; NoPE is intrinsic to this class.
+            layer_idx: Cache-layer index; overrides the source index when supplied.
         """
         if module is None:
-            super().__init__(config=config)
+            super().__init__(config=config, layer_idx=layer_idx)
             self.use_nope = True
             self.g_proj = nn.Linear(
                 config.hidden_size, self.num_heads * self.v_head_dim,
@@ -55,7 +57,7 @@ class GatedMultiLatentAttentionModule(MultiLatentAttentionModule):
             raise ValueError("GatedMultiLatentAttention requires an enabled output gate")
         if type(module.g_proj) is not nn.Linear:  # pylint: disable=unidiomatic-typecheck
             raise ValueError("Gated MLA requires a plain Linear output gate")
-        super().__init__(module=module, config=config)
+        super().__init__(module=module, config=config, layer_idx=layer_idx)
         self.use_nope = True
         self.g_proj = module.g_proj
 

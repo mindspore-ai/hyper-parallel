@@ -32,7 +32,7 @@ from hyper_parallel.components.modules.attention.deepseek_sparse_attention.cp_de
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention.deepseek_sparse_attention import (
     SparseAttentionSequenceMetadata,
 )
-from hyper_parallel.components.modules.module_family import FamilyRequest, build_family
+from hyper_parallel.components.modules.module_family import FamilyRequest, build_family, get_family_build_info
 from hyper_parallel.distributed.module_binding import ParallelBinding
 from hyper_parallel.models.module_build import prepare_model_components
 from tests.common.mark_utils import arg_mark
@@ -106,6 +106,86 @@ class TestDeepseekSparseAttention(unittest.TestCase):
                 self.assertEqual(module.linear_qkv.weight.shape, (20, 16))
                 self.assertEqual(module.index_topk, 1024)
                 self.assertEqual({parameter.device.type for parameter in module.parameters()}, {"cpu"})
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_layer_index_comes_from_constructor_in_local_and_cp_members(self) -> None:
+        """Direct and family construction ignore config.layer_idx and retain explicit zero indices."""
+        config = _config()
+        config.layer_idx = 99
+        for constructor in (DeepseekSparseAttentionModule, CPDeepseekSparseAttentionModule, DeepseekSparseAttention):
+            for requested in (None, 0, 3):
+                with self.subTest(constructor=constructor.__name__, layer_idx=requested):
+                    options = {"context": {"cp_size": 2}} if constructor is DeepseekSparseAttention else {}
+                    member = constructor(config=config, layer_idx=requested, kv_cp_size=2, **options)
+                    self.assertEqual(member.layer_idx, requested)
+                    self.assertEqual(config.layer_idx, 99)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_source_layer_index_takes_priority_over_constructor_argument(self) -> None:
+        """Replacement and CP promotion retain source layers even when the caller supplies another index."""
+        source = DeepseekSparseAttention(config=_config(), layer_idx=5)
+        source.config.layer_idx = 99
+        for constructor in (DeepseekSparseAttentionModule, CPDeepseekSparseAttentionModule, DeepseekSparseAttention):
+            for requested in (None, 0, 3):
+                with self.subTest(constructor=constructor.__name__, layer_idx=requested):
+                    options = {"context": {"cp_size": 2}} if constructor is DeepseekSparseAttention else {}
+                    member = constructor(module=source, layer_idx=requested, kv_cp_size=2, **options)
+                    self.assertEqual(member.layer_idx, 5)
+                    for name, parameter in member.named_parameters():
+                        self.assertIs(parameter, source.get_parameter(name))
+                    self.assertEqual(source.layer_idx, 5)
+                    self.assertEqual(source.config.layer_idx, 99)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_deferred_cp_preparation_preserves_explicit_layer_indices(self) -> None:
+        """Saved requests promote independently indexed layers without changing their shared config or parameters."""
+        config = _config()
+        config.layer_idx = 99
+        for index in (0, 3):
+            with self.subTest(layer_idx=index):
+                local = DeepseekSparseAttention(config=config, layer_idx=index, kv_cp_size=2)
+                parameters = dict(local.named_parameters())
+                promoted, _ = prepare_model_components(local, {"cp_size": 2})
+                self.assertIs(type(promoted), CPDeepseekSparseAttentionModule)
+                self.assertEqual(promoted.layer_idx, index)
+                self.assertEqual(get_family_build_info(promoted).request.kwargs["layer_idx"], index)
+                for name, parameter in promoted.named_parameters():
+                    self.assertIs(parameter, parameters[name])
+        self.assertEqual(config.layer_idx, 99)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_unfused_source_layer_number_does_not_fall_back_to_config(self) -> None:
+        """HF-style conversion retains layer_number or None and ignores the constructor layer index."""
+        config = _config()
+        config.layer_idx = 99
+        native = DeepseekSparseAttentionModule(config=config)
+        source = SimpleNamespace(
+            config=config, training=False,
+            q_a_proj=torch.nn.Linear(config.hidden_size, config.q_lora_rank, bias=False),
+            kv_a_proj_with_mqa=torch.nn.Linear(
+                config.hidden_size, config.kv_lora_rank + config.qk_rope_head_dim, bias=False,
+            ),
+            **{name: getattr(native, name) for name in (
+                "q_a_layernorm", "kv_a_layernorm", "q_b_proj", "kv_b_proj", "o_proj", "indexer",
+            )},
+        )
+        for source_index in (None, 5):
+            source.layer_number = source_index
+            for requested in (None, 0, 3):
+                with self.subTest(source_index=source_index, layer_idx=requested):
+                    member = DeepseekSparseAttentionModule(module=source, layer_idx=requested)
+                    self.assertEqual(member.layer_idx, source_index)
+                    self.assertIs(member.q_b_proj.weight, source.q_b_proj.weight)
+                    self.assertEqual(config.layer_idx, 99)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_invalid_layer_indices_fail_before_construction(self) -> None:
+        """Local, inherited CP and family constructors reject negative, Boolean and fractional indices."""
+        for constructor in (DeepseekSparseAttentionModule, CPDeepseekSparseAttentionModule, DeepseekSparseAttention):
+            for layer_idx in (-1, True, 1.5):
+                with self.subTest(constructor=constructor.__name__, layer_idx=layer_idx):
+                    with self.assertRaisesRegex(ValueError, "layer_idx"):
+                        constructor(config=_config(), layer_idx=layer_idx)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_cp_defaults_match_factory_and_deferred_requests(self) -> None:

@@ -386,9 +386,8 @@ class DeepseekSparseAttentionModule(nn.Module):
         """Read main-attention and indexer dimensions from a source or config."""
         config = self.config
         indexer = getattr(module, "indexer", None)
-        self.layer_idx = getattr(
-            module, "layer_idx", getattr(module, "layer_number", getattr(config, "layer_idx", None)),
-        )
+        if module is not None:
+            self.layer_idx = getattr(module, "layer_idx", getattr(module, "layer_number", None))
         self.num_heads = getattr(module, "num_heads", config.num_attention_heads)
         self.q_lora_rank = getattr(module, "q_lora_rank", config.q_lora_rank)
         self.kv_lora_rank = getattr(module, "kv_lora_rank", config.kv_lora_rank)
@@ -542,6 +541,7 @@ class DeepseekSparseAttentionModule(nn.Module):
 
     def __init__(
         self, *, config: Any = None, module: nn.Module | None = None,
+        layer_idx: int | None = None,
         module_fqn: str = "", context: Mapping[str, Any] | None = None,
         kv_cp_size: int = 1, kv_cp_strategy: str = "allgather",
         cp_comm_overlap: bool = False, dense_warmup: bool | None = None,
@@ -552,6 +552,7 @@ class DeepseekSparseAttentionModule(nn.Module):
             config: Native dimensions/options, exclusive with module; optional dtype/device
                 select parameter placement. Otherwise the active Torch defaults apply.
             module: Source attention or an unbound concrete family member.
+            layer_idx: Layer index for direct construction; ignored when module is supplied.
             module_fqn: Source path supplied by replacement.
             context: Logical construction context, without execution resources.
             kv_cp_size: KV domain size retained for deferred family promotion.
@@ -561,6 +562,11 @@ class DeepseekSparseAttentionModule(nn.Module):
         """
         super().__init__()
         del module_fqn
+        if layer_idx is not None and (
+            isinstance(layer_idx, bool) or not isinstance(layer_idx, int) or layer_idx < 0
+        ):
+            raise ValueError("DSA layer_idx must be a nonnegative integer")
+        self.layer_idx = layer_idx
         if (config is None) == (module is None):
             raise ValueError("DeepSeek-V3.2 sparse attention requires exactly one of config or module")
         if not isinstance(kv_cp_size, int) or isinstance(kv_cp_size, bool) or kv_cp_size < 1:
