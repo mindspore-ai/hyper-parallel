@@ -1,0 +1,331 @@
+# Single-NPU random-model video training with real decoded MP4 frames.
+# Dense MLP parents own I/O; their child projections own parameters in native and offline planning.
+model:
+  _target_: hyper_parallel.models.openpangu_v2_vl_moe.model_parallel_spec.build_openpangu_vl
+  config: &vl_config
+    architectures:
+    - OpenPanguV2VL
+    model_type: openpangu_v2_vl_moe
+    dtype: float32
+    text_config:
+      model_type: openpangu_v2_vl_text
+      architectures:
+      - OpenPanguV2ForCausalLM
+      vocab_size: 256
+      hidden_size: 512
+      intermediate_size: 1024
+      num_hidden_layers: 2
+      num_attention_heads: 4
+      num_key_value_heads: 4
+      q_lora_rank: 64
+      kv_lora_rank: 64
+      qk_nope_head_dim: 32
+      qk_rope_head_dim: 32
+      v_head_dim: 32
+      moe_intermediate_size: 256
+      n_routed_experts: 4
+      n_shared_experts: 1
+      num_experts_per_tok: 2
+      first_k_dense_replace: 1
+      num_nextn_predict_layers: 1
+      use_mhc: true
+      mhc_num_stream: 4
+      use_mome: false
+      param_sink_number: 0
+      moe_aux_loss_coeff: 0.0
+      index_head_dim: 64
+      index_num_attention_heads: 4
+      index_topk: 8
+      dtype: float32
+      pad_token_id: 0
+      bos_token_id: 2
+      eos_token_id: 3
+    vision_config:
+      depth: 2
+      num_heads: 4
+      hidden_size: 128
+      intermediate_size: 256
+      out_hidden_size: 128
+      patch_size: 2
+      temporal_patch_size: 2
+      in_channels: 3
+      spatial_merge_size: 2
+      mm_unit_vision_select_layer:
+      - -1
+      - -2
+      mrope_section:
+      - 4
+      - 6
+      - 6
+      dtype: float32
+    video_token_id: 253
+    image_token_id: 254
+    vision_start_token_id: 251
+    vision_end_token_id: 252
+  torch_dtype: bfloat16
+model_init_dtype: float32
+model_integration:
+  mode: runtime
+training:
+  train_iters: 10
+  eval_iters: 0
+  global_batch_size: 1
+  micro_batch_size: 1
+  backend: hccl
+  init_device: cpu
+  loss_aggregation: token_weighted
+  max_grad_norm: 1.0
+  seed: 42
+accelerator:
+  tp_size: 1
+  cp_size: 1
+  ep_size: 1
+  pp_size: 1
+  sequence_parallel: false
+  loss_parallel: false
+fsdp_config:
+  dp_shard_size: 1
+  edp_shard_size: 1
+  mix_precision:
+    param_dtype: bfloat16
+    reduce_dtype: float32
+    cast_forward_inputs: false
+activation_checkpoint:
+  mode: 'off'
+plan_overrides:
+- match: model.language_model.layers.*.*_mhc_pre_module
+  params:
+    phi.weight:
+      tp: replicate
+    branch_alpha:
+      tp: replicate
+    branch_beta:
+      tp: replicate
+    norm_gamma:
+      tp: replicate
+  in_src:
+    x:
+      tp: replicate
+  in_dst:
+    x:
+      tp: replicate
+  out_src:
+    hidden_states:
+      tp: replicate
+    h_post:
+      tp: replicate
+    h_res:
+      tp: replicate
+    residual:
+      tp: replicate
+  out_dst:
+    hidden_states:
+      tp: replicate
+    h_post:
+      tp: replicate
+    h_res:
+      tp: replicate
+    residual:
+      tp: replicate
+- match: model.language_model.layers.*.merge_mhc_module
+  params:
+    phi.weight:
+      tp: replicate
+    branch_alpha:
+      tp: replicate
+    branch_beta:
+      tp: replicate
+    norm_gamma:
+      tp: replicate
+  in_src:
+    x:
+      tp: replicate
+  in_dst:
+    x:
+      tp: replicate
+  out_src:
+    hidden_states:
+      tp: replicate
+  out_dst:
+    hidden_states:
+      tp: replicate
+- match: model.language_model.layers.*.eh_proj
+  params:
+    weight:
+      tp: replicate
+  in_src:
+    input:
+      tp: replicate
+  in_dst:
+    input:
+      tp: replicate
+  out_src:
+    output:
+      tp: replicate
+  out_dst:
+    output:
+      tp: replicate
+- match: model.language_model.layers.0.mlp
+  params: {}
+  in_src:
+    x:
+      tp: replicate
+  in_dst:
+    x:
+      tp: replicate
+  out_src:
+    output:
+      tp: replicate
+  out_dst:
+    output:
+      tp: replicate
+- match: model.visual.patch_embed
+  params:
+    proj.weight:
+      tp: replicate
+  in_src:
+    hidden_states:
+      tp: replicate
+  in_dst:
+    hidden_states:
+      tp: replicate
+  out_src:
+    output:
+      tp: replicate
+  out_dst:
+    output:
+      tp: replicate
+- match: model.visual.merger.mlp.[02]
+  params:
+    weight:
+      tp: replicate
+    bias:
+      tp: replicate
+  in_src:
+    input:
+      tp: replicate
+  in_dst:
+    input:
+      tp: replicate
+  out_src:
+    output:
+      tp: replicate
+  out_dst:
+    output:
+      tp: replicate
+- match: model.visual.vision_projection
+  params:
+    fc1.weight:
+      tp: replicate
+    fc1.bias:
+      tp: replicate
+  in_src:
+    hidden_states:
+      tp: replicate
+  in_dst:
+    hidden_states:
+      tp: replicate
+  out_src:
+    output:
+      tp: replicate
+  out_dst:
+    output:
+      tp: replicate
+- match: model.visual.blocks.*.mlp
+  params: {}
+  in_src:
+    x:
+      tp: replicate
+  in_dst:
+    x:
+      tp: replicate
+  out_src:
+    output:
+      tp: replicate
+  out_dst:
+    output:
+      tp: replicate
+- match: model.language_model.layers.0.mlp.linear_fc[12]
+  params:
+    weight:
+      tp: replicate
+  in_src:
+    input:
+      tp: replicate
+  in_dst:
+    input:
+      tp: replicate
+  out_src:
+    output:
+      tp: replicate
+  out_dst:
+    output:
+      tp: replicate
+- match: model.visual.blocks.*.mlp.linear_fc[12]
+  params:
+    weight:
+      tp: replicate
+    bias:
+      tp: replicate
+  in_src:
+    input:
+      tp: replicate
+  in_dst:
+    input:
+      tp: replicate
+  out_src:
+    output:
+      tp: replicate
+  out_dst:
+    output:
+      tp: replicate
+dataset:
+  _target_: hyper_parallel.data.omni.build_online_omni_mapping_dataset
+  training_mode: sft
+  model_assets:
+    _target_: hyper_parallel.models.openpangu_v2_vl_moe.video_data.build_small_video_processor
+    config: *vl_config
+  data_transform:
+    _target_: hyper_parallel.models.openpangu_v2_vl_moe.video_data.SmallVideoTransform
+    max_seq_len: 32
+  data_path: output/training_demo/openpangu_vl/data/conversations.json
+  data_config: {}
+dataloader:
+  _target_: hyper_parallel.data.batching.OmniPackingLoader
+  collate_fn:
+    _target_: hyper_parallel.data.batching.build_omni_collate_fn
+  get_batch:
+    _target_: hyper_parallel.data.batching.OmniParallelBatch
+  sampler_type: single
+  token_budget: 32
+  min_buffered_samples: 1
+  data_sharding: false
+  drop_last: true
+  use_background_prefetcher: false
+  num_workers: 0
+  pin_memory: false
+  prefetch_factor: null
+optimizer:
+  _target_: hyper_parallel.components.optim.AdamW
+  fp32_main_params: true
+  no_decay_params:
+  - bias
+  - norm
+  adamw_config:
+    adamw_lr: 0.0001
+    adamw_weight_decay: 0.01
+    adamw_betas:
+    - 0.9
+    - 0.999
+    adamw_eps: 1.0e-08
+lr_scheduler:
+  _target_: hyper_parallel.components.optim.MultiLRScheduler
+  lr_decay_style: constant
+  lr_config:
+    lr: 0.0001
+    lr_warmup_steps: 0
+    min_lr: 0.0001
+checkpoint:
+  save_ckpt: false
+  restore_from: null
+loss_fn: null
