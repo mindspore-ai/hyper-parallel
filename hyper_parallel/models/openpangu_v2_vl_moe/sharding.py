@@ -24,8 +24,6 @@ from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 
 
 _REPLICATED_BOUNDARIES = (
-    ("*.layers.*.attn_mhc_pre_module", "x", ("hidden_states", "h_post", "h_res", "residual")),
-    ("*.layers.*.mlp_mhc_pre_module", "x", ("hidden_states", "h_post", "h_res", "residual")),
     ("*.layers.*.merge_mhc_module", "x", ("hidden_states",)),
     ("*.layers.*.eh_proj", "input", ("output",)),
 )

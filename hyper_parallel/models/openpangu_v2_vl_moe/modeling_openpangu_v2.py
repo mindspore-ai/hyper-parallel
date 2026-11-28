@@ -36,7 +36,8 @@ from transformers.utils import TransformersKwargs, can_return_tuple
 from transformers.utils.generic import check_model_inputs
 
 from hyper_parallel.components.modules import (
-    MhcPostModule,
+    MHCPost,
+    MHCPre,
     MhcPreModule,
     MTPLayer,
     RMSNorm,
@@ -193,18 +194,21 @@ class OpenPanguV2TextDecoderLayer(GradientCheckpointingLayer):
             mhc_config.sinkhorn_iters = config.mhc_recur_norm
             mhc_config.norm_eps = getattr(config, "norm_eps", config.hc_eps)
             mhc_config.use_gamma = config.mhc_use_gamma
-            self.attn_mhc_pre_module = MhcPreModule(config=mhc_config)
+            self.attn_mhc_pre_module = MHCPre(config=mhc_config)
+            # Native model initialization owns the stream-specific branch coefficients.
+            self.attn_mhc_pre_module._hp_reset_after_materialization = False
             self.attn_mhc_pre_module._pangu_init_stream = self.layer_number % config.mhc_num_stream
             self.attn_mhc_pre_module.phi._pangu_init_role = "input"
             if config.perform_initialization:
                 config._standalone_init_weights(self.attn_mhc_pre_module.phi)
-            self.attn_mhc_post_module = MhcPostModule(config=mhc_config)
-            self.mlp_mhc_pre_module = MhcPreModule(config=mhc_config)
+            self.attn_mhc_post_module = MHCPost(config=mhc_config)
+            self.mlp_mhc_pre_module = MHCPre(config=mhc_config)
+            self.mlp_mhc_pre_module._hp_reset_after_materialization = False
             self.mlp_mhc_pre_module._pangu_init_stream = self.layer_number % config.mhc_num_stream
             self.mlp_mhc_pre_module.phi._pangu_init_role = "input"
             if config.perform_initialization:
                 config._standalone_init_weights(self.mlp_mhc_pre_module.phi)
-            self.mlp_mhc_post_module = MhcPostModule(config=mhc_config)
+            self.mlp_mhc_post_module = MHCPost(config=mhc_config)
 
         # --- Merge MHC module (conditional) ---
         if config.use_mhc and self.layer_number == config.num_hidden_layers and not self.is_mtp:

@@ -68,21 +68,6 @@ activation_checkpoint:
   mode: "off"
 
 plan_overrides:
-  - match: "model.layers.*.*_mhc_pre_module"
-    in_src:
-      x: {tp: replicate}
-    in_dst:
-      x: {tp: replicate}
-    out_src:
-      hidden_states: {tp: replicate}
-      h_post: {tp: replicate}
-      h_res: {tp: replicate}
-      residual: {tp: replicate}
-    out_dst:
-      hidden_states: {tp: replicate}
-      h_post: {tp: replicate}
-      h_res: {tp: replicate}
-      residual: {tp: replicate}
   - match: "model.layers.*.merge_mhc_module"
     in_src:
       x: {tp: replicate}
