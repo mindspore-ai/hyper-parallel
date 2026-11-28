@@ -23,7 +23,23 @@ from torch import nn
 from hyper_parallel.components.modules.module_family import ModuleFamily, build_family, register_module_family
 from hyper_parallel.components.modules.family import SelectorSpec, VariantRule
 from hyper_parallel.models.replacement import module_replacement
-from ._utils import _validate_pipelined, pipelined_mhc_sharding
+from hyper_parallel.distributed.module_binding import ParallelModuleSpec
+from ._utils import (
+    _validate_pipelined, mhc_pre_sharding, mhc_post_sharding, pipelined_mhc_sharding,
+    validate_mhc_pre_layout, validate_mhc_post_layout,
+)
+
+
+def mhc_pre_parallel_spec(*, module: nn.Module, member: Any) -> ParallelModuleSpec:
+    """Validate pre layouts while retaining the standalone computation implementation."""
+    del module, member
+    return ParallelModuleSpec("mhc.pre.local", validate=validate_mhc_pre_layout)
+
+
+def mhc_post_parallel_spec(*, module: nn.Module, member: Any) -> ParallelModuleSpec:
+    """Validate post layouts while retaining the standalone computation implementation."""
+    del module, member
+    return ParallelModuleSpec("mhc.post.local", validate=validate_mhc_post_layout)
 
 
 @module_replacement
@@ -39,6 +55,7 @@ def MHCPre(  # pylint: disable=invalid-name
 register_module_family(ModuleFamily(
     name="mhc_pre", baseline=MHCPre,
     variants={"local": "hyper_parallel.components.modules.mhc.mhc_pre.MhcPreModule"}, default_variant="local",
+    sharding=mhc_pre_sharding, parallel_spec=mhc_pre_parallel_spec,
 ))
 
 
@@ -55,6 +72,7 @@ def MHCPost(  # pylint: disable=invalid-name
 register_module_family(ModuleFamily(
     name="mhc_post", baseline=MHCPost,
     variants={"local": "hyper_parallel.components.modules.mhc.mhc_post.MhcPostModule"}, default_variant="local",
+    sharding=mhc_post_sharding, parallel_spec=mhc_post_parallel_spec,
 ))
 
 

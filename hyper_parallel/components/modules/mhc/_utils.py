@@ -82,6 +82,87 @@ def _validate_settings(num_stream: int, hidden_size: int | None = None, sinkhorn
         raise TypeError("use_gamma must be bool")
 
 
+def _mhc_layout(module: nn.Module, context: Any, input_names: tuple[str, ...],
+                output_names: tuple[str, ...], parameter_names: set[str]) -> ModuleShardingSpec:
+    """Keep complete stream/coefficient features while following the local token shard."""
+    replicated = {axis: Replicate() for axis in context.mesh_dim_names if axis in context.axis_sizes}
+    tokens = dict(replicated)
+    if context.axis_sizes["cp"] > 1:
+        tokens["cp"] = Shard(1)
+    if context.axis_sizes["tp"] > 1 and context.sequence_parallel:
+        tokens["tp"] = Shard(1)
+    params = {}
+    for name, _ in module.named_parameters():
+        if name not in parameter_names:
+            raise ValueError(f"MHC parameter {name!r} has no declared sharding role")
+        params[name] = dict(replicated)
+    return ModuleShardingSpec(
+        params=params,
+        in_src={name: dict(tokens) for name in input_names},
+        in_dst={name: dict(tokens) for name in input_names},
+        out_src={name: dict(tokens) for name in output_names},
+        out_dst={name: dict(tokens) for name in output_names},
+        out_names=output_names, is_boundary=True,
+    )
+
+
+def mhc_pre_sharding(*, module: nn.Module, module_fqn: str, member: Any,
+                     context: Any) -> ModuleShardingSpec:
+    """Own pre coefficients and optional gamma; keep all four outputs token-aligned.
+
+    Example:
+        With TP=2, CP=2 and sequence parallel enabled, every existing parameter
+        (``phi.weight``, ``branch_alpha``, ``branch_beta``, optional ``norm_gamma``)
+        has ``{tp: Replicate(), cp: Replicate()}``. Input ``x`` and outputs
+        ``hidden_states``, ``h_post``, ``h_res``, ``residual`` all have
+        ``{tp: Shard(1), cp: Shard(1)}`` in both source and destination layouts.
+        Without sequence parallel the TP token placement is Replicate; inactive
+        CP replicates tokens. Stream and coefficient dimensions remain complete.
+    """
+    del module_fqn, member
+    return _mhc_layout(module, context, ("x",), ("hidden_states", "h_post", "h_res", "residual"),
+                       {"phi.weight", "branch_alpha", "branch_beta", "norm_gamma"})
+
+
+def mhc_post_sharding(*, module: nn.Module, module_fqn: str, member: Any,
+                      context: Any) -> ModuleShardingSpec:
+    """Align block output, residual and both mixing coefficients on the token shard.
+
+    Inputs ``x``, ``residual``, ``h_post`` and ``h_res`` and output ``hidden_states``
+    use the same CP/SP token placements as MHC pre. This module owns no parameters.
+    """
+    del module_fqn, member
+    return _mhc_layout(module, context, ("x", "residual", "h_post", "h_res"), ("hidden_states",), set())
+
+
+def _validate_mhc_layout(sharding: ModuleShardingSpec, expected: ModuleShardingSpec) -> None:
+    """Reject feature sharding and inconsistent coefficient computation layouts."""
+    if not sharding.is_boundary or sharding.out_names != expected.out_names:
+        raise ValueError("MHC requires its declared output boundary and names")
+    for field in ("params", "in_src", "in_dst", "out_src", "out_dst"):
+        actual, required = getattr(sharding, field), getattr(expected, field)
+        if actual is None or set(actual) != set(required):
+            raise ValueError(f"MHC must declare every {field} port or parameter")
+        for name, placements in required.items():
+            for axis in set(actual[name]) | set(placements):
+                placement = actual[name].get(axis, Replicate())
+                if axis == "tp" and field in ("in_src", "out_dst"):
+                    if placement not in (Replicate(), Shard(1)):
+                        raise ValueError("MHC external TP token ports support Replicate or Shard(1)")
+                elif placement != placements.get(axis, Replicate()):
+                    raise ValueError(f"MHC unsupported {field} layout for {name!r} on {axis}")
+
+
+def validate_mhc_pre_layout(*, module: nn.Module, sharding: ModuleShardingSpec, context: Any) -> None:
+    """Preserve pre parameter replication and coefficient token ownership after overrides."""
+    _validate_mhc_layout(sharding, mhc_pre_sharding(module=module, module_fqn="", member=None, context=context))
+
+
+def validate_mhc_post_layout(*, module: nn.Module, sharding: ModuleShardingSpec, context: Any) -> None:
+    """Preserve post input alignment after overrides."""
+    _validate_mhc_layout(sharding, mhc_post_sharding(module=module, module_fqn="", member=None, context=context))
+
+
 def pipelined_mhc_sharding(*, module: nn.Module, module_fqn: str, member: Any,
                            context: Any) -> ModuleShardingSpec:
     """Own every coefficient matrix and keep token-local coefficient outputs aligned."""

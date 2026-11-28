@@ -14,6 +14,7 @@
 # ============================================================================
 """mHC family construction, state and portable execution regression."""
 import unittest
+from copy import deepcopy
 from types import SimpleNamespace
 
 import torch
@@ -160,3 +161,61 @@ class TestMHCFamily(unittest.TestCase):
         for context in ({"tp_size": 2}, {"cp_size": 4}):
             with self.subTest(context=context), self.assertRaisesRegex(NotImplementedError, "TP=CP=1"):
                 PipelinedMhc(config=config, context=context, shifted=True, use_fused_ops=True)
+
+    def test_pre_post_own_parameters_and_align_every_token_port(self) -> None:
+        """Pre/post preserve complete stream features and optional gamma under CP and SP."""
+        for use_gamma in (False, True):
+            model = torch.nn.Module()
+            model.pre = MHCPre(config=MHCPreConfig(4, 16, use_gamma=use_gamma))
+            model.post = MHCPost(config=MHCPostConfig(4))
+            for tp, cp, sp in ((1, 1, False), (2, 1, False), (2, 2, False), (2, 2, True)):
+                with self.subTest(use_gamma=use_gamma, tp=tp, cp=cp, sp=sp):
+                    context = FamilyShardingContext(("tp", "cp"), {"tp": tp, "cp": cp}, {}, sp)
+                    owned = collect_owned_layouts(model, context)
+                    self.assertEqual(set(owned.specs), {"pre", "post"})
+                    self.assertEqual(owned.owned_names, set(dict(model.named_parameters())))
+                    pre, post = owned.specs["pre"], owned.specs["post"]
+                    expected = {"phi.weight", "branch_alpha", "branch_beta"}
+                    if use_gamma:
+                        expected.add("norm_gamma")
+                    self.assertEqual(set(pre.params), expected)
+                    self.assertEqual(post.params, {})
+                    self.assertEqual(pre.out_names, ("hidden_states", "h_post", "h_res", "residual"))
+                    self.assertEqual(set(post.in_src), {"x", "residual", "h_post", "h_res"})
+                    tokens = {"tp": Shard(1) if tp > 1 and sp else Replicate(),
+                              "cp": Shard(1) if cp > 1 else Replicate()}
+                    for layout in (pre, post):
+                        for placements in layout.params.values():
+                            self.assertEqual(placements, {"tp": Replicate(), "cp": Replicate()})
+                        for field in ("in_src", "in_dst", "out_src", "out_dst"):
+                            for placements in getattr(layout, field).values():
+                                self.assertEqual(placements, tokens)
+                    validate_owned_layouts(model, SimpleNamespace(modules=owned.specs), owned, context)
+
+    def test_pre_post_reject_feature_shards_and_misaligned_coefficients(self) -> None:
+        """Overrides cannot shard coefficients, lose parameters or change computation ownership."""
+        model = torch.nn.Module()
+        model.pre = MHCPre(config=MHCPreConfig(4, 16, use_gamma=True))
+        model.post = MHCPost(config=MHCPostConfig(4))
+        context = FamilyShardingContext(("tp", "cp"), {"tp": 2, "cp": 2}, {}, True)
+        owned = collect_owned_layouts(model, context)
+        for owner, field, name, axis, placement in (
+            ("pre", "params", "phi.weight", "tp", Shard(0)),
+            ("pre", "out_src", "h_res", "cp", Replicate()),
+            ("post", "in_dst", "h_post", "tp", Replicate()),
+            ("post", "in_src", "residual", "tp", Shard(-1)),
+        ):
+            with self.subTest(owner=owner, field=field, name=name):
+                layouts = deepcopy(owned.specs)
+                getattr(layouts[owner], field)[name][axis] = placement
+                if field == "out_src" and axis == "cp":
+                    layouts[owner].out_dst[name][axis] = placement
+                with self.assertRaisesRegex(ValueError, "MHC"):
+                    validate_owned_layouts(model, SimpleNamespace(modules=layouts), owned, context)
+        layouts = deepcopy(owned.specs)
+        del layouts["pre"].params["norm_gamma"]
+        with self.assertRaisesRegex(ValueError, "required parameter ownership"):
+            validate_owned_layouts(model, SimpleNamespace(modules=layouts), owned, context)
+        model.pre.register_parameter("extra", torch.nn.Parameter(torch.ones(1)))
+        with self.assertRaisesRegex(ValueError, "no declared sharding role"):
+            collect_owned_layouts(model, context)

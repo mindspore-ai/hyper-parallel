@@ -46,7 +46,7 @@ if TYPE_CHECKING:
     from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts_family import GroupedExperts
     from hyper_parallel.components.modules.linear import Linear
     from hyper_parallel.components.modules.engram import Engram
-    from hyper_parallel.components.modules.mhc import MhcPostModule, MhcPreModule, PipelinedMhc
+    from hyper_parallel.components.modules.mhc import MHCPre, MHCPost, MhcPostModule, MhcPreModule, PipelinedMhc
     from hyper_parallel.components.modules.common.rms_norm import OffsetRMSNorm, RMSNorm
     from hyper_parallel.components.modules.moe.shared_expert import SharedExpert
     from hyper_parallel.components.modules.common.causal_lm_head import CausalLMHead, CausalLMHeadModule
