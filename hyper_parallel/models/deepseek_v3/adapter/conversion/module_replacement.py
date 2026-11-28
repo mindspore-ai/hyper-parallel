@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Compatibility imports for existing DeepSeek-V3 replacement configurations."""
+"""Compatibility imports for existing DeepSeek-V3 Dense Linear replacement configurations."""
 
-from hyper_parallel.components.quantization.modules.replacement import replace_grouped_experts, replace_linear
+from hyper_parallel.components.quantization.modules.replacement import replace_linear
 
-__all__ = ["replace_linear", "replace_grouped_experts"]
+__all__ = ["replace_linear"]

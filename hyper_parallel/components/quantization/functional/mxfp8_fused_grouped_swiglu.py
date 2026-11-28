@@ -27,9 +27,17 @@ if TYPE_CHECKING:
 
 
 def _save_operands(ctx, counts, projected, operands):
-    """Expose physical tensors to saved-tensor hooks, never carrier wrappers."""
-    ctx.operand_metadata = tuple((tuple(q.shape), q.dtype, q.quantizer) for q in operands)
-    buffers = tuple(buffer for q in operands for buffer in (q.row_data, q.row_scale, q.col_data, q.col_scale))
+    """Expose only needed physical tensors to saved-tensor hooks, never carrier wrappers."""
+    metadata = []
+    buffers = []
+    for operand in operands:
+        if operand is None:
+            metadata.append(None)
+            buffers.extend((None,) * 4)
+        else:
+            metadata.append((tuple(operand.shape), operand.dtype, operand.quantizer))
+            buffers.extend((operand.row_data, operand.row_scale, operand.col_data, operand.col_scale))
+    ctx.operand_metadata = tuple(metadata)
     ctx.save_for_backward(counts, projected, *buffers)
 
 
@@ -37,7 +45,11 @@ def _restore_operands(ctx):
     """Use the same physical-buffer reconstruction as the upstream Dense/GMM path."""
     counts, projected, *buffers = ctx.saved_tensors
     operands = []
-    for index, (shape, dtype, quantizer) in enumerate(ctx.operand_metadata):
+    for index, meta in enumerate(ctx.operand_metadata):
+        if meta is None:
+            operands.append(None)
+            continue
+        shape, dtype, quantizer = meta
         row, row_scale, col, col_scale = buffers[4 * index:4 * index + 4]
         operands.append(MXFP8Tensor(shape, dtype, quantizer=quantizer, row_data=row,
                                    row_scale=row_scale, col_data=col, col_scale=col_scale))
@@ -63,7 +75,7 @@ def _fused_quant(projected, quantizer, counts, gradient=None, clamp_limit=None):
                        row_data=row, row_scale=row_scale, col_data=col, col_scale=col_scale)
 
 
-def _gmm(left, right, counts, dtype, layout="NN"):
+def _gmm(left, right, counts, dtype, layout="NT"):
     """Use the existing MXFP8 adapter and count-based expert partitioning."""
     return mxfp8_grouped_matmul(left, right, layout=layout, group_list=counts,
                                group_type=2 if layout == "TN" else 0,
@@ -71,7 +83,7 @@ def _gmm(left, right, counts, dtype, layout="NN"):
 
 
 class _FusedGroupedSwiGLU(torch.autograd.Function):
-    """Own both GMMs and fusion so external autograd edges remain ordinary tensors."""
+    """Own both GMMs and fusion directly on canonical [E, O, K] weights without physical transpose copies."""
 
     @staticmethod
     def forward(
@@ -79,14 +91,14 @@ class _FusedGroupedSwiGLU(torch.autograd.Function):
         gate_up: torch.Tensor, down: torch.Tensor, counts: torch.Tensor, quantizer: "MXFP8Quantizer",
         clamp_limit: Optional[float],
     ) -> torch.Tensor:
-        """Compute two MXFP8 GMMs with a fused activation/quantization boundary.
+        """Quantize [E, O, K] weights in place, run two NT MXFP8 GMMs, and retain only backward views.
 
         Args:
             ctx: Autograd save context.
-            inputs: Expert-major token matrix.
-            gate_up: Canonical gate/up weights.
-            down: Canonical down weights.
-            counts: Per-expert token counts.
+            inputs: Expert-major token matrix ``[R, H]``.
+            gate_up: Canonical packed gate/up weights ``[E, 2I, H]``.
+            down: Canonical down weights ``[E, H, I]``.
+            counts: Per-expert token counts ``[E]``.
             quantizer: MXFP8 quantizer.
             clamp_limit: Optional positive clipping limit for DeepSeek experts.
         """
@@ -95,14 +107,38 @@ class _FusedGroupedSwiGLU(torch.autograd.Function):
         ctx.clamp_limit = clamp_limit
         if inputs.shape[0] == 0:
             ctx.save_for_backward()
-            return inputs.new_empty((0, down.shape[-1]))
-        input_q = quantizer.quantize(inputs, group_list=counts, group_list_type=1, rowwise=True, colwise=True)
-        gate_up_q = quantizer.quantize(gate_up.contiguous(), rowwise=True, colwise=True)
-        down_q = quantizer.quantize(down.contiguous(), rowwise=True, colwise=True)
-        projected = _gmm(input_q, gate_up_q, counts, inputs.dtype)
+            return inputs.new_empty((0, down.shape[1]))
+        needs_input = inputs.requires_grad
+        needs_gate = gate_up.requires_grad
+        needs_down = down.requires_grad
+        needs_swiglu_bwd = needs_input or needs_gate
+
+        input_q = quantizer.quantize(
+            inputs.contiguous(), group_list=counts if needs_gate else None, group_list_type=1,
+            rowwise=True, colwise=needs_gate,
+        )
+        gate_up_q = quantizer.quantize(gate_up.contiguous(), rowwise=True, colwise=needs_input)
+        projected = _gmm(input_q, gate_up_q, counts, inputs.dtype, "NT")
+        input_q.update_usage(rowwise=False, colwise=needs_gate)
+        gate_up_q.update_usage(rowwise=False, colwise=needs_input)
+
         activated_q = _fused_quant(projected, quantizer, counts, clamp_limit=clamp_limit)
-        output = _gmm(activated_q, down_q, counts, inputs.dtype)
-        _save_operands(ctx, counts, projected, (input_q, gate_up_q, activated_q, down_q))
+        down_q = quantizer.quantize(down.contiguous(), rowwise=True, colwise=needs_swiglu_bwd)
+        output = _gmm(activated_q, down_q, counts, inputs.dtype, "NT")
+        activated_q.update_usage(rowwise=False, colwise=needs_down)
+        down_q.update_usage(rowwise=False, colwise=needs_swiglu_bwd)
+
+        _save_operands(
+            ctx,
+            counts,
+            projected if needs_swiglu_bwd else None,
+            (
+                input_q if needs_gate else None,
+                gate_up_q if needs_input else None,
+                activated_q if needs_down else None,
+                down_q if needs_swiglu_bwd else None,
+            ),
+        )
         return output
 
     @staticmethod
@@ -110,30 +146,33 @@ class _FusedGroupedSwiGLU(torch.autograd.Function):
     def backward(
         ctx: torch.autograd.function.FunctionCtx, gradient: torch.Tensor,
     ) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor], None, None, None]:
-        """Fuse SwiGLU derivative/quantization and compute requested first gradients.
+        """Fuse SwiGLU derivative/quantization and emit contiguous [E, O, K] weight gradients directly.
 
         Args:
             ctx: Saved forward context.
-            gradient: Output gradient.
+            gradient: Output gradient ``[R, H]``.
         """
         needs_input, needs_gate, needs_down = ctx.needs_input_grad[:3]
         if ctx.shapes[0][0] == 0:
             grads = [torch.zeros(shape, device=ctx.device, dtype=ctx.dtype) if needed else None
                      for shape, needed in zip(ctx.shapes, (needs_input, needs_gate, needs_down))]
             return *grads, None, None, None
+        if not (needs_input or needs_gate or needs_down):
+            return None, None, None, None, None, None
         counts, projected, (input_q, gate_up_q, activated_q, down_q) = _restore_operands(ctx)
         grad_q = ctx.quantizer.quantize(
-            gradient, group_list=counts if needs_down else None, group_list_type=1,
-            rowwise=needs_input or needs_gate, colwise=needs_down)
-        grad_down = _gmm(activated_q, grad_q, counts, ctx.dtype, "TN") if needs_down else None
+            gradient.contiguous(), group_list=counts if needs_down else None, group_list_type=1,
+            rowwise=needs_input or needs_gate, colwise=needs_down,
+        )
+        grad_down = _gmm(grad_q, activated_q, counts, ctx.dtype, "TN") if needs_down else None
         grad_input = grad_gate = None
         if needs_input or needs_gate:
-            grad_activated = _gmm(grad_q, down_q, counts, ctx.dtype, "NT")
+            grad_activated = _gmm(grad_q, down_q, counts, ctx.dtype, "NN")
             grad_projected_q = _fused_quant(projected, ctx.quantizer, counts, grad_activated, ctx.clamp_limit)
             if needs_input:
-                grad_input = _gmm(grad_projected_q, gate_up_q, counts, ctx.dtype, "NT")
+                grad_input = _gmm(grad_projected_q, gate_up_q, counts, ctx.dtype, "NN")
             if needs_gate:
-                grad_gate = _gmm(input_q, grad_projected_q, counts, ctx.dtype, "TN")
+                grad_gate = _gmm(grad_projected_q, input_q, counts, ctx.dtype, "TN")
         return grad_input, grad_gate, grad_down, None, None, None
 
 
@@ -142,18 +181,18 @@ def fused_grouped_swiglu(
     counts: torch.Tensor, quantizer: "MXFP8Quantizer",
     *, clamp_limit: Optional[float] = None,
 ) -> torch.Tensor:
-    """Compute expert-major outputs with canonical [E,H,2I]/[E,I,H] weights.
+    """Compute expert-major outputs with canonical HuggingFace [E, 2I, H] / [E, H, I] weights.
 
     Args:
-        inputs: BF16 expert-major token matrix.
-        gate_up: Canonical packed gate/up weights.
-        down: Canonical down weights.
+        inputs: BF16/FP16 expert-major token matrix ``[R, H]``.
+        gate_up: Canonical packed gate/up weights ``[E, 2I, H]``.
+        down: Canonical down weights ``[E, H, I]``.
         counts: Per-local-expert token counts, including zero-token experts.
         quantizer: MXFP8 recipe with both fused NPU kernels available.
         clamp_limit: Optional positive clipping limit for gate and up projections.
 
     Returns:
-        Ordinary BF16 outputs before outer routing weights are applied.
+        Ordinary BF16/FP16 outputs before outer routing weights are applied.
     """
     if inputs.dtype not in (torch.bfloat16, torch.float16):
         raise ValueError("Fused MXFP8 SwiGLU requires BF16 or FP16 inputs")
@@ -161,8 +200,8 @@ def fused_grouped_swiglu(
         raise ValueError("Fused MXFP8 SwiGLU requires matching input and weight dtypes")
     if inputs.ndim != 2 or gate_up.ndim != 3 or down.ndim != 3:
         raise ValueError("Fused MXFP8 SwiGLU requires 2D inputs and 3D expert weights")
-    if (gate_up.shape[0] != down.shape[0] or gate_up.shape[1] != inputs.shape[1]
-            or gate_up.shape[2] != 2 * down.shape[1] or down.shape[2] != inputs.shape[1]):
+    if (gate_up.shape[0] != down.shape[0] or gate_up.shape[2] != inputs.shape[1]
+            or gate_up.shape[1] != 2 * down.shape[2] or down.shape[1] != inputs.shape[1]):
         raise ValueError("Fused MXFP8 SwiGLU weight dimensions do not match inputs")
     if counts.ndim != 1 or counts.numel() != gate_up.shape[0] or counts.dtype not in (torch.int32, torch.int64):
         raise ValueError("Fused MXFP8 SwiGLU requires one integer count per expert")
