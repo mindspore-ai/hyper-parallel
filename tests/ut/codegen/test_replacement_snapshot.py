@@ -28,7 +28,7 @@ import pytest
 import torch
 from torch import nn
 
-from examples.torch.module_family.config import PipelinedMhcConfig, RMSNormConfig, SwiGLUMLPConfig
+from examples.torch.module_family.config import PipelinedMhcConfig, SwiGLUMLPConfig
 
 from hyper_parallel.codegen.emit.replacement import replacement_records_from_snapshot
 from hyper_parallel.codegen.inline.framework_spec import observed_constructor_spec, replacement_spec_for
@@ -44,8 +44,8 @@ from hyper_parallel.codegen.model_build_overlay import (
 )
 from hyper_parallel.codegen.session import CodegenBuildSession
 from hyper_parallel.components.modules import (
-    Engram, EngramModule, NativeRMSNormModule, PipelinedMhc, PipelinedMhcModule,
-    RMSNorm, SwiGLUMLP, SwiGLUMLPModule,
+    Engram, EngramModule, PipelinedMhc, PipelinedMhcModule,
+    RMSNorm, RMSNormModule, SwiGLUMLP, SwiGLUMLPModule,
 )
 from hyper_parallel.distributed.mesh import DistributedSetup, LogicalDeviceMesh, MeshContext
 from hyper_parallel.models.module_build import build_module_context
@@ -534,14 +534,14 @@ class TestPublicFamilySnapshot(unittest.TestCase):
 
     def test_owned_module_factories_round_trip_without_target_aliases(self) -> None:
         """Preserve family selection and parameter ownership in emitted construction records."""
-        for factory, source_type, config in (
-            (RMSNorm, NativeRMSNormModule, RMSNormConfig(4)),
-            (SwiGLUMLP, SwiGLUMLPModule, SwiGLUMLPConfig(4, 8)),
-            (PipelinedMhc, PipelinedMhcModule, PipelinedMhcConfig(2, 4)),
-            (Engram, EngramModule, small_config()),
+        for factory, source_type, arguments in (
+            (RMSNorm, RMSNormModule, {"hidden_size": 4, "eps": 1e-5}),
+            (SwiGLUMLP, SwiGLUMLPModule, {"config": SwiGLUMLPConfig(4, 8)}),
+            (PipelinedMhc, PipelinedMhcModule, {"config": PipelinedMhcConfig(2, 4)}),
+            (Engram, EngramModule, {"config": small_config()}),
         ):
             with self.subTest(factory=factory.__name__):
-                source = source_type(config=config)
+                source = source_type(**arguments)
                 model = nn.Module()
                 model.layer = source
                 spec = ModuleReplacementSpec(match=("layer",), factory=factory, module_type=type(source))

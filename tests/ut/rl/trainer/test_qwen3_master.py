@@ -66,21 +66,19 @@ def declared_setup():
 
 def tiny_config() -> Qwen3Config:
     """Keep explicit head_dim different from hidden_size / query heads."""
-    return Qwen3Config(
-        vocab_size=64, hidden_size=24, intermediate_size=32, num_hidden_layers=2,
-        num_attention_heads=4, num_key_value_heads=2, head_dim=8,
-        max_position_embeddings=64, tie_word_embeddings=True, use_cache=False,
-        architectures=["Qwen3ForCausalLM"],
-    )
+    return Qwen3Config.from_dict({
+        "vocab_size": 64, "hidden_size": 24, "intermediate_size": 32, "num_hidden_layers": 2,
+        "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 8,
+        "max_position_embeddings": 64, "tie_word_embeddings": True, "use_cache": False,
+        "architectures": ["Qwen3ForCausalLM"],
+    })
 
 
 @pytest.fixture(name="cpu_kernels")
 def _cpu_kernels(monkeypatch):
     """Use independent CPU mathematical oracles for only the NPU primitives."""
-    def rms(x, weight, epsilon, cast_order):
+    def rms(x, weight, epsilon):
         normalized = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + epsilon)
-        if cast_order == "before_weight":
-            return normalized.to(x.dtype) * weight
         return (normalized * weight.float()).to(x.dtype)
 
     def rotary(x, cos, sin, **_kwargs):
@@ -101,7 +99,7 @@ def _cpu_kernels(monkeypatch):
 
     # CPU oracles replace the family NPU boundary, including its device precondition.
     norm_module = importlib.import_module("hyper_parallel.components.modules.common.rms_norm")
-    monkeypatch.setattr(norm_module, "_npu_rms_norm", rms)
+    monkeypatch.setattr(norm_module, "_rms_norm", rms)
     monkeypatch.setattr(torch_npu, "npu_rotary_mul", rotary)
     monkeypatch.setattr(torch_npu, "npu_fusion_attention", attention)
 

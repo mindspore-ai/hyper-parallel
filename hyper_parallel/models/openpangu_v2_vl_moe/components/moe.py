@@ -26,7 +26,7 @@ from hyper_parallel.components.functional.aux_loss import aux_loss_auto_scale
 from hyper_parallel.components.modules import GroupedExperts, SharedExpert
 from hyper_parallel.components.modules.moe.grouped_experts import GroupedExpertsConfig
 from hyper_parallel.components.modules.moe.router import routing_scores
-from hyper_parallel.components.modules.swiglu_mlp_family import swiglu_activation
+from hyper_parallel.components.modules.mlp.swiglu_mlp import swiglu_activation
 
 from ..configuration_openpangu_v2vl import OpenPanguV2VLTextConfig
 
@@ -148,8 +148,8 @@ class OpenPanguV2MoE(nn.Module):
         token_indices = order // self.top_k
         slots = flat[token_indices] * scores.flatten()[order].unsqueeze(-1)
         slot_ids = indices.flatten()[order].unsqueeze(-1)
-        # The expert owner casts after FSDP materialization; route multiplication remains FP32.
-        values = self.experts(slots, slot_ids, torch.ones_like(slot_ids, dtype=scores.dtype))
+        # Restore the activation dtype after FP32 routing; shared GMM requires matching input and weight dtypes.
+        values = self.experts(slots.to(flat.dtype), slot_ids, torch.ones_like(slot_ids, dtype=scores.dtype))
         values = values.to(slots.dtype)
         output = values.new_zeros(flat.shape).scatter_add(
             0, token_indices.unsqueeze(-1).expand_as(values), values,

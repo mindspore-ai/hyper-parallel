@@ -642,8 +642,8 @@ class DeepseekV32DecoderLayer(GradientCheckpointingLayer):
         else:
             self.mlp = DeepseekV32MLP(config)
 
-        self.input_layernorm = RMSNormModule(config.hidden_size, config.rms_norm_eps, cast_order='before_weight', fp32_weight=False)
-        self.post_attention_layernorm = RMSNormModule(config.hidden_size, config.rms_norm_eps, cast_order='before_weight', fp32_weight=False)
+        self.input_layernorm = RMSNormModule(module=DeepseekV32RMSNorm(config.hidden_size, config.rms_norm_eps))
+        self.post_attention_layernorm = RMSNormModule(module=DeepseekV32RMSNorm(config.hidden_size, config.rms_norm_eps))
 
     def forward(
         self,
@@ -720,7 +720,7 @@ class DeepseekV32Model(DeepseekV32PreTrainedModel):
         self.layers = nn.ModuleList(
             [DeepseekV32DecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
-        self.norm = RMSNormModule(config.hidden_size, eps=config.rms_norm_eps, cast_order='before_weight', fp32_weight=False)
+        self.norm = RMSNormModule(module=DeepseekV32RMSNorm(config.hidden_size, eps=config.rms_norm_eps))
         self.rotary_emb = DeepseekV32RotaryEmbedding(config=config)
         self.gradient_checkpointing = False
 

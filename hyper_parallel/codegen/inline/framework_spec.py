@@ -536,11 +536,12 @@ def observed_constructor_spec(rule: Any) -> ReplacementSpec | None:
 
 
 def _observed_constructor_mode(component: type, parameters: Any) -> str:
-    """Require the source argument before considering a member's direct construction interface."""
+    """Preserve source norm settings and required wrappers before considering direct construction."""
     module = parameters.get("module")
-    if module is not None and module.default is inspect.Parameter.empty:
+    norm_dimensions = {"hidden_size", "eps"} <= parameters.keys()
+    if module is not None and (module.default is inspect.Parameter.empty or norm_dimensions):
         return "wrap_source"
-    if {"hidden_size", "eps"} <= parameters.keys():
+    if norm_dimensions:
         return "construct"
     if ("config" in parameters and callable(getattr(component, "_initialize_source", None))
             and callable(getattr(component, "_initialize_config", None))):

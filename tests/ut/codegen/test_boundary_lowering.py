@@ -2227,7 +2227,7 @@ def test_observed_constructor_requires_source_despite_norm_like_options(componen
 ])
 def test_norm_source_wrapper_preserves_source_defaults(parameters, invocation, expected_eps):
     """Feature: RMSNorm family integration.
-    Description: Config-only members preserve source defaults through module replacement.
+    Description: Fused members preserve source defaults through module replacement.
     Expectation: Source epsilon defaults and overrides survive module wrapping.
     """
     component = RMSNormModule

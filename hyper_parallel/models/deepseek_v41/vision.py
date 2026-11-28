@@ -24,13 +24,8 @@ from torch import nn
 from torch.nn import functional
 
 from hyper_parallel.components.modules.common.spatial_merge_projector import SpatialMergeProjectorModule
-<<<<<<< HEAD
-from hyper_parallel.components.modules.common.rms_norm import NativeRMSNormModule
-from hyper_parallel.components.modules.mlp import W1W2SwiGLUMLPModule
-=======
 from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
-from hyper_parallel.components.modules.swiglu_mlp_family import W1W2SwiGLUMLPModule
->>>>>>> e50a3210 (rms_norm module refactoring)
+from hyper_parallel.components.modules.mlp import W1W2SwiGLUMLPModule
 
 
 def _vision_cos_sin(

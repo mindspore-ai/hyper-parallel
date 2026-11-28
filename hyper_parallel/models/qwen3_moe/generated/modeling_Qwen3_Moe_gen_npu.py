@@ -384,8 +384,8 @@ class Qwen3MoeDecoderLayer(GradientCheckpointingLayer):
             self.mlp = Qwen3MoeSparseMoeBlock(config)
         else:
             self.mlp = Qwen3MoeMLP(config, intermediate_size=config.intermediate_size)
-        self.input_layernorm = RMSNormModule(config.hidden_size, eps=config.rms_norm_eps, cast_order='before_weight', fp32_weight=False)
-        self.post_attention_layernorm = RMSNormModule(config.hidden_size, eps=config.rms_norm_eps, cast_order='before_weight', fp32_weight=False)
+        self.input_layernorm = RMSNormModule(module=Qwen3MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps))
+        self.post_attention_layernorm = RMSNormModule(module=Qwen3MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps))
         self.hidden_size = config.hidden_size
 
     def forward(
@@ -526,7 +526,7 @@ class Qwen3MoeModel(Qwen3MoePreTrainedModel):
         self.layers = nn.ModuleList(
             [Qwen3MoeDecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
-        self.norm = RMSNormModule(config.hidden_size, eps=config.rms_norm_eps, cast_order='before_weight', fp32_weight=False)
+        self.norm = RMSNormModule(module=Qwen3MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps))
         self.rotary_emb = Qwen3MoeRotaryEmbedding(config=config)
         self.gradient_checkpointing = False
 
