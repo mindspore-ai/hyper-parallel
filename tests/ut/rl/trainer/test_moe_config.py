@@ -80,7 +80,11 @@ def test_16npu_moe_recipe_separates_update_and_rollout_residency(moe_config, tmp
     metadata = json.loads(checkpoint.read_text())
     metadata["num_experts"] = 128
     checkpoint.write_text(json.dumps(metadata))
-    monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: torch.device("npu"))
+    monkeypatch.setattr(
+        torch.accelerator,
+        "current_accelerator",
+        lambda: SimpleNamespace(type="npu"),
+    )
 
     config = resolve_vllm_automatic_limits(resolve_unified_execution_config(recipe))
     validate_config(config, build_algorithm(config["algorithm"]))
