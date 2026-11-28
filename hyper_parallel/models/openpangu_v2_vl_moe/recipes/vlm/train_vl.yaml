@@ -165,20 +165,6 @@ plan_overrides:
   out_dst:
     output:
       tp: replicate
-- match: model.language_model.layers.0.mlp
-  params: {}
-  in_src:
-    x:
-      tp: replicate
-  in_dst:
-    x:
-      tp: replicate
-  out_src:
-    output:
-      tp: replicate
-  out_dst:
-    output:
-      tp: replicate
 - match: model.visual.patch_embed
   params:
     proj.weight:
@@ -224,54 +210,6 @@ plan_overrides:
       tp: replicate
   in_dst:
     hidden_states:
-      tp: replicate
-  out_src:
-    output:
-      tp: replicate
-  out_dst:
-    output:
-      tp: replicate
-- match: model.visual.blocks.*.mlp
-  params: {}
-  in_src:
-    x:
-      tp: replicate
-  in_dst:
-    x:
-      tp: replicate
-  out_src:
-    output:
-      tp: replicate
-  out_dst:
-    output:
-      tp: replicate
-- match: model.language_model.layers.0.mlp.linear_fc[12]
-  params:
-    weight:
-      tp: replicate
-  in_src:
-    input:
-      tp: replicate
-  in_dst:
-    input:
-      tp: replicate
-  out_src:
-    output:
-      tp: replicate
-  out_dst:
-    output:
-      tp: replicate
-- match: model.visual.blocks.*.mlp.linear_fc[12]
-  params:
-    weight:
-      tp: replicate
-    bias:
-      tp: replicate
-  in_src:
-    input:
-      tp: replicate
-  in_dst:
-    input:
       tp: replicate
   out_src:
     output:

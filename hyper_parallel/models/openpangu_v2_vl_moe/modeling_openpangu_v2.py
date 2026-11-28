@@ -46,12 +46,15 @@ from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts impor
 from hyper_parallel.components.modules.moe.shared_expert import SharedExpertModule
 from hyper_parallel.core.dtensor.dtensor import DTensor, distribute_tensor
 
+from .checkpoint_mapping import register_openpangu_checkpoint_mapping
 from .components.loss import compute_mtp_loss
 from .components.attention import OpenPanguV2MultiLatentAttention, OpenPanguV2DeepseekSparseAttention
 from .components.moe import OpenPanguV2MoE
 from .components.rotary import MultimodalRotaryEmbedding
 from .configuration_openpangu_v2vl import OpenPanguV2VLTextConfig
 from .components import OpenPanguV2MhcPostProcessModule, OpenPanguV2Scale
+
+register_openpangu_checkpoint_mapping()
 
 PANGU_ATTENTION_CLASSES = {"mla": OpenPanguV2MultiLatentAttention, "dsa": OpenPanguV2DeepseekSparseAttention}
 

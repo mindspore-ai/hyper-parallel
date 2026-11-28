@@ -16,7 +16,7 @@
 
 ``MODEL_SPEC`` supplies the primary family identity for HP discovery. The build
 entry calls ``register_pangu_models`` to register both custom model classes and
-the text identity. Parameter-role declarations describe packed projections and
+the text identity. Family and model-owned layouts describe packed projections and
 residual-stream state; other providers use generic model discovery.
 HP owns meshes, resolved layouts, parameter sharding and distributed checkpoint
 state. This module neither creates process groups nor binds communication.
@@ -30,22 +30,6 @@ from typing import Any
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.registry import register_custom_model, register_model_adapter
 from hyper_parallel.models.validation_spec import DataValidationSpec, ModelValidationSpec, ParameterProbeSpec
-
-
-def build_parameter_sharding_rules() -> list[tuple[list[str] | str, Any]]:
-    """Declare latent, head, packed-MLP and residual-stream parameter ownership."""
-    # Keep Torch-dependent planner imports out of metadata-only family discovery.
-    from hyper_parallel.distributed.tensor_parallel.param_role import ParamRole  # pylint: disable=C0415
-
-    return [
-        (["attn_mhc_pre_module", "mlp_mhc_pre_module", "merge_mhc_module", "eh_proj"], ParamRole.REPLICATED),
-        (["self_attention.linear_qkv", "index_linear_k", "index_k_layernorm"], ParamRole.REPLICATED),
-        (["q_b_proj", "kv_b_proj", "linear_qb", "linear_kvb", "index_linear_qb", "linear_merge_weight"],
-         ParamRole.COLWISE),
-        ("linear_fc1.weight", ParamRole.FUSED_GATE_UP),
-        ("linear_fc1.bias", ParamRole.COLWISE),
-        (["linear_fc2", "linear_proj"], ParamRole.ROWWISE),
-    ]
 
 
 def build_model_sharding(*, model: Any, context: Any) -> dict[str, Any]:
@@ -76,13 +60,13 @@ def build_vl_validation_spec() -> ModelValidationSpec:
 
 
 MODEL_SPEC = ModelAdapterSpec(architecture="OpenPanguV2VL", model_type="openpangu_v2_vl_moe",
-                              sharding_rules=build_parameter_sharding_rules, sharding=build_model_sharding,
+                              sharding=build_model_sharding,
                               validation=build_vl_validation_spec)
 
 MODEL_PARALLEL_SPECS = (
     MODEL_SPEC,
     ModelAdapterSpec(architecture="OpenPanguV2ForCausalLM", model_type="openpangu_v2_vl_text",
-                     sharding_rules=build_parameter_sharding_rules, sharding=build_model_sharding),
+                     sharding=build_model_sharding),
 )
 
 

@@ -101,15 +101,6 @@ plan_overrides:
       output: {tp: replicate}
     out_dst:
       output: {tp: replicate}
-  - match: "model.layers.*.mlp.linear_fc2"
-    in_src:
-      input: {tp: replicate}
-    in_dst:
-      input: {tp: replicate}
-    out_src:
-      output: {tp: replicate}
-    out_dst:
-      output: {tp: replicate}
 
 dataset:
   _target_: hyper_parallel.data.text.build_dataset.build_indexed_text_dataset
