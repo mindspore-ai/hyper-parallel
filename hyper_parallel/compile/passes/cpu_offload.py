@@ -14,13 +14,13 @@
 # ============================================================================
 """Static-graph CPU offload - host-side activation swap.
 
-Graph-mode counterpart of the dynamic ``activation_swap="attention"`` setting
-(``hyper_parallel.distributed.attention_swap``). It reuses the same public
-configuration surface - the Trainer's top-level ``activation_swap`` field -
-and is driven by ``PassConfig.activation_swap``. The implementation follows
-torchtitan graph_trainer's ``cpu_offload.py``:
+Graph-mode implementation of ``activation_checkpoint.full.exclude_region.swap``
+and ``activation_checkpoint.selective.swap``. The public target schema is the
+same as eager training; graph-only budget and prefetch controls tune the FX
+rewrite. The implementation follows torchtitan graph_trainer's
+``cpu_offload.py``:
 
-1. Select forward activations produced inside ``self_attn`` modules that the
+1. Select forward activations produced inside exact configured swap modules that the
    backward half consumes (directly or through a chain of aliases), are large
    enough to amortize a transfer, are contiguous and independently owned, are
    never written in place, and fit the host-memory budget (largest-first).
@@ -39,18 +39,13 @@ torchtitan graph_trainer's ``cpu_offload.py``:
 3. Insert ``gpu = ao.reload(cpu, device)`` plus a ``wait_tensor`` before the
    first backward consumer, redirecting every backward consumer (including
    consumers reached through replayed aliases) to the reloaded tensor. Reloads
-   may be prefetched a few attention regions
+   may be prefetched a few swap regions
    earlier to overlap H2D with preceding backward compute.
 
-The pass runs before ``FSDPPass``: it only rewrites saved forward values, so
-FSDP sees the resulting backward consumers when it inserts parameter
-re-gathers. Attention swap is incompatible with activation checkpointing (the
-dynamic rule is enforced in ``PassConfig``), so no recompute interacts with it.
-
-Only ``activation_swap="attention"`` is enabled because that is the only mode
-the dynamic attention-swap path exposes. Models without ``self_attn`` modules
-raise the same error as the eager path. Symbolic (dynamic-shape) activations are
-supported: selection heuristics (the 1 MiB threshold and the host budget) read
+The pass runs after activation checkpointing and before ``FSDPPass``: full-mode
+swap exclusions stay saved, then FSDP sees reloads as backward consumers when
+it inserts parameter re-gathers. Symbolic (dynamic-shape) activations are
+supported: selection heuristics (the 1 MiB threshold and host budgets) read
 the trace-time size hints without specializing the graph, and the transfer ops
 carry only the device so runtime shapes/strides come from the offloaded tensor.
 Unbacked (data-dependent) sizes have no hint and are skipped.
@@ -68,6 +63,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch
 from torch import fx
 
+from .activation_checkpoint import _CheckpointScope, prepare_activation_checkpoint
 from .base import GraphPass
 from .overlap.utils import is_view
 from ..pass_config import PassConfig
@@ -105,43 +101,18 @@ def _stack_fqns(node: fx.Node) -> List[str]:
     return [fqn for fqn, _ in reversed(list(stack.values()))]
 
 
-def _attention_roots(
-    graph_module: fx.GraphModule, model: Optional[torch.nn.Module]
-) -> frozenset:
-    """Discover the ``self_attn`` module FQNs that define the offload scope.
-
-    The eager attention-swap discovery only accepts modules literally named
-    ``self_attn``; graph mode mirrors that contract and additionally accepts
-    roots recorded in the traced module stack when no live model is supplied.
-    """
-    roots = set()
-    if model is not None:
-        roots.update(
-            name
-            for name, _ in model.named_modules()
-            if name.rsplit(".", 1)[-1] == "self_attn"
-        )
-    for node in graph_module.graph.nodes:
-        for fqn in _stack_fqns(node):
-            if fqn.rsplit(".", 1)[-1] == "self_attn":
-                roots.add(fqn)
-    return frozenset(roots)
-
-
-def _in_attention_scope(node: fx.Node, roots: frozenset) -> bool:
-    """Whether a node was produced inside one of the attention roots."""
+def _in_swap_scope(node: fx.Node, roots: frozenset) -> bool:
+    """Whether a node was produced inside one of the configured swap roots."""
     if not roots:
         return False
     for fqn in _stack_fqns(node):
-        if fqn.rsplit(".", 1)[-1] == "self_attn":
-            return True
         if any(fqn == root or fqn.startswith(f"{root}.") for root in roots):
             return True
     return False
 
 
-def _attention_root_of(node: fx.Node, roots: frozenset) -> Optional[str]:
-    """Return the innermost attention root containing ``node`` (or ``None``)."""
+def _swap_root_of(node: fx.Node, roots: frozenset) -> Optional[str]:
+    """Return the innermost configured swap root containing ``node``."""
     for fqn in _stack_fqns(node):
         for root in roots:
             if fqn == root or fqn.startswith(f"{root}."):
@@ -582,7 +553,7 @@ def _collect_candidates(
     for node in list(graph_module.graph.nodes):
         if _is_backward(node):
             continue
-        if not _in_attention_scope(node, roots) or not _can_offload(node, storage):
+        if not _in_swap_scope(node, roots) or not _can_offload(node, storage):
             continue
         info = _collect_offload_info(node, order)
         if info is None:
@@ -722,7 +693,7 @@ def _insert_backward_reload(
 
 
 def _region_anchors(graph_module: fx.GraphModule, roots: frozenset) -> List[fx.Node]:
-    """Return the first backward node of each contiguous attention region."""
+    """Return the first backward node of each contiguous swap region."""
     anchors: List[fx.Node] = []
     previous_root: Optional[str] = None
     for node in graph_module.graph.nodes:
@@ -732,7 +703,7 @@ def _region_anchors(graph_module: fx.GraphModule, roots: frozenset) -> List[fx.N
             or node.target in _AO_OPS
         ):
             continue
-        root = _attention_root_of(node, roots)
+        root = _swap_root_of(node, roots)
         if root is not None and root != previous_root:
             anchors.append(node)
         previous_root = root
@@ -740,10 +711,10 @@ def _region_anchors(graph_module: fx.GraphModule, roots: frozenset) -> List[fx.N
 
 
 def _anchor_positions(anchors: List[fx.Node], roots: frozenset) -> Dict[str, List[int]]:
-    """Map each attention root to its ordered region-anchor indices."""
+    """Map each swap root to its ordered region-anchor indices."""
     positions: Dict[str, List[int]] = {}
     for index, anchor in enumerate(anchors):
-        root = _attention_root_of(anchor, roots)
+        root = _swap_root_of(anchor, roots)
         if root is not None:
             positions.setdefault(root, []).append(index)
     return positions
@@ -769,7 +740,7 @@ def _move_reload(
     n_regions: int,
 ) -> bool:
     """Move one reload earlier by ``n_regions`` regions when possible."""
-    root = _attention_root_of(reload_node, roots)
+    root = _swap_root_of(reload_node, roots)
     positions = anchor_positions.get(root) if root is not None else None
     if not positions:
         return False
@@ -791,7 +762,7 @@ def _prefetch_reloads(
     n_regions: int,
     roots: frozenset,
 ) -> int:
-    """Move backward reloads ``n_regions`` attention regions earlier.
+    """Move backward reloads ``n_regions`` swap regions earlier.
 
     Regions are located by graph position rather than by root name so a
     ``self_attn`` module that appears in several blocks (same FQN, or tied
@@ -802,7 +773,7 @@ def _prefetch_reloads(
 
     order = {node: index for index, node in enumerate(graph_module.graph.nodes)}
 
-    # First backward node of each contiguous attention region. Tracking the
+    # First backward node of each contiguous swap region. Tracking the
     # previous node's root (including ``None`` gaps) re-opens a region when the
     # same root resumes after out-of-scope backward work.
     anchors = _region_anchors(graph_module, roots)
@@ -830,12 +801,11 @@ def _graph_shape_env(graph_module: fx.GraphModule):
 
 
 class CpuOffloadPass(GraphPass):
-    """Offload saved attention activations to host memory.
+    """Offload saved activations inside exact trainer swap targets.
 
-    Configure through ``PassConfig.activation_swap`` (reusing the dynamic
-    Trainer field) and the graph-only ``offload_budget_gb`` /
-    ``offload_prefetch_n_layers`` knobs. The pass is a no-op unless
-    ``activation_swap == "attention"``.
+    Configure targets through the unified ``activation_checkpoint`` schema;
+    ``offload_budget_gb`` and ``offload_prefetch_n_layers`` are graph-only
+    tuning knobs.
     """
 
     name = "cpu_offload"
@@ -846,29 +816,26 @@ class CpuOffloadPass(GraphPass):
         pass_config: PassConfig,
         **kwargs: Any,
     ) -> fx.GraphModule:
-        """Insert async host offload/reload around saved attention activations.
+        """Insert async host offload/reload around saved target activations.
 
         Args:
             graph_module: The joint forward+backward FX graph.
-            pass_config: Parallel configuration. ``activation_swap`` enables
-                the pass and ``offload_budget_gb`` /
-                ``offload_prefetch_n_layers`` tune it.
-            **kwargs: ``model`` is used to discover the ``self_attn`` modules
-                (the graph's module stack is the fallback).
+            pass_config: Parallel configuration carrying exact swap targets
+                and graph-only budget/prefetch tuning.
+            **kwargs: ``ac_scope`` is the pre-resolved activation scope;
+                direct callers may provide ``model`` and let the pass resolve it.
 
         Returns:
             The transformed graph module.
 
         Raises:
-            ValueError: When ``activation_swap="attention"`` but the model has
-                no ``self_attn`` module, matching the eager attention-swap
-                contract.
+            ValueError: When configured targets cannot be resolved.
         """
-        if pass_config.activation_swap == "none":
+        if not pass_config.ac_swap_enabled:
             return graph_module
         if not _AO_AVAILABLE:
             raise RuntimeError(
-                "activation_swap='attention' requires torch's "
+                "activation checkpoint swap requires torch's "
                 "torch._functorch._activation_offloading.offload_ops (ao:: "
                 "offload/reload/wait ops), which is unavailable in this torch "
                 "build; graph-mode CPU offload cannot run"
@@ -885,22 +852,56 @@ class CpuOffloadPass(GraphPass):
         # recording so inspecting symbolic sizes/strides (contiguity, byte
         # counts, the CPU meta value) can never specialize the dynamic graph.
         with context:
-            roots = _attention_roots(graph_module, kwargs.get("model"))
+            scope = kwargs.get("ac_scope")
+            if scope is None:
+                scope = prepare_activation_checkpoint(kwargs.get("model"), pass_config)
+            if not isinstance(scope, _CheckpointScope):
+                raise TypeError("ac_scope must be a resolved _CheckpointScope")
+            domains = (
+                ("full", scope.full_swap_fqns, pass_config.ac_full_cpu_pool_mb),
+                (
+                    "selective",
+                    scope.selective_swap_fqns,
+                    pass_config.ac_selective_cpu_pool_mb,
+                ),
+            )
+            roots = scope.full_swap_fqns | scope.selective_swap_fqns
             if not roots:
-                raise ValueError(
-                    "activation_swap='attention' found no self_attn modules; "
-                    "expected attention modules registered as self_attn"
-                )
+                raise ValueError("activation checkpoint swap targets resolved to no modules")
 
             graph = graph_module.graph
             order = {node: index for index, node in enumerate(graph.nodes)}
+            global_budget = pass_config.offload_budget_gb * (1024**3)
+            eligible_candidates = []
+            for domain_name, domain_roots, cpu_pool_mb in domains:
+                if not domain_roots:
+                    continue
+                candidates = _collect_candidates(graph_module, domain_roots, order)
+                domain_budget = float(cpu_pool_mb * 1024**2) if cpu_pool_mb is not None else 0.0
+                domain_selected, domain_bytes = _select_within_budget(
+                    candidates, domain_budget
+                )
+                selected_ids = {id(info) for info in domain_selected}
+                eligible_candidates.extend(
+                    candidate
+                    for candidate in candidates
+                    if id(candidate[2]) in selected_ids
+                )
+                _LOG.info(
+                    "CPU offload domain=%s targets=%s pool_candidates=%d bytes=%d",
+                    domain_name,
+                    sorted(domain_roots),
+                    len(domain_selected),
+                    domain_bytes,
+                )
 
-            candidates = _collect_candidates(graph_module, roots, order)
-            budget_bytes = pass_config.offload_budget_gb * (1024**3)
-            selected, total_bytes = _select_within_budget(candidates, budget_bytes)
+            selected, total_bytes = _select_within_budget(
+                eligible_candidates,
+                global_budget,
+            )
 
             if not selected:
-                _LOG.info("CPU offload: no attention activations selected")
+                _LOG.info("CPU offload: no configured swap activations selected")
                 return graph_module
 
             wait_offloads: List[Tuple[_OffloadInfo, fx.Node]] = []
@@ -920,7 +921,7 @@ class CpuOffloadPass(GraphPass):
         graph.lint()
         graph_module.recompile()
         _LOG.info(
-            "CPU offload: offloaded %d attention activation(s) "
+            "CPU offload: offloaded %d configured activation(s) "
             "(%.2f MiB), prefetched %d reload(s)",
             len(selected),
             total_bytes / (1024 * 1024),

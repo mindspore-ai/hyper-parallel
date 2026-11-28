@@ -12,16 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Unit tests for graph-mode CPU offload (attention activation swap).
+"""Unit tests for graph-mode activation swap.
 
-Covers config reuse (``activation_swap`` projection / validation), pipeline
-placement, attention-scope selection, budget ordering, view redirection, and
+Covers unified config projection/validation, pipeline placement, exact target
+selection, budget ordering, view redirection, and
 numerical parity using CPU-safe stand-ins for the upstream ``ao::`` ops.
 """
 
 import copy
 import unittest
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import torch
@@ -43,6 +44,10 @@ from hyper_parallel.models._transformers.model_builder import (
     _apply_activation_features,
 )
 from hyper_parallel.models.build_options import CompileConfig
+from hyper_parallel.trainer.config.parallelism import (
+    ActivationCheckpointConfig,
+    SelectiveCheckpointConfig,
+)
 
 
 class _Attention(nn.Module):
@@ -90,6 +95,7 @@ class _Model(nn.Module):
     def __init__(self, dim: int = 64, num_blocks: int = 2) -> None:
         """Register the repeated blocks."""
         super().__init__()
+        self.gradient_checkpointing = False
         self.layers = nn.ModuleList(_Block(dim) for _ in range(num_blocks))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -105,6 +111,7 @@ class _NoAttentionModel(nn.Module):
     def __init__(self, dim: int = 64) -> None:
         """Create a plain MLP stack."""
         super().__init__()
+        self.gradient_checkpointing = False
         self.layers = nn.ModuleList(nn.Linear(dim, dim) for _ in range(2))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -201,53 +208,70 @@ def _patch_fake_ao(free_waits: bool = False):
 
 
 class TestCpuOffloadConfig(unittest.TestCase):
-    """The dynamic ``activation_swap`` field drives graph-mode offload."""
+    """The unified activation configuration drives graph-mode offload."""
 
     def test_defaults_are_off(self):
         """Default config keeps offload disabled and uses finite budgets."""
         cfg = PassConfig()
-        self.assertEqual(cfg.activation_swap, "none")
+        self.assertFalse(cfg.ac_swap_enabled)
         self.assertEqual(cfg.offload_budget_gb, 64.0)
         self.assertEqual(cfg.offload_prefetch_n_layers, 1)
 
-    def test_mode_acceptance_and_combination_bans(self):
-        """Accept ``attention`` and reject unknown modes / forbidden combos."""
-        cfg = PassConfig(activation_swap="attention")
-        self.assertEqual(cfg.activation_swap, "attention")
-        with self.assertRaisesRegex(ValueError, "activation_swap"):
-            PassConfig(activation_swap="all")
-        with self.assertRaisesRegex(ValueError, "activation checkpointing"):
-            PassConfig(activation_swap="attention", ac_mode="full")
-        with self.assertRaisesRegex(ValueError, "pipeline"):
-            PassConfig(activation_swap="attention", pp_enabled=True)
+    def test_swap_only_and_recompute_swap_are_accepted(self):
+        """Selective swap-only and hybrid recompute/swap are valid."""
+        swap_only = PassConfig(
+            ac_mode="selective",
+            ac_selective_swap_regions=[("self_attn", [0])],
+        )
+        self.assertFalse(swap_only.ac_recompute_enabled)
+        self.assertTrue(swap_only.ac_swap_enabled)
+
+        hybrid = PassConfig(
+            ac_mode="hybrid",
+            ac_layer_indices=[0],
+            ac_selective_recompute_regions=[("mlp", [1])],
+            ac_selective_swap_regions=[("self_attn", [2])],
+        )
+        self.assertTrue(hybrid.ac_recompute_enabled)
+        self.assertTrue(hybrid.ac_swap_enabled)
 
     def test_budget_and_prefetch_validation(self):
         """Graph-only knobs still reject nonsense values."""
         for invalid in (-1, True, "100", float("nan")):
             with self.subTest(invalid=invalid):
                 with self.assertRaisesRegex(ValueError, "offload_budget_gb"):
-                    PassConfig(activation_swap="attention", offload_budget_gb=invalid)
+                    PassConfig(offload_budget_gb=invalid)
         for invalid in (-1, True, 1.5):
             with self.subTest(invalid=invalid):
                 with self.assertRaisesRegex(ValueError, "offload_prefetch_n_layers"):
                     PassConfig(
-                        activation_swap="attention",
                         offload_prefetch_n_layers=invalid,
                     )
 
-    def test_trainer_projection_reuses_activation_swap(self):
-        """``TrainerConfig.activation_swap`` lands on ``PassConfig``."""
+    def test_trainer_projection_uses_selective_swap_targets(self):
+        """Unified selective swap targets land on ``PassConfig``."""
         config = SimpleNamespace(
-            activation_swap="attention",
+            activation_checkpoint=ActivationCheckpointConfig(
+                mode="selective",
+                selective=SelectiveCheckpointConfig(
+                    swap={
+                        "group_swap": False,
+                        "cpu_pool": 256,
+                        "self_attn": [0, 1],
+                    }
+                ),
+            ),
             fsdp_config=SimpleNamespace(dp_shard_size=1, edp_shard_size=1),
             compile=CompileConfig(),
         )
         result = build_pass_config_from_trainer_config(config)
-        self.assertEqual(result.activation_swap, "attention")
+        self.assertEqual(result.ac_selective_swap_regions, [("self_attn", [0, 1])])
+        self.assertFalse(result.ac_selective_group_swap)
+        self.assertEqual(result.ac_selective_cpu_pool_mb, 256)
 
 
 class TestGraphModeSwapWiring(unittest.TestCase):
-    """The unified off configuration leaves the live model unwrapped."""
+    """Graph mode must leave the live model unwrapped for the pass."""
 
     def test_off_mode_leaves_model_unwrapped(self):
         """An inactive unified configuration is a no-op before graph capture."""
@@ -263,13 +287,14 @@ class TestGraphModeSwapWiring(unittest.TestCase):
 class TestCpuOffloadPipeline(unittest.TestCase):
     """Pipeline placement follows AC and precedes FSDP."""
 
-    def test_pass_is_added_only_for_attention_swap(self):
-        """``attention`` adds exactly one pass; the default adds none."""
+    def test_pass_is_added_only_for_swap_targets(self):
+        """A configured swap target adds one pass; the default adds none."""
         enabled = PassPipeline(
             PassConfig(
                 fsdp_enabled=False,
                 enable_overlap=False,
-                activation_swap="attention",
+                ac_mode="selective",
+                ac_selective_swap_regions=[("self_attn", [0])],
             )
         ).build()
         enabled_names = [type(p).__name__ for p in enabled.passes]
@@ -300,7 +325,8 @@ class TestCpuOffloadPass(unittest.TestCase):
         config = PassConfig(
             fsdp_enabled=False,
             enable_overlap=False,
-            activation_swap="attention",
+            ac_mode="selective",
+            ac_selective_swap_regions=[("self_attn", [0, 1])],
             **kwargs,
         )
         return CpuOffloadPass().run(self.joint.graph_module, config, model=self.model)
@@ -374,7 +400,8 @@ class TestCpuOffloadPass(unittest.TestCase):
                 PassConfig(
                     fsdp_enabled=False,
                     enable_overlap=False,
-                    activation_swap="attention",
+                    ac_mode="selective",
+                    ac_selective_swap_regions=[("self_attn", [0, 1])],
                 ),
                 model=model,
             )
@@ -391,13 +418,14 @@ class TestCpuOffloadPass(unittest.TestCase):
         config = PassConfig(
             fsdp_enabled=False,
             enable_overlap=False,
-            activation_swap="attention",
+            ac_mode="selective",
+            ac_selective_swap_regions=[("self_attn", [0, 1])],
             offload_prefetch_n_layers=0,
         )
         graph_module = CpuOffloadPass().run(
             self.joint.graph_module, config, model=self.model
         )
-        roots = offload_module._attention_roots(graph_module, self.model)
+        roots = frozenset(("layers.0.self_attn", "layers.1.self_attn"))
         moved = offload_module._prefetch_reloads(graph_module, 1, roots)
         self.assertGreater(moved, 0, f"expected prefetched reloads, moved={moved}")
 
@@ -409,7 +437,8 @@ class TestCpuOffloadPass(unittest.TestCase):
         config = PassConfig(
             fsdp_enabled=False,
             enable_overlap=False,
-            activation_swap="attention",
+            ac_mode="selective",
+            ac_selective_swap_regions=[("self_attn", [0, 1])],
             offload_prefetch_n_layers=1,
         )
         guards_before = len(dynamic_joint.input_guards.shape_env.guards)
@@ -480,7 +509,8 @@ class TestCpuOffloadPass(unittest.TestCase):
                 pass_config=PassConfig(
                     fsdp_enabled=False,
                     enable_overlap=False,
-                    activation_swap="attention",
+                    ac_mode="selective",
+                    ac_selective_swap_regions=[("self_attn", [0, 1])],
                 ),
                 device=torch.device("cpu"),
             )
@@ -492,6 +522,49 @@ class TestCpuOffloadPass(unittest.TestCase):
 
         self.assertLess((loss - reference_loss).abs().item(), 1e-6)
         self.assertTrue(offloaded)
+
+    def test_graph_compiler_composes_recompute_and_swap(self):
+        """Hybrid graph mode recomputes one layer and swaps another exactly."""
+        reference = copy.deepcopy(self.model)
+        reference_loss = _train_fn(reference, self.x)
+        reference_loss.backward()
+        expected_grads = {
+            name: param.grad.clone() for name, param in reference.named_parameters()
+        }
+        config = PassConfig(
+            fsdp_enabled=False,
+            enable_overlap=False,
+            ac_mode="hybrid",
+            ac_layer_indices=[0],
+            ac_selective_swap_regions=[("self_attn", [1])],
+        )
+
+        compiler = GraphCompiler(
+            self.model,
+            _train_fn,
+            pass_config=config,
+            device=torch.device("cpu"),
+        )
+        loss, _ = compiler.forward_backward(x=self.x)
+        graph = compiler._joint_graph.graph_module  # pylint: disable=protected-access
+        sources = _offload_sources(graph)
+
+        self.assertTrue(any(node.meta.get("ac_recomputed") for node in graph.graph.nodes))
+        self.assertTrue(sources)
+        for source in sources:
+            fqns = [
+                fqn
+                for fqn, _ in (source.meta.get("nn_module_stack") or {}).values()
+            ]
+            self.assertTrue(any(fqn.startswith("layers.1.self_attn") for fqn in fqns))
+        self.assertLess((loss - reference_loss).abs().item(), 1e-6)
+        for name, parameter in self.model.named_parameters():
+            torch.testing.assert_close(
+                parameter.grad,
+                expected_grads[name],
+                rtol=1e-5,
+                atol=1e-6,
+            )
 
 
 class TestInPlaceWriteSafety(unittest.TestCase):
@@ -517,16 +590,19 @@ class TestInPlaceWriteSafety(unittest.TestCase):
                 return view.sin().square().mean(dim=-1)
 
         class _MutatingModel(nn.Module):
-            """Single attention block exposing the ``self_attn`` marker."""
+            """Single transformer layer exposing the ``self_attn`` target."""
 
             def __init__(self) -> None:
                 """Register the mutating attention."""
                 super().__init__()
-                self.self_attn = _MutatingAttention()
+                self.gradient_checkpointing = False
+                self.layers = nn.ModuleList(
+                    [nn.ModuleDict({"self_attn": _MutatingAttention()})]
+                )
 
             def forward(self, x: torch.Tensor) -> torch.Tensor:
                 """Run the mutating attention."""
-                return self.self_attn(x)
+                return self.layers[0]["self_attn"](x)
 
         return _MutatingModel()
 
@@ -572,7 +648,8 @@ class TestInPlaceWriteSafety(unittest.TestCase):
                 PassConfig(
                     fsdp_enabled=False,
                     enable_overlap=False,
-                    activation_swap="attention",
+                    ac_mode="selective",
+                    ac_selective_swap_regions=[("self_attn", [0])],
                 ),
                 model=model,
             )
@@ -617,7 +694,7 @@ class TestWriteDetectionFallbacks(unittest.TestCase):
         class _ValueWithoutCData:
             """Tensor stand-in returning the unstable storage."""
 
-            def untyped_storage(self):
+            def untyped_storage(self) -> _StorageWithoutCData:
                 """Return a storage object without ``_cdata``."""
                 return _StorageWithoutCData()
 
@@ -628,7 +705,7 @@ class TestWriteDetectionFallbacks(unittest.TestCase):
         graph = fx.Graph()
         x = self._placeholder(graph, "x")
 
-        def unknown(*args):  # pylint: disable=unused-argument
+        def unknown(*args: Any) -> None:  # pylint: disable=unused-argument
             """Schema-less callable stand-in with unknown in-place effects."""
 
         node = graph.call_function(unknown, args=(x,))
@@ -642,7 +719,7 @@ class TestWriteDetectionFallbacks(unittest.TestCase):
         graph = fx.Graph()
         read = self._placeholder(graph, "read")
 
-        def mutating(*args):  # pylint: disable=unused-argument
+        def mutating(*args: Any) -> None:  # pylint: disable=unused-argument
             """Callable carrying a schema whose write position cannot resolve."""
 
         mutating._schema = SimpleNamespace(
@@ -705,16 +782,19 @@ class _AliasAttention(nn.Module):
 
 
 class _AliasModel(nn.Module):
-    """Alias model whose offload scope is named ``self_attn``."""
+    """Alias model with one exact layer-relative swap target."""
 
     def __init__(self, dim: int = 512) -> None:
         """Register the attention module."""
         super().__init__()
-        self.self_attn = _AliasAttention(dim)
+        self.gradient_checkpointing = False
+        self.layers = nn.ModuleList(
+            [nn.ModuleDict({"self_attn": _AliasAttention(dim)})]
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Run the attention module."""
-        return self.self_attn(x)
+        return self.layers[0]["self_attn"](x)
 
 
 class TestStorageAliasing(unittest.TestCase):
@@ -744,7 +824,8 @@ class TestStorageAliasing(unittest.TestCase):
         return PassConfig(
             fsdp_enabled=False,
             enable_overlap=False,
-            activation_swap="attention",
+            ac_mode="selective",
+            ac_selective_swap_regions=[("self_attn", [0])],
             offload_prefetch_n_layers=0,
         )
 

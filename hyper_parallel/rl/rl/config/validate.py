@@ -33,10 +33,24 @@ from rl.weight_sync.config import resolve_weight_sync_config
 from rl.unified_execution.contract import validate_unified_config
 from rl.unified_execution.execution_plan import pik_row_options
 from rl.config.schema import (
-    AsyncTrainingConfig, ColocateAsyncConfig, _EXPECTED_TOP_LEVEL, _HCCL_MAX_PORT, _HCCL_MIN_PORT,
-    _async_integer, _normalize_dtype_name, _optimizer_fp32_main_params, _positive_integer,
-    _require_async, _trainer_topology, _trainer_world_size, build_model_registration,
-    optional_mapping, required_mapping, router_replay_mode, uses_colocated_vllm,
+    AsyncTrainingConfig,
+    ColocateAsyncConfig,
+    _EXPECTED_TOP_LEVEL,
+    _HCCL_MAX_PORT,
+    _HCCL_MIN_PORT,
+    _async_integer,
+    _normalize_dtype_name,
+    _optimizer_fp32_main_params,
+    _positive_integer,
+    _require_async,
+    _trainer_topology,
+    _trainer_world_size,
+    build_model_registration,
+    optional_mapping,
+    required_mapping,
+    resolve_activation_checkpoint_config,
+    router_replay_mode,
+    uses_colocated_vllm,
 )
 
 
@@ -892,6 +906,7 @@ def validate_config(config: Mapping[str, Any], algorithm: RLAlgorithm) -> None:
     if train.get("model_init_cpu_threads") is not None:
         _positive_integer(train, "model_init_cpu_threads", "train")
     accelerator = required_mapping(train, "accelerator")
+    resolve_activation_checkpoint_config(accelerator)
     _validate_training_residency(config, algorithm)
     _validate_accelerator_options(train, accelerator, config, algorithm)
     _validate_training_optimizer(train, rollout, model, algorithm)

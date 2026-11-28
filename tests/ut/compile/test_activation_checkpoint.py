@@ -146,6 +146,15 @@ class _AliasModel(nn.Module):
         return self.head(x)
 
 
+class _SharedTargetModel(_Model):
+    """Model exposing one submodule through two exact target paths."""
+
+    def __init__(self, dim: int = 8) -> None:
+        """Share the first linear between two transformer layers."""
+        super().__init__(dim=dim)
+        self.layers[1].fc1 = self.layers[0].fc1
+
+
 class _DropBlock(nn.Module):
     """Block with an active dropout between the linears."""
 
@@ -215,6 +224,16 @@ def _selective_config(module_paths) -> PassConfig:
     return PassConfig(
         ac_mode="selective",
         ac_selective_recompute_modules=list(module_paths),
+        enable_overlap=False,
+        fsdp_enabled=False,
+    )
+
+
+def _selective_region_config(module_path: str, layer_indices: list[int]) -> PassConfig:
+    """Build a selective config for one layer-relative module target."""
+    return PassConfig(
+        ac_mode="selective",
+        ac_selective_recompute_regions=[(module_path, layer_indices)],
         enable_overlap=False,
         fsdp_enabled=False,
     )
@@ -308,7 +327,7 @@ class TestTagging(unittest.TestCase):
 
     def test_selective_mode_recomputes_only_declared_targets(self):
         """``selective`` recomputes the declared block targets and saves the rest."""
-        config = _selective_config(["layers.0"])
+        config = _selective_region_config("fc1", [0])
         joint, _ = _run_ac(self.model, config)
         gm = joint.graph_module
 
@@ -557,7 +576,7 @@ class TestRemat(unittest.TestCase):
         ref_loss, ref_grads = _eager_reference(self.model, self.x, self.y)
         configs = (
             self.config,
-            _selective_config(["layers.0", "layers.1"]),
+            _selective_region_config("fc1", [0, 1]),
         )
         for config in configs:
             with self.subTest(ac_mode=config.ac_mode):
@@ -590,7 +609,10 @@ class TestRemat(unittest.TestCase):
     def test_duplicates_are_backward_tagged_and_selective_is_subset(self):
         """Duplicates are backward-tagged; selective duplicates fewer than full."""
         full_joint, _ = _run_ac(self.model, self.config)
-        selective_joint, _ = _run_ac(self.model, _selective_config(["layers.0"]))
+        selective_joint, _ = _run_ac(
+            self.model,
+            _selective_region_config("fc1", [0]),
+        )
         duplicates = _duplicates(full_joint.graph_module)
 
         self.assertTrue(duplicates, "full mode must duplicate recompute nodes")
@@ -607,7 +629,7 @@ class TestRemat(unittest.TestCase):
         y = torch.randn(4, 8)
         configs = (
             PassConfig(ac_mode="full", enable_overlap=False, fsdp_enabled=False),
-            _selective_config(["layers.0"]),
+            _selective_region_config("linear", [0]),
         )
         for config in configs:
             with self.subTest(ac_mode=config.ac_mode):
@@ -632,7 +654,7 @@ class TestRemat(unittest.TestCase):
         """
         for config in (
             PassConfig(ac_mode="full"),
-            _selective_config(["layers.0"]),
+            _selective_region_config("linear", [0]),
         ):
             with self.subTest(ac_mode=config.ac_mode):
                 graph = torch.fx.Graph()
@@ -754,6 +776,78 @@ class TestEdgeCases(unittest.TestCase):
         joint, _ = _run_ac(model, _selective_config(["head"]))
         self.assertTrue(_duplicates(joint.graph_module))
 
+    def test_selective_model_target_must_stay_outside_layers(self):
+        """Model-root recompute targets cannot alias transformer layer modules."""
+        config = _selective_config(["layers.0.fc1"])
+        with self.assertRaisesRegex(ValueError, "overlaps layer 0"):
+            prepare_activation_checkpoint(self.model, config)
+
+    def test_target_aliases_are_rejected_by_module_identity(self):
+        """Two exact paths cannot select the same module object."""
+        model = _SharedTargetModel()
+        config = PassConfig(
+            ac_mode="selective",
+            ac_selective_recompute_regions=[("fc1", [0, 1])],
+        )
+        with self.assertRaisesRegex(ValueError, "alias the same module"):
+            prepare_activation_checkpoint(model, config)
+
+    def test_full_save_and_swap_regions_stay_saved(self):
+        """Full exclusions are not duplicated; the rest of each layer recomputes."""
+        config = PassConfig(
+            ac_mode="full",
+            ac_layer_indices=[0, 1],
+            ac_full_save_regions=[("fc1", [0])],
+            ac_full_swap_regions=[("fc2", [1])],
+            enable_overlap=False,
+            fsdp_enabled=False,
+        )
+        joint, _ = _run_ac(self.model, config)
+        graph = joint.graph_module
+
+        self.assertTrue(_duplicates(graph))
+        self.assertTrue(
+            all(policy is None for policy in _forward_policies_under(graph, "layers.0.fc1"))
+        )
+        self.assertTrue(
+            all(policy is None for policy in _forward_policies_under(graph, "layers.1.fc2"))
+        )
+        self.assertTrue(
+            any(
+                policy == CheckpointPolicy.MUST_RECOMPUTE
+                for policy in _forward_policies_under(graph, "layers.0.fc2")
+            )
+        )
+
+    def test_hybrid_recomputes_full_and_selective_scopes(self):
+        """Hybrid combines full layers with disjoint selective recompute targets."""
+        config = PassConfig(
+            ac_mode="hybrid",
+            ac_layer_indices=[0],
+            ac_selective_recompute_regions=[("fc1", [1])],
+            ac_selective_swap_regions=[("fc2", [1])],
+            enable_overlap=False,
+            fsdp_enabled=False,
+        )
+        joint, _ = _run_ac(self.model, config)
+        graph = joint.graph_module
+
+        self.assertTrue(
+            any(
+                policy == CheckpointPolicy.MUST_RECOMPUTE
+                for policy in _forward_policies_under(graph, "layers.0")
+            )
+        )
+        self.assertTrue(
+            any(
+                policy == CheckpointPolicy.MUST_RECOMPUTE
+                for policy in _forward_policies_under(graph, "layers.1.fc1")
+            )
+        )
+        self.assertTrue(
+            all(policy is None for policy in _forward_policies_under(graph, "layers.1.fc2"))
+        )
+
     def test_second_run_does_not_duplicate_duplicates(self):
         """Rerunning the pass does not nest recompute copies."""
         joint, _ = _run_ac(self.model, PassConfig(ac_mode="full"))
@@ -841,6 +935,43 @@ class TestPassConfigValidation(unittest.TestCase):
                 "ac_mode": "selective",
                 "ac_layer_count": 1,
                 "ac_selective_recompute_modules": ["head"],
+            },
+        )
+        for kwargs in invalid:
+            with self.subTest(**kwargs), self.assertRaises(ValueError):
+                PassConfig(**kwargs)
+
+    def test_direct_target_validation_matches_trainer_schema(self):
+        """Direct graph configs reject ambiguous exact-target declarations."""
+        invalid = (
+            {
+                "ac_mode": "selective",
+                "ac_selective_recompute_regions": [("fc1", [0, 0])],
+            },
+            {
+                "ac_mode": "selective",
+                "ac_selective_recompute_regions": [("fc1", [0]), ("fc1", [1])],
+            },
+            {
+                "ac_mode": "selective",
+                "ac_selective_recompute_regions": [("mlp", [0])],
+                "ac_selective_swap_regions": [("mlp.fc1", [0])],
+            },
+            {
+                "ac_mode": "selective",
+                "ac_selective_recompute_modules": ["head", "head.proj"],
+            },
+            {
+                "ac_mode": "selective",
+                "ac_selective_recompute_modules": [" head"],
+            },
+            {
+                "ac_mode": "selective",
+                "ac_selective_recompute_modules": "head",
+            },
+            {
+                "ac_mode": "full",
+                "ac_full_save_regions": [("mlp.*", [0])],
             },
         )
         for kwargs in invalid:
@@ -963,13 +1094,23 @@ class TestTrainerConfigProjection(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "recompute_layers is normalized"):
             build_pass_config_from_trainer_config(self._trainer_config(config))
 
-    def test_hybrid_mode_is_rejected(self):
-        """Graph mode has no ``hybrid`` equivalent and fails loudly."""
+    def test_hybrid_mode_projects_disjoint_targets(self):
+        """Hybrid full and selective targets share the graph configuration."""
         trainer_config = self._trainer_config(
-            self._ac_config(mode="hybrid", recompute_layer=[0])
+            self._ac_config(
+                mode="hybrid",
+                recompute_layer=[0],
+                selective=SelectiveCheckpointConfig(
+                    recompute={"fc1": [1]},
+                    swap={"fc2": [2]},
+                ),
+            )
         )
-        with self.assertRaisesRegex(ValueError, "hybrid.*not supported"):
-            build_pass_config_from_trainer_config(trainer_config)
+        config = build_pass_config_from_trainer_config(trainer_config)
+        self.assertEqual(config.ac_mode, "hybrid")
+        self.assertEqual(config.ac_layer_indices, [0])
+        self.assertEqual(config.ac_selective_recompute_regions, [("fc1", [1])])
+        self.assertEqual(config.ac_selective_swap_regions, [("fc2", [2])])
 
     def test_selective_model_targets_project(self):
         """Model-root selective recompute targets project as module paths."""
@@ -984,32 +1125,36 @@ class TestTrainerConfigProjection(unittest.TestCase):
         self.assertEqual(config.ac_selective_recompute_regions, None)
         self.assertEqual(config.ac_selective_recompute_modules, ["head"])
 
-    def test_selective_swap_warns_when_ignored(self):
-        """Selective swap targets are not supported in graph mode yet."""
+    def test_selective_swap_projects(self):
+        """Selective swap targets and options project without renaming."""
         selective = SelectiveCheckpointConfig(
             recompute={"fc1": [0]},
-            swap={"fc2": [0]},
+            swap={"group_swap": False, "cpu_pool": 128, "fc2": [1]},
         )
         trainer_config = self._trainer_config(
             self._ac_config(mode="selective", selective=selective)
         )
-        with self.assertLogs("hyper_parallel.compile.pass_config", level="WARNING"):
-            config = build_pass_config_from_trainer_config(trainer_config)
+        config = build_pass_config_from_trainer_config(trainer_config)
         self.assertEqual(config.ac_selective_recompute_regions, [("fc1", [0])])
+        self.assertEqual(config.ac_selective_swap_regions, [("fc2", [1])])
+        self.assertFalse(config.ac_selective_group_swap)
+        self.assertEqual(config.ac_selective_cpu_pool_mb, 128)
 
-    def test_selective_swap_only_is_rejected(self):
-        """Graph mode cannot express a swap-only selective config yet."""
+    def test_selective_swap_only_is_supported(self):
+        """Selective swap-only configuration selects only CPU offload."""
         selective = SelectiveCheckpointConfig(swap={"fc2": [0]})
         trainer_config = self._trainer_config(
             self._ac_config(mode="selective", selective=selective)
         )
-        with self.assertRaisesRegex(ValueError, "requires at least one recompute"):
-            build_pass_config_from_trainer_config(trainer_config)
+        config = build_pass_config_from_trainer_config(trainer_config)
+        self.assertFalse(config.ac_recompute_enabled)
+        self.assertTrue(config.ac_swap_enabled)
 
-    def test_full_exclusions_warn_when_ignored(self):
-        """Full-mode exclusion regions are reported, not applied."""
+    def test_full_exclusions_project(self):
+        """Full save/swap exclusions and pool options project exactly."""
         exclude_region = FullExcludeRegionConfig(
-            save={"layers.0.fc1": [0]},
+            save={"fc1": [0]},
+            swap={"group_swap": False, "cpu_pool": 256, "fc2": [1]},
         )
         trainer_config = self._trainer_config(
             self._ac_config(
@@ -1018,18 +1163,12 @@ class TestTrainerConfigProjection(unittest.TestCase):
                 exclude_region=exclude_region,
             )
         )
-        with self.assertLogs("hyper_parallel.compile.pass_config", level="WARNING"):
-            config = build_pass_config_from_trainer_config(trainer_config)
+        config = build_pass_config_from_trainer_config(trainer_config)
         self.assertEqual((config.ac_mode, config.ac_layer_indices), ("full", [0, 1]))
-
-    def test_swap_inputs_is_ignored_with_warning(self):
-        """``swap_inputs`` has no graph-mode counterpart and warns."""
-        trainer_config = self._trainer_config(
-            self._ac_config(mode="full", swap_inputs=True)
-        )
-        with self.assertLogs("hyper_parallel.compile.pass_config", level="WARNING"):
-            config = build_pass_config_from_trainer_config(trainer_config)
-        self.assertEqual(config.ac_mode, "full")
+        self.assertEqual(config.ac_full_save_regions, [("fc1", [0])])
+        self.assertEqual(config.ac_full_swap_regions, [("fc2", [1])])
+        self.assertFalse(config.ac_full_group_swap)
+        self.assertEqual(config.ac_full_cpu_pool_mb, 256)
 
 
 class TestPipelineIntegration(unittest.TestCase):

@@ -39,17 +39,13 @@ __all__ = [
     "INDUCTOR_BACKENDS",
     "DP_MODES",
     "AC_MODES",
-    "ACTIVATION_SWAP_MODES",
     "normalize_dp_mode",
     "build_pass_config_from_trainer_config",
 ]
 
-import logging
 import math
 from dataclasses import dataclass
 from typing import Any, Dict, List, Literal, Optional, Tuple
-
-_LOG = logging.getLogger(__name__)
 
 
 # Pipeline schedule names accepted by ``pp_schedule``. Kept torch-free here so
@@ -86,19 +82,13 @@ _DP_MODE_ALIASES = {
     "hybrid_shard": "hsdp",
 }
 
-# Static-graph activation checkpointing modes for ``ActivationCheckpointPass``,
-# a strict subset of the dynamic ``ActivationCheckpointConfig.mode``
-# vocabulary (``hybrid`` has no static-graph equivalent and is rejected):
+# Static-graph activation-memory modes mirror ``ActivationCheckpointConfig``:
 #   "off"       - save every forward activation (no recompute pass)
 #   "full"      - recompute every checkpoint-scoped module op in backward
 #   "selective" - eager-aligned target selection: recompute only the declared
 #                 module/region targets, save everything else
-AC_MODES = ("off", "full", "selective")
-
-# Dynamic-graph activation-swap modes reused by graph mode. ``attention``
-# offloads saved activations inside ``self_attn`` modules to host memory
-# (the graph pass equivalent of the eager attention swap wrapper).
-ACTIVATION_SWAP_MODES = ("none", "attention")
+#   "hybrid"    - full recompute and selective targets on disjoint layers
+AC_MODES = ("off", "full", "selective", "hybrid")
 
 
 def normalize_dp_mode(mode: str) -> str:
@@ -265,22 +255,32 @@ class PassConfig:
             compiled regions (keys validated by ``torch._inductor.config``),
             e.g. ``{"reorder_for_peak_memory": True}``. ``"full"`` mode
             always sets ``reorder_for_peak_memory=True`` unless overridden.
-        ac_mode: Static-graph activation checkpointing mode for
-            ``ActivationCheckpointPass``, one of ``AC_MODES``. Mirrors the
-            dynamic ``ActivationCheckpointConfig.mode`` vocabulary and is
-            projected from a trainer config's ``activation_checkpoint``
-            section by ``build_pass_config_from_trainer_config``. ``"off"``
-            (default) saves every forward activation; ``"full"`` recomputes
-            every checkpoint-scoped module op in backward; ``"selective"``
-            recomputes only the eager-aligned module/region targets carried by
-            ``ac_selective_*`` and saves everything else.
+        ac_mode: Static-graph activation-memory mode for
+            ``ActivationCheckpointPass`` and ``CpuOffloadPass``, one of
+            ``AC_MODES``. It mirrors ``ActivationCheckpointConfig.mode``.
+            ``"full"`` recomputes selected layers except exact full save/swap
+            exclusions; ``"selective"`` applies exact recompute/swap targets;
+            ``"hybrid"`` combines both on disjoint layers.
+        ac_full_save_regions: Layer-relative modules excluded from full
+            recompute and retained on device.
+        ac_full_swap_regions: Layer-relative modules excluded from full
+            recompute and offloaded by ``CpuOffloadPass``.
+        ac_full_group_swap: The trainer full-swap copy-fusion preference.
+            Graph mode records it but issues individual ``ao::`` transfers.
+        ac_full_cpu_pool_mb: Optional host-memory capacity for the full-swap
+            domain, in MiB.
         ac_selective_recompute_regions: Layer-relative selective recompute
             targets as ``(module_path, layer_indices)`` pairs, mirroring
-            ``activation_checkpoint.selective.recompute``. Only
-            ``ac_mode="selective"`` may set this.
+            ``activation_checkpoint.selective.recompute``. Selective and
+            hybrid modes may set this.
         ac_selective_recompute_modules: Model-root-relative selective recompute
             module paths, mirroring model-level selective ``recompute``
-            targets. Only ``ac_mode="selective"`` may set this.
+            targets.
+        ac_selective_swap_regions: Layer-relative selective swap targets.
+        ac_selective_group_swap: The trainer selective-swap copy-fusion
+            preference. Graph mode records it but issues individual transfers.
+        ac_selective_cpu_pool_mb: Optional host-memory capacity for the
+            selective-swap domain, in MiB.
         ac_layer_count: Optional layer selector: checkpoint only the first
             ``ac_layer_count`` discovered transformer blocks (the same
             HuggingFace-marker discovery the eager path uses). Mutually
@@ -296,18 +296,11 @@ class PassConfig:
             a forward collective. FSDP parameter all-gathers are inserted after
             this pass and are unaffected. Set ``False`` to replay the
             all-gather, trading communication for less retained memory.
-        activation_swap: Reuse the dynamic-graph ``activation_swap`` setting.
-            ``"attention"`` (the only enabled mode) runs ``CpuOffloadPass``:
-            saved activations produced inside ``self_attn`` modules are copied
-            to host memory asynchronously during forward and reloaded before
-            their first backward consumer. ``"none"`` disables offload.
         offload_budget_gb: Host-memory budget, in GiB per rank, for activations
             selected by ``CpuOffloadPass``. Tensors are selected largest-first
-            until the budget is exhausted; ``0`` means no budget. Graph-mode
-            only (the eager attention swap has no budget knob). The budget caps
-            offloaded activation bytes, not the pinned host buffer footprint, so
-            size it against the host's free memory to avoid host OOM.
-        offload_prefetch_n_layers: Move each backward reload this many attention
+            until the budget is exhausted; ``0`` means unlimited. A configured
+            trainer ``cpu_pool`` is an additional per-swap-domain limit.
+        offload_prefetch_n_layers: Move each backward reload this many swap
             regions earlier to overlap H2D copies with preceding backward
             compute. ``0`` keeps the reload immediately before its consumer.
             Graph-mode only.
@@ -343,10 +336,16 @@ class PassConfig:
     ac_mode: str = "off"
     ac_layer_count: Optional[int] = None
     ac_layer_indices: Optional[List[int]] = None
+    ac_full_save_regions: Optional[List[Tuple[str, List[int]]]] = None
+    ac_full_swap_regions: Optional[List[Tuple[str, List[int]]]] = None
+    ac_full_group_swap: bool = True
+    ac_full_cpu_pool_mb: Optional[int] = None
     ac_selective_recompute_regions: Optional[List[Tuple[str, List[int]]]] = None
     ac_selective_recompute_modules: Optional[List[str]] = None
+    ac_selective_swap_regions: Optional[List[Tuple[str, List[int]]]] = None
+    ac_selective_group_swap: bool = True
+    ac_selective_cpu_pool_mb: Optional[int] = None
     ac_save_forward_all_gather: bool = True
-    activation_swap: str = "none"
     offload_budget_gb: float = 64.0
     offload_prefetch_n_layers: int = 1
 
@@ -371,6 +370,21 @@ class PassConfig:
         self._validate_ac()
         self._validate_offload()
 
+    @property
+    def ac_recompute_enabled(self) -> bool:
+        """Return whether the activation configuration selects recompute."""
+        if self.ac_mode in ("full", "hybrid"):
+            return True
+        return bool(
+            self.ac_selective_recompute_regions
+            or self.ac_selective_recompute_modules
+        )
+
+    @property
+    def ac_swap_enabled(self) -> bool:
+        """Return whether the activation configuration selects graph swap."""
+        return bool(self.ac_full_swap_regions or self.ac_selective_swap_regions)
+
     def _validate_ac(self) -> None:
         """Validate the activation checkpointing mode and layer selectors."""
         if not isinstance(self.ac_mode, str) or self.ac_mode not in AC_MODES:
@@ -384,46 +398,214 @@ class PassConfig:
                 "ac_layer_count and ac_layer_indices are mutually exclusive; "
                 "set exactly one"
             )
+        self._validate_ac_full()
         self._validate_ac_selective()
+
+    def _validate_ac_full(self) -> None:
+        """Validate full recompute and exclusion targets."""
+        regions = self.ac_full_save_regions or ()
+        swap_regions = self.ac_full_swap_regions or ()
+        if self.ac_mode not in ("full", "hybrid"):
+            if regions or swap_regions:
+                raise ValueError(
+                    "ac_full_save_regions / ac_full_swap_regions require "
+                    "ac_mode='full' or 'hybrid'"
+                )
+            if self.ac_layer_count is not None or self.ac_layer_indices is not None:
+                raise ValueError(
+                    "ac_layer_count / ac_layer_indices require ac_mode='full' or 'hybrid'"
+                )
+            return
+        if self.ac_mode == "hybrid" and (
+            self.ac_layer_count is None and self.ac_layer_indices is None
+        ):
+            raise ValueError(
+                "ac_mode='hybrid' requires ac_layer_count or ac_layer_indices "
+                "for its full recompute layers"
+            )
+        for region in (*regions, *swap_regions):
+            self._validate_selective_region(region)
+        self._validate_unique_region_paths(regions, "ac_full_save_regions")
+        self._validate_unique_region_paths(swap_regions, "ac_full_swap_regions")
+        self._validate_region_conflicts(
+            regions,
+            swap_regions,
+            "ac_full_save_regions and ac_full_swap_regions",
+        )
+        self._validate_nested_regions(
+            (*regions, *swap_regions),
+            "ac_full_save_regions / ac_full_swap_regions",
+        )
+        selected = set(self.ac_layer_indices or ())
+        if self.ac_layer_count is not None:
+            selected = set(range(self.ac_layer_count))
+        if self.ac_layer_indices is not None or self.ac_layer_count is not None:
+            outside = sorted(
+                layer_index
+                for _, layer_indices in (*regions, *swap_regions)
+                for layer_index in layer_indices
+                if layer_index not in selected
+            )
+            if outside:
+                raise ValueError(
+                    "full save/swap regions select layers outside the full "
+                    "recompute layers: "
+                    f"{outside}"
+                )
 
     def _validate_ac_selective(self) -> None:
         """Validate eager-aligned selective module/region targets."""
         regions = self.ac_selective_recompute_regions
         modules = self.ac_selective_recompute_modules
-        if self.ac_mode != "selective":
-            if regions is not None or modules is not None:
+        swap_regions = self.ac_selective_swap_regions
+        if modules is not None and not isinstance(modules, list):
+            raise ValueError(
+                "ac_selective_recompute_modules must be None or a list of "
+                "exact dotted module paths"
+            )
+        if self.ac_mode not in ("selective", "hybrid"):
+            if regions is not None or modules is not None or swap_regions is not None:
                 raise ValueError(
                     "ac_selective_recompute_regions / "
-                    "ac_selective_recompute_modules require ac_mode='selective'"
+                    "ac_selective_recompute_modules / ac_selective_swap_regions "
+                    "require ac_mode='selective' or 'hybrid'"
                 )
             return
-        if self.ac_layer_count is not None or self.ac_layer_indices is not None:
+        if self.ac_mode == "selective" and (
+            self.ac_layer_count is not None or self.ac_layer_indices is not None
+        ):
             raise ValueError(
                 "ac_mode='selective' selects layers through its targets; "
                 "ac_layer_count / ac_layer_indices are not allowed"
             )
-        if not regions and not modules:
+        if not regions and not modules and not swap_regions:
             raise ValueError(
-                "ac_mode='selective' requires at least one recompute target in "
-                "ac_selective_recompute_regions or ac_selective_recompute_modules"
+                f"ac_mode={self.ac_mode!r} requires at least one selective "
+                "recompute or swap target"
             )
         for region in regions or ():
             self._validate_selective_region(region)
+        for region in swap_regions or ():
+            self._validate_selective_region(region)
         for module_path in modules or ():
             self._validate_selective_module(module_path)
+        self._validate_unique_region_paths(
+            regions or (),
+            "ac_selective_recompute_regions",
+        )
+        self._validate_unique_region_paths(
+            swap_regions or (),
+            "ac_selective_swap_regions",
+        )
+        self._validate_unique_module_paths(
+            modules or (),
+            "ac_selective_recompute_modules",
+        )
+        self._validate_region_conflicts(
+            regions or (),
+            swap_regions or (),
+            "ac_selective_recompute_regions and ac_selective_swap_regions",
+        )
+        self._validate_nested_regions(
+            (*(regions or ()), *(swap_regions or ())),
+            "ac_selective_recompute_regions / ac_selective_swap_regions",
+        )
+        if self.ac_mode == "hybrid":
+            full_layers = set(self.ac_layer_indices or range(self.ac_layer_count or 0))
+            overlap = sorted(
+                full_layers
+                & {
+                    layer_index
+                    for _, layer_indices in (*(regions or ()), *(swap_regions or ()))
+                    for layer_index in layer_indices
+                }
+            )
+            if overlap:
+                raise ValueError(
+                    "ac_mode='hybrid' requires disjoint full and selective layers; "
+                    f"overlap={overlap}"
+                )
+
+    @staticmethod
+    def _validate_region_conflicts(
+        left: Any,
+        right: Any,
+        fields: str,
+    ) -> None:
+        """Reject identical layer/path targets across two region sets."""
+        left_pairs = {
+            (layer_index, module_path)
+            for module_path, layer_indices in left
+            for layer_index in layer_indices
+        }
+        right_pairs = {
+            (layer_index, module_path)
+            for module_path, layer_indices in right
+            for layer_index in layer_indices
+        }
+        conflicts = sorted(left_pairs & right_pairs)
+        if conflicts:
+            raise ValueError(f"{fields} conflict on {conflicts[0]}")
+
+    @staticmethod
+    def _validate_nested_regions(regions: Any, fields: str) -> None:
+        """Reject ancestor/descendant region targets on the same layer."""
+        by_layer: Dict[int, List[str]] = {}
+        for module_path, layer_indices in regions:
+            for layer_index in layer_indices:
+                by_layer.setdefault(layer_index, []).append(module_path)
+        for layer_index, module_paths in by_layer.items():
+            for index, module_path in enumerate(module_paths):
+                for other_path in module_paths[index + 1:]:
+                    if module_path.startswith(
+                        f"{other_path}."
+                    ) or other_path.startswith(f"{module_path}."):
+                        raise ValueError(
+                            f"{fields} have nested targets on layer {layer_index}: "
+                            f"{module_path!r} and {other_path!r}"
+                        )
+
+    @staticmethod
+    def _validate_unique_region_paths(regions: Any, field: str) -> None:
+        """Reject one layer-relative path declared more than once."""
+        paths = [module_path for module_path, _ in regions]
+        duplicate = next(
+            (path for index, path in enumerate(paths) if path in paths[:index]),
+            None,
+        )
+        if duplicate is not None:
+            raise ValueError(f"{field} contains duplicate module path {duplicate!r}")
+
+    @staticmethod
+    def _validate_unique_module_paths(module_paths: Any, field: str) -> None:
+        """Reject duplicate or nested model-root module targets."""
+        paths = list(module_paths)
+        for index, module_path in enumerate(paths):
+            if module_path in paths[:index]:
+                raise ValueError(
+                    f"{field} contains duplicate module path {module_path!r}"
+                )
+            for other_path in paths[index + 1:]:
+                if module_path.startswith(
+                    f"{other_path}."
+                ) or other_path.startswith(f"{module_path}."):
+                    raise ValueError(
+                        f"{field} has nested targets {module_path!r} and "
+                        f"{other_path!r}"
+                    )
 
     @staticmethod
     def _validate_selective_region(region: Any) -> None:
         """Validate one ``(module_path, layer_indices)`` selective target."""
         if not isinstance(region, (list, tuple)) or len(region) != 2:
             raise ValueError(
-                "ac_selective_recompute_regions must be a non-empty list of "
+                "activation regions must be a non-empty list of "
                 f"(module_path, layer_indices) pairs, got {region!r}"
             )
         module_path, layer_indices = region
-        if not isinstance(module_path, str) or not module_path:
+        if not PassConfig._is_exact_module_path(module_path):
             raise ValueError(
-                "ac_selective_recompute_regions entry must name a module path, "
+                "activation region entry must name an exact dotted module path, "
                 f"got {region!r}"
             )
         if not isinstance(layer_indices, (list, tuple)) or not layer_indices:
@@ -434,18 +616,34 @@ class PassConfig:
         for index in layer_indices:
             if isinstance(index, bool) or not isinstance(index, int) or index < 0:
                 raise ValueError(
-                    "ac_selective_recompute_regions layer indices must be "
+                    "activation region layer indices must be "
                     f"non-negative integers, got {region!r}"
                 )
+        if len(set(layer_indices)) != len(layer_indices):
+            raise ValueError(
+                "activation region layer indices must not contain duplicates, "
+                f"got {region!r}"
+            )
 
     @staticmethod
     def _validate_selective_module(module_path: Any) -> None:
         """Validate one model-root selective module target."""
-        if not isinstance(module_path, str) or not module_path:
+        if not PassConfig._is_exact_module_path(module_path):
             raise ValueError(
                 "ac_selective_recompute_modules must be a non-empty list of "
-                f"module paths, got {module_path!r}"
+                f"exact dotted module paths, got {module_path!r}"
             )
+
+    @staticmethod
+    def _is_exact_module_path(module_path: Any) -> bool:
+        """Return whether a value is an exact normalized dotted module path."""
+        return (
+            isinstance(module_path, str)
+            and bool(module_path)
+            and module_path == module_path.strip()
+            and all(module_path.split("."))
+            and not any(character in module_path for character in "*?[]")
+        )
 
     def _validate_ac_layer_count(self) -> None:
         """Validate the optional prefix layer selector."""
@@ -483,28 +681,7 @@ class PassConfig:
             )
 
     def _validate_offload(self) -> None:
-        """Validate graph-mode activation offload (dynamic attention-swap reuse)."""
-        if (
-            not isinstance(self.activation_swap, str)
-            or self.activation_swap not in ACTIVATION_SWAP_MODES
-        ):
-            raise ValueError(
-                "activation_swap must be one of "
-                f"{ACTIVATION_SWAP_MODES}, got {self.activation_swap!r}"
-            )
-        if self.activation_swap == "none":
-            return
-        if self.ac_mode != "off":
-            raise ValueError(
-                "activation_swap='attention' is incompatible with graph-mode "
-                "activation checkpointing; the dynamic path enforces the same "
-                "combination rule"
-            )
-        if self.pp_enabled:
-            raise ValueError(
-                "activation_swap='attention' does not support pipeline "
-                "parallelism; the dynamic path enforces the same rule"
-            )
+        """Validate graph-mode activation swap tuning and domain options."""
         value = self.offload_budget_gb
         if (
             isinstance(value, bool)
@@ -516,6 +693,15 @@ class PassConfig:
         prefetch = self.offload_prefetch_n_layers
         if isinstance(prefetch, bool) or not isinstance(prefetch, int) or prefetch < 0:
             raise ValueError("offload_prefetch_n_layers must be a non-negative integer")
+        for name in ("ac_full_group_swap", "ac_selective_group_swap"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} must be a bool")
+        for name in ("ac_full_cpu_pool_mb", "ac_selective_cpu_pool_mb"):
+            pool_mb = getattr(self, name)
+            if pool_mb is not None and (
+                isinstance(pool_mb, bool) or not isinstance(pool_mb, int) or pool_mb <= 0
+            ):
+                raise ValueError(f"{name} must be a positive integer MiB or None")
 
     def _validate_flags(self) -> None:
         """Validate boolean flags and the overlap memory budget."""
@@ -639,6 +825,17 @@ def _selective_recompute_targets(
     return (regions or None), (modules or None)
 
 
+def _region_targets(config: Any, attribute: str) -> Optional[List[Tuple[str, List[int]]]]:
+    """Project normalized layer-relative region specs onto pass fields."""
+    if config is None:
+        return None
+    regions = [
+        (region.module_path, list(region.layers))
+        for region in getattr(config, attribute, ())
+    ]
+    return regions or None
+
+
 def _full_recompute_layer_indices(full_config: Any) -> Optional[List[int]]:
     """Read the full-mode layer selector from a full config.
 
@@ -668,72 +865,57 @@ def _full_recompute_layer_indices(full_config: Any) -> Optional[List[int]]:
 
 def _project_activation_checkpoint(
     ac_config: Any,
-) -> Tuple[
-    str,
-    Optional[List[int]],
-    Optional[List[Tuple[str, List[int]]]],
-    Optional[List[str]],
-]:
-    """Project the trainer AC section onto graph-mode AC fields.
-
-    Returns ``(ac_mode, ac_layer_indices, recompute_regions,
-    recompute_modules)``; see ``build_pass_config_from_trainer_config`` for the
-    projection contract.
-    """
+) -> Dict[str, Any]:
+    """Project the normalized trainer activation-memory configuration."""
+    projected = {
+        "ac_mode": "off",
+        "ac_layer_indices": None,
+        "ac_full_save_regions": None,
+        "ac_full_swap_regions": None,
+        "ac_full_group_swap": True,
+        "ac_full_cpu_pool_mb": None,
+        "ac_selective_recompute_regions": None,
+        "ac_selective_recompute_modules": None,
+        "ac_selective_swap_regions": None,
+        "ac_selective_group_swap": True,
+        "ac_selective_cpu_pool_mb": None,
+    }
     if ac_config is None or getattr(ac_config, "mode", None) in (None, "off"):
-        return "off", None, None, None
-    ac_mode = ac_config.mode
-    if ac_mode == "hybrid":
+        return projected
+    ac_mode = getattr(ac_config, "mode", None)
+    if ac_mode not in AC_MODES:
         raise ValueError(
-            "activation_checkpoint.mode=hybrid is not supported in graph "
-            "mode; use mode=full or mode=selective"
+            f"activation_checkpoint.mode must be one of {AC_MODES}, got {ac_mode!r}"
         )
-    ac_layer_indices = None
-    ac_regions = None
-    ac_modules = None
-    if ac_mode == "full":
+    projected["ac_mode"] = ac_mode
+    if ac_mode in ("full", "hybrid"):
         full_config = getattr(ac_config, "full", None)
-        ac_layer_indices = _full_recompute_layer_indices(full_config)
-        if _has_full_exclusions(full_config):
-            _LOG.warning(
-                "activation_checkpoint.full.exclude_region is not supported in "
-                "graph mode; excluded modules will still be recomputed."
-            )
-    if ac_mode == "selective":
+        projected.update(
+            ac_layer_indices=_full_recompute_layer_indices(full_config),
+            ac_full_save_regions=_region_targets(full_config, "save_regions"),
+            ac_full_swap_regions=_region_targets(full_config, "swap_regions"),
+            ac_full_group_swap=bool(getattr(full_config, "group_swap", True)),
+            ac_full_cpu_pool_mb=getattr(full_config, "cpu_pool_mb", None),
+        )
+    if ac_mode in ("selective", "hybrid"):
         selective_config = getattr(ac_config, "selective", None)
-        ac_regions, ac_modules = _selective_recompute_targets(selective_config)
-        if getattr(selective_config, "swap_regions", ()):
-            _LOG.warning(
-                "activation_checkpoint.selective.swap is not supported in "
-                "graph mode yet; swap targets will be ignored."
-            )
-        if not ac_regions and not ac_modules:
-            raise ValueError(
-                "activation_checkpoint.selective requires at least one "
-                "recompute target in graph mode; selective.swap-only "
-                "configs are not supported yet"
-            )
-    if getattr(ac_config, "swap_inputs", False):
-        _LOG.warning(
-            "activation_checkpoint.swap_inputs is not supported in graph "
-            "mode; input swapping will be disabled."
+        recompute_regions, recompute_modules = _selective_recompute_targets(
+            selective_config
         )
-    if getattr(ac_config, "allow_cache_entry_mutation", False):
-        _LOG.info(
-            "activation_checkpoint.allow_cache_entry_mutation has no "
-            "effect in graph mode; ignoring it."
+        projected.update(
+            ac_selective_recompute_regions=recompute_regions,
+            ac_selective_recompute_modules=recompute_modules,
+            ac_selective_swap_regions=_region_targets(
+                selective_config, "swap_regions"
+            ),
+            ac_selective_group_swap=bool(
+                getattr(selective_config, "group_swap", True)
+            ),
+            ac_selective_cpu_pool_mb=getattr(
+                selective_config, "cpu_pool_mb", None
+            ),
         )
-    return ac_mode, ac_layer_indices, ac_regions, ac_modules
-
-
-def _has_full_exclusions(full_config: Any) -> bool:
-    """Return whether a full config declares save/swap exclusion regions."""
-    if full_config is None:
-        return False
-    return bool(
-        getattr(full_config, "save_regions", ())
-        or getattr(full_config, "swap_regions", ())
-    )
+    return projected
 
 
 def build_pass_config_from_trainer_config(
@@ -752,23 +934,10 @@ def build_pass_config_from_trainer_config(
     ``sequence_parallel`` / ``loss_parallel``) is owned by the automodel
     flow and deliberately not copied.
 
-    The dynamic ``activation_checkpoint`` section is projected onto the
-    static-graph AC fields: ``mode`` becomes ``ac_mode``, the full-mode
-    ``recompute_layer`` selector becomes ``ac_layer_indices``, and
-    ``selective.recompute`` targets become ``ac_selective_recompute_*`` so
-    graph selective recomputes the same modules as the eager path.
-    ``mode=hybrid`` has no static-graph equivalent (graph AC applies one
-    policy per scope) and is rejected. ``selective.swap`` targets have no
-    graph-mode equivalent yet and are ignored with a warning.
-    ``full.exclude_region`` save/swap regions are likewise not projected, so
-    graph full mode recomputes those modules too and warns when the config
-    declared exclusions.
-    ``swap_inputs`` and ``allow_cache_entry_mutation`` have no
-    static-graph counterpart (no eager checkpoint cache) and are ignored
-    with a warning when set, mirroring the dynamic compile path. The
-    top-level dynamic ``activation_swap`` field is projected onto
-    ``activation_swap`` so graph mode reuses the eager attention-swap
-    configuration (the graph pass owns offload instead of the eager wrapper).
+    The trainer ``activation_checkpoint`` section is projected without changing
+    its meaning: full recompute layers, full save/swap exclusions, selective
+    recompute/swap targets, hybrid mode, and swap pool options all reach the
+    graph passes. The graph pass owns offload instead of eager wrappers.
     The graph-only ``compile.offload_budget_gb`` and
     ``compile.offload_prefetch_n_layers`` knobs are projected too, so Trainer
     YAML can tune the offload budget instead of being pinned to the 64 GiB
@@ -794,12 +963,7 @@ def build_pass_config_from_trainer_config(
         )
     fsdp_degree = config.fsdp_config.dp_shard_size if fsdp_enabled else None
 
-    (
-        ac_mode,
-        ac_layer_indices,
-        ac_selective_recompute_regions,
-        ac_selective_recompute_modules,
-    ) = _project_activation_checkpoint(
+    activation_config = _project_activation_checkpoint(
         getattr(config, "activation_checkpoint", None)
     )
 
@@ -824,12 +988,8 @@ def build_pass_config_from_trainer_config(
         max_in_flight_gb=getattr(compile_config, "max_in_flight_gb", 0.25),
         inductor_mode="regional" if dvm_enabled else "off",
         inductor_backend="dvm" if dvm_enabled else "default",
-        ac_mode=ac_mode,
+        **activation_config,
         ac_layer_count=None,
-        ac_layer_indices=ac_layer_indices,
-        ac_selective_recompute_regions=ac_selective_recompute_regions,
-        ac_selective_recompute_modules=ac_selective_recompute_modules,
-        activation_swap=getattr(config, "activation_swap", "none"),
         offload_budget_gb=getattr(compile_config, "offload_budget_gb", 64.0),
         offload_prefetch_n_layers=getattr(
             compile_config, "offload_prefetch_n_layers", 1

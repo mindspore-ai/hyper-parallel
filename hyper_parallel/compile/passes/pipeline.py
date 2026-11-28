@@ -19,17 +19,16 @@ Automatically builds Pass execution order based on parallel configuration.
 
 Execution Order:
 1. Basic optimization: DeadCodeElimination, CanonicalizeGraph
-2. Activation checkpointing: ActivationCheckpointPass (``ac_mode`` != off)
+2. Activation checkpointing: ActivationCheckpointPass (recompute targets active)
    runs on the plain joint graph BEFORE FSDPPass, so recomputed duplicates
    are ordinary forward ops when the FSDP collectives are inserted (their
    ``autograd_backward`` tag makes FSDPPass count them as backward
    consumers and re-gather parameters for them). Running AC after FSDP
    would make recompute read sharded placeholders.
-2b. CPU offload: CpuOffloadPass (``activation_swap`` != none) moves saved
-   attention activations to host memory. It runs before FSDP so reload nodes
-   become ordinary backward consumers for parameter re-gathers. Attention swap
-   is incompatible with activation checkpointing (enforced in ``PassConfig``),
-   so it never runs alongside recompute.
+2b. CPU offload: CpuOffloadPass (configured full/selective swap targets) moves
+   saved activations to host memory. It runs after activation checkpointing so
+   full swap exclusions remain saved values, and before FSDP so reload nodes
+   become ordinary backward consumers for parameter re-gathers.
 3. Execution layer:
    - FSDPPass (FSDP)
    - FsdpBucketingPass (opt-in AG/RS fusion; supports FSDP with PP disabled).
@@ -105,14 +104,13 @@ class PassPipeline:
         # 2. Activation checkpointing: recompute duplicates must exist while
         # the graph is still plain (no collectives yet), so FSDPPass inserts
         # parameter all-gathers / backward re-gathers around them.
-        if self.config.ac_mode != "off":
+        if self.config.ac_recompute_enabled:
             self.passes.append(ActivationCheckpointPass())
 
-        # 2b. CPU offload: saved attention activations move to host memory.
-        # Runs before FSDP so reload nodes are ordinary backward consumers when
-        # parameter re-gathers are inserted. Attention swap is incompatible with
-        # activation checkpointing, so AC never runs alongside this pass.
-        if self.config.activation_swap != "none":
+        # 2b. CPU offload: exact swap-target activations move to host memory.
+        # It follows rematerialization so a full swap exclusion remains saved,
+        # then runs before FSDP so reload nodes participate in re-gather planning.
+        if self.config.ac_swap_enabled:
             self.passes.append(CpuOffloadPass())
 
         # 3. Execution layer: Parallel dimension partitioning

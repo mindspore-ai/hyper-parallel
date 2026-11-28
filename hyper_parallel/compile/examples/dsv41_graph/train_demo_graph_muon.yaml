@@ -175,7 +175,6 @@ mixed_precision:
   enabled: false
 activation_checkpoint:
   mode: full
-activation_swap: none
 compile:
   enabled: true
   use_joint_graph: true

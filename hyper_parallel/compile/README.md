@@ -63,26 +63,22 @@ below).
   rebuilt during backward instead of being held across the whole step
 - Reuses the dynamic-graph configuration vocabulary
   (`hyper_parallel/trainer/config` `activation_checkpoint:` section):
-  `mode: off / full / selective` maps to `ac_mode` (graph mode rejects
-  `hybrid`, which has no one-policy-per-scope equivalent), the full-mode
+  `mode: off / full / selective / hybrid` maps to `ac_mode`, the full-mode
   `recompute_layer` selector becomes `ac_layer_indices`, and the selective
   `recompute` module/region targets become `ac_selective_recompute_*`, so
-  graph selective recomputes the same modules as the eager path.
-  `swap_inputs` / `allow_cache_entry_mutation` are ignored with a warning (no
-  eager checkpoint cache exists in graph mode), and `selective.swap` /
-  `full.exclude_region` save/swap regions are not supported yet and are
-  ignored with a warning
+  graph selective recomputes the same modules as the eager path. Full
+  `exclude_region.save` stays saved, both full/selective `swap` targets stay
+  saved for `CpuOffloadPass`, and hybrid combines disjoint full and selective
+  layers
 - The recompute scope and the per-layer boundary units are the discovered
   transformer blocks — the same HuggingFace-marker discovery the eager path
   requires — so a model is AC-eligible in both modes under the same
   contract. Nodes outside the blocks (embedding, head, the `train_fn` loss
   chain) always stay saved. For `full`, without a selector every discovered
   block recomputes; `ac_layer_count` / `ac_layer_indices` narrow the scope to
-  the chosen blocks. For `selective`, only the declared target modules
-  recompute
-- `"full"` recomputes every scoped node; `"selective"` recomputes every node
-  inside the declared target modules and saves everything else, matching the
-  eager module/region wrapping semantics
+  the chosen blocks. Full save/swap exclusions stay outside that scope. For
+  `selective`, only declared recompute targets recompute. `hybrid` is the union
+  of its disjoint full and selective recompute scopes
 - Always saved regardless of mode: RNG ops (the graph cannot replay random
   state), in-place mutations, their forward consumers, and the mutated
   tensor's forward readers, SymInt scalars, and nodes read forward across a
@@ -100,15 +96,21 @@ Trainer configuration (graph mode reuses the eager section):
 
 ```yaml
 activation_checkpoint:
-  mode: full            # off (default) / full / selective (hybrid is rejected)
+  mode: hybrid          # off (default) / full / selective / hybrid
   full:
-    recompute_layer: [0, 1, 2, 3]   # projected to ac_layer_indices
-# or, matching the eager selective targets:
-# mode: selective
-# selective:
-#   recompute:
-#     mlp: [0, 1]      # layer-relative module targets -> ac_selective_recompute_regions
-#     norm: [2]
+    recompute_layer: [0, 1]
+    exclude_region:
+      save:
+        self_attn: [0]
+      swap:
+        group_swap: true
+        cpu_pool: 1024
+        mlp: [1]
+  selective:
+    recompute:
+      mlp: [2]
+    swap:
+      self_attn: [3]
 ```
 
 `full.recompute_layer` follows the trainer schema (integer indices and closed
@@ -120,14 +122,18 @@ Layer selectors require the model to advertise the HuggingFace
 `gradient_checkpointing` marker on a repeated block container (the same
 contract as the eager path).
 
-**CpuOffloadPass** (activation swap, `PassConfig.activation_swap`):
+**CpuOffloadPass** (unified activation swap targets):
 
-- Reuses the dynamic-graph top-level `activation_swap` configuration:
-  `activation_swap: attention` enables it, `none` (default) disables it.
+- Reuses `activation_checkpoint.full.exclude_region.swap` and
+  `activation_checkpoint.selective.swap`; every configured module path and
+  layer set has the same meaning as eager training.
   Graph mode does not wrap the live model with the eager `SwapManager`; the
   pass owns host offload instead, so the two paths never offload twice.
-- Selects saved forward activations produced inside modules named
-  `self_attn` (the same discovery contract as the eager attention swap),
+- Preserves each swap domain's `group_swap` setting in `PassConfig`, but the
+  graph rewrite currently emits individual `ao::` transfers rather than the
+  eager path's grouped copy fusion.
+- Selects saved forward activations produced inside the exact configured
+  module FQNs,
   skipping collectives/waits, DTensors, non-contiguous values, and tensors
   below 1 MiB. Aliases are grouped by real storage identity (so replay ops
   without schema `alias_info`, e.g. `aten._unsafe_view`, are covered); only the
@@ -138,8 +144,9 @@ contract as the eager path).
   storage unsafe; when the write target cannot be proven (schema-less node or
   an unresolvable write argument), every tensor argument is marked unsafe
   instead. Candidates are
-  chosen largest-first under
-  `offload_budget_gb` (default 64 GiB per rank; `0` means unlimited). The
+  chosen largest-first under each swap domain's optional `cpu_pool` limit and
+  the graph-wide `offload_budget_gb` (default 64 GiB per rank; `0` means
+  unlimited). The
   budget caps *offloaded activation bytes*, not the pinned host buffer
   footprint, so size it against the host's free memory. Dynamic shapes are
   supported: the 1 MiB/budget heuristics use the trace-time size hints without
@@ -151,13 +158,13 @@ contract as the eager path).
 - Backward inserts `gpu = ao.reload(cpu, device)` plus a wait before the first
   backward consumer, replays the alias chain on the reloaded tensor and
   redirects its consumers, and optionally prefetches reloads
-  `offload_prefetch_n_layers` attention regions earlier. The runtime
+  `offload_prefetch_n_layers` swap regions earlier. The runtime
   shape/contiguous stride come from the offloaded host tensor, so no symbolic
   size is baked into the graph.
-- Runs before `FSDPPass` (reload waits are ordinary backward consumers, so
-  FSDP inserts the matching parameter re-gathers).
-- Follows the dynamic incompatibility rules: attention swap cannot combine
-  with activation checkpointing or pipeline parallelism. `InductorPass` keeps
+- Runs after `ActivationCheckpointPass` and before `FSDPPass`: swap exclusions
+  remain saved and reload waits become ordinary backward consumers for FSDP.
+  Recompute and swap therefore compose in full/selective/hybrid modes.
+- `InductorPass` keeps
   the `ao::` transfer ops eager in both `regional` and `full` modes.
 - Requires torch's `torch._functorch._activation_offloading.offload_ops`
   (private API) and pinned host memory. Enabling the pass without those ops
@@ -165,7 +172,12 @@ contract as the eager path).
   backend (the UTs exercise the graph rewrite with CPU-safe stand-ins).
 
 ```yaml
-activation_swap: attention   # reuse the dynamic-graph setting
+activation_checkpoint:
+  mode: selective
+  selective:
+    swap:
+      cpu_pool: 1024
+      self_attn: [0, "2-7"]
 compile:
   use_joint_graph: true
   offload_budget_gb: 64.0          # default per-rank host budget; 0 = unlimited
@@ -177,8 +189,9 @@ compile:
 `PassConfig`; they can also be set directly on `PassConfig`:
 
 ```python
-PassConfig(activation_swap="attention", offload_budget_gb=64.0,
-           offload_prefetch_n_layers=1)
+PassConfig(ac_mode="selective",
+           ac_selective_swap_regions=[("self_attn", [0, 2, 3, 4, 5, 6, 7])],
+           offload_budget_gb=64.0, offload_prefetch_n_layers=1)
 ```
 
 **FSDPPass** (data-parallel, `PassConfig.dp_mode`):
@@ -505,8 +518,8 @@ tracer. It adds no runtime dependency on the separate MagiCompiler checkout.
 | FSDP / DDP / HSDP | Implemented | `FSDPPass`; `PassConfig.dp_mode` selects the mode |
 | PP | Implemented | `PpPass` + `pp_schedule` (`gpipe` / `1f1b` / `interleaved_1f1b` / `vpp`), including VPP via `pp_chunks > 1`; pure PP and the PP+FSDP / PP+DDP hybrid (2-D `(pp, DP)` mesh) |
 | TP (+ SP / LP) | Via `mesh_context` | TP collectives are baked into automodel boundary forwards; graph mode reuses the mesh |
-| Activation checkpoint | Implemented | `ActivationCheckpointPass` (`ac_mode: full` / `selective`); reuses the eager `activation_checkpoint` config (full-mode layer selector, selective recompute targets) |
-| Activation offload | Implemented | `CpuOffloadPass`; reuses the dynamic `activation_swap: attention` config, offloads saved attention activations to host with a largest-first budget |
+| Activation checkpoint | Implemented | `ActivationCheckpointPass` (`ac_mode: full` / `selective` / `hybrid`); reuses full/selective recompute and save exclusions from `activation_checkpoint` |
+| Activation offload | Implemented | `CpuOffloadPass`; reuses full/selective swap targets from `activation_checkpoint`, with per-domain pool and graph-wide largest-first budgets |
 | PP + HSDP / PP + TP | Planned | HSDP needs a 3-D mesh; TP-in-stage needs per-stage TP collectives in the graph |
 | EP | Implemented (limited) | Expert parameters shard over the `edp_shard` axis and optionally gradient-reduce over `edp_replicate`; requires a `MeshContext` with `fsdp_moe_mesh`, `fsdp_enabled=True`, and `PP=1`. CP is supported (it joins the expert data-parallel domain); dense HSDP may compose with expert EDP replication |
 
@@ -551,10 +564,9 @@ tracer. It adds no runtime dependency on the separate MagiCompiler checkout.
   stages. The interleaved schedule ships boundary values between adjacent
   virtual stages, including the last-stage -> rank-0 wrap edge.
 - **`AutoOverlapPass` is a placeholder no-op** — see the pass note above.
-- **Activation offload is attention-scoped**: `CpuOffloadPass` reuses the
-  dynamic `activation_swap="attention"` contract, so it requires modules named
-  `self_attn` and (matching the eager rule) cannot combine with activation
-  checkpointing or pipeline parallelism. Host transfers are opaque `ao::` ops;
+- **Activation offload is exact-target scoped**: `CpuOffloadPass` resolves the
+  same layer-relative module paths as eager full/selective swap. It composes
+  with graph recompute in full/selective/hybrid modes. Host transfers are opaque `ao::` ops;
   regional/full Inductor leaves them eager, so they remain observable but are
   not fused. The transfer ops live in torch's private
   `_functorch._activation_offloading` module and use pinned host memory, so the

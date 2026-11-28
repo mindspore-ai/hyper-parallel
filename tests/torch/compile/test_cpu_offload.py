@@ -56,7 +56,7 @@ def test_attention_cpu_offload_loss(dtype):
     """
     Feature: Graph-mode attention activation CPU offload.
     Description: Train one toy attention LM eager, as a joint graph, and with
-        activation_swap="attention" from identical weights on a single NPU.
+        activation_checkpoint.selective.swap from identical weights on a single NPU.
     Expectation: Offload loss, gradients and updated parameters match the
         no-offload graph and eager baselines over several optimizer steps.
     """

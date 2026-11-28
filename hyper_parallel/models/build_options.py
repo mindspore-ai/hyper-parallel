@@ -24,7 +24,7 @@ It also hosts the accelerator-discovery primitives (``get_device_type`` /
 no explicit ``ModelBuildOptions.device`` is given — split out of the former
 ``components/utils/device.py`` in stage 7 (05 §10.4). The full runtime
 device API (synchronize, cache/RNG management, ...) lives in
-``hyper_parallel.trainer.runtime.device`` and re-uses these primitives.
+``hyper_parallel.trainer.runtime.device`` and reuses these primitives.
 """
 
 __all__ = [
@@ -127,9 +127,9 @@ class CompileConfig:
     schedule FSDP parameter gathers and gradient reductions, including wait sinking.
     ``max_in_flight_gb`` follows PyTorch's overlap scheduler naming and binary
     units; here it bounds early all-gather replicas until first use, per phase.
-    ``offload_budget_gb`` and ``offload_prefetch_n_layers`` tune the graph-mode
-    attention activation offload selected by the top-level ``activation_swap``
-    field (they have no eager counterpart).
+    ``offload_budget_gb`` and ``offload_prefetch_n_layers`` tune graph-mode
+    activation swap targets selected by ``activation_checkpoint`` (they have
+    no eager counterpart).
     ``dvm`` selects torch_npu's DVM Inductor backend for joint-graph mode. It
     requires torch >= 2.10 and ``TORCHINDUCTOR_NPU_BACKEND=dvm`` to be set
     before torch_npu is imported; the graph-mode projection enables the
@@ -224,7 +224,7 @@ class CompileConfig:
             raise ValueError("compile.max_in_flight_gb must be a finite non-negative number")
 
     def _validate_offload(self) -> None:
-        """Validate the graph-mode attention-offload tuning values."""
+        """Validate the graph-mode activation-swap tuning values."""
         budget = self.offload_budget_gb
         if (
             isinstance(budget, bool)
