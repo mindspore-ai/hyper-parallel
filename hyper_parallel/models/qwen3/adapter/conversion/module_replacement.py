@@ -79,7 +79,7 @@ def replace_qwen3_swiglu_mlp(
     module_fqn: str,
     context: Mapping[str, Any],
 ) -> nn.Module:
-    """Replace ``Qwen3MLP`` with the generic fused SwiGLU MLP module."""
+    """Replace ``Qwen3MLP`` with the generic separate-projection SwiGLU MLP module."""
     # Lazy: importing the implementation requires the optional NPU runtime.
     from hyper_parallel.components.modules import SwiGLUMLP  # pylint: disable=C0415
 

@@ -123,7 +123,7 @@ def test_attention_replaces_q_and_k_norms() -> None:
     assert (attention.q_norm, attention.k_norm) == new_norms, "both norm children must be replaced"
     build_attention.assert_called_once_with(module=source, module_fqn="layer.attn", context=context)
     build_norm.assert_has_calls([
-        unittest.mock.call(module=module, module_fqn=f"layer.attn.{name}", context=context, use_fused_ops=True)
+        unittest.mock.call(module=module, module_fqn=f"layer.attn.{name}", context=context)
         for name, module in zip(("q_norm", "k_norm"), original_norms)
     ])
     assert build_norm.call_count == 2, "only Q and K norms should be replaced"

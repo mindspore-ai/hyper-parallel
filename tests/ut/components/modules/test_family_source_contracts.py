@@ -30,7 +30,7 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4RMSNo
 
 from examples.torch.module_family.config import SharedExpertConfig, SwiGLUMLPConfig
 from hyper_parallel.components.modules import RMSNorm, OffsetRMSNorm, SharedExpert, SwiGLUMLP, get_family_build_info
-from hyper_parallel.components.modules.mlp import swiglu_activation, W1W2SwiGLUMLPModule
+from hyper_parallel.components.modules.mlp import swiglu_activation, SwiGLUMLPModule
 from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
 from hyper_parallel.models.deepseek_v41.vision import DeepseekV41VisionTower
 from hyper_parallel.models._transformers.model_builder import validate_model_init_dtype
@@ -91,7 +91,7 @@ class TestFamilySourceContracts(unittest.TestCase):
         """
         source = Qwen3_5RMSNorm(8).bfloat16()
         nn.init.uniform_(source.weight, -0.3, 0.3)
-        original = source.weight.detach().clone()
+        original = source.state_dict()["weight"].clone()
         member = OffsetRMSNorm(module=source)
         torch.testing.assert_close(member.weight, original + 1)
         torch.testing.assert_close(source.weight, original)
@@ -120,10 +120,16 @@ class TestFamilySourceContracts(unittest.TestCase):
                         _source_gradients(reference, member, torch.randn(2, 3, 8).to(dtype),
                                           atol=2e-2 if dtype == torch.bfloat16 else 2e-6,
                                           rtol=2e-2 if dtype == torch.bfloat16 else 2e-5)
-                        expected_gate = torch.cat((reference.gate_proj.weight.grad, reference.up_proj.weight.grad))
-                        torch.testing.assert_close(member.linear_fc1.weight.grad, expected_gate, atol=2e-2, rtol=2e-2)
-                        torch.testing.assert_close(member.linear_fc2.weight.grad, reference.down_proj.weight.grad,
-                                                   atol=2e-2, rtol=2e-2)
+                        if factory is SwiGLUMLP:
+                            for name in ("gate_proj", "up_proj", "down_proj"):
+                                torch.testing.assert_close(getattr(member, name).weight.grad,
+                                                           getattr(reference, name).weight.grad, atol=2e-2, rtol=2e-2)
+                        else:
+                            expected_gate = torch.cat((reference.gate_proj.weight.grad, reference.up_proj.weight.grad))
+                            torch.testing.assert_close(member.linear_fc1.weight.grad, expected_gate,
+                                                       atol=2e-2, rtol=2e-2)
+                            torch.testing.assert_close(member.linear_fc2.weight.grad, reference.down_proj.weight.grad,
+                                                       atol=2e-2, rtol=2e-2)
 
     def test_v41_shared_separate_state_and_fp32_no_clamp(self):
         """V4.1 override keeps projection names and FP32 activation even with clamp disabled."""
@@ -147,6 +153,30 @@ class TestFamilySourceContracts(unittest.TestCase):
         gate, up = torch.randn(2, 8).bfloat16(), torch.randn(2, 8).bfloat16()
         self.assertEqual(swiglu_activation(gate, up, activation_dtype="float32").dtype, torch.float32)
 
+    def test_mlp_activation_settings_from_config_and_source(self):
+        """Config and source metadata retain clamping and activation precision through both constructors."""
+        for limit, dtype in ((0.0, "float32"), (0.3, "input"), (0.3, None)):
+            config = SimpleNamespace(hidden_size=8, intermediate_size=12, bias=False,
+                                     swiglu_limit=limit, activation_dtype=dtype)
+            source = SwiGLUMLPModule(config=config).bfloat16()
+            resolved_dtype = dtype if dtype is not None else "float32"
+            for factory in (SwiGLUMLP, SwiGLUMLPModule):
+                for construction in ({"config": config}, {"module": source}):
+                    with self.subTest(limit=limit, dtype=dtype, factory=factory.__name__,
+                                      construction=next(iter(construction))):
+                        member = factory(**construction).bfloat16()
+                        self.assertEqual(member.swiglu_limit, limit)
+                        self.assertEqual(member.activation_dtype, resolved_dtype)
+                        x = torch.linspace(-6, 6, 48, dtype=torch.bfloat16).reshape(2, 3, 8)
+                        gate, up = member.gate_proj(x), member.up_proj(x)
+                        if resolved_dtype == "float32":
+                            gate, up = gate.float(), up.float()
+                        if limit > 0:
+                            gate = torch.minimum(gate, gate.new_tensor(limit))
+                            up = torch.minimum(torch.maximum(up, up.new_tensor(-limit)), up.new_tensor(limit))
+                        expected = member.down_proj((torch.nn.functional.silu(gate) * up).to(x.dtype))
+                        torch.testing.assert_close(member(x), expected, rtol=0, atol=0)
+
     def test_native_vision_family_calls_and_state(self):
         """Real vision reuses public members while tracked provenance awaits the external copy fix."""
         config = SimpleNamespace(v41_vision_hidden_size=8, v41_vision_patch_size=2,
@@ -154,17 +184,17 @@ class TestFamilySourceContracts(unittest.TestCase):
                                  v41_vision_intermediate_size=12, v41_vision_num_hidden_layers=1)
         vision = DeepseekV41VisionTower(config)
         self.assertIsInstance(vision.norm, RMSNormModule)
-        self.assertIsInstance(vision.blocks[0].mlp, W1W2SwiGLUMLPModule)
+        self.assertIsInstance(vision.blocks[0].mlp, SwiGLUMLPModule)
         self.assertIsNone(get_family_build_info(vision.norm))
         self.assertIsNone(get_family_build_info(vision.blocks[0].mlp))
         cloned = deepcopy(vision)
         self.assertIsNot(cloned.norm.weight, vision.norm.weight)
         torch.testing.assert_close(cloned.norm.weight, vision.norm.weight)
-        self.assertIn("blocks.0.mlp.w1.weight", vision.state_dict())
+        self.assertIn("blocks.0.mlp.gate_proj.weight", vision.state_dict())
         self.assertNotIn("blocks.0.mlp.linear_fc1.weight", vision.state_dict())
         vision.bfloat16()
         self.assertEqual(vision.norm.weight.dtype, torch.float32)
-        self.assertEqual(vision.blocks[0].mlp.w1.weight.dtype, torch.bfloat16)
+        self.assertEqual(vision.blocks[0].mlp.gate_proj.weight.dtype, torch.bfloat16)
         validate_model_init_dtype(vision, "bfloat16")
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
@@ -176,7 +206,9 @@ class TestFamilySourceContracts(unittest.TestCase):
         """
         for factory in (SharedExpert, SwiGLUMLP):
             with self.subTest(factory=factory.__name__), self.assertRaises(ValueError):
-                factory(config=SharedExpertConfig(8, 12), activation_dtype="float16")
+                config = SimpleNamespace(hidden_size=8, intermediate_size=12, bias=False,
+                                         return_bias_tuple=False, activation_dtype="float16")
+                factory(config=config)
         source = DeepseekV4MLP(_mlp_config())
         source.limit = 0
         with self.assertRaises(ValueError):
@@ -184,7 +216,7 @@ class TestFamilySourceContracts(unittest.TestCase):
         with self.assertRaises(ValueError):
             SharedExpert(config=SharedExpertConfig(8, 12, return_bias_tuple=True), preserve_source_layout=True)
         with torch.device("meta"):
-            packed = SwiGLUMLP(config=SwiGLUMLPConfig(8, 12), state_layout="w1_w2")
-        packed.to_empty(device="cpu")
-        packed.reset_parameters()
-        self.assertEqual(tuple(packed.state_dict()), ("w1.weight", "w2.weight"))
+            separate = SwiGLUMLP(config=SwiGLUMLPConfig(8, 12))
+        separate.to_empty(device="cpu")
+        separate.reset_parameters()
+        self.assertEqual(tuple(separate.state_dict()), ("gate_proj.weight", "up_proj.weight", "down_proj.weight"))

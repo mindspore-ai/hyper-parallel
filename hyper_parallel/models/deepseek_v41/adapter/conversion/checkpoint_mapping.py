@@ -64,13 +64,19 @@ def build_deepseek_v41_checkpoint_mapping() -> list[Any]:
     try:
         # Family registration is lazy and remains usable without Transformers installed.
         from transformers.core_model_loading import (  # pylint: disable=import-outside-toplevel
-            Concatenate, MergeModulelist, WeightConverter, WeightRenaming,
+            Chunk, Concatenate, MergeModulelist, WeightConverter, WeightRenaming,
         )
     except ImportError:
         return []
 
     mapping = [WeightRenaming(source, target) for source, target in _V41_RENAMES]
     mapping.extend([
+        WeightConverter(
+            source_patterns="mlp.w1.weight",
+            target_patterns=["mlp.gate_proj.weight", "mlp.up_proj.weight"],
+            operations=[Chunk(dim=0)],
+        ),
+        WeightRenaming(r"mlp\.w2\.weight$", "mlp.down_proj.weight"),
         WeightConverter(
             source_patterns=["mlp.experts.*.w1.weight", "mlp.experts.*.w3.weight"],
             target_patterns="mlp.experts.gate_up_proj",

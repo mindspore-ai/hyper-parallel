@@ -27,6 +27,11 @@ from hyper_parallel.components.checkpoint import ConcatenateWithSections
 from hyper_parallel.components.modules import (
     SwiGLUMLP, SharedExpert, get_family_build_info,
 )
+from hyper_parallel.components.modules.mlp.mlp_family import mlp_sharding, validate_mlp_layout
+from hyper_parallel.components.modules.module_family import FamilyShardingContext
+from hyper_parallel.core.dtensor.placement_types import Partial, Replicate, Shard
+from hyper_parallel.distributed._builder.planner import ShardingPlanner
+from hyper_parallel.distributed.mesh import LogicalDeviceMesh
 from hyper_parallel.models.module_build import prepare_model_components
 from hyper_parallel.models.replacement import ModuleReplacementSpec
 from tests.common.mark_utils import arg_mark
@@ -68,9 +73,13 @@ def check_parity(factory: Callable, source_type: type[nn.Module], device: str = 
     model = nn.Sequential(source)
     context = {"module_replacements": (ModuleReplacementSpec(("0",), factory),)}
     model, _ = prepare_model_components(model, context)
-    torch.testing.assert_close(model[0].linear_fc1.weight,
-                               torch.cat((reference.gate_proj.weight, reference.up_proj.weight)))
-    assert model[0].linear_fc2.weight is source.down_proj.weight
+    if factory is SwiGLUMLP:
+        for name in ("gate_proj", "up_proj", "down_proj"):
+            assert getattr(model[0], name) is getattr(source, name)
+    else:
+        torch.testing.assert_close(model[0].linear_fc1.weight,
+                                   torch.cat((reference.gate_proj.weight, reference.up_proj.weight)))
+        assert model[0].linear_fc2.weight is source.down_proj.weight
     x = torch.randn(4, 16, device=device, dtype=dtype, requires_grad=True)
     rx = x.detach().clone().requires_grad_()
     upstream = torch.randn_like(x)
@@ -83,11 +92,16 @@ def check_parity(factory: Callable, source_type: type[nn.Module], device: str = 
     for name in ("weight", "bias"):
         if name == "bias" and not bias:
             continue
-        torch.testing.assert_close(getattr(model[0].linear_fc1, name).grad,
-                                   torch.cat((getattr(reference.gate_proj, name).grad,
-                                              getattr(reference.up_proj, name).grad)), **tolerance)
-        torch.testing.assert_close(getattr(model[0].linear_fc2, name).grad,
-                                   getattr(reference.down_proj, name).grad, **tolerance)
+        if factory is SwiGLUMLP:
+            for projection in ("gate_proj", "up_proj", "down_proj"):
+                torch.testing.assert_close(getattr(getattr(model[0], projection), name).grad,
+                                           getattr(getattr(reference, projection), name).grad, **tolerance)
+        else:
+            torch.testing.assert_close(getattr(model[0].linear_fc1, name).grad,
+                                       torch.cat((getattr(reference.gate_proj, name).grad,
+                                                  getattr(reference.up_proj, name).grad)), **tolerance)
+            torch.testing.assert_close(getattr(model[0].linear_fc2, name).grad,
+                                       getattr(reference.down_proj, name).grad, **tolerance)
     for module in (model, reference):
         torch.optim.SGD(module.parameters(), lr=0.01, foreach=False).step()
     torch.testing.assert_close(model(x.detach()), reference(rx.detach()), **tolerance)
@@ -169,7 +183,8 @@ class TestMLPFamily(unittest.TestCase):
             source.up_proj.requires_grad_(False)
             candidate = factory(module=source)
             self.assertFalse(candidate.training)
-            self.assertFalse(candidate.linear_fc1.weight.requires_grad)
+            projection = candidate.gate_proj if factory is SwiGLUMLP else candidate.linear_fc1
+            self.assertFalse(projection.weight.requires_grad)
             x = torch.randn(2, 16, requires_grad=True)
             y = x.detach().clone().requires_grad_()
             candidate(x).sum().backward()
@@ -240,3 +255,91 @@ class TestMLPFamily(unittest.TestCase):
         torch.testing.assert_close(model[0](x=x), model[0](hidden_states=x))
         with self.assertRaises(ValueError):
             model[0](x=x, hidden_states=x)
+
+
+class TestMLPSharding(unittest.TestCase):
+    """Check the whole MLP family owns parameters without child family metadata."""
+
+    @staticmethod
+    def _member(bias: bool = True) -> nn.Module:
+        with torch.device("meta"):
+            return SwiGLUMLP(config=SwiGLUMLPConfig(16, 32, bias))
+
+    @staticmethod
+    def _context(module: nn.Module) -> FamilyShardingContext:
+        return FamilyShardingContext(
+            mesh_dim_names=("tp", "cp"), axis_sizes={"tp": 2, "cp": 2}, sequence_parallel=True,
+            parameter_shapes={name: tuple(parameter.shape) for name, parameter in module.named_parameters()},
+        )
+
+    def test_family_owns_parameters_biases_and_token_ports(self) -> None:
+        """Gate/up rows and down columns stay paired with one partial output boundary."""
+        for bias in (False, True):
+            module = self._member(bias)
+            context = self._context(module)
+            layout = mlp_sharding(module=module, module_fqn="", member=None, context=context)
+            self.assertEqual(set(layout.params), set(dict(module.named_parameters())))
+            for name in ("gate_proj", "up_proj", "down_proj"):
+                self.assertIsNone(get_family_build_info(module.get_submodule(name)))
+                self.assertEqual(layout.params[f"{name}.weight"],
+                                 {"tp": Shard(1 if name == "down_proj" else 0), "cp": Replicate()})
+                if bias:
+                    self.assertEqual(layout.params[f"{name}.bias"],
+                                     {"tp": Replicate() if name == "down_proj" else Shard(0), "cp": Replicate()})
+            self.assertEqual(layout.in_src, {name: {"tp": Shard(1), "cp": Shard(1)}
+                                            for name in ("hidden_states", "x")})
+            self.assertEqual(layout.in_dst, {name: {"tp": Replicate(), "cp": Shard(1)}
+                                            for name in ("hidden_states", "x")})
+            self.assertEqual(layout.out_src, {"output": {"tp": Partial(), "cp": Shard(1)}})
+            self.assertEqual(layout.out_dst, {"output": {"tp": Shard(1), "cp": Shard(1)}})
+            validate_mlp_layout(module=module, sharding=layout, context=context)
+
+    def test_planner_defers_down_bias_once_at_mlp_boundary(self) -> None:
+        """The framework adds replicated down bias after reducing the MLP output."""
+        module = self._member()
+        plan = ShardingPlanner().plan(module, LogicalDeviceMesh(("tp",), (2,)), tp_size=2)
+        self.assertEqual(set(plan.modules), {""})
+        self.assertEqual(getattr(plan.modules[""], "_deferred_bias_params"), ("down_proj.bias",))
+
+    def test_unknown_parameters_fail_instead_of_inheriting_a_layout(self) -> None:
+        """A new parameter must declare its sharding role."""
+        module = self._member()
+        module.register_parameter("extra_scale", nn.Parameter(torch.ones(1, device="meta")))
+        with self.assertRaisesRegex(ValueError, "extra_scale.*no declared sharding role"):
+            mlp_sharding(module=module, module_fqn="", member=None, context=self._context(module))
+
+    def test_invalid_parameter_overrides_and_alias_layouts_are_rejected(self) -> None:
+        """Overrides must preserve column/row parameters and equivalent input aliases."""
+        module = self._member()
+        context = self._context(module)
+        layout = mlp_sharding(module=module, module_fqn="", member=None, context=context)
+        layout.params["down_proj.weight"]["tp"] = Replicate()
+        with self.assertRaises(ValueError):
+            validate_mlp_layout(module=module, sharding=layout, context=context)
+        layout = mlp_sharding(module=module, module_fqn="", member=None, context=context)
+        layout.in_src["x"]["tp"] = Replicate()
+        with self.assertRaisesRegex(ValueError, "aliases must use the same layout"):
+            validate_mlp_layout(module=module, sharding=layout, context=context)
+
+    def test_source_identity_freezing_ties_and_math_are_preserved(self) -> None:
+        """Separate replacement retains independently frozen and tied source parameters."""
+        source = SourceMLP()
+        source.up_proj.weight = source.gate_proj.weight
+        source.up_proj.bias.requires_grad_(False)
+        parameters = dict(source.named_parameters())
+        expected = source(torch.ones(2, 3, 16))
+        member = SwiGLUMLP(module=source)
+        for name, parameter in member.named_parameters():
+            self.assertIs(parameter, parameters[name])
+        self.assertIs(member.up_proj.weight, member.gate_proj.weight)
+        self.assertFalse(member.up_proj.bias.requires_grad)
+        self.assertFalse(hasattr(member, "bind_parallel"))
+        self.assertFalse(hasattr(member, "_tp_mesh"))
+        torch.testing.assert_close(member(torch.ones(2, 3, 16)), expected)
+        self.assertEqual(member.make_transforms(), [])
+
+    def test_tp_rejects_nondivisible_intermediate_size(self) -> None:
+        """Balanced separate projections require an intermediate width divisible by TP."""
+        module = SwiGLUMLP(config=SwiGLUMLPConfig(16, 31))
+        with self.assertRaisesRegex(ValueError, "intermediate size must be divisible"):
+            ShardingPlanner().plan(module, LogicalDeviceMesh(("tp",), (2,)), tp_size=2)
