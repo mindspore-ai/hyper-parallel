@@ -126,3 +126,37 @@ class TestDifferentiableCollectives(unittest.TestCase):
                         result = communication.differentiable_all_gather_concat(value, "tp", 2, 1)
                         selected.assert_called_once_with(value, 0, "tp")
                         torch.testing.assert_close(result, torch.cat((value, value + 10), dim=1))
+
+    def test_legacy_collectives_materialize_contiguous_backward_inputs(self) -> None:
+        """Both legacy adjoints receive contiguous gradients without changing their values."""
+        layouts = {}
+
+        def record_grad(name: str, output: torch.Tensor) -> torch.Tensor:
+            output.register_hook(lambda grad: layouts.update({name: grad.is_contiguous()}))
+            return output
+
+        def gather(value: torch.Tensor, *_args) -> torch.Tensor:
+            return record_grad("gather", torch.cat((value, value), dim=0))
+
+        def scatter(value: torch.Tensor, *_args) -> torch.Tensor:
+            return record_grad("scatter", value[:, :2].clone())
+
+        inputs = torch.arange(16.0).reshape(1, 4, 4).requires_grad_()
+        gather_grad = torch.arange(32.0).reshape(1, 8, 4).transpose(1, 2)
+        scatter_grad = torch.arange(8.0).reshape(1, 4, 2).transpose(1, 2)
+        with patch.multiple(
+            communication,
+            _is_tracing_or_compiling=Mock(return_value=True),
+            _functional_collectives=SimpleNamespace(),
+            _functional_all_gather=gather,
+            _functional_reduce_scatter=scatter,
+            _LEGACY_COLLECTIVES_NEED_CONTIGUOUS_GRAD=True,
+        ), patch.object(communication.dist, "get_world_size", return_value=2):
+            gathered = communication.differentiable_all_gather_concat(inputs, "tp", 2, -1)
+            scattered = communication.differentiable_reduce_scatter(inputs, 2, 1, "sum", "tp")
+            gradient, = torch.autograd.grad((gathered, scattered), inputs, (gather_grad, scatter_grad))
+
+        self.assertEqual(layouts, {"gather": True, "scatter": True})
+        expected = gather_grad[..., :4] + gather_grad[..., 4:]
+        expected[:, :2] += scatter_grad
+        torch.testing.assert_close(gradient, expected, rtol=0, atol=0)
