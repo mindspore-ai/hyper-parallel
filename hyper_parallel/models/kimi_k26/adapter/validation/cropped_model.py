@@ -27,6 +27,7 @@ from hyper_parallel.models._transformers import HyperAutoModelForImageTextToText
 from hyper_parallel.models._transformers.checkpoint_loader import load_pretrained_weights
 from hyper_parallel.models.build_options import CompileConfig
 from hyper_parallel.models.kimi_k26.adapter import KIMI_MODEL_TYPES
+from hyper_parallel.models.kimi_k26.modeling_kimi_k26 import bind_context_parallel
 
 logger = logging.getLogger(__name__)
 
@@ -290,8 +291,4 @@ def _bind_kimi_context_parallel(model: PreTrainedModel, distributed_setup: Distr
     """Bind context parallelism when the trainer provided a CP mesh."""
     mesh_context = getattr(distributed_setup, "mesh_context", None)
     if mesh_context is not None and int(getattr(mesh_context, "cp_size", 1)) > 1:
-        from hyper_parallel.models.kimi_k26.adapter.distributed.context_parallel import (  # pylint: disable=C0415
-            bind_context_parallel,
-        )
-
         bind_context_parallel(model, mesh_context)

@@ -34,16 +34,22 @@ from .gated_grouped_query_attention import GatedGroupedQueryAttentionModule
 
 def _build_local(
     *, config: Any = None, module: nn.Module | None = None, module_fqn: str = "", context: Any = None,
+    fuse_qkv: bool = True, use_fused_ops: bool = True,
+    qk_norm_scale_kind: str | None = None,
 ) -> nn.Module:
     """Build gated math; shared layout binding handles TP/SP."""
     del module_fqn, context
-    return GatedGroupedQueryAttentionModule(config=config, module=module)
+    return GatedGroupedQueryAttentionModule(config=config, module=module, fuse_qkv=fuse_qkv,
+                                            use_fused_ops=use_fused_ops,
+                                            qk_norm_scale_kind=qk_norm_scale_kind)
 
 
 @module_replacement
 def GatedGroupedQueryAttention(  # pylint: disable=invalid-name
     *, config: Any = None, module: nn.Module | None = None, module_fqn: str = "",
-    context: Any = None, mesh: Any = None,
+    context: Any = None, mesh: Any = None, fuse_qkv: bool = True,
+    use_fused_ops: bool = True,
+    qk_norm_scale_kind: str | None = None,
     ulysses_cp_size: int | None = None, ulysses_cp_strategy: str | None = None,
     kv_cp_size: int | None = None, kv_cp_strategy: str | None = None,
     ring_cp_size: int | None = None, ring_cp_strategy: str | None = None,
@@ -58,6 +64,9 @@ def GatedGroupedQueryAttention(  # pylint: disable=invalid-name
         module_fqn: Source module path supplied by replacement.
         context: Logical parallel configuration, independent of concrete process groups.
         mesh: Existing job mesh, borrowed by the shared execution binder.
+        fuse_qkv: Use grouped Q/K/V/gate rows or preserve separate source projections.
+        use_fused_ops: Fuse RoPE; Norm and attention keep their selected implementations.
+        qk_norm_scale_kind: Stored scale or offset representation; None retains source or config policy.
         ulysses_cp_size: Number of ranks exchanging sequence for heads.
         ulysses_cp_strategy: Currently only ``alltoall`` is supported.
         kv_cp_size: Number of ranks in the original KV AllGather domain.
@@ -83,7 +92,8 @@ def GatedGroupedQueryAttention(  # pylint: disable=invalid-name
         "prune_documents": prune_documents,
     })
     return build_family(GatedGroupedQueryAttention, config=config, module=module, module_fqn=module_fqn,
-                        context=context, mesh=mesh)
+                        context=context, mesh=mesh, fuse_qkv=fuse_qkv, use_fused_ops=use_fused_ops,
+                        qk_norm_scale_kind=qk_norm_scale_kind)
 
 
 register_module_family(ModuleFamily(

@@ -16,6 +16,7 @@
 
 from copy import deepcopy
 from datetime import timedelta
+from typing import Any
 import os
 
 import torch
@@ -40,7 +41,7 @@ class _AttentionModel(nn.Module):
         self.self_attn = attention
         self.config = attention.config
 
-    def forward(self, hidden_states, **kwargs):
+    def forward(self, hidden_states: torch.Tensor, **kwargs: Any) -> torch.Tensor:
         """Return the attention output for gradient comparison."""
         return self.self_attn(hidden_states, **kwargs)[0]
 
@@ -48,7 +49,7 @@ class _AttentionModel(nn.Module):
 def _build(factory, source, *, cp=1, tp=1, degree=None, ring_degree=None,
            cp_comm_overlap=False, fuse_qkv=True):
     """Construct the family and apply its declared source-weight conversion."""
-    arguments = {} if factory is GatedGroupedQueryAttention else {"fuse_qkv": fuse_qkv}
+    arguments = {"fuse_qkv": fuse_qkv}
     attention = factory(module=source, **arguments)
     for transform in attention.make_transforms():
         converted = transform.operations[0].convert(
@@ -61,6 +62,7 @@ def _build(factory, source, *, cp=1, tp=1, degree=None, ring_degree=None,
         # starts from config, so the same cases exercise native CP/TP construction.
         config = deepcopy(source.config)
         config.qk_norm = True
+        config.qk_norm_scale_kind = "offset" if factory is GatedGroupedQueryAttention else "scale"
         config.dtype = next(source.parameters()).dtype
         cp_options = {
             "ulysses_cp_size": degree,
@@ -72,11 +74,6 @@ def _build(factory, source, *, cp=1, tp=1, degree=None, ring_degree=None,
             native = factory(config=config, context={"cp_size": cp, "tp_size": tp},
                              **cp_options, **arguments)
         state = attention.state_dict()
-        if factory is GatedGroupedQueryAttention:
-            # This test source is Qwen3.5: its Norm stores gamma - 1, whereas native
-            # config uses direct gamma. This is an explicit test conversion, not native loading.
-            state = {name: value + 1 if name in ("q_norm.weight", "k_norm.weight") else value
-                     for name, value in state.items()}
         native.load_state_dict(state)
         attention = native
     return _AttentionModel(attention)
@@ -108,7 +105,7 @@ def _check_parameter_gradients(parallel, reference, mesh, tp, tp_rank):
 
 
 def _case(mesh, factory, degree, packed, device, *, tp=1, sp=False, padding=False,
-          fuse_qkv=True, ring_degree=None):
+          fuse_qkv=True, ring_degree=None, kv_heads=4):
     """Compare overlap off/on with the same representation and unpartitioned reference."""
     from transformers.models.qwen3.modeling_qwen3 import Qwen3Attention, Qwen3Config  # pylint: disable=C0415
     from transformers.models.qwen3_5.modeling_qwen3_5 import (  # pylint: disable=C0415
@@ -121,8 +118,10 @@ def _case(mesh, factory, degree, packed, device, *, tp=1, sp=False, padding=Fals
     batch_size = 1 if packed and ring_degree is not None else 2
     config_type = Qwen3_5TextConfig if gated else Qwen3Config
     attention_type = Qwen3_5Attention if gated else Qwen3Attention
+    # Transformers generates config keyword parameters dynamically.
+    # pylint: disable-next=unexpected-keyword-arg
     config = config_type(hidden_size=128, intermediate_size=256, num_hidden_layers=1,
-                         num_attention_heads=8, num_key_value_heads=4, head_dim=16, attention_bias=True)
+                         num_attention_heads=8, num_key_value_heads=kv_heads, head_dim=16, attention_bias=True)
     for cp_comm_overlap in (False, True):
         torch.manual_seed(724)
         source = attention_type(config, 0).to(device=device, dtype=torch.bfloat16)
@@ -183,19 +182,20 @@ def test_gqa_family_npu():
     dist.init_process_group("hccl", timeout=timedelta(seconds=180))
     try:
         mesh = init_device_mesh("npu", (4, 1), mesh_dim_names=("cp", "tp"))
-        for factory, degree, packed, fused in (
-            (GroupedQueryAttention, 4, False, True), (GroupedQueryAttention, 1, True, True),
-            (GroupedQueryAttention, 2, True, False), (GatedGroupedQueryAttention, 4, True, True),
-            (GatedGroupedQueryAttention, 1, True, True), (GatedGroupedQueryAttention, 2, True, True),
+        for factory, degree, packed, fused, kv_heads in (
+            (GroupedQueryAttention, 4, False, True, 2), (GroupedQueryAttention, 1, True, True, 4),
+            (GroupedQueryAttention, 2, True, False, 1), (GatedGroupedQueryAttention, 4, True, True, 2),
+            (GatedGroupedQueryAttention, 1, True, True, 4), (GatedGroupedQueryAttention, 2, True, True, 4),
+            (GatedGroupedQueryAttention, 2, True, False, 1),
         ):
-            _case(mesh, factory, degree, packed, device, fuse_qkv=fused)
-        _case(mesh, GroupedQueryAttention, 2, False, device, ring_degree=2)
+            _case(mesh, factory, degree, packed, device, fuse_qkv=fused, kv_heads=kv_heads)
+        _case(mesh, GroupedQueryAttention, 2, False, device, ring_degree=2, kv_heads=1)
         _case(mesh, GroupedQueryAttention, 2, True, device, ring_degree=2)
         _case(mesh, GatedGroupedQueryAttention, 1, False, device, ring_degree=4)
-        _case(mesh, GatedGroupedQueryAttention, 2, True, device, ring_degree=2)
+        _case(mesh, GatedGroupedQueryAttention, 2, True, device, ring_degree=2, kv_heads=1)
         _case(mesh, GroupedQueryAttention, 1, False, device, padding=True)
         mesh = init_device_mesh("npu", (2, 2), mesh_dim_names=("cp", "tp"))
-        _case(mesh, GatedGroupedQueryAttention, 2, False, device, tp=2, sp=True)
+        _case(mesh, GatedGroupedQueryAttention, 2, False, device, tp=2, sp=True, kv_heads=2)
         _case(mesh, GroupedQueryAttention, 1, True, device, tp=2, sp=False, fuse_qkv=False)
     finally:
         dist.destroy_process_group()

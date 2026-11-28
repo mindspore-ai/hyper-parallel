@@ -25,11 +25,13 @@ user-facing product version, while `hyper_parallel/models/registry.py` maps the 
 ```text
 models/kimi_k26/
 ├── __init__.py                      # get_adapter_spec() entry point
+├── modeling_kimi_k26.py             # Native composition; partition text after media fusion
+├── dataset_adapter.py              # Complete media inputs; globally shifted CP targets
 ├── adapter/
 │   ├── __init__.py                  # KIMI_MODEL_TYPES: model_type spellings accepted by runtime guards
 │   ├── chunk_loss.py                # Training Chunk Loss forward replacement, bound to model.forward
 │   ├── distributed/
-│   │   └── context_parallel.py      # CP input sharding: inputs_embeds windows, global position_ids, offset masks
+│   │   └── ep_compute.py            # Existing EP compute entry
 │   ├── data/
 │   │   └── transform_fn.py          # Omni transforms using native image_grid_thw: eager and packing
 │   ├── validation/
@@ -57,10 +59,21 @@ Data transformations also reside in this family: `adapter/data/transform_fn.py` 
   Currently requires `tp_size=1`: the core `ChunkedCausalLMLoss` rejects chunk loss with vocabulary sharding (TP)
   during `bind_model`. The recipe accordingly uses only preshifted targets: Omni batches default
   `labels_are_shifted` to `True`, and their published `shift_labels` are the required chunk-loss targets.
-- **CP input sharding** (`adapter/distributed/context_parallel.py`): The dataloader partitions samples by `dp_rank`.
-  CP ranks in the same DP group receive identical samples and each run the vision tower. Before the text tower, `inputs_embeds` is sliced into
-  `[cp_rank*L, (cp_rank+1)*L)` windows. RoPE `position_ids` are reconstructed from the global window, and a 4-D offset
-  causal-plus-padding mask is supplied. This is a no-op when `cp_size <= 1`, so it can be called unconditionally.
+- **CP integration**: `modeling_kimi_k26.py` owns the text-tower composition. `KimiLanguageModel.forward`
+  slices embeddings after complete media fusion and preserves caller-provided global positions;
+  no instance CP forward wrapper is installed. The registration replaces text attention with public
+  `MultiLatentAttention`, using `expanded_ulysses`, `overlap: false`, separate down projections and BNSD K assembly.
+  `dataset_adapter.py::KimiVLMParallelBatch` preserves complete media inputs and partitions globally shifted
+  targets, avoiding double input slicing and lost next-token supervision at CP boundaries.
+  Multimodal CP currently requires TP1 without SP; packed conversations and KV cache are unsupported.
+  CP1 retains the existing loss protocol. Pure Ulysses passes global token validity as a compact
+  `[B,1,1,S]` padding view through HF, without constructing a global Q/K matrix. Causal NPU FA reuses
+  its compressed mask or padding-to-TND path; padding query outputs are zero and are not training targets.
+  This padding support does not enable packed multi-document conversations.
+  The Kimi model integration currently supports pure Ulysses only. The common MLA AG/hybrid path
+  does not accept explicit padding masks; multi-document packing also needs model positions,
+  document boundaries and loss targets wired together. Internal padding-to-TND conversion alone
+  does not provide packed multi-document training.
 - **Model construction** (`adapter/validation/cropped_model.py`): Check that `config.model_type` belongs to
   `KIMI_MODEL_TYPES`, truncate text-tower layer/expert counts, then parallelize through HyperParallel's model builder. Supports
   `freeze_patterns` before plan/FSDP inference; freezing the vision tower also removes its backward computation and activations.
@@ -96,12 +109,11 @@ Data transformations also reside in this family: `adapter/data/transform_fn.py` 
 
 ## Dependencies and Asset Prerequisites
 
-- **Transformers supplies the native model architecture; this family ships no modeling code**. Construction reads checkpoint `config.json` through
-  `AutoConfig(trust_remote_code=False)` and resolves classes from the **configuration class**:
-  the top-level class is Transformers' `Kimi_K25ForConditionalGeneration`, with nested `DeepseekV3ForCausalLM`
-  (`text_config.architectures` is declared by the checkpoint and is not rewritten here).
-  Transformers must provide native `kimi_k25` / `deepseek_v3`; the validated version is **5.13.0**. If unavailable, the builder
-  reports the required version instead of falling back to remote code in the checkpoint directory.
+- **Model composition is owned here and reuses native Transformers and public module families**.
+  `modeling_kimi_k26.py` retains the native vision tower, projector and output head, owns the decoder
+  CP input boundary, and selects public MLA through the registration. Both
+  `Kimi_K25ForConditionalGeneration` and `KimiK25ForConditionalGeneration` are registered.
+  Native Transformers `kimi_k25` and `deepseek_v3` remain required; checkpoint remote code is not executed.
 - Although checkpoint directories include remote code such as `modeling_kimi_k25.py`, `modeling_deepseek.py`, and
   `kimi_k25_processor.py`, supplied by the official repository for older Transformers versions and referenced by `config.json`'s
   `auto_map`, this family **deliberately does not use it**. It differs from the native implementation in class names and processor protocols,

@@ -16,6 +16,8 @@
 # These per-case imports keep optional model implementations behind the CPU fixtures.
 # pylint: disable=wrong-import-position,import-outside-toplevel
 
+from __future__ import annotations
+
 from functools import partial
 import importlib.util
 import inspect
@@ -29,6 +31,7 @@ from typing import Any
 import torch
 from torch import nn
 
+from hyper_parallel.components import modules as component_modules
 from hyper_parallel.distributed.expert_parallel import recipes as ep_compute
 from hyper_parallel.distributed.recipe_spec import (
     LOCAL_COMPUTE,
@@ -230,16 +233,21 @@ class TestGQAFamilyContracts(unittest.TestCase):
         # CPU contract tests replace the NPU boundary while preserving the production fused selection.
         norm_module = importlib.import_module("hyper_parallel.components.modules.common.rms_norm")
 
-        def norm_kernel(inputs, weight, eps):
+        def norm_kernel(inputs: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+            """Normalize test operands without an accelerator kernel."""
             return torch.nn.functional.rms_norm(inputs, (inputs.shape[-1],), weight, eps)
 
-        def attention(module, query, key, value, mask, **kwargs):
+        def attention(module: Any, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
+                      mask: torch.Tensor | None, **kwargs: Any) -> tuple[torch.Tensor, None]:
+            """Return dense reference attention in the production BSND layout."""
             del module
-            result = torch.nn.functional.scaled_dot_product_attention(
+            result = torch.nn.functional.scaled_dot_product_attention(  # pylint: disable=not-callable
                 query, key, value, attn_mask=mask, scale=kwargs["scaling"], enable_gqa=True)
             return result.transpose(1, 2), None
 
-        def positioned(tensor, norm, positions):
+        def positioned(tensor: torch.Tensor, norm: nn.Module | None,
+                       positions: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+            """Apply partial RoPE using independent mathematical operations."""
             tensor = norm(tensor) if norm is not None else tensor
             rotary, tail = tensor.split((2, tensor.shape[-1] - 2), dim=-1)
             cos, sin = (part.unsqueeze(2) for part in positions)
@@ -264,13 +272,16 @@ class TestGQAFamilyContracts(unittest.TestCase):
                     source.o_proj = nn.Linear(4 * source.config.v_head_dim, 16, bias=False)
                     source.q_norm = nn.RMSNorm(4, eps=1e-5) if use_norm else None
                     source.k_norm = nn.RMSNorm(4, eps=1e-5) if use_norm else None
-                    converters = factory(module=source, **arguments).make_transforms()
+                    adopted = factory(module=source, **arguments)
+                    converters = adopted.make_transforms()
                     candidate = factory(config=source.config, **arguments)
                     self.assertEqual(candidate.make_transforms(), [])
                     state = dict(source.state_dict())
                     for transform in converters:
                         state.update(transform.operations[0].convert(
                             state, transform.source_patterns, transform.target_patterns))
+                    for name, parameter in adopted.named_parameters():
+                        torch.testing.assert_close(parameter, state[name], atol=0, rtol=0)
                     candidate.load_state_dict({name: state[name] for name in candidate.state_dict()})
                     candidate.attention_interface = attention
                     inputs = torch.randn(2, 7, 16, requires_grad=True)
@@ -396,11 +407,84 @@ class TestGQAFamilyContracts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unsupported parameter layout"):
             validate_parallel_module(module, protocol, local_spec, local_context)
 
+    def test_ulysses_minimal_kv_replication_preserves_attention_gradients(self):
+        """Feature: Replicate only the KV heads needed by equal Ulysses head shards.
+        Description: Mock transport after sequence collection, including MQA and non-power-of-two heads.
+        Expectation: GQA/gated sync/overlap retain head mapping, minimal payloads and summed dK/dV.
+        """
+        # Inspect private transport stages to verify the payload before the collective.
+        # pylint: disable=protected-access
+        def attention(tensors):
+            query, key, value = (tensor.transpose(1, 2) for tensor in tensors)
+            repeats = query.shape[1] // key.shape[1]
+            key, value = (tensor.repeat_interleave(repeats, dim=1) for tensor in (key, value))
+            scores = (query @ key.transpose(-1, -2)) * query.shape[-1] ** -0.5
+            future = torch.ones(query.shape[-2], key.shape[-2], dtype=torch.bool).triu(1)
+            return (scores.masked_fill(future, float("-inf")).softmax(-1) @ value).transpose(1, 2)
+
+        degree = 4
+        for factory in (component_modules.GroupedQueryAttention, component_modules.GatedGroupedQueryAttention):
+            for overlap in (False, True):
+                for query_heads, kv_heads, sent_kv_heads in ((16, 4, 4), (16, 2, 4), (16, 1, 4), (12, 6, 12)):
+                    with self.subTest(factory=factory.__name__, overlap=overlap, kv_heads=kv_heads):
+                        config = SimpleNamespace(hidden_size=16, num_attention_heads=query_heads,
+                                                 num_key_value_heads=kv_heads, head_dim=4)
+                        module = factory(config=config, context={"cp_size": degree},
+                                         ulysses_cp_size=degree, cp_comm_overlap=overlap)
+                        generator = torch.Generator().manual_seed(951)
+                        inputs = [torch.randn(2, 5, heads, 4, dtype=torch.float64, generator=generator,
+                                              requires_grad=True) for heads in (query_heads, kv_heads, kv_heads)]
+                        reference_inputs = [tensor.detach().clone().requires_grad_() for tensor in inputs]
+                        expected = attention(reference_inputs)
+                        outputs = []
+                        for rank in range(degree):
+                            sent_heads = []
+
+                            def transfer(tensor, destination=rank, record=sent_heads.append):
+                                # Mock the head partition of A2A using an already assembled sequence.
+                                record(tensor.shape[2])
+                                return tensor.chunk(degree, dim=2)[destination]
+
+                            def launch(tensor, transfer_fn=transfer):
+                                output = transfer_fn(tensor)
+                                return SimpleNamespace(wait=lambda: output)
+
+                            transport = SimpleNamespace(sequence_to_head=transfer, launch_sequence_to_head=launch)
+                            mesh = unittest.mock.MagicMock()
+                            mesh.size.return_value = degree
+                            mesh._unflatten.return_value = mesh
+                            with unittest.mock.patch(
+                                "hyper_parallel.components.modules.attention.grouped_query_attention."
+                                "cp_grouped_query_attention.CPContext", return_value=transport,
+                            ):
+                                cp_context = SimpleNamespace(size=degree, mesh=mesh)
+                                module.bind_parallel(SimpleNamespace(cp_context=cp_context))
+                            operands = []
+                            for index, tensor in enumerate(inputs):
+                                output, pending = module._transfer_input(tensor, is_query=index == 0)
+                                operands.append(output if pending is None else pending.wait())
+                            self.assertEqual(sent_heads, [query_heads, sent_kv_heads, sent_kv_heads])
+                            if sent_kv_heads == kv_heads:
+                                self.assertEqual(module.kv_head_repeats, 1)
+                            outputs.append(attention(operands))
+                        actual = torch.cat(outputs, dim=2)
+                        torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-12)
+                        target = torch.randn(expected.shape, dtype=expected.dtype, generator=generator)
+                        actual_grads = torch.autograd.grad((actual * target).sum(), inputs)
+                        expected_grads = torch.autograd.grad((expected * target).sum(), reference_inputs)
+                        for actual_grad, expected_grad in zip(actual_grads, expected_grads):
+                            torch.testing.assert_close(actual_grad, expected_grad, atol=1e-12, rtol=1e-12)
+        with self.assertRaisesRegex(ValueError, "TP-local Q heads"):
+            component_modules.GroupedQueryAttention(module=self._source(), context={"cp_size": 8}, ulysses_cp_size=8)
+
+
     def test_hybrid_gathers_start_before_waiting_for_other_branches(self):
         """Feature: Preserve the existing hybrid CP overlap window.
         Description: Record prepare/exchange events for fused and independent projections.
         Expectation: Prepare launches without waiting; exchange starts KV AG before Q wait.
         """
+        # Transport ordering is the contract under test; output parity cannot detect early waits.
+        # pylint: disable=protected-access
         from hyper_parallel.components.modules.attention.grouped_query_attention.cp_grouped_query_attention import (
             CPGroupedQueryAttentionModule,
         )
@@ -441,12 +525,14 @@ class TestGQAFamilyContracts(unittest.TestCase):
                     cp_context=SimpleNamespace(size=4),
                     ulysses_context=SimpleNamespace(launch_sequence_to_head=launch),
                     query_context=SimpleNamespace(launch_gather_sequence=gather),
-                    project_query=lambda _hidden, _positions: project("q"),
+                    project_query_state=lambda _hidden, _positions: (project("q"), "gate"),
                     project_key=lambda _hidden, _positions: project("k"),
                     project_value=lambda _hidden: project("v"),
                     split_projection=split_projection, q_norm=None, k_norm=None,
                     normalize_position=lambda tensor, _norm, _positions: project(tensor),
                 )
+                member.kv_head_repeats = 1
+                member._repeat_kv_heads = partial(CPGroupedQueryAttentionModule._repeat_kv_heads, member)
                 member._transfer_input = partial(CPGroupedQueryAttentionModule._transfer_input, member)
                 member._finish_input_transfers = partial(CPGroupedQueryAttentionModule._finish_input_transfers, member)
                 member._attention_operands = lambda query, key, value, _mask, _lengths, _options, state: (
@@ -456,7 +542,7 @@ class TestGQAFamilyContracts(unittest.TestCase):
                 self.assertFalse(any(event[0].startswith("wait") for event in events))
                 self.assertFalse(any(event[0] == "launch_ag" for event in events))
                 actual = CPGroupedQueryAttentionModule.exchange_attention(member, prepared)
-                self.assertEqual(actual, ("q", "k", "v", "gate" if fused else None))
+                self.assertEqual(actual, ("q", "k", "v", "gate"))
                 self.assertLess(events.index(("launch_u", "q")), events.index(("project", "k")))
                 if fused:
                     self.assertEqual(events.count(("project", "qkv")), 1)
@@ -591,6 +677,8 @@ class TestFlashAttentionMaskBranches(unittest.TestCase):
         from transformers import Qwen3Config, Qwen3Model, Qwen3MoeConfig, Qwen3MoeModel
         from hyper_parallel.models._transformers.packed_attention import register_npu_packed_attention
         for config_type, model_type in ((Qwen3Config, Qwen3Model), (Qwen3MoeConfig, Qwen3MoeModel)):
+            # Transformers generates config keyword parameters dynamically.
+            # pylint: disable-next=unexpected-keyword-arg
             config = config_type(hidden_size=32, intermediate_size=64, num_hidden_layers=1,
                                  num_attention_heads=4, num_key_value_heads=2, head_dim=8, vocab_size=16,
                                  moe_intermediate_size=32, num_experts=4, num_experts_per_tok=2)
