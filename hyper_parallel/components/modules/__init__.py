@@ -32,7 +32,7 @@ if TYPE_CHECKING:
         GatedMultiLatentAttention, GatedMultiLatentAttentionModule,
     )
     from hyper_parallel.components.modules.common.mtp import (
-        MTPLayer, MultiTokenPrediction, MTPOutput, build_mtp,
+        MTPLayer, MTPProjection, MultiTokenPrediction, MTPOutput, build_mtp,
     )
     from hyper_parallel.components.modules.attention.deepseek_sparse_attention import (
         CPDeepseekSparseAttentionModule, DeepseekSparseAttention, DeepseekSparseAttentionModule,
@@ -83,6 +83,7 @@ _EXPORT_TO_MODULE = {
     "OffsetRMSNorm": "common.rms_norm",
     "build_mtp": "common.mtp",
     "MTPLayer": "common.mtp",
+    "MTPProjection": "common.mtp",
     "MultiTokenPrediction": "common.mtp",
     "MTPOutput": "common.mtp",
     "DeepseekSparseAttention": "attention.deepseek_sparse_attention",

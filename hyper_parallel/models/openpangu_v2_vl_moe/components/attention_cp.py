@@ -18,8 +18,6 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from torch import nn
-
 from hyper_parallel.components.modules.attention.multi_latent_attention.cp_multi_latent_attention import (
     CPMultiLatentAttentionModule,
 )
@@ -28,24 +26,27 @@ from hyper_parallel.components.modules.attention.deepseek_sparse_attention.cp_de
 )
 
 from .attention import (
-    OpenPanguV2MultiLatentAttentionModule, OpenPanguV2DeepseekSparseAttentionModule, _finish_construction,
+    OpenPanguV2MultiLatentAttentionModule, OpenPanguV2DeepseekSparseAttentionModule,
 )
 
 
-class OpenPanguV2CPMultiLatentAttentionModule(CPMultiLatentAttentionModule, OpenPanguV2MultiLatentAttentionModule):
+class OpenPanguV2CPMultiLatentAttentionModule(OpenPanguV2MultiLatentAttentionModule, CPMultiLatentAttentionModule):
     """Inherit CP transport and Pangu construction without duplicating either algorithm."""
 
     def __init__(
-        self, *, config: Any = None, module: nn.Module | None = None, layer_idx: int | None = None,
+        self, *, config: Any, layer_idx: int | None = None,
         module_fqn: str = "", context: Any = None, strategy: str = "expanded_ulysses", overlap: bool = False,
         ulysses_degree: int | None = None, kv_exchange: str = "all_gather",
         rotary_fn: Callable | None = None, attention_interface: Callable | None = None,
     ) -> None:
         """Keep the model layer index while sharing CP construction and execution."""
-        super().__init__(config=config, module=module, layer_idx=layer_idx, module_fqn=module_fqn, context=context,
-                         strategy=strategy, overlap=overlap, ulysses_degree=ulysses_degree, kv_exchange=kv_exchange,
-                         rotary_fn=rotary_fn, attention_interface=attention_interface)
-        _finish_construction(self, module, layer_idx)
+        # Enter CP initialization after the model config hooks in the MRO, so its
+        # internal source-module argument goes directly to the shared MLA base.
+        CPMultiLatentAttentionModule.__init__(
+            self, config=config, layer_idx=layer_idx, module_fqn=module_fqn, context=context,
+            strategy=strategy, overlap=overlap, ulysses_degree=ulysses_degree, kv_exchange=kv_exchange,
+            rotary_fn=rotary_fn, attention_interface=attention_interface,
+        )
 
 
 class OpenPanguV2CPDeepseekSparseAttentionModule(CPDeepseekSparseAttentionModule,

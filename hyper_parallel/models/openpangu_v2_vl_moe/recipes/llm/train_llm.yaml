@@ -67,26 +67,6 @@ fsdp_config:
 activation_checkpoint:
   mode: "off"
 
-plan_overrides:
-  - match: "model.layers.*.merge_mhc_module"
-    in_src:
-      x: {tp: replicate}
-    in_dst:
-      x: {tp: replicate}
-    out_src:
-      hidden_states: {tp: replicate}
-    out_dst:
-      hidden_states: {tp: replicate}
-  - match: "model.layers.*.eh_proj"
-    in_src:
-      input: {tp: replicate}
-    in_dst:
-      input: {tp: replicate}
-    out_src:
-      output: {tp: replicate}
-    out_dst:
-      output: {tp: replicate}
-
 dataset:
   _target_: hyper_parallel.data.text.build_dataset.build_indexed_text_dataset
   data_path: null

@@ -38,7 +38,7 @@ from hyper_parallel.components.modules import GroupedQueryAttention, SwiGLUMLP
 from .configuration_openpangu_v2vl import OpenPanguV2VLConfig, OpenPanguV2VLVisionConfig
 from .components.loss import compute_mtp_loss
 from .components.vision import (
-    OpenPanguLayerNorm, OpenPanguV2VLPatchMerger, OpenPanguVisionPatchEmbed, ProjectionSingle,
+    OpenPanguLayerNorm, OpenPanguV2VLPatchMerger, OpenPanguVisionPatchEmbedding, OpenPanguVisionProjection,
 )
 from .components.vision_rotary import OpenPanguVideoRotaryEmbedding3D, OpenPanguVisionRotaryEmbedding
 from .modeling_openpangu_v2 import OpenPanguV2Model
@@ -263,12 +263,7 @@ class OpenPanguVisionTransformerPretrainedModel(OpenPanguPreTrainedModel):
         self.fullatt_block_indexes = config.fullatt_block_indexes
         self.window_size = config.window_size
         self.spatial_merge_unit = self.spatial_merge_size * self.spatial_merge_size
-        self.patch_embed = OpenPanguVisionPatchEmbed(
-            patch_size=config.patch_size,
-            temporal_patch_size=config.temporal_patch_size,
-            in_channels=config.in_channels,
-            embed_dim=config.hidden_size,
-        )
+        self.patch_embed = OpenPanguVisionPatchEmbedding(config=config)
         self.layernorm_pre = OpenPanguLayerNorm(config.hidden_size, eps=config.norm_pre_eps)
         head_dim = config.hidden_size // config.num_heads
 
@@ -515,8 +510,7 @@ class OpenPanguV2VLModel(OpenPanguPreTrainedModel):
         self.rope_deltas = None  # cache rope_deltas here
         self.use_mhc = self.config.text_config.use_mhc
         self.mhc_num_stream = self.config.text_config.mhc_num_stream
-        self.visual.vision_projection = ProjectionSingle(config.vision_config.out_hidden_size,
-                                                         config.text_config.hidden_size)
+        self.visual.vision_projection = OpenPanguVisionProjection(config=config)
 
         # Initialize weights and apply final processing
         self.post_init()

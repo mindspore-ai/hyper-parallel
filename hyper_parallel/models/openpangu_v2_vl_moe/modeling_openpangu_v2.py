@@ -53,7 +53,9 @@ from .components.attention import OpenPanguV2MultiLatentAttention, OpenPanguV2De
 from .components.moe import OpenPanguV2MoE
 from .components.rotary import MultimodalRotaryEmbedding
 from .configuration_openpangu_v2vl import OpenPanguV2VLTextConfig
-from .components import OpenPanguV2MhcPostProcessModule, OpenPanguV2Scale
+from .components import (
+    OpenPanguV2MhcPostProcess, OpenPanguV2MhcPostProcessModule, OpenPanguV2Scale,
+)
 
 register_openpangu_checkpoint_mapping()
 
@@ -212,7 +214,7 @@ class OpenPanguV2TextDecoderLayer(GradientCheckpointingLayer):
 
         # --- Merge MHC module (conditional) ---
         if config.use_mhc and self.layer_number == config.num_hidden_layers and not self.is_mtp:
-            self.merge_mhc_module = OpenPanguV2MhcPostProcessModule(
+            self.merge_mhc_module = OpenPanguV2MhcPostProcess(
                 config=config,
                 layer_number=self.layer_number,
             )

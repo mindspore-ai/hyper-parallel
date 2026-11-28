@@ -18,13 +18,18 @@ from __future__ import annotations
 
 import copy
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import torch
 from torch import nn
 import yaml
 
-from hyper_parallel.components.modules import MultiTokenPrediction, MTPLayer, build_mtp
+from hyper_parallel.components.modules import MultiTokenPrediction, MTPLayer, MTPProjection, build_mtp
+from hyper_parallel.components.modules.module_family import FamilyShardingContext, get_family_build_info
+from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
+from hyper_parallel.distributed._builder.family_layout import collect_owned_layouts, validate_owned_layouts
+from hyper_parallel.models.module_build import prepare_model_components
 from hyper_parallel.components.losses import compute_mtp_loss
 from hyper_parallel.trainer.config.resolver import resolve_config
 
@@ -156,10 +161,27 @@ class TestMTP(unittest.TestCase):
         """Standalone MTP state dict reload preserves the prediction."""
         restored = copy.deepcopy(self.model)
         restored.load_state_dict(self.model.state_dict())
+        for original, copied in zip(self.model.layers, restored.layers):
+            self.assertIsNot(original.eh_proj.weight, copied.eh_proj.weight)
+            self.assertIs(get_family_build_info(copied.eh_proj).request.target, MTPProjection)
         baseline = self.model(self.hidden, self.tokens, embedding=self.embedding, head=self.head)
         reloaded = restored(self.hidden, self.tokens, embedding=self.embedding, head=self.head)
         for expected, actual in zip(baseline.logits, reloaded.logits):
             torch.testing.assert_close(actual, expected)
+
+    def test_projection_family_owns_only_the_fusion_matrix(self) -> None:
+        """The common layer declares fusion layout without claiming decoder or normalization weights."""
+        layer = self.model.layers[0]
+        context = FamilyShardingContext(("tp", "cp"), {"tp": 2, "cp": 2}, {}, True)
+        owned = collect_owned_layouts(layer, context)
+        self.assertEqual(set(owned.specs), {"eh_proj"})
+        self.assertEqual(owned.owned_names, {"eh_proj.weight"})
+        self.assertIs(type(layer.eh_proj), nn.Linear)
+        layout = owned.specs["eh_proj"]
+        self.assertEqual(layout.params, {"weight": {"tp": Replicate(), "cp": Replicate()}})
+        self.assertEqual(layout.in_src, {"input": {"tp": Shard(1), "cp": Shard(1)}})
+        self.assertEqual(layout.out_dst, {"output": {"tp": Shard(1), "cp": Shard(1)}})
+        validate_owned_layouts(layer, SimpleNamespace(modules=owned.specs), owned, context)
 
     def test_invalid_inputs(self) -> None:
         """Reject incompatible depth, shape and metadata before running decoders."""
@@ -248,3 +270,36 @@ optimizer:
             with self.subTest(depth=depth), self.assertRaisesRegex(ValueError, "mtp_num_layers"):
                 build_mtp(depth, layer_factory=factory)
         factory.assert_not_called()
+
+
+class TestMTPProjection(unittest.TestCase):
+    """Public projection family retains loaded Linear state and construction metadata."""
+
+    def test_projection_retains_linear_bias_freezing_and_dtype(self) -> None:
+        """The projection family shares loaded tensors and preserves optional bias and freezing."""
+        for bias in (False, True):
+            source = nn.Linear(16, 8, bias=bias, dtype=torch.float64)
+            source.weight.requires_grad_(False)
+            source._pangu_init_role = "input"
+            source.eval()
+            reference = copy.deepcopy(source)
+            member = MTPProjection(module=source)
+            self.assertIs(member, source)
+            self.assertIs(type(member), nn.Linear)
+            self.assertFalse(member.training)
+            self.assertFalse(member.weight.requires_grad)
+            self.assertEqual(member.weight.dtype, torch.float64)
+            self.assertEqual(member._pangu_init_role, "input")
+            self.assertEqual(set(member.state_dict()), set(reference.state_dict()))
+            model = nn.Sequential(member)
+            prepare_model_components(model, {"tp_size": 2, "cp_size": 1, "ep_size": 1})
+            self.assertIs(model[0], source)
+            value = torch.randn(2, 3, 16, dtype=torch.float64, requires_grad=True)
+            copied = value.detach().clone().requires_grad_()
+            actual, expected = member(value), reference(copied)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            actual.sum().backward()
+            expected.sum().backward()
+            torch.testing.assert_close(value.grad, copied.grad, rtol=0, atol=0)
+            if bias:
+                torch.testing.assert_close(member.bias.grad, reference.bias.grad, rtol=0, atol=0)

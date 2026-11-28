@@ -16,11 +16,16 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 import torch.nn.functional as F
 from torch import nn
 
-from hyper_parallel.components.modules import Linear
+from hyper_parallel.components.modules.module_family import ModuleFamily, build_family, register_module_family
+from hyper_parallel.core.dtensor.placement_types import Replicate
+from hyper_parallel.distributed.module_binding import ParallelModuleSpec
+from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 
 
 class OpenPanguLayerNorm(nn.LayerNorm):
@@ -41,22 +46,16 @@ class OpenPanguLayerNorm(nn.LayerNorm):
 
 
 class OpenPanguVisionPatchEmbed(nn.Module):
-    def __init__(
-            self,
-            patch_size: int = 14,
-            temporal_patch_size: int = 2,
-            in_channels: int = 3,
-            embed_dim: int = 1152,
-    ) -> None:
-        """Initialize the module using the configuration described by its class."""
+    def __init__(self, config: Any) -> None:
+        """Initialize native patch extraction from the vision configuration."""
         super().__init__()
-        self.patch_size = patch_size
-        self.temporal_patch_size = temporal_patch_size
-        self.in_channels = in_channels
-        self.embed_dim = embed_dim
+        self.patch_size = config.patch_size
+        self.temporal_patch_size = config.temporal_patch_size
+        self.in_channels = config.in_channels
+        self.embed_dim = config.hidden_size
 
-        self.input_size = self.patch_size * self.patch_size * in_channels * self.temporal_patch_size
-        self.proj = nn.Linear(self.input_size, embed_dim, bias=False)
+        self.input_size = self.patch_size * self.patch_size * self.in_channels * self.temporal_patch_size
+        self.proj = nn.Linear(self.input_size, self.embed_dim, bias=False)
 
     def _load_from_state_dict(self, state_dict: dict, prefix: str, local_metadata: dict, strict: bool,
                               missing_keys: list, unexpected_keys: list, error_msgs: list) -> None:
@@ -91,9 +90,9 @@ class OpenPanguV2VLPatchMerger(nn.Module):
         self.gate_act = nn.SiLU()
         outdim = dim * 2 if use_gatedmerger else dim
         self.mlp = nn.Sequential(
-            Linear(module=nn.Linear(self.hidden_size, self.hidden_size)),
+            OpenPanguVisionMergerLinear(in_features=self.hidden_size, out_features=self.hidden_size),
             nn.GELU(),
-            Linear(module=nn.Linear(self.hidden_size, outdim)),
+            OpenPanguVisionMergerLinear(in_features=self.hidden_size, out_features=outdim),
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -109,15 +108,116 @@ class OpenPanguV2VLPatchMerger(nn.Module):
 
 
 class ProjectionSingle(nn.Module):
-    def __init__(self, i_hidden_size: int, t_hidden_size: int) -> None:
+    def __init__(self, config: Any) -> None:
         """Initialize the module using the configuration described by its class."""
         super().__init__()
         # Aligned with pangu: vision_projection uses F.silu instead of F.gelu for sparse_activation
         self.act = F.silu
         # Match the reference projection by fusing the bias into the linear operation.
-        self.fc1 = Linear(module=nn.Linear(i_hidden_size, t_hidden_size, bias=True))
+        self.fc1 = nn.Linear(config.vision_config.out_hidden_size, config.text_config.hidden_size, bias=True)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Execute the single-device forward contract."""
         x = self.act(hidden_states)
         return self.fc1(x)
+
+
+def vision_replicated_sharding(*, module: nn.Module, module_fqn: str, member: Any,
+                               context: Any) -> ModuleShardingSpec:
+    """Own complete visual projections and preserve the former replicated boundaries.
+
+    Patch extraction can reshape its rows; merger linears consume flat spatial
+    groups. Text BSH sequence placements therefore cannot be applied to these
+    interfaces. Parameters and activations remain replicated on all job axes.
+    """
+    del module_fqn, member
+    if isinstance(module, OpenPanguVisionPatchEmbed):
+        input_name, roles = "hidden_states", {"proj.weight", "proj.bias"}
+    elif isinstance(module, ProjectionSingle):
+        input_name, roles = "hidden_states", {"fc1.weight", "fc1.bias"}
+    elif isinstance(module, nn.Linear):
+        input_name, roles = "input", {"weight", "bias"}
+    else:
+        raise TypeError("Unsupported replicated visual projection")
+    replicated = {axis: Replicate() for axis in context.mesh_dim_names if axis in context.axis_sizes}
+    params = {}
+    for name, _ in module.named_parameters():
+        if name not in roles:
+            raise ValueError(f"Visual projection parameter {name!r} has no declared sharding role")
+        params[name] = dict(replicated)
+    return ModuleShardingSpec(
+        params=params, in_src={input_name: dict(replicated)}, in_dst={input_name: dict(replicated)},
+        out_src={"output": dict(replicated)}, out_dst={"output": dict(replicated)},
+        out_names=("output",), is_boundary=True,
+    )
+
+
+def validate_visual_layout(*, module: nn.Module, sharding: ModuleShardingSpec, context: Any) -> None:
+    """Reject feature or token shards that would change spatial grouping semantics."""
+    expected = vision_replicated_sharding(module=module, module_fqn="", member=None, context=context)
+    if not sharding.is_boundary or sharding.out_names != expected.out_names:
+        raise ValueError("Visual projection requires its declared output boundary")
+    for field in ("params", "in_src", "in_dst", "out_src", "out_dst"):
+        actual, required = getattr(sharding, field), getattr(expected, field)
+        if actual is None or set(actual) != set(required):
+            raise ValueError(f"Visual projection must declare every {field} port or parameter")
+        for name, placements in required.items():
+            if any(actual[name].get(axis, Replicate()) != placements.get(axis, Replicate())
+                   for axis in set(actual[name]) | set(placements)):
+                raise ValueError(f"Visual projection requires replicated {field} layout for {name!r}")
+
+
+def _visual_parallel_spec(*, module: nn.Module, member: Any) -> ParallelModuleSpec:
+    """Validate complete visual features independently of their unchanged computation."""
+    del module, member
+    return ParallelModuleSpec("openpangu.vision.replicated", validate=validate_visual_layout)
+
+
+def OpenPanguVisionPatchEmbedding(  # pylint: disable=invalid-name
+    *, config: Any,
+    module_fqn: str = "", context: Any = None, mesh: Any = None,
+) -> nn.Module:
+    """Construct tracked patch extraction with native checkpoint names and initialization."""
+    return build_family(OpenPanguVisionPatchEmbedding, config=config,
+                        module_fqn=module_fqn, context=context, mesh=mesh)
+
+
+def OpenPanguVisionProjection(  # pylint: disable=invalid-name
+    *, config: Any,
+    module_fqn: str = "", context: Any = None, mesh: Any = None,
+) -> nn.Module:
+    """Construct a tracked visual-to-text projection from the complete VL config."""
+    return build_family(OpenPanguVisionProjection, config=config,
+                        module_fqn=module_fqn, context=context, mesh=mesh)
+
+
+def OpenPanguVisionMergerLinear(  # pylint: disable=invalid-name
+    *, in_features: int, out_features: int, bias: bool = True,
+    module_fqn: str = "", context: Any = None, mesh: Any = None,
+) -> nn.Module:
+    """Allocate a native merger Linear with replicated layout ownership."""
+    return build_family(OpenPanguVisionMergerLinear, in_features=in_features, out_features=out_features,
+                        bias=bias, module_fqn=module_fqn, context=context, mesh=mesh)
+
+
+register_module_family(ModuleFamily(
+    name="openpangu_vision_patch_embed", baseline=OpenPanguVisionPatchEmbedding,
+    variants={
+        "local": "hyper_parallel.models.openpangu_v2_vl_moe.components.vision.OpenPanguVisionPatchEmbed",
+    },
+    default_variant="local",
+    sharding=vision_replicated_sharding, parallel_spec=_visual_parallel_spec,
+))
+register_module_family(ModuleFamily(
+    name="openpangu_vision_projection", baseline=OpenPanguVisionProjection,
+    variants={
+        "local": "hyper_parallel.models.openpangu_v2_vl_moe.components.vision.ProjectionSingle",
+    },
+    default_variant="local",
+    sharding=vision_replicated_sharding, parallel_spec=_visual_parallel_spec,
+))
+register_module_family(ModuleFamily(
+    name="openpangu_vision_merger_linear", baseline=OpenPanguVisionMergerLinear,
+    variants={"local": "torch.nn.Linear"}, default_variant="local",
+    sharding=vision_replicated_sharding, parallel_spec=_visual_parallel_spec,
+))

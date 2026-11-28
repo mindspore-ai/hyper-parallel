@@ -16,8 +16,8 @@
 
 ``MODEL_SPEC`` supplies the primary family identity for HP discovery. The build
 entry calls ``register_pangu_models`` to register both custom model classes and
-the text identity. Family and model-owned layouts describe packed projections and
-residual-stream state; other providers use generic model discovery.
+the text identity. Component families own their projection and residual-stream
+layouts; other providers use generic model discovery.
 HP owns meshes, resolved layouts, parameter sharding and distributed checkpoint
 state. This module neither creates process groups nor binds communication.
 """
@@ -30,11 +30,6 @@ from typing import Any
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.registry import register_custom_model, register_model_adapter
 from hyper_parallel.models.validation_spec import DataValidationSpec, ModelValidationSpec, ParameterProbeSpec
-
-
-def build_model_sharding(*, model: Any, context: Any) -> dict[str, Any]:
-    """Load model-owned layouts only when planning a constructed model."""
-    return import_module(".sharding", __package__).build_model_sharding(model=model, context=context)
 
 
 def build_vl_validation_spec() -> ModelValidationSpec:
@@ -60,13 +55,11 @@ def build_vl_validation_spec() -> ModelValidationSpec:
 
 
 MODEL_SPEC = ModelAdapterSpec(architecture="OpenPanguV2VL", model_type="openpangu_v2_vl_moe",
-                              sharding=build_model_sharding,
                               validation=build_vl_validation_spec)
 
 MODEL_PARALLEL_SPECS = (
     MODEL_SPEC,
-    ModelAdapterSpec(architecture="OpenPanguV2ForCausalLM", model_type="openpangu_v2_vl_text",
-                     sharding=build_model_sharding),
+    ModelAdapterSpec(architecture="OpenPanguV2ForCausalLM", model_type="openpangu_v2_vl_text"),
 )
 
 

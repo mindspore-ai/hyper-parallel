@@ -35,7 +35,6 @@ from hyper_parallel.components.modules.attention.deepseek_sparse_attention.deeps
     DeepseekSparseAttentionModule,
 )
 from hyper_parallel.components.modules.module_family import build_family, get_module_family, register_module_family
-from hyper_parallel.models.replacement import module_replacement
 
 
 def _fused_norm(width: int, eps: float, factory_kwargs: dict) -> nn.Module:
@@ -45,23 +44,12 @@ def _fused_norm(width: int, eps: float, factory_kwargs: dict) -> nn.Module:
         return RMSNorm(hidden_size=width, eps=eps).to(dtype=factory_kwargs.get("dtype"))
 
 
-def _finish_construction(module: nn.Module, source: nn.Module | None, layer_idx: int | None) -> None:
-    """Keep per-layer identity outside the shared model configuration."""
-    if layer_idx is not None and (isinstance(layer_idx, bool) or not isinstance(layer_idx, int) or layer_idx < 0):
-        raise ValueError("attention layer_idx must be a nonnegative integer")
-    if source is None and layer_idx is not None:
-        module.layer_idx = layer_idx
-    module.init_method_std = getattr(module.config if source is None else source, "init_method_std", None)
-
-
 class OpenPanguV2MultiLatentAttentionModule(MultiLatentAttentionModule):
     """Allocate Pangu projection biases and norms while inheriting shared MLA math."""
 
-    def __init__(self, *, config: Any = None, module: nn.Module | None = None,
-                 layer_idx: int | None = None) -> None:
+    def __init__(self, *, config: Any, layer_idx: int | None = None) -> None:
         """Construct model-owned parameters and retain an independent layer index."""
-        super().__init__(config=config, module=module, layer_idx=layer_idx)
-        _finish_construction(self, module, layer_idx)
+        super().__init__(config=config, layer_idx=layer_idx)
 
     def _initialize_config(self, config: Any) -> None:
         """Construct the same parameter tree directly, without an intermediate HF model."""
@@ -130,16 +118,13 @@ class OpenPanguV2MultiLatentAttentionModule(MultiLatentAttentionModule):
         self.o_proj = nn.Linear(self.num_heads * self.v_head_dim, hidden_size,
                                bias=biases["o_proj_bias"], **factory_kwargs)
         std = getattr(config, "init_method_std", None)
+        self.init_method_std = std
         if std is not None and (isinstance(std, bool) or not isinstance(std, (int, float))
                                 or not math.isfinite(std) or std <= 0):
             raise ValueError("MLA init_method_std must be finite and positive")
 
     def reset_parameters(self) -> None:
-        """Initialize direct-config parameters without overriding a source model's initializer."""
-        # HF initialization already visits converted Linear/Norm children. The replacement
-        # framework also invokes this method after it, so source conversions must not reset them again.
-        if not self._config_initialization:
-            return
+        """Initialize model-owned projections and normalization scales."""
         for projection in (self.linear_qkv, self.q_b_proj, self.kv_b_proj, self.o_proj):
             std = getattr(self.config, "init_method_std", None)
             if std is None:
@@ -156,21 +141,18 @@ class OpenPanguV2DeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
     """Allocate Pangu indexer and latent parameters while inheriting shared DSA math."""
 
     def __init__(
-        self, *, config: Any = None, module: nn.Module | None = None, layer_idx: int | None = None,
+        self, *, config: Any, layer_idx: int | None = None,
         module_fqn: str = "", context: Any = None, kv_cp_size: int = 1, kv_cp_strategy: str = "allgather",
         cp_comm_overlap: bool = False, dense_warmup: bool | None = None,
     ) -> None:
         """Compose shared sparse execution with model-owned config and layer identity."""
-        super().__init__(config=config, module=module, layer_idx=layer_idx, module_fqn=module_fqn, context=context,
+        super().__init__(config=config, layer_idx=layer_idx, module_fqn=module_fqn, context=context,
                          kv_cp_size=kv_cp_size, kv_cp_strategy=kv_cp_strategy,
                          cp_comm_overlap=cp_comm_overlap, dense_warmup=dense_warmup)
-        _finish_construction(self, module, layer_idx)
 
     def _initialize_options(self, module: nn.Module | None) -> None:
         """Read model-specific sparse and rotary policies without changing shared defaults."""
-        if module is not None:
-            super()._initialize_options(module)
-            return
+        del module
         config = self.config
         self.scaling = self._config_scaling(config)
         if (isinstance(self.scaling, bool) or not isinstance(self.scaling, (int, float))
@@ -260,14 +242,13 @@ class OpenPanguV2DeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
         if hasattr(config, "freeze_indexer"):
             self.freeze_dsa = freeze
         std = getattr(config, "init_method_std", None)
+        self.init_method_std = std
         if std is not None and (isinstance(std, bool) or not isinstance(std, (int, float))
                                 or not math.isfinite(std) or std <= 0):
             raise ValueError("DSA init_method_std must be finite and positive")
 
     def reset_parameters(self) -> None:
-        """Initialize native/meta parameters without resetting converted source weights."""
-        if not self._config_initialization:
-            return
+        """Initialize model-owned native/meta parameters."""
         for child in (
             self.linear_qkv, self.q_a_layernorm, self.kv_a_layernorm, self.q_b_proj,
             self.kv_b_proj, self.o_proj, self.indexer.wq_b, self.indexer.wk,
@@ -282,28 +263,26 @@ class OpenPanguV2DeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
                 child.reset_parameters()
 
 
-@module_replacement
 def OpenPanguV2MultiLatentAttention(  # pylint: disable=invalid-name
-    *, config: Any = None, module: nn.Module | None = None, layer_idx: int | None = None,
+    *, config: Any, layer_idx: int | None = None,
     module_fqn: str = "", context: Any = None, mesh: Any = None,
     strategy: str = "expanded_ulysses", overlap: bool = False,
     ulysses_degree: int | None = None, kv_exchange: str = "all_gather",
 ) -> nn.Module:
     """Build model-owned initialization through the existing MLA family contract."""
-    return build_family(OpenPanguV2MultiLatentAttention, config=config, module=module,
+    return build_family(OpenPanguV2MultiLatentAttention, config=config,
                         module_fqn=module_fqn, context=context, mesh=mesh, layer_idx=layer_idx,
                         strategy=strategy, overlap=overlap, ulysses_degree=ulysses_degree, kv_exchange=kv_exchange)
 
 
-@module_replacement
 def OpenPanguV2DeepseekSparseAttention(  # pylint: disable=invalid-name
-    *, config: Any = None, module: nn.Module | None = None, layer_idx: int | None = None,
+    *, config: Any, layer_idx: int | None = None,
     module_fqn: str = "", context: Any = None, mesh: Any = None,
     kv_cp_size: int = 1, kv_cp_strategy: str = "allgather",
     cp_comm_overlap: bool = False, dense_warmup: bool | None = None,
 ) -> nn.Module:
     """Build model-owned initialization through the existing sparse-attention contract."""
-    return build_family(OpenPanguV2DeepseekSparseAttention, config=config, module=module,
+    return build_family(OpenPanguV2DeepseekSparseAttention, config=config,
                         module_fqn=module_fqn, context=context, mesh=mesh, layer_idx=layer_idx, kv_cp_size=kv_cp_size,
                         kv_cp_strategy=kv_cp_strategy, cp_comm_overlap=cp_comm_overlap, dense_warmup=dense_warmup)
 
@@ -312,14 +291,26 @@ def OpenPanguV2DeepseekSparseAttention(  # pylint: disable=invalid-name
 register_module_family(replace(
     get_module_family(MultiLatentAttention), name="openpangu_v2_mla", baseline=OpenPanguV2MultiLatentAttention,
     variants={
-        "local": __name__ + ".OpenPanguV2MultiLatentAttentionModule",
-        "cp": __package__ + ".attention_cp.OpenPanguV2CPMultiLatentAttentionModule",
+        "local": (
+            "hyper_parallel.models.openpangu_v2_vl_moe.components.attention."
+            "OpenPanguV2MultiLatentAttentionModule"
+        ),
+        "cp": (
+            "hyper_parallel.models.openpangu_v2_vl_moe.components.attention_cp."
+            "OpenPanguV2CPMultiLatentAttentionModule"
+        ),
     },
 ))
 register_module_family(replace(
     get_module_family(DeepseekSparseAttention), name="openpangu_v2_dsa", baseline=OpenPanguV2DeepseekSparseAttention,
     variants={
-        "local": __name__ + ".OpenPanguV2DeepseekSparseAttentionModule",
-        "cp": __package__ + ".attention_cp.OpenPanguV2CPDeepseekSparseAttentionModule",
+        "local": (
+            "hyper_parallel.models.openpangu_v2_vl_moe.components.attention."
+            "OpenPanguV2DeepseekSparseAttentionModule"
+        ),
+        "cp": (
+            "hyper_parallel.models.openpangu_v2_vl_moe.components.attention_cp."
+            "OpenPanguV2CPDeepseekSparseAttentionModule"
+        ),
     },
 ))
