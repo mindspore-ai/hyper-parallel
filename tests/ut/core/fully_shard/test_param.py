@@ -47,6 +47,8 @@ from hyper_parallel.core.fully_shard.hsdp_param import (
 def _new_param():
     """Create an uninitialized HSDPParamV2 with common test fields."""
     hsdp_param = object.__new__(HSDPParamV2)
+    hsdp_param._previous_unsharded_param = None
+    hsdp_param._gather_group_ref = None
     hsdp_param.unsharded_param_buffers = []
     hsdp_param.device = torch.device("cpu")
     hsdp_param.shard_size = 2
@@ -585,6 +587,18 @@ class TestTorchHSDPParamHelpers(unittest.TestCase):
             weight.to_local().square().sum().backward()
             grad = weight.grad.to_local() if isinstance(weight.grad, DTensor) else weight.grad
             torch.testing.assert_close(grad, torch.full((2, 2), 4, dtype=torch.bfloat16))
+
+            hsdp_param.shard()
+            checkpoint = torch.full((2, 2), 5, dtype=torch.bfloat16)
+            hsdp_param.sharded_param._local_tensor = checkpoint
+            hsdp_param.reset_sharded_param()
+            hsdp_param.unshard()
+            hsdp_param.wait_for_unshard()
+            self.assertIs(module.weight, weight)
+            self.assertEqual(weight.placements, (Shard(0),))
+            torch.testing.assert_close(weight.to_local(), checkpoint)
+            self.assertEqual(weight.to_local().data_ptr(), hsdp_param.sharded_param.to_local().data_ptr())
+            self.assertNotEqual(weight.to_local().data_ptr(), checkpoint.data_ptr())
 
     def test_init_unsharded_param_requires_single_buffer(self):
         """Stable unsharded parameter initialization should require exactly one buffer."""

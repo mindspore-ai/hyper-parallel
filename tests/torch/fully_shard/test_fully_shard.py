@@ -16,11 +16,18 @@
 
 import os
 
+from tests.common.distributed_launcher import torchrun_case
 from tests.common.mark_utils import arg_mark
 from tests.common.parallel_case import parallel_run, TorchCase
 
 _TEST_FULLY_SHARD = "_test_fully_shard.py"
 _TEST_HOOK_STATE = os.path.join(os.path.dirname(__file__), "_test_fully_shard_hook_state_machine.py")
+
+
+@arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="allcards", essential_mark="essential")
+def test_rank_local_update_during_fused_unshard_gloo() -> None:
+    """Check collective ordering around a shard update issued by only one rank."""
+    torchrun_case(_TEST_HOOK_STATE, "test_rank_local_update_during_fused_unshard", num_proc=2)
 
 
 @arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="allcards", essential_mark="essential")

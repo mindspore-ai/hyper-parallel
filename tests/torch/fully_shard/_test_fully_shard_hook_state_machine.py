@@ -15,17 +15,19 @@
 """Verify Torch fully_shard hook state transitions with activation checkpointing."""
 import copy
 import os
+from unittest.mock import patch
 
 os.environ.setdefault("HP_LOG_CONFIG", "FSDP:DEBUG")
 
 # pylint: disable=C0413
+import pytest
 import torch
 import torch.distributed as dist
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
-from hyper_parallel import SkipDTensorDispatch, init_device_mesh
-from hyper_parallel.core.fully_shard.api import _extend_module_with_hsdp_interface
+from hyper_parallel import DTensor, SkipDTensorDispatch, init_device_mesh
+from hyper_parallel.core.fully_shard.api import _extend_module_with_hsdp_interface, fully_shard
 from hyper_parallel.core.fully_shard.utils import MixedPrecisionPolicy, OffloadPolicy
 from hyper_parallel.core.fully_shard.hsdp_scheduler import HSDPSchedulerV2
 from tests.torch.utils import init_dist_gloo
@@ -267,6 +269,60 @@ def _run_nested_accumulation(mesh, comm_fusion: bool, input_grad: bool, main_gra
                 assert param.unsharded_accumulated_grad is None, (
                     f"Expected no pending gradient for {param}, got {param.unsharded_accumulated_grad}"
                 )
+
+
+def _check_rank_local_replica_rebind(mesh, rank: int) -> None:
+    """A rank-local replacement between forwards must preserve collective order and both gradients."""
+    model = nn.Linear(2, 2)
+    with torch.no_grad():
+        model.weight.copy_(torch.eye(2))
+        model.bias.zero_()
+    with patch("hyper_parallel.core.fully_shard.api._get_device_from_mesh", return_value=torch.device("cpu")):
+        fully_shard(model, mesh=mesh, comm_fusion=True, replicate_params={model.bias})
+    x = torch.tensor([[1., 2.]], requires_grad=True)
+    first = model(x)
+    if rank == 0:
+        bias = model.bias
+        replacement = DTensor.from_local(torch.ones(2), bias.device_mesh, bias.placements)
+        model.load_state_dict({"bias": replacement}, strict=False, assign=True)
+    second = model(3 * x)
+    torch.testing.assert_close(second, 3 * x + (1 if rank == 0 else 0), rtol=0, atol=0)
+    (first + second).sum().backward()
+    torch.testing.assert_close(model.bias.grad.to_local(), torch.full((2,), 2.), rtol=0, atol=0)
+    torch.testing.assert_close(model.weight.grad.to_local(), 4 * x.detach(), rtol=0, atol=0)
+    torch.testing.assert_close(x.grad, torch.full_like(x, 4.), rtol=0, atol=0)
+
+
+def test_rank_local_update_during_fused_unshard() -> None:
+    """A single rank's rejected update leaves both ranks' original gather consumable."""
+    rank = init_dist_gloo()
+    try:
+        mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("fsdp",))
+        original = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+        replacement = torch.full((2, 2), -1.0)
+        for zero_copy in (False, True):
+            model = nn.Linear(2, 4, bias=False)
+            with torch.no_grad():
+                model.weight.copy_(original)
+            with patch("hyper_parallel.core.fully_shard.api._get_device_from_mesh", return_value=torch.device("cpu")):
+                fully_shard(model, mesh=mesh, comm_fusion=True, comm_fusion_zero_copy=zero_copy)
+            handle = model.unshard(async_op=True)
+            if rank == 0:
+                with pytest.raises(RuntimeError, match="unshard is pending"):
+                    model.load_state_dict({"weight": replacement})
+                with pytest.raises(RuntimeError, match="unshard is pending"):
+                    model.float()
+            with patch.object(dist, "all_gather_into_tensor", side_effect=AssertionError("unexpected gather in wait")):
+                handle.wait()
+            torch.testing.assert_close(model.weight, original, rtol=0, atol=0)
+            model.reshard()
+            if rank == 0:
+                model.load_state_dict({"weight": replacement})
+            model.unshard()
+            torch.testing.assert_close(model.weight, torch.cat((replacement, original[2:])), rtol=0, atol=0)
+        _check_rank_local_replica_rebind(mesh, rank)
+    finally:
+        dist.destroy_process_group()
 
 
 def test_torch_fully_shard_hook_state_machine() -> None:

@@ -276,6 +276,7 @@ class TestUnifiedParamTransitionState(unittest.TestCase):
         """States without a fused group should not dereference param_group under comm_fusion."""
         state = object.__new__(HSDPStateV2)
         state.is_shard = True
+        state._reset_sharded_params = True
         state.comm_fusion_policy = SimpleNamespace(enable_comm_fusion=True)
         state.param_group = None
         hsdp_param = MagicMock()
@@ -290,6 +291,7 @@ class TestUnifiedParamTransitionState(unittest.TestCase):
         """The parameter group owns sharded and replicate-only parameter transitions."""
         state = object.__new__(HSDPStateV2)
         state.is_shard = True
+        state._reset_sharded_params = True
         state.comm_fusion_policy = SimpleNamespace(enable_comm_fusion=True)
         state.param_group = MagicMock()
         fused_param = MagicMock()
@@ -330,13 +332,23 @@ class TestHSDPStateV2(unittest.TestCase):
 
         sharded = _FakeHSDPParam()
         replicated = _FakeHSDPParam(shard_size=1)
+        owner = MagicMock()
+        alias = MagicMock()
+        sharded._module_info = SimpleNamespace(module=owner, param_name="weight", shared_modules=[alias],
+                                               shared_param_names=["tied_weight"])
+        replicated._module_info = SimpleNamespace(module=owner, param_name="bias", shared_modules=[],
+                                                  shared_param_names=[])
         supported = _new_state([sharded, replicated], comm_fusion=True)
-        with patch.object(state_mod, "HSDPParamGroup", return_value="group") as param_group:
+        with patch.object(state_mod, "HSDPParamGroup") as param_group:
             HSDPStateV2._init_param_group(supported)
 
         param_group.assert_called_once()
         self.assertEqual(param_group.call_args.args[0], [sharded, replicated])
-        self.assertEqual(supported.param_group, "group")
+        self.assertIs(supported.param_group, param_group.return_value)
+        for module, names in ((owner, {"weight", "bias"}), (alias, {"tied_weight"})):
+            guard = module._load_from_state_dict
+            self.assertIs(guard.func, supported.param_group.load_with_shard_guard)
+            self.assertEqual(guard.args[:2], (module, names))
 
     def test_set_requires_all_reduce_propagates_to_param_group(self):
         """The state switch should update both state and active parameter group."""

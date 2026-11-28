@@ -23,6 +23,7 @@ from typing import Callable, List, Optional, cast
 import torch
 import torch.distributed as dist
 from torch import nn
+from torch.utils.weak import TensorWeakRef
 from torch._prims_common import make_contiguous_strides_for
 
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
@@ -163,6 +164,9 @@ class HSDPParamV2:
         """
         self._module_info: ParamModuleInfo = module_info
         self.mesh_info = mesh_info
+        self._gather_group_ref = None
+        self._configured_param_dtype = None
+        self._previous_unsharded_param = None
         self._src_parameter_id = id(param)
         self.device = device
         self.orig_dtype = None
@@ -201,11 +205,7 @@ class HSDPParamV2:
         self._param_fqn: Optional[str] = None
         self.unsharded_param_buffers: List[torch.Tensor] = []
         self.allgather_comm_ctx = AllGatherCommCtx()
-        self._post_load_hook_handle = (
-            module_info.module.register_load_state_dict_post_hook(
-                lambda *args, **kwargs: self.reset_sharded_param()
-            )
-        )
+        self._post_load_hook_handle = module_info.module.register_load_state_dict_post_hook(self._reset_after_load)
         self.reduce_scatter_comm_ctx = ReduceScatterCommCtx()
         self.all_reduce_comm_ctx = AllReduceCommCtx()
         self._parameter_hook_migrator._save_backward_hooks(param)
@@ -663,11 +663,23 @@ class HSDPParamV2:
         self.param_dtype = None
         self.reduce_dtype = None
 
+    def _get_gather_group(self):
+        if self._gather_group_ref is not None:
+            return self._gather_group_ref()
+        return None
+
+    def _mark_gather_layout_dirty(self):
+        group = self._get_gather_group()
+        if group is not None:
+            group.gather_layout_dirty = True
+
     def init_dtype_attrs(self, mp_policy: MixedPrecisionPolicy) -> None:
         """Initialize dtype attributes, applying source-parameter overrides before policy defaults."""
+        previous_dtype = self.param_dtype or self.orig_dtype
         custom_dtypes = (mp_policy.custom_params or {}).get(self._src_parameter_id, {})
         param_dtype = custom_dtypes.get("param_dtype", mp_policy.param_dtype)
         reduce_dtype = custom_dtypes.get("reduce_dtype", mp_policy.reduce_dtype)
+        self._configured_param_dtype = param_dtype
         self.orig_dtype = self.sharded_param.dtype
         if reduce_dtype == param_dtype:
             reduce_dtype = None
@@ -675,6 +687,8 @@ class HSDPParamV2:
             param_dtype = None
         self.param_dtype = param_dtype
         self.reduce_dtype = reduce_dtype
+        if (param_dtype or self.orig_dtype) != previous_dtype:
+            self._mark_gather_layout_dirty()
         self.apply_grad_on_fp32_main_grad = mp_policy.apply_grad_on_fp32_main_grad
 
     def init_unsharded_param_buffers(
@@ -752,10 +766,45 @@ class HSDPParamV2:
                 self.source_shard_info.mesh,
                 self.source_shard_info.placements,
             )
-        self._unsharded_param = nn.Parameter(
-            unsharded_param,
-            requires_grad=self.sharded_param.requires_grad,
-        )
+        previous = self._previous_unsharded_param() if self._previous_unsharded_param is not None else None
+        self._previous_unsharded_param = None
+        if previous is not None and previous.dtype != unsharded_param.dtype:
+            # AccumulateGrad captures the forward dtype. Reusing this leaf after a dtype
+            # change can silently drop one of two backward contributions.
+            if previous.requires_grad:
+                previous.register_hook(self._reject_obsolete_grad)
+            previous = None
+        if previous is None:
+            self._unsharded_param = nn.Parameter(unsharded_param, requires_grad=self.sharded_param.requires_grad)
+        else:
+            self._rebind_live_unsharded_param(previous, unsharded_param)
+
+    @staticmethod
+    def _reject_obsolete_grad(grad):
+        del grad
+        raise RuntimeError("The FSDP compute dtype changed after this forward. Run a new forward before backward.")
+
+    def _rebind_live_unsharded_param(self, previous: nn.Parameter, unsharded_param: torch.Tensor) -> None:
+        # All live forwards must accumulate into the same leaf, including repeated
+        # forwards before one backward. Rebinding a leaf keeps its version counter.
+        local = unsharded_param.to_local() if isinstance(unsharded_param, DTensor) else unsharded_param
+        borrowed = self.unsharded_param_buffers[0] is self._sharded_param_data
+        if borrowed:
+            # Give the leaf and its new managed shard one storage and version counter.
+            # A checkpoint alias with its own counter must not be able to modify that storage.
+            local = self._sharded_param_data.view(self._orig_size).clone()
+        previous.data = local
+        if isinstance(previous, DTensor):
+            previous._local_tensor.data = local
+            previous._layout = unsharded_param.layout
+        self._unsharded_param = previous
+        if borrowed:
+            local = previous.to_local() if isinstance(previous, DTensor) else previous
+            shard = local.detach()
+            self._sharded_param_data = shard.view(-1)
+            self.unsharded_param_buffers[0] = self._sharded_param_data
+            self.sharded_param._local_tensor = shard.requires_grad_(self.sharded_param.requires_grad)
+            self._update_shardedparam_storage_forcely()
 
     def to_sharded(self) -> None:
         """Install the sharded parameter on managed modules and update state."""
@@ -926,6 +975,10 @@ class HSDPParamV2:
             # Empty shards may have a zero data pointer and must still be rebuilt.
             sharded_data_ptr > 0
             and sharded_data_ptr == local_tensor.untyped_storage().data_ptr()
+            and self._sharded_param_data.storage_offset() == local_tensor.storage_offset()
+            and self._sharded_param_data.dtype == local_tensor.dtype
+            and local_tensor.size() == self.sharded_size
+            and local_tensor.is_contiguous()
         )
 
     def _validate_reset_local_tensor(
@@ -948,12 +1001,30 @@ class HSDPParamV2:
             return local_tensor.cpu().pin_memory(), True
         return local_tensor, False
 
+    def invalidate_unsharded_buffers(self) -> None:
+        """Discard stale storage without retaining a leaf whose forward graph has already expired."""
+        self.unsharded_param_buffers.clear()
+        if hasattr(self, "_unsharded_param"):
+            self.to_accumulated_grad_if_needed()
+            self._previous_unsharded_param = TensorWeakRef(self._unsharded_param)
+            del self._unsharded_param
+
     def _refresh_sharded_local_tensor(
         self,
         local_tensor: torch.Tensor,
         shard_dim: int,
     ) -> None:
         """Rebuild padded communication storage and refresh the DTensor local view."""
+        if self.shard_world_size == 1 and self.unsharded_param_buffers:
+            old = self.unsharded_param_buffers[0]
+            self.invalidate_unsharded_buffers()
+            if (old is not self._sharded_param_data and old.untyped_storage().nbytes() == 0
+                    and self._previous_unsharded_param is not None and self._previous_unsharded_param() is not None):
+                # Reshard released this cast buffer, but an outstanding forward still holds
+                # views of it. Restore them from the complete old replica before replacing it.
+                old.untyped_storage().resize_(old.numel() * old.element_size())
+                with torch.no_grad():
+                    _copy_without_bumping_version(old, self._sharded_param_data)
         # A converted parameter may still reference the forward graph through
         # DTensor's local TensorImpl.  Storage owned by HSDP must be an
         # off-graph leaf so this reference cannot retain the previous device
@@ -990,6 +1061,13 @@ class HSDPParamV2:
                 "Expected sharded_param._local_tensor to be contiguous"
             )
 
+    def _reset_after_load(self, module, incompatible_keys) -> None:
+        """A pending group passed the load pre-check only if its shards were untouched."""
+        del module, incompatible_keys
+        group = self._get_gather_group()
+        if group is None or not group.has_pending_unshard:
+            self.reset_sharded_param()
+
     def reset_sharded_param(self) -> None:
         """Reset sharded param after load_state_dict.
 
@@ -997,6 +1075,9 @@ class HSDPParamV2:
         detaches the rebuilt persistent storage from autograd because it is
         not part of a forward computation.
         """
+        group = self._get_gather_group()
+        if group is not None:
+            group.check_shard_update_allowed()
         new_param = self._resolve_reset_param()
         local_tensor = new_param._local_tensor if isinstance(new_param, DTensor) else new_param
         if local_tensor.is_meta:
@@ -1017,6 +1098,11 @@ class HSDPParamV2:
             raise AssertionError(f"Expected DTensor, got {type(self.sharded_param)}")
         if not same_local_tensor or pinned_local_tensor:
             self._refresh_sharded_local_tensor(local_tensor, shard_dim)
+            if group is not None:
+                self.orig_dtype = local_tensor.dtype
+                self.param_dtype = (self._configured_param_dtype
+                                    if self._configured_param_dtype != self.orig_dtype else None)
+                group.gather_layout_dirty = True
         self._sharding_spec.set_tensor_meta(
             self._sharding_spec.tensor_shape,
             self._sharding_spec.tensor_stride,

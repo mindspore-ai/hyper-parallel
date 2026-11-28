@@ -16,6 +16,7 @@
 # pylint: disable=protected-access
 
 from collections import defaultdict
+from functools import partial
 from typing import List, Mapping, Optional
 
 import torch
@@ -145,6 +146,17 @@ class HSDPStateV2:
                 self.comm_fusion_policy.comm_fusion_zero_copy,
                 comm_ctx=self.scheduler_ctx.param_group_comm_ctx,
             )
+            # Native parent modules load their descendants without calling HSDPModule.load_state_dict.
+            names_by_owner = defaultdict(set)
+            for param in self.hsdp_params:
+                info = param._module_info
+                names_by_owner[info.module].add(info.param_name)
+                for owner, name in zip(info.shared_modules, info.shared_param_names):
+                    names_by_owner[owner].add(name)
+            for owner, names in names_by_owner.items():
+                owner._load_from_state_dict = partial(
+                    self.param_group.load_with_shard_guard, owner, names, owner._load_from_state_dict
+                )
 
     def _move_states_to_device(self):
         """move states to device"""
@@ -255,10 +267,11 @@ class HSDPStateV2:
         if self.is_shard and not self._reset_sharded_params:
             for hsdp_param in self.hsdp_params:
                 hsdp_param.reset_sharded_param()
-            self._reset_sharded_params = True
         self._validate_no_meta_params()
         self._validate_cpu_offload_params()
         self._init_mp_dtypes()
+        if self.is_shard:
+            self._reset_sharded_params = True
 
     def _validate_no_meta_params(self):
         param_names_on_meta = [
@@ -585,6 +598,8 @@ class HSDPStateV2:
             return
 
         if self.comm_fusion_policy.enable_comm_fusion and self.param_group is not None:
+            if not self._reset_sharded_params:
+                self.lazy_init()
             self.param_group.unshard(async_op)
         else:
             for param in self.hsdp_params:

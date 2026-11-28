@@ -652,6 +652,7 @@ class HSDPSchedulerV2:
                     result.all_gather_input = None
                     result.all_gather_output = None
                     bucket.all_gather_result = None
+            state.param_group.unshard_pending = False
 
     def check_state_prefetch_handles_consumed(self) -> None:
         """Check that all parameters in the module tree consumed their prefetch work.

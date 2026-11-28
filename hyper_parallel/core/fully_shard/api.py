@@ -103,6 +103,25 @@ def _resolve_local_tensor(
     )
 
 
+def _check_shard_update_allowed(module: nn.Module, recurse: bool = True,
+                                state_dict: Optional[Mapping[str, Any]] = None) -> None:
+    """Check all affected fused groups before changing the first parameter."""
+    selected = None
+    for child in module.modules() if recurse else (module,):
+        if isinstance(child, HSDPModule) and child.hsdp_scheduler is not None:
+            state = child.hsdp_scheduler.hsdp_state
+            if state is None or state.param_group is None or not state.param_group.has_pending_unshard:
+                continue
+            if state_dict is not None:
+                if selected is None:
+                    selected = {id(p) for name, p in module.named_parameters(remove_duplicate=False)
+                                if name in state_dict}
+                if all(id(getattr(p._module_info.module, p._module_info.param_name)) not in selected
+                       for p in state.hsdp_params):
+                    continue
+            state.param_group.check_shard_update_allowed()
+
+
 class _UnshardHandle:
     """Unshard handle for user call HSDPModule.unshard(async_op=True)"""
     def __init__(self, hsdp_state=None):
@@ -144,9 +163,11 @@ class HSDPModule:
         """
         if not hasattr(self, "hsdp_scheduler") or self.hsdp_scheduler is None:
             return super()._apply(*args, **kwargs)  # pylint: disable=no-member
+        hsdp_state = self.hsdp_scheduler.hsdp_state
+        recurse = kwargs.get("recurse", args[1] if len(args) > 1 else True)
+        _check_shard_update_allowed(cast(nn.Module, self), recurse)
         self.reshard()
         result = super()._apply(*args, **kwargs)  # pylint: disable=no-member
-        hsdp_state = self.hsdp_scheduler.hsdp_state
         if hsdp_state is None:
             return result
         with torch.no_grad():
@@ -230,7 +251,7 @@ class HSDPModule:
             hsdp_state.shard()
 
     def unshard(self, async_op: bool = False):
-        """unshard all sharded parameters"""
+        """Unshard parameters. Finish pending fused unshards and reshard before updating weights."""
         if not isinstance(async_op, bool):
             raise ValueError(f"async_op should be a bool, got {type(async_op)}")
         if not self.hsdp_scheduler:
@@ -279,15 +300,17 @@ class HSDPModule:
                 target stays a properly sharded DTensor.
 
         Raises:
-            RuntimeError: When ``strict`` is ``True`` and keys do not match.
+            RuntimeError: When strict keys do not match or a fused unshard is pending.
+                In the latter case, wait for unshard and reshard before loading.
             ValueError: When a plain tensor shape matches neither the local
                 shard shape nor the global shape of the target DTensor.
         """
+        self_module = cast(nn.Module, self)
+        _check_shard_update_allowed(self_module, state_dict=state_dict)
         if assign and state_dict and all(
             isinstance(val, DTensor) for val in state_dict.values()
         ):
             return super().load_state_dict(state_dict, strict=strict, assign=True)
-        self_module = cast(nn.Module, self)
 
         target_map: dict[str, Tensor] = {}
         for name, p in parameters_dict(self_module):
