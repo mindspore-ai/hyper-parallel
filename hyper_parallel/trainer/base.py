@@ -91,6 +91,7 @@ from hyper_parallel.components.optim.mixed_precision_optimizer import (
     Float16OptimizerWithFloat16Params,
     MixedPrecisionOptimizer,
 )
+from hyper_parallel.components.optim.mxfp8_parameters import prepare_mxfp8_optimizer
 from hyper_parallel.trainer.runtime import fsdp as fsdp_runtime
 from hyper_parallel.trainer.runtime import model_integration as model_integration_runtime
 from hyper_parallel.trainer.runtime.data_iterator import HyperIter
@@ -562,8 +563,11 @@ class BaseTrainer(Stateful, ABC):
         """Build the configured optimizer with the runtime model context."""
         config: TrainerConfig = self.config
         self._optimizer_needs_layouts = False
+        persistent_mxfp8 = getattr(getattr(config, "fsdp_config", None), "mxfp8_param_gather", False)
         external = get_model_external_state(self.model)
         if external is not None:
+            if persistent_mxfp8:
+                raise ValueError("mxfp8_param_gather requires the native FSDP optimizer path")
             def wrap_dense(dense_raw: Any) -> Any:
                 """Wrap dense parameters in FP32 main and optional state swap.
 
@@ -581,6 +585,8 @@ class BaseTrainer(Stateful, ABC):
             self.optimizer = external.build_optimizer(config.optimizer, wrap_dense=wrap_dense)
             return
         optimizer = config.optimizer.target.build(model=self.model).get_optimizer()
+        if persistent_mxfp8 and config.compile.selects_graph_compiler():
+            raise ValueError("mxfp8_param_gather requires eager FSDP parameter management")
         if config.compile.selects_graph_compiler() and (
                 config.optimizer.fp32_main_params
                 or any(getattr(leaf, "is_muon", False) for leaf in optimizer.chained_optimizers)):
@@ -594,10 +600,15 @@ class BaseTrainer(Stateful, ABC):
                 )
             optimizer.defer_parameter_binding()
             self._optimizer_needs_layouts = True
-        self.optimizer = (
-            Float16OptimizerWithFloat16Params(optimizer, self.model)
-            if config.optimizer.fp32_main_params else optimizer
-        )
+        if persistent_mxfp8:
+            self.optimizer = prepare_mxfp8_optimizer(
+                optimizer, self.model, fp32_main_params=config.optimizer.fp32_main_params,
+            )
+        else:
+            self.optimizer = (
+                Float16OptimizerWithFloat16Params(optimizer, self.model)
+                if config.optimizer.fp32_main_params else optimizer
+            )
         # Swap is attached after the fp32 main-parameter wrap so leaf optimizers
         # already reference their final parameters, and the lr scheduler built
         # right after reads the wrapped ``self.optimizer.param_groups``.

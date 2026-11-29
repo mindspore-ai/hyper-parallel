@@ -956,10 +956,11 @@ class BaseDistributedOptimizer(torch.optim.Optimizer):
             target: "param" or "state".
             state_keys: State dict keys to broadcast when target="state".
         """
-        device = get_current_device()
-
         alignment = 512  # bytes
         rank_dtype_tensors = self._collect_broadcast_tensors(target, state_keys)
+        if not rank_dtype_tensors:
+            return
+        device = get_current_device()
 
         for (src_coord, dtype, replicate_pgs), tensors in rank_dtype_tensors.items():
             if not tensors:

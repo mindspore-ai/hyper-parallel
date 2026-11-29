@@ -26,6 +26,7 @@ from hyper_parallel.core.optimizer.dtensor_compat import (
     to_local_if_dtensor,
 )
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
+from hyper_parallel.core.fully_shard.tensor_extension import is_fsdp_tensor_extension
 
 
 MIXED_PRECISION_OPTIMIZER_STATE_KEY = "_mixed_precision_optimizer"
@@ -38,6 +39,9 @@ def _copy_tensor(destination: torch.Tensor, source: torch.Tensor) -> None:
     """Copy one local parameter shard without invoking DTensor dispatch."""
     destination_local = to_local_if_dtensor(destination)
     source_local = to_local_if_dtensor(source)
+    if is_fsdp_tensor_extension(destination_local):
+        destination_local.copy_(source_local)
+        return
     source_local = source_local.to(
         device=destination_local.device,
         dtype=destination_local.dtype,
@@ -137,14 +141,21 @@ class MixedPrecisionOptimizer:
 class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
     """Update fp32 main params and copy them back to fp16/bf16 model params."""
 
-    def __init__(self, optimizer: ChainedOptimizer, model: nn.Module) -> None:
+    def __init__(
+        self, optimizer: ChainedOptimizer, model: nn.Module, *,
+        fp32_main_params: bool = True, mxfp8_parameters: Optional[dict] = None,
+    ) -> None:
         """Replace leaf optimizer params with fp32 main parameters.
 
         Args:
             optimizer: Chained AdamW/Muon optimizer over model parameters.
             model: Module containing the computation parameters.
+            fp32_main_params: Retain FP32 update weights for low-precision model parameters.
+            mxfp8_parameters: Selected model parameters requiring quantized copy-back.
         """
         super().__init__(optimizer, model)
+        self.fp32_main_params = fp32_main_params
+        self.mxfp8_parameters = mxfp8_parameters or {}
         self.float16_groups: list[list[nn.Parameter]] = []
         self.fp32_from_float16_groups: list[list[nn.Parameter]] = []
         self.fp32_from_fp32_groups: list[list[nn.Parameter]] = []
@@ -169,6 +180,7 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
         self._main_param_by_fqn = {
             parameter_names[model_param]: optimizer_param
             for optimizer_param, model_param in self.model_param_by_optimizer_param.items()
+            if fp32_main_params and model_param.dtype != torch.float32
         }
 
     def bind_parameter_layouts(self, layouts: Optional[dict]) -> None:
@@ -203,19 +215,24 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
                 fp32_from_fp32_group = []
                 for param_index, model_param in enumerate(optimizer_group["params"]):
                     model_param.main_grad = None
-                    if model_param.dtype == torch.float32:
+                    quantized = model_param in self.mxfp8_parameters
+                    if not self.fp32_main_params and not quantized:
+                        fp32_from_fp32_group.append(model_param)
+                        continue
+                    if model_param.dtype == torch.float32 and not quantized:
                         model_param.main_param = model_param
                         fp32_from_fp32_group.append(model_param)
                         continue
-                    if model_param.dtype not in (torch.float16, torch.bfloat16):
+                    if model_param.dtype not in (torch.float16, torch.bfloat16, torch.float32):
                         raise TypeError(
                             "Float16OptimizerWithFloat16Params supports trainable "
                             "float16, bfloat16, or float32 parameters; "
                             f"{parameter_names[model_param]} has dtype {model_param.dtype}"
                         )
 
+                    update_dtype = torch.float32 if self.fp32_main_params else model_param.dtype
                     main_param = nn.Parameter(
-                        model_param.detach().to(dtype=torch.float32),
+                        model_param.detach().to(dtype=update_dtype),
                         requires_grad=model_param.requires_grad,
                     )
                     main_param.model_name = model_param.model_name
@@ -266,13 +283,15 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
                     model_param.main_grad = model_param.grad
 
     @torch.no_grad()
-    def _copy_main_params_to_model_params(self) -> None:
-        """Copy updated fp32 main params to fp16/bf16 model params."""
+    def _copy_main_params_to_model_params(self, *, only_updated: bool = False) -> None:
+        """Copy floating weights or refresh persistent MXFP8 after an update."""
         for model_group, main_group in zip(
                 self.float16_groups,
                 self.fp32_from_float16_groups,
         ):
             for model_param, main_param in zip(model_group, main_group):
+                if only_updated and model_param in self.mxfp8_parameters and main_param.grad is None:
+                    continue
                 _copy_tensor(model_param, main_param)
 
     @torch.no_grad()
@@ -283,7 +302,8 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
                 self.fp32_from_float16_groups,
         ):
             for model_param, main_param in zip(model_group, main_group):
-                _copy_tensor(main_param, model_param)
+                if model_param not in self.mxfp8_parameters:
+                    _copy_tensor(main_param, model_param)
 
     def prepare_grads(self) -> None:
         """Make fp32 main gradients ready for AdamW/Muon."""
@@ -305,7 +325,7 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
             loss = self.optimizer.step(closure=closure)
         else:
             loss = self.optimizer.step_with_ready_grads(closure=closure)
-        self._copy_main_params_to_model_params()
+        self._copy_main_params_to_model_params(only_updated=True)
         return loss
 
     def step(self, closure: Any = None) -> Any:
@@ -327,6 +347,8 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
             # Binding will create main weights from the loaded model shards.
             return
         self._copy_model_params_to_main_params()
+        if self.mxfp8_parameters:
+            self._copy_main_params_to_model_params()
 
     def zero_grad(self, set_to_none: bool = True) -> None:
         """Clear inner grads plus runtime-only model grad/main_grad state.
@@ -352,6 +374,8 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
     def state_dict(self) -> dict[str, Any]:
         """Append fp32 main weights to the existing optimizer FQN state."""
         state_dict = self.optimizer.state_dict()
+        if not self.fp32_main_params:
+            return state_dict
         state_dict[MIXED_PRECISION_OPTIMIZER_STATE_KEY] = {
             FP32_MAIN_PARAM_STATE_KEY: dict(self._main_param_by_fqn),
         }
@@ -364,6 +388,11 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
             state_dict: Optimizer state containing leaf and main-param entries.
         """
         optimizer_state = dict(state_dict)
+        if not self.fp32_main_params:
+            self.optimizer.load_state_dict(optimizer_state)
+            self.param_groups = self.optimizer.param_groups
+            self._copy_main_params_to_model_params()
+            return
         if MIXED_PRECISION_OPTIMIZER_STATE_KEY not in optimizer_state:
             self.optimizer.load_state_dict(optimizer_state)
             self.param_groups = self.optimizer.param_groups
@@ -405,6 +434,8 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
         with torch.no_grad():
             for parameter_fqn, main_param in self._main_param_by_fqn.items():
                 _copy_tensor(main_param, checkpoint_main_params[parameter_fqn])
+        if self.mxfp8_parameters:
+            self._copy_main_params_to_model_params()
 
 
 __all__ = [

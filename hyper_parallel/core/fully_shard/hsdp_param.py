@@ -18,6 +18,7 @@
 """HSDP parameter"""
 # pylint: disable=W0212
 from dataclasses import dataclass
+from contextlib import ExitStack
 from typing import Callable, List, Optional, cast
 
 import torch
@@ -34,6 +35,7 @@ from hyper_parallel.core.fully_shard.hsdp_utils import (
     ShardedState,
     apply_gradient_scaling_factor,
 )
+from hyper_parallel.core.fully_shard.tensor_extension import FSDPGatherContext, is_fsdp_tensor_extension
 from hyper_parallel.core.fully_shard.utils import (
     CPUOffloadPolicy,
     DataParallelMeshInfo,
@@ -75,6 +77,20 @@ class AllGatherCommCtx:
 
     allgather_output: Optional[torch.Tensor] = None
     allgather_handle: Optional[dist.Work] = None
+
+
+class _VersionPreservingWork:
+    """Keep the output-version guard alive until asynchronous writes finish."""
+
+    def __init__(self, work: dist.Work, guard: ExitStack) -> None:
+        self.work, self.guard = work, guard
+
+    def wait(self) -> bool:
+        """Wait before restoring the output's saved autograd version."""
+        try:
+            return self.work.wait()
+        finally:
+            self.guard.close()
 
 
 class ParameterHookMigrator:
@@ -201,6 +217,10 @@ class HSDPParamV2:
         self._param_fqn: Optional[str] = None
         self.unsharded_param_buffers: List[torch.Tensor] = []
         self.allgather_comm_ctx = AllGatherCommCtx()
+        self._extension_gather_metadata = None
+        self._extension_gather_inputs = ()
+        self._extension_gather_handles = []
+        self._extension_gather_pending = False
         self._post_load_hook_handle = (
             module_info.module.register_load_state_dict_post_hook(
                 lambda *args, **kwargs: self.reset_sharded_param()
@@ -684,7 +704,7 @@ class HSDPParamV2:
         world_size: int,
         device: torch.device,
         force_recreate: bool = False,
-    ):
+    ) -> None:
         """
         Allocate buffers that hold unsharded parameter data.
 
@@ -709,6 +729,22 @@ class HSDPParamV2:
 
     def init_unsharded_param(self) -> None:
         """Initialize the stable unsharded parameter from its final output storage."""
+        if self.uses_fsdp_extension:
+            local_tensor = self.sharded_param._local_tensor
+            existing = getattr(self, "_unsharded_param", None)
+            out = existing.to_local() if isinstance(existing, DTensor) else existing
+            rebuilt = local_tensor.fsdp_post_all_gather(
+                tuple(self.unsharded_param_buffers), self._extension_gather_metadata, out=out,
+            )
+            if existing is None:
+                if self.source_shard_info is not None and self.source_shard_info.origin_is_dtensor:
+                    rebuilt = DTensor.from_local(
+                        rebuilt, self.source_shard_info.mesh, self.source_shard_info.placements,
+                    )
+                self._unsharded_param = nn.Parameter(rebuilt, requires_grad=self.sharded_param.requires_grad)
+            elif rebuilt is not out:
+                raise ValueError("FSDP tensor extension must preserve the unsharded parameter identity")
+            return
         if len(self.unsharded_param_buffers) != 1:
             raise AssertionError(
                 f"Expected 1 unsharded_param_buffer, got {len(self.unsharded_param_buffers)}"
@@ -760,7 +796,10 @@ class HSDPParamV2:
     def to_sharded(self) -> None:
         """Install the sharded parameter on managed modules and update state."""
         self._setattr_on_modules(self.sharded_param)
-        if self.unsharded_param_buffers[0] is not self._sharded_param_data:
+        if self.uses_fsdp_extension:
+            if self.shard_world_size > 1:
+                self.free_unsharded_param()
+        elif self.unsharded_param_buffers[0] is not self._sharded_param_data:
             self.free_unsharded_param()
         self.sharded_state = ShardedState.SHARDED
 
@@ -854,9 +893,43 @@ class HSDPParamV2:
                 storage.resize_(0)
 
     @property
+    def uses_fsdp_extension(self) -> bool:
+        """Whether the persistent local parameter declares structured storage."""
+        local_tensor = self.sharded_param.to_local() if isinstance(self.sharded_param, DTensor) else self.sharded_param
+        return is_fsdp_tensor_extension(local_tensor)
+
+    def set_local_tensor_extension(self, local_tensor: torch.Tensor) -> None:
+        """Replace model storage while retaining its logical parameter and layout.
+
+        Args:
+            local_tensor: Quantized shard matching the existing valid local shape.
+        """
+        self._assert_in_states(ShardedState.SHARDED)
+        if not is_fsdp_tensor_extension(local_tensor):
+            raise ValueError("The replacement must declare the FSDP tensor extension contract")
+        if tuple(local_tensor.shape) != tuple(self.sharded_size):
+            raise ValueError("Replacement local tensor shape differs from the valid FSDP shard")
+        if hasattr(self, "_unsharded_param"):
+            raise ValueError("Install quantized parameters before the first FSDP forward")
+        local_tensor.requires_grad_(self.sharded_param.requires_grad)
+        carrier = torch.empty((), dtype=local_tensor.dtype, device=local_tensor.device).expand(local_tensor.shape)
+        self.sharded_param.data = carrier
+        self.sharded_param._local_tensor = local_tensor
+        self._sharded_param_data = local_tensor
+        self.unsharded_param_buffers = []
+
+    @property
     def all_gather_inputs(self) -> list[torch.Tensor]:
         """Return the local sharded tensor to use as input for all-gather, applying dtype cast if needed."""
         self._assert_in_states(ShardedState.SHARDED)
+        if self.uses_fsdp_extension:
+            context = FSDPGatherContext(
+                tuple(self._orig_size), tuple(self.padded_sharded_param_size),
+                self.hsdp_placement.dim, self._param_fqn or self._module_info.param_name,
+            )
+            inputs, metadata = self.sharded_param._local_tensor.fsdp_pre_all_gather(context)
+            self._extension_gather_metadata = metadata
+            return list(inputs)
         sharded_param_data = self._sharded_param_data
         if self.offload_to_cpu:
             sharded_param_data = sharded_param_data.to(
@@ -999,6 +1072,11 @@ class HSDPParamV2:
         """
         new_param = self._resolve_reset_param()
         local_tensor = new_param._local_tensor if isinstance(new_param, DTensor) else new_param
+        if self.uses_fsdp_extension:
+            if local_tensor is not self.sharded_param._local_tensor:
+                raise ValueError("Loading must preserve the persistent quantized model parameter")
+            self._setattr_on_modules(self.sharded_param)
+            return
         if local_tensor.is_meta:
             return
         # local_tensor can be padded twice
@@ -1054,6 +1132,27 @@ class HSDPParamV2:
         The output buffer and optional asynchronous handle are stored in the
         parameter communication context.
         """
+        if self.uses_fsdp_extension:
+            inputs = self.all_gather_inputs
+            self._extension_gather_inputs = tuple(inputs)
+            if self.shard_world_size <= 1:
+                self.unsharded_param_buffers = list(inputs)
+            else:
+                self.init_unsharded_param_buffers(
+                    [tensor.numel() for tensor in inputs], [tensor.dtype for tensor in inputs],
+                    self.shard_world_size, self.device,
+                )
+                self.alloc_unsharded_param_buffers()
+                for source, output in zip(inputs, self.unsharded_param_buffers):
+                    with ExitStack() as guard:
+                        guard.enter_context(torch.autograd._unsafe_preserve_version_counter(output))
+                        handle = dist.all_gather_into_tensor(
+                            output, source, group=self.mesh_info.shard_process_group, async_op=async_op,
+                        )
+                        if handle is not None:
+                            self._extension_gather_handles.append(_VersionPreservingWork(handle, guard.pop_all()))
+            self._extension_gather_pending = True
+            return
         all_gather_input = self.all_gather_inputs[0]
 
         if self.shard_world_size <= 1 or self.mesh_info.shard_process_group is None:
@@ -1103,7 +1202,7 @@ class HSDPParamV2:
         Args:
             async_op: Whether to launch the all-gather asynchronously.
         """
-        if self.allgather_comm_ctx.allgather_handle is not None:
+        if self._extension_gather_pending or self.allgather_comm_ctx.allgather_handle is not None:
             # Already triggered by HSDPState.prefetch(), so return directly.
             return  # no-op
         self._get_unsharded_param_data(async_op=async_op)
@@ -1112,6 +1211,12 @@ class HSDPParamV2:
     def wait_for_unshard(self) -> None:
         """Wait for the parameter all-gather and expose the unsharded parameter."""
         self._assert_in_states(ShardedState.SHARDED)
+
+        for handle in self._extension_gather_handles:
+            handle.wait()
+        self._extension_gather_handles.clear()
+        self._extension_gather_pending = False
+        self._extension_gather_inputs = ()
 
         if self.allgather_comm_ctx.allgather_handle is not None:
             self.allgather_comm_ctx.allgather_handle.wait()

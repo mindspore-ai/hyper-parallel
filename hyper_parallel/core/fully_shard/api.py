@@ -40,6 +40,7 @@ from hyper_parallel.core.dtensor.dtensor import DTensor, distribute_tensor
 from hyper_parallel.core.fully_shard.hsdp_utils import (
     get_managed_modules_parameters,
 )
+from hyper_parallel.core.fully_shard.tensor_extension import is_fsdp_tensor_extension
 
 origin_class_to_extend_class = {}
 
@@ -101,6 +102,26 @@ def _resolve_local_tensor(
         f"matches neither local shard {local_shape} "
         f"nor global {global_shape}."
     )
+
+
+def _has_tensor_extensions(module: nn.Module) -> bool:
+    """Check local representations without inspecting their logical floating dtype."""
+    return any(is_fsdp_tensor_extension(param.to_local())
+               for param in module.parameters() if isinstance(param, DTensor))
+
+
+def _run_copy_load_pre_hooks(module: nn.Module, state_dict: Mapping[str, Any], strict: bool) -> dict:
+    """Honor load adapters on the local-copy path that bypasses Module loading."""
+    metadata = getattr(state_dict, "_metadata", {}) or {}
+    state_dict = dict(state_dict)
+    errors: list[str] = []
+    for name, child in module.named_modules():
+        prefix = f"{name}." if name else ""
+        for hook in child._load_state_dict_pre_hooks.values():  # pylint: disable=protected-access
+            hook(state_dict, prefix, metadata.get(name, {}), strict, [], [], errors)
+    if errors:
+        raise RuntimeError("Error(s) in loading state_dict:\n" + "\n".join(errors))
+    return state_dict
 
 
 class _UnshardHandle:
@@ -247,11 +268,11 @@ class HSDPModule:
         state_dict: Mapping[str, Any],
         strict: bool = True,
         assign: bool = False,
-    ):
+    ) -> Any:
         """
         Load state dict by copying directly into local shards.
 
-        Bypasses ``super().load_state_dict()`` because the standard PyTorch
+        Bypasses ``super().load_state_dict()`` because the standard Module
         implementation triggers ``copy_`` through the DTensor dispatcher, which
         is not registered in the hyper-parallel layout system.
 
@@ -283,11 +304,14 @@ class HSDPModule:
             ValueError: When a plain tensor shape matches neither the local
                 shard shape nor the global shape of the target DTensor.
         """
+        self_module = cast(nn.Module, self)
+        if assign and _has_tensor_extensions(self_module):
+            raise ValueError("Load floating weights before installing MXFP8, or use assign=False")
         if assign and state_dict and all(
             isinstance(val, DTensor) for val in state_dict.values()
         ):
             return super().load_state_dict(state_dict, strict=strict, assign=True)
-        self_module = cast(nn.Module, self)
+        state_dict = _run_copy_load_pre_hooks(self_module, state_dict, strict)
 
         target_map: dict[str, Tensor] = {}
         for name, p in parameters_dict(self_module):
