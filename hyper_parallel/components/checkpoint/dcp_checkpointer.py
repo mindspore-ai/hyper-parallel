@@ -30,6 +30,7 @@ from typing import Any, Dict, List, Optional
 import torch
 import torch.distributed as dist
 
+from hyper_parallel.trainer.runtime.timers import get_timers
 from hyper_parallel import SkipDTensorDispatch
 from hyper_parallel.components.optim.mixed_precision_optimizer import (
     FP32_MAIN_PARAM_STATE_KEY,
@@ -668,11 +669,14 @@ class DistributedCheckpointer(CheckpointerBase):
             # a run that dies after an async save has landed but before the
             # next save would otherwise leave a complete checkpoint on disk
             # that the pointer never names.
+            completion = get_timers().completion("checkpoint_persist", global_step)
             self._async_save_response = dcp_async_save(
                 payload,
                 checkpoint_id=path,
                 callback=partial(self._publish_latest, path, global_step),
             )
+            if completion is not None:
+                self._async_save_response.persist_completion.add_done_callback(completion)
             logger.info("Async DCP save dispatched: %s", path)
         else:
             dcp_save(payload, checkpoint_id=path)

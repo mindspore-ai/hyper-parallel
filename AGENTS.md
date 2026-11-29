@@ -147,7 +147,12 @@ Configured in `.agent/settings.json` (Claude Code–style `PostToolUse` matchers
 | **sapp-parallel-strategy** | Layout for a job on Ascend dies, every valid layout priced by ND: the pick, the next two, why | `$sapp-parallel-strategy` (Codex), `/sapp-parallel-strategy` |
 | **add-unit-test** | How-to for `tests/ut` (procedures) | when adding UT / coverage |
 | **hf-model-integration** | Integrate HF-native or HF-component custom models through model-owned adapters | model onboarding / functional bring-up |
-| **hf-model-precision-validation** | Validate module parity and distributed numerical self-consistency | model numerical acceptance / diagnosis |
+| **hf-model-precision-validation** | Validate model precision; diagnose general Trainer baseline, data, loss/gradients, EP and performance | numerical acceptance / Trainer diagnosis |
+
+For general Trainer startup, packing, loss/gradient, EP, checkpoint or performance diagnosis,
+read [hf-model-precision-validation](.agent/skills/hf-model-precision-validation/SKILL.md)
+and follow its Trainer diagnosis entry, which requires `docs/trainer_monitor_diagnostics.md`.
+This routing does not apply to RL-owned diagnostics.
 
 ### Commands
 

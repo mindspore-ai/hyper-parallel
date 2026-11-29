@@ -192,8 +192,9 @@ def _collate_packed_samples(
 class TextPackingCollator:
     """Pack unpadded Online text samples and emit ``cu_seq_lens``.
 
-    Only ``input_ids`` and pre-shifted ``labels`` are packed here. Unified
-    ``get_batch`` constructs loss, position, mask, and CP runtime fields.
+    ``input_ids`` and pre-shifted ``labels`` are packed here, with CPU source
+    boundary metadata for diagnostics. Unified ``get_batch`` constructs loss,
+    position, mask, and CP runtime fields; the source metadata is not transported.
     """
 
     alignment_size: int = 1
@@ -228,6 +229,22 @@ class TextPackingCollator:
         padded_batch = _collate_packed_samples(
             model_samples, self.alignment_size, self.pad_to_length, self.max_seq_len,
         )
+        # Keep source document tails before padding; row offsets follow flattened [B, T].
+        document_ends, document_labels, padding_spans = [], [], []
+        row_width = padded_batch["input_ids"].shape[-1]
+        for row, sample in enumerate(model_samples):
+            length = sample["input_ids"].numel()
+            boundaries = sample.get("cu_seq_lens", sample["input_ids"].new_tensor([0, length]))
+            ends = boundaries.reshape(-1)[1:].to(torch.int64)
+            document_ends.append(ends + row * row_width)
+            document_labels.append(sample["labels"].reshape(-1)[ends - 1])
+            if length < row_width:
+                padding_spans.append((row * row_width + length, (row + 1) * row_width))
+        padded_batch["packing_metadata"] = {
+            "document_ends": torch.cat(document_ends),
+            "document_end_labels": torch.cat(document_labels),
+            "padding_spans": torch.tensor(padding_spans, dtype=torch.int64).reshape(-1, 2),
+        }
         return padded_batch
 
 

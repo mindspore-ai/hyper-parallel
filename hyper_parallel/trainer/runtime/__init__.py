@@ -12,15 +12,36 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Trainer runtime helpers: token counting, loss metrics, collectives."""
+"""Lazy runtime exports keep component monitoring independent of Trainer setup."""
 
-from hyper_parallel.trainer.runtime.distributed import all_gather, all_reduce
-from hyper_parallel.trainer.runtime.loss_aggregation import count_loss_token
-from hyper_parallel.trainer.runtime.metrics import mean_global_loss
+from importlib import import_module
+from typing import Any
 
+# pylint: disable=undefined-all-variable
 __all__ = [
     "all_gather",
     "all_reduce",
     "count_loss_token",
     "mean_global_loss",
 ]
+
+_EXPORT_MODULES = {
+    "all_gather": "distributed",
+    "all_reduce": "distributed",
+    "count_loss_token": "loss_aggregation",
+    "mean_global_loss": "metrics",
+}
+
+
+def __getattr__(name: str) -> Any:
+    """Load a public helper only when explicitly requested."""
+    if name not in _EXPORT_MODULES:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(f"{__name__}.{_EXPORT_MODULES[name]}"), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    """Include lazy helpers in interactive discovery."""
+    return sorted(set(globals()) | set(__all__))

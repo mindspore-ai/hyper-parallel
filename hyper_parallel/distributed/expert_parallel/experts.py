@@ -38,6 +38,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from hyper_parallel.trainer.runtime.monitor.interface import report_statistics
 from hyper_parallel.components.functional.npu_grouped_swiglu import (
     npu_grouped_swiglu,
 )
@@ -255,6 +256,8 @@ def bind_local_expert_forward(
             f"num_experts ({global_expert_count}) must be divisible by ep_size ({ep_size})"
         )
     module.experts.local_expert_count = global_expert_count // ep_size
+    module.statistics_callback = None
+    module.monitor_expert_count = global_expert_count
     activation = getattr(module.experts, "act_fn", None)
     if activation is None:
         hidden_act = getattr(getattr(module, "config", None), "hidden_act", "silu")
@@ -556,7 +559,7 @@ def _plan_routed_slots(
             keep, _ = apply_capacity_limit(
                 topk_indices, capacity_factor, global_expert_count, topk_weights,
             )
-        return _prepare_ep_dispatch(
+        dispatch = _prepare_ep_dispatch(
             hidden_states, topk_indices, topk_weights,
             local_expert_count=local_expert_count,
             ep_size=ep_size,
@@ -564,6 +567,8 @@ def _plan_routed_slots(
             keep=keep,
             use_fused_moe_token_permute_and_unpermute=fused_permute,
         )
+        report_statistics("expert_routes", module, indices=dispatch.expert_indices, attempted=topk_indices.numel())
+        return dispatch
 
 
 @expert_parallel_region()

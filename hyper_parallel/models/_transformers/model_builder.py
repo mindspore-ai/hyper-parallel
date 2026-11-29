@@ -28,8 +28,10 @@ from typing import Any, Dict, Literal, Optional, Union
 
 import torch
 from torch import nn
+
 from hyper_parallel import DTensor
 from hyper_parallel.core.activation_memory import ActivationWrapper
+from hyper_parallel.trainer.runtime.timers import get_timers
 from hyper_parallel.core.fully_shard.hsdp_utils import get_hsdp_state
 from hyper_parallel.high_availability.group_registry import is_recovery_bootstrapping
 from hyper_parallel.components.modules.megakernel_utils import prepare_module_runtimes
@@ -529,6 +531,7 @@ def _materialize_and_load_model(
     weights_mapping: Any,
 ) -> nn.Module:
     """Materialize model storage and load or initialize meta-device weights."""
+    timers = get_timers()
     model = _move_model_to_device(model, is_meta_device, device)
     if is_recovery_bootstrapping():
         # Peers are parked in MindIO. Only allocate persistent local shards;
@@ -551,11 +554,13 @@ def _materialize_and_load_model(
             raise RuntimeError("External materialization did not cover exactly its parameters")
     if load_base_model:
         state = {"model": model}
+        timers("pretrained_weights_load").start()
         HuggingFaceCheckpointer(weights_mapping=weights_mapping).load(
             pretrained_path, state, strict_model=False,
             external_target_fqns=(external_result.target_fqns if external_result else frozenset()),
             claimed_source_keys=(external_result.source_keys if external_result else frozenset()),
         )
+        timers("pretrained_weights_load").stop()
         load_report = state["load_report"]
         if external_result is not None:
             load_report = type(load_report)(

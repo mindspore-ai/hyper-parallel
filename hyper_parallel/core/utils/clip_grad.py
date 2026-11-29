@@ -41,7 +41,7 @@ import functools
 import math
 import warnings
 from collections import defaultdict, namedtuple
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple, Union
 
@@ -1081,6 +1081,7 @@ def clip_grad_norm_(
     *,
     parameter_layouts: Optional[Mapping[torch.nn.Parameter, "Layout"]] = None,
     pp_group: Optional[Any] = None,
+    gradient_callback: Optional[Callable[[Dict[int, torch.Tensor]], None]] = None,
 ) -> torch.Tensor:
     """Compute and clip gradient norm for distributed models.
 
@@ -1121,6 +1122,8 @@ def clip_grad_norm_(
             precedence and must agree with explicit metadata. Local trainable
             parameters must be fully covered; frozen parameters are ignored.
         pp_group: Process group joining corresponding ranks in disjoint stages.
+        gradient_callback: Optional observer of parameter-id keyed reduced gradient views,
+            called before clipping. The callback must not modify or retain these tensors.
 
     Returns:
         The total (unclipped) gradient norm as a scalar tensor,
@@ -1148,6 +1151,10 @@ def clip_grad_norm_(
         grad_groups, norm_type, mesh_cache, device,
         norm_grads, key_per_grad,
     )
+
+    if gradient_callback is not None and not torch.compiler.is_compiling():
+        active_params = [param for param in params if _get_local_grad(param) is not None]
+        gradient_callback(dict(zip((id(param) for param in active_params), norm_grads)))
 
     if pp_group is not None:
         total_norm = _reduce_pipeline_norm(total_norm, norm_type, pp_group)
