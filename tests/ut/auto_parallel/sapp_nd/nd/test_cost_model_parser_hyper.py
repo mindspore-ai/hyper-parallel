@@ -230,7 +230,7 @@ def _auto_models_config(**kw: Any) -> Dict[str, Any]:
             "mix_precision": {"param_dtype": "bfloat16"},
         },
         "activation_checkpoint": {"mode": "full"},
-        "dataset": {"data_transform": {"max_seq_len": 2048}},
+        "dataset": {"data_config": {"max_seq_len": 2048}},
         "optimizer": {
             "_target_": "hyper_parallel.components.optim.AdamW",
         },
@@ -338,7 +338,7 @@ class TestCostModelParserHyperV2(unittest.TestCase):
     def test_overrides_seq_len_priority(self):
         """
         Feature: CostModelParserHyperV2 seq_len resolution.
-        Description: data.max_seq_len > overrides.max_position_embeddings > overrides.seq_length > 4096.
+        Description: Dataset length takes precedence over the legacy data section and model defaults.
         Expectation: Highest-priority source wins.
         """
         cases = [
@@ -347,9 +347,8 @@ class TestCostModelParserHyperV2(unittest.TestCase):
             # An Indexed Dataset states its length here and nowhere else; without
             # it the model context limit is costed instead, which on a
             # long-context model is orders of magnitude too large.
-            ({"dataset": {"data_config": {"seq_length": 128}}}, 128),
-            ({"dataset": {"data_transform": {"max_seq_len": 512},
-                          "data_config": {"seq_length": 128}}}, 512),
+            ({"dataset": {"data_config": {"max_seq_len": 128}}}, 128),
+            ({"dataset": {"data_config": {"max_seq_len": 128}}, "data": {"max_seq_len": 512}}, 128),
         ]
         for extra, expected in cases:
             cfg = _dense_overrides()

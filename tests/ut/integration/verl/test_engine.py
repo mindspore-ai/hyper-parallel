@@ -99,10 +99,11 @@ class TestNativeBatchPreparation(unittest.TestCase):
         runtime.dataloader_context = create_dataloader_parallel_context(runtime.mesh, tp_source_rank=None)
         runtime._build_collate_fn()
         runtime._build_get_batch()
-        batch = runtime.collate_fn([
+        samples = [
             {"input_ids": torch.tensor([4, 5, 6]), "labels": torch.tensor([5, 6, -100])},
             {"input_ids": torch.tensor([7, 8]), "labels": torch.tensor([8, -100])},
-        ])
+        ]
+        batch = runtime.collate_fn(samples)
         model, loss = runtime.get_batch(iter([batch]))
         length = int(model["input_ids"].numel())
         self.assertFalse(runtime.get_batch.pp_shared_data,
@@ -112,6 +113,12 @@ class TestNativeBatchPreparation(unittest.TestCase):
                          f"packed inputs={model['input_ids'].tolist()}, expected=[[4, 5, 6, 7, 8]]")
         self.assertEqual(loss["labels"].tolist(), [[5, 6, -100, 8, -100]],
                          f"shifted labels={loss['labels'].tolist()}, expected=[[5, 6, -100, 8, -100]]")
+
+        runtime.config.dataloader.collate_fn = runtime.config.dataloader.collate_fn.replace(pad_to_length=True)
+        runtime._build_collate_fn()
+        padded = runtime.collate_fn(samples)
+        torch.testing.assert_close(padded["labels"], torch.tensor([[5, 6, -100, 8, -100, -100, -100, -100]]))
+        torch.testing.assert_close(padded["cu_seq_lens"], torch.tensor([0, 3, 5, 8], dtype=torch.int32))
 
 
 class TinyLanguageModel(torch.nn.Module):

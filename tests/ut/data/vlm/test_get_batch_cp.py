@@ -63,7 +63,7 @@ def _collate_batch(batch: dict[str, torch.Tensor], cp_size: int, tp_size: int = 
     """Align one packed sample through the same collator used by the loader."""
     sample = {field: value.squeeze(0) if field in OMNI_CP_TOKEN_FIELDS else value
               for field, value in batch.items()}
-    collator = build_omni_collate_fn(SimpleNamespace(cp_size=cp_size, tp_size=tp_size))
+    collator = build_omni_collate_fn(SimpleNamespace(cp_size=cp_size, tp_size=tp_size), pad_to_length=False)
     return collator([sample])
 
 
@@ -214,20 +214,27 @@ class TestOmniBatchCpSharding(unittest.TestCase):
             with self.subTest(boundaries=boundaries):
                 batch = _make_batch()
                 batch["cu_seq_lens"] = torch.tensor(boundaries, dtype=torch.int32)
-                with self.assertRaisesRegex(ValueError, "cover the complete CP input sequence"):
+                with self.assertRaisesRegex(ValueError, "cover the complete CP input batch"):
                     _build_sharder(2).shard(batch)
 
-    def test_cp_rejects_a_multi_row_batch(self) -> None:
-        """Feature: packed Omni batch shape validation.
+    def test_cp_shards_each_row_in_a_multi_row_batch(self) -> None:
+        """Feature: packed Omni batch sharding.
 
         Description: Pass a two-row input batch to CP sharding.
-        Expectation: The single-row contract rejects it.
+        Expectation: CP slices each row while keeping the full batch boundaries.
         """
         batch = _make_batch()
-        batch["input_ids"] = torch.cat((batch["input_ids"], batch["input_ids"]), dim=0)
-        batch["labels"] = torch.cat((batch["labels"], batch["labels"]), dim=0)
-        with self.assertRaisesRegex(ValueError, r"shape \[1, sequence\]"):
-            _build_sharder(2).shard(batch)
+        for field in OMNI_CP_TOKEN_FIELDS.intersection(batch):
+            batch[field] = torch.cat((batch[field], batch[field]), dim=0)
+        batch["input_ids"][1] += 8
+        batch["cu_seq_lens"] = torch.tensor([0, 8, 16], dtype=torch.int32)
+        for rank in range(2):
+            with self.subTest(rank=rank):
+                local = _build_sharder(2, rank).shard(batch)
+                window = slice(rank * 4, (rank + 1) * 4)
+                for field in OMNI_CP_TOKEN_FIELDS.intersection(batch):
+                    torch.testing.assert_close(local[field], batch[field][:, window])
+                torch.testing.assert_close(local["cu_seq_lens"], batch["cu_seq_lens"])
 
     def test_cp_rejects_token_fields_that_do_not_match_input_ids(self) -> None:
         """Feature: CP token-field shape validation.

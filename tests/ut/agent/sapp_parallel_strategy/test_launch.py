@@ -124,11 +124,11 @@ class LauncherTest(unittest.TestCase):
         self.launcher = {"model": {"config_path": "/path/to/model", "layers": 40},
                          "accelerator": {"ep_size": 16}, "fsdp_config": {"dp_shard_size": 16},
                          "training": {"train_iters": 1, "global_batch_size": 16, "micro_batch_size": 1},
-                         "dataset": {"data_transform": {"max_seq_len": 4096}}}
+                         "dataset": {"data_config": {"max_seq_len": 4096}}}
         self.doc = {"model": {"config_path": "/laptop/model", "layers": 40},
                     "accelerator": {"ep_size": 1}, "fsdp_config": {"dp_shard_size": 1},
                     "training": {"train_iters": 1, "global_batch_size": 16, "micro_batch_size": 1},
-                    "dataset": {"data_transform": {"max_seq_len": 4096}},
+                    "dataset": {"data_config": {"max_seq_len": 4096}},
                     "context": {"device_num": 16, "expert_shard": "group"}}
 
     def test_no_difference_beyond_what_the_timer_sets(self):
@@ -146,10 +146,10 @@ class LauncherTest(unittest.TestCase):
         Description: ND priced 8192 tokens a sequence and the launcher states 4096.
         Expectation: one difference, naming the field.
         """
-        self.doc["dataset"]["data_transform"]["max_seq_len"] = 8192
+        self.doc["dataset"]["data_config"]["max_seq_len"] = 8192
         got = launch.launcher_differences(self.doc, TIMER, self.launcher)
         self.assertEqual(len(got), 1, f"differences: expected one, got={got}")
-        self.assertTrue(got[0].startswith("dataset.data_transform.max_seq_len"),
+        self.assertTrue(got[0].startswith("dataset.data_config.max_seq_len"),
                         f"difference names the field: got={got[0]}")
 
     def test_timed_yaml_states_the_layout_as_the_timer_launches_it(self):

@@ -70,7 +70,7 @@ def _vl_train_yaml() -> dict:
         "accelerator": {"tp_size": 1, "pp_size": 4, "cp_size": 1, "ep_size": 1},
         "fsdp_config": {"dp_shard_size": 4},
         "activation_checkpoint": {"mode": "full"},
-        "dataset": {"data_transform": {"max_seq_len": 4096}},
+        "dataset": {"data_config": {"max_seq_len": 4096}},
         "context": {"max_device_memory": "64GB", "device_num": 16},
     }
 

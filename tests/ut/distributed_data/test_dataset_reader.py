@@ -49,8 +49,10 @@ class TestPlannedPayload(unittest.TestCase):
             prefetch_factor=None, persistent_workers=False, seed=17,
         )
         key = SampleKey(0, 0, 17)
-        with patch("torch.accelerator.is_available", return_value=True), patch(
-            "torch.accelerator.current_accelerator", return_value=torch.device("cuda"),
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.accelerator.is_available", return_value=True),
+            patch("torch.accelerator.current_accelerator", return_value=torch.device("cuda")),
         ):
             payloads = loader.fetch_samples([key])
 

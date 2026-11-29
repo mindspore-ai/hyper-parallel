@@ -23,6 +23,7 @@ import random
 from collections import Counter
 from contextlib import ExitStack, nullcontext
 from datetime import timedelta
+from functools import partial
 from itertools import product
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -372,6 +373,18 @@ def _run_changed_gbs(mesh: object, metadata_mode: bool, sampler_type: str) -> No
     assert remaining == delivered[2:], f"Replayed offset differs on rank {rank}: {remaining}"
 
 
+def _window_metadata(sample: dict) -> SampleMetadata:
+    """Assign uneven costs to native records and repacked sequences."""
+    tokens = 1 if "part" in sample else 2
+    return SampleMetadata(tokens, cost=WorkloadCost(llm=tokens * (9 if sample["id"] % 2 == 0 else 1)))
+
+
+def _collate_window(samples: tuple, *, repack: bool) -> dict:
+    """Represent document membership as a dynamic tensor dimension."""
+    flattened = [item for packed in samples for item in packed] if repack else samples
+    return {"pairs": torch.tensor([(item["id"], item.get("part", -1)) for item in flattened])}
+
+
 def _window_loader(
         mesh: object, *, metadata_mode: bool, repack: bool, broadcast_plan: bool, accumulation: int,
         device_prefetch_depth: int = 1, use_data_process: bool = True,
@@ -386,26 +399,12 @@ def _window_loader(
         dp_rank=dist.get_rank() // 2, dp_world_size=2,
     )
 
-    def metadata(sample: dict) -> SampleMetadata:
-        """Assign uneven native-record costs to exercise cross-round placement.
-
-        Args:
-            sample: A native record or one independently repacked sequence.
-        """
-        tokens = 1 if "part" in sample else 2
-        return SampleMetadata(tokens, cost=WorkloadCost(llm=tokens * (9 if sample["id"] % 2 == 0 else 1)))
-
-    options = {"metadata": [metadata(sample) for sample in records]} if metadata_mode else {"metadata_fn": metadata}
+    options = (
+        {"metadata": [_window_metadata(sample) for sample in records]}
+        if metadata_mode else {"metadata_fn": _window_metadata}
+    )
     if repack:
         options.update(split_fn=lambda sample: sample["parts"], pack_fn=lambda samples, _: tuple(samples))
-    def collate(samples: tuple) -> dict:
-        """Represent variable document membership as a dynamic tensor dimension.
-
-        Args:
-            samples: Local native records or repacked groups of document fragments.
-        """
-        flattened = [item for packed in samples for item in packed] if repack else samples
-        return {"pairs": torch.tensor([(item["id"], item.get("part", -1)) for item in flattened])}
 
     return build_distributed_dataloader(
         records, mesh,
@@ -415,7 +414,8 @@ def _window_loader(
             use_data_process=use_data_process,
             metadata_mode=metadata_mode, broadcast_plan=broadcast_plan,
         ),
-        batch_sampler=sampler, cost_model=lambda item: item.cost, device="cpu", collate_fn=collate,
+        batch_sampler=sampler, cost_model=lambda item: item.cost, device="cpu",
+        collate_fn=partial(_collate_window, repack=repack),
         model_batch_spec={"pairs": TensorFieldSpec((None, 2), torch.int64)}, **options,
     )
 
@@ -575,13 +575,14 @@ def _check_trainer_batch_layout(context: object, kind: str) -> None:
         spec = {
             "input_ids": TensorFieldSpec((1, 4), torch.int64),
             "labels": TensorFieldSpec((1, 4), torch.int64),
+            "cu_seq_lens": TensorFieldSpec((2,), torch.int32),
             "pixel_values": TensorFieldSpec((None, 3), torch.float32),
         }
         target.model_batch_spec = Target(lambda: spec, target_path="test.omni_model_batch_spec")
     loaders, _ = build_trainer_dataloader(
         target, datasets=(records, None, None), collate_fn=collator, mesh_context=context,
         training_config=SimpleNamespace(micro_batch_size=1, global_batch_size=4, seed=7),
-        data_config={"seq_length": 4},
+        data_config={"max_seq_len": 4},
         cost_model=lambda item: WorkloadCost(llm=float(item.pack_tokens)),
     )
     with loaders[0] as loader:
@@ -936,7 +937,7 @@ def _check_single_distribution(context: object, kind: str, balanced: bool) -> No
                 SimpleNamespace(load_balance={}, model_batch_spec=spec),
                 datasets=(records, None, None), collate_fn=collator, mesh_context=context,
                 training_config=SimpleNamespace(micro_batch_size=1, global_batch_size=4, seed=7),
-                data_config={"seq_length": 8}, cost_model=lambda item: WorkloadCost(llm=float(item.pack_tokens)),
+                data_config={"max_seq_len": 8}, cost_model=lambda item: WorkloadCost(llm=float(item.pack_tokens)),
             )
             loader = stack.enter_context(loaders[0])
             # Observe only get_batch transport, leaving the Host producer collectives untouched.

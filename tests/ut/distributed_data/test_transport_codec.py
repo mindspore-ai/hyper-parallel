@@ -16,6 +16,7 @@
 
 import pickle
 import unittest
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
 
@@ -247,6 +248,8 @@ class TestDataPlaneTransport(unittest.TestCase):
         """
         control = object()
         with (
+                patch("hyper_parallel.data.distributed.transport.torch.device",
+                      return_value=SimpleNamespace(type="npu", index=0)),
                 patch("torch.distributed.is_initialized", return_value=True),
                 patch("torch.distributed.get_world_size", return_value=2),
                 patch("torch.distributed.get_rank", return_value=0),
@@ -256,7 +259,7 @@ class TestDataPlaneTransport(unittest.TestCase):
         ):
             create_data_groups(
                 self._two_rank_topology(), (0, 1), 0, cpu_backend="hccl", payload_backend="hccl",
-                communication_device=torch.device("npu"), enable_payload_exchange=True,
+                communication_device="npu:0", enable_payload_exchange=True,
             )
         destroy.assert_called_once_with(control)
 
@@ -266,6 +269,8 @@ class TestDataPlaneTransport(unittest.TestCase):
         Expectation: Both groups use HCCL-compatible accelerator communication.
         """
         with (
+                patch("hyper_parallel.data.distributed.transport.torch.device",
+                      return_value=SimpleNamespace(type="npu", index=0)),
                 patch("hyper_parallel.data.distributed.transport.dist.is_available", return_value=True),
                 patch("hyper_parallel.data.distributed.transport.dist.is_initialized", return_value=True),
                 patch("hyper_parallel.data.distributed.transport.dist.get_world_size", return_value=2),
@@ -316,9 +321,9 @@ class TestDataPlaneTransport(unittest.TestCase):
             collective_groups.append(kwargs["group"])
             output.copy_(input_tensor)
 
-        with patch(
-                "hyper_parallel.data.distributed.transport.dist.all_to_all_single",
-                side_effect=fake_all_to_all,
+        with (
+            patch("hyper_parallel.data.distributed.transport.dist.get_backend", return_value="gloo"),
+            patch("hyper_parallel.data.distributed.transport.dist.all_to_all_single", side_effect=fake_all_to_all),
         ):
             received = transport.exchange_prepared(prepared)
 
@@ -343,7 +348,10 @@ class TestDataPlaneTransport(unittest.TestCase):
             work.wait.side_effect = lambda: output.copy_(source)
             return work
 
-        with patch("hyper_parallel.data.distributed.transport.dist.all_to_all_single", side_effect=exchange):
+        with (
+            patch("hyper_parallel.data.distributed.transport.dist.get_backend", return_value="gloo"),
+            patch("hyper_parallel.data.distributed.transport.dist.all_to_all_single", side_effect=exchange),
+        ):
             pending = transport.begin_exchange_prepared(prepared)
             work.wait.assert_not_called()
             self.assertIs(pending.prepared, prepared)

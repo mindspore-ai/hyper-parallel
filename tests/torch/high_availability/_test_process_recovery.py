@@ -55,7 +55,7 @@ from hyper_parallel.core.fully_shard.utils import MixedPrecisionPolicy
 from hyper_parallel.components.optim.mixed_precision_optimizer import Float16OptimizerWithFloat16Params
 from hyper_parallel.core.utils import clip_grad_norm_
 from hyper_parallel.core.utils.communication import differentiable_all_to_all_single
-from hyper_parallel.data.indexed.indexed_data_config import resolve_data_paths
+from hyper_parallel.data.offline.build_dataset import resolve_data_paths
 from hyper_parallel.data.parallel.dataloader_parallel import DataLoaderParallelContext, build_dataset_for_dataloader
 from tests.common.port_utils import allocate_port
 

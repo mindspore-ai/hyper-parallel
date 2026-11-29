@@ -385,7 +385,7 @@ class TestSequenceRepacking(unittest.TestCase):
             loaders, _ = build_dataloader(
                 target, datasets=(dataset, None, None), collate_fn=tuple, mesh_context=context,
                 training_config=SimpleNamespace(micro_batch_size=1, global_batch_size=1, seed=7),
-                data_config={"seq_length": 12},
+                data_config={"max_seq_len": 12},
             )
             batch_context = SimpleNamespace(**{**vars(context), "device_mesh": None})
             batch_adapter = TextParallelBatch(
@@ -431,7 +431,7 @@ class TestSequenceRepacking(unittest.TestCase):
                     target, datasets=([_record([4, 8])], None, None), collate_fn=tuple,
                     mesh_context=context,
                     training_config=SimpleNamespace(micro_batch_size=1, global_batch_size=1, seed=7),
-                    data_config={"seq_length": 12}, cost_model=supplied,
+                    data_config={"max_seq_len": 12}, cost_model=supplied,
                 )
                 with loaders[0] as loader:
                     with self.assertLogs("hyper_parallel.data.distributed.balance_logging", level="INFO") as logs:

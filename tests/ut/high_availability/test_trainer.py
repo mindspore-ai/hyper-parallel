@@ -149,11 +149,11 @@ class TestTrainerReentry(unittest.TestCase):
     def test_dynamic_source_generator_resumes_after_iterator_rebuild(self) -> None:
         """Feature: Dynamic batching retains its inner loader's committed RNG.
 
-        Description: Reconstruct a real TokenBatchLoader after restoring its Trainer state.
+        Description: Reconstruct a real TokenBatchLoader after committing its first batch.
         Expectation: Epoch finalization removes the extra inner iterator seed draw.
         """
         loader = TokenBatchLoader(
-            [{"input_ids": torch.tensor([1, 2])}],
+            [{"input_ids": torch.tensor([1, 2])}, {"input_ids": torch.tensor([3, 4])}],
             collate_fn=list,
             batch_size=1,
             dp_world_size=1,
@@ -163,7 +163,7 @@ class TestTrainerReentry(unittest.TestCase):
         base = SimpleNamespace(train_dataloader=loader, lr_scheduler=None, state=TrainerState())
         state = _build_train_state(base, None)
         base.recovery = SimpleNamespace(train_state=state)
-        iter(loader)
+        next(iter(loader))
         saved = state.capture()
         expected = loader.source_dataloader.generator.get_state()
         self.assertNotIn("_hp_generator_state", loader.source_dataloader.state_dict())
@@ -174,8 +174,9 @@ class TestTrainerReentry(unittest.TestCase):
             """Construct the actual inner source iterator through the native wrapper."""
             return iter(active.train_dataloader)
 
-        _initialize(base)
+        restored = _initialize(base)
         torch.testing.assert_close(loader.source_dataloader.generator.get_state(), expected, rtol=0, atol=0)
+        torch.testing.assert_close(next(restored)[0]["input_ids"], torch.tensor([3, 4]))
 
     def test_enabled_profiling_providers_use_existing_snapshot_transport(self) -> None:
         """Feature: Profiling progress is protected only for enabled features.

@@ -20,9 +20,9 @@ Spawns torchrun workers:
 """
 from pathlib import Path
 
+from tests.common.distributed_launcher import torchrun_case
 from tests.common.mark_utils import arg_mark
 from tests.common.parallel_case import parallel_run, TorchCase
-from tests.torch.utils import torchrun_case
 
 _WORKER = str(Path(__file__).resolve().parent / "_test_pp_optim_state_dict.py")
 

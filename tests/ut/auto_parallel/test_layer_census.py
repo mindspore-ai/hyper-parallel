@@ -129,7 +129,7 @@ def _train_yaml(folder: str, target: str = _CAUSAL_LM, mode: str = "off", pp: in
         "accelerator": {"tp_size": 1, "pp_size": pp, "ep_size": 1, "cp_size": 1},
         "fsdp_config": {"dp_shard_size": 2 // pp},
         "activation_checkpoint": {"mode": mode},
-        "dataset": {"data_transform": {"max_seq_len": 4096}},
+        "dataset": {"data_config": {"max_seq_len": 4096}},
         "context": dict(context, device_num=2),
     }
     if plan_overrides:

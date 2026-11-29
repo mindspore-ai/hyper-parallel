@@ -38,6 +38,7 @@ from hyper_parallel.data.parallel import (
     DataLoaderParallelContext,
     build_dataset_for_dataloader,
 )
+from hyper_parallel.high_availability.group_registry import is_recovery_enabled
 
 DataPath: TypeAlias = str | Sequence[str]
 DatasetSplits: TypeAlias = tuple[Any | None, Any | None, Any | None]
@@ -164,7 +165,8 @@ def resolve_data_paths(
         world_size = int(dist.get_world_size())
     except (RuntimeError, ValueError):
         rank, world_size = 0, 1
-    use_distributed_walk = distributed_walk and world_size > 1
+    # Original and replacement workers need the same source order even when peers are parked.
+    use_distributed_walk = distributed_walk and world_size > 1 and not is_recovery_enabled()
 
     # 3. Accept a direct prefix, or recursively discover prefixes in a directory.
     file_paths: list[str] = []

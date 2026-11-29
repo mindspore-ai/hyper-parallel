@@ -651,7 +651,7 @@ class TestCensusInASearch(unittest.TestCase):
         train = {
             "model": {"pretrained_model_name_or_path": "local/qwen3_5_moe", "torch_dtype": "bfloat16"},
             "training": {"global_batch_size": 4, "micro_batch_size": 1},
-            "dataset": {"data_transform": {"max_seq_len": 64}},
+            "dataset": {"data_config": {"max_seq_len": 64}},
             "context": {"census": True},
         }
         layers = {
@@ -703,7 +703,7 @@ class TestCensusInASearch(unittest.TestCase):
         train = {
             "model": {"pretrained_model_name_or_path": "local/mixtral", "torch_dtype": "bfloat16"},
             "training": {"global_batch_size": 4, "micro_batch_size": 1},
-            "dataset": {"data_transform": {"max_seq_len": 64}},
+            "dataset": {"data_config": {"max_seq_len": 64}},
             "context": {"census_spec": True},
         }
         with tempfile.TemporaryDirectory() as folder:

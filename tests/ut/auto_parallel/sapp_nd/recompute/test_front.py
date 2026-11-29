@@ -395,7 +395,7 @@ _HYBRID_TRAINING = {
     "training": {"global_batch_size": 16, "micro_batch_size": 1, "max_grad_norm": 1.0},
     "accelerator": {"tp_size": 2, "pp_size": 2},
     "activation_checkpoint": {"mode": "full"},
-    "dataset": {"data_transform": {"max_seq_len": 4096}},
+    "dataset": {"data_config": {"max_seq_len": 4096}},
 }
 
 

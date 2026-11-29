@@ -79,11 +79,11 @@ class TestOnlineMappingOrder(unittest.TestCase):
                         self.assertEqual([r["id"] for r in records if r["source"] == "b"],
                                          list(range(8)) + list(range(4)))
 
-    def test_single_keeps_target_sizing_and_cyclic_keeps_explicit_source(self):
+    def test_single_and_cyclic_preserve_raw_source_with_sample_targets(self):
         """Feature: Sampler-specific source policy.
 
         Description: Build ordinary and explicitly configured sources in both modes.
-        Expectation: Single honors target size; cyclic preserves the complete source and empty splits.
+        Expectation: Both preserve the complete raw source despite a smaller packed-sample budget.
         """
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "samples.jsonl"
@@ -96,7 +96,8 @@ class TestOnlineMappingOrder(unittest.TestCase):
                 self.assertEqual([source[i]["id"] for i in range(len(source))], list(range(8)))
                 single = build_online_mapping_source(**kwargs, sampler_type="single",
                                                      train_valid_test_num_samples=(2, 0, 0))
-                self.assertEqual(len(single), 2)
+                ids = sorted(single[i]["id"] for i in range(len(single)))
+                self.assertEqual(ids, list(range(8)), f"single source IDs {ids}, expected {list(range(8))}")
             splits = build_online_mapping_source(data_path={"train": str(path)}, data_config={},
                                                   sampler_type="cyclic")
             self.assertEqual(len(splits[0]), 8)

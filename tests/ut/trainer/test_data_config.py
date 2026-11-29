@@ -99,7 +99,7 @@ class TestDataLoaderBalanceConfig(unittest.TestCase):
                 loaders, samplers = build_dataloader(
                     config, datasets=(records, None, None), collate_fn=default_collate, mesh_context=context,
                     training_config=SimpleNamespace(micro_batch_size=1, global_batch_size=2, seed=7),
-                    data_config={"seq_length": 4}, cost_model=lambda item: WorkloadCost(llm=item.pack_tokens),
+                    data_config={"max_seq_len": 4}, cost_model=lambda item: WorkloadCost(llm=item.pack_tokens),
                 )
                 loader = loaders[0]
                 try:
