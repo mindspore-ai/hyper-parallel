@@ -37,11 +37,15 @@ from hyper_parallel.core.fully_shard.utils import FSDPMeshInfo
 from hyper_parallel.distributed._builder.fsdp_adapter import FSDP2Manager
 from hyper_parallel.distributed.compile import _resolve_compile_config
 from hyper_parallel.distributed.mesh import MeshContext
-from hyper_parallel.models._transformers.model_builder import instantiate_infrastructure
+from hyper_parallel.models._transformers.model_builder import (
+    apply_model_infrastructure,
+    instantiate_infrastructure,
+)
 from hyper_parallel.models.build_options import CompileConfig
 from hyper_parallel.trainer.base import BaseTrainer
 from hyper_parallel.trainer.config import (
     AcceleratorConfig,
+    ActivationCheckpointConfig,
     OptimizerConfig,
     Target,
     TrainerConfig,
@@ -428,6 +432,53 @@ class TestGraphModeIntegration(unittest.TestCase):
         )
 
         self.assertTrue(config.compile.selects_graph_compiler())
+
+    def test_full_recompute_allows_joint_graph_and_rejects_decoder_compile(self) -> None:
+        """Pass full recomputation to GraphCompiler and keep the decoder compile guard."""
+        model_target = Target(
+            _target_=_build_model,
+            target_path="tests.ut.compile.test_graphtrainer_config._build_model",
+            width=16,
+        )
+        optimizer = OptimizerConfig(target=Target(
+            _target_=_build_optimizer,
+            target_path="tests.ut.compile.test_graphtrainer_config._build_optimizer",
+        ))
+        checkpoint = ActivationCheckpointConfig(mode="full")
+
+        config = TrainerConfig(
+            model=model_target,
+            optimizer=optimizer,
+            activation_checkpoint=checkpoint,
+            compile=CompileConfig(enabled=True, use_joint_graph=True),
+        )
+
+        self.assertEqual(build_pass_config_from_trainer_config(config).ac_mode, "full")
+        with self.assertRaisesRegex(ValueError, "activation_checkpoint.mode=full"):
+            TrainerConfig(
+                model=model_target,
+                optimizer=optimizer,
+                activation_checkpoint=checkpoint,
+                compile=CompileConfig(enabled=True, use_joint_graph=False),
+            )
+
+    def test_full_recompute_wraps_model_only_in_eager_mode(self) -> None:
+        """Apply eager checkpoint wrappers when the joint graph does not own recomputation."""
+        model = torch.nn.Linear(2, 2, device="cpu")
+        checkpoint = ActivationCheckpointConfig(mode="full")
+        with patch(
+            "hyper_parallel.models._transformers.model_builder._apply_activation_features",
+            return_value=model,
+        ) as apply_checkpoint:
+            apply_model_infrastructure(
+                model,
+                compile_config=CompileConfig(enabled=True, use_joint_graph=True),
+                activation_checkpoint=checkpoint,
+            )
+            apply_checkpoint.assert_not_called()
+
+            apply_model_infrastructure(model, activation_checkpoint=checkpoint)
+            apply_checkpoint.assert_called_once_with(model, checkpoint, False)
 
     def test_build_pass_config_projects_parallel_topology(self):
         """Trainer topology and inferred FSDP intent are copied to PassConfig."""
