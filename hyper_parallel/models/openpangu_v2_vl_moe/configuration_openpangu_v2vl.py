@@ -291,6 +291,8 @@ class OpenPanguV2VLTextConfig(PretrainedConfig):
     MHC parameters:
         use_mhc (`bool`, *optional*, defaults to `True`):
             Whether to use Manifold-constrained Hyper Connection.
+        mhc_backend (`str`, *optional*, defaults to `"cann"`):
+            Backend for public MHC pre/post computation: `"cann"` or legacy `"omni"`.
         mhc_num_stream (`int`, *optional*, defaults to 4):
             Number of MHC streams.
         mhc_use_gamma (`bool`, *optional*, defaults to `True`):
@@ -489,6 +491,7 @@ class OpenPanguV2VLTextConfig(PretrainedConfig):
         moe_use_sigmoid_gating: bool = True,
         # MHC parameters
         use_mhc: bool = True,
+        mhc_backend: str = "cann",
         mhc_num_stream: int = 4,
         mhc_use_gamma: bool = True,
         mhc_recur_norm: int = 20,
@@ -597,6 +600,9 @@ class OpenPanguV2VLTextConfig(PretrainedConfig):
 
         # MHC parameters
         self.use_mhc = use_mhc
+        if mhc_backend not in ("cann", "omni"):
+            raise ValueError("mhc_backend must be 'cann' or 'omni'")
+        self.mhc_backend = mhc_backend
         self.mhc_num_stream = mhc_num_stream
         self.mhc_use_gamma = mhc_use_gamma
         self.mhc_recur_norm = mhc_recur_norm

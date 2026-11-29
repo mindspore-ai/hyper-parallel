@@ -1,4 +1,4 @@
-# Randomly initialized, single-NPU functional smoke with real accelerator kernels.
+# Randomly initialized, four-NPU EP2/CP2/TP2 smoke with real accelerator kernels.
 model:
   _target_: hyper_parallel.models.openpangu_v2_vl_moe.model_parallel_spec.build_openpangu_v2
   config:
@@ -22,6 +22,8 @@ model:
     first_k_dense_replace: 1
     num_nextn_predict_layers: 1
     use_mhc: true
+    # The local runtime provides the Omni MHC kernels; CANN requires cann_ops_transformer.
+    mhc_backend: omni
     mhc_num_stream: 4
     use_mome: false
     param_sink_number: 0
@@ -49,9 +51,9 @@ training:
   seed: 42
 
 accelerator:
-  tp_size: 1
-  cp_size: 1
-  ep_size: 1
+  tp_size: 2
+  cp_size: 2
+  ep_size: 2
   pp_size: 1
   sequence_parallel: false
   loss_parallel: false

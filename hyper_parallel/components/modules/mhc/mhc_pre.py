@@ -37,6 +37,7 @@ class MhcPreModule(nn.Module):
         """Build the high-performance MHC pre module from an existing module.
 
         Args:
+            config: Logical MHC settings, including optional backend ('cann' by default or 'omni').
             module: Source MHC pre module with the existing parameter layout.
             module_fqn: Fully qualified source-module name supplied by replacement.
             context: Replacement context supplied by Trainer.
@@ -49,6 +50,9 @@ class MhcPreModule(nn.Module):
         del module_fqn, context
         if (module is None) == (config is None):
             raise ValueError("provide exactly one of config or module")
+        self.backend = getattr(config if config is not None else module, "backend", "cann")
+        if self.backend not in ("cann", "omni"):
+            raise ValueError("MHC backend must be 'cann' or 'omni'")
         if config is not None:
             _validate_settings(config.num_stream, config.hidden_size, config.sinkhorn_iters,
                                config.hc_eps, config.norm_eps, config.use_gamma)
@@ -139,4 +143,5 @@ class MhcPreModule(nn.Module):
             self.norm_eps,
             self.hc_eps,
             gamma,
+            backend=self.backend,
         )

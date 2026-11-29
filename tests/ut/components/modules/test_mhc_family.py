@@ -16,6 +16,7 @@
 import unittest
 from copy import deepcopy
 from types import SimpleNamespace
+from unittest.mock import patch, sentinel
 
 import torch
 
@@ -33,6 +34,27 @@ from hyper_parallel.distributed._builder.family_layout import collect_owned_layo
 
 class TestMHCFamily(unittest.TestCase):
     """Verify the three distinct component contracts."""
+
+    def test_pre_post_forward_selected_backend(self) -> None:
+        """Model settings select the functional backend for both direct and source family builds."""
+        settings = {"num_stream": 4, "hidden_size": 16, "sinkhorn_iters": 20,
+                    "hc_eps": 1e-6, "norm_eps": 1e-6, "use_gamma": True}
+        for backend in ("cann", "omni"):
+            for factory, function, args in (
+                (MHCPre, "hyper_parallel.components.modules.mhc.mhc_pre.mhc_pre", (sentinel.x,)),
+                (MHCPost, "hyper_parallel.components.modules.mhc.mhc_post.mhc_post",
+                 (sentinel.x, sentinel.residual, sentinel.h_post, sentinel.h_res)),
+            ):
+                with self.subTest(backend=backend, factory=factory.__name__):
+                    member = factory(config=SimpleNamespace(**settings, backend=backend))
+                    for current in (member, factory(module=member)):
+                        with patch(function, return_value=sentinel.result) as compute:
+                            self.assertIs(current(*args), sentinel.result)
+                        self.assertEqual(compute.call_args.kwargs["backend"], backend)
+        for factory in (MHCPre, MHCPost):
+            self.assertEqual(factory(config=SimpleNamespace(**settings)).backend, "cann")
+            with self.assertRaisesRegex(ValueError, "backend"):
+                factory(config=SimpleNamespace(**settings, backend="invalid"))
 
     def test_model_owned_config(self):
         """Independent model configs retain direct and source construction validation."""

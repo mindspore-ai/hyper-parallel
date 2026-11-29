@@ -192,6 +192,7 @@ class OpenPanguV2TextDecoderLayer(GradientCheckpointingLayer):
         # --- MHC modules ---
         if config.use_mhc and not self.is_mtp:
             mhc_config = copy(config)
+            mhc_config.backend = config.mhc_backend
             mhc_config.num_stream = config.mhc_num_stream
             mhc_config.sinkhorn_iters = config.mhc_recur_norm
             mhc_config.norm_eps = getattr(config, "norm_eps", config.hc_eps)

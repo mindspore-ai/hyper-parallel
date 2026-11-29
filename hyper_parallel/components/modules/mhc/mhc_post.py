@@ -36,6 +36,7 @@ class MhcPostModule(nn.Module):
         """Build the high-performance MHC post module from an existing module.
 
         Args:
+            config: Logical MHC settings, including optional backend ('cann' by default or 'omni').
             module: Source MHC post module.
             module_fqn: Fully qualified source-module name supplied by replacement.
             context: Replacement context supplied by Trainer.
@@ -44,6 +45,9 @@ class MhcPostModule(nn.Module):
         del module_fqn, context
         if (module is None) == (config is None):
             raise ValueError("provide exactly one of config or module")
+        self.backend = getattr(config if config is not None else module, "backend", "cann")
+        if self.backend not in ("cann", "omni"):
+            raise ValueError("MHC backend must be 'cann' or 'omni'")
         if config is not None:
             _validate_settings(config.num_stream)
             self.config = config
@@ -67,4 +71,5 @@ class MhcPostModule(nn.Module):
             h_post,
             h_res,
             self.num_stream,
+            backend=self.backend,
         )

@@ -19,6 +19,7 @@ set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PROJECT_ROOT=$(cd "${SCRIPT_DIR}/../../../../.." && pwd)
 PYTHON_BIN=${PYTHON_BIN:-python}
+NPROC_PER_NODE=${NPROC_PER_NODE:-4}
 OUTPUT_DIR=${OUTPUT_DIR:-"${PROJECT_ROOT}/output/training_demo/openpangu_v2/run-$(date +%Y%m%d-%H%M%S)"}
 
 cd "${PROJECT_ROOT}"
@@ -58,6 +59,6 @@ PY
 
 mkdir -p "${OUTPUT_DIR}"
 export HYPER_PARALLEL_MODEL_INTEGRATION_OUTPUT_DIR="${OUTPUT_DIR}/model_integration"
-"${PYTHON_BIN}" -m torch.distributed.run --standalone --nproc_per_node=1 \
-    --module examples.training_demo.train_text "${SCRIPT_DIR}/train_llm.yaml" "$@" \
+"${PYTHON_BIN}" -m torch.distributed.run --standalone --nproc_per_node="${NPROC_PER_NODE}" \
+    --module scripts.train_lm "${SCRIPT_DIR}/train_llm.yaml" "$@" \
     2>&1 | tee "${OUTPUT_DIR}/train.log"
