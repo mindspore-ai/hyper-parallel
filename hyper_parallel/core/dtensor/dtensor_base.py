@@ -19,6 +19,14 @@ import torch
 from torch import Tensor
 
 
+def _make_local_subclass(cls, local_tensor):
+    """Use a scalar metadata carrier when structured local storage has no TensorImpl storage."""
+    carrier = local_tensor
+    if getattr(local_tensor, "_hp_fsdp_extension", False) is True:
+        carrier = torch.empty((), dtype=local_tensor.dtype, device=local_tensor.device).expand(local_tensor.shape)
+    return Tensor._make_subclass(cls, carrier, local_tensor.requires_grad)
+
+
 class DTensorBase(Tensor):
     """Base class of :class:`DTensor`: a ``torch.Tensor`` subclass that owns a local shard.
 
@@ -40,7 +48,7 @@ class DTensorBase(Tensor):
         """
         if isinstance(local_tensor, DTensorBase):
             # Copy from existing DTensorBase — use alias_placements to preserve multi-axis ordering
-            t = Tensor._make_subclass(cls, local_tensor._local_tensor, local_tensor._local_tensor.requires_grad)
+            t = _make_local_subclass(cls, local_tensor._local_tensor)
             copy_placements = local_tensor.layout.alias_placements if local_tensor.layout else local_tensor.placements
             t.__init_data__(
                 local_tensor._local_tensor,
@@ -56,7 +64,7 @@ class DTensorBase(Tensor):
             raise ValueError("placements is None, must provide placements")
 
         # Create Tensor subclass instance, sharing local_tensor's underlying storage
-        t = Tensor._make_subclass(cls, local_tensor, local_tensor.requires_grad)
+        t = _make_local_subclass(cls, local_tensor)
         t.__init_data__(local_tensor, device_mesh, placements, layout, shape)
         return t
 

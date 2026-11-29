@@ -151,3 +151,35 @@ class MXFP8Quantizer(Quantizer):
             col_scale=col_scale,
             device=tensor.device,
         )
+
+    def quantize_weight(
+        self, tensor: torch.Tensor, *, rowwise: bool = True, colwise: bool = True,
+    ) -> MXFP8Tensor:
+        """Reuse an optimizer-maintained weight or quantize an ordinary weight.
+
+        Args:
+            tensor: Logical floating-point or persistent MXFP8 weight.
+            rowwise: Require row-wise data and scales.
+            colwise: Require column-wise data and scales.
+        """
+        if isinstance(tensor, MXFP8Tensor):
+            if tensor.quantizer.quant_dtype != self.quant_dtype:
+                raise ValueError("Persistent MXFP8 weight format differs from the compute quantizer")
+            return tensor.directional_view(rowwise=rowwise, colwise=colwise)
+        return self.quantize(tensor, rowwise=rowwise, colwise=colwise)
+
+    @torch.no_grad()
+    def quantize_and_update(self, destination: MXFP8Tensor, source: torch.Tensor) -> None:
+        """Refresh persistent physical buffers from the exact floating update shard.
+
+        Args:
+            destination: Existing MXFP8 model shard.
+            source: Optimizer-updated FP32/BF16 shard, without communication padding.
+        """
+        if tuple(source.shape) != tuple(destination.shape):
+            raise ValueError("MXFP8 update and model shard shapes must match")
+        if source.numel() == 0:
+            return
+        result = self.quantize(source.to(dtype=torch.bfloat16), rowwise=True, colwise=True)
+        for name in ("row_data", "row_scale", "col_data", "col_scale"):
+            getattr(destination, name).copy_(getattr(result, name))

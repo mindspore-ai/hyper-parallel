@@ -60,7 +60,7 @@ class _MXFP8Projection(torch.autograd.Function):
             return inputs.new_empty((0, weight.shape[-1]))
         xq = quantizer.quantize(inputs, group_list=counts if needs_weight else None, group_list_type=1,
                                 rowwise=True, colwise=needs_weight)
-        wq = quantizer.quantize(weight.contiguous(), rowwise=True, colwise=True)
+        wq = quantizer.quantize_weight(weight.contiguous(), rowwise=True, colwise=True)
         output = _gmm(xq, wq, counts, inputs.dtype)
         save_quantized_operands(ctx, xq if needs_weight else None, wq if needs_input else None, counts)
         return output

@@ -286,6 +286,7 @@ class FSDP2Config:
     forward_prefetch_depth: int = 1
     comm_fusion: bool = False
     comm_fusion_zero_copy: Optional[bool] = None
+    mxfp8_param_gather: bool = False
     # Exact runtime class names; empty preserves automatic decoder discovery.
     wrapper_class: list[str] = field(default_factory=list)
 
@@ -305,6 +306,10 @@ class FSDP2Config:
             raise ValueError("forward_prefetch_depth must be greater than or equal to 0")
         if not isinstance(self.reshard_after_forward, bool):
             raise TypeError("reshard_after_forward must be a bool")
+        if not isinstance(self.mxfp8_param_gather, bool):
+            raise TypeError("mxfp8_param_gather must be a bool")
+        if self.mxfp8_param_gather and (self.comm_fusion or self.enable_offload):
+            raise ValueError("mxfp8_param_gather requires comm_fusion=false and enable_offload=false")
 
 
 

@@ -15,6 +15,7 @@
 """Test HSDPParamV2 implementation"""
 # pylint: disable=W0611
 import os
+from unittest.mock import patch
 import torch.distributed as dist
 import torch
 from tests.torch.utils import _DEVICE_TYPE, init_backend
@@ -33,6 +34,41 @@ from hyper_parallel.core.fully_shard.hsdp_param import (
 )
 from hyper_parallel.core.dtensor.placement_types import Shard, StridedShard, Replicate
 from hyper_parallel import DTensor, init_device_mesh
+from hyper_parallel.core.dtensor.device_mesh import clear_device_mesh_cache
+from tests.torch.fully_shard._test_mxfp8_parameters import _build as _build_mxfp8_model
+from tests.torch.utils import init_dist_gloo
+
+
+def test_mxfp8_parameter_storage_contract() -> None:
+    """
+    Feature: Structured MXFP8 FSDP parameter communication.
+    Description: Exercise installation, reset, all physical inputs and real unshard on two Gloo ranks.
+    Expectation: Reset preserves the local representation and all four gathered buffers match full geometry.
+    """
+    init_dist_gloo()
+    try:
+        mesh = init_device_mesh("cpu", (dist.get_world_size(),), mesh_dim_names=("fsdp",))
+        with patch("hyper_parallel.core.optimizer.optimizer.get_current_device", return_value=torch.device("cpu")):
+            model, _ = _build_mxfp8_model(mesh, torch.bfloat16, True)
+        owner = model.hsdp_scheduler.hsdp_state.hsdp_params[0]
+        assert owner.uses_fsdp_extension, "Expected the model shard to declare structured communication"
+        local = model.weight.to_local()
+        owner.set_local_tensor_extension(local)
+        owner.reset_sharded_param()
+        assert model.weight.to_local() is local, "Reset must retain the installed structured shard"
+        inputs = owner.all_gather_inputs
+        assert len(inputs) == 4, f"Expected four physical payloads, got {len(inputs)}"
+        assert inputs[1].dtype == torch.uint8, f"Expected scale bytes, got {inputs[1].dtype}"
+        owner.unshard(async_op=True)
+        owner.wait_for_unshard()
+        full = owner.unsharded_param
+        assert tuple(full.row_data.shape) == (128, 64), f"Unexpected data geometry: {full.row_data.shape}"
+        assert tuple(full.col_scale.shape) == (2, 64, 2), f"Unexpected scale geometry: {full.col_scale.shape}"
+        owner.to_sharded()
+        assert local.row_data.numel() == 64 * 64, "Reshard must preserve the valid persistent local data"
+    finally:
+        clear_device_mesh_cache()
+        dist.destroy_process_group()
 
 
 def _current_device():
