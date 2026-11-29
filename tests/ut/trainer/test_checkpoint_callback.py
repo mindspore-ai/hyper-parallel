@@ -31,6 +31,7 @@ import torch
 from hyper_parallel.components.checkpoint.config import CheckpointingConfig
 from hyper_parallel.components.checkpoint.dcp_checkpointer import DistributedCheckpointer
 from hyper_parallel.trainer.callbacks.environ_meter_callback import EnvironMeterCallback
+from hyper_parallel.trainer.runtime.timers import Timers
 from hyper_parallel.components.optim.mixed_precision_optimizer import Float16OptimizerWithFloat16Params
 from hyper_parallel.core.optimizer.adamw import AdamW
 from hyper_parallel.core.distributed_checkpoint.async_persist import build_staged_state_dict
@@ -980,7 +981,7 @@ class TestLoadCheckpointExternal(unittest.TestCase):
         Expectation: External validation, dense load and payload application use the same step.
         """
         external = _FakeExternalState({"host": object()}, frozenset({"w"}))
-        callback = self._callback_with_skeleton(external, frozenset({"w"}))
+        callback = self._callback_with_skeleton(frozenset({"w"}))
         with tempfile.TemporaryDirectory() as root:
             step_dir = os.path.join(root, "global_step_5")
             os.mkdir(step_dir)
@@ -999,8 +1000,7 @@ class TestLoadCheckpointExternal(unittest.TestCase):
             self.assertEqual(load.call_args.args[0], step_dir)
             self.assertEqual(callback._apply_restored_payload.call_args.args[4], step_dir)
 
-    def _callback_with_skeleton(self, external: _FakeExternalState,
-                                optimizer_keys: frozenset) -> Any:
+    def _callback_with_skeleton(self, optimizer_keys: frozenset) -> Any:
         """Build a callback whose restore skeleton carries the given keys."""
         callback = _bare_callback(_external_trainer(CheckpointingConfig()))
         callback._resolve_restore_path = lambda: "ckpt_dir"
@@ -1024,7 +1024,7 @@ class TestLoadCheckpointExternal(unittest.TestCase):
     def test_matching_dense_manifest_passes(self) -> None:
         """A load plan whose keys survive the skeleton proceeds to apply."""
         external = _FakeExternalState({"host": object()}, frozenset({"w"}))
-        callback = self._callback_with_skeleton(external, frozenset({"w"}))
+        callback = self._callback_with_skeleton(frozenset({"w"}))
         with patch(f"{_CALLBACK_MODULE}.get_model_external_state", return_value=external), \
                 patch(f"{_CALLBACK_MODULE}.logger"):
             callback._load_checkpoint()
@@ -1034,7 +1034,7 @@ class TestLoadCheckpointExternal(unittest.TestCase):
     def test_lost_dense_optimizer_keys_are_rejected(self) -> None:
         """Persisted keys missing from the loaded skeleton raise."""
         external = _FakeExternalState({"host": object()}, frozenset({"w", "lost"}))
-        callback = self._callback_with_skeleton(external, frozenset({"w"}))
+        callback = self._callback_with_skeleton(frozenset({"w"}))
         with patch(f"{_CALLBACK_MODULE}.get_model_external_state", return_value=external), \
                 patch(f"{_CALLBACK_MODULE}.logger"):
             with self.assertRaisesRegex(RuntimeError, "lost persisted keys"):
@@ -1053,7 +1053,7 @@ class TestLoadCheckpointExternal(unittest.TestCase):
             with self.subTest(missing=missing):
                 keys = frozenset({"state.weight.momentum_buffer"})
                 external = _FakeExternalState({"host": object()}, keys)
-                callback = self._callback_with_skeleton(external, keys)
+                callback = self._callback_with_skeleton(keys)
                 model = torch.nn.Linear(4, 4, bias=False)
                 leaf = Muon(list(model.parameters()), lr=0.01)
                 callback.trainer.optimizer = ChainedOptimizer(model, {"muon": leaf}, flatten=True)
@@ -1137,6 +1137,19 @@ class TestHuggingFaceCheckpointCallback(unittest.TestCase):
                 callback._save_checkpoint(TrainerState(global_step=8))
             self.assertEqual(callback._last_saved_step, -1)
 
+    @patch("hyper_parallel.trainer.callbacks.checkpoint_callback.build_checkpointer")
+    def test_async_save_timing_does_not_add_a_wait(self, build_checkpointer: MagicMock) -> None:
+        """Async DCP logs one host interval without waiting for persistence just to time it."""
+        config = CheckpointingConfig(is_async=True, save_optimizer=False, save_train_state=False)
+        callback = CheckpointerCallback(self._build_trainer(config))
+        with patch(f"{_CALLBACK_MODULE}.get_timers", return_value=Timers(enabled=True)), \
+                self.assertLogs("hyper_parallel.trainer.runtime.timers") as logs:
+            callback._save_checkpoint(TrainerState(global_step=1))  # pylint: disable=protected-access
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("phase=checkpoint_save", logs.output[0])
+        build_checkpointer.return_value.maybe_wait_for_async_save.assert_not_called()
+        self.assertTrue(build_checkpointer.return_value.save.call_args.kwargs["save_async"])
+
     @patch("hyper_parallel.trainer.callbacks.checkpoint_callback.CheckpointManager")
     @patch("hyper_parallel.trainer.callbacks.checkpoint_callback.build_checkpointer")
     def test_step_save_writes_dcp_and_hf_weights(
@@ -1159,8 +1172,12 @@ class TestHuggingFaceCheckpointCallback(unittest.TestCase):
             trainer = self._build_trainer(config)
             callback = CheckpointerCallback(trainer)
             state = TrainerState(global_step=1)
-            callback.on_step_end(state)
-            callback.on_train_end(state)
+            with patch(f"{_CALLBACK_MODULE}.get_timers", return_value=Timers(enabled=True)), \
+                    self.assertLogs("hyper_parallel.trainer.runtime.timers") as logs:
+                callback.on_step_end(state)
+                callback.on_train_end(state)
+            self.assertEqual(len(logs.output), 1)
+            self.assertIn("phase=checkpoint_save", logs.output[0])
 
             step_dir = os.path.join(checkpoint_dir, "global_step_1")
             dcp.save.assert_called_once()
@@ -1189,7 +1206,11 @@ class TestHuggingFaceCheckpointCallback(unittest.TestCase):
             )
             trainer = self._build_trainer(config)
             callback = CheckpointerCallback(trainer)
-            callback.on_train_end(TrainerState(global_step=7))
+            with patch(f"{_CALLBACK_MODULE}.get_timers", return_value=Timers(enabled=True)), \
+                    self.assertLogs("hyper_parallel.trainer.runtime.timers") as logs:
+                callback.on_train_end(TrainerState(global_step=7))
+            self.assertEqual(len(logs.output), 1)
+            self.assertIn("phase=checkpoint_save", logs.output[0])
 
             dcp.save.assert_not_called()
             checkpoint_manager.return_value.save_pretrained.assert_called_once_with(

@@ -27,6 +27,7 @@ from hyper_parallel.components.checkpoint.config import CheckpointingConfig
 from hyper_parallel.high_availability.config import HighAvailabilityConfig
 from hyper_parallel.components.ops.catalog import builtin_registry
 
+from hyper_parallel.trainer.config.monitor import MonitorConfig
 from hyper_parallel.trainer.config.data import DataLoaderConfig, DatasetConfig
 from hyper_parallel.auto_parallel.hyper_offload.api.config import HyperOffloadConfig
 from hyper_parallel.trainer.config.optimization import (
@@ -46,7 +47,6 @@ from hyper_parallel.trainer.config.training import (
     ModelIntegrationConfig,
     ProfilingConfig,
     TrainingConfig,
-    WandbConfig,
 )
 
 
@@ -83,9 +83,9 @@ class TrainerConfig:
     checkpoint: CheckpointingConfig = field(default_factory=CheckpointingConfig)
     high_availability: HighAvailabilityConfig = field(default_factory=HighAvailabilityConfig)
     debug: DebugConfig = field(default_factory=DebugConfig)
+    monitor: MonitorConfig = field(default_factory=MonitorConfig)
     model_integration: ModelIntegrationConfig = field(default_factory=ModelIntegrationConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
-    wandb: WandbConfig = field(default_factory=WandbConfig)
     profiler: ProfilingConfig = field(default_factory=ProfilingConfig)
     stress_detect: StressDetectConfig = field(default_factory=StressDetectConfig)
     dry_run: Optional[Any] = None

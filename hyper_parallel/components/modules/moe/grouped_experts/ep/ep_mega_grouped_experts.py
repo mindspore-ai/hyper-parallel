@@ -21,6 +21,7 @@ from typing import Any
 
 from torch import Tensor, nn
 
+from hyper_parallel.trainer.runtime.monitor.interface import report_statistics
 from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import (
     GroupedExpertsConfig, GroupedExpertsModule, match_grouped_experts_inputs,
 )
@@ -223,6 +224,7 @@ class EPMegaGroupedExperts(GroupedExpertsModule):
         self.validate_and_flatten_inputs(hidden_states, topk_ids, topk_weights)
         if topk_ids.shape[1] != self.config.top_k:
             raise ValueError("MegaKernel top-k width must match its configured native executor")
+        report_statistics("expert_routes", self, indices=topk_ids, attempted=topk_ids.numel())
         parameters = tuple(value.to_local() if isinstance(value, DTensor) else value
                            for value in (self.gate_up_proj, self.down_proj))
         return self._runtime(hidden_states, topk_ids, topk_weights, *parameters)

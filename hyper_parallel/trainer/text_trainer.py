@@ -22,6 +22,7 @@ from typing import Any, Dict, Iterator, Optional
 
 import torch
 
+from hyper_parallel.trainer.runtime.timers import get_timers
 from hyper_parallel.data.batching import calculate_num_micro_batches
 from hyper_parallel.data.text import build_chat_template
 from hyper_parallel.trainer.runtime.loss_aggregation import count_loss_token
@@ -54,6 +55,7 @@ class TextTrainer:
         self.base.config = config
 
         self.base._setup()
+        timers = get_timers()
         memory_profiler.reset(
             self.base.config.memory,
             global_rank=self.base.global_rank,
@@ -64,6 +66,7 @@ class TextTrainer:
         self.base._build_loss()
 
         # datasets
+        timers("data_build").start()
         self._build_model_assets()
         self._build_data_transform()
         self.base._build_dataset()
@@ -76,6 +79,7 @@ class TextTrainer:
         self._build_get_batch()
         self.base.attach_model_integration_data_pipeline()
         self.base._compute_train_iters()
+        timers("data_build").stop()
 
         self.base._build_optimizer()
         self.base.model_integration.attach_optimizer(self.base.optimizer)
@@ -90,7 +94,10 @@ class TextTrainer:
 
         if config.dataset is None:
             raise ValueError("dataset must define a build target")
-
+        template_logging = (
+            config.monitor.enabled
+            and config.monitor.datasets.log_first_rendered_template
+        )
         assets_config = config.dataset.model_assets
         tokenizer_target = assets_config.tokenizer
 
@@ -114,10 +121,10 @@ class TextTrainer:
                     assets_config.chat_template,
                     self.base.tokenizer,
                     chat_template_kwargs=assets_config.chat_template_kwargs,
-                    log_first_rendered_template=config.debug.log_first_rendered_template,
+                    log_first_rendered_template=template_logging,
                 )
             else:
-                if assets_config.chat_template_kwargs or config.debug.log_first_rendered_template:
+                if assets_config.chat_template_kwargs or template_logging:
                     raise ValueError(
                         "dataset.model_assets chat-template options require chat_template='tokenizer'"
                     )
@@ -186,6 +193,9 @@ class TextTrainer:
             data_config=getattr(config.dataset, "data_config", {}),
             pp_shared_data=bool(getattr(config.dataloader, "pp_shared_data", False)),
         )
+        monitor = getattr(self.base, "monitor", None)
+        if monitor is not None and monitor.enabled and hasattr(get_batch, "statistics_callback"):
+            get_batch.statistics_callback = monitor.record_component
         self.base.get_batch = get_batch
 
     @property
@@ -429,6 +439,8 @@ class TextTrainer:
                 logger.exception("Failed to save memory snapshot after training error.")
             finally:
                 self.base.abort_profilers()
+                if getattr(self.base, "monitor", None) is not None:
+                    self.base.monitor.close()
             raise
 
         if balanced_loader:

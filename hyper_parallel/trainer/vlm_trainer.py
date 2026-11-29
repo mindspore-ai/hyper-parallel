@@ -22,6 +22,7 @@ from typing import Any, Dict, Iterator, Optional
 
 import torch
 
+from hyper_parallel.trainer.runtime.timers import get_timers
 from hyper_parallel.data.batching import calculate_num_micro_batches
 from hyper_parallel.data.batching.get_batch import OmniParallelBatch
 from hyper_parallel.data.omni import OmniDataTransform
@@ -59,6 +60,7 @@ class VLMTrainer:
         self.base.config = config
 
         self.base._setup()
+        timers = get_timers()
         memory_profiler.reset(
             self.base.config.memory,
             global_rank=self.base.global_rank,
@@ -69,6 +71,7 @@ class VLMTrainer:
         self.base._build_loss()
 
         # datasets
+        timers("data_build").start()
         self._build_model_assets()
         self._build_data_transform()
         self.base._build_dataset()
@@ -81,6 +84,7 @@ class VLMTrainer:
         self._build_get_batch()
         self.base.attach_model_integration_data_pipeline()
         self.base._compute_train_iters()
+        timers("data_build").stop()
 
         self.base._build_optimizer()
         self.base.model_integration.attach_optimizer(self.base.optimizer)
@@ -189,7 +193,9 @@ class VLMTrainer:
                 raise ValueError("encoder parallel requires OmniParallelBatch")
 
             get_batch.batch_transport = EncoderParallelBatchTransport(runtime=encoder_runtime)
-
+        monitor = getattr(self.base, "monitor", None)
+        if monitor is not None and monitor.enabled and hasattr(get_batch, "statistics_callback"):
+            get_batch.statistics_callback = monitor.record_component
         self.base.get_batch = get_batch
 
     @property
@@ -432,6 +438,8 @@ class VLMTrainer:
                 logger.exception("Failed to save memory snapshot after training error.")
             finally:
                 self.base.abort_profilers()
+                if getattr(self.base, "monitor", None) is not None:
+                    self.base.monitor.close()
             raise
 
         if balanced_loader:

@@ -120,9 +120,6 @@ checkpoint:
   save_ckpt: false
   checkpoint_dir: ''
   restore_from: null
-debug:
-  check_nan_inf: false
-  check_dataset: null
 model_init_dtype: float32
 ops:
   pooled_indexer: cann
