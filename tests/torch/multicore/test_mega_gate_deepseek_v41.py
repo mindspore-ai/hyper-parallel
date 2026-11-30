@@ -50,6 +50,7 @@ def deepseek_v41_environment() -> None:
 
 @pytest.mark.usefixtures("deepseek_v41_environment")
 @pytest.mark.parametrize("case,num_proc", [
+    ("test_public_router_parity", 1),
     ("test_router_parity", 1),
     ("test_moe_parity", 1),
     ("test_fsdp_bf16_parity", 2),

@@ -62,11 +62,11 @@ register_module_family(ModuleFamily(
 def PipelinedMhc(  # pylint: disable=invalid-name
     *, config: Any = None, module: nn.Module | None = None,
     module_fqn: str = "", context: Mapping[str, Any] | None = None, mesh: Any = None,
-    shifted: bool = False, use_fused_ops: bool = False, token_tile: int = 32,
+    shifted: bool = False, megakernel: bool = False, token_tile: int = 32,
 ) -> nn.Module:
-    """Construct a tracked PipelinedMhc member without changing its execution contract."""
+    """Construct a shifted native MegaMhc with megakernel=True, or a local member."""
     return build_family(PipelinedMhc, config=config, module=module, module_fqn=module_fqn,
-                        context=context, mesh=mesh, shifted=shifted, use_fused_ops=use_fused_ops, token_tile=token_tile)
+                        context=context, mesh=mesh, shifted=shifted, megakernel=megakernel, token_tile=token_tile)
 
 
 register_module_family(ModuleFamily(
@@ -75,9 +75,9 @@ register_module_family(ModuleFamily(
               "shifted": "hyper_parallel.components.modules.mhc.pipelined_mhc.ShiftedPipelinedMhcModule",
               "shifted_npu": "hyper_parallel.components.modules.mhc.pipelined_mhc.NativeShiftedPipelinedMhcModule"},
     default_variant="local", selector_specs={"shifted": SelectorSpec(bool, False),
-                                             "use_fused_ops": SelectorSpec(bool, False)},
-    variant_rules=(VariantRule({"shifted": True, "use_fused_ops": False, "parallel": False}, "shifted"),
-                   VariantRule({"shifted": True, "use_fused_ops": True, "parallel": False}, "shifted_npu")),
+                                             "megakernel": SelectorSpec(bool, False)},
+    variant_rules=(VariantRule({"shifted": True, "megakernel": False, "parallel": False}, "shifted"),
+                   VariantRule({"shifted": True, "megakernel": True, "parallel": False}, "shifted_npu")),
     validate=_validate_pipelined, sharding=pipelined_mhc_sharding,
 ))
 

@@ -20,14 +20,19 @@ from copy import deepcopy
 from pathlib import Path
 
 import torch
+import torch.distributed as dist
 from torch import nn
 
+from hyper_parallel import init_device_mesh
 from hyper_parallel.components.modules import PipelinedMhc
+from hyper_parallel.core.dtensor.dtensor import DTensor
+from hyper_parallel.core.dtensor.placement_types import Shard
 from hyper_parallel.models.deepseek_v41.adapter.distributed.mega_mhc import (
     DeepseekV41HyperMegaMhc,
     _reference_shifted_boundary,
 )
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41PipelinedHyperConnection
+from tests.torch.utils import init_dist
 
 
 class _Coefficients(nn.Module):
@@ -44,7 +49,10 @@ class _Coefficients(nn.Module):
 
 def _metric(actual: torch.Tensor, expected: torch.Tensor) -> dict:
     """Apply the upstream BF16 semantic relative-L2/cosine acceptance thresholds."""
-    actual, expected = actual.detach().float().cpu().flatten(), expected.detach().float().cpu().flatten()
+    # Accumulate diagnostics on the host in FP64: FP32 dot/norm reductions of
+    # large vectors can disagree enough to report cosine below its L2 bound.
+    actual = actual.detach().float().cpu().flatten().double()
+    expected = expected.detach().float().cpu().flatten().double()
     if not bool(torch.isfinite(actual).all()) or not bool(torch.isfinite(expected).all()):
         raise AssertionError("Non-finite fused mHC value")
     difference = actual - expected
@@ -75,7 +83,7 @@ def _run_case(tokens: int, hidden: int, implementation: str) -> dict:
     torch.manual_seed(42 + tokens + hidden)
     reference = DeepseekV41PipelinedHyperConnection(_Coefficients(hidden))
     source = deepcopy(reference)
-    candidate = (PipelinedMhc(module=source, shifted=True, use_fused_ops=True)
+    candidate = (PipelinedMhc(module=source, shifted=True, megakernel=True)
                  if implementation == "family" else DeepseekV41HyperMegaMhc(module=source))
     candidate = candidate.to("npu")
     values = _inputs(tokens, hidden)
@@ -109,3 +117,44 @@ def test_fused_mhc_native_parity() -> None:
     output = os.environ.get("HP_FUSED_MHC_PARITY_REPORT")
     if output:
         Path(output).write_text(json.dumps({"passed": True, "cases": results}, indent=2), encoding="utf-8")
+
+
+def test_fused_mhc_cp_parity() -> None:
+    """Compare native CP shards, replicated parameter gradients and one update to the full oracle."""
+    rank, local_rank = init_dist()
+    torch.npu.set_device(local_rank)
+    world_size = dist.get_world_size()
+    torch.manual_seed(942)
+    reference = DeepseekV41PipelinedHyperConnection(_Coefficients(640))
+    member = PipelinedMhc(module=deepcopy(reference), context={"cp_size": world_size},
+                         shifted=True, megakernel=True).to("npu")
+    mesh = init_device_mesh("npu", (world_size,), mesh_dim_names=("cp",))
+    values = _inputs(128 * world_size, 640)
+    baseline = [value.clone().requires_grad_() for value in values]
+    interval = slice(128 * rank, 128 * (rank + 1))
+    local = [value[:, interval].clone().to("npu").requires_grad_() for value in values[:5]]
+    norm = values[5].clone().to("npu").requires_grad_()
+    inputs = [DTensor.from_local(value, mesh, (Shard(1),)) for value in local]
+    expected = _reference_shifted_boundary(reference, *baseline, 1e-6)
+    actual = member.advance(*inputs, norm)
+    for value, target in zip(actual, expected):
+        if not isinstance(value, DTensor) or tuple(value.shape) != tuple(target.shape):
+            raise AssertionError(f"Expected DTensor with global shape {target.shape}, "
+                                 f"got {type(value).__name__} with shape {value.shape}")
+        _metric(value.to_local(), target[:, interval])
+    upstream = [torch.randn_like(value) / value.numel() for value in expected]
+    sum((value * grad).sum() for value, grad in zip(expected, upstream)).backward()
+    sum((value.to_local() * grad[:, interval].to("npu")).sum()
+        for value, grad in zip(actual, upstream)).backward()
+    for value, target in zip(local, baseline[:5]):
+        _metric(value.grad, target.grad[:, interval])
+    dist.all_reduce(norm.grad)
+    _metric(norm.grad, baseline[5].grad)
+    for name, parameter in member.named_parameters():
+        dist.all_reduce(parameter.grad)
+        _metric(parameter.grad, reference.get_parameter(name).grad)
+    for model in (member, reference):
+        torch.optim.SGD(model.parameters(), lr=0.01).step()
+    for name, parameter in member.named_parameters():
+        _metric(parameter, reference.get_parameter(name))
+    print(json.dumps({"passed": True, "case": "public_mhc_cp", "rank": rank, "cp": world_size}), flush=True)

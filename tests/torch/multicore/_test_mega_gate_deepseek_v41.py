@@ -27,6 +27,8 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4Decod
 from hyper_multicore.modules.mega_gate import MegaGate
 
 from hyper_parallel import SkipDTensorDispatch, fully_shard, init_device_mesh
+from hyper_parallel.components.modules import Gate
+from hyper_parallel.components.modules.moe.router import MegaGateModule
 from hyper_parallel.core.fully_shard.utils import MixedPrecisionPolicy
 from hyper_parallel.models.deepseek_v41.adapter.distributed.mega_gate import (
     DeepseekV41MegaGate,
@@ -111,6 +113,34 @@ def _compare_router_runs(expected, actual, golden, candidate):
         assert candidate.bias_vl.grad is None
 
 
+
+def test_public_router_parity() -> None:
+    """Exercise the public fused member with native V4.1 modality training state."""
+    _, local_rank = init_dist()
+    device = torch.device("npu", local_rank)
+    torch.manual_seed(173)
+    for vision in (False, True):
+        golden = _router(device, vision)
+        golden.aux_loss_coeff = 0.03
+        candidate = Gate(module=deepcopy(golden), megakernel=True)
+        hidden = torch.randn(1, 257, 128, device=device, dtype=torch.bfloat16)
+        mask = ((torch.arange(257, device=device).remainder(4) == 0).view(1, 257)
+                if vision else None)
+        expected = _run_router(golden, hidden, mask)
+        with patch.object(MegaGateModule, "_torch_forward", side_effect=AssertionError("native required")):
+            actual = _run_router(candidate, hidden, mask)
+        _compare_router_runs(expected, actual, golden, candidate)
+        torch.testing.assert_close(candidate.tokens_per_expert, golden.tokens_per_expert)
+        torch.testing.assert_close(candidate.last_aux_loss, golden.last_aux_loss)
+        for gate in (golden, candidate):
+            torch.optim.SGD(gate.parameters(), lr=0.01).step()
+            gate.update_expert_bias()
+        for name, parameter in golden.named_parameters():
+            _close(candidate.get_parameter(name), parameter, gradient=True)
+        if bool(candidate.tokens_per_expert.any()):
+            raise AssertionError(f"Expected cleared modality counters, got {candidate.tokens_per_expert.tolist()}")
+
+
 def test_router_parity():
     """Compare actual V4.1 routers across visual masks and FSDP bias dtypes."""
     _, local_rank = init_dist()
@@ -170,14 +200,14 @@ def test_fsdp_bf16_parity():
 
 def _moe(device):
     """Build the V4.1 MoE block used by integration parity tests."""
-    config = DeepseekV4Config(
-        hidden_size=128, moe_intermediate_size=64, num_hidden_layers=1,
-        num_attention_heads=8, num_key_value_heads=1, head_dim=16, q_lora_rank=64,
-        n_routed_experts=16, num_experts_per_tok=6, n_shared_experts=1,
-        scoring_func="sqrtsoftplus", routed_scaling_factor=1.5,
-        layer_types=["sliding_attention"], mlp_layer_types=["moe"],
-        o_groups=2, o_lora_rank=64, index_n_heads=4, index_head_dim=16,
-    )
+    config = DeepseekV4Config.from_dict({
+        "hidden_size": 128, "moe_intermediate_size": 64, "num_hidden_layers": 1,
+        "num_attention_heads": 8, "num_key_value_heads": 1, "head_dim": 16, "q_lora_rank": 64,
+        "n_routed_experts": 16, "num_experts_per_tok": 6, "n_shared_experts": 1,
+        "scoring_func": "sqrtsoftplus", "routed_scaling_factor": 1.5,
+        "layer_types": ["sliding_attention"], "mlp_layer_types": ["moe"],
+        "o_groups": 2, "o_lora_rank": 64, "index_n_heads": 4, "index_head_dim": 16,
+    })
     module = DeepseekV4DecoderLayer(config, 0).mlp.to(device=device, dtype=torch.bfloat16)
     module.gate = _router(device)
     module.forward = MethodType(_v41_sparse_moe_forward, module)

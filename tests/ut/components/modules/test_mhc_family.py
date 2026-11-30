@@ -153,10 +153,20 @@ class TestMHCFamily(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "legacy compute injection"):
                     validate_owned_layouts(model, plan, owned, context)
 
-    def test_fused_shifted_member_retains_explicit_parallel_limit(self) -> None:
-        """Unqualified fused advance boundaries fail before any device kernel is imported."""
+    def test_fused_shifted_member_supports_cp_and_retains_tp_limit(self) -> None:
+        """Feature: Shifted mHC topology and selector validation.
+        Description: Build a CP=4 megakernel member and probe the removed selector and TP=2 settings.
+        Expectation: Megakernel selects the native member; the removed selector and unsupported TP fail.
+        """
         config = SimpleNamespace(num_stream=4, hidden_size=16, sinkhorn_iters=20,
                                  hc_eps=1e-6, norm_eps=1e-6, use_gamma=False)
-        for context in ({"tp_size": 2}, {"cp_size": 4}):
-            with self.subTest(context=context), self.assertRaisesRegex(NotImplementedError, "TP=CP=1"):
-                PipelinedMhc(config=config, context=context, shifted=True, use_fused_ops=True)
+        member = PipelinedMhc(config=config, context={"cp_size": 4}, shifted=True, megakernel=True)
+        resolved = get_family_build_info(member).resolved
+        cp_size = resolved.axis_sizes["cp"]
+        self.assertEqual(cp_size, 4, f"The fused member must retain CP4, got CP{cp_size}")
+        self.assertEqual(resolved.variant, "shifted_npu",
+                         f"megakernel=True must select shifted_npu, got {resolved.variant}")
+        self.assertRaisesRegex(TypeError, "use_fused_ops", PipelinedMhc,
+                               config=config, shifted=True, use_fused_ops=True)
+        with self.assertRaisesRegex(NotImplementedError, "TP=1"):
+            PipelinedMhc(config=config, context={"tp_size": 2}, shifted=True, megakernel=True)

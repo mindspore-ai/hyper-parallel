@@ -42,7 +42,7 @@ def sequence_load_balancing_loss(
 
     Args:
         scores: Nonnegative, unbiased scores for all experts, shaped ``[T, E]``.
-        selected_experts: Actual dispatch expert IDs after selection/fix-router, shaped ``[T, K]``.
+        selected_experts: Expert IDs used for balancing assignment fractions, shaped ``[T, K]``.
         sequence_ids: Logical sample index of each token, shaped ``[T]``.
         num_sequences: Global number of samples shared by the token-partition ranks.
         token_mask: Optional boolean ``[T]`` mask; true tokens contribute.

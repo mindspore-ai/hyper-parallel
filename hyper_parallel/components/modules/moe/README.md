@@ -2,8 +2,13 @@
 
 本页说明新的 `Gate`、`GroupedExperts` 和共享专家如何组合。
 专家接口和张量约定见 [GroupedExperts 模块说明](grouped_experts/README.md)。
-**本次保留 Qwen、DeepSeek-V4.1、Kimi 的旧模型路径，不自动替换原生 gate，也不修改其原生辅助损失。**
+仅替换专家不会自动替换原生 gate；gate 的替换需在配置中单独声明。
 下面介绍公共 Gate 的开关语义；模型接入新 Gate 时须传入模型级训练配置。
+`Gate(..., megakernel=True)` 选择 MegaGate（兼容 `implementation="mega"`）。公共模块可直接接管
+具有兼容路由配置、`weight`、`bias` 和可选 `bias_vl` 的原生路由器，保留参数身份和 checkpoint 名称。
+已有 `tokens_per_expert[E]` 或 `[2,E]` 计数保持原形状；两行计数分别记录文本和图像的实际派发。
+默认辅助损失使用无偏 scores 的 TopK，保留 V4.1 原生口径；开启 fix-router 后使用最终派发 IDs。
+这些兼容逻辑由公共 module 实现，无需在模型 adapter 中增加接口。
 旧 Router 仍按各模型自己的参数映射和实现执行。
 仅替换 `mlp.experts` 不会把旧 router 的训练逻辑迁移过来。
 
@@ -24,7 +29,7 @@
 统一返回 `logits、weights、indices`；需要当前派发计数时可对 `indices` 使用 `torch.bincount`。
 旧 MoE 示例中的独立 Router 保留；各模型的分组选择等原生路由计算保持原有路径。
 用户继续从 `hyper_parallel.components.modules` 导入公开模块。新组件不依赖 Trainer；独立循环可直接调用同步更新函数。
-V4.1 的 adapter 保留模态 mask 与双行计数，复用公共计数、偏置更新及 aux-loss 公式。
+V4.1 的 adapter 继续传递模态 mask；替换后的公共 Gate 管理双行计数、偏置更新及 aux-loss。
 原生 gate 的调用接口和更新时机保持不变。
 
 ## 开关与执行顺序
@@ -52,16 +57,18 @@ HF 的 `router_aux_loss_coef` 属于 enclosing model 的原生 loss，不作为�
 
 ```text
 projection → 无偏 scores → 加 correction bias 选 learned IDs → 取 learned weights
+                ↓                                      ↓
+        默认 aux-loss 用 TopK(scores)       fix-router（开启时只替换 IDs）
                                                        ↓
-                                 fix-router（开启时只替换 IDs）
-                                                       ↓
-                       最终 IDs → aux-loss / backward 负载计数 → experts dispatch
+                            最终 IDs → backward 负载计数 → experts dispatch
+                                ↓
+                     开启 fix-router 时用于 aux-loss
 ```
 
 Gate 的权重归一化和 scaling 顺序保持不变。
 correction bias 不进入最终 weights。fix-router 也不重新从固定专家位置 gather weights。
-**aux-loss 和 aux-loss-free 均使用 fix-router 之后、真正送给专家的 IDs。**
-这与上一版建议的“保留 learned IDs 统计”有意不同，遵循此次指定的真实派发口径。
+默认 aux-loss 使用 `topk(scores)` 的 IDs，忽略选择 bias；开启 fix-router 时改用最终派发 IDs。
+aux-loss-free 的负载计数始终使用真正送给专家的 IDs，包括选择 bias 和 fix-router 的效果。
 固定路由改变训练算法，只适合负载/通信实验；训练精度对照应关闭它。
 
 ### fix-router
@@ -79,7 +86,7 @@ correction bias 不进入最终 weights。fix-router 也不重新从固定专家
 ### aux-loss
 
 复用 sequence balancing 公式，每个 logical sequence 计算：
-`E * sum(实际 assignment 比例 * 无偏归一化 score 的均值)`，再对非空样本平均。
+`E * sum(辅助损失所选 IDs 的 assignment 比例 * 无偏归一化 score 的均值)`，再对非空样本平均。
 `token_mask` 排除 padding。普通 `[B,S,H]` 输入按 B 区分样本；
 packed/跨 rank 分片输入可传 `sequence_ids` 与 `num_sequences` 明确样本边界。
 
@@ -90,7 +97,8 @@ Trainer 原有 `aux_loss_scale_context` / `bind_aux_loss_scale` 继续负责梯�
 ### aux-loss-free
 
 公共 Gate 使用 FP32 `bias[E]` 作为选择状态，不参与 optimizer 梯度。
-`tokens_per_expert[E]` 为 int64、非持久化计数，不区分模态。
+`tokens_per_expert[E]` 为 int64、非持久化计数。替换源提供 `[2,E]` 时，按 `image_mask` 分别记录文本和图像，
+并更新 `bias` 与可选 `bias_vl`；没有图像 mask 时计入文本行。
 计数挂在实际被消耗的 weights backward 上，checkpoint forward 重放不会多记一次。
 每个逻辑 optimizer step 后同步并执行：
 

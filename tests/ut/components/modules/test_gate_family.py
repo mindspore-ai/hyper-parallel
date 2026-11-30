@@ -35,6 +35,21 @@ from tests.common.mark_utils import arg_mark
 class TestGateFamily(unittest.TestCase):
     """Preserve public router state and reuse the existing adapter implementations."""
 
+    def test_megakernel_selection_and_source_state_boundary(self) -> None:
+        """Feature: MegaGate family selection.
+        Description: Select megakernel execution and attempt to adopt an unsupported source buffer.
+        Expectation: The native member is selected and unsupported state is rejected.
+        """
+        config = MegaGateConfig(4, 6, 2)
+        member = Gate(config=config, megakernel=True)
+        variant = get_family_build_info(member).resolved.variant
+        self.assertEqual(variant, "mega", f"megakernel=True must select mega, got {variant}")
+        source = SourceMegaGate(hidden_size=4, num_experts=6, top_k=2,
+                               scoring_func="sqrtsoftplus", routed_scaling_factor=1.0)
+        source.register_buffer("extra_state", torch.ones(1))
+        with self.assertRaisesRegex(TypeError, "compatible routing settings"):
+            Gate(module=source, megakernel=True)
+
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_original_mega_gate_outputs_and_gradients(self):
         """Feature: Gate family.

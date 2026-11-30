@@ -13,12 +13,15 @@
 # limitations under the License.
 # ============================================================================
 """Independent routing contracts, source ownership and model reuse tests."""
+from __future__ import annotations
+
 from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
 import unittest
 
 import torch
+from torch.utils.checkpoint import DefaultDeviceType, checkpoint
 from torch import nn
 from hyper_multicore.modules.mega_gate import MegaGate as CoreMegaGate
 
@@ -28,6 +31,8 @@ from hyper_parallel.components.modules.moe.router import (
     Gate, GateModule, MegaGateModule, routing_scores, select_topk_scores,
 )
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41TopKRouter
+from hyper_parallel.models.module_build import prepare_model_components
+from hyper_parallel.models.replacement import ModuleReplacementRequest
 from hyper_parallel.components.modules.family import get_module_family
 from tests.common.mark_utils import arg_mark
 
@@ -56,7 +61,9 @@ class TestRouterContracts(unittest.TestCase):
     """Keep incompatible scoring/selection/state protocols explicitly separated."""
 
     def setUp(self) -> None:
-        """Seed deterministic router inputs."""
+        """Keep router inputs deterministic and checkpoint replay on CPU."""
+        self.addCleanup(DefaultDeviceType.set_device_type, DefaultDeviceType.get_device_type())
+        DefaultDeviceType.set_device_type("cpu")
         torch.manual_seed(20261117)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
@@ -153,6 +160,78 @@ class TestRouterContracts(unittest.TestCase):
             Gate(module=model)
         copied = deepcopy(model)
         self.assertIsNot(copied.weight, model.weight)
+
+    def test_v41_public_mega_gate_preserves_training_and_recomputation(self) -> None:
+        """Feature: Public MegaGate source adoption.
+        Description: Compare text and visual routing with checkpoint replay against the source router.
+        Expectation: Parameters, auxiliary gradients, modality counts and bias updates are preserved.
+        """
+        for vision in (False, True):
+            for recompute in (False, True):
+                with self.subTest(vision=vision, recompute=recompute):
+                    torch.manual_seed(142)
+                    config = SimpleNamespace(
+                        hidden_size=4, num_local_experts=6, num_experts_per_tok=2,
+                        scoring_func="sqrtsoftplus", routed_scaling_factor=1.5,
+                        v41_vision_enabled=vision, router_aux_loss_coef=0.03, router_bias_update_rate=0.01,
+                    )
+                    reference = DeepseekV41TopKRouter(config)
+                    nn.init.normal_(reference.weight, std=0.2)
+                    reference.bias.data.copy_(torch.linspace(-0.3, 0.3, 6))
+                    if vision:
+                        reference.bias_vl.data.copy_(-reference.bias)
+                    source = deepcopy(reference)
+                    rng = torch.random.get_rng_state()
+                    model, _ = prepare_model_components(nn.Sequential(source), {
+                        "module_replacement_requests": (
+                            ModuleReplacementRequest(("0",), Gate, kwargs={
+                                "megakernel": True,
+                            }),
+                        ),
+                    })
+                    member = model[0]
+                    torch.testing.assert_close(torch.random.get_rng_state(), rng, atol=0, rtol=0)
+                    self.assertIs(member.weight, source.weight,
+                                  f"Projection identity changed: expected {id(source.weight)}, got {id(member.weight)}")
+                    self.assertIs(member.tokens_per_expert, source.tokens_per_expert,
+                                  f"Counter identity changed: expected {id(source.tokens_per_expert)}, "
+                                  f"got {id(member.tokens_per_expert)}")
+                    hidden = torch.randn(2, 4, 4)
+                    token_mask = torch.tensor([[True, True, False, True], [True, False, True, True]])
+                    image_mask = (torch.tensor([[True, False, True, False], [False, True, False, True]])
+                                  if vision else None)
+                    runs = []
+                    for gate in (reference, member):
+                        states = hidden.clone().requires_grad_()
+
+                        def forward(values: torch.Tensor, target: nn.Module = gate,
+                                    visual: torch.Tensor | None = image_mask,
+                                    valid: torch.Tensor = token_mask) -> tuple:
+                            """Bind the router and masks so checkpoint replay uses the same inputs."""
+                            return target(values, image_mask=visual, token_mask=valid)
+
+                        output = checkpoint(forward, states, use_reentrant=False) if recompute else forward(states)
+                        (output[1] * (output[2].float() + 1)).square().mean().backward()
+                        runs.append((output, states.grad, gate.weight.grad, gate.last_aux_loss))
+                    for actual, expected in zip(runs[1][0], runs[0][0]):
+                        torch.testing.assert_close(actual, expected)
+                    for actual, expected in zip(runs[1][1:], runs[0][1:]):
+                        torch.testing.assert_close(actual, expected)
+                    torch.testing.assert_close(member.tokens_per_expert, reference.tokens_per_expert)
+                    count = member.tokens_per_expert.sum().item()
+                    expected_count = 2 * token_mask.sum().item()
+                    self.assertEqual(count, expected_count,
+                                     f"Expected {expected_count} consumed routing slots after replay, got {count}")
+                    self.assertEqual(set(member.state_dict()), set(reference.state_dict()),
+                                     f"Checkpoint names changed: expected {set(reference.state_dict())}, "
+                                     f"got {set(member.state_dict())}")
+                    for gate in (reference, member):
+                        torch.optim.SGD(gate.parameters(), lr=0.01, foreach=False).step()
+                        gate.update_expert_bias()
+                    for name, parameter in reference.named_parameters():
+                        torch.testing.assert_close(member.get_parameter(name), parameter)
+                    self.assertFalse(member.tokens_per_expert.any(),
+                                     f"Expected cleared counters, got {member.tokens_per_expert.tolist()}")
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_mega_gate_class_source_and_rng(self):
