@@ -1,5 +1,5 @@
-# Single-NPU random-model video training with real decoded MP4 frames.
-# Dense MLP parents own I/O; their child projections own parameters in native and offline planning.
+# Four-NPU TP2/CP2/EP2 random-model video training with real decoded MP4 frames.
+# Component families own parameter and activation layouts in native and offline planning.
 model:
   _target_: hyper_parallel.models.openpangu_v2_vl_moe.model_parallel_spec.build_openpangu_vl
   config: &vl_config
@@ -29,6 +29,8 @@ model:
       first_k_dense_replace: 1
       num_nextn_predict_layers: 1
       use_mhc: true
+      # The local runtime provides Omni MHC kernels; CANN requires cann_ops_transformer.
+      mhc_backend: omni
       mhc_num_stream: 4
       use_mome: false
       param_sink_number: 0
@@ -77,9 +79,9 @@ training:
   max_grad_norm: 1.0
   seed: 42
 accelerator:
-  tp_size: 1
-  cp_size: 1
-  ep_size: 1
+  tp_size: 2
+  cp_size: 2
+  ep_size: 2
   pp_size: 1
   sequence_parallel: false
   loss_parallel: false
@@ -108,7 +110,7 @@ dataloader:
   collate_fn:
     _target_: hyper_parallel.data.batching.build_omni_collate_fn
   get_batch:
-    _target_: hyper_parallel.data.batching.OmniParallelBatch
+    _target_: hyper_parallel.models.openpangu_v2_vl_moe.vlm_batch.OpenPanguVLParallelBatch
   sampler_type: single
   token_budget: 32
   min_buffered_samples: 1

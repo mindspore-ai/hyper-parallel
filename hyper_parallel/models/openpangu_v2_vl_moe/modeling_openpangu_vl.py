@@ -33,14 +33,13 @@ from transformers.modeling_utils import PreTrainedModel
 from transformers.processing_utils import Unpack
 from transformers.utils import can_return_tuple, is_torchdynamo_compiling
 
-from hyper_parallel.components.modules import GroupedQueryAttention, SwiGLUMLP
-
 from .configuration_openpangu_v2vl import OpenPanguV2VLConfig, OpenPanguV2VLVisionConfig
 from .components.loss import compute_mtp_loss
 from .components.vision import (
     OpenPanguLayerNorm, OpenPanguV2VLPatchMerger, OpenPanguVisionPatchEmbedding, OpenPanguVisionProjection,
 )
 from .components.vision_rotary import OpenPanguVideoRotaryEmbedding3D, OpenPanguVisionRotaryEmbedding
+from .components.vision_parallel import OpenPanguVisionAttention, OpenPanguVisionMLP
 from .modeling_openpangu_v2 import OpenPanguV2Model
 
 
@@ -196,8 +195,8 @@ class OpenPanguV2VLVisionBlock(GradientCheckpointingLayer):
         self.input_layernorm = OpenPanguLayerNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.pre_mlp_layernorm = OpenPanguLayerNorm(config.hidden_size, eps=config.rms_norm_eps)
         config = _shared_vision_config(config)
-        self.attn = GroupedQueryAttention(config=config)
-        self.mlp = SwiGLUMLP(config=config)
+        self.attn = OpenPanguVisionAttention(config=config)
+        self.mlp = OpenPanguVisionMLP(config=config)
 
     def forward(
         self,
@@ -230,7 +229,8 @@ class OpenPanguV2VLVisionBlock(GradientCheckpointingLayer):
             **kwargs,
         )
         hidden_states = hidden_states + attn_output.transpose(0, 1)
-        return hidden_states + self.mlp(self.pre_mlp_layernorm(hidden_states))
+        mlp_output = self.mlp(self.pre_mlp_layernorm(hidden_states).transpose(0, 1))
+        return hidden_states + mlp_output.transpose(0, 1)
 
 
 class OpenPanguPreTrainedModel(PreTrainedModel):
@@ -771,6 +771,9 @@ class OpenPanguV2VLModel(OpenPanguPreTrainedModel):
             actual_seq_len: Any = None,
             input_dump_dir: Any = None,
             mask_dump_dir: Any = None,
+            global_input_ids: Optional[torch.LongTensor] = None,
+            cp_rank: int = 0,
+            cp_size: int = 1,
             **kwargs: Unpack[KwargsForCausalLM],
     ) -> Union[tuple, OpenPanguV2VLModelOutputWithPast]:
         r"""
@@ -790,6 +793,10 @@ class OpenPanguV2VLModel(OpenPanguPreTrainedModel):
             The time interval (in seconds) for each grid along the temporal dimension in the 3D position IDs.
         """
         del direct_input, input_dump_dir, mask_dump_dir
+        if cp_size < 1 or not 0 <= cp_rank < cp_size:
+            raise ValueError("Invalid decoder CP rank or size")
+        if global_input_ids is not None:
+            input_ids = global_input_ids
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
@@ -862,6 +869,22 @@ class OpenPanguV2VLModel(OpenPanguPreTrainedModel):
                 for offset in range(1, num_mtp_layers + 1)
             ]
             inputs_embeds = torch.cat([inputs_embeds, *mtp_streams], dim=-1)
+
+        if attention_mask is not None and attention_mask.ndim == 2:
+            if attention_mask.shape != inputs_embeds.shape[:2]:
+                raise ValueError("Video-text padding mask must cover the complete fused sequence")
+            valid = attention_mask.bool()
+            attention_mask = valid[:, None, :, None] & valid[:, None, None, :]
+
+        if cp_size > 1:
+            sequence_length = inputs_embeds.shape[1]
+            if sequence_length % cp_size:
+                raise ValueError("Fused video-text sequence must be divisible by CP degree")
+            local_length = sequence_length // cp_size
+            start = cp_rank * local_length
+            inputs_embeds = inputs_embeds.narrow(1, start, local_length).contiguous()
+            if position_ids is not None:
+                position_ids = position_ids.narrow(-1, start, local_length).contiguous()
 
         outputs = self.language_model(
             input_ids=None,
@@ -992,9 +1015,20 @@ class OpenPanguV2VL(OpenPanguPreTrainedModel, GenerationMixin):
         return self.model.visual
 
     def _compute_mtp_loss(self, logits, labels, num_mtp_streams, **kwargs):
-        """Compute the common cumulative-mask MTP objective."""
+        """Shift and mask all MTP targets globally before selecting the local CP interval."""
+        global_labels = kwargs.pop("global_labels", None)
+        cp_rank, cp_size = kwargs.pop("cp_rank", 0), kwargs.pop("cp_size", 1)
+        target_start, target_length = 0, None
+        if global_labels is not None:
+            labels = global_labels
+            kwargs.pop("shift_labels", None)
+            target_length = logits.shape[1]
+            if labels.shape[-1] != target_length * cp_size:
+                raise ValueError("Global MTP labels must cover every CP query interval")
+            target_start = cp_rank * target_length
         return compute_mtp_loss(logits, labels, num_mtp_streams, self.config.text_config.vocab_size,
-                                self.loss_function, getattr(self.config.text_config, "mtp_loss_weight", 1.0), **kwargs)
+                                self.loss_function, getattr(self.config.text_config, "mtp_loss_weight", 1.0),
+                                target_start=target_start, target_length=target_length, **kwargs)
 
     @can_return_tuple
     def forward(

@@ -24,6 +24,7 @@ import torch
 
 def compute_mtp_loss(logits: torch.Tensor, labels: torch.Tensor, num_mtp_streams: int,
                      vocab_size: int, loss_function: Callable, mtp_loss_weight: float,
+                     target_start: int = 0, target_length: int | None = None,
                      **kwargs: Any) -> torch.Tensor:
     """Combine next-token and auxiliary losses with cumulative supervision masks.
 
@@ -34,6 +35,8 @@ def compute_mtp_loss(logits: torch.Tensor, labels: torch.Tensor, num_mtp_streams
         vocab_size: Vocabulary dimension passed to the HF-compatible loss.
         loss_function: Loss accepting explicit ``shift_labels`` without another shift.
         mtp_loss_weight: Weight multiplying the mean auxiliary loss.
+        target_start: Start of a local CP query interval in the global targets.
+        target_length: Local query count; None uses the complete target sequence.
         **kwargs: Loss options, including optional already-shifted next-token targets
             from the training data pipeline.
 
@@ -55,7 +58,8 @@ def compute_mtp_loss(logits: torch.Tensor, labels: torch.Tensor, num_mtp_streams
             # Consistent with pangu: at column t, head i only computes loss where head i-1 is also valid.
             shift_labels = shift_labels.masked_fill(~prev_valid, ignore_index)
         prev_valid = shift_labels != ignore_index
-        targets_per_head.append(shift_labels)
+        targets_per_head.append(shift_labels if target_length is None else
+                                shift_labels.narrow(-1, target_start, target_length).contiguous())
 
     def head_loss(head_logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         """Preserve the caller's normalization and already-shifted-label contract."""
