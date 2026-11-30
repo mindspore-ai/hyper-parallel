@@ -234,9 +234,10 @@ class TestMixedPrecisionCustomParams(unittest.TestCase):
                 self.assertIs(reduce_buckets[1].hsdp_params[0], state.hsdp_params[1])
                 state.param_group.wait_reduce_scatter_and_issue_all_reduce()
                 for hsdp_param in state.hsdp_params:
-                    reduced_grad = hsdp_param.reduce_scatter_output()
-                    torch.testing.assert_close(reduced_grad, torch.full_like(reduced_grad, 2))
-                    hsdp_param.clear_reduce_scatter_output()
+                    self.assertIsNone(hsdp_param.reduce_scatter_output())
+                    grad = hsdp_param.sharded_param.grad.to_local()
+                    self.assertEqual(grad.dtype, hsdp_param.orig_dtype)
+                    torch.testing.assert_close(grad, torch.full_like(grad, 4 if accumulated else 2))
                 state.param_group.reset_iter_state()
 
     def test_invalid_custom_params_fail_at_policy_construction(self) -> None:
