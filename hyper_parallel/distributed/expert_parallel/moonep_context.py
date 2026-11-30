@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Collective MoonEP transport with invocation-local plans and fixed home ownership."""
+"""MoonEP Context entry and differentiable transport with fixed home ownership."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 
+from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.distributed.expert_parallel.ep_context import EPContext
 from hyper_parallel.distributed.expert_parallel.moonep_planner import compile_plan, select_allocation
 
@@ -45,6 +46,8 @@ class MoonEPContext(EPContext):
         if isinstance(capacity, bool) or not isinstance(capacity, Integral) or capacity < 0:
             raise ValueError("moonep_replica_capacity must be a nonnegative integer or None")
         self.replica_capacity = int(capacity)
+        self.execution_service = None
+        self.execution_layer_index = -1
 
     def plan(self, expert_ids: Tensor) -> dict:
         """Compile a deterministic plan from all sources' prepared slot counts.
@@ -153,3 +156,30 @@ class MoonEPContext(EPContext):
         """
         values = super().combine(values, plan["token_send"], plan["token_recv"], recv_inverse)
         return values.index_select(0, plan["source_inverse"].to(torch.int64))
+
+    def execute_experts(self, module: Any, hidden_states: Tensor, topk_ids: Tensor,
+                        topk_weights: Tensor, output_shape: tuple) -> Tensor:
+        """Execute original tokens through the selected execution strategy."""
+        if module.execution_backend != "collective_autograd":
+            if self.execution_service is None:
+                raise RuntimeError("Prepare MoonEP module runtimes before managed execution")
+            return self.execution_service.execute_experts(
+                self.execution_layer_index, hidden_states, topk_ids, topk_weights,
+                expert_weights=module.read_expert_weights(),
+            ).reshape(output_shape)
+        return self._execute_collective_autograd(module, hidden_states, topk_ids, topk_weights, output_shape)
+
+    def _execute_collective_autograd(
+        self, module: Any, hidden_states: Tensor, topk_ids: Tensor, topk_weights: Tensor, output_shape: tuple
+    ) -> Tensor:
+        """Run the differentiable algorithm in its original five-stage order."""
+        hidden, ids, _, weights, source_inverse = module.permute(hidden_states, topk_ids, topk_weights)
+        plan = self.plan(ids)
+        gate, down = module.gate_up_proj, module.down_proj
+        gate = gate.to_local() if isinstance(gate, DTensor) else gate
+        down = down.to_local() if isinstance(down, DTensor) else down
+        gate, down = self.expert_weights(gate, down, plan)
+        hidden, counts, weights, inverse = self.dispatch(hidden, weights, plan=plan)
+        computed = module.compute_experts(hidden, counts, gate, down, weights)
+        returned = self.combine(computed, plan, inverse)
+        return module.unpermute(returned, source_inverse, topk_weights, output_shape)

@@ -62,8 +62,7 @@ def _make_prefetch_scheduler(hsdp_params=(), all_gather_buckets=None, scheduler_
     scheduler.hsdp_state = SimpleNamespace(
         hsdp_params=list(hsdp_params),
         param_group=(
-            SimpleNamespace(all_gather_buckets=all_gather_buckets)
-            if all_gather_buckets is not None else None
+            SimpleNamespace(all_gather_buckets=all_gather_buckets) if all_gather_buckets is not None else None
         ),
         module_name="root",
         is_shard=True,
@@ -107,20 +106,16 @@ class TestRegisterPostBackwardHook(unittest.TestCase):
         out_args, _ = _call_register_post_backward_hook(self.scheduler, args, kwargs)
 
         assert out_args[0].requires_grad is True, (
-            f"Expected requires_grad=True for first arg, "
-            f"got {out_args[0].requires_grad}"
+            f"Expected requires_grad=True for first arg, " f"got {out_args[0].requires_grad}"
         )
         assert out_args[1].requires_grad is False, (
-            f"Expected requires_grad=False for second arg, "
-            f"got {out_args[1].requires_grad}"
+            f"Expected requires_grad=False for second arg, " f"got {out_args[1].requires_grad}"
         )
         assert torch.equal(out_args[0].data, grad_tensor.data), (
-            f"Value mismatch for grad tensor: "
-            f"expected {grad_tensor.data}, got {out_args[0].data}"
+            f"Value mismatch for grad tensor: " f"expected {grad_tensor.data}, got {out_args[0].data}"
         )
         assert torch.equal(out_args[1].data, no_grad_tensor.data), (
-            f"Value mismatch for no-grad tensor: "
-            f"expected {no_grad_tensor.data}, got {out_args[1].data}"
+            f"Value mismatch for no-grad tensor: " f"expected {no_grad_tensor.data}, got {out_args[1].data}"
         )
 
     def test_mixed_requires_grad_in_kwargs(self):
@@ -140,20 +135,16 @@ class TestRegisterPostBackwardHook(unittest.TestCase):
         _, out_kwargs = _call_register_post_backward_hook(self.scheduler, args, kwargs)
 
         assert out_kwargs["x"].requires_grad is True, (
-            f"Expected requires_grad=True for kwarg 'x', "
-            f"got {out_kwargs['x'].requires_grad}"
+            f"Expected requires_grad=True for kwarg 'x', " f"got {out_kwargs['x'].requires_grad}"
         )
         assert out_kwargs["y"].requires_grad is False, (
-            f"Expected requires_grad=False for kwarg 'y', "
-            f"got {out_kwargs['y'].requires_grad}"
+            f"Expected requires_grad=False for kwarg 'y', " f"got {out_kwargs['y'].requires_grad}"
         )
         assert torch.equal(out_kwargs["x"].data, kwargs["x"].data), (
-            f"Value mismatch for kwarg 'x': "
-            f"expected {kwargs['x'].data}, got {out_kwargs['x'].data}"
+            f"Value mismatch for kwarg 'x': " f"expected {kwargs['x'].data}, got {out_kwargs['x'].data}"
         )
         assert torch.equal(out_kwargs["y"].data, kwargs["y"].data), (
-            f"Value mismatch for kwarg 'y': "
-            f"expected {kwargs['y'].data}, got {out_kwargs['y'].data}"
+            f"Value mismatch for kwarg 'y': " f"expected {kwargs['y'].data}, got {out_kwargs['y'].data}"
         )
 
     def test_mixed_grad_with_non_tensor(self):
@@ -173,27 +164,19 @@ class TestRegisterPostBackwardHook(unittest.TestCase):
         out_args, _ = _call_register_post_backward_hook(self.scheduler, args, kwargs)
 
         assert out_args[0].requires_grad is True, (
-            f"Expected requires_grad=True for arg[0], "
-            f"got {out_args[0].requires_grad}"
+            f"Expected requires_grad=True for arg[0], " f"got {out_args[0].requires_grad}"
         )
         assert torch.equal(out_args[0].data, grad_tensor.data), (
-            f"Value mismatch for grad tensor: "
-            f"expected {grad_tensor.data}, got {out_args[0].data}"
+            f"Value mismatch for grad tensor: " f"expected {grad_tensor.data}, got {out_args[0].data}"
         )
         assert out_args[1].requires_grad is False, (
-            f"Expected requires_grad=False for arg[1], "
-            f"got {out_args[1].requires_grad}"
+            f"Expected requires_grad=False for arg[1], " f"got {out_args[1].requires_grad}"
         )
         assert torch.equal(out_args[1].data, no_grad_tensor.data), (
-            f"Value mismatch for no-grad tensor: "
-            f"expected {no_grad_tensor.data}, got {out_args[1].data}"
+            f"Value mismatch for no-grad tensor: " f"expected {no_grad_tensor.data}, got {out_args[1].data}"
         )
-        assert out_args[2] == 42, (
-            f"Expected integer 42, got {out_args[2]}"
-        )
-        assert out_args[3] is None, (
-            f"Expected None, got {out_args[3]}"
-        )
+        assert out_args[2] == 42, f"Expected integer 42, got {out_args[2]}"
+        assert out_args[3] is None, f"Expected None, got {out_args[3]}"
 
     def test_all_no_grad_returns_early(self):
         """When no tensor requires grad, args/kwargs are returned unchanged.
@@ -210,14 +193,8 @@ class TestRegisterPostBackwardHook(unittest.TestCase):
 
         out_args, out_kwargs = _call_register_post_backward_hook(self.scheduler, args, kwargs)
 
-        assert out_args is args, (
-            "Expected same args object (early return), "
-            "got different object"
-        )
-        assert out_kwargs is kwargs, (
-            "Expected same kwargs object (early return), "
-            "got different object"
-        )
+        assert out_args is args, "Expected same args object (early return), " "got different object"
+        assert out_kwargs is kwargs, "Expected same kwargs object (early return), " "got different object"
 
     def test_grad_disabled_returns_early(self):
         """When grad is disabled, args/kwargs are returned unchanged.
@@ -233,14 +210,8 @@ class TestRegisterPostBackwardHook(unittest.TestCase):
         with torch.no_grad():
             out_args, out_kwargs = _call_register_post_backward_hook(self.scheduler, args, kwargs)
 
-        assert out_args is args, (
-            "Expected same args object under no_grad, "
-            "got different object"
-        )
-        assert out_kwargs is kwargs, (
-            "Expected same kwargs object under no_grad, "
-            "got different object"
-        )
+        assert out_args is args, "Expected same args object under no_grad, " "got different object"
+        assert out_kwargs is kwargs, "Expected same kwargs object under no_grad, " "got different object"
 
     def test_multiple_grad_tensors_preserve_identity(self):
         """Multiple requires_grad=True tensors are passed through correctly.
@@ -260,36 +231,28 @@ class TestRegisterPostBackwardHook(unittest.TestCase):
         out_args, out_kwargs = _call_register_post_backward_hook(self.scheduler, args, kwargs)
 
         assert out_args[0].requires_grad is True, (
-            f"Expected requires_grad=True for args[0], "
-            f"got {out_args[0].requires_grad}"
+            f"Expected requires_grad=True for args[0], " f"got {out_args[0].requires_grad}"
         )
         assert torch.equal(out_args[0].data, g1.data), (
-            f"Value mismatch for args[0]: "
-            f"expected {g1.data}, got {out_args[0].data}"
+            f"Value mismatch for args[0]: " f"expected {g1.data}, got {out_args[0].data}"
         )
         assert out_args[1].requires_grad is False, (
-            f"Expected requires_grad=False for args[1], "
-            f"got {out_args[1].requires_grad}"
+            f"Expected requires_grad=False for args[1], " f"got {out_args[1].requires_grad}"
         )
         assert torch.equal(out_args[1].data, ng1.data), (
-            f"Value mismatch for args[1]: "
-            f"expected {ng1.data}, got {out_args[1].data}"
+            f"Value mismatch for args[1]: " f"expected {ng1.data}, got {out_args[1].data}"
         )
         assert out_kwargs["a"].requires_grad is True, (
-            f"Expected requires_grad=True for kwargs['a'], "
-            f"got {out_kwargs['a'].requires_grad}"
+            f"Expected requires_grad=True for kwargs['a'], " f"got {out_kwargs['a'].requires_grad}"
         )
         assert torch.equal(out_kwargs["a"].data, g2.data), (
-            f"Value mismatch for kwargs['a']: "
-            f"expected {g2.data}, got {out_kwargs['a'].data}"
+            f"Value mismatch for kwargs['a']: " f"expected {g2.data}, got {out_kwargs['a'].data}"
         )
         assert out_kwargs["b"].requires_grad is False, (
-            f"Expected requires_grad=False for kwargs['b'], "
-            f"got {out_kwargs['b'].requires_grad}"
+            f"Expected requires_grad=False for kwargs['b'], " f"got {out_kwargs['b'].requires_grad}"
         )
         assert torch.equal(out_kwargs["b"].data, ng2.data), (
-            f"Value mismatch for kwargs['b']: "
-            f"expected {ng2.data}, got {out_kwargs['b'].data}"
+            f"Value mismatch for kwargs['b']: " f"expected {ng2.data}, got {out_kwargs['b'].data}"
         )
 
     def test_integer_tensor_not_affected(self):
@@ -310,28 +273,22 @@ class TestRegisterPostBackwardHook(unittest.TestCase):
         out_args, _ = _call_register_post_backward_hook(self.scheduler, args, kwargs)
 
         assert out_args[0].requires_grad is True, (
-            f"Expected requires_grad=True for float grad tensor, "
-            f"got {out_args[0].requires_grad}"
+            f"Expected requires_grad=True for float grad tensor, " f"got {out_args[0].requires_grad}"
         )
         assert torch.equal(out_args[0].data, grad_float.data), (
-            f"Value mismatch for grad float: "
-            f"expected {grad_float.data}, got {out_args[0].data}"
+            f"Value mismatch for grad float: " f"expected {grad_float.data}, got {out_args[0].data}"
         )
         assert out_args[1].requires_grad is False, (
-            f"Expected requires_grad=False for int tensor, "
-            f"got {out_args[1].requires_grad}"
+            f"Expected requires_grad=False for int tensor, " f"got {out_args[1].requires_grad}"
         )
         assert torch.equal(out_args[1], int_tensor), (
-            f"Value mismatch for int tensor: "
-            f"expected {int_tensor}, got {out_args[1]}"
+            f"Value mismatch for int tensor: " f"expected {int_tensor}, got {out_args[1]}"
         )
         assert out_args[2].requires_grad is False, (
-            f"Expected requires_grad=False for no-grad float tensor, "
-            f"got {out_args[2].requires_grad}"
+            f"Expected requires_grad=False for no-grad float tensor, " f"got {out_args[2].requires_grad}"
         )
         assert torch.equal(out_args[2].data, no_grad_float.data), (
-            f"Value mismatch for no-grad float: "
-            f"expected {no_grad_float.data}, got {out_args[2].data}"
+            f"Value mismatch for no-grad float: " f"expected {no_grad_float.data}, got {out_args[2].data}"
         )
 
 
@@ -355,9 +312,7 @@ class TestRootBackwardCallback(unittest.TestCase):
         result = scheduler._backward_pre_hook(grad)
 
         self.assertIs(result, grad)
-        mock_variable._execution_engine.queue_callback.assert_called_once_with(
-            scheduler._root_backward_hook
-        )
+        mock_variable._execution_engine.queue_callback.assert_called_once_with(scheduler._root_backward_hook)
         self.assertTrue(scheduler.scheduler_ctx.post_backward_final_callback_queued)
         scheduler._hsdp_backward_pre_hook.assert_called_once_with(scheduler.cell, None)
 
@@ -510,8 +465,11 @@ class TestRootBackwardCallback(unittest.TestCase):
                     for name, handle in zip(("root.weight", "layers.0.weight"), handles)
                 ]
                 buckets = [
-                    [SimpleNamespace(hsdp_params=[param], all_gather_result=AllGatherResult(None, None, handle))]
-                    if comm_fusion else None
+                    (
+                        [SimpleNamespace(hsdp_params=[param], all_gather_result=AllGatherResult(None, None, handle))]
+                        if comm_fusion
+                        else None
+                    )
                     for param, handle in zip(params, handles)
                 ]
                 scheduler = _make_prefetch_scheduler([params[0]], buckets[0])
@@ -718,8 +676,8 @@ class TestRecomputeForwardPrefetchGuard(unittest.TestCase):
 
         scheduler._hsdp_backward_pre_hook(scheduler.cell, None)
 
-        scheduler.hsdp_state.unshard.assert_called_once_with()
-        prefetch_state.prefetch.assert_called_once_with()
+        scheduler.hsdp_state.unshard.assert_called_once_with(phase="backward")
+        prefetch_state.prefetch.assert_called_once_with(phase="backward")
 
     def test_forward_pre_hook_with_param_fqn_init(self):
         """_init_params_fqn assigns correct FQNs for a multi-layer nested model.
@@ -733,6 +691,7 @@ class TestRecomputeForwardPrefetchGuard(unittest.TestCase):
         Expectation: Success — every hsdp_param._param_fqn matches the FQN
             produced by model.named_parameters().
         """
+
         # Two-level nested model: root has its own param, layer1 is a Linear,
         # layer1.sub is a nested Linear — all registered via nn.Module.
         class _Sub(nn.Module):
@@ -778,8 +737,7 @@ class TestRecomputeForwardPrefetchGuard(unittest.TestCase):
         scheduler._is_root = True
         scheduler.scheduler_ctx.root_module = model
         scheduler.scheduler_ctx.all_hsdp_schedulers = [
-            MagicMock(hsdp_state=_FakeHSDPState(hsdp_params))
-            for hsdp_params in submodule_hsdp_params.values()
+            MagicMock(hsdp_state=_FakeHSDPState(hsdp_params)) for hsdp_params in submodule_hsdp_params.values()
         ]
 
         # pylint: disable=protected-access
@@ -788,9 +746,7 @@ class TestRecomputeForwardPrefetchGuard(unittest.TestCase):
         for module, hsdp_params in submodule_hsdp_params.items():
             for hp in hsdp_params:
                 expected = expected_fqns.get(hp.sharded_param)
-                assert hp._param_fqn == expected, (
-                    f"_param_fqn mismatch: expected={expected!r}, got={hp._param_fqn!r}"
-                )
+                assert hp._param_fqn == expected, f"_param_fqn mismatch: expected={expected!r}, got={hp._param_fqn!r}"
 
 
 class TestTorchSchedulerSetup(unittest.TestCase):
@@ -901,8 +857,12 @@ class TestTorchSchedulerSetup(unittest.TestCase):
         scheduler._fsdp_group_post_pending = set()
         scheduler._register_forward_module_hook = MagicMock()
         scheduler._register_forward_backward_hooks()
-        module_a.register_forward_pre_hook.assert_called_once_with(scheduler._grouped_forward_pre_hook, with_kwargs=True)
-        module_b.register_forward_pre_hook.assert_called_once_with(scheduler._grouped_forward_pre_hook, with_kwargs=True)
+        module_a.register_forward_pre_hook.assert_called_once_with(
+            scheduler._grouped_forward_pre_hook, with_kwargs=True
+        )
+        module_b.register_forward_pre_hook.assert_called_once_with(
+            scheduler._grouped_forward_pre_hook, with_kwargs=True
+        )
         self.assertEqual(scheduler._register_forward_module_hook.call_count, 2)
         for call in scheduler._register_forward_module_hook.call_args_list:
             self.assertTrue(hasattr(call.args[1], "__wrapped__"))

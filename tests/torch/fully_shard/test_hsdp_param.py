@@ -330,3 +330,13 @@ def test_hsdp_param_v2_same_dim_strided_non_dim0_backward_gloo():
     file_name = "_test_hsdp_param.py"
     case_name = "test_hsdp_param_v2_same_dim_strided_non_dim0_backward"
     torchrun_case(file_name, case_name, master_port, num_proc=4)
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level0", card_mark="allcards", essential_mark="essential")
+def test_tensor_all_gather_extension_mixed_payloads() -> None:
+    """Feature: Torch-compatible parameter all-gather hooks.
+    Description: Launch two ranks for fused/nonfused byte and F32 scale payloads with stable out reuse.
+    Expectation: Exact logical weights, scale bits and gradient identities survive all request phases.
+    """
+    torchrun_case(__file__.replace('test_hsdp_param.py', '_test_hsdp_param.py'),
+                  'test_tensor_all_gather_extension_mixed_payloads', num_proc=2)

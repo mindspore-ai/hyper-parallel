@@ -47,6 +47,12 @@ from typing import List, Optional
 import torch
 import torch.distributed as dist
 
+from hyper_parallel.core.fully_shard._fsdp_collectives import (
+    all_gather_copy_in,
+    copy_out_all_gather,
+    launch_all_gather,
+    wait_all_gather,
+)
 from hyper_parallel.core.fully_shard.hsdp_utils import apply_gradient_scaling_factor
 from hyper_parallel.core.fully_shard.hsdp_scheduler import ParamGroupCommCtx
 from hyper_parallel.core.fully_shard.utils import DDPMeshInfo, FSDPMeshInfo
@@ -374,26 +380,6 @@ def get_all_gather_metadata(hsdp_params: list[HSDPParamV2]) -> AllGatherMetadata
     )
 
 
-def all_gather_copy_in(
-    all_gather_inputs: list[torch.Tensor],
-    all_gather_output: torch.Tensor,
-    inp_split_sizes: list[int],
-    all_gather_input_numel: int,
-    rank: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Copy local parameter shards into this rank's fused output slice."""
-    all_gather_input = all_gather_output.narrow(
-        0,
-        all_gather_input_numel * rank,
-        all_gather_input_numel,
-    )
-    copy_destinations = torch.split(all_gather_input, inp_split_sizes)
-    with torch.no_grad():
-        # pylint: disable=W0212
-        torch._foreach_copy_(copy_destinations, all_gather_inputs)
-    return all_gather_input, all_gather_output
-
-
 def reduce_scatter_copy_in(
     hsdp_params: list[HSDPParamV2],
     unsharded_grads: list[torch.Tensor],
@@ -480,6 +466,7 @@ class HSDPParamGroup:
         self.enable_zero_copy = enable_zero_copy
         self.gradient_scaling_factor = None
         self.requires_all_reduce = True
+        self._extension_gathers = []
         self.all_gather_buckets: list[AllGatherBucket] = []
         self.reduce_scatter_buckets: list[ReduceScatterBucket] = []
         self.all_reduce_buckets: list[AllReduceBucket] = []
@@ -531,9 +518,9 @@ class HSDPParamGroup:
 
     def unshard(self, async_op: bool = False) -> None:
         """Launch fused all-gathers for every communication bucket."""
-        if self.all_gather_buckets and any(
-            bucket.all_gather_result is not None for bucket in self.all_gather_buckets
-        ):
+        if getattr(self, "_extension_gathers", ()):
+            return
+        if self.all_gather_buckets and any(bucket.all_gather_result is not None for bucket in self.all_gather_buckets):
             # already triggered by pre_module.prefetch(), return directly.
             return
         self.foreach_all_gather(async_op)
@@ -541,6 +528,9 @@ class HSDPParamGroup:
     @torch.no_grad()
     def foreach_all_gather(self, async_op: bool = False) -> None:
         """Initialize ordered buckets and launch their all-gathers."""
+        if any(getattr(param, "has_all_gather_extension", False) is True for param in self.hsdp_params):
+            self._foreach_extension_gather(async_op)
+            return
         if not self.all_gather_buckets:
             self._init_all_gather_buckets()
         for hsdp_param in self.hsdp_params:
@@ -590,10 +580,66 @@ class HSDPParamGroup:
 
     def wait_for_unshard(self) -> None:
         """Wait all fused all-gathers and install stable unsharded parameters."""
-        for all_gather_bucket in self.all_gather_buckets:
-            all_gather_bucket.copy_out()
+        if getattr(self, "_extension_gathers", ()):
+            self._copy_out_extension_gathers()
+        else:
+            for all_gather_bucket in self.all_gather_buckets:
+                all_gather_bucket.copy_out()
         for hsdp_param in self.hsdp_params:
             hsdp_param.wait_for_unshard()
+        self._extension_gathers = []
+
+    def _foreach_extension_gather(self, async_op: bool) -> None:
+        """Snapshot payloads once and fuse by the actual process group, including mixed bytes."""
+        if getattr(self, "_extension_gathers", ()):
+            return
+        groups = {}
+        for param in self.hsdp_params:
+            if param.shard_world_size <= 1:
+                param.unshard(async_op)
+                continue
+            group = param.mesh_info.shard_process_group
+            groups.setdefault(id(group), (group, []))[1].append((param, tuple(param.all_gather_inputs)))
+        self._extension_gathers = []
+        for group, entries in groups.values():
+            first = entries[0][0]
+            inputs = tuple(value for _, values in entries for value in values)
+            packet = launch_all_gather(inputs, first.shard_world_size, first.shard_rank, group, async_op=async_op)
+            self._extension_gathers.append((entries, packet))
+
+    def _copy_out_extension_gathers(self) -> None:
+        """Wait and restore typed payloads before each parameter installs itself once."""
+        for entries, packet in self._extension_gathers:
+            wait_all_gather(packet)
+            destinations = []
+            for param, inputs in entries:
+                param.init_unsharded_param_buffers(
+                    [value.numel() for value in inputs],
+                    [value.dtype for value in inputs],
+                    packet.world_size,
+                    packet.output.device,
+                )
+                param.alloc_unsharded_param_buffers()
+                if param.hsdp_placement.dim == 0:
+                    destinations.extend(param.unsharded_param_buffers)
+                else:
+                    scratch = torch.empty_like(param.unsharded_param_buffers[0])
+                    param.allgather_comm_ctx.allgather_output = scratch
+                    destinations.append(scratch)
+            copy_out_all_gather(packet, destinations)
+
+    def discard_extension_gathers(self) -> None:
+        """Discard speculative requests without post or unit notification, after all waits succeed."""
+        for _, packet in getattr(self, "_extension_gathers", ()):
+            wait_all_gather(packet)
+        for param in self.hsdp_params:
+            if getattr(param, "has_all_gather_extension", False) is True:
+                param.discard_extension_request()
+            elif param.shard_world_size > 1:
+                context = param.allgather_comm_ctx
+                context.allgather_input = context.allgather_output = context.allgather_handle = None
+                param.free_unsharded_param()
+        self._extension_gathers = []
 
     def _build_reduce_scatter_buckets(
         self,
@@ -799,7 +845,6 @@ class HSDPParamGroup:
                     reduce_scatter_bucket.shard_world_size
                 )
 
-
     @staticmethod
     def _issue_all_reduce_buckets(
         all_reduce_buckets: list[AllReduceBucket],
@@ -923,7 +968,8 @@ class HSDPParamGroup:
             self.comm_ctx.all_reduce_param_group = None
 
     def reset_iter_state(self) -> None:
-        """Drop communication references after a completed iteration."""
+        """Drop communication references after a completed iteration or device abort."""
+        self._extension_gathers = []
         for all_gather_bucket in self.all_gather_buckets:
             if all_gather_bucket.all_gather_result is not None:
                 all_gather_bucket.all_gather_result.all_gather_input = None

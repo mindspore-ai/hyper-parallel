@@ -15,13 +15,16 @@
 """Test HSDPParamV2 implementation"""
 # pylint: disable=W0611
 import os
+from typing import Any
 import torch.distributed as dist
 import torch
+from hyper_parallel.components.modules.moe.grouped_experts.ep.moonep_grouped_experts import MoonEPGroupedExperts
 from tests.torch.utils import _DEVICE_TYPE, init_backend
 from tests.torch.common_net import DenseNet
 from hyper_parallel.core.dtensor._utils import get_device_handle
 from hyper_parallel.core.fully_shard.hsdp_utils import ShardedState
 from hyper_parallel.core.fully_shard.utils import (
+    CommFusionPolicy,
     MixedPrecisionPolicy,
     FSDPMeshInfo,
     HSDPMeshInfo,
@@ -32,7 +35,7 @@ from hyper_parallel.core.fully_shard.hsdp_param import (
     ParamModuleInfo
 )
 from hyper_parallel.core.dtensor.placement_types import Shard, StridedShard, Replicate
-from hyper_parallel import DTensor, init_device_mesh
+from hyper_parallel import DTensor, init_device_mesh, fully_shard
 
 
 def _current_device():
@@ -1199,3 +1202,142 @@ def test_hsdp_param_v2_same_dim_strided_non_dim0_backward():
     hsdp_param.apply_reduced_grad(reduced_grad)
     assert torch.equal(hsdp_param.sharded_param.grad.to_local(), expected_local_grad)
     print(f"[Rank {rank}] Same-dim non-dim0 StridedShard test passed")
+
+
+class _DenseGatherProvider(torch.nn.Module):
+    """Use MoonEP's real module pair without enabling expert lifecycle hooks."""
+
+    fsdp_all_gather_hook_params = ('a', 'b', 'c')
+    fsdp_pre_all_gather = MoonEPGroupedExperts.fsdp_pre_all_gather
+    fsdp_post_all_gather = MoonEPGroupedExperts.fsdp_post_all_gather
+
+
+class _WireTensor(torch.Tensor):
+    """Small byte/scale representation exercising the native Tensor hook ABI."""
+
+    payload_count = 2
+    pre_calls = 0
+    post_calls = 0
+    post_outputs = ()
+
+    @staticmethod
+    def __new__(cls, value: torch.Tensor) -> torch.Tensor:
+        return torch.Tensor._make_subclass(cls, value, False)
+
+    def fsdp_pre_all_gather(self, mesh: Any, outer_size: torch.Size, outer_stride: tuple,
+                           module: torch.nn.Module, mp_policy: MixedPrecisionPolicy) -> tuple:
+        """Gather raw bytes and F32 scales, preserving odd mixed-wire offsets."""
+        del mesh, outer_size, outer_stride, module, mp_policy
+        type(self).pre_calls += 1
+        data = self.as_subclass(torch.Tensor).to(torch.uint8)
+        scale = torch.tensor([[float('nan'), -0.0]], device=self.device).expand(data.shape[0], 2).clone()
+        payloads = (data, scale)
+        if self.payload_count == 4:
+            payloads += (data + 1, scale.clone())
+        return payloads, object()
+
+    def fsdp_post_all_gather(self, outputs: tuple, metadata: Any, param_dtype: torch.dtype,
+                            *, out: torch.Tensor | None = None) -> tuple | None:
+        """Reconstruct once, then update the stable out without replacing its gradients."""
+        del metadata
+        type(self).post_calls += 1
+        type(self).post_outputs = outputs
+        value = outputs[0].to(param_dtype)
+        if out is None:
+            return value, (value, *outputs)
+        with torch.no_grad(), torch.autograd._unsafe_preserve_version_counter(out):
+            out.copy_(value)
+        return None
+
+
+def test_tensor_all_gather_extension_mixed_payloads() -> None:
+    """Feature: Torch-compatible parameter all-gather hooks.
+    Description: Exercise manual first restore, 2/4/2 payloads, fusion and odd byte offsets on real NPUs.
+    Expectation: Payload bits, logical weights, stable Parameter/grad identities and request lifetimes agree.
+    """
+    init_backend(_DEVICE_TYPE)
+    torch.npu.config.allow_internal_format = False
+    mesh = init_device_mesh(_DEVICE_TYPE, (dist.get_world_size(),), mesh_dim_names=('efs',))
+    device = _current_device()
+    reference = torch.arange(dist.get_world_size() * 3, device=device).reshape(-1, 3).float()
+    for fused in (False, True):
+        module = torch.nn.Module()
+        module.a = torch.nn.Parameter(_WireTensor(reference.clone()))
+        module.b = torch.nn.Parameter(_WireTensor(reference + 10))
+        fully_shard(module, mesh=mesh, reshard_after_forward=True,
+                    mp_policy=MixedPrecisionPolicy(param_dtype=torch.bfloat16),
+                    comm_fusion=CommFusionPolicy(enable_comm_fusion=fused, comm_fusion_zero_copy=fused))
+        state = module.hsdp_scheduler.hsdp_state
+        stable = {}
+        _WireTensor.pre_calls = _WireTensor.post_calls = 0
+        for cycle, (count, phase) in enumerate(((2, 'forward'), (4, 'backward'), (2, 'forward'))):
+            _WireTensor.payload_count = count
+            state.unshard(async_op=True, phase=phase)
+            for param in state.hsdp_params:
+                assert param.has_all_gather_extension
+                assert len(param.all_gather_inputs) == count
+            state.complete_unshard()
+            for param in state.hsdp_params:
+                name = param._module_info.param_name
+                tensor = param.unsharded_param
+                torch.testing.assert_close(tensor, (reference + (10 if name == 'b' else 0)).bfloat16(),
+                                           atol=0, rtol=0)
+                if cycle == 0:
+                    tensor.grad = torch.ones_like(tensor)
+                    stable[name] = tensor, tensor.grad, tensor._version
+                else:
+                    old, grad, version = stable[name]
+                    assert tensor is old and tensor.grad is grad and tensor._version == version
+                assert param.requires_phase_refresh('backward') == (phase == 'forward')
+            outputs = _WireTensor.post_outputs
+            expected_bits = torch.tensor([[float('nan'), -0.0]], device=device).expand(reference.shape[0], 2)
+            torch.testing.assert_close(outputs[1].view(torch.int32), expected_bits.contiguous().view(torch.int32),
+                                       atol=0, rtol=0)
+            assert _WireTensor.pre_calls == _WireTensor.post_calls == 2 * (cycle + 1)
+            state.shard()
+        for param in state.hsdp_params:
+            # Public cleanup/reset are idempotent after a completed representation.
+            param.free_unsharded_param()
+            param.clear_extension_request()
+            param.discard_extension_request()
+            assert param._sharded_local_tensor.untyped_storage().nbytes() > 0
+            param.reset_sharded_param()
+        dist.barrier()
+    precise = reference / 1000 + 1.001
+    for fused in (False, True):
+        module = _DenseGatherProvider()
+        module.a = torch.nn.Parameter(precise.clone())
+        module.b = torch.nn.Parameter(precise + 1)
+        module.c = torch.nn.Parameter(precise + 2)
+        fully_shard(
+            module, mesh=mesh, reshard_after_forward=True,
+            mp_policy=MixedPrecisionPolicy(
+                param_dtype=torch.bfloat16,
+                custom_params={module.a: {'param_dtype': torch.float32}, module.b: {'param_dtype': None}},
+            ),
+            comm_fusion=CommFusionPolicy(enable_comm_fusion=fused, comm_fusion_zero_copy=fused),
+        )
+        state = module.hsdp_scheduler.hsdp_state
+        stable = {}
+        for cycle, phase in enumerate(('forward', 'backward')):
+            state.unshard(async_op=True, phase=phase)
+            state.complete_unshard()
+            for param in state.hsdp_params:
+                name = param._module_info.param_name
+                tensor = param.unsharded_param
+                expected = precise + {'a': 0, 'b': 1, 'c': 2}[name]
+                if name == 'c':
+                    expected = expected.bfloat16()
+                torch.testing.assert_close(tensor, expected, atol=0, rtol=0)
+                if cycle == 0:
+                    tensor.grad = torch.ones_like(tensor)
+                    stable[name] = tensor, tensor.grad, tensor._version
+                else:
+                    old, grad, version = stable[name]
+                    assert tensor is old and tensor.grad is grad and tensor._version == version
+            state.shard()
+        dist.barrier()
+    if dist.get_rank() == 0:
+        print('PASS native Tensor hooks: fused/nonfused 2/4/2 byte/scale payloads on two NPUs', flush=True)
+        print('PASS module hooks: fused/nonfused FP32/no-cast overrides and default BF16 on two NPUs', flush=True)
+    dist.destroy_process_group()

@@ -18,7 +18,10 @@
 """HSDP parameter"""
 # pylint: disable=W0212
 from dataclasses import dataclass
-from typing import Callable, List, Optional, cast
+import os
+import inspect
+import weakref
+from typing import Any, Callable, List, Optional, cast
 
 import torch
 import torch.distributed as dist
@@ -29,6 +32,13 @@ from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.layout import Layout
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard, StridedShard
+from hyper_parallel.core.fully_shard._fsdp_collectives import (
+    ExtensionsData,
+    FSDPGatherInfo,
+    copy_out_all_gather,
+    launch_all_gather,
+    wait_all_gather,
+)
 from hyper_parallel.core.fully_shard.hsdp_utils import (
     ParamModuleInfo,
     ShardedState,
@@ -46,6 +56,28 @@ from hyper_parallel.core.fully_shard.utils import (
 )
 
 
+@torch.no_grad()
+def pack_reduce_scatter_input(gradient: torch.Tensor, dtype: torch.dtype,
+                              world_size: int, shard_dim: int, output: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """Convert each shard directly into the final rank-major RS buffer.
+
+    Avoids materializing both a full reduction-dtype gradient and its concatenated
+    permutation. Each destination slice is contiguous, including when the source
+    gradient is a transposed view. The caller owns the returned storage until RS
+    has finished. Uneven nonzero-dimension shards are rejected by FSDP itself.
+    """
+    if world_size < 1 or not 0 <= shard_dim < gradient.ndim or gradient.size(shard_dim) % world_size:
+        raise ValueError("reduce-scatter packing requires an evenly divisible valid shard dimension")
+    shape = list(gradient.shape)
+    shape[shard_dim] //= world_size
+    result = torch.empty((world_size, *shape), dtype=dtype, device=gradient.device) if output is None else output
+    if result.shape != (world_size, *shape) or result.dtype != dtype or result.device != gradient.device:
+        raise ValueError("RS packing output has incorrect shape, dtype or device")
+    for destination, source in zip(result.unbind(0), gradient.chunk(world_size, dim=shard_dim)):
+        destination.copy_(source)
+    return result.view(-1)
+
+
 def _copy_without_bumping_version(dst: torch.Tensor, src: torch.Tensor) -> None:
     """Copy into ``dst`` while preserving its autograd version counter."""
     # pylint: disable=W0212
@@ -55,10 +87,16 @@ def _copy_without_bumping_version(dst: torch.Tensor, src: torch.Tensor) -> None:
 
 @dataclass
 class ReduceScatterCommCtx:
-    """Per-parameter reduce-scatter output and asynchronous work."""
+    """Per-parameter reduction output, work and optional producer-stream fence.
+
+    A module gradient context may also produce a result without a collective
+    when the shard group has size one. Its event is consumed at the same wait
+    boundary as an asynchronous reduce-scatter handle.
+    """
 
     reduce_scatter_output: Optional[torch.Tensor] = None
     reduce_scatter_handle: Optional[dist.Work] = None
+    ready_event: Any = None
 
 
 @dataclass
@@ -75,6 +113,7 @@ class AllGatherCommCtx:
 
     allgather_output: Optional[torch.Tensor] = None
     allgather_handle: Optional[dist.Work] = None
+    allgather_input: Optional[torch.Tensor] = None
 
 
 class ParameterHookMigrator:
@@ -169,47 +208,44 @@ class HSDPParamV2:
         self.param_dtype = None
         self.reduce_dtype = None
         self.offload_to_cpu: bool = isinstance(offload_policy, CPUOffloadPolicy)
-        self.pin_memory = (
-            self.offload_to_cpu and cast(CPUOffloadPolicy, offload_policy).pin_memory
-        )
+        self.pin_memory = self.offload_to_cpu and cast(CPUOffloadPolicy, offload_policy).pin_memory
         self._parameter_hook_migrator = ParameterHookMigrator()
         # ``source_shard_info`` is built and validated by the owning state
         # (``_build_param_source_shard_info``): for a native DTensor parameter it always
         # describes that parameter's own mesh/placements. Only the agreement
         # between the two is re-checked here, because it is the invariant the
         # sharding math below depends on.
-        if isinstance(param, DTensor) != (
-            source_shard_info is not None and source_shard_info.origin_is_dtensor
-        ):
+        if isinstance(param, DTensor) != (source_shard_info is not None and source_shard_info.origin_is_dtensor):
             raise ValueError(
                 "source_shard_info.origin_is_dtensor must be True exactly for native DTensor parameters, "
                 f"got parameter type {type(param).__name__} and source_shard_info={source_shard_info}"
             )
         self.source_shard_info = source_shard_info
-        self._orig_param_is_dtensor = (
-            source_shard_info is not None and source_shard_info.origin_is_dtensor
-        )
+        self._orig_param_is_dtensor = source_shard_info is not None and source_shard_info.origin_is_dtensor
         self._orig_dtensor_mesh = source_shard_info.mesh if self._orig_param_is_dtensor else None
-        self._orig_dtensor_placements = (
-            tuple(source_shard_info.placements) if self._orig_param_is_dtensor else None
-        )
+        self._orig_dtensor_placements = tuple(source_shard_info.placements) if self._orig_param_is_dtensor else None
         self._storage_source_layout = self._build_storage_source_layout()
         self._spmd_shard_mesh_dim = self.mesh_info.shard_mesh_dim
         self._spmd_replicate_mesh_dim = self.mesh_info.replicate_mesh_dim
+        self._owning_scheduler_ref: Optional[weakref.ReferenceType] = None
+        self._gather_phase = "forward"
+        self._gather_reshard_after_forward = True
+        self._mp_policy = mp_policy
+        self._extension_inputs = self._extension_local = self._extension_packet = None
+        self._unsharded_inner_tensors = []
         self._init_sharded_param(param, shard_placement_fn)
         self.unsharded_accumulated_grad = None
         self._param_fqn: Optional[str] = None
         self.unsharded_param_buffers: List[torch.Tensor] = []
         self.allgather_comm_ctx = AllGatherCommCtx()
-        self._post_load_hook_handle = (
-            module_info.module.register_load_state_dict_post_hook(
-                lambda *args, **kwargs: self.reset_sharded_param()
-            )
+        self._post_load_hook_handle = module_info.module.register_load_state_dict_post_hook(
+            lambda *args, **kwargs: self.reset_sharded_param()
         )
         self.reduce_scatter_comm_ctx = ReduceScatterCommCtx()
         self.all_reduce_comm_ctx = AllReduceCommCtx()
         self._parameter_hook_migrator._save_backward_hooks(param)
         self._grad = None
+        self.pack_reduce_input = os.environ.get("HP_FSDP_PACK_REDUCE_INPUT", "0") == "1"
         # Keep reduce-scatter accumulation in reduce_dtype until the final
         # micro-step performs the optional replicate all-reduce.
         self._reduce_partial_output = None
@@ -420,6 +456,10 @@ class HSDPParamV2:
         The current gradient slots belong to a later backward and must remain
         untouched. Results stay in ``reduce_scatter_comm_ctx`` until consumed.
         """
+        if getattr(self.reduce_scatter_comm_ctx, "ready_event", None) is not None:
+            torch.get_device_module(self.device).current_stream(self.device).wait_event(
+                self.reduce_scatter_comm_ctx.ready_event)
+            self.reduce_scatter_comm_ctx.ready_event = None
         if self.reduce_scatter_comm_ctx.reduce_scatter_handle is not None:
             self.reduce_scatter_comm_ctx.reduce_scatter_handle.wait()
             self._grad.untyped_storage().resize_(0)
@@ -604,9 +644,8 @@ class HSDPParamV2:
             self.replicate_world_size = self.mesh_info.replicate_mesh_size
         else:
             self.replicate_world_size = 1
-        self.is_replicate_param = (
-            isinstance(self.mesh_info, DDPMeshInfo)
-            and not isinstance(self.mesh_info, HSDPMeshInfo)
+        self.is_replicate_param = isinstance(self.mesh_info, DDPMeshInfo) and not isinstance(
+            self.mesh_info, HSDPMeshInfo
         )
 
         self._init_shard_placements(
@@ -623,6 +662,12 @@ class HSDPParamV2:
             empty_slice[shard_dim] = slice(param_data.size(shard_dim), None)
             local_shard = param_data[tuple(empty_slice)]
         sharded_param = local_shard.clone().contiguous()
+        self._init_extensions(sharded_param)
+        original_hooks = any(
+            callable(getattr(param_data, name, None)) for name in ("fsdp_pre_all_gather", "fsdp_post_all_gather")
+        )
+        if original_hooks and not self.has_all_gather_extension:
+            raise ValueError("parameter sharding lost its Tensor all-gather hook representation")
         self.sharded_size = sharded_param.size()
         self.contiguous_sharded_stride = make_contiguous_strides_for(self.sharded_size)
         self.padded_sharded_param_size = chunks[0].size()
@@ -653,6 +698,8 @@ class HSDPParamV2:
         self._sharding_spec = self._build_sharding_spec(param, param_data)
 
         self.sharded_param = nn.Parameter(self.to_sharded_dtensor(sharded_param))
+        local_tensor = self.sharded_param._local_tensor
+        self._init_extensions(local_tensor)
         self.sharded_param._layout = self._sharding_spec
         self.sharded_param._placements = tuple(self._sharding_spec.placements)
         self.sharded_param.requires_grad_(param.requires_grad)
@@ -695,12 +742,25 @@ class HSDPParamV2:
             device: Device on which to allocate the output buffers.
             force_recreate: If True, always recreate buffers even if already initialized.
         """
+        if self.has_all_gather_extension:
+            buffers = self.unsharded_param_buffers
+            self.unsharded_param_buffers = [
+                (
+                    buffers[index]
+                    if index < len(buffers)
+                    and buffers[index].numel() == numel * world_size
+                    and buffers[index].dtype == dtype
+                    and buffers[index].device == device
+                    else torch.empty(numel * world_size, dtype=dtype, device=device)
+                )
+                for index, (numel, dtype) in enumerate(zip(all_gather_input_numels, all_gather_input_dtypes))
+            ]
+            return
         if not force_recreate and len(self.unsharded_param_buffers) > 0:
             return  # already initialized
         if force_recreate and hasattr(self, "_unsharded_param"):
             raise RuntimeError(
-                "Cannot recreate unsharded_param_buffers after initializing the stable "
-                "unsharded parameter."
+                "Cannot recreate unsharded_param_buffers after initializing the stable unsharded parameter."
             )
         self.unsharded_param_buffers = [
             torch.empty(torch.Size([numel * world_size]), dtype=dtype, device=device)
@@ -709,10 +769,11 @@ class HSDPParamV2:
 
     def init_unsharded_param(self) -> None:
         """Initialize the stable unsharded parameter from its final output storage."""
+        if self.has_all_gather_extension:
+            self._post_all_gather_extension()
+            return
         if len(self.unsharded_param_buffers) != 1:
-            raise AssertionError(
-                f"Expected 1 unsharded_param_buffer, got {len(self.unsharded_param_buffers)}"
-            )
+            raise AssertionError(f"Expected 1 unsharded_param_buffer, got {len(self.unsharded_param_buffers)}")
 
         if self.allgather_comm_ctx.allgather_output is not None:
             packed_shape = list(self.sharded_size)
@@ -723,9 +784,7 @@ class HSDPParamV2:
                 dim=0,
             )
             # pylint: disable=W0212
-            with torch.autograd._unsafe_preserve_version_counter(
-                self.unsharded_param_buffers[0]
-            ):
+            with torch.autograd._unsafe_preserve_version_counter(self.unsharded_param_buffers[0]):
                 torch.cat(
                     chunks,
                     dim=self.hsdp_placement.dim,
@@ -760,7 +819,7 @@ class HSDPParamV2:
     def to_sharded(self) -> None:
         """Install the sharded parameter on managed modules and update state."""
         self._setattr_on_modules(self.sharded_param)
-        if self.unsharded_param_buffers[0] is not self._sharded_param_data:
+        if self.has_all_gather_extension or self.unsharded_param_buffers[0] is not self._sharded_param_data:
             self.free_unsharded_param()
         self.sharded_state = ShardedState.SHARDED
 
@@ -848,20 +907,21 @@ class HSDPParamV2:
 
     def free_unsharded_param(self) -> None:
         """Release storage of the unsharded parameter buffers."""
-        for tensor in self.unsharded_param_buffers:
+        for tensor in (*self.unsharded_param_buffers, *getattr(self, "_unsharded_inner_tensors", ())):
             storage = tensor.untyped_storage()
             if storage.size() != 0:
                 storage.resize_(0)
+        self._representation_phase = None
 
     @property
     def all_gather_inputs(self) -> list[torch.Tensor]:
         """Return the local sharded tensor to use as input for all-gather, applying dtype cast if needed."""
         self._assert_in_states(ShardedState.SHARDED)
+        if self.has_all_gather_extension:
+            return self._extension_all_gather_inputs()
         sharded_param_data = self._sharded_param_data
         if self.offload_to_cpu:
-            sharded_param_data = sharded_param_data.to(
-                self.device, non_blocking=True
-            )
+            sharded_param_data = sharded_param_data.to(self.device, non_blocking=True)
         if self.param_dtype is not None and self.param_dtype != sharded_param_data.dtype:
             return [sharded_param_data.to(self.param_dtype)]
         return [sharded_param_data]
@@ -997,6 +1057,15 @@ class HSDPParamV2:
         detaches the rebuilt persistent storage from autograd because it is
         not part of a forward computation.
         """
+        reference = getattr(self, "_owning_scheduler_ref", None)
+        scheduler = reference() if reference is not None else None
+        if scheduler is not None and (
+            getattr(scheduler.hsdp_state.param_group, "_extension_gathers", ())
+            or (self.has_all_gather_extension and scheduler.hsdp_state._all_gather_started)
+        ):
+            scheduler.hsdp_state.discard_pending_gather()
+        if getattr(self, "_extension_packet", None) is not None:
+            self.discard_extension_request()
         new_param = self._resolve_reset_param()
         local_tensor = new_param._local_tensor if isinstance(new_param, DTensor) else new_param
         if local_tensor.is_meta:
@@ -1015,7 +1084,9 @@ class HSDPParamV2:
         local_tensor, pinned_local_tensor = self._pin_reset_local_tensor_if_needed(local_tensor)
         if not isinstance(self.sharded_param, DTensor):
             raise AssertionError(f"Expected DTensor, got {type(self.sharded_param)}")
-        if not same_local_tensor or pinned_local_tensor:
+        # A subclass replacement can change the hook receiver while sharing storage.
+        # pylint: disable=unidiomatic-typecheck
+        if not same_local_tensor or pinned_local_tensor or type(local_tensor) is not self._sharded_local_tensor_type:
             self._refresh_sharded_local_tensor(local_tensor, shard_dim)
         self._sharding_spec.set_tensor_meta(
             self._sharding_spec.tensor_shape,
@@ -1024,6 +1095,15 @@ class HSDPParamV2:
         )
         self.sharded_param._layout = self._sharding_spec
         self.sharded_param._placements = tuple(self._sharding_spec.placements)
+        self._init_extensions(self.sharded_param._local_tensor)
+        if self.has_all_gather_extension:
+            self.init_dtype_attrs(self._mp_policy)
+            if hasattr(self, "_unsharded_param") and self._unsharded_param.dtype != (
+                self.param_dtype or self.orig_dtype
+            ):
+                raise ValueError(
+                    "changing the reconstructed all-gather parameter dtype requires rebuilding the FSDP unit"
+                )
         # After ``to_empty`` replaces the module parameter with a plain tensor,
         # re-install the DTensor ``nn.Parameter`` so the optimizer and forward
         # hooks see the correct object.  Idempotent when the module already
@@ -1054,6 +1134,22 @@ class HSDPParamV2:
         The output buffer and optional asynchronous handle are stored in the
         parameter communication context.
         """
+        if self.has_all_gather_extension:
+            inputs = tuple(self.all_gather_inputs)
+            self._extension_packet = launch_all_gather(
+                inputs,
+                self.shard_world_size,
+                self.shard_rank,
+                getattr(self.mesh_info, "shard_process_group", None),
+                async_op=async_op,
+            )
+            self.init_unsharded_param_buffers(
+                [value.numel() for value in inputs],
+                [value.dtype for value in inputs],
+                self.shard_world_size,
+                self.device,
+            )
+            return
         all_gather_input = self.all_gather_inputs[0]
 
         if self.shard_world_size <= 1 or self.mesh_info.shard_process_group is None:
@@ -1075,17 +1171,14 @@ class HSDPParamV2:
         )
         self.alloc_unsharded_param_buffers()
 
+        self.allgather_comm_ctx.allgather_input = all_gather_input
         self.allgather_comm_ctx.allgather_output = self.unsharded_param_buffers[0]
         if self.hsdp_placement.dim != 0:
             # Non-dim-0 sharding uses an extra all-gather buffer before
             # restoring the original dimension with chunk + cat.
-            self.allgather_comm_ctx.allgather_output = torch.empty_like(
-                self.unsharded_param_buffers[0]
-            )
+            self.allgather_comm_ctx.allgather_output = torch.empty_like(self.unsharded_param_buffers[0])
         # pylint: disable=W0212
-        with torch.autograd._unsafe_preserve_version_counter(
-            self.allgather_comm_ctx.allgather_output
-        ):
+        with torch.autograd._unsafe_preserve_version_counter(self.allgather_comm_ctx.allgather_output):
             self.allgather_comm_ctx.allgather_handle = dist.all_gather_into_tensor(
                 self.allgather_comm_ctx.allgather_output,
                 all_gather_input,
@@ -1096,26 +1189,45 @@ class HSDPParamV2:
         if self.allgather_comm_ctx.allgather_output is self.unsharded_param_buffers[0]:
             self.allgather_comm_ctx.allgather_output = None
 
-
     def unshard(self, async_op: bool = False) -> None:
         """Start gathering the full parameter when no gather is already pending.
 
         Args:
             async_op: Whether to launch the all-gather asynchronously.
         """
-        if self.allgather_comm_ctx.allgather_handle is not None:
+        if self.allgather_comm_ctx.allgather_handle is not None or getattr(self, "_extension_packet", None) is not None:
             # Already triggered by HSDPState.prefetch(), so return directly.
             return  # no-op
         self._get_unsharded_param_data(async_op=async_op)
-
 
     def wait_for_unshard(self) -> None:
         """Wait for the parameter all-gather and expose the unsharded parameter."""
         self._assert_in_states(ShardedState.SHARDED)
 
+        if self.has_all_gather_extension:
+            packet = self._extension_packet
+            if packet is not None:
+                wait_all_gather(packet)
+                self.alloc_unsharded_param_buffers()
+                copy_out_all_gather(packet, self.unsharded_param_buffers)
+            self.init_unsharded_param()
+            self.to_unsharded()
+            return
         if self.allgather_comm_ctx.allgather_handle is not None:
             self.allgather_comm_ctx.allgather_handle.wait()
             self.allgather_comm_ctx.allgather_handle = None
+
+        all_gather_input = self.allgather_comm_ctx.allgather_input
+        if all_gather_input is not None and self.device.type != "cpu":
+            # A prefetched gather may be waited on a different stream. Its input
+            # must survive backend wait cleanup, which may release saved tensors.
+            # Record afterwards so that cleanup cannot erase this dependency.
+            stream = torch.get_device_module(self.device).current_stream(self.device)
+            all_gather_input.record_stream(stream)
+            self.unsharded_param_buffers[0].record_stream(stream)
+            if self.allgather_comm_ctx.allgather_output is not None:
+                self.allgather_comm_ctx.allgather_output.record_stream(stream)
+        self.allgather_comm_ctx.allgather_input = None
 
         self.init_unsharded_param()
         self.to_unsharded()
@@ -1156,22 +1268,27 @@ class HSDPParamV2:
         else:
             self._grad = self.unsharded_grad_data
             self.unsharded_param.grad = None
-        self._grad = self._grad.to(self.reduce_comm_dtype(self._grad))
         shard_dim = self.hsdp_placement.dim
-        if self.shard_world_size <= 1:
-            self._grad = self._grad.contiguous().view(-1)
-        elif shard_dim != 0:
-            grad_chunks = torch.chunk(self._grad, self.shard_world_size, dim=shard_dim)
-            self._grad = torch.cat(grad_chunks, dim=0).contiguous().view(-1)
-            grad_chunks = None
+        if getattr(self, "pack_reduce_input", False) and self.shard_world_size > 1 and shard_dim != 0:
+            self._grad = pack_reduce_scatter_input(
+                self._grad, self.reduce_comm_dtype(self._grad), self.shard_world_size, shard_dim)
         else:
-            padded_unsharded_dim0 = self.padded_sharded_param_size[0] * self.shard_world_size
-            if self._grad.size(0) != padded_unsharded_dim0:
-                padded_unsharded_size = torch.Size((padded_unsharded_dim0, *self._grad.shape[1:]))
-                padded_grad = self._grad.new_zeros(padded_unsharded_size)
-                padded_grad.narrow(0, 0, self._grad.size(0)).copy_(self._grad)
-                self._grad = padded_grad
-            self._grad = self._grad.contiguous().view(-1)
+            self._grad = self._grad.to(self.reduce_comm_dtype(self._grad))
+            shard_dim = self.hsdp_placement.dim
+            if self.shard_world_size <= 1:
+                self._grad = self._grad.contiguous().view(-1)
+            elif shard_dim != 0:
+                grad_chunks = torch.chunk(self._grad, self.shard_world_size, dim=shard_dim)
+                self._grad = torch.cat(grad_chunks, dim=0).contiguous().view(-1)
+                grad_chunks = None
+            else:
+                padded_unsharded_dim0 = self.padded_sharded_param_size[0] * self.shard_world_size
+                if self._grad.size(0) != padded_unsharded_dim0:
+                    padded_unsharded_size = torch.Size((padded_unsharded_dim0, *self._grad.shape[1:]))
+                    padded_grad = self._grad.new_zeros(padded_unsharded_size)
+                    padded_grad.narrow(0, 0, self._grad.size(0)).copy_(self._grad)
+                    self._grad = padded_grad
+                self._grad = self._grad.contiguous().view(-1)
         apply_gradient_scaling_factor(self._grad, self.gradient_scaling_factor)
 
         shard_process_group = self.mesh_info.shard_process_group if isinstance(self.mesh_info, FSDPMeshInfo) else None
@@ -1301,6 +1418,197 @@ class HSDPParamV2:
         replicate_mesh_dim_names = tuple(mesh_dim_names[mesh_dim] for mesh_dim in replicate_mesh_dims)
         replicate_mesh = source_mesh[replicate_mesh_dim_names].flatten()
         return replicate_mesh.get_group() if replicate_mesh.size() > 1 else None
+
+    @property
+    def has_all_gather_extension(self) -> bool:
+        """Whether this parameter selected one module or native Tensor hook pair."""
+        return getattr(self, "_extension_source", None) is not None
+
+    def _init_extensions(self, local_tensor: torch.Tensor) -> None:
+        """Cache a unique hook source, never the first local Tensor's bound methods."""
+        info = self._module_info
+        providers = {}
+        for owner, name in zip((info.module, *info.shared_modules), (info.param_name, *info.shared_param_names)):
+            selected = tuple(getattr(owner, "fsdp_all_gather_hook_params", ()))
+            if len(selected) != len(set(selected)) or any(key not in owner._parameters for key in selected):
+                raise ValueError("module all-gather selections must name unique registered local parameters")
+            if name in selected:
+                providers[id(owner)] = owner
+        if len(providers) > 1:
+            raise ValueError("shared all-gather parameter has conflicting module providers")
+        source = None
+        self._module_gather_owner = None
+        self._tensor_pre_arg_count = None
+        if providers:
+            owner = next(iter(providers.values()))
+            if owner is not info.module:
+                raise ValueError("shared alias must select the canonical parameter owner for all-gather")
+            pre, post = getattr(owner, "fsdp_pre_all_gather", None), getattr(owner, "fsdp_post_all_gather", None)
+            if not callable(pre) or not callable(post):
+                raise ValueError("module must define both fsdp_pre_all_gather and fsdp_post_all_gather")
+            try:
+                inspect.signature(pre).bind(
+                    None,
+                    self._orig_size,
+                    self._contiguous_orig_stride,
+                    owner,
+                    self._mp_policy,
+                    param_name=info.param_name,
+                    local_tensor=local_tensor,
+                    gather_info=None,
+                )
+                inspect.signature(post).bind(
+                    (), None, None, out=None, param_name=info.param_name, local_tensor=local_tensor
+                )
+            except TypeError as error:
+                raise ValueError("invalid HP module all-gather hook signature") from error
+            self._module_gather_owner = weakref.ref(owner)
+            source = "module"
+        else:
+            pre = getattr(local_tensor, "fsdp_pre_all_gather", None)
+            post = getattr(local_tensor, "fsdp_post_all_gather", None)
+            if callable(pre) != callable(post):
+                raise ValueError("both fsdp_pre_all_gather and fsdp_post_all_gather must be defined")
+            if callable(pre):
+                signature = inspect.signature(pre)
+                count = len(signature.parameters)
+                if count not in (1, 5):
+                    raise ValueError("Tensor pre-all-gather must accept mesh or the canonical five arguments")
+                try:
+                    inspect.signature(post).bind((), None, None, out=None)
+                except TypeError as error:
+                    raise ValueError("Tensor post-all-gather must implement the Torch dtype/out contract") from error
+                self._tensor_pre_arg_count = count
+                source = "tensor"
+        previous = getattr(self, "_extension_source", None)
+        if hasattr(self, "_unsharded_param") and previous != source:
+            raise ValueError("changing all-gather representation requires rebuilding the FSDP unit")
+        if source is not None:
+            if self.hsdp_placement.dim != 0 or self._orig_size[0] % self.shard_world_size:
+                raise ValueError("all-gather extensions currently require evenly divisible dim-0 sharding")
+        self._extension_source = source
+        self._sharded_local_tensor_type = type(local_tensor)
+        # Ordinary fused shards are rebound to flat storage; retaining their old
+        # Tensor here would keep every original allocation alive after rebasing.
+        self._sharded_local_tensor = local_tensor if source is not None else None
+        self._extensions_data = ExtensionsData() if source is not None else None
+
+    def _extension_all_gather_inputs(self) -> list[torch.Tensor]:
+        """Execute pre once and freeze this request's local Tensor and metadata."""
+        if self._extension_inputs is not None:
+            return list(self._extension_inputs)
+        if self.orig_dtype is None:
+            self.init_dtype_attrs(self._mp_policy)
+        local = self._sharded_local_tensor
+        if self.offload_to_cpu:
+            local = local.to(self.device, non_blocking=True)
+        phase = getattr(self, "_gather_phase", "forward")
+        reshard = getattr(self, "_gather_reshard_after_forward", True)
+        module = self._module_info.module
+        mesh = self.mesh_info.mesh
+        shard_dim = self.mesh_info.shard_mesh_dim
+        if shard_dim is not None and mesh.ndim > 1:
+            if mesh.mesh_dim_names:
+                mesh = mesh[mesh.mesh_dim_names[shard_dim]]
+            else:
+                mesh = DeviceMesh.from_group(self.mesh_info.shard_process_group, mesh.device_type)
+        arguments = (mesh, self._orig_size, self._contiguous_orig_stride, module, self._mp_policy)
+        if self._extension_source == "module":
+            owner = self._module_gather_owner()
+            if owner is None:
+                raise RuntimeError("all-gather module provider expired")
+            fqn = self._param_fqn or f"{type(module).__name__}.{self._module_info.param_name}"
+            inputs, metadata = owner.fsdp_pre_all_gather(
+                *arguments,
+                param_name=self._module_info.param_name,
+                local_tensor=local,
+                gather_info=FSDPGatherInfo(phase, reshard, fqn, self.param_dtype or self.orig_dtype),
+            )
+        else:
+            pre = local.fsdp_pre_all_gather
+            inputs, metadata = pre(*arguments) if self._tensor_pre_arg_count == 5 else pre(mesh)
+        if not isinstance(inputs, tuple) or not inputs or not all(isinstance(value, torch.Tensor) for value in inputs):
+            raise ValueError("pre-all-gather must return a nonempty tuple of physical Tensor payloads")
+        self._extension_local = local
+        self._extension_inputs = inputs
+        self._extensions_data.all_gather_metadata = metadata
+        self._extensions_data.all_gather_input_sizes = [value.size() for value in inputs]
+        return list(inputs)
+
+    def _post_all_gather_extension(self) -> None:
+        """Run post once, preserving Torch's first pair and stable out/inner contract."""
+        if self._extension_inputs is None:
+            raise RuntimeError("post-all-gather requires a live pre-all-gather request")
+        outputs = []
+        for buffer, size in zip(self.unsharded_param_buffers, self._extensions_data.all_gather_input_sizes):
+            shape = (size[0] * self.shard_world_size, *size[1:]) if size else (self.shard_world_size,)
+            outputs.append(buffer.view(shape))
+        if self._extension_source == "module":
+            owner = self._module_gather_owner()
+            if owner is None:
+                raise RuntimeError("all-gather module provider expired")
+            post = owner.fsdp_post_all_gather
+            extra = {"param_name": self._module_info.param_name, "local_tensor": self._extension_local}
+        else:
+            post = self._extension_local.fsdp_post_all_gather
+            extra = {}
+        arguments = (tuple(outputs), self._extensions_data.all_gather_metadata, self.param_dtype or self.orig_dtype)
+        if hasattr(self, "_unsharded_param"):
+            for tensor in self._unsharded_inner_tensors:
+                size = tensor.numel() * tensor.element_size()
+                if tensor.untyped_storage().nbytes() != size:
+                    tensor.untyped_storage().resize_(size)
+            with torch.no_grad():
+                post(*arguments, out=self._unsharded_param, **extra)
+        else:
+            result = post(*arguments, **extra)
+            if not isinstance(result, tuple) or len(result) != 2:
+                raise ValueError("first post-all-gather must return (unsharded_tensor, inner_tensors)")
+            value, inner = result
+            if not isinstance(value, torch.Tensor) or not all(isinstance(tensor, torch.Tensor) for tensor in inner):
+                raise ValueError("post-all-gather returned invalid logical or inner tensors")
+            self._unsharded_inner_tensors = list(inner)
+            value = torch.as_strided(value, self._orig_size, self._contiguous_orig_stride, storage_offset=0)
+            if self.source_shard_info is not None and self.source_shard_info.origin_is_dtensor:
+                value = DTensor.from_local(value, self.source_shard_info.mesh, self.source_shard_info.placements)
+            self._unsharded_param = nn.Parameter(value, requires_grad=self.sharded_param.requires_grad)
+        if self.device.type != "cpu":
+            stream = torch.get_device_module(self.device).current_stream(self.device)
+            for value in (*self._extension_inputs, *self.unsharded_param_buffers, *self._unsharded_inner_tensors):
+                value.record_stream(stream)
+        self._representation_phase = getattr(self, "_gather_phase", "forward")
+        self._representation_reshard = getattr(self, "_gather_reshard_after_forward", True)
+        self._representation_consumed = False
+        self._extensions_data.clear()
+        self._extension_inputs = self._extension_local = None
+        self._extension_packet = None
+
+    def clear_extension_request(self) -> None:
+        """Drop request-only references after successful completion or device abort."""
+        if self.has_all_gather_extension:
+            self._extensions_data.clear()
+        self._extension_packet = self._extension_inputs = self._extension_local = None
+
+    def discard_extension_request(self) -> None:
+        """Discard unused payloads after successful wait, without running post."""
+        if self._extension_packet is not None:
+            wait_all_gather(self._extension_packet)
+        if self.has_all_gather_extension:
+            self.free_unsharded_param()
+            self._extensions_data.clear()
+        self.clear_extension_request()
+
+    def requires_phase_refresh(self, phase: str) -> bool:
+        """A forward-only representation cannot satisfy a true backward request."""
+        if not self.has_all_gather_extension or phase != "backward":
+            return False
+        if self._extension_inputs is not None:
+            return self._gather_phase == "forward" and self._gather_reshard_after_forward
+        return (
+            self.sharded_state == ShardedState.UNSHARDED
+            and getattr(self, "_representation_phase", None) == "forward"
+            and getattr(self, "_representation_reshard", True)
+        )
 
 
 def set_requires_grad_if_needed(

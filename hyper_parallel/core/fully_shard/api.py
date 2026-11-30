@@ -105,6 +105,7 @@ def _resolve_local_tensor(
 
 class _UnshardHandle:
     """Unshard handle for user call HSDPModule.unshard(async_op=True)"""
+
     def __init__(self, hsdp_state=None):
         """
         Initialize an async unshard handle.
@@ -114,10 +115,10 @@ class _UnshardHandle:
         """
         self._hsdp_state = hsdp_state
 
-    def wait(self):
-        """Block until the async unshard operation completes."""
+    def wait(self) -> None:
+        """Complete the whole unit and notify its post-unshard consumer once."""
         if self._hsdp_state is not None:
-            self._hsdp_state.wait_for_unshard()
+            self._hsdp_state.complete_unshard()
             self._hsdp_state = None
 
 

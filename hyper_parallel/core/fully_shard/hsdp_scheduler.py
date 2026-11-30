@@ -15,9 +15,11 @@
 """HSDP scheduler"""
 import functools
 import inspect
+import weakref
 from collections import deque
+from contextlib import nullcontext
 from itertools import chain
-from typing import Any, Callable, List, Mapping, Optional, ParamSpec, Tuple, TypeVar, Union
+from typing import Any, Callable, List, Mapping, Optional, ParamSpec, Protocol, Tuple, TypeVar, Union
 
 import torch
 from torch import nn
@@ -44,8 +46,22 @@ logger = get_logger("FSDP")
 
 nn.Module = nn.Module
 
+
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
+
+
+class FSDPAllGatherExtension(Protocol):
+    """Notify consumers during FSDP-owned parameter restoration."""
+
+    def fsdp_pre_forward(self, state: Any, args: tuple, kwargs: dict) -> None:
+        """Optionally inspect cast forward inputs before restoring parameters."""
+
+    def fsdp_pre_all_gather(self, state: Any) -> None:
+        """Observe submission of an actual parameter all-gather."""
+
+    def fsdp_post_unshard(self, state: Any) -> None:
+        """Consume complete parameters, including restores that reuse them."""
 
 
 def _dynamo_disable(func: Callable[_P, _R]) -> Callable[_P, _R]:
@@ -89,6 +105,7 @@ class HSDPSchedulerContext:
         self.all_hsdp_schedulers = []
         # Parameter FQNs are initialized once after all schedulers share this context.
         self._param_fqn_initialized = False
+        self.all_gather_post_stream = None
         # Each queue entry normally belongs to one non-fused unit, including empty units.
         # Configuration and queues are shared by the entire module tree.
         self.reduce_interval: int = 1
@@ -107,6 +124,16 @@ class HSDPSchedulerContext:
         groups = self.pre_all_reduce_groups.pop()
         self.pre_reduce_scatter_params[-1].extend(params)
         self.pre_all_reduce_groups[-1].extend(groups)
+
+
+def _resolve_module_hook(reference):
+    """Resolve a cached weak method without extending its module's lifetime."""
+    if reference is None:
+        return None
+    hook = reference()
+    if hook is None:
+        raise RuntimeError("FSDP module hook owner was released before its unit")
+    return hook
 
 
 class HSDPSchedulerV2:
@@ -159,6 +186,7 @@ class HSDPSchedulerV2:
         self.forward_prefetch_cells = []
         self.backward_prefetch_cells = []
         self._backup_forward_fetch = None
+        self._pre_reduce_hook = None
         # Flag to identify root module.
         self._is_root = True
         # module and its all sub-modules share one same 'HSDPSchedulerContext'
@@ -167,6 +195,9 @@ class HSDPSchedulerV2:
         # so unshard / PostBackward / reshard run once per forward (aligned with PyTorch FSDP2).
         self._fsdp_group_post_pending: Optional[set] = set() if len(self.modules) > 1 else None
         self._new_cell_state()
+        self._module_pre_forward_hook = None
+        self._module_pre_reduce_hook = None
+        self._discover_module_hooks()
         self._register_hooks()
 
     def _new_cell_state(self):
@@ -190,6 +221,40 @@ class HSDPSchedulerV2:
             self.device,
             source_shard_infos=self.source_shard_infos,
         )
+
+    def _discover_module_hooks(self) -> None:
+        """Discover enabled unit-root hooks and reject swallowed child providers."""
+        state = self.hsdp_state
+        state._owning_scheduler_ref = weakref.ref(self)
+        state._module_post_unshard_hook = None
+        owners = {}
+        for param in state.hsdp_params:
+            param._owning_scheduler_ref = weakref.ref(self)
+            info = param._module_info
+            for owner in (info.module, *info.shared_modules):
+                if getattr(owner, "fsdp_lifecycle_hooks_enabled", False):
+                    owners[id(owner)] = owner
+        enabled_roots = [owner for owner in self.modules if getattr(owner, "fsdp_lifecycle_hooks_enabled", False)]
+        if owners and (len(self.modules) != 1 or any(owner is not self.cell for owner in owners.values())):
+            raise ValueError("enabled expert lifecycle providers must form an independent FSDP unit")
+        if not enabled_roots:
+            return
+        if len(self.modules) != 1 or len(enabled_roots) != 1:
+            raise ValueError("module lifecycle hooks require an independent single-root FSDP unit")
+        owner = enabled_roots[0]
+        for name, arguments, target, attribute in (
+            ("fsdp_pre_forward", (state, (), {}), self, "_module_pre_forward_hook"),
+            ("fsdp_post_unshard", (state,), state, "_module_post_unshard_hook"),
+            ("fsdp_pre_reduce", (state,), self, "_module_pre_reduce_hook"),
+        ):
+            hook = getattr(owner, name, None)
+            if not callable(hook):
+                raise ValueError(f"enabled FSDP module must implement {name}")
+            try:
+                inspect.signature(hook).bind(*arguments)
+            except TypeError as error:
+                raise ValueError(f"invalid module hook signature: {name}") from error
+            setattr(target, attribute, weakref.WeakMethod(hook))
 
     def _register_hooks(self):
         """Register the forward and backward hooks driving shard/unshard."""
@@ -317,6 +382,13 @@ class HSDPSchedulerV2:
         """Forward pre hook to unsharded parameter for forward process."""
         logger.debug("hook=forward_pre enter module=%s", self.hsdp_state)
         if self.scheduler_state == FSDPSchedulerState.PRE_BACKWARD:
+            extension = self.hsdp_state.all_gather_extension
+            prepare = _resolve_module_hook(getattr(self, "_module_pre_forward_hook", None))
+            if prepare is None:
+                prepare = getattr(extension, "fsdp_pre_forward", None)
+            if prepare is not None:
+                prepare(self.hsdp_state, args, kwargs)
+                self.hsdp_state.complete_unshard()
             logger.debug("hook=forward_pre skip module=%s reason=pre_backward", self.hsdp_state)
             return args, kwargs
         if self.scheduler_ctx.root_bp_state:
@@ -327,19 +399,29 @@ class HSDPSchedulerV2:
             cast_fn = functools.partial(cast_fp_tensor, self.mp_policy.param_dtype)
             args = apply_to_tensors(cast_fn, args)
             kwargs = apply_to_tensors(cast_fn, kwargs)
+        extension = self.hsdp_state.all_gather_extension
+        prepare = _resolve_module_hook(getattr(self, "_module_pre_forward_hook", None))
+        if prepare is None:
+            prepare = getattr(extension, "fsdp_pre_forward", None)
+        if prepare is not None:
+            prepare(self.hsdp_state, args, kwargs)
         with profiler_record(f"pre_forward unshard:{self.hsdp_state.module_name}"):
             logger.debug("hook=forward_pre action=unshard module=%s", self.hsdp_state)
-            self.hsdp_state.unshard()
+            if self.scheduler_ctx.root_bp_state:
+                self.hsdp_state.unshard(phase="backward")
+            else:
+                self.hsdp_state.unshard()
         for prefetch_cell in self.forward_prefetch_cells:
             prefetch_state = prefetch_cell.hsdp_scheduler.hsdp_state
-            with profiler_record(f"pre_forward prefetch:"
-                                 f"{prefetch_state.module_name}"):
+            with profiler_record(f"pre_forward prefetch:" f"{prefetch_state.module_name}"):
                 logger.debug(
                     "hook=forward_pre action=prefetch module=%s target=%s",
                     self.hsdp_state,
                     prefetch_state,
                 )
                 prefetch_state.prefetch()
+        for prefetch_cell in self.forward_prefetch_cells:
+            prefetch_cell.hsdp_scheduler.hsdp_state.complete_prefetch()
         return args, kwargs
 
     def _lazy_init_all_states(self):
@@ -405,17 +487,19 @@ class HSDPSchedulerV2:
         self.scheduler_state = FSDPSchedulerState.PRE_BACKWARD
         with profiler_record(f"pre_backward unshard:{self.hsdp_state.module_name}"):
             logger.debug("hook=backward_pre action=unshard module=%s", self.hsdp_state)
-            self.hsdp_state.unshard()
+            self.hsdp_state.unshard(phase="backward")
         for prefetch_cell in self.backward_prefetch_cells:
             prefetch_state = prefetch_cell.hsdp_scheduler.hsdp_state
-            with profiler_record(f"pre_backward prefetch:"
-                                 f"{prefetch_state.module_name}"):
+            with profiler_record(f"pre_backward prefetch:" f"{prefetch_state.module_name}"):
                 logger.debug(
                     "hook=backward_pre action=prefetch module=%s target=%s",
                     self.hsdp_state,
                     prefetch_state,
                 )
-                prefetch_state.prefetch()
+                prefetch_state.prefetch(phase="backward")
+
+        for prefetch_cell in self.backward_prefetch_cells:
+            prefetch_cell.hsdp_scheduler.hsdp_state.complete_prefetch()
 
     # pylint: disable=W0613
     def _hsdp_backward_hook(self, cell, grad_inputs, grad_outputs):
@@ -426,7 +510,14 @@ class HSDPSchedulerV2:
             logger.debug("hook=backward_hook action=post_backward module=%s", self.hsdp_state)
             # An empty root would consume a child's tail without issuing its own work.
             if not self.scheduler_ctx.defer_grad_finalize or self.hsdp_state.hsdp_params:
-                self.hsdp_state.post_backward()
+                module_hook = _resolve_module_hook(getattr(self, "_module_pre_reduce_hook", None))
+                delivery = module_hook if module_hook is not None else self._pre_reduce_hook
+                reduction_context = None
+                if delivery is not None:
+                    with torch.profiler.record_function("fsdp::gradient_delivery"):
+                        reduction_context = delivery(self.hsdp_state)
+                with nullcontext() if reduction_context is None else reduction_context:
+                    self.hsdp_state.post_backward()
         if self._fsdp_group_post_pending is not None:
             self._fsdp_group_post_pending.clear()
 
@@ -628,7 +719,20 @@ class HSDPSchedulerV2:
         state = self.hsdp_state
         if state is None:
             return
+        if state.param_group is not None and getattr(state.param_group, "_extension_gathers", ()):
+            state.param_group.discard_extension_gathers()
+        if not state.is_shard and any(
+            getattr(param, "has_all_gather_extension", False) is True
+            and not getattr(param, "_representation_consumed", True)
+            for param in state.hsdp_params
+        ):
+            state.shard()
         for param in state.hsdp_params:
+            if (
+                getattr(param, "has_all_gather_extension", False) is True
+                and getattr(param, "_extension_inputs", None) is not None
+            ):
+                param.discard_extension_request()
             context = param.allgather_comm_ctx
             if context.allgather_handle is None and context.allgather_output is None:
                 continue
@@ -636,6 +740,7 @@ class HSDPSchedulerV2:
                 if context.allgather_handle is not None:
                     context.allgather_handle.wait()
                     context.allgather_handle = None
+                context.allgather_input = None
                 context.allgather_output = None
                 if state.is_shard and param.shard_world_size > 1:
                     param.free_unsharded_param()
@@ -653,6 +758,11 @@ class HSDPSchedulerV2:
                     result.all_gather_output = None
                     bucket.all_gather_result = None
 
+        if state.is_shard:
+            state._all_gather_started = False
+            state._prefetch_pending = False
+            state._unshard_event = None
+
     def check_state_prefetch_handles_consumed(self) -> None:
         """Check that all parameters in the module tree consumed their prefetch work.
 
@@ -666,10 +776,14 @@ class HSDPSchedulerV2:
             if hsdp_state is None:
                 continue
             unconsumed_param_fqns.extend(
-                str(param) for param in hsdp_state.hsdp_params
-                if param.allgather_comm_ctx.allgather_handle is not None
+                str(param) for param in hsdp_state.hsdp_params if param.allgather_comm_ctx.allgather_handle is not None
+            )
+            unconsumed_param_fqns.extend(
+                str(param) for param in hsdp_state.hsdp_params if getattr(param, "_extension_packet", None) is not None
             )
             if hsdp_state.param_group is not None:
+                for entries, _packet in getattr(hsdp_state.param_group, "_extension_gathers", ()):
+                    unconsumed_param_fqns.extend(str(param) for param, _inputs in entries)
                 for bucket in hsdp_state.param_group.all_gather_buckets:
                     result = bucket.all_gather_result
                     if result is not None and result.handle is not None:
@@ -803,3 +917,41 @@ class HSDPSchedulerV2:
             mod.register_forward_pre_hook(self._grouped_forward_pre_hook, with_kwargs=True)
             grouped_forward_hook = _dynamo_disable(self._make_grouped_forward_post_hook(mod))
             self._register_forward_module_hook(mod, grouped_forward_hook)
+
+    def register_all_gather_extension(self, extension: FSDPAllGatherExtension) -> None:
+        """Register hooks on this unit's fixed FSDP restoration lifecycle.
+
+        Args:
+            extension: Notifications before all-gather and after parameter readiness.
+        """
+        if not callable(getattr(extension, "fsdp_pre_all_gather", None)) or not callable(
+            getattr(extension, "fsdp_post_unshard", None)
+        ):
+            raise ValueError("all-gather 扩展必须同时实现前置和后置 hook")
+        if getattr(self.hsdp_state, "_module_post_unshard_hook", None) is not None:
+            raise ValueError("legacy registration and automatic module hooks are mutually exclusive")
+        registered = self.hsdp_state.all_gather_extension
+        if registered is not None and registered is not extension:
+            raise ValueError("同一 FSDP 单元不能注册多个 all-gather 扩展")
+        self.hsdp_state.all_gather_extension = extension
+
+    def register_pre_reduce_hook(self, hook: Callable[[Any], Any]) -> None:
+        """Register completion of asynchronous gradients before native reduction.
+
+        Args:
+            hook: Callback that guarantees complete gradients on FSDP's
+                reduction stream. The root backward joins it before applying grads.
+                Register before the first forward so the restoration/reduction lifecycle is fixed.
+                May return a context manager for the unchanged native post_backward
+                call. A stream context must publish its completion through each
+                parameter's reduce_scatter_comm_ctx.ready_event before exiting.
+        """
+        if getattr(self, "_module_pre_reduce_hook", None) is not None:
+            raise ValueError("legacy registration and automatic module hooks are mutually exclusive")
+        if self.scheduler_ctx.lazy_init_done:
+            raise RuntimeError("pre-reduce hooks must be registered before the first forward")
+        if not callable(hook):
+            raise ValueError("pre-reduce hook must be callable")
+        if self._pre_reduce_hook is not None:
+            raise ValueError("同一 FSDP 单元不能注册多个归约前 hook")
+        self._pre_reduce_hook = hook

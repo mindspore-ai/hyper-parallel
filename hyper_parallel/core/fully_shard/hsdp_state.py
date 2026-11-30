@@ -33,6 +33,7 @@ from hyper_parallel.core.fully_shard.utils import (
     HSDPMeshInfo,
     SourceShardMetaInfo,
 )
+from hyper_parallel.core.fully_shard.hsdp_scheduler import _resolve_module_hook
 from hyper_parallel.core.fully_shard.hsdp_param import HSDPParamV2
 from hyper_parallel.core.fully_shard.param_group import HSDPParamGroup, AllReduceParamGroup
 
@@ -105,6 +106,10 @@ class HSDPStateV2:
         self._move_states_to_device()
         self._init_hsdp_params()
         self.is_shard = True
+        self.all_gather_extension = None
+        self._all_gather_started = False
+        self._unshard_event = None
+        self._prefetch_pending = False
         self.module_name = None
         # requires_gradient_sync
         self.reduce_grads = True
@@ -528,7 +533,12 @@ class HSDPStateV2:
         self.scheduler_ctx.pending_all_reduce_groups.clear()
         if self.param_group is not None:
             self.param_group.reset_iter_state()
+        self._all_gather_started = self._prefetch_pending = False
+        self._unshard_event = None
         for hsdp_param in self.hsdp_params:
+            if getattr(hsdp_param, "has_all_gather_extension", False) is True:
+                hsdp_param.clear_extension_request()
+            hsdp_param.allgather_comm_ctx.allgather_input = None
             hsdp_param.allgather_comm_ctx.allgather_handle = None
             hsdp_param.allgather_comm_ctx.allgather_output = None
             hsdp_param.reduce_scatter_comm_ctx.reduce_scatter_handle = None
@@ -538,7 +548,7 @@ class HSDPStateV2:
             hsdp_param.reduce_partial_output = None
             hsdp_param.unsharded_accumulated_grad = None
             hsdp_param._grad = None
-            if hsdp_param.unsharded_param_buffers:
+            if hsdp_param.unsharded_param_buffers and hasattr(hsdp_param, "_unsharded_param"):
                 hsdp_param.unsharded_param.grad = None
 
     def set_requires_grad_sync(self, requires_grad_sync: bool) -> None:
@@ -569,37 +579,87 @@ class HSDPStateV2:
         )
         if self.is_shard:
             return
+        self.wait_for_unshard()
         for param in self.hsdp_params:
             param.to_sharded()
         self.is_shard = True
+        self._unshard_event = None
 
-    def unshard(self, async_op: bool = False) -> None:
-        """change parameters to unsharded state"""
+    def discard_pending_gather(self) -> None:
+        """Wait all physical requests before discarding metadata without post hooks."""
+        if self.param_group is not None and getattr(self.param_group, "_extension_gathers", ()):
+            self.param_group.discard_extension_gathers()
+        for param in self.hsdp_params:
+            if getattr(param, "has_all_gather_extension", False) is True:
+                param.discard_extension_request()
+                continue
+            context = param.allgather_comm_ctx
+            if context.allgather_handle is not None:
+                context.allgather_handle.wait()
+                context.allgather_handle = None
+            context.allgather_input = context.allgather_output = None
+            if param.shard_world_size > 1:
+                param.free_unsharded_param()
+        self._all_gather_started = self._prefetch_pending = False
+        self._unshard_event = None
+
+    def _begin_gather_request(self, phase: str) -> None:
+        """Freeze phase per physical restore, before the already-unsharded fast return."""
+        if phase not in ("forward", "backward"):
+            raise ValueError("FSDP gather phase must be forward or backward")
+        extensions = [param for param in self.hsdp_params if getattr(param, "has_all_gather_extension", False) is True]
+        if not extensions:
+            return
+        if any(param.requires_phase_refresh(phase) for param in extensions):
+            if self.is_shard:
+                self.discard_pending_gather()
+            else:
+                self.shard()
+        if not self.is_shard or getattr(self, "_all_gather_started", False):
+            return
+        reference = getattr(self, "_owning_scheduler_ref", None)
+        scheduler = reference() if reference is not None else None
+        if reference is not None and scheduler is None:
+            raise RuntimeError("FSDP gather request lost its owning scheduler")
+        reshard = scheduler.reshard_after_forward if scheduler is not None else True
+        for param in extensions:
+            param._gather_phase = phase
+            param._gather_reshard_after_forward = reshard
+
+    def unshard(self, async_op: bool = False, *, phase: str = "forward") -> None:
+        """Submit parameter restoration and optionally finish its lifecycle hooks."""
         logger.debug(
             "action=unshard module=%s async_op=%s params=%s",
             self,
             async_op,
             self.hsdp_params,
         )
-        if not self.is_shard:
-            return
-
-        if self.comm_fusion_policy.enable_comm_fusion and self.param_group is not None:
-            self.param_group.unshard(async_op)
-        else:
-            for param in self.hsdp_params:
-                param.unshard(async_op)
+        self._begin_gather_request(phase)
+        if self.is_shard and not getattr(self, "_all_gather_started", False):
+            extension = getattr(self, "all_gather_extension", None)
+            if extension is not None:
+                extension.fsdp_pre_all_gather(self)
+            if self.comm_fusion_policy.enable_comm_fusion and self.param_group is not None:
+                self.param_group.unshard(async_op)
+            else:
+                for param in self.hsdp_params:
+                    param.unshard(async_op)
+            self._all_gather_started = True
         if not async_op:
-            self.wait_for_unshard()
+            self.complete_unshard()
+            for param in self.hsdp_params:
+                if getattr(param, "has_all_gather_extension", False) is True:
+                    param._representation_consumed = True
 
-    def prefetch(self) -> None:
+    def prefetch(self, *, phase: str = "forward") -> None:
         """prefetch unsharded parameters"""
         logger.debug(
             "action=prefetch module=%s params=%s",
             self,
             self.hsdp_params,
         )
-        self.unshard(async_op=True)
+        self.unshard(async_op=True, phase=phase)
+        self._prefetch_pending = True
 
     def wait_for_unshard(self) -> None:
         """wait for all unshard parameters"""
@@ -609,6 +669,10 @@ class HSDPStateV2:
             self.hsdp_params,
         )
         if not self.is_shard:
+            event = getattr(self, "_unshard_event", None)
+            if event is not None:
+                torch.get_device_module(self.device).current_stream(self.device).wait_event(event)
+            self._prefetch_pending = False
             return
 
         if self.comm_fusion_policy.enable_comm_fusion and self.param_group is not None:
@@ -616,7 +680,9 @@ class HSDPStateV2:
         else:
             for param in self.hsdp_params:
                 param.wait_for_unshard()
+        self._prefetch_pending = False
         self.is_shard = False
+        self._all_gather_started = False
 
     def set_gradient_scaling_factor(self, factor):
         """Propagate the gradient scaling factor to the layer that applies it.
@@ -647,3 +713,47 @@ class HSDPStateV2:
                 raise NotImplementedError(
                     f"Unsupported device type {self.device.type} for synchronization after CPU offload."
                 )
+
+    def complete_unshard(self) -> None:
+        """Finish an existing restore and notify consumers on the current stream.
+
+        A stale asynchronous handle must not submit another all-gather after
+        the parameters have already been resharded.
+        """
+        if self.is_shard and not self._all_gather_started:
+            return
+        self.wait_for_unshard()
+        module_hook = _resolve_module_hook(getattr(self, "_module_post_unshard_hook", None))
+        if module_hook is not None:
+            module_hook(self)
+        elif self.all_gather_extension is not None:
+            self.all_gather_extension.fsdp_post_unshard(self)
+
+    def complete_prefetch(self) -> None:
+        """Finish a prefetched restore on a shared FSDP completion stream.
+
+        Native schedulers call this only after submitting every target AG.
+        Extension consumers use their own streams, so the completion fence
+        does not make compute wait early for unrelated downstream transfers.
+        """
+        extension = getattr(self, "all_gather_extension", None)
+        if not getattr(self, "_prefetch_pending", False):
+            return
+        if extension is None and getattr(self, "_module_post_unshard_hook", None) is None:
+            self._prefetch_pending = False
+            return
+        if self.device.type == "cpu":
+            self.complete_unshard()
+            return
+        device_module = torch.get_device_module(self.device)
+        stream = self.scheduler_ctx.all_gather_post_stream
+        if stream is None:
+            stream = device_module.Stream(device=self.device)
+            self.scheduler_ctx.all_gather_post_stream = stream
+        current = device_module.current_stream(self.device)
+        if stream != current:
+            stream.wait_stream(current)
+        with device_module.stream(stream):
+            self.complete_unshard()
+            self._unshard_event = device_module.Event()
+            self._unshard_event.record(stream)

@@ -245,6 +245,10 @@ class TestUnifiedParamTransitionState(unittest.TestCase):
     def test_prefetch_unshards_all_managed_params(self):
         """Prefetch should launch unshard for every parameter in hsdp_params."""
         state = object.__new__(HSDPStateV2)
+        state.all_gather_extension = None
+        state._all_gather_started = False
+        state._unshard_event = None
+        state._prefetch_pending = False
         state.is_shard = True
         state.comm_fusion_policy = SimpleNamespace(enable_comm_fusion=False)
         state.param_group = None
@@ -258,6 +262,10 @@ class TestUnifiedParamTransitionState(unittest.TestCase):
     def test_reshard_and_unshard_use_one_state_for_all_managed_params(self):
         """All managed parameters should transition through the same state."""
         state = object.__new__(HSDPStateV2)
+        state.all_gather_extension = None
+        state._all_gather_started = False
+        state._unshard_event = None
+        state._prefetch_pending = False
         state.is_shard = False
         state.comm_fusion_policy = SimpleNamespace(enable_comm_fusion=False)
         state.param_group = None
@@ -275,6 +283,10 @@ class TestUnifiedParamTransitionState(unittest.TestCase):
     def test_comm_fusion_without_param_group_falls_back_to_per_param_path(self):
         """States without a fused group should not dereference param_group under comm_fusion."""
         state = object.__new__(HSDPStateV2)
+        state.all_gather_extension = None
+        state._all_gather_started = False
+        state._unshard_event = None
+        state._prefetch_pending = False
         state.is_shard = True
         state.comm_fusion_policy = SimpleNamespace(enable_comm_fusion=True)
         state.param_group = None
@@ -289,6 +301,10 @@ class TestUnifiedParamTransitionState(unittest.TestCase):
     def test_comm_fusion_transitions_all_params_through_param_group(self):
         """The parameter group owns sharded and replicate-only parameter transitions."""
         state = object.__new__(HSDPStateV2)
+        state.all_gather_extension = None
+        state._all_gather_started = False
+        state._unshard_event = None
+        state._prefetch_pending = False
         state.is_shard = True
         state.comm_fusion_policy = SimpleNamespace(enable_comm_fusion=True)
         state.param_group = MagicMock()
@@ -309,6 +325,10 @@ class TestUnifiedParamTransitionState(unittest.TestCase):
     def test_comm_fusion_scaling_is_owned_by_param_group(self):
         """The parameter group applies scaling for every parameter it owns."""
         state = object.__new__(HSDPStateV2)
+        state.all_gather_extension = None
+        state._all_gather_started = False
+        state._unshard_event = None
+        state._prefetch_pending = False
         state.param_group = SimpleNamespace(gradient_scaling_factor=None)
         replicate_param = SimpleNamespace(gradient_scaling_factor=None)
         state.hsdp_params = [replicate_param]
