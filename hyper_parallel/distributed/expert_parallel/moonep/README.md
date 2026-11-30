@@ -2,13 +2,15 @@
 
 `MoonEPGroupedExperts` owns the Parameters and calls `MoonEPContext.execute_experts`
 with original tokens and router outputs. `execution_backend` selects the unchanged
-`collective_autograd` default or `collective_managed`.
+`collective_autograd` default, `collective_managed`, or `megakernel_managed`.
+The constructor accepts `native_routed` as a compatibility spelling and immediately
+normalizes it to `megakernel_managed`.
 
 ## Read the execution path
 
 This reading path describes managed execution. The default backend branches in
 `MoonEPContext.execute_experts` to `_execute_collective_autograd` and bypasses Service
-and the three managed Functions. Start with these objects and leave transport/kernel
+and the four managed Functions. Start with these objects and leave transport/kernel
 internals until the second pass:
 
 | Object | Responsibility | Implementation |
@@ -17,12 +19,12 @@ internals until the second pass:
 | Binding | Borrow the module's current weight views and static EP geometry | `expert_binding.py` |
 | Service | Invocation keys, retained plans, lease registry, backend selection and local schedule validation | `context_execution_service.py`, `execution_lifecycle.py`, `execution_policy.py` |
 | Function | One explicit forward/backward sequence and its saved tensors | `expert_autograd_functions.py` |
-| Resources | Physical tables, slots, streams, events, domains and scratch | `backends/collective/expert_parameter_resources.py` |
+| Resources | Physical tables, slots, streams, events, domains and scratch | `backends/collective/expert_parameter_resources.py`, `backends/megakernel/megakernel_execution_resources.py` |
 | Stages | Token movement and expert mathematics at the Function's actual call sites | The corresponding backend's `stage_operations.py` |
 
 Read `Service.execute_experts` and `_execute_expert_graph` first. The selector calls
-one of `DenseExpertFunction`, `DedupExpertFunction`, or `ChunkExpertFunction`.
-Weighting outside the custom Function remains explicit.
+one of `DenseExpertFunction`, `DedupExpertFunction`, `ChunkExpertFunction`, or
+`MegakernelExpertFunction`; weighting outside the custom Function remains explicit.
 Then read the selected Function's `forward` and `backward` together. There is no Flow,
 codec, stage protocol, or order enum between the Function and its stages.
 
@@ -30,7 +32,9 @@ NF dense forward executes: prepare operands, dispatch tokens, acquire weights,
 compute experts, save tensors, release the original-forward lease, return expert
 outputs, and call its stage combine (currently an identity return for dense).
 Service then applies the final score weighting and per-token sum in
-`combine_selection_outputs`. Replay retains its last lease for backward. Chunk keeps its explicit chunk pipeline and last-chunk
+`combine_selection_outputs`. Replay retains its last lease for backward. Megakernel acquires
+before operand preparation, waits for readiness inside expert computation, and
+releases after source combine. Chunk keeps its explicit chunk pipeline and last-chunk
 weight-gradient producer boundary.
 
 `executors[layer]` is a stable binding. `executions[key] = (binding, plan)` retains one
@@ -49,9 +53,11 @@ keys and optimizer ownership remain with the original modules. Expert TP is
 unsupported and EP=1 keeps the family's local fallback.
 
 Managed execution requires output weighting, static top-k, supported SwiGLU and
-`overlap_shared_expert=False`. Use ordinary backward and call `service.finish_step()` after
+`overlap_shared_expert=False`. Megakernel training calls `service.backward(loss)`
+once per loss. NF uses ordinary backward. Both call `service.finish_step()` after
 gradient delivery and before `optimizer.step()`. `close_module_runtimes(model)` closes
-each service through its fixed owner; repeated close is harmless. Invalid local schedules fail explicitly. Every rank
+each service through its fixed owner; repeated close is harmless. Incompatible
+Megakernel service groups and invalid local schedules fail explicitly. Every rank
 must execute the same model schedule; local failures terminate the distributed job.
 
 ## FSDP hooks
@@ -67,8 +73,10 @@ module lifecycle hooks through weak references; applications do not register the
 | `fsdp_pre_all_gather(mesh, outer_size, outer_stride, module, mp_policy, *, param_name, local_tensor, gather_info)` | HP module parameter adaptation: return physical payloads and opaque metadata |
 | `fsdp_post_all_gather(outputs, metadata, param_dtype, *, out=None, param_name, local_tensor)` | HP module parameter adaptation: reconstruct first output or update its stable `out` |
 
-`fsdp_pre_reduce` waits for the replica gradient delivery and merges it into the
-home gradient before FSDP reduction.
+The remote-gradient join differs by backend: NF waits in `fsdp_pre_reduce` through
+`wait_home_gradients`; Megakernel joins earlier inside Function backward through
+`TransferDomain.complete_gradients`, then publishes completed home gradients. A short
+CPU hook duration alone does not establish whether device communication was hidden.
 
 The last two methods are explicitly selected per parameter with
 `fsdp_all_gather_hook_params`; the default is empty, so ordinary BF16 uses the existing
@@ -103,13 +111,15 @@ ordered lists; replay uses independent cursors and reuses each original key/plan
 Only routing IDs are cached; scores remain differentiable.
 
 Replay entry calls `Service.begin_checkpoint_replay` with each service's last
-original call in the region. At the next expert bind, the previous replay lease is
-returned. True backward still
+original call in the region. Megakernel restores parked storage without reading
+homes or advancing the backward token. At the next expert bind, the previous replay
+lease is returned through the backend's last-reader protocol. True backward still
 completes keys in reverse original order. FSDP restores intermediate released leases
 with a fresh home-ready fence; `replay_released` must drain before the next step.
 
 Standalone NF supports repeated bindings/routers in one region. Reusing the same
-FSDP expert module for multiple live original calls remains rejected.
+FSDP expert module for multiple live original calls remains rejected. Megakernel
+still requires the fixed registered original-forward order and controlled backward.
 VeOmni's separate router cache retains its same-router-repeat limitation; HP's ordered
 route helper does not change that adapter's contract.
 
@@ -122,7 +132,8 @@ The returned `allocation[expert, compute_rank]` counts rows that rank will execu
 Status `[7]` contains validity and migration/copy diagnostics plus fallback selection.
 
 NF's standard device/table-graph path and its CPU fallback use `tensor`. NF's NPU
-dedup/selection-v1 eager descriptor path uses `host`. The choice is explicit,
+dedup/selection-v1 eager descriptor path and Megakernel's admitted host descriptor
+path use `host`. The choice is explicit,
 not inferred from where a tensor happens to reside: tensor operations must remain
 traceable, while the host path already needs CPU descriptors and preserves its
 NumPy planning policy. Both implementations preserve the same managed allocation
@@ -131,11 +142,14 @@ Tensor execution defers data-dependent validity to the existing control boundary
 The default collective-autograd planner keeps its original separate policy.
 
 `routed_experts_provider.py` is the sole physical-provider portal and lazily resolves
-`hyper_multicore.routed_experts`. Plain NF does not require HyperMulticore. Device-FD requires the routed payload,
-manifest, matching Torch schemas and private SHMEM libraries.
+`hyper_multicore.routed_experts`. Plain NF does not require HyperMulticore. Megakernel
+and device-FD require the independent routed payload, manifest, matching Torch schemas
+and private SHMEM libraries. Shared FD/route/communicator helpers are outside the
+Megakernel backend. No kernel implementation or schema registration is embedded here.
 
-`execution_options` carries dedup protocol/ratios and gradient accumulation fusion.
-`chunk_rows` selects the NF token pipeline and cannot be combined with dedup execution.
+`execution_options` carries dedup protocol/ratios, gradient accumulation fusion and
+Megakernel reuse options. `chunk_rows` selects the NF token pipeline and cannot be
+combined with Megakernel or dedup execution.
 
 ## Control communication
 

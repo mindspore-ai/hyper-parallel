@@ -22,6 +22,8 @@ import torch
 
 from hyper_parallel.core.fully_shard.hsdp_param import HSDPParamV2, ReduceScatterCommCtx
 from hyper_parallel.core.fully_shard.hsdp_scheduler import HSDPSchedulerV2
+from hyper_parallel.distributed.expert_parallel.moonep.gradient_delivery import _GradientDelivery
+from tests.common.moonep.hook_owner import make_module_hook_owner
 
 
 class TestGradientDeliveryStream(TestCase):
@@ -65,3 +67,50 @@ class TestGradientDeliveryStream(TestCase):
         stream.wait_event.assert_called_once_with(event)
         self.assertIsNone(parameter.reduce_scatter_comm_ctx.ready_event)
         torch.testing.assert_close(output, torch.arange(7.))
+
+    def test_megakernel_merge_and_native_reduction_share_delivery_stream(self):
+        compute, communication = object(), Mock()
+        active = [compute]
+        targets = (torch.zeros((1, 2, 3)), torch.zeros((1, 3, 2)))
+        parameters = [SimpleNamespace(unsharded_param=torch.nn.Parameter(torch.empty_like(t)),
+                                      unsharded_accumulated_grad_data=t,
+                                      reduce_scatter_comm_ctx=ReduceScatterCommCtx()) for t in targets]
+        state = SimpleNamespace(scheduler_ctx=SimpleNamespace(defer_grad_finalize=False), reduce_grads=True, comm_fusion_policy=SimpleNamespace(enable_comm_fusion=False))
+        packet, produced = object(), object()
+
+        def merge(value):
+            self.assertIs(value, packet)
+            self.assertIs(active[0], communication)
+            for target in targets:
+                target.add_(2)
+            return targets
+
+        domain = SimpleNamespace(stream=communication, complete_gradients=merge)
+        runtime = SimpleNamespace(resources=SimpleNamespace(gradient_domain=domain), statistics={'gradient_waits': 0})
+        owner = make_module_hook_owner(SimpleNamespace(), runtime)
+        owner.execution_backend = 'megakernel_managed'
+        owner._moonep_gradient_pending = [_GradientDelivery(None, packet, produced)]
+        event = Mock()
+
+        @contextmanager
+        def stream_context(stream):
+            previous, active[0] = active[0], stream
+            try:
+                yield
+            finally:
+                active[0] = previous
+
+        backend = SimpleNamespace(stream=stream_context, Event=lambda: event)
+        with patch.object(owner, '_layouts', return_value=tuple((p, False) for p in parameters)), \
+                patch.object(torch, 'get_device_module', return_value=backend):
+            context = owner.fsdp_pre_reduce(state)
+            self.assertIs(active[0], compute)
+            with context:
+                self.assertIs(active[0], communication)
+                self.assertTrue(all(torch.equal(t, torch.full_like(t, 2)) for t in targets))
+                self.assertTrue(all(p.reduce_scatter_comm_ctx.ready_event is None for p in parameters))
+            self.assertIs(active[0], compute)
+        communication.wait_event.assert_called_once_with(produced)
+        event.record.assert_called_once_with(communication)
+        self.assertTrue(all(p.reduce_scatter_comm_ctx.ready_event is event for p in parameters))
+        self.assertFalse(owner.has_pending_expert_gradients())

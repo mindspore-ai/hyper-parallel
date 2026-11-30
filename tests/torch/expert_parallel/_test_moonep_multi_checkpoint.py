@@ -67,8 +67,10 @@ def run(args):
     ep, efs = mesh['ep'], mesh['efs']
     generator = torch.Generator().manual_seed(1729)
     experts, branches = [], []
+    native = args.variant == 'megakernel'
     options = {'gradient_accumulation_fusion': False, 'backward_ratio': 0.0, 'token_dedup': args.variant == 'dedup'}
-    options['prefetch_depth'] = args.depth
+    if not native:
+        options['prefetch_depth'] = args.depth
     if args.variant == 'dedup':
         options.update(dedup_protocol='selection_v1', forward_ratio=0.9)
     if args.variant == 'chunk':
@@ -78,7 +80,7 @@ def run(args):
         down = torch.randn(6, 128, 128, generator=generator) * 0.025
         expert = MoonEPGroupedExperts(
             config=GroupedExpertsConfig(6, 128, 128, top_k=2, num_layers=2, routing_weight_mode='output'),
-            execution_backend='collective_managed',
+            execution_backend='megakernel_managed' if native else 'collective_managed',
             execution_options=options,
             overlap_shared_expert=False,
         )
@@ -120,7 +122,7 @@ def run(args):
         dy = torch.randn(rows, 128, generator=generator).to(device)
         y = model(x, ids.to(device), scores)
         loss = (y.float() * dy).sum()
-        loss.backward()
+        service.backward(loss) if native else loss.backward()
         service.finish_step()
         assert not service.replay_released and not service.weight_leases
         assert service.statistics['recomputations'] == 2 * (step + 1)
@@ -174,7 +176,7 @@ def run(args):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('--variant', choices=('nf', 'dedup', 'chunk'), required=True)
+    parser.add_argument('--variant', choices=('nf', 'dedup', 'chunk', 'megakernel'), required=True)
     parser.add_argument('--layout', choices=('split', 'whole'), required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--depth', type=int, choices=(0, 1), default=1)

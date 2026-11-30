@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 import inspect
+from contextlib import contextmanager
+
 from typing import Any
 
 import torch
@@ -32,7 +34,10 @@ from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.distributed.expert_parallel.moonep.gradient_delivery import _GradientDelivery
 from hyper_parallel.distributed.expert_parallel.moonep_context import MoonEPContext
 from hyper_parallel.distributed.expert_parallel.moonep.context_execution_service import MoonEPExecutionService
-from hyper_parallel.distributed.expert_parallel.moonep.expert_binding import CollectiveExpertBinding
+from hyper_parallel.distributed.expert_parallel.moonep.expert_binding import (
+    CollectiveExpertBinding,
+    MegakernelExpertBinding,
+)
 from hyper_parallel.distributed.expert_parallel.moonep.schedules.chunked_token_pipeline import ChunkedTokenPipeline
 from hyper_parallel.distributed.module_binding import ParallelBinding, ParallelModuleSpec
 
@@ -63,11 +68,13 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
             context: Builder-provided model configuration and initialization facts.
             moonep_replica_capacity: Remote expert slots per rank; None means E/EP.
             overlap_shared_expert: Enable context-owned shared FC1/FC2 scheduling.
-            execution_backend: Differentiable collective or managed collective strategy.
+            execution_backend: Differentiable collective, managed collective or native routed strategy.
             execution_options: Explicit backend policy and physical token pipeline options.
         """
         super().__init__(config=config, module=module, module_fqn=module_fqn, context=context)
-        if execution_backend not in ("collective_autograd", "collective_managed"):
+        if execution_backend == "native_routed":
+            execution_backend = "megakernel_managed"
+        if execution_backend not in ("collective_autograd", "collective_managed", "megakernel_managed"):
             raise ValueError(f"Unknown MoonEP execution_backend: {execution_backend}")
         self.execution_backend = execution_backend
         self.fsdp_lifecycle_hooks_enabled = execution_backend != "collective_autograd"
@@ -77,7 +84,7 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
             self._moonep_parameter_layout = None
         self.execution_options = dict(execution_options or {})
         if execution_backend == "collective_autograd" and self.execution_options:
-            raise ValueError("execution_options require collective_managed")
+            raise ValueError("execution_options require collective_managed or megakernel_managed")
         if execution_backend != "collective_autograd":
             unsupported = []
             if self.config.routing_weight_mode != "output":
@@ -157,11 +164,17 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
                 raise ValueError("Bind MoonEP before preparing runtimes")
             options = dict(module.execution_options)
             chunk_rows = options.pop("chunk_rows", None)
-            options.update(
-                activation="swiglu" if module.config.swiglu_limit is None else "clipped",
-                swiglu_limit=module.config.swiglu_limit or 0.0,
+            binding_type = (
+                MegakernelExpertBinding if self.execution_backend == "megakernel_managed" else CollectiveExpertBinding
             )
-            binding = CollectiveExpertBinding(
+            if binding_type is CollectiveExpertBinding:
+                options.update(
+                    activation="swiglu" if module.config.swiglu_limit is None else "clipped",
+                    swiglu_limit=module.config.swiglu_limit or 0.0,
+                )
+            else:
+                options["swiglu_limit"] = module.config.swiglu_limit
+            binding = binding_type(
                 module,
                 module.read_expert_weights,
                 ep_group=module.ep_context.mesh.get_group(),
@@ -172,7 +185,7 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
                 **options,
             )
             if chunk_rows is not None:
-                if binding.token_dedup:
+                if binding_type is not CollectiveExpertBinding or binding.token_dedup:
                     raise ValueError("chunk_rows requires collective_managed without dedup")
                 binding.chunked = ChunkedTokenPipeline(binding.group, chunk_rows)
             module.execution_binding = binding
@@ -336,17 +349,23 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
                 self._local(value.grad).add_(contribution)
 
     @torch.no_grad()
-    def fsdp_pre_reduce(self, state: Any) -> None:
+    def fsdp_pre_reduce(self, state: Any) -> Any:
         """Deliver complete expert gradients before FSDP's native reduction.
 
-        Wait for gradient delivery and merge home and replica contributions on the caller's stream.
+        Collective execution merges on the caller's stream. Megakernel execution
+        returns a context that queues G merge and native reduction on the EP
+        stream, with a parameter fence at the existing result-consumption point.
 
         Args:
             state: 即将执行原生归约的 FSDP 参数状态。
 
+        Returns:
+            An optional context manager for the caller's native post_backward.
         """
         if not getattr(self, "_moonep_gradient_pending", ()):
             return
+        if self.execution_backend == 'megakernel_managed':
+            return self._megakernel_reduction_context(state)
         self._check_parameters(state)
         layouts = self._layouts(state)
         for delivery in self._moonep_gradient_pending:
@@ -397,6 +416,45 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
                     target.index_add_(0, packet.plan.send_ids, contribution)
             self.ep_context.execution_service.statistics['gradient_waits'] += 1
         self._moonep_gradient_pending.clear()
+
+    @contextmanager
+    def _megakernel_reduction_context(self, state: Any):
+        """Keep G, owner merge and native reduction off the compute stream.
+
+        The parameter's reduction fence joins this stream at FSDP's existing
+        reduction-consumption boundary, including expert shard groups of size
+        one. Temporary gradient storage belongs to the delivery, not the arena.
+        """
+        self._check_parameters(state)
+        layouts = self._layouts(state)
+        domain = self.ep_context.execution_service.resources.gradient_domain
+        device = self._local(layouts[0][0].unsharded_param).device
+        backend = torch.get_device_module(device)
+        asynchronous = (
+            state.reduce_grads and not state.comm_fusion_policy.enable_comm_fusion
+            and not state.scheduler_ctx.defer_grad_finalize
+        )
+        stream = domain.stream if asynchronous else backend.current_stream(device)
+        with torch.no_grad(), backend.stream(stream):
+            for delivery in self._moonep_gradient_pending:
+                if delivery.home is None and any(
+                    parameter.unsharded_param.grad is not None or parameter.unsharded_accumulated_grad_data is None
+                    for parameter, _ in layouts
+                ):
+                    raise RuntimeError('MoonEP accumulated gradient delivery requires exclusive FP32 owner buffers')
+                if delivery.ready is not None:
+                    stream.wait_event(delivery.ready)
+                home = domain.complete_gradients(delivery.remote)
+                if delivery.home is not None:
+                    self._install_home(layouts, home)
+                self.ep_context.execution_service.statistics['gradient_waits'] += 1
+            self._moonep_gradient_pending.clear()
+            yield
+            if asynchronous:
+                ready = backend.Event()
+                ready.record(stream)
+                for parameter, _ in layouts:
+                    parameter.reduce_scatter_comm_ctx.ready_event = ready
 
     def fsdp_pre_forward(self, _state: Any, args: tuple, kwargs: dict) -> None:
         """Capture FSDP's cast routing inputs before restoring expert parameters."""

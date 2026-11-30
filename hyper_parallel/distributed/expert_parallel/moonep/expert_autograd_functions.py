@@ -15,6 +15,7 @@
 """Explicit expert forward/backward order and saved-tensor ownership."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import Any
 
 import torch
@@ -22,8 +23,19 @@ from torch.autograd.function import once_differentiable
 
 from .backends.collective.chunked_stage_operations import ChunkBackwardActivations
 from .backends.collective.stage_operations import DedupBackwardActivations, DenseBackwardActivations
+from .backends.megakernel.stage_operations import MegakernelBackwardActivations
 from .checkpoint_replay import is_replaying
 from .schedules.chunked_token_pipeline import run_chunk_dispatch_compute_return
+
+
+@contextmanager
+def _megakernel_failure_scope(service: Any):
+    """Poison only after the existing Megakernel admission boundary."""
+    try:
+        yield
+    except BaseException:
+        service.policy.poisoned = True
+        raise
 
 
 def publish_parameter_gradient_delivery(executor: Any, home: Any, remote: Any = None) -> tuple:
@@ -275,6 +287,135 @@ class DedupExpertFunction(torch.autograd.Function):
         runtime.complete_expert_execution(key)
         runtime.prepare_next_weights_after_backward(key, dx.device)
         return dx, ds, home_gate, home_down, None, None
+
+
+class MegakernelExpertFunction(torch.autograd.Function):
+    """Keep the six-input ABI, stage order and saved activations together."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        hidden: torch.Tensor,
+        scores: torch.Tensor,
+        home_gate_up: torch.Tensor,
+        home_down: torch.Tensor,
+        key: Any,
+        runtime: Any,
+    ) -> torch.Tensor:
+        """Submit this expert forward in its original last-reader order.
+
+        Args:
+            ctx: Autograd context owning this invocation's saved tensors and metadata.
+            hidden: Original source token activations.
+            scores: Differentiable source routing scores.
+            home_gate_up: Current restored home gate/up Parameter view.
+            home_down: Current restored home down Parameter view.
+            key: Original invocation key reused during checkpoint replay.
+            runtime: The owning execution Service.
+
+        Returns:
+            Source output with the backend's original autograd ABI.
+        """
+        hidden, scores = hidden.detach(), scores.detach()
+        _binding, plan = runtime.executions[key]
+        operations = runtime.stages[key.layer]
+        with _megakernel_failure_scope(runtime):
+            weights = runtime.acquire_expert_weight_views(key)
+            prepared = operations.prepare_forward_operands(plan, (hidden, scores, home_down), weights)
+            incoming = operations.dispatch_forward_tokens(plan, prepared)
+            computed = operations.compute_forward_experts(plan, prepared, incoming, weights)
+            returned = operations.return_forward_outputs_to_source(plan, prepared, computed)
+            finished = operations.combine_forward_outputs(
+                plan, prepared, computed, returned, arguments=(hidden, scores, home_down)
+            )
+            _result, state, returned = finished
+            executor, plan = runtime.executions[key]
+            if plan.grouped is None:
+                ctx.save_for_backward(state.x, state.preact, returned, scores, plan.order)
+            else:
+                ctx.save_for_backward(state.x, state.preact, prepared.compute.output, prepared.incoming.scalars)
+            ctx.score_shape, ctx.score_dtype = (scores.shape, scores.dtype)
+            ctx.group_metadata = prepared.group_metadata if executor.backward_ratio > 0.0 else None
+            ctx.key, ctx.runtime = (key, runtime)
+            ctx.shapes = (home_gate_up.shape, home_down.shape)
+            ctx.tokens = hidden.shape[0]
+            if not is_replaying():
+                runtime.release_expert_weight_lease(key)
+            result = finished[0]
+        return result.detach()
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple:
+        """Submit dX and dW at their producers, then retire this invocation.
+
+        Args:
+            ctx: Autograd context owning this invocation's saved tensors and metadata.
+            grad_output: Gradient of this Function's returned source output.
+
+        Returns:
+            Gradients in the exact order of the corresponding forward inputs.
+        """
+        runtime, key = ctx.runtime, ctx.key
+        operations = runtime.stages[key.layer]
+        runtime.policy.begin_backward_execution(runtime, key)
+        with _megakernel_failure_scope(runtime):
+            saved = ctx.saved_tensors
+            decoded = MegakernelBackwardActivations(
+                saved, ctx.shapes, ctx.group_metadata, ctx.tokens, ctx.score_shape, ctx.score_dtype
+            )
+            del saved
+            executor, plan = runtime.executions[key]
+            runtime.prepare_backward_weight_access(executor, key)
+            weights = runtime.acquire_expert_weight_views(key)
+            prepared = operations.prepare_backward_operands(plan, decoded, grad_output, weights)
+            dx_return = None
+
+            def submit_input_gradients_to_source(payload: Any) -> Any:
+                """Submit dX when its producer has finished writing it."""
+                nonlocal dx_return
+                dx_return = operations.submit_input_gradient_return(plan, payload)
+                return dx_return
+
+            def submit_replica_gradient_payload(payload: Any) -> None:
+                """Submit replica gradients at the existing producer boundary."""
+                operations.submit_replica_weight_gradients(payload)
+
+            def publish_home_gradient_delivery(home: Any, remote: Any = None) -> tuple:
+                """Retain asynchronous contributions until the FSDP pre-reduce boundary.
+
+                Args:
+                    home: Local home expert gradient contribution.
+                    remote: In-flight remote replica gradient packet, if any.
+                """
+                return publish_parameter_gradient_delivery(executor, home, remote)
+
+            incoming = operations.dispatch_output_gradients(plan, prepared, decoded=decoded)
+            computed = operations.compute_expert_gradients(
+                plan,
+                prepared,
+                incoming,
+                weights,
+                submit_input_gradients_to_source=submit_input_gradients_to_source,
+                submit_replica_gradient_payload=submit_replica_gradient_payload,
+                publish_home_gradient_delivery=publish_home_gradient_delivery,
+            )
+            deferred = getattr(executor, 'gradient_owner', None) is not None
+            home_gate, home_down = (
+                prepared.gradient.outputs if deferred
+                else operations.resolve_home_weight_gradient_delivery(prepared, computed)
+            )
+            dx, ds = operations.combine_input_and_score_gradients(plan, prepared, computed, dx_return, decoded=decoded)
+            accumulated = getattr(prepared.gradient, 'accumulated', False)
+            if not accumulated and tuple((value.shape for value in (home_gate, home_down))) != ctx.shapes:
+                raise RuntimeError('complete sparse gradients must match the actual autograd parameter inputs')
+            runtime.release_expert_weight_lease(key)
+            runtime.complete_expert_execution(key)
+            ctx.group_metadata = None
+            home = operations.select_weight_gradient_delivery(prepared, computed, (home_gate, home_down))
+            home_gate, home_down = publish_home_gradient_delivery(home, prepared.gradient if deferred else None)
+            runtime.prepare_next_weights_after_backward(key, dx.device)
+            return dx, ds, home_gate, home_down, None, None
 
 
 class ChunkExpertFunction(torch.autograd.Function):

@@ -43,7 +43,13 @@ def prepare_module_runtimes(model: nn.Module) -> None:
     Args:
         model: Final module tree. Ordinary modules declare no runtime group.
     """
-    for modules in _runtime_groups(model):
+    groups = list(_runtime_groups(model))
+    native_groups = [
+        modules for modules in groups if getattr(modules[0], "execution_backend", None) == "megakernel_managed"
+    ]
+    if len(native_groups) > 1:
+        raise ValueError("One backward cannot coordinate multiple incompatible native MoonEP service groups")
+    for modules in groups:
         modules[0].prepare_runtime_group(modules)
 
 

@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Replica dW overlaps NF home GEMMs."""
+"""Replica dW overlaps NF home GEMMs and follows the complete megakernel."""
 from collections import defaultdict
 from contextlib import nullcontext
 from types import SimpleNamespace
+from threading import RLock
 import unittest
 from unittest.mock import patch
 
@@ -26,6 +27,12 @@ from hyper_parallel.distributed.expert_parallel.moonep.backends.collective impor
 from hyper_parallel.distributed.expert_parallel.moonep.backends.collective.stage_operations import (
     DenseCollectiveStages,
     DedupCollectiveStages,
+)
+from hyper_parallel.distributed.expert_parallel.moonep.backends.megakernel.expert_parameter_resources import (
+    TransferDomain,
+)
+from hyper_parallel.distributed.expert_parallel.moonep.backends.megakernel.stage_operations import (
+    MegakernelStageOperations,
 )
 
 
@@ -198,3 +205,95 @@ class TestGradientOverlap(unittest.TestCase):
             all(event[1] is stream for event in events[1:3]),
             f"expected both buffers recorded on G stream={stream}; actual={events}",
         )
+
+
+class TestMegakernelGradientOrdering(unittest.TestCase):
+    """Order the full kernel before the existing early-readiness fence and G."""
+
+    def _run(self, migration: bool) -> list:
+        events = []
+        current = object()
+        stream = SimpleNamespace(wait_stream=lambda producer: events.append(("complete_kernel", producer)))
+        ready = SimpleNamespace(record=lambda producer: events.append(("ready", producer)))
+        backend = SimpleNamespace(
+            current_stream=lambda _device: current, stream=lambda _stream: nullcontext(), Event=lambda: ready
+        )
+        domain = TransferDomain.__new__(TransferDomain)
+        domain._lock = RLock()
+        domain.poisoned = False
+        domain.stream, domain.device = stream, torch.device("cpu")
+        domain._exchange = lambda *_args, **_kwargs: events.append(("G",))
+        packet = SimpleNamespace(
+            owner=domain,
+            ready=None,
+            finished=False,
+            accumulated=False,
+            transfer=SimpleNamespace(sent=()) if migration else None,
+            gradients=(),
+            buffers=(),
+            producer=SimpleNamespace(wait_on_stream=lambda _stream: events.append(("producer_fence",))),
+        )
+        with patch("torch.npu", backend, create=True):
+            domain.submit_gradient_payload(packet)
+        self.assertIs(packet.ready, ready, f"expected completion event={ready}; actual={packet.ready}")
+        if migration:
+            self.assertIs(events[0][1], current, f"expected complete C-stream dependency; actual={events}")
+        return [event[0] for event in events]
+
+    def test_replica_exchange_follows_complete_kernel(self):
+        """Feature: Megakernel gradient ordering.
+        Description: Submit a real domain payload with early producer flags available.
+        Expectation: The full compute-stream dependency precedes the producer fence and G.
+        """
+        events = self._run(True)
+        self.assertEqual(
+            events, ["complete_kernel", "producer_fence", "G", "ready"], f"unexpected submission order: {events}"
+        )
+
+    def test_no_migration_records_only_local_completion(self):
+        """Feature: Megakernel gradient ordering.
+        Description: Submit a payload without any remote readers.
+        Expectation: No communication or cross-stream dependency is added.
+        """
+        events = self._run(False)
+        self.assertEqual(events, ["ready"], f"unexpected no-migration work: {events}")
+
+    def test_stage_submits_token_return_before_g_dependency(self):
+        """Feature: Megakernel token/gradient stream ordering.
+        Description: Publish early dW and token readiness from a joint backward producer.
+        Expectation: T is queued before G, so G's complete-kernel fence cannot delay T.
+        """
+        events = []
+        prepared = SimpleNamespace(
+            fused=False, output_gradient=torch.zeros(1), compute=object(), returned=object(), gradient=object()
+        )
+
+        def run(_work, publish, _dependency, *, submit_return):
+            events.append("kernel_queued")
+            publish("down", None)
+            publish("gate", None)
+            self.assertNotIn("G", events, f"G must follow early T submission; actual={events}")
+            submit_return()
+
+        def token(payload):
+            self.assertIs(payload, prepared.returned)
+            events.append("T")
+
+        def gradient(payload):
+            self.assertIs(payload, prepared.gradient)
+            events.append("G")
+
+        current = SimpleNamespace(wait_event=lambda _ready: events.append("weight_ready"))
+        stages = MegakernelStageOperations(object(), object(), {})
+        with patch("torch.npu", SimpleNamespace(current_stream=lambda _device: current), create=True):
+            scores = stages.compute_expert_gradients(
+                SimpleNamespace(compute=SimpleNamespace(run_backward=run)),
+                prepared,
+                (SimpleNamespace(ready=object()), "scores"),
+                (None, None, object()),
+                submit_input_gradients_to_source=token,
+                submit_replica_gradient_payload=gradient,
+                publish_home_gradient_delivery=lambda *_: None,
+            )
+        self.assertEqual(scores, "scores")
+        self.assertEqual(events, ["weight_ready", "kernel_queued", "T", "G"], f"unexpected order: {events}")

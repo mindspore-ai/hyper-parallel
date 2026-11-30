@@ -23,6 +23,63 @@ import torch
 from .device_planning_tables import _select_tensor_allocation
 
 
+def prefer_local_expert_replicas(counts: torch.Tensor, allocation: torch.Tensor) -> torch.Tensor:
+    """Refine an admitted host allocation without increasing replica traffic.
+
+    A complete remote quota may use another expert owned by the same source,
+    provided that expert still has enough home rows. This keeps every expert's
+    total and every rank's work unchanged. Removing the old replica before
+    adding its replacement cannot increase incoming capacity or W/G copies.
+    Only substitutions retaining more source-local tokens are accepted.
+
+    Args:
+        counts: Already validated CPU INT64 [rank, expert] source histogram.
+        allocation: Feasible CPU INT64 [expert, rank] result of the host allocator.
+
+    Returns:
+        An independent allocation after at most eight greedy substitutions.
+        The bound keeps planning cost small; global optimality is not required.
+    """
+    source, target = counts.numpy(), allocation.numpy().copy()
+    ranks, experts = source.shape
+    home_count = experts // ranks
+    for _ in range(8):
+        expert, peer = np.nonzero(target)
+        owner = expert // home_count
+        remote = peer != owner
+        expert, peer, owner = expert[remote], peer[remote], owner[remote]
+        if not expert.size:
+            break
+        amount = target[expert, peer][:, None]
+        replacement = owner[:, None] * home_count + np.arange(home_count)
+        home_rows = target[replacement, owner[:, None]]
+        peer_rows = target[replacement, peer[:, None]]
+        old_home = target[expert, owner][:, None]
+        home_source = source[owner, expert][:, None]
+        peer_source = source[peer, expert][:, None]
+        replacement_home = source[owner[:, None], replacement]
+        replacement_peer = source[peer[:, None], replacement]
+        # Local-first routing retains min(source, quota) rows per expert/rank.
+        # Only these four cells change, so their difference is the exact gain.
+        gain = (
+            np.minimum(home_source, old_home + amount) - np.minimum(home_source, old_home)
+            - np.minimum(peer_source, amount)
+            + np.minimum(replacement_home, home_rows - amount) - np.minimum(replacement_home, home_rows)
+            + np.minimum(replacement_peer, peer_rows + amount) - np.minimum(replacement_peer, peer_rows)
+        )
+        gain[(replacement == expert[:, None]) | (home_rows < amount)] = -1
+        edge, choice = np.unravel_index(gain.argmax(), gain.shape)
+        if gain[edge, choice] <= 0:
+            break
+        selected, alternative = expert[edge], replacement[edge, choice]
+        home, destination, rows = owner[edge], peer[edge], amount[edge, 0]
+        target[selected, destination] -= rows
+        target[selected, home] += rows
+        target[alternative, home] -= rows
+        target[alternative, destination] += rows
+    return torch.from_numpy(target)
+
+
 def _cpu_transfer_quotas(home_totals: np.ndarray, targets: np.ndarray, fill: bool) -> np.ndarray:
     """Preserve first-rank tie breaking without batch-index arrays inside the small greedy loop."""
     ranks = home_totals.shape[0]

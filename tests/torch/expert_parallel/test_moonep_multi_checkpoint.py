@@ -24,7 +24,7 @@ from tests.common.port_utils import allocate_port
 
 
 @pytest.mark.parametrize(
-    'variant,depth', [('nf', 1), ('dedup', 1), ('chunk', 1)]
+    'variant,depth', [('nf', 1), ('dedup', 1), ('chunk', 1), ('megakernel', 1)]
 )
 @arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='allcards', essential_mark='essential')
 def test_multi_expert_checkpoint(variant, depth, tmp_path):

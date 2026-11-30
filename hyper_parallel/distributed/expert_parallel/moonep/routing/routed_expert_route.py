@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Range compilation for device token dispatch."""
+"""Shared range compilation for device dispatch and Megakernel experts."""
 from __future__ import annotations
 
 import numpy as np
@@ -42,38 +42,57 @@ def _checked_tables(counts: torch.Tensor, allocation: torch.Tensor) -> tuple[np.
     return source, target
 
 
-def _compile_rank(source: np.ndarray, target: np.ndarray, rank: int) -> routed_experts_provider.RouteDescriptor:
-    """Intersect only edges incident to one rank, using the global integer prefixes."""
-    source_end, target_end = source.cumsum(axis=0), target.cumsum(axis=1)
-    source_begin, target_begin = source_end - source, target_end - target
+def _compile_rank(
+    source: np.ndarray, target: np.ndarray, rank: int, *, local_first: bool = False
+) -> routed_experts_provider.RouteDescriptor:
+    """Match local rows first when requested, then intersect remaining prefixes."""
+    kept = np.minimum(source, target.T) if local_first else np.zeros_like(source)
+    remaining_source, remaining_target = source - kept, target - kept.T
+    source_end, target_end = remaining_source.cumsum(axis=0), remaining_target.cumsum(axis=1)
+    source_begin, target_begin = source_end - remaining_source, target_end - remaining_target
     source_offsets = source.cumsum(axis=1) - source
     target_offsets = target.cumsum(axis=0) - target
     send_begin = np.maximum(source_begin[rank, :, None], target_begin)
     sent = np.maximum(np.minimum(source_end[rank, :, None], target_end) - send_begin, 0)
     receive_begin = np.maximum(source_begin, target_begin[None, :, rank])
     received = np.maximum(np.minimum(source_end, target_end[None, :, rank]) - receive_begin, 0)
+    if local_first:
+        # Removing min(source, target) leaves at most one nonzero local side,
+        # so no residual self edge competes with these retained selections.
+        sent[:, rank] = kept[rank]
+        received[rank, :] = kept[rank]
     outgoing, incoming = [], []
     for expert, dst in zip(*np.nonzero(sent)):
         begin = int(send_begin[expert, dst])
+        source_row = int(source_offsets[rank, expert])
+        target_row = int(target_offsets[expert, dst])
+        if not local_first or dst != rank:
+            source_row += int(kept[rank, expert]) + begin - int(source_begin[rank, expert])
+            target_row += int(kept[dst, expert]) + begin - int(target_begin[expert, dst])
         outgoing.append(
             routed_experts_provider.RouteEdge(
                 rank,
                 int(dst),
                 int(expert),
-                int(source_offsets[rank, expert]) + begin - int(source_begin[rank, expert]),
-                int(target_offsets[expert, dst]) + begin - int(target_begin[expert, dst]),
+                source_row,
+                target_row,
                 int(sent[expert, dst]),
             )
         )
     for src, expert in zip(*np.nonzero(received)):
         begin = int(receive_begin[src, expert])
+        source_row = int(source_offsets[src, expert])
+        target_row = int(target_offsets[expert, rank])
+        if not local_first or src != rank:
+            source_row += int(kept[src, expert]) + begin - int(source_begin[src, expert])
+            target_row += int(kept[rank, expert]) + begin - int(target_begin[expert, rank])
         incoming.append(
             routed_experts_provider.RouteEdge(
                 int(src),
                 rank,
                 int(expert),
-                int(source_offsets[src, expert]) + begin - int(source_begin[src, expert]),
-                int(target_offsets[expert, rank]) + begin - int(target_begin[expert, rank]),
+                source_row,
+                target_row,
                 int(received[src, expert]),
             )
         )
@@ -91,7 +110,7 @@ def _compile_rank(source: np.ndarray, target: np.ndarray, rank: int) -> routed_e
 
 
 def compile_routed_rank_route(
-    counts: torch.Tensor, allocation: torch.Tensor, rank: int
+    counts: torch.Tensor, allocation: torch.Tensor, rank: int, *, local_first: bool = False
 ) -> routed_experts_provider.RouteDescriptor:
     """Compile one rank's actual incoming and outgoing selection intervals.
 
@@ -99,6 +118,8 @@ def compile_routed_rank_route(
         counts: CPU int64 [source PE, global expert] histogram.
         allocation: CPU int64 [global expert, target PE] MoonEP allocation.
         rank: PE within the admitted expert group.
+        local_first: Retain every selection that fits its source PE's assigned
+            expert rows before routing the remainder; allocation stays fixed.
 
     Returns:
         The immutable local descriptor, with the same source ordering as the
@@ -110,4 +131,4 @@ def compile_routed_rank_route(
     source, target = _checked_tables(counts, allocation)
     if isinstance(rank, bool) or not isinstance(rank, int) or not 0 <= rank < source.shape[0]:
         raise ValueError("route rank must identify a PE in the expert group")
-    return _compile_rank(source, target, rank)
+    return _compile_rank(source, target, rank, local_first=local_first)

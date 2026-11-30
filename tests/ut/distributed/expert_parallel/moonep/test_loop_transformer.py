@@ -21,6 +21,7 @@ import torch
 from torch.utils.checkpoint import DefaultDeviceType
 
 from hyper_parallel.components.modules.megakernel_utils import prepare_module_runtimes, close_module_runtimes
+from hyper_parallel.distributed.expert_parallel.moonep.execution_policy import MegakernelExecutionPolicy
 from hyper_parallel.distributed.expert_parallel.moonep.execution_lifecycle import ExecutionKey
 from hyper_parallel.distributed.expert_parallel.moonep.checkpoint_replay import wrap_moonep_checkpoint
 from tests.common.moonep.hook_owner import make_module_hook_owner
@@ -118,6 +119,22 @@ class TestLoopTransformerSupport(unittest.TestCase):
         service.executions[first] = member.execution_binding, object()
         with self.assertRaisesRegex(RuntimeError, "backward before reusing"):
             hook.fsdp_pre_forward(None, (hidden, ids, scores), {})
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
+    def test_native_policy_rejects_repeated_registered_module(self):
+        """Feature: MoonEP execution and replay.
+        Description: One registered module does not admit a second original F before controlled B.
+        Expectation: The asserted numerical, ordering, ownership and admission contracts hold.
+        """
+        policy = MegakernelExecutionPolicy()
+        executor = SimpleNamespace(layer=0)
+        key = ExecutionKey(0, 2, 0)
+        service = SimpleNamespace(executors=[executor], version=0, sequence=2, trace=[ExecutionKey(0, 1, 0), key])
+        header = policy.forward_header(service, executor, key, failed=False)
+        self.assertEqual(header[-1], 1)
+        with self.assertRaisesRegex(RuntimeError, "rank-consistent order"):
+            policy.admit_forward_headers(service, torch.tensor([header], dtype=torch.int64))
+        self.assertTrue(policy.poisoned)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
     def test_whole_region_replays_repeated_expert_and_router_over_two_updates(self):

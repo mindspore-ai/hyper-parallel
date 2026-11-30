@@ -14,6 +14,7 @@
 # ============================================================================
 """FP32 accumulation acceptance across microsteps and empty experts."""
 import unittest
+from threading import RLock
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -23,6 +24,9 @@ from hyper_parallel.core.fully_shard.hsdp_scheduler import HSDPSchedulerV2
 from hyper_parallel.core.fully_shard.hsdp_utils import FSDPSchedulerState
 from hyper_parallel.distributed.expert_parallel.moonep.backends.collective.expert_forward_backward_math import (
     accumulate_grouped_expert_weight_gradients,
+)
+from hyper_parallel.distributed.expert_parallel.moonep.backends.megakernel.expert_parameter_resources import (
+    TransferDomain,
 )
 from tests.common.moonep.hook_owner import make_module_hook_owner
 from hyper_parallel.distributed.expert_parallel.moonep.gradient_delivery import _GradientDelivery
@@ -117,3 +121,25 @@ class TestExpertBoundaryReplay(unittest.TestCase):
         self.assertIs(result[0], args)
         state.unshard.assert_not_called()
         self.assertEqual(scheduler.scheduler_state, FSDPSchedulerState.PRE_BACKWARD)
+
+
+class TestEmptyGradientExchange(unittest.TestCase):
+    """An empty G exchange must not retain home g on an unrelated stream."""
+
+    def test_no_migration_uses_only_current_compute_fence(self):
+        """Skip producer polling and the communication stream when no peer contribution exists."""
+        domain = TransferDomain.__new__(TransferDomain)
+        domain._lock, domain.poisoned = RLock(), False
+        domain.device = torch.device("cpu")
+        packet = SimpleNamespace(owner=domain, ready=None, finished=False, transfer=None, producer=Mock())
+        event, stream = Mock(), object()
+        module = SimpleNamespace(Event=lambda: event, current_stream=lambda _device: stream)
+        with patch(
+            "hyper_parallel.distributed.expert_parallel.moonep.backends.megakernel.expert_parameter_resources.torch.npu",
+            module,
+            create=True,
+        ):
+            domain.submit_gradient_payload(packet)
+        event.record.assert_called_once_with(stream)
+        packet.producer.wait_on_stream.assert_not_called()
+        self.assertFalse(domain.poisoned)

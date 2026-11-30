@@ -225,6 +225,38 @@ class TokenDedup:
         return _sum_rows(values, lookup, rows, members, self.width, self.reduction_scales)
 
 
+@dataclass(frozen=True)
+class MegakernelTokenRoute:
+    """Native peer/token coordinates; packet-only NF tables stay construction-local.
+
+    Tokens index original source rows; source_choices retains the original
+    selection extent. Send/recv tuples are EP-peer counts. Source members are
+    INT32 row-group tables with -1 for absent members. All tensors borrow the
+    owned packing produced by complete_token_deduplication_metadata; this view allocates no device data.
+    """
+
+    forward_tokens: torch.Tensor
+    forward_send: tuple[int, ...]
+    forward_recv: tuple[int, ...]
+    backward_tokens: torch.Tensor
+    backward_send: tuple[int, ...]
+    backward_recv: tuple[int, ...]
+    source_choices: torch.Tensor
+    forward_source_members: torch.Tensor
+    backward_source_members: torch.Tensor
+    width: int
+    reduction_scales: torch.Tensor
+
+    @property
+    def saved_rows(self) -> int:
+        """Count omitted forward vectors using the original selection extent."""
+        return self.source_choices.numel() - sum(self.forward_send)
+
+    def sum_rows(self, values: torch.Tensor, lookup: torch.Tensor, rows: int, members: torch.Tensor) -> torch.Tensor:
+        """Reduce native partials with the same implementation used by NF."""
+        return _sum_rows(values, lookup, rows, members, self.width, self.reduction_scales)
+
+
 def _sum_rows(
     values: torch.Tensor,
     lookup: torch.Tensor,

@@ -19,6 +19,7 @@ import torch
 from torch.fx.experimental.proxy_tensor import make_fx
 
 from hyper_parallel.distributed.expert_parallel.moonep.routing.expert_placement import (
+    prefer_local_expert_replicas,
     select_expert_allocation,
 )
 
@@ -26,6 +27,45 @@ from hyper_parallel.distributed.expert_parallel.moonep.routing.expert_placement 
 from tests.common.mark_utils import arg_mark
 
 class TestExpertAllocation(unittest.TestCase):
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
+    def test_replica_choice_can_reuse_an_existing_copy(self) -> None:
+        """Merging into a present replica removes a copy without changing migration work."""
+        counts = torch.tensor([[2, 0, 0, 0, 0, 0], [0, 4, 0, 0, 0, 0], [2, 0, 0, 0, 0, 0]])
+        allocation = torch.tensor([[1, 1, 2], [2, 2, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]])
+        result = prefer_local_expert_replicas(counts, allocation)
+        expected = torch.tensor([[2, 0, 2], [1, 3, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]])
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
+    def test_replica_choice_preserves_random_allocation_contracts(self) -> None:
+        """Independent invariants cover uneven experts, empty sources and a single rank."""
+        generator = torch.Generator().manual_seed(20261128)
+        for ranks in (1, 2, 4, 16):
+            experts, home_count = 4 * ranks, 4
+            remote = torch.arange(ranks)[None, :] != torch.arange(experts)[:, None] // home_count
+            for trial in range(8):
+                counts = torch.randint(0, 10, (ranks, experts), generator=generator)
+                counts *= torch.randint(1, 32, (experts,), generator=generator)
+                if ranks > 1:
+                    counts[trial % ranks] = 0
+                allocation, _ = select_expert_allocation(counts, experts, implementation='host')
+                original_counts, original_allocation = counts.clone(), allocation.clone()
+                result = prefer_local_expert_replicas(counts, allocation)
+                with self.subTest(ranks=ranks, trial=trial):
+                    torch.testing.assert_close(result.sum(dim=0), allocation.sum(dim=0), rtol=0, atol=0)
+                    torch.testing.assert_close(result.sum(dim=1), counts.sum(dim=0), rtol=0, atol=0)
+                    self.assertTrue(bool((result >= 0).all()))
+                    self.assertEqual(int((result * remote).sum()), int((allocation * remote).sum()))
+                    old_copies, copies = (allocation > 0) & remote, (result > 0) & remote
+                    self.assertTrue(bool((copies.sum(dim=0) <= old_copies.sum(dim=0)).all()))
+                    self.assertTrue(bool((copies.reshape(ranks, -1).sum(dim=1)
+                                          <= old_copies.reshape(ranks, -1).sum(dim=1)).all()))
+                    self.assertGreaterEqual(int(torch.minimum(counts, result.t()).sum()),
+                                            int(torch.minimum(counts, allocation.t()).sum()))
+                    torch.testing.assert_close(counts, original_counts, rtol=0, atol=0)
+                    torch.testing.assert_close(allocation, original_allocation, rtol=0, atol=0)
+                    torch.testing.assert_close(result, prefer_local_expert_replicas(counts, allocation), rtol=0, atol=0)
+
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
     def test_host_and_tensor_match_for_feasible_and_infeasible_tables(self):
         """Feature: Unified expert allocation.
