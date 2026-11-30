@@ -14,6 +14,7 @@
 # ============================================================================
 """Parameter-specific mixed precision and source identity on CPU."""
 
+from itertools import product
 import unittest
 import weakref
 from unittest.mock import MagicMock, patch
@@ -37,16 +38,50 @@ class TestMixedPrecisionCustomParams(unittest.TestCase):
         clear_device_mesh_cache()
         self.addCleanup(clear_device_mesh_cache)
 
-    def _shard_model(self, model: nn.Module, policy: MixedPrecisionPolicy, comm_fusion: bool = False) -> None:
+    def _shard_model(self, model: nn.Module, policy: MixedPrecisionPolicy, comm_fusion: bool = False,
+                     *, world_size: int = 2, **shard_options) -> None:
         """Apply FSDP on CPU without a process group or accelerator stream."""
         group = MagicMock(spec=torch.distributed.ProcessGroup)
         group.rank.return_value = 0
-        group.size.return_value = 2
+        group.size.return_value = world_size
         with patch("hyper_parallel.core.dtensor.device_mesh.dist.get_rank", return_value=0), \
                 patch.object(DeviceMesh, "get_group", return_value=group), \
                 patch("hyper_parallel.core.fully_shard.api._get_device_from_mesh", return_value=torch.device("cpu")):
-            mesh = DeviceMesh("cpu", [0, 1], mesh_dim_names=("fsdp",), _init_backend=False)
-            fully_shard(model, mesh=mesh, mp_policy=policy, comm_fusion=comm_fusion)
+            mesh = DeviceMesh("cpu", list(range(world_size)), mesh_dim_names=("fsdp",), _init_backend=False)
+            fully_shard(model, mesh=mesh, mp_policy=policy, comm_fusion=comm_fusion, **shard_options)
+
+
+    def test_manual_unshard_retries_meta_initialization(self):
+        """Materializing after a failed unshard still applies the configured BF16 gather dtype."""
+        for zero_copy, attempts in product((False, True), (1, 2)):
+            with self.subTest(zero_copy=zero_copy, attempts=attempts):
+                model = nn.Linear(2, 2, bias=False, device="meta", dtype=torch.float32)
+                self._shard_model(model, MixedPrecisionPolicy(param_dtype=torch.bfloat16), True,
+                                  world_size=1, comm_fusion_zero_copy=zero_copy)
+                for _ in range(attempts):
+                    with self.assertRaisesRegex(RuntimeError, "materialized from meta"):
+                        model.unshard()
+                model.to_empty(device="cpu")
+                expected = torch.tensor([[1.002, 2.25], [3.5, 4.75]])
+                model.load_state_dict({"weight": expected})
+                model.unshard()
+                torch.testing.assert_close(model.weight, expected.bfloat16(), rtol=0, atol=0)
+                model.reshard()
+                torch.testing.assert_close(model.weight.to_local(), expected, rtol=0, atol=0)
+
+    def test_cold_prefetch_across_independent_roots(self):
+        """An independently wrapped target initializes its BF16 policy before the first prefetch."""
+        first, second = (nn.Linear(2, 2, bias=False) for _ in range(2))
+        for module in (first, second):
+            with torch.no_grad():
+                module.weight.copy_(torch.eye(2))
+            self._shard_model(module, MixedPrecisionPolicy(param_dtype=torch.bfloat16), True, world_size=1)
+        first.set_modules_to_forward_prefetch([second])
+        x = torch.tensor([[1., 2.]])
+        y = second(first(x))
+        torch.testing.assert_close(y, x.bfloat16(), atol=0, rtol=0)
+        y.sum().backward()
+        torch.testing.assert_close(second.weight.grad.to_local(), x.expand(2, 2), atol=0, rtol=0)
 
     def test_fields_override_policy_and_preserve_storage_dtype(self) -> None:
         """Feature: Per-field precision precedence.

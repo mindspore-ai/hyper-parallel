@@ -15,6 +15,7 @@
 """Verify Torch fully_shard hook state transitions with activation checkpointing."""
 import copy
 import os
+from unittest.mock import patch
 
 os.environ.setdefault("HP_LOG_CONFIG", "FSDP:DEBUG")
 
@@ -22,10 +23,11 @@ os.environ.setdefault("HP_LOG_CONFIG", "FSDP:DEBUG")
 import torch
 import torch.distributed as dist
 from torch import nn
+from torch.multiprocessing.reductions import StorageWeakRef
 from torch.utils.checkpoint import checkpoint
 
 from hyper_parallel import SkipDTensorDispatch, init_device_mesh
-from hyper_parallel.core.fully_shard.api import _extend_module_with_hsdp_interface
+from hyper_parallel.core.fully_shard.api import _extend_module_with_hsdp_interface, fully_shard
 from hyper_parallel.core.fully_shard.utils import MixedPrecisionPolicy, OffloadPolicy
 from hyper_parallel.core.fully_shard.hsdp_scheduler import HSDPSchedulerV2
 from tests.torch.utils import init_dist_gloo
@@ -267,6 +269,64 @@ def _run_nested_accumulation(mesh, comm_fusion: bool, input_grad: bool, main_gra
                 assert param.unsharded_accumulated_grad is None, (
                     f"Expected no pending gradient for {param}, got {param.unsharded_accumulated_grad}"
                 )
+
+
+def _check_fp32_shard_initialization(mesh, rank, zero_copy, mode):
+    """Convert the sharded model before its first gather, then train one step."""
+    is_meta = mode == "meta"
+    model = nn.Linear(2, 4, bias=False, device="meta" if is_meta else "cpu", dtype=torch.bfloat16)
+    if not is_meta:
+        model.load_state_dict({"weight": torch.arange(8).reshape(4, 2).bfloat16()})
+    with patch("hyper_parallel.core.fully_shard.api._get_device_from_mesh", return_value=torch.device("cpu")):
+        fully_shard(model, mesh=mesh, comm_fusion=True, comm_fusion_zero_copy=zero_copy)
+
+    old_id = id(model.weight)
+    old_storage = StorageWeakRef(model.weight.to_local().untyped_storage())
+    # Exercise both torch Module._apply conversion policies with the same public API.
+    replace = mode == "replace"
+    with patch("torch.__future__.get_overwrite_module_params_on_conversion", return_value=replace), patch(
+        "torch.__future__.get_swap_module_params_on_conversion", return_value=not replace
+    ):
+        model.apply(lambda layer: layer.to(torch.float32))
+    assert (id(model.weight) != old_id) == replace
+
+    if is_meta:
+        assert model.weight.is_meta and model.weight.to_local().dtype == torch.float32
+        model.to_empty(device="cpu")
+    else:
+        assert old_storage.expired()
+    local = model.weight.to_local()
+    assert model.weight.dtype == local.dtype == torch.float32
+    expected = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+    if not is_meta:
+        torch.testing.assert_close(local, expected.chunk(2)[rank], rtol=0, atol=0)
+    expected += 1 / 1024  # Exercise FP32 bits that a stale BF16 bucket would discard.
+    with torch.no_grad():
+        local.copy_(expected.chunk(2)[rank])
+
+    optimizer = torch.optim.Adam(model.parameters(), foreach=False)
+    inputs = torch.ones(1, 2)
+    with SkipDTensorDispatch():
+        output = model(inputs)
+        torch.testing.assert_close(output, inputs @ expected.T, rtol=0, atol=0)
+        output.sum().backward()
+        assert model.weight.grad.to_local().dtype == torch.float32
+        optimizer.step()
+        for moment in ("exp_avg", "exp_avg_sq"):
+            assert optimizer.state[model.weight][moment].dtype == torch.float32
+        assert not torch.equal(model.weight.to_local(), expected.chunk(2)[rank])
+
+
+def test_fp32_shards_before_first_forward() -> None:
+    """Cover both parameter identity modes and meta materialization before training."""
+    rank = init_dist_gloo()
+    try:
+        mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("fsdp",))
+        for zero_copy in (False, True):
+            for mode in ("inplace", "replace", "meta"):
+                _check_fp32_shard_initialization(mesh, rank, zero_copy, mode)
+    finally:
+        dist.destroy_process_group()
 
 
 def test_torch_fully_shard_hook_state_machine() -> None:

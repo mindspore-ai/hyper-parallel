@@ -16,11 +16,18 @@
 
 import os
 
+from tests.common.distributed_launcher import torchrun_case
 from tests.common.mark_utils import arg_mark
 from tests.common.parallel_case import parallel_run, TorchCase
 
 _TEST_FULLY_SHARD = "_test_fully_shard.py"
 _TEST_HOOK_STATE = os.path.join(os.path.dirname(__file__), "_test_fully_shard_hook_state_machine.py")
+
+
+@arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="allcards", essential_mark="essential")
+def test_fp32_shards_before_first_forward_gloo() -> None:
+    """Run initialization-time FP32 shard conversion on two CPU ranks."""
+    torchrun_case(_TEST_HOOK_STATE, "test_fp32_shards_before_first_forward", num_proc=2)
 
 
 @arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="allcards", essential_mark="essential")

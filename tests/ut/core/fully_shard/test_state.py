@@ -276,6 +276,7 @@ class TestUnifiedParamTransitionState(unittest.TestCase):
         """States without a fused group should not dereference param_group under comm_fusion."""
         state = object.__new__(HSDPStateV2)
         state.is_shard = True
+        state._reset_sharded_params = True
         state.comm_fusion_policy = SimpleNamespace(enable_comm_fusion=True)
         state.param_group = None
         hsdp_param = MagicMock()
@@ -290,6 +291,7 @@ class TestUnifiedParamTransitionState(unittest.TestCase):
         """The parameter group owns sharded and replicate-only parameter transitions."""
         state = object.__new__(HSDPStateV2)
         state.is_shard = True
+        state._reset_sharded_params = True
         state.comm_fusion_policy = SimpleNamespace(enable_comm_fusion=True)
         state.param_group = MagicMock()
         fused_param = MagicMock()

@@ -255,10 +255,11 @@ class HSDPStateV2:
         if self.is_shard and not self._reset_sharded_params:
             for hsdp_param in self.hsdp_params:
                 hsdp_param.reset_sharded_param()
-            self._reset_sharded_params = True
         self._validate_no_meta_params()
         self._validate_cpu_offload_params()
         self._init_mp_dtypes()
+        if self.is_shard:
+            self._reset_sharded_params = True
 
     def _validate_no_meta_params(self):
         param_names_on_meta = [
@@ -585,6 +586,8 @@ class HSDPStateV2:
             return
 
         if self.comm_fusion_policy.enable_comm_fusion and self.param_group is not None:
+            if not self._reset_sharded_params:
+                self.lazy_init()
             self.param_group.unshard(async_op)
         else:
             for param in self.hsdp_params:
