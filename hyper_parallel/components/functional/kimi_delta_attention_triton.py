@@ -58,8 +58,10 @@ class _FLAKDARuntime:
 
 def _get_attribute(module_name: str, attribute: str) -> Any:
     """Import one required FLA symbol with a useful compatibility error."""
+    # OpSelect imports this adapter during registration; defer its dependency loader.
+    from hyper_parallel.components.ops._dependency import import_fla_module  # pylint: disable=import-outside-toplevel
     try:
-        module = importlib.import_module(module_name)
+        module = import_fla_module(module_name)
     except ModuleNotFoundError as exc:
         missing_name = getattr(exc, "name", None)
         is_fla_module = (
@@ -140,8 +142,10 @@ def _require_npu_backends() -> None:
 @lru_cache(maxsize=1)
 def _require_fla_kda_runtime() -> _FLAKDARuntime:
     """Resolve and validate the optional external FLA dependency once."""
+    # OpSelect imports this adapter during registration; defer its dependency loader.
+    from hyper_parallel.components.ops._dependency import import_fla_module  # pylint: disable=import-outside-toplevel
     try:
-        fla = importlib.import_module("fla")
+        fla = import_fla_module("fla")
     except ModuleNotFoundError as exc:
         missing_name = getattr(exc, "name", None)
         if missing_name != "fla":

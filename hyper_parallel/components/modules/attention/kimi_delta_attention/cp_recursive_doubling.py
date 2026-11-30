@@ -546,7 +546,10 @@ class KDAStateRecursiveDoubling:
             return self.exchange(None, None, source, receive_shape=state_shape), ()
         _validate_summary(state, self.device, state_shape)
         _validate_summary(matrix, self.device, state.shape)
-        narrow_state, cache = self._scan_forward(state, matrix, rounds)
+        # Autocast would round the composed maps before they enter communication
+        # and the backward cache, despite the validated FP32 inputs.
+        with torch.autocast(device_type=self.device.type, enabled=False):
+            narrow_state, cache = self._scan_forward(state, matrix, rounds)
         received = self.exchange(narrow_state, destination, source)
         if received is None and state_shape is None:
             received = torch.zeros_like(state)
@@ -607,16 +610,19 @@ class KDAStateRecursiveDoubling:
         adjoint = torch.zeros_like(gradient) if received is None else received
         index = len(cache)
         rounds = self.rounds if plan is None else plan.execution_rounds(self.rank)
-        for step in reversed(rounds):
-            source, destination = step.destination, step.source
-            payload = adjoint
-            if destination is not None:
-                index -= 1
-                payload = cache[index].transpose(-2, -1) @ adjoint
-            received = self.exchange(payload, destination, source)
-            if received is not None:
-                # Adjoint is invocation-owned and every send has completed.
-                adjoint.add_(received)
+        # Backward may be called inside autocast too; keep its transmitted
+        # adjoints in the same precision as the recorded forward maps.
+        with torch.autocast(device_type=self.device.type, enabled=False):
+            for step in reversed(rounds):
+                source, destination = step.destination, step.source
+                payload = adjoint
+                if destination is not None:
+                    index -= 1
+                    payload = cache[index].transpose(-2, -1) @ adjoint
+                received = self.exchange(payload, destination, source)
+                if received is not None:
+                    # Adjoint is invocation-owned and every send has completed.
+                    adjoint.add_(received)
         return adjoint
 
 

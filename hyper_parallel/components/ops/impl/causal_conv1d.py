@@ -28,7 +28,7 @@ from hyper_parallel.components.modules.attention.linear_attention_utils.sequence
     PackedSequenceInfo,
 )
 
-from .._dependency import require_package, require_symbol
+from .._dependency import import_fla_module, require_package, require_symbol
 from ..registry import OpRegistry
 from ..spec import OpSpec
 
@@ -64,7 +64,7 @@ def _native(
 
 def _load_triton() -> CausalConv1dFn:
     require_package("triton.backends.ascend")
-    require_symbol(require_package("fla.modules.conv"), "causal_conv1d")
+    require_symbol(require_package("fla.modules.conv", loader=import_fla_module), "causal_conv1d")
     return partial(fused_causal_conv1d, backend="triton")
 
 

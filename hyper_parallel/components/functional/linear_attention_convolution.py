@@ -157,8 +157,10 @@ def _triton_convolution(
     use_plan: bool,
 ) -> torch.Tensor:
     """Use one FLA entry for dense batches and immutable packed document plans."""
+    # OpSelect imports this adapter during registration; defer its dependency loader.
+    from hyper_parallel.components.ops._dependency import import_fla_module  # pylint: disable=import-outside-toplevel
     # FLA is optional and must not be imported for the default eager backend.
-    from fla.modules.conv import causal_conv1d  # pylint: disable=import-outside-toplevel
+    causal_conv1d = import_fla_module("fla.modules.conv").causal_conv1d
 
     if info is None:
         cu_seqlens, cu_seqlens_cpu, chunk_indices = None, None, None

@@ -14,6 +14,7 @@
 # ============================================================================
 """Packed linear-attention semantics, sample isolation and saved-call ownership."""
 import copy
+import importlib
 from datetime import timedelta
 import os
 from types import SimpleNamespace
@@ -188,6 +189,8 @@ def _run(npu):
         # Keep the CPU worker usable when the optional NPU package is absent.
         import torch_npu  # pylint: disable=import-outside-toplevel
         torch_npu.npu.set_device(int(os.environ["LOCAL_RANK"]))
+        # Exercise FLA's lazy loading after Ascend has replaced triton.autotune.
+        importlib.import_module("triton.backends.ascend.runtime")
         torch_npu.npu.matmul.allow_hf32 = False
         torch_npu.npu.config.allow_internal_format = False
         torch.use_deterministic_algorithms(True)
