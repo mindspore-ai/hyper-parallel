@@ -16,6 +16,7 @@
 """Muon optimizer with HSDP shard-group-aware communication."""
 
 import math
+import os
 from collections.abc import Callable, Iterable
 from collections import defaultdict
 from dataclasses import dataclass
@@ -319,6 +320,47 @@ class Muon(BaseDistributedOptimizer):
         self._build_hsdp_batch()
         self._build_param_broadcast_info()
         self._classify_parameters_for_step()
+
+        self._muon_a2a_enabled = os.environ.get("MUON_A2A", "0") == "1"
+
+    def _check_a2a_eligible(
+            self,
+            valid_params: List[torch.nn.Parameter],
+            shard_sizes: Tuple[int, ...],
+            total_shard_size: int,
+    ) -> Optional[int]:
+        """Return the shard dim eligible for a sliced all-to-all relay.
+
+        Mirrors every fallback condition in :meth:`_sliced_alltoall_relay` so
+        an assignment never bails mid-relay; a ``None`` result means the
+        caller must use the legacy broadcast relay.
+
+        Args:
+            valid_params: Parameters of one shard assignment.
+            shard_sizes: Size of each shard mesh dimension.
+            total_shard_size: Product of ``shard_sizes``.
+
+        Returns:
+            The single active shard dim index, or ``None`` when the A2A
+            relay is disabled or the layout is not eligible.
+        """
+        if not self._muon_a2a_enabled or total_shard_size <= 1 or not valid_params:
+            return None
+        eff_dims = [i for i, s in enumerate(shard_sizes) if s > 1]
+        if len(eff_dims) != 1:
+            return None
+        dim_idx = eff_dims[0]
+        for p in valid_params:
+            meta = self._param_shard_metadata.get(p)
+            if meta is None or dim_idx >= len(meta.stage_metas):
+                return None
+            stage = meta.stage_metas[dim_idx]
+            splits = tuple(int(s) for s in stage.split_sizes)
+            if len(splits) != shard_sizes[dim_idx]:
+                return None
+            if stage.tensor_dim >= len(tuple(p.shape)):
+                return None
+        return dim_idx
 
     def rebuild_recovery_state(self) -> None:
         """Refresh shard shapes on every rank after existing groups are reinitialized."""
@@ -778,19 +820,101 @@ class Muon(BaseDistributedOptimizer):
                     )
 
             if valid_params:
+                # MUON_A2A: optionally relay shard updates with a single
+                # all_to_all_single per assignment instead of many small
+                # broadcasts. The precheck mirrors all fallback conditions
+                # of _sliced_alltoall_relay so the assignment never bails
+                # mid-relay; a decline drops to the legacy broadcast path.
+                use_a2a = self._check_a2a_eligible(
+                    valid_params, shard_sizes, total_shard_size) is not None
+
                 safe_batches = self._split_into_memory_safe_batches(
                     valid_params, shard_size=total_shard_size, min_batch_size=total_shard_size
                 )
-                for sub_batch in safe_batches:
-                    my_updates, param_compute_coord = self._gather_and_compute_shard_updates(
-                        sub_batch, param_to_ns_input, hsdp_assign,
-                        shard_compute_coord, group, buffer_cache,
-                    )
+                if use_a2a:
+                    # Merged A2A: gather/compute per sub_batch, relay/apply
+                    # once per assignment to amortize the all_to_all_single
+                    # fixed cost across memory-safe batches.
+                    all_my_updates: Dict[torch.nn.Parameter, torch.Tensor] = {}
+                    all_compute_coord: Dict[torch.nn.Parameter, Tuple[int, ...]] = {}
+                    for sub_batch in safe_batches:
+                        my_updates, param_compute_coord = self._gather_and_compute_shard_updates(
+                            sub_batch, param_to_ns_input, hsdp_assign,
+                            shard_compute_coord, group, buffer_cache,
+                        )
+                        all_my_updates.update(my_updates)
+                        all_compute_coord.update(param_compute_coord)
 
-                    self._fused_broadcast_and_apply(
-                        sub_batch, my_updates, param_compute_coord,
+                    self._a2a_relay_and_apply(
+                        valid_params, all_my_updates, all_compute_coord,
                         group, hsdp_assign,
                     )
+                else:
+                    for sub_batch in safe_batches:
+                        my_updates, param_compute_coord = self._gather_and_compute_shard_updates(
+                            sub_batch, param_to_ns_input, hsdp_assign,
+                            shard_compute_coord, group, buffer_cache,
+                        )
+
+                        self._fused_broadcast_and_apply(
+                            sub_batch, my_updates, param_compute_coord,
+                            group, hsdp_assign,
+                        )
+
+    def _a2a_relay_and_apply(
+            self,
+            valid_params: List[torch.nn.Parameter],
+            my_updates: Dict[torch.nn.Parameter, torch.Tensor],
+            param_compute_coord: Dict[torch.nn.Parameter, Tuple[int, ...]],
+            group: Dict[str, Any],
+            hsdp_assign: HSDPGroupAssignment,
+    ) -> None:
+        """Per-assignment merged all-to-all relay and apply for shard updates.
+
+        Semantically identical to _fused_broadcast_and_apply, but the whole
+        assignment is exchanged with one all_to_all_single per shard dim
+        instead of one broadcast pack per compute coordinate.
+        """
+        lr = group["lr"]
+        weight_decay = group["weight_decay"]
+        shard_sizes, local_coords, shard_pgs, total_shard_size = self._get_shard_info(hsdp_assign)
+        device = to_local_if_dtensor(valid_params[0].data).device
+
+        coord_groups: Dict[Tuple[int, ...], List[torch.nn.Parameter]] = defaultdict(list)
+        for p in valid_params:
+            coord_groups[param_compute_coord[p]].append(p)
+
+        a2a_dim = self._check_a2a_eligible(valid_params, shard_sizes, total_shard_size)
+        if a2a_dim is None:
+            raise RuntimeError("A2A path requires exactly one eligible sharded dim")
+
+        shard_views = self._sliced_alltoall_relay(
+            valid_params, my_updates, coord_groups,
+            shard_sizes, local_coords, shard_pgs, a2a_dim, device,
+        )
+        if shard_views is None:
+            raise RuntimeError("A2A eligibility precheck must guarantee relay success")
+
+        all_local_params: List[torch.Tensor] = []
+        all_update_shards: List[torch.Tensor] = []
+        for coord, coord_params in coord_groups.items():
+            for p in coord_params:
+                local_param = to_local_if_dtensor(p.data)
+                all_local_params.append(local_param)
+                all_update_shards.append(shard_views[p].view(local_param.shape))
+
+        if not all_local_params:
+            return
+
+        if weight_decay != 0.0:
+            coeff = 1.0 - lr * weight_decay
+            # pylint: disable=protected-access
+            torch._foreach_mul_(all_local_params, coeff)
+
+        # Slice-wise Muon scaling has already been applied during NS postprocess.
+        # pylint: disable=protected-access
+        apply_alpha = 1.0 if group["apply_lr_in_update"] else -lr
+        torch._foreach_add_(all_local_params, all_update_shards, alpha=apply_alpha)
 
     def _group_by_shape(
             self,
@@ -1164,43 +1288,65 @@ class Muon(BaseDistributedOptimizer):
         all_local_params: List[torch.Tensor] = []
         all_update_shards: List[torch.Tensor] = []
 
-        alignment_bytes = 512
-        element_size = torch.empty(0, dtype=torch.bfloat16, device=device).element_size()
-        alignment_elements = max(1, alignment_bytes // element_size)
-
-        pack_buffers: Dict[Tuple[int, ...], torch.Tensor] = {}
-        coord_param_offsets: Dict[Tuple[int, ...], List[Tuple[int, int, int]]] = {}
-
-        for coord, coord_params in coord_groups.items():
-            is_compute_rank = coord == local_coords
-            param_offsets: List[Tuple[int, int, int]] = []
-            total_padded_numel = 0
-
-            for p in coord_params:
-                actual_numel = p.numel()
-                padded_numel = ((actual_numel + alignment_elements - 1) // alignment_elements) * alignment_elements
-                param_offsets.append((total_padded_numel, actual_numel, padded_numel))
-                total_padded_numel += padded_numel
-
-            coord_param_offsets[coord] = param_offsets
-            pack_buffer = torch.empty(total_padded_numel, dtype=torch.bfloat16, device=device)
-
-            if is_compute_rank:
-                for p, (offset, actual_numel, padded_numel) in zip(coord_params, param_offsets):
-                    update = my_updates[p]
-                    pack_buffer[offset:offset + actual_numel].copy_(update.reshape(-1))
-                    if padded_numel > actual_numel:
-                        pack_buffer[offset + actual_numel:offset + padded_numel].zero_()
-
-            pack_buffers[coord] = pack_buffer
-
-        if total_shard_size > 1:
-            self._batched_relay_broadcast(
-                pack_buffers, shard_pgs, shard_sizes, local_coords
+        # MUON_A2A fallback: when the caller relays per sub-batch (e.g. the
+        # assignment-level precheck declined to merge), try a sliced
+        # all_to_all_single for this call. A None result means this call is
+        # not eligible and the legacy broadcast path is used.
+        shard_views: Optional[Dict[torch.nn.Parameter, torch.Tensor]] = None
+        pack_buffers: Optional[Dict[Tuple[int, ...], torch.Tensor]] = None
+        coord_param_offsets: Optional[Dict[Tuple[int, ...], List[Tuple[int, int, int]]]] = None
+        a2a_dim = self._check_a2a_eligible(valid_params, shard_sizes, total_shard_size)
+        if a2a_dim is not None:
+            shard_views = self._sliced_alltoall_relay(
+                valid_params, my_updates, coord_groups,
+                shard_sizes, local_coords, shard_pgs, a2a_dim, device,
             )
+
+        if shard_views is None:
+            alignment_bytes = 512
+            element_size = torch.empty(0, dtype=torch.bfloat16, device=device).element_size()
+            alignment_elements = max(1, alignment_bytes // element_size)
+
+            pack_buffers = {}
+            coord_param_offsets = {}
+
+            for coord, coord_params in coord_groups.items():
+                is_compute_rank = coord == local_coords
+                param_offsets: List[Tuple[int, int, int]] = []
+                total_padded_numel = 0
+
+                for p in coord_params:
+                    actual_numel = p.numel()
+                    padded_numel = ((actual_numel + alignment_elements - 1) // alignment_elements) * alignment_elements
+                    param_offsets.append((total_padded_numel, actual_numel, padded_numel))
+                    total_padded_numel += padded_numel
+
+                coord_param_offsets[coord] = param_offsets
+                pack_buffer = torch.empty(total_padded_numel, dtype=torch.bfloat16, device=device)
+
+                if is_compute_rank:
+                    for p, (offset, actual_numel, padded_numel) in zip(coord_params, param_offsets):
+                        update = my_updates[p]
+                        pack_buffer[offset:offset + actual_numel].copy_(update.reshape(-1))
+                        if padded_numel > actual_numel:
+                            pack_buffer[offset + actual_numel:offset + padded_numel].zero_()
+
+                pack_buffers[coord] = pack_buffer
+
+            if total_shard_size > 1:
+                self._batched_relay_broadcast(
+                    pack_buffers, shard_pgs, shard_sizes, local_coords
+                )
 
         layout_spec = hsdp_assign.layout_spec
         for coord, coord_params in coord_groups.items():
+            if shard_views is not None:
+                for p in coord_params:
+                    local_param = to_local_if_dtensor(p.data)
+                    all_local_params.append(local_param)
+                    all_update_shards.append(shard_views[p].view(local_param.shape))
+                continue
+
             pack_buffer = pack_buffers[coord]
             param_offsets = coord_param_offsets[coord]
 
@@ -1305,3 +1451,99 @@ class Muon(BaseDistributedOptimizer):
 
             for work in work_handles:
                 work.wait()
+
+    def _sliced_alltoall_relay(
+            self,
+            valid_params: List[torch.nn.Parameter],
+            my_updates: Dict[torch.nn.Parameter, torch.Tensor],
+            coord_groups: Dict[Tuple[int, ...], List[torch.nn.Parameter]],
+            shard_sizes: Tuple[int, ...],
+            local_coords: Tuple[int, ...],
+            shard_pgs: Tuple[dist.ProcessGroup, ...],
+            dim_idx: int,
+            device: torch.device,
+    ) -> Optional[Dict[torch.nn.Parameter, torch.Tensor]]:
+        """Exchange shard updates along one mesh dim with all_to_all_single.
+
+        Each rank slices its computed updates by the peer split sizes and
+        receives the slices it owns, replacing the per-coordinate broadcast
+        relay.
+
+        Args:
+            valid_params: Parameters being relayed in this call.
+            my_updates: NS updates computed by this rank, keyed by parameter.
+            coord_groups: Compute coordinate -> parameters computed there.
+            shard_sizes: Size of each shard mesh dimension.
+            local_coords: This rank's coordinate in each shard mesh dim.
+            shard_pgs: Process group of each shard mesh dim.
+            dim_idx: The shard mesh dim to exchange along.
+            device: Device for the exchange blobs.
+
+        Returns:
+            Per-parameter views into the output blob holding the update
+            slices owned by this rank, or ``None`` when the layout does not
+            support a sliced exchange (caller falls back to broadcast).
+        """
+        pg = shard_pgs[dim_idx]
+        if pg is None:
+            return None
+        shard_size = shard_sizes[dim_idx]
+        my_rank = local_coords[dim_idx]
+        plans = {}
+        for p in valid_params:
+            meta = self._param_shard_metadata.get(p)
+            if meta is None or dim_idx >= len(meta.stage_metas):
+                return None
+            stage = meta.stage_metas[dim_idx]
+            splits = tuple(int(s) for s in stage.split_sizes)
+            if len(splits) != shard_size:
+                return None
+            starts = [0] * len(splits)
+            for _i in range(1, len(splits)):
+                starts[_i] = starts[_i - 1] + splits[_i - 1]
+            td = stage.tensor_dim
+            p_shape = tuple(p.shape)
+            if td >= len(p_shape):
+                return None
+            rest = 1
+            for _k, _sz in enumerate(p_shape):
+                if _k != td:
+                    rest *= _sz
+            plans[p] = (td, splits, starts, rest)
+
+        def _key_with_rank(r):
+            key = list(local_coords)
+            key[dim_idx] = r
+            return tuple(key)
+
+        my_coord_params = coord_groups.get(tuple(local_coords), [])
+        in_splits = [0] * shard_size
+        for j in range(shard_size):
+            in_splits[j] = sum(plans[p][1][j] * plans[p][3] for p in my_coord_params)
+        input_blob = torch.empty(sum(in_splits), dtype=torch.bfloat16, device=device)
+        cursor = 0
+        for j in range(shard_size):
+            for p in my_coord_params:
+                td, splits, starts, rest = plans[p]
+                ln = splits[j] * rest
+                if ln:
+                    sl = my_updates[p].narrow(td, starts[j], splits[j])
+                    input_blob[cursor:cursor + ln].copy_(sl.reshape(-1))
+                cursor += ln
+        out_splits = [0] * shard_size
+        for i in range(shard_size):
+            out_splits[i] = sum(plans[p][1][my_rank] * plans[p][3]
+                                for p in coord_groups.get(_key_with_rank(i), []))
+        output_blob = torch.empty(sum(out_splits), dtype=torch.bfloat16, device=device)
+        dist.all_to_all_single(output_blob, input_blob, out_splits, in_splits, group=pg)
+        shard_views = {}
+        cursor = 0
+        for i in range(shard_size):
+            for p in coord_groups.get(_key_with_rank(i), []):
+                n = plans[p][1][my_rank] * plans[p][3]
+                if n:
+                    shard_views[p] = output_blob[cursor:cursor + n]
+                else:
+                    shard_views[p] = output_blob.new_empty(0)
+                cursor += n
+        return shard_views
