@@ -485,7 +485,7 @@ class TestNativeBatchSampler(unittest.TestCase):
                 target, datasets=(_TrackedDataset(), None, None), collate_fn=collator,
                 mesh_context=context,
                 training_config=SimpleNamespace(micro_batch_size=2, global_batch_size=4, seed=7),
-                data_config={"seq_length": 16},
+                data_config={"max_seq_len": 16},
             )
         self.assertIs(loaders[0], build.return_value)
         self.assertEqual(build.call_args.args[2].balance_window_size, 3)
@@ -512,7 +512,7 @@ class TestNativeBatchSampler(unittest.TestCase):
             return build_dataloader(
                 target, datasets=(_TrackedDataset(), None, None), mesh_context=context, collate_fn=tuple,
                 training_config=SimpleNamespace(micro_batch_size=2, global_batch_size=4, seed=7),
-                data_config={"seq_length": 16},
+                data_config={"max_seq_len": 16},
             )
 
         with patch.object(build_dataloader_module, "build_distributed_dataloader") as loader_builder:
@@ -578,7 +578,7 @@ class TestNativeBatchSampler(unittest.TestCase):
                 SimpleNamespace(load_balance={}), datasets=(_TrackedDataset(), None, None), collate_fn=tuple,
                 mesh_context=context,
                 training_config=SimpleNamespace(micro_batch_size=1, global_batch_size=1, seed=7),
-                data_config={"seq_length": 16},
+                data_config={"max_seq_len": 16},
             )
             algorithm = resolve_balancing_algorithm(build.call_args.kwargs["balancing_algorithm"])
             self.assertIs(type(algorithm), FeasibleLPTBalancingAlgorithm)
@@ -604,7 +604,7 @@ class TestNativeBatchSampler(unittest.TestCase):
                     build_dataloader_module, "build_distributed_dataloader",
             ) as build:
                 build_dataloader(
-                    target, **options, data_config={"seq_length": 16},
+                    target, **options, data_config={"max_seq_len": 16},
                     balancing_algorithm=supplied,
                 )
                 self.assertIs(resolve_balancing_algorithm(build.call_args.kwargs["balancing_algorithm"]), policy)
@@ -652,7 +652,7 @@ class TestNativeBatchSampler(unittest.TestCase):
             SimpleNamespace(load_balance={"metadata_mode": True, "balance_window_size": 2}),
             datasets=(dataset, None, None), collate_fn=tuple, mesh_context=context,
             training_config=SimpleNamespace(micro_batch_size=2, global_batch_size=4, seed=7),
-            data_config={"seq_length": 16},
+            data_config={"max_seq_len": 16},
             cost_model=lambda metadata: metadata.cost,
         )
         self.assertEqual(dataset.reads, [])
@@ -675,7 +675,7 @@ class TestNativeBatchSampler(unittest.TestCase):
             SimpleNamespace(load_balance={}), datasets=(dataset, None, None), collate_fn=tuple,
             mesh_context=SimpleNamespace(dp_rank=0, dp_size=1, device_mesh=_StandaloneMesh(), pp_size=1),
             training_config=SimpleNamespace(micro_batch_size=2, global_batch_size=4, seed=7),
-            data_config={"seq_length": 16},
+            data_config={"max_seq_len": 16},
             metadata_fn=_metadata, cost_model=lambda metadata: metadata.cost,
         )
         with dataloaders[0] as loader:
@@ -688,7 +688,7 @@ class TestNativeBatchSampler(unittest.TestCase):
         """
         context = SimpleNamespace(dp_rank=0, dp_size=1, device_mesh=_StandaloneMesh(), pp_size=1)
         target = SimpleNamespace(load_balance={"metadata_mode": True})
-        data_config = {"seq_length": 16}
+        data_config = {"max_seq_len": 16}
         with self.assertRaisesRegex(ValueError, "metadata_mode=True requires metadata"):
             build_dataloader(
                 target, datasets=(_TrackedDataset(), None, None), collate_fn=tuple,
@@ -709,7 +709,7 @@ class TestNativeBatchSampler(unittest.TestCase):
                 target, datasets=(_TrackedDataset(), None, None), collate_fn=tuple,
                 mesh_context=context,
                 training_config=SimpleNamespace(micro_batch_size=2, global_batch_size=4, seed=7),
-                data_config={"seq_length": 16},
+                data_config={"max_seq_len": 16},
             )
 
     def test_trainer_uses_rank_local_payload_device(self) -> None:
@@ -728,7 +728,7 @@ class TestNativeBatchSampler(unittest.TestCase):
                 SimpleNamespace(load_balance={}), datasets=(_TrackedDataset(), None, None), collate_fn=tuple,
                 mesh_context=context,
                 training_config=SimpleNamespace(micro_batch_size=2, global_batch_size=4, seed=7),
-                data_config={"seq_length": 16},
+                data_config={"max_seq_len": 16},
             )
         self.assertEqual(str(build.call_args.kwargs["device"]), "cuda:3")
         self.assertEqual(build.call_args.args[2].communication_backend, "gloo")

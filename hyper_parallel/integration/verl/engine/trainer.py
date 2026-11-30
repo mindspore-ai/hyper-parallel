@@ -93,7 +93,10 @@ class VerlTrainerAdapter(BaseTrainer):
 
     def _build_collate_fn(self) -> None:
         """Build the recipe collator for caller-owned micro-batches."""
-        self.collate_fn = self.config.dataloader.collate_fn.build(mesh_context=self.mesh_context)
+        self.collate_fn = self.config.dataloader.collate_fn.build(
+            mesh_context=self.mesh_context,
+            max_seq_len=self.config.dataset.data_config["max_seq_len"],
+        )
 
     def _build_get_batch(self) -> None:
         """Build native input processing without creating a DataLoader."""

@@ -96,7 +96,7 @@ def _hybrid_config(folder: str, layer_types: List[str], pp: int = 1, vp: int = 1
         "accelerator": {"tp_size": 1, "pp_size": pp, "pp_interleave_num": vp,
                         "pipeline_scheduler": sched},
         "fsdp_config": {"dp_shard_size": 2},
-        "dataset": {"data_transform": {"max_seq_len": 2048}},
+        "dataset": {"data_config": {"max_seq_len": 2048}},
         "context": {"max_device_memory": "64GB", "device_num": 2 * pp},
     }
     path = os.path.join(folder, f"hybrid_{len(os.listdir(folder))}.yaml")

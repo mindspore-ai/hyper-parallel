@@ -53,10 +53,12 @@ class TestDeepseekV41OmniTransform(unittest.TestCase):
         transform = build_deepseek_v41_omni_transform(
             processor=self._processor(),
             training_mode="pretrain",
+            max_seq_len=16,
             sample_alignment_size=4,
         )
 
         self.assertEqual(transform.sample_alignment_size, 4)
+        self.assertEqual(transform.max_seq_len, 16)
 
     def test_constructor_rejects_non_positive_alignment(self) -> None:
         """Reject values that violate the positive packing alignment contract."""
@@ -65,6 +67,7 @@ class TestDeepseekV41OmniTransform(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "sample_alignment_size must be a positive integer"):
                     DeepseekV41PretrainTransform(
                         self._processor(),
+                        max_seq_len=16,
                         sample_alignment_size=sample_alignment_size,
                     )
 

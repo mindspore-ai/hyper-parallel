@@ -51,6 +51,12 @@ def _worker_pid_bin(samples):
     return [[(os.getpid(), sample) for sample in samples]]
 
 
+def _collate_shared_views(ids: list[int]) -> tuple[int, torch.Tensor, torch.Tensor]:
+    """Return two views of the same child-owned storage."""
+    data = torch.arange(4) + ids[0]
+    return os.getpid(), data, data[::2]
+
+
 def _exit_with_open_loader(pid_file: Path) -> None:
     loader = _loader(list)
     loader.prefetch()
@@ -79,12 +85,7 @@ class TestPackedBalancingPrefetch(unittest.TestCase):
         Description: Repeat prefetch hooks, consume both batches and replay an epoch.
         Expectation: Only delivery advances the step and shared views survive child exit.
         """
-        def collate(ids: list[int]) -> tuple:
-            """Return two views of the same child-owned storage."""
-            data = torch.arange(4) + ids[0]
-            return os.getpid(), data, data[::2]
-
-        with closing(_loader(collate)) as loader:
+        with closing(_loader(_collate_shared_views)) as loader:
             loader.prefetch_plan()
             loader.prefetch()
             loader.wait_for_prefetch()

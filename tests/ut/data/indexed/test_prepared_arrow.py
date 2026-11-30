@@ -37,12 +37,13 @@ from hyper_parallel.data.batching import (
 )
 from hyper_parallel.data.batching.build_dataloader import build_dataloader
 from hyper_parallel.data.batching.runtime_input import IndexedBoundaryResolver, RuntimeInputAdapter
-from hyper_parallel.data.indexed.indexed_data_reader import ArrowDataReader
-from hyper_parallel.data.indexed.indexed_data_config import (
-    GPTDatasetConfig, build_gpt_dataset_config, resolve_data_paths,
+from hyper_parallel.data.offline.build_dataset import resolve_data_paths
+from hyper_parallel.data.offline.data_reader import ArrowDataReader
+from hyper_parallel.data.offline.data_config import (
+    GPTDatasetConfig, build_gpt_dataset_config,
 )
-from hyper_parallel.data.indexed.indexed_data_reader import _IndexReader
-from hyper_parallel.data.indexed.indexed_pretrain_dataset import GPTDataset, GPTFromMRDataset, MockGPTDataset
+from hyper_parallel.data.offline.data_reader import _IndexReader
+from hyper_parallel.data.offline.dataset import GPTDataset, GPTFromMRDataset, MockGPTDataset
 from hyper_parallel.data.parallel import DataLoaderParallelContext
 from hyper_parallel.data.text.build_dataset import build_indexed_text_dataset
 from hyper_parallel.data.text.build_tokenizer import AutoTokenizer
@@ -89,9 +90,9 @@ class TestPreparedArrow(unittest.TestCase):
              "cu_seq_lens": [0, 2, 3, 5], "loss_mask": [1, 1, 1, 0, 0]},
         ]
         self.options = {
-            "random_seed": 42, "seq_length": 5, "simple_blend": "intra",
+            "random_seed": 42, "max_seq_len": 5, "simple_blend": "intra",
             "tokenizer": self.tokenizer, "labels_are_shifted": True,
-            "low_level_dataset": {"_target_": "hyper_parallel.data.indexed.SFTFromMRDataset"},
+            "low_level_dataset": {"_target_": "hyper_parallel.data.offline.SFTFromMRDataset"},
         }
 
     def _write(self, name, rows):
@@ -116,7 +117,7 @@ class TestPreparedArrow(unittest.TestCase):
         with patch("hyper_parallel.data.batching.get_batch.create_dataloader_parallel_context", return_value=context):
             return TextParallelBatch(
                 mesh_context=None, device=torch.device("cpu"), tokenizer=self.tokenizer,
-                data_config=self.options, source_type="indexed", pp_shared_data=False, **options,
+                data_config=self.options, source_type="offline", pp_shared_data=False, **options,
             )
 
     def test_arrow_to_model_preserves_labels_and_boundaries(self):
@@ -143,7 +144,7 @@ class TestPreparedArrow(unittest.TestCase):
             for extra in (False, True):
                 for length in (4, 5, 6):
                     with self.subTest(lazy=lazy, extra=extra, length=length):
-                        dataset = self._build(path, seq_length=length, data_lazy_load=lazy,
+                        dataset = self._build(path, max_seq_len=length, data_lazy_load=lazy,
                                               add_extra_token_to_sequence=extra)
                         loader = FixedBatchDataLoader(dataset, batch_size=2,
                                                       collate_fn=build_sft_collate_fn())
@@ -203,7 +204,7 @@ class TestPreparedArrow(unittest.TestCase):
         self.assertEqual(len(checked[0]["input_ids"]), 5)
         with self.assertRaisesRegex(ValueError, "record 1: expected 5, got 3"):
             _ = checked[1]
-        skipped = self._build(path, seq_length=8, skip_data_check=True)
+        skipped = self._build(path, max_seq_len=8, skip_data_check=True)
         batch = next(iter(FixedBatchDataLoader(skipped, batch_size=2, collate_fn=build_sft_collate_fn())))
         self.assertEqual(tuple(batch["input_ids"].shape), (2, 5))
         self.assertEqual(batch["labels"][1].tolist(), [32, -100, 42, -100, -100])
@@ -273,9 +274,9 @@ class TestPreparedArrow(unittest.TestCase):
                 output[:] = [deepcopy(layout), None] if len(seen) == 1 else [[left], [right]]
 
             with (self.subTest(rank=rank),
-                  patch("hyper_parallel.data.indexed.indexed_data_config.dist.get_rank", return_value=rank),
-                  patch("hyper_parallel.data.indexed.indexed_data_config.dist.get_world_size", return_value=2),
-                  patch("hyper_parallel.data.indexed.indexed_data_config.dist.all_gather_object", side_effect=gather)):
+                  patch("hyper_parallel.data.offline.build_dataset.dist.get_rank", return_value=rank),
+                  patch("hyper_parallel.data.offline.build_dataset.dist.get_world_size", return_value=2),
+                  patch("hyper_parallel.data.offline.build_dataset.dist.all_gather_object", side_effect=gather)):
                 paths = resolve_data_paths(str(self.root / "walk"), file_suffix=".arrow")
             self.assertEqual(paths, ["1", top, "1", left, "1", right])
             self.assertEqual(seen[1], [left] if rank == 0 else [right])
@@ -304,9 +305,9 @@ dataset:
   _target_: hyper_parallel.data.text.build_dataset.build_indexed_text_dataset
   data_path: PLACEHOLDER
   data_config:
-    seq_length: 5
+    max_seq_len: 5
     low_level_dataset:
-      _target_: hyper_parallel.data.indexed.SFTFromMRDataset
+      _target_: hyper_parallel.data.offline.SFTFromMRDataset
     simple_blend: intra
     data_lazy_load: true
     labels_are_shifted: true
@@ -316,7 +317,7 @@ dataloader:
     _target_: hyper_parallel.data.batching.build_sft_collate_fn
   get_batch:
     _target_: hyper_parallel.data.batching.TextParallelBatch
-    source_type: indexed
+    source_type: offline
     attention_mode: dense
 """.replace("PLACEHOLDER", path)))
         with patch.object(ArrowDataReader, "__init__", side_effect=AssertionError("eager read")):
@@ -344,11 +345,11 @@ dataloader:
         row = {"ids": [10, 11], "target": [11, 12], "cu_seqlens": [0, 1, 2], "mask": [0, 1]}
         spec = {**self.options["low_level_dataset"], "input_ids_key": "ids", "labels_key": "target",
                 "boundaries_key": "cu_seqlens", "loss_mask_key": "mask"}
-        dataset = self._build(self._write("jt.arrow", [row]), count=1, seq_length=2, low_level_dataset=spec)
+        dataset = self._build(self._write("jt.arrow", [row]), count=1, max_seq_len=2, low_level_dataset=spec)
         self.assertEqual(dataset[0]["labels"].tolist(), [-100, 12])
         self.assertEqual(dataset[0]["cu_seq_lens"].tolist(), [0, 1, 2])
         del row["cu_seqlens"]
-        dataset = self._build(self._write("single.arrow", [row]), count=1, seq_length=2, low_level_dataset=spec)
+        dataset = self._build(self._write("single.arrow", [row]), count=1, max_seq_len=2, low_level_dataset=spec)
         self.assertEqual(dataset[0]["cu_seq_lens"].tolist(), [0, 2])
 
     def test_invalid_records_fail_before_distribution(self):
@@ -384,26 +385,26 @@ dataloader:
             builder.add_item(torch.tensor(row))
             builder.end_document()
         builder.finalize(prefix + ".idx")
-        dataset = self._build(prefix, seq_length=4, low_level_dataset=GPTFromMRDataset)
+        dataset = self._build(prefix, max_seq_len=4, low_level_dataset=GPTFromMRDataset)
         batch = build_indexed_collate_fn()([dataset[0], dataset[1]])
         self.assertEqual(tuple(batch["input_ids"].shape), (2, 4))
         self.assertEqual(batch["labels"].tolist(), [[11, 12, 13, 14], [22, 23, 24, 25]])
         sft_batch = build_sft_collate_fn()([dataset[0], dataset[1]])
         self.assertTrue(torch.equal(batch["input_ids"], sft_batch["input_ids"]))
-        standard = self._build(prefix, seq_length=4, low_level_dataset=GPTDataset, simple_blend="no")
+        standard = self._build(prefix, max_seq_len=4, low_level_dataset=GPTDataset, simple_blend="no")
         self.assertEqual(len(standard), 2)
         self.assertEqual(standard[0]["input_ids"].shape, (4,))
         self.assertEqual(standard[0]["labels"].shape, (4,))
         with self.assertRaisesRegex(ValueError, "simple_blend"):
-            self._build(prefix, seq_length=4, low_level_dataset=GPTFromMRDataset, simple_blend="no")
+            self._build(prefix, max_seq_len=4, low_level_dataset=GPTFromMRDataset, simple_blend="no")
 
     def test_explicit_class_and_blend_are_required(self):
         """No implicit GPT fallback; legacy MR flags do not select a class."""
         for skip in (False, True):
             with self.subTest(skip=skip):
                 options = {**self.options, "skip_data_check": skip}
-                del options["seq_length"]
-                with self.assertRaisesRegex(ValueError, "Missing indexed Dataset build option: seq_length"):
+                del options["max_seq_len"]
+                with self.assertRaisesRegex(ValueError, "Missing indexed Dataset build option: max_seq_len"):
                     build_gpt_dataset_config(["unused.arrow"], options)
 
         config_args = {"random_seed": 42, "sequence_length": 4, "mock": True}
@@ -415,7 +416,7 @@ dataloader:
                     GPTDatasetConfig(**config_args, **fields)
                 with self.assertRaisesRegex(ValueError, missing):
                     GPTDatasetConfig(**config_args, **fields, **{missing: None})
-        options = {"seq_length": 4, "random_seed": 42, "tokenizer": self.tokenizer,
+        options = {"max_seq_len": 4, "random_seed": 42, "tokenizer": self.tokenizer,
                    "simple_blend": "no"}
         with self.assertRaisesRegex(ValueError, "low_level_dataset"):
             build_gpt_dataset_config(["unused"], options)

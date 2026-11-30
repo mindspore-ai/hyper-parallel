@@ -15,11 +15,13 @@ dataset:
   _target_: hyper_parallel.data.text.build_dataset.build_online_text_mapping_dataset
   data_path: fixture-data
   data_config:
+    max_seq_len: 8
     labels_are_shifted: true
 dataloader:
   _target_: hyper_parallel.data.batching.TokenBatchLoader
   collate_fn:
     _target_: hyper_parallel.data.batching.build_online_text_collate_fn
+    pad_to_length: false
   get_batch:
     _target_: hyper_parallel.data.batching.TextParallelBatch
     source_type: online

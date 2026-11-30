@@ -102,7 +102,7 @@ def _hyper_config(name: str = "unit", **model) -> dict:
         "training": {"global_batch_size": 8, "micro_batch_size": 1},
         "accelerator": {"tp_size": 2, "pp_size": 1},
         "fsdp_config": {"dp_shard_size": 4},
-        "dataset": {"data_transform": {"max_seq_len": 2048}},
+        "dataset": {"data_config": {"max_seq_len": 2048}},
         "context": {"max_device_memory": "64GB", "device_num": 8},
     }
 

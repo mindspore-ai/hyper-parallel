@@ -280,7 +280,7 @@ def _unit(pp: int = 2, **accelerator: Any) -> CostModelConfig:
         "accelerator": {"tp_size": 2, "pp_size": pp, **accelerator},
         "fsdp_config": {"dp_shard_size": 2},
         "activation_checkpoint": {"mode": "full"},
-        "dataset": {"data_transform": {"max_seq_len": 2048}},
+        "dataset": {"data_config": {"max_seq_len": 2048}},
         "context": {"max_device_memory": "64GB", "device_num": 4 * pp},
     }, framework="hyper_v2")
 

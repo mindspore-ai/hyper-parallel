@@ -81,7 +81,7 @@ def _train_yaml(folder: str, census: bool = False) -> str:
         "accelerator": {"tp_size": 1, "pp_size": 1, "ep_size": 1, "cp_size": 1},
         "fsdp_config": {"dp_shard_size": 2},
         "activation_checkpoint": {"mode": "off"},
-        "dataset": {"data_transform": {"max_seq_len": 4096}},
+        "dataset": {"data_config": {"max_seq_len": 4096}},
         "context": {"device_num": 2, "census": census},
     }
     path = os.path.join(folder, "train.yaml")

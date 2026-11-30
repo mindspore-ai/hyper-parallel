@@ -137,7 +137,7 @@ class TestDataLoaderKwargs(unittest.TestCase):
             collate_fn=tuple,
             mesh_context=SimpleNamespace(dp_rank=0, dp_size=1, pp_size=1, device_mesh=_StandaloneMesh()),
             training_config=SimpleNamespace(micro_batch_size=1, global_batch_size=1, seed=17),
-            data_config={"seq_length": 8},
+            data_config={"max_seq_len": 8},
             metadata_fn=_metadata_fn,
             cost_model=lambda metadata: metadata.cost,
         )

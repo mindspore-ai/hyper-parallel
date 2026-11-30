@@ -22,8 +22,8 @@ from unittest.mock import Mock, patch
 import torch
 
 from hyper_parallel import DTensor, DeviceMesh, Shard, distribute_tensor
+from hyper_parallel.data.offline import build_dataset as offline_build_dataset
 from hyper_parallel.high_availability.group_registry import GroupRegistry
-from hyper_parallel.data.indexed import indexed_data_config
 from hyper_parallel.data.parallel.dataloader_parallel import DataLoaderParallelContext, build_dataset_for_dataloader
 from hyper_parallel.data.tools import io as indexed_io
 from hyper_parallel.models._transformers.model_builder import _materialize_and_load_model
@@ -128,7 +128,7 @@ class TestReplacementDataBootstrap(unittest.TestCase):
         """Feature: Local indexed path reconstruction without a cached manifest.
 
         Description: Resolve unknown filename formats during original and replacement bootstrap.
-        Expectation: Both workers use deterministic local discovery without collective participation.
+        Expectation: Both workers use the filesystem's local scan order without collective participation.
         """
         registry = GroupRegistry()
         with tempfile.TemporaryDirectory() as directory:
@@ -138,17 +138,20 @@ class TestReplacementDataBootstrap(unittest.TestCase):
                 (root / name / "sample.bin").touch()
             (root / "top.bin").touch()
             top, first, second = (str(root / name) for name in ("top", "first/sample", "second/sample"))
-            with patch.object(indexed_data_config, "dist") as distributed:
+            with patch.object(offline_build_dataset, "dist") as distributed:
                 distributed.is_initialized.return_value = True
                 distributed.get_rank.return_value = 1
                 distributed.get_world_size.return_value = 2
                 distributed.all_gather_object.side_effect = AssertionError("parked peer")
                 with registry:
-                    original = indexed_data_config.resolve_data_paths(str(root))
-                self.assertEqual(original, ["1", top, "1", first, "1", second])
+                    original = offline_build_dataset.resolve_data_paths(str(root))
+                self.assertCountEqual(
+                    list(zip(original[::2], original[1::2], strict=True)),
+                    [("1", top), ("1", first), ("1", second)],
+                )
                 registry.reboot = True
                 with registry:
-                    restored = indexed_data_config.resolve_data_paths(str(root))
+                    restored = offline_build_dataset.resolve_data_paths(str(root))
                 self.assertEqual(restored, original)
                 distributed.all_gather_object.assert_not_called()
 
@@ -162,14 +165,14 @@ class TestReplacementDataBootstrap(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "sample.arrow"
             path.touch()
-            with patch.object(indexed_data_config, "dist") as distributed:
+            with patch.object(offline_build_dataset, "dist") as distributed:
                 distributed.get_rank.return_value = 1
                 distributed.get_world_size.return_value = 2
                 for reboot in (False, True):
                     with self.subTest(reboot=reboot):
                         registry.reboot = reboot
                         with registry:
-                            paths = indexed_data_config.resolve_data_paths(str(path), file_suffix=".arrow")
+                            paths = offline_build_dataset.resolve_data_paths(str(path), file_suffix=".arrow")
                         self.assertEqual(paths, [str(path)])
                 distributed.all_gather_object.assert_not_called()
 
@@ -181,12 +184,12 @@ class TestReplacementDataBootstrap(unittest.TestCase):
         """
         registry = GroupRegistry()
         registry.reboot = True
-        with patch.object(indexed_data_config, "dist") as distributed:
+        with patch.object(offline_build_dataset, "dist") as distributed:
             distributed.is_initialized.return_value = True
             distributed.get_rank.return_value = 1
             paths = ["30", "missing-dataset-a", "70", "missing-dataset-b"]
             with registry:
-                self.assertEqual(indexed_data_config.resolve_data_paths(paths), paths)
+                self.assertEqual(offline_build_dataset.resolve_data_paths(paths), paths)
             distributed.all_gather_object.assert_not_called()
 
     def test_replacement_dataset_build_preserves_input_ownership_without_barrier(self):

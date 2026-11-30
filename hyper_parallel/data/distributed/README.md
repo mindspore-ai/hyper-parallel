@@ -217,7 +217,7 @@ enable this path with:
 ```yaml
 dataset:
   data_config:
-    seq_length: 32768
+    max_seq_len: 32768
 dataloader:
   load_balance: {}
 ```
@@ -238,12 +238,11 @@ and validation are the same as the Python configuration. In particular,
 to `false`, `balance_window_size` and `device_prefetch_depth` default to `1`, and
 `min_balance_gain` defaults to `0.0`.
 
-The Trainer derives `seq_len` from `dataset.data_config.seq_length` or the
-transform's `max_seq_len`, `local_batch_size` from `training.micro_batch_size`,
+The Trainer derives `seq_len` from `dataset.data_config.max_seq_len`,
+`local_batch_size` from `training.micro_batch_size`,
 and the DP topology and seed from the runtime. These fields, `drop_last` and
-`dataset_already_sharded` cannot be overridden inside `load_balance`. Native
-worker settings such as `num_workers` and `pin_memory` remain directly under
-`dataloader`. Policy factories (`cost_model`, `balancing_algorithm`) and
+`dataset_already_sharded` cannot be overridden inside `load_balance`. The
+Trainer supplies the native worker defaults. Policy factories (`cost_model`, `balancing_algorithm`) and
 `model_batch_spec` also remain directly under `dataloader`.
 
 Move the former `dataset.data_config.load_balance` switch and all balancing
@@ -776,17 +775,13 @@ dataset:
   _target_: hyper_parallel.data.omni.build_dataset.build_online_omni_mapping_dataset
   data_path: /data/conversations.json
   data_config:
-    source_type: online
+    max_seq_len: 32768
   data_transform:
     _target_: hyper_parallel.data.omni.omni_transform.AutoProcessorTransform
-    max_seq_len: 32768
 dataloader:
   load_balance: {}
   _target_: hyper_parallel.data.batching.FixedBatchDataLoader
   sampler_type: single
-  drop_last: true
-  num_workers: 2
-  prefetch_factor: 2
   collate_fn:
     _target_: hyper_parallel.data.batching.build_collate_fn.build_omni_collate_fn
 training:
@@ -795,9 +790,8 @@ training:
 ```
 
 This is a data-section example to merge into an existing VLMTrainer model/run
-configuration. The distributed sequence capacity is inferred from the built
-transform's `max_seq_len`; `data_config.seq_length` is unnecessary. If both are
-supplied, they must agree. With DP=8 this example selects 16 global samples per
+configuration. The Trainer uses `dataset.data_config.max_seq_len` for the transform
+and distributed sequence capacity. With DP=8 this example selects 16 global samples per
 forward/backward round and accumulates two rounds per optimizer update.
 
 ```text

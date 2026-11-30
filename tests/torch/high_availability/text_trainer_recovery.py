@@ -66,10 +66,7 @@ def prepare_assets(directory: Path) -> Path:
     raw["stress_detect"]["op_stress_detect"]["detection_interval"] = 0
     raw["optimizer"]["muon_config"]["muon_hsdp_replica_count"] = 1
     raw["dataset"]["data_path"] = str(data_path / "parallel_offline_text_document")
-    raw["dataset"]["data_config"]["seq_length"] = 32
-    raw["dataset"]["data_config"]["low_level_dataset"] = {
-        "_target_": "hyper_parallel.data.indexed.indexed_pretrain_dataset.GPTDataset",
-    }
+    raw["dataset"]["data_config"]["max_seq_len"] = 32
     raw["dataset"]["model_assets"]["tokenizer"].update(
         pretrained_model_name_or_path=str(model_path), local_files_only=True, vocab_size=1024, eod_token_id=1023)
     raw["high_availability"] = {"worker_recovery": {"enable": True}}
