@@ -15,37 +15,19 @@
 """Contract tests for Kimi K3 registration and KDA CP injection."""
 # pylint: disable=wrong-import-position
 
-import inspect
-import tempfile
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 from unittest.mock import MagicMock, patch
 
 import torch
-from torch import nn
 
-from hyper_parallel.components.modules import KimiDeltaAttention
-from hyper_parallel.distributed._builder.forward_rewriter import (
-    _ForwardRewriteRequest,
-)
-from hyper_parallel.distributed._builder.planner import ShardingPlanner
 from hyper_parallel.components.modules.attention.kimi_delta_attention import cp_kimi_delta_attention as state_cp
-from hyper_parallel.distributed.recipe_spec import (
-    CP,
-    INNER_WRAPPER,
-    ModuleShardingSpec,
-)
-from hyper_parallel.core.dtensor.placement_types import Replicate
 from hyper_parallel.distributed.tensor_parallel.param_role import (
     ParamRole,
     ParameterClassifier,
 )
 from hyper_parallel.models.registry import get_model_adapter
-from hyper_parallel.trainer.config import entries_to_plan_overrides
-from hyper_parallel.trainer.config.parser import parse_training_args
-from tests.ut.auto_models.distributed.conftest import FakeDeviceMesh
+from hyper_parallel.models._transformers import auto_model
 from tests.common.mark_utils import arg_mark
 
 _WRAPPER_NAMES = (
@@ -66,19 +48,76 @@ class TestKimiK3AdapterRegistration(unittest.TestCase):
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
               card_mark="onecard", essential_mark="essential")
-    def test_top_level_and_text_specs_share_kda_providers(self):
-        """Feature: Kimi model family registration.
+    def test_top_level_spec_uses_remote_source_and_model_families(self):
+        """Feature: Kimi K3 model-family registration.
 
-        Description: Inspect text and full-model adapter providers.
-        Expectation: Both variants expose the same canonical KDA replacement and sharding policies.
+        Description: Inspect the remote-source hook and separate nested text identity.
+        Expectation: The K3 adapter declares replacements while Kimi Linear remains independent.
         """
         top_spec = get_model_adapter("KimiK3ForConditionalGeneration")
         text_spec = get_model_adapter("KimiLinearForCausalLM")
         self.assertIsNotNone(top_spec)
         self.assertIsNotNone(text_spec)
-        self.assertIsNone(top_spec.context_parallel)
-        self.assertIsNone(text_spec.context_parallel)
-        self.assertIs(top_spec.replacements().KimiDeltaAttention, KimiDeltaAttention)
+        self.assertIsNotNone(top_spec.source_import)
+        self.assertIsNotNone(top_spec.replacements)
+        self.assertIsNone(text_spec.replacements)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
+              card_mark="onecard", essential_mark="essential")
+    def test_kimi_replacements_point_to_existing_module_families(self):
+        """Declare KDA, gated MLA and dense SiTU at their source module paths."""
+        spec = get_model_adapter("kimi_k3")
+        text_config = SimpleNamespace(
+            hidden_act="situ",
+            mla_use_output_gate=True,
+            num_hidden_layers=2,
+            is_kda_layer=lambda index: index == 0,
+        )
+        model = SimpleNamespace(config=SimpleNamespace(text_config=text_config))
+        requests = spec.replacements(model=model, context={})
+        by_target = {request.target.__name__: request for request in requests}
+
+        self.assertIn("KimiDeltaAttention", by_target)
+        self.assertIn("GatedMultiLatentAttention", by_target)
+        self.assertIn("SiTUMLP", by_target)
+        self.assertEqual(by_target["KimiDeltaAttention"].match, ("language_model.model.layers.0.self_attn",))
+        self.assertEqual(by_target["GatedMultiLatentAttention"].match, ("language_model.model.layers.1.self_attn",))
+        self.assertEqual(by_target["KimiDeltaAttention"].kwargs["backend"], "ascendc")
+        self.assertEqual(by_target["KimiDeltaAttention"].kwargs["conv_backend"], "ascendc")
+        self.assertFalse(by_target["GatedMultiLatentAttention"].kwargs["fuse_latent_qkv"])
+        self.assertEqual(by_target["GatedMultiLatentAttention"].kwargs["source_contract"], "tensor")
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
+              card_mark="onecard", essential_mark="essential")
+    def test_source_import_hook_runs_before_build_context(self):
+        """Install source compatibility before construction starts."""
+        order = []
+        spec = SimpleNamespace(source_import=lambda: order.append("source"))
+        with patch.object(auto_model, "resolve_effective_model_spec", return_value=spec), \
+                patch.object(
+                    auto_model,
+                    "build_module_context",
+                    side_effect=lambda *args, **kwargs: order.append("context"),
+                ), \
+                patch.object(auto_model, "_current_device", return_value="cpu"):
+            auto_model._resolve_module_construction({}, object(), None, "auto")
+        self.assertEqual(order, ["source", "context"])
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
+              card_mark="onecard", essential_mark="essential")
+    def test_source_import_hook_is_optional(self):
+        """Keep construction unchanged when an adapter does not provide the hook."""
+        order = []
+        spec = SimpleNamespace(source_import=None)
+        with patch.object(auto_model, "resolve_effective_model_spec", return_value=spec), \
+                patch.object(
+                    auto_model,
+                    "build_module_context",
+                    side_effect=lambda *args, **kwargs: order.append("context"),
+                ), \
+                patch.object(auto_model, "_current_device", return_value="cpu"):
+            auto_model._resolve_module_construction({}, object(), None, "auto")
+        self.assertEqual(order, ["context"])
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
               card_mark="onecard", essential_mark="essential")

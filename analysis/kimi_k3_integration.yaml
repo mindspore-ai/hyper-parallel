@@ -1,0 +1,13 @@
+schema_version: 2
+
+model:
+  adapter: kimi_k3
+  # Released source-only snapshot; this pre-implementation inventory is not a
+  # candidate HyperParallel model or a pretrained-checkpoint validation.
+  id_or_path: ../../source_code/hf_kimi_k3
+
+reference:
+  source_path: ../../source_code/hf_kimi_k3
+  revision: c7945ea0e737dcaddd22c68ddb7639b1407c081c
+
+output_dir: ./output/kimi_k3_integration

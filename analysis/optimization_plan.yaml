@@ -1,0 +1,83 @@
+schema_version: 1
+family: kimi_k3
+status: focused_bringup_complete_large_matrix_deferred
+target:
+  hardware: Ascend 910B3 (A2)
+  cann: 9.2
+  torch: 2.13
+  dtype: bfloat16
+  reference_dtype: float32
+scope:
+  quick_bringup: true
+  full_scale_precision_matrix: deferred_by_request
+  performance_claims: none_until_paired_runs_pass
+validation_run:
+  command: "source /home/wyd/env_use/env.sh 9.2.0 2.13.0 && pytest -q tests/ut/auto_models/models/kimi_k3"
+  result: "6 passed"
+  coverage: [module_family_registration, tiny_text_forward_backward, latent_moe, quantile_balancing, attnres, image_text_backward]
+experiments:
+  - id: KDA-REF-01
+    target: k3_kda_local
+    reference: official HF KimiDeltaAttention with fla-core
+    candidate: HP KimiDeltaAttention family local member
+    observations: [output, recurrent_state, input_gradient, parameter_gradients]
+    precision: [float32, bfloat16]
+    performance_id: KDA-PERF-01
+  - id: MLA-REF-01
+    target: k3_gated_mla
+    reference: official KimiMLAAttention
+    candidate: existing HP GatedMultiLatentAttention family with Kimi projection adapter
+    observations: [output, gate_output, input_gradient, parameter_gradients]
+    precision: [float32, bfloat16]
+    performance_id: MLA-PERF-01
+  - id: LATENT-MOE-REF-01
+    target: k3_latent_moe
+    reference: official router, latent projections, experts and FP32 combine
+    candidate: Kimi model-owned latent-MoE family composed with shared GMM primitives where compatible
+    observations: [router_logits, expert_ids, routing_weights, latent_output, final_output, input_gradient, parameter_gradients]
+    precision: [float32, bfloat16]
+    performance_id: LATENT-MOE-PERF-01
+  - id: QB-REF-01
+    target: k3_quantile_balancing
+    reference: official quantile histogram and optimizer-step update
+    candidate: Kimi adapter-owned QuantileBalancer state and optimizer-step callback
+    observations: [histogram, correction_bias, update_counter, skipped_step_state, restored_state]
+    precision: [float32]
+    performance_id: QB-PERF-01
+  - id: ATTNRES-REF-01
+    target: k3_attnres
+    reference: official block-history formula
+    candidate: existing HP AttentionResidual family plus Kimi-owned block-history transport
+    observations: [output, history_gradients, projection_gradient, norm_gradient]
+    precision: [float32, bfloat16]
+    performance_id: ATTNRES-PERF-01
+  - id: SITU-REF-01
+    target: k3_situ_mlp
+    reference: official beta=4/linear_beta=25 SiTU formula
+    candidate: HP SiTU functional/module family
+    observations: [activation_output, input_gradient, gate_gradient, up_gradient]
+    precision: [float32, bfloat16]
+    performance_id: SITU-PERF-01
+  - id: VISION-REF-01
+    target: k3_moonvit
+    reference: official processor and MoonViT-V2 source modules
+    candidate: HP model construction and ECP plan
+    observations: [pixel_values, image_grid, fused_hidden, vision_parameter_gradients, text_only_bypass]
+    precision: [float32, bfloat16]
+    performance_id: VISION-PERF-01
+  - id: DATA-REF-01
+    target: k3_text_runtime
+    reference: official tokenizer/processor output and sample ordering
+    candidate: HP TextParallelBatch/OmniParallelBatch plus K3 runtime adapter
+    observations: [input_ids, labels, packed_offsets, image_spans, modality_masks, loss_mask, token_count]
+    precision: [exact]
+    performance_id: DATA-PERF-01
+performance_policy:
+  topology: identical reference and candidate mesh for each experiment
+  warmup_steps: 3
+  measured_steps: 10
+  repetitions: 3
+  synchronize: before_and_after_each_timed_region
+  metrics: [step_time_p50, step_time_p90, tokens_per_second, peak_allocated_memory, peak_reserved_memory]
+  threshold: freeze from baseline pilot before formal candidate runs; no threshold selected after viewing formal results
+  status_until_run: inconclusive
