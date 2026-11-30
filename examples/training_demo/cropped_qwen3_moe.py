@@ -41,6 +41,7 @@ class CroppedQwen3MoeOptions:
         compile_config: Optional Trainer-provided compile configuration.
         activation_checkpoint: Activation checkpoint mode.
         activation_swap: Activation swap mode.
+        swap_inputs: Whether activation swapping includes forward inputs.
     """
 
     num_hidden_layers: int = 4
@@ -53,6 +54,7 @@ class CroppedQwen3MoeOptions:
     compile_config: CompileConfig | dict[str, Any] | None = None
     activation_checkpoint: str | None = None
     activation_swap: str = "none"
+    swap_inputs: bool = False
 
 
 def _resolve_build_options(
@@ -143,4 +145,5 @@ def build_cropped_qwen3_moe(
         compile_config=options.compile_config,
         activation_checkpoint=options.activation_checkpoint,
         activation_swap=options.activation_swap,
+        swap_inputs=options.swap_inputs,
     )
