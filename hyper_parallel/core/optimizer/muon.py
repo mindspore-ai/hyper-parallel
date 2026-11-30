@@ -40,6 +40,7 @@ from hyper_parallel.core.optimizer.muon_shard import (
     build_param_shard_metadata_for_group,
     chunk_update_by_layout,
     fused_allgather_dtensor_params,
+    fused_allgather_dtensor_params_async,
 )
 
 logger = logging.getLogger(__name__)
@@ -322,6 +323,7 @@ class Muon(BaseDistributedOptimizer):
         self._classify_parameters_for_step()
 
         self._muon_a2a_enabled = os.environ.get("MUON_A2A", "0") == "1"
+        self._muon_ag_pipeline_enabled = os.environ.get("MUON_AG_PIPELINE", "0") == "1"
 
     def _check_a2a_eligible(
             self,
@@ -470,25 +472,93 @@ class Muon(BaseDistributedOptimizer):
             max_num_batches = max(max_num_batches, len(linear_batches))
 
         # Process batches: compute momentum per-batch for owned params only (HSDP de-duplication).
-        for batch_idx in range(max_num_batches):
-            for group_idx in range(num_groups):
-                linear_batches = group_linear_batches[group_idx]
-                if batch_idx >= len(linear_batches):
-                    continue
+        _pl_on = self._muon_ag_pipeline_enabled
+        if not _pl_on:
+            for batch_idx in range(max_num_batches):
+                for group_idx in range(num_groups):
+                    linear_batches = group_linear_batches[group_idx]
+                    if batch_idx >= len(linear_batches):
+                        continue
 
-                hsdp_assign = linear_batches[batch_idx]
+                    hsdp_assign = linear_batches[batch_idx]
+                    group = self.param_groups[group_idx]
+
+                    # Compute momentum for this assignment's owned params only.
+                    ns_inputs = self._update_muon_momentum(group, hsdp_assign.owned_params)
+                    if not hsdp_assign.is_shard:
+                        if ns_inputs:
+                            self._process_unshard_params(group, ns_inputs)
+                    else:
+                        self._process_shard_params(
+                            group, ns_inputs, [hsdp_assign], group_idx,
+                            buffer_cache={},
+                        )
+                    if self.post_update_fn is not None:
+                        self._run_post_update_fn(group, ns_inputs.keys())
+
+                    # Flush broadcasts after each assignment.
+                    broadcaster.flush_group(hsdp_assign)
+        else:
+            # MUON_AG_PIPELINE: flatten the (batch, group) schedule in the
+            # same iteration order, then run a lookahead-1 pipeline over
+            # shard assignments: fire the next assignment's NS-input
+            # all-gather while the current one's NS/relay runs. Non-shard
+            # assignments and empty shard assignments keep the legacy inline
+            # path. Momentum is per-param independent, so firing the next
+            # assignment's momentum earlier is numerically safe.
+            #
+            # SAFETY ASSUMPTIONS (must hold when changing this code):
+            # 1. Assignments own disjoint parameters, so computing the next
+            #    assignment's momentum cannot touch the current one's state.
+            # 2. post_update_fn must not modify gradients of parameters
+            #    belonging to other assignments (it is invoked after each
+            #    assignment's consume, possibly after the next assignment's
+            #    momentum was already computed).
+            # 3. In-flight memory is bounded by ONE assignment: at most the
+            #    next assignment's sub-batch AG buffers (pack + gathered)
+            #    plus its momentum outputs are alive concurrently.
+            flat = []
+            for batch_idx in range(max_num_batches):
+                for group_idx in range(num_groups):
+                    _lb = group_linear_batches[group_idx]
+                    if batch_idx < len(_lb):
+                        flat.append((group_idx, _lb[batch_idx]))
+            shard_pos = [i for i, (_, _a) in enumerate(flat)
+                         if _a.is_shard and _a.owned_params]
+            _sp = 0
+            pending = None  # (flat_idx, group, ns_inputs, fire_ctx)
+            if shard_pos:
+                _i0 = shard_pos[0]
+                _sp = 1
+                _g0 = self.param_groups[flat[_i0][0]]
+                _a0 = flat[_i0][1]
+                _nsi0 = self._update_muon_momentum(_g0, _a0.owned_params)
+                pending = (_i0, _g0, _nsi0,
+                           self._pl_fire_assignment(_g0, _nsi0, _a0, flat[_i0][0]))
+            for i, (group_idx, hsdp_assign) in enumerate(flat):
                 group = self.param_groups[group_idx]
-
-                # Compute momentum for this assignment's owned params only.
-                ns_inputs = self._update_muon_momentum(group, hsdp_assign.owned_params)
-                if not hsdp_assign.is_shard:
-                    if ns_inputs:
-                        self._process_unshard_params(group, ns_inputs)
+                if pending is not None and pending[0] == i:
+                    _, _pg, ns_inputs, _fctx = pending
+                    pending = None
+                    if _sp < len(shard_pos):
+                        _ni = shard_pos[_sp]
+                        _sp += 1
+                        _ng = self.param_groups[flat[_ni][0]]
+                        _na = flat[_ni][1]
+                        _nnsi = self._update_muon_momentum(_ng, _na.owned_params)
+                        pending = (_ni, _ng, _nnsi,
+                                   self._pl_fire_assignment(_ng, _nnsi, _na, flat[_ni][0]))
+                    self._pl_consume_assignment(group, hsdp_assign, _fctx)
                 else:
-                    self._process_shard_params(
-                        group, ns_inputs, [hsdp_assign], group_idx,
-                        buffer_cache={},
-                    )
+                    ns_inputs = self._update_muon_momentum(group, hsdp_assign.owned_params)
+                    if not hsdp_assign.is_shard:
+                        if ns_inputs:
+                            self._process_unshard_params(group, ns_inputs)
+                    else:
+                        self._process_shard_params(
+                            group, ns_inputs, [hsdp_assign], group_idx,
+                            buffer_cache={},
+                        )
                 if self.post_update_fn is not None:
                     self._run_post_update_fn(group, ns_inputs.keys())
 
@@ -779,6 +849,145 @@ class Muon(BaseDistributedOptimizer):
             gathered_inputs.clear()
 
         return my_updates, param_compute_coord
+
+    # ------------------------------------------------------------------
+    # MUON_AG_PIPELINE: assignment-level AG lookahead pipeline (env-gated).
+    # Fires the NEXT shard assignment's fused NS-input all-gather while the
+    # CURRENT assignment's NS/relay runs, hiding the all-gather behind
+    # compute.
+    # ------------------------------------------------------------------
+    def _pl_fire_assignment(
+            self,
+            group: Dict[str, Any],
+            param_to_ns_input: Dict[torch.nn.Parameter, torch.Tensor],
+            hsdp_assign: HSDPGroupAssignment,
+            group_idx: int,
+    ) -> Dict[str, Any]:
+        """Fire all sub-batch all-gathers of one shard assignment (async)."""
+        valid_params = hsdp_assign.owned_params
+        shard_sizes, _, shard_pgs, total_shard_size = self._get_shard_info(hsdp_assign)
+        safe_batches = self._split_into_memory_safe_batches(
+            valid_params, shard_size=total_shard_size, min_batch_size=total_shard_size)
+        shard_compute_coord = self._shard_compute_coord.get(group_idx, {})
+
+        # Mirror the use_a2a decision from _process_shard_params.
+        use_a2a = self._check_a2a_eligible(
+            valid_params, shard_sizes, total_shard_size) is not None
+
+        sub_fires = []
+        for sub_batch in safe_batches:
+            sub_fires.append(self._pl_fire_sub_batch(
+                sub_batch, param_to_ns_input, hsdp_assign, shard_compute_coord))
+        return {
+            "valid_params": valid_params,
+            "safe_batches": safe_batches,
+            "sub_fires": sub_fires,
+            "use_a2a": use_a2a,
+        }
+
+    def _pl_fire_sub_batch(
+            self,
+            valid_params: List[torch.nn.Parameter],
+            param_to_ns_input: Dict[torch.nn.Parameter, torch.Tensor],
+            hsdp_assign: HSDPGroupAssignment,
+            shard_compute_coord: Dict[int, Tuple[int, ...]],
+    ) -> Dict[str, Any]:
+        """Prep + async AG fire for one sub-batch (mirrors the first half of
+        _gather_and_compute_shard_updates)."""
+        shard_sizes, local_coords, shard_pgs, total_shard_size = self._get_shard_info(hsdp_assign)
+        param_to_index = {record.param: record.index for record in hsdp_assign.owned_records}
+
+        my_params: List[torch.nn.Parameter] = []
+        my_param_ids: set = set()
+        param_compute_coord: Dict[torch.nn.Parameter, Tuple[int, ...]] = {}
+        my_indices: set = set()
+
+        for idx, p in enumerate(valid_params):
+            p_index = param_to_index[p]
+            compute_coord = shard_compute_coord.get(p_index, (0,) * len(shard_sizes))
+            param_compute_coord[p] = compute_coord
+            if compute_coord == local_coords:
+                my_params.append(p)
+                my_param_ids.add(id(p))
+                my_indices.add(idx)
+
+        local_inputs = build_pad_ns_inputs(
+            valid_params, param_to_ns_input, self._param_shard_metadata)
+        param_shard_metadata = [self._param_shard_metadata.get(p) for p in valid_params]
+        handle = fused_allgather_dtensor_params_async(
+            local_inputs, shard_pgs, hsdp_assign.layout_spec,
+            param_shard_metadata=param_shard_metadata,
+            keep_indices=my_indices,
+        )
+        return {
+            "handle": handle,
+            "my_params": my_params,
+            "my_param_ids": my_param_ids,
+            "param_compute_coord": param_compute_coord,
+            "valid_params": valid_params,
+            "total_shard_size": total_shard_size,
+        }
+
+    def _pl_consume_sub_batch(
+            self,
+            fire_ctx: Dict[str, Any],
+            group: Dict[str, Any],
+    ) -> Tuple[Dict[torch.nn.Parameter, torch.Tensor],
+               Dict[torch.nn.Parameter, Tuple[int, ...]]]:
+        """Wait the fired AG and compute NS updates (mirrors the second half
+        of _gather_and_compute_shard_updates)."""
+        handle = fire_ctx["handle"]
+        valid_params = fire_ctx["valid_params"]
+        my_param_ids = fire_ctx["my_param_ids"]
+        my_params = fire_ctx["my_params"]
+
+        gathered_list = handle.wait()
+
+        gathered_inputs: Dict[torch.nn.Parameter, torch.Tensor] = {}
+        for p, full_inp in zip(valid_params, gathered_list):
+            if id(p) in my_param_ids:
+                gathered_inputs[p] = full_inp
+
+        my_updates: Dict[torch.nn.Parameter, torch.Tensor] = {}
+        if my_params:
+            shape_groups = self._group_by_shape(my_params)
+            for _, p_list in shape_groups.items():
+                safe_batches = self._split_into_memory_safe_batches(
+                    p_list, shard_size=fire_ctx["total_shard_size"])
+                for sub_batch in safe_batches:
+                    updates_dict = self._compute_batched_ns_updates(
+                        sub_batch, gathered_inputs, group
+                    )
+                    for p in sub_batch:
+                        my_updates[p] = updates_dict[p].contiguous()
+                    del updates_dict
+            gathered_inputs.clear()
+
+        return my_updates, fire_ctx["param_compute_coord"]
+
+    def _pl_consume_assignment(
+            self,
+            group: Dict[str, Any],
+            hsdp_assign: HSDPGroupAssignment,
+            fire_ctx: Dict[str, Any],
+    ) -> None:
+        """Consume fired AGs: NS per sub-batch then relay/apply (mirrors
+        _process_shard_params minus the synchronous gather)."""
+        valid_params = fire_ctx["valid_params"]
+        if fire_ctx["use_a2a"]:
+            all_my_updates: Dict[torch.nn.Parameter, torch.Tensor] = {}
+            all_compute_coord: Dict[torch.nn.Parameter, Tuple[int, ...]] = {}
+            for fctx in fire_ctx["sub_fires"]:
+                my_updates, param_compute_coord = self._pl_consume_sub_batch(fctx, group)
+                all_my_updates.update(my_updates)
+                all_compute_coord.update(param_compute_coord)
+            self._a2a_relay_and_apply(
+                valid_params, all_my_updates, all_compute_coord, group, hsdp_assign)
+        else:
+            for sub_batch, fctx in zip(fire_ctx["safe_batches"], fire_ctx["sub_fires"]):
+                my_updates, param_compute_coord = self._pl_consume_sub_batch(fctx, group)
+                self._fused_broadcast_and_apply(
+                    sub_batch, my_updates, param_compute_coord, group, hsdp_assign)
 
     def _process_shard_params(
             self,
