@@ -254,14 +254,14 @@ pytest -q tests/ut/high_availability
 
 ```bash
 HP_RUN_MINDIO_RECOVERY_ST=1 HP_RECOVERY_FAULT_PHASE=forward \
-  pytest -vs tests/torch/high_availability/test_process_recovery.py::test_worker_replacement
+  pytest -vs tests/st/high_availability/test_process_recovery.py::test_worker_replacement
 ```
 
 在配置好 MindIO、TaskD 且有空闲 NPU 的环境中，可运行 TextTrainer 的 worker 替换用例。
 
 ```bash
 HP_RUN_TEXT_TRAINER_RECOVERY_ST=1 HP_RECOVERY_FAULT_PHASE=forward \
-  pytest -vs tests/torch/high_availability/test_process_recovery.py::test_text_trainer_replacement
+  pytest -vs tests/st/high_availability/test_process_recovery.py::test_text_trainer_replacement
 ```
 
 完整 TextTrainer 用例默认使用 8 卡、在第 8 步提交后从第 9 步 forward 注入故障，并将恢复后导出的状态与无故障基线比较。`HP_RECOVERY_TEST_FAULT_RANKS=4,5,6,7` 可用于验证同批替换。验收时可对照逻辑 rank、故障前后 PID、修复来源和继续训练的步号。测试范围是由测试管理驱动触发的 worker 进程故障与恢复。

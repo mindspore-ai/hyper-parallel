@@ -318,7 +318,7 @@ Qwen3-MoE 的具体配置与同步边界见 [vLLM Rollout](docs/vllm_rollout.zh.
 
 ## 系统测试
 
-RL ST 位于 `hyper_parallel/rl/tests/st/`，暂不由主项目 `tests/torch/` 门禁收集。
+RL ST 位于 `hyper_parallel/rl/tests/st/`，暂不由主项目 `tests/st/` 门禁收集。
 用例配方、启动器和结果校验均与系统测试放在同一目录。可从完整仓库显式运行下面的 CPU 自检。
 
 以下命令从仓库根目录执行：

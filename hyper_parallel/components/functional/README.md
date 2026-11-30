@@ -348,7 +348,7 @@ rebind the callback.
 Run the GPU integration tests with:
 
 ```bash
-pytest -vs tests/torch/optimizer/test_muon_gram_ns.py
+pytest -vs tests/st/optimizer/test_muon_gram_ns.py
 ```
 
 The current SwapMuon runtime is NPU-specific; these CUDA tests do not qualify GPU optimizer-state swap.

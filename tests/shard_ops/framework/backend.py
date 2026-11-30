@@ -81,7 +81,7 @@ def resolve_backend(framework: str, device_type: str) -> ShardBackend:
         raise RuntimeError(
             f"no backend registered for framework={framework!r}, "
             f"device_type={device_type!r}. Did you import the platform "
-            f"framework package (e.g. tests.torch.shard.ops.framework)?"
+            f"framework package (e.g. tests.st.shard.ops.framework)?"
         )
     if key not in _INSTANCES:
         _INSTANCES[key] = _BACKEND_REGISTRY[key]()

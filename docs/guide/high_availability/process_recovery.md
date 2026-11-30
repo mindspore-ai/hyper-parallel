@@ -253,14 +253,14 @@ With MindIO configured and idle NPUs available, run the low-level replacement te
 
 ```bash
 HP_RUN_MINDIO_RECOVERY_ST=1 HP_RECOVERY_FAULT_PHASE=forward \
-  pytest -vs tests/torch/high_availability/test_process_recovery.py::test_worker_replacement
+  pytest -vs tests/st/high_availability/test_process_recovery.py::test_worker_replacement
 ```
 
 With MindIO, TaskD, and idle NPUs available, run the TextTrainer worker replacement test.
 
 ```bash
 HP_RUN_TEXT_TRAINER_RECOVERY_ST=1 HP_RECOVERY_FAULT_PHASE=forward \
-  pytest -vs tests/torch/high_availability/test_process_recovery.py::test_text_trainer_replacement
+  pytest -vs tests/st/high_availability/test_process_recovery.py::test_text_trainer_replacement
 ```
 
 The full TextTrainer test uses eight NPUs by default. It injects a failure in the step 9 forward pass after step 8 commits and compares exported recovered state with an uninterrupted baseline. Set `HP_RECOVERY_TEST_FAULT_RANKS=4,5,6,7` to verify replacement of multiple workers in one batch. Compare logical ranks, PIDs before and after failure, repair sources, and the step where training resumes. The test management driver injects a worker process failure and coordinates worker replacement.

@@ -120,8 +120,8 @@ CPU UT 不初始化分布式环境，覆盖契约实际支持的 dtype、常规�
 | [op_precision_dsa.py](../../tests/common/op_precision_dsa.py) | DSA 的独立选择、稀疏注意力及 KL 参考 |
 | [op_precision_suite.py](../../tests/common/op_precision_suite.py) | `FAMILY_BUILDERS`、共享用例入口和注册项清单 |
 | [CPU UT](../../tests/ut/components/ops/) | 各族的 native 精度、边界、选型及覆盖审计 |
-| [单卡 worker](../../tests/torch/ops/_test_backend_precision.py) | 注册后端的真实硬件对齐、依赖预检和测试 dtype 范围 |
-| [单卡启动器](../../tests/torch/ops/test_backend_precision.py) | 平台标记和单进程启动，不导入 Torch 或 HyperParallel |
+| [单卡 worker](../../tests/st/ops/_test_backend_precision.py) | 注册后端的真实硬件对齐、依赖预检和测试 dtype 范围 |
+| [单卡启动器](../../tests/st/ops/test_backend_precision.py) | 平台标记和单进程启动，不导入 Torch 或 HyperParallel |
 
 新增族时扩展合适的共享 builder，并登记 `FAMILY_BUILDERS`；新增 variant 时扩展该族的 case。用 `hardware=True` 提供符合融合内核能力的样例，同时保留 CPU 边界用例。
 
@@ -235,8 +235,8 @@ python -m pytest -q tests/ut/components/ops
 单卡测试通过轻量启动器执行。直接运行 worker 可查看每个后端的通过、失败及跳过原因：
 
 ```bash
-python -m pytest -q tests/torch/ops/test_backend_precision.py
-python -m pytest -q -rs tests/torch/ops/_test_backend_precision.py
+python -m pytest -q tests/st/ops/test_backend_precision.py
+python -m pytest -q -rs tests/st/ops/_test_backend_precision.py
 ```
 
 启动器会自行创建 worker，不要再额外包一层 `torchrun`。缺少设备或可选包时可以跳过并记录未验证；支持范围外的条件可以明确排除。已安装依赖缺少算子符号、内核运行异常或数值失败按失败处理。查看实际 worker 结果，启动器退出成功可能包含全部 worker 用例被跳过的情况。

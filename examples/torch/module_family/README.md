@@ -108,6 +108,6 @@ Models call the public family entries. Module owners maintain family declaration
 
 The CP example uses equal-length, contiguous sequence partitions and a causal mask. It does not implement RoPE, KV cache, or packed-document attention. The expert algorithm implements SwiGLU with per-slot batched matrix multiplication as a portable example; it makes no fused-kernel performance claim.
 
-The [distributed acceptance case](../../../tests/torch/distributed/test_module_family_public_example.py) constructs models directly and through the public facade for CP2, EP2, and CP2+EP2. It compares two steps of outputs, global parameters, and Adam moments against a dense reference. A four-process CPU case also checks direct-construction outputs and input gradients.
+The [distributed acceptance case](../../../tests/st/distributed/test_module_family_public_example.py) constructs models directly and through the public facade for CP2, EP2, and CP2+EP2. It compares two steps of outputs, global parameters, and Adam moments against a dense reference. A four-process CPU case also checks direct-construction outputs and input gradients.
 
 The direct single-process example uses CPU; the managed entry selects an available local device. Distributed training requires a GPU or NPU supported by main-repository FSDP2.
