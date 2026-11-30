@@ -113,11 +113,11 @@ PyTorch tests cover exact inputs, views, fallback, and adjacent exclusions. The 
 memory against legacy exclusion. Issue #1173 records an earlier MindSpore run that saved about 1.25 GiB over 20 layers
 and reported an optimized-to-baseline time ratio near 0.9995.
 [Unit tests](../../../tests/ut/core/activation_memory/test_checkpoint_exclude.py),
-[memory test](../../../tests/torch/activation_memory/checkpoint_exclude.py),
+[memory test](../../../tests/st/activation_memory/checkpoint_exclude.py),
 [reported MindSpore measurements](https://github.com/mindspore-ai/hyper-parallel/issues/1173)
 
 The reentrant RFC reports single-card caching and swap, swap plus split backward independently on each of two ranks
 across microbatches, distributed split without swap on 2, 4, and 8 ranks, ordinary FSDP, and non-reentrant regressions.
 Cross-rank pipeline overlap with swap, transfer failures, complex aliases, and model-level grouped matmul and
-FlashAttention measurements remain open. [Ascend suite](../../../tests/torch/activation_memory/test_reentrant_exclude_suite.py),
-[pipeline tests](../../../tests/torch/pipeline_parallel/test_reentrant_checkpoint.py)
+FlashAttention measurements remain open. [Ascend suite](../../../tests/st/activation_memory/test_reentrant_exclude_suite.py),
+[pipeline tests](../../../tests/st/pipeline_parallel/test_reentrant_checkpoint.py)

@@ -153,7 +153,7 @@ It rejects PP, FSDP-native activation checkpointing, AutoOffload, PEFT, and Torc
 The eight-device reconciliation test checks that the dry-run peak divided by the device
 trace peak falls in `[0.90, 1.05]`. It compares call sites and frequencies for allocations
 of at least 32 MiB, with documented exclusions for selected replayed and device-internal
-allocations. [Dry-run unit tests](../../../tests/ut/tools/dryrun) · [Device reconciliation test](../../../tests/torch/tools/test_dryrun_memory_sync.py) · [Comparison helper](../../../tests/torch/tools/dryrun_sync_common.py)
+allocations. [Dry-run unit tests](../../../tests/ut/tools/dryrun) · [Device reconciliation test](../../../tests/st/tools/test_dryrun_memory_sync.py) · [Comparison helper](../../../tests/st/tools/dryrun_sync_common.py)
 
 The design issue reports the following DeepSeek-V4.1-Flash results on eight Ascend 910B
 devices. Peaks are from logical allocations and device traces, respectively.

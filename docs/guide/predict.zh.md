@@ -233,7 +233,7 @@ result = generate(model, input_ids, generation_config=config, attention_mask=mas
 
 ```bash
 python -m pytest -q tests/ut/infer tests/ut/predict
-python -m pytest -q tests/torch/predict/test_predict_e2e.py
+python -m pytest -q tests/st/predict/test_predict_e2e.py
 ```
 
 系统测试使用真实两层随机初始化 FP32 小模型和合成数据；不能据此推导全尺寸模型、BF16、

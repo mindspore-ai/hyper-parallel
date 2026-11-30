@@ -16,7 +16,7 @@
 
 Covers the auto-test task matrix T0 (registration/structure), T1 (parse and
 training gates) on CPU, and T2 (single-card numerics) on NPU. Multi-card cases
-live in ``tests/torch/encoder_parallel/``.
+live in ``tests/st/encoder_parallel/``.
 """
 
 import math

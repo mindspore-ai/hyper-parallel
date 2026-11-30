@@ -195,12 +195,12 @@ The RFC reports parity with plain Muon for loss, parameters, and momentum at 1, 
 ordering checked for empty or uneven shards. Coverage includes packed and per-tensor checkpoint continuation on
 eight-device HSDP (replicate 2, shard 4), local continuation, lazy momentum, FP32 main weights, mixed dtypes,
 callbacks, and isolated Muon and AdamW leaves in a chain.
-[Muon system tests](../../../tests/torch/swap_optimizer/test_swap_muon.py),
+[Muon system tests](../../../tests/st/swap_optimizer/test_swap_muon.py),
 [Muon unit tests](../../../tests/ut/core/optimizer/test_swap_muon.py),
 [reported scenarios](https://github.com/mindspore-ai/hyper-parallel/issues/1077)
 
 The shared checkpoint suite uses two-rank Gloo with AdamW to verify DTensor metadata and Distributed Checkpoint
-restoration to replicated and sharded layouts. [Optimizer checkpoint tests](../../../tests/torch/swap_optimizer/test_swap_optimizer_checkpoint.py)
+restoration to replicated and sharded layouts. [Optimizer checkpoint tests](../../../tests/st/swap_optimizer/test_swap_optimizer_checkpoint.py)
 
 The RFC benchmarks use eight devices and Qwen3-30B with microbatch size 1. GBS is global batch size. Timing cells
 list no swap, per-tensor swap, and packed swap in order. The first A2 timing column uses unbound runs.

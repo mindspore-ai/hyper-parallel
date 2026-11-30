@@ -759,7 +759,7 @@ for i, row in enumerate(json.load(open(sys.argv[1]))[:20]):
 save_file(tensors, os.environ["HYPER_PARALLEL_PRECISION_DATA"],
           metadata=dict(format="glm5-vision-replay-v1", records="40", merge_size="2", out_hidden_size="512"))
 PYTHON
-suite=tests/torch/encoder_parallel
+suite=tests/st/encoder_parallel
 pytest -s "$suite/test_glm5_next_precision_500.py" -k 'not calibration'
 python "$suite/_precision_500_compare.py" --root "$HYPER_PARALLEL_PRECISION_DIR" --steps 500
 ```

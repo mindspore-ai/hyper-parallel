@@ -84,7 +84,7 @@ parameter. Checkpoint replay rebuilds the plan deterministically from the same r
 
 The [planner and autograd tests](../../../tests/ut/distributed/expert_parallel/test_moonep_context.py)
 cover row conservation, capacity failures, inverse permutations and gradient accumulation.
-The [distributed tests](../../../tests/torch/expert_parallel/test_moonep_family.py) exercise the
+The [distributed tests](../../../tests/st/expert_parallel/test_moonep_family.py) exercise the
 module across EP ranks.
 
 ## Reference exchange schedule

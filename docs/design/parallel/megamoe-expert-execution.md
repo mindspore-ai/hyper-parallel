@@ -133,7 +133,7 @@ Compare native and MegaMoE in fresh Trainer processes with matching samples, log
 router settings, numerical policy, topology, and optimizer. Confirm the actual executor, native
 payload, and activation before comparing. CPU stand-ins test adapter wiring. The November update
 leaves full device Trainer acceptance pending.
-[Component test guide](https://github.com/mindspore-ai/hyper-multicore/blob/1065f23ed66929b45baa8c2de3168cd825862b35/tests/README.md) · [Archived adapter tests](https://github.com/mindspore-ai/hyper-parallel/blob/e1b3c06caf684b4fdbfa34889b53d468fb86a9e8/tests/ut/auto_models/models/deepseek_v41/test_megamoe.py) · [Distributed model test](https://github.com/mindspore-ai/hyper-parallel/blob/e1b3c06caf684b4fdbfa34889b53d468fb86a9e8/tests/torch/multicore/test_deepseek_v41_megamoe.py)
+[Component test guide](https://github.com/mindspore-ai/hyper-multicore/blob/1065f23ed66929b45baa8c2de3168cd825862b35/tests/README.md) · [Archived adapter tests](https://github.com/mindspore-ai/hyper-parallel/blob/e1b3c06caf684b4fdbfa34889b53d468fb86a9e8/tests/ut/auto_models/models/deepseek_v41/test_megamoe.py) · [Distributed model test](https://github.com/mindspore-ai/hyper-parallel/blob/e1b3c06caf684b4fdbfa34889b53d468fb86a9e8/tests/st/multicore/test_deepseek_v41_megamoe.py)
 
 | Scenario | Acceptance |
 | --- | --- |

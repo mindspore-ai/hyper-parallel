@@ -495,7 +495,7 @@ Main validation entry points:
 ```bash
 python -m pytest -q tests/ut/infer tests/ut/predict
 python -m pytest -q tests/ut/auto_models/_transformers
-python -m pytest -q tests/torch/predict/test_predict_e2e.py
+python -m pytest -q tests/st/predict/test_predict_e2e.py
 ```
 
 The last command includes system tests requiring real devices and matching backends. Passing CPU tests
@@ -519,10 +519,10 @@ Commands used for these checks:
 
 ```bash
 # CPU regression
-python -m pytest -q tests/ut/predict tests/ut/infer tests/torch/predict/test_predict_e2e.py -p no:cacheprovider
+python -m pytest -q tests/ut/predict tests/ut/infer tests/st/predict/test_predict_e2e.py -p no:cacheprovider
 
 # NPU E2E
-python -m pytest -q tests/torch/predict/test_predict_e2e.py -p no:cacheprovider
+python -m pytest -q tests/st/predict/test_predict_e2e.py -p no:cacheprovider
 
 # Installed wheel: run copies of these tests outside the source checkout.
 python -m pytest -v tests/ut/predict/test_cli.py -p no:cacheprovider

@@ -210,7 +210,7 @@ python -m torch.distributed.run --standalone --nproc-per-node=4 --module scripts
 运行双卡测试前先确认 Linux、HCCL 和 torch_npu 环境可用。
 
 ```bash
-python -m pytest -vs tests/torch/encoder_parallel/test_qwen4_exp_encoder_parallel.py -k cp2_packed_sharded
+python -m pytest -vs tests/st/encoder_parallel/test_qwen4_exp_encoder_parallel.py -k cp2_packed_sharded
 ```
 
 ### 单机四卡
@@ -276,8 +276,8 @@ python -m pytest -q tests/ut/auto_models/models/qwen4_exp
 在 Ascend 环境中运行以下分布式测试。首条命令使用两张卡，第二条命令最多使用四张卡。
 
 ```bash
-python -m pytest -q tests/torch/auto_models/distributed/test_qwen4_direct.py -k npu
-python -m pytest -q tests/torch/encoder_parallel/test_qwen4_exp_encoder_parallel.py
+python -m pytest -q tests/st/auto_models/distributed/test_qwen4_direct.py -k npu
+python -m pytest -q tests/st/encoder_parallel/test_qwen4_exp_encoder_parallel.py
 ```
 
 ## 6. 限制与后续计划

@@ -27,7 +27,7 @@ SwiGLU 的 clamp 和计算精度由配置或源模块 metadata 提供；SiTU 保
 和 CP 序列分片：Gate/Up 按输出维切分，Down 按输入维切分，Down bias 在输出归约后添加。中间宽度必须能被 TP
 度数整除，启用 SP 时本地序列长度也须能被 TP 度数整除。SiTU 的两套参数名称使用相同的分片规则。
 
-[MLP 分布式测试](../../../tests/torch/distributed/test_mlp_tp.py) 在 Ascend/HCCL 上覆盖 TP2、SP 开关、两套 SiTU 参数名称、
+[MLP 分布式测试](../../../tests/st/distributed/test_mlp_tp.py) 在 Ascend/HCCL 上覆盖 TP2、SP 开关、两套 SiTU 参数名称、
 bias 开关、FP32/BF16 和 production/validate 模式，并与未分片模型比较输出、输入梯度及同步后的参数梯度。
 
 调用统一使用 `MLP`，字符串 Family 名称使用 `mlp`：
@@ -272,7 +272,7 @@ plan_overrides:
 | [models/replacement.py](../../models/replacement.py) | 原模块匹配、构造检查与实例安装 |
 | [Family 单元测试](../../../tests/ut/components/modules/test_module_family_selectors.py) | 规则与注册契约 |
 | [配置集成测试](../../../tests/ut/trainer/test_module_family_replacement.py) | 实际 replacement、参数和配置往返 |
-| [MXFP8 单设备测试](../../../tests/torch/expert_parallel/test_family_mxfp8_local.py) | 非融合与融合的设备计算验证 |
+| [MXFP8 单设备测试](../../../tests/st/expert_parallel/test_family_mxfp8_local.py) | 非融合与融合的设备计算验证 |
 
 通用高性能模块的安装与替换说明见 [modules README](README.md)。
 

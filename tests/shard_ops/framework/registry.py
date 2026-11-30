@@ -328,7 +328,7 @@ def load_case_plan_from_package(pkg_path: str) -> List[OpShardCase]:
     call :func:`load_cases_from_package` and execute the real ``fn``.
 
     Resolves the package directory on disk without importing
-    ``tests.torch`` (its ``__init__`` side effects are heavy).
+    ``tests.st`` (its ``__init__`` side effects are heavy).
     """
     from pathlib import Path  # pylint: disable=C0415
 
