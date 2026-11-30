@@ -17,7 +17,7 @@
 
 import copy
 import functools
-from typing import Any, NamedTuple, Optional, Sequence
+from typing import Any, NamedTuple, Optional, Sequence, Union
 
 import numpy as np
 import torch.distributed as dist
@@ -101,7 +101,7 @@ def _calculate_mesh_coordinate_for_rank(
 
 def _infer_tensor_dimension_slice(
     global_size: int,
-    tensor_mapping: int | Sequence[int],
+    tensor_mapping: Union[int, Sequence[int]],
     mesh_shape: Sequence[int],
     mesh_coordinate: Sequence[int],
     uneven_shard_mesh_dims: set[int],
@@ -609,7 +609,7 @@ class Layout:
         """
         return self._mesh
 
-    def update_mesh(self, init_backend: bool = True):
+    def update_mesh(self, init_backend: bool = True) -> None:
         """Recreate the internal DeviceMesh from current layout properties.
 
         Args:
@@ -618,8 +618,10 @@ class Layout:
                 avoid creating process groups with a stale rank_list from the
                 sender side. Default ``True``.
         """
-        self._mesh = _create_device_mesh("npu", self.mesh_shape, mesh_dim_names=self.alias_name,
-                                         rank_list=self.rank_list, init_backend=init_backend)
+        self._mesh = _create_device_mesh(
+            "npu", self.mesh_shape, mesh_dim_names=self.alias_name, rank_list=self.rank_list,
+            init_backend=init_backend, isolated_group_dims=getattr(self._mesh, "_isolated_group_dims", frozenset()),
+        )
 
     @property
     def rank_list(self):
