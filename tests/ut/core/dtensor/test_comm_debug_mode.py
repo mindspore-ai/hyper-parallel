@@ -14,8 +14,10 @@
 # ============================================================================
 """Unit tests for hyper_parallel.core.dtensor.debug.CommDebugMode."""
 
+import gc
 import os
 import unittest
+import weakref
 from typing import Any
 from unittest.mock import Mock
 
@@ -35,6 +37,7 @@ from hyper_parallel.core.dtensor.debug._collective_tracer import (  # pylint: di
     CollectiveTracer,
 )
 from hyper_parallel.core.shard._op_dispatch import _debug_mode_observer  # pylint: disable=wrong-import-position
+from tests.common.mark_utils import arg_mark  # pylint: disable=wrong-import-position
 
 
 # ---------------------------------------------------------------------------
@@ -181,6 +184,119 @@ class TestCollectiveTracer(unittest.TestCase):
             pass
         finally:
             tracer.uninstall()
+
+    @arg_mark(
+        plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",
+        card_mark="onecard", essential_mark="essential",
+    )
+    def test_out_of_order_uninstall_restores_original(self):
+        """
+        Feature: Out-of-order uninstall
+        Description: When the first-installed tracer uninstalls before the
+            second one, completing both uninstalls must still restore the
+            raw functions instead of stranding the outer wrapper.
+        Expectation: _utils attributes match the originals saved up front.
+        """
+        names = tuple(
+            name
+            for name in ("differentiable_all_reduce", "differentiable_all_gather_concat")
+            if hasattr(_utils, name)
+        )
+        if not names:
+            self.skipTest("No patchable collective helpers on _utils")
+
+        originals = {name: getattr(_utils, name) for name in names}
+        outer = CollectiveTracer(Mock())
+        inner = CollectiveTracer(Mock())
+        outer.install()
+        inner.install()
+        # Out-of-order: the first-installed (outer) tracer exits first.
+        outer.uninstall()
+        inner.uninstall()
+
+        for name, original in originals.items():
+            self.assertIs(getattr(_utils, name), original,
+                          f"Slot {name} not restored to original after out-of-order uninstall")
+
+    @arg_mark(
+        plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",
+        card_mark="onecard", essential_mark="essential",
+    )
+    def test_out_of_order_uninstall_stops_uninstalled_callback(self):
+        """
+        Feature: Callback lifetime on out-of-order uninstall
+        Description: After the outer tracer uninstalls, its callback must not
+            fire anymore even though the inner tracer is still installed.
+        Expectation: Outer callback never fires; inner callback fires once.
+        """
+        name = "differentiable_all_reduce"
+        if not hasattr(_utils, name):
+            self.skipTest("differentiable_all_reduce not available")
+
+        raw = getattr(_utils, name)
+        # A stub as the chain bottom keeps the call successful, so callbacks
+        # placed after the original genuinely run without a distributed env.
+        setattr(_utils, name, Mock(return_value="ok"))
+        try:
+            outer_callback = Mock()
+            inner_callback = Mock()
+            outer = CollectiveTracer(outer_callback)
+            inner = CollectiveTracer(inner_callback)
+            outer.install()
+            inner.install()
+            try:
+                outer.uninstall()
+                result = _utils.differentiable_all_reduce(torch.randn(4), "sum", Mock())
+                self.assertEqual(result, "ok", f"Stub result lost, got {result}")
+                outer_callback.assert_not_called()
+                self.assertEqual(inner_callback.call_count, 1,
+                                 f"Inner callback count expected 1, got {inner_callback.call_count}")
+            finally:
+                inner.uninstall()
+        finally:
+            setattr(_utils, name, raw)
+
+    @arg_mark(
+        plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",
+        card_mark="onecard", essential_mark="essential",
+    )
+    def test_out_of_order_uninstall_releases_callback_owner(self):
+        """
+        Feature: Memory lifecycle after out-of-order uninstall
+        Description: When both tracers are gone, the object bound into the
+            callback must not stay pinned by the global _utils slot.
+        Expectation: A weakref to the callback owner dies after both uninstalls.
+        """
+        name = "differentiable_all_reduce"
+        if not hasattr(_utils, name):
+            self.skipTest("differentiable_all_reduce not available")
+
+        raw = getattr(_utils, name)
+        setattr(_utils, name, Mock(return_value="ok"))
+        try:
+            class _Owner:
+                """Stands in for a CommDebugMode captured via bound method."""
+
+                def on_call(self, *args: Any, **kwargs: Any) -> None:
+                    """Simulate the tracer callback of a debug object."""
+
+            owner = _Owner()
+            owner_ref = weakref.ref(owner)
+            outer = CollectiveTracer(owner.on_call)
+            inner = CollectiveTracer(lambda *args, **kwargs: None)
+            outer.install()
+            inner.install()
+            outer.uninstall()
+            inner.uninstall()
+
+            # The tracer object itself legitimately keeps its callback; release
+            # it too, mirroring CommDebugMode dropping the tracer on __exit__.
+            del outer, inner, owner
+            gc.collect()
+            self.assertIsNone(owner_ref(),
+                              "Callback owner is still pinned by the global _utils slot")
+        finally:
+            setattr(_utils, name, raw)
 
 
 # ---------------------------------------------------------------------------
