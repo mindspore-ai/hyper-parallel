@@ -62,6 +62,11 @@ FSDP_OWNED_DIMS = frozenset({
 })
 
 
+def is_expert_source_mesh(mesh: DeviceMesh | None) -> bool:
+    """Whether a source mesh carries the expert (EP) axis."""
+    return mesh is not None and EP in (getattr(mesh, "mesh_dim_names", None) or ())
+
+
 def _source_dim_names(mesh, fallback_dim_names):
     """Return the non-FSDP axis names of a source mesh.
 
