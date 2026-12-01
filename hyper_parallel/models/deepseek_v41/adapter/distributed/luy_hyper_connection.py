@@ -1,0 +1,69 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""Opt-in mHC coefficient and residual-stream optimizations for DeepSeek-V4.1."""
+
+from collections.abc import Mapping
+from typing import Any
+
+import torch
+from torch import nn
+
+from hyper_parallel.core.dtensor.dtensor import DTensor
+from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41PipelinedHyperConnection
+from hyper_parallel.models.replacement import module_replacement
+
+
+def _local(value: torch.Tensor) -> torch.Tensor:
+    return value.to_local() if isinstance(value, DTensor) else value
+
+
+def _restore(value: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
+    if isinstance(reference, DTensor):
+        return DTensor.from_local(value, reference.device_mesh, reference.placements)
+    return value
+
+
+@module_replacement
+class LuyHyperConnection(DeepseekV41PipelinedHyperConnection):
+    """Reuse the decoder weights with optional local mHC optimizations."""
+
+    def __init__(
+            self,
+            *,
+            module: nn.Module,
+            module_fqn: str,
+            context: Mapping[str, Any],
+            fuse_sinkhorn: bool = False,
+    ) -> None:
+        """Adopt a V4.1 coefficient module and record its Sinkhorn setting."""
+        del context
+        if not isinstance(module, DeepseekV41PipelinedHyperConnection):
+            raise TypeError(f"{module_fqn}: expected the V4.1 reference mHC coefficient module")
+        super().__init__(module)
+        self.fuse_sinkhorn = fuse_sinkhorn
+
+    def make_transforms(self) -> list:
+        """Reuse the source parameter names and layouts."""
+        return []
+
+    def _normalize_residual(self, residual: torch.Tensor) -> torch.Tensor:
+        local = _local(residual)
+        if (self.fuse_sinkhorn and local.device.type == "npu" and local.dtype == torch.float32
+                and local.shape[-2:] == (4, 4) and self.hc_sinkhorn_iters == 20):
+            # Triton is optional until the NPU path is selected.
+            from .b77_stable_sinkhorn import stable_sinkhorn  # pylint: disable=import-outside-toplevel
+
+            return _restore(stable_sinkhorn(local, self.hc_sinkhorn_iters, self.hc_eps), residual)
+        return super()._normalize_residual(residual)

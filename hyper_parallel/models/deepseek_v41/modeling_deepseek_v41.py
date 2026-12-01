@@ -482,8 +482,10 @@ class DeepseekV41PipelinedHyperConnection(nn.Module):
         post = 2 * torch.sigmoid(post * post_scale + post_bias)
         residual = residual.view(*residual.shape[:-1], num_stream, num_stream)
         residual = residual * residual_scale + residual_bias.view(num_stream, num_stream)
-        residual = sinkhorn_knopps(residual, self.hc_sinkhorn_iters, self.hc_eps)
-        return pre, post, residual
+        return pre, post, self._normalize_residual(residual)
+
+    def _normalize_residual(self, residual: torch.Tensor) -> torch.Tensor:
+        return sinkhorn_knopps(residual, self.hc_sinkhorn_iters, self.hc_eps)
 
 
 def _initialize_v41_owned_module(module: nn.Module, std: float) -> None:
