@@ -59,3 +59,17 @@ and BF16 buffers, both materialization reasons, parameter identity and exact nat
 Validation: the rotary regression failed before the fix and passes after it. The current acceptance UT gate
 has 11 passing cases, including ten-step CPU Qwen3-MoE/PEFT alignment and real DCP progress restoration.
 Pylint passes for the rotary adapter and acceptance files. Distributed continuation is still being validated.
+
+## Step 5: Qwen3-MoE reference and checkpoint regression tests
+
+Build the existing Qwen3-MoE family through `HyperAutoModelForCausalLM.from_config`, with Q/K/V/O LoRA,
+and compare against upstream `get_peft_model` from identical starting tensors and token batches. Use learned
+top-2 routing, not a fixed routing substitute. Ten CPU AdamW steps compare losses, gradient norms and every
+parameter; the test also verifies that B actually updates. A separate real local DCP test restores every
+adapter tensor and an explicit progress skeleton. The test creates and tears down its own Gloo group.
+
+Validation: 11 CPU UT passed with no skips, including the rotary regression and lightweight ST collection
+check. Commands: `python -m pytest tests/ut/components/peft/test_state_dict.py
+ tests/ut/components/peft/test_qwen3_moe.py tests/ut/components/peft/test_validation_launcher.py
+ tests/ut/auto_models/models/qwen3_moe/test_materialization.py -q`.
+The collection check and accelerator worker will be committed together after the NPU acceptance gate.

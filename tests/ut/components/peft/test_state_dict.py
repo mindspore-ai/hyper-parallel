@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+import torch.distributed as dist
 from torch import nn
 from safetensors.torch import load, save_file
 try:
@@ -31,6 +32,7 @@ except ModuleNotFoundError as error:
     # Feature tests remain optional for installations without the PEFT extra.
     get_peft_model = None
 
+from hyper_parallel.components.checkpoint import build_checkpointer
 from hyper_parallel.components.checkpoint.config import CheckpointingConfig
 from hyper_parallel.trainer.callbacks.checkpoint_callback import CheckpointerCallback
 from hyper_parallel.trainer.state import TrainerState
@@ -141,3 +143,24 @@ class TestLoraStateDict(unittest.TestCase):
                 self.assertEqual(set(payload), set(model._hp_lora_state.adapter_parameter_fqns))
                 self.assertTrue(Path(directory, "global_step_1", "lora_manifest.json").is_file())
                 self.assertTrue(Path(directory, "global_step_1", "adapter", "adapter_model.safetensors").is_file())
+
+    def test_real_dcp_restores_adapter_and_progress_with_skeleton(self):
+        """Exercise Hyper's actual single-process storage and explicit progress schema."""
+        model = _build()
+        names = model._hp_lora_state.adapter_parameter_fqns
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("hyper_parallel.components.checkpoint.dcp_checkpointer._empty_cache"):
+            path = str(Path(directory, "global_step_2"))
+            checkpointer = build_checkpointer(extra_state_per_rank=True)
+            source = {"model": {name: model.get_parameter(name).detach().clone() for name in names},
+                      "extra_state": {"global_step": 2}}
+            dist.init_process_group("gloo", init_method=Path(directory, "pg").as_uri(), rank=0, world_size=1)
+            try:
+                checkpointer.save(path, source, global_step=2)
+                target = {"model": {name: torch.zeros_like(model.get_parameter(name)) for name in names}}
+                checkpointer.load(path, target, strict_model=False, extra_state_skeleton={"global_step": 0})
+                self.assertEqual(target["extra_state"]["global_step"], 2)
+                for name in names:
+                    torch.testing.assert_close(target["model"][name], source["model"][name], rtol=0, atol=0)
+            finally:
+                dist.destroy_process_group()
