@@ -24,12 +24,13 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Mapping
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import Any, Callable, Dict, Optional
 
 import torch
 from torch import Tensor, nn
 from torch.nn.utils.rnn import PackedSequence
+from torch.utils._pytree import tree_flatten, tree_unflatten
 
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 from hyper_parallel.core.dtensor.placement_types import Placement
@@ -134,28 +135,48 @@ def apply_to_tensors(fn: Callable[[Tensor], Any], container: Any) -> Any:
         Any: A structure of the same shape with every tensor replaced by ``fn``'s result.
     """
 
+    def apply_dataclass(x):
+        leaves, spec = tree_flatten(x)
+        if not spec.is_leaf():
+            mapped = [apply(leaf) for leaf in leaves]
+            return x if all(old is new for old, new in zip(leaves, mapped)) else tree_unflatten(mapped, spec)
+        changes = {}
+        for item in fields(x):
+            if item.init:
+                old = getattr(x, item.name)
+                new = apply(old)
+                if new is not old:
+                    changes[item.name] = new
+        return replace(x, **changes)
+
+    def apply_mapping(x):
+        mapped = {key: apply(value) for key, value in x.items()}
+        if all(mapped[key] is value for key, value in x.items()):
+            return x
+        if isinstance(x, OrderedDict):
+            ordered = x.__class__()
+            ordered.update(mapped)
+            return ordered
+        return mapped
+
     def apply(x):
         if isinstance(x, Tensor):
             return fn(x)
-        if hasattr(x, "__dataclass_fields__"):
-            dc = replace(x)
-            changes = {f.name: apply(getattr(dc, f.name)) for f in fields(dc)}
-            return replace(dc, **changes)
-        if isinstance(x, OrderedDict):
-            od = x.__class__()
-            for key, value in x.items():
-                od[key] = apply(value)
-            return od
+        if is_dataclass(x) and not isinstance(x, type):
+            return apply_dataclass(x)
         if isinstance(x, PackedSequence):
-            return x._replace(data=apply(x.data))
+            data = apply(x.data)
+            return x if data is x.data else x._replace(data=data)
         if isinstance(x, dict):
-            return {key: apply(value) for key, value in x.items()}
+            return apply_mapping(x)
+        if not isinstance(x, (list, tuple, set)):
+            return x
+        mapped = [apply(item) for item in x]
+        if all(old is new for old, new in zip(x, mapped)):
+            return x
         if isinstance(x, tuple) and hasattr(x, "_asdict") and hasattr(x, "_fields"):
-            res = (apply(el) for el in x)
-            return type(x)(*res)
-        if isinstance(x, (list, tuple, set)):
-            return type(x)(apply(el) for el in x)
-        return x
+            return type(x)(*mapped)
+        return type(x)(mapped)
 
     return apply(container)
 
@@ -255,7 +276,7 @@ class MixedPrecisionPolicy:
 
     Attributes:
         param_dtype: Data type for parameter computation. If None, uses original dtype.
-        reduce_dtype: Data type for gradient reduction. If None, uses param_dtype.
+        reduce_dtype: Data type for gradient reduction. If None, uses the gradient dtype.
         output_dtype: Data type for module outputs. If None, no casting applied.
         custom_params: Per-parameter overrides that take precedence over this policy's
             ``param_dtype`` and ``reduce_dtype`` defaults.
@@ -291,6 +312,24 @@ class MixedPrecisionPolicy:
             for dtype_name, dtype in custom_dtypes.items():
                 if dtype is not None and not isinstance(dtype, torch.dtype):
                     raise ValueError(f"custom_params {dtype_name} must be torch.dtype or None, got {dtype!r}")
+
+
+def resolve_param_dtypes(
+    policy: MixedPrecisionPolicy, source_parameter_id: int, storage_dtype: DType
+) -> tuple[Optional[DType], Optional[DType]]:
+    """Resolve compute and reduction casts for the original parameter identity.
+
+    Missing override fields inherit the policy. An explicit None preserves the
+    storage dtype for compute or the incoming gradient dtype for reduction.
+    """
+    custom_dtypes = (policy.custom_params or {}).get(source_parameter_id, {})
+    param_dtype = custom_dtypes.get("param_dtype", policy.param_dtype)
+    reduce_dtype = custom_dtypes.get("reduce_dtype", policy.reduce_dtype)
+    if reduce_dtype == param_dtype:
+        reduce_dtype = None
+    if param_dtype == storage_dtype:
+        param_dtype = None
+    return param_dtype, reduce_dtype
 
 
 @dataclass

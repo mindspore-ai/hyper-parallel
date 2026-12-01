@@ -88,6 +88,7 @@ class TestRaggedExperts(unittest.TestCase):
             patch(
                 "hyper_parallel.compile.compiler.dist.is_initialized", return_value=True
             ),
+            patch("hyper_parallel.compile.compiler.dist.get_world_size", return_value=8),
             patch("hyper_parallel.compile.compiler._register_process_group"),
             patch(
                 "hyper_parallel.compile.compiler.trace_model_graph", return_value=joint
@@ -112,6 +113,7 @@ class TestRaggedExperts(unittest.TestCase):
         joint = MagicMock(input_guards=None)
         with (
             patch("hyper_parallel.compile.compiler.dist.is_initialized", return_value=True),
+            patch("hyper_parallel.compile.compiler.dist.get_world_size", return_value=4),
             patch("hyper_parallel.compile.compiler._register_process_group"),
             patch("hyper_parallel.compile.compiler.trace_model_graph", return_value=joint),
             patch("hyper_parallel.compile.compiler.PassPipeline.from_config") as pipeline,
@@ -132,6 +134,7 @@ class TestRaggedExperts(unittest.TestCase):
         joint = MagicMock(input_guards=None)
         with (
             patch("hyper_parallel.compile.compiler.dist.is_initialized", return_value=True),
+            patch("hyper_parallel.compile.compiler.dist.get_world_size", return_value=4),
             patch("hyper_parallel.compile.compiler._register_process_group") as register,
             patch("hyper_parallel.compile.compiler.trace_model_graph", return_value=joint),
             patch("hyper_parallel.compile.compiler.PassPipeline.from_config") as pipeline,
@@ -162,6 +165,7 @@ class TestRaggedExperts(unittest.TestCase):
             with (
                 self.subTest(case=case),
                 patch("hyper_parallel.compile.compiler.dist.is_initialized", return_value=True),
+                patch("hyper_parallel.compile.compiler.dist.get_world_size", return_value=2),
                 patch("hyper_parallel.compile.compiler._register_process_group"),
                 self.assertRaisesRegex(ValueError, "Graph EP"),
             ):
@@ -203,6 +207,7 @@ class TestRaggedExperts(unittest.TestCase):
             patch(
                 "hyper_parallel.compile.compiler.dist.is_initialized", return_value=True
             ),
+            patch("hyper_parallel.compile.compiler.dist.get_world_size", return_value=8),
             patch(
                 "hyper_parallel.compile.compiler._register_process_group"
             ) as register,
@@ -259,6 +264,7 @@ class TestRaggedExperts(unittest.TestCase):
                         "hyper_parallel.compile.compiler.dist.is_initialized",
                         return_value=True,
                     ),
+                    patch("hyper_parallel.compile.compiler.dist.get_world_size", return_value=4 * shard_degree),
                     patch(
                         "hyper_parallel.compile.compiler._register_process_group"
                     ) as register,

@@ -19,6 +19,8 @@ hyper_parallel.core.fully_shard.utils. All tests run on CPU with mocked platform
 """
 import os
 import unittest
+from dataclasses import dataclass, field
+from functools import partial
 
 # Force torch platform before any hyper_parallel imports
 
@@ -28,6 +30,7 @@ from torch.nn.utils.rnn import pack_padded_sequence
 
 from hyper_parallel.core.fully_shard.utils import (
     apply_to_tensors,
+    cast_fp_tensor,
     MixedPrecisionPolicy,
     OffloadPolicy,
     CPUOffloadPolicy,
@@ -36,6 +39,31 @@ from hyper_parallel.core.fully_shard.utils import (
 
 class TestApplyToTensors(unittest.TestCase):
     """Unit tests for recursive tensor mapping in fully_shard utilities."""
+
+    def test_dataclass_cast_preserves_unchanged_metadata(self):
+        """Cast changed fields and let the dataclass initialize derived fields."""
+        @dataclass(frozen=True)
+        class Result:
+            """Output with mutable metadata and a constructor-derived cache."""
+
+            values: dict
+            metadata: list
+            cached_dtype: torch.dtype = field(init=False)
+
+            def __post_init__(self):
+                object.__setattr__(self, "cached_dtype", self.values["hidden"].dtype)
+
+        original = Result({"hidden": torch.ones(2)}, [torch.arange(2)])
+        cast = partial(cast_fp_tensor, torch.bfloat16)
+        converted = apply_to_tensors(cast, original)
+
+        self.assertEqual(converted.values["hidden"].dtype, torch.bfloat16)
+        self.assertEqual(converted.cached_dtype, torch.bfloat16)
+        self.assertIs(converted.metadata, original.metadata)
+        mapped_again = apply_to_tensors(cast, converted)
+        self.assertIsNot(mapped_again, converted)
+        self.assertIs(mapped_again.values, converted.values)
+        self.assertIs(mapped_again.metadata, converted.metadata)
 
     def test_packed_sequence_uses_mapped_data(self):
         """Verify PackedSequence data and metadata after tensor mapping.
