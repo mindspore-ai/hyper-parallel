@@ -227,30 +227,61 @@ def test_muon_rejects_invalid_ns_epsilon_and_zero_rms_scale_mode():
         Muon([torch.nn.Parameter(torch.ones(2, 2))], zero_rms_scale_mode="keep")
 
 
-def test_async_hierarchical_broadcast_waits_between_mesh_dimensions():
-    """A relay dimension must wait before forwarding the shared buffer."""
+def test_async_hierarchical_broadcast_waits_between_mesh_dimensions() -> None:
+    """Feature: Wait between asynchronous broadcast relays.
+    Description: Relay a buffer across two multi-rank axes and one singleton axis.
+    Expectation: Only multi-rank axes broadcast, in order, and only the final work is returned.
+    """
     first_work = MagicMock()
     final_work = MagicMock()
-    process_groups = (MagicMock(), MagicMock())
+    process_groups = (MagicMock(), MagicMock(), MagicMock())
+    for group, size in zip(process_groups, (2, 1, 2)):
+        group.size.return_value = size
 
     with patch(
             "hyper_parallel.core.optimizer.optimizer.dist.get_global_rank",
-            side_effect=[0, 1],
+            side_effect=lambda group, _: process_groups.index(group),
     ), patch(
             "hyper_parallel.core.optimizer.optimizer.dist.broadcast",
-            side_effect=[first_work, final_work],
+            side_effect=[first_work, final_work, MagicMock()],
     ) as broadcast:
         handles = BaseDistributedOptimizer._hierarchical_broadcast_buffer_async(  # pylint: disable=protected-access
             torch.ones(4),
-            src_coord=(0, 0),
+            src_coord=(0, 0, 0),
             replicate_pgs=process_groups,
-            local_coord=(0, 0),
+            local_coord=(0, 0, 0),
         )
 
-    assert broadcast.call_count == 2
+    broadcast_groups = [call.kwargs["group"] for call in broadcast.call_args_list]
+    expected_groups = [process_groups[0], process_groups[2]]
+    assert broadcast_groups == expected_groups, f"Expected groups {expected_groups}, got {broadcast_groups}"
     first_work.wait.assert_called_once_with()
     final_work.wait.assert_not_called()
-    assert handles == [final_work]
+    assert handles == [final_work], f"Expected final work {[final_work]}, got {handles}"
+
+
+def test_hierarchical_broadcast_skips_singleton_group() -> None:
+    """Feature: Eliminate single-rank replica broadcasts.
+    Description: Broadcast a local buffer through sync and async singleton replica paths.
+    Expectation: No collective is issued, the async path returns no work, and the buffer is unchanged.
+    """
+    group = MagicMock()
+    group.size.return_value = 1
+    buffer = torch.arange(4)
+    optimizer = BaseDistributedOptimizer
+
+    with (
+        patch("hyper_parallel.core.optimizer.optimizer.dist.get_global_rank", return_value=0),
+        patch("hyper_parallel.core.optimizer.optimizer.dist.broadcast") as broadcast,
+    ):
+        optimizer._hierarchical_broadcast_buffer(buffer, (0,), (group,), (0,))  # pylint: disable=protected-access
+        handles = optimizer._hierarchical_broadcast_buffer_async(  # pylint: disable=protected-access
+            buffer, (0,), (group,), (0,),
+        )
+
+    broadcast.assert_not_called()
+    assert not handles, f"Expected no async work, got {handles}"
+    torch.testing.assert_close(buffer, torch.arange(4))
 
 
 @pytest.mark.parametrize("mode", ["legacy", "vanilla"])

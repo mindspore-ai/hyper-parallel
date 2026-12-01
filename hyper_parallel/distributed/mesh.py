@@ -352,6 +352,9 @@ class MeshContext:
             "mesh_dim_names": ("fsdp_replicate", "fsdp_shard", "tp"),
             "init_backend": init_backend,
         }
+        if self.cp_size > 1:
+            # FSDP and attention can communicate on the same ranks during prefetch.
+            dense_mesh_kwargs["isolated_group_dims"] = ("fsdp_replicate", "fsdp_shard")
         if init_backend and dense_rank_list is not None:
             dense_mesh_kwargs["rank_list"] = dense_rank_list
         self.fsdp_non_moe_mesh = _init_topology_mesh(dense_mesh_kwargs)
@@ -398,6 +401,8 @@ class MeshContext:
             "mesh_dim_names": expert_mesh_names,
             "init_backend": init_backend,
         }
+        if self.cp_size > 1:
+            expert_mesh_kwargs["isolated_group_dims"] = expert_mesh_names[:-1]
         if init_backend and dense_rank_list is not None:
             expert_mesh_kwargs["rank_list"] = dense_rank_list
         self.fsdp_moe_mesh = _init_topology_mesh(expert_mesh_kwargs)
