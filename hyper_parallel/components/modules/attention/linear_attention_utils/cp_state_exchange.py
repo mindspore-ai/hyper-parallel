@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Shared state exchange for the Ascend C KDA and GDN drivers.
+"""Shared state exchange for staged KDA and GDN backends.
 
 Local preparation and backward math stay in the algorithm-specific drivers.
 This module owns document-bounded state traffic and invocation-local buffer
@@ -40,11 +40,17 @@ class _CPEntryCache:
     def __init__(self) -> None:
         self.entries = deque()
 
-    def save(self, signature: tuple, entry: torch.Tensor | None) -> None:
-        """Own a snapshot rather than a view of a receive or packed-state buffer."""
-        self.entries.append((signature, None if entry is None else entry.detach().clone()))
+    @staticmethod
+    def _snapshot(value):
+        if isinstance(value, tuple):
+            return tuple(_CPEntryCache._snapshot(item) for item in value)
+        return None if value is None else value.detach().clone()
 
-    def pop(self, signature: tuple) -> torch.Tensor | None:
+    def save(self, signature: tuple, entry: torch.Tensor | tuple | None) -> None:
+        """Own a snapshot rather than a view of a receive or packed-state buffer."""
+        self.entries.append((signature, self._snapshot(entry)))
+
+    def pop(self, signature: tuple) -> torch.Tensor | tuple | None:
         """Reject missing or reordered replay before issuing any state communication."""
         if not self.entries:
             raise RuntimeError(
@@ -58,6 +64,18 @@ class _CPEntryCache:
     def clear(self) -> None:
         """Release consumed and unused entries on replay exit or an exception."""
         self.entries.clear()
+
+
+def bind_cp_recompute_cache(enabled: bool) -> tuple[Any, bool]:
+    """Borrow this checkpoint invocation's cache and its replay flag.
+
+    The checkpoint scope owns cleanup, including exceptional or discarded graphs.
+    Backends supply their own immutable signature and tensor-only payload.
+    """
+    state = get_recompute_state() if enabled else None
+    if state is None:
+        return None, False
+    return state.get_resource(_ENTRY_CACHE_KEY, _CPEntryCache), state.is_recomputing
 
 
 def _apply_state(state, transition, initial):
@@ -124,6 +142,8 @@ class NativeStateExchange:
         self.reuse_cp_state_on_recompute = reuse_cp_state_on_recompute
         self.cache_key, self.algorithm, self.local_length = cache_key, algorithm, local_length
         self._entry_cache = self._cache_signature = self._replay_entry = None
+        self.local_transition = None
+        self._state_device = None
         self.rank = mesh.get_local_rank()
         self.size = mesh.size()
         self.ranks = tuple(mesh.rank_list)
@@ -132,20 +152,22 @@ class NativeStateExchange:
         self.block, self.local = divmod(self.rank, self.width)
         self.owner = self.block * self.width + self.width - 1
         self.is_rd = getattr(executor, "protocol", None) == "recursive_doubling"
-        if (isinstance(p2p_head_chunks, bool) or not isinstance(p2p_head_chunks, int)
-                or not 1 <= p2p_head_chunks <= heads):
-            raise ValueError("p2p_head_chunks must be a positive integer no larger than local heads.")
-        if p2p_head_chunks > 1 and (self.width != 1 or self.is_rd):
-            raise ValueError("p2p_head_chunks applies only to ordinary state P2P.")
-        self.head_ranges = tuple((index * heads // p2p_head_chunks, (index + 1) * heads // p2p_head_chunks)
-                                 for index in range(p2p_head_chunks))
+        self.head_ranges = self._packet_ranges(p2p_head_chunks)
         self.sparse = None
         if getattr(executor, "protocol", None) == "alltoallv" and info is not None:
             self.sparse = executor.bind_sequence(info, state_shape=(batch_size, heads, 128, 128))
-        if reuse_cp_state_on_recompute and (self.is_rd or self.sparse is not None or self.width not in (1, self.size)):
-            raise NotImplementedError("Checkpoint entry caching currently supports native P2P and AllGather.")
         self.plans = (tuple(executor.directional_plan(info, local_length, reverse=reverse) for reverse in (False, True))
                       if self.is_rd else ())
+
+    def _packet_ranges(self, p2p_head_chunks: int) -> tuple:
+        """Validate ordinary-P2P packet scheduling without changing sample ownership."""
+        if (isinstance(p2p_head_chunks, bool) or not isinstance(p2p_head_chunks, int)
+                or not 1 <= p2p_head_chunks <= self.heads):
+            raise ValueError("p2p_head_chunks must be a positive integer no larger than local heads.")
+        if p2p_head_chunks > 1 and (self.width != 1 or self.is_rd):
+            raise ValueError("p2p_head_chunks applies only to ordinary state P2P.")
+        return tuple((index * self.heads // p2p_head_chunks, (index + 1) * self.heads // p2p_head_chunks)
+                     for index in range(p2p_head_chunks))
 
     def peer(self, forward: bool, receiving: bool) -> int | None:
         """Return a chronological peer, pruning disconnected ordinary P2P edges.
@@ -176,6 +198,8 @@ class NativeStateExchange:
         if self.is_rd:
             plan = self.plans[not forward]
             return plan.shift_peers(plan.local_rank)[0] is not None
+        if self.sparse is not None:
+            return self.sparse.needs_summary(forward)
         return self.width > 1 or self.peer(forward, receiving=False) is not None
 
     def receive(self, reference: torch.Tensor, forward: bool) -> tuple[torch.Tensor | None, Any]:
@@ -188,6 +212,7 @@ class NativeStateExchange:
         Returns:
             Full input state and the pending packet's buffer/handle, if any.
         """
+        self._state_device = reference.device
         if forward and self._bind_checkpoint_entry(reference):
             return None, None
         if self.is_rd or self.width == self.size:
@@ -216,17 +241,18 @@ class NativeStateExchange:
 
     def _bind_checkpoint_entry(self, reference: torch.Tensor) -> bool:
         """Bind this direction to an invocation cache, never a shared module tensor."""
-        state = get_recompute_state() if self.reuse_cp_state_on_recompute else None
-        if state is None:
+        cache, replay = bind_cp_recompute_cache(self.reuse_cp_state_on_recompute)
+        if cache is None:
             return False
         sequence = None if self.info is None else (
             self.info.global_offsets, self.info.start, self.info.end)
         signature = (self.cache_key, self.algorithm, self.group, self.ranks, self.rank,
+                     getattr(self.executor, "protocol", None),
                      self.batch_size, self.heads, self.local_length, self.width, self.head_ranges,
                      sequence, reference.device, reference.dtype)
-        cache = state.get_resource(_ENTRY_CACHE_KEY, _CPEntryCache)
-        if state.is_recomputing:
-            self._replay_entry = (cache.pop(signature),)
+        if replay:
+            entry, self.local_transition = cache.pop(signature)
+            self._replay_entry = (entry,)
             return True
         self._entry_cache, self._cache_signature = cache, signature
         return False
@@ -243,7 +269,7 @@ class NativeStateExchange:
 
     def exchange(self, ops: Any, packed: torch.Tensor | None,
                  reception: tuple[torch.Tensor | None, Any], forward: bool,
-                 count: int) -> tuple[torch.Tensor, Any, torch.Tensor | list[torch.Tensor] | None]:
+                 count: int) -> tuple[torch.Tensor | None, Any, torch.Tensor | list[torch.Tensor] | None]:
         """Produce the local input state and retain an asynchronous outgoing payload.
 
         Args:
@@ -259,7 +285,7 @@ class NativeStateExchange:
             return entry, None, None
         result = self._exchange_uncached(ops, packed, reception, forward, count)
         if forward and self._entry_cache is not None:
-            self._entry_cache.save(self._cache_signature, result[0])
+            self._entry_cache.save(self._cache_signature, (result[0], self.local_transition))
             # The backward context must not keep the entire invocation registry alive.
             self._entry_cache = self._cache_signature = None
         return result
@@ -272,7 +298,10 @@ class NativeStateExchange:
             result = self.executor.scan_affine(maps, self.plans[not forward], state_shape, reverse=not forward)
             return result, None, None
         if self.sparse is not None:
-            maps, rank = self.sparse.exchange_maps(packed.reshape(self.batch_size, self.heads, 128, 256), forward)
+            if not self.sparse.plan.active:
+                return None, None, None
+            packed = None if packed is None else packed.reshape(self.batch_size, self.heads, 128, 256)
+            maps, rank = self.sparse.exchange_maps(packed, forward, device=self._state_device)
             maps = maps.squeeze(1)
             incoming = maps.new_zeros((self.heads, 128, 128))
             count = maps.shape[0] - 1
@@ -295,7 +324,10 @@ class NativeStateExchange:
 
     @staticmethod
     def _merge(ops, incoming, maps, count, rank, forward):
-        """Tile independent heads to respect the native merge's 256-head ABI limit."""
+        """Dispatch FLA merge or tile heads for the native merge's 256-head ABI limit."""
+        if hasattr(ops, "merge_state"):
+            ops.merge_state(incoming, maps.contiguous(), count, rank, forward=forward)
+            return
         for begin in range(0, incoming.shape[0], _NATIVE_MERGE_MAX_HEADS):
             end = begin + _NATIVE_MERGE_MAX_HEADS
             ops.merge_fwd_bwd_kernel(incoming[begin:end], maps[:, begin:end].contiguous(),

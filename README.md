@@ -104,7 +104,8 @@ torchrun --standalone --nproc_per_node=8 \
 
 See [Training Configuration and Components](hyper_parallel/models/README.md) for field definitions and parsing rules.
 
-KDA/GDN Ascend C backends use the official FLA-NPU `26.10.0+feature` release.
+KDA/GDN Triton backends use the official FLA `v0.6.0` release; Ascend C backends use
+the official FLA-NPU `26.10.0+feature` release.
 See [backend installation](hyper_parallel/components/functional/README.md#linear-attention-backends)
 and [linear-attention CP configuration](docs/guide/linear_attention_tnd_cp.md) for supported protocols and runtime requirements.
 

@@ -34,15 +34,18 @@ from .gated_delta_net import GatedDeltaNetModule
 
 def _validate_gdn_protocol(cp, degree, backend, arguments):
     """Reject unimplemented combinations before creating communication groups."""
-    if 1 < degree < cp and backend != "ascendc":
-        raise NotImplementedError("GDN hybrid Ulysses/state CP currently requires Ascend C")
     method = arguments.get("state_cp_method", "p2p")
-    if method not in ("p2p", "allgather"):
-        raise ValueError("GDN state_cp_method must be p2p or allgather")
+    if method not in ("p2p", "allgather", "recursive_doubling", "grouped_allgather_p2p", "alltoallv"):
+        raise ValueError("Unknown GDN state_cp_method")
+    if method not in ("p2p", "allgather", "alltoallv") and backend != "triton":
+        raise NotImplementedError("GDN RD and grouped AllGather currently require Triton")
+    group = arguments.get("allgather_group_size", 1)
+    if (not isinstance(group, int) or isinstance(group, bool)) or group < 1 or (cp > 1 and (cp // degree) % group):
+        raise ValueError("allgather_group_size must divide state CP size")
+    if group != 1 and method != "grouped_allgather_p2p":
+        raise ValueError("allgather_group_size is only valid for grouped_allgather_p2p")
     if cp > degree and backend not in ("triton", "ascendc"):
         raise NotImplementedError("GDN state CP requires Triton or Ascend C")
-    if method == "allgather" and backend != "ascendc":
-        raise NotImplementedError("GDN AllGather currently requires Ascend C")
 
 
 def validate_gdn_family(*, config: Any, module: nn.Module | None, context: Any, member: Any) -> None:
@@ -87,10 +90,12 @@ def _build_local(
     *, config: Any = None, module: nn.Module | None = None, module_fqn: str = "", context: Any = None,
     backend: str = "eager", conv_backend: str | None = None, chunk_size: int = 64,
     input_layout: str = "BSH", ulysses_degree: int | None = 1,
-    state_cp_method: str = "p2p", p2p_head_chunks: int = 1, reuse_cp_state_on_recompute: bool = False,
+    state_cp_method: str = "p2p", allgather_group_size: int = 1,
+    p2p_head_chunks: int = 1, reuse_cp_state_on_recompute: bool = False,
 ) -> nn.Module:
     """Keep CP selection in the family request, outside the standalone algorithm."""
-    del module_fqn, context, ulysses_degree, state_cp_method, p2p_head_chunks, reuse_cp_state_on_recompute
+    del module_fqn, context, ulysses_degree, state_cp_method, allgather_group_size
+    del p2p_head_chunks, reuse_cp_state_on_recompute
     return GatedDeltaNetModule(config=config, module=module, backend=backend, conv_backend=conv_backend,
                                      chunk_size=chunk_size, input_layout=input_layout)
 
@@ -101,7 +106,8 @@ def GatedDeltaNet(  # pylint: disable=invalid-name
     *, config: Any = None, module: nn.Module | None = None, module_fqn: str = "",
     context: Any = None, mesh: Any = None, backend: str = "eager", conv_backend: str | None = None,
     chunk_size: int = 64, input_layout: str = "BSH", ulysses_degree: int | None = 1,
-    state_cp_method: str = "p2p", p2p_head_chunks: int = 1, reuse_cp_state_on_recompute: bool = False,
+    state_cp_method: str = "p2p", allgather_group_size: int = 1,
+    p2p_head_chunks: int = 1, reuse_cp_state_on_recompute: bool = False,
 ) -> nn.Module:
     """Build the complete local or CP training member with source checkpoint names.
 
@@ -116,14 +122,16 @@ def GatedDeltaNet(  # pylint: disable=invalid-name
         chunk_size: Local chunk length; fused implementations require 64.
         input_layout: BSH or TH, determining the external token shard axis.
         ulysses_degree: Head-exchange degree; None selects pure Ulysses scheduling.
-        state_cp_method: p2p, or allgather for the native state-CP backend.
+        state_cp_method: p2p/allgather/alltoallv (dense uses AllGather);
+            Triton also supports recursive_doubling and grouped_allgather_p2p.
+        allgather_group_size: Consecutive state ranks per group for grouped_allgather_p2p.
         p2p_head_chunks: Number of native state packets, independent of local Prepare.
-        reuse_cp_state_on_recompute: Retain the native CP entry across outer checkpoint replay; default False.
+        reuse_cp_state_on_recompute: Retain the CP entry across outer checkpoint replay; default False.
     """
     return build_family(GatedDeltaNet, config=config, module=module, module_fqn=module_fqn,
                         context=context, mesh=mesh, backend=backend, conv_backend=conv_backend,
                         chunk_size=chunk_size, input_layout=input_layout, ulysses_degree=ulysses_degree,
-                        state_cp_method=state_cp_method,
+                        state_cp_method=state_cp_method, allgather_group_size=allgather_group_size,
                         p2p_head_chunks=p2p_head_chunks, reuse_cp_state_on_recompute=reuse_cp_state_on_recompute)
 
 

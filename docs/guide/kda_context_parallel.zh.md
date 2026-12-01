@@ -111,12 +111,12 @@ Triton AG 和分组 AG 都只为每次在途调用保留一份本地 M，反向�
 ## 本地算子与数值范围
 
 Triton 路径复用 FLA 的 prepare、h、dAv、dhu 和局部梯度算子，自研摘要只输出通信所需的状态。
-当前配对验证的 FLA 提交为 `6b6f546f9bd10a97be1e8cf2f0120de70cfca482`；最低版本检查不代表所有后续版本均已验证。
+当前配对验证的 FLA release 为 `v0.6.0` (`413ad2c655ece57b94bc9ddc51fdbd43cf09d984`)；最低版本检查不代表所有后续版本均已验证。
 S 按 Ascend FLA h 的 FP32 状态与残差反馈生成，对应零初态 h 的最终状态；G 保留 Ascend FLA dhu
 先缩放、再转换矩阵输入 dtype 的顺序，以及两组 K64 的加减组织，对应零终态梯度 dhu 的输出状态梯度。
 
 M 按 FLA CP 的形式先构造每个 chunk 的显式转移矩阵，再以 FP32 链乘，反馈途中不转换为 BF16。
-其输出同时用作各程序独占的循环反馈存储，不保留整段 chunk 转移工作区；编译器仍可能分配临时工作区，
+每个程序在 chunk 循环中保留 FP32 转移，只在结束时写出最终结果，避免每个 chunk 显式回写全局内存；编译器仍可能分配临时工作区，
 因此本地 M 缓存大小不等于算子的运行峰值。反向复用前向本地 M 的转置；
 FLA 通用 CP 则在反向重新生成转移矩阵，两者实数公式等价，但浮点乘法顺序和重算输入可能不同。
 
@@ -189,8 +189,9 @@ Prepare 保存的 FP32 有效 beta，不保留原始 beta logits，不依赖 FLA
 gk/W/U/qg/kg 与 h/v_new 在前向消费完后释放。反向先由 `chunk_kda_bwd_recompute` 重建 WY，
 再由 `chunk_fwd_h` 从保存的入口恢复 h/v_new，这两步不执行状态通信。
 该默认保存/重建流程与 Triton 对应；不同后端的有限精度结果不要求逐位相等。
-普通原生 P2P/AG 可设置 `reuse_cp_state_on_recompute: true`，在外层 checkpoint 重放时复用本次入口 H、
-跳过前向状态协议；这不是重新计算本地状态的开关。详见[模块族重计算说明](linear_attention_module_families.md)。
+Triton 和原生状态协议可设置 `reuse_cp_state_on_recompute: true`，在外层 checkpoint 重放时复用本次入口 H、
+跳过前向状态协议。Triton 同时保留反向所需的前向转移，包括 RD 的活跃逐轮转移缓存。
+这不是重新计算本地状态的开关。详见[模块族重计算说明](linear_attention_module_families.md)。
 
 TND 调用传入全局文档 offsets，Ulysses 交换后按完整文档边界执行本地算子。
 文档末尾不要求对齐 chunk；同一公开 native 接口负责文档尾块。
@@ -246,5 +247,5 @@ Prepare 直接消费 BSND 原始输入，保存中间量沿用原生 head-major 
 这只是显式候选：单篇文档跨整个状态组时，最坏缓存仍随组大小增长。
 
 算子内部的 WY 与 h/v_new 重建默认启用，不增加独立重算参数。
-外层 checkpoint 仍按框架原有策略重放；普通 P2P/AG 可通过 `reuse_cp_state_on_recompute`
+外层 checkpoint 仍按框架原有策略重放；已支持的状态协议可通过 `reuse_cp_state_on_recompute`
 省去重放中的前向状态摘要与通信，它与算子内部重建是两个独立层次。
