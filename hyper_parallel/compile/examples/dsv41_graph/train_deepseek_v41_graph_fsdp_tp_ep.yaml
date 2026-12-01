@@ -111,126 +111,22 @@ checkpoint:
   save_ckpt: false
 model_init_dtype: bfloat16
 plan_overrides:
-- match: model.layers.*.*_hc
-  region_dispatch: false
-  params:
-    fn:
-      tp: replicate
-    base:
-      tp: replicate
-    scale:
-      tp: replicate
-  in_src:
-    hidden_streams:
-      tp: replicate
-      cp: shard(1)
-      ep: replicate
-  in_dst:
-    hidden_streams:
-      tp: replicate
-      cp: shard(1)
-      ep: replicate
-  out_src:
-    pre:
-      tp: replicate
-      cp: shard(1)
-      ep: replicate
-    post:
-      tp: replicate
-      cp: shard(1)
-      ep: replicate
-    residual:
-      tp: replicate
-      cp: shard(1)
-      ep: replicate
-  out_dst:
-    pre:
-      tp: replicate
-      cp: shard(1)
-      ep: replicate
-    post:
-      tp: replicate
-      cp: shard(1)
-      ep: replicate
-    residual:
-      tp: replicate
-      cp: shard(1)
-      ep: replicate
-- match: model.layers.*.engram
-  params:
-    q_weight:
-      tp: replicate
-    k_weight:
-      tp: replicate
-    embed.weight:
-      tp: replicate
-    wkv.weight:
-      tp: replicate
-- match: model.layers.*.mlp.forward
-  when: ep
+# Public families own parameter layouts and TP/SP token boundaries.
+# TP=2 keeps ordinary EP compute and local mHC instead of the TP=1 fused path.
+- match:
+  - model.layers.*.attn_hc
+  - model.layers.*.ffn_hc
   replace:
-    kind: method
+    kind: module
     implementation:
-      _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.deepseek_v41_ep_compute_fn
-      use_grouped_gemm: true
-      fix_router: false
-- match: model.layers.*.*_hc
-  when: sequence_parallel
-  in_src:
-    hidden_streams:
-      tp: shard(1)
-      cp: shard(1)
-      ep: replicate
-  in_dst:
-    hidden_streams:
-      tp: shard(1)
-      cp: shard(1)
-      ep: replicate
-  out_src:
-    pre:
-      tp: shard(1)
-      cp: shard(1)
-      ep: replicate
-    post:
-      tp: shard(1)
-      cp: shard(1)
-      ep: replicate
-    residual:
-      tp: shard(1)
-      cp: shard(1)
-      ep: replicate
-  out_dst:
-    pre:
-      tp: shard(1)
-      cp: shard(1)
-      ep: replicate
-    post:
-      tp: shard(1)
-      cp: shard(1)
-      ep: replicate
-    residual:
-      tp: shard(1)
-      cp: shard(1)
-      ep: replicate
+      _target_: hyper_parallel.components.modules.PipelinedMhc
 - match: model.layers.*.engram
-  when: sequence_parallel
-  in_src:
-    hidden_states:
-      tp: shard(1)
-      cp: shard(1)
-      ep: replicate
-  in_dst:
-    hidden_states:
-      tp: replicate
-      cp: shard(1)
-      ep: replicate
-  out_src:
-    output:
-      tp: replicate
-      cp: shard(1)
-      ep: replicate
-  out_dst:
-    output:
-      tp: shard(1)
-      cp: shard(1)
-      ep: replicate
+  replace:
+    kind: module
+    implementation:
+      _target_: hyper_parallel.components.modules.Engram
+- match: model.layers.*.mlp.experts
+  replace:
+    kind: module
+    implementation:
+      _target_: hyper_parallel.components.modules.GroupedExperts

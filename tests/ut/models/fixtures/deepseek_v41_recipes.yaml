@@ -9,89 +9,6 @@ examples/training_demo/deepseek_v41/train_deepseek_v41_online.yaml:
     sequence_parallel: true
     loss_parallel: false
   plan_overrides:
-  - match: model.layers.*.*_hc
-    region_dispatch: false
-    params:
-      fn:
-        tp: replicate
-      base:
-        tp: replicate
-      scale:
-        tp: replicate
-    in_src:
-      hidden_streams:
-        tp: replicate
-        cp: shard(1)
-        ep: replicate
-    in_dst:
-      hidden_streams:
-        tp: replicate
-        cp: shard(1)
-        ep: replicate
-    out_src:
-      pre:
-        tp: replicate
-        cp: shard(1)
-        ep: replicate
-      post:
-        tp: replicate
-        cp: shard(1)
-        ep: replicate
-      residual:
-        tp: replicate
-        cp: shard(1)
-        ep: replicate
-    out_dst:
-      pre:
-        tp: replicate
-        cp: shard(1)
-        ep: replicate
-      post:
-        tp: replicate
-        cp: shard(1)
-        ep: replicate
-      residual:
-        tp: replicate
-        cp: shard(1)
-        ep: replicate
-  - match: model.layers.*.*_hc
-    when: sequence_parallel
-    in_src:
-      hidden_streams:
-        tp: shard(1)
-        cp: shard(1)
-        ep: replicate
-    in_dst:
-      hidden_streams:
-        tp: shard(1)
-        cp: shard(1)
-        ep: replicate
-    out_src:
-      pre:
-        tp: shard(1)
-        cp: shard(1)
-        ep: replicate
-      post:
-        tp: shard(1)
-        cp: shard(1)
-        ep: replicate
-      residual:
-        tp: shard(1)
-        cp: shard(1)
-        ep: replicate
-    out_dst:
-      pre:
-        tp: shard(1)
-        cp: shard(1)
-        ep: replicate
-      post:
-        tp: shard(1)
-        cp: shard(1)
-        ep: replicate
-      residual:
-        tp: shard(1)
-        cp: shard(1)
-        ep: replicate
   - match: model.layers.*.engram
     replace:
       kind: module
@@ -102,18 +19,14 @@ examples/training_demo/deepseek_v41/train_deepseek_v41_online.yaml:
     replace:
       kind: module
       implementation:
-        _target_: hyper_parallel.components.modules.attention.compressed_sparse_attention2.CompressedSparseAttention2
+        _target_: hyper_parallel.components.modules.CompressedSparseAttention2
         use_fused_ops: true
-  - match: model.layers.*.mlp.forward
-    replace:
-      kind: method
-      implementation:
-        _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.deepseek_v41_megamoe_compute_fn
   - match: model.layers.*.mlp.experts
     replace:
       kind: module
       implementation:
-        _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.megamoe.DeepseekV41MegaMoeExperts
+        _target_: hyper_parallel.components.modules.GroupedExperts
+        megakernel: true
         dispatch_mode: push
   - match:
     - model.layers.*.attn_hc
@@ -121,12 +34,15 @@ examples/training_demo/deepseek_v41/train_deepseek_v41_online.yaml:
     replace:
       kind: module
       implementation:
-        _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.mega_mhc.DeepseekV41HyperMegaMhc
+        _target_: hyper_parallel.components.modules.PipelinedMhc
+        shifted: true
+        megakernel: true
   - match: model.layers.*.mlp.gate
     replace:
       kind: module
       implementation:
-        _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.mega_gate.DeepseekV41MegaGate
+        _target_: hyper_parallel.components.modules.Gate
+        megakernel: true
 examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_online.yaml:
   accelerator:
     tp_size: 1
@@ -139,89 +55,6 @@ examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_online.yaml:
       enabled: true
       encoder_cp_size: 4
   plan_overrides:
-  - match: model.layers.*.*_hc
-    region_dispatch: false
-    params:
-      fn:
-        tp: replicate
-      base:
-        tp: replicate
-      scale:
-        tp: replicate
-    in_src:
-      hidden_streams:
-        tp: replicate
-        cp: shard(1)
-        ep: replicate
-    in_dst:
-      hidden_streams:
-        tp: replicate
-        cp: shard(1)
-        ep: replicate
-    out_src:
-      pre:
-        tp: replicate
-        cp: shard(1)
-        ep: replicate
-      post:
-        tp: replicate
-        cp: shard(1)
-        ep: replicate
-      residual:
-        tp: replicate
-        cp: shard(1)
-        ep: replicate
-    out_dst:
-      pre:
-        tp: replicate
-        cp: shard(1)
-        ep: replicate
-      post:
-        tp: replicate
-        cp: shard(1)
-        ep: replicate
-      residual:
-        tp: replicate
-        cp: shard(1)
-        ep: replicate
-  - match: model.layers.*.*_hc
-    when: sequence_parallel
-    in_src:
-      hidden_streams:
-        tp: shard(1)
-        cp: shard(1)
-        ep: replicate
-    in_dst:
-      hidden_streams:
-        tp: shard(1)
-        cp: shard(1)
-        ep: replicate
-    out_src:
-      pre:
-        tp: shard(1)
-        cp: shard(1)
-        ep: replicate
-      post:
-        tp: shard(1)
-        cp: shard(1)
-        ep: replicate
-      residual:
-        tp: shard(1)
-        cp: shard(1)
-        ep: replicate
-    out_dst:
-      pre:
-        tp: shard(1)
-        cp: shard(1)
-        ep: replicate
-      post:
-        tp: shard(1)
-        cp: shard(1)
-        ep: replicate
-      residual:
-        tp: shard(1)
-        cp: shard(1)
-        ep: replicate
   - match: model.vision.blocks.*.attn
     replace:
       kind: module
@@ -237,7 +70,7 @@ examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_online.yaml:
     replace:
       kind: module
       implementation:
-        _target_: hyper_parallel.components.modules.attention.compressed_sparse_attention2.CompressedSparseAttention2
+        _target_: hyper_parallel.components.modules.CompressedSparseAttention2
         use_fused_ops: true
   - match: model
     params:
@@ -247,16 +80,12 @@ examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_online.yaml:
         tp: replicate
       image_newline:
         tp: replicate
-  - match: model.layers.*.mlp.forward
-    replace:
-      kind: method
-      implementation:
-        _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.deepseek_v41_megamoe_compute_fn
   - match: model.layers.*.mlp.experts
     replace:
       kind: module
       implementation:
-        _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.megamoe.DeepseekV41MegaMoeExperts
+        _target_: hyper_parallel.components.modules.GroupedExperts
+        megakernel: true
         dispatch_mode: push
   - match:
     - model.layers.*.attn_hc
@@ -264,12 +93,15 @@ examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_online.yaml:
     replace:
       kind: module
       implementation:
-        _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.mega_mhc.DeepseekV41HyperMegaMhc
+        _target_: hyper_parallel.components.modules.PipelinedMhc
+        shifted: true
+        megakernel: true
   - match: model.layers.*.mlp.gate
     replace:
       kind: module
       implementation:
-        _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.mega_gate.DeepseekV41MegaGate
+        _target_: hyper_parallel.components.modules.Gate
+        megakernel: true
 examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_1M online_128die.yaml:
   accelerator:
     tp_size: 1
@@ -282,89 +114,6 @@ examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_1M online_128die.yaml
       enabled: true
       encoder_cp_size: 4
   plan_overrides:
-  - match: model.layers.*.*_hc
-    region_dispatch: false
-    params:
-      fn:
-        tp: replicate
-      base:
-        tp: replicate
-      scale:
-        tp: replicate
-    in_src:
-      hidden_streams:
-        tp: replicate
-        cp: shard(1)
-        ep: replicate
-    in_dst:
-      hidden_streams:
-        tp: replicate
-        cp: shard(1)
-        ep: replicate
-    out_src:
-      pre:
-        tp: replicate
-        cp: shard(1)
-        ep: replicate
-      post:
-        tp: replicate
-        cp: shard(1)
-        ep: replicate
-      residual:
-        tp: replicate
-        cp: shard(1)
-        ep: replicate
-    out_dst:
-      pre:
-        tp: replicate
-        cp: shard(1)
-        ep: replicate
-      post:
-        tp: replicate
-        cp: shard(1)
-        ep: replicate
-      residual:
-        tp: replicate
-        cp: shard(1)
-        ep: replicate
-  - match: model.layers.*.*_hc
-    when: sequence_parallel
-    in_src:
-      hidden_streams:
-        tp: shard(1)
-        cp: shard(1)
-        ep: replicate
-    in_dst:
-      hidden_streams:
-        tp: shard(1)
-        cp: shard(1)
-        ep: replicate
-    out_src:
-      pre:
-        tp: shard(1)
-        cp: shard(1)
-        ep: replicate
-      post:
-        tp: shard(1)
-        cp: shard(1)
-        ep: replicate
-      residual:
-        tp: shard(1)
-        cp: shard(1)
-        ep: replicate
-    out_dst:
-      pre:
-        tp: shard(1)
-        cp: shard(1)
-        ep: replicate
-      post:
-        tp: shard(1)
-        cp: shard(1)
-        ep: replicate
-      residual:
-        tp: shard(1)
-        cp: shard(1)
-        ep: replicate
   - match: model.vision.blocks.*.attn
     replace:
       kind: module
@@ -380,7 +129,7 @@ examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_1M online_128die.yaml
     replace:
       kind: module
       implementation:
-        _target_: hyper_parallel.components.modules.attention.compressed_sparse_attention2.CompressedSparseAttention2
+        _target_: hyper_parallel.components.modules.CompressedSparseAttention2
         use_fused_ops: true
   - match: model
     params:
@@ -390,16 +139,12 @@ examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_1M online_128die.yaml
         tp: replicate
       image_newline:
         tp: replicate
-  - match: model.layers.*.mlp.forward
-    replace:
-      kind: method
-      implementation:
-        _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.deepseek_v41_megamoe_compute_fn
   - match: model.layers.*.mlp.experts
     replace:
       kind: module
       implementation:
-        _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.megamoe.DeepseekV41MegaMoeExperts
+        _target_: hyper_parallel.components.modules.GroupedExperts
+        megakernel: true
         dispatch_mode: push
   - match:
     - model.layers.*.attn_hc
@@ -407,12 +152,15 @@ examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_1M online_128die.yaml
     replace:
       kind: module
       implementation:
-        _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.mega_mhc.DeepseekV41HyperMegaMhc
+        _target_: hyper_parallel.components.modules.PipelinedMhc
+        shifted: true
+        megakernel: true
   - match: model.layers.*.mlp.gate
     replace:
       kind: module
       implementation:
-        _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.mega_gate.DeepseekV41MegaGate
+        _target_: hyper_parallel.components.modules.Gate
+        megakernel: true
 hyper_parallel/models/deepseek_v41/tools/nd_train_deepseek_v41_timing.yaml:
   accelerator:
     tp_size: 1
@@ -439,14 +187,11 @@ hyper_parallel/models/deepseek_v41/tools/nd_train_deepseek_v41_timing.yaml:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.CompressedSparseAttention2
-  - match: '*.mlp.forward'
-    when: ep
-    region_dispatch: false
+  - match: model.layers.*.mlp.experts
     replace:
-      kind: method
+      kind: module
       implementation:
-        _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.deepseek_v41_ep_compute_fn
-        use_grouped_gemm: false
+        _target_: hyper_parallel.components.modules.GroupedExperts
 .agent/skills/sapp-parallel-strategy/templates/deepseek_v41.yaml:
   accelerator:
     tp_size: 1
@@ -473,11 +218,60 @@ hyper_parallel/models/deepseek_v41/tools/nd_train_deepseek_v41_timing.yaml:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.CompressedSparseAttention2
-  - match: '*.mlp.forward'
-    when: ep
-    region_dispatch: false
+  - match: model.layers.*.mlp.experts
     replace:
-      kind: method
+      kind: module
       implementation:
-        _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.deepseek_v41_ep_compute_fn
-        use_grouped_gemm: false
+        _target_: hyper_parallel.components.modules.GroupedExperts
+hyper_parallel/compile/examples/dsv41_graph/train_deepseek_v41_graph_fsdp_tp_ep.yaml:
+  accelerator:
+    tp_size: 2
+    cp_size: 1
+    ep_size: 2
+    pp_size: 1
+    sequence_parallel: true
+    loss_parallel: false
+  plan_overrides:
+  - match:
+    - model.layers.*.attn_hc
+    - model.layers.*.ffn_hc
+    replace:
+      kind: module
+      implementation:
+        _target_: hyper_parallel.components.modules.PipelinedMhc
+  - match: model.layers.*.engram
+    replace:
+      kind: module
+      implementation:
+        _target_: hyper_parallel.components.modules.Engram
+  - match: model.layers.*.mlp.experts
+    replace:
+      kind: module
+      implementation:
+        _target_: hyper_parallel.components.modules.GroupedExperts
+hyper_parallel/compile/examples/dsv41_graph/train_demo_graph_muon.yaml:
+  accelerator:
+    tp_size: 2
+    cp_size: 1
+    ep_size: 2
+    pp_size: 1
+    sequence_parallel: true
+    loss_parallel: false
+  plan_overrides:
+  - match:
+    - model.layers.*.attn_hc
+    - model.layers.*.ffn_hc
+    replace:
+      kind: module
+      implementation:
+        _target_: hyper_parallel.components.modules.PipelinedMhc
+  - match: model.layers.*.engram
+    replace:
+      kind: module
+      implementation:
+        _target_: hyper_parallel.components.modules.Engram
+  - match: model.layers.*.mlp.experts
+    replace:
+      kind: module
+      implementation:
+        _target_: hyper_parallel.components.modules.GroupedExperts

@@ -8,8 +8,7 @@
 # checkout with hyper_parallel.models.deepseek_v41. Where that is missing, ask.py prices
 # deepseek_v41_description.yaml instead, the crop described by hand.
 # The factory keeps the released depth, so a request cannot change the number of layers.
-# context.moe_dispatch is 0: ND's default dispatch cost was fitted on Qwen3.5-MoE, whose compute grows 61%
-# from EP 1 to EP 16, where this crop's falls 3.3%, so the fitted cost does not carry over.
+# context.moe_dispatch retains the timing policy of this crop; recalibrate it when the expert backend changes.
 # The tokenizer and data paths matter only for a launch: set them on the cluster.
 model:
   _target_: hyper_parallel.models.deepseek_v41.adapter.validation.cropped_model.build_cropped_deepseek_v41
@@ -74,14 +73,11 @@ plan_overrides:
     kind: module
     implementation:
       _target_: hyper_parallel.components.modules.CompressedSparseAttention2
-- match: '*.mlp.forward'
-  when: ep
-  region_dispatch: false
+- match: model.layers.*.mlp.experts
   replace:
-    kind: method
+    kind: module
     implementation:
-      _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.deepseek_v41_ep_compute_fn
-      use_grouped_gemm: false
+      _target_: hyper_parallel.components.modules.GroupedExperts
 mixed_precision:
   enabled: false
 activation_checkpoint:

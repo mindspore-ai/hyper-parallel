@@ -28,3 +28,15 @@ def test_fused_mhc_native_parity(monkeypatch):
     activate_multicore_environment(monkeypatch)
     worker = str(Path(__file__).with_name("_test_deepseek_v41_mhc.py"))
     torchrun_case(worker, "test_fused_mhc_native_parity", num_proc=1)
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1",
+          card_mark="allcards", essential_mark="essential")
+def test_fused_mhc_cp_parity(monkeypatch):
+    """Feature: Native shifted mHC with context parallelism.
+    Description: Compare the public CP boundary against the full local reference.
+    Expectation: Outputs, layouts and gradients match across two ranks.
+    """
+    activate_multicore_environment(monkeypatch)
+    worker = str(Path(__file__).with_name("_test_deepseek_v41_mhc.py"))
+    torchrun_case(worker, "test_fused_mhc_cp_parity", num_proc=2)
