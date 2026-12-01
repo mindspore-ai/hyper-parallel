@@ -342,8 +342,8 @@ class GraphCompiler:
         if not mixed_precision.has_param_or_grad_casts:
             return mixed_precision
         replicate_degree = self.pass_config.dp_replicate_degree or mesh.dp_replicate_size
-        if max(replicate_degree, self._expert_replicate_degree, mesh.tp_size, mesh.cp_size) > 1:
-            raise ValueError("Graph FSDP mixed precision requires one DP/EDP replica and TP=CP=1")
+        if max(replicate_degree, self._expert_replicate_degree, mesh.cp_size) > 1:
+            raise ValueError("Graph FSDP mixed precision requires one DP/EDP replica and CP=1")
         if self.pass_config.pp_enabled or not config.requires_grad_sync or config.replicate_params:
             raise ValueError(
                 "Graph FSDP mixed precision does not support PP, deferred gradient sync or replicate_params"
