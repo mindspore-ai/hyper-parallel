@@ -513,8 +513,8 @@ class TestGraphCompilerForwardBackward(unittest.TestCase):
         for parameter, gradient in zip(model.parameters(), expected):
             torch.testing.assert_close(parameter.grad, gradient, rtol=0, atol=0)
 
-    def test_tp_precision_guard_checks_live_storage_dtype(self):
-        """An FP32 policy allows FP32 storage and still detects a BF16-to-FP32 cast."""
+    def test_tp_precision_uses_live_storage_dtype(self):
+        """TP supports FP32 computation with either FP32 or BF16 parameter storage."""
         dense = init_device_mesh("cpu", (1, 2), mesh_dim_names=("fsdp_shard", "tp"),
                                  rank_list=(0, 1), init_backend=False)
         context = MeshContext(fsdp_non_moe_mesh=dense, tp_size=2)
@@ -531,14 +531,14 @@ class TestGraphCompilerForwardBackward(unittest.TestCase):
                     mesh_context=context, trainer_config=SimpleNamespace(fsdp_config=config),
                     source_shard_info={name: ((Replicate(),), dense["tp"]) for name, _ in model.named_parameters()},
                 )
-                if storage == torch.bfloat16:
-                    with self.assertRaisesRegex(ValueError, "requires one DP/EDP replica and TP=CP=1"):
-                        compiler.forward_backward(x=x, y=y)
-                    continue
-                expected = torch.autograd.grad(_mse_train_fn(model, x=x, y=y), tuple(model.parameters()))
-                compiler.forward_backward(x=x, y=y)
+                reference = nn.Sequential(_make_model())
+                reference.load_state_dict(model.state_dict())
+                loss = _mse_train_fn(reference, x=x, y=y)
+                expected = torch.autograd.grad(loss, tuple(reference.parameters()))
+                actual, _ = compiler.forward_backward(x=x, y=y)
+                torch.testing.assert_close(actual, loss.detach(), rtol=0, atol=0)
                 for parameter, gradient in zip(model.parameters(), expected):
-                    torch.testing.assert_close(parameter.grad, gradient, rtol=0, atol=0)
+                    torch.testing.assert_close(parameter.grad, gradient.to(storage), rtol=0, atol=0)
 
     def test_gradients_match_parameter_layout(self):
         """Preserve eager's optimizer-facing layout for dense and transposed weights."""
