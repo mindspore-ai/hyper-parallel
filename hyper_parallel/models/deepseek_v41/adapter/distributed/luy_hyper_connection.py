@@ -19,6 +19,7 @@ from typing import Any
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41PipelinedHyperConnection
@@ -46,17 +47,31 @@ class LuyHyperConnection(DeepseekV41PipelinedHyperConnection):
             module_fqn: str,
             context: Mapping[str, Any],
             fuse_sinkhorn: bool = False,
+            fold_rms: bool = False,
     ) -> None:
-        """Adopt a V4.1 coefficient module and record its Sinkhorn setting."""
+        """Adopt a V4.1 coefficient module and validate its optional paths."""
         del context
         if not isinstance(module, DeepseekV41PipelinedHyperConnection):
             raise TypeError(f"{module_fqn}: expected the V4.1 reference mHC coefficient module")
         super().__init__(module)
+        if fold_rms and any(self.input_norm.parameters()):
+            raise ValueError("Folded RMS requires an unweighted input norm")
+        self.norm_eps = getattr(self.input_norm, "eps", getattr(self.input_norm, "variance_epsilon", None))
+        if fold_rms and self.norm_eps is None:
+            raise ValueError("Folded RMS requires the input normalization epsilon")
         self.fuse_sinkhorn = fuse_sinkhorn
+        self.fold_rms = fold_rms
 
     def make_transforms(self) -> list:
         """Reuse the source parameter names and layouts."""
         return []
+
+    def _project_coefficients(self, hidden_streams: torch.Tensor) -> torch.Tensor:
+        if not self.fold_rms:
+            return super()._project_coefficients(hidden_streams)
+        flattened = hidden_streams.flatten(start_dim=2).float()
+        scale = torch.rsqrt(flattened.square().mean(dim=-1, keepdim=True) + self.norm_eps)
+        return F.linear(flattened, self.fn.float()) * scale  # pylint: disable=not-callable
 
     def _normalize_residual(self, residual: torch.Tensor) -> torch.Tensor:
         local = _local(residual)

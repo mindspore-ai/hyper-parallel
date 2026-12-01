@@ -467,8 +467,7 @@ class DeepseekV41PipelinedHyperConnection(nn.Module):
         Args:
             hidden_streams: Hyper-connection streams entering the mixer.
         """
-        flattened = self.input_norm(hidden_streams.flatten(start_dim=2).float())
-        mix = functional.linear(flattened, self.fn.float())  # pylint: disable=not-callable
+        mix = self._project_coefficients(hidden_streams)
         num_stream = self.hc_mult
         pre, post, residual = mix.split(
             [num_stream, num_stream, num_stream * num_stream],
@@ -483,6 +482,10 @@ class DeepseekV41PipelinedHyperConnection(nn.Module):
         residual = residual.view(*residual.shape[:-1], num_stream, num_stream)
         residual = residual * residual_scale + residual_bias.view(num_stream, num_stream)
         return pre, post, self._normalize_residual(residual)
+
+    def _project_coefficients(self, hidden_streams: torch.Tensor) -> torch.Tensor:
+        flattened = self.input_norm(hidden_streams.flatten(start_dim=2).float())
+        return functional.linear(flattened, self.fn.float())  # pylint: disable=not-callable
 
     def _normalize_residual(self, residual: torch.Tensor) -> torch.Tensor:
         return sinkhorn_knopps(residual, self.hc_sinkhorn_iters, self.hc_eps)
