@@ -21,6 +21,7 @@ import torch
 from torch import nn
 
 from hyper_parallel.compile import GraphCompiler, PassConfig
+from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.distributed.expert_parallel.experts import bind_local_expert_forward
 from hyper_parallel.distributed.mesh import MeshContext
 
@@ -148,6 +149,33 @@ class TestRaggedExperts(unittest.TestCase):
         )
         self.assertEqual({spec.group_name for spec in plan.params.values()}, {"fsdp_expert"})
         self.assertEqual({spec.degree for spec in plan.params.values()}, {2})
+
+    def test_source_layout_discovers_experts_without_local_compute_marker(self):
+        """Use the EP source mesh for fused experts and preserve tied aliases."""
+        model = _LocalExperts()
+        del model.experts.local_expert_count
+        model.alias = model.experts
+        model.dense = nn.Linear(4, 4, bias=False)
+        expert_mesh = MagicMock(mesh_dim_names=("ep",))
+        dense_mesh = MagicMock(mesh_dim_names=("tp",))
+        compiler = GraphCompiler(
+            model,
+            _loss,
+            device=torch.device("cpu"),
+            source_shard_info={
+                "alias.gate_up_proj": ((Shard(0),), expert_mesh),
+                "experts.down_proj": ((Shard(0),), expert_mesh),
+                "dense.weight": ((Replicate(),), dense_mesh),
+            },
+            mesh_context=MeshContext(ep_size=2),
+        )
+
+        compiler.ensure_expert_param_names()
+
+        self.assertEqual(
+            compiler._expert_param_names,  # pylint: disable=protected-access
+            {"experts.gate_up_proj", "experts.down_proj", "alias.gate_up_proj", "alias.down_proj"},
+        )
 
     def test_compile_rejects_missing_expert_mesh_and_unbound_model(self):
         """Fail before tracing when the expert DP contract cannot be satisfied."""

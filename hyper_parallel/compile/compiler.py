@@ -46,6 +46,7 @@ from hyper_parallel.core.dtensor.device_mesh import DeviceMesh, init_device_mesh
 from hyper_parallel.core.dtensor.layout import Layout
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard, StridedShard
 from hyper_parallel.distributed._builder.fsdp_adapter import FSDP2Manager
+from hyper_parallel.distributed._builder.source_shard import is_expert_source_mesh
 from hyper_parallel.distributed.mesh import MeshContext
 from hyper_parallel.models.build_options import FSDP2Config, get_device_type
 from hyper_parallel.models.external_state import get_model_external_state
@@ -292,18 +293,20 @@ class GraphCompiler:
         self._expert_param_names = self._discover_expert_param_names()
 
     def _discover_expert_param_names(self) -> set[str]:
-        """Return FQNs of parameters owned by modules exposing local experts."""
+        """Identify EP parameters from source layouts and legacy local expert bindings."""
+        named_parameters = dict(self.model.named_parameters(remove_duplicate=False))
         parameters = {
+            id(named_parameters[name])
+            for name, (_, mesh) in (self.source_shard_info or {}).items()
+            if name in named_parameters and is_expert_source_mesh(mesh)
+        }
+        parameters.update(
             id(parameter)
             for module in self.model.modules()
             if hasattr(module, "local_expert_count")
             for parameter in module.parameters(recurse=False)
-        }
-        return {
-            name
-            for name, parameter in self.model.named_parameters(remove_duplicate=False)
-            if id(parameter) in parameters
-        }
+        )
+        return {name for name, parameter in named_parameters.items() if id(parameter) in parameters}
 
     def _validate_compile_mode(self) -> None:
         """Reject unsupported ownership and dynamic pipeline combinations."""

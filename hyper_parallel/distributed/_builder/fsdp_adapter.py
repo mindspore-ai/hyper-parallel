@@ -45,6 +45,7 @@ from hyper_parallel.distributed._builder.source_shard import (
     _build_managed_source_shard_info,
     _build_source_shard_info_by_param,
     _source_infos_for_fully_shard,
+    is_expert_source_mesh,
 )
 from hyper_parallel.models.build_options import FSDP2Config
 from hyper_parallel.models.registry import get_model_adapter
@@ -63,11 +64,6 @@ class _WrapModuleInfo:
 
     fqn: str
     module: ModuleClass
-
-
-def _is_expert_source_mesh(mesh: DeviceMesh | None) -> bool:
-    """Whether a source mesh carries the expert (EP) axis."""
-    return mesh is not None and "ep" in (getattr(mesh, "mesh_dim_names", None) or ())
 
 
 def _get_checkpoint_wrapped_module(module: ModuleClass) -> ModuleClass | None:
@@ -372,7 +368,7 @@ class FSDP2Manager:
         expert_parameters = {
             parameter
             for parameter, source_shard_info in metadata_by_parameter.items()
-            if _is_expert_source_mesh(source_shard_info.mesh)
+            if is_expert_source_mesh(source_shard_info.mesh)
         }
         expert_module_fqns = {
             parameter_fqn.split(".experts.", 1)[0] + ".experts"
@@ -601,7 +597,7 @@ class FSDP2Manager:
         if metadata_by_parameter is None or self.mesh_context.fsdp_moe_mesh is None:
             return False
         return any(
-            _is_expert_source_mesh(source_shard_info.mesh)
+            is_expert_source_mesh(source_shard_info.mesh)
             for source_shard_info in metadata_by_parameter.values()
         )
 
