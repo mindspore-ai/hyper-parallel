@@ -539,3 +539,125 @@ def fused_allgather_dtensor_params(
         current_tensors = new_tensors  # type: ignore[assignment]
 
     return current_tensors
+
+
+class AsyncFusedAllGather:
+    """Handle for an in-flight fused all-gather of NS inputs.
+
+    ``wait()`` blocks until the collective finishes and returns the gathered
+    tensors; it is idempotent — repeated calls return the same result.
+    """
+
+    __slots__ = ("work", "gathered_buffer", "pack_buffer", "_finish", "_done", "_result")
+
+    def __init__(self, work, gathered_buffer, pack_buffer, finish):
+        self.work = work
+        self.gathered_buffer = gathered_buffer
+        self.pack_buffer = pack_buffer
+        self._finish = finish
+        self._done = False
+        self._result = None
+
+    def wait(self):
+        """Wait for the collective and return the unpacked tensors.
+
+        The first call blocks on the async work and unpacks the results;
+        subsequent calls return the cached result without re-waiting.
+        """
+        if not self._done:
+            if self.work is not None:
+                self.work.wait()
+            self._result = self._finish()
+            self._done = True
+        return self._result
+
+
+def fused_allgather_dtensor_params_async(
+        local_tensors: List[torch.Tensor],
+        shard_pgs: Sequence[dist.ProcessGroup],
+        layout_spec: ParamLayoutSpec,
+        param_shard_metadata: Optional[List[Optional[ParamShardMeta]]] = None,
+        keep_indices: Optional[set] = None,
+) -> AsyncFusedAllGather:
+    """Async variant of fused_allgather_dtensor_params (single active axis).
+
+    Fires ``all_gather_into_tensor(async_op=True)`` and returns a handle;
+    ``handle.wait()`` returns the same list as the sync version. Multi-axis
+    or degenerate cases compute synchronously and return an already-finished
+    handle. Buffers are freshly allocated (never cache-shared) so an
+    in-flight gather is never clobbered.
+
+    Args:
+        local_tensors: Local shard tensors to gather, one per parameter.
+        shard_pgs: Process group of each shard mesh axis.
+        layout_spec: Shard layout of the parameters.
+        param_shard_metadata: Optional per-parameter shard metadata.
+        keep_indices: Optional indices whose results are actually needed.
+
+    Returns:
+        An :class:`AsyncFusedAllGather` handle whose ``wait()`` returns the
+        gathered tensors (same layout as the sync variant's return value).
+    """
+    if not shard_pgs or not local_tensors:
+        res = _early_return_tensors(local_tensors, keep_indices)
+        return AsyncFusedAllGather(None, None, None, lambda: res)
+
+    active = []
+    for axis_idx, ((_, tensor_dim), shard_pg) in enumerate(
+            zip(layout_spec.shard_axes, shard_pgs)):
+        if shard_pg is None:
+            continue
+        ss = dist.get_world_size(shard_pg)
+        if ss <= 1:
+            continue
+        active.append((axis_idx, tensor_dim, shard_pg, ss))
+
+    if not active:
+        res = _early_return_tensors(local_tensors, keep_indices)
+        return AsyncFusedAllGather(None, None, None, lambda: res)
+
+    if len(active) > 1:
+        res = fused_allgather_dtensor_params(
+            local_tensors, shard_pgs, layout_spec,
+            param_shard_metadata=param_shard_metadata,
+            buffer_cache=None, keep_indices=keep_indices)
+        return AsyncFusedAllGather(None, None, None, lambda: res)
+
+    axis_idx, tensor_dim, shard_pg, shard_size = active[0]
+    n_params = len(local_tensors)
+    device = local_tensors[0].device
+    dtype = local_tensors[0].dtype
+    alignment_elements = max(1, 512 // local_tensors[0].element_size())
+
+    stage_metas = None
+    if param_shard_metadata is not None:
+        stage_metas = []
+        for meta in param_shard_metadata:
+            if meta is None or axis_idx >= len(meta.stage_metas):
+                stage_metas.append(None)
+            else:
+                stage_metas.append(meta.stage_metas[axis_idx])
+
+    gather_inputs, param_meta, total_padded_numel = _prepare_gather_inputs(
+        list(local_tensors), tensor_dim, alignment_elements, shard_size,
+        stage_metas,
+    )
+
+    pack_buffer = torch.empty(total_padded_numel, dtype=dtype, device=device)
+    pack_buffer.zero_()
+    for gi, meta in zip(gather_inputs, param_meta):
+        pack_buffer[meta.offset:meta.offset + meta.actual_numel].copy_(gi.view(-1))
+
+    gathered_numel = total_padded_numel * shard_size
+    gathered_buffer = torch.empty(gathered_numel, dtype=dtype, device=device)
+    work = dist.all_gather_into_tensor(
+        gathered_buffer, pack_buffer, group=shard_pg, async_op=True)
+    gathered_view = gathered_buffer.view(shard_size, total_padded_numel)
+
+    def _finish():
+        return _unpack_gathered_results(
+            gathered_view, gather_inputs, param_meta,
+            list(local_tensors), tensor_dim, shard_size,
+            n_params, True, keep_indices)
+
+    return AsyncFusedAllGather(work, gathered_buffer, pack_buffer, _finish)
