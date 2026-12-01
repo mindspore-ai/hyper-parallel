@@ -22,6 +22,8 @@ from hyper_parallel.core.dtensor.layout import Layout
 from .parallel_ops import DistributedOp
 
 
+# Preserve Torch keyword names for calls forwarded by __torch_function__.
+# pylint: disable-next=redefined-builtin
 def _normalize_histc_args(input, bins=100, min=0, max=0):
     return (input, bins, min, max), {}
 

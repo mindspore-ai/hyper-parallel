@@ -19,6 +19,8 @@ from typing import Optional, Tuple
 from .parallel_ops import DistributedOp
 
 
+# Preserve Torch keyword names for calls forwarded by __torch_function__.
+# pylint: disable-next=redefined-builtin
 def _normalize_npu_rotary_mul_args(input, r1, r2, rotary_mode=None):
     """Normalize npu_rotary_mul args to canonical positional form.
 

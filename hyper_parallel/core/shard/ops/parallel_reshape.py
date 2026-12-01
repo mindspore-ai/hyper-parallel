@@ -24,6 +24,8 @@ from hyper_parallel.core.dtensor.layout import Layout
 from .parallel_ops import DistributedOp
 
 
+# Preserve Torch keyword names for calls forwarded by __torch_function__.
+# pylint: disable-next=redefined-builtin
 def _normalize_reshape_args(input, *shape, **kwargs):
     """Normalize reshape/view arguments into positional args and empty kwargs."""
     unexpected_kwargs = set(kwargs) - {'shape', 'size'}

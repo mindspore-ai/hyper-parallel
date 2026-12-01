@@ -22,10 +22,14 @@ from hyper_parallel.core.dtensor.layout import Layout
 from .parallel_ops import DistributedOp
 
 
+# Preserve Torch keyword names for calls forwarded by __torch_function__.
+# pylint: disable-next=redefined-builtin
 def _normalize_transpose_args(input, dim0, dim1):
     return (input, dim0, dim1), {}
 
 
+# Preserve Torch keyword names for calls forwarded by __torch_function__.
+# pylint: disable-next=redefined-builtin
 def _normalize_permute_args(input, *args, dims=None):
     """Accept both torch.permute(input, dims) and Tensor.permute(*dims)."""
     if dims is not None:

@@ -22,6 +22,8 @@ from hyper_parallel.core.dtensor.layout import Layout
 from .parallel_ops import DistributedOp
 
 
+# Preserve Torch keyword names for calls forwarded by __torch_function__.
+# pylint: disable-next=redefined-builtin
 def _normalize_rmsnorm_args(input, gamma, epsilon=1e-6):
     """Normalize RmsNorm args to positional form.
 
@@ -30,6 +32,8 @@ def _normalize_rmsnorm_args(input, gamma, epsilon=1e-6):
     return (input, gamma, epsilon), {}
 
 
+# Preserve Torch keyword names for calls forwarded by __torch_function__.
+# pylint: disable-next=redefined-builtin
 def _normalize_layernorm_args(input, normalized_shape, weight=None, bias=None, eps=1e-5, cudnn_enable=None):
     """Normalize layer_norm args to positional form.
 

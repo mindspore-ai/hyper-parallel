@@ -22,6 +22,8 @@ from typing import Tuple
 from .parallel_ops import DistributedOp
 
 
+# Preserve Torch keyword names for calls forwarded by __torch_function__.
+# pylint: disable-next=redefined-builtin
 def _normalize_argsort_args(input, dim=-1, descending=False, stable=False):
     """Normalize torch.argsort arguments to (args, kwargs).
 

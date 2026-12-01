@@ -26,6 +26,8 @@ from .parallel_ops import DistributedOp
 StrOrTuple = Union[str, Tuple["StrOrTuple", ...], List["StrOrTuple"]]
 
 
+# Preserve Torch keyword names for calls forwarded by __torch_function__.
+# pylint: disable-next=redefined-builtin
 def _normalize_reduce_args(input, dim=None, keepdim=False, dtype=None):
     """Normalize reduce-family arguments to consistent positional form.
 

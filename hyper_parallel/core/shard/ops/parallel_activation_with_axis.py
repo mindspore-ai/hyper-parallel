@@ -22,6 +22,8 @@ from typing import Tuple
 from .parallel_ops import DistributedOp
 
 
+# Preserve Torch keyword names for calls forwarded by __torch_function__.
+# pylint: disable-next=redefined-builtin
 def _normalize_activation_with_axis_args(input, dim=-1, dtype=None, *, _stacklevel=None):
     """Preserve dtype and the stack level forwarded by functional.softmax."""
     kwargs = {}

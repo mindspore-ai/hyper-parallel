@@ -239,7 +239,7 @@ class ExpandDistributedOp(DistributedOp):
         if local_sizes == tuple(sizes):
             return None
 
-        def _expand_impl(input_tensor, *unused_sizes, **kwargs):
+        def _expand_impl(input_tensor, *_sizes, **kwargs):
             return func(input_tensor, *local_sizes, **kwargs)
 
         return _expand_impl

@@ -23,10 +23,14 @@ from hyper_parallel.core.utils.communication import get_group_local_rank
 from .parallel_ops import DistributedOp
 
 
+# Preserve Torch keyword names for calls forwarded by __torch_function__.
+# pylint: disable-next=redefined-builtin
 def _normalize_index_select_args(input, dim, index):
     return (input, dim, index), {}
 
 
+# Preserve Torch keyword names for calls forwarded by __torch_function__.
+# pylint: disable-next=redefined-builtin
 def _normalize_gatherd_args(input, dim, index, **kwargs):
     """Normalize torch.gather / GatherD args, forwarding keyword-only params."""
     return (input, dim, index), kwargs

@@ -35,6 +35,8 @@ def _normalize_split_tensor_args(x, split_size, dim):
     return (x, split_size, dim), {}
 
 
+# Preserve Torch keyword names for calls forwarded by __torch_function__.
+# pylint: disable-next=redefined-builtin
 def _normalize_tensor_split_args(input, indices_or_sections=None, dim=0, *,
                                  sections=None, indices=None, tensor_indices_or_sections=None):
     """Accept the keyword names of torch.tensor_split's three overloads."""

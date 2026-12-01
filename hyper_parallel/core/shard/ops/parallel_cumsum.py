@@ -22,6 +22,8 @@ from typing import Tuple
 from .parallel_ops import DistributedOp
 
 
+# Preserve Torch keyword names for calls forwarded by __torch_function__.
+# pylint: disable-next=redefined-builtin
 def _normalize_cumsum_args(input, dim, dtype=None):
     return (input, dim), {'dtype': dtype}
 

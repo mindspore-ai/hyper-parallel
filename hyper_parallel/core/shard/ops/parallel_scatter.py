@@ -21,6 +21,8 @@ from typing import Tuple
 from .parallel_ops import DistributedOp
 
 
+# Preserve Torch keyword names for calls forwarded by __torch_function__.
+# pylint: disable-next=redefined-builtin
 def _normalize_scatter_args(input, dim, index, src=None, *, value=None, reduce=None):
     """Canonicalize tensor-src and scalar-value scatter overloads."""
     if value is not None:
