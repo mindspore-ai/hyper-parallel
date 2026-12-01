@@ -26,11 +26,12 @@ from hyper_parallel.models._transformers.auto_model import HyperAutoModelForCaus
 LORA_CONFIG = {"target_modules": ["q_proj", "k_proj", "v_proj", "o_proj"], "r": 4, "lora_alpha": 4}
 
 
-def build_pair(device: str = "cpu") -> tuple:
+def build_pair(device: str = "cpu", activation_checkpoint=None) -> tuple:
     """Construct Hyper and upstream PEFT models with identical starting tensors.
 
     Args:
         device: Explicit CPU or accelerator device for the test.
+        activation_checkpoint: Optional native Hyper recomputation configuration.
 
     Returns:
         Hyper candidate and upstream PEFT reference.
@@ -49,7 +50,8 @@ def build_pair(device: str = "cpu") -> tuple:
                return_value=torch.device(device)):
         candidate = HyperAutoModelForCausalLM.from_config(
             config, peft_config=LORA_CONFIG, attn_implementation="eager",
-            torch_dtype=torch.float32, model_init_dtype="float32")
+            torch_dtype=torch.float32, model_init_dtype="float32",
+            activation_checkpoint=activation_checkpoint)
     reference = get_peft_model(Qwen3MoeForCausalLM(deepcopy(candidate.config)),
                                LoraConfig(**LORA_CONFIG)).to(device)
     reference.base_model.model.load_state_dict(candidate.state_dict(), strict=True)

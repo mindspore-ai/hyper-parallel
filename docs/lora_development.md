@@ -73,3 +73,13 @@ check. Commands: `python -m pytest tests/ut/components/peft/test_state_dict.py
  tests/ut/components/peft/test_qwen3_moe.py tests/ut/components/peft/test_validation_launcher.py
  tests/ut/auto_models/models/qwen3_moe/test_materialization.py -q`.
 The collection check and accelerator worker will be committed together after the NPU acceptance gate.
+
+## Step 6: frozen-input recomputation
+
+Pass the existing normalized `ActivationCheckpointConfig(mode="full")` through the real model facade.
+Compare ten CPU updates with the non-recomputed upstream PEFT reference, including losses, norms, every
+parameter and a nonzero B update. This covers the gradient path with frozen embeddings/base layers.
+No activation-checkpoint implementation or interface is modified.
+
+Validation: both the ordinary and full-recomputation Qwen3-MoE UT passed. This does not qualify selective
+swap, graph compilation or every distributed recomputation topology.

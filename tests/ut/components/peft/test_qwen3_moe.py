@@ -19,6 +19,7 @@ from importlib.util import find_spec
 
 import torch
 
+from hyper_parallel.trainer.config.parallelism import ActivationCheckpointConfig
 from tests.common.lora_validation import build_pair, token_batch
 
 
@@ -28,7 +29,15 @@ class TestQwen3MoeLora(unittest.TestCase):
 
     def test_ten_step_loss_gradients_and_updates_align(self):
         """The real Hyper constructor preserves upstream PEFT training semantics."""
-        candidate, reference = build_pair()
+        self._assert_training_alignment()
+
+    def test_frozen_base_with_full_recomputation_aligns(self):
+        """Non-reentrant Hyper recomputation retains gradients through frozen inputs."""
+        self._assert_training_alignment(ActivationCheckpointConfig(mode="full"))
+
+    def _assert_training_alignment(self, activation_checkpoint=None):
+        """Compare ten optimizer updates, including actual changes to adapter B."""
+        candidate, reference = build_pair(activation_checkpoint=activation_checkpoint)
         optimizers = [torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],
                                        lr=1e-3, betas=(0.9, 0.95)) for model in (candidate, reference)]
         initial_b = candidate.model.layers[0].self_attn.q_proj.lora_B.default.weight.detach().clone()
