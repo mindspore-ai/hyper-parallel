@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Shared state exchange for the Ascend C KDA and GDN drivers.
+"""Shared state exchange for staged KDA and GDN backends.
 
 Local preparation and backward math stay in the algorithm-specific drivers.
 This module owns document-bounded state traffic and invocation-local buffer
@@ -132,20 +132,25 @@ class NativeStateExchange:
         self.block, self.local = divmod(self.rank, self.width)
         self.owner = self.block * self.width + self.width - 1
         self.is_rd = getattr(executor, "protocol", None) == "recursive_doubling"
-        if (isinstance(p2p_head_chunks, bool) or not isinstance(p2p_head_chunks, int)
-                or not 1 <= p2p_head_chunks <= heads):
-            raise ValueError("p2p_head_chunks must be a positive integer no larger than local heads.")
-        if p2p_head_chunks > 1 and (self.width != 1 or self.is_rd):
-            raise ValueError("p2p_head_chunks applies only to ordinary state P2P.")
-        self.head_ranges = tuple((index * heads // p2p_head_chunks, (index + 1) * heads // p2p_head_chunks)
-                                 for index in range(p2p_head_chunks))
+        self.head_ranges = self._packet_ranges(p2p_head_chunks)
         self.sparse = None
         if getattr(executor, "protocol", None) == "alltoallv" and info is not None:
             self.sparse = executor.bind_sequence(info, state_shape=(batch_size, heads, 128, 128))
-        if reuse_cp_state_on_recompute and (self.is_rd or self.sparse is not None or self.width not in (1, self.size)):
-            raise NotImplementedError("Checkpoint entry caching currently supports native P2P and AllGather.")
+        if (reuse_cp_state_on_recompute and algorithm != "gdn_fla"
+                and (self.is_rd or self.sparse is not None or self.width not in (1, self.size))):
+            raise NotImplementedError("This backend supports checkpoint entry caching only for P2P and AllGather.")
         self.plans = (tuple(executor.directional_plan(info, local_length, reverse=reverse) for reverse in (False, True))
                       if self.is_rd else ())
+
+    def _packet_ranges(self, p2p_head_chunks: int) -> tuple:
+        """Validate ordinary-P2P packet scheduling without changing sample ownership."""
+        if (isinstance(p2p_head_chunks, bool) or not isinstance(p2p_head_chunks, int)
+                or not 1 <= p2p_head_chunks <= self.heads):
+            raise ValueError("p2p_head_chunks must be a positive integer no larger than local heads.")
+        if p2p_head_chunks > 1 and (self.width != 1 or self.is_rd):
+            raise ValueError("p2p_head_chunks applies only to ordinary state P2P.")
+        return tuple((index * self.heads // p2p_head_chunks, (index + 1) * self.heads // p2p_head_chunks)
+                     for index in range(p2p_head_chunks))
 
     def peer(self, forward: bool, receiving: bool) -> int | None:
         """Return a chronological peer, pruning disconnected ordinary P2P edges.
@@ -222,6 +227,7 @@ class NativeStateExchange:
         sequence = None if self.info is None else (
             self.info.global_offsets, self.info.start, self.info.end)
         signature = (self.cache_key, self.algorithm, self.group, self.ranks, self.rank,
+                     getattr(self.executor, "protocol", None),
                      self.batch_size, self.heads, self.local_length, self.width, self.head_ranges,
                      sequence, reference.device, reference.dtype)
         cache = state.get_resource(_ENTRY_CACHE_KEY, _CPEntryCache)
@@ -295,7 +301,10 @@ class NativeStateExchange:
 
     @staticmethod
     def _merge(ops, incoming, maps, count, rank, forward):
-        """Tile independent heads to respect the native merge's 256-head ABI limit."""
+        """Dispatch FLA merge or tile heads for the native merge's 256-head ABI limit."""
+        if hasattr(ops, "merge_state"):
+            ops.merge_state(incoming, maps.contiguous(), count, rank, forward=forward)
+            return
         for begin in range(0, incoming.shape[0], _NATIVE_MERGE_MAX_HEADS):
             end = begin + _NATIVE_MERGE_MAX_HEADS
             ops.merge_fwd_bwd_kernel(incoming[begin:end], maps[:, begin:end].contiguous(),

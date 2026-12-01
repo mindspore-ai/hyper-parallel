@@ -64,7 +64,7 @@ def _implementation(backend: str) -> GdnFn:
 
 def _load_triton() -> GdnFn:
     if not is_triton_gdn_available():
-        raise ImplementationUnavailable("requires triton-ascend >= 3.2.1")
+        raise ImplementationUnavailable("requires FLA v0.6.0 and triton-ascend >= 3.6.0")
     return _implementation("triton")
 
 

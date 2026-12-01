@@ -18,12 +18,14 @@ import math
 from typing import Any, Optional
 
 import torch
-import torch.distributed as dist
 from torch.nn import functional as F
 from torch.autograd.function import once_differentiable
 
 from hyper_parallel.components.functional.gated_delta_net import (
-    chunk_gated_delta_rule, is_triton_gdn_available, apply_gdn_state_summary, apply_gdn_state_gradient_summary,
+    chunk_gated_delta_rule, is_triton_gdn_available,
+)
+from hyper_parallel.components.functional.gated_delta_net_triton import (
+    get_fla_gdn_ops, prepare_gdn_fla, finish_gdn_fla_backward,
 )
 from hyper_parallel.components.functional.gated_delta_net_ascendc import (
     GDNNativePrepared, load_gdn_native_state_ops, prepare_gdn_native, finish_gdn_native_forward,
@@ -42,10 +44,12 @@ from hyper_parallel.components.modules.attention.linear_attention_utils.sequence
     PackedSequenceInfo, local_chunk_metadata,
 )
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
+# Reuse existing transport plans only; GDN supplies its own release S/M and G/N.
+from hyper_parallel.components.modules.attention.kimi_delta_attention.cp_kimi_delta_attention import build_kda_state_cp
 from hyper_parallel.distributed.context_parallel.collectives import exchange_sequence_heads
 from hyper_parallel.distributed.module_binding import ParallelModuleSpec
 from hyper_parallel.components.modules.attention.linear_attention_utils.cp_state_exchange import (
-    NativeStateAllGather, NativeStateExchange, native_state_intervals,
+    NativeStateExchange, native_state_intervals,
 )
 from .gated_delta_net import GatedDeltaNetModule
 
@@ -61,15 +65,16 @@ class CPGatedDeltaNetModule(GatedDeltaNetModule):
                  module_fqn: str = "", context: Any = None, backend: str = "eager",
                  conv_backend: str | None = None, chunk_size: int = 64,
                  input_layout: str = "BSH", ulysses_degree: int | None = 1,
-                 state_cp_method: str = "p2p",
+                 state_cp_method: str = "p2p", allgather_group_size: int = 1,
                  p2p_head_chunks: int = 1, reuse_cp_state_on_recompute: bool = False) -> None:
         """Retain the explicitly requested algorithm and deferred CP resources."""
         del module_fqn, context
         self.ulysses_degree = ulysses_degree
         self.state_cp_method = state_cp_method
+        self.allgather_group_size = allgather_group_size
         self.p2p_head_chunks = p2p_head_chunks
-        if reuse_cp_state_on_recompute and backend != "ascendc":
-            raise NotImplementedError("Checkpoint entry caching currently requires the Ascend C state backend.")
+        if reuse_cp_state_on_recompute and backend not in ("triton", "ascendc"):
+            raise NotImplementedError("Checkpoint entry caching requires the Triton or Ascend C state backend.")
         self.reuse_cp_state_on_recompute, self._cp_entry_key = reuse_cp_state_on_recompute, object()
         self.state_cp = None
         if conv_backend is None and ulysses_degree == 1:
@@ -121,20 +126,13 @@ class CPGatedDeltaNetModule(GatedDeltaNetModule):
         """Create head-shard state groups once, retaining the parent root mapping."""
         self.state_mesh = self.cp_context.mesh
         if 1 < degree < self.cp_size:
-            if self.backend != "ascendc":
-                raise NotImplementedError("GDN hybrid Ulysses/state CP currently requires Ascend C")
             hybrid = split_linear_attention_mesh(self.state_mesh, degree, ("gdn_state", "gdn_ulysses"))
             self.state_mesh, self.ulysses_mesh = hybrid["gdn_state"], hybrid["gdn_ulysses"]
             self.ulysses_rank = self.ulysses_mesh.get_local_rank()
         if not self.convolve_after_exchange and self.cp_size > 1:
             if self.backend not in ("triton", "ascendc"):
                 raise NotImplementedError("GDN state CP requires Triton or Ascend C")
-            if self.state_cp_method == "allgather":
-                ranks = tuple(self.state_mesh.rank_list)
-                if ranks != tuple(dist.get_process_group_ranks(self.state_mesh.get_group())):
-                    raise ValueError("GDN AllGather requires the mesh order to match the communication group's order")
-                self.state_cp = NativeStateAllGather(
-                    self.state_mesh.get_group(), self.state_mesh.get_local_rank(), self.state_size)
+            self.state_cp = build_kda_state_cp(self.state_mesh, self.state_cp_method, self.allgather_group_size)
 
     def _exchange_raw_inputs(self, operands: tuple) -> tuple:
         """Exchange packed Q/K/V and gates before pure-Ulysses convolution."""
@@ -206,7 +204,10 @@ class CPGatedDeltaNetModule(GatedDeltaNetModule):
             if not is_triton_gdn_available(*inputs):
                 raise RuntimeError("GDN P2P Triton requires the fixed NPU BF16 K=V=128 contract")
             return triton_state_gdn(*inputs, self.state_mesh, self.state_mesh.get_local_rank(), self.state_size,
-                                   sequence_info=info)
+                                   sequence_info=info, state_cp=self.state_cp,
+                                   p2p_head_chunks=self.p2p_head_chunks,
+                                   reuse_cp_state_on_recompute=self.reuse_cp_state_on_recompute,
+                                   cache_key=self._cp_entry_key)
         if self.backend == "ascendc" and self.state_size > 1:
             return ascendc_state_gdn(
                 *inputs, cp_mesh=self.state_mesh, state_cp=self.state_cp, sequence_info=info,
@@ -215,354 +216,121 @@ class CPGatedDeltaNetModule(GatedDeltaNetModule):
         return self.run_local_core(inputs, info)
 
 
-def _global_peer_rank(cp_mesh: DeviceMesh, local_rank: int) -> int:
-    """Map a CP-local rank index to its global distributed rank."""
-    return int(cp_mesh.rank_list[local_rank])
+class _FLAGDNState(torch.autograd.Function):
+    """Run FLA local stages while Hyper owns state exchange and checkpoint replay.
 
-
-def _l2norm_torch(x: torch.Tensor, dim: int = -1, eps: float = 1e-6) -> torch.Tensor:
-    """Match the pure torch GDN reference l2norm helper."""
-    return (x * torch.rsqrt((x * x).sum(dim=dim, keepdim=True) + eps)).to(x.dtype)
-
-
-def _prepare_gdn_forward_send(key_norm, w, u, g_cumsum, send_next, sequence_info,
-                              recv_buffer, recv_handle, cp_group, next_rank):
-    """Forward the tail summary before consuming the prepared local chunks."""
-    # These helpers load optional Triton kernels only when the fused path runs.
-    from hyper_parallel.components.functional.gated_delta_net_triton import (  # pylint: disable=import-outside-toplevel
-        chunk_gated_delta_rule_state_summary_fwd,
-    )
-    initial_state = None
-    state_ext = None
-    transition = None
-    if send_next:
-        tail = slice(None) if sequence_info is None else sequence_info.tail
-        state_ext, transition = chunk_gated_delta_rule_state_summary_fwd(
-            key_norm[:, tail], w[:, tail], u[:, tail], g_cumsum[:, tail],
-            output_transition=sequence_info is None or sequence_info.transfer_active,
-        )
-
-    if recv_handle is not None and (sequence_info is None or sequence_info.transfer_active):
-        recv_handle.wait()
-        initial_state = recv_buffer
-        recv_handle = None
-
-    send_buffer = None
-    send_handle = None
-    if send_next:
-        send_buffer = apply_gdn_state_summary(
-            state_ext,
-            transition,
-            initial_state if transition is not None else None,
-        ).contiguous()
-        send_handle = dist.isend(send_buffer, dst=next_rank, group=cp_group)
-
-    if recv_handle is not None:
-        recv_handle.wait()
-        initial_state = recv_buffer
-    return initial_state, transition, send_buffer, send_handle
-
-
-def _finish_gdn_local_backward(ctx, query, key, value, g_cumsum, beta, matrix_a,
-                               w, h, v_new, dv, dh, grad_output, cu_seqlens):
-    """Finish local gradients after the outgoing state gradient is in flight."""
-    # These helpers load optional Triton kernels only when the fused path runs.
-    from hyper_parallel.components.functional.gated_delta_net_triton import (  # pylint: disable=import-outside-toplevel
-        chunk_gated_delta_rule_bwd_finish_saved,
-    )
-    empty = query.new_empty(0)
-    dq, dk, dv, dg, dbeta = chunk_gated_delta_rule_bwd_finish_saved(
-        query,
-        key,
-        query,
-        key,
-        value,
-        g_cumsum,
-        beta,
-        matrix_a,
-        w,
-        h,
-        v_new,
-        dv,
-        grad_output,
-        dh,
-        empty,
-        empty,
-        ctx.scale,
-        use_qk_l2norm_in_kernel=False,
-        cu_seqlens=cu_seqlens,
-    )
-    return dq, dk, dv, dg, dbeta
-
-
-class _GDNStateP2PTritonFunction(torch.autograd.Function):
-    """Pipeline fused affine GDN states over sequence-sharded CP ranks."""
+    Dense batches become independent token windows, never extra heads. The
+    released backward-summary kernel handles one window per invocation.
+    """
 
     @staticmethod
-    def forward(  # pylint: disable=arguments-differ,too-many-locals
-        ctx: Any,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        g: torch.Tensor,
-        beta: torch.Tensor,
-        cp_rank: int,
-        cp_size: int,
-        cp_group: dist.ProcessGroup,
-        prev_rank: int,
-        next_rank: int,
-        sequence_info: Optional[PackedSequenceInfo],
-    ) -> torch.Tensor:
-        """Run fused local GDN and forward its affine state across CP ranks.
-
-        Args:
-            ctx: Autograd context owning tensors and communication metadata for this invocation.
-            query: Query tensor in batch, token, head, key-dimension order.
-            key: Key tensor with the same token and key-head axes as query.
-            value: Value tensor in batch, token, head, value-dimension order.
-            g: Log decay values for the recurrence.
-            beta: Delta-rule update strengths, or logits when sigmoid fusion is enabled.
-            cp_rank: Rank index within the CP mesh.
-            cp_size: Number of ranks in the CP mesh.
-            cp_group: Process group in sequence-rank order.
-            prev_rank: Global rank sending the incoming state.
-            next_rank: Global rank receiving the outgoing state.
-            sequence_info: Immutable document metadata for this local token interval.
-        """
-        # Optional Triton kernels must stay unloaded for ordinary CPU imports.
-        from hyper_parallel.components.functional.gated_delta_net_triton import (  # pylint: disable=import-outside-toplevel
-            chunk_gated_delta_rule_fwd_apply_state_saved, chunk_gated_delta_rule_fwd_output_saved,
-            chunk_gated_delta_rule_fwd_prepare_saved,
-        )
-
-        receive_previous = cp_rank > 0 and (sequence_info is None or sequence_info.continues_previous)
-        send_next = cp_rank < cp_size - 1 and (sequence_info is None or sequence_info.continues_next)
-        initial_state = None
-        recv_buffer = None
-        recv_handle = None
-        if receive_previous:
-            recv_buffer = torch.empty(
-                (query.shape[0], query.shape[2], query.shape[3], value.shape[3]),
-                device=query.device,
-                dtype=torch.float32,
-            )
-            recv_handle = dist.irecv(recv_buffer, src=prev_rank, group=cp_group)
-
-        cu_seqlens = None if sequence_info is None else sequence_info.materialize(query.device, 64).cu_seqlens
-        (
-            query_norm, key_norm, _, _, g_cumsum, matrix_a, w, u, scale,
-        ) = chunk_gated_delta_rule_fwd_prepare_saved(
-            query, key, value, g, beta,
-            use_qk_l2norm_in_kernel=False,
-            cu_seqlens=cu_seqlens,
-        )
-
-        initial_state, transition, send_buffer, send_handle = _prepare_gdn_forward_send(
-            key_norm, w, u, g_cumsum, send_next, sequence_info,
-            recv_buffer, recv_handle, cp_group, next_rank,
-        )
-        h, v_new, _ = chunk_gated_delta_rule_fwd_apply_state_saved(
-            key_norm, g_cumsum, w, u,
-            initial_state=initial_state if sequence_info is None else sequence_info.first_state(initial_state),
-            output_final_state=False,
-            cu_seqlens=cu_seqlens,
-        )
-        output = chunk_gated_delta_rule_fwd_output_saved(
-            query_norm, key_norm, g_cumsum, h, v_new, scale,
-            cu_seqlens=cu_seqlens,
-        ).to(query.dtype)
-
+    def forward(ctx: Any, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
+                gate: torch.Tensor, beta: torch.Tensor, metadata: dict,
+                exchange: NativeStateExchange) -> torch.Tensor:
+        """Prepare local maps, exchange entry states, then evaluate local outputs."""
+        ops = get_fla_gdn_ops()
+        reception = exchange.receive(query, True)
+        query, key, q_rstd, k_rstd, gate, matrix, weights, updates = prepare_gdn_fla(
+            (query, key, value, gate, beta), metadata)
+        tail, head, prefix, suffix = native_state_intervals(
+            exchange.info, exchange.local_length, exchange.rank, exchange.size)
+        if exchange.batch_size > 1:
+            tail = head = metadata["cu_seqlens"]
+        elif exchange.info is not None:
+            tail, head = metadata["cu_seqlens"][-2:], metadata["cu_seqlens"][:2]
+        else:
+            tail = torch.tensor(tail, device=query.device, dtype=torch.int64)
+            head = torch.tensor(head, device=query.device, dtype=torch.int64)
+        maps = None
+        if exchange.needs_summary(True):
+            maps = query.new_empty((exchange.batch_size, value.shape[2], 128, 256), dtype=torch.float32)
+            ops.summary_fwd(k=key, w=weights, u=updates, g=gate, hm=maps, cu_seqlens=tail, multi_seqs=True)
+        initial, send_handle, send_payloads = exchange.exchange(ops, maps, reception, True, prefix)
+        del maps, reception
+        if exchange.info is not None:
+            initial = exchange.info.first_state(initial)
+        hidden, values, _ = ops.local.chunk_gated_delta_rule_fwd_h(
+            k=key, w=weights, u=updates, g=gate, initial_state=initial,
+            output_final_state=False, chunk_size=64, **metadata)
+        output = ops.local.chunk_fwd_o(q=query, k=key, v=values, h=hidden, g=gate,
+                                       scale=key.shape[-1] ** -0.5, chunk_size=64, **metadata)
+        ctx.save_for_backward(query, key, value, gate, beta, matrix, q_rstd, k_rstd, initial)
+        ctx.exchange, ctx.local_metadata, ctx.head, ctx.suffix = exchange, metadata, head, suffix
         if send_handle is not None:
             send_handle.wait()
-        del send_buffer
-
-        empty = query.new_empty(0)
-        ctx.save_for_backward(
-            query_norm,
-            key_norm,
-            value,
-            g_cumsum,
-            beta,
-            matrix_a,
-            initial_state if initial_state is not None else empty,
-            transition if transition is not None else empty,
-            cu_seqlens if cu_seqlens is not None else query.new_empty(0, dtype=torch.int64),
-        )
-        ctx.sequence_info = sequence_info
-        ctx.has_initial_state = initial_state is not None
-        ctx.has_transition = transition is not None
-        ctx.receive_previous = receive_previous
-        ctx.send_next = send_next
-        ctx.cp_rank = cp_rank
-        ctx.cp_size = cp_size
-        ctx.cp_group = cp_group
-        ctx.prev_rank = prev_rank
-        ctx.next_rank = next_rank
-        ctx.scale = scale
+        del send_payloads  # Keep asynchronous send storage alive through completion.
         return output
 
     @staticmethod
-    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple:  # pylint: disable=too-many-locals
-        """Backpropagate local GDN tensors and the state gradient wavefront.
-
-        Args:
-            ctx: Autograd context owning tensors and communication metadata for this invocation.
-            grad_output: Gradient of the local operator output.
-        """
-        # Optional Triton kernels must stay unloaded for ordinary CPU imports.
-        from hyper_parallel.components.functional.gated_delta_net_triton import (  # pylint: disable=import-outside-toplevel
-            chunk_gated_delta_rule_bwd_prepare_saved, chunk_gated_delta_rule_bwd_state_saved,
-        )
-        from hyper_parallel.components.functional.gated_delta_net_triton import (  # pylint: disable=import-outside-toplevel
-            chunk_gated_delta_rule_state_gradient_summary_bwd,
-        )
-
-        (
-            query,
-            key,
-            value,
-            g_cumsum,
-            beta,
-            matrix_a,
-            initial_state,
-            transition,
-            saved_cu_seqlens,
-        ) = ctx.saved_tensors
-        sequence_info = ctx.sequence_info
-        cu_seqlens = None if sequence_info is None else saved_cu_seqlens
-        if not ctx.has_initial_state:
-            initial_state = None
-
-        grad_final_state = None
-        recv_handle = None
-        if ctx.send_next:
-            recv_buffer = torch.empty(
-                (query.shape[0], query.shape[2], query.shape[3], value.shape[3]),
-                device=grad_output.device,
-                dtype=torch.float32,
-            )
-            recv_handle = dist.irecv(
-                recv_buffer,
-                src=ctx.next_rank,
-                group=ctx.cp_group,
-            )
-
-        kernel_initial = initial_state if sequence_info is None else sequence_info.first_state(initial_state)
-        w, h, v_new, dv = chunk_gated_delta_rule_bwd_prepare_saved(
-            query,
-            key,
-            value,
-            g_cumsum,
-            beta,
-            matrix_a,
-            kernel_initial,
-            grad_output,
-            ctx.scale,
-            cu_seqlens=cu_seqlens,
-        )
-
-        grad_state_ext = None
-        if ctx.receive_previous:
-            head = slice(None) if sequence_info is None else sequence_info.head
-            grad_state_ext = chunk_gated_delta_rule_state_gradient_summary_bwd(
-                query[:, head], key[:, head], w[:, head], g_cumsum[:, head],
-                grad_output[:, head], dv[:, head], ctx.scale)
-
-        if recv_handle is not None and (sequence_info is None or sequence_info.transfer_active):
-            recv_handle.wait()
-            grad_final_state = recv_buffer
-            recv_handle = None
-
-        send_buffer = None
-        send_handle = None
-        if ctx.receive_previous:
-            send_buffer = apply_gdn_state_gradient_summary(
-                grad_state_ext,
-                transition,
-                grad_final_state if ctx.has_transition else None,
-            ).contiguous()
-            send_handle = dist.isend(
-                send_buffer,
-                dst=ctx.prev_rank,
-                group=ctx.cp_group,
-            )
-
-        if recv_handle is not None:
-            recv_handle.wait()
-            grad_final_state = recv_buffer
-        kernel_grad_final = grad_final_state if sequence_info is None else sequence_info.last_state(grad_final_state)
-        # Rebind dv here so the prepared local gradient is released before finalize.
-        dh, _, dv = chunk_gated_delta_rule_bwd_state_saved(
-            query, key, g_cumsum, w, kernel_initial, kernel_grad_final,
-            grad_output, dv, ctx.scale, cu_seqlens=cu_seqlens,
-        )
-        dq, dk, dv, dg, dbeta = _finish_gdn_local_backward(
-            ctx, query, key, value, g_cumsum, beta, matrix_a,
-            w, h, v_new, dv, dh, grad_output, cu_seqlens,
-        )
-
+    @once_differentiable
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple:
+        """Recompute local intermediates and exchange only boundary gradients."""
+        ops = get_fla_gdn_ops()
+        saved = ctx.saved_tensors
+        query, key, value, gate, beta, matrix, _, _, initial = saved
+        exchange, metadata = ctx.exchange, ctx.local_metadata
+        grad_output = grad_output.contiguous()
+        reception = exchange.receive(query, False)
+        weights, updates = ops.local.recompute_w_u_fwd(k=key, v=value, beta=beta, A=matrix, g=gate, **metadata)
+        hidden, values, _ = ops.local.chunk_gated_delta_rule_fwd_h(
+            k=key, w=weights, u=updates, g=gate, initial_state=initial,
+            output_final_state=False, chunk_size=64, **metadata)
+        del updates
+        dv_local = ops.local.chunk_bwd_dv_local(q=query, k=key, g=gate, do=grad_output,
+                                               scale=key.shape[-1] ** -0.5, chunk_size=64, **metadata)
+        maps = None
+        if exchange.needs_summary(False):
+            maps = query.new_empty((exchange.batch_size, value.shape[2], 128, 256), dtype=torch.float32)
+            for sample in range(exchange.batch_size):
+                ops.summary_bwd(q=query, k=key, w=weights, do=grad_output, dv=dv_local, g=gate,
+                                dhm=maps[sample], scale=key.shape[-1] ** -0.5,
+                                cu_seqlens=ctx.head[sample:sample + 2])
+        terminal, send_handle, send_payloads = exchange.exchange(ops, maps, reception, False, ctx.suffix)
+        del maps, reception
+        if exchange.info is not None:
+            terminal = exchange.info.last_state(terminal)
+        work = [weights, hidden, values, dv_local]
+        del weights, hidden, values, dv_local
+        gradients = finish_gdn_fla_backward(saved[:8], work,
+                                            grad_output, terminal, initial, metadata)
         if send_handle is not None:
             send_handle.wait()
-        return dq, dk, dv, dg, dbeta, None, None, None, None, None, None
+        del send_payloads
+        return (*gradients[:5], None, None)
 
 
 def triton_state_gdn(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    g: torch.Tensor,
-    beta: torch.Tensor,
-    cp_mesh: DeviceMesh,
-    cp_rank: int,
-    cp_size: int,
-    sequence_info: Optional[PackedSequenceInfo] = None,
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, g: torch.Tensor, beta: torch.Tensor,
+    cp_mesh: DeviceMesh, cp_rank: int, cp_size: int, sequence_info: Optional[PackedSequenceInfo] = None,
+    *, state_cp: Any = None, p2p_head_chunks: int = 1,
+    reuse_cp_state_on_recompute: bool = False, cache_key: object = None,
 ) -> torch.Tensor:
-    """Run local Triton GDN with an affine state wavefront.
-
-    Args:
-        query: Queries before paired L2 normalization.
-        key: Keys before paired L2 normalization.
-        value: Token-major values.
-        g: FP32 log-decay gates.
-        beta: Activated update weights.
-        cp_mesh: Chronological state communication mesh.
-        cp_rank: Local rank in that mesh.
-        cp_size: Number of state ranks.
-        sequence_info: Immutable local document interval, or None for dense input.
-    """
+    """Execute FLA GDN over Hyper's chronological state transport."""
+    del cp_rank
+    if not is_triton_gdn_available(query, key, value, g, beta):
+        raise ValueError("FLA GDN state CP requires BF16 NPU Q/K/V/beta, FP32 gates and K=V=128.")
+    if sequence_info is not None and query.shape[0] != 1:
+        raise ValueError("Packed GDN CP requires physical batch size one.")
     if cp_size == 1:
-        output, _ = chunk_gated_delta_rule(
-            query,
-            key,
-            value,
-            g=g,
-            beta=beta,
-            output_final_state=False,
-            use_qk_l2norm_in_kernel=True,
-            backend="triton",
-            cu_seqlens=None if sequence_info is None else sequence_info.materialize(query.device, 64).cu_seqlens,
-        )
-        return output
-
-    query = _l2norm_torch(query)
-    key = _l2norm_torch(key)
-    prev_rank = _global_peer_rank(cp_mesh, cp_rank - 1) if cp_rank > 0 else -1
-    next_rank = (
-        _global_peer_rank(cp_mesh, cp_rank + 1) if cp_rank < cp_size - 1 else -1
-    )
-    return _GDNStateP2PTritonFunction.apply(
-        query,
-        key,
-        value,
-        g,
-        beta,
-        cp_rank,
-        cp_size,
-        cp_mesh.get_group(),
-        prev_rank,
-        next_rank,
-        sequence_info,
-    )
+        return chunk_gated_delta_rule(
+            query, key, value, g, beta, backend="triton", use_qk_l2norm_in_kernel=True,
+            cu_seqlens=None if sequence_info is None else sequence_info.materialize(query.device, 64).cu_seqlens)[0]
+    batch, tokens = query.shape[:2]
+    if sequence_info is not None:
+        metadata = sequence_info.materialize(query.device, 64).kwargs()
+    else:
+        offsets = tuple(index * tokens for index in range(batch + 1)) if batch > 1 else None
+        descriptor = local_chunk_metadata(offsets, batch * tokens)
+        metadata = {name: torch.tensor(values, dtype=torch.int64, device=query.device)
+                    for name, values in descriptor.items()}
+        if "chunk_indices" in metadata:
+            metadata["chunk_indices"] = metadata["chunk_indices"].reshape(-1, 2)
+    exchange = NativeStateExchange(cp_mesh, state_cp, sequence_info, tokens, value.shape[2],
+                                   p2p_head_chunks, reuse_cp_state_on_recompute=reuse_cp_state_on_recompute,
+                                   cache_key=cache_key, algorithm="gdn_fla", batch_size=batch)
+    inputs = tuple(tensor.reshape(1, batch * tokens, *tensor.shape[2:]).contiguous()
+                   for tensor in (query, key, value, g, beta))
+    return _FLAGDNState.apply(*inputs, metadata, exchange).reshape_as(value)
 
 
 class _AscendCGDNState(torch.autograd.Function):

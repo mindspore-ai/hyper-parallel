@@ -64,7 +64,7 @@ def _native(
 
 def _load_triton() -> CausalConv1dFn:
     require_package("triton.backends.ascend")
-    require_symbol(require_package("fla.modules.conv", loader=import_fla_module), "causal_conv1d")
+    require_symbol(require_package("fla.modules.causal_conv1d", loader=import_fla_module), "causal_conv1d")
     return partial(fused_causal_conv1d, backend="triton")
 
 

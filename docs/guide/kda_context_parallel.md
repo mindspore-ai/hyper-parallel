@@ -112,7 +112,7 @@ Different combinations change floating-point operation order and do not guarante
 ## Local Operators and Numerical Scope
 
 The Triton path reuses FLA prepare, h, dAv, dhu, and local gradient operators; custom summaries output only states needed for communication.
-The currently validated FLA commit is `6b6f546f9bd10a97be1e8cf2f0120de70cfca482`. Passing the minimum-version check does not imply all later versions have been validated.
+The currently validated FLA release is `v0.6.0` (`413ad2c655ece57b94bc9ddc51fdbd43cf09d984`). Passing the minimum-version check does not imply all later versions have been validated.
 S follows Ascend FLA h's FP32 state and residual feedback, corresponding to the final h state from zero initialization. G preserves Ascend FLA dhu's
 order of scaling before conversion to matrix-input dtype and its two K64 groups' addition/subtraction structure, matching dhu's output-state gradient with zero terminal gradient.
 
