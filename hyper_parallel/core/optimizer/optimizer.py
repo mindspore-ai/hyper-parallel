@@ -587,7 +587,7 @@ class BaseDistributedOptimizer(torch.optim.Optimizer):
             self,
             max_batch_numel: Optional[int] = None,
     ) -> None:
-        """Split HSDP groups into memory-capped batches for compute-broadcast overlap."""
+        """Split HSDP groups for compute-broadcast overlap. Zero disables splitting."""
         if max_batch_numel is None:
             broadcast_max_bytes = getattr(
                 self, "replicate_broadcast_max_bytes", 512 * 1024 * 1024,
@@ -628,7 +628,7 @@ class BaseDistributedOptimizer(torch.optim.Optimizer):
 
                     # Soft limit: allow the bucket to slightly exceed the cap
                     # so that symmetric structures stay together and fragmentation is reduced.
-                    if current_numel >= max_batch_numel:
+                    if 0 < max_batch_numel <= current_numel:
                         sub_batches.append(current_batch)
                         current_batch = []
                         current_numel = 0
