@@ -14,7 +14,10 @@
 # ============================================================================
 """Unit tests for Trainer checkpoint saving, HF export and restore paths."""
 
+import builtins
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 import weakref
@@ -28,6 +31,7 @@ from hyper_parallel.components.checkpoint.config import CheckpointingConfig
 from hyper_parallel.components.checkpoint.dcp_checkpointer import DistributedCheckpointer
 from hyper_parallel.trainer.callbacks.environ_meter_callback import EnvironMeterCallback
 from hyper_parallel.components.optim.mixed_precision_optimizer import Float16OptimizerWithFloat16Params
+from hyper_parallel.core.optimizer.adamw import AdamW
 from hyper_parallel.core.distributed_checkpoint.async_persist import build_staged_state_dict
 from hyper_parallel.core.optimizer.muon import Muon
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
@@ -115,6 +119,144 @@ class _FakeCheckpointer:
 
 class TestCheckpointerCallbackRestore(unittest.TestCase):
     """Verify what each restore mode reads back into the trainer."""
+
+    def test_callback_import_does_not_load_graph_compiler(self) -> None:
+        """A fresh eager process can import the callback without compiler dependencies."""
+        result = subprocess.run(
+            [sys.executable, "-c", "import sys; import hyper_parallel.trainer.callbacks.checkpoint_callback; "
+             "assert 'hyper_parallel.compile' not in sys.modules"],
+            check=False, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_eager_payload_does_not_import_graph_metadata(self) -> None:
+        """Eager model and optimizer collection never imports the compiler package."""
+        trainer = self._build_trainer("/unused", False)
+        with patch(f"{_CALLBACK_MODULE}.build_checkpointer"):
+            callback = CheckpointerCallback(trainer)
+        original_import = builtins.__import__
+
+        def reject_compile(name: str, *args: Any, **kwargs: Any) -> Any:
+            if name.startswith("hyper_parallel.compile"):
+                raise AssertionError("Eager checkpointing imported GraphCompiler")
+            return original_import(name, *args, **kwargs)
+
+        with patch("builtins.__import__", side_effect=reject_compile):
+            self.assertEqual(callback._model_state_dict(), trainer.model.state_dict())
+            self.assertEqual(callback._optimizer_state_dict([trainer.optimizer]), trainer.optimizer.state_dict())
+
+    def test_bound_restore_rejects_failed_state_initialization(self) -> None:
+        """A trainable optimizer that cannot allocate moments must still fail closed."""
+        trainer = self._build_trainer("/unused", False)
+        trainer.model = torch.nn.Linear(4, 4, bias=False)
+        leaf = Muon(list(trainer.model.parameters()), lr=0.01)
+        trainer.optimizer = ChainedOptimizer(trainer.model, {"muon": leaf})
+        trainer.optimizer.defer_parameter_binding()
+        trainer.graph_compiler = SimpleNamespace(optimizer_parameter_layouts=None)
+        with patch(f"{_CALLBACK_MODULE}.build_checkpointer") as build:
+            callback = CheckpointerCallback(trainer)
+            callback._pending_optimizer_restore = "/unused"
+            with patch(f"{_CALLBACK_MODULE}.initialize_optimizer_state", return_value=False):
+                with self.assertRaisesRegex(RuntimeError, "Could not initialize bound graph optimizer state"):
+                    callback._restore_bound_graph_optimizer()
+            build.return_value.load.assert_not_called()
+            self.assertEqual(callback._pending_optimizer_restore, "/unused")
+
+    def test_graph_optimizer_restores_after_binding_without_replaying_extra_state(self) -> None:
+        """Feature: Deferred graph optimizer restore.
+
+        Description: Restore progress first, bind final parameters, then load Muon and AdamW moments.
+        Expectation: Moments are restored once, without replaying the dataloader or RNG restore.
+        """
+        with tempfile.TemporaryDirectory() as restore_from:
+            trainer = self._build_trainer(restore_from, True)
+            trainer.model = torch.nn.Linear(4, 4)
+            muon = Muon([trainer.model.weight], lr=0.01)
+            adamw = AdamW([trainer.model.bias], lr=0.01)
+            trainer.optimizer = ChainedOptimizer(trainer.model, {"muon": muon, "adamw": adamw}, flatten=True)
+            trainer.optimizer.defer_parameter_binding()
+            hooks = []
+            trainer.graph_compiler = SimpleNamespace(
+                is_compiled=False, source_parameter_layouts=None,
+                parameter_layouts=None, optimizer_parameter_layouts=None,
+                add_post_compile_hook=hooks.append,
+            )
+            scheduler = MagicMock()
+            trainer.lr_scheduler = scheduler
+            loader = MagicMock()
+            trainer.train_dataloader = loader
+            stages = []
+
+            def load(path: str, state: Dict[str, Any], **kwargs: Any) -> None:
+                """Replay model/progress and optimizer payloads at their separate restore boundaries."""
+                del path
+                stages.append(set(state))
+                if "model" in state:
+                    self.assertFalse(muon.state)
+                    self.assertFalse(adamw.state)
+                    self.assertNotIn("optimizer", state)
+                    state["extra_state"] = {"global_step": 10, "epoch": 0,
+                                            "lr_scheduler": {"last_epoch": 10},
+                                            "train_dataloader": {"cursor": 80}}
+                else:
+                    self.assertEqual(kwargs, {"strict_model": False})
+                    self.assertTrue(trainer.optimizer.parameter_views.bound)
+                    self.assertIsNone(trainer.model.weight.grad)
+                    state["optimizer"]["state.weight.momentum_buffer"].fill_(3)
+                    state["optimizer"]["state.bias.exp_avg"].fill_(4)
+                    state["optimizer"]["state.bias.exp_avg_sq"].fill_(5)
+
+            with patch(f"{_CALLBACK_MODULE}.build_checkpointer") as build, \
+                    patch(f"{_CALLBACK_MODULE}.is_recovery_reboot", return_value=False), \
+                    patch(f"{_CALLBACK_MODULE}.get_device_rng_state", return_value=None), \
+                    patch(f"{_CALLBACK_MODULE}.set_device_rng_state") as restore_rng:
+                build.return_value.load.side_effect = load
+                callback = CheckpointerCallback(trainer)
+                callback.on_train_begin(trainer.state)
+                callback.on_train_begin(trainer.state)
+                self.assertEqual(stages, [{"model"}])
+                self.assertEqual(trainer.state.global_step, 10)
+                self.assertEqual(len(hooks), 1)
+                self.assertFalse(muon.state)
+                with self.assertRaisesRegex(RuntimeError, "deferred graph optimizer restore"):
+                    callback._save_checkpoint(trainer.state)
+                trainer.graph_compiler.is_compiled = True
+                hooks[0]()
+                hooks[0]()
+                self.assertEqual(stages, [{"model"}, {"optimizer"}])
+                loader.load_state_dict.assert_called_once_with({"cursor": 80})
+                restore_rng.assert_called_once()
+                self.assertEqual(scheduler.load_state_dict.call_count, 2)
+                self.assertIsNone(callback._pending_optimizer_restore)
+                torch.testing.assert_close(muon.state[trainer.model.weight]["momentum_buffer"],
+                                           torch.full_like(trainer.model.weight, 3))
+                torch.testing.assert_close(adamw.state[trainer.model.bias]["exp_avg"],
+                                           torch.full_like(trainer.model.bias, 4))
+                torch.testing.assert_close(adamw.state[trainer.model.bias]["exp_avg_sq"],
+                                           torch.full_like(trainer.model.bias, 5))
+
+    def test_deferred_restore_failure_keeps_checkpoint_save_blocked(self) -> None:
+        """Feature: Failed optimizer restore cannot be published.
+
+        Description: Fail loading optimizer tensors after binding the graph parameters.
+        Expectation: The restore remains pending and checkpoint saving raises.
+        """
+        trainer = self._build_trainer("/unused", False)
+        trainer.model = torch.nn.Linear(4, 4, bias=False)
+        leaf = Muon(list(trainer.model.parameters()), lr=0.01)
+        trainer.optimizer = ChainedOptimizer(trainer.model, {"muon": leaf})
+        trainer.optimizer.defer_parameter_binding()
+        trainer.graph_compiler = SimpleNamespace(is_compiled=True, parameter_layouts=None,
+                                                optimizer_parameter_layouts=None)
+        with patch(f"{_CALLBACK_MODULE}.build_checkpointer") as build:
+            callback = CheckpointerCallback(trainer)
+            callback._pending_optimizer_restore = "/unused"
+            build.return_value.load.side_effect = RuntimeError("broken optimizer checkpoint")
+            with self.assertRaisesRegex(RuntimeError, "broken optimizer checkpoint"):
+                callback._restore_bound_graph_optimizer()
+            self.assertEqual(callback._pending_optimizer_restore, "/unused")
+            with self.assertRaisesRegex(RuntimeError, "deferred graph optimizer restore"):
+                callback._save_checkpoint(trainer.state)
 
     def test_surviving_worker_skips_initial_checkpoint_during_reentry(self) -> None:
         """Feature: Checkpoint initialization runs once per callback instance.
@@ -618,6 +760,9 @@ def _bare_callback(trainer: SimpleNamespace) -> Any:
     """Create a callback without __init__ for direct method-level checks."""
     callback = CheckpointerCallback.__new__(CheckpointerCallback)
     callback.trainer = trainer
+    callback._pending_optimizer_restore = None
+    callback._pending_optimizer_load_plan = None
+    callback._pending_scheduler_state = None
     callback._is_peft = False
     callback._is_async = False
     callback._save_ckpt = True
@@ -832,7 +977,7 @@ class TestLoadCheckpointExternal(unittest.TestCase):
         callback._resolve_restore_path = lambda: "ckpt_dir"
         optimizer_sd = {key: 1 for key in optimizer_keys}
         callback._build_restore_skeleton = (
-            lambda restore_path, ext: ({"model": {"dense": 1}, "optimizer": optimizer_sd},
+            lambda restore_path, ext, **kwargs: ({"model": {"dense": 1}, "optimizer": optimizer_sd},
                                        [callback.trainer.optimizer]))
         callback._apply_restored_payload = MagicMock()
         callback.trainer.model.load_state_dict = (
@@ -865,6 +1010,54 @@ class TestLoadCheckpointExternal(unittest.TestCase):
                 patch(f"{_CALLBACK_MODULE}.logger"):
             with self.assertRaisesRegex(RuntimeError, "lost persisted keys"):
                 callback._load_checkpoint()
+
+    def test_missing_optimizer_payload_reports_manifest_error(self) -> None:
+        """A non-deferred missing payload must fail validation, not raise KeyError."""
+        callback = _bare_callback(_external_trainer(CheckpointingConfig()))
+        plan = SimpleNamespace(persisted_optimizer_keys=frozenset({"state.w"}))
+        with self.assertRaisesRegex(RuntimeError, "lost persisted keys.*state.w"):
+            callback._validate_optimizer_payload({"model": {}}, plan)
+
+    def test_deferred_manifest_is_validated_after_binding(self) -> None:
+        """Model-only loading defers manifest validation, but bound loading enforces it."""
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                keys = frozenset({"state.weight.momentum_buffer"})
+                external = _FakeExternalState({"host": object()}, keys)
+                callback = self._callback_with_skeleton(external, keys)
+                model = torch.nn.Linear(4, 4, bias=False)
+                leaf = Muon(list(model.parameters()), lr=0.01)
+                callback.trainer.optimizer = ChainedOptimizer(model, {"muon": leaf}, flatten=True)
+                callback.trainer.optimizer.defer_parameter_binding()
+                hooks = []
+                callback.trainer.graph_compiler = SimpleNamespace(
+                    optimizer_parameter_layouts=None, parameter_layouts=None, is_compiled=True,
+                    add_post_compile_hook=hooks.append,
+                )
+                callback._build_restore_skeleton = lambda *_args, **_kwargs: ({"model": {"dense": 1}}, [])
+                with patch(f"{_CALLBACK_MODULE}.get_model_external_state", return_value=external), \
+                        patch(f"{_CALLBACK_MODULE}.empty_cache"):
+                    callback._load_checkpoint()
+                callback._apply_restored_payload.assert_called_once()
+                self.assertEqual(len(hooks), 1)
+
+                def load(path: str, payload: Dict[str, Any], *, drop_momentum: bool = missing,
+                         **kwargs: Any) -> None:
+                    del path
+                    self.assertEqual(kwargs, {"strict_model": False})
+                    if drop_momentum:
+                        payload["optimizer"].pop("state.weight.momentum_buffer")
+
+                callback.checkpointer.load.side_effect = load
+                if missing:
+                    with self.assertRaisesRegex(RuntimeError, "lost persisted keys"):
+                        hooks[0]()
+                    self.assertIsNotNone(callback._pending_optimizer_restore)
+                    self.assertIsNotNone(callback._pending_optimizer_load_plan)
+                else:
+                    hooks[0]()
+                    self.assertIsNone(callback._pending_optimizer_restore)
+                    self.assertIsNone(callback._pending_optimizer_load_plan)
 
 
 class TestHuggingFaceCheckpointCallback(unittest.TestCase):
@@ -1103,7 +1296,7 @@ class TestMuonCheckpointState(unittest.TestCase):
         outer = SimpleNamespace() if external_state else optimizer
         callback = _callback(outer)
         callback._resolve_restore_path = lambda: "ckpt"
-        callback._build_restore_skeleton = lambda *_args: ({"model": {}}, [outer])
+        callback._build_restore_skeleton = lambda *_args, **_kwargs: ({"model": {}}, [outer])
         callback._resume_position = lambda: (0, 0)
         external = SimpleNamespace(
             optimizer_for_dcp=lambda: optimizer,
