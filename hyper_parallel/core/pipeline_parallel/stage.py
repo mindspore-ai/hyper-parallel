@@ -13,11 +13,13 @@
 # limitations under the License.
 # ============================================================================
 """pipeline stage"""
-from typing import Optional
+from typing import Optional, Union
 
 import torch
 import torch.distributed as dist
 from torch._dynamo.eval_frame import OptimizedModule
+from torch.distributed.device_mesh import DeviceMesh as TorchDeviceMesh
+from torch.distributed.device_mesh import _mesh_resources as torch_mesh_resources
 
 from hyper_parallel import DTensor
 from hyper_parallel.core.activation_memory.wrapper import SwapWrapper
@@ -99,17 +101,22 @@ class PipelineStage(PipelineStageBase):
         dyn_shape (bool, optional): Specify whether this stage has dynamic shape. Default ``False``
         has_backward (bool, optional): Specify whether this stage has backward. Default ``True``.
         shared_parameters (SharedParameterInfo, optional): Specify shared parameter information. Default ``None``.
-        mesh (DeviceMesh, optional): A **1-D PP sub-mesh**, e.g. ``full_mesh["pp"]``.
-            Its ``rank_list`` contains the global ranks along the pipeline
-            dimension for the current process.  When provided it is used to
-            derive the PP communication group (``_init_pp_group``) and
-            within-stage rank list (``_update_layout``), replacing the
-            global-rank arithmetic that assumes PP is the only parallelism.
+        mesh (DeviceMesh or torch.distributed.DeviceMesh, optional): A 1-D PP mesh
+            containing the current rank, such as ``full_mesh["pp"]`` from
+            ``hyper_parallel.init_device_mesh``. A Torch mesh is converted to a
+            HyperParallel mesh with its existing groups and root topology.
+            The mesh size must match the number of physical pipeline stages.
             Default ``None``.
     """
-    def __init__(self, submodule, stage_index: int, stage_num: int, device=None, group=None,
-                 src_stage=None, dst_stage=None, dyn_shape=False, has_backward=True,
-                 shared_parameters=None, mesh: Optional[DeviceMesh] = None):
+    def __init__(self, submodule: torch.nn.Module, stage_index: int, stage_num: int,
+                 device: Optional[Union[str, torch.device]] = None, group: Optional[dist.ProcessGroup] = None,
+                 src_stage: Optional[int] = None, dst_stage: Optional[int] = None, dyn_shape: bool = False,
+                 has_backward: bool = True, shared_parameters: Optional[Union[
+                     SharedParameterInfo, list[SharedParameterInfo], tuple[SharedParameterInfo, ...]
+                 ]] = None,
+                 mesh: Optional[Union[DeviceMesh, TorchDeviceMesh]] = None) -> None:
+        """Initialize stage state using a HyperParallel mesh for its topology."""
+        mesh = self._normalize_pp_mesh(mesh)
         super().__init__(submodule, stage_index, stage_num, group, dyn_shape, has_backward)
         self.submodule = submodule
         self.pp_group = self._check_pp_group(group)
@@ -153,11 +160,51 @@ class PipelineStage(PipelineStageBase):
         """Return whether this stage executes backward passes."""
         return self._has_backward
 
-    def init(self, virtual_chunk_num):
-        """Initialize the pipeline stage: set virtual chunk count, PP group, and sync shared parameters."""
+    def init(self, virtual_chunk_num: int) -> None:
+        """Initialize the PP group and synchronize shared parameters.
+
+        Args:
+            virtual_chunk_num: Number of virtual stages on each pipeline rank.
+        """
+        if self.mesh is not None and self.mesh.size() * virtual_chunk_num != self.stage_num:
+            raise ValueError(f"PipelineStage mesh size {self.mesh.size()} with {virtual_chunk_num} "
+                             f"local chunks must match stage_num={self.stage_num}.")
         self._virtual_chunk_num = virtual_chunk_num
         self._init_pp_group()
         self._sync_shared_parameters()
+
+    @staticmethod
+    def _normalize_pp_mesh(mesh: Optional[Union[DeviceMesh, TorchDeviceMesh]]) -> Optional[DeviceMesh]:
+        """Use a HyperParallel mesh for rank lookup and DTensor layout reconstruction."""
+        if mesh is None:
+            return None
+        if not isinstance(mesh, (DeviceMesh, TorchDeviceMesh)):
+            raise ValueError("PipelineStage mesh must be a HyperParallel or Torch DeviceMesh.")
+        if mesh.ndim != 1:
+            raise ValueError(f"PipelineStage mesh must be 1-D, got {mesh.ndim} dimensions. "
+                             'Pass the PP slice, e.g. full_mesh["pp"].')
+        if isinstance(mesh, TorchDeviceMesh):
+            return PipelineStage._convert_torch_pp_mesh(mesh)
+        rank = dist.get_rank() if dist.is_initialized() else mesh.rank
+        if rank not in mesh.rank_list:
+            raise ValueError(f"PipelineStage mesh ranks {mesh.rank_list} do not include the current rank {rank}.")
+        return mesh
+
+    @staticmethod
+    def _convert_torch_pp_mesh(mesh: TorchDeviceMesh) -> DeviceMesh:
+        """Reuse Torch's PP rank order and preserve the topology of the full mesh."""
+        if mesh.get_coordinate() is None:
+            raise ValueError(f"PipelineStage mesh does not include the current rank {dist.get_rank()}.")
+        # Torch get_local_rank uses process-group rank order, which can differ from the mesh tensor.
+        pp_mesh = DeviceMesh.from_group(mesh.get_group(), mesh.device_type, mesh_dim_names=mesh.mesh_dim_names)
+        # Torch exposes its root lookup on the mesh in newer versions and on the mesh environment in older ones.
+        get_root_mesh = getattr(mesh, "_get_root_mesh", None)
+        root = get_root_mesh() if get_root_mesh is not None else torch_mesh_resources.get_root_mesh(mesh)
+        if root is not mesh:
+            pp_mesh.root_mesh = DeviceMesh.from_group(
+                root.get_all_groups(), root.device_type, mesh=root.mesh, mesh_dim_names=root.mesh_dim_names,
+            )
+        return pp_mesh
 
     def _init_pp_group(self):
         """init pipeline parallel communication group.

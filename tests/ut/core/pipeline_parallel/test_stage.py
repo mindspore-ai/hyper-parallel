@@ -12,14 +12,93 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Unit tests for pipeline-stage P2P buffer lifecycle."""
+"""Unit tests for pipeline-stage topology and P2P buffer lifecycle."""
 # pylint: disable=protected-access
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+import torch
+from torch.distributed.device_mesh import DeviceMesh as TorchDeviceMesh
 
 import hyper_parallel.core.pipeline_parallel.stage as stage_module
+from hyper_parallel.core.dtensor.device_mesh import DeviceMesh, clear_device_mesh_cache
 from hyper_parallel.core.pipeline_parallel.stage import PipelineStage
+
+
+class TestPipelineStageMesh(TestCase):
+    """Exercise the PipelineStage mesh boundary without starting process groups."""
+
+    def setUp(self) -> None:
+        """Use an isolated group cache and a mocked global rank."""
+        clear_device_mesh_cache()
+        self.addCleanup(clear_device_mesh_cache)
+        for name, value in (("get_rank", 5), ("is_initialized", True)):
+            patcher = patch.object(stage_module.dist, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_torch_pp_mesh_preserves_groups_and_root_topology(self) -> None:
+        """
+        Feature: PipelineStage mesh conversion.
+        Description: Pass a Torch PP slice with an irregular rank layout.
+        Expectation: Stage uses HyperParallel rank mappings and the original PP group.
+        """
+        pp_group, tp_group = object(), object()
+        root = Mock(spec=TorchDeviceMesh, device_type="cpu", mesh_dim_names=("pp", "tp"))
+        root.mesh = torch.tensor([[0, 1, 3, 4], [2, 5, 6, 7]])
+        root.get_all_groups.return_value = [pp_group, tp_group]
+        native_mesh = Mock(spec=TorchDeviceMesh, ndim=1, device_type="cpu", mesh_dim_names=("pp",))
+        native_mesh.get_group.return_value = pp_group
+        native_mesh.get_coordinate.return_value = (1,)
+        native_mesh._get_root_mesh = Mock(return_value=root)
+        group_ranks = {pp_group: [1, 5], tp_group: [2, 5, 6, 7]}
+
+        with patch.object(stage_module.dist, "get_process_group_ranks", side_effect=group_ranks.__getitem__):
+            stage = PipelineStage(torch.nn.Identity(), 1, 2, device="cpu", mesh=native_mesh)
+            stage.init(1)
+            sender_layout = SimpleNamespace(alias_name=("tp",), rank_list=(0, 1, 3, 4))
+            receive_ranks = stage._get_layout_rank_list(sender_layout, sender_rank=1)
+
+        self.assertIsInstance(stage.mesh, DeviceMesh)
+        self.assertIsInstance(stage.mesh.root_mesh, DeviceMesh)
+        self.assertIs(stage.pp_group, pp_group)
+        self.assertEqual(stage._global_rank(0), 1)
+        self.assertEqual(receive_ranks, (2, 5, 6, 7))
+
+    def test_torch_pp_mesh_excluding_this_rank_fails_before_group_lookup(self) -> None:
+        """
+        Feature: PipelineStage mesh membership.
+        Description: Construct a stage outside a Torch mesh.
+        Expectation: Report the missing rank before querying its process group.
+        """
+        mesh = Mock(spec=TorchDeviceMesh, ndim=1)
+        mesh.get_coordinate.return_value = None
+
+        with self.assertRaisesRegex(ValueError, "does not include the current rank 5"):
+            PipelineStage(torch.nn.Identity(), 0, 2, device="cpu", mesh=mesh)
+
+        mesh.get_group.assert_not_called()
+
+    def test_hyper_pp_mesh_keeps_identity_and_counts_virtual_chunks(self) -> None:
+        """
+        Feature: PipelineStage virtual chunks.
+        Description: Initialize four virtual stages on a HyperParallel mesh of two ranks.
+        Expectation: The stage keeps its mesh and checks the local chunk count before P2P.
+        """
+        mesh = DeviceMesh("cpu", [1, 5], mesh_dim_names=("pp",), _init_backend=False)
+        stage = PipelineStage(torch.nn.Identity(), 3, 4, device="cpu", mesh=mesh)
+
+        with patch.object(mesh, "get_group") as get_group:
+            with self.assertRaisesRegex(ValueError, "mesh size 2 with 1 local chunks must match stage_num=4"):
+                stage.init(1)
+            get_group.assert_not_called()
+            stage.init(2)
+
+        self.assertIs(stage.mesh, mesh)
+        self.assertEqual(stage._global_rank(2), 1)
+        self.assertEqual(stage._global_rank(3), 5)
 
 
 class _FakeTensor:
