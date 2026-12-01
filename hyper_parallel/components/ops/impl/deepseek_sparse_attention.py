@@ -65,14 +65,44 @@ DSA_ABSORBED_SINK = OpSpec[PackedDeepseekSparseAttentionFn](
 )
 
 
-def _native_absorbed(
+def _dense_absorbed_scores(
+    query: torch.Tensor, key: torch.Tensor, query_rope: torch.Tensor, key_rope: torch.Tensor,
+    indices: torch.Tensor, causal_end: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Score the shared bank once per chunk and count each selected occurrence."""
+    key_length, kv_heads, _ = key.shape
+    indices = indices.expand(-1, kv_heads, -1)
+    valid = (indices >= 0) & (indices < key_length) & (indices <= causal_end[:, None, None])
+    positions = indices.clamp(0, key_length - 1).long()
+    counts = indices.new_zeros((indices.shape[0], kv_heads, key_length))
+    counts.scatter_add_(-1, positions, valid.to(counts.dtype))
+    scores = torch.einsum("tngd,knd->tngk", query.unflatten(1, (kv_heads, -1)), key)
+    scores = scores + torch.einsum("tngd,knd->tngk", query_rope.unflatten(1, (kv_heads, -1)), key_rope)
+    return scores, counts.unsqueeze(2)
+
+
+def native_deepseek_sparse_attention_absorbed(
     x: torch.Tensor, key: torch.Tensor, query_rope: torch.Tensor, key_rope: torch.Tensor,
     topk_indices: torch.Tensor, scale: float, query_ends: torch.Tensor, key_ends: torch.Tensor,
     *, sink_key: torch.Tensor | None = None, sink_value: torch.Tensor | None = None, dropout: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     # Accumulate shared KV gradients in FP32 before casting back to input dtype;
     # casting after gathering rounds contributions from each sparse slot first.
-    """Compute packed sparse MLA outputs and detached teacher statistics."""
+    """Compute packed sparse MLA outputs and detached teacher statistics.
+
+    Args:
+        x: Absorbed query vectors.
+        key: Shared bank of absorbed key and value vectors.
+        query_rope: Rotary dimensions of the queries.
+        key_rope: Rotary dimensions of the keys.
+        topk_indices: Document-relative indices of candidate keys per query.
+        scale: Multiplicative scale on attention scores.
+        query_ends: Cumulative query offsets ending each packed interval.
+        key_ends: Cumulative key offsets ending each packed interval.
+        sink_key: Optional learnable keys that extend the score distribution.
+        sink_value: Values associated with the learnable sink keys.
+        dropout: Dropout probability for the sink probabilities.
+    """
     query, value, q_rope, k_rope = (tensor.flatten(0, 1).float() for tensor in (x, key, query_rope, key_rope))
     outputs, maxima, totals = [], [], []
     with torch.autocast(device_type=x.device.type, enabled=False):
@@ -81,19 +111,34 @@ def _native_absorbed(
                 end = min(start + 32, qe)
                 indices = topk_indices[start:end]
                 causal = torch.arange(start, end, device=x.device) - qe + ke - ks
-                selected, valid = selected_packed_keys(value[ks:ke], indices, causal_end=causal)
-                rotary_keys, _ = selected_packed_keys(k_rope[ks:ke], indices, causal_end=causal)
-                scores = (selected_packed_scores(query[start:end], selected)
-                          + selected_packed_scores(q_rope[start:end], rotary_keys)) * scale
-                scores = scores.masked_fill(~valid.unsqueeze(2), -torch.inf)
+                counts = None
+                if sink_key is None and 0 < ke - ks <= indices.shape[-1]:
+                    # When the bank is narrower than the selection, gathering
+                    # K/V per query retains more data for backward than scoring the bank.
+                    scores, counts = _dense_absorbed_scores(
+                        query[start:end], value[ks:ke], q_rope[start:end], k_rope[ks:ke], indices, causal,
+                    )
+                    valid = counts > 0
+                else:
+                    selected, valid_slots = selected_packed_keys(value[ks:ke], indices, causal_end=causal)
+                    rotary_keys, _ = selected_packed_keys(k_rope[ks:ke], indices, causal_end=causal)
+                    scores = (selected_packed_scores(query[start:end], selected)
+                              + selected_packed_scores(q_rope[start:end], rotary_keys))
+                    valid = valid_slots.unsqueeze(2)
+                scores = (scores * scale).masked_fill(~valid, -torch.inf)
                 maximum = scores.amax(dim=-1, keepdim=True)
                 maximum = torch.where(maximum.isfinite(), maximum, 0.0)
                 exp = (scores - maximum).exp()
+                if counts is not None:
+                    exp = exp * counts
                 total = exp.sum(dim=-1, keepdim=True)
                 if sink_key is None:
                     probabilities = exp / total.clamp_min(torch.finfo(torch.float32).tiny)
-                    output = torch.einsum("tngk,tnkd->tngd", probabilities, selected.float()).flatten(1, 2)
-                    output = F.pad(output, (0, q_rope.shape[-1]))
+                    if counts is None:
+                        output = torch.einsum("tngk,tnkd->tngd", probabilities, selected)
+                    else:
+                        output = torch.einsum("tngk,knd->tngd", probabilities, value[ks:ke])
+                    output = F.pad(output.flatten(1, 2), (0, q_rope.shape[-1]))
                 else:
                     output = _parameter_sink(
                         query[start:end], q_rope[start:end], selected, scores, sink_key, sink_value,
@@ -118,13 +163,13 @@ def _parameter_sink(
     batch_ids = torch.arange(start, end, device=query.device) // seq_len
     keys, values = sink_key[batch_ids].float(), sink_value[batch_ids].float()
     queries = torch.cat((query, rope), dim=-1).float()
-    sink_scores = torch.einsum("thd,tshd->ths", queries, keys) * scale
+    sink_scores = torch.einsum("thd,tmhd->thm", queries, keys) * scale
     probabilities = torch.cat((scores.flatten(1, 2), sink_scores), dim=-1).softmax(-1)
     sparse_prob, sink_prob = probabilities.split((scores.shape[-1], sink_scores.shape[-1]), dim=-1)
     sparse_out = torch.einsum("tngk,tnkd->tngd", sparse_prob.reshape_as(scores),
                              selected.float()).flatten(1, 2)
     sparse_out = F.pad(sparse_out, (0, rope.shape[-1]))
-    sink_out = torch.einsum("ths,tshd->thd", F.dropout(sink_prob, dropout), values)
+    sink_out = torch.einsum("thm,tmhd->thd", F.dropout(sink_prob, dropout), values)
     return sparse_out + sink_out
 
 
@@ -304,7 +349,11 @@ def _cann_attention(
 
 
 def register_deepseek_sparse_attention(registry: OpRegistry) -> None:
-    """Register the compressed-banks attention contract and its implementations."""
+    """Register the compressed-banks attention contract and its implementations.
+
+    Args:
+        registry: Registry that owns sparse attention family and backend selection.
+    """
     registry.register_family("deepseek_sparse_attention", specs=(DSA_COMPRESSED_BANKS, DSA_ABSORBED, DSA_ABSORBED_SINK))
     registry.register_impl(
         DSA_COMPRESSED_BANKS, name="native", devices=("cpu", "cuda", "npu"),
@@ -316,6 +365,8 @@ def register_deepseek_sparse_attention(registry: OpRegistry) -> None:
                      "sparse_flash_mla_metadata"),
     )
     for spec in (DSA_ABSORBED, DSA_ABSORBED_SINK):
-        registry.register_impl(spec, name="native", devices=("cpu", "cuda", "npu"), load=lambda: _native_absorbed)
+        registry.register_impl(
+            spec, name="native", devices=("cpu", "cuda", "npu"), load=lambda: native_deepseek_sparse_attention_absorbed,
+        )
     registry.register_impl(DSA_ABSORBED, name="cann", devices=("npu",), load=_load_cann_absorbed)
     registry.register_impl(DSA_ABSORBED_SINK, name="omni", devices=("npu",), load=_load_omni_sink)
