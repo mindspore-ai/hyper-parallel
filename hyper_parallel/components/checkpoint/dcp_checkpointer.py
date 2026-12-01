@@ -352,7 +352,8 @@ def initialize_optimizer_state(optimizer: Any) -> bool:
         optimizer: Optimizer whose state is materialized.
 
     Returns:
-        Whether the optimizer now carries per-parameter state.
+        Whether every leaf with trainable parameters carries per-parameter state.
+        Empty or fully frozen leaves need no state allocation and are ignored.
     """
     leaf_optimizers = _leaf_optimizers(optimizer)
     if all(leaf_optimizer.state for leaf_optimizer in leaf_optimizers):
@@ -363,8 +364,7 @@ def initialize_optimizer_state(optimizer: Any) -> bool:
         for leaf_optimizer in leaf_optimizers
         if not leaf_optimizer.state
     }
-    if any(not params for params in leaf_parameters.values()):
-        return False
+    leaf_parameters = {leaf: params for leaf, params in leaf_parameters.items() if params}
     if any(
             param.grad is not None
             for params in leaf_parameters.values()
@@ -388,7 +388,7 @@ def initialize_optimizer_state(optimizer: Any) -> bool:
         finally:
             _restore_optimizer_hyperparams(leaf_optimizer, saved_hyperparams)
 
-    return all(leaf_optimizer.state for leaf_optimizer in leaf_optimizers)
+    return all(leaf_optimizer.state for leaf_optimizer in leaf_parameters)
 
 
 class DistributedCheckpointer(CheckpointerBase):
@@ -695,7 +695,17 @@ class DistributedCheckpointer(CheckpointerBase):
         strict_model: bool = True,
         extra_state_skeleton: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Fill ``state`` from ``path``; see :meth:`CheckpointerBase.load`."""
+        """Fill ``state`` from ``path``; see :meth:`CheckpointerBase.load`.
+
+        Args:
+            path: Checkpoint directory to read.
+            state: Payload whose existing tensors receive the stored values.
+            strict_model: Require all requested model keys to exist on disk.
+            extra_state_skeleton: Training state template, or None to skip it.
+
+        Returns:
+            The populated state payload.
+        """
         self.maybe_wait_for_async_save()
 
         # Auto-detect the layout the checkpoint was written with, so the

@@ -727,9 +727,10 @@ class BaseTrainer(Stateful, ABC):
                 or any(getattr(leaf, "is_muon", False) for leaf in optimizer.chained_optimizers)):
             if config.optimizer.swap.enabled:
                 raise ValueError("optimizer.swap.enabled is unsupported with deferred graph optimizer binding")
-            if config.checkpoint.restore_from is not None and config.checkpoint.restore_optimizer:
+            if (config.optimizer.fp32_main_params and config.checkpoint.restore_from is not None
+                    and config.checkpoint.restore_optimizer):
                 raise ValueError(
-                    "GraphCompiler cannot restore optimizer state for Muon or optimizer.fp32_main_params "
+                    "GraphCompiler cannot restore optimizer state for optimizer.fp32_main_params "
                     "before parameter layouts are bound; set checkpoint.restore_optimizer=false "
                     "to load model weights without optimizer state"
                 )
