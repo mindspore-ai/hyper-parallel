@@ -65,15 +65,18 @@ scheduled FX regions after FSDP and communication scheduling.
   rebuilt during backward instead of being held across the whole step
 - Reuses the dynamic-graph configuration vocabulary
   (`hyper_parallel/trainer/config` `activation_checkpoint:` section):
-  `mode: off / full / selective` maps to `ac_mode` (graph mode rejects
-  `hybrid`, which has no one-policy-per-scope equivalent), the full-mode
+  `mode: off / full / selective / hybrid` maps to `ac_mode`, the full-mode
   `recompute_layer` selector becomes `ac_layer_indices`, and the selective
   `recompute` module/region targets become `ac_selective_recompute_*`, so
-  graph selective recomputes the same modules as the eager path.
+  graph recomputes the same modules as the eager path. `hybrid` composes the
+  two: the `full.recompute_layers` blocks plus the selective targets
+  recompute, while `full.exclude_region.save` modules stay saved inside the
+  full-layer scope (`ac_save_regions`). Excluded layers must fall inside the
+  full recompute selection, mirroring eager `FullCheckpointConfig`.
   `swap_inputs` / `allow_cache_entry_mutation` are ignored with a warning (no
   eager checkpoint cache exists in graph mode), and `selective.swap` /
-  `full.exclude_region` save/swap regions are not supported yet and are
-  ignored with a warning
+  `full.exclude_region.swap` regions are not supported yet and are ignored
+  with a warning
 - The recompute scope and the per-layer boundary units are the discovered
   transformer blocks — the same HuggingFace-marker discovery the eager path
   requires — so a model is AC-eligible in both modes under the same
@@ -81,15 +84,20 @@ scheduled FX regions after FSDP and communication scheduling.
   chain) always stay saved. For `full`, without a selector every discovered
   block recomputes; `ac_layer_count` / `ac_layer_indices` narrow the scope to
   the chosen blocks. For `selective`, only the declared target modules
-  recompute
+  recompute. For `hybrid`, the selected full blocks and the selective target
+  modules recompute, with `ac_save_regions` kept saved
 - `"full"` recomputes every scoped node; `"selective"` recomputes every node
-  inside the declared target modules and saves everything else, matching the
-  eager module/region wrapping semantics
+  inside the declared target modules and saves everything else; `"hybrid"`
+  unions the selected full blocks with the selective targets and honors the
+  save exclusions, matching the eager module/region wrapping semantics
 - Always saved regardless of mode: RNG ops (the graph cannot replay random
   state), in-place mutations, their forward consumers, and the mutated
-  tensor's forward readers, SymInt scalars, and nodes read forward across a
-  block boundary (their original stays alive anyway, so recomputing them
-  would be pure waste)
+  tensor's forward readers, SymInt scalars, and full-block nodes read forward
+  across a block boundary (their original stays alive anyway, so recomputing
+  them would be pure waste). Selective-target outputs are exempt and recompute
+  in backward like an eager module wrap, so `lm_head` logits / embedding
+  outputs / router scores are freed at their last forward use and rebuilt
+  during backward instead of spanning the whole step
 - Recompute duplicates carry `autograd_backward`, so `FSDPPass` counts them
   as backward consumers and inserts the backward re-gather for them;
   `PpPass` phase classification and the overlap passes inherit the rewrite
@@ -102,22 +110,35 @@ Trainer configuration (graph mode reuses the eager section):
 
 ```yaml
 activation_checkpoint:
-  mode: full            # off (default) / full / selective (hybrid is rejected)
+  mode: full            # off (default) / full / selective / hybrid
   full:
     recompute_layer: [0, 1, 2, 3]   # projected to ac_layer_indices
+    exclude_region:
+      save:
+        self_attn: [1]   # projected to ac_save_regions (stays saved)
 # or, matching the eager selective targets:
 # mode: selective
 # selective:
 #   recompute:
 #     mlp: [0, 1]      # layer-relative module targets -> ac_selective_recompute_regions
 #     norm: [2]
+# or both (disjoint full/selective layers):
+# mode: hybrid
+# full:
+#   recompute_layer: [0-19]
+# selective:
+#   recompute:
+#     mlp.gate: [20-39]
 ```
 
 `full.recompute_layer` follows the trainer schema (integer indices and closed
 ranges such as `"1-3"`); graph mode consumes the normalized indices.
+`full.exclude_region.save` modules must sit inside the full recompute layers.
 
 Or drive it directly: `PassConfig(ac_mode="full", ac_layer_count=8)` or
-`PassConfig(ac_mode="selective", ac_selective_recompute_regions=[("mlp", [0, 1])])`.
+`PassConfig(ac_mode="selective", ac_selective_recompute_regions=[("mlp", [0, 1])])`,
+or `PassConfig(ac_mode="hybrid", ac_layer_indices=[0, 1],
+ac_selective_recompute_modules=["lm_head"], ac_save_regions=[("self_attn", [1])])`.
 Layer selectors require the model to advertise the HuggingFace
 `gradient_checkpointing` marker on a repeated block container (the same
 contract as the eager path).
@@ -603,7 +624,7 @@ tracer. It adds no runtime dependency on the separate MagiCompiler checkout.
 | FSDP / DDP / HSDP | Implemented | `FSDPPass`; `PassConfig.dp_mode` selects the mode |
 | PP | Implemented | `PpPass` + `pp_schedule` (`gpipe` / `1f1b` / `interleaved_1f1b` / `vpp`), including VPP via `pp_chunks > 1`; pure PP and the PP+FSDP / PP+DDP hybrid (2-D `(pp, DP)` mesh) |
 | TP (+ SP / LP) | Via `mesh_context` | TP collectives are baked into automodel boundary forwards; graph mode reuses the mesh |
-| Activation checkpoint | Implemented | `ActivationCheckpointPass` (`ac_mode: full` / `selective`); reuses the eager `activation_checkpoint` config (full-mode layer selector, selective recompute targets) |
+| Activation checkpoint | Implemented | `ActivationCheckpointPass` (`ac_mode: full` / `selective` / `hybrid`); reuses the eager `activation_checkpoint` config (full-mode layer selector, selective recompute targets, `full.exclude_region.save` exclusions) |
 | Activation offload | Implemented | `CpuOffloadPass`; reuses the dynamic `activation_swap: attention` config, offloads saved attention activations to host with a largest-first budget |
 | PP + HSDP / PP + TP | Planned | HSDP needs a 3-D mesh; TP-in-stage needs per-stage TP collectives in the graph |
 | EP | Implemented (limited) | Expert parameters shard over the `edp_shard` axis and optionally gradient-reduce over `edp_replicate`; requires a `MeshContext` with `fsdp_moe_mesh`, `fsdp_enabled=True`, and `PP=1`. CP is supported (it joins the expert data-parallel domain); dense HSDP may compose with expert EDP replication |
@@ -661,7 +682,10 @@ tracer. It adds no runtime dependency on the separate MagiCompiler checkout.
 - **Activation checkpointing shares the eager contract**: the recompute scope
   is the discovered HuggingFace-marker transformer blocks, so a model without
   the `gradient_checkpointing` marker + repeated block container is rejected
-  (the eager path raises the same way). `swap_inputs` and
+  (the eager path raises the same way) whenever full-layer or hybrid-layer
+  selection is active. `hybrid` and `full.exclude_region.save` are supported
+  (`ac_save_regions`); only `exclude_region.swap` / `selective.swap` remain
+  unsupported and are ignored with a warning. `swap_inputs` and
   `allow_cache_entry_mutation` from the eager `activation_checkpoint` section
   are ignored in graph mode (with a warning / info log). RNG ops inside the
   recompute scope are always saved (the graph cannot replay random state),
