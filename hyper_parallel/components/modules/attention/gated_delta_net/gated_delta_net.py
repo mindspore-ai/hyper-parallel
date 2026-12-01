@@ -221,7 +221,7 @@ class GatedDeltaNetModule(nn.Module):
         beta = beta_logits.sigmoid()
         decay = -a_log.float().exp() * F.softplus(decay_logits.float() + dt_bias)
         groups = self.num_v_heads // self.num_k_heads
-        if groups > 1 and self.backend != "ascendc":
+        if groups > 1 and self.backend == "eager":
             # The native GVA kernels index shared Q/K directly. Existing eager
             # and Triton state kernels still require matched head counts.
             query = query.repeat_interleave(groups, dim=2)

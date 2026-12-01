@@ -1,6 +1,7 @@
 # KDA Triton Backend
 
-The public KDA backend names are `eager` and `triton`.
+This directory contains the kernels retained by the `triton` KDA backend.
+The `ascendc` backend has its own adapter outside this directory.
 
 - `eager` uses Hyper-Parallel's PyTorch reference implementation and does not
   import FLA or Triton.
@@ -11,30 +12,32 @@ The public KDA backend names are `eager` and `triton`.
 The validated upstream revision is:
 
 ```text
-fla-org/flash-linear-attention@6b6f546f9bd10a97be1e8cf2f0120de70cfca482
+fla-org/flash-linear-attention@v0.6.0
+413ad2c655ece57b94bc9ddc51fdbd43cf09d984
 ```
 
 The upstream project is distributed under the MIT License:
 <https://github.com/fla-org/flash-linear-attention>.
 
-Until that revision is available as a stable package release, install it
-without allowing it to replace the Torch/Torch-NPU versions selected by the
-Hyper-Parallel environment:
+Use the official release with Torch 2.10.0, torch-npu 2.10.0.post7 and
+Triton-Ascend 3.6.0. After installing the compatible runtime and dependencies:
 
 ```bash
 FLA_REPOSITORY="https://github.com/fla-org/flash-linear-attention"
-FLA_REVISION="6b6f546f9bd10a97be1e8cf2f0120de70cfca482"
+FLA_REVISION="v0.6.0"
 pip install --no-deps "git+${FLA_REPOSITORY}@${FLA_REVISION}"
 ```
 
 Selecting `backend="triton"` performs a lazy runtime check for FLA >= 0.6.0,
-Triton-Ascend, the NPU backend registrations, and all staged KDA APIs. Missing
+Triton-Ascend >= 3.6.0, the NPU backend registrations, and all staged KDA APIs. Missing
 or incompatible dependencies raise `RuntimeError`; there is no silent eager
 fallback.
 
 The `_triton/kimi_delta_attention/state_summary.py` file is Hyper-Parallel's
-own fixed-shape affine summary implementation. It is retained because FLA's
-public KDA API does not expose the state exchange required by Hyper-Parallel.
+own fixed-shape affine summary implementation. FLA also exports generic CP
+summaries, but their finite-precision S/G feedback differs from the Ascend local
+h/dhu kernels. Its G/N path additionally constructs N, which cached-M protocols
+do not need. Hyper retains the paired summaries and protocol-specific merges.
 S/G follow the Ascend local h/dhu kernels; M uses explicit FP32 chunk
 transfers. Backward reuses the cached local M transpose. See the
 [KDA CP guide](../../../../../docs/guide/kda_context_parallel.md) for the

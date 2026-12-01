@@ -189,10 +189,8 @@ def kda_state_transition_kernel(
     tokens = tl.arange(0, BT)
     output_offsets = head * K * K + rows[:, None] * K + columns[None, :]
     matrix = (rows[:, None] == columns[None, :]).to(tl.float32)
-    # Ascend cannot carry the Cube result directly into the next Cube input.
-    # Each program owns disjoint output columns, so this FP32 feedback needs
-    # neither an inter-program barrier nor a per-chunk matrix workspace.
-    tl.store(transition + output_offsets, matrix)
+    # Keep FP32 feedback in the loop; the current compiler can retain this
+    # state without a global-memory store/load on every chunk.
     for chunk in range(tl.cdiv(T, BT)):
         offsets = ((batch * T + chunk * BT + tokens[:, None]) * H + local_head) * K + rows[None, :]
         key_tile = tl.load(key + offsets, mask=chunk * BT + tokens[:, None] < T, other=0.0)
@@ -202,9 +200,10 @@ def kda_state_transition_kernel(
         diagonal = tl.where(rows[:, None] == rows[None, :], decay[:, None], 0.0)
         interaction = tl.dot(tl.trans(key_tile), weight_tile)
         chunk_transition = diagonal - interaction
-        previous = tl.load(transition + output_offsets)
+        previous = matrix
         updated = tl.dot(chunk_transition, previous, input_precision="ieee")
-        tl.store(transition + output_offsets, updated)
+        matrix = updated
+    tl.store(transition + output_offsets, matrix)
 
 
 @triton.jit(do_not_specialize=["T"])
