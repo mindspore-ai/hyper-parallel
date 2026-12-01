@@ -21,3 +21,4 @@ ascend910b:
   auto_models: 1200
   ops: 1200
   compile: 1200
+  tools: 960
