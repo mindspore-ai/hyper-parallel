@@ -79,6 +79,7 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
         self.state_cp_method = state_cp_method
         self.allgather_group_size = allgather_group_size
         self.p2p_head_chunks = p2p_head_chunks
+        self.p2p_transport = None
         if reuse_cp_state_on_recompute and backend not in ("triton", "ascendc"):
             raise NotImplementedError("Checkpoint entry caching requires the Triton or Ascend C state backend.")
         self.reuse_cp_state_on_recompute, self._cp_entry_key = reuse_cp_state_on_recompute, object()
@@ -137,6 +138,27 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
         if self.state_cp_method == "recursive_doubling" and self.state_cp is not None:
             self.state_cp.initialize_group()
 
+    def bind_state_transport(self, transport: Any) -> None:
+        """Borrow an explicitly owned one-sided transport after chronological CP binding.
+
+        Args:
+            transport: KDAOneSidedP2P whose arena uses this layer's state group.
+
+        The live SDK resource stays outside family requests and their copied configuration
+        snapshots. The caller retains responsibility for collective initialization and close.
+        """
+        if self.cp_context is None or self.state_size <= 1:
+            raise ValueError("Bind a KDA state CP group before its one-sided transport.")
+        if self.backend not in ("triton", "ascendc") or self.state_cp_method != "p2p" or self.ulysses_size != 1:
+            raise ValueError("One-sided transport requires Triton or Ascend C P2P without Ulysses.")
+        if self.p2p_head_chunks != 1:
+            raise ValueError("Set packet count on the one-sided transport, not p2p_head_chunks.")
+        if transport.arena.group is not self.state_mesh.get_group():
+            raise ValueError("One-sided transport must borrow this layer's bound state CP group.")
+        if self.p2p_transport is not None and self.p2p_transport is not transport:
+            raise ValueError("A bound KDA transport cannot be replaced while the layer may own live graphs.")
+        self.p2p_transport = transport
+
     def _run_state_backend(self, operands: tuple, info: PackedSequenceInfo | None,
                            a_log: torch.Tensor, dt_bias: torch.Tensor) -> torch.Tensor:
         """Inject states inside backend autograd, reusing the local path at state degree one."""
@@ -148,7 +170,7 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
             return ascendc_state_kda(
                 *operands, a_log=a_log.float(), dt_bias=dt_bias.float(), lower_bound=self.lower_bound,
                 state_cp=self.state_cp, cp_mesh=self.state_mesh, sequence_info=info,
-                p2p_head_chunks=self.p2p_head_chunks,
+                p2p_head_chunks=self.p2p_head_chunks, p2p_transport=self.p2p_transport,
                 reuse_cp_state_on_recompute=self.reuse_cp_state_on_recompute, cache_key=self._cp_entry_key)
         if self.backend != "triton":
             raise NotImplementedError("KDA state CP requires Triton or Ascend C; eager supports local/pure Ulysses")
@@ -158,7 +180,7 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
             chunk_size=self.chunk_size, safe_gate=self.safe_gate,
             cp_group=self.state_mesh.get_group(), cp_rank=rank, cp_size=size,
             prev_rank=int(ranks[max(rank - 1, 0)]), next_rank=int(ranks[min(rank + 1, size - 1)]),
-            state_cp=self.state_cp, sequence_info=info,
+            state_cp=self.state_cp, sequence_info=info, p2p_transport=self.p2p_transport,
             reuse_cp_state_on_recompute=self.reuse_cp_state_on_recompute, cache_key=self._cp_entry_key)
 
     def run_state_core(self, operands: tuple, info: PackedSequenceInfo | None,
@@ -591,12 +613,38 @@ def _sequence_metadata(sequence_info, device, chunk_size):
     return plan, varlen, dict(varlen, chunk_offsets=plan.chunk_offsets)
 
 
-def _exchange_forward(kg, w, u, gate, sequence_info, state_cp, send_next, chunk_size,
-                      cp_rank, cp_size, initial_state, recv_handle, next_rank, cp_group):
-    """Produce only consumed summaries and keep an outgoing buffer alive until its send completes."""
+def _begin_kda_pull(ctx, transport, direction, receives, sends, *, replay=False):
+    """Keep the graph's lease even when replay reuses an entry without a new epoch."""
+    if transport is None:
+        return None
+    if direction == 0:
+        ctx.p2p_lease = transport.arena.retain_autograd()
+    else:
+        ctx.p2p_lease.check()
+    return None if replay else transport.arena.begin(direction, receives, sends)
+
+
+def _begin_kda_state_exchange(ctx, p2p_transport, state_cp, direction, receives, sends,
+                              state_shape, device, source, cp_group):
+    """Reserve one-sided ownership or prepost the HCCL inlet before local work."""
+    incoming = None
+    recv_handle = None
+    exchange = _begin_kda_pull(ctx, p2p_transport, direction, receives, sends)
+    if exchange is None and state_cp is None and receives:
+        incoming = torch.empty(state_shape, device=device, dtype=torch.float32)
+        recv_handle = dist.irecv(incoming, src=source, group=cp_group)
+    return incoming, recv_handle, exchange
+
+
+def _prepare_kda_forward_summary(kg, w, u, gate, sequence_info, state_cp, cp_rank, cp_size,
+                                 send_next, chunk_size, p2p_transport, exchange):
+    """Produce only the forward summaries required by the selected exchange."""
     state_ext = None
     transition = None
-    if sequence_info is not None:
+    if exchange is not None:
+        state_ext, transition = p2p_transport.prepare_forward(
+            kg, w, u, gate, sequence_info, chunk_size, exchange)
+    elif sequence_info is not None:
         state_ext, transition = _prepare_packed_kda_summary(
             kg, w, u, gate, sequence_info, state_cp, send_next, chunk_size,
         )
@@ -608,6 +656,12 @@ def _exchange_forward(kg, w, u, gate, sequence_info, state_cp, send_next, chunk_
             )
         elif state_cp is not None or cp_rank < cp_size - 1:
             state_ext, transition = kda_state_summary_forward_from_prepared(kg, w, u, gate, chunk_size=chunk_size)
+    return state_ext, transition
+
+
+def _exchange_kda_forward_state(state_ext, transition, initial_state, recv_handle,
+                                state_cp, send_next, next_rank, cp_group, sequence_info, exchange):
+    """Apply and send the outlet before joining any unrelated reset inlet."""
     # A reset makes the outgoing summary independent of the incoming state.
     # Wait before apply only when it actually reads that state; local h still waits below.
     if recv_handle is not None and (sequence_info is None or sequence_info.transfer_active):
@@ -617,9 +671,10 @@ def _exchange_forward(kg, w, u, gate, sequence_info, state_cp, send_next, chunk_
     send_handle = None
     send_state = None
     state_cache = (transition,) if transition is not None else ()
-    if state_cp is not None:
+    if exchange is not None:
+        initial_state = exchange.wait_input()
+    elif state_cp is not None:
         initial_state, state_cache = state_cp.forward(state_ext, transition)
-        transition = None
     elif send_next:
         summary_initial = initial_state if transition is not None else None
         final_state = apply_kda_state_summary(state_ext, transition, summary_initial)
@@ -631,27 +686,41 @@ def _exchange_forward(kg, w, u, gate, sequence_info, state_cp, send_next, chunk_
     return initial_state, state_cache, send_handle, send_state
 
 
-def _exchange_backward(ctx, query_gated, key_gated, w, gate, grad_output, grad_value_local,
-                       state_shape, state_cache, grad_final_state, recv_handle):
-    """Produce G and reverse the state exchange without changing local backward arithmetic."""
+def _prepare_kda_backward_summary(ctx, query_gated, key_gated, w, gate, grad_output,
+                                  grad_value_local, state_cache, exchange):
+    """Produce G for reverse-state consumers, preserving reset omissions."""
     sequence_info = ctx.sequence_info
     grad_state_ext = None
-    if ctx.state_cp is not None or ctx.receive_previous:
+    if exchange is not None:
+        grad_state_ext = ctx.p2p_transport.prepare_backward(
+            query_gated, key_gated, w, gate, grad_output, grad_value_local, ctx.scale,
+            ctx.chunk_size, sequence_info, state_cache[0] if state_cache else None, exchange)
+    elif ctx.state_cp is not None or ctx.receive_previous:
         if sequence_info is not None and not sequence_info.continues_previous:
             if not getattr(ctx.state_cp, "allows_absent_summaries", False):
-                grad_state_ext = query_gated.new_zeros(state_shape, dtype=torch.float32)
+                grad_state_ext = query_gated.new_zeros(
+                    (query_gated.shape[0], grad_value_local.shape[2],
+                     query_gated.shape[-1], grad_value_local.shape[-1]), dtype=torch.float32)
         else:
             head = slice(None) if sequence_info is None else sequence_info.head
             grad_state_ext = kda_state_gradient_summary_from_prepared(
                 query_gated[:, head], key_gated[:, head], w[:, head], gate[:, head],
                 grad_output[:, head], grad_value_local[:, head], ctx.scale, chunk_size=ctx.chunk_size,
             )
+    return grad_state_ext
+
+
+def _exchange_kda_backward_state(ctx, grad_state_ext, state_cache, grad_final_state, recv_handle, exchange):
+    """Send reverse summaries before joining an unrelated reset gradient."""
+    sequence_info = ctx.sequence_info
     if recv_handle is not None and (sequence_info is None or sequence_info.transfer_active):
         recv_handle.wait()
         recv_handle = None
     send_handle = None
     send_state_gradient = None
-    if ctx.state_cp is not None:
+    if exchange is not None:
+        grad_final_state = exchange.wait_input()
+    elif ctx.state_cp is not None:
         grad_final_state = ctx.state_cp.backward(grad_state_ext, state_cache)
     elif ctx.receive_previous:
         transition = state_cache[0] if state_cache else None
@@ -666,7 +735,7 @@ def _exchange_backward(ctx, query_gated, key_gated, w, gate, grad_output, grad_v
 
 
 def _receive_kda_entry(query, value, state_cp, sequence_info, communication, kernel_options,
-                       receive_previous, reuse, cache_key):
+                       receive_previous, reuse, cache_key, p2p_transport):
     """Bind checkpoint replay or post a P2P entry before local Prepare executes."""
     cp_group, prev_rank, cp_rank, cp_size = communication
     entry_cache, replay = bind_cp_recompute_cache(reuse)
@@ -674,10 +743,10 @@ def _receive_kda_entry(query, value, state_cp, sequence_info, communication, ker
         sequence_info.global_offsets, sequence_info.start, sequence_info.end)
     signature = (cache_key, "kda_triton", cp_group, cp_rank, cp_size,
                  type(state_cp), getattr(state_cp, "width", None), query.shape, value.shape,
-                 query.device, query.dtype, value.dtype, kernel_options, sequence)
+                 query.device, query.dtype, value.dtype, kernel_options, sequence, p2p_transport)
     cached_state = entry_cache.pop(signature) if replay else None
     initial_state = recv_handle = None
-    if not replay and state_cp is None and receive_previous:
+    if not replay and state_cp is None and receive_previous and p2p_transport is None:
         shape = (query.shape[0], value.shape[2], query.shape[-1], value.shape[-1])
         initial_state = query.new_empty(shape, dtype=torch.float32)
         recv_handle = dist.irecv(initial_state, src=prev_rank, group=cp_group)
@@ -709,6 +778,7 @@ class _KDAStateCPFunction(torch.autograd.Function):
         sequence_info: Optional[PackedSequenceInfo],
         reuse_cp_state_on_recompute: bool,
         cache_key: object,
+        p2p_transport: Any,
     ) -> torch.Tensor:
         """Prepare local KDA, propagate its state, and produce token outputs.
 
@@ -758,7 +828,9 @@ class _KDAStateCPFunction(torch.autograd.Function):
         entry_cache, signature, cached_state, initial_state, recv_handle = _receive_kda_entry(
             query, value, state_cp, sequence_info, (cp_group, prev_rank, cp_rank, cp_size),
             (chunk_size, lower_bound, scale, safe_gate), receive_previous,
-            reuse_cp_state_on_recompute, cache_key)
+            reuse_cp_state_on_recompute, cache_key, p2p_transport)
+        exchange = _begin_kda_pull(
+            ctx, p2p_transport, 0, receive_previous, send_next, replay=cached_state is not None)
 
         w, u, _, kg, attention_qk, attention_kk = ops.chunk_kda_fwd_intra(
             q=query, k=key, v=value, gk=gate, beta=beta, scale=scale, chunk_size=chunk_size, safe_gate=safe_gate,
@@ -766,16 +838,19 @@ class _KDAStateCPFunction(torch.autograd.Function):
         )
         # The gated query is unused here and is recomputed in backward.
         del _
+        state_ext = transition = None
         if cached_state is not None:
             initial_state, state_cache = cached_state
             send_handle = send_state = None
         else:
-            initial_state, state_cache, send_handle, send_state = _exchange_forward(
-                kg, w, u, gate, sequence_info, state_cp, send_next, chunk_size,
-                cp_rank, cp_size, initial_state, recv_handle, next_rank, cp_group)
+            state_ext, transition = _prepare_kda_forward_summary(
+                kg, w, u, gate, sequence_info, state_cp, cp_rank, cp_size,
+                send_next, chunk_size, p2p_transport, exchange)
+            initial_state, state_cache, send_handle, send_state = _exchange_kda_forward_state(
+                state_ext, transition, initial_state, recv_handle, state_cp, send_next,
+                next_rank, cp_group, sequence_info, exchange)
             if entry_cache is not None:
-                # RD backward needs its exact pre-round transfers even when
-                # checkpoint replay skips the entire forward state exchange.
+                # Backward must retain the original transfers when replay skips communication.
                 entry_cache.save(signature, (initial_state, state_cache))
         kernel_initial_state = initial_state if sequence_info is None else sequence_info.first_state(initial_state)
         states, value_new, _ = ops.chunk_gated_delta_rule_fwd_h(
@@ -789,7 +864,9 @@ class _KDAStateCPFunction(torch.autograd.Function):
         )
         if send_handle is not None:
             send_handle.wait()
-        del send_state
+        del send_state, state_ext, transition
+        if exchange is not None:
+            exchange.finish()
 
         saved_initial_state = initial_state
         if saved_initial_state is None:
@@ -804,6 +881,7 @@ class _KDAStateCPFunction(torch.autograd.Function):
             ctx, (scale, lower_bound, chunk_size, safe_gate),
             (cp_group, prev_rank, next_rank, cp_rank, cp_size, receive_previous, send_next),
             state_cp, state_cache, sequence_info)
+        ctx.p2p_transport = p2p_transport
         return output.to(value.dtype)
 
     @staticmethod
@@ -841,14 +919,10 @@ class _KDAStateCPFunction(torch.autograd.Function):
         kernel_initial_state = initial_state if sequence_info is None else sequence_info.first_state(initial_state)
         grad_output = grad_output.contiguous()
 
-        grad_final_state = None
-        recv_handle = None
-        if ctx.state_cp is None and ctx.send_next:
-            grad_final_state = torch.empty(
-                (query.shape[0], value.shape[2], query.shape[-1], value.shape[-1]), device=query.device,
-                dtype=torch.float32,
-            )
-            recv_handle = dist.irecv(grad_final_state, src=ctx.next_rank, group=ctx.cp_group)
+        grad_final_state, recv_handle, exchange = _begin_kda_state_exchange(
+            ctx, ctx.p2p_transport, ctx.state_cp, 1, ctx.send_next, ctx.receive_previous,
+            (query.shape[0], value.shape[2], query.shape[-1], value.shape[-1]), query.device,
+            ctx.next_rank, ctx.cp_group)
 
         beta = ops.fused_beta_sigmoid(beta_raw)
         gate = ops.kda_gate_chunk_cumsum(
@@ -866,10 +940,10 @@ class _KDAStateCPFunction(torch.autograd.Function):
             q=query, k=key, v=value_new, do=grad_output, A=attention_qk, scale=ctx.scale,
             chunk_size=ctx.chunk_size, **varlen,
         )
-        grad_final_state, send_handle, send_state_gradient = _exchange_backward(
-            ctx, query_gated, key_gated, w, gate, grad_output, grad_value_local,
-            (query.shape[0], value.shape[2], query.shape[-1], value.shape[-1]),
-            state_cache, grad_final_state, recv_handle)
+        grad_state_ext = _prepare_kda_backward_summary(
+            ctx, query_gated, key_gated, w, gate, grad_output, grad_value_local, state_cache, exchange)
+        grad_final_state, send_handle, send_state_gradient = _exchange_kda_backward_state(
+            ctx, grad_state_ext, state_cache, grad_final_state, recv_handle, exchange)
         kernel_grad_final = grad_final_state if sequence_info is None else sequence_info.last_state(grad_final_state)
         grad_states, _, grad_value = ops.chunk_gated_delta_rule_bwd_dhu(
             q=query_gated, k=key_gated, w=w, gk=gate, h0=kernel_initial_state, dht=kernel_grad_final, do=grad_output,
@@ -911,11 +985,14 @@ class _KDAStateCPFunction(torch.autograd.Function):
         grad_key = ops.l2norm_bwd(key, key_rstd, grad_key)
         if send_handle is not None:
             send_handle.wait()
-        del send_state_gradient
+        del send_state_gradient, grad_state_ext
+        if exchange is not None:
+            exchange.finish()
+            ctx.p2p_lease.complete()
 
         return (
             grad_query, grad_key, grad_value, grad_gate, grad_beta, grad_a_log, grad_dt_bias, None, None, None,
-            None, None, None, None, None, None, None, None, None, None,
+            None, None, None, None, None, None, None, None, None, None, None,
         )
 
 
@@ -942,6 +1019,7 @@ def triton_state_kda(
     sequence_info: Optional[PackedSequenceInfo] = None,
     reuse_cp_state_on_recompute: bool = False,
     cache_key: object = None,
+    p2p_transport: Any = None,
 ) -> torch.Tensor:
     """Run one sequence-sharded KDA segment with a selected state CP executor.
 
@@ -968,6 +1046,7 @@ def triton_state_kda(
         state_cp: State executor returning an invocation cache; None selects existing P2P.
         reuse_cp_state_on_recompute: Retain actual entry and backward transfers across outer checkpoint replay.
         cache_key: Stable layer identity for replay order validation.
+        p2p_transport: Optional explicitly owned one-sided transport; requires state_cp=None.
 
     Returns:
         Output tokens in the local sequence layout.
@@ -990,6 +1069,12 @@ def triton_state_kda(
             raise ValueError("Packed state CP requires batch dimension one.")
         resolve_packed_sequence({"packed_sequence_info": sequence_info}, query.shape[1],
                                 cp_rank=cp_rank, cp_size=cp_size)
+    if p2p_transport is not None:
+        if state_cp is not None:
+            raise ValueError("A one-sided transport cannot be combined with an AG/RD executor.")
+        p2p_transport.validate(cp_group, query, value, chunk_size)
+        if (cp_rank, cp_size) != (p2p_transport.arena.rank, p2p_transport.arena.size):
+            raise ValueError("KDA rank metadata differs from the state transport group.")
     effective_scale = query.shape[-1] ** -0.5 if scale is None else float(scale)
     return _KDAStateCPFunction.apply(
         query,
@@ -1012,6 +1097,7 @@ def triton_state_kda(
         sequence_info,
         reuse_cp_state_on_recompute,
         cache_key,
+        p2p_transport,
     )
 
 
@@ -1035,7 +1121,10 @@ def _exchange_native_gradient(ctx, ops, inputs, reception):
         return None, None, None
     gk, qg, kg, weights, grad, dv_local_head = inputs
     maps = None
-    if ctx.exchange.needs_summary(False):
+    producer = getattr(ctx.exchange, "prepare_backward", None)
+    if producer is not None:
+        producer(ops, inputs, ctx.head, ctx.scale, reception)
+    elif ctx.exchange.needs_summary(False):
         # Only the stock G/N ABI rounds gk; local dhu/finalize retain FP32.
         summary_gate = gk.to(qg.dtype)
         # The public backward summary processes one window, unlike forward S/M.
@@ -1088,7 +1177,10 @@ class _AscendCKDAState(torch.autograd.Function):
             if exchange.batch_size > 1:
                 tail = head = metadata["cu_seqlens"]
             maps = None
-            if exchange.needs_summary(True):
+            producer = getattr(exchange, "prepare_forward", None)
+            if producer is not None:
+                producer(ops, prepared, tail, reception)
+            elif exchange.needs_summary(True):
                 maps = ops.pre_process_fwd_kernel_merged(
                     prepared.kg, prepared.w, prepared.u, gk=prepared.gk, cu_seqlens=tail)
             initial, send_handle, outgoing = exchange.exchange(ops, maps, reception, True, prefix)
@@ -1127,7 +1219,22 @@ class _AscendCKDAState(torch.autograd.Function):
         if send_handle is not None:
             send_handle.wait()
         del outgoing
+        finish = getattr(ctx.exchange, "finish_backward", None)
+        if finish is not None:
+            finish()
         return (*gradients, None, None, None, None)
+
+
+def _validate_native_kda_inputs(query, key, value, gate, beta, sequence_info):
+    """Validate the existing native layout contract before metadata or communication."""
+    if query.device.type != "npu" or query.dtype != torch.bfloat16:
+        raise ValueError("Native KDA state CP requires BF16 NPU inputs.")
+    if query.ndim != 4 or query.shape[0] < 1 or query.shape[-1] != 128:
+        raise ValueError("Native KDA state CP requires [B,T,H,128] inputs.")
+    if sequence_info is not None and query.shape[0] != 1:
+        raise ValueError("Packed native KDA state CP requires physical batch size 1.")
+    if any(tensor.shape != query.shape for tensor in (key, value, gate)) or beta.shape != query.shape[:-1]:
+        raise ValueError("Native KDA state CP requires matching Q/K/V/gate heads and beta [B,T,H].")
 
 
 def ascendc_state_kda(
@@ -1136,6 +1243,7 @@ def ascendc_state_kda(
     dt_bias: torch.Tensor, state_cp: Any, cp_mesh: Any, sequence_info: Any = None,
     scale: float | None = None, lower_bound: float = -5.0,
     p2p_head_chunks: int = 1, reuse_cp_state_on_recompute: bool = False, cache_key: object = None,
+    p2p_transport: Any = None,
 ) -> torch.Tensor:
     """Run native KDA with P2P, AllGather, grouped AllGather/P2P, or RD.
 
@@ -1155,6 +1263,7 @@ def ascendc_state_kda(
         p2p_head_chunks: Number of state packets for ordinary P2P; keeps Prepare and summaries unsplit.
         reuse_cp_state_on_recompute: Reuse this forward entry during a HyperParallel checkpoint replay.
         cache_key: Stable caller identity; direct callers otherwise follow invocation order.
+        p2p_transport: Explicit one-sided owner, limited to B1 ordinary state P2P.
 
     Returns:
         Output with the query shape. Uses the unmodified native stage APIs:
@@ -1162,23 +1271,24 @@ def ascendc_state_kda(
         Prepared gates, communicated states and summary apply remain FP32.
         These ABI conversions introduce rounding relative to FP32-input kernels.
     """
-    if query.device.type != "npu" or query.dtype != torch.bfloat16:
-        raise ValueError("Native KDA state CP requires BF16 NPU inputs.")
-    if query.ndim != 4 or query.shape[0] < 1 or query.shape[-1] != 128:
-        raise ValueError("Native KDA state CP requires [B,T,H,128] inputs.")
-    if sequence_info is not None and query.shape[0] != 1:
-        raise ValueError("Packed native KDA state CP requires physical batch size 1.")
-    if any(tensor.shape != query.shape for tensor in (key, value, gate)) or beta.shape != query.shape[:-1]:
-        raise ValueError("Native KDA state CP requires matching Q/K/V/gate heads and beta [B,T,H].")
+    _validate_native_kda_inputs(query, key, value, gate, beta, sequence_info)
     batch, tokens = query.shape[:2]
     offsets = None if sequence_info is None else sequence_info.local_offsets
     if batch > 1:
         offsets = tuple(index * tokens for index in range(batch + 1))
     metadata = local_chunk_metadata(offsets, batch * tokens)
     scale = query.shape[-1] ** -0.5 if scale is None else float(scale)
-    exchange = _NativeStateExchange(cp_mesh, state_cp, sequence_info, tokens, query.shape[2],
-                                    p2p_head_chunks, reuse_cp_state_on_recompute=reuse_cp_state_on_recompute,
-                                    cache_key=cache_key, algorithm="kda", batch_size=batch)
+    if p2p_transport is not None:
+        if state_cp is not None or p2p_head_chunks != 1:
+            raise ValueError("One-sided packets cannot be combined with another state protocol or packet setting.")
+        p2p_transport.validate(cp_mesh.get_group(), query, value, 64)
+        exchange = p2p_transport.native_exchange(
+            cp_mesh, sequence_info, tokens,
+            reuse_cp_state_on_recompute=reuse_cp_state_on_recompute, cache_key=cache_key)
+    else:
+        exchange = _NativeStateExchange(cp_mesh, state_cp, sequence_info, tokens, query.shape[2],
+                                        p2p_head_chunks, reuse_cp_state_on_recompute=reuse_cp_state_on_recompute,
+                                        cache_key=cache_key, algorithm="kda", batch_size=batch)
     # Local packing preserves the state mesh: every sample still follows its
     # own cross-rank chain. Parameters retain their original head dimensions.
     inputs = tuple(tensor.reshape(1, batch * tokens, *tensor.shape[2:]).contiguous()
