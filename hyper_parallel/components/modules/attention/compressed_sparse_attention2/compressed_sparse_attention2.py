@@ -664,8 +664,10 @@ class CompressedSparseAttention2Module(nn.Module):
     ) -> torch.Tensor:
         """Run the chosen implementation; unsupported explicit fusion always raises."""
         if self.use_fused_ops:
-            expected_topk = min(512, global_key_length if global_key_length is not None
-                                else global_sequence_length // max(1, self.compress_ratio))
+            key_length = (global_key_length if global_key_length is not None
+                          else global_sequence_length // max(1, self.compress_ratio))
+            configured_topk = getattr(self.config, "index_topk", 512)
+            expected_topk = min(configured_topk, key_length) if topk_indices is not None else 0
             if not (self.candidate_source_layer_idx is None
                     and (topk_indices is None or topk_indices.shape[-1] == expected_topk)
                     and supports_fused_attention_inputs(
