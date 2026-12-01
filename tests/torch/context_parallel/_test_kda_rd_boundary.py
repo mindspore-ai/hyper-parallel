@@ -21,7 +21,9 @@ import torch
 import torch.distributed as dist
 
 import hyper_parallel as hp
-from hyper_parallel.components.modules.attention.kimi_delta_attention.cp_recursive_doubling import KDAStateRecursiveDoubling
+from hyper_parallel.components.modules.attention.kimi_delta_attention.cp_recursive_doubling import (
+    KDAStateRecursiveDoubling,
+)
 
 
 def _assert_boundary(actual, expected):
@@ -34,10 +36,10 @@ def _assert_boundary(actual, expected):
 
 
 def _check(mesh, device):
-    """Check noncommuting maps, reverse live calls and compact invocation caches."""
+    """Check B2 maps, nested autocast, reverse live calls and compact caches."""
     rank, size = mesh.get_local_rank(), mesh.size()
     generator = torch.Generator().manual_seed(724 + sum(mesh.rank_list))
-    shape = (size, 1, 96, 128, 128)
+    shape = (size, 2, 48, 128, 128)
     matrices = torch.randn(shape, generator=generator) * .003 + .9 * torch.eye(128)
     states = torch.randn(shape, generator=generator) * .01
     gradients = torch.randn(shape, generator=generator) * .01
@@ -46,12 +48,28 @@ def _check(mesh, device):
         # A true document reset removes the dependence across this interval.
         invocation_maps[1][size // 2].zero_()
     protocol = KDAStateRecursiveDoubling(mesh.get_group(), rank, tuple(mesh.rank_list))
-    outputs = [protocol.forward((states[rank] * (1 + step)).to(device),
-                                invocation_maps[step][rank].to(device)) for step in range(2)]
+    inputs = [((states[rank] * (1 + step)).to(device), invocation_maps[step][rank].to(device))
+              for step in range(2)]
+    outputs = [protocol.forward(*values) for values in inputs]
+    with torch.autocast(device_type="npu", dtype=torch.bfloat16):
+        autocast_outputs = [protocol.forward(*values) for values in inputs]
+        if not torch.is_autocast_enabled("npu"):
+            raise AssertionError("RD must restore the caller's autocast context")
+    for (state, cache), (reference, reference_cache) in zip(autocast_outputs, outputs):
+        if len(cache) != len(reference_cache):
+            raise AssertionError("Autocast changed the invocation cache layout")
+        for value, expected in zip((state, *cache), (reference, *reference_cache)):
+            torch.testing.assert_close(value, expected, rtol=0, atol=0)
     for step in (1, 0):
         output, cache = outputs[step]
         snapshots = [tensor.clone() for tensor in cache]
-        actual = protocol.backward(gradients[rank].to(device).contiguous(), cache)
+        gradient = gradients[rank].to(device).contiguous()
+        actual = protocol.backward(gradient, cache)
+        with torch.autocast(device_type="npu", dtype=torch.bfloat16):
+            autocast_actual = protocol.backward(gradient, autocast_outputs[step][1])
+            if not torch.is_autocast_enabled("npu"):
+                raise AssertionError("RD backward must restore the caller's autocast context")
+        torch.testing.assert_close(autocast_actual, actual, rtol=0, atol=0)
         expected = torch.zeros_like(states[0], dtype=torch.float64)
         adjoint = torch.zeros_like(expected)
         maps = invocation_maps[step]
