@@ -76,8 +76,9 @@ def check_case(mesh, length, *, packed=False, empty=False):
     dist.barrier()
     local = [state.chunk(size, dim=2)[rank].contiguous().detach().requires_grad_() for state in states]
     batch_layout = prepare_v4_batch(masks, batch, total // size, local[0].device, mesh)
-    attention = CPGroupedQueryAttentionModule(config=Qwen3Config(
-        hidden_size=1024, num_attention_heads=8, num_key_value_heads=1, head_dim=128), ulysses_degree=1)
+    config = Qwen3Config(hidden_size=1024, num_attention_heads=8, num_key_value_heads=1, head_dim=128)
+    config.kv_cp_size = size
+    attention = CPGroupedQueryAttentionModule(config=config)
     attention.bind_parallel(ParallelBinding(mesh_binding=None, cp_context=CPContext(mesh)))
     attention.attention_interface = gqa_v4_forward
     prepared = CPGQAPreparedInputs(

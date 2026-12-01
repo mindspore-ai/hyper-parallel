@@ -31,6 +31,65 @@ from hyper_parallel.models.replacement import module_replacement
 from .grouped_query_attention import GroupedQueryAttentionModule
 
 
+_DEFAULT_GQA_CP_OPTIONS = {
+    "ulysses_cp_size": 1,
+    "ulysses_cp_strategy": "alltoall",
+    "kv_cp_size": 1,
+    "kv_cp_strategy": "allgather",
+    "ring_cp_size": 1,
+    "ring_cp_strategy": "p2p",
+    "ring_cp_load_balance": False,
+    "cp_comm_overlap": False,
+    "prune_documents": True,
+}
+
+
+def _normalize_load_balance(value: bool | str, name: str) -> str:
+    """Normalize the public disabled/zigzag values to an internal name."""
+    if value is False or value in ("none", "false"):
+        return "none"
+    if value == "zigzag":
+        return value
+    raise ValueError(f"{name} must be false or 'zigzag'")
+
+
+def _gqa_cp_options(config: Any) -> dict[str, Any]:
+    """Read and validate the GQA CP options stored on attention config."""
+    options = {name: getattr(config, name, default)
+               for name, default in _DEFAULT_GQA_CP_OPTIONS.items()}
+    for name in ("ulysses_cp_size", "kv_cp_size", "ring_cp_size"):
+        value = options[name]
+        if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+            raise ValueError(f"{name} must be a positive integer")
+    if options["ulysses_cp_strategy"] != "alltoall":
+        raise ValueError("GQA currently supports ulysses_cp_strategy='alltoall'")
+    if options["kv_cp_strategy"] != "allgather":
+        raise ValueError("GQA currently supports kv_cp_strategy='allgather'")
+    if options["ring_cp_strategy"] != "p2p":
+        raise ValueError("GQA currently supports ring_cp_strategy='p2p'")
+    if not isinstance(options["cp_comm_overlap"], bool):
+        raise TypeError("cp_comm_overlap must be boolean")
+    if not isinstance(options["prune_documents"], bool):
+        raise TypeError("prune_documents must be boolean")
+    options["ring_cp_load_balance"] = _normalize_load_balance(
+        options["ring_cp_load_balance"], "ring_cp_load_balance")
+    if options["kv_cp_size"] > 1 and options["ring_cp_size"] > 1:
+        raise ValueError("GQA does not support combining KV AllGather with Ring")
+    if options["ring_cp_load_balance"] != "none" and options["ring_cp_size"] == 1:
+        raise ValueError("ring_cp_load_balance requires ring_cp_size > 1")
+    return options
+
+
+def _store_gqa_cp_options(config: Any, module: nn.Module | None, options: dict[str, Any]) -> None:
+    """Store module-level CP overrides on the config consumed by the CP member."""
+    attention_config = config if config is not None else getattr(module, "config", None)
+    if attention_config is None:
+        raise ValueError("GQA CP options require an attention config")
+    for name, value in options.items():
+        if value is not None:
+            setattr(attention_config, name, value)
+
+
 def validate_gqa_family(*, config: Any, module: nn.Module | None, context: Any, member: Any) -> None:
     """Reject TP degrees that split KV groups before constructing parameters."""
     del context
@@ -42,19 +101,19 @@ def validate_gqa_family(*, config: Any, module: nn.Module | None, context: Any, 
         raise ValueError("GQA head counts must be positive integers")
     if not isinstance(member.arguments.get("fuse_qkv", True), bool):
         raise TypeError("GQA fuse_qkv must be boolean")
-    # Declarative replacement requests omit defaults, unlike a direct Python factory call.
-    if not isinstance(member.arguments.get("overlap", False), bool):
-        raise TypeError("GQA overlap must be boolean")
-    _validate_gqa_degrees(config, member)
+    options = _gqa_cp_options(config)
+    if options["ulysses_cp_size"] * options["kv_cp_size"] * options["ring_cp_size"] != member.axis_sizes["cp"]:
+        raise ValueError(
+            "GQA CP factors must multiply to accelerator.cp_size: "
+            f"{options['ulysses_cp_size']} × {options['kv_cp_size']} × {options['ring_cp_size']} "
+            f"!= {member.axis_sizes['cp']}"
+        )
+    _validate_gqa_degrees(config, member, options)
 
 
-def _validate_gqa_degrees(config, member):
+def _validate_gqa_degrees(config, member, options):
     """Check TP/CP factors against whole Q and KV groups."""
-    degree = member.arguments.get("ulysses_degree")
-    cp = member.axis_sizes["cp"]
-    degree = cp if degree is None else degree
-    if (not isinstance(degree, int) or isinstance(degree, bool)) or degree < 1 or (cp > 1 and cp % degree):
-        raise ValueError("GQA Ulysses degree must be a positive integer dividing CP degree")
+    degree = options["ulysses_cp_size"]
     tp = member.axis_sizes["tp"]
     if config.num_attention_heads % tp:
         raise ValueError("GQA query heads must be divisible by TP degree")
@@ -64,8 +123,9 @@ def _validate_gqa_degrees(config, member):
             "TP KV replication is not implemented"
         )
 
-    if cp > 1 and (config.num_attention_heads // tp % degree or config.num_key_value_heads // tp % degree):
-        raise ValueError("GQA Ulysses degree must divide TP-local Q and KV heads")
+    if degree > 1 and (config.num_attention_heads // tp % degree or config.num_key_value_heads // tp % degree):
+        raise ValueError("GQA ulysses_cp_size must divide TP-local Q and KV heads")
+
 
 def gqa_sharding(*, module: nn.Module, module_fqn: str, member: Any, context: Any) -> ModuleShardingSpec:
     """Own all GQA parameters and declare the actual external token layout."""
@@ -117,11 +177,9 @@ def gqa_local_parallel_spec(*, module: nn.Module, member: Any) -> ParallelModule
 
 
 def _build_local(
-    *, config: Any = None, module: nn.Module | None = None, module_fqn: str = "", context: Any = None,
-    fuse_qkv: bool = True, overlap: bool = False, ulysses_degree: int | None = None,
+    *, config: Any = None, module: nn.Module | None = None, fuse_qkv: bool = True,
 ) -> nn.Module:
-    """Build standalone math; the family retains CP options and owns parallel layouts."""
-    del module_fqn, context, overlap, ulysses_degree
+    """Build standalone GQA math without receiving family-owned CP controls."""
     return GroupedQueryAttentionModule(config=config, module=module, fuse_qkv=fuse_qkv)
 
 
@@ -129,9 +187,13 @@ def _build_local(
 def GroupedQueryAttention(  # pylint: disable=invalid-name
     *, config: Any = None, module: nn.Module | None = None, module_fqn: str = "",
     context: Any = None, mesh: Any = None, fuse_qkv: bool = True,
-    overlap: bool = False, ulysses_degree: int | None = None,
+    ulysses_cp_size: int | None = None, ulysses_cp_strategy: str | None = None,
+    kv_cp_size: int | None = None, kv_cp_strategy: str | None = None,
+    ring_cp_size: int | None = None, ring_cp_strategy: str | None = None,
+    ring_cp_load_balance: bool | str | None = None,
+    cp_comm_overlap: bool | None = None, prune_documents: bool | None = None,
 ) -> nn.Module:
-    """Build one GQA family with fixed projections and independent CP scheduling.
+    """Build GQA; module-level CP overrides are stored on its attention config.
 
     Args:
         config: Native dimensions/options; mutually exclusive with module. Q/K RMSNorm is opt-in via qk_norm.
@@ -140,15 +202,32 @@ def GroupedQueryAttention(  # pylint: disable=invalid-name
         context: Logical parallel configuration, independent of concrete process groups.
         mesh: Existing job mesh, borrowed by the shared execution binder.
         fuse_qkv: Use grouped linear_qkv (True) or independent Q/K/V Parameters (False); fixed at construction.
-        overlap: Submit ready Q/K/V transfers before independent projection stages.
-        ulysses_degree: Head-parallel CP factor; 1 selects KV AG, None selects pure Ulysses.
+        ulysses_cp_size: Number of ranks exchanging sequence for heads.
+        ulysses_cp_strategy: Currently only ``alltoall`` is supported.
+        kv_cp_size: Number of ranks in the original KV AllGather domain.
+        kv_cp_strategy: Currently only ``allgather`` is supported.
+        ring_cp_size: Number of ranks in Ring; may combine with Ulysses.
+        ring_cp_strategy: Currently only ``p2p`` is supported.
+        ring_cp_load_balance: Optional ``zigzag`` balancing for Ring query work.
+        cp_comm_overlap: Submit supported CP communications asynchronously.
+        prune_documents: Prune unused packed-document KV routes in Ring mode.
 
     Returns:
         The local or CP member with fixed parameter names and family provenance.
     """
+    _store_gqa_cp_options(config, module, {
+        "ulysses_cp_size": ulysses_cp_size,
+        "ulysses_cp_strategy": ulysses_cp_strategy,
+        "kv_cp_size": kv_cp_size,
+        "kv_cp_strategy": kv_cp_strategy,
+        "ring_cp_size": ring_cp_size,
+        "ring_cp_strategy": ring_cp_strategy,
+        "ring_cp_load_balance": ring_cp_load_balance,
+        "cp_comm_overlap": cp_comm_overlap,
+        "prune_documents": prune_documents,
+    })
     return build_family(GroupedQueryAttention, config=config, module=module, module_fqn=module_fqn,
-                        context=context, mesh=mesh, fuse_qkv=fuse_qkv,
-                        overlap=overlap, ulysses_degree=ulysses_degree)
+                        context=context, mesh=mesh, fuse_qkv=fuse_qkv)
 
 
 register_module_family(ModuleFamily(
@@ -159,7 +238,7 @@ register_module_family(ModuleFamily(
     ),
     "cp": (
         "hyper_parallel.components.modules.attention.grouped_query_attention."
-        "cp_grouped_query_attention.CPGroupedQueryAttentionModule"
+        "cp_grouped_query_attention.build_cp_grouped_query_attention"
     )},
     default_variant="local", parallel_axis="cp",
     variant_rules=(VariantRule({"parallel": True}, "cp"),),

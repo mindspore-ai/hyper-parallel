@@ -8,7 +8,6 @@ model:
   attn_implementation:
     _target_: hyper_parallel.models._transformers.packed_attention.register_npu_packed_attention
   force_hf: true
-
 training:
   epochs: 1
   max_steps: 100
@@ -76,7 +75,7 @@ plan_overrides:
       exact_type: true
       implementation:
         _target_: hyper_parallel.components.modules.GatedGroupedQueryAttention
-        ulysses_degree: 1
+        kv_cp_size: 2
 
 mixed_precision:
   enabled: false

@@ -14,7 +14,16 @@
 # ============================================================================
 """Gated GQA reuses CP transport and applies its mandatory gate to restored tokens."""
 
-from ..grouped_query_attention.cp_grouped_query_attention import CPGroupedQueryAttentionModule
+from __future__ import annotations
+
+from typing import Any
+
+from torch import nn
+
+from ..grouped_query_attention.cp_grouped_query_attention import (
+    CPGroupedQueryAttentionModule, RingCPGroupedQueryAttentionModule,
+)
+from ..grouped_query_attention.grouped_query_attention_family import _gqa_cp_options
 from .gated_grouped_query_attention import GatedGroupedQueryAttentionModule
 
 
@@ -23,5 +32,22 @@ class CPGatedGroupedQueryAttentionModule(CPGroupedQueryAttentionModule, GatedGro
 
     The Q/gate projection is already fused: there is no independent gate GEMM
     to schedule as in Kimi MLA. The gate stays token-local and is applied after
-    output restoration; overlap currently schedules only the Q/K/V transport.
+    output restoration; CP communication scheduling is shared with ordinary GQA.
     """
+
+
+class RingCPGatedGroupedQueryAttentionModule(
+    RingCPGroupedQueryAttentionModule, GatedGroupedQueryAttentionModule,
+):
+    """Gated GQA Ring member reusing Ring scheduling and gated projection math."""
+
+
+def build_cp_gated_grouped_query_attention(*, module: nn.Module | None = None,
+                                            config: Any = None, module_fqn: str = "",
+                                            context: Any = None) -> nn.Module:
+    """Construct the ordinary or Ring gated GQA CP member from CP factors."""
+    attention_config = config if config is not None else getattr(module, "config", None)
+    options = _gqa_cp_options(attention_config)
+    member = (RingCPGatedGroupedQueryAttentionModule
+              if options["ring_cp_size"] > 1 else CPGatedGroupedQueryAttentionModule)
+    return member(config=config, module=module, module_fqn=module_fqn, context=context)
