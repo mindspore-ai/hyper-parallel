@@ -37,6 +37,11 @@ from hyper_parallel.components.checkpoint.huggingface_checkpointer import (
     HuggingFaceCheckpointer,
 )
 
+from hyper_parallel.components.peft.injection import LoraBuildState, prepare_lora
+from hyper_parallel.components.peft.loading import (
+    compose_lora_weight_mapping, initialize_lora, make_lora_initializers,
+)
+
 from hyper_parallel.models._transformers.checkpoint_loader import (
     _finalize_model_loading,
 )
@@ -400,7 +405,7 @@ def _apply_pre_sharding_features(
 ) -> None:
     """Apply or report optional features that precede sharding."""
     if peft_config is not None:
-        logger.warning("PEFT injection not implemented in stub")
+        logger.debug("PEFT injection is deferred until after module replacement")
     if qat_config is not None:
         logger.warning("QAT not implemented in stub")
     if fp8_config is not None:
@@ -500,6 +505,7 @@ def _materialize_and_load_model(
     load_base_model: bool,
     pretrained_path: Optional[str],
     weights_mapping: Any,
+    lora_state: Optional[LoraBuildState] = None,
 ) -> nn.Module:
     """Materialize model storage and load or initialize meta-device weights."""
     model = _move_model_to_device(model, is_meta_device, device)
@@ -511,6 +517,7 @@ def _materialize_and_load_model(
             external.materialize_for_recovery()
         return model
     if not is_meta_device:
+        initialize_lora(model, lora_state)
         return model
     external = get_model_external_state(model)
     external_result = None
@@ -536,13 +543,16 @@ def _materialize_and_load_model(
                 missing_keys=load_report.missing_keys,
                 unexpected_keys=load_report.unexpected_keys,
             )
-        load_report = _finalize_model_loading(model, load_report, strict=True)
+        load_report = _finalize_model_loading(
+            model, load_report, strict=True, parameter_initializers=make_lora_initializers(lora_state),
+        )
         model._hp_checkpoint_load_report = load_report  # pylint: disable=protected-access
         reason = "checkpoint_load"
     else:
         fingerprint = getattr(external, "weight_digests", None)
         before_init = fingerprint() if fingerprint is not None else None
         _initialize_model_weights(model)
+        initialize_lora(model, lora_state)
         if fingerprint is not None and fingerprint() != before_init:
             raise RuntimeError("External model parameters changed during ordinary weight initialization")
         reason = "random_init"
@@ -767,6 +777,13 @@ def apply_model_infrastructure(
     if freeze_config is not None:
         _apply_parameter_freezing(model, freeze_config)
 
+    if peft_config is not None:
+        if is_recovery_bootstrapping() or getattr(resolve_model_adapter(model), "external_state", None) is not None:
+            raise ValueError("LoRA does not yet support recovery bootstrapping or external model state")
+        if mesh is not None and any(getattr(mesh, axis + "_size", 1) != 1 for axis in ("tp", "cp", "ep", "pp")):
+            raise ValueError("LoRA currently supports FSDP/HSDP with TP=CP=EP=PP=1")
+    lora_state = prepare_lora(model, peft_config)
+    weights_mapping = compose_lora_weight_mapping(weights_mapping, lora_state)
     _apply_model_method_replacements(model, distributed_setup, low_precision_config)
 
     # Steps 7-8: plan and apply parameter/activation layouts.
@@ -790,6 +807,7 @@ def apply_model_infrastructure(
     model = _materialize_and_load_model(
         model, is_meta_device=is_meta_device, device=device,
         load_base_model=load_base_model, pretrained_path=pretrained_path, weights_mapping=weights_mapping,
+        lora_state=lora_state,
     )
 
     _finalize_materialized_model(model, model_init_dtype, external)

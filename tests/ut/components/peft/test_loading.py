@@ -1,0 +1,100 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""Meta initialization and checkpoint loading preserve base values."""
+
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import torch
+from torch import nn
+from safetensors.torch import save_file
+
+from hyper_parallel.components.peft.injection import prepare_lora
+from hyper_parallel.components.peft.loading import make_lora_initializers
+from hyper_parallel.models._transformers.model_builder import apply_model_infrastructure
+from hyper_parallel.models._transformers.checkpoint_loader import _finalize_model_loading
+from hyper_parallel.components.checkpoint.load_groups import LoadReport
+
+
+class TestLoraLoading(unittest.TestCase):
+    """Exercise the actual generic builder on CPU without process groups."""
+
+    def test_meta_random_build_preserves_zero_b(self):
+        """Generic Linear initialization must not leave adapter B random."""
+        with torch.device("meta"):
+            model = nn.Sequential(nn.Linear(4, 3))
+        result = apply_model_infrastructure(model, peft_config={"target_modules": ["0"], "r": 2},
+                                            is_meta_device=True, device=torch.device("cpu"))
+        self.assertIs(result, model)
+        self.assertEqual(int(model[0].lora_B.default.weight.count_nonzero()), 0)
+        self.assertTrue(torch.isfinite(model(torch.randn(2, 4))).all())
+
+    def test_pretrained_base_loads_under_wrapped_keys(self):
+        """Both HF readers retain exact base tensors and initialize only A/B."""
+        original = nn.Sequential(nn.Linear(4, 3))
+        with tempfile.TemporaryDirectory() as directory:
+            save_file(original.state_dict(), directory + "/model.safetensors")
+            for loader in ("legacy", "dcp"):
+                with self.subTest(loader=loader), patch.dict("os.environ", {"HYPER_PARALLEL_HF_LOADER": loader}):
+                    with torch.device("meta"):
+                        model = nn.Sequential(nn.Linear(4, 3))
+                    apply_model_infrastructure(model, peft_config={"target_modules": ["0"], "r": 2},
+                                               is_meta_device=True, device=torch.device("cpu"),
+                                               load_base_model=True, pretrained_path=directory)
+                    torch.testing.assert_close(model[0].base_layer.weight, original[0].weight, rtol=0, atol=0)
+                    torch.testing.assert_close(model[0].base_layer.bias, original[0].bias, rtol=0, atol=0)
+                    self.assertEqual(int(model[0].lora_B.default.weight.count_nonzero()), 0)
+
+    def test_declared_initializers_do_not_hide_missing_base(self):
+        """Adding valid A/B initializers must not disable strict base checks."""
+        model = nn.Sequential(nn.Linear(4, 3))
+        state = prepare_lora(model, {"target_modules": ["0"], "r": 2})
+        report = LoadReport((), tuple(model.state_dict()), ())
+        with self.assertRaisesRegex(RuntimeError, "base_layer"):
+            _finalize_model_loading(model, report, strict=True,
+                                    parameter_initializers=make_lora_initializers(state))
+
+    def test_initializers_are_deterministic_and_rng_isolated(self):
+        """Global shapes and local generators produce reproducible rank replicas."""
+        model = nn.Sequential(nn.Linear(4, 3))
+        state = prepare_lora(model, {"target_modules": ["0"], "r": 2})
+        rng = torch.get_rng_state().clone()
+        for factory in make_lora_initializers(state).values():
+            torch.testing.assert_close(factory(), factory(), rtol=0, atol=0)
+        torch.testing.assert_close(torch.get_rng_state(), rng, rtol=0, atol=0)
+
+    def test_loaded_adapter_is_never_reinitialized(self):
+        """An already loaded B stays nonzero even with declared initializers."""
+        model = nn.Sequential(nn.Linear(4, 3))
+        state = prepare_lora(model, {"target_modules": ["0"], "r": 2})
+        weight = model[0].lora_B.default.weight
+        with torch.no_grad():
+            weight.fill_(0.25)
+        report = LoadReport(tuple(model.state_dict()), (), ())
+        _finalize_model_loading(model, report, strict=True,
+                                parameter_initializers=make_lora_initializers(state))
+        self.assertIs(weight, model[0].lora_B.default.weight)
+        torch.testing.assert_close(weight, torch.full_like(weight, 0.25), rtol=0, atol=0)
+
+    def test_regular_and_meta_builds_have_identical_adapters(self):
+        """The configured adapter seed has the same meaning on both build paths."""
+        regular = nn.Sequential(nn.Linear(4, 3))
+        with torch.device("meta"):
+            empty = nn.Sequential(nn.Linear(4, 3))
+        for model in (regular, empty):
+            apply_model_infrastructure(model, peft_config={"target_modules": ["0"], "r": 2, "seed": 17},
+                                       is_meta_device=model[0].weight.is_meta, device=torch.device("cpu"))
+        torch.testing.assert_close(regular[0].lora_A.default.weight, empty[0].lora_A.default.weight, rtol=0, atol=0)

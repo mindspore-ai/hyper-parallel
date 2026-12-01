@@ -288,6 +288,8 @@ def _codegen_build_model(
         **kwargs,
     ) -> Any:
         """Construct and observe a meta model without runtime infrastructure."""
+        if peft_config is not None:
+            raise ValueError("PEFT code generation is not yet supported")
         del (
             fsdp2_manager,
             validate_placement,
