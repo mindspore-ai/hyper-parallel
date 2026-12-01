@@ -121,3 +121,27 @@ Workers write per-step `precision.json`, native DCP and standard adapter files u
 This is small scratch Qwen3-MoE interface validation, not full pretrained convergence or a performance
 benchmark. TP/CP/EP/PP, HSDP, swap, full graph compilation and cross-topology recovery remain unqualified.
 The configuration and integration boundaries are documented in [peft_lora.md](peft_lora.md).
+
+## Step 8: automatic meta/layout/FSDP construction
+
+Add a third two-rank case that supplies the existing `DistributedSetup`, `MeshContext` and `FSDP2Config`
+directly to the model facade. Unlike the earlier explicit post-build wrapping cases, this exercises adapter
+injection on meta, layout planning, `FSDP2Manager` wrapping, materialization and adapter initialization inside
+one build. Only the tiny validation model gathers its full initial state to create an exact PEFT reference;
+production adapter export still gathers A/B only. No additional production interface or implementation changes
+were needed.
+
+The automatic BF16 case passes 20 loss/norm comparisons, the actual dtype checks and ten resumed updates
+plus the final A/B comparison. Maximum differences against upstream PEFT:
+
+| Compute/construction | Absolute loss | Relative loss | Absolute gradient norm | Relative gradient norm |
+| --- | --- | --- | --- | --- |
+| BF16, automatic meta/FSDP | 1.440048e-4 | 2.975760e-5 | 2.040416e-4 | 1.555358e-3 |
+
+The prerequisite feature UT gate passed 22 cases before launching the expanded accelerator suite. Final
+full regression: 93 UT passed, no skips. Final accelerator launcher: all 3 cases passed, each with 20 aligned
+steps and 10-step continuation. Pylint passes for the modified shared fixture and accelerator tests.
+Run the same commands from step 7 to reproduce all three cases; the added evidence directory is
+`facade_bf16/` alongside `fp32/` and `bf16/`. Tests use idle selected cards; the execution wrapper polls
+every 60 seconds if fewer than two suitable cards are available. This wrapper and machine-local evidence
+are not part of the pushed source.

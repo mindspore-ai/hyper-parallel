@@ -94,3 +94,7 @@ Trainer checkpoint option is `save_peft_adapter`, appended to preserve positiona
 No distributed tensor, FSDP, optimizer, Trainer loop or parallel-strategy interface is changed.
 
 See [lora_development.md](lora_development.md) for incremental verification and recorded acceptance results.
+The acceptance suite covers explicit native FSDP wrapping in FP32/BF16 and automatic meta/FSDP construction
+through `distributed_setup` in BF16. Each compares 20 steps against upstream PEFT and checks ten steps of
+checkpoint continuation. CPU tests additionally cover full recomputation with a frozen base. These tests
+use a two-layer scratch Qwen3-MoE with sequence length 16; they do not establish full-model convergence.

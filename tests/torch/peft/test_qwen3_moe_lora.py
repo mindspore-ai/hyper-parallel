@@ -28,3 +28,9 @@ def test_qwen3_moe_lora_fp32():
 def test_qwen3_moe_lora_bf16():
     """Compare BF16 compute with FP32 main parameters and reduction."""
     torchrun_case("tests/torch/peft/_test_qwen3_moe_lora.py", "test_bf16", num_proc=2)
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+def test_qwen3_moe_lora_facade_bf16():
+    """Check construction-time FSDP through the existing distributed setup facade."""
+    torchrun_case("tests/torch/peft/_test_qwen3_moe_lora.py", "test_facade_bf16", num_proc=2)

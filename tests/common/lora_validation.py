@@ -26,12 +26,13 @@ from hyper_parallel.models._transformers.auto_model import HyperAutoModelForCaus
 LORA_CONFIG = {"target_modules": ["q_proj", "k_proj", "v_proj", "o_proj"], "r": 4, "lora_alpha": 4}
 
 
-def build_pair(device: str = "cpu", activation_checkpoint=None) -> tuple:
+def build_pair(device: str = "cpu", activation_checkpoint=None, distributed_setup=None) -> tuple:
     """Construct Hyper and upstream PEFT models with identical starting tensors.
 
     Args:
         device: Explicit CPU or accelerator device for the test.
         activation_checkpoint: Optional native Hyper recomputation configuration.
+        distributed_setup: Optional native topology and FSDP construction settings.
 
     Returns:
         Hyper candidate and upstream PEFT reference.
@@ -51,10 +52,14 @@ def build_pair(device: str = "cpu", activation_checkpoint=None) -> tuple:
         candidate = HyperAutoModelForCausalLM.from_config(
             config, peft_config=LORA_CONFIG, attn_implementation="eager",
             torch_dtype=torch.float32, model_init_dtype="float32",
-            activation_checkpoint=activation_checkpoint)
+            activation_checkpoint=activation_checkpoint, distributed_setup=distributed_setup)
     reference = get_peft_model(Qwen3MoeForCausalLM(deepcopy(candidate.config)),
                                LoraConfig(**LORA_CONFIG)).to(device)
-    reference.base_model.model.load_state_dict(candidate.state_dict(), strict=True)
+    # Gather a tiny test base as well as A/B so the reference starts from the exact
+    # tensors produced by a meta -> layout -> FSDP -> initialization build.
+    weights = {name: value.full_tensor() if hasattr(value, "full_tensor") else value
+               for name, value in candidate.state_dict().items()}
+    reference.base_model.model.load_state_dict(weights, strict=True)
     return candidate, reference
 
 

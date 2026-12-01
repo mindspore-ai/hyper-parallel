@@ -33,6 +33,8 @@ from hyper_parallel.core.fully_shard.api import fully_shard
 from hyper_parallel.core.fully_shard.utils import MixedPrecisionPolicy
 from hyper_parallel.integration.torch import clip_grad_norm_
 from hyper_parallel.core.fully_shard.state_dict_utils import get_model_state_dict
+from hyper_parallel.distributed.mesh import DistributedSetup, MeshContext
+from hyper_parallel.models.build_options import FSDP2Config, FSDP2MixedPrecisionConfig
 from tests.common.lora_validation import build_pair, token_batch
 
 
@@ -78,7 +80,7 @@ def _train_step(model, optimizer, tokens, *, reference=False):
     return loss.detach().float(), norm.detach().float()
 
 
-def _run(bf16):
+def _run(bf16, automatic_build=False):
     set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("hccl")
     rank, world = dist.get_rank(), dist.get_world_size()
@@ -86,30 +88,45 @@ def _run(bf16):
         raise AssertionError("This acceptance case requires exactly two ranks")
     torch.manual_seed(139)
     device = f"npu:{int(os.environ['LOCAL_RANK'])}"
-    candidate, reference = build_pair(device)
-    for parameter in candidate.parameters():
-        dist.broadcast(parameter.data, src=0)
-    reference.base_model.model.load_state_dict(candidate.state_dict(), strict=True)
-    starting = {name: parameter.detach().clone() for name, parameter in candidate.named_parameters()
-                if parameter.requires_grad}
+    setup = None
+    if automatic_build:
+        context = MeshContext(dp_size=world, dp_shard_size=world, edp_shard_size=world)
+        context.build_meshs("npu", world)
+        strategy = FSDP2Config(dp_shard_size=world, edp_shard_size=world,
+                               mix_precision=FSDP2MixedPrecisionConfig(
+                                   param_dtype="bfloat16" if bf16 else "float32",
+                                   reduce_dtype="float32", cast_forward_inputs=False))
+        setup = DistributedSetup(mesh_context=context, strategy_config=strategy, fp32_main_params=True)
+    candidate, reference = build_pair(device, distributed_setup=setup)
+    if not automatic_build:
+        for parameter in candidate.parameters():
+            dist.broadcast(parameter.data, src=0)
+        reference.base_model.model.load_state_dict(candidate.state_dict(), strict=True)
+    starting = {}
+    for name, parameter in candidate.named_parameters():
+        if parameter.requires_grad:
+            value = parameter.full_tensor() if hasattr(parameter, "full_tensor") else parameter
+            starting[name] = value.detach().clone()
     if bf16:
         reference.to(torch.bfloat16)
     reference_optimizer = _optimizer(reference)
     for name, parameter in reference.base_model.model.named_parameters():
         if parameter.requires_grad:
             parameter.main_param.data.copy_(starting[name])
-    mesh = init_device_mesh("npu", (world,), mesh_dim_names=("dp",))
-    policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16 if bf16 else torch.float32,
-                                  reduce_dtype=torch.float32, cast_forward_inputs=False,
-                                  apply_grad_on_fp32_main_grad=True)
-    for layer in candidate.model.layers:
-        fully_shard(layer, mesh=mesh, mp_policy=policy)
-    fully_shard(candidate, mesh=mesh, mp_policy=policy)
+    if not automatic_build:
+        mesh = init_device_mesh("npu", (world,), mesh_dim_names=("dp",))
+        policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16 if bf16 else torch.float32,
+                                      reduce_dtype=torch.float32, cast_forward_inputs=False,
+                                      apply_grad_on_fp32_main_grad=True)
+        for layer in candidate.model.layers:
+            fully_shard(layer, mesh=mesh, mp_policy=policy)
+        fully_shard(candidate, mesh=mesh, mp_policy=policy)
     optimizer = _optimizer(candidate)
     observed_compute_dtypes = set()
     handle = candidate.model.layers[0].self_attn.q_proj.register_forward_pre_hook(
         lambda _module, args: observed_compute_dtypes.add(str(args[0].dtype)))
-    root = Path(os.environ.get("HYPER_LORA_EVIDENCE_DIR", "logs/lora_qwen3_moe")) / ("bf16" if bf16 else "fp32")
+    case = ("facade_" if automatic_build else "") + ("bf16" if bf16 else "fp32")
+    root = Path(os.environ.get("HYPER_LORA_EVIDENCE_DIR", "logs/lora_qwen3_moe")) / case
     if rank == 0:
         root.mkdir(parents=True, exist_ok=True)
     dist.barrier()
@@ -171,6 +188,7 @@ def _run(bf16):
     export_lora_adapter(candidate, str(root / "adapter"))
     if rank == 0:
         report = {"rows": rows, "world_size": world, "compute_dtype": "bf16" if bf16 else "fp32",
+                  "construction": "facade_meta_fsdp" if automatic_build else "facade_then_fully_shard",
                   "resume_compared_steps": 10, "loss_rtol": loss_rtol, "norm_rtol": norm_rtol,
                   "precision_contract": {"projection_inputs": sorted(observed_compute_dtypes),
                                          "main_parameters": "float32", "main_gradients": "float32",
@@ -189,3 +207,8 @@ def test_fp32():
 def test_bf16():
     """Check BF16 compute under the FP32-main-parameter precision route."""
     _run(True)
+
+
+def test_facade_bf16():
+    """Check the complete meta/layout/FSDP/initialization model-build lifecycle."""
+    _run(True, automatic_build=True)
