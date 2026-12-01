@@ -48,3 +48,14 @@ NFS-safe adapter reads use byte deserialization so files can be replaced/removed
 Distributed Qwen3-MoE numerical alignment and native DCP continuation are the next acceptance gate.
 The final state-dict run has 7 passing tests, including the native callback's trainable-only payload,
 manifest publication and adapter export. The feature-component pylint check passes.
+
+## Step 4: Qwen3-MoE rotary constructor compatibility
+
+The first real-NPU build exposed a removed `device` keyword in the Transformers 5.24.1 rotary constructor.
+Use the existing CPU device context instead of passing that keyword. The registered materialization contract
+and rebuildable-buffer lifecycle are unchanged. The regression test covers CPU/meta construction, both FP32
+and BF16 buffers, both materialization reasons, parameter identity and exact native RoPE outputs.
+
+Validation: the rotary regression failed before the fix and passes after it. The current acceptance UT gate
+has 11 passing cases, including ten-step CPU Qwen3-MoE/PEFT alignment and real DCP progress restoration.
+Pylint passes for the rotary adapter and acceptance files. Distributed continuation is still being validated.
