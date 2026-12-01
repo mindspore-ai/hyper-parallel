@@ -28,3 +28,23 @@ Command: `python -m pytest tests/ut/components/peft tests/ut/models/test_replace
  tests/ut/auto_models/_transformers/test_deferred_pretrained.py tests/ut/high_availability/test_bootstrap.py -q`.
 Pylint reports three W0212 diagnostics on existing `_hp_*` assignments in model_builder; these lines are unchanged.
 No new pylint diagnostic was introduced. Standard adapter export and accelerator precision validation remain pending.
+
+## Step 3: adapter transport and checkpoint compatibility
+
+Add adapter-only export in the standard PEFT wrapper namespace, in-place loading, and a versioned manifest.
+The manifest checks adapter settings, canonical targets/shapes, base configuration and declared base source.
+It does not hash full base weight contents; callers must retain the same base checkpoint/revision.
+Native DCP restore additionally checks persisted adapter tensor keys rather than allowing incomplete adapters.
+The existing callback writes the manifest for synchronous native LoRA checkpoints and optionally exports an
+adapter with `checkpoint.save_peft_adapter=true`. This switch requires `save_ckpt=true`; the standalone export
+function is available for manual adapter-only export. Async native LoRA checkpointing remains unsupported.
+
+Add `peft` as an optional installation extra. No optional dependency is imported by an unselected build.
+Feature UT are skipped only when PEFT is absent; the validation environment has PEFT and runs every feature case.
+Validation: 58 CPU UT passed, including standard PEFT wrapper interoperability, malformed/missing adapters,
+alpha/base-source mismatch, exact DCP key checks and existing checkpoint callback regressions.
+Command: `python -m pytest tests/ut/components/peft tests/ut/trainer/test_checkpoint_callback.py -q`.
+NFS-safe adapter reads use byte deserialization so files can be replaced/removed without mmap lifetimes.
+Distributed Qwen3-MoE numerical alignment and native DCP continuation are the next acceptance gate.
+The final state-dict run has 7 passing tests, including the native callback's trainable-only payload,
+manifest publication and adapter export. The feature-component pylint check passes.

@@ -16,6 +16,7 @@
 
 import copy
 import unittest
+from importlib.util import find_spec
 
 import torch
 from torch import nn
@@ -24,6 +25,7 @@ from hyper_parallel.components.peft.config import normalize_lora_config
 from hyper_parallel.components.peft.injection import prepare_lora
 
 
+@unittest.skipUnless(find_spec("peft"), "Optional PEFT dependency is not installed")
 class TestLoraInjection(unittest.TestCase):
     """CPU semantics, freezing and unsupported configurations."""
 

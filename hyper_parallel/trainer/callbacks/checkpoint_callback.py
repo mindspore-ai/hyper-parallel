@@ -25,6 +25,9 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import torch
 
+from hyper_parallel.components.peft.state_dict import (
+    export_lora_adapter, save_lora_manifest, validate_lora_manifest,
+)
 from hyper_parallel.components.checkpoint import build_checkpointer
 from hyper_parallel.components.checkpoint.dcp_checkpointer import (
     STEP_PREFIX,
@@ -147,6 +150,12 @@ class CheckpointerCallback(Callback):
         self._save_optimizer = ckpt_cfg.save_optimizer
         self._save_train_state = ckpt_cfg.save_train_state
         self._save_hf_weights = ckpt_cfg.save_hf_weights
+        self._save_peft_adapter = ckpt_cfg.save_peft_adapter
+        lora_state = getattr(getattr(trainer, "model", None), "_hp_lora_state", None)
+        if self._save_peft_adapter and (lora_state is None or not self._save_ckpt):
+            raise ValueError("save_peft_adapter requires a built LoRA model and save_ckpt=true")
+        if lora_state is not None and self._is_async:
+            raise ValueError("LoRA checkpointing currently requires synchronous saving")
         self._save_extra_state_per_rank = ckpt_cfg.save_extra_state_per_rank
 
         if self._save_hf_weights and self._is_peft:
@@ -472,6 +481,10 @@ class CheckpointerCallback(Callback):
         )
         for optimizer in cleanup_targets:
             _cleanup_muon_checkpoint_state(optimizer)
+        if getattr(self.trainer.model, "_hp_lora_state", None) is not None:
+            save_lora_manifest(self.trainer.model, save_dir)
+            if self._save_peft_adapter:
+                export_lora_adapter(self.trainer.model, os.path.join(save_dir, "adapter"))
         if self._save_hf_weights:
             # The full-weight gather is memory-intensive, so never overlap it
             # with an asynchronous DCP persistence job.
@@ -759,6 +772,8 @@ class CheckpointerCallback(Callback):
             return
 
         logger.info("Loading checkpoint from %s", restore_path)
+        if getattr(self.trainer.model, "_hp_lora_state", None) is not None:
+            validate_lora_manifest(self.trainer.model, restore_path, dcp=True)
         external = get_model_external_state(self.trainer.model)
         runtime = None
         load_plan = None

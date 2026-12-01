@@ -37,6 +37,7 @@ from hyper_parallel.components.checkpoint.huggingface_checkpointer import (
     HuggingFaceCheckpointer,
 )
 
+from hyper_parallel.components.peft.state_dict import load_lora_weights
 from hyper_parallel.components.peft.injection import LoraBuildState, prepare_lora
 from hyper_parallel.components.peft.loading import (
     compose_lora_weight_mapping, initialize_lora, make_lora_initializers,
@@ -783,6 +784,8 @@ def apply_model_infrastructure(
         if mesh is not None and any(getattr(mesh, axis + "_size", 1) != 1 for axis in ("tp", "cp", "ep", "pp")):
             raise ValueError("LoRA currently supports FSDP/HSDP with TP=CP=EP=PP=1")
     lora_state = prepare_lora(model, peft_config)
+    if lora_state is not None:
+        model._hp_lora_base_source = pretrained_path or getattr(getattr(model, "config", None), "_name_or_path", "")
     weights_mapping = compose_lora_weight_mapping(weights_mapping, lora_state)
     _apply_model_method_replacements(model, distributed_setup, low_precision_config)
 
@@ -811,6 +814,8 @@ def apply_model_infrastructure(
     )
 
     _finalize_materialized_model(model, model_init_dtype, external)
+    if lora_state is not None and lora_state.options.adapter_path:
+        load_lora_weights(model, lora_state.options.adapter_path)
 
     if compile_for_execution:
         model = apply_compile(model, compile_config)

@@ -32,6 +32,7 @@ class LoraOptions:
     lora_dropout: float = 0.0
     adapter_name: str = "default"
     seed: int = 0
+    adapter_path: str | None = None
 
 
 def normalize_lora_config(raw: Mapping) -> LoraOptions:
@@ -67,6 +68,8 @@ def normalize_lora_config(raw: Mapping) -> LoraOptions:
         raise ValueError("adapter_name must contain only letters, digits and underscores")
     if isinstance(result.seed, bool) or not isinstance(result.seed, int) or result.seed < 0:
         raise ValueError("seed must be a nonnegative integer")
+    if result.adapter_path is not None and not isinstance(result.adapter_path, str):
+        raise ValueError("adapter_path must be a directory string or None")
     return result
 
 
