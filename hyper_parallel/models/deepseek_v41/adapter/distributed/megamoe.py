@@ -28,6 +28,8 @@ from hyper_parallel.components.checkpoint.weight_conversion import Transpose, We
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.models.replacement import module_replacement
 
+from .megamoe_recompute import megamoe_recompute_forward, register_executor
+
 if TYPE_CHECKING:
     from hyper_multicore import MegaMoeExperts
 
@@ -46,7 +48,8 @@ class DeepseekV41MegaMoeExperts(nn.Module):
     def __init__(self, *, module: nn.Module, module_fqn: str = "",
                  context: Mapping[str, Any] | None = None,
                  dispatch_mode: str = "push", initial_capacity_factor: float | None = None,
-                 capacity_growth_factor: float | None = None, initializer_range: float = 0.02) -> None:
+                 capacity_growth_factor: float | None = None, initializer_range: float = 0.02,
+                 recompute_in_backward: bool = False) -> None:
         """Convert a full HF holder before EP partitioning and FSDP construction.
 
         Args:
@@ -57,6 +60,7 @@ class DeepseekV41MegaMoeExperts(nn.Module):
             initial_capacity_factor: Push initial receive capacity; None uses the executor default.
             capacity_growth_factor: Push capacity growth multiplier; omit for pull.
             initializer_range: Standard deviation used for meta-model random initialization.
+            recompute_in_backward: Enable FX-visible BF16 push execution with a native replay in backward.
         """
         super().__init__()
         del module_fqn
@@ -68,6 +72,11 @@ class DeepseekV41MegaMoeExperts(nn.Module):
         self.sequence_parallel = bool(context.get("sequence_parallel", False))
         if context.get("tp", False) and not self.sequence_parallel:
             raise ValueError("DSV4.1 MegaMoe with TP>1 requires sequence_parallel=true")
+        if not isinstance(recompute_in_backward, bool):
+            raise ValueError("recompute_in_backward must be a boolean")
+        if recompute_in_backward and dispatch_mode != "push":
+            raise ValueError("MegaMoe recompute_in_backward requires push dispatch")
+        self.recompute_in_backward = recompute_in_backward
         self.dispatch_mode = dispatch_mode
         self.initial_capacity_factor = initial_capacity_factor
         self.capacity_growth_factor = capacity_growth_factor
@@ -85,6 +94,7 @@ class DeepseekV41MegaMoeExperts(nn.Module):
         self.down_proj = nn.Parameter(module.down_proj.detach().transpose(1, 2).contiguous(),
                                       requires_grad=module.down_proj.requires_grad)
         self._executor: MegaMoeExperts | None = None
+        self._recompute_executor_id: int | None = None
         self.train(module.training)
 
     def reset_parameters(self) -> None:
@@ -121,6 +131,8 @@ class DeepseekV41MegaMoeExperts(nn.Module):
                 capacity_growth_factor=self.capacity_growth_factor,
             ),
         )
+        if self.recompute_in_backward:
+            self._recompute_executor_id = register_executor(self._executor)
 
     def forward(self, hidden_states: torch.Tensor, top_k_index: torch.Tensor,
                 top_k_weights: torch.Tensor) -> torch.Tensor:
@@ -138,6 +150,10 @@ class DeepseekV41MegaMoeExperts(nn.Module):
             raise RuntimeError("Configure MegaMoe EP execution before forward")
         weights = tuple(parameter.to_local() if isinstance(parameter, DTensor) else parameter
                         for parameter in (self.gate_up_proj, self.down_proj))
+        if self._recompute_executor_id is not None:
+            return megamoe_recompute_forward(
+                hidden_states, top_k_index, top_k_weights, *weights, self._recompute_executor_id,
+            )
         return self._executor(hidden_states, top_k_index, top_k_weights, expert_weights=weights)
 
     @staticmethod
@@ -163,6 +179,7 @@ class DeepseekV41MegaMoeExperts(nn.Module):
         if self._executor is not None:
             self._executor.close()
             self._executor = None
+            self._recompute_executor_id = None
 
 
 __all__ = ["DeepseekV41MegaMoeExperts"]
