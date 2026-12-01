@@ -49,12 +49,15 @@ class LuyHyperConnection(DeepseekV41PipelinedHyperConnection):
             fuse_sinkhorn: bool = False,
             fold_rms: bool = False,
             fuse_collapse: bool = False,
+            fuse_inverse_rms: bool = False,
     ) -> None:
         """Adopt a V4.1 coefficient module and validate its optional paths."""
         del context
         if not isinstance(module, DeepseekV41PipelinedHyperConnection):
             raise TypeError(f"{module_fqn}: expected the V4.1 reference mHC coefficient module")
         super().__init__(module)
+        if fuse_inverse_rms and not fold_rms:
+            raise ValueError("Fused inverse RMS requires folded RMS")
         if fold_rms and any(self.input_norm.parameters()):
             raise ValueError("Folded RMS requires an unweighted input norm")
         self.norm_eps = getattr(self.input_norm, "eps", getattr(self.input_norm, "variance_epsilon", None))
@@ -63,6 +66,7 @@ class LuyHyperConnection(DeepseekV41PipelinedHyperConnection):
         self.fuse_sinkhorn = fuse_sinkhorn
         self.fold_rms = fold_rms
         self.fuse_collapse = fuse_collapse
+        self.fuse_inverse_rms = fuse_inverse_rms
 
     def make_transforms(self) -> list:
         """Reuse the source parameter names and layouts."""
@@ -72,7 +76,14 @@ class LuyHyperConnection(DeepseekV41PipelinedHyperConnection):
         if not self.fold_rms:
             return super()._project_coefficients(hidden_streams)
         flattened = hidden_streams.flatten(start_dim=2).float()
-        scale = torch.rsqrt(flattened.square().mean(dim=-1, keepdim=True) + self.norm_eps)
+        if self.fuse_inverse_rms and flattened.device.type == "npu" and flattened.shape[-1] == 32768:
+            # Triton is optional until the NPU path is selected.
+            from .b77_inverse_rms import inverse_rms  # pylint: disable=import-outside-toplevel
+
+            local = _local(flattened)
+            scale = _restore(inverse_rms(local.contiguous(), self.norm_eps), flattened)
+        else:
+            scale = torch.rsqrt(flattened.square().mean(dim=-1, keepdim=True) + self.norm_eps)
         return F.linear(flattened, self.fn.float()) * scale  # pylint: disable=not-callable
 
     def _normalize_residual(self, residual: torch.Tensor) -> torch.Tensor:
