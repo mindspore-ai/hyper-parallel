@@ -83,3 +83,41 @@ No activation-checkpoint implementation or interface is modified.
 
 Validation: both the ordinary and full-recomputation Qwen3-MoE UT passed. This does not qualify selective
 swap, graph compilation or every distributed recomputation topology.
+
+## Step 7: two-rank accelerator precision and continuation
+
+The lightweight launcher runs two Ascend ranks with the existing Hyper model facade, native `fully_shard`,
+AdamW, FP32-main-parameter optimizer, gradient clipping, DCP and adapter export. No model-specific training
+implementation is added. The candidate uses local batches of two; each upstream PEFT reference uses the
+identical global batch of four. Both run 20 updates with learned routing and exact common initial tensors.
+The input SHA-256 is recorded for every step. Checkpoint at step 10, finish 20, reload adapter/optimizer/
+progress/RNG and replay steps 10–19; compare resumed losses, norms and final adapter values.
+
+Configuration: two layers, hidden size 32, four attention heads/two KV heads, four experts/top-2,
+vocabulary 128, sequence length 16, Q/K/V/O rank 4, alpha 4, dropout zero. AdamW uses lr 1e-3,
+betas (0.9, 0.95), weight decay 0.01 and gradient clipping 1.0. The BF16 route verifies actual BF16
+projection inputs, FP32 loss, FP32 optimizer main parameters/gradients and FP32 AdamW moments.
+
+Acceptance on Ascend 910B, 2026-12-01:
+
+| Compute | Maximum absolute loss difference | Maximum relative loss difference | Maximum absolute norm difference | Maximum relative norm difference |
+| --- | --- | --- | --- | --- |
+| FP32 | 9.536743e-7 | 1.976277e-7 | 1.490116e-8 | 1.151737e-7 |
+| BF16 | 1.420975e-4 | 2.944574e-5 | 1.624003e-4 | 1.330868e-3 |
+
+Both cases pass 20-step loss/norm alignment and 10-step same-topology continuation; resumed loss/norm
+and final A/B use rtol 1e-6, atol 1e-7. Full CPU regression: 93 passed, no skips. Accelerator launcher:
+2 passed. The early failed runs exposed the rotary constructor issue and a missing explicit extra-state
+skeleton in the test's DCP load call; both were fixed and retested, without changing checkpoint semantics.
+Pylint passes for all new PEFT components and feature tests, the shared fixture and the rotary regression.
+
+Commands: `python -m pytest tests/torch/peft/test_qwen3_moe_lora.py -q -s` on two selected idle NPUs;
+`python -m pytest tests/ut/components/peft tests/ut/trainer/test_checkpoint_callback.py
+ tests/ut/models/test_replacement_initialization.py tests/ut/auto_models/_transformers/test_deferred_pretrained.py
+ tests/ut/high_availability/test_bootstrap.py tests/ut/auto_models/models/qwen3_moe/test_materialization.py -q`.
+Workers write per-step `precision.json`, native DCP and standard adapter files under
+`HYPER_LORA_EVIDENCE_DIR` (default `logs/lora_qwen3_moe`); generated files are not committed.
+
+This is small scratch Qwen3-MoE interface validation, not full pretrained convergence or a performance
+benchmark. TP/CP/EP/PP, HSDP, swap, full graph compilation and cross-topology recovery remain unqualified.
+The configuration and integration boundaries are documented in [peft_lora.md](peft_lora.md).
