@@ -19,6 +19,7 @@ from __future__ import annotations
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from typing import Iterator, Mapping
 
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
@@ -34,6 +35,23 @@ class EncoderAttentionContext:
     declared_heads: Mapping[str, int]
     expected: frozenset[str]
     seen: dict[str, int] = field(default_factory=dict)
+
+    @cached_property
+    def unpadded_sequence_ends(self) -> tuple[int, ...] | None:
+        """Cache packed boundaries for complete, contiguous images on one encoder rank."""
+        if self.cp_mesh.size() != 1 or not self.segments:
+            return None
+        ends = []
+        offset = 0
+        for segment in self.segments:
+            length = segment.local_padded_length
+            if (length <= 0 or segment.packed_offset != offset or segment.local_start != 0
+                    or segment.local_valid_length != length
+                    or (not segment.is_dummy and segment.item.sequence_length != length)):
+                return None
+            offset += length
+            ends.append(offset)
+        return tuple(ends)
 
     def record(self, module_fqn: str) -> None:
         """Record one replacement invocation.

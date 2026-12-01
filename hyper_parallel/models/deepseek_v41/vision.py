@@ -67,8 +67,9 @@ def _npu_vision_attention(
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
+        sequence_ends: tuple[int, ...] | None = None,
 ) -> torch.Tensor:
-    """Run bidirectional fused attention on canonical BNSD tensors."""
+    """Run bidirectional fused attention, optionally packing independent image sequences."""
     # The NPU extension is optional for CPU/GPU vision and checkpoint tests.
     from hyper_parallel.components.functional.npu_fusion_attention import (  # pylint: disable=C0415
         npu_fusion_attention_forward,
@@ -79,6 +80,7 @@ def _npu_vision_attention(
         dropout=0.0, scaling=query.shape[-1] ** -0.5,
         is_causal=False, sparse_mode=0,
         pre_tokens=2147483647, next_tokens=2147483647,
+        actual_seq_qlen=sequence_ends, actual_seq_kvlen=sequence_ends,
     )
     return output
 

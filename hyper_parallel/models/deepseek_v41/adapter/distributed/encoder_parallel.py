@@ -36,6 +36,7 @@ from hyper_parallel.distributed.encoder_parallel.contracts import (
 from hyper_parallel.models.deepseek_v41.vision import (
     DeepseekV41VisionAttention,
     _apply_vision_rotary,
+    _npu_vision_attention,
     _vision_attention,
     _vision_cos_sin,
 )
@@ -342,6 +343,15 @@ class DeepseekV41EncoderParallelAttention(DeepseekV41VisionAttention):
             module_fqn=self.module_fqn, query_heads=query.shape[1],
             key_heads=key.shape[1], value_heads=value.shape[1],
         )
+        if query.device.type == "npu":
+            sequence_ends = context.unpadded_sequence_ends
+            if sequence_ends is not None and sequence_ends[-1] == count:
+                # Keep these as views: the fused wrapper restores TND before making inputs contiguous.
+                attended = _npu_vision_attention(
+                    self, query.transpose(0, 1).unsqueeze(0), key.transpose(0, 1).unsqueeze(0),
+                    value.transpose(0, 1).unsqueeze(0), sequence_ends=sequence_ends,
+                )
+                return self.wo(attended.reshape(count, -1))
         outputs = []
         for segment in context.segments:
             start = segment.packed_offset
