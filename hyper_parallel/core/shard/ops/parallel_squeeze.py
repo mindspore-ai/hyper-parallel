@@ -22,8 +22,8 @@ from hyper_parallel.core.dtensor.layout import Layout
 from .parallel_ops import DistributedOp
 
 
-def _normalize_squeeze_args(x, axis=None):
-    return (x, axis), {}
+def _normalize_squeeze_args(input, dim=None):
+    return (input, dim), {}
 
 
 class SqueezeDistributedOp(DistributedOp):

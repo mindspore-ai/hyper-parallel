@@ -22,10 +22,14 @@ from typing import Tuple
 from .parallel_ops import DistributedOp
 
 
-def _normalize_activation_with_axis_args(x, axis=-1, dim=None):
-    if dim is not None:
-        axis = dim
-    return (x, axis), {}
+def _normalize_activation_with_axis_args(input, dim=-1, dtype=None, *, _stacklevel=None):
+    """Preserve dtype and the stack level forwarded by functional.softmax."""
+    kwargs = {}
+    if dtype is not None:
+        kwargs['dtype'] = dtype
+    if _stacklevel is not None:
+        kwargs['_stacklevel'] = _stacklevel
+    return (input, dim), kwargs
 
 
 class ActivationWithAxisDistributedOp(DistributedOp):
@@ -41,17 +45,20 @@ class ActivationWithAxisDistributedOp(DistributedOp):
 
         Args:
             args (tuple): Input arguments, first element is the input tensor.
-            kwargs (dict): Keyword arguments, optionally containing axis/dim.
+            kwargs (dict): Keyword arguments, including dim and dtype.
 
         Returns:
             tuple: (local_args, local_kwargs, cache_values)
         """
-        args, _ = _normalize_activation_with_axis_args(*args, **kwargs)
+        args, local_kwargs = _normalize_activation_with_axis_args(*args, **kwargs)
         input_tensor = args[0]
         axis = args[1]
 
         local_args = (input_tensor.to_local(), axis)
-        local_kwargs = {}
+        # Functional softmax chooses its implicit dimension from the global rank.
+        if axis is None:
+            ndim = len(input_tensor.shape)
+            axis = 0 if ndim in (0, 1, 3) else 1
         cache_values = [input_tensor.layout, axis]
         return local_args, local_kwargs, cache_values
 

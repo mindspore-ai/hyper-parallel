@@ -90,3 +90,22 @@ register(OpShardCase(
     mesh_dim_names=("dp", "cp", "tp"),
     tags=("cpu_level1", "npu_level1"),
 ))
+
+
+def _softmax_keyword_signature(x):
+    """Exercise native keyword names on standalone and distributed tensors."""
+    return torch.nn.functional.softmax(input=x, dim=-1, dtype=torch.float32)
+
+
+register(OpShardCase(
+    name="softmax_ops_keyword_signature",
+    fn=_softmax_keyword_signature,
+    inputs=[
+        InputSpec(shape=(4, 3), init="randn", seed=42),
+    ],
+    placements=[(Shard(0),)],
+    compare=CompareSpec.allclose(rtol=1e-4, atol=1e-4),
+    mesh_shape=(2,),
+    mesh_dim_names=("dp",),
+    tags=("cpu_level0", "npu_level0"),
+))

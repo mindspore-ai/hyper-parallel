@@ -20,8 +20,8 @@ from typing import Tuple
 from hyper_parallel.core.shard.ops.parallel_reshape import ReshapeDistributedOp
 
 
-def _normalize_flatten_args(x, start_dim=0, end_dim=-1):
-    return (x, start_dim, end_dim), {}
+def _normalize_flatten_args(input, start_dim=0, end_dim=-1):
+    return (input, start_dim, end_dim), {}
 
 
 class FlattenDistributedOp(ReshapeDistributedOp):

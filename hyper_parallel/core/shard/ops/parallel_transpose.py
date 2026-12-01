@@ -22,19 +22,18 @@ from hyper_parallel.core.dtensor.layout import Layout
 from .parallel_ops import DistributedOp
 
 
-def _normalize_transpose_args(*args):
-    """Normalize transpose arguments to consistent positional args.
+def _normalize_transpose_args(input, dim0, dim1):
+    return (input, dim0, dim1), {}
 
-    All transpose / permute / TransposeView / TransposeExtView interfaces pass parameters
-    positionally, so args are returned as-is with empty kwargs.
 
-    Args:
-        *args: Positional arguments from the op call.
-
-    Returns:
-        tuple: (args, {}) — all parameters as positional args, kwargs empty.
-    """
-    return args, {}
+def _normalize_permute_args(input, *args, dims=None):
+    """Accept both torch.permute(input, dims) and Tensor.permute(*dims)."""
+    if dims is not None:
+        if args:
+            raise TypeError("permute got dims from both args and kwargs.")
+    else:
+        dims = args[0] if len(args) == 1 else args
+    return (input, dims), {}
 
 
 class TransposeDistributedOp(DistributedOp):
@@ -46,20 +45,21 @@ class TransposeDistributedOp(DistributedOp):
 
         Args:
             args (tuple): Input arguments, first element is the input tensor.
-            kwargs (dict): Keyword arguments (always empty for transpose ops).
+            kwargs (dict): Keyword arguments (input, dims, dim0, dim1).
 
         Returns:
             tuple: (local_args, local_kwargs, cache_values)
         """
-        args, _ = _normalize_transpose_args(*args)
-        input_tensor = args[0]
-
         if self.op_name in ("Transpose", "permute", "TransposeView"):
+            args, _ = _normalize_permute_args(*args, **kwargs)
+            input_tensor = args[0]
             axis = args[1]
             local_args = (input_tensor.to_local(), axis)
             local_kwargs = {}
             cache_values = [input_tensor.layout, axis]
         elif self.op_name in ("transpose", "TransposeExtView"):
+            args, _ = _normalize_transpose_args(*args, **kwargs)
+            input_tensor = args[0]
             dim0, dim1 = args[1], args[2]
             local_args = (input_tensor.to_local(), dim0, dim1)
             local_kwargs = {}
@@ -172,4 +172,3 @@ class TransposeDistributedOp(DistributedOp):
         )
 
         return ((output_layout(*out_tensor_map),), None)
-    

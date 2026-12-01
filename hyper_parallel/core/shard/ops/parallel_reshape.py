@@ -24,19 +24,19 @@ from hyper_parallel.core.dtensor.layout import Layout
 from .parallel_ops import DistributedOp
 
 
-def _normalize_reshape_args(x, *shape, **kwargs):
+def _normalize_reshape_args(input, *shape, **kwargs):
     """Normalize reshape/view arguments into positional args and empty kwargs."""
-    unexpected_kwargs = set(kwargs) - {'shape'}
+    unexpected_kwargs = set(kwargs) - {'shape', 'size'}
     if unexpected_kwargs:
         unexpected = next(iter(unexpected_kwargs))
         raise TypeError(f"reshape got an unexpected keyword argument '{unexpected}'.")
-    if shape and 'shape' in kwargs:
+    if len(kwargs) > 1 or (shape and kwargs):
         raise TypeError("reshape got shape from both args and kwargs.")
-    if not shape and 'shape' in kwargs:
-        shape = (kwargs['shape'],)
+    if not shape and kwargs:
+        shape = (next(iter(kwargs.values())),)
     if not shape:
         raise TypeError("reshape missing required shape argument.")
-    return (x,) + shape, {}
+    return (input,) + shape, {}
 
 
 def _filter_none_split_tensor_map(tensor_map, mesh_shape):

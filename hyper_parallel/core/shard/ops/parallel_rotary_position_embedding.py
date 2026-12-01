@@ -19,7 +19,7 @@ from typing import Optional, Tuple
 from .parallel_ops import DistributedOp
 
 
-def _normalize_npu_rotary_mul_args(x, cos, sin, rotary_mode=None):
+def _normalize_npu_rotary_mul_args(input, r1, r2, rotary_mode=None):
     """Normalize npu_rotary_mul args to canonical positional form.
 
     Maps ``rotary_mode`` (string, keyword-only) to ``mode`` (int, positional).
@@ -29,13 +29,13 @@ def _normalize_npu_rotary_mul_args(x, cos, sin, rotary_mode=None):
       - ``"interleave"``           → mode=1 (rotate_interleaved)
 
     Args:
-        x: Input tensor.
-        cos: Cosine position encoding tensor.
-        sin: Sine position encoding tensor.
+        input: Input tensor.
+        r1: Cosine position encoding tensor.
+        r2: Sine position encoding tensor.
         rotary_mode: Rotation mode string, optional.
 
     Returns:
-        tuple: ((x, cos, sin, mode), {})
+        tuple: ((input, r1, r2, mode), {})
 
     Raises:
         ValueError: If rotary_mode is not None, 'half', or 'interleave'.
@@ -49,7 +49,7 @@ def _normalize_npu_rotary_mul_args(x, cos, sin, rotary_mode=None):
             f"npu_rotary_mul: unsupported rotary_mode '{rotary_mode}'. "
             f"Supported values: None, 'half', 'interleave'."
         )
-    return (x, cos, sin, mode), {}
+    return (input, r1, r2, mode), {}
 
 
 class RotaryPositionEmbeddingDistributedOp(DistributedOp):

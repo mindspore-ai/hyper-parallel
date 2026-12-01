@@ -23,13 +23,13 @@ from hyper_parallel.core.utils.communication import get_group_local_rank
 from .parallel_ops import DistributedOp
 
 
-def _normalize_index_select_args(input_tensor, dim, index):
-    return (input_tensor, dim, index), {}
+def _normalize_index_select_args(input, dim, index):
+    return (input, dim, index), {}
 
 
-def _normalize_gatherd_args(input_tensor, dim, index, **kwargs):
+def _normalize_gatherd_args(input, dim, index, **kwargs):
     """Normalize torch.gather / GatherD args, forwarding keyword-only params."""
-    return (input_tensor, dim, index), kwargs
+    return (input, dim, index), kwargs
 
 
 def _normalize_gathernd_args(input_tensor, indices):
@@ -199,11 +199,11 @@ class IndexSelectDistributedOp(DistributedOp):
 
 class GatherDDistributedOp(DistributedOp):
     """Distributed implementation for GatherD operator.
-    
+
     GatherD gathers values along a specified axis from the input tensor using the index tensor.
-    
+
     Signature: GatherD(input, dim, index) -> output
-    
+
     Key constraints:
     - Input and index must have the same number of dimensions
     - Output inherits the sharding pattern of the input tensor
@@ -313,15 +313,15 @@ class GatherDDistributedOp(DistributedOp):
     def get_expand_impl(self, func, infer_result, cache_values):  # pylint: disable=W0221
         """
         Returns the execution implementation wrapper for distributed GatherD.
-        
+
         When the dim axis is sharded, each rank gathers from its local slice of the input tensor.
         The indices need to be adjusted to account for the local partition offset.
-        
+
         Args:
             func: The original GatherD function to wrap
             infer_result: The inferred output layouts and extra info
             cache_values: [input_layout, index_layout, dim]
-            
+
         Returns:
             Callable: Distributed implementation wrapper, or None if no sharding
         """
@@ -341,7 +341,7 @@ class GatherDDistributedOp(DistributedOp):
         def distributed_gatherd_impl(*args, **kwargs):
             """
             Distributed GatherD implementation for sharded dim axis.
-            
+
             Each rank gathers from its local slice of input tensor.
             Indices are adjusted by subtracting the local partition offset.
             """

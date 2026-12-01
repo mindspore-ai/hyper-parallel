@@ -22,8 +22,8 @@ from hyper_parallel.core.dtensor.layout import Layout
 from .parallel_ops import DistributedOp
 
 
-def _normalize_nonzero_args(x, as_tuple=False):
-    return (x,), {'as_tuple': as_tuple}
+def _normalize_nonzero_args(input, as_tuple=False):
+    return (input,), {'as_tuple': as_tuple}
 
 
 class NonzeroDistributedOp(DistributedOp):

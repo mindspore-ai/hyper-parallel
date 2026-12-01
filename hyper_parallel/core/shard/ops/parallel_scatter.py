@@ -21,8 +21,14 @@ from typing import Tuple
 from .parallel_ops import DistributedOp
 
 
-def _normalize_scatter_args(input_tensor, dim, index, src):
-    return (input_tensor, dim, index, src), {}
+def _normalize_scatter_args(input, dim, index, src=None, *, value=None, reduce=None):
+    """Canonicalize tensor-src and scalar-value scatter overloads."""
+    if value is not None:
+        if src is not None:
+            raise TypeError("scatter received both src and value.")
+        src = value
+    kwargs = {} if reduce is None else {'reduce': reduce}
+    return (input, dim, index, src), kwargs
 
 
 class ScatterDistributedOp(DistributedOp):
@@ -47,7 +53,7 @@ class ScatterDistributedOp(DistributedOp):
         index_local = index_tensor.to_local() if hasattr(index_tensor, '_layout') else index_tensor
         src_local = src.to_local() if hasattr(src, '_layout') else src
         local_args = (input_local, dim, index_local, src_local)
-        local_kwargs = {}
+        local_kwargs = kwargs
 
         cache_values = [
             input_tensor.layout,
@@ -138,4 +144,3 @@ class ScatterDistributedOp(DistributedOp):
                 )
 
         return ((input_layout,), None)
-    

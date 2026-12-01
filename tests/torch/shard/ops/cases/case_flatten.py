@@ -13,6 +13,8 @@
 # limitations under the License.
 # ============================================================================
 """Shard ops cases for ``torch.Tensor.flatten``."""
+import torch
+
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from tests.shard_ops.framework import (
     CompareSpec,
@@ -139,5 +141,24 @@ register(OpShardCase(
     compare=CompareSpec.equal(),
     mesh_shape=(2, 2),
     mesh_dim_names=("dp", "tp"),
+    tags=("cpu_level0", "npu_level0"),
+))
+
+
+def _flatten_keyword_signature(x):
+    """Exercise native keyword names on standalone and distributed tensors."""
+    return torch.flatten(input=x, start_dim=1)
+
+
+register(OpShardCase(
+    name="flatten_ops_keyword_signature",
+    fn=_flatten_keyword_signature,
+    inputs=[
+        InputSpec(shape=(4, 2, 3), init="randn", seed=42),
+    ],
+    placements=[(Shard(0),)],
+    compare=CompareSpec.allclose(rtol=1e-4, atol=1e-4),
+    mesh_shape=(2,),
+    mesh_dim_names=("dp",),
     tags=("cpu_level0", "npu_level0"),
 ))

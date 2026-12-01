@@ -42,7 +42,7 @@ def _npu_rotary_mul(x, cos, sin, **kwargs):
     # torch_npu is Ascend-only; imported inside the fn so CPU glue
     # (case discovery) does not fail on import.
     import torch_npu  # pylint: disable=C0415
-    return torch_npu.npu_rotary_mul(x, cos, sin, **kwargs)
+    return torch_npu.npu_rotary_mul(input=x, r1=cos, r2=sin, **kwargs)
 
 
 # --- 2-card tests (level1) ---

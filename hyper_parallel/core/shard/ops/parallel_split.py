@@ -27,16 +27,23 @@ def _normalize_split_with_size_args(x, split_sections, dim):
     return (x, split_sections, dim), {}
 
 
-def _normalize_split_args(x, split_size_or_sections, dim=0):
-    return (x, split_size_or_sections, dim), {}
+def _normalize_split_args(tensor, split_size_or_sections, dim=0):
+    return (tensor, split_size_or_sections, dim), {}
 
 
 def _normalize_split_tensor_args(x, split_size, dim):
     return (x, split_size, dim), {}
 
 
-def _normalize_tensor_split_args(x, indices_or_sections, dim=0):
-    return (x, indices_or_sections, dim), {}
+def _normalize_tensor_split_args(input, indices_or_sections=None, dim=0, *,
+                                 sections=None, indices=None, tensor_indices_or_sections=None):
+    """Accept the keyword names of torch.tensor_split's three overloads."""
+    split_args = [value for value in (indices_or_sections, sections, indices, tensor_indices_or_sections)
+                  if value is not None]
+    if len(split_args) != 1:
+        raise TypeError("tensor_split requires exactly one indices or sections argument.")
+    indices_or_sections = split_args[0]
+    return (input, indices_or_sections, dim), {}
 
 
 class SplitWithSizeDistributedOp(DistributedOp):
@@ -401,6 +408,9 @@ class TensorSplitDistributedOp(DistributedOp):
             output_num = indices_or_sections
         elif isinstance(indices_or_sections, (list, tuple)):
             output_num = len(indices_or_sections) + 1
+        elif hasattr(indices_or_sections, "shape") and len(indices_or_sections.shape) == 0:
+            # Torch accepts a CPU scalar tensor for the sections overload.
+            output_num = int(indices_or_sections.item())
         elif hasattr(indices_or_sections, "shape") and len(indices_or_sections.shape) == 1:
             output_num = indices_or_sections.shape[0] + 1
         else:
@@ -462,4 +472,3 @@ class TensorSplitDistributedOp(DistributedOp):
             )
 
         return (tuple(copy.deepcopy(layout) for _ in range(output_num)), None)
-    

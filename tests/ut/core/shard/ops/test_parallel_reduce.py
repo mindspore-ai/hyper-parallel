@@ -18,6 +18,9 @@ from unittest.mock import patch, MagicMock
 
 import numpy as np
 
+import torch
+
+from tests.common.shard_signature import check_torch_signature
 from hyper_parallel.core.dtensor.dtensor import _build_layout, _LAYOUT_CACHE
 from hyper_parallel.core.dtensor.placement_types import Shard, Replicate
 from hyper_parallel.core.shard.ops.parallel_reduce import (
@@ -519,6 +522,29 @@ class TestParallelReduceMax(unittest.TestCase):
         op = ReduceMaxDistributedOp("ReduceMax")
         with self.assertRaises(ValueError):
             op.infer_layout([x_layout, 5, False])
+
+    def test_torch_keyword_signatures(self) -> None:
+        """Functional and method keywords retain Torch values, shapes and dtypes."""
+        inputs = (
+            torch.arange(1, 7, dtype=torch.float32).reshape(2, 3),
+        )
+        calls = (
+            lambda x: torch.sum(input=x, dim=1, keepdim=True, dtype=torch.float64),
+            lambda x: torch.mean(input=x, dim=1, keepdim=True, dtype=torch.float64),
+            lambda x: torch.prod(input=x, dtype=torch.float64),
+            lambda x: x.prod(dtype=torch.float64),
+            lambda x: torch.prod(input=x, dim=1, keepdim=True, dtype=torch.float64),
+            lambda x: torch.all(input=x, dim=1, keepdim=True),
+            lambda x: torch.max(input=x, other=x + 1),
+            lambda x: torch.min(input=x, other=x + 1),
+            lambda x: x.max(other=x + 1),
+            lambda x: x.min(other=x + 1),
+            lambda x: torch.max(input=x, dim=1, keepdim=True),
+            lambda x: torch.min(input=x),
+        )
+        for index, call in enumerate(calls):
+            with self.subTest(call=index):
+                check_torch_signature(call, *inputs)
 
 
 if __name__ == "__main__":

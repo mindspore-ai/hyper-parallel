@@ -22,8 +22,8 @@ from hyper_parallel.core.dtensor.layout import Layout
 from .parallel_ops import DistributedOp
 
 
-def _normalize_conv3d_args(input_tensor, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
-    return (input_tensor, weight, bias, stride, padding, dilation, groups), {}
+def _normalize_conv3d_args(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
+    return (input, weight, bias, stride, padding, dilation, groups), {}
 
 
 class Conv3dDistributedOp(DistributedOp):

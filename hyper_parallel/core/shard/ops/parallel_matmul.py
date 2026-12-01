@@ -88,8 +88,8 @@ def _propagate_partial_from_inputs(out_layout, x_layout, w_layout):
             out_layout.set_partial_by_dev_axis(axis_alias, op)
 
 
-def _normalize_matmul_ext_args(x, w):
-    return (x, w), {}
+def _normalize_matmul_ext_args(input, other):
+    return (input, other), {}
 
 
 class MatMulExtDistributedOp(DistributedOp):
@@ -531,8 +531,8 @@ class BatchMatMulDistributedOp(BaseBatchMatMulDistributedOp):
         return ((self._build_output_layout(x_layout, w_layout, merged_batch, x_n, w_p, x_contract),), None)
 
 
-def _normalize_linear_args(x, weight, bias=None):
-    return (x, weight, bias), {}
+def _normalize_linear_args(input, weight, bias=None):
+    return (input, weight, bias), {}
 
 
 class LinearDistributedOp(DistributedOp):

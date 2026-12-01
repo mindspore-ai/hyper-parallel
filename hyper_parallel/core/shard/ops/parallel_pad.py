@@ -21,8 +21,8 @@ from typing import Tuple
 from .parallel_ops import DistributedOp
 
 
-def _normalize_pad_args(x, pad, mode='constant', value=None):
-    return (x, pad, mode, value), {}
+def _normalize_pad_args(input, pad, mode='constant', value=None):
+    return (input, pad, mode, value), {}
 
 
 class PadDistributedOp(DistributedOp):

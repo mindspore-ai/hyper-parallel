@@ -19,6 +19,9 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 
+import torch
+
+from tests.common.shard_signature import check_torch_signature
 from hyper_parallel.core.dtensor.dtensor import _build_layout, _LAYOUT_CACHE
 from hyper_parallel import init_device_mesh
 from hyper_parallel.core.dtensor.placement_types import Shard, Replicate, Partial
@@ -458,6 +461,22 @@ class TestParallelScatter(unittest.TestCase):
         assert cache_values[3] is None, (
             f"Scalar src layout should be None, got {cache_values[3]}"
         )
+
+    def test_torch_keyword_signatures(self) -> None:
+        """Functional and method keywords retain Torch values, shapes and dtypes."""
+        inputs = (
+            torch.arange(6, dtype=torch.float32).reshape(2, 3),
+            torch.tensor([[0, 1, 2], [2, 0, 1]]),
+        )
+        calls = (
+            lambda x, index: torch.scatter(input=x, dim=1, index=index, src=x + 1),
+            lambda x, index: torch.scatter(input=x, dim=1, index=index, value=4),
+            lambda x, index: torch.scatter(input=x, dim=1, index=index, src=x + 1, reduce="add"),
+            lambda x, index: x.scatter(dim=1, index=index, value=4),
+        )
+        for index, call in enumerate(calls):
+            with self.subTest(call=index):
+                check_torch_signature(call, *inputs)
 
 
 if __name__ == "__main__":

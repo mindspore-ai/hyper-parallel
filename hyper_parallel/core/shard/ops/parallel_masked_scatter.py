@@ -21,8 +21,8 @@ from typing import Tuple
 from .parallel_ops import DistributedOp
 
 
-def _normalize_masked_scatter_args(input_tensor, mask, source):
-    return (input_tensor, mask, source), {}
+def _normalize_masked_scatter_args(input, mask, source):
+    return (input, mask, source), {}
 
 
 class MaskedScatterDistributedOp(DistributedOp):

@@ -22,8 +22,8 @@ from hyper_parallel.core.dtensor.layout import Layout
 from .parallel_ops import DistributedOp
 
 
-def _normalize_unbind_args(input_tensor, dim=0):
-    return (input_tensor, dim), {}
+def _normalize_unbind_args(input, dim=0):
+    return (input, dim), {}
 
 
 class UnbindDistributedOp(DistributedOp):

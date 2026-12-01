@@ -21,8 +21,8 @@ from typing import Tuple
 from .parallel_ops import DistributedOp
 
 
-def _normalize_sort_args(x, dim=-1, descending=False, stable=False):
-    return (x,), {'dim': dim, 'descending': descending, 'stable': stable}
+def _normalize_sort_args(input, dim=-1, descending=False, stable=False):
+    return (input,), {'dim': dim, 'descending': descending, 'stable': stable}
 
 
 class SortDistributedOp(DistributedOp):

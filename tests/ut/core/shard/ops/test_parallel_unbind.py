@@ -16,6 +16,9 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
+import torch
+
+from tests.common.shard_signature import check_torch_signature
 from hyper_parallel.core.dtensor.device_mesh import (
     _DEVICE_MESH_MAP,
     init_device_mesh,
@@ -204,6 +207,19 @@ class TestParallelUnbind(unittest.TestCase):
         self.assertIs(local_args[0], mock_local)
         self.assertFalse(local_kwargs)
         self.assertEqual(cache_values[2], 0)
+
+    def test_torch_keyword_signatures(self) -> None:
+        """Functional and method keywords retain Torch values, shapes and dtypes."""
+        inputs = (
+            torch.arange(6, dtype=torch.float32).reshape(2, 3),
+        )
+        calls = (
+            lambda x: torch.unbind(input=x, dim=1),
+            lambda x: x.unbind(dim=1),
+        )
+        for index, call in enumerate(calls):
+            with self.subTest(call=index):
+                check_torch_signature(call, *inputs)
 
 
 if __name__ == "__main__":

@@ -143,3 +143,22 @@ register(OpShardCase(
     mesh_dim_names=("dp",),
     tags=("cpu_level1", "npu_level1"),
 ))
+
+
+def _scaled_dot_product_attention_keyword_signature(x):
+    """Exercise native keyword names on standalone and distributed tensors."""
+    return torch.nn.functional.scaled_dot_product_attention(query=x, key=x, value=x, scale=0.25)
+
+
+register(OpShardCase(
+    name="scaled_dot_product_attention_ops_keyword_signature",
+    fn=_scaled_dot_product_attention_keyword_signature,
+    inputs=[
+        InputSpec(shape=(4, 2, 3, 4), init="randn", seed=42),
+    ],
+    placements=[(Shard(0),)],
+    compare=CompareSpec.allclose(rtol=1e-4, atol=1e-4),
+    mesh_shape=(2,),
+    mesh_dim_names=("dp",),
+    tags=("cpu_level0", "npu_level0"),
+))

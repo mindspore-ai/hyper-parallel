@@ -18,6 +18,9 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 
+import torch
+
+from tests.common.shard_signature import check_torch_signature
 from hyper_parallel.core.dtensor.dtensor import _build_layout, _LAYOUT_CACHE
 from hyper_parallel.core.dtensor.placement_types import Shard, Replicate
 from hyper_parallel.core.shard.ops.parallel_argsort import ArgsortDistributedOp
@@ -260,6 +263,19 @@ class TestParallelArgsort(unittest.TestCase):
         assert len(local_args) == 1, (
             f"For 'argsort', local_args should hold the tensor only, got {len(local_args)}"
         )
+
+    def test_torch_keyword_signatures(self) -> None:
+        """Functional and method keywords retain Torch values, shapes and dtypes."""
+        inputs = (
+            torch.tensor([[3., 1., 1.], [2., 0., 2.]]),
+        )
+        calls = (
+            lambda x: torch.argsort(input=x, dim=-1, descending=True, stable=True),
+            lambda x: x.argsort(dim=-1, descending=True, stable=True),
+        )
+        for index, call in enumerate(calls):
+            with self.subTest(call=index):
+                check_torch_signature(call, *inputs)
 
 
 if __name__ == "__main__":

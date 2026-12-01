@@ -30,9 +30,9 @@ from torch import Tensor
 import torch.distributed as dist
 
 
-def _normalize_sdpa_args(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None,
+def _normalize_sdpa_args(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, *, scale=None,
                          enable_gqa=False):
-    return (query, key, value, attn_mask, dropout_p, is_causal, scale), {'enable_gqa': enable_gqa}
+    return (query, key, value, attn_mask, dropout_p, is_causal), {'scale': scale, 'enable_gqa': enable_gqa}
 
 
 class ScaledDotProductAttentionDistributedOp(DistributedOp):
@@ -67,7 +67,8 @@ class ScaledDotProductAttentionDistributedOp(DistributedOp):
                 local tensors and runtime scalars, and cache_values contains Layout objects.
         """
         args, kwargs = _normalize_sdpa_args(*args, **kwargs)
-        query, key, value, attn_mask, dropout_p, is_causal, scale = args
+        query, key, value, attn_mask, dropout_p, is_causal = args
+        scale = kwargs['scale']
         enable_gqa = kwargs['enable_gqa']
 
         if hasattr(attn_mask, '_layout'):
@@ -82,9 +83,8 @@ class ScaledDotProductAttentionDistributedOp(DistributedOp):
             attn_mask,
             dropout_p,
             is_causal,
-            scale,
         )
-        local_kwargs = {'enable_gqa': enable_gqa}
+        local_kwargs = {'scale': scale, 'enable_gqa': enable_gqa}
 
         cache_values = [
             query.layout if hasattr(query, '_layout') else None,

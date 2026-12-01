@@ -20,11 +20,11 @@ from hyper_parallel.core.dtensor.layout import Layout
 from .parallel_ops import DistributedOp
 
 
-def _normalize_embedding_args(input_tensor, weight_tensor, padding_idx=None, max_norm=None,
+def _normalize_embedding_args(input, weight, padding_idx=None, max_norm=None,
                               norm_type=2.0, scale_grad_by_freq=False, sparse=False):
     return (
-        input_tensor,
-        weight_tensor,
+        input,
+        weight,
         padding_idx,
         max_norm,
         norm_type,

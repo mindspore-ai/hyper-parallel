@@ -15,6 +15,8 @@
 """Shard ops cases for ``Tensor.scatter``."""
 import numpy as np
 
+import torch
+
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from tests.shard_ops.framework import (
     CompareSpec,
@@ -64,5 +66,24 @@ register(OpShardCase(
     compare=CompareSpec.equal(),
     mesh_shape=(2, 2),
     mesh_dim_names=("dp", "tp"),
+    tags=("cpu_level0", "npu_level0"),
+))
+
+
+def _scatter_keyword_signature(x):
+    """Exercise native keyword names on standalone and distributed tensors."""
+    return torch.scatter(input=x, dim=1, index=x.to(torch.int64) % 3, value=2)
+
+
+register(OpShardCase(
+    name="scatter_ops_keyword_signature",
+    fn=_scatter_keyword_signature,
+    inputs=[
+        InputSpec(shape=(4, 3), init="randn", seed=42),
+    ],
+    placements=[(Shard(0),)],
+    compare=CompareSpec.allclose(rtol=1e-4, atol=1e-4),
+    mesh_shape=(2,),
+    mesh_dim_names=("dp",),
     tags=("cpu_level0", "npu_level0"),
 ))

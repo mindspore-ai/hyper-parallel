@@ -34,7 +34,7 @@ from tests.shard_ops.framework import (
 
 def _rms_norm(x, gamma):
     import torch_npu  # pylint: disable=C0415
-    return torch_npu.npu_rms_norm(x, gamma, epsilon=1e-6)[0]
+    return torch_npu.npu_rms_norm(input=x, gamma=gamma, epsilon=1e-6)[0]
 
 
 register(OpShardCase(

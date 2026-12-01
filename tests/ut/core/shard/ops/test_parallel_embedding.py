@@ -18,6 +18,9 @@ import unittest
 from unittest.mock import patch, MagicMock
 import numpy as np
 
+import torch
+
+from tests.common.shard_signature import check_torch_signature
 from hyper_parallel.core.dtensor.dtensor import _build_layout, _LAYOUT_CACHE
 from hyper_parallel.core.dtensor.placement_types import Shard, Replicate, Partial
 from hyper_parallel.core.shard.ops.parallel_embedding import EmbeddingDistributedOp
@@ -337,6 +340,19 @@ class TestParallelEmbedding(unittest.TestCase):
             except ValueError as e:
                 if "does not support `scale_grad_by_freq`" in str(e):
                     self.fail("CP Embedding should support scale_grad_by_freq")
+
+    def test_torch_keyword_signatures(self) -> None:
+        """Functional and method keywords retain Torch values, shapes and dtypes."""
+        inputs = (
+            torch.tensor([[0, 2], [1, 3]]),
+            torch.arange(20, dtype=torch.float32).reshape(4, 5),
+        )
+        calls = (
+            lambda x, w: torch.nn.functional.embedding(input=x, weight=w, padding_idx=0),
+        )
+        for index, call in enumerate(calls):
+            with self.subTest(call=index):
+                check_torch_signature(call, *inputs)
 
 class TestEmbeddingRowParallelImpl(unittest.TestCase):
     """

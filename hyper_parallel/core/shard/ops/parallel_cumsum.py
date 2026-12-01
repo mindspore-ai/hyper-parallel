@@ -22,8 +22,8 @@ from typing import Tuple
 from .parallel_ops import DistributedOp
 
 
-def _normalize_cumsum_args(x, dim, dtype=None):
-    return (x, dim), {'dtype': dtype}
+def _normalize_cumsum_args(input, dim, dtype=None):
+    return (input, dim), {'dtype': dtype}
 
 
 class CumsumDistributedOp(DistributedOp):

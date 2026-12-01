@@ -17,6 +17,9 @@ import unittest
 from unittest.mock import MagicMock, patch
 import numpy as np
 
+import torch
+
+from tests.common.shard_signature import check_torch_signature
 from hyper_parallel.core.dtensor.dtensor import _build_layout, _LAYOUT_CACHE
 from hyper_parallel.core.dtensor.placement_types import Shard, Replicate
 from hyper_parallel.core.shard.ops.parallel_masked_scatter import MaskedScatterDistributedOp
@@ -463,6 +466,19 @@ class TestParallelMaskedScatter(unittest.TestCase):
         cache_values = [bad_layout_2d, bad_layout_2d, bad_layout_1d]
         with self.assertRaisesRegex(ValueError, r"input 0 is sharded"):
             op.infer_layout(cache_values)
+
+    def test_torch_keyword_signatures(self) -> None:
+        """Functional and method keywords retain Torch values, shapes and dtypes."""
+        inputs = (
+            torch.arange(6, dtype=torch.float32).reshape(2, 3),
+        )
+        calls = (
+            lambda x: torch.masked_scatter(input=x, mask=x > 2, source=x),
+            lambda x: x.masked_scatter(mask=x > 2, source=x),
+        )
+        for index, call in enumerate(calls):
+            with self.subTest(call=index):
+                check_torch_signature(call, *inputs)
 
 
 if __name__ == "__main__":
