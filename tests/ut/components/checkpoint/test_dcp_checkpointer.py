@@ -18,15 +18,19 @@ import os
 import tempfile
 import unittest
 from concurrent.futures import Future
+from contextlib import ExitStack
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Optional
 from unittest.mock import MagicMock, patch
+
+import torch
 
 from hyper_parallel.components.checkpoint.dcp_checkpointer import (
     LATEST_CHECKPOINT_FILE,
     STEP_PREFIX,
     DistributedCheckpointer,
 )
+from hyper_parallel.trainer.callbacks.checkpoint_callback import CheckpointerCallback
 
 _CHECKPOINTER_MODULE = "hyper_parallel.components.checkpoint.dcp_checkpointer"
 
@@ -38,6 +42,90 @@ def _pointer_value(checkpoint_dir: str) -> Optional[int]:
         return None
     with open(pointer_path, encoding="utf-8") as handle:
         return int(handle.read().strip())
+
+
+class TestCheckpointRestorePath(unittest.TestCase):
+    """Resolve trainer restore paths before dense and external state loading."""
+
+    def test_explicit_root_resolves_pointer_and_scan_fallback(self) -> None:
+        """Feature: Root restore.
+
+        Description: Resolve valid and stale pointers.
+
+        Expectation: The callback selects a complete step, skipping incomplete saves.
+        """
+        with tempfile.TemporaryDirectory() as root:
+            steps = {}
+            for step in (5, 10):
+                path = os.path.join(root, f"{STEP_PREFIX}{step}")
+                os.mkdir(path)
+                with open(os.path.join(path, ".metadata"), "wb"):
+                    pass
+                steps[step] = path
+            os.mkdir(os.path.join(root, f"{STEP_PREFIX}20"))
+            callback = CheckpointerCallback.__new__(CheckpointerCallback)
+            callback._restore_from = root
+            callback.checkpointer = DistributedCheckpointer()
+            for pointer, expected in (("5", 5), ("20", 10), ("invalid", 10), (None, 10)):
+                with self.subTest(pointer=pointer):
+                    pointer_path = os.path.join(root, LATEST_CHECKPOINT_FILE)
+                    if pointer is None:
+                        os.remove(pointer_path)
+                    else:
+                        with open(pointer_path, "w", encoding="utf-8") as handle:
+                            handle.write(pointer)
+                    self.assertEqual(callback._resolve_restore_path(), steps[expected])
+            callback._restore_from = steps[5]
+            self.assertEqual(callback._resolve_restore_path(), steps[5])
+
+    def test_empty_root_is_rejected(self) -> None:
+        """Feature: Root validation.
+
+        Description: Resolve an empty directory.
+
+        Expectation: DCP reports no complete checkpoint before loading external state.
+        """
+        with tempfile.TemporaryDirectory() as root:
+            callback = CheckpointerCallback.__new__(CheckpointerCallback)
+            callback._restore_from = root
+            callback.checkpointer = DistributedCheckpointer()
+            with self.assertRaisesRegex(FileNotFoundError, "No complete checkpoint"):
+                callback._resolve_restore_path()
+
+
+class TestOptionalExtraState(unittest.TestCase):
+    """Do not mistake fresh loading templates for persisted data or metrics."""
+
+    def test_legacy_and_current_optional_fields_roundtrip(self) -> None:
+        """Feature: Extra-state migration.
+
+        Description: Load old and new checkpoint metadata.
+
+        Expectation: Both layouts restore saved metrics and never synthesize absent data state.
+        """
+        with ExitStack() as stack:
+            stack.enter_context(patch("hyper_parallel.core.distributed_checkpoint.api.dist.get_rank", return_value=0))
+            stack.enter_context(patch(
+                "hyper_parallel.core.distributed_checkpoint.api.dist.get_world_size", return_value=1))
+            stack.enter_context(patch("hyper_parallel.core.distributed_checkpoint.api.dist.barrier"))
+            for per_rank in (True, False):
+                for mode in ("missing", "legacy", "current"):
+                    with self.subTest(per_rank=per_rank, mode=mode), tempfile.TemporaryDirectory() as path:
+                        extra = {"global_step": 5}
+                        if mode != "missing":
+                            extra["train_dataloader"] = {"consumed_samples": 40}
+                        if mode == "current":
+                            extra["environ_meter"] = {"consumed_samples": 40, "consumed_tokens": 80}
+                        checkpointer = DistributedCheckpointer(extra_state_per_rank=per_rank)
+                        checkpointer.save(path, {"model": {"weight": torch.ones(1)}, "extra_state": extra},
+                                          global_step=5)
+                        target = {"model": {"weight": torch.zeros(1)}}
+                        checkpointer.load(path, target, extra_state_skeleton={
+                            "global_step": 0,
+                            "train_dataloader": {"consumed_samples": 0},
+                            "environ_meter": {"consumed_samples": 0, "consumed_tokens": 0},
+                        })
+                        self.assertEqual(target["extra_state"], extra)
 
 
 class TestDistributedCheckpointerPublish(unittest.TestCase):

@@ -21,6 +21,7 @@ import os
 import random
 import shutil
 import time
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import torch
@@ -340,7 +341,7 @@ class CheckpointerCallback(Callback):
         schedulers = _as_list(self.trainer.lr_scheduler)
         lr_scheduler_sd = _unwrap_single([sch.state_dict() for sch in schedulers])
 
-        return {
+        extra = {
             "global_step": state.global_step,
             "epoch": state.epoch,
             "lr_scheduler": lr_scheduler_sd,
@@ -351,6 +352,10 @@ class CheckpointerCallback(Callback):
                 "python": random.getstate(),
             },
         }
+        meter = getattr(self.trainer, "environ_meter_callback", None)
+        if meter is not None:
+            extra["environ_meter"] = meter.state_dict()
+        return extra
 
     def _resume_position(self) -> Tuple[int, int]:
         """Return the ``(epoch, step)`` position the training loop resumes from.
@@ -673,7 +678,10 @@ class CheckpointerCallback(Callback):
 
         if not os.path.isdir(restore_path):
             raise FileNotFoundError(f"Checkpoint directory not found: {restore_path}")
-        return restore_path
+        resolved = self.checkpointer.find_latest_checkpoint(restore_path)
+        if resolved is None:
+            raise FileNotFoundError(f"No complete checkpoint found in: {restore_path}")
+        return resolved
 
     def _build_restore_skeleton(self, restore_path: str, external: Any) -> tuple[Dict[str, Any], List[Any]]:
         """Initialize lazy dense moments and create the DCP load skeleton."""
@@ -832,6 +840,7 @@ class CheckpointerCallback(Callback):
     def _apply_extra_state(self, extra: Dict[str, Any]) -> None:
         """Restore progress, scheduler, dataloader position and RNG state."""
         trainer = self.trainer
+        self._restore_dataloader(extra.get("train_dataloader"))
         trainer.state.global_step = extra["global_step"]
         persisted_epoch = extra.get("epoch", 0)
         trainer.state.epoch = persisted_epoch
@@ -858,20 +867,13 @@ class CheckpointerCallback(Callback):
             for scheduler, scheduler_sd in zip(schedulers, scheduler_sds):
                 scheduler.load_state_dict(scheduler_sd)
 
-        dataloader_sd = extra.get("train_dataloader")
-        if dataloader_sd and not self._restore_dataloader_state:
-            logger.info(
-                "restore_dataloader_state=False: retaining the configured "
-                "dataloader start instead of restoring its checkpoint cursor."
-            )
-        elif dataloader_sd and hasattr(trainer.train_dataloader, "load_state_dict"):
-            trainer.train_dataloader.load_state_dict(dataloader_sd)
-        elif dataloader_sd:
-            logger.warning(
-                "Checkpoint carries a dataloader position but %s is not stateful; "
-                "the resumed epoch replays samples from its start.",
-                type(trainer.train_dataloader).__name__,
-            )
+        meter = getattr(trainer, "environ_meter_callback", None)
+        if meter is not None:
+            meter_state = extra.get("environ_meter")
+            if meter_state is None:
+                logger.warning("Checkpoint has no cumulative data metrics; consumed samples/tokens restart at zero.")
+            else:
+                meter.load_state_dict(meter_state)
 
         rng_state = extra.get("rng_state") or {}
         torch_cpu_rng = rng_state.get("torch_cpu")
@@ -881,3 +883,22 @@ class CheckpointerCallback(Callback):
         python_rng = rng_state.get("python")
         if python_rng is not None:
             random.setstate(python_rng)
+
+    def _restore_dataloader(self, dataloader_state: Any) -> None:
+        """Require a usable saved cursor on ranks that own a training loader.
+
+        Args:
+            dataloader_state: Persisted loader state, or None when absent.
+        """
+        if not self._restore_dataloader_state:
+            logger.info("restore_dataloader_state=False: retaining the configured dataloader start.")
+            return
+        loader = self.trainer.train_dataloader
+        if loader is None:
+            return
+        if not isinstance(dataloader_state, Mapping) or not dataloader_state:
+            raise ValueError("restore_dataloader_state=True but checkpoint has no usable train_dataloader state")
+        load = getattr(loader, "load_state_dict", None)
+        if not callable(load):
+            raise ValueError(f"restore_dataloader_state=True but {type(loader).__name__} cannot restore data state")
+        load(dataloader_state)

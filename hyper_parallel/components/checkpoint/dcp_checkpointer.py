@@ -154,6 +154,22 @@ def _prepare_main_param_state_for_dcp_load(
             )
 
 
+def _prune_missing_extra_state(state: Dict[str, Any], available: set[str], prefix: str = "extra_state") -> None:
+    """Keep fresh restore templates from masquerading as absent saved progress.
+
+    Args:
+        state: Mutable loading template whose missing fields must be removed.
+        available: Persisted extra-state leaf names.
+        prefix: Flattened name of the current subtree.
+    """
+    for key in list(state):
+        name = f"{prefix}.{key}"
+        if not any(entry == name or entry.startswith(name + ".") for entry in available):
+            del state[key]
+        elif isinstance(state[key], dict):
+            _prune_missing_extra_state(state[key], available, name)
+
+
 class _ModelStrictLoadPlanner(StandardLoadPlanner):
     """Allow partial optimizer state while still requiring a complete model.
 
@@ -182,11 +198,21 @@ class _ModelStrictLoadPlanner(StandardLoadPlanner):
             metadata: Any,
             **kwargs: Any,
     ) -> None:
-        """Normalize optional optimizer state before flattening the load skeleton."""
+        """Normalize optional state before flattening the load skeleton.
+
+        Args:
+            state_dict: Model, optimizer and optional extra-state loading template.
+            metadata: Persisted checkpoint metadata.
+            **kwargs: Planner configuration forwarded to the base implementation.
+        """
         _prepare_main_param_state_for_dcp_load(
             state_dict,
             set(metadata.state_dict_metadata),
         )
+        extra = state_dict.get("extra_state")
+        if isinstance(extra, dict):
+            extra_keys = {key for key in metadata.state_dict_metadata if key.startswith("extra_state.")}
+            _prune_missing_extra_state(extra, extra_keys)
         super().configure_planner(state_dict, metadata, **kwargs)
 
     def build_local_plan(self) -> Any:
@@ -487,14 +513,19 @@ class DistributedCheckpointer(CheckpointerBase):
         return found
 
     def find_latest_checkpoint(self, checkpoint_dir: str) -> Optional[str]:
-        """Find the newest complete checkpoint under ``checkpoint_dir``.
+        """Return a complete checkpoint itself or the newest one under its root.
 
         The pointer file written after each save answers this in one read. It is
         only a cache, though --- checkpoints produced before it existed, or
         copied in by hand, are still found by scanning the directory. A
         checkpoint interrupted mid-save has no DCP metadata and is skipped by
         both paths, so resume never lands on a half-written one.
+
+        Args:
+            checkpoint_dir: Concrete checkpoint directory or root containing saved steps.
         """
+        if self._is_complete(checkpoint_dir):
+            return checkpoint_dir
         from_pointer = self._read_latest_pointer(checkpoint_dir)
         if from_pointer is not None:
             return from_pointer

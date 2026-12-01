@@ -307,7 +307,7 @@ class EnvironMeterCallback(Callback):
         }
 
     def state_dict(self) -> dict[str, int]:
-        """Return cumulative metric state for future checkpoint integration."""
+        """Return cumulative data metrics saved alongside training progress."""
         return {
             "consumed_tokens": self._consumed_tokens,
             "consumed_samples": self._consumed_samples,
