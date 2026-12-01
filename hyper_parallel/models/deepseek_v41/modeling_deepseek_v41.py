@@ -517,8 +517,13 @@ def _initialize_v41_owned_module(module: nn.Module, std: float) -> None:
         module.init_weights(std)
 
 
-def _hc_pre(hidden_states: torch.Tensor, pre_mix: torch.Tensor) -> torch.Tensor:
+def _hc_pre(
+        hidden_states: torch.Tensor, pre_mix: torch.Tensor, *, mixer: nn.Module | None = None,
+) -> torch.Tensor:
     """Collapse the parallel residual streams."""
+    collapse = getattr(mixer, "collapse_input", None)
+    if collapse is not None:
+        return collapse(hidden_states, pre_mix)
     return (pre_mix.unsqueeze(-1) * hidden_states.float()).sum(dim=2).to(hidden_states.dtype)
 
 
@@ -679,7 +684,7 @@ def _v41_decoder_layer_forward(
         )
     residual = hidden_states
     attention_pre, attention_post, attention_comb = self.attn_hc(hidden_states)
-    attention_input = self.input_layernorm(_hc_pre(hidden_states, pre_mix))
+    attention_input = self.input_layernorm(_hc_pre(hidden_states, pre_mix, mixer=self.attn_hc))
     attention_output, _ = self.self_attn(
         attention_input,
         position_embeddings=position_embeddings,
@@ -693,7 +698,7 @@ def _v41_decoder_layer_forward(
 
     residual = hidden_states
     ffn_pre, ffn_post, ffn_comb = self.ffn_hc(hidden_states)
-    ffn_input = self.post_attention_layernorm(_hc_pre(hidden_states, attention_pre))
+    ffn_input = self.post_attention_layernorm(_hc_pre(hidden_states, attention_pre, mixer=self.ffn_hc))
     ffn_output = self.mlp(
         ffn_input, input_ids=input_ids, image_mask=image_mask, router_token_mask=router_token_mask,
         router_sequence_ids=router_sequence_ids, router_num_sequences=router_num_sequences,

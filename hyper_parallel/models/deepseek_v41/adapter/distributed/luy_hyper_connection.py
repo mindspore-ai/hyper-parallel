@@ -48,6 +48,7 @@ class LuyHyperConnection(DeepseekV41PipelinedHyperConnection):
             context: Mapping[str, Any],
             fuse_sinkhorn: bool = False,
             fold_rms: bool = False,
+            fuse_collapse: bool = False,
     ) -> None:
         """Adopt a V4.1 coefficient module and validate its optional paths."""
         del context
@@ -61,6 +62,7 @@ class LuyHyperConnection(DeepseekV41PipelinedHyperConnection):
             raise ValueError("Folded RMS requires the input normalization epsilon")
         self.fuse_sinkhorn = fuse_sinkhorn
         self.fold_rms = fold_rms
+        self.fuse_collapse = fuse_collapse
 
     def make_transforms(self) -> list:
         """Reuse the source parameter names and layouts."""
@@ -82,3 +84,15 @@ class LuyHyperConnection(DeepseekV41PipelinedHyperConnection):
 
             return _restore(stable_sinkhorn(local, self.hc_sinkhorn_iters, self.hc_eps), residual)
         return super()._normalize_residual(residual)
+
+    def collapse_input(self, streams: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+        """Mix the four local streams before attention or FFN normalization."""
+        local, local_weights = _local(streams), _local(weights)
+        if (self.fuse_collapse and local.device.type == "npu" and local.dtype == torch.bfloat16
+                and local.shape[-2:] == (4, 8192) and local_weights.dtype == torch.float32
+                and local_weights.shape == local.shape[:-1] and local.numel()):
+            # Triton is optional until the NPU path is selected.
+            from .b77_collapse_streams import collapse_streams  # pylint: disable=import-outside-toplevel
+
+            return _restore(collapse_streams(local, local_weights), streams)
+        return (weights.unsqueeze(-1) * streams.float()).sum(dim=2).to(streams.dtype)
