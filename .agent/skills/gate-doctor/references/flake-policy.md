@@ -102,7 +102,7 @@ touched.
 
 Grep the failing test file and the modules it imports for symbols
 defined in the PR diff. A failing `test_swiglu_*` for a PR that only
-touches `tests/torch/llama3_examples/` shows no overlap —
+touches `tests/st/llama3_examples/` shows no overlap —
 that's a real "no". A failing `test_with_stream.py` for a PR that
 adds an operator registration in `hyper_parallel/core/shard/ops/yaml/`
 may overlap through dispatch — that's a "maybe yes".

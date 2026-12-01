@@ -108,6 +108,6 @@ module_family/
 
 CP 示例使用等长、连续序列分区及 causal mask，不包含 RoPE、KV cache 或 packed 文档 Attention。专家采用完整 SwiGLU 数学，per-slot bmm 用于可移植示范，不声称融合算子性能。
 
-[分布式验收用例](../../../tests/torch/distributed/test_module_family_public_example.py) 分别直接构造和通过公开 facade 构建 CP2、EP2 和 CP2+EP2 作业，与全局稠密参考模型比较两步输出、全局权重和 Adam 矩；另有四进程 CPU 测试直接构造时的输出与输入梯度。
+[分布式验收用例](../../../tests/st/distributed/test_module_family_public_example.py) 分别直接构造和通过公开 facade 构建 CP2、EP2 和 CP2+EP2 作业，与全局稠密参考模型比较两步输出、全局权重和 Adam 矩；另有四进程 CPU 测试直接构造时的输出与输入梯度。
 
 上述直接构造的单进程示例使用 CPU；托管入口选择本机可用设备。分布式训练需要主仓 FSDP2 支持的 GPU/NPU。

@@ -505,18 +505,18 @@ participate, or another stage will wait indefinitely. Such ranks receive the bac
 # Validate without NPUs using CPU and Gloo.
 export HYPER_PARALLEL_TEST_DEVICE_TYPE=cpu
 python -m torch.distributed.run --nproc-per-node=4 -m pytest -s \
-    tests/torch/distributed_checkpoint/dcp_async_save.py::test_dcp_async_save_twice_reuses_the_plan_cache
+    tests/st/distributed_checkpoint/dcp_async_save.py::test_dcp_async_save_twice_reuses_the_plan_cache
 ```
 
 | Test file | Coverage |
 |------|------|
-| `tests/torch/distributed_checkpoint/dcp_save_and_load.py` | Mixed saving/loading of DTensors, ordinary Tensors, and scalars; loading across sharding layouts |
-| `tests/torch/distributed_checkpoint/dcp_async_save.py` | Three asynchronous coordination modes and plan-cache reuse |
-| `tests/torch/distributed_checkpoint/dcp_broadcast_load.py` | Broadcast loading of replicated tensors with precreated or lazily created groups |
-| `tests/torch/distributed_checkpoint/dcp_pipeline_load.py` | Read/broadcast pipelining: exceeding the in-flight limit, interleaved groups, nontensor state, and repeated loading |
-| `tests/torch/distributed_checkpoint/dcp_pp_stage_load.py` | Broadcast loading with PP on 8 devices (`pp=2 × dp=2 × tp=2`): different stage parameters, a stage without replicated shards, interleaved shard order across stages, and tied parameters across stages |
-| `tests/torch/distributed_checkpoint/dcp_resharding_api.py` | Resharded reads with multiple mesh combinations |
-| `tests/torch/distributed_checkpoint/_test_dcp_tp_dp.py` | `fully_shard`, optimizer state, and flatten_state_dict |
-| `tests/torch/distributed_checkpoint/dcp_plan_cache_minimal_api.py` | Plan-cache hits and isolation of model/optimizer caches |
+| `tests/st/distributed_checkpoint/dcp_save_and_load.py` | Mixed saving/loading of DTensors, ordinary Tensors, and scalars; loading across sharding layouts |
+| `tests/st/distributed_checkpoint/dcp_async_save.py` | Three asynchronous coordination modes and plan-cache reuse |
+| `tests/st/distributed_checkpoint/dcp_broadcast_load.py` | Broadcast loading of replicated tensors with precreated or lazily created groups |
+| `tests/st/distributed_checkpoint/dcp_pipeline_load.py` | Read/broadcast pipelining: exceeding the in-flight limit, interleaved groups, nontensor state, and repeated loading |
+| `tests/st/distributed_checkpoint/dcp_pp_stage_load.py` | Broadcast loading with PP on 8 devices (`pp=2 × dp=2 × tp=2`): different stage parameters, a stage without replicated shards, interleaved shard order across stages, and tied parameters across stages |
+| `tests/st/distributed_checkpoint/dcp_resharding_api.py` | Resharded reads with multiple mesh combinations |
+| `tests/st/distributed_checkpoint/_test_dcp_tp_dp.py` | `fully_shard`, optimizer state, and flatten_state_dict |
+| `tests/st/distributed_checkpoint/dcp_plan_cache_minimal_api.py` | Plan-cache hits and isolation of model/optimizer caches |
 
 Worker files omit the `test_` prefix or begin with `_`. Corresponding `test_*.py` wrappers launch multiprocess execution through `parallel_run`; the files above can also be run directly with `torch.distributed.run`.

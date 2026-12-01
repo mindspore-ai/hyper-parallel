@@ -321,7 +321,7 @@ Each direction requires complete recipes, learning results, and resource-cost co
 
 ## System Tests
 
-RL system tests reside in `hyper_parallel/rl/tests/st/` and are temporarily outside the main project's `tests/torch/` gate.
+RL system tests reside in `hyper_parallel/rl/tests/st/` and are temporarily outside the main project's `tests/st/` gate.
 The case recipes, launcher and result checks live alongside the system tests. Run the CPU checks for this harness explicitly from a checkout.
 
 Run these commands from the repository root:

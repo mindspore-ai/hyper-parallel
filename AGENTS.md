@@ -69,7 +69,7 @@ Distributed ST helpers: `torchrun_case()` via `tests.common.distributed_launcher
 | **Activation** | `core/activation_checkpoint/`, `core/activation_memory/` | SAC + activation swap |
 | **Checkpoint** | `core/distributed_checkpoint/` | Distributed save/load |
 | **Collectives** | `collectives/cc.py` | Process groups |
-| **Tests** | `tests/ut/`, `tests/torch/` | UT + distributed ST |
+| **Tests** | `tests/ut/`, `tests/st/` | UT + distributed ST |
 
 ---
 

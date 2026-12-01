@@ -62,7 +62,7 @@ OpSelect 代码尚未合入主仓库 `master`。合入前，两位开发者均�
 | **B3** | B | **module 整改与验证**：检查 GQA/MLA、DSA、GDN/KDA 等模块的公共调用，补后端 A/B、梯度和一步更新测试；验证适用的编译、重计算和 CP 路径。 |
 | **B4** | B | **网络接入与文档收尾**：验证 DeepSeek V3.2/V4.1 的配置和端到端路径，按实际使用覆盖 CP/EP；核查 GDN/KDA 相关配方。同步设计文档和 RFC 的路径、支持范围与默认顺序，向 A 提供验收结果。 |
 
-主要入口：[族实现](../../hyper_parallel/components/ops/impl/)、[模块](../../hyper_parallel/components/modules/)、[CPU 测试](../../tests/ut/components/ops/)、[硬件 worker](../../tests/torch/ops/_test_backend_precision.py)。B1 的整改位置为 [DSA 模块](../../hyper_parallel/components/modules/attention/deepseek_sparse_attention/deepseek_sparse_attention.py)及其 [CP 成员](../../hyper_parallel/components/modules/attention/deepseek_sparse_attention/cp_deepseek_sparse_attention.py)。
+主要入口：[族实现](../../hyper_parallel/components/ops/impl/)、[模块](../../hyper_parallel/components/modules/)、[CPU 测试](../../tests/ut/components/ops/)、[硬件 worker](../../tests/st/ops/_test_backend_precision.py)。B1 的整改位置为 [DSA 模块](../../hyper_parallel/components/modules/attention/deepseek_sparse_attention/deepseek_sparse_attention.py)及其 [CP 成员](../../hyper_parallel/components/modules/attention/deepseek_sparse_attention/cp_deepseek_sparse_attention.py)。
 
 ## 协作方式
 

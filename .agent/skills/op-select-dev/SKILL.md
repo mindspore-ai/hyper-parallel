@@ -42,7 +42,7 @@ description: >
 - 验证全部输出、可导输入与参数梯度、`None`/零梯度语义、teacher 隔离、离散结果和输入不变性。专家梯度使用 `expert_parameters` 逐专家检查，相关 packed/reset/chunk 等边界补针对性断言。
 - 测试前检查 editable 指向当前 checkout。前向和反向完成后再切换进程配置，测试结束恢复原配置。
 - 运行受影响族、覆盖审计及必要相关回归。新增族或变体应通过 `test_precision_checks.py` 的清单审计。
-- 真正的后端精度在目标设备运行 `tests/torch/ops/_test_backend_precision.py` 或其轻量启动器。维护 worker 的 dtype 范围、可选依赖预检及兼容样例，不能只依赖注册清单自动枚举。
+- 真正的后端精度在目标设备运行 `tests/st/ops/_test_backend_precision.py` 或其轻量启动器。维护 worker 的 dtype 范围、可选依赖预检及兼容样例，不能只依赖注册清单自动枚举。
 - 模块整改时补实际模块输出、梯度及一步更新；按相关能力验证重计算、编译和真实通信。声称加速或调整优先级时，再完成文档规定的性能对照。
 
 ## 失败处理与交付

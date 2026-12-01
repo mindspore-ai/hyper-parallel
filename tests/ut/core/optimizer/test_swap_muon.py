@@ -214,7 +214,7 @@ class TestMuonSwapAdapter(unittest.TestCase):
 
         CPU tensors are never swap-eligible, so on a CPU-only host the runtime
         keeps them resident; the host-mirror/device-release lifecycle is covered
-        by the accelerator tests in ``tests/torch/swap_optimizer``.
+        by the accelerator tests in ``tests/st/swap_optimizer``.
         """
         params = [torch.nn.Parameter(torch.ones(8, 8)) for _ in range(2)]
         optimizer = _muon(params)

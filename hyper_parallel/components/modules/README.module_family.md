@@ -209,7 +209,7 @@ plan_overrides:
 | [models/replacement.py](../../models/replacement.py) | 原模块匹配、构造检查与实例安装 |
 | [Family 单元测试](../../../tests/ut/components/modules/test_module_family_selectors.py) | 规则与注册契约 |
 | [配置集成测试](../../../tests/ut/trainer/test_module_family_replacement.py) | 实际 replacement、参数和配置往返 |
-| [MXFP8 单设备测试](../../../tests/torch/expert_parallel/test_family_mxfp8_local.py) | 非融合与融合的设备计算验证 |
+| [MXFP8 单设备测试](../../../tests/st/expert_parallel/test_family_mxfp8_local.py) | 非融合与融合的设备计算验证 |
 
 通用高性能模块的安装与替换说明见 [modules README](README.md)。
 

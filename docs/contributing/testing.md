@@ -11,7 +11,7 @@ Use pytest with the project's `@arg_mark` decorator, defined in `tests/common/ma
 | Directory | Description | Distributed environment required |
 |-----------|-------------|----------------------------------|
 | `tests/ut/` | Unit tests | No |
-| `tests/torch/` | PyTorch distributed system tests | Yes (torchrun) |
+| `tests/st/` | PyTorch distributed system tests | Yes (torchrun) |
 
 ## Run Tests
 
@@ -32,12 +32,12 @@ For example, run this existing Gloo ST from the repository root with an editable
 (
   export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
   export HYPER_PARALLEL_TEST_DEVICE_TYPE=cpu
-  cd tests/torch/shard
+  cd tests/st/shard
   python -m pytest -vs test_base_dtensor_init.py::test_base_dtensor_init_group1_gloo
 )
 ```
 
-This launcher resolves worker filenames relative to its working directory, so run it in `tests/torch/shard`.
+This launcher resolves worker filenames relative to its working directory, so run it in `tests/st/shard`.
 The root on `PYTHONPATH` makes the repository's `tests.common` helpers available to child processes; it does not replace
 the editable package installation. Explicitly select `cpu` because the `_gloo` test name and platform marker do not
 select a backend. The subshell restores your original directory and environment when it exits.
