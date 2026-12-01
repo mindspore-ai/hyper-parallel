@@ -25,8 +25,8 @@ model:
   load_base_model: false
 model_init_dtype: bfloat16
 training:
-  train_iters: 30
-  train_samples: null
+  epochs: 1
+  max_steps: 30
   eval_iters: 0
   global_batch_size: 8
   micro_batch_size: 1
@@ -48,8 +48,7 @@ fsdp_config:
   dp_shard_size: 4
   edp_shard_size: 4
 plan_overrides:
-# Public families own parameter layouts and TP/SP token boundaries.
-# TP=2 keeps ordinary EP compute and local mHC instead of the TP=1 fused path.
+# Use the public mHC and Engram implementations with their declared layouts.
 - match:
   - model.layers.*.attn_hc
   - model.layers.*.ffn_hc
@@ -62,11 +61,15 @@ plan_overrides:
     kind: module
     implementation:
       _target_: hyper_parallel.components.modules.Engram
-- match: model.layers.*.mlp.experts
+# The graph EP route keeps packed sequence IDs aligned and supports empty receive splits.
+- match: model.layers.*.mlp.forward
+  when: ep
   replace:
-    kind: module
+    kind: method
     implementation:
-      _target_: hyper_parallel.components.modules.GroupedExperts
+      _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.deepseek_v41_ep_compute_fn
+      use_grouped_gemm: true
+      fix_router: false
 mixed_precision:
   enabled: false
 activation_checkpoint:
@@ -91,7 +94,6 @@ dataset:
     _target_: hyper_parallel.models.deepseek_v41.adapter.data.text_transform.build_deepseek_v41_text_transform
     data_type: plaintext
     text_keys: text
-    max_seq_len: 2304
     drop_ragged_tail: false
     sample_alignment_size: 2
   _target_: hyper_parallel.data.text.build_dataset.build_online_text_mapping_dataset

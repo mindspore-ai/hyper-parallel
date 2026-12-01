@@ -20,5 +20,5 @@ ascend910b:
   multicore: 960
   auto_models: 1200
   ops: 1200
-  compile: 1200
+  compile: 3600
   tools: 960
