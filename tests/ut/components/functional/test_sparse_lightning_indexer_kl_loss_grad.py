@@ -375,6 +375,26 @@ class TestBoundedIndexerTemporaries(unittest.TestCase):
 class TestSparseLightningIndexerKLInterface(unittest.TestCase):
     """Keep probability recovery compatible with strict selective recomputation."""
 
+    def test_single_document_top1024_uses_local_ids_and_native_width(self) -> None:
+        """Pass document-local selection to the BSND kernel at width 1024."""
+        query = torch.zeros(1, 2, 1, 128)
+        key = torch.zeros(1, 5, 128)
+        weights = torch.ones(1, 2, 1)
+        attention_query = torch.zeros(1, 1, 2, 512)
+        main_key = torch.zeros(1, 5, 512)
+        indices = torch.tensor([[[2, -1], [2, 3]]])
+        sinks = torch.zeros(1)
+        with patch.object(_SparseLightningIndexerKLLoss, "apply", return_value=torch.tensor(1.0)) as apply:
+            kl_ops.sparse_lightning_indexer_kl_loss(
+                query, key, weights, attention_query, main_key, indices, sinks,
+                1.0, 0.001, 32, 1, ((0, 2, 2, 5, 0),), native_topk=1024,
+            )
+        apply.assert_called_once()
+        selected = apply.call_args.args[5]
+        expected = torch.full((1, 2, 1024), -1, dtype=indices.dtype)
+        expected[..., :2] = torch.tensor([[[0, -1], [0, 1]]])
+        torch.testing.assert_close(selected, expected)
+
     def test_underflow_recovery_preserves_selective_checkpoint_cache(self):
         """Recover underflowed probabilities during strict SAC replay."""
         self.addCleanup(DefaultDeviceType.set_device_type, DefaultDeviceType.get_device_type())

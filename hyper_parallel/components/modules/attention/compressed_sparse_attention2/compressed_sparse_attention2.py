@@ -308,6 +308,7 @@ class CompressedSparseAttention2Module(nn.Module):
             layer_idx: int = 0,
             replace_indexer: bool = True,
             use_fused_ops: bool = False,
+            native_indexer_kl_top1024: bool = False,
     ) -> None:
         """Create from config or adopt a source module without replacing its parameters."""
         if (module is None) == (config is None):
@@ -346,6 +347,7 @@ class CompressedSparseAttention2Module(nn.Module):
         self.sliding_window = module.sliding_window
         self.scaling = module.scaling
         self.use_fused_ops = use_fused_ops
+        self.native_indexer_kl_top1024 = native_indexer_kl_top1024
         if self.is_index_source:
             self.indexer.use_fused = use_fused_ops
         # Children are adopted by identity; preserve their individual training modes.
@@ -637,6 +639,12 @@ class CompressedSparseAttention2Module(nn.Module):
                 selected = torch.where(selected >= 0, selected - main_key_offset, -1)
                 query_segments = tuple((s, e, ks-main_key_offset, ke-main_key_offset, residual)
                                        for s, e, ks, ke, residual in query_segments)
+            top1024 = (
+                self.native_indexer_kl_top1024 and self.indexer.index_topk == 1024
+                and self.compress_ratio in (1, 4) and len(query_segments) == 1
+                and not self.indexer.uses_candidates
+            )
+            native_topk = 1024 if top1024 else 512
             indexer_loss = shared_compressed_indexer_kl_loss(
                 indexer_output.index_query,
                 index_key,
@@ -651,7 +659,8 @@ class CompressedSparseAttention2Module(nn.Module):
                 reduce_sum=self.head_reducer(),
                 compress_ratio=self.compress_ratio,
                 query_segments=query_segments,
-                use_fused=self.use_fused_ops,
+                use_fused=self.use_fused_ops and self.indexer.index_topk == native_topk,
+                native_topk=native_topk,
             )
             query = aux_loss_auto_scale(query, indexer_loss)
         return query
