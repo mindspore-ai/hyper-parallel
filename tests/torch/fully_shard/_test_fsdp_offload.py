@@ -56,15 +56,16 @@ class OffloadGuardModel(nn.Module):
         return self.output_layer(hidden).square().mean()
 
 
-def _mixed_precision_policy() -> MixedPrecisionPolicy:
+def _mixed_precision_policy(main_grad: bool) -> MixedPrecisionPolicy:
     """Build the mixed-precision policy used by all lifecycle guards."""
     return MixedPrecisionPolicy(
         param_dtype=torch.float16,
         reduce_dtype=torch.float32,
+        apply_grad_on_fp32_main_grad=main_grad,
     )
 
 
-def _build_fsdp_model(model: nn.Module) -> nn.Module:
+def _build_fsdp_model(model: nn.Module, *, comm_fusion: bool = False, main_grad: bool = False) -> nn.Module:
     """Build CPU-offloaded FSDP and verify the original NPU allocations expire."""
     mesh: DeviceMesh = init_device_mesh(
         device_type="npu",
@@ -80,7 +81,8 @@ def _build_fsdp_model(model: nn.Module) -> nn.Module:
         model,
         mesh=mesh,
         reshard_after_forward=True,
-        mp_policy=_mixed_precision_policy(),
+        mp_policy=_mixed_precision_policy(main_grad),
+        comm_fusion=comm_fusion,
         offload_policy=CPUOffloadPolicy(pin_memory=True),
     )
     torch.npu.synchronize()
@@ -369,3 +371,36 @@ def test_cpu_offload_mixed_precision_training():
         _assert_reset_detaches_replaced_storage(model)
 
     model.reset_iter_state()
+
+
+def test_fused_offload_gradient_accumulation() -> None:
+    """Feature: Fused gradient offload for ordinary and FP32 main gradients.
+    Description: Read CPU shards immediately after each of two backwards.
+    Expectation: Shards match the accumulated gradients of a standalone NPU model.
+    """
+    rank, _ = init_dist()
+    world_size = dist.get_world_size()
+    for main_grad in (False, True):
+        torch.manual_seed(2026)
+        source = OffloadGuardModel()
+        reference = deepcopy(source).npu().half()
+        model = _build_fsdp_model(source, comm_fusion=True, main_grad=main_grad)
+        params = dict(reference.named_parameters())
+        expected = {}
+        with SkipDTensorDispatch():
+            for step in (0, 1):
+                # Every rank computes the same microbatch, so AVG equals the standalone gradient.
+                inputs = torch.randn(_LOCAL_BATCH_SIZE, _HIDDEN_SIZE,
+                                     generator=torch.Generator().manual_seed(19 + step)).half().npu()
+                reference.zero_grad(set_to_none=True)
+                reference(inputs).backward()
+                for name, param in params.items():
+                    shard = _local_baseline_shard(param.grad, 0, rank, world_size).float().cpu()
+                    expected[name] = expected[name] + shard if step else shard
+                model(inputs).backward()
+                for name, param in model.named_parameters():
+                    grad = param.main_grad if main_grad else param.grad
+                    assert grad.device.type == "cpu" and grad.dtype == torch.float32
+                    if main_grad:
+                        assert param.grad is None
+                    torch.testing.assert_close(grad.to_local(), expected[name], rtol=_RTOL, atol=_ATOL)

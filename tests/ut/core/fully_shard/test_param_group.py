@@ -16,6 +16,8 @@
 # pylint: disable=protected-access
 import os
 import unittest
+from functools import partial
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -25,6 +27,7 @@ import torch
 import torch.distributed as dist
 
 from hyper_parallel.core.dtensor.placement_types import Shard
+from hyper_parallel.core.fully_shard.hsdp_param import HSDPParamV2
 from hyper_parallel.core.fully_shard.utils import DDPMeshInfo, FSDPMeshInfo, HSDPMeshInfo
 from hyper_parallel.core.fully_shard.param_group import (
     AllGatherMetadata,
@@ -35,6 +38,9 @@ from hyper_parallel.core.fully_shard.param_group import (
     get_all_gather_metadata,
     reduce_scatter_copy_in,
 )
+import hyper_parallel as hp
+from tests.common.mark_utils import arg_mark
+from tests.common.fsdp_mem_tracker import MemTrackerWrapper, observe_fused_sources
 
 
 class _FakeGroup:
@@ -50,7 +56,7 @@ class _FakeGroup:
 
 
 def _mesh_info(mesh_cls=FSDPMeshInfo, *, shard_group=None, replicate_group=None):
-    """Create mesh metadata without constructing a DeviceMesh."""
+    """Create mesh metadata without constructing a hp.DeviceMesh."""
     shard_group = shard_group or _FakeGroup()
     replicate_group = replicate_group or _FakeGroup(size=1)
     mesh_info = object.__new__(mesh_cls)
@@ -111,6 +117,7 @@ def _fake_param(
         grad.dtype if grad is not None else dtype
     )
     hsdp_param.offload_to_cpu = False
+    hsdp_param.apply_grad_on_fp32_main_grad = False
     hsdp_param.sharded_param = sharded_param
     hsdp_param._sharded_param_data = sharded_param._local_tensor.view(-1)
     hsdp_param.sharded_size = sharded_param._local_tensor.size()
@@ -158,6 +165,64 @@ def _set_unsharded_grad(hsdp_param, grad):
 class TestParamGroupHelpers(unittest.TestCase):
     """Cover copy helpers and metadata validation."""
 
+    def test_memory_observer_distinguishes_source_and_padded_cast_bucket(self):
+        """Free the FP32 bucket in both cases and deliberately keep the BF16 source in one."""
+        for keep_source in (False, True):
+            with self.subTest(keep_source=keep_source):
+                param = _fake_param([0, 0])
+                param.sharded_param = torch.nn.Parameter(torch.empty(2))
+                param._grad = None
+                source = torch.ones(3, dtype=torch.bfloat16)
+                packed = torch.empty(4, dtype=torch.float32)
+                output = torch.empty(2, dtype=torch.float32)
+                bucket = SimpleNamespace(hsdp_params=[param], uses_collective=True,
+                                         reduce_scatter_input=packed, reduce_scatter_output=output)
+                state = SimpleNamespace(hsdp_params=[param],
+                                        param_group=SimpleNamespace(reduce_scatter_buckets=[bucket]))
+                module = torch.nn.Module()
+                module.hsdp_scheduler = SimpleNamespace(hsdp_state=state)
+                tracker = MemTrackerWrapper(module, comm_fusion=True)
+                with observe_fused_sources([tracker]) as copy_in:
+                    copy_in([param], [source], packed, 2)
+                tracker._capture_pending()
+                param.reduce_scatter_comm_ctx.reduce_scatter_output = output
+                bucket.reduce_scatter_input = None
+                del packed
+                if not keep_source:
+                    del source
+                tracker.check_pending()
+                self.assertEqual(tracker.release_history, [(0 if keep_source else 6, 0, 8)])
+
+    def test_memory_observer_count_shared_outputs_after_all_views(self):
+        """A first gradient can retain a bucket shared with a sibling accumulating into an old grad."""
+        with patch("hyper_parallel.core.dtensor.device_mesh.dist.get_rank", return_value=0):
+            mesh = hp.DeviceMesh("cpu", [0], mesh_dim_names=("fsdp",), _init_backend=False)
+        for reverse in (False, True):
+            for cast_first in (False, True):
+                with self.subTest(reverse=reverse, cast_first=cast_first):
+                    tracker = MemTrackerWrapper(torch.nn.Module(), comm_fusion=True)
+                    params = [_fake_param([0]), _fake_param([0])]
+                    new_dtype = torch.bfloat16 if cast_first else torch.float32
+                    for param, dtype in zip(params, (torch.float32, new_dtype)):
+                        local = torch.ones(1, dtype=dtype)
+                        param.sharded_param = torch.nn.Parameter(hp.DTensor.from_local(local, mesh, (hp.Replicate(),)))
+                        param._grad = None
+                    params[0].apply_grad_on_fp32_main_grad = True
+                    params[0].sharded_param.main_grad = hp.DTensor.from_local(torch.ones(1), mesh, (hp.Replicate(),))
+                    output = torch.empty(2)
+                    for param in reversed(params) if reverse else params:
+                        tracker._record(param, output)
+                    if cast_first:
+                        # A dtype conversion gives the first grad its own storage.
+                        params[1].sharded_param.grad = hp.DTensor.from_local(
+                            output[1:].bfloat16(), mesh, (hp.Replicate(),)
+                        )
+                    else:
+                        params[1].reduce_scatter_comm_ctx.reduce_scatter_output = output[1:]
+                    del output
+                    tracker.check_pending()
+                    self.assertEqual(tracker.release_history, [(0, 8, 0) if cast_first else (0, 0, 8)])
+
     def test_get_all_gather_metadata(self):
         param_a = _fake_param([1.0, 2.0])
         param_b = _fake_param([3.0, 4.0, 5.0])
@@ -183,6 +248,56 @@ class TestParamGroupHelpers(unittest.TestCase):
 
         torch.testing.assert_close(local_input, torch.tensor([1.0, 2.0, 3.0, 4.0]))
         self.assertIs(full_output, output)
+
+    def test_reduce_scatter_batches_padded_dim_zero_gradients(self):
+        """A whole-bucket pack widens BF16 gradients and zero-pads each rank row."""
+        grads = [torch.arange(10, dtype=torch.bfloat16).reshape(5, 2),
+                 torch.arange(3, dtype=torch.bfloat16)]
+        params = [SimpleNamespace(hsdp_placement=Shard(0), padded_sharded_param_size=size)
+                  for size in (torch.Size((3, 2)), torch.Size((2,)))]
+        output = torch.empty(16, dtype=torch.float32)
+        with patch.object(torch, "_chunk_cat", wraps=torch._chunk_cat) as chunk_cat:
+            reduce_scatter_copy_in(params, grads, output, 2)
+        chunk_cat.assert_called_once()
+        expected = torch.tensor([[0, 1, 2, 3, 4, 5, 0, 1],
+                                 [6, 7, 8, 9, 0, 0, 2, 0]], dtype=torch.float32)
+        self.assertTrue(torch.equal(output.view(2, -1), expected))
+
+    @arg_mark(
+        plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",
+        card_mark="onecard", essential_mark="essential",
+    )
+    def test_reduce_scatter_pack_source_dtypes_and_strides(self) -> None:
+        """Feature: Reduce-scatter packing for heterogeneous gradients.
+        Description: Pack a strided input and vary the source dtype.
+        Expectation: Both fallback cases produce the same padded rank rows.
+        """
+        first = torch.arange(8, dtype=torch.bfloat16).view(2, 4).t()
+        params = [SimpleNamespace(hsdp_placement=Shard(0), padded_sharded_param_size=torch.Size((2, 2))),
+                  SimpleNamespace(hsdp_placement=Shard(0), padded_sharded_param_size=torch.Size((2,)))]
+        for dtype in (torch.bfloat16, torch.float32):
+            with self.subTest(dtype=dtype):
+                second = torch.tensor([10, 11, 12], dtype=dtype)
+                output = torch.empty(12, dtype=torch.float32)
+                with patch.object(torch, "_chunk_cat", wraps=torch._chunk_cat) as chunk_cat:
+                    source = first if dtype == first.dtype else first.contiguous()
+                    reduce_scatter_copy_in(params, [source, second], output, 2)
+                self.assertEqual(chunk_cat.call_count, 2)
+                expected = torch.tensor([[0, 4, 1, 5, 10, 11], [2, 6, 3, 7, 12, 0]], dtype=output.dtype)
+                torch.testing.assert_close(output.view(2, 6), expected)
+
+    @arg_mark(
+        plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",
+        card_mark="onecard", essential_mark="essential",
+    )
+    def test_reduce_scatter_rejects_wrong_output_width(self) -> None:
+        """Feature: Fused reduce-scatter buffer validation.
+        Description: Supply an output smaller than the bucket layout.
+        Expectation: Reject the input before ChunkCat can resize its view.
+        """
+        params = [_fake_param([0, 0]), _fake_param([0, 0])]
+        with self.assertRaisesRegex(AssertionError, "expected 4 elements per rank"):
+            reduce_scatter_copy_in(params, [torch.ones(4), torch.ones(4)], torch.empty(6), 2)
 
     def test_reduce_scatter_copy_in_supports_mixed_placements(self):
         """Reduce-scatter packing should support mixed shard dimensions."""
@@ -489,6 +604,50 @@ class TestReduceBuckets(unittest.TestCase):
             [shard_group_a, shard_group_b, shard_group_a],
         )
         self.assertIs(param_group.comm_ctx.pre_param_group, param_group)
+
+    @arg_mark(
+        plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",
+        card_mark="onecard", essential_mark="essential",
+    )
+    def test_final_bucket_binds_and_accumulates_gradients(self) -> None:
+        """Feature: Final FSDP gradient assignment and accumulation.
+        Description: Run two backwards with ordinary or FP32 main gradients and optional CPU offload.
+        Expectation: Keep the first gradient object and fence each offloaded bucket once.
+        """
+        mesh = _mesh_info(shard_group=_FakeGroup(size=1))
+        for offload, main_grad in product((False, True), repeat=2):
+            with self.subTest(offload=offload, main_grad=main_grad):
+                params = [_fake_param([0, 0], dtype=torch.bfloat16, mesh_info=mesh) for _ in range(2)]
+                for param in params:
+                    param.source_shard_info = None
+                    param.offload_to_cpu = offload
+                    param.pin_memory = True
+                    param.reduce_dtype = torch.float32
+                    param.apply_grad_on_fp32_main_grad = main_grad
+                    param.apply_reduced_grad = partial(HSDPParamV2.apply_reduced_grad, param)
+                    param.to_sharded_dtensor.side_effect = _local_param
+                group = HSDPParamGroup(params, device=torch.device("cpu"))
+                field = "main_grad" if main_grad else "grad"
+                previous = []
+                with patch.object(torch, "get_device_module") as backend:
+                    for step in (1, 2):
+                        for index, param in enumerate(params):
+                            _set_unsharded_grad(param, torch.full((2,), index + 1.5, dtype=torch.bfloat16))
+                        group.foreach_reducescatter(dist.ReduceOp.SUM, async_op=False)
+                        for index, param in enumerate(params):
+                            grad = getattr(param.sharded_param, field)
+                            expected_dtype = torch.float32 if main_grad else torch.bfloat16
+                            expected = torch.full((2,), step * (index + 1.5), dtype=expected_dtype)
+                            torch.testing.assert_close(grad._local_tensor, expected)
+                            if step == 1:
+                                previous.append(grad)
+                            else:
+                                self.assertIs(grad, previous[index])
+                            if main_grad:
+                                self.assertIsNone(param.sharded_param.grad)
+                            self.assertIsNone(param.reduce_scatter_comm_ctx.reduce_scatter_output)
+                        self.assertEqual(backend.return_value.current_stream.return_value.synchronize.call_count,
+                                         step if offload else 0)
 
     @patch("hyper_parallel.core.fully_shard.param_group.dist.reduce_scatter_tensor")
     def test_requires_all_reduce_accumulates_fresh_reduce_outputs(self, mock_reduce_scatter):

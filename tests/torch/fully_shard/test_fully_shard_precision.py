@@ -84,8 +84,10 @@ def test_fully_shard_precision_list_unit():
     Feature: parallel run case in fully_shard
     Description:
         1.test_list_unit_precision_zero3
+        2.test_fused_offload_gradient_accumulation
     Expectation: Run success.
     """
     parallel_run([
         TorchCase(_TEST_FULLY_SHARD_PRECISION_LIST, "test_list_unit_precision_zero3", 12350, 4),
+        TorchCase("_test_fsdp_offload.py", "test_fused_offload_gradient_accumulation", num_proc=2),
     ])
