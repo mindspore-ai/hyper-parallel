@@ -966,8 +966,8 @@ class TestHSDPStateV2(unittest.TestCase):
             output_buffer=ANY,
         )
         self.assertEqual(list(state.scheduler_ctx.pre_reduce_scatter_params), [[]])
-        (group,) = list(state.scheduler_ctx.pre_all_reduce_groups)
-        self.assertIs(group.hsdp_param[0], param)
+        (group,) = list(state.scheduler_ctx.pre_all_reduce_groups)[0]
+        self.assertIs(group.hsdp_params[0], param)
 
 
 if __name__ == "__main__":

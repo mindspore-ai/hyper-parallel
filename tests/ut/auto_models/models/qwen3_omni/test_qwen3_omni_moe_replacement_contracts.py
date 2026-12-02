@@ -38,7 +38,7 @@ class _ExpertConfig:
 
     initializer_range = 0.02
     hidden_act = "silu"
-    num_exports = _NUM_EXPERTS
+    num_experts = _NUM_EXPERTS
     hidden_size = _HIDDEN
     moe_intermediate_size = _INTERMEDIATE
 
@@ -125,7 +125,6 @@ def test_factory_builds_packed_grouped_experts() -> None:
     # NPU grouped-GEMM layout, not the transformers [out, in] orientation.
     assert tuple(named["gate_up_proj"].shape) == (_NUM_EXPERTS, 2 * _INTERMEDIATE, _HIDDEN)
     assert tuple(named["down_proj"].shape) == (_NUM_EXPERTS, _HIDDEN, _INTERMEDIATE)
-    assert experts.is_transposed is True
 
     # The stock per-expert parameter names are gone from the block.
     block_params = dict(replacement.named_parameters())
@@ -144,7 +143,7 @@ def test_factory_random_initialization_contract() -> None:
 
 
 def test_make_transforms_stack_and_transpose_checkpoint_tensors() -> None:
-    """PackExperts produce the packed checkpoint layout from per-expert weights."""
+    """PackExperts produces the packed checkpoint layout from per-expert weights."""
     block = _SparseMoeBlock()
     with torch.no_grad():
         for index, expert in enumerate(block.experts):
@@ -190,8 +189,6 @@ def test_make_transforms_stack_and_transpose_checkpoint_tensors() -> None:
         gate_weight = block.experts[expert_index].gate_proj.weight
         up_weight = block.experts[expert_index].up_proj.weight
         down_weight = block.experts[expert_index].down_proj.weight
-        # packed[e] is the transposed [in, out] form: columns 0:I are gate,
-        # columns I:2I are up; down likewise transposed.
         assert torch.equal(packed_gate_up[expert_index, :_INTERMEDIATE], gate_weight)
         assert torch.equal(packed_gate_up[expert_index, _INTERMEDIATE:], up_weight)
         assert torch.equal(packed_down[expert_index], down_weight)

@@ -197,7 +197,6 @@ class _BatchedExpertsSource(nn.Module):
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
         self.config = config
-        self.is_transposed = True
         self.gate_up_proj = nn.Parameter(
             torch.empty(
                 num_experts, 2 * intermediate_size, hidden_size,

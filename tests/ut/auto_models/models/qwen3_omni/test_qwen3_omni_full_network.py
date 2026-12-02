@@ -371,7 +371,7 @@ def test_checkpoint_converters_round_trip_stock_expert_weights() -> None:
                            expert.up_proj.weight)
         assert torch.equal(down[expert_index], expert.down_proj.weight)
 
-    # Forward math parity: the packed chckpoint layout computes the same
+    # Forward math parity: the packed checkpoint layout computes the same
     # expert MLP as the stock gate/up/down projections.
     tokens = torch.randn(7, _HIDDEN)
     for expert_index in range(_NUM_EXPERTS):
