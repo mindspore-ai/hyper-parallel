@@ -11,10 +11,10 @@ bash hyper_parallel/compile/examples/dsv41_graph/run_dsv41.sh
 The default run trains the four-layer, 16-expert DeepSeek V4.1 text demo from
 random initialization on WikiText-2 for up to 30 optimizer steps. It uses
 BF16, GraphCompiler, FSDP4, TP2 with sequence parallelism, and EP2. The
-launcher sources `/data/cann/set_env.sh` and prepares the model, tokenizer,
-Engram assets, and training data from the bundled files. The container needs
-a compatible PyTorch and torch_npu environment and eight available NPUs.
-Asset preparation and training run offline.
+launcher uses the Python, PyTorch, torch_npu, and CANN/HCCL environment
+already configured in your shell. It prepares the model, tokenizer, Engram
+assets, and training data from the bundled files. Asset preparation and
+training run offline.
 
 ```bash
 # Run a two-step smoke test with AdamW.
@@ -27,11 +27,46 @@ bash hyper_parallel/compile/examples/dsv41_graph/run_dsv41.sh --dataset /path/to
 Muon is the default. It uses AdamW for parameters outside its matrix groups.
 Both `--optimizer adam` and `--optimizer adamw` select AdamW for all trainable
 parameters. `--lr` sets the learning rate for every group. Set
-`ASCEND_RT_VISIBLE_DEVICES` to select eight devices or `CANN_ENV_SCRIPT` to
-use a different compatible CANN environment script. The launcher prints a
+`ASCEND_RT_VISIBLE_DEVICES` to select eight devices. The launcher prints a
 fresh directory under `output/dsv41_graph/run_dsv41.*` with the resolved
 `train.yaml` and per-rank logs under `logs/`. See [asset sources and
 licenses](assets/README.md).
+
+## Two nodes with eight Ascend NPUs each
+
+Check out the same revision and activate your training environment on both
+machines. Run the same script on both machines with node 0's reachable IP
+address and the same TCP port. Set the rank to `0` on the first machine
+and `1` on the second. For example, if node 0's IP is `10.0.0.10`:
+
+```bash
+# Node 0
+bash hyper_parallel/compile/examples/dsv41_graph/run_dsv41_2node.sh \
+    --master-addr 10.0.0.10 --node-rank 0 --master-port 29500 --steps 2
+
+# Node 1
+bash hyper_parallel/compile/examples/dsv41_graph/run_dsv41_2node.sh \
+    --master-addr 10.0.0.10 --node-rank 1 --master-port 29500 --steps 2
+```
+
+The two torchrun agents use a [static rendezvous][torchrun] with 16 workers.
+The first agent waits for its peer. The training mesh uses FSDP8, TP2/SP,
+EP2, and expert EDP8, with a global batch size of 16. Both machines prepare
+their own assets, training cache, and logs using local storage. Use matching
+training arguments on both machines, including identical JSONL contents if
+you supply `--dataset`. Both optimizers are available.
+
+Node 1 must be able to reach the rendezvous IP and port on node 0 from its
+training environment. HCCL also needs connectivity between the selected
+network interfaces on both nodes. Configure the local `HCCL_IF_IP` on each
+node if your environment requires explicit interface selection. The
+rendezvous address stays the same in both commands. See the
+[HCCL network configuration reference][hccl-if-ip].
+
+[torchrun]: https://github.com/pytorch/pytorch/blob/main/torch/distributed/run.py
+[hccl-if-ip]: https://www.hiascend.com/document/detail/en/CANNCommunityEdition/910/commlib/hcclug/docs/en/user_guide/hccl_env/HCCL_IF_IP.md
+
+## Recipe details
 
 This example runs native `TextTrainer` / `GraphCompiler` training on eight Ascend
 NPUs with **FSDP4 + TP2/SP + EP2** (expert EDP4), BF16, sequence length 2304,
@@ -65,7 +100,7 @@ the layer count, expert count and compression layout.
 
 Prepare a local model configuration, its matching tokenizer and Engram assets,
 and a **WikiText dataset**. Set their paths using the environment variables or
-YAML fields below. These training resources are not bundled with this example.
+YAML fields below.
 
 | Resource | Shell environment variable | YAML field |
 | --- | --- | --- |

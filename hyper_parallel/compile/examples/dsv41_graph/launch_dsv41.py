@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Prepare the local DeepSeek V4.1 graph recipe and start eight NPU workers."""
+"""Prepare the local DeepSeek V4.1 graph recipe and start the NPU workers."""
 
 import argparse
+import ipaddress
 import json
 import math
 import os
@@ -32,16 +33,28 @@ from hyper_parallel.models.deepseek_v41.tools.prepare_deepseek_v41_assets import
 
 EXAMPLE_DIR = Path(__file__).resolve().parent
 ASSETS_DIR = EXAMPLE_DIR / "assets"
-NUM_RANKS = 8
+RANKS_PER_NODE = 8
 ENGRAM_DIVISOR = 8
 
 
-def _parse_args() -> argparse.Namespace:
+def _parse_args(num_nodes: int) -> argparse.Namespace:
     """Read the launcher options and validate overrides before preparing assets."""
-    parser = argparse.ArgumentParser(
-        prog="bash run_dsv41.sh",
-        description="Run the DeepSeek V4.1 graph training demo on eight Ascend NPUs.",
-    )
+    if num_nodes == 2:
+        parser = argparse.ArgumentParser(
+            prog="bash run_dsv41_2node.sh",
+            description="Run the DeepSeek V4.1 graph training demo on two eight-NPU Ascend nodes.",
+        )
+        parser.add_argument("--master-addr", required=True, type=ipaddress.ip_address,
+                            help="reachable IP address of node 0 (the same on both nodes)")
+        parser.add_argument("--node-rank", required=True, type=int, choices=(0, 1),
+                            help="rank of the current node")
+        parser.add_argument("--master-port", type=int, default=29500,
+                            help="rendezvous TCP port on node 0 (default: 29500)")
+    else:
+        parser = argparse.ArgumentParser(
+            prog="bash run_dsv41.sh",
+            description="Run the DeepSeek V4.1 graph training demo on eight Ascend NPUs.",
+        )
     parser.add_argument("--optimizer", choices=("muon", "adam", "adamw"), default="muon",
                         help="optimizer (default: muon); adam is an alias for AdamW")
     parser.add_argument("--steps", type=int, help="maximum optimizer steps (default: 30)")
@@ -49,6 +62,11 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--dataset", type=Path,
                         help="local training JSONL with a text field (default: bundled WikiText)")
     args = parser.parse_args()
+    if num_nodes == 2:
+        if args.master_addr.is_unspecified:
+            parser.error("--master-addr must be a reachable IP address of node 0")
+        if not 1 <= args.master_port <= 65535:
+            parser.error("--master-port must be between 1 and 65535")
     if args.steps is not None and args.steps < 1:
         parser.error("--steps must be positive")
     if args.lr is not None and (not math.isfinite(args.lr) or args.lr <= 0):
@@ -66,16 +84,16 @@ def _check_devices() -> None:
         # The optional extension registers torch.npu. CLI help also works without it.
         import torch_npu  # pylint: disable=import-outside-toplevel
     except (ImportError, OSError) as error:
-        raise SystemExit(f"Cannot load torch_npu using the selected CANN environment: {error}") from error
+        raise SystemExit(f"Cannot load torch_npu in the current environment: {error}") from error
     count = torch.npu.device_count()
-    if count != NUM_RANKS:
+    if count != RANKS_PER_NODE:
         raise SystemExit(
-            f"Expected {NUM_RANKS} visible NPUs but found {count} (torch_npu {torch_npu.__version__}). "
+            f"Expected {RANKS_PER_NODE} visible NPUs per node but found {count} (torch_npu {torch_npu.__version__}). "
             "Set ASCEND_RT_VISIBLE_DEVICES to eight available devices."
         )
 
 
-def _prepare_recipe(args: argparse.Namespace, run_dir: Path) -> Path:
+def _prepare_recipe(args: argparse.Namespace, run_dir: Path, num_nodes: int) -> Path:
     """Resolve the base Muon recipe and materialize its local input assets."""
     release_dir = ASSETS_DIR / "deepseek-v41-flash"
     engram_assets = run_dir / "engram.json"
@@ -108,6 +126,12 @@ def _prepare_recipe(args: argparse.Namespace, run_dir: Path) -> Path:
     dataset["data_path"] = str(dataset_path)
     dataset["data_config"]["cache_dir"] = str(run_dir / "data-cache")
     config["checkpoint"]["checkpoint_dir"] = str(run_dir / "checkpoint")
+    if num_nodes == 2:
+        # Scale the data-parallel shard groups while keeping the per-rank batch and TP/EP degrees.
+        config["fsdp_config"]["dp_shard_size"] *= num_nodes
+        config["fsdp_config"]["edp_shard_size"] *= num_nodes
+        config["training"]["global_batch_size"] *= num_nodes
+        dataset["data_config"]["no_shared_storage"] = True
     if args.steps is not None:
         config["training"]["max_steps"] = args.steps
 
@@ -127,18 +151,28 @@ def _prepare_recipe(args: argparse.Namespace, run_dir: Path) -> Path:
 
 
 def main() -> None:
-    """Launch the checkout's text trainer with a standalone rendezvous."""
-    args = _parse_args()
+    """Launch the checkout's text trainer with a local or two-node rendezvous."""
+    num_nodes = 2 if os.environ.get("DSV41_NUM_NODES") == "2" else 1
+    args = _parse_args(num_nodes)
     _check_devices()
     output_dir = Path("output/dsv41_graph").resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     run_dir = Path(tempfile.mkdtemp(prefix="run_dsv41.", dir=output_dir))
     optimizer = "Muon" if args.optimizer == "muon" else "AdamW"
-    print(f"Preparing eight-NPU DeepSeek V4.1 training with {optimizer}. Run directory: {run_dir}", flush=True)
-    recipe = _prepare_recipe(args, run_dir)
+    rendezvous = ["--standalone"]
+    node_description = "one node"
+    if num_nodes == 2:
+        rendezvous = [
+            "--rdzv-backend=static", "--nnodes=2", f"--node-rank={args.node_rank}",
+            f"--master-addr={args.master_addr}", f"--master-port={args.master_port}",
+        ]
+        node_description = f"node {args.node_rank} of 2, rendezvous {args.master_addr} port {args.master_port}"
+    print(f"Preparing DeepSeek V4.1 training with {optimizer} on {node_description}.", flush=True)
+    print(f"Run directory: {run_dir}", flush=True)
+    recipe = _prepare_recipe(args, run_dir, num_nodes)
     os.execv(sys.executable, [
-        sys.executable, "-m", "torch.distributed.run", "--standalone",
-        f"--nproc-per-node={NUM_RANKS}", "--log-dir", str(run_dir / "logs"), "--tee", "3",
+        sys.executable, "-m", "torch.distributed.run", *rendezvous,
+        f"--nproc-per-node={RANKS_PER_NODE}", "--log-dir", str(run_dir / "logs"), "--tee", "3",
         "--module", "examples.training_demo.train_text", str(recipe),
     ])
 
