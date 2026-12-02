@@ -22,6 +22,7 @@ from dataclasses import dataclass, field, fields
 from typing import Any, List, Literal, Optional
 
 from hyper_parallel.models.build_options import CompileConfig, FSDP2Config
+from hyper_parallel.models.pipeline import PipelineConfig
 from hyper_parallel.components.checkpoint.config import CheckpointingConfig
 from hyper_parallel.high_availability.config import HighAvailabilityConfig
 from hyper_parallel.components.ops.catalog import builtin_registry
@@ -87,9 +88,36 @@ class TrainerConfig:
     wandb: WandbConfig = field(default_factory=WandbConfig)
     profiler: ProfilingConfig = field(default_factory=ProfilingConfig)
     stress_detect: StressDetectConfig = field(default_factory=StressDetectConfig)
+    dry_run: Optional[Any] = None
     magi: Optional[Any] = None
     peft: Optional[Any] = None
     ops: dict[str, str] = field(default_factory=dict)
+    pipeline: PipelineConfig = field(default_factory=PipelineConfig)
+
+    def _validate_hyper_offload(self) -> None:
+        """Validate offload combinations with compilation, PP, and activation swapping."""
+        if not self.hyper_offload.enable:
+            return
+        if self.compile.enabled or self.accelerator.pp_size > 1:
+            raise ValueError("hyper_offload requires eager training without pipeline parallelism")
+        checkpoint = self.activation_checkpoint
+        if (checkpoint is not None and checkpoint.mode in ("selective", "hybrid")
+                and checkpoint.selective is not None and checkpoint.selective.swap_regions):
+            raise ValueError("hyper_offload cannot be combined with activation swapping")
+
+    def _validate_pipeline(self) -> None:
+        """Validate eager pipeline schedules, topology, and checkpoint export."""
+        graph_mode = self.compile.selects_graph_compiler()
+        if self.compile.enabled and not graph_mode and self.accelerator.pp_size > 1:
+            raise ValueError("compile is not supported together with pipeline parallelism")
+        eager_pipeline = self.accelerator.pp_size > 1 and not graph_mode
+        if self.pipeline.schedule in ("interleaved_1f1b", "mpipe") and not eager_pipeline:
+            raise ValueError(f"{self.pipeline.schedule} requires eager Trainer PP with pp_size > 1")
+        if self.pipeline.schedule == "mpipe" and (self.accelerator.tp_size != 1 or self.accelerator.cp_size != 1
+                                                  or self.accelerator.encoder_parallel.enabled):
+            raise ValueError("MPipe VLM training requires TP1, CP1 and encoder_parallel disabled")
+        if self.checkpoint.save_hf_weights and eager_pipeline:
+            raise ValueError("HF export cannot gather eager pipeline stages. Use checkpoint.save_ckpt for DCP")
 
     def __post_init__(self) -> None:
         """Validate combinations that span multiple config sections."""
@@ -104,19 +132,8 @@ class TrainerConfig:
                 "compile.enabled=true is not supported with activation_checkpoint.mode="
                 f"{self.activation_checkpoint.mode}"
             )
-        if (
-            self.compile.enabled
-            and not self.compile.selects_graph_compiler()
-            and self.accelerator.pp_size > 1
-        ):
-            raise ValueError("compile is not supported together with pipeline parallelism")
-        if self.hyper_offload.enable:
-            if self.compile.enabled or self.accelerator.pp_size > 1:
-                raise ValueError("hyper_offload requires eager training without pipeline parallelism")
-            checkpoint = self.activation_checkpoint
-            if (checkpoint is not None and checkpoint.mode in ("selective", "hybrid")
-                    and checkpoint.selective is not None and checkpoint.selective.swap_regions):
-                raise ValueError("hyper_offload cannot be combined with activation swapping")
+        self._validate_hyper_offload()
+        self._validate_pipeline()
         reduce_dtype = self.fsdp_config.mix_precision.reduce_dtype
         if self.optimizer.fp32_main_params and reduce_dtype != "float32":
             raise ValueError(

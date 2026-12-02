@@ -98,6 +98,49 @@ class TestRouterTraining(unittest.TestCase):
                 self.assertEqual(member.expert_bias_update_rate, 0.)
                 self.assertFalse(member.enable_expert_bias)
 
+    def test_auxiliary_selection_ignores_bias_unless_router_is_fixed(self) -> None:
+        """Feature: Auxiliary expert selection with fixed routing.
+        Description: Compare both gate variants against explicit losses with a dominant selection bias.
+        Expectation: Auxiliary IDs ignore bias unless fixed; load counts always follow actual dispatch.
+        """
+        config = GateConfig(4, 4, 1, scoring_func="softmax", normalize_topk=False)
+        for megakernel in (False, True):
+            for fixed in (False, True):
+                with self.subTest(megakernel=megakernel, fixed=fixed):
+                    settings = {"moe_router_force_load_balancing": fixed, "moe_aux_loss_coeff": .07,
+                                "moe_router_bias_update_rate": .01}
+                    member = Gate(config=config, megakernel=megakernel,
+                                  context={"module_configs": (SimpleNamespace(**settings),)})
+                    reference = Gate(config=config, megakernel=megakernel,
+                                     context={"module_configs": (SimpleNamespace(moe_router_bias_update_rate=.01),)})
+                    with torch.no_grad():
+                        member.weight.copy_(torch.eye(4) * 3)
+                        member.bias.copy_(torch.tensor([0., 20., 0., 0.]))
+                        reference.weight.copy_(member.weight)
+                        reference.bias.copy_(member.bias)
+                    hidden = torch.tensor([[2., .3, .1, .1], [1., .2, .1, .1], [3., .1, .2, .1]],
+                                          requires_grad=True)
+                    other = hidden.detach().clone().requires_grad_()
+                    valid = torch.tensor([True, False, True])
+                    weights, ids = _outputs(member, hidden, token_mask=valid)
+                    expected_weights, learned_ids = _outputs(reference, other)
+                    torch.testing.assert_close(learned_ids, torch.ones(3, 1, dtype=torch.long))
+                    torch.testing.assert_close(ids, torch.tensor([[0], [1], [2]]) if fixed else learned_ids)
+                    torch.testing.assert_close(weights, expected_weights, rtol=0, atol=0)
+                    scores = (other @ reference.weight.T).softmax(-1)
+                    fraction = torch.tensor([.5, 0., .5, 0.]) if fixed else torch.tensor([1., 0., 0., 0.])
+                    explicit_loss = 4 * (fraction * scores[valid].mean(0)).sum()
+                    biased_loss = 4 * scores[valid, 1].mean()
+                    torch.testing.assert_close(member.last_aux_loss, explicit_loss, rtol=1e-6, atol=1e-7)
+                    self.assertFalse(torch.isclose(member.last_aux_loss, biased_loss),
+                                     f"Expected auxiliary loss {explicit_loss}, got biased-dispatch loss {biased_loss}")
+                    (weights.sum() * 0).backward()
+                    (.07 * explicit_loss).backward()
+                    torch.testing.assert_close(hidden.grad, other.grad, rtol=1e-6, atol=1e-7)
+                    torch.testing.assert_close(member.weight.grad, reference.weight.grad, rtol=1e-6, atol=1e-7)
+                    counts = torch.tensor([1, 0, 1, 0]) if fixed else torch.tensor([0, 2, 0, 0])
+                    torch.testing.assert_close(member.tokens_per_expert, counts)
+
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_auxiliary_loss_and_gradient_use_fixed_dispatch_ids(self) -> None:
         """Feature: Fixed routing and auxiliary loss.

@@ -20,7 +20,7 @@ from typing import Any
 import torch
 from torch import nn
 import torch.distributed as dist
-from hyper_parallel.distributed.expert_parallel.collectives import ep_all_to_all
+from hyper_parallel.distributed.expert_parallel.collectives import ep_all_to_all, ep_exchange_counts, ep_split_sizes
 
 
 def local_token_mask(token_mask: torch.Tensor | None, hidden_states: torch.Tensor,
@@ -313,15 +313,17 @@ class ParallelEngram:
         num_local_rows = padded_num_embeddings // ep_size
         row_start = ep_rank * num_local_rows
         flat_ids = hash_ids.reshape(-1)
-        owner = torch.div(flat_ids, num_local_rows, rounding_mode="floor")
-        if owner.numel() and int(owner.max()) >= ep_size:
-            raise IndexError("Engram hash requested a row outside the padded table")
-        local_counts = torch.bincount(owner, minlength=ep_size).to(torch.long)
-        gathered_counts = [torch.empty_like(local_counts) for _ in range(ep_size)]
-        dist.all_gather(gathered_counts, local_counts, group=ep_group)
-        all_counts = torch.stack(gathered_counts)
-        send_counts = local_counts.cpu().tolist()
-        recv_counts = all_counts[:, ep_rank].cpu().tolist()
+        torch._check_index(  # pylint: disable=protected-access
+            ((flat_ids >= 0) & (flat_ids < padded_num_embeddings)).all().item(),
+            lambda: "Engram hash requested a row outside the padded table",
+        )
+        owner = torch.div(flat_ids, num_local_rows, rounding_mode="floor").long()
+        # A fixed-size histogram keeps the peer counts in the graph even when
+        # an owner receives no rows. The exchange only needs one count per peer.
+        local_counts = owner.new_zeros(ep_size).scatter_add_(0, owner, torch.ones_like(owner))
+        received_counts = ep_exchange_counts(local_counts, ep_group)
+        send_counts = ep_split_sizes(local_counts, flat_ids.numel())
+        recv_counts = ep_split_sizes(received_counts)
 
         # Ascend ArgSort executes integer inputs on AiCPU. The owner range is
         # bounded by ep_size, so float32 preserves it exactly and stays on AiCore.
@@ -329,8 +331,10 @@ class ParallelEngram:
         sorted_ids = flat_ids.index_select(0, sort_indices)
         received_ids = ep_all_to_all(sorted_ids, send_counts, recv_counts, ep_group)
         local_ids = received_ids - row_start
-        if local_ids.numel() and (int(local_ids.min()) < 0 or int(local_ids.max()) >= num_local_rows):
-            raise IndexError("Engram EP routing delivered a row to the wrong owner")
+        torch._check_index(  # pylint: disable=protected-access
+            ((local_ids >= 0) & (local_ids < num_local_rows)).all().item(),
+            lambda: "Engram EP routing delivered a row to the wrong owner",
+        )
         # Call the child module instead of reading ``embedding.weight``
         # directly. This preserves the FSDP pre/post-forward lifecycle when
         # the EP table is wrapped independently from the dense Engram gates.

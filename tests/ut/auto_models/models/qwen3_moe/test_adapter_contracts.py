@@ -157,7 +157,7 @@ class TestGQAFamilyContracts(unittest.TestCase):
     def test_promotion_preserves_parameters_and_fixed_representation(self):
         """Feature: Class-owned CP with stable parameter/FSDP boundaries.
         Description: Promote ordinary, split and gated local members to CP2/TP2.
-        Expectation: Weights keep identity and overlap never changes their names.
+        Expectation: Weights keep identity and CP config never changes parameter names.
         """
         from hyper_parallel.components.modules import (
             GroupedQueryAttention, GatedGroupedQueryAttention,
@@ -167,12 +167,13 @@ class TestGQAFamilyContracts(unittest.TestCase):
         for factory, arguments in ((GroupedQueryAttention, {"fuse_qkv": True}),
                                    (GroupedQueryAttention, {"fuse_qkv": False}),
                                    (GatedGroupedQueryAttention, {})):
-            local = factory(module=self._source(factory is GatedGroupedQueryAttention), overlap=True, **arguments)
+            gated = factory is GatedGroupedQueryAttention
+            local = factory(module=self._source(gated), cp_comm_overlap=True, **arguments)
             self.assertNotIn("overlap", inspect.signature(type(local)).parameters)
             self.assertNotIn("ulysses_degree", vars(local))
             self.assertNotIn("attn_groupnorm", vars(local))
             self.assertNotIn("attn_elementwise_gate", vars(local))
-            self.assertTrue(get_family_build_info(local).request.kwargs["overlap"])
+            self.assertTrue(local.config.cp_comm_overlap)
             for attribute in ("tp_degree", "tensor_parallel", "bind_parallel", "parallel_module_spec"):
                 self.assertFalse(hasattr(local, attribute), attribute)
             model = nn.Module()
@@ -184,8 +185,9 @@ class TestGQAFamilyContracts(unittest.TestCase):
             self.assertNotIn("forward", vars(tp_member))
             for name, parameter in tp_member.named_parameters():
                 self.assertIs(parameter, local.get_parameter(name))
+            cp_options = {"cp_comm_overlap": True, "ulysses_cp_size": 1, "kv_cp_size": 2}
             parallel = factory(module=tp_member, context={"cp_size": 2, "tp_size": 2},
-                               overlap=True, ulysses_degree=1, **arguments)
+                               **cp_options, **arguments)
             self.assertEqual(get_family_build_info(parallel).resolved.variant, "cp")
             self.assertEqual(set(dict(local.named_parameters())), set(dict(parallel.named_parameters())))
             for name, parameter in parallel.named_parameters():
@@ -314,12 +316,15 @@ class TestGQAFamilyContracts(unittest.TestCase):
         for factory, arguments in ((GroupedQueryAttention, {"fuse_qkv": True}),
                                    (GroupedQueryAttention, {"fuse_qkv": False}),
                                    (GatedGroupedQueryAttention, {})):
+            cp_options = {"cp_comm_overlap": True}
+            direct_cp_options = {"cp_comm_overlap": True, "ulysses_cp_size": 1, "kv_cp_size": 2}
             with self.subTest(factory=factory.__name__, **arguments):
                 config = SimpleNamespace(hidden_size=16, num_attention_heads=4, num_key_value_heads=2,
                                          qk_norm=True, dtype=torch.float64)
                 with torch.device("meta"):
-                    local = factory(config=config, overlap=True, **arguments)
-                    direct_cp = factory(config=config, context={"cp_size": 2}, overlap=True, **arguments)
+                    local = factory(config=config, **cp_options, **arguments)
+                    direct_cp = factory(config=config, context={"cp_size": 2},
+                                        **direct_cp_options, **arguments)
                 self.assertTrue(all(parameter.is_meta for parameter in direct_cp.parameters()))
                 self.assertEqual(get_family_build_info(direct_cp).resolved.variant, "cp")
                 local.to_empty(device="cpu")
@@ -331,6 +336,10 @@ class TestGQAFamilyContracts(unittest.TestCase):
                 local.o_proj.weight.requires_grad_(False)
                 parameters = dict(local.named_parameters(remove_duplicate=False))
                 values = {name: parameter.detach().clone() for name, parameter in parameters.items()}
+                build_info = get_family_build_info(local)
+                build_info.config_snapshot.ulysses_cp_size = 1
+                build_info.config_snapshot.kv_cp_size = 2
+                build_info.config_snapshot.ring_cp_size = 1
                 config.hidden_size = 100  # Promotion uses the family's captured config, not this mutation.
                 promoted, _ = prepare_model_components(local, {"cp_size": 2})
                 self.assertEqual(get_family_build_info(promoted).resolved.variant, "cp")
@@ -339,7 +348,8 @@ class TestGQAFamilyContracts(unittest.TestCase):
                 for name, parameter in promoted.named_parameters(remove_duplicate=False):
                     self.assertIs(parameter, parameters[name])
                     torch.testing.assert_close(parameter, values[name], atol=0, rtol=0)
-                copied = factory(module=promoted, context={"cp_size": 2}, **arguments)
+                copied = factory(module=promoted, context={"cp_size": 2},
+                                 **direct_cp_options, **arguments)
                 self.assertEqual(copied.make_transforms(), [])
                 self.assertIs(copied.q_norm.weight, copied.k_norm.weight)
                 for invalid in ({"num_key_value_heads": 0}, {"head_dim": 0}, {"qk_norm": "yes"}):
@@ -427,7 +437,8 @@ class TestGQAFamilyContracts(unittest.TestCase):
             with self.subTest(fused=fused):
                 events.clear()
                 member = SimpleNamespace(
-                    overlap=True, fuse_qkv=fused, ulysses_degree=2, all_gather_degree=2,
+                    cp_comm_overlap=True, fuse_qkv=fused, ulysses_cp_size=2, kv_cp_size=2,
+                    ring_cp_size=1,
                     cp_context=SimpleNamespace(size=4),
                     ulysses_context=SimpleNamespace(launch_sequence_to_head=launch),
                     query_context=SimpleNamespace(launch_gather_sequence=gather),

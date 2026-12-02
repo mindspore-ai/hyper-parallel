@@ -195,10 +195,6 @@ class HSDPModule:
             if isinstance(module, HSDPModule):
                 module.hsdp_scheduler.set_requires_grad_sync(requires_grad_sync)
 
-    def zero_grad(self, set_to_none: bool = True) -> None:
-        """Clear parameter gradients according to set_to_none."""
-        super().zero_grad(set_to_none=set_to_none)
-
     def set_modules_to_forward_prefetch(self, modules):
         """set forward prefetch module list to prefetch all gather for unsharded parameters"""
         if not isinstance(modules, (tuple, list)):

@@ -104,7 +104,7 @@ def pipelined_mhc_sharding(*, module: nn.Module, module_fqn: str, member: Any,
 def _validate_pipelined(*, config: Any, module: nn.Module | None, context: Any, member: Any) -> None:
     """Reject fused execution without the matching shifted boundary protocol."""
     del config, module, context
-    if member.selectors["use_fused_ops"] and not member.selectors["shifted"]:
+    if member.selectors["megakernel"] and not member.selectors["shifted"]:
         raise ValueError("Native pipelined mHC requires shifted=True")
-    if member.selectors["use_fused_ops"] and any(member.axis_sizes[axis] > 1 for axis in ("tp", "cp")):
-        raise NotImplementedError("Native shifted mHC requires TP=CP=1 until its advance boundary is qualified")
+    if member.selectors["megakernel"] and member.axis_sizes["tp"] > 1:
+        raise NotImplementedError("Native shifted mHC requires TP=1 until its TP advance boundary is qualified")

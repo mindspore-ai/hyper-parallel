@@ -17,6 +17,9 @@ import unittest
 from unittest.mock import MagicMock, patch
 import numpy as np
 
+import torch
+
+from tests.common.shard_signature import check_torch_signature
 from hyper_parallel.core.dtensor.dtensor import _build_layout, _LAYOUT_CACHE
 from hyper_parallel.core.dtensor.placement_types import Shard, Replicate
 from hyper_parallel.core.shard.ops.parallel_squeeze import SqueezeDistributedOp
@@ -347,6 +350,19 @@ class TestParallelSqueeze(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             self.op.infer_layout([x_layout, 0, input_shape])
+
+    def test_torch_keyword_signatures(self) -> None:
+        """Functional and method keywords retain Torch values, shapes and dtypes."""
+        inputs = (
+            torch.ones(2, 1, 3, 1),
+        )
+        calls = (
+            lambda x: torch.squeeze(input=x, dim=1),
+            lambda x: x.squeeze(dim=(1, 3)),
+        )
+        for index, call in enumerate(calls):
+            with self.subTest(call=index):
+                check_torch_signature(call, *inputs)
 
 
 if __name__ == "__main__":

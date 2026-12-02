@@ -29,6 +29,7 @@ from hyper_parallel.auto_parallel._layer_census import replacement_specs
 from hyper_parallel.components.modules.family import ModuleFamily, SelectorSpec, VariantRule, register_module_family
 from hyper_parallel.components.modules.mhc.mhc_family import MHCPost, PipelinedMhc
 from hyper_parallel.components.modules.mhc import MhcPostModule, PipelinedMhcModule
+from hyper_parallel.components.modules.module_family import get_family_build_info
 from hyper_parallel.distributed.mesh import DistributedSetup
 from hyper_parallel.models.module_build import build_module_context, prepare_model_components
 from hyper_parallel.models.replacement import apply_module_replacements, compile_module_replacements, module_replacement
@@ -125,6 +126,34 @@ def _install(model, config):
 
 class TestDeferredFamilyReplacement(unittest.TestCase):
     """Deferred factories keep runtime resources outside serialized user requests."""
+
+    def test_fused_mhc_megakernel_survives_yaml_roundtrip(self) -> None:
+        """Feature: Deferred fused mHC configuration.
+        Description: Resolve, serialize and install a megakernel request, then probe the removed selector.
+        Expectation: Megakernel survives roundtrip and selects the native member; use_fused_ops is rejected.
+        """
+        raw = _raw_config()
+        action = raw["plan_overrides"][0]["replace"]
+        action.pop("source_type")
+        action.pop("exact_type")
+        target = "hyper_parallel.components.modules.PipelinedMhc"
+        action["implementation"] = {"_target_": target, "shifted": True, "megakernel": True}
+        resolved = resolve_config(raw)
+        serialized = resolved.plan_overrides[0].replace.implementation.to_dict()
+        expected = {"_target_": target, "config": None, "shifted": True, "megakernel": True, "token_tile": 32}
+        self.assertEqual(serialized, expected,
+                         f"Expected megakernel request {expected}, got {serialized}")
+        action["implementation"] = serialized
+        restored = resolve_config(yaml.safe_load(yaml.safe_dump(raw)))
+        source = PipelinedMhcModule(config=SimpleNamespace(
+            num_stream=4, hidden_size=16, sinkhorn_iters=20, hc_eps=1e-6, norm_eps=1e-6, use_gamma=False,
+        ))
+        member = _install(nn.Sequential(source), restored)[0]
+        variant = get_family_build_info(member).resolved.variant
+        self.assertEqual(variant, "shifted_npu", f"Expected native shifted member, got {variant}")
+        action["implementation"] = {"_target_": target, "shifted": True, "use_fused_ops": True}
+        with self.assertRaisesRegex(ConfigResolutionError, "use_fused_ops"):
+            resolve_config(raw)
 
     def test_factory_yaml_roundtrip_and_install(self):
         """Resolve actual factories, preserve their requests, and install concrete members."""

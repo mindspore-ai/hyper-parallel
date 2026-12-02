@@ -24,7 +24,11 @@ from hyper_parallel.trainer.runtime.distributed import get_world_size_safe
 from hyper_parallel.trainer.runtime.distributed import all_reduce
 from hyper_parallel.trainer.runtime.flops import estimate_step_flops
 from hyper_parallel.data.constants import IGNORE_INDEX
-from hyper_parallel.trainer.runtime.device import get_device_type, get_torch_device
+from hyper_parallel.trainer.runtime.device import (
+    get_device_type,
+    get_torch_device,
+    is_device_runtime_simulated,
+)
 
 from .base import Callback, TrainerState
 
@@ -219,6 +223,14 @@ class EnvironMeterCallback(Callback):
         reduced = all_reduce(value, op=op, group=self._metric_group())
         return float(reduced)
 
+    def _pipeline_max(self, value: float) -> float:
+        """Extend a DP+CP maximum across physical pipeline stages."""
+        mesh = getattr(self.trainer, "mesh", None)
+        pp_mesh = getattr(mesh, "pp_mesh", None)
+        if get_world_size_safe() <= 1 or int(getattr(mesh, "pp_size", 1)) <= 1 or pp_mesh is None:
+            return float(value)
+        return float(all_reduce(value, op="max", group=pp_mesh.get_group()))
+
     @staticmethod
     def _accumulate_scalar(current: Any, value: Any) -> Any:
         """Add one batch scalar to a running per-step total.
@@ -295,11 +307,13 @@ class EnvironMeterCallback(Callback):
 
     def _memory_metrics(self) -> dict[str, float]:
         """Collect maximum accelerator memory metrics, if available."""
-        if get_device_type() == "cpu":
+        if get_device_type() == "cpu" or is_device_runtime_simulated():
+            # Logical simulation never touches the accelerator runtime;
+            # querying allocator statistics would initialize it.
             return {}
         device = get_torch_device()
-        allocated = self._reduce(device.max_memory_allocated(), op="max")
-        reserved = self._reduce(device.max_memory_reserved(), op="max")
+        allocated = self._pipeline_max(self._reduce(device.max_memory_allocated(), op="max"))
+        reserved = self._pipeline_max(self._reduce(device.max_memory_reserved(), op="max"))
         gibibyte = 1024 ** 3
         return {
             "memory/device_max_allocated_gb": allocated / gibibyte,
@@ -307,7 +321,7 @@ class EnvironMeterCallback(Callback):
         }
 
     def state_dict(self) -> dict[str, int]:
-        """Return cumulative metric state for future checkpoint integration."""
+        """Return cumulative data metrics saved alongside training progress."""
         return {
             "consumed_tokens": self._consumed_tokens,
             "consumed_samples": self._consumed_samples,
@@ -381,6 +395,16 @@ class EnvironMeterCallback(Callback):
                 total, count = self._local_mean_metrics.get(name, (None, 0))
                 self._local_mean_metrics[name] = (self._accumulate_scalar(total, value), count + 1)
 
+    def _synchronize_pipeline_step(self) -> None:
+        """Wait for asynchronous work only when eager PP requires aligned timing."""
+        mesh = getattr(self.trainer, "mesh", None)
+        pp_active = int(getattr(mesh, "pp_size", 1)) > 1 and getattr(mesh, "pp_mesh", None) is not None
+        if get_device_type() == "cpu" or not pp_active:
+            return
+        synchronize = getattr(get_torch_device(), "synchronize", None)
+        if callable(synchronize):
+            synchronize()
+
     def on_step_end(
         self,
         state: TrainerState,
@@ -399,8 +423,9 @@ class EnvironMeterCallback(Callback):
             **kwargs: Unused callback context.
         """
         del state, kwargs
+        self._synchronize_pipeline_step()
         step_time = max(time.perf_counter() - self._step_start_time, 0.0)
-        global_step_time = self._reduce(step_time, op="max")
+        global_step_time = self._pipeline_max(self._reduce(step_time, op="max"))
         local_step_tokens = 0 if self._local_step_tokens is None else self._local_step_tokens
         global_tokens = int(self._reduce(local_step_tokens, op="sum"))
         global_samples = self._global_samples()

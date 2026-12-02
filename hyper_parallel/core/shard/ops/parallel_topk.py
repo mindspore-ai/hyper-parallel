@@ -22,8 +22,10 @@ from typing import Tuple
 from .parallel_ops import DistributedOp
 
 
-def _normalize_topk_args(input_tensor, k, dim=-1, largest=True, sorted_output=True):
-    return (input_tensor, k, dim, largest, sorted_output), {}
+# Preserve Torch keyword names for calls forwarded by __torch_function__.
+# pylint: disable-next=redefined-builtin
+def _normalize_topk_args(input, k, dim=-1, largest=True, sorted=True):
+    return (input, k, dim, largest, sorted), {}
 
 
 class TopKDistributedOp(DistributedOp):

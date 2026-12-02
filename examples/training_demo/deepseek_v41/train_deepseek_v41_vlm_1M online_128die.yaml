@@ -82,38 +82,6 @@ fsdp_config:
   comm_fusion: false
 
 plan_overrides:
-  - match: "model.layers.*.*_hc"
-    region_dispatch: false
-    params:
-      fn: {tp: replicate}
-      base: {tp: replicate}
-      scale: {tp: replicate}
-    in_src:
-      hidden_streams: {tp: replicate, cp: "shard(1)", ep: replicate}
-    in_dst:
-      hidden_streams: {tp: replicate, cp: "shard(1)", ep: replicate}
-    out_src:
-      pre: {tp: replicate, cp: "shard(1)", ep: replicate}
-      post: {tp: replicate, cp: "shard(1)", ep: replicate}
-      residual: {tp: replicate, cp: "shard(1)", ep: replicate}
-    out_dst:
-      pre: {tp: replicate, cp: "shard(1)", ep: replicate}
-      post: {tp: replicate, cp: "shard(1)", ep: replicate}
-      residual: {tp: replicate, cp: "shard(1)", ep: replicate}
-  - match: "model.layers.*.*_hc"
-    when: sequence_parallel
-    in_src:
-      hidden_streams: {tp: "shard(1)", cp: "shard(1)", ep: replicate}
-    in_dst:
-      hidden_streams: {tp: "shard(1)", cp: "shard(1)", ep: replicate}
-    out_src:
-      pre: {tp: "shard(1)", cp: "shard(1)", ep: replicate}
-      post: {tp: "shard(1)", cp: "shard(1)", ep: replicate}
-      residual: {tp: "shard(1)", cp: "shard(1)", ep: replicate}
-    out_dst:
-      pre: {tp: "shard(1)", cp: "shard(1)", ep: replicate}
-      post: {tp: "shard(1)", cp: "shard(1)", ep: replicate}
-      residual: {tp: "shard(1)", cp: "shard(1)", ep: replicate}
   # The registered architecture runs without replacements. When Encoder
   # Parallel is enabled, its runtime requires the ViT attention wrapper.
   - match: "model.vision.blocks.*.attn"
@@ -131,8 +99,7 @@ plan_overrides:
     replace:
       kind: module
       implementation:
-        _target_: >-
-          hyper_parallel.components.modules.attention.compressed_sparse_attention2.CompressedSparseAttention2
+        _target_: hyper_parallel.components.modules.CompressedSparseAttention2
         # Fused CSA2 requires candidate pools to remain disabled and TP=1.
         use_fused_ops: true
   # Image boundary embeddings stay replicated over TP; FSDP owns their sharding.
@@ -141,35 +108,31 @@ plan_overrides:
       image_start: {tp: replicate}
       image_end: {tp: replicate}
       image_newline: {tp: replicate}
-  # Engram and mHC own their layouts; this method override remains MoE-specific.
-  - match: "model.layers.*.mlp.forward"
-    replace:
-      kind: method
-      implementation:
-        _target_: >-
-          hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.deepseek_v41_megamoe_compute_fn
-  # MegaMoe supports CP and TP+SP with EP>1 and PP=1; pair it with the compute target above.
+  # The public expert family owns EP transport and runtime preparation.
   - match: "model.layers.*.mlp.experts"
     replace:
       kind: module
       implementation:
-        _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.megamoe.DeepseekV41MegaMoeExperts
+        _target_: hyper_parallel.components.modules.GroupedExperts
+        megakernel: true
         dispatch_mode: push  # Set to pull for GET dispatch.
-  # Retain the legacy shifted adapter and explicit layouts for parallel mHC.
+  # Retain the shifted coefficient protocol with the public fused mHC member.
   - match:
       - "model.layers.*.attn_hc"
       - "model.layers.*.ffn_hc"
     replace:
       kind: module
       implementation:
-        _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.mega_mhc.DeepseekV41HyperMegaMhc
+        _target_: hyper_parallel.components.modules.PipelinedMhc
+        shifted: true
+        megakernel: true
   # MegaGate fused router: requires the multicore native build.
   - match: "model.layers.*.mlp.gate"
     replace:
       kind: module
       implementation:
-        _target_: >-
-          hyper_parallel.models.deepseek_v41.adapter.distributed.mega_gate.DeepseekV41MegaGate
+        _target_: hyper_parallel.components.modules.Gate
+        megakernel: true
 
 mixed_precision:
   enabled: false

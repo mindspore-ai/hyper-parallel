@@ -24,6 +24,7 @@ from torch.utils.checkpoint import checkpoint
 import torch_npu
 
 import hyper_parallel as hp
+from hyper_parallel.core.activation_memory import checkpoint as hp_checkpoint
 from hyper_parallel.components.functional.kimi_delta_attention_ascendc import ascendc_chunk_kda
 from hyper_parallel.components.modules.attention.linear_attention_utils.sequence_layout import (
     PackedSequenceInfo,
@@ -154,6 +155,42 @@ def _check_dense_halo_layer(mesh):
         _assert_same(actual, expected, exact=False)
 
 
+def _check_dense_batch_state(mesh):
+    """Keep samples independent across native summaries, head packets and replay."""
+    torch.manual_seed(1271 + mesh.get_local_rank())
+    shape = (2, 4097, 6, 128)
+    source = [torch.randn(shape).bfloat16().npu() for _ in range(4)]
+    source += [(torch.randn(shape[:-1]) - 1).bfloat16().npu(),
+               torch.zeros(6, device="npu"), torch.full((6, 128), -4., device="npu")]
+    do = torch.randn_like(source[0]) * .1
+    for method, packets in (("p2p", 3), ("allgather", 1)):
+        executor = _projected_core(mesh, heads=6, backend="ascendc", ulysses_degree=1,
+                                   state_cp_method=method, p2p_head_chunks=packets,
+                                   reuse_cp_state_on_recompute=True)
+
+        def call(*values, bound_executor=executor):
+            return bound_executor(*values[:5], a_log=values[5], dt_bias=values[6], sequence_info=None)
+
+        results = []
+        for mode in ("samples", "batch", "checkpoint"):
+            values = [tensor.detach().clone().requires_grad_() for tensor in source]
+            with torch.autocast("npu", dtype=torch.bfloat16):
+                if mode == "samples":
+                    output = torch.cat([call(*(tensor[index:index + 1] if pos < 5 else tensor
+                                               for pos, tensor in enumerate(values))) for index in range(2)])
+                elif mode == "checkpoint":
+                    output = hp_checkpoint(call, *values)
+                else:
+                    output = call(*values)
+            gradients = torch.autograd.grad(output, values, do)
+            for gradient in gradients[-2:]:
+                dist.all_reduce(gradient)
+            results.append({str(index): tensor.detach().cpu()
+                            for index, tensor in enumerate((output, *gradients))})
+        _assert_same(results[1], results[0], exact=False)
+        _assert_same(results[2], results[1])
+
+
 def test_kda_ascendc_state() -> None:
     """Compare native state protocols and Ulysses hybrids on the same packed input."""
     torch.set_num_threads(1)
@@ -167,6 +204,7 @@ def test_kda_ascendc_state() -> None:
         if size != 4:
             raise ValueError("The native state CP regression requires four ranks.")
         mesh = hp.init_device_mesh("npu", (size,), mesh_dim_names=("cp",))
+        _check_dense_batch_state(mesh)
         torch.manual_seed(913 + rank)
         shape = (1, 4096, 8, 128)
         source = [torch.randn(shape).bfloat16().npu() for _ in range(4)]

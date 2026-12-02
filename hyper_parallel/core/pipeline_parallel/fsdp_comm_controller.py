@@ -93,13 +93,9 @@ class FSDPCommController:
         An interrupted run keeps its saved settings and communication state;
         starting another run must not overwrite that outstanding work.
         """
-        if (
-            self.context_settings
-            or any(self.completed_microbatches.values())
-            or any(self.dx_microbatches.values())
-            or self.reduction_tail_stage is not None
-            or self._handed_off_tail is not None
-        ):
+        has_recorded_microbatches = any(self.completed_microbatches.values()) or any(self.dx_microbatches.values())
+        has_reduction_tail = self.reduction_tail_stage is not None or self._handed_off_tail is not None
+        if self.context_settings or has_recorded_microbatches or has_reduction_tail:
             raise RuntimeError("The previous pipeline run has unfinished HSDP work")
         if any(context.reduce_interval != 1 for context in self.stage_contexts.values()):
             raise ValueError("Deferred gradient finalization requires reduce_interval=1")

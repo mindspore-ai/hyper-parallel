@@ -24,12 +24,15 @@ must stay identical across dtensor, expert_parallel and context_parallel.
 # pylint: disable=C9006,C9007
 from typing import Any, Optional, Sequence, Union
 
+from packaging.version import Version
 import torch
 import torch.distributed as dist
 import torch.distributed.nn.functional as dist_func
 from torch import Tensor
 from torch._C._distributed_c10d import ProcessGroup
 from torch.distributed import _functional_collectives
+
+from hyper_parallel.tools.dryrun.simulation import simulated_accelerator
 
 
 def _resolve_functional_collective(operation, *, autograd=True):
@@ -50,6 +53,10 @@ _functional_all_gather = _resolve_functional_collective("all_gather")
 _functional_reduce_scatter = _resolve_functional_collective("reduce_scatter")
 _functional_all_gather_forward = _resolve_functional_collective("all_gather", autograd=False)
 _functional_reduce_scatter_forward = _resolve_functional_collective("reduce_scatter", autograd=False)
+
+# The legacy autograd collectives on Torch 2.10/2.11 pass gradients directly
+# to native collectives that require contiguous inputs.
+_LEGACY_COLLECTIVES_NEED_CONTIGUOUS_GRAD = Version(torch.__version__).release[:2] in ((2, 10), (2, 11))
 
 
 def get_group_local_rank(group: Optional[ProcessGroup] = None) -> int:
@@ -87,6 +94,26 @@ def get_device_handle(device_type: str = "npu"):
     except AttributeError as e:
         raise RuntimeError(f"Failed to resolve device handle: 'torch.{device_type}'.") from e
     return handle
+
+
+def comm_device_type(backend: Optional[str]) -> Optional[str]:
+    """Return the device type a collective backend stages on, if any.
+
+    Collective backends run on accelerator devices; CPU-offload paths stage
+    scalars and buffers on the backend's device before the collective. Under
+    logical simulation the group is a fake backend and the simulated
+    accelerator plays that role, so simulated runs allocate communication
+    buffers where real runs do.
+
+    Args:
+        backend: Collective backend name (``nccl``/``hccl``/``fake``/...).
+
+    Returns:
+        Device type name (``cuda``/``npu``), or ``None`` for backends with no
+        accelerator staging target (``gloo``, ``None``, or a fake backend with
+        no simulated accelerator).
+    """
+    return {"nccl": "cuda", "hccl": "npu", "fake": simulated_accelerator()}.get(backend)
 
 
 def get_world_size() -> int:
@@ -438,7 +465,7 @@ def differentiable_all_gather_concat(data: Tensor, group, concat_size: int, conc
         raise IndexError("All-gather concatenation dimension is out of range")
     concat_dim %= data.ndim
     if hasattr(_functional_collectives, "all_gather_single"):
-        return _functional_collectives.all_gather_single(data, concat_dim, group)
+        return _functional_collectives.all_gather_single(data, concat_dim, group)  # pylint: disable=no-member
     # Older Torch needs an explicit autograd API and gather-on-zero reshape.
     # Functional all-gather only reliably supports gather_dim=0; for other dims we
     # gather on dim 0 then reshape to avoid _maybe_view_chunk_cat view() bugs
@@ -448,6 +475,9 @@ def differentiable_all_gather_concat(data: Tensor, group, concat_size: int, conc
     gathered = gather(data, 0, group)
     if hasattr(gathered, 'wait'):
         gathered = gathered.wait()
+    # Keep the gradient copy before the collective's backward, after any layout changes.
+    if _LEGACY_COLLECTIVES_NEED_CONTIGUOUS_GRAD and torch.is_grad_enabled():
+        gathered = _TorchContiguousGrad.apply(gathered)
     if concat_dim == 0:
         return gathered
     # Reshape from [group_size * d0, d1, ...] to [d0 * group_size, d1, ...]
@@ -547,7 +577,9 @@ def differentiable_reduce_scatter(data: Tensor, dev_num: int, axis: int,
         return output_tensor
 
     if hasattr(_functional_collectives, "reduce_scatter_single"):
-        result = _functional_collectives.reduce_scatter_single(data, _reduce_op_to_str(reduce_op), axis, group)
+        result = _functional_collectives.reduce_scatter_single(  # pylint: disable=no-member
+            data, _reduce_op_to_str(reduce_op), axis, group
+        )
         return result / dev_num if isinstance(op, str) and op == "avg" else result
     # The legacy autograd API supports SUM; string 'avg' uses SUM then divides below.
     # ReduceOp equality/hash methods are not traceable in older Dynamo versions.
@@ -558,6 +590,8 @@ def differentiable_reduce_scatter(data: Tensor, dev_num: int, axis: int,
     result = scatter(data, "sum", axis, group)
     if hasattr(result, 'wait'):
         result = result.wait()
+    if _LEGACY_COLLECTIVES_NEED_CONTIGUOUS_GRAD and torch.is_grad_enabled():
+        result = _TorchContiguousGrad.apply(result)
     # 'avg' maps to SUM in _OP_MAP, so the division stays manual.
     if isinstance(op, str) and op == 'avg':
         result = result / dev_num

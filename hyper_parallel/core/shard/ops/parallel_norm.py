@@ -22,21 +22,26 @@ from hyper_parallel.core.dtensor.layout import Layout
 from .parallel_ops import DistributedOp
 
 
-def _normalize_rmsnorm_args(x, gamma, epsilon=1e-6):
+# Preserve Torch keyword names for calls forwarded by __torch_function__.
+# pylint: disable-next=redefined-builtin
+def _normalize_rmsnorm_args(input, gamma, epsilon=1e-6):
     """Normalize RmsNorm args to positional form.
 
-    RmsNorm takes (x, gamma, epsilon) as positional arguments.
+    RmsNorm takes (input, gamma, epsilon) as positional arguments.
     """
-    return (x, gamma, epsilon), {}
+    return (input, gamma, epsilon), {}
 
 
-def _normalize_layernorm_args(input_tensor, normalized_shape, weight=None, bias=None, eps=1e-5):
+# Preserve Torch keyword names for calls forwarded by __torch_function__.
+# pylint: disable-next=redefined-builtin
+def _normalize_layernorm_args(input, normalized_shape, weight=None, bias=None, eps=1e-5, cudnn_enable=None):
     """Normalize layer_norm args to positional form.
 
-    torch.nn.functional.layer_norm(input_tensor, normalized_shape, weight=None, bias=None, eps=1e-5)
-    has no keyword-only parameters, so everything stays positional.
+    The functional API has five positional parameters. Only forward the extra
+    cudnn_enable flag when supplied by a call to the torch.layer_norm builtin.
     """
-    return (input_tensor, normalized_shape, weight, bias, eps), {}
+    kwargs = {} if cudnn_enable is None else {'cudnn_enable': cudnn_enable}
+    return (input, normalized_shape, weight, bias, eps), kwargs
 
 
 class NormDistributedOp(DistributedOp):
@@ -154,7 +159,7 @@ class LayerNormDistributedOp(DistributedOp):
             bias.to_local() if bias is not None and hasattr(bias, 'to_local') else bias,
             eps,
         ]
-        local_kwargs = {}
+        local_kwargs = kwargs
 
         cache_values = [input_tensor.layout, normalized_shape]
         return tuple(local_args), local_kwargs, cache_values

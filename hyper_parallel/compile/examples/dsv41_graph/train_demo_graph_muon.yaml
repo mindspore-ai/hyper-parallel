@@ -25,8 +25,8 @@ model:
   load_base_model: false
 model_init_dtype: bfloat16
 training:
-  train_iters: 30
-  train_samples: null
+  epochs: 1
+  max_steps: 30
   eval_iters: 0
   global_batch_size: 8
   micro_batch_size: 1
@@ -48,61 +48,20 @@ fsdp_config:
   dp_shard_size: 4
   edp_shard_size: 4
 plan_overrides:
-- match: model.layers.*.*_hc
-  region_dispatch: false
-  params:
-    fn:
-      tp: replicate
-    base:
-      tp: replicate
-    scale:
-      tp: replicate
-  in_src:
-    hidden_streams:
-      tp: replicate
-      cp: shard(1)
-      ep: replicate
-  in_dst:
-    hidden_streams:
-      tp: replicate
-      cp: shard(1)
-      ep: replicate
-  out_src:
-    pre:
-      tp: replicate
-      cp: shard(1)
-      ep: replicate
-    post:
-      tp: replicate
-      cp: shard(1)
-      ep: replicate
-    residual:
-      tp: replicate
-      cp: shard(1)
-      ep: replicate
-  out_dst:
-    pre:
-      tp: replicate
-      cp: shard(1)
-      ep: replicate
-    post:
-      tp: replicate
-      cp: shard(1)
-      ep: replicate
-    residual:
-      tp: replicate
-      cp: shard(1)
-      ep: replicate
+# Use the public mHC and Engram implementations with their declared layouts.
+- match:
+  - model.layers.*.attn_hc
+  - model.layers.*.ffn_hc
+  replace:
+    kind: module
+    implementation:
+      _target_: hyper_parallel.components.modules.PipelinedMhc
 - match: model.layers.*.engram
-  params:
-    q_weight:
-      tp: replicate
-    k_weight:
-      tp: replicate
-    embed.weight:
-      tp: replicate
-    wkv.weight:
-      tp: replicate
+  replace:
+    kind: module
+    implementation:
+      _target_: hyper_parallel.components.modules.Engram
+# The graph EP route keeps packed sequence IDs aligned and supports empty receive splits.
 - match: model.layers.*.mlp.forward
   when: ep
   replace:
@@ -111,71 +70,10 @@ plan_overrides:
       _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.deepseek_v41_ep_compute_fn
       use_grouped_gemm: true
       fix_router: false
-- match: model.layers.*.*_hc
-  when: sequence_parallel
-  in_src:
-    hidden_streams:
-      tp: shard(1)
-      cp: shard(1)
-      ep: replicate
-  in_dst:
-    hidden_streams:
-      tp: shard(1)
-      cp: shard(1)
-      ep: replicate
-  out_src:
-    pre:
-      tp: shard(1)
-      cp: shard(1)
-      ep: replicate
-    post:
-      tp: shard(1)
-      cp: shard(1)
-      ep: replicate
-    residual:
-      tp: shard(1)
-      cp: shard(1)
-      ep: replicate
-  out_dst:
-    pre:
-      tp: shard(1)
-      cp: shard(1)
-      ep: replicate
-    post:
-      tp: shard(1)
-      cp: shard(1)
-      ep: replicate
-    residual:
-      tp: shard(1)
-      cp: shard(1)
-      ep: replicate
-- match: model.layers.*.engram
-  when: sequence_parallel
-  in_src:
-    hidden_states:
-      tp: shard(1)
-      cp: shard(1)
-      ep: replicate
-  in_dst:
-    hidden_states:
-      tp: replicate
-      cp: shard(1)
-      ep: replicate
-  out_src:
-    output:
-      tp: replicate
-      cp: shard(1)
-      ep: replicate
-  out_dst:
-    output:
-      tp: shard(1)
-      cp: shard(1)
-      ep: replicate
 mixed_precision:
   enabled: false
 activation_checkpoint:
   mode: full
-activation_swap: none
 compile:
   enabled: true
   use_joint_graph: true
@@ -196,12 +94,12 @@ dataset:
     _target_: hyper_parallel.models.deepseek_v41.adapter.data.text_transform.build_deepseek_v41_text_transform
     data_type: plaintext
     text_keys: text
-    max_seq_len: 2304
     drop_ragged_tail: false
     sample_alignment_size: 2
   _target_: hyper_parallel.data.text.build_dataset.build_online_text_mapping_dataset
   data_path: ./output/datasets/wikitext-train.jsonl
   data_config:
+    max_seq_len: 2304
     create_attention_mask_in_dataloader: true
     labels_are_shifted: true
     cache_dir: ./output/dsv41_graph/demo_muon/data_cache
@@ -210,7 +108,7 @@ dataloader:
   min_buffered_samples: 200
   collate_fn:
     _target_: hyper_parallel.data.batching.build_online_text_collate_fn
-    pad_to_length: 2304
+    pad_to_length: true
   get_batch:
     _target_: hyper_parallel.data.batching.TextParallelBatch
     source_type: online
@@ -225,12 +123,7 @@ dataloader:
   sampler_type: cyclic
   data_rearrange_map: null
   data_sharding: false
-  drop_last: true
   use_background_prefetcher: false
-  num_workers: 0
-  pin_memory: false
-  prefetch_factor: null
-  token_budget: 2304
 optimizer:
   _target_: hyper_parallel.components.optim.builders.Muon
   fp32_main_params: false

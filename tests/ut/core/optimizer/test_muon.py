@@ -15,13 +15,18 @@
 
 """Unit tests for the Muon optimizer."""
 
+from contextlib import nullcontext
 from typing import Tuple, Union
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 from hyper_parallel.components.functional import make_gram_newton_schulz
+from hyper_parallel.core.dtensor.layout import Layout
+from hyper_parallel.core.dtensor.placement_types import Shard, StridedShard
+from hyper_parallel.core.optimizer import muon_shard
 from hyper_parallel.core.optimizer.muon import (
     Muon,
     NSInputTransform,
@@ -29,9 +34,15 @@ from hyper_parallel.core.optimizer.muon import (
     _NS_LEGACY_COEFFS,
     zeropower_via_newtonschulz5,
 )
-from hyper_parallel.core.optimizer.muon_shard import build_param_shard_metadata_for_group
+from hyper_parallel.core.optimizer.muon_shard import (
+    build_pad_ns_inputs,
+    build_param_shard_metadata_for_group,
+    chunk_update_by_layout,
+    fused_allgather_dtensor_params,
+)
 from hyper_parallel.core.optimizer.optimizer import BaseDistributedOptimizer
 from hyper_parallel.core.optimizer.sharding_category import CommDomainKey, HSDPCommGroup, ParamLayoutSpec, ParamRecord
+from hyper_parallel.tools.dryrun.patches.trainer.optimizer import install_optimizer_patches
 
 
 def _plain_ns_group(**overrides):
@@ -71,7 +82,7 @@ def test_build_shard_metadata_updates_existing_record():
 
 def test_compute_batched_ns_updates_accepts_plain_parameter_without_sharding():
     """The no-shard path should support ordinary torch parameters."""
-    optimizer = Muon.__new__(Muon)
+    optimizer = object.__new__(Muon)
     optimizer.reshape_fn = None
     optimizer.ns_transform_fn = None
     optimizer.zeropower_fn = None
@@ -87,7 +98,7 @@ def test_compute_batched_ns_updates_accepts_plain_parameter_without_sharding():
 
 def test_compute_batched_ns_updates_with_transform_accepts_plain_parameter():
     """The ns_transform_fn routing path should also support plain parameters."""
-    optimizer = Muon.__new__(Muon)
+    optimizer = object.__new__(Muon)
     optimizer.reshape_fn = None
     optimizer.ns_transform_fn = lambda param_fqn, ns_input: None
     optimizer.zeropower_fn = None
@@ -122,7 +133,7 @@ def test_muon_gram_callback_restores_updates(input_mode: str) -> None:
     ):
         callback = make_gram_newton_schulz([(1, 0, 0)] * 3, use_kernels=False)
 
-    optimizer = Muon.__new__(Muon)
+    optimizer = object.__new__(Muon)
     optimizer.zeropower_fn = callback
     optimizer.reshape_fn = None
     optimizer.ns_transform_fn = None
@@ -284,6 +295,154 @@ def test_hierarchical_broadcast_skips_singleton_group() -> None:
     torch.testing.assert_close(buffer, torch.arange(4))
 
 
+def test_muon_overlap_spreads_local_batches_by_default() -> None:
+    """Split five local batches across one shard batch's gather and broadcast windows."""
+    local_params = [torch.nn.Parameter(torch.ones(2, cols)) for cols in range(2, 7)]
+    for param in local_params:
+        param.grad = torch.ones_like(param)
+    shard_param = torch.nn.Parameter(torch.ones(2, 2))
+    optimizer = Muon([shard_param, *local_params], overlap_shard_comm=True)
+    shard_group = MagicMock()
+    assignment = MagicMock(owned_params=[shard_param], shard_pgs=(shard_group,), is_shard=True,
+                           is_replicated=False)
+    optimizer._hsdp_assignment_batches = {  # pylint: disable=protected-access
+        0: {"batch_groups": [{"sub_batches": [assignment]}], "no_comm": local_params},
+    }
+    calls = MagicMock()
+
+    def run_shard_collectives(*_args, overlap_work, **_kwargs):
+        """Run the callback once during gather and once during broadcast."""
+        calls.gather()
+        overlap_work()
+        calls.broadcast()
+        overlap_work()
+        calls.apply()
+
+    with patch("hyper_parallel.core.optimizer.muon.dist.get_world_size", return_value=2), \
+            patch.object(optimizer, "_shard_pipeline_key", return_value=(torch.device("cpu"), (shard_group,), ())), \
+            patch.object(optimizer, "_process_shard_params", side_effect=run_shard_collectives), \
+            patch.object(optimizer, "_process_unshard_params", side_effect=lambda *_: calls.local()):
+        optimizer.step()
+
+    expected = [call.gather(), call.local(), call.local(), call.broadcast(),
+                call.local(), call.local(), call.local(), call.apply()]
+    assert calls.mock_calls == expected, f"expected {expected}, got {calls.mock_calls}"
+
+
+@pytest.mark.parametrize("local_error", [False, True])
+def test_muon_async_gather_waits_after_local_work(local_error: bool) -> None:
+    """Feature: Run independent Muon work during an asynchronous gather.
+
+    Description: Mock a gather whose output only becomes readable when its work is waited on.
+    Expectation: Local work runs before the wait, including when local work raises.
+    """
+    calls = MagicMock()
+    if local_error:
+        calls.local_work.side_effect = RuntimeError("local work failed")
+    group = MagicMock()
+    layout = ParamLayoutSpec(tensor_ndim=2, shard_axes=((0, 0),), replicate_mesh_dims=())
+    local = torch.arange(1, 3, dtype=torch.bfloat16).view(1, 2)
+
+    def gather(output, packed, *, group, async_op):
+        """Expose gathered data only when the caller waits for the handle."""
+        calls.launch(group, async_op)
+        calls.wait.side_effect = lambda: output.copy_(packed.repeat(2))
+        return calls
+
+    with patch("hyper_parallel.core.optimizer.muon_shard.dist") as dist:
+        dist.get_world_size.return_value = 2
+        dist.all_gather_into_tensor.side_effect = gather
+        if local_error:
+            with pytest.raises(RuntimeError, match="local work failed"):
+                fused_allgather_dtensor_params([local], [group], layout, while_gathering=calls.local_work)
+        else:
+            result, = fused_allgather_dtensor_params([local], [group], layout, while_gathering=calls.local_work)
+            torch.testing.assert_close(result, local.repeat(2, 1), rtol=0, atol=0)
+
+    expected = [call.launch(group, True), call.local_work(), call.wait()]
+    assert calls.mock_calls == expected, f"expected {expected}, got {calls.mock_calls}"
+
+
+@pytest.mark.parametrize("async_gather", [False, True])
+def test_muon_gather_stages_cpu_offload_on_group_device(async_gather: bool) -> None:
+    """Feature: Stage CPU-offloaded Muon gathers on the collective device.
+
+    Description: Simulate a collective device distinct from the CPU tensor device.
+    Expectation: The gather uses the collective device and returns the full input on CPU.
+    """
+    layout = ParamLayoutSpec(tensor_ndim=2, shard_axes=((0, 0),), replicate_mesh_dims=())
+    group = MagicMock()
+    work = MagicMock()
+    callback = MagicMock() if async_gather else None
+    comm_device = torch.device("meta")
+
+    with FakeTensorMode(), patch.object(muon_shard, "_comm_device_for_group", return_value=comm_device), \
+            patch.object(muon_shard, "dist") as dist:
+        local = torch.empty((1, 2), dtype=torch.bfloat16, device="cpu")
+        dist.get_world_size.return_value = 2
+        dist.all_gather_into_tensor.return_value = work
+
+        result, = fused_allgather_dtensor_params([local], [group], layout, while_gathering=callback)
+
+    devices = tuple(tensor.device for tensor in dist.all_gather_into_tensor.call_args.args)
+    assert devices == (comm_device, comm_device), f"Expected buffers on {comm_device}, got {devices}"
+    assert result.device == local.device, f"Expected NS input on {local.device}, got {result.device}"
+    assert result.shape == (2, 2), f"Expected gathered shape (2, 2), got {result.shape}"
+    assert work.wait.call_count == int(async_gather), f"Expected {int(async_gather)} waits, got {work.wait.call_count}"
+
+
+def test_muon_pad_ns_inputs_uses_fallback_only_without_real_inputs() -> None:
+    """Feature: Match the communication dtype when a rank has no valid gradient.
+
+    Description: Construct padding for float32 parameters with and without a real NS input.
+    Expectation: An explicit fallback controls empty input batches; real inputs take precedence.
+    """
+    first = torch.nn.Parameter(torch.ones(2, 2))
+    second = torch.nn.Parameter(torch.ones(2, 2))
+    inputs = build_pad_ns_inputs([first], {}, fallback_dtype=torch.bfloat16)
+    torch.testing.assert_close(inputs[0], torch.zeros((2, 2), dtype=torch.bfloat16))
+
+    reference = torch.ones((2, 2), dtype=torch.float64)
+    inputs = build_pad_ns_inputs([first, second], {first: reference}, fallback_dtype=torch.bfloat16)
+    torch.testing.assert_close(inputs[1], torch.zeros_like(reference))
+
+
+def test_muon_gather_reuses_owner_slot_with_column_shards() -> None:
+    """Feature: Reusable pipeline storage for owner NS inputs.
+
+    Description: Gather column shards with padding and unpack only the owner's matrix into reusable storage.
+    Expectation: Reused storage contains the next gather and never aliases the raw gather buffer.
+    """
+    layout = ParamLayoutSpec(tensor_ndim=2, shard_axes=((0, 1),), replicate_mesh_dims=())
+    group = MagicMock()
+    local = torch.arange(6, dtype=torch.bfloat16).view(3, 2)
+    gather_buffers, owner_buffers = {}, {}
+
+    def gather(output, packed, *, group):  # pylint: disable=unused-argument
+        """Return a copy of the local shard for each rank."""
+        output.copy_(packed.repeat(2))
+
+    with patch("hyper_parallel.core.optimizer.muon_shard.dist") as dist:
+        dist.get_world_size.return_value = 2
+        dist.all_gather_into_tensor.side_effect = gather
+        first, skipped = fused_allgather_dtensor_params(
+            [local, local], [group], layout,
+            buffer_cache=gather_buffers, keep_indices={0}, owner_buffer_cache=owner_buffers,
+        )
+        torch.testing.assert_close(first, local.repeat(1, 2), rtol=0, atol=0)
+        assert skipped is None, f"Unowned input should be empty, got {skipped}"
+        second, = fused_allgather_dtensor_params(
+            [local + 1], [group], layout,
+            buffer_cache=gather_buffers, keep_indices={0}, owner_buffer_cache=owner_buffers,
+        )
+
+    torch.testing.assert_close(second, (local + 1).repeat(1, 2), rtol=0, atol=0)
+    assert first.data_ptr() == second.data_ptr(), f"Owner buffer was replaced: {first.data_ptr()}, {second.data_ptr()}"
+    assert all(tmp.data_ptr() != second.data_ptr() for tmp in gather_buffers.values()), (
+        f"Owner buffer {second.data_ptr()} aliases a raw gather buffer"
+    )
+
+
 @pytest.mark.parametrize("mode", ["legacy", "vanilla"])
 @pytest.mark.parametrize("nesterov", [False, True])
 @pytest.mark.parametrize("momentum", [0.0, 0.95, (0.7, 0.9)])
@@ -418,3 +577,80 @@ def test_muon_rejects_invalid_stored_momentum_mode() -> None:
     with pytest.raises(ValueError, match="momentum_mode"):
         optimizer.step()
     torch.testing.assert_close(parameter, torch.ones_like(parameter), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("fsdp_rank", [0, 20])
+@pytest.mark.parametrize("fake", [False, True])
+def test_muon_metadata_handles_empty_fsdp_shards_before_tp(fsdp_rank, fake):
+    """FSDP gathers only TP-local rows, including ranks with empty shards."""
+    install_optimizer_patches()
+    layout = Layout((64, 2), ("fsdp", "tp"), init_backend=False)
+    layout.set_placements((StridedShard(0, split_factor=2, uneven_shard=True), Shard(0)))
+    layout.placement_to_tensor_map(2)
+    mesh = MagicMock()
+    mesh.get_coordinate.return_value = (fsdp_rank, 0)
+    mesh.size.side_effect = lambda dim: (64, 2)[dim]
+    spec = ParamLayoutSpec(tensor_ndim=2, shard_axes=((0, 0), (1, 0)), replicate_mesh_dims=())
+    groups = (MagicMock(), MagicMock())
+    with FakeTensorMode() if fake else nullcontext():
+        local = torch.empty((1 if fsdp_rank < 16 else 0, 4))
+        parameter = MagicMock(data=local, shape=(32, 4))
+        parameter.layout = layout
+        parameter.device_mesh = mesh
+        parameter._global_shape = (32, 4)
+        group = HSDPCommGroup(comm_key=None, layout_spec=spec, shard_pgs=groups,
+                              records=[ParamRecord(index=0, param=parameter)])
+        with patch("hyper_parallel.core.optimizer.muon_shard.dist.get_world_size", side_effect=[64, 2]), \
+                patch("hyper_parallel.core.optimizer.muon_shard.dist.get_rank", side_effect=[fsdp_rank, 0]):
+            meta = muon_shard.build_param_shard_metadata_for_group(group)[parameter]
+        assert meta.stage_metas[0].split_sizes == (1,) * 16 + (0,) * 48
+        assert meta.stage_metas[1].split_sizes == (16, 16)
+        local_update = chunk_update_by_layout(torch.empty(32, 4), parameter, spec, meta)
+        assert local_update.shape == local.shape
+
+
+@pytest.mark.parametrize("fake", [False, True])
+def test_muon_reshape_uses_untyped_storage_identity(fake):
+    """Views share storage while clones remain distinguishable under FakeTensor."""
+    optimizer = object.__new__(Muon)
+    with FakeTensorMode() if fake else nullcontext():
+        parameter = torch.nn.Parameter(torch.empty(4, 4))
+        parameter.model_name = "weight"
+        reshape_input = torch.empty(4, 4)
+
+        optimizer.reshape_fn = lambda _, value: [value[:2]]
+        working, reshaped = optimizer._reshape_ns_input(parameter, reshape_input)
+        assert reshaped[0].untyped_storage() is working.untyped_storage()
+
+        optimizer.reshape_fn = lambda _, value: [value.clone()]
+        with pytest.raises(ValueError, match="share storage"):
+            optimizer._reshape_ns_input(parameter, reshape_input)
+
+
+def test_fake_subgroup_creation_uses_local_rank_membership():
+    """Fake process groups create only the subgroup owned by this virtual rank."""
+    install_optimizer_patches()
+    optimizer = object.__new__(BaseDistributedOptimizer)
+    optimizer._split_sub_pg_cache = {}
+    parent_group = MagicMock()
+    subgroup = MagicMock()
+    with patch(
+            "hyper_parallel.core.optimizer.optimizer.dist.get_process_group_ranks",
+            return_value=[0, 1, 2, 3],
+    ), patch(
+            "hyper_parallel.core.optimizer.optimizer.dist.get_backend",
+            return_value="fake",
+    ), patch(
+            "hyper_parallel.core.optimizer.optimizer.dist.get_rank",
+            return_value=1,
+    ), patch(
+            "hyper_parallel.core.optimizer.optimizer.dist.new_group",
+            return_value=subgroup,
+    ) as new_group, patch(
+            "hyper_parallel.core.optimizer.optimizer.dist.all_gather_into_tensor",
+    ) as all_gather:
+        result = optimizer._get_or_create_sub_pg(parent_group, 2)
+
+    assert result is subgroup
+    new_group.assert_called_once_with(ranks=[0, 1], use_local_synchronization=True)
+    all_gather.assert_not_called()

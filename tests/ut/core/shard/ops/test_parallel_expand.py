@@ -17,6 +17,9 @@ import unittest
 from unittest.mock import MagicMock, patch
 import numpy as np
 
+import torch
+
+from tests.common.shard_signature import check_torch_signature
 from hyper_parallel.core.dtensor.dtensor import _build_layout, _LAYOUT_CACHE
 from hyper_parallel.core.dtensor.placement_types import Shard, Replicate
 from hyper_parallel.core.shard.ops.parallel_expand import ExpandDistributedOp, ExpandAsDistributedOp
@@ -99,8 +102,7 @@ class TestParallelExpand(unittest.TestCase):
             f"Basic expand failed. Expected {expected_map}, got {output_layout.alias_tensor_map}"
         )
 
-        # Since `get_expand_impl` is not overridden, it returns None by default.
-        # The same applies to other test classes, so it is unnecessary to test its return value.
+        # A preserved dimension already specified as -1 needs no local adjustment.
         assert op.get_expand_impl(None, (output_layouts, None), cache_values) is None, (
             f"get_expand_impl should return None, "
             f"got {op.get_expand_impl(None, (output_layouts, None), cache_values)}"
@@ -126,6 +128,10 @@ class TestParallelExpand(unittest.TestCase):
             f"Same-size sharded dim failed. Expected {expected_map}, "
             f"got {output_layout.alias_tensor_map}"
         )
+        impl = op.get_expand_impl(torch.Tensor.expand, (output_layouts, None), cache_values)
+        self.assertTrue(callable(impl))
+        local_input = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+        torch.testing.assert_close(impl(local_input, 8, 4), local_input)
 
     @patch("hyper_parallel.core.dtensor.device_mesh.dist")
     def test_expand_layout_inference_3d(self, mock_platform):
@@ -388,6 +394,22 @@ class TestParallelExpand(unittest.TestCase):
             f"Right-aligned broadcast failed. Expected {expected_map}, "
             f"got {output_layout.alias_tensor_map}"
         )
+
+    def test_torch_keyword_signatures(self) -> None:
+        """Functional and method keywords retain Torch values, shapes and dtypes."""
+        inputs = (
+            torch.ones(2, 1, 3),
+            torch.ones(2, 4, 3),
+        )
+        calls = (
+            lambda x, y: x.expand(size=(2, 4, 3)),
+            lambda x, y: x.expand(2, 4, 3),
+            lambda x, y: x.expand((2, 4, 3), implicit=False),
+            lambda x, y: x.expand_as(other=y),
+        )
+        for index, call in enumerate(calls):
+            with self.subTest(call=index):
+                check_torch_signature(call, *inputs)
 
 
 if __name__ == "__main__":

@@ -22,13 +22,15 @@ from typing import Tuple
 from .parallel_ops import DistributedOp
 
 
-def _normalize_argsort_args(x, dim=-1, descending=False, stable=False):
+# Preserve Torch keyword names for calls forwarded by __torch_function__.
+# pylint: disable-next=redefined-builtin
+def _normalize_argsort_args(input, dim=-1, descending=False, stable=False):
     """Normalize torch.argsort arguments to (args, kwargs).
 
     torch.argsort(input, dim=-1, descending=False, *, stable=False)
     Only `stable` is keyword-only; all other params are positional.
     """
-    return (x, dim, descending), {'stable': stable}
+    return (input, dim, descending), {'stable': stable}
 
 
 class ArgsortDistributedOp(DistributedOp):

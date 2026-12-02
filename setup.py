@@ -142,7 +142,7 @@ def write_commit_id(target_lib_dir: str) -> None:
             text=True,
         ).stdout
         commit = subprocess.run(
-            ['git', 'log', '--abbrev-commit', '-1'],
+            ['git', 'rev-parse', '--short', 'HEAD'],
             cwd=ROOT_DIR,
             check=True,
             capture_output=True,
@@ -263,6 +263,8 @@ if __name__ == '__main__':
                 'generated/*.json', 'generated/*.diff',
             ],
             'hyper_parallel.models.deepseek_v41.tools': ['*.sh', '*.yaml', '*.md'],
+            'hyper_parallel.tools.dryrun': ['README.md'],
+            'hyper_parallel.tools.dryrun.examples': ['*.yaml'],
             'hyper_parallel.auto_parallel': ['op_profiles/*.yaml', 'op_records.yaml'],
             'hyper_parallel.models.deepseek_v3': ['recipes/*.yaml'],
             'hyper_parallel.auto_parallel.sapp_nd.memory_estimation': [

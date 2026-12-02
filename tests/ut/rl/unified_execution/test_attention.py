@@ -144,9 +144,9 @@ class TestUnifiedAttention(unittest.TestCase):
         )
 
         config = Qwen3Config(hidden_size=32, num_attention_heads=4, num_key_value_heads=2, head_dim=8)
-        attention = CPGroupedQueryAttentionModule(config=config, ulysses_degree=1)
+        config.kv_cp_size = 2
+        attention = CPGroupedQueryAttentionModule(config=config)
         attention.query_context = SimpleNamespace(rank=1)
-        attention.all_gather_degree = 2
         attention.attention_interface = gqa_v4_forward
         mask = torch.tensor([[True, True, True, False, True, True, True, False, True, False, True, True]])
         states = [torch.randn(1, 12, heads, 8, dtype=torch.bfloat16) for heads in (4, 2, 2)]

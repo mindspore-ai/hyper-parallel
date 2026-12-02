@@ -22,8 +22,10 @@ from hyper_parallel.core.dtensor.layout import Layout
 from .parallel_ops import DistributedOp
 
 
-def _normalize_outer_args(vec1, vec2):
-    return (vec1, vec2), {}
+# Preserve Torch keyword names for calls forwarded by __torch_function__.
+# pylint: disable-next=redefined-builtin
+def _normalize_outer_args(input, vec2):
+    return (input, vec2), {}
 
 
 def _get_alias_shard_set(dim_alias):
@@ -122,4 +124,3 @@ class OuterDistributedOp(DistributedOp):
         output_layout = output_layout(*output_alias_map)
 
         return ((output_layout,), None)
-    

@@ -16,18 +16,24 @@
 Distributed implementation for Expand operator.
 """
 
-from typing import Tuple
+from typing import Callable, Optional, Tuple
 
 from hyper_parallel.core.dtensor.layout import Layout
 from .parallel_ops import DistributedOp
 
 
-def _normalize_expand_args(input_tensor, *sizes):
-    return (input_tensor, *sizes), {}
+def _normalize_expand_args(input_tensor, *sizes, size=None, implicit=False):
+    if size is not None:
+        if sizes:
+            raise TypeError("expand got size from both args and kwargs.")
+        sizes = (size,)
+    if len(sizes) == 1 and isinstance(sizes[0], (tuple, list)):
+        sizes = tuple(sizes[0])
+    return (input_tensor, *sizes), {'implicit': implicit}
 
 
-def _normalize_expand_as_args(input_tensor, target_tensor):
-    return (input_tensor, target_tensor), {}
+def _normalize_expand_as_args(input_tensor, other):
+    return (input_tensor, other), {}
 
 
 class ExpandDistributedOp(DistributedOp):
@@ -39,7 +45,7 @@ class ExpandDistributedOp(DistributedOp):
 
         Args:
             args (tuple): Input arguments (input_tensor, *sizes).
-            kwargs (dict): Keyword arguments (none for expand).
+            kwargs (dict): Optional size and implicit arguments.
 
         Returns:
             tuple: (local_args, local_kwargs, cache_values)
@@ -49,7 +55,7 @@ class ExpandDistributedOp(DistributedOp):
         sizes = tuple(args[1:])
         local_args = (input_tensor.to_local(), *sizes)
         cache_values = [input_tensor.layout, input_tensor.shape, sizes]
-        return local_args, {}, cache_values
+        return local_args, kwargs, cache_values
 
     @staticmethod
     def _validate_input_layouts(
@@ -206,6 +212,37 @@ class ExpandDistributedOp(DistributedOp):
         )
         output_layout = output_layout(*output_map)
         return ((output_layout,), None)
+
+    @staticmethod
+    def get_expand_impl(
+        func: Optional[Callable], infer_result: tuple, cache_values: list,
+    ) -> Optional[Callable]:
+        """Keep preserved sharded dimensions at their local sizes.
+
+        Explicit expand sizes describe the global tensor. In dimensions whose
+        layout is preserved, -1 lets Torch retain each rank's local extent.
+
+        Args:
+            func: Native expand callable.
+            infer_result: Output layouts and unused extra information.
+            cache_values: Input layout, global input shape and requested sizes.
+
+        Returns:
+            Local expand callable, or None when sizes need no adjustment.
+        """
+        sizes = cache_values[2]
+        output_layout = infer_result[0][0]
+        local_sizes = tuple(
+            -1 if mapping != "None" else size
+            for mapping, size in zip(output_layout.alias_tensor_map, sizes)
+        )
+        if local_sizes == tuple(sizes):
+            return None
+
+        def _expand_impl(input_tensor, *_sizes, **kwargs):
+            return func(input_tensor, *local_sizes, **kwargs)
+
+        return _expand_impl
 
 
 class ExpandAsDistributedOp(DistributedOp):

@@ -36,10 +36,12 @@ class TestMeshContext(unittest.TestCase):
         Description: Build dense and expert FSDP meshes that share rank members with CP.
         Expectation: Each FSDP domain has its own process group while TP groups are reused.
         """
-        for tp_size, ep_size, edp_shard_size in ((1, 1, 1), (2, 2, 32)):
-            with self.subTest(tp_size=tp_size, ep_size=ep_size):
+        for pp_size, tp_size, ep_size, edp_shard_size in ((1, 1, 1, 1), (1, 2, 2, 32), (2, 2, 2, 32)):
+            with self.subTest(pp_size=pp_size, tp_size=tp_size, ep_size=ep_size):
+                stage_start = 64 * (pp_size - 1)
                 clear_device_mesh_cache()
                 mesh = topology.MeshContext(
+                    pp_size=pp_size,
                     dp_size=2 // tp_size,
                     dp_replicate_size=2 // tp_size,
                     cp_size=32,
@@ -50,15 +52,18 @@ class TestMeshContext(unittest.TestCase):
                 )
                 with (
                     patch.object(topology.dist, "is_initialized", return_value=True),
-                    patch.object(topology.dist, "get_rank", return_value=0),
+                    patch.object(topology.dist, "get_rank", return_value=stage_start),
                     patch.object(
                         topology.dist, "new_group", side_effect=lambda ranks, **_: SimpleNamespace(ranks=tuple(ranks)),
                     ),
                 ):
-                    mesh.build_meshs("cpu", world_size=64)
+                    mesh.build_meshs("cpu", world_size=64 * pp_size)
+                    if pp_size > 1:
+                        self.assertEqual(mesh.pp_mesh.get_group().ranks, (0, 64))
                     cp_group = mesh.cp_mesh.get_group()
                     fsdp_group = mesh.fsdp_non_moe_mesh["fsdp_shard"].get_group()
-                    self.assertEqual(cp_group.ranks, tuple(range(0, 32 * tp_size, tp_size)))
+                    cp_ranks = tuple(range(stage_start, stage_start + 32 * tp_size, tp_size))
+                    self.assertEqual(cp_group.ranks, cp_ranks)
                     self.assertEqual(cp_group.ranks, fsdp_group.ranks)
                     self.assertIsNot(cp_group, fsdp_group)
                     self.assertIs(fsdp_group, mesh.fsdp_non_moe_mesh.get_group("fsdp_shard"))

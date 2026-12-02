@@ -22,8 +22,10 @@ from hyper_parallel.core.dtensor.layout import Layout
 from .parallel_ops import DistributedOp
 
 
-def _normalize_histc_args(x, bins=100, min_val=0, max_val=0):
-    return (x, bins, min_val, max_val), {}
+# Preserve Torch keyword names for calls forwarded by __torch_function__.
+# pylint: disable-next=redefined-builtin
+def _normalize_histc_args(input, bins=100, min=0, max=0):
+    return (input, bins, min, max), {}
 
 
 class HistcExtDistributedOp(DistributedOp):
@@ -51,12 +53,6 @@ class HistcExtDistributedOp(DistributedOp):
         Returns:
             tuple: (local_args, local_kwargs, cache_values)
         """
-        # Map external API parameter names (min, max) to internal names to avoid
-        # shadowing Python builtins.
-        if "min" in kwargs:
-            kwargs["min_val"] = kwargs.pop("min")
-        if "max" in kwargs:
-            kwargs["max_val"] = kwargs.pop("max")
         args, kwargs = _normalize_histc_args(*args, **kwargs)
         x, bins, min_val, max_val = args
         local_args = (x.to_local(), bins, min_val, max_val)

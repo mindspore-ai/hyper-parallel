@@ -19,6 +19,9 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 
+import torch
+
+from tests.common.shard_signature import check_torch_signature
 from hyper_parallel.core.dtensor.dtensor import _build_layout, _LAYOUT_CACHE
 from hyper_parallel.core.dtensor.placement_types import Shard, Replicate
 from hyper_parallel.core.shard.ops.parallel_outer import OuterDistributedOp
@@ -259,6 +262,20 @@ class TestParallelOuter(unittest.TestCase):
             f"Expected cache_values to be [{x1_layout}, {x2_layout}], "
             f"got {cache_values}"
         )
+
+    def test_torch_keyword_signatures(self) -> None:
+        """Functional and method keywords retain Torch values, shapes and dtypes."""
+        inputs = (
+            torch.arange(3, dtype=torch.float32),
+            torch.arange(4, dtype=torch.float32),
+        )
+        calls = (
+            lambda x, y: torch.outer(input=x, vec2=y),
+            lambda x, y: x.outer(vec2=y),
+        )
+        for index, call in enumerate(calls):
+            with self.subTest(call=index):
+                check_torch_signature(call, *inputs)
 
 
 if __name__ == "__main__":

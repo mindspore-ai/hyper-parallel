@@ -175,6 +175,8 @@ class GateModule(nn.Module):
     Projection uses FP32 operands under the enclosing Torch autocast policy.
     The same module owns optional balancing state and parallel statistics;
     fused execution belongs to the MegaGate variant.
+    Auxiliary loss uses unbiased TopK IDs unless fixed routing is enabled;
+    bias-update load accounting always follows the actual dispatch IDs.
     """
 
     fp32_parameter_names = ("bias",)
@@ -250,19 +252,18 @@ class GateModule(nn.Module):
         return _router_transforms(self, "weight")
 
     def forward(self, hidden_states: torch.Tensor,
-                correction_bias: torch.Tensor | None = None, *,
-                token_mask: torch.Tensor | None = None,
-                sequence_ids: torch.Tensor | None = None, num_sequences: int | None = None,
-                sequence_partition_groups: tuple | None = None) -> tuple[torch.Tensor, ...]:
+                correction_bias: torch.Tensor | None = None, token_mask: torch.Tensor | None = None,
+                sequence_partition_groups: tuple | None = None,
+                sequence_ids: torch.Tensor | None = None, num_sequences: int | None = None) -> tuple[torch.Tensor, ...]:
         """Return logits [T,E], learned weights [T,K] and actual dispatch IDs [T,K].
 
         Args:
             hidden_states: Source activations [..., hidden_size].
             correction_bias: Optional additional selection-only expert bias.
             token_mask: Boolean token metadata excluding padding from balancing statistics.
+            sequence_partition_groups: Override existing token-partition groups for aux-loss.
             sequence_ids: Int64 logical sample IDs for packed/partitioned sequences.
             num_sequences: Number of logical samples when sequence_ids is provided.
-            sequence_partition_groups: Override existing token-partition groups for aux-loss.
         """
         if hidden_states.ndim < 2 or hidden_states.shape[-1] != self.hidden_size:
             raise ValueError("hidden_states must end in hidden_size and include a token dimension")
@@ -287,7 +288,7 @@ class GateModule(nn.Module):
                         indices: torch.Tensor, token_mask: torch.Tensor | None,
                         sequence_ids: torch.Tensor | None, num_sequences: int | None,
                         sequence_partition_groups: tuple | None, *, scores: torch.Tensor | None = None,
-                        ) -> tuple[torch.Tensor, torch.Tensor]:
+                        image_mask: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """Apply training to the final expert IDs and their learned weights."""
         if self.fix_router:
             indices = balanced_expert_indices(indices, self.num_experts, self.router_ep_size)
@@ -295,6 +296,7 @@ class GateModule(nn.Module):
             scores = routing_scores(logits, self.scoring_func) if self.training and self.aux_loss_coeff else logits
         weights = self._apply_router_training(
             hidden, scores, weights, indices, token_mask, sequence_ids, num_sequences, sequence_partition_groups,
+            image_mask=image_mask,
         )
         return weights, indices
 
@@ -331,11 +333,13 @@ class GateModule(nn.Module):
             return
         if counts is None:
             counts = torch.zeros(self.num_experts, dtype=torch.int64, device=weight.device)
-        if not all((counts.shape == (self.num_experts,), counts.dtype == torch.int64, counts.device == weight.device)):
-            raise ValueError("source tokens_per_expert must be int64 [num_experts] on the weight device")
+        devices = (weight.device, torch.device("cpu")) if weight.is_meta else (weight.device,)
+        if not all((tuple(counts.shape) in ((self.num_experts,), (2, self.num_experts)),
+                    counts.dtype == torch.int64, counts.device in devices)):
+            raise ValueError("source tokens_per_expert must be int64 [E] or [2,E] on the weight device")
         self.register_buffer("tokens_per_expert", counts, persistent=False)
         register_rebuildable_buffer(self, "tokens_per_expert", value=torch.zeros(
-            self.num_experts, dtype=torch.int64, device="cpu",
+            counts.shape, dtype=torch.int64, device="cpu",
         ))
         if self.enable_expert_bias:
             self._register_correction_state(module, weight)
@@ -412,7 +416,8 @@ class GateModule(nn.Module):
     def _apply_router_training(self, hidden: torch.Tensor, scores: torch.Tensor, weights: torch.Tensor,
                                indices: torch.Tensor, token_mask: torch.Tensor | None,
                                sequence_ids: torch.Tensor | None,
-                               num_sequences: int | None, groups: tuple | None) -> torch.Tensor:
+                               num_sequences: int | None, groups: tuple | None, *,
+                               image_mask: torch.Tensor | None = None) -> torch.Tensor:
         """Attach auxiliary gradients and count the routes consumed by backward."""
         if token_mask is not None and (token_mask.shape != hidden.shape[:-1] or token_mask.dtype != torch.bool
                                        or token_mask.device != hidden.device):
@@ -420,13 +425,19 @@ class GateModule(nn.Module):
         valid = None if token_mask is None else token_mask.reshape(-1)
         self.last_aux_loss = None
         if self.training and self.aux_loss_coeff:
+            auxiliary_indices = indices if self.fix_router else scores.topk(self.top_k, dim=-1, sorted=False).indices
             auxiliary = self._sequence_auxiliary(
-                hidden, scores, indices, valid, sequence_ids, num_sequences, groups,
+                hidden, scores, auxiliary_indices, valid, sequence_ids, num_sequences, groups,
             )
             self.last_aux_loss = auxiliary.detach()
             weights = aux_loss_auto_scale(weights, auxiliary * self.aux_loss_coeff)
         if self.training and self.enable_expert_bias:
-            weights = accumulate_router_load(weights, indices, token_mask, self.tokens_per_expert)
+            counts = self.tokens_per_expert
+            if counts.ndim == 2:
+                if image_mask is not None:
+                    indices = indices + image_mask.reshape(-1, 1).long() * self.num_experts
+                counts = counts.view(-1)
+            weights = accumulate_router_load(weights, indices, token_mask, counts)
         return weights
 
     def _sequence_auxiliary(self, hidden: torch.Tensor, scores: torch.Tensor, indices: torch.Tensor,
@@ -459,7 +470,10 @@ class GateModule(nn.Module):
             raise ValueError("lr must be finite and nonnegative")
         rate = float(rate)
         if self.enable_expert_bias:
-            update_router_bias(self.bias, self.tokens_per_expert, rate)
+            counts: torch.Tensor = self.tokens_per_expert
+            update_router_bias(self.bias, counts.select(0, 0) if counts.ndim == 2 else counts, rate)
+            if counts.ndim == 2 and getattr(self, "bias_vl", None) is not None:
+                update_router_bias(self.bias_vl, counts.select(0, 1), rate)
         if self.tokens_per_expert is not None:
             self.tokens_per_expert.zero_()
 
@@ -483,7 +497,7 @@ class MegaGateModule(GateModule):
 
     def __init__(self, *, config: Any = None, module: nn.Module | None = None,
                  module_fqn: str = "", context: Mapping[str, Any] | None = None) -> None:
-        """Construct or adopt the public MegaGate without accepting model-specific subclasses."""
+        """Adopt compatible projection, correction biases and optional modality counters."""
         del module_fqn
         if (config is None) == (module is None):
             raise ValueError("provide exactly one of config or module")
@@ -529,15 +543,15 @@ class MegaGateModule(GateModule):
     def _validate_source(cls, module: nn.Module) -> None:
         if module.__class__ is cls:
             return
-        if not module.__class__.__module__.startswith("hyper_multicore.modules.mega_gate"):
-            raise TypeError("MegaGate family accepts only the public MegaGate; use a model adapter for other routers")
-        # Existing HyperMulticore modules remain valid sources; this is not a base class.
-        from hyper_multicore.modules.mega_gate import (  # pylint: disable=import-outside-toplevel
-            MegaGate as SourceMegaGate,
-        )
-
-        if module.__class__ is not SourceMegaGate:
-            raise TypeError("MegaGate family accepts only the public MegaGate; use a model adapter for other routers")
+        required = ("hidden_size", "num_experts", "top_k", "scoring_func",
+                    "routed_scaling_factor", "initializer_range")
+        parameters = set(dict(module.named_parameters()))
+        buffers = set(dict(module.named_buffers()))
+        if (not all(hasattr(module, name) for name in required)
+                or not {"weight", "bias"}.issubset(parameters)
+                or parameters - {"weight", "bias", "bias_vl"}
+                or buffers - {"tokens_per_expert"} or any(module.children())):
+            raise TypeError("MegaGate source must expose compatible routing settings, weight/bias and optional bias_vl")
 
     def _torch_forward(self, hidden_states: torch.Tensor,
                        image_mask: torch.Tensor | None, **metadata: Any) -> tuple[torch.Tensor, ...]:
@@ -552,7 +566,9 @@ class MegaGateModule(GateModule):
             scores, top_k=self.top_k, correction_bias=correction_bias,
             routed_scaling_factor=self.routed_scaling_factor,
             normalize_topk=self.normalize_topk, sorted_indices=self.sorted_indices)
-        weights, indices = self._finish_routing(hidden_states, logits, weights, indices, scores=scores, **metadata)
+        weights, indices = self._finish_routing(
+            hidden_states, logits, weights, indices, scores=scores, image_mask=image_mask, **metadata,
+        )
         return logits, weights, indices
 
     def _native_forward(self, hidden_states: torch.Tensor,
@@ -567,18 +583,18 @@ class MegaGateModule(GateModule):
 
     # The fused NPU API takes a modality mask in the second argument.
     def forward(self, hidden_states: torch.Tensor,  # pylint: disable=arguments-renamed
-                image_mask: torch.Tensor | None = None, *, token_mask: torch.Tensor | None = None,
-                sequence_ids: torch.Tensor | None = None, num_sequences: int | None = None,
-                sequence_partition_groups: tuple | None = None) -> tuple[torch.Tensor, ...]:
+                image_mask: torch.Tensor | None = None, token_mask: torch.Tensor | None = None,
+                sequence_partition_groups: tuple | None = None,
+                sequence_ids: torch.Tensor | None = None, num_sequences: int | None = None) -> tuple[torch.Tensor, ...]:
         """Use shared Gate math or the native sqrt-softplus NPU route.
 
         Args:
             hidden_states: Source activations [..., hidden_size].
             image_mask: Boolean local token metadata for vision correction bias.
             token_mask: Boolean local token metadata excluding padding from statistics.
+            sequence_partition_groups: Override token-partition groups for aux-loss.
             sequence_ids: Int64 local logical sample IDs.
             num_sequences: Logical sample count when sequence_ids is provided.
-            sequence_partition_groups: Override token-partition groups for aux-loss.
         """
         if hidden_states.ndim < 2 or hidden_states.shape[-1] != self.hidden_size:
             raise ValueError("hidden_states must end in hidden_size and include a token dimension")
@@ -599,7 +615,7 @@ class MegaGateModule(GateModule):
         logits, weights, indices = self._native_forward(hidden_states, image_mask)
         weights, indices = self._finish_routing(
             hidden_states, logits, weights, indices, token_mask, sequence_ids,
-            num_sequences, sequence_partition_groups,
+            num_sequences, sequence_partition_groups, image_mask=image_mask,
         )
         return logits, weights, indices
 
@@ -619,10 +635,10 @@ class MegaGateModule(GateModule):
 @module_replacement
 def Gate(  # pylint: disable=invalid-name
     *, config: Any = None, module: nn.Module | None = None, module_fqn: str = "",
-         context: Any = None, mesh: Any = None, implementation: str = "local") -> nn.Module:
+         context: Any = None, mesh: Any = None, implementation: str = "local", megakernel: bool = False) -> nn.Module:
     """Build a local gate or the compatible MegaGate execution variant."""
     return build_family(Gate, config=config, module=module, module_fqn=module_fqn,
-                        context=context, mesh=mesh, implementation=implementation)
+                        context=context, mesh=mesh, implementation=implementation, megakernel=megakernel)
 
 
 register_module_family(ModuleFamily(
@@ -630,8 +646,10 @@ register_module_family(ModuleFamily(
     variants={"local": "hyper_parallel.components.modules.moe.router.GateModule",
               "mega": "hyper_parallel.components.modules.moe.router.MegaGateModule"},
     default_variant="local", sharding=router_sharding,
-    selector_specs={"implementation": SelectorSpec(str, "local")},
-    variant_rules=(VariantRule({"implementation": "mega", "parallel": False}, "mega"),),
+    selector_specs={"implementation": SelectorSpec(str, "local"), "megakernel": SelectorSpec(bool, False)},
+    variant_rules=(VariantRule({"implementation": "mega", "megakernel": False, "parallel": False}, "mega"),
+                   VariantRule({"implementation": "local", "megakernel": True, "parallel": False}, "mega"),
+                   VariantRule({"implementation": "mega", "megakernel": True, "parallel": False}, "mega")),
 ))
 
 

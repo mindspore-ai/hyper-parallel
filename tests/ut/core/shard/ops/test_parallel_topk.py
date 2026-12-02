@@ -317,5 +317,59 @@ class TestParallelTopK(unittest.TestCase):
             torch_op.infer_layout(cache_values)
 
 
+    @patch("hyper_parallel.core.dtensor.device_mesh.dist")
+    def test_topk_preprocess_sorted_keyword(self, mock_platform):
+        """
+        Feature: TopKDistributedOp accepts torch's `sorted=` keyword.
+        Description: torch.topk / Tensor.topk expose `sorted` (not `sorted_output`)
+            as the keyword; __torch_function__ forwards it verbatim, so preprocess
+            must accept it without raising TypeError.
+        Expectation: local_args carries sorted=False; local_kwargs is empty.
+        """
+        mesh = self._make_2x2_mesh(mock_platform)
+        x_layout = _build_layout(mesh, (Shard(0), Replicate()), 2)
+
+        mock_tensor = MagicMock()
+        mock_tensor.layout = x_layout
+        mock_tensor.to_local.return_value = MagicMock()
+
+        local_args, local_kwargs, _ = torch_op.preprocess(
+            (mock_tensor, 3), {"dim": -1, "sorted": False})
+
+        assert not local_kwargs, (
+            f"local_kwargs should be empty, got {local_kwargs}"
+        )
+        assert local_args[2] == -1, (
+            f"dim should be -1, got {local_args[2]}"
+        )
+        assert local_args[4] is False, (
+            f"sorted should be False, got {local_args[4]}"
+        )
+
+    @patch("hyper_parallel.core.dtensor.device_mesh.dist")
+    def test_topk_preprocess_input_keyword(self, mock_platform):
+        """
+        Feature: TopKDistributedOp accepts torch's `input=` keyword.
+        Description: The functional form torch.topk(input=..., k=...) passes both
+            names as keywords; the normalize helper must accept `input`.
+        Expectation: preprocess succeeds and builds the same local args.
+        """
+        mesh = self._make_2x2_mesh(mock_platform)
+        x_layout = _build_layout(mesh, (Shard(0), Replicate()), 2)
+
+        mock_tensor = MagicMock()
+        mock_tensor.layout = x_layout
+        mock_tensor.to_local.return_value = MagicMock()
+
+        local_args, local_kwargs, _ = torch_op.preprocess(
+            (), {"input": mock_tensor, "k": 3})
+
+        assert not local_kwargs
+        assert local_args[1] == 3, f"k should be 3, got {local_args[1]}"
+        assert local_args[4] is True, (
+            f"sorted should default to True, got {local_args[4]}"
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

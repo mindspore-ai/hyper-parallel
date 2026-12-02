@@ -141,9 +141,11 @@ class AllGatherBucket:
         """
         if self.flat_param_buffer is None:
             return False
-        flat_storage_ptr = self.flat_param_buffer.untyped_storage().data_ptr()
+        # Storage identity keeps empty shards and FakeTensors distinct, so the
+        # check only accepts a buffer the parameters actually alias.
+        flat_storage = self.flat_param_buffer.untyped_storage()
         return all(
-            hsdp_param._sharded_param_data.untyped_storage().data_ptr() == flat_storage_ptr
+            hsdp_param._sharded_param_data.untyped_storage() is flat_storage
             for hsdp_param in self.hsdp_params
         )
 
@@ -400,13 +402,35 @@ def reduce_scatter_copy_in(
     reduce_scatter_input: torch.Tensor,
     world_size: int,
 ) -> None:
-    """Pack gradients with mixed shard dimensions into a fused RS input."""
+    """Pack gradients into the rank rows of a fused reduce-scatter input.
+
+    Args:
+        hsdp_params: Parameters in bucket order.
+        unsharded_grads: Local source gradients in the same order.
+        reduce_scatter_input: Flat communication buffer sized by the bucket layout.
+        world_size: Number of shards in the reduce-scatter group.
+    """
     if len(hsdp_params) != len(unsharded_grads):
         raise AssertionError(
             "reduce_scatter_copy_in expects one hsdp_param per unsharded_grad, but got "
             f"{len(hsdp_params)} params and {len(unsharded_grads)} grads"
         )
     packed_rows = reduce_scatter_input.view(world_size, -1)
+    expected_width = sum(param.padded_sharded_param_size.numel() for param in hsdp_params)
+    if packed_rows.size(1) != expected_width:
+        raise AssertionError(
+            f"reduce_scatter_copy_in expected {expected_width} elements per rank, got {packed_rows.size(1)}"
+        )
+    # The first chunk of each parameter defines its padded shard size. A single
+    # ChunkCat can pack dense dim-0 inputs of one source dtype and widen into out.
+    enable_chunkcat_cast_fused = len(unsharded_grads) > 1 and all(
+        param.hsdp_placement.dim == 0 and grad.dtype == unsharded_grads[0].dtype and grad.is_contiguous()
+        for param, grad in zip(hsdp_params, unsharded_grads)
+    )
+    if enable_chunkcat_cast_fused:
+        with torch.no_grad():
+            torch._chunk_cat(unsharded_grads, dim=0, num_chunks=world_size, out=packed_rows)
+        return
     column_offset = 0
     with torch.no_grad():
         for hsdp_param, unsharded_grad in zip(hsdp_params, unsharded_grads):
@@ -426,11 +450,6 @@ def reduce_scatter_copy_in(
                 packed_grad = torch.cat(grad_chunks, dim=0).contiguous().view(world_size, -1)
                 packed_grad_slot.copy_(packed_grad)
             column_offset += padded_shard_numel
-    if column_offset != packed_rows.size(1):
-        raise AssertionError(
-            "reduce_scatter_copy_in packed an unexpected number of elements: "
-            f"{column_offset} != {packed_rows.size(1)}"
-        )
 
 
 class HSDPParamGroup:
@@ -878,24 +897,31 @@ class HSDPParamGroup:
                 # Step2.2-A: need allreduce when HSDP
                 all_reduce_bucket.all_reduce_output = reduce_scatter_bucket.move_reducescatter_output()
                 continue
-            # Step2.2-B: FSDP only, scatter fused result to each hsdp_param manage.
-            reduce_scatter_output = reduce_scatter_bucket.move_reducescatter_output()
-            # reduce_scatter_bucket.reducescatter_output ref decrease in move method.
-            for hsdp_param, param_numel, param_offset in zip(
-                reduce_scatter_bucket.hsdp_params,
-                reduce_scatter_bucket.layout.param_numels,
-                reduce_scatter_bucket.param_offsets,
-            ):
-                hsdp_param.reduce_scatter_comm_ctx.reduce_scatter_output = reduce_scatter_output.narrow(
-                    0,
-                    param_offset,
-                    param_numel,
-                )
+            # Step2.2-B: FSDP only. Hand the completed output to the per-parameter gradient writeback.
+            self._apply_final_reduce_scatter_bucket(reduce_scatter_bucket)
         self.reduce_scatter_buckets = []
         # Step3: luanch async allreduce buckets
         self._issue_all_reduce_buckets(self.all_reduce_buckets, async_op)
         if self.all_reduce_buckets:
             self.comm_ctx.all_reduce_param_group = self
+
+    @staticmethod
+    def _apply_final_reduce_scatter_bucket(bucket: ReduceScatterBucket) -> None:
+        """Apply final FSDP gradients and finish any copies to the host."""
+        # Take ownership of the output before releasing the bucket. Each gradient below is a view of it.
+        output = bucket.move_reducescatter_output()
+        need_synchronize = False
+        for param, offset, numel in zip(bucket.hsdp_params, bucket.param_offsets, bucket.layout.param_numels):
+            grad_view = output.narrow(0, offset, numel)
+            if param.source_shard_info is None:
+                need_synchronize = param.apply_reduced_grad(grad_view) or need_synchronize
+            else:
+                # Keep the view for the root to finish the source-layout reduction before writeback.
+                param.reduce_scatter_comm_ctx.reduce_scatter_output = grad_view
+        if need_synchronize:
+            # Finish first-bind nonblocking copies before a later backward can
+            # accumulate into the CPU gradient, including an FP32 main_grad.
+            torch.get_device_module(output.device).current_stream(output.device).synchronize()
 
     def wait_all_reduce_and_save_grad(self) -> None:
         """Wait HSDP all-reduces and expose their per-parameter output views."""

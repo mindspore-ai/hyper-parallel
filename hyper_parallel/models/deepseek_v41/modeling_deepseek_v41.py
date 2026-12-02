@@ -97,6 +97,18 @@ _FULL_MODEL_MODE = "full"
 _VALIDATION_CROP_MODE = "validation_crop"
 
 
+def _unpack_encoder_features(
+        routed_records: list[tuple[Any, torch.Tensor]],
+) -> tuple[list[tuple[int, int, int, int, torch.Tensor]], list[int]]:
+    """Translate encoder routing records to model image spans and row offsets."""
+    image_records = [
+        (item.batch_index, item.decoder_token_start, *item.metadata["llm_hw"], feature)
+        for item, feature in routed_records
+    ]
+    row_starts = [getattr(item, "feature_row_start", 0) for item, _ in routed_records]
+    return image_records, row_starts
+
+
 def _resolve_v41_model_mode(config: Any) -> str:
     """Resolve and validate the explicit full-versus-crop construction mode."""
     model_mode = getattr(config, "v41_model_mode", _FULL_MODEL_MODE)
@@ -843,10 +855,12 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
             token_types: torch.Tensor,
             image_records: list[tuple[int, int, int, int, torch.Tensor]],
             image_sequence_start: int,
+            feature_row_starts: list[int] | None = None,
     ) -> torch.Tensor:
-        """Apply the official type-based image insertion to local CP token spans."""
+        """Insert full or contiguous partial image records into local CP token spans."""
         merged = input_embeddings.clone()
         local_end = image_sequence_start + merged.shape[1]
+        image_anchors = []
         for image_index, (batch_index, token_start, llm_height, llm_width, image_features) in enumerate(image_records):
             if not 0 <= batch_index < merged.shape[0]:
                 raise ValueError(f"image_batch_indices[{image_index}] is outside the batch")
@@ -879,13 +893,21 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
                 image_offsets = torch.arange(feature_start, feature_stop, device=token_types.device)
                 image_offsets = image_offsets[local_types == IMAGE]
                 feature_indices = image_offsets - 1 - (image_offsets - 1) // (llm_width + 1)
-                local_span[local_types == IMAGE] = image_features[feature_indices].to(merged.dtype)
+                row_start = 0 if feature_row_starts is None else feature_row_starts[image_index]
+                if row_start == 0 and image_features.shape[0] == llm_height * llm_width:
+                    local_span[local_types == IMAGE] = image_features[feature_indices].to(merged.dtype)
+                else:
+                    selected = (feature_indices >= row_start) & (feature_indices < row_start + image_features.shape[0])
+                    positions = torch.nonzero(local_types == IMAGE, as_tuple=False).flatten()[selected]
+                    local_span[positions] = image_features[feature_indices[selected] - row_start].to(merged.dtype)
             # Keep every vision parameter in the graph even when this CP rank
             # owns none of an image's token types.
             image_grad_anchor = (
                 image_features.sum() + self.image_start.sum() + self.image_end.sum() + self.image_newline.sum()
             )
-            merged = merged + image_grad_anchor.to(merged.dtype) * 0.0
+            image_anchors.append(image_grad_anchor.to(merged.dtype) * 0.0)
+        if image_anchors:
+            merged = merged + torch.stack(image_anchors).sum()
         return merged
 
     def _collect_image_records(
@@ -940,6 +962,7 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
             encoder_parallel_inputs: Any | None = None,
     ) -> torch.Tensor:
         """Encode images and merge only records owned by this decoder rank."""
+        feature_row_starts = None
         if encoder_parallel_plan is None:
             image_records = self._collect_image_records(
                 token_types, image_inputs["pixel_values"], image_inputs["image_patch_offsets"],
@@ -951,10 +974,7 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
             routed_records, vision_grad_anchor = encoder_parallel_plan.encode_and_route(
                 image_inputs if encoder_parallel_inputs is None else encoder_parallel_inputs,
             )
-            image_records = [
-                (item.batch_index, item.decoder_token_start, *item.metadata["llm_hw"], feature)
-                for item, feature in routed_records
-            ]
+            image_records, feature_row_starts = _unpack_encoder_features(routed_records)
         if token_types is not None and token_types.shape != input_ids.shape:
             raise ValueError("token_types must have the same shape as input_ids")
         if inputs_embeds is None:
@@ -978,12 +998,34 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
         if image_records:
             inputs_embeds = self._merge_image_embeddings(
                 inputs_embeds, merge_token_types, image_records, merge_start,
+                feature_row_starts=feature_row_starts,
             )
         if encoder_parallel_plan is not None and encoder_parallel_plan.active:
             anchor = (vision_grad_anchor + self.image_start.sum() + self.image_end.sum()
                       + self.image_newline.sum())
             inputs_embeds = inputs_embeds + anchor.to(inputs_embeds.dtype) * 0.0
         return inputs_embeds
+
+    def _prepare_decoder_inputs(self, input_ids, inputs_embeds, position_ids, kwargs):
+        """Prepare rotary and packed-sequence metadata for the local decoder layers."""
+        if position_ids is None:
+            position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
+        position_embeddings = {
+            "main": self.rotary_emb(inputs_embeds, position_ids=position_ids, layer_type="main"),
+            "compress": self.rotary_emb(inputs_embeds, position_ids=position_ids, layer_type="compress"),
+        }
+        packed_sequence = kwargs.get("packed_seq_params")
+        if packed_sequence is not None:
+            if not isinstance(packed_sequence, SharedPackedSequence):
+                raise TypeError("packed_seq_params must be SharedCompressedPackedSequence")
+            packed_sequence = packed_sequence.prepare(input_ids.device, tuple(self.config.v41_compress_ratios))
+            kwargs["packed_seq_params"] = packed_sequence
+
+            sequence_ids, sequence_capacity = packed_sequence.router_metadata(input_ids.device)
+            kwargs["router_sequence_ids"] = sequence_ids
+            kwargs["router_num_sequences"] = sequence_capacity
+        segment_start_mask = self._build_segment_start_mask(packed_sequence, input_ids)
+        return position_ids, position_embeddings, segment_start_mask
 
     def _run_decoder_layers(
             self,
@@ -999,8 +1041,10 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
             engram_token_mask: torch.Tensor | None,
             image_mask: torch.Tensor | None,
             dspark_layer_ids: tuple[int, ...],
+            pending_mhc: tuple[torch.Tensor, ...] = (),
+            finish_mhc: bool = True,
             **kwargs: Any,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, ...]:
         """Run decoder boundaries and collect detached DSpark targets.
 
         Args:
@@ -1015,21 +1059,27 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
             engram_token_mask: Mask selecting tokens with Engram contributions.
             image_mask: Mask selecting visual tokens.
             dspark_layer_ids: Layers whose outputs supervise the drafter.
+            pending_mhc: Shifted FFN output and mixing tensors from the previous stage.
+            finish_mhc: Apply the last deferred FFN residual on the output stage.
             **kwargs: Additional decoder-layer keyword arguments.
 
         Returns:
             Completed residual streams and final input-mixing coefficients.
         """
-        shifted_mhc_layers = [_uses_shifted_mhc(layer) for layer in self.layers]
+        shifted_mhc_layers = [_uses_shifted_mhc(layer) for layer in self.layers.children()]
         if any(shifted_mhc_layers) and not all(shifted_mhc_layers):
             raise RuntimeError("shifted mHC must replace every retained V4.1 boundary")
         shifted_mhc = all(shifted_mhc_layers)
         previous_output = post_mix = residual_mix = None
-        if shifted_mhc:
+        if pending_mhc:
+            previous_output, post_mix, residual_mix = pending_mhc
+        elif shifted_mhc:
             previous_output = torch.zeros_like(hidden_states[:, :, 0])
             post_mix = torch.zeros_like(pre_mix)
             residual_mix = _identity_residual_mix(pre_mix)
-        for layer_index, layer in enumerate(self.layers):
+        for local_index, layer in enumerate(self.layers.children()):
+            partition = getattr(self, "pipeline_partition", None)
+            layer_index = local_index + (partition.start if partition is not None else 0)
             if shifted_mhc:
                 previous_output, hidden_states, pre_mix, post_mix, residual_mix = layer(
                     hidden_states,
@@ -1070,6 +1120,8 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
                         target_hidden = _hc_post(previous_output, hidden_states, post_mix, residual_mix)
                     self.dspark_target_hiddens.append(_hc_pre(target_hidden, pre_mix).detach())
         if shifted_mhc:
+            if not finish_mhc:
+                return hidden_states, pre_mix, previous_output, post_mix, residual_mix
             hidden_states = _hc_post(previous_output, hidden_states, post_mix, residual_mix)
         return hidden_states, pre_mix
 
@@ -1139,23 +1191,9 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
         )
         image_mask = None if token_types is None else token_types >= 0
         engram_token_mask = None if image_mask is None else ~image_mask
-        if position_ids is None:
-            position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
-        position_embeddings = {
-            "main": self.rotary_emb(inputs_embeds, position_ids=position_ids, layer_type="main"),
-            "compress": self.rotary_emb(inputs_embeds, position_ids=position_ids, layer_type="compress"),
-        }
-        packed_sequence = kwargs.get("packed_seq_params")
-        if packed_sequence is not None:
-            if not isinstance(packed_sequence, SharedPackedSequence):
-                raise TypeError("packed_seq_params must be SharedCompressedPackedSequence")
-            packed_sequence = packed_sequence.prepare(input_ids.device, tuple(self.config.v41_compress_ratios))
-            kwargs["packed_seq_params"] = packed_sequence
-
-            sequence_ids, sequence_capacity = packed_sequence.router_metadata(input_ids.device)
-            kwargs["router_sequence_ids"] = sequence_ids
-            kwargs["router_num_sequences"] = sequence_capacity
-        segment_start_mask = self._build_segment_start_mask(packed_sequence, input_ids)
+        position_ids, position_embeddings, segment_start_mask = self._prepare_decoder_inputs(
+            input_ids, inputs_embeds, position_ids, kwargs,
+        )
         hidden_states = inputs_embeds.unsqueeze(2).expand(-1, -1, self.config.hc_mult, -1).contiguous()
         pre_mix = hidden_states.new_zeros(*hidden_states.shape[:2], self.config.hc_mult, dtype=torch.float32)
         pre_mix[:, :, 0] = 1.0
@@ -1163,7 +1201,7 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
         dspark_layer_ids = tuple(getattr(self.config, "v41_dspark_target_layer_ids", ()) or ())
         self.dspark_target_hiddens = [] if dspark_layer_ids else None
         self.dspark_inputs_embeds = inputs_embeds.detach() if dspark_layer_ids else None
-        hidden_states, pre_mix = self._run_decoder_layers(
+        decoder_outputs = self._run_decoder_layers(
             hidden_states,
             pre_mix,
             input_ids=input_ids,
@@ -1177,6 +1215,7 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
             dspark_layer_ids=dspark_layer_ids,
             **kwargs,
         )
+        hidden_states, pre_mix = decoder_outputs[:2]
         hidden_states = self.norm(_hc_pre(hidden_states, pre_mix))
         return MoeModelOutputWithPast(last_hidden_state=hidden_states)
 
@@ -1208,7 +1247,7 @@ def _dspark_sparse_moe_forward(
     batch_size, sequence_length, hidden_size = hidden_states.shape
     _, weights, indices = self.gate(hidden_states, image_mask=image_mask)
     routed = self.experts(hidden_states.view(-1, hidden_size), indices, weights)
-    if torch.is_grad_enabled() and self.training:
+    if torch.is_grad_enabled() and self.training and hidden_states.device.type != "cpu":
         shared = torch.utils.checkpoint.checkpoint(
             self.shared_experts, hidden_states, use_reentrant=False)
     else:

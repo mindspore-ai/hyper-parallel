@@ -21,6 +21,7 @@ import torch
 from torch import nn
 
 from hyper_parallel.compile import GraphCompiler, PassConfig
+from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.distributed.expert_parallel.experts import bind_local_expert_forward
 from hyper_parallel.distributed.mesh import MeshContext
 
@@ -88,6 +89,7 @@ class TestRaggedExperts(unittest.TestCase):
             patch(
                 "hyper_parallel.compile.compiler.dist.is_initialized", return_value=True
             ),
+            patch("hyper_parallel.compile.compiler.dist.get_world_size", return_value=8),
             patch("hyper_parallel.compile.compiler._register_process_group"),
             patch(
                 "hyper_parallel.compile.compiler.trace_model_graph", return_value=joint
@@ -112,6 +114,7 @@ class TestRaggedExperts(unittest.TestCase):
         joint = MagicMock(input_guards=None)
         with (
             patch("hyper_parallel.compile.compiler.dist.is_initialized", return_value=True),
+            patch("hyper_parallel.compile.compiler.dist.get_world_size", return_value=4),
             patch("hyper_parallel.compile.compiler._register_process_group"),
             patch("hyper_parallel.compile.compiler.trace_model_graph", return_value=joint),
             patch("hyper_parallel.compile.compiler.PassPipeline.from_config") as pipeline,
@@ -132,6 +135,7 @@ class TestRaggedExperts(unittest.TestCase):
         joint = MagicMock(input_guards=None)
         with (
             patch("hyper_parallel.compile.compiler.dist.is_initialized", return_value=True),
+            patch("hyper_parallel.compile.compiler.dist.get_world_size", return_value=4),
             patch("hyper_parallel.compile.compiler._register_process_group") as register,
             patch("hyper_parallel.compile.compiler.trace_model_graph", return_value=joint),
             patch("hyper_parallel.compile.compiler.PassPipeline.from_config") as pipeline,
@@ -145,6 +149,24 @@ class TestRaggedExperts(unittest.TestCase):
         )
         self.assertEqual({spec.group_name for spec in plan.params.values()}, {"fsdp_expert"})
         self.assertEqual({spec.degree for spec in plan.params.values()}, {2})
+
+    def test_source_mesh_identifies_ep_parameters_before_compile(self):
+        """Public EP modules and table aliases must use EDP from the first checkpoint lookup."""
+        model = nn.Module()
+        model.experts = nn.Linear(4, 8, bias=False)
+        model.table = nn.Embedding(8, 4)
+        model.alias = model.table
+        model.dense = nn.Linear(4, 4, bias=False)
+        ep, tp = MagicMock(), MagicMock()
+        ep.mesh_dim_names, tp.mesh_dim_names = ("ep",), ("tp",)
+        source = {
+            "experts.weight": ((Shard(0),), ep),
+            "table.weight": ((Shard(0),), ep),
+            "dense.weight": ((Replicate(),), tp),
+        }
+        compiler = GraphCompiler(model, _loss, mesh_context=MeshContext(ep_size=2), source_shard_info=source)
+        compiler.ensure_expert_param_names()
+        self.assertEqual(compiler._expert_param_names, {"experts.weight", "table.weight", "alias.weight"})
 
     def test_compile_rejects_missing_expert_mesh_and_unbound_model(self):
         """Fail before tracing when the expert DP contract cannot be satisfied."""
@@ -162,6 +184,7 @@ class TestRaggedExperts(unittest.TestCase):
             with (
                 self.subTest(case=case),
                 patch("hyper_parallel.compile.compiler.dist.is_initialized", return_value=True),
+                patch("hyper_parallel.compile.compiler.dist.get_world_size", return_value=2),
                 patch("hyper_parallel.compile.compiler._register_process_group"),
                 self.assertRaisesRegex(ValueError, "Graph EP"),
             ):
@@ -203,6 +226,7 @@ class TestRaggedExperts(unittest.TestCase):
             patch(
                 "hyper_parallel.compile.compiler.dist.is_initialized", return_value=True
             ),
+            patch("hyper_parallel.compile.compiler.dist.get_world_size", return_value=8),
             patch(
                 "hyper_parallel.compile.compiler._register_process_group"
             ) as register,
@@ -259,6 +283,7 @@ class TestRaggedExperts(unittest.TestCase):
                         "hyper_parallel.compile.compiler.dist.is_initialized",
                         return_value=True,
                     ),
+                    patch("hyper_parallel.compile.compiler.dist.get_world_size", return_value=4 * shard_degree),
                     patch(
                         "hyper_parallel.compile.compiler._register_process_group"
                     ) as register,

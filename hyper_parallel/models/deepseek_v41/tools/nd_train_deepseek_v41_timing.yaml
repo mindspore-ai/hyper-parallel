@@ -1,25 +1,9 @@
-# The launcher the repeat script reads when it times layouts of this crop.
-#
-# It trains exactly what train_deepseek_v41_online.yaml trains, and differs from it
-# in the three things a timing round needs:
-#
-#   - No checkpointing. A round launches the same job many times, and a save of
-#     the full state costs more wall clock than the steps being measured.
-#   - Grouped GEMM off in the expert compute function, so every layout in a round
-#     runs the one expert path and a comparison between layouts is a comparison of
-#     the layouts.
-#   - No drafter plan overrides. They apply only when a drafter depth is asked for,
-#     which a timing round never does.
-#
-# The cost model prices this file, and the sapp-parallel-strategy skill ships it as a
-# template, so a round times the job the model priced. Keep the two in step: the
-# skill refuses to write a round's command where this launcher states anything the
-# model did not price, apart from the fields the script sets for each run and the
-# paths it takes from the node.
-#
-# The model, Engram assets, tokenizer and data paths below are placeholders. The
-# repeat script passes the node's own on every launch.
-# Relative output paths are resolved from the repository root, not this tools directory.
+# Launcher used by the repeat script to time layouts of the validation crop.
+# Keep its model and public module choices aligned with the SAPP template.
+# Ordinary EP GroupedExperts, local mHC and unfused CSA2 remain selected;
+# checkpointing and drafter overrides are omitted from timing rounds.
+# Model, Engram assets, tokenizer and data paths are supplied by the launcher.
+# Relative output paths are resolved from the repository root.
 model:
   _target_: hyper_parallel.models.deepseek_v41.adapter.validation.cropped_model.build_cropped_deepseek_v41
   config_path: /path/to/DeepSeek-V4.1-Flash
@@ -83,14 +67,11 @@ plan_overrides:
     kind: module
     implementation:
       _target_: hyper_parallel.components.modules.CompressedSparseAttention2
-- match: '*.mlp.forward'
-  when: ep
-  region_dispatch: false
+- match: model.layers.*.mlp.experts
   replace:
-    kind: method
+    kind: module
     implementation:
-      _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.deepseek_v41_ep_compute_fn
-      use_grouped_gemm: false
+      _target_: hyper_parallel.components.modules.GroupedExperts
 mixed_precision:
   enabled: false
 activation_checkpoint:

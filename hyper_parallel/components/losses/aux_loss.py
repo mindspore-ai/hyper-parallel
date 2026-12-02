@@ -42,7 +42,7 @@ def sequence_load_balancing_loss(
 
     Args:
         scores: Nonnegative, unbiased scores for all experts, shaped ``[T, E]``.
-        selected_experts: Actual dispatch expert IDs after selection/fix-router, shaped ``[T, K]``.
+        selected_experts: Expert IDs used for balancing assignment fractions, shaped ``[T, K]``.
         sequence_ids: Logical sample index of each token, shaped ``[T]``.
         num_sequences: Global number of samples shared by the token-partition ranks.
         token_mask: Optional boolean ``[T]`` mask; true tokens contribute.
@@ -149,14 +149,17 @@ _AUX_LOSS_STATE: ContextVar[_AuxLossScaleState | None] = ContextVar("aux_loss_st
 
 
 @contextmanager
-def aux_loss_scale_context() -> Iterator[None]:
+def aux_loss_scale_context(scale: torch.Tensor | float = 1.0) -> Iterator[None]:
     """Isolate auxiliary gradient scaling for one forward/backward microstep.
 
     Call :func:`bind_aux_loss_scale` on the local scalar task loss before
     weighting it. Keep this context active through backward so checkpoint
     recomputation observes the same scale. Nested contexts are independent.
+
+    Args:
+        scale: Initial gradient multiplier for stages that do not compute the task loss.
     """
-    state = _AuxLossScaleState()
+    state = _AuxLossScaleState(scale=scale)
     token = _AUX_LOSS_STATE.set(state)
     try:
         yield

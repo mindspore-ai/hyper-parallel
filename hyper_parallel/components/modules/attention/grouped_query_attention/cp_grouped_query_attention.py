@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""GQA Ulysses/KV-AllGather execution over shared, differentiable CP transport."""
+"""GQA Ulysses/KV-AllGather and Ring execution over the shared CP family."""
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import accumulate
@@ -26,11 +27,14 @@ import torch
 from hyper_parallel.components.functional.npu_fusion_attention import (
     PACKED_SEQUENCE_ARGUMENTS, resolve_packed_sequence_lengths,
 )
+from hyper_parallel.distributed.context_parallel.cp_context import CPContext
+from hyper_parallel.distributed.context_parallel.ring_attention import ring_attention
 from hyper_parallel.distributed.module_binding import ParallelModuleSpec
 from .grouped_query_attention import GQAInputs, GroupedQueryAttentionModule
-from .grouped_query_attention_family import validate_gqa_layout
+from .grouped_query_attention_family import _gqa_cp_options, validate_gqa_layout
 
 
+# Ordinary CP document and mask helpers.
 @lru_cache(maxsize=128)
 def _query_documents(lengths: tuple[int, ...], batch: int, global_length: int,
                      query_length: int, query_rank: int, causal: bool) -> tuple:
@@ -100,9 +104,12 @@ def _valid_query_rows(mask: torch.Tensor | None, batch: int, global_length: int,
     return mask[:, begin:begin + query_length].to(torch.bool)
 
 
+# Per-call state records for the concrete CP algorithms.
 @dataclass(frozen=True)
 class CPGQAPreparedInputs:
-    """Per-call projected inputs; pending transfers are consumed only by exchange.
+    """Ordinary CP prepared state; Ring CP never consumes this type.
+
+    Pending transfers are consumed only by ordinary CP's exchange stage.
 
     Q/K/V use BSND order. A non-None pending field owns an unfinished transfer;
     the corresponding tensor has not yet changed to its destination layout.
@@ -130,21 +137,137 @@ class CPGQAOutputState:
     projection_state: Any
 
 
-class CPGroupedQueryAttentionModule(GroupedQueryAttentionModule):
-    """GQA CP member sharing transport across fixed projection representations.
+@dataclass(frozen=True)
+class RingGQAPreparedInputs:
+    """Ring-only projected operands and global packed-document metadata."""
 
-    The default algorithm owns forward, projection math and FA. This member
-    schedules those projections around CP transfers and restores query ownership.
+    query: torch.Tensor
+    key: torch.Tensor
+    value: torch.Tensor
+    input_layout: str
+    document_lengths: tuple[int, ...] | None
+    causal: bool
+    cp_mesh: Any
+    load_balance: str
+    prune_documents: bool
+    output_state: CPGQAOutputState
+
+
+def _prepare_cp_attention_metadata(module: torch.nn.Module, hidden_states: torch.Tensor,
+                                   attention_mask: torch.Tensor | None, past_key_values: Any,
+                                   actual_seq_len: Any, kwargs: dict[str, Any]) -> tuple:
+    """Validate common CP metadata and remove packed-sequence aliases from options."""
+    if past_key_values is not None:
+        raise ValueError("GQA CP training does not support a KV cache")
+    batch, local_length = hidden_states.shape[:2]
+    global_length = local_length * module.cp_context.size
+    options = dict(kwargs, actual_seq_len=actual_seq_len)
+    q_lengths, k_lengths = resolve_packed_sequence_lengths(
+        options, query_tokens=batch * global_length, key_tokens=batch * global_length)
+    if q_lengths != k_lengths:
+        raise ValueError("GQA CP self-attention requires matching global query/KV document lengths")
+    if q_lengths is not None and attention_mask is not None:
+        raise ValueError("GQA CP packed lengths cannot be combined with an explicit mask")
+    options = {name: value for name, value in kwargs.items() if name not in PACKED_SEQUENCE_ARGUMENTS}
+    return q_lengths, options
+
+
+# Ring-only document planning helpers.
+def _lengths_from_cumulative(values: Any) -> tuple[int, ...]:
+    """Convert model-facing cumulative endpoints to Ring planner document lengths."""
+    previous = 0
+    lengths = []
+    for endpoint in values:
+        length = int(endpoint) - previous
+        if length < 1:
+            raise ValueError("Ring GQA packed document endpoints must be strictly increasing")
+        lengths.append(length)
+        previous = int(endpoint)
+    return tuple(lengths)
+
+
+def _ring_document_lengths(cumulative_lengths: Any, options: dict[str, Any]) -> tuple[int, ...] | None:
+    """Resolve packed lengths supplied as cumulative endpoints or explicit document sizes."""
+    lengths = None if cumulative_lengths is None else _lengths_from_cumulative(cumulative_lengths)
+    explicit_lengths = options.get("document_lengths")
+    if explicit_lengths is None:
+        return lengths
+    explicit_lengths = tuple(explicit_lengths)
+    if not explicit_lengths or any(not isinstance(length, int) or isinstance(length, bool) or length < 1
+                                   for length in explicit_lengths):
+        raise ValueError("Ring GQA document_lengths must contain positive integers")
+    if lengths is not None and lengths != explicit_lengths:
+        raise ValueError("document_lengths conflicts with packed sequence metadata")
+    return explicit_lengths
+
+
+def _validate_ring_options(module: torch.nn.Module, attention_mask: torch.Tensor | None,
+                           options: dict[str, Any]) -> bool:
+    """Validate Ring's supported GQA options and return the causal setting."""
+    if attention_mask is not None:
+        raise ValueError("Ring GQA does not support an explicit attention mask")
+    if module.training and module.attention_dropout != 0:
+        raise ValueError("Ring GQA requires attention dropout=0")
+    if module.sliding_window is not None:
+        raise ValueError("Ring GQA does not support sliding_window")
+    if (not isinstance(module.scaling, (int, float)) or isinstance(module.scaling, bool)
+            or not math.isclose(module.scaling, module.qk_head_dim ** -0.5, rel_tol=1e-12)):
+        raise ValueError("Ring GQA requires the default inverse-square-root attention scaling")
+    for name in ("sliding_window", "window_size", "softcap", "alibi_slopes", "attention_bias"):
+        if options.get(name) is not None:
+            raise ValueError(f"Ring GQA does not support {name}")
+    if options.get("use_cache", False):
+        raise ValueError("Ring GQA does not support a KV cache")
+    if options.get("output_attentions", False):
+        raise ValueError("Ring GQA does not return attention weights")
+    # These are model dispatch metadata; the attention already receives RoPE embeddings.
+    ignored = {"position_ids", "output_router_logits"}
+    supported = {"is_causal", "use_cache", "output_attentions", "document_lengths"}
+    unknown = sorted(name for name, value in options.items()
+                     if name not in supported and name not in ignored and value is not None)
+    if unknown:
+        raise ValueError(f"Ring GQA does not support attention options {unknown}")
+    causal = options.get("is_causal", module.is_causal)
+    if not isinstance(causal, bool):
+        raise ValueError("Ring GQA is_causal must be bool")
+    return causal
+
+
+def _ring_layout(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
+                 batch: int, local_length: int, ring_size: int,
+                 lengths: tuple[int, ...] | None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, str]:
+    """Validate packed metadata and return Ring operands in BSND or TND layout."""
+    if lengths is None:
+        return query, key, value, "BSND"
+    if batch != 1:
+        raise ValueError("Ring GQA packed attention requires batch size one")
+    if sum(lengths) != local_length * ring_size:
+        raise ValueError("Ring GQA document lengths must sum to the global token count")
+    query, key, value = (tensor.squeeze(0).contiguous() for tensor in (query, key, value))
+    return query, key, value, "TND"
+
+
+class _CPGroupedQueryAttentionBase(GroupedQueryAttentionModule):
+    """Shared CP runtime for ordinary and Ring GQA members.
+
+    This base owns CP configuration, mesh binding, position slicing and output
+    restoration. Concrete subclasses own their prepared state, communication
+    schedule and attention evaluation.
     """
 
     def __init__(self, *, module: torch.nn.Module | None = None, config: Any = None,
-                 module_fqn: str = "", context: Any = None,
-                 fuse_qkv: bool = True, overlap: bool = False, ulysses_degree: int | None = None) -> None:
-        """Keep CP scheduling options on the parallel member, outside local GQA math."""
+                 module_fqn: str = "", context: Any = None, fuse_qkv: bool = True) -> None:
+        """Read CP scheduling options from the attention config, outside local GQA math."""
         del module_fqn, context
         super().__init__(config=config, module=module, fuse_qkv=fuse_qkv)
-        self.overlap = overlap
-        self.ulysses_degree = ulysses_degree
+        options = _gqa_cp_options(self.config)
+        self.ulysses_cp_size = options["ulysses_cp_size"]
+        self.ulysses_cp_strategy = options["ulysses_cp_strategy"]
+        self.kv_cp_size = options["kv_cp_size"]
+        self.kv_cp_strategy = options["kv_cp_strategy"]
+        self.ring_cp_size = options["ring_cp_size"]
+        self.ring_cp_strategy = options["ring_cp_strategy"]
+        self.cp_comm_overlap = options["cp_comm_overlap"]
 
     def parallel_module_spec(self) -> ParallelModuleSpec:
         """Request borrowed CP resources in addition to the shared TP boundary."""
@@ -155,7 +278,7 @@ class CPGroupedQueryAttentionModule(GroupedQueryAttentionModule):
                                   validate=validate_gqa_layout)
 
     def bind_parallel(self, binding: Any) -> None:
-        """Bind U/A axes once and validate TP-local KV-head divisibility.
+        """Bind the configured CP axes once and validate TP-local head divisibility.
 
         Args:
             binding: Final module layout and the existing job's TP/CP resources.
@@ -163,38 +286,86 @@ class CPGroupedQueryAttentionModule(GroupedQueryAttentionModule):
         if binding.cp_context is None:
             raise ValueError("GQA CP requires a bound CPContext")
         self.cp_context = binding.cp_context
-        degree = self.cp_context.size
-        self.ulysses_degree = degree if self.ulysses_degree is None else self.ulysses_degree
-        if self.ulysses_degree < 1 or degree % self.ulysses_degree:
-            raise ValueError("GQA Ulysses degree must divide CP degree")
-        if self.num_heads % self.ulysses_degree or self.num_key_value_heads % self.ulysses_degree:
-            raise ValueError("GQA Ulysses degree must divide TP-local Q and KV heads; use KV AG or a smaller U")
-        self.ulysses_context, self.query_context = self.cp_context.split(self.ulysses_degree)
-        self.all_gather_degree = degree // self.ulysses_degree
+        configured_cp_size = self.ulysses_cp_size * self.kv_cp_size * self.ring_cp_size
+        if configured_cp_size != self.cp_context.size:
+            raise ValueError(
+                "GQA CP factors must multiply to accelerator.cp_size: "
+                f"{self.ulysses_cp_size} × {self.kv_cp_size} × {self.ring_cp_size} "
+                f"!= {self.cp_context.size}"
+            )
+        # The row-major rank order is [ring, kv, ulysses]. Ring and KV are
+        # mutually exclusive domains; when present, Ulysses ranks own adjacent
+        # source chunks within their Ring or KV group.
+        factors = (self.ring_cp_size, self.kv_cp_size, self.ulysses_cp_size)
+        names = ("ring", "kv", "ulysses")
+        mesh = self.cp_context.mesh
+        if mesh.size() > 1:
+            mesh = mesh._unflatten("cp", factors, names)  # pylint: disable=protected-access
+        self.ring_context, self.kv_context, self.ulysses_context = (
+            CPContext(mesh[name]) for name in names
+        )
+        if self.num_heads % self.ulysses_cp_size or self.num_key_value_heads % self.ulysses_cp_size:
+            raise ValueError("GQA ulysses_cp_size must divide TP-local Q and KV heads")
+
+    def prepare_positions(self, query_shape: tuple[int, int], positions: Any) -> Any:
+        """Map global position tables into this rank's original local token interval."""
+        if not hasattr(self, "cp_context"):
+            raise RuntimeError("Bind GQA CP execution before forward")
+        if positions is None:
+            return None
+        local_length = query_shape[1]
+        global_length = local_length * self.cp_context.size
+        parts = []
+        for part in positions:
+            if part.shape[-2] == global_length:
+                part = part.narrow(-2, self.cp_context.rank * local_length, local_length)
+            elif part.shape[-2] != local_length:
+                raise ValueError("GQA CP positions must cover the local or global token sequence")
+            parts.append(part)
+        return tuple(parts)
+
+    def restore_attention(self, output: torch.Tensor,
+                          output_state: CPGQAOutputState) -> tuple[torch.Tensor, Any]:
+        """Restore token and head ownership before the output projection."""
+        output = output.reshape(*output_state.query_shape, output.shape[-2], output.shape[-1])
+        if output_state.valid_queries is not None:
+            output = output.masked_fill(~output_state.valid_queries[:, :, None, None], 0)
+        if self.ulysses_cp_size > 1:
+            output = self.ulysses_context.head_to_sequence(output)
+        return output, output_state.projection_state
+
+
+class CPGroupedQueryAttentionModule(_CPGroupedQueryAttentionBase):
+    """GQA CP member for Ulysses and KV AllGather execution."""
+
+    def bind_parallel(self, binding: Any) -> None:
+        """Bind ordinary CP and identify the KV rank that owns local queries."""
+        super().bind_parallel(binding)
+        self.query_context = self.kv_context
 
     def _transfer_input(self, tensor: torch.Tensor, *, is_query: bool) -> tuple[torch.Tensor, Any]:
-        """Keep Q local for KV AG; otherwise exchange this ready operand along U."""
-        if self.ulysses_degree > 1:
-            if self.overlap:
+        """Keep Q local for KV AllGather; exchange operands for Ulysses."""
+        if self.ulysses_cp_size > 1:
+            if self.cp_comm_overlap:
                 return tensor, self.ulysses_context.launch_sequence_to_head(tensor)
             return self.ulysses_context.sequence_to_head(tensor), None
-        if self.overlap and self.all_gather_degree > 1 and not is_query:
+        if self.cp_comm_overlap and self.kv_cp_size > 1 and not is_query:
             return tensor, self.query_context.launch_gather_sequence(tensor).collective
         return tensor, None
 
     def _finish_input_transfers(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
                                 query_pending: Any, key_pending: Any, value_pending: Any) -> tuple:
-        """Preserve hybrid K/V early submission before waiting for Q."""
-        if self.overlap:
-            if self.ulysses_degree > 1:
-                if self.all_gather_degree > 1:
+        """Complete ordinary CP's Ulysses and KV AllGather transfers."""
+        if self.cp_comm_overlap:
+            if self.ulysses_cp_size > 1:
+                if self.kv_cp_size > 1:
                     key_gather = self.query_context.launch_gather_sequence(key_pending.wait())
                     value_gather = self.query_context.launch_gather_sequence(value_pending.wait())
                     return query_pending.wait(), key_gather.wait()[0], value_gather.wait()[0]
                 return query_pending.wait(), key_pending.wait(), value_pending.wait()
-            if self.all_gather_degree > 1:
+            if self.kv_cp_size > 1:
                 return query, key_pending.wait(), value_pending.wait()
-        elif self.all_gather_degree > 1:
+        elif self.kv_cp_size > 1:
             key = self.query_context.gather_sequence(key)[0]
             value = self.query_context.gather_sequence(value)[0]
         return query, key, value
@@ -205,16 +376,16 @@ class CPGroupedQueryAttentionModule(GroupedQueryAttentionModule):
         """Convert global packed metadata into the actual FA query/KV document fragments."""
         batch, query_length = query.shape[:2]
         global_length = key.shape[1]
-        query_rank = self.query_context.rank if self.all_gather_degree > 1 else 0
+        query_rank = self.query_context.rank if self.kv_cp_size > 1 else 0
         causal = options.pop("is_causal", self.is_causal)
         window = options.pop("sliding_window", self.sliding_window)
         packed_options = {}
         valid_queries = _valid_query_rows(attention_mask, batch, global_length, query_length, query_rank)
-        if lengths is not None and self.all_gather_degree == 1:
+        if lengths is not None and self.kv_cp_size == 1:
             # Pure Ulysses already owns the complete sequence. Do not repack KV
             # by document: FA can consume the original batch-major TND directly.
             packed_options = {"actual_seq_len": lengths}
-        elif lengths is not None or (self.all_gather_degree > 1 and attention_mask is None):
+        elif lengths is not None or (self.kv_cp_size > 1 and attention_mask is None):
             if attention_mask is not None:
                 raise ValueError("GQA CP packed attention requires document lengths without an explicit mask")
             documents = tuple(lengths or range(global_length, (batch + 1) * global_length, global_length))
@@ -239,28 +410,6 @@ class CPGroupedQueryAttentionModule(GroupedQueryAttentionModule):
             query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2),
             attention_mask, options, output_state)
 
-    def prepare_positions(self, query_shape: tuple[int, int], positions: Any) -> Any:
-        """Map global position tables into this rank's original local token interval.
-
-        Args:
-            query_shape: Batch and local sequence dimensions before exchange.
-            positions: Local or global cosine/sine tables, or None.
-        """
-        if not hasattr(self, "cp_context"):
-            raise RuntimeError("Bind GQA CP execution before forward")
-        if positions is None:
-            return None
-        local_length = query_shape[1]
-        global_length = local_length * self.cp_context.size
-        parts = []
-        for part in positions:
-            if part.shape[-2] == global_length:
-                part = part.narrow(-2, self.cp_context.rank * local_length, local_length)
-            elif part.shape[-2] != local_length:
-                raise ValueError("GQA CP positions must cover the local or global token sequence")
-            parts.append(part)
-        return tuple(parts)
-
     def prepare_attention_inputs(self, hidden_states: torch.Tensor, positions: Any,
                                  attention_mask: torch.Tensor | None = None, past_key_values: Any = None,
                                  actual_seq_len: Any = None, **kwargs: Any) -> CPGQAPreparedInputs:
@@ -282,20 +431,9 @@ class CPGroupedQueryAttentionModule(GroupedQueryAttentionModule):
             Invocation-local BSND projections, transfer handles and global metadata.
             Overlap handles are not waited here; exchange_attention consumes them.
         """
-        # Cache updates change KV ownership between calls. The training exchange
-        # assumes a fixed global sequence, so reject caches before any collective.
-        if past_key_values is not None:
-            raise ValueError("GQA CP training does not support a KV cache")
-        batch, local_length = hidden_states.shape[:2]
-        global_length = local_length * self.cp_context.size
-        options = dict(kwargs, actual_seq_len=actual_seq_len)
-        q_lengths, k_lengths = resolve_packed_sequence_lengths(
-            options, query_tokens=batch * global_length, key_tokens=batch * global_length)
-        if q_lengths != k_lengths:
-            raise ValueError("GQA CP self-attention requires matching global query/KV document lengths")
-        if q_lengths is not None and attention_mask is not None:
-            raise ValueError("GQA CP packed lengths cannot be combined with an explicit mask")
-        options = {name: value for name, value in kwargs.items() if name not in PACKED_SEQUENCE_ARGUMENTS}
+        q_lengths, options = _prepare_cp_attention_metadata(
+            self, hidden_states, attention_mask, past_key_values, actual_seq_len, kwargs,
+        )
         if self.fuse_qkv:
             query, key, value, output_state = self.split_projection(hidden_states)
             query = self.normalize_position(query, self.q_norm, positions)
@@ -332,23 +470,81 @@ class CPGroupedQueryAttentionModule(GroupedQueryAttentionModule):
             query, key, value, prepared.attention_mask, prepared.lengths,
             prepared.options, prepared.output_state)
 
-    def restore_attention(self, output: torch.Tensor,
-                          output_state: CPGQAOutputState) -> tuple[torch.Tensor, Any]:
-        """Undo document packing and head partitioning before the output projection.
 
-        Args:
-            output: FA result in the computation's query/head order.
-            output_state: This call's original query shape and padding metadata, without QKV.
+class RingCPGroupedQueryAttentionModule(_CPGroupedQueryAttentionBase):
+    """GQA CP member that replaces KV AllGather execution with Ring Attention."""
 
-        Returns:
-            Token-local output and only the algorithm's optional gate, without CP metadata.
-        """
-        output = output.reshape(*output_state.query_shape, output.shape[-2], output.shape[-1])
-        if output_state.valid_queries is not None:
-            # Batched training may pad shorter samples, e.g. lengths [5, 8] in B2/S8.
-            # Prefix KV selection makes Q/K lengths unequal, so zero the original
-            # padded query rows explicitly; this is not communication/head padding.
-            output = output.masked_fill(~output_state.valid_queries[:, :, None, None], 0)
-        if self.ulysses_degree > 1:
-            output = self.ulysses_context.head_to_sequence(output)
-        return output, output_state.projection_state
+    def __init__(self, *, module: torch.nn.Module | None = None, config: Any = None,
+                 module_fqn: str = "", context: Any = None, fuse_qkv: bool = True) -> None:
+        """Read Ring-only execution controls after initializing shared CP state."""
+        super().__init__(module=module, config=config, module_fqn=module_fqn,
+                         context=context, fuse_qkv=fuse_qkv)
+        options = _gqa_cp_options(self.config)
+        self.ring_cp_load_balance = options["ring_cp_load_balance"]
+        self.prune_documents = options["prune_documents"]
+
+    def prepare_attention_inputs(self, hidden_states: torch.Tensor, positions: Any,
+                                 attention_mask: torch.Tensor | None = None,
+                                 past_key_values: Any = None, actual_seq_len: Any = None,
+                                 **kwargs: Any) -> RingGQAPreparedInputs:
+        """Project local Q/K/V and prepare the Ring-specific packed layout."""
+        q_lengths, options = _prepare_cp_attention_metadata(
+            self, hidden_states, attention_mask, past_key_values, actual_seq_len, kwargs,
+        )
+        return self._prepare_ring_inputs(
+            hidden_states, positions, attention_mask, q_lengths, options,
+        )
+
+    def _prepare_ring_inputs(self, hidden_states: torch.Tensor, positions: Any,
+                             attention_mask: torch.Tensor | None, cumulative_lengths: Any,
+                             options: dict[str, Any]) -> RingGQAPreparedInputs:
+        """Project rank-local inputs while leaving sequence communication to Ring."""
+        causal = _validate_ring_options(self, attention_mask, options)
+        lengths = _ring_document_lengths(cumulative_lengths, options)
+        query, key, value, projection_state = self.project_qkv(hidden_states, positions)
+        if self.ulysses_cp_size > 1:
+            if self.cp_comm_overlap:
+                pending = tuple(self.ulysses_context.launch_sequence_to_head(tensor)
+                                for tensor in (query, key, value))
+                query, key, value = (transfer.wait() for transfer in pending)
+            else:
+                query, key, value = (self.ulysses_context.sequence_to_head(tensor)
+                                     for tensor in (query, key, value))
+        batch, local_length = query.shape[:2]
+        ring_context = self.ring_context
+        query, key, value, input_layout = _ring_layout(
+            query, key, value, batch, local_length, ring_context.size, lengths,
+        )
+        output_state = CPGQAOutputState((batch, local_length), None, projection_state)
+        return RingGQAPreparedInputs(
+            query, key, value, input_layout, lengths, causal, ring_context.mesh,
+            self.ring_cp_load_balance, self.prune_documents, output_state,
+        )
+
+    def exchange_attention(self, prepared: RingGQAPreparedInputs) -> RingGQAPreparedInputs:
+        """Return Ring operands without applying ordinary CP transfers."""
+        return prepared
+
+    def run_attention(self, inputs: RingGQAPreparedInputs) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Run Ring Attention for the Ring-specific prepared operands."""
+        output = ring_attention(
+            inputs.query, inputs.key, inputs.value, inputs.cp_mesh,
+            causal=inputs.causal, input_layout=inputs.input_layout, overlap=self.cp_comm_overlap,
+            load_balance=inputs.load_balance, prune_documents=inputs.prune_documents,
+            document_lengths=inputs.document_lengths,
+        )
+        if inputs.input_layout == "TND":
+            output = output.unsqueeze(0)
+        return output, None
+
+
+def build_cp_grouped_query_attention(*, module: torch.nn.Module | None = None,
+                                     config: Any = None, module_fqn: str = "",
+                                     context: Any = None, fuse_qkv: bool = True) -> torch.nn.Module:
+    """Construct the ordinary or Ring GQA CP member from configured CP factors."""
+    attention_config = config if config is not None else getattr(module, "config", None)
+    options = _gqa_cp_options(attention_config)
+    member = (RingCPGroupedQueryAttentionModule
+              if options["ring_cp_size"] > 1 else CPGroupedQueryAttentionModule)
+    return member(config=config, module=module, module_fqn=module_fqn,
+                  context=context, fuse_qkv=fuse_qkv)

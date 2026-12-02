@@ -483,6 +483,14 @@ class TestInferLayoutNegative(unittest.TestCase):
 class TestNormalizeNpuRotaryMulArgs(unittest.TestCase):
     """Unit tests for _normalize_npu_rotary_mul_args."""
 
+    def test_native_tensor_keywords(self) -> None:
+        """The public input/r1/r2 names must bind in an all-keyword call."""
+        x, cos, sin = object(), object(), object()
+        args, kwargs = _normalize_npu_rotary_mul_args(
+            input=x, r1=cos, r2=sin, rotary_mode="interleave")
+        self.assertEqual(args, (x, cos, sin, 1))
+        self.assertEqual(kwargs, {})
+
     def test_no_rotary_mode_defaults_to_mode_0(self):
         """
         Feature: _normalize_npu_rotary_mul_args fills default mode=0.

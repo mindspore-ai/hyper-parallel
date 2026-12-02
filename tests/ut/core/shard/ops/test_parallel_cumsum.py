@@ -18,6 +18,9 @@ import unittest
 from unittest.mock import MagicMock, patch
 import numpy as np
 
+import torch
+
+from tests.common.shard_signature import check_torch_signature
 from hyper_parallel.core.dtensor.dtensor import _build_layout, _LAYOUT_CACHE
 from hyper_parallel.core.dtensor.placement_types import Shard, Replicate
 from hyper_parallel.core.shard.ops.parallel_cumsum import CumsumDistributedOp
@@ -298,6 +301,19 @@ class TestParallelCumsum(unittest.TestCase):
             f"dim should be -1, got {local_args[1]}"
         )
         assert cache_values == [x_layout, -1], f"Unexpected cache_values: {cache_values}"
+
+    def test_torch_keyword_signatures(self) -> None:
+        """Functional and method keywords retain Torch values, shapes and dtypes."""
+        inputs = (
+            torch.arange(6, dtype=torch.float32).reshape(2, 3),
+        )
+        calls = (
+            lambda x: torch.cumsum(input=x, dim=1, dtype=torch.float64),
+            lambda x: x.cumsum(dim=1, dtype=torch.float64),
+        )
+        for index, call in enumerate(calls):
+            with self.subTest(call=index):
+                check_torch_signature(call, *inputs)
 
 
 if __name__ == "__main__":

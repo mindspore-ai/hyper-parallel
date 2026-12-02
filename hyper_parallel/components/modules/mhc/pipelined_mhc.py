@@ -250,13 +250,33 @@ class NativeShiftedPipelinedMhcModule(ShiftedPipelinedMhcModule):
     def advance(self, previous_output: torch.Tensor, residual: torch.Tensor,
                 previous_pre_mix: torch.Tensor, previous_post_mix: torch.Tensor,
                 previous_residual_mix: torch.Tensor, norm_weight: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        """Execute the explicitly selected NPU kernel without changing state keys or silently falling back."""
+        """Execute the selected NPU kernel on local token rows.
+
+        Args:
+            previous_output: Output of the previous sublayer.
+            residual: Residual streams awaiting the previous post-mix.
+            previous_pre_mix: Coefficients for collapsing updated streams.
+            previous_post_mix: Coefficients for the previous sublayer output.
+            previous_residual_mix: Coefficients for mixing residual streams.
+            norm_weight: Weight of the following sublayer normalization.
+
+        Returns:
+            Updated residual, next mixing coefficients and normalized block input.
+        """
         if residual.device.type != "npu":
             raise ValueError("Native shifted pipelined mHC requires NPU tensors")
         # The multicore dependency is optional until its execution member is called.
         from hyper_multicore.modules.mega_mhc.function import hyper_mega_mhc  # pylint: disable=import-outside-toplevel
 
-        return hyper_mega_mhc(previous_output, residual, previous_pre_mix, previous_post_mix,
-                              previous_residual_mix, self.fn.float(), self.scale.float(), self.base.float(),
-                              norm_weight, hc_eps=self.hc_eps, norm_eps=self.norm_eps,
-                              num_iters=self.hc_sinkhorn_iters, token_tile=self.token_tile)
+        inputs = (previous_output, residual, previous_pre_mix, previous_post_mix, previous_residual_mix)
+        reference = next((value for value in inputs if isinstance(value, DTensor)), None)
+        # advance bypasses Module.__call__; keep the native autograd function on
+        # local CP rows while retaining differentiable parameter views.
+        local = tuple(value.to_local() if isinstance(value, DTensor) else value
+                      for value in (*inputs, self.fn, self.scale, self.base, norm_weight))
+        output = hyper_mega_mhc(*local[:5], *(value.float() for value in local[5:8]), local[8],
+                               hc_eps=self.hc_eps, norm_eps=self.norm_eps,
+                               num_iters=self.hc_sinkhorn_iters, token_tile=self.token_tile)
+        if reference is None:
+            return output
+        return tuple(DTensor.from_local(value, reference.device_mesh, reference.placements) for value in output)

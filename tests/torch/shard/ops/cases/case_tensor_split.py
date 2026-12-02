@@ -184,3 +184,22 @@ register(OpShardCase(
     mesh_dim_names=("dp", "tp"),
     tags=("cpu_level0", "npu_level0"),
 ))
+
+
+def _tensor_split_keyword_signature(x):
+    """Exercise native keyword names on standalone and distributed tensors."""
+    return torch.tensor_split(input=x, sections=2, dim=1)
+
+
+register(OpShardCase(
+    name="tensor_split_ops_keyword_signature",
+    fn=_tensor_split_keyword_signature,
+    inputs=[
+        InputSpec(shape=(4, 4), init="randn", seed=42),
+    ],
+    placements=[(Shard(0),)],
+    compare=CompareSpec.allclose(rtol=1e-4, atol=1e-4),
+    mesh_shape=(2,),
+    mesh_dim_names=("dp",),
+    tags=("cpu_level0", "npu_level0"),
+))

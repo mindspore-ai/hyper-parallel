@@ -43,6 +43,7 @@ from hyper_parallel.core.fully_shard.utils import (
     MixedPrecisionPolicy,
     OffloadPolicy,
     SourceShardMetaInfo,
+    resolve_param_dtypes,
 )
 
 
@@ -51,6 +52,24 @@ def _copy_without_bumping_version(dst: torch.Tensor, src: torch.Tensor) -> None:
     # pylint: disable=W0212
     with torch.autograd._unsafe_preserve_version_counter(dst):
         dst.copy_(src)
+
+
+def _same_storage_location(left: torch.Tensor, right: torch.Tensor) -> bool:
+    """Return whether two tensors start at the same storage location.
+
+    Args:
+        left: First tensor to compare.
+        right: Second tensor to compare.
+
+    Returns:
+        Whether both tensors address the same storage bytes.
+    """
+    if hasattr(left, "fake_mode") or hasattr(right, "fake_mode"):
+        # Dry-run path: FakeTensors share no address, so compare storage objects.
+        return left.untyped_storage() is right.untyped_storage()
+    # Real path: the address includes the storage offset, so views at different
+    # offsets within one storage are told apart.
+    return left.data_ptr() == right.data_ptr()
 
 
 @dataclass
@@ -168,6 +187,7 @@ class HSDPParamV2:
         self.orig_dtype = None
         self.param_dtype = None
         self.reduce_dtype = None
+        self.apply_grad_on_fp32_main_grad = mp_policy.apply_grad_on_fp32_main_grad
         self.offload_to_cpu: bool = isinstance(offload_policy, CPUOffloadPolicy)
         self.pin_memory = (
             self.offload_to_cpu and cast(CPUOffloadPolicy, offload_policy).pin_memory
@@ -665,16 +685,8 @@ class HSDPParamV2:
 
     def init_dtype_attrs(self, mp_policy: MixedPrecisionPolicy) -> None:
         """Initialize dtype attributes, applying source-parameter overrides before policy defaults."""
-        custom_dtypes = (mp_policy.custom_params or {}).get(self._src_parameter_id, {})
-        param_dtype = custom_dtypes.get("param_dtype", mp_policy.param_dtype)
-        reduce_dtype = custom_dtypes.get("reduce_dtype", mp_policy.reduce_dtype)
         self.orig_dtype = self.sharded_param.dtype
-        if reduce_dtype == param_dtype:
-            reduce_dtype = None
-        if param_dtype == self.orig_dtype:
-            param_dtype = None
-        self.param_dtype = param_dtype
-        self.reduce_dtype = reduce_dtype
+        self.param_dtype, self.reduce_dtype = resolve_param_dtypes(mp_policy, self._src_parameter_id, self.orig_dtype)
         self.apply_grad_on_fp32_main_grad = mp_policy.apply_grad_on_fp32_main_grad
 
     def init_unsharded_param_buffers(
@@ -921,11 +933,10 @@ class HSDPParamV2:
         """Return whether communication storage already aliases the local tensor."""
         if not isinstance(self._sharded_param_data, torch.Tensor):
             return False
-        sharded_data_ptr = self._sharded_param_data.untyped_storage().data_ptr()
+        # Storage identity keeps empty shards and FakeTensors distinct.
         return (
-            # Empty shards may have a zero data pointer and must still be rebuilt.
-            sharded_data_ptr > 0
-            and sharded_data_ptr == local_tensor.untyped_storage().data_ptr()
+            self._sharded_param_data.untyped_storage()
+            is local_tensor.untyped_storage()
         )
 
     def _validate_reset_local_tensor(
@@ -1035,7 +1046,7 @@ class HSDPParamV2:
         local_tensor_data = self.sharded_param._local_tensor.data
         if (
             sharded_param_data.device != local_tensor_data.device
-            or sharded_param_data.data_ptr() != local_tensor_data.data_ptr()
+            or not _same_storage_location(sharded_param_data, local_tensor_data)
         ):
             local_tensor_data.requires_grad_(self.sharded_param.requires_grad)
             # TensorImpl keeps storage_ptr, storage_offset, sizes, strides, dtype and metadatas

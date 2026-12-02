@@ -175,7 +175,9 @@ class TestTrainerConfigContracts(unittest.TestCase):
                 ("loss_parallel", "False"),
                 (
                     "encoder_parallel",
-                    "<factory> EncoderParallelConfig(enabled=False, encoder_cp_size=1)",
+                    "<factory> EncoderParallelConfig(enabled=False, encoder_cp_size=1, "
+                    "packed_attention=False, projector_mode='leader', overlap=False, "
+                    "balance_cost='attention')",
                 ),
             ],
         )
@@ -203,6 +205,7 @@ class TestTrainerConfigContracts(unittest.TestCase):
                 ("max_in_flight_gb", "0.25"),
                 ("offload_budget_gb", "64.0"),
                 ("offload_prefetch_n_layers", "1"),
+                ("dvm", "False"),
             ],
         )
 

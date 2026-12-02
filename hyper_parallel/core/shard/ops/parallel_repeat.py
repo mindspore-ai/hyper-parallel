@@ -22,7 +22,11 @@ from hyper_parallel.core.dtensor.layout import Layout
 from .parallel_ops import DistributedOp
 
 
-def _normalize_repeat_args(x, *sizes):
+def _normalize_repeat_args(x, *sizes, repeats=None):
+    if repeats is not None:
+        if sizes:
+            raise TypeError("repeat got repeats from both args and kwargs.")
+        sizes = (repeats,)
     return (x,) + sizes, {}
 
 

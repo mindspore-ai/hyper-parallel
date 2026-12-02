@@ -75,7 +75,12 @@ class GradientPreparation:
 
 @dataclass(frozen=True)
 class CheckpointRuntime:
-    """Checkpoint location, topology and requested save or restore scope."""
+    """Checkpoint location, topology and requested save or restore scope.
+
+    ``step_dir`` is the concrete checkpoint directory for all dense and external
+    state. Restore callers must resolve root directories and latest pointers
+    before constructing this runtime.
+    """
 
     step_dir: str
     mesh_context: Any

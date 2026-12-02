@@ -497,6 +497,30 @@ class RepeatingDataLoader:
         """Preserve the source pass and buffered iterator across training epochs."""
         del epoch
 
+    def wait_for_prefetch(self) -> None:
+        """Drain source prefetch work when the wrapped loader supports it."""
+        wait = getattr(self.source_dataloader, "wait_for_prefetch", None)
+        if callable(wait):
+            wait()
+
+    def prefetch(self) -> None:
+        """Start source prefetch when the wrapped loader supports it."""
+        prefetch = getattr(self.source_dataloader, "prefetch", None)
+        if callable(prefetch):
+            prefetch()
+
+    def prefetch_plan(self) -> None:
+        """Run the source pipeline prefetch plan when available."""
+        prefetch_plan = getattr(self.source_dataloader, "prefetch_plan", None)
+        if callable(prefetch_plan):
+            prefetch_plan()
+
+    def close(self) -> None:
+        """Close the wrapped loader when it owns closeable resources."""
+        close = getattr(self.source_dataloader, "close", None)
+        if callable(close):
+            close()
+
     def state_dict(self) -> dict[str, Any]:
         """Save repeat progress and source loader state."""
         checkpoint_state = {

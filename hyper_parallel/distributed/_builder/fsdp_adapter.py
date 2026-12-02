@@ -217,6 +217,22 @@ class FSDP2Manager:
             claimed.update(parameters)
         return bindings
 
+    def mixed_precision_bindings(
+        self, model: ModuleClass, source_shard_info: SourceShardInfoByFQN | None,
+    ) -> tuple[fully_shard_utils.MixedPrecisionPolicy, tuple[ModuleClass, ...]]:
+        """Return the eager dtype policy and its module boundaries without installing hooks."""
+        metadata = _build_source_shard_info_by_param(self, model, source_shard_info)
+        units = self._find_wrap_modules(model, metadata)
+        modules = tuple(dict.fromkeys([model, *(unit.module for unit in units)]))
+        return self._resolve_model_precision_policy(model), modules
+
+    def _resolve_model_precision_policy(self, model: ModuleClass) -> fully_shard_utils.MixedPrecisionPolicy:
+        """Bind overrides before parameter identities can change."""
+        custom = None
+        if self.config.mix_precision.custom_params:
+            custom = self._resolve_custom_params(dict(model.named_parameters(remove_duplicate=False)))
+        return self._build_mixed_precision_policy(custom)
+
     def _resolve_custom_params(
         self, parameters_by_fqn: Mapping[str, ParameterClass]
     ) -> dict[ParameterClass, dict[str, Any]]:
@@ -248,17 +264,21 @@ class FSDP2Manager:
             "float16": torch.float16,
             "float32": torch.float32,
         }
-        custom_params = {
-            parameter: {name: dtype_by_name[dtype] for name, dtype in custom_dtypes.items()}
-            for parameter, custom_dtypes in (custom_params or {}).items()
-        }
+        custom_dtype_overrides = {}
+        for parameter, custom_dtypes in (custom_params or {}).items():
+            resolved_dtypes = {}
+            for policy_field, dtype_name in custom_dtypes.items():
+                if dtype_name not in dtype_by_name:
+                    raise ValueError(f"Unsupported mix_precision.custom_params dtype: {dtype_name!r}")
+                resolved_dtypes[policy_field] = dtype_by_name[dtype_name]
+            custom_dtype_overrides[parameter] = resolved_dtypes
         self._mp_policy = fully_shard_utils.MixedPrecisionPolicy(
             param_dtype=dtype_by_name[mix_precision.param_dtype],
             reduce_dtype=dtype_by_name[mix_precision.reduce_dtype],
             output_dtype=dtype_by_name[mix_precision.output_dtype],
             cast_forward_inputs=mix_precision.cast_forward_inputs,
             apply_grad_on_fp32_main_grad=self.fp32_main_params,
-            custom_params=custom_params if custom_params else None,
+            custom_params=custom_dtype_overrides or None,
         )
         return self._mp_policy
 
@@ -562,14 +582,11 @@ class FSDP2Manager:
 
         owner_by_parameter = {}
         for parameter, parameter_fqns in aliases_by_parameter.items():
-            common_wrap_modules = [
-                wrap_module
-                for wrap_module in wrap_modules
-                if all(
-                    parameter_fqn.startswith(f"{wrap_module.fqn}.")
-                    for parameter_fqn in parameter_fqns
-                )
-            ]
+            common_wrap_modules = []
+            for wrap_module in wrap_modules:
+                module_fqn_prefix = f"{wrap_module.fqn}."
+                if all(parameter_fqn.startswith(module_fqn_prefix) for parameter_fqn in parameter_fqns):
+                    common_wrap_modules.append(wrap_module)
             if common_wrap_modules:
                 owner_by_parameter[parameter] = max(
                     common_wrap_modules,
@@ -600,11 +617,11 @@ class FSDP2Manager:
         """Select configured replicate parameters owned by one FSDP module."""
         if replicate_params is None:
             return None
+        ignored_params = ignored_params or set()
         return {
             parameter
-            for parameter, parameter_owner in owner_by_parameter.items()
-            if parameter_owner is owner and parameter in replicate_params
-            and parameter not in (ignored_params or ())
+            for parameter in replicate_params
+            if owner_by_parameter.get(parameter) is owner and parameter not in ignored_params
         }
 
     def _configure_source_layout_gradient_scaling(
@@ -826,10 +843,7 @@ class FSDP2Manager:
             source_shard_info,
         )
         replicate_params = self._resolve_replicate_params(model)
-        custom_params = None
-        if self.config.mix_precision.custom_params:
-            custom_params = self._resolve_custom_params(dict(model.named_parameters(remove_duplicate=False)))
-        self._build_mixed_precision_policy(custom_params)
+        self._resolve_model_precision_policy(model)
 
         wrap_modules = self._find_wrap_modules(model, metadata_by_parameter)
         owner_by_parameter = self._resolve_parameter_owners(model, wrap_modules)
