@@ -44,10 +44,10 @@ Not selecting `peft_config` preserves the existing construction path. The native
 Neither the training loop nor the FSDP/optimizer implementations change.
 
 For a same-name model import, `from hyper_parallel.models import AutoModelForCausalLM` uses the same
-Hyper builder with CPU/eval pretrained defaults and a CPU train-mode config-only default. It accepts
-`dtype`, legacy `torch_dtype`, single-device placement and the native `peft_config`. The existing
-Hyper-prefixed facade keeps its original defaults. An explicitly supplied distributed mesh selects its
-accelerator instead of the standalone CPU default. This is a model-construction compatibility entry;
+Hyper builder and its existing process-device selection. Pretrained models return in eval mode and
+config-only builds return in training mode. It accepts `dtype`, legacy `torch_dtype` and the native
+`peft_config`. Explicit `device_map` overrides are unsupported; device placement and distributed topology
+remain owned by Hyper's existing setup. This is a model-construction compatibility entry;
 it does not implement or depend on an external library's `get_peft_model`/`PeftModel` wrapper API.
 
 ## Checkpoints and adapter exchange

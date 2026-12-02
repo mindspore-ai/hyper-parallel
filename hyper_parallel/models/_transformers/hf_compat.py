@@ -16,41 +16,22 @@
 
 from typing import Any
 
-import torch
 from transformers import PretrainedConfig, PreTrainedModel
 
 from hyper_parallel.models._transformers.auto_model import HyperAutoModelForCausalLM
-from hyper_parallel.models._transformers.device_scope import construction_device
-from hyper_parallel.models.build_options import get_device_id, get_device_type
 
 
-def _constructor_options(kwargs: dict) -> torch.device:
-    """Consume HF placement/dtype controls before invoking the Hyper builder."""
+def _constructor_options(kwargs: dict) -> None:
+    """Normalize dtype while retaining Hyper's existing device selection."""
     dtype = kwargs.pop("dtype", None)
     if dtype is not None:
         kwargs["torch_dtype"] = dtype
-    mapping = kwargs.pop("device_map", None)
-    if isinstance(mapping, dict):
-        if set(mapping) != {""}:
-            raise NotImplementedError("This model entry supports a single-device device_map only")
-        mapping = mapping[""]
-    if mapping is None:
-        setup = kwargs.get("distributed_setup")
-        context = getattr(setup, "mesh_context", None)
-        mesh = getattr(context, "device_mesh", None)
-        device_type = getattr(mesh, "device_type", "cpu")
-        if device_type != "cpu":
-            return torch.device(device_type, get_device_id())
-        return torch.device("cpu")
-    if isinstance(mapping, int):
-        return torch.device(get_device_type(), mapping)
-    if mapping in ("auto", "balanced", "balanced_low_0", "sequential"):
-        raise NotImplementedError("Automatic device_map inference dispatch is not supported by this training entry")
-    return torch.device(mapping)
+    if kwargs.pop("device_map", None) is not None:
+        raise NotImplementedError("device_map overrides are unsupported; placement follows Hyper's distributed setup")
 
 
 class AutoModelForCausalLM(HyperAutoModelForCausalLM):
-    """Hyper model construction with HF defaults and Hyper-owned adapter construction.
+    """HF-shaped model names with Hyper-owned device selection and adapters.
 
     Native adapter injection precedes parallel wrapping in Hyper construction.
     The Hyper-prefixed facade retains its original defaults.
@@ -58,7 +39,7 @@ class AutoModelForCausalLM(HyperAutoModelForCausalLM):
 
     @classmethod
     def from_pretrained(cls, pretrained_model_name_or_path: str, *model_args: Any, **kwargs: Any) -> PreTrainedModel:
-        """Build through Hyper, default to CPU/eval, and keep adapter construction inside Hyper.
+        """Build through Hyper, return eval mode, and retain its device selection.
 
         Args:
             pretrained_model_name_or_path: HF model identifier or local checkpoint.
@@ -68,9 +49,8 @@ class AutoModelForCausalLM(HyperAutoModelForCausalLM):
         Returns:
             Materialized model with native adapters injected before configured sharding.
         """
-        device = _constructor_options(kwargs)
-        with construction_device(device):
-            model = super().from_pretrained(pretrained_model_name_or_path, *model_args, **kwargs)
+        _constructor_options(kwargs)
+        model = super().from_pretrained(pretrained_model_name_or_path, *model_args, **kwargs)
         return model.eval()
 
     @classmethod
@@ -84,6 +64,5 @@ class AutoModelForCausalLM(HyperAutoModelForCausalLM):
         Returns:
             Materialized model with native adapters injected before configured sharding.
         """
-        device = _constructor_options(kwargs)
-        with construction_device(device):
-            return super().from_config(config, **kwargs)
+        _constructor_options(kwargs)
+        return super().from_config(config, **kwargs)
