@@ -1,5 +1,38 @@
 # DeepSeek V4.1 Graph Training
 
+## One-command training on eight Ascend NPUs
+
+Inside the training container, run this from the repository root:
+
+```bash
+bash hyper_parallel/compile/examples/dsv41_graph/run_dsv41.sh
+```
+
+The default run trains the four-layer, 16-expert DeepSeek V4.1 text demo from
+random initialization on WikiText-2 for up to 30 optimizer steps. It uses
+BF16, GraphCompiler, FSDP4, TP2 with sequence parallelism, and EP2. The
+launcher sources `/data/cann/set_env.sh` and prepares the model, tokenizer,
+Engram assets, and training data from the bundled files. The container needs
+a compatible PyTorch and torch_npu environment and eight available NPUs.
+Asset preparation and training run offline.
+
+```bash
+# Run a two-step smoke test with AdamW.
+bash hyper_parallel/compile/examples/dsv41_graph/run_dsv41.sh --optimizer adam --steps 2
+
+# Run with Muon and your own UTF-8 JSONL dataset (one {"text": "..."} object per line).
+bash hyper_parallel/compile/examples/dsv41_graph/run_dsv41.sh --dataset /path/to/train.jsonl --lr 0.0002
+```
+
+Muon is the default. It uses AdamW for parameters outside its matrix groups.
+Both `--optimizer adam` and `--optimizer adamw` select AdamW for all trainable
+parameters. `--lr` sets the learning rate for every group. Set
+`ASCEND_RT_VISIBLE_DEVICES` to select eight devices or `CANN_ENV_SCRIPT` to
+use a different compatible CANN environment script. The launcher prints a
+fresh directory under `output/dsv41_graph/run_dsv41.*` with the resolved
+`train.yaml` and per-rank logs under `logs/`. See [asset sources and
+licenses](assets/README.md).
+
 This example runs native `TextTrainer` / `GraphCompiler` training on eight Ascend
 NPUs with **FSDP4 + TP2/SP + EP2** (expert EDP4), BF16, sequence length 2304,
 micro batch size 1, global batch size 8, and 30 Muon optimizer steps. Full
