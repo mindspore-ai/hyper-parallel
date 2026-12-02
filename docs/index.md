@@ -30,6 +30,7 @@ Documentation for the distributed parallel acceleration library optimized for As
 | [Process-Level Recovery](./guide/high_availability/process_recovery.md) | Replica-based worker recovery, Trainer configuration, and supported scenarios |
 | [Automatic Parallelism](./guide/auto_parallel.md) | SAPP-ND and SAPP-PPB |
 | [LlamaFactory + HyperParallel SFT Training](./guide/llama_factory_hyperparallel_sft_guide.md) | SFT configuration, launch, numerical validation, and performance validation |
+| [Text Prediction](./guide/predict.md) | Python Predictor, standalone CLI, static batching, and generation configuration |
 | [Model Integration Validation](./guide/trainer/model_integration_validation.md) | Adapter declarations, structural checks, module parity, numerical validation matrices, and evidence reports |
 
 ## API Reference
@@ -60,4 +61,5 @@ Documentation for the distributed parallel acceleration library optimized for As
 | [Release Notes v1.0.0](../hyper_parallel_v1.0.0_release_notes.md) | Version history |
 | [PP overlap_b_f Design](./guide/pipeline_parallel_overlap_b_f.md) | Detailed compute-communication overlap design |
 | [TP Styles](./guide/tensor_parallel_styles.md) | Tensor parallel style documentation |
+| [Predict Design](./design/predict_design.md) | Text prediction APIs, standalone CLI, module boundaries, and validation |
 | [Agent Workflow](./agent_workflow.md) | AI agent workflow reference |
