@@ -35,6 +35,7 @@ EXAMPLE_DIR = Path(__file__).resolve().parent
 ASSETS_DIR = EXAMPLE_DIR / "assets"
 RANKS_PER_NODE = 8
 ENGRAM_DIVISOR = 8
+PROFILE_STEP = 20
 
 
 def _parse_args(num_nodes: int) -> argparse.Namespace:
@@ -61,6 +62,10 @@ def _parse_args(num_nodes: int) -> argparse.Namespace:
     parser.add_argument("--lr", type=float, help="learning rate for all parameter groups (default: 0.0001)")
     parser.add_argument("--dataset", type=Path,
                         help="local training JSONL with a text field (default: bundled WikiText)")
+    parser.add_argument("--profile", action="store_true",
+                        help=f"record optimizer step {PROFILE_STEP} on Ascend at Level1 (default: off)")
+    parser.add_argument("--output-dir", "--output_dir", type=Path,
+                        help="root for per-run logs and profiles (default: output/dsv41_graph in the checkout)")
     args = parser.parse_args()
     if num_nodes == 2:
         if args.master_addr.is_unspecified:
@@ -69,10 +74,15 @@ def _parse_args(num_nodes: int) -> argparse.Namespace:
             parser.error("--master-port must be between 1 and 65535")
     if args.steps is not None and args.steps < 1:
         parser.error("--steps must be positive")
+    if args.profile and args.steps is not None and args.steps < PROFILE_STEP:
+        parser.error(f"--profile requires at least {PROFILE_STEP} steps")
     if args.lr is not None and (not math.isfinite(args.lr) or args.lr <= 0):
         parser.error("--lr must be finite and positive")
+    caller_dir = Path(os.environ.get("DSV41_CALLER_DIR", "."))
+    if args.output_dir is not None:
+        args.output_dir = (caller_dir / args.output_dir.expanduser()).resolve()
     if args.dataset is not None:
-        args.dataset = (Path(os.environ.get("DSV41_CALLER_DIR", ".")) / args.dataset.expanduser()).resolve()
+        args.dataset = (caller_dir / args.dataset.expanduser()).resolve()
         if args.dataset.suffix != ".jsonl" or not args.dataset.is_file() or args.dataset.stat().st_size == 0:
             parser.error(f"--dataset must be a nonempty JSONL file: {args.dataset}")
     return args
@@ -135,6 +145,12 @@ def _prepare_recipe(args: argparse.Namespace, run_dir: Path, num_nodes: int) -> 
     if args.steps is not None:
         config["training"]["max_steps"] = args.steps
 
+    if args.profile:
+        config["profiler"].update(
+            enable=True, start_step=PROFILE_STEP, stop_step=PROFILE_STEP,
+            level=1, output_path=str(run_dir),
+        )
+
     optimizer = config["optimizer"]
     if args.optimizer != "muon":
         optimizer["_target_"] = "hyper_parallel.components.optim.builders.AdamW"
@@ -155,7 +171,7 @@ def main() -> None:
     num_nodes = 2 if os.environ.get("DSV41_NUM_NODES") == "2" else 1
     args = _parse_args(num_nodes)
     _check_devices()
-    output_dir = Path("output/dsv41_graph").resolve()
+    output_dir = args.output_dir or Path("output/dsv41_graph").resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     run_dir = Path(tempfile.mkdtemp(prefix="run_dsv41.", dir=output_dir))
     optimizer = "Muon" if args.optimizer == "muon" else "AdamW"

@@ -32,6 +32,24 @@ fresh directory under `output/dsv41_graph/run_dsv41.*` with the resolved
 `train.yaml` and per-rank logs under `logs/`. See [asset sources and
 licenses](assets/README.md).
 
+## Profiling and output location
+
+```bash
+bash hyper_parallel/compile/examples/dsv41_graph/run_dsv41.sh \
+    --profile --output-dir /path/to/dsv41-runs
+```
+
+`--profile` enables Ascend Level1 profiling on global rank 0 for optimizer
+step 20. The trace is collected and exported automatically. Profiling is
+off by default. When overriding `--steps`, use at least 20 with `--profile`.
+
+`--output-dir` (also `--output_dir`) sets the root for the run directory.
+Relative paths are resolved from the directory where you invoke the
+script. Each run creates a separate `run_dsv41.*` directory containing the
+worker logs under `logs/` and, with profiling enabled, the trace under
+`profile/rank_0/`. Both options work with the two-node script. Each node
+writes its own logs, and node 0 writes the global rank 0 trace.
+
 ## Two nodes with eight Ascend NPUs each
 
 Check out the same revision and activate your training environment on both
