@@ -12,18 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Qwen3 dense tensor-parallel parameter policies."""
+"""Adapter-compatible import for the public Qwen3 parallel specification."""
 
-from typing import Any
+from hyper_parallel.models.qwen3.qwen_spce import build_parameter_sharding_rules
 
-
-def build_parameter_sharding_rules() -> list[tuple[str, Any]]:
-    """Return TP roles for parameters introduced by fused SwiGLU."""
-    from hyper_parallel.distributed.tensor_parallel.param_role import (  # pylint: disable=C0415
-        ParamRole,
-    )
-
-    return [
-        ("linear_fc1.weight", ParamRole.FUSED_GATE_UP),
-        ("linear_fc2.weight", ParamRole.ROWWISE),
-    ]
+__all__ = ["build_parameter_sharding_rules"]
