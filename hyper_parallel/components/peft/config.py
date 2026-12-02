@@ -18,8 +18,30 @@ from __future__ import annotations
 
 import math
 import re
+import json
+import logging
 from dataclasses import asdict, dataclass, fields
 from collections.abc import Mapping
+from pathlib import Path
+
+
+ADAPTER_CONFIG_NAME = "adapter_config.json"
+_LOGGER = logging.getLogger(__name__)
+
+# These fields describe provenance or loading policy, not adapter computation.
+_CONFIG_METADATA = {"base_model_name_or_path", "task_type", "inference_mode", "revision",
+                    "auto_mapping", "peft_version"}
+_STANDARD_DEFAULTS = {
+    "peft_type": "LORA", "bias": "none", "init_lora_weights": True,
+    "fan_in_fan_out": False, "use_rslora": False, "use_dora": False,
+    "lora_bias": False, "use_qalora": False, "qalora_group_size": 16,
+    "rank_pattern": {}, "alpha_pattern": {}, "exclude_modules": None,
+    "modules_to_save": None, "target_parameters": None, "layers_to_transform": None,
+    "layers_pattern": None, "layer_replication": None, "trainable_token_indices": None,
+    "loftq_config": {}, "eva_config": None, "corda_config": None,
+    "alora_invocation_tokens": None, "arrow_config": None,
+    "megatron_config": None, "megatron_core": "megatron.core", "ensure_weight_tying": False,
+}
 
 
 @dataclass(frozen=True)
@@ -33,6 +55,62 @@ class LoraConfig:
     adapter_name: str = "default"
     seed: int = 0
     adapter_path: str | None = None
+
+    def to_dict(self) -> dict:
+        """Return standard adapter configuration without runtime-only settings."""
+        targets = self.target_modules if isinstance(self.target_modules, str) else list(self.target_modules)
+        return {"peft_type": "LORA", "r": self.r, "lora_alpha": self.lora_alpha,
+                "lora_dropout": self.lora_dropout, "target_modules": targets,
+                "bias": "none", "init_lora_weights": True, "inference_mode": True}
+
+    def save_pretrained(self, save_directory: str, base_model_name_or_path: str | None = None) -> None:
+        """Write adapter_config.json; weights are saved by the adapter exporter.
+
+        Args:
+            save_directory: Destination directory for the standard configuration.
+            base_model_name_or_path: Optional informational base source for export.
+        """
+        path = Path(save_directory)
+        path.mkdir(parents=True, exist_ok=True)
+        values = self.to_dict()
+        if base_model_name_or_path is not None:
+            values["base_model_name_or_path"] = base_model_name_or_path
+        temporary = path / (ADAPTER_CONFIG_NAME + ".tmp")
+        temporary.write_text(json.dumps(values, indent=2) + "\n", encoding="utf-8")
+        temporary.replace(path / ADAPTER_CONFIG_NAME)
+
+    @classmethod
+    def from_pretrained(cls, adapter_path: str) -> LoraConfig:
+        """Read standard configuration without loading adapter weights.
+
+        Args:
+            adapter_path: Directory containing adapter_config.json.
+
+        Returns:
+            Validated ordinary Linear LoRA options.
+        """
+        values = json.loads((Path(adapter_path) / ADAPTER_CONFIG_NAME).read_text(encoding="utf-8"))
+        if isinstance(values, Mapping) and values.get("adapter_path") is not None:
+            raise ValueError("adapter_path is a runtime option, not a standard adapter configuration field")
+        return cls.from_dict(values)
+
+    @classmethod
+    def from_dict(cls, values: Mapping) -> LoraConfig:
+        """Parse a standard configuration and reject unsupported non-default features.
+
+        Args:
+            values: Standard adapter configuration mapping.
+
+        Returns:
+            Validated ordinary Linear LoRA options.
+        """
+        if not isinstance(values, Mapping):
+            raise ValueError("adapter configuration must be a mapping")
+        known = {field.name for field in fields(cls)} | _CONFIG_METADATA | _STANDARD_DEFAULTS.keys()
+        unknown = set(values) - known
+        if unknown:
+            _LOGGER.warning("Ignoring unrecognized adapter configuration metadata: %s", sorted(unknown))
+        return normalize_lora_config({key: value for key, value in values.items() if key in known})
 
 
 LoraOptions = LoraConfig
@@ -55,7 +133,16 @@ def normalize_lora_config(raw: Mapping | LoraConfig) -> LoraConfig:
     if not isinstance(raw, Mapping):
         raise ValueError("peft must be a configuration mapping")
     values = dict(raw)
-    for key, expected in (("peft_type", "LORA"), ("bias", "none"), ("init_lora_weights", True)):
+    adapter_path = values.get("adapter_path")
+    if adapter_path is not None:
+        if not isinstance(adapter_path, str):
+            raise ValueError("adapter_path must be a directory string or None")
+        saved = asdict(LoraConfig.from_pretrained(adapter_path))
+        saved.update(values)
+        values = saved
+    for key in _CONFIG_METADATA:
+        values.pop(key, None)
+    for key, expected in _STANDARD_DEFAULTS.items():
         if values.pop(key, expected) != expected:
             raise ValueError(f"Only {key}={expected!r} is supported")
     allowed = {field.name for field in fields(LoraOptions)}
