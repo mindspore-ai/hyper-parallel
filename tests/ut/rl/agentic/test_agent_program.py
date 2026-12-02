@@ -373,6 +373,31 @@ class TestAgentProgram(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "different policy version"):
                 await program._run_registered("session", Path("/tmp"), Path("/tmp"), Path("/tmp"), 1.0)
 
+    async def test_spawn_event_write_failure_cleans_process_group(self) -> None:
+        """Propagate a filesystem timeout after spawn and clean the process group once."""
+        process = SimpleNamespace(pid=123, stdout=None, stderr=None)
+        write_error = TimeoutError("performance log write timed out")
+        record_event = harness._performance_event
+
+        def log_event(path: Path, event: str, **fields: Any) -> None:
+            if event == "cli_spawn.finished":
+                raise write_error
+            record_event(path, event, **fields)
+
+        with patch.object(harness, "_load_reward_callable"):
+            program = harness.CodexAgentProgram(_arguments()["prompt"], 3, 0, "http://gateway", {}, 9)
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(asyncio, "create_subprocess_exec", return_value=process),
+            patch.object(harness, "_performance_event", side_effect=log_event),
+            patch.object(harness, "_stop_process_group") as stop,
+        ):
+            path = Path(directory)
+            with self.assertRaises(OSError) as raised:
+                await program._run_codex("test", path, path, path)
+            self.assertIs(raised.exception, write_error)
+            stop.assert_awaited_once_with(process)
+
     async def test_successful_harness_cleans_descendants_holding_output_pipes(self) -> None:
         """A detached tool in the same group cannot hold successful episode capture open."""
         args = _arguments()

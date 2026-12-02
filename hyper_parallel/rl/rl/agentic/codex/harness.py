@@ -767,6 +767,7 @@ class CodexAgentProgram:
             command, cwd, environment = self.execution_callable(
                 command, workspace_dir, codex_home, environment
             )
+        timeout = float(self.config.get("timeout_seconds", 1800.0))
         _performance_event(artifact_dir, "cli_spawn.started")
         process = await asyncio.create_subprocess_exec(
             *command,
@@ -777,8 +778,6 @@ class CodexAgentProgram:
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
         )
-        _performance_event(artifact_dir, "cli_spawn.finished", pid=process.pid)
-        timeout = float(self.config.get("timeout_seconds", 1800.0))
         stdout_lines, stderr_lines = await _collect_codex_output(process, artifact_dir, timeout)
         _performance_event(artifact_dir, "cli_collect.finished", return_code=process.returncode)
         return_code = int(process.returncode or 0)
@@ -879,9 +878,11 @@ async def _collect_codex_output(
                             normalize_newlines=False)
     )
     try:
-        await asyncio.wait_for(_wait_for_process_exit(process), timeout)
-    except asyncio.TimeoutError as error:
-        raise _CodexExecutionFailure(f"Codex episode timed out after {timeout} seconds") from error
+        _performance_event(artifact_dir, "cli_spawn.finished", pid=process.pid)
+        try:
+            await asyncio.wait_for(_wait_for_process_exit(process), timeout)
+        except asyncio.TimeoutError as error:
+            raise _CodexExecutionFailure(f"Codex episode timed out after {timeout} seconds") from error
     finally:
         # Descendants may keep stdout open after the harness exits.
         await _stop_process_group(process)
