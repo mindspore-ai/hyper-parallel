@@ -117,7 +117,7 @@ PP+FSDP/HSDP support checklist
 - [ ] Forward-only HSDP stages
 - [ ] Communication fusion (`comm_fusion=True`)
 - [ ] Parameter or optimizer offload
-- [ ] Activation swap with sharded stages
+- [x] Schedule-managed activation swap with sharded stages
 - [ ] MPipe
 - [ ] `torch.compile`
 
@@ -177,14 +177,19 @@ With overlap_b_f, duplex P2P (batch_isend_irecv) is enabled by default to reduce
 
 ## PP Activation Swap
 
-Pipeline parallelism can be combined with Activation Swap to offload activations within a stage to CPU:
+With `swap=True`, the schedule transfers saved activations between the device and CPU by microbatch.
+On FSDP/HSDP stages, parameter storage follows the sharding policy. On these stages, configure activation swap
+through the schedule.
 
 ```python
-from hyper_parallel.core.activation_checkpoint import swap_wrapper
+from hyper_parallel import PipelineStage
+from hyper_parallel.core.activation_memory import swap_wrapper
+from hyper_parallel.core.pipeline_parallel.scheduler import ScheduleGPipe
 
-# Use swap within a PP stage.
-for layer in stage_model.layers:
-    stage_model.layers[layer] = swap_wrapper(layer)
+for index, layer in enumerate(stage_model.layers):
+    stage_model.layers[index] = swap_wrapper(layer)
+stage = PipelineStage(stage_model, stage_index, pp_size, mesh=pp_mesh, device=device)
+schedule = ScheduleGPipe([stage], micro_batch_num=8, swap=True)
 ```
 
 ---

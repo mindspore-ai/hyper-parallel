@@ -20,7 +20,6 @@ import torch.distributed as dist
 from torch._dynamo.eval_frame import OptimizedModule
 
 from hyper_parallel import DTensor
-from hyper_parallel.core.activation_memory.wrapper import SwapWrapper
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 from hyper_parallel.core.fully_shard.utils import CPUOffloadPolicy
 from hyper_parallel.core.pipeline_parallel._stage import PipelineStageBase
@@ -136,9 +135,8 @@ class PipelineStage(PipelineStageBase):
         if self.all_hsdp_schedulers:
             if any(isinstance(module, OptimizedModule) for module in submodule.modules()):
                 raise ValueError("HSDP pipeline stages do not support torch.compile")
-            if any(isinstance(module, SwapWrapper) or "_swap_group_name" in module.__dict__
-                   for module in submodule.modules()):
-                raise ValueError("HSDP pipeline stages do not support activation swap")
+            if any("_swap_group_name" in vars(module) for module in submodule.modules()):
+                raise ValueError("HSDP pipeline stages require schedule-managed activation swap")
             stage_modules = set(submodule.modules())
             for scheduler in self.all_hsdp_schedulers:
                 if not set(scheduler.modules).issubset(stage_modules):

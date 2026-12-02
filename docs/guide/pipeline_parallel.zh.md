@@ -158,14 +158,17 @@ overlap_b_f 下默认使用 duplex P2P（batch_isend_irecv），减少 P2P 通�
 
 ## PP Activation Swap
 
-Pipeline Parallel 场景下可以配合 Activation Swap，将 stage 内的激活 offload 到 CPU：
+设置 `swap=True` 后，流水线调度按微批次在设备和 CPU 之间传输反向所需的激活值。FSDP/HSDP 阶段的参数存储仍由分片策略管理，此时应通过流水线调度配置 Swap。
 
 ```python
-from hyper_parallel.core.activation_checkpoint import swap_wrapper
+from hyper_parallel import PipelineStage
+from hyper_parallel.core.activation_memory import swap_wrapper
+from hyper_parallel.core.pipeline_parallel.scheduler import ScheduleGPipe
 
-# PP stage 内部使用 swap
-for layer in stage_model.layers:
-    stage_model.layers[layer] = swap_wrapper(layer)
+for index, layer in enumerate(stage_model.layers):
+    stage_model.layers[index] = swap_wrapper(layer)
+stage = PipelineStage(stage_model, stage_index, pp_size, mesh=pp_mesh, device=device)
+schedule = ScheduleGPipe([stage], micro_batch_num=8, swap=True)
 ```
 
 ---

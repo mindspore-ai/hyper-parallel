@@ -204,8 +204,6 @@ class PipelineScheduleRuntime(ABC):
         self._overlap_p2p = overlap_p2p
         self.exec_order = {}
         self.fsdp_comm_controller = FSDPCommController(self.stages, micro_batch_num)
-        if swap and self.fsdp_comm_controller.stage_contexts:
-            raise ValueError("HSDP pipeline stages do not support activation swap")
         for stage in self.stages:
             if stage.all_hsdp_schedulers:
                 stage.fsdp_comm_controller = self.fsdp_comm_controller
