@@ -17,13 +17,21 @@
 __all__ = ["TextTrainer"]
 
 from collections import defaultdict
+from contextlib import nullcontext
+from dataclasses import replace
+from functools import partial
 from itertools import count
 from typing import Any, Dict, Iterator, Optional
 
 import torch
 
 from hyper_parallel.data.batching import calculate_num_micro_batches
+from hyper_parallel.data.parallel import create_dataloader_parallel_context
 from hyper_parallel.data.text import build_chat_template
+from hyper_parallel.components.checkpoint.model_restore import restore_model_weights
+from hyper_parallel.core.tensor_parallel import loss_parallel
+from hyper_parallel.evaluation import EvaluationReport, build_metrics, evaluate
+from hyper_parallel.evaluation.types import ReductionContext
 from hyper_parallel.trainer.runtime.loss_aggregation import count_loss_token
 from hyper_parallel.trainer.runtime.logging import create_logger
 from hyper_parallel.trainer.runtime.memory import print_device_mem_info
@@ -35,6 +43,11 @@ from hyper_parallel.trainer.runtime.worker_recovery import (
     recovery_train_loop,
     recovery_train_step,
 )
+from hyper_parallel.trainer.runtime.run_mode import (
+    validate_run_config, validate_eval_capabilities,
+)
+from hyper_parallel.trainer.runtime.eval_data import build_evaluation_dataloader
+from hyper_parallel.trainer.runtime.eval_step import TrainerEvaluationData
 from hyper_parallel.trainer.base import BaseTrainer
 from hyper_parallel.data.distributed import DistributedDataLoader
 from hyper_parallel.trainer.config import TrainerConfig
@@ -47,13 +60,20 @@ class TextTrainer:
 
     base: BaseTrainer
 
-    @recovery_constructor
     def __init__(self, config: TrainerConfig) -> None:
-        """Build the text Trainer in the same explicit order as VeOmni."""
+        """Validate standalone evaluation before any recovery initialization."""
+        if getattr(config, "run_mode", "train") != "train":
+            validate_run_config(config)
+        self._initialize(config)
+
+    @recovery_constructor
+    def _initialize(self, config: TrainerConfig) -> None:
+        """Keep the training build order and omit training-only state for eval."""
         self.base = BaseTrainer.__new__(BaseTrainer)
         self.base.config = config
-
         self.base._setup()
+        if self._is_eval_run():
+            validate_eval_capabilities(self.base.mesh)
         memory_profiler.reset(
             self.base.config.memory,
             global_rank=self.base.global_rank,
@@ -62,21 +82,23 @@ class TextTrainer:
         )
         self.base._build_model()
         self.base._build_loss()
+        if self._is_eval_run():
+            self.base.restore_outcome = restore_model_weights(self.base.model, config, self.base.mesh)
 
-        # datasets
         self._build_model_assets()
         self._build_data_transform()
-        self.base._build_dataset()
-
-        # dataloader
+        if self._is_eval_run():
+            self._build_eval_dataset()
+        else:
+            self.base._build_dataset()
         self._build_collate_fn()
-        self.base._build_dataloader()
-
-        # get_batch
+        self._build_dataloader()
         self._build_get_batch()
         self.base.attach_model_integration_data_pipeline()
-        self.base._compute_train_iters()
+        if self._is_eval_run():
+            return
 
+        self.base._compute_train_iters()
         self.base._build_optimizer()
         self.base.model_integration.attach_optimizer(self.base.optimizer)
         self.base._build_lr_scheduler()
@@ -84,14 +106,88 @@ class TextTrainer:
         self.base._build_graph_compiler()
         self.base._init_callbacks()
 
+    def _build_dataloader(self) -> None:
+        """Use a finite evaluation plan or the existing training loader."""
+        if self._is_eval_run():
+            build_evaluation_dataloader(
+                self.base, self._effective_dataloader_config(),
+                max_seq_len=self._effective_dataset_config().data_config["max_seq_len"],
+            )
+        else:
+            self.base._build_dataloader()
+
+    def run(self) -> None:
+        """Execute the run mode this Trainer was configured for.
+
+        Raises:
+            ValueError: An unknown task mode reached the dispatcher.
+        """
+        run_mode = self.base.config.run_mode
+        if run_mode == "train":
+            self.train()
+            return
+        if run_mode == "eval":
+            report = self.evaluate()
+            logger.info("Evaluation report: %s", report.to_dict())
+            return
+        raise ValueError(f"TextTrainer.run() does not support run_mode={run_mode!r}")
+
+    def evaluate(self) -> EvaluationReport:
+        """Run one bounded loss evaluation and return its report.
+
+        Returns:
+            The evaluation report.
+        """
+        config = self.base.config
+        validate_eval_capabilities(self.base.mesh)
+
+        evaluation = config.evaluation
+        metrics = build_metrics(evaluation.metrics)
+        split = self._eval_dataloader_split()
+        dataloader = TrainerEvaluationData(
+            getattr(self.base, f"{split}_dataloader", None),
+            self.base.get_batch,
+            getattr(self.base, f"{split}_batch_sampler", None),
+        )
+        forward_context = (
+            partial(loss_parallel, mesh=self.base.device_mesh["tp"])
+            if config.accelerator.loss_parallel else nullcontext
+        )
+        return evaluate(
+            model=self.base.model, dataloader=dataloader, loss_fn=self.base.loss_fn,
+            metrics=metrics, context=self._reduction_context(), device=self.base.device,
+            max_batches=evaluation.max_batches, forward_context=forward_context,
+        )
+
+    def _eval_dataloader_split(self) -> str:
+        """Return the DataLoader attribute name for the configured eval split.
+
+        A single unsplit Dataset is stored in the ``valid`` slot by
+        :meth:`_build_eval_dataset`, so ``split: dataset`` reads that loader
+        rather than looking for a ``dataset_dataloader`` that never exists.
+        """
+        split = self.base.config.evaluation.split
+        return "valid" if split == "dataset" else split
+
+    def _reduction_context(self) -> ReductionContext:
+        """Build the P0 contributor context: disjoint tokens over the DP group."""
+        mesh = self.base.mesh
+        dp_size = int(getattr(mesh, "dp_size", 1))
+        group = None
+        dp_cp_mesh = getattr(mesh, "dp_cp_mesh", None)
+        if dp_cp_mesh is not None:
+            group = dp_cp_mesh.get_group()
+        return ReductionContext(group=group, world_size=dp_size)
+
     def _build_model_assets(self) -> None:
         """Build tokenizer-backed assets for text training."""
         config: TrainerConfig = self.base.config
 
-        if config.dataset is None:
+        dataset_config = self._effective_dataset_config()
+        if dataset_config is None:
             raise ValueError("dataset must define a build target")
 
-        assets_config = config.dataset.model_assets
+        assets_config = dataset_config.model_assets
         tokenizer_target = assets_config.tokenizer
 
         if tokenizer_target is None:
@@ -134,10 +230,85 @@ class TextTrainer:
         if self.base.chat_template is not None:
             self.base.model_assets.append(self.base.chat_template)
 
+    def _build_eval_dataset(self) -> None:
+        """Build the evaluation dataset without training-derived split sizing.
+
+        Online sources retain their natural finite epoch. An explicit
+        ``evaluation.max_samples`` caps the selected split without repeating
+        records. Otherwise the builder's finite-split behavior applies; an
+        iterable source must provide a sample cap when the loader is built.
+
+        Raises:
+            ValueError: No dataset section is configured.
+        """
+        dataset_config = self._effective_dataset_config()
+        if dataset_config is None:
+            raise ValueError("run_mode='eval' requires a dataset section")
+        num_samples = self.base.config.evaluation.max_samples
+        dataloader_config = self._effective_dataloader_config()
+        data_config = getattr(dataset_config, "data_config", {})
+        # Mirror BaseTrainer._build_dataset: the DataLoader ownership context is
+        # created next to the Dataset and later handed to ``get_batch``, so the
+        # evaluation path must publish it too rather than leave it unset.
+        self.base.dataloader_context = create_dataloader_parallel_context(
+            self.base.mesh,
+            data_index_cache=bool(data_config.get("data_index_cache", False)),
+            shared_storage=not bool(data_config.get("no_shared_storage", False)),
+            tp_source_rank=None if getattr(dataloader_config, "load_balance", None) is not None else 0,
+        )
+        runtime_kwargs: Dict[str, Any] = {
+            "transform": self.base.data_transform,
+            "tokenizer": self.base.tokenizer,
+            "mesh_context": self.base.mesh,
+            "training_config": self._effective_training_config(),
+            "sampler_type": "single",
+            "use_training_sample_plan": False,
+            # Evaluation owns the global cap and subsequent DP partitioning.
+            "dataloader_context": replace(self.base.dataloader_context, dp_rank=0, dp_world_size=1),
+        }
+        split_sizes = self._eval_split_sizes(num_samples)
+        if split_sizes is not None:
+            runtime_kwargs["train_valid_test_num_samples"] = split_sizes
+
+        dataset_result = dataset_config.build(**runtime_kwargs)
+        if isinstance(dataset_result, tuple) and len(dataset_result) == 3:
+            train_dataset, valid_dataset, test_dataset = dataset_result
+            # Training data is never built for an evaluation run; a builder that
+            # insists on producing it still has its train split dropped here.
+            del train_dataset
+            self.base.train_dataset = None
+            self.base.valid_dataset = valid_dataset
+            self.base.test_dataset = test_dataset
+            return
+        self.base.train_dataset = None
+        self.base.valid_dataset = dataset_result
+        self.base.test_dataset = None
+
+    def _eval_split_sizes(self, num_samples: Any) -> Any:
+        """Map ``evaluation.max_samples`` onto the builder's three-way split sizes.
+
+        Args:
+            num_samples: Explicit global sample count, or ``None``.
+
+        Returns:
+            A ``(train, valid, test)`` size tuple, or ``None`` when the builder
+            should use its own sizing (single unsplit Dataset, or no explicit
+            count configured).
+        """
+        if num_samples is None:
+            return None
+        split = self.base.config.evaluation.split
+        if split == "dataset":
+            # A single Dataset has no train/valid/test members to size; the
+            # requested range applies to the Dataset itself.
+            return None
+        sizes = {"train": 0, "valid": 0, "test": 0}
+        sizes[split] = int(num_samples)
+        return (sizes["train"], sizes["valid"], sizes["test"])
+
     def _build_data_transform(self) -> None:
         """Build the configured text sample transform."""
-        dataset_config = self.base.config.dataset
-
+        dataset_config = self._effective_dataset_config()
         if dataset_config is None:
             raise ValueError("dataset must define a build target")
 
@@ -152,19 +323,23 @@ class TextTrainer:
         )
 
     def _build_collate_fn(self) -> None:
-        """Build the text collator and gradient-accumulation batch count."""
-        dataloader_config = self.base.config.dataloader
+        """Build the text collator and, for training, the accumulation count.
 
+        A standalone evaluation step performs exactly one forward per batch, so
+        the training gradient-accumulation arithmetic does not apply and is
+        skipped rather than computed into an unused attribute.
+        """
+        dataloader_config = self._effective_dataloader_config()
         if dataloader_config is None or dataloader_config.collate_fn is None:
             raise ValueError("dataloader.collate_fn must define a build target")
-
-        training_config = self.base.config.training
-        self.base.num_micro_batches = calculate_num_micro_batches(
-            global_batch_size=training_config.global_batch_size,
-            micro_batch_size=training_config.micro_batch_size,
-            dp_world_size=self.base.mesh.dp_size,
-        )
-        max_seq_len = self.base.config.dataset.data_config["max_seq_len"]
+        if not self._is_eval_run():
+            training_config = self.base.config.training
+            self.base.num_micro_batches = calculate_num_micro_batches(
+                global_batch_size=training_config.global_batch_size,
+                micro_batch_size=training_config.micro_batch_size,
+                dp_world_size=self.base.mesh.dp_size,
+            )
+        max_seq_len = self._effective_dataset_config().data_config["max_seq_len"]
 
         self.base.collate_fn = dataloader_config.collate_fn.build(
             mesh_context=self.base.mesh,
@@ -173,20 +348,65 @@ class TextTrainer:
 
     def _build_get_batch(self) -> None:
         """Build the DataLoader-to-LLM batch runtime."""
-        config = self.base.config
-
-        if config.dataloader.get_batch is None:
+        dataloader_config = self._effective_dataloader_config()
+        if dataloader_config is None or dataloader_config.get_batch is None:
             raise ValueError("dataloader.get_batch must define a batching runtime target")
-
-        get_batch = config.dataloader.get_batch.build(
+        dataset_config = self._effective_dataset_config()
+        get_batch = dataloader_config.get_batch.build(
             mesh_context=self.base.mesh,
             dataloader_context=self.base.dataloader_context,
             device=self.base.device,
             tokenizer=self.base.tokenizer,
-            data_config=getattr(config.dataset, "data_config", {}),
-            pp_shared_data=bool(getattr(config.dataloader, "pp_shared_data", False)),
+            data_config=getattr(dataset_config, "data_config", {}) if dataset_config is not None else {},
+            pp_shared_data=bool(getattr(dataloader_config, "pp_shared_data", False)),
         )
         self.base.get_batch = get_batch
+
+    def _is_eval_run(self) -> bool:
+        """Whether this Trainer was configured for a standalone evaluation.
+
+        Read through ``getattr`` so a legacy or partial config object that has no
+        ``run_mode`` keeps meaning training, exactly as before the field existed.
+        """
+        return getattr(self.base.config, "run_mode", "train") == "eval"
+
+    def _effective_dataset_config(self) -> Any:
+        """Return the dataset section this run mode uses.
+
+        Standalone evaluation may override the dataset under
+        ``evaluation.dataset``; training always uses the top-level section.
+        """
+        config = self.base.config
+        if self._is_eval_run() and config.evaluation.dataset is not None:
+            return config.evaluation.dataset
+        return config.dataset
+
+    def _effective_dataloader_config(self) -> Any:
+        """Return the dataloader section this run mode uses."""
+        config = self.base.config
+        if self._is_eval_run() and config.evaluation.dataloader is not None:
+            return config.evaluation.dataloader
+        return config.dataloader
+
+    def _effective_training_config(self) -> Any:
+        """Return the batch-size configuration a run mode consumes.
+
+        Evaluation replaces the training micro/global batch with its own logical
+        per-lane batch, keeping the two consistent so the shared DataLoader
+        builder derives exactly one forward per lane sample. A user-declared
+        ``evaluation.batch_size`` therefore overrides ``training.micro_batch_size``
+        for the evaluation run only, because mixing the two would silently
+        evaluate a different batch than the one configured.
+        """
+        config = self.base.config
+        if not self._is_eval_run():
+            return config.training
+        batch_size = config.evaluation.batch_size
+        return replace(
+            config.training,
+            micro_batch_size=batch_size,
+            global_batch_size=batch_size * int(getattr(self.base.mesh, "dp_size", 1)),
+        )
 
     @property
     def distributed_setup(self) -> Any:

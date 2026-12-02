@@ -31,6 +31,7 @@ Documentation for the distributed parallel acceleration library optimized for As
 | [Automatic Parallelism](./guide/auto_parallel.md) | SAPP-ND and SAPP-PPB |
 | [LlamaFactory + HyperParallel SFT Training](./guide/llama_factory_hyperparallel_sft_guide.md) | SFT configuration, launch, numerical validation, and performance validation |
 | [Model Integration Validation](./guide/trainer/model_integration_validation.md) | Adapter declarations, structural checks, module parity, numerical validation matrices, and evidence reports |
+| [Standalone Loss/PPL Evaluation](./guide/trainer/evaluation.md) | Checkpoint comparison, bounded evaluation and custom metrics; [Design](./design/eval_design.md) |
 
 ## API Reference
 

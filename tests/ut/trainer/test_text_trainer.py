@@ -14,6 +14,7 @@
 # ============================================================================
 """Unit tests for the text Trainer step lifecycle."""
 
+from contextlib import ExitStack
 import importlib
 import sys
 import unittest
@@ -50,6 +51,59 @@ TextTrainer = _load_text_trainer()
 
 class TestTextTrainer(unittest.TestCase):
     """Verify text training streams prepared batches into callbacks."""
+
+    def test_eval_skips_training_state_while_training_keeps_build_order(self) -> None:
+        """Build actual run modes with mocked resources and inspect lifecycle calls."""
+        training_calls = [
+            "_compute_train_iters", "_build_optimizer", "_build_lr_scheduler",
+            "_build_training_context", "_build_graph_compiler", "_init_callbacks",
+        ]
+        for mode in ("train", "eval"):
+            with self.subTest(mode=mode), ExitStack() as stack:
+                config = SimpleNamespace(run_mode=mode, memory=None)
+                base = Mock(mesh=SimpleNamespace(tp_rank=0, dp_rank=0), global_rank=0)
+                stack.enter_context(patch.object(BaseTrainer, "__new__", return_value=base))
+                for method in ("_build_model_assets", "_build_data_transform", "_build_eval_dataset",
+                               "_build_collate_fn", "_build_dataloader", "_build_get_batch"):
+                    stack.enter_context(patch.object(TextTrainer, method))
+                stack.enter_context(patch("hyper_parallel.trainer.text_trainer.validate_run_config"))
+                stack.enter_context(patch("hyper_parallel.trainer.text_trainer.memory_profiler.reset"))
+                restore = stack.enter_context(patch("hyper_parallel.trainer.text_trainer.restore_model_weights"))
+                trainer = TextTrainer(config)
+                self.assertIs(trainer.base, base)
+                calls = [call[0] for call in base.mock_calls if call[0] in training_calls]
+                self.assertEqual(calls, training_calls if mode == "train" else [])
+                self.assertEqual(restore.call_count, int(mode == "eval"))
+                base._build_model.assert_called_once()
+                base._build_loss.assert_called_once()
+
+    def test_evaluate_checks_topology_on_an_existing_training_trainer(self) -> None:
+        """Calling evaluate on a training instance must reject unsupported domains."""
+        for dimension in ("tp_size", "cp_size", "ep_size", "pp_size", "sequence_parallel"):
+            with self.subTest(dimension=dimension):
+                trainer = TextTrainer.__new__(TextTrainer)
+                trainer.base = SimpleNamespace(
+                    config=SimpleNamespace(run_mode="train"),
+                    mesh=SimpleNamespace(**{dimension: 2}),
+                )
+                with self.assertRaises(NotImplementedError):
+                    trainer.evaluate()
+
+    def test_eval_rejects_recovery_before_initializing_recovery_or_devices(self) -> None:
+        """Reject a training-only recovery session before its constructor runs."""
+        config = SimpleNamespace(
+            run_mode="eval", optimizer=None, dataset=object(), dataloader=object(),
+            evaluation=SimpleNamespace(mode="loss", metrics=[object()], dataset=None, dataloader=None),
+            compile=SimpleNamespace(enabled=False), activation_checkpoint=None,
+            hyper_offload=SimpleNamespace(enable=False),
+            high_availability=SimpleNamespace(worker_recovery=SimpleNamespace(enable=True)),
+        )
+        with patch("hyper_parallel.trainer.runtime.worker_recovery.RecoverySession") as recovery:
+            with patch.object(BaseTrainer, "_setup") as setup:
+                with self.assertRaisesRegex(ValueError, "worker_recovery"):
+                    TextTrainer(config)
+        recovery.assert_not_called()
+        setup.assert_not_called()
 
     def test_default_loss_uses_aligned_trainer_token_count(self) -> None:
         """Feature: Packed supervision and the default loss use the same token count.
