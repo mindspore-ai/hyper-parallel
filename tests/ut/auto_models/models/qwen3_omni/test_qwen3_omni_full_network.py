@@ -145,7 +145,7 @@ def _patch_reference_kernels(monkeypatch, grouped_experts):
     monkeypatch.setattr(grouped_experts, "grouped_matmul", _reference_grouped_matmul)
     # GroupedExperts binds its activation at construction time; patch before
     # the factory runs so the reference swiglu is what gets captured.
-    monkeypatch.setattr(grouped_experts, "swiglu", _reference_swiglu)
+    monkeypatch.setattr(grouped_experts, "npu_swiglu", _reference_swiglu)
 
 
 @arg_mark(
@@ -208,7 +208,7 @@ def test_replacement_path_matches_default_and_packs_gradients(
     from transformers.models.qwen3_omni_moe import (  # pylint: disable=import-outside-toplevel
         modeling_qwen3_omni_moe as omni_modeling,
     )
-    from hyper_parallel.components.modules import (  # pylint: disable=import-outside-toplevel
+    from hyper_parallel.components.modules.moe.grouped_experts import (  # pylint: disable=import-outside-toplevel
         grouped_experts,
     )
     from hyper_parallel.distributed.mesh import (  # pylint: disable=import-outside-toplevel
@@ -241,7 +241,7 @@ def test_replacement_path_matches_default_and_packs_gradients(
     # per-expert ModuleList gone.
     for layer in replaced.thinker.model.layers:
         assert isinstance(layer.mlp, module_replacement.Qwen3OmniSparseMoeBlock)
-        assert isinstance(layer.mlp.experts, grouped_experts.GroupedExperts)
+        assert isinstance(layer.mlp.experts, grouped_experts.GroupedExpertsModule)
     names = {name for name, _ in replaced.named_parameters()}
     assert not any(".mlp.experts.0." in name for name in names)
     for layer_index in range(_NUM_LAYERS):
@@ -249,8 +249,8 @@ def test_replacement_path_matches_default_and_packs_gradients(
         assert f"thinker.model.layers.{layer_index}.mlp.experts.down_proj" in names
     gate_up = replaced.thinker.model.layers[0].mlp.experts.gate_up_proj
     down = replaced.thinker.model.layers[0].mlp.experts.down_proj
-    assert tuple(gate_up.shape) == (_NUM_EXPERTS, _HIDDEN, 2 * _INTERMEDIATE)
-    assert tuple(down.shape) == (_NUM_EXPERTS, _INTERMEDIATE, _HIDDEN)
+    assert tuple(gate_up.shape) == (_NUM_EXPERTS, 2 * _INTERMEDIATE, _HIDDEN)
+    assert tuple(down.shape) == (_NUM_EXPERTS, _HIDDEN, _INTERMEDIATE)
 
     # Checkpoint semantics: transfer every identically named parameter from
     # the stock network, and the packed expert weights through the declared
@@ -334,7 +334,7 @@ def test_checkpoint_converters_round_trip_stock_expert_weights() -> None:
     replacement = module_replacement.replace_qwen3_omni_sparse_moe_block(
         module=block,
         module_fqn="thinker.model.layers.0.mlp",
-        context={},
+        context={"num_layers": _NUM_LAYERS},
     )
     transforms = replacement.make_transforms()
     assert len(transforms) == 2
@@ -358,21 +358,21 @@ def test_checkpoint_converters_round_trip_stock_expert_weights() -> None:
 
     gate_up = packed["experts.gate_up_proj"]
     down = packed["experts.down_proj"]
-    assert tuple(gate_up.shape) == (_NUM_EXPERTS, _HIDDEN, 2 * _INTERMEDIATE)
-    assert tuple(down.shape) == (_NUM_EXPERTS, _INTERMEDIATE, _HIDDEN)
+    assert tuple(gate_up.shape) == (_NUM_EXPERTS, 2 * _INTERMEDIATE, _HIDDEN)
+    assert tuple(down.shape) == (_NUM_EXPERTS, _HIDDEN, _INTERMEDIATE)
 
     # Reverse leg of the round trip: unpacking the packed tensors recovers
     # the stock per-expert weights bit for bit.
     for expert_index in range(_NUM_EXPERTS):
         expert = block.experts[expert_index]
-        assert torch.equal(gate_up[expert_index, :, :_INTERMEDIATE].t(),
+        assert torch.equal(gate_up[expert_index, :_INTERMEDIATE],
                            expert.gate_proj.weight)
-        assert torch.equal(gate_up[expert_index, :, _INTERMEDIATE:].t(),
+        assert torch.equal(gate_up[expert_index, _INTERMEDIATE:],
                            expert.up_proj.weight)
-        assert torch.equal(down[expert_index].t(), expert.down_proj.weight)
+        assert torch.equal(down[expert_index], expert.down_proj.weight)
 
-    # Forward math parity: the packed NPU layout computes the same expert MLP
-    # as the stock gate/up/down projections.
+    # Forward math parity: the packed chckpoint layout computes the same
+    # expert MLP as the stock gate/up/down projections.
     tokens = torch.randn(7, _HIDDEN)
     for expert_index in range(_NUM_EXPERTS):
         expert = block.experts[expert_index]
@@ -381,7 +381,7 @@ def test_checkpoint_converters_round_trip_stock_expert_weights() -> None:
             * (tokens @ expert.up_proj.weight.t())
         ) @ expert.down_proj.weight.t()
         packed_out = (
-            torch.nn.functional.silu(tokens @ gate_up[expert_index, :, :_INTERMEDIATE])
-            * (tokens @ gate_up[expert_index, :, _INTERMEDIATE:])
-        ) @ down[expert_index]
+            torch.nn.functional.silu(tokens @ gate_up[expert_index, :_INTERMEDIATE].t())
+            * (tokens @ gate_up[expert_index, _INTERMEDIATE:].t())
+        ) @ down[expert_index].t()
         torch.testing.assert_close(packed_out, reference, rtol=1e-5, atol=1e-6)

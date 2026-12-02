@@ -46,7 +46,6 @@ from torch.nn import functional as F
 
 from hyper_parallel.components.checkpoint.weight_conversion import (
     ConversionOps,
-    Transpose,
     WeightConverter,
 )
 from hyper_parallel.models.replacement import (
@@ -159,12 +158,12 @@ class Qwen3OmniSparseMoeBlock(nn.Module):
             WeightConverter(
                 source_patterns=["experts.*.gate_proj.weight", "experts.*.up_proj.weight"],
                 target_patterns=["experts.gate_up_proj"],
-                operations=[PackExperts(), Transpose(dim0=-2, dim1=-1)],
+                operations=[PackExperts()],
             ),
             WeightConverter(
                 source_patterns=["experts.*.down_proj.weight"],
                 target_patterns=["experts.down_proj"],
-                operations=[PackExperts(), Transpose(dim0=-2, dim1=-1)],
+                operations=[PackExperts()],
             ),
         ]
 
@@ -192,7 +191,7 @@ class _BatchedExpertsSource(nn.Module):
         device: torch.device | str | None,
         config: Any,
     ) -> None:
-        """Allocate the packed parameters in the NPU layout."""
+        """Allocate the packed parameters in the checkpoint layout."""
         super().__init__()
         self.num_experts = num_experts
         self.hidden_size = hidden_size
@@ -201,13 +200,13 @@ class _BatchedExpertsSource(nn.Module):
         self.is_transposed = True
         self.gate_up_proj = nn.Parameter(
             torch.empty(
-                num_experts, hidden_size, 2 * intermediate_size,
+                num_experts, 2 * intermediate_size, hidden_size,
                 dtype=dtype, device=device,
             )
         )
         self.down_proj = nn.Parameter(
             torch.empty(
-                num_experts, intermediate_size, hidden_size,
+                num_experts, hidden_size, intermediate_size,
                 dtype=dtype, device=device,
             )
         )

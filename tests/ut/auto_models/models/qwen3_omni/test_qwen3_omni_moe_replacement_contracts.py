@@ -38,7 +38,9 @@ class _ExpertConfig:
 
     initializer_range = 0.02
     hidden_act = "silu"
-    use_fused_swiglu = True
+    num_exports = _NUM_EXPERTS
+    hidden_size = _HIDDEN
+    moe_intermediate_size = _INTERMEDIATE
 
 
 class _ExpertMLP(nn.Module):
@@ -73,7 +75,7 @@ def _build_replacement(block: _SparseMoeBlock) -> Qwen3OmniSparseMoeBlock:
     replacement = replace_qwen3_omni_sparse_moe_block(
         module=block,
         module_fqn="thinker.model.layers.0.mlp",
-        context={},
+        context={"num_layers": 1},
     )
     assert isinstance(replacement, Qwen3OmniSparseMoeBlock)
     return replacement
@@ -121,8 +123,8 @@ def test_factory_builds_packed_grouped_experts() -> None:
     named = dict(experts.named_parameters())
     assert set(named) == {"gate_up_proj", "down_proj"}
     # NPU grouped-GEMM layout, not the transformers [out, in] orientation.
-    assert tuple(named["gate_up_proj"].shape) == (_NUM_EXPERTS, _HIDDEN, 2 * _INTERMEDIATE)
-    assert tuple(named["down_proj"].shape) == (_NUM_EXPERTS, _INTERMEDIATE, _HIDDEN)
+    assert tuple(named["gate_up_proj"].shape) == (_NUM_EXPERTS, 2 * _INTERMEDIATE, _HIDDEN)
+    assert tuple(named["down_proj"].shape) == (_NUM_EXPERTS, _HIDDEN, _INTERMEDIATE)
     assert experts.is_transposed is True
 
     # The stock per-expert parameter names are gone from the block.
@@ -142,7 +144,7 @@ def test_factory_random_initialization_contract() -> None:
 
 
 def test_make_transforms_stack_and_transpose_checkpoint_tensors() -> None:
-    """PackExperts + Transpose produce the packed NPU layout from per-expert weights."""
+    """PackExperts produce the packed checkpoint layout from per-expert weights."""
     block = _SparseMoeBlock()
     with torch.no_grad():
         for index, expert in enumerate(block.experts):
@@ -182,17 +184,17 @@ def test_make_transforms_stack_and_transpose_checkpoint_tensors() -> None:
 
     # Per-Linear [out, in] weights stack to [E, out, in] then transpose into
     # the NPU grouped-GEMM orientation the packed parameters hold.
-    assert tuple(packed_gate_up.shape) == (_NUM_EXPERTS, _HIDDEN, 2 * _INTERMEDIATE)
-    assert tuple(packed_down.shape) == (_NUM_EXPERTS, _INTERMEDIATE, _HIDDEN)
+    assert tuple(packed_gate_up.shape) == (_NUM_EXPERTS, 2 * _INTERMEDIATE, _HIDDEN)
+    assert tuple(packed_down.shape) == (_NUM_EXPERTS, _HIDDEN, _INTERMEDIATE)
     for expert_index in range(_NUM_EXPERTS):
         gate_weight = block.experts[expert_index].gate_proj.weight
         up_weight = block.experts[expert_index].up_proj.weight
         down_weight = block.experts[expert_index].down_proj.weight
         # packed[e] is the transposed [in, out] form: columns 0:I are gate,
         # columns I:2I are up; down likewise transposed.
-        assert torch.equal(packed_gate_up[expert_index, :, :_INTERMEDIATE].t(), gate_weight)
-        assert torch.equal(packed_gate_up[expert_index, :, _INTERMEDIATE:].t(), up_weight)
-        assert torch.equal(packed_down[expert_index].t(), down_weight)
+        assert torch.equal(packed_gate_up[expert_index, :_INTERMEDIATE], gate_weight)
+        assert torch.equal(packed_gate_up[expert_index, _INTERMEDIATE:], up_weight)
+        assert torch.equal(packed_down[expert_index], down_weight)
 
 
 def test_pack_experts_rejects_missing_patterns() -> None:
