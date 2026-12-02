@@ -5,6 +5,8 @@ This catalog describes the agent workflows, standalone tooling, and examples
 in this directory. Model bring-up and performance experiments use the
 training interfaces available in the selected checkout.
 
+## Workflow catalog
+
 ### Skills
 
 | Skill | Entry point |
@@ -29,6 +31,7 @@ training interfaces available in the selected checkout.
 | **mfu-riser** | [Evidence-based training performance optimization](skills/mfu-riser/SKILL.md) |
 | **moe-optimizer** | [MoE performance diagnosis and candidate selection](skills/moe-optimizer/SKILL.md) |
 | **moe-profiler** | [MoE expert load and communication profiling](skills/moe-profiler/SKILL.md) |
+| **op-select-dev** | [Operator backend selection and integration](skills/op-select-dev/SKILL.md) |
 | **parallel-strategy-analyzer** | [Parallel layout analysis](skills/parallel-strategy-analyzer/SKILL.md) |
 | **perf-playbook** | [Training performance diagnosis and tuning methods](skills/perf-playbook/SKILL.md) |
 | **precision** | [Tensor dump comparison and numerical diagnosis](skills/precision/SKILL.md) |

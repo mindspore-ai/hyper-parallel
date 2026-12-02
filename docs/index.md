@@ -32,6 +32,10 @@ Documentation for the distributed parallel acceleration library optimized for As
 | [LlamaFactory + HyperParallel SFT Training](./guide/llama_factory_hyperparallel_sft_guide.md) | SFT configuration, launch, numerical validation, and performance validation |
 | [Model Integration Validation](./guide/trainer/model_integration_validation.md) | Adapter declarations, structural checks, module parity, numerical validation matrices, and evidence reports |
 
+## Design Archive
+
+[Feature RFCs](./design/README.md) document design decisions, implementation references, and validation boundaries.
+
 ## API Reference
 
 | Document | Description |
