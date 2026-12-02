@@ -149,7 +149,7 @@ class HSDPParamV2:
             return f"{module_info.module.__class__.__name__}.{module_info.param_name}@{id(self):x}"
         return f"{self.__class__.__name__}@{id(self):x}"
 
-    def __init__(  # pylint: disable=unused-argument
+    def __init__(
         self,
         param: nn.Parameter,
         module_info: ParamModuleInfo,
@@ -187,6 +187,7 @@ class HSDPParamV2:
         self.orig_dtype = None
         self.param_dtype = None
         self.reduce_dtype = None
+        self.apply_grad_on_fp32_main_grad = mp_policy.apply_grad_on_fp32_main_grad
         self.offload_to_cpu: bool = isinstance(offload_policy, CPUOffloadPolicy)
         self.pin_memory = (
             self.offload_to_cpu and cast(CPUOffloadPolicy, offload_policy).pin_memory

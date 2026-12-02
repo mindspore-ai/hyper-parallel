@@ -724,8 +724,8 @@ class HSDPSchedulerV2:
         """Release occupied slots and submit full gradients left by the root hook."""
         context = self.scheduler_ctx
         direct_params = chain.from_iterable(context.pre_reduce_scatter_params)
-        replica_params = (param for groups in context.pre_all_reduce_groups for group in groups
-                          for param in group.hsdp_params)
+        replica_groups = chain.from_iterable(context.pre_all_reduce_groups)
+        replica_params = chain.from_iterable(group.hsdp_params for group in replica_groups)
         blocked_params = {
             param for param in chain(direct_params, replica_params)
             if param.unsharded_param.grad is not None or param.unsharded_accumulated_grad_data is not None
