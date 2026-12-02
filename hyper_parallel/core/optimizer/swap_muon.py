@@ -18,13 +18,21 @@
 
 from __future__ import annotations
 
+from collections import defaultdict, deque
 from dataclasses import dataclass
+from itertools import groupby
 import math
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 import torch
+import torch.distributed as dist
 
-from hyper_parallel.core.optimizer.muon import Muon
+from hyper_parallel.core.optimizer.muon import (
+    Muon,
+    _BroadcastShardBatch,
+    _ShardBatch,
+    _ShardPipelineBuffers,
+)
 from hyper_parallel.core.optimizer.optimizer import AsyncReplicateBroadcaster
 from hyper_parallel.core.optimizer.sharding_category import HSDPGroupAssignment
 from hyper_parallel.core.optimizer.swap_optimizer_base import (
@@ -67,6 +75,8 @@ class MuonSwapUnit:
             broadcast.  Only the last unit of an assignment sets it, so an
             assignment split into several NS batches still issues the single
             flush the bare schedule issues.
+        logical_device: Device shared by the logical parameters before
+            rank-local ownership and gradient filtering.
     """
 
     params: List[torch.nn.Parameter]
@@ -76,6 +86,7 @@ class MuonSwapUnit:
     hsdp_assign: Optional[HSDPGroupAssignment] = None
     post_update_params: Tuple[torch.nn.Parameter, ...] = ()
     flushes_broadcast: bool = False
+    logical_device: Optional[torch.device] = None
 
     @property
     def group_index(self) -> int:
@@ -86,6 +97,18 @@ class MuonSwapUnit:
     def kind(self) -> str:
         """Return the execution-path kind from the schedule identity."""
         return self.schedule_key[1]
+
+
+@dataclass
+class _MuonSwapPartitionUnit:
+    """Update units that must stay resident for one native Muon pipeline."""
+
+    units: List[MuonSwapUnit]
+
+    @property
+    def logical_nbytes(self) -> int:
+        """Return the rank-independent swap cost of the grouped units."""
+        return sum(unit.logical_nbytes for unit in self.units)
 
 
 class MuonSwapAdapter(StateSwapAdapter):
@@ -311,10 +334,13 @@ class MuonSwapAdapter(StateSwapAdapter):
             flushes_broadcast: bool = False,
     ) -> MuonSwapUnit:
         """Project a logical unit onto local gradient-bearing owners and slots."""
+        logical_params = list(logical_params)
         logical_nbytes = sum(
             math.prod(param.shape) * self._runtime_local_tensor(param).element_size()
             for param in logical_params
         )
+        logical_devices = {self._runtime_local_tensor(param).device for param in logical_params}
+        logical_device = next(iter(logical_devices)) if len(logical_devices) == 1 else None
         params = [param for param in params if param.grad is not None]
         post_update_params = tuple(
             param for param in post_update_params if param.grad is not None
@@ -333,6 +359,7 @@ class MuonSwapAdapter(StateSwapAdapter):
             hsdp_assign=hsdp_assign,
             post_update_params=post_update_params,
             flushes_broadcast=flushes_broadcast,
+            logical_device=logical_device,
         )
 
     def _make_hsdp_units(
@@ -443,23 +470,360 @@ class MuonSwapAdapter(StateSwapAdapter):
 
     # ------------------------------------------------------------------ execution
     def iter_update_units(self, step_context: Dict[str, Any]) -> List[MuonSwapUnit]:
-        """Return the units built by :meth:`prepare_step`."""
+        """Return the units built by :meth:`prepare_step`.
+
+        Args:
+            step_context: Context returned by :meth:`prepare_step`.
+
+        Returns:
+            Ordered Muon update units for this step.
+        """
         return step_context["units"]
 
     def partition_costs(self, units: Sequence[MuonSwapUnit], step_context: Any) -> Sequence[int]:
-        """Return logical momentum bytes without consulting local slots or gradients."""
+        """Return logical momentum bytes without consulting local slots or gradients.
+
+        Args:
+            units: Ordered Muon update units.
+            step_context: Unused step context supplied by the shared runtime.
+
+        Returns:
+            Rank-independent logical byte cost for every unit.
+        """
         del step_context
         return [unit.logical_nbytes for unit in units]
+
+    def partition_update_units(
+            self,
+            units: Sequence[MuonSwapUnit],
+            step_context: Any,
+    ) -> List[List[MuonSwapUnit]]:
+        """Keep the minimum native overlap window resident in each swap batch.
+
+        Args:
+            units: Ordered Muon update units.
+            step_context: Context returned by :meth:`prepare_step`.
+
+        Returns:
+            Swap batches with native overlap windows kept intact.
+        """
+        if not self.optimizer.overlap_shard_comm:
+            return super().partition_update_units(units, step_context)
+
+        partitions = self._build_overlap_partitions(list(units))
+        if partitions is None:
+            return super().partition_update_units(units, step_context)
+        planned = self.runtime.partition(
+            partitions,
+            unit_costs=[partition.logical_nbytes for partition in partitions],
+        )
+        return [
+            [unit for partition in batch for unit in partition.units]
+            for batch in planned
+        ]
+
+    def run_pipeline(
+            self,
+            batches: Sequence[Sequence[MuonSwapUnit]],
+            step_context: Any,
+    ) -> None:
+        """Keep one native shard pipeline alive across logical swap batches."""
+        batch_lists = [list(batch) for batch in batches]
+        if not self._supports_cross_partition_pipeline(batch_lists):
+            super().run_pipeline(batch_lists, step_context)
+            return
+
+        pipeline = _MuonCrossPartitionPipeline(
+            self,
+            step_context["broadcaster"],
+        )
+        try:
+            self.runtime.run_delayed_pipeline(
+                batch_lists,
+                step_context,
+                pipeline.consume_batch,
+                pipeline.finish,
+            )
+        except Exception:
+            pipeline.abort()
+            raise
+
+    def _supports_cross_partition_pipeline(
+            self,
+            batches: Sequence[Sequence[MuonSwapUnit]],
+    ) -> bool:
+        """Return whether logical batches contain a shard run crossing a boundary."""
+        if not self.optimizer.overlap_shard_comm or len(batches) < 2:
+            return False
+        if any(unit.kind != _HSDP for batch in batches for unit in batch):
+            return False
+        if not self.runtime.supports_delayed_pipeline(batches):
+            return False
+        for current, following in zip(batches, batches[1:]):
+            if not current or not following:
+                continue
+            current_key = self._shard_pipeline_key(current[-1])
+            following_key = self._shard_pipeline_key(following[0])
+            if current_key is not None and current_key == following_key:
+                return True
+        return False
+
+    def _build_overlap_partitions(
+            self,
+            units: List[MuonSwapUnit],
+    ) -> Optional[List[_MuonSwapPartitionUnit]]:
+        """Pair shard units and attach local work to otherwise single-unit runs."""
+        pipeline_local_keys = {
+            (unit.group_index, key[0])
+            for unit in units
+            for key in (self._shard_pipeline_key(unit),)
+            if key is not None
+        }
+        if not pipeline_local_keys:
+            return None
+
+        partitions, local_partitions, target_partitions = self._group_overlap_partitions(
+            units,
+            pipeline_local_keys,
+        )
+        moved_partition_ids = self._attach_local_overlap_partitions(local_partitions, target_partitions)
+        return [partition for partition in partitions if id(partition) not in moved_partition_ids]
+
+    def _group_overlap_partitions(
+            self,
+            units: List[MuonSwapUnit],
+            pipeline_local_keys: set[Tuple[int, torch.device]],
+    ) -> Tuple[
+        List[_MuonSwapPartitionUnit],
+        Dict[Tuple[int, torch.device], deque],
+        Dict[Tuple[int, torch.device], deque],
+    ]:
+        """Build shard pairs and index movable local and singleton shard units."""
+        local_partitions: Dict[Tuple[int, torch.device], deque] = defaultdict(deque)
+        target_partitions: Dict[Tuple[int, torch.device], deque] = defaultdict(deque)
+        partitions: List[_MuonSwapPartitionUnit] = []
+
+        for key, run in groupby(units, key=self._shard_pipeline_key):
+            run_units = list(run)
+            if key is None:
+                for unit in run_units:
+                    partition = _MuonSwapPartitionUnit([unit])
+                    partitions.append(partition)
+                    local_key = self._local_overlap_key(unit, pipeline_local_keys)
+                    if local_key is not None:
+                        local_partitions[local_key].append(partition)
+                continue
+
+            for start in range(0, len(run_units), 2):
+                partition = _MuonSwapPartitionUnit(run_units[start:start + 2])
+                partitions.append(partition)
+                if len(partition.units) == 1:
+                    unit = partition.units[0]
+                    target_partitions[(unit.group_index, key[0])].append(partition)
+        return partitions, local_partitions, target_partitions
+
+    @staticmethod
+    def _attach_local_overlap_partitions(
+            local_partitions: Dict[Tuple[int, torch.device], deque],
+            target_partitions: Dict[Tuple[int, torch.device], deque],
+    ) -> set[int]:
+        """Move at most one matching local unit into every singleton shard window."""
+        moved_partition_ids = set()
+        for local_key, targets in target_partitions.items():
+            candidates = local_partitions.get(local_key)
+            while candidates and targets:
+                local_partition = candidates.popleft()
+                targets.popleft().units.extend(local_partition.units)
+                moved_partition_ids.add(id(local_partition))
+        return moved_partition_ids
 
     def step_batch(self, batch: List[MuonSwapUnit], step_context: Dict[str, Any]) -> None:
         """Run one prefetched batch of Muon update units.
 
         The runtime has already waited for this batch's H2D before calling in,
         so every slot the batch reads is device-resident here.
+
+        Args:
+            batch: Resident update units assigned to this swap partition.
+            step_context: Context holding the step broadcaster.
         """
         broadcaster = step_context["broadcaster"]
+        if self.optimizer.overlap_shard_comm:
+            self._run_overlap_batch(batch, broadcaster)
+            return
         for unit in batch:
             self._run_unit(unit, broadcaster)
+
+    def _run_overlap_batch(
+            self,
+            batch: List[MuonSwapUnit],
+            broadcaster: AsyncReplicateBroadcaster,
+    ) -> None:
+        """Run overlap-eligible units through Muon's native shard pipeline.
+
+        Swap batches remain the residency boundary: only momentum slots already
+        prefetched for ``batch`` may participate in a run. Muon reconnects its
+        final apply event to the current compute stream before returning, so the
+        swap runtime can safely use its existing current-stream event for D2H.
+        """
+        pipeline_local_keys = {
+            (unit.group_index, key[0])
+            for unit in batch
+            for key in (self._shard_pipeline_key(unit),)
+            if key is not None
+        }
+        if not pipeline_local_keys:
+            self._run_units(batch, broadcaster)
+            return
+
+        remaining, local_batches = self._extract_local_overlap_batches(
+            batch, pipeline_local_keys,
+        )
+        runs = self._build_overlap_runs(remaining)
+        shard_runs, quotas = self._plan_local_overlap(runs, local_batches)
+        self._execute_overlap_runs(runs, shard_runs, local_batches, quotas, broadcaster)
+        self._drain_local_batches(local_batches)
+
+    def _extract_local_overlap_batches(
+            self,
+            batch: List[MuonSwapUnit],
+            pipeline_local_keys: set[Tuple[int, torch.device]],
+    ) -> Tuple[List[MuonSwapUnit], Dict[Any, Any]]:
+        """Move independent resident units into Muon's local work queues."""
+        local_batches = {}
+        local_unit_ids = set()
+        for unit in batch:
+            local_key = self._local_overlap_key(unit, pipeline_local_keys)
+            if local_key is None:
+                continue
+            if unit.params:
+                local_batches.setdefault(local_key, deque()).append(unit.params)
+            local_unit_ids.add(id(unit))
+        return [unit for unit in batch if id(unit) not in local_unit_ids], local_batches
+
+    def _build_overlap_runs(self, units: List[MuonSwapUnit]) -> List[Tuple[Any, List[MuonSwapUnit]]]:
+        """Group consecutive units by Muon's native shard pipeline key."""
+        return [
+            (key, list(units))
+            for key, units in groupby(units, key=self._shard_pipeline_key)
+        ]
+
+    def _plan_local_overlap(
+            self,
+            runs: List[Tuple[Any, List[MuonSwapUnit]]],
+            local_batches: Dict[Any, Any],
+    ) -> Tuple[Dict[int, Any], Dict[Any, Any]]:
+        """Plan local windows from the resident shard parameters only."""
+        if not local_batches:
+            return {}, {}
+        shard_runs = {}
+        counts = defaultdict(int)
+        for run_index, (key, units) in enumerate(runs):
+            if key is None:
+                continue
+            batches = list(self._iter_shard_batches(units))
+            shard_runs[run_index] = batches
+            if batches:
+                counts[batches[0].group_idx, key[0]] += 1
+            for shard_batch in batches:
+                counts[shard_batch.group_idx, key[0]] += 1
+
+        quotas = {}
+        for local_key, windows in counts.items():
+            num_local = len(local_batches.get(local_key, ()))
+            if num_local:
+                quotas[local_key] = deque(
+                    (index + 1) * num_local // windows - index * num_local // windows
+                    for index in range(windows)
+                )
+        return shard_runs, quotas
+
+    def _execute_overlap_runs(
+            self,
+            runs: List[Tuple[Any, List[MuonSwapUnit]]],
+            shard_runs: Dict[int, Any],
+            local_batches: Dict[Any, Any],
+            quotas: Dict[Any, Any],
+            broadcaster: AsyncReplicateBroadcaster,
+    ) -> None:
+        """Execute serial runs and native Muon shard pipeline runs in order."""
+        for run_index, (key, units) in enumerate(runs):
+            if key is None:
+                self._run_units(units, broadcaster)
+                continue
+            planned_batches = shard_runs.get(run_index)
+            if planned_batches is None:
+                planned_batches = self._iter_shard_batches(units)
+            shard_batches = iter(planned_batches)
+            self.optimizer._process_shard_pipeline(
+                shard_batches, key[0], broadcaster, local_batches, quotas,
+            )
+
+    def _iter_shard_batches(self, units: Iterable[MuonSwapUnit]) -> Iterator[_ShardBatch]:
+        """Build native shard batches without changing assignment membership.
+
+        ``unit.params`` is the local projection whose active momentum state is
+        resident in this swap batch.  Muon's shard collectives, however, are
+        defined over the complete owner assignment, including parameters whose
+        gradient is absent on this step.  Keep those two concerns separate so
+        batch boundaries and collective payloads stay identical to native Muon.
+        """
+        for unit in units:
+            assignment = unit.hsdp_assign
+            if assignment is None:
+                raise RuntimeError("Muon swap shard pipeline unit is missing its group assignment.")
+            shard_size = dist.get_world_size(assignment.shard_pgs[0])
+            batches = self.optimizer._split_into_memory_safe_batches(
+                assignment.owned_params,
+                shard_size,
+                shard_size,
+            )
+            for batch_index, params in enumerate(batches):
+                yield _ShardBatch(
+                    unit.group_index,
+                    assignment,
+                    params,
+                    batch_index == len(batches) - 1,
+                )
+
+    def _drain_local_batches(self, local_batches: Dict[Any, Any]) -> None:
+        """Run local work left after the shard communication windows."""
+        for (group_index, _), queue in local_batches.items():
+            while queue:
+                self.optimizer._run_local_batch(group_index, queue)
+
+    def _run_units(
+            self,
+            units: Iterable[MuonSwapUnit],
+            broadcaster: AsyncReplicateBroadcaster,
+    ) -> None:
+        """Run units through the serial swap path in schedule order."""
+        for unit in units:
+            self._run_unit(unit, broadcaster)
+
+    def _shard_pipeline_key(self, unit: MuonSwapUnit) -> Any:
+        """Return Muon's overlap key for one sharded swap unit."""
+        if unit.kind != _HSDP or unit.hsdp_assign is None:
+            return None
+        return self.optimizer._shard_pipeline_key((unit.group_index, unit.hsdp_assign))
+
+    def _local_overlap_key(
+            self,
+            unit: MuonSwapUnit,
+            pipeline_local_keys: set[Tuple[int, torch.device]],
+    ) -> Optional[Tuple[int, torch.device]]:
+        """Return the matching shard run for independent local work."""
+        if unit.kind == _HSDP:
+            assignment = unit.hsdp_assign
+            if assignment is None or assignment.is_shard or assignment.is_replicated:
+                return None
+        elif unit.kind != _NO_COMM:
+            return None
+
+        if unit.logical_device is None:
+            return None
+        local_key = unit.group_index, unit.logical_device
+        return local_key if local_key in pipeline_local_keys else None
 
     def _run_unit(self, unit: MuonSwapUnit, broadcaster: AsyncReplicateBroadcaster) -> None:
         """Run one atomic update unit with the matching Muon method."""
@@ -502,8 +866,226 @@ class MuonSwapAdapter(StateSwapAdapter):
         self.optimizer._process_unshard_params(group, ns_inputs)
 
     def finish_step(self, step_context: Any) -> None:
-        """Wait for every parameter broadcast issued during this step."""
+        """Wait for every parameter broadcast issued during this step.
+
+        Args:
+            step_context: Context holding the step broadcaster.
+        """
         step_context["broadcaster"].wait_all()
+
+
+class _MuonCrossPartitionPipeline:
+    """Incrementally replay Muon's shard pipeline over swap residency windows.
+
+    The class only schedules Muon's existing gather, Newton-Schulz, broadcast
+    and apply helpers.  It does not implement optimizer math.  A swap batch is
+    reported complete after every momentum buffer in it has been consumed, so
+    the packed runtime may reuse that batch's staging arena without breaking the
+    communication pipeline.
+    """
+
+    def __init__(
+            self,
+            adapter: MuonSwapAdapter,
+            broadcaster: AsyncReplicateBroadcaster,
+    ) -> None:
+        """Bind the adapter and initialize an empty native pipeline."""
+        self.adapter = adapter
+        self.optimizer = adapter.optimizer
+        self.broadcaster = broadcaster
+        self._remaining: Dict[int, int] = {}
+        self._fed = set()
+        self._reported = set()
+        self._report_completion: Optional[Callable[[int], None]] = None
+        self._candidate = None
+        self._active_key = None
+        self._active_batch = None
+        self._active_inputs = None
+        self._active_coords = None
+        self._pending = None
+        self._buffers = None
+        self._devices = set()
+
+    def consume_batch(
+            self,
+            batch_index: int,
+            units: List[MuonSwapUnit],
+            step_context: Any,
+            report_completion: Callable[[int], None],
+    ) -> None:
+        """Feed one resident swap batch and immediately report releasable state."""
+        del step_context
+        self._report_completion = report_completion
+        try:
+            operations = self._plan_operations(batch_index, units)
+            self._remaining[batch_index] = len(operations)
+            for operation, key, unit, shard_batch in operations:
+                if operation == "serial":
+                    self._flush_segment()
+                    self.adapter._run_unit(unit, self.broadcaster)
+                    self._complete_operation(batch_index)
+                    continue
+                if self._active_key is not None and key != self._active_key:
+                    self._flush_segment()
+                self._push_shard(batch_index, key, unit, shard_batch)
+
+            self._fed.add(batch_index)
+            self._mark_ready(batch_index)
+        finally:
+            self._report_completion = None
+
+    def _plan_operations(
+            self,
+            batch_index: int,
+            units: List[MuonSwapUnit],
+    ) -> List[Tuple[str, Any, MuonSwapUnit, Optional[_ShardBatch]]]:
+        """Materialize operation counts before callbacks can complete a batch."""
+        del batch_index
+        operations = []
+        for unit in units:
+            key = self.adapter._shard_pipeline_key(unit)
+            if key is None:
+                operations.append(("serial", None, unit, None))
+                continue
+            shard_batches = list(self.adapter._iter_shard_batches((unit,)))
+            if not shard_batches:
+                operations.append(("serial", None, unit, None))
+                continue
+            self._devices.add(key[0])
+            operations.extend(("shard", key, unit, shard_batch) for shard_batch in shard_batches)
+        return operations
+
+    def _push_shard(
+            self,
+            owner: int,
+            key: Any,
+            unit: MuonSwapUnit,
+            batch: _ShardBatch,
+    ) -> None:
+        """Append one shard batch, starting overlap when its successor arrives."""
+        if self._candidate is not None:
+            candidate_owner, candidate_key, _, candidate_batch = self._candidate
+            if candidate_key != key:
+                self._flush_segment()
+            else:
+                self._start_pipeline(candidate_owner, candidate_key, candidate_batch)
+                self._candidate = None
+                self._advance_pipeline(owner, batch)
+                return
+
+        if self._active_batch is None:
+            self._candidate = (owner, key, unit, batch)
+            self._active_key = key
+            return
+        self._advance_pipeline(owner, batch)
+
+    def _start_pipeline(self, owner: int, key: Any, batch: _ShardBatch) -> None:
+        """Prepare the first shard batch once a second batch proves overlap useful."""
+        self._active_key = key
+        self._buffers = _ShardPipelineBuffers()
+        self._active_batch = batch
+        self._active_inputs, self._active_coords = self.optimizer._prepare_shard_batch(
+            batch,
+            self._buffers,
+            lambda: None,
+        )
+        # Prepare has updated momentum and moved all following work onto
+        # independent pipeline buffers, so the packed state may leave now.
+        self._complete_operation(owner)
+
+    def _advance_pipeline(self, owner: int, batch: _ShardBatch) -> None:
+        """Gather the following shard while computing and broadcasting the active one."""
+        inputs, coords = self.optimizer._prepare_shard_batch(
+            batch,
+            self._buffers,
+            self._compute_active,
+        )
+        self._active_batch = batch
+        self._active_inputs = inputs
+        self._active_coords = coords
+        self._complete_operation(owner)
+
+    def _compute_active(self) -> None:
+        """Run Muon's unchanged compute/broadcast body for the active shard."""
+        batch = self._active_batch
+        pg = batch.assignment.shard_pgs[0]
+        with torch.profiler.record_function("muon.pipeline.ns"):
+            updates = self.optimizer._compute_shard_updates(
+                self._active_inputs,
+                self.optimizer.param_groups[batch.group_idx],
+                dist.get_world_size(pg),
+            )
+
+        if self._pending is not None:
+            self.optimizer._apply_pipeline_batch(self._pending, self.broadcaster)
+
+        with torch.profiler.record_function("muon.pipeline.broadcast"):
+            packed = self.optimizer._pack_shard_updates(
+                batch.params,
+                updates,
+                self._active_coords,
+                (dist.get_rank(pg),),
+                device=self._active_key[0],
+                buffer_cache=self._buffers.broadcast,
+            )
+            works = self.optimizer._launch_shard_axis_broadcasts(packed, pg, 0, ())
+        self._pending = _BroadcastShardBatch(batch, packed, works)
+
+    def _flush_segment(self) -> None:
+        """Finish the current key, retaining Muon's serial single-batch behavior."""
+        if self._candidate is not None:
+            owner, _, unit, _ = self._candidate
+            self.adapter._run_unit(unit, self.broadcaster)
+            self._complete_operation(owner)
+            self._candidate = None
+            self._active_key = None
+            return
+        if self._active_batch is None:
+            self._active_key = None
+            return
+
+        self._compute_active()
+        self.optimizer._apply_pipeline_batch(self._pending, self.broadcaster)
+        self._active_key = None
+        self._active_batch = None
+        self._active_inputs = None
+        self._active_coords = None
+        self._pending = None
+        self._buffers = None
+
+    def _complete_operation(self, owner: int) -> None:
+        """Account for one operation after its momentum state is no longer read."""
+        remaining = self._remaining[owner] - 1
+        if remaining < 0:
+            raise RuntimeError(f"Muon swap batch {owner} completed more work than planned.")
+        self._remaining[owner] = remaining
+        self._mark_ready(owner)
+
+    def _mark_ready(self, owner: int) -> None:
+        """Immediately report a fully fed batch whose momentum is no longer read."""
+        if owner not in self._fed or self._remaining.get(owner) != 0 or owner in self._reported:
+            return
+        if self._report_completion is None:
+            raise RuntimeError("Muon swap completion was produced outside the packed runtime callback.")
+        self._reported.add(owner)
+        self._report_completion(owner)
+
+    def finish(self, step_context: Any, report_completion: Callable[[int], None]) -> None:
+        """Flush the final native pipeline and immediately release remaining state."""
+        del step_context
+        self._report_completion = report_completion
+        try:
+            self._flush_segment()
+            incomplete = {owner: count for owner, count in self._remaining.items() if count}
+            if incomplete:
+                raise RuntimeError(f"Muon cross-partition pipeline left incomplete work: {incomplete}.")
+        finally:
+            self._report_completion = None
+
+    def abort(self) -> None:
+        """Drain submitted device collectives before pipeline scratch is released."""
+        for device in self._devices:
+            getattr(torch, device.type).synchronize(device)
 
 
 def build_muon_swap_adapter(optimizer: Any, config: Any, runtime: Any) -> MuonSwapAdapter:

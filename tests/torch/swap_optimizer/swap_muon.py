@@ -78,7 +78,14 @@ class _MuonNet(torch.nn.Module):
         self.weight1 = torch.nn.Parameter(torch.randn(_OUTPUT_DIM, _HIDDEN_DIM) * 0.02)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Run the forward network."""
+        """Run the forward network.
+
+        Args:
+            x: Input activation matrix.
+
+        Returns:
+            Network output matrix.
+        """
         return self.weight1 @ torch.relu(self.weight0 @ x)
 
 
@@ -518,7 +525,17 @@ def _step_collective_trace(optimizer):
     def broadcast(
             tensor: torch.Tensor, src: int, group: Optional[dist.ProcessGroup] = None, async_op: bool = False,
     ) -> Optional[dist.Work]:
-        """Record the real broadcast and preserve its asynchronous work handle."""
+        """Record the real broadcast and preserve its asynchronous work handle.
+
+        Args:
+            tensor: Broadcast payload.
+            src: Global source rank.
+            group: Process group used by the broadcast.
+            async_op: Whether to return an asynchronous work handle.
+
+        Returns:
+            Work handle for an asynchronous broadcast, otherwise ``None``.
+        """
         trace.append(("broadcast", tuple(dist.get_process_group_ranks(group)), src,
                       tuple(tensor.shape), str(tensor.dtype), async_op))
         return real_broadcast(tensor, src=src, group=group, async_op=async_op)
@@ -527,7 +544,17 @@ def _step_collective_trace(optimizer):
             output: torch.Tensor, tensor: torch.Tensor,
             group: Optional[dist.ProcessGroup] = None, async_op: bool = False,
     ) -> Optional[dist.Work]:
-        """Record the real input gather without changing its completion semantics."""
+        """Record the real input gather without changing its completion semantics.
+
+        Args:
+            output: Gather destination tensor.
+            tensor: Rank-local gather input.
+            group: Process group used by the gather.
+            async_op: Whether to return an asynchronous work handle.
+
+        Returns:
+            Work handle for an asynchronous gather, otherwise ``None``.
+        """
         trace.append(("all_gather", tuple(dist.get_process_group_ranks(group)),
                       tuple(output.shape), tuple(tensor.shape), str(tensor.dtype), async_op))
         return real_gather(output, tensor, group=group, async_op=async_op)
@@ -601,6 +628,280 @@ def _run_hsdp_logical_schedule(shard_size, packed_swap=False):
                     swapped.load_state_dict(swapped_state)
         del bare, swapped, bare_params, swapped_params
         _release_device_memory()
+
+
+def _overlap_params(mesh, replica_count=None, group_count=3, include_local=True):
+    """Build independent local work and sharded matrices for several groups."""
+    params = []
+    groups = []
+    for group_index in range(group_count):
+        initial = torch.arange(32, device="npu", dtype=torch.float32).view(8, 4) * 0.01 + group_index
+        placements = [Shard(group_index % 2)]
+        if replica_count is not None:
+            placements = [Replicate(), *placements]
+        group_params = [
+            torch.nn.Parameter(distribute_tensor(initial, mesh, placements)),
+            torch.nn.Parameter(distribute_tensor(initial + 0.5, mesh, placements)),
+        ]
+        if include_local:
+            group_params.append(torch.nn.Parameter(initial[:4].clone()))
+        params.extend(group_params)
+        groups.append({"params": group_params})
+    return params, groups
+
+
+def _assign_overlap_grads(params, step):
+    """Assign identical logical gradients to serial and overlapping optimizers."""
+    for param_index, param in enumerate(params):
+        value = step + 1 + param_index * 0.01
+        grad = torch.full(tuple(param.shape), value, device="npu", dtype=param.dtype)
+        if isinstance(param, DTensor):
+            grad = distribute_tensor(grad, param.device_mesh, param.placements)
+        param.grad = grad
+
+
+def _edge_overlap_params(mesh, group_count=6):
+    """Build alternating uneven and empty local shards for overlap edge cases."""
+    params = []
+    groups = []
+    for group_index in range(group_count):
+        rows = 3 if group_index % 2 == 0 else 1
+        initial = torch.arange(rows * 4, device="npu", dtype=torch.float32).view(rows, 4)
+        initial = initial * 0.01 + group_index
+        group_params = [
+            torch.nn.Parameter(distribute_tensor(initial, mesh, [Shard(0)])),
+            torch.nn.Parameter(distribute_tensor(initial + 0.5, mesh, [Shard(0)])),
+        ]
+        params.extend(group_params)
+        groups.append({"params": group_params})
+    return params, groups
+
+
+def _assert_overlap_parity(reference, swapped, reference_params, swapped_params):
+    """Compare parameters and momentum for packed, device and absent local state."""
+    for expected, actual in zip(reference_params, swapped_params):
+        torch.testing.assert_close(
+            to_local_if_dtensor(actual),
+            to_local_if_dtensor(expected),
+            rtol=1e-5,
+            atol=1e-6,
+        )
+        if expected not in reference.state:
+            assert actual not in swapped.state, "Swap path unexpectedly allocated momentum state"
+            continue
+        expected_momentum = to_local_if_dtensor(reference.state[expected]["momentum_buffer"])
+        state_momentum = swapped.state[actual]["momentum_buffer"]
+        slot = next(
+            candidate
+            for candidate in swapped.adapter.all_slots()
+            if candidate.tensor is state_momentum or candidate.cpu_tensor is state_momentum
+        )
+        actual_momentum = (
+            slot.cpu_tensor
+            if slot.swappable
+            else to_local_if_dtensor(state_momentum)
+        )
+        torch.testing.assert_close(actual_momentum.cpu(), expected_momentum.cpu(), rtol=0, atol=0)
+
+
+def _run_swap_muon_overlap(packed_swap, replica_count=None):
+    """Compare swapped overlap execution with a serial Muon trajectory."""
+    init_dist()
+    if replica_count is None:
+        mesh = init_device_mesh("npu", (2,), mesh_dim_names=("shard",))
+    else:
+        mesh = init_device_mesh("npu", (replica_count, 2), mesh_dim_names=("replicate", "shard"))
+    reference_params, reference_groups = _overlap_params(mesh, replica_count)
+    swapped_params, swapped_groups = _overlap_params(mesh, replica_count)
+    reference = Muon(
+        reference_groups, lr=0.013, momentum=0.93,
+        overlap_shard_comm=False, hsdp_replica_count=replica_count,
+    )
+    swapped = swap_optimizer(
+        Muon(
+            swapped_groups, lr=0.013, momentum=0.93,
+            overlap_shard_comm=True, hsdp_replica_count=replica_count,
+        ),
+        SwapOptimizerConfig(swap_times=16, min_numel=1, packed_swap=packed_swap),
+    )
+    stages = set()
+
+    for step in range(3):
+        _assign_overlap_grads(reference_params, step)
+        _assign_overlap_grads(swapped_params, step)
+        with SkipDTensorDispatch():
+            reference.step()
+        with mock.patch.object(torch.profiler, "record_function", wraps=torch.profiler.record_function) as scopes, \
+                SkipDTensorDispatch():
+            swapped.step()
+        stages.update(invocation.args[0] for invocation in scopes.call_args_list)
+
+        _assert_overlap_parity(reference, swapped, reference_params, swapped_params)
+
+        for slot in swapped.adapter.all_slots():
+            if not slot.swappable:
+                continue
+            assert slot.state == "host", f"Expected host slot, got {slot.state}"
+            if slot.packed:
+                assert slot.tensor is slot.cpu_tensor, "Packed overlap state retained a staging view"
+            else:
+                storage_size = to_local_if_dtensor(slot.tensor).untyped_storage().size()
+                assert storage_size == 0, f"Expected released state storage, got {storage_size} bytes"
+
+    expected_stages = {"muon.pipeline.gather", "muon.pipeline.local_ns", "muon.pipeline.apply"}
+    assert expected_stages.issubset(stages), (
+        f"Expected overlap stages {expected_stages}, got {stages}"
+    )
+    del reference, swapped, reference_params, swapped_params
+    _release_device_memory()
+
+
+def test_swap_muon_overlap_2p() -> None:
+    """Verify per-tensor state swap preserves Muon's communication overlap."""
+    _run_swap_muon_overlap(packed_swap=False)
+
+
+def test_swap_muon_packed_overlap_2p() -> None:
+    """Verify packed state swap preserves Muon's communication overlap."""
+    _run_swap_muon_overlap(packed_swap=True)
+
+
+def test_swap_muon_hsdp_overlap_4p() -> None:
+    """Verify per-tensor swap overlap on a replicate-by-shard HSDP mesh."""
+    _run_swap_muon_overlap(packed_swap=False, replica_count=2)
+
+
+def test_swap_muon_hsdp_packed_overlap_4p() -> None:
+    """Verify packed swap overlap on a replicate-by-shard HSDP mesh."""
+    _run_swap_muon_overlap(packed_swap=True, replica_count=2)
+
+
+def _run_swap_muon_zero_transfer_overlap(packed_swap: bool) -> None:
+    """Keep zero-state and partial-gradient ranks in either delayed transfer backend."""
+    rank, _ = init_dist()
+    mesh = init_device_mesh("npu", (2,), mesh_dim_names=("shard",))
+    reference_params, reference_groups = _overlap_params(mesh, group_count=6, include_local=False)
+    swapped_params, swapped_groups = _overlap_params(mesh, group_count=6, include_local=False)
+    reference = Muon(reference_groups, lr=0.013, momentum=0.93, overlap_shard_comm=True)
+    swapped = swap_optimizer(
+        Muon(swapped_groups, lr=0.013, momentum=0.93, overlap_shard_comm=True),
+        SwapOptimizerConfig(swap_times=16, min_numel=1, packed_swap=packed_swap),
+    )
+    delayed_backend_name = (
+        "run_delayed_packed_pipeline" if packed_swap else "run_delayed_per_tensor_pipeline"
+    )
+
+    for step in range(4):
+        if rank == 0:
+            if step == 0:
+                for param in reference_params + swapped_params:
+                    param.grad = None
+            else:
+                _assign_overlap_grads(reference_params, step)
+                _assign_overlap_grads(swapped_params, step)
+                for param in reference_params[::2] + swapped_params[::2]:
+                    param.grad = None
+        else:
+            _assign_overlap_grads(reference_params, step)
+            _assign_overlap_grads(swapped_params, step)
+
+        reference_trace = _step_collective_trace(reference)
+        delayed_backend = getattr(swapped.runtime, delayed_backend_name)
+        with mock.patch.object(swapped.runtime, delayed_backend_name, wraps=delayed_backend) as delayed:
+            swapped_trace = _step_collective_trace(swapped)
+
+        assert delayed.call_count == 1, "Every shard rank must use the cross-partition pipeline"
+        has_swappable_state = any(slot.swappable for slot in swapped.adapter.all_slots())
+        batches = delayed.call_args.args[0]
+        signature = [[unit.schedule_key for unit in batch] for batch in batches]
+        rank_paths = [None] * dist.get_world_size()
+        dist.all_gather_object(rank_paths, (delayed.call_count, has_swappable_state, signature))
+        assert all(path[0] == 1 for path in rank_paths), f"Shard ranks selected different paths: {rank_paths}"
+        assert len(signature) > 1, f"Expected a cross-partition schedule, got {signature}"
+        assert all(path[2] == signature for path in rank_paths), f"Logical batches diverged: {rank_paths}"
+        if step == 0:
+            assert [path[:2] for path in rank_paths] == [(1, False), (1, True)], (
+                f"Expected transferring and zero-transfer peers, got {rank_paths}"
+            )
+
+        assert swapped_trace == reference_trace, (
+            f"Collective mismatch: reference={reference_trace}, swap={swapped_trace}"
+        )
+        _assert_overlap_parity(reference, swapped, reference_params, swapped_params)
+        if step == 1:
+            with SkipDTensorDispatch():
+                swapped.load_state_dict(swapped.state_dict())
+
+    del reference, swapped, reference_params, swapped_params
+    _release_device_memory()
+
+
+def test_swap_muon_zero_transfer_overlap_2p() -> None:
+    """Keep packed and zero-transfer ranks in the delayed pipeline across reload."""
+    _run_swap_muon_zero_transfer_overlap(packed_swap=True)
+
+
+def test_swap_muon_per_tensor_zero_transfer_overlap_2p() -> None:
+    """Keep per-tensor and zero-transfer ranks in the delayed pipeline across reload."""
+    _run_swap_muon_zero_transfer_overlap(packed_swap=False)
+
+
+def test_swap_muon_min_numel_uneven_empty_overlap_2p() -> None:
+    """Cover threshold-asymmetric packed state with uneven and empty local shards."""
+    init_dist()
+    mesh = init_device_mesh("npu", (2,), mesh_dim_names=("shard",))
+    reference_params, reference_groups = _edge_overlap_params(mesh)
+    swapped_params, swapped_groups = _edge_overlap_params(mesh)
+    reference = Muon(reference_groups, lr=0.013, momentum=0.93, overlap_shard_comm=True)
+    swapped = swap_optimizer(
+        Muon(swapped_groups, lr=0.013, momentum=0.93, overlap_shard_comm=True),
+        SwapOptimizerConfig(swap_times=16, min_numel=8, packed_swap=True),
+    )
+
+    for step in range(2):
+        _assign_overlap_grads(reference_params, step)
+        _assign_overlap_grads(swapped_params, step)
+        reference_trace = _step_collective_trace(reference)
+        with mock.patch.object(
+                swapped.runtime,
+                "run_delayed_packed_pipeline",
+                wraps=swapped.runtime.run_delayed_packed_pipeline,
+        ) as delayed:
+            swapped_trace = _step_collective_trace(swapped)
+
+        slots = list(swapped.adapter.all_slots())
+        batches = delayed.call_args.args[0]
+        signature = [[unit.schedule_key for unit in batch] for batch in batches]
+        local_profile = (
+            delayed.call_count,
+            sum(slot.swappable for slot in slots),
+            sum(not slot.swappable for slot in slots),
+            sum(to_local_if_dtensor(param).numel() == 0 for param in swapped_params),
+            signature,
+        )
+        rank_profiles = [None] * dist.get_world_size()
+        dist.all_gather_object(rank_profiles, local_profile)
+        assert all(profile[0] == 1 for profile in rank_profiles), (
+            f"Shard ranks selected different paths: {rank_profiles}"
+        )
+        assert len(signature) > 1, f"Expected a cross-partition schedule, got {signature}"
+        assert all(profile[4] == signature for profile in rank_profiles), (
+            f"Logical batches diverged: {rank_profiles}"
+        )
+        assert rank_profiles[0][1] > 0 and rank_profiles[1][1] == 0, (
+            f"Expected min_numel=8 to split packed and zero-transfer ranks: {rank_profiles}"
+        )
+        assert all(profile[2] > 0 for profile in rank_profiles), (
+            f"Expected below-threshold local momentum state: {rank_profiles}"
+        )
+        assert rank_profiles[1][3] > 0, f"Expected empty rank-1 shards: {rank_profiles}"
+        assert swapped_trace == reference_trace, (
+            f"Collective mismatch: reference={reference_trace}, swap={swapped_trace}"
+        )
+        _assert_overlap_parity(reference, swapped, reference_params, swapped_params)
+
+    del reference, swapped, reference_params, swapped_params
+    _release_device_memory()
 
 
 def test_swap_muon_hsdp_logical_schedule_4p() -> None:
