@@ -6,7 +6,6 @@ model:
   pretrained_model_name_or_path: /path/to/Qwen3-0.6B
   torch_dtype: bfloat16
   attn_implementation: eager
-  force_hf: true
   local_files_only: true
 
 model_init_dtype: float32
@@ -53,19 +52,19 @@ plan_overrides:
       - model.norm
     replace:
       kind: module
-      source_type: transformers.models.qwen3.modeling_qwen3.Qwen3RMSNorm
+      source_type: hyper_parallel.models.qwen3.qwen3_modeling.Qwen3RMSNorm
       implementation:
         _target_: hyper_parallel.models.qwen3.adapter.conversion.module_replacement.replace_qwen3_rms_norm
   - match: "*.self_attn"
     replace:
       kind: module
-      source_type: transformers.models.qwen3.modeling_qwen3.Qwen3Attention
+      source_type: hyper_parallel.models.qwen3.qwen3_modeling.Qwen3Attention
       implementation:
         _target_: hyper_parallel.models.qwen3.adapter.conversion.module_replacement.replace_qwen3_flash_attention
   - match: "*.mlp"
     replace:
       kind: module
-      source_type: transformers.models.qwen3.modeling_qwen3.Qwen3MLP
+      source_type: hyper_parallel.models.qwen3.qwen3_modeling.Qwen3MLP
       implementation:
         _target_: hyper_parallel.models.qwen3.adapter.conversion.module_replacement.replace_qwen3_swiglu_mlp
 

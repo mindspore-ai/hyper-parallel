@@ -12,40 +12,53 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Qwen3 HF import surface and tensor-parallel specification tests."""
+"""Qwen3 local model implementation and tensor-parallel specification tests."""
 
 import unittest
 
 import torch
-from transformers.models.qwen3.configuration_qwen3 import Qwen3Config as HfQwen3Config
 from transformers.models.qwen3.modeling_qwen3 import Qwen3ForCausalLM as HfQwen3ForCausalLM
 
 from hyper_parallel.distributed.tensor_parallel.param_role import ParamRole
+from hyper_parallel.models._transformers.config_resolver import get_is_hf_model
 from hyper_parallel.models.qwen3 import qwen3_modeling
+from hyper_parallel.models.qwen3.adapter.policies.sharding import (
+    build_parameter_sharding_rules as adapter_rules,
+)
+from hyper_parallel.models.qwen3.adapter.registration import QWEN3_ADAPTER_SPEC
 from hyper_parallel.models.qwen3.qwen_spce import build_parameter_sharding_rules
 
 
 class TestQwen3ModelingSurface(unittest.TestCase):
-    """The local modeling module aliases the supported upstream HF classes."""
+    """The HP model owns Qwen3 classes and preserves upstream numerics."""
 
-    def test_hf_model_alias_and_cpu_forward(self) -> None:
-        """Build a tiny HF Qwen3 and check the causal-LM output contract."""
-        self.assertIs(qwen3_modeling.Qwen3Config, HfQwen3Config)
-        self.assertIs(qwen3_modeling.Qwen3ForCausalLM, HfQwen3ForCausalLM)
-
-        config = qwen3_modeling.Qwen3Config(
-            vocab_size=64,
-            hidden_size=32,
-            intermediate_size=64,
-            num_hidden_layers=2,
-            num_attention_heads=4,
-            num_key_value_heads=2,
-            head_dim=8,
-            use_cache=False,
+    def test_local_model_matches_transformers_cpu_forward(self) -> None:
+        """Load identical tiny weights and compare logits/loss with Transformers."""
+        config = qwen3_modeling.Qwen3Config.from_dict(
+            {
+                "architectures": ["Qwen3ForCausalLM"],
+                "vocab_size": 64,
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 8,
+                "use_cache": False,
+            }
         )
-        model = qwen3_modeling.Qwen3ForCausalLM(config).eval()
+        local_model = qwen3_modeling.Qwen3ForCausalLM(config).eval()
+        reference_model = HfQwen3ForCausalLM(config).eval()
+        self.assertIsNot(qwen3_modeling.Qwen3ForCausalLM, HfQwen3ForCausalLM)
+        self.assertEqual(
+            qwen3_modeling.Qwen3ForCausalLM.__module__,
+            "hyper_parallel.models.qwen3.qwen3_modeling",
+        )
+        self.assertFalse(get_is_hf_model(config), "Qwen3 should resolve to the HP model implementation")
+        reference_model.load_state_dict(local_model.state_dict())
         input_ids = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.long)
-        output = model(input_ids=input_ids, labels=input_ids)
+        output = local_model(input_ids=input_ids, labels=input_ids)
+        reference_output = reference_model(input_ids=input_ids, labels=input_ids)
 
         self.assertEqual(
             tuple(output.logits.shape),
@@ -54,6 +67,8 @@ class TestQwen3ModelingSurface(unittest.TestCase):
         )
         self.assertIsNotNone(output.loss)
         self.assertTrue(torch.isfinite(output.loss).item(), f"non-finite loss: {output.loss}")
+        torch.testing.assert_close(output.logits, reference_output.logits, rtol=0, atol=0)
+        torch.testing.assert_close(output.loss, reference_output.loss, rtol=0, atol=0)
 
 
 class TestQwen3TensorParallelSpecification(unittest.TestCase):
@@ -70,11 +85,6 @@ class TestQwen3TensorParallelSpecification(unittest.TestCase):
 
     def test_adapter_registration_uses_public_spec(self) -> None:
         """Keep the adapter registry on the same Qwen3 TP specification."""
-        from hyper_parallel.models.qwen3.adapter.policies.sharding import (
-            build_parameter_sharding_rules as adapter_rules,
-        )
-        from hyper_parallel.models.qwen3.adapter.registration import QWEN3_ADAPTER_SPEC
-
         self.assertIs(adapter_rules, build_parameter_sharding_rules)
         self.assertIs(QWEN3_ADAPTER_SPEC.sharding_rules, build_parameter_sharding_rules)
 

@@ -18,7 +18,7 @@ from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.qwen3.adapter.policies.sharding import (
     build_parameter_sharding_rules,
 )
-from hyper_parallel.models.registry import register_model_adapter
+from hyper_parallel.models.registry import register_custom_model, register_model_adapter
 
 
 def _load_replacements():
@@ -56,3 +56,9 @@ QWEN3_ADAPTER_SPEC = ModelAdapterSpec(
 )
 
 register_model_adapter(QWEN3_ADAPTER_SPEC)
+
+register_custom_model(
+    "Qwen3ForCausalLM",
+    "hyper_parallel.models.qwen3.qwen3_modeling",
+    "Qwen3ForCausalLM",
+)
