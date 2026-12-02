@@ -14,6 +14,13 @@
 # ============================================================================
 """Megatron-aligned fp32 main-parameter optimizer composition."""
 
+__all__ = [
+    "FP32_MAIN_PARAM_STATE_KEY",
+    "Float16OptimizerWithFloat16Params",
+    "MIXED_PRECISION_OPTIMIZER_STATE_KEY",
+    "MixedPrecisionOptimizer",
+]
+
 import logging
 from typing import Any, Optional
 
@@ -405,11 +412,3 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
         with torch.no_grad():
             for parameter_fqn, main_param in self._main_param_by_fqn.items():
                 _copy_tensor(main_param, checkpoint_main_params[parameter_fqn])
-
-
-__all__ = [
-    "FP32_MAIN_PARAM_STATE_KEY",
-    "Float16OptimizerWithFloat16Params",
-    "MIXED_PRECISION_OPTIMIZER_STATE_KEY",
-    "MixedPrecisionOptimizer",
-]

@@ -264,17 +264,21 @@ class FSDP2Manager:
             "float16": torch.float16,
             "float32": torch.float32,
         }
-        custom_params = {
-            parameter: {name: dtype_by_name[dtype] for name, dtype in custom_dtypes.items()}
-            for parameter, custom_dtypes in (custom_params or {}).items()
-        }
+        custom_dtype_overrides = {}
+        for parameter, custom_dtypes in (custom_params or {}).items():
+            resolved_dtypes = {}
+            for policy_field, dtype_name in custom_dtypes.items():
+                if dtype_name not in dtype_by_name:
+                    raise ValueError(f"Unsupported mix_precision.custom_params dtype: {dtype_name!r}")
+                resolved_dtypes[policy_field] = dtype_by_name[dtype_name]
+            custom_dtype_overrides[parameter] = resolved_dtypes
         self._mp_policy = fully_shard_utils.MixedPrecisionPolicy(
             param_dtype=dtype_by_name[mix_precision.param_dtype],
             reduce_dtype=dtype_by_name[mix_precision.reduce_dtype],
             output_dtype=dtype_by_name[mix_precision.output_dtype],
             cast_forward_inputs=mix_precision.cast_forward_inputs,
             apply_grad_on_fp32_main_grad=self.fp32_main_params,
-            custom_params=custom_params if custom_params else None,
+            custom_params=custom_dtype_overrides or None,
         )
         return self._mp_policy
 
@@ -578,14 +582,11 @@ class FSDP2Manager:
 
         owner_by_parameter = {}
         for parameter, parameter_fqns in aliases_by_parameter.items():
-            common_wrap_modules = [
-                wrap_module
-                for wrap_module in wrap_modules
-                if all(
-                    parameter_fqn.startswith(f"{wrap_module.fqn}.")
-                    for parameter_fqn in parameter_fqns
-                )
-            ]
+            common_wrap_modules = []
+            for wrap_module in wrap_modules:
+                module_fqn_prefix = f"{wrap_module.fqn}."
+                if all(parameter_fqn.startswith(module_fqn_prefix) for parameter_fqn in parameter_fqns):
+                    common_wrap_modules.append(wrap_module)
             if common_wrap_modules:
                 owner_by_parameter[parameter] = max(
                     common_wrap_modules,
@@ -616,11 +617,11 @@ class FSDP2Manager:
         """Select configured replicate parameters owned by one FSDP module."""
         if replicate_params is None:
             return None
+        ignored_params = ignored_params or set()
         return {
             parameter
-            for parameter, parameter_owner in owner_by_parameter.items()
-            if parameter_owner is owner and parameter in replicate_params
-            and parameter not in (ignored_params or ())
+            for parameter in replicate_params
+            if owner_by_parameter.get(parameter) is owner and parameter not in ignored_params
         }
 
     def _configure_source_layout_gradient_scaling(
