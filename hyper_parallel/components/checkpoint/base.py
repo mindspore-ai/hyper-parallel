@@ -115,11 +115,15 @@ class CheckpointerBase(ABC):
         return
 
     def find_latest_checkpoint(self, checkpoint_dir: str) -> Optional[str]:
-        """Return the newest resumable checkpoint under ``checkpoint_dir``.
+        """Return a concrete checkpoint directory, or find the newest under a root.
 
         An instance method like the rest of this interface, so a backend whose
         discovery needs configuration (an object-store client, credentials, a
         bucket) has somewhere to read it from. Returns ``None`` when the
-        directory holds no usable checkpoint.
+        directory holds no usable checkpoint. An explicitly supplied checkpoint
+        directory takes precedence over discovery of child checkpoints.
+
+        Args:
+            checkpoint_dir: Concrete checkpoint directory or root containing saved steps.
         """
         raise NotImplementedError

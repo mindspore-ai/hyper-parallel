@@ -25,6 +25,8 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from hyper_parallel.components.checkpoint.config import CheckpointingConfig
+from hyper_parallel.components.checkpoint.dcp_checkpointer import DistributedCheckpointer
+from hyper_parallel.trainer.callbacks.environ_meter_callback import EnvironMeterCallback
 from hyper_parallel.components.optim.mixed_precision_optimizer import Float16OptimizerWithFloat16Params
 from hyper_parallel.core.distributed_checkpoint.async_persist import build_staged_state_dict
 from hyper_parallel.core.optimizer.muon import Muon
@@ -100,6 +102,10 @@ class _FakeCheckpointer:
 
     def maybe_wait_for_async_save(self) -> None:
         """No asynchronous save is ever in flight in these tests."""
+
+    def find_latest_checkpoint(self, checkpoint_dir: str) -> Optional[str]:
+        """Return the fake backend's concrete directory."""
+        return checkpoint_dir
 
     def raise_for_failed_async_save(self) -> None:
         """Report the failure a test planted, the way the real backend would."""
@@ -347,7 +353,7 @@ class TestCheckpointerCallbackRestore(unittest.TestCase):
                     "global_step": 7,
                     "epoch": 1,
                     "lr_scheduler": {},
-                    "train_dataloader": {},
+                    "train_dataloader": {"consumed_samples": 7},
                     "rng_state": {},
                 }
             )
@@ -383,13 +389,99 @@ class TestCheckpointerCallbackRestore(unittest.TestCase):
                 trainer = self._build_trainer(restore_from, restore_train_state=True)
                 trainer.config.checkpoint.restore_dataloader_state = restore_loader
                 template = {"_index_sampler_state": {"consumed_samples": None}}
-                checkpointer = _FakeCheckpointer({"global_step": 1, "epoch": 0})
+                checkpointer = _FakeCheckpointer({"global_step": 1, "epoch": 0,
+                                                 "train_dataloader": {"consumed_samples": 1}})
                 with patch.object(trainer.train_dataloader, "state_dict_for_load", create=True,
                                   return_value=template) as load_template:
                     self._restore(trainer, checkpointer)
                 expected = template if restore_loader else trainer.train_dataloader.state_dict()
                 self.assertEqual(checkpointer.skeleton_seen["train_dataloader"], expected)
                 self.assertEqual(load_template.call_count, int(restore_loader))
+
+
+class TestCheckpointDataRestore(unittest.TestCase):
+    """Require actual data restoration and preserve cumulative training metrics."""
+
+    @staticmethod
+    def _callback(loader: Any, restore_data: bool = True) -> Any:
+        """Build a callback without distributed model initialization."""
+        callback = CheckpointerCallback.__new__(CheckpointerCallback)
+        callback._restore_dataloader_state = restore_data
+        callback.trainer = SimpleNamespace(
+            state=TrainerState(), train_dataloader=loader, lr_scheduler=None,
+            optimizer=SimpleNamespace(param_groups=[{"lr": 0.1}]), mesh=None,
+        )
+        callback.trainer.environ_meter_callback = EnvironMeterCallback(callback.trainer)
+        return callback
+
+    def test_missing_or_unsupported_cursor_fails_before_progress_changes(self) -> None:
+        """Feature: Strict resume.
+
+        Description: Request absent or unloadable data state.
+
+        Expectation: Resume fails instead of training from zero at a restored global step.
+        """
+        for saved in (None, {}, [], {"cursor": 2}):
+            loader = object() if saved else _FakeDataLoader(10)
+            with self.subTest(saved=saved):
+                callback = self._callback(loader)
+                with self.assertRaisesRegex(ValueError, "restore_dataloader_state=True"):
+                    callback._apply_extra_state({"global_step": 2, "train_dataloader": saved})
+                self.assertEqual(callback.trainer.state.global_step, 0)
+
+    def test_non_owner_and_explicit_data_restart_remain_supported(self) -> None:
+        """Feature: Ownership.
+
+        Description: Restore without a local loader or cursor request.
+
+        Expectation: Non-owning model ranks and intentional data restarts remain valid.
+        """
+        for loader, restore_data in ((None, True), (_FakeDataLoader(10), False)):
+            with self.subTest(restore_data=restore_data, loader=loader):
+                callback = self._callback(loader, restore_data)
+                with patch(f"{_CALLBACK_MODULE}.set_device_rng_state"):
+                    callback._apply_extra_state({"global_step": 2})
+                self.assertEqual(callback.trainer.state.global_step, 2)
+
+    @patch("hyper_parallel.trainer.callbacks.environ_meter_callback.get_device_type", return_value="cpu")
+    @patch("hyper_parallel.trainer.callbacks.environ_meter_callback.get_world_size_safe", return_value=1)
+    def test_metrics_roundtrip_continues_at_48_samples(self, mock_world: Any, mock_device: Any) -> None:
+        """Feature: Metric resume.
+
+        Description: Save forty samples and consume eight more.
+
+        Expectation: The resumed metric reports forty-eight instead of restarting at eight.
+        """
+        del mock_world, mock_device
+        source = self._callback(_FakeDataLoader(10))
+        source.trainer.environ_meter_callback.load_state_dict({"consumed_samples": 40, "consumed_tokens": 80})
+        with patch(f"{_CALLBACK_MODULE}.get_device_rng_state", return_value=None):
+            extra = source._collect_extra_state(TrainerState(global_step=5))
+        target = self._callback(_FakeDataLoader(10))
+        with patch(f"{_CALLBACK_MODULE}.set_device_rng_state"):
+            target._apply_extra_state(extra)
+        meter = target.trainer.environ_meter_callback
+        state = target.trainer.state
+        meter.on_step_begin(state)
+        meter.on_micro_step_begin(state, {"input_ids": torch.ones(8, 2, dtype=torch.long),
+                                         "labels": torch.ones(8, 2, dtype=torch.long)})
+        meter.on_step_end(state, loss=1.0, loss_dict={}, grad_norm=1.0)
+        self.assertEqual(target.trainer.step_env_metrics["data/consumed_samples"], 48)
+        self.assertGreater(meter.state_dict()["consumed_tokens"], 80)
+
+    def test_old_checkpoint_reports_missing_cumulative_metrics(self) -> None:
+        """Feature: Legacy metrics.
+
+        Description: Restore a checkpoint without metric counters.
+
+        Expectation: The lack of historical metric state is explicitly reported.
+        """
+        callback = self._callback(_FakeDataLoader(10))
+        with patch(f"{_CALLBACK_MODULE}.logger") as logger, \
+                patch(f"{_CALLBACK_MODULE}.set_device_rng_state"):
+            callback._apply_extra_state({"global_step": 5, "train_dataloader": {"consumed_samples": 40}})
+        logger.warning.assert_called_once()
+        self.assertEqual(callback.trainer.environ_meter_callback.state_dict()["consumed_samples"], 0)
 
 
 class TestCheckpointerCallbackAsyncFailure(unittest.TestCase):
@@ -705,6 +797,33 @@ class TestApplyRestoredPayloadExternal(unittest.TestCase):
 
 class TestLoadCheckpointExternal(unittest.TestCase):
     """External load plan validation inside the restore flow."""
+
+    def test_root_restore_shares_resolved_step_with_external_and_dense(self) -> None:
+        """Feature: Host root restore.
+
+        Description: Load a root containing a saved step.
+
+        Expectation: External validation, dense load and payload application use the same step.
+        """
+        external = _FakeExternalState({"host": object()}, frozenset({"w"}))
+        callback = self._callback_with_skeleton(external, frozenset({"w"}))
+        with tempfile.TemporaryDirectory() as root:
+            step_dir = os.path.join(root, "global_step_5")
+            os.mkdir(step_dir)
+            with open(os.path.join(step_dir, ".metadata"), "wb"):
+                pass
+            with open(os.path.join(root, "latest_checkpoint_iteration.txt"), "w", encoding="utf-8") as handle:
+                handle.write("5")
+            callback._restore_from = root
+            del callback._resolve_restore_path
+            callback.checkpointer = DistributedCheckpointer()
+            with patch.object(callback.checkpointer, "load") as load, \
+                    patch(f"{_CALLBACK_MODULE}.get_model_external_state", return_value=external), \
+                    patch(f"{_CALLBACK_MODULE}.logger"):
+                callback._load_checkpoint()
+            self.assertEqual(external.load_runtime.step_dir, step_dir)
+            self.assertEqual(load.call_args.args[0], step_dir)
+            self.assertEqual(callback._apply_restored_payload.call_args.args[4], step_dir)
 
     def _callback_with_skeleton(self, external: _FakeExternalState,
                                 optimizer_keys: frozenset) -> Any:
