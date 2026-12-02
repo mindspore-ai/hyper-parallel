@@ -168,11 +168,9 @@ adapter's `compress_ratios: [1, 2]` must cover all active model compression rati
 it prepares metadata rather than enabling the model's Compressor itself.
 
 Packing is configured through `TokenBatchLoader`, the V4.1 text transform, and the
-runtime adapter. When changing sequence length, update these fields together:
-
-- `dataset.data_transform.max_seq_len`
-- `dataloader.token_budget`
-- `dataloader.collate_fn.pad_to_length`
+runtime adapter. Set `dataset.data_config.max_seq_len` to change the per-row
+token budget. With `dataloader.collate_fn.pad_to_length: true`, the collator
+pads every packed row to that length.
 
 Set `dataset.data_transform.sample_alignment_size` to the least common multiple
 of active compression ratios (2 here). Packed document boundaries flow through
