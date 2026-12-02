@@ -20,6 +20,7 @@ from typing import Any
 import torch
 from torch import nn
 import torch.distributed as dist
+from hyper_parallel.distributed.expert_parallel._tracing import expert_parallel_region
 from hyper_parallel.distributed.expert_parallel.collectives import ep_all_to_all, ep_exchange_counts, ep_split_sizes
 
 
@@ -295,7 +296,7 @@ class ParallelEngram:
     _fuse: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 
     @staticmethod
-
+    @expert_parallel_region()
     def _sparse_lookup(
         hash_ids: torch.Tensor,
         embedding: nn.Embedding,

@@ -206,6 +206,9 @@ class TestTrainerConfigContracts(unittest.TestCase):
                 ("offload_budget_gb", "64.0"),
                 ("offload_prefetch_n_layers", "1"),
                 ("dvm", "False"),
+                ("aclgraph_mode", "'off'"),
+                ("aclgraph_max_capture_regions", "0"),
+                ("aclgraph_min_capture_nodes", "0"),
             ],
         )
 
