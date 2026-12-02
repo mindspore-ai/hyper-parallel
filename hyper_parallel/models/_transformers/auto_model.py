@@ -40,6 +40,7 @@ from hyper_parallel.models._transformers.model_builder import (
     instantiate_infrastructure,
 )
 from hyper_parallel.models._transformers.config_resolver import get_hf_config, get_is_hf_model
+from hyper_parallel.models._transformers.device_scope import get_construction_device
 from hyper_parallel.models.module_build import (
     attach_build_context, build_module_context, construct_family_model, resolve_effective_model_spec,
 )
@@ -56,6 +57,9 @@ logger = logging.getLogger(__name__)
 
 def _current_device() -> torch.device:
     """Return the current accelerator device, or CPU when no accelerator exists."""
+    device = get_construction_device()
+    if device is not None:
+        return device
     device_type = get_device_type()
     if device_type == "cpu":
         return torch.device("cpu")

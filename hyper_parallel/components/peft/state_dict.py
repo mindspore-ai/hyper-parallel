@@ -95,9 +95,6 @@ def export_lora_adapter(model: torch.nn.Module, directory: str) -> None:
         model: Idle built model with LoRA weights and final layouts.
         directory: PEFT-compatible adapter destination.
     """
-    # Optional PEFT utilities are needed only by selected adapter operations.
-    from peft import get_peft_model_state_dict  # pylint: disable=C0415
-
     state = model._hp_lora_state  # pylint: disable=protected-access
     local = get_model_state_dict(model, options=StateDictOptions(ignore_frozen_params=True))
     full = {}
@@ -111,10 +108,16 @@ def export_lora_adapter(model: torch.nn.Module, directory: str) -> None:
     if writing:
         path = Path(directory)
         path.mkdir(parents=True, exist_ok=True)
-        selected = get_peft_model_state_dict(model, state_dict=full, adapter_name=state.options.adapter_name)
+        selected = {name.replace(".lora_A." + state.options.adapter_name + ".", ".lora_A.")
+                    .replace(".lora_B." + state.options.adapter_name + ".", ".lora_B."): value
+                    for name, value in full.items()}
         save_file({"base_model.model." + key: value for key, value in selected.items()},
                   str(path / "adapter_model.safetensors"))
-        model.peft_config[state.options.adapter_name].save_pretrained(str(path))
+        config = {"peft_type": "LORA", "r": state.options.r, "lora_alpha": state.options.lora_alpha,
+                  "lora_dropout": state.options.lora_dropout, "bias": "none", "inference_mode": True,
+                  "target_modules": list(state.target_fqns),
+                  "base_model_name_or_path": str(getattr(model, "_hp_lora_base_source", ""))}
+        (path / "adapter_config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
         save_lora_manifest(model, directory)
 
 

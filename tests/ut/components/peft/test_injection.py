@@ -16,7 +16,6 @@
 
 import copy
 import unittest
-from importlib.util import find_spec
 
 import torch
 from torch import nn
@@ -25,7 +24,6 @@ from hyper_parallel.components.peft.config import normalize_lora_config
 from hyper_parallel.components.peft.injection import prepare_lora
 
 
-@unittest.skipUnless(find_spec("peft"), "Optional PEFT dependency is not installed")
 class TestLoraInjection(unittest.TestCase):
     """CPU semantics, freezing and unsupported configurations."""
 
@@ -76,6 +74,16 @@ class TestLoraInjection(unittest.TestCase):
             prepare_lora(model, {"target_modules": ["absent"]})
         self.assertTrue(model[0].weight.requires_grad)
 
+    def test_root_projection_cannot_create_a_recursive_wrapper(self):
+        """In-place injection requires a named child and preserves rejected roots."""
+        model = nn.Linear(4, 3)
+        weight = model.weight
+        with self.assertRaisesRegex(ValueError, "model root"):
+            prepare_lora(model, {"target_modules": "^$"})
+        self.assertIs(model.weight, weight)
+        self.assertTrue(weight.requires_grad)
+        self.assertEqual(tuple(model.children()), ())
+
     def test_duplicate_adapter_rejected(self):
         """Repeated construction must not add a second adapter implicitly."""
         model = nn.Sequential(nn.Linear(4, 3))
@@ -90,3 +98,37 @@ class TestLoraInjection(unittest.TestCase):
                       {"adapter_name": "bad.name"}, {"seed": -1}):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 normalize_lora_config({"target_modules": ["0"], **value})
+
+    def test_dropout_and_scaling_follow_the_explicit_formula(self):
+        """A frozen input still gives A/B gradients with training-mode dropout."""
+        model = nn.Sequential(nn.Linear(4, 3))
+        prepare_lora(model, {"target_modules": ["0"], "r": 2, "lora_alpha": 6, "lora_dropout": 0.4})
+        layer = model[0]
+        with torch.no_grad():
+            layer.lora_B.default.weight.fill_(0.2)
+        inputs = torch.randn(2, 5, 4)
+        torch.manual_seed(41)
+        actual = model(inputs)
+        torch.manual_seed(41)
+        dropped = torch.nn.functional.dropout(inputs, p=0.4, training=True)
+        expected = layer.base_layer(inputs) + 3 * (dropped @ layer.lora_A.default.weight.T
+                                                   @ layer.lora_B.default.weight.T)
+        torch.testing.assert_close(actual, expected)
+        actual.sum().backward()
+        self.assertIsNotNone(layer.lora_A.default.weight.grad)
+        self.assertIsNotNone(layer.lora_B.default.weight.grad)
+        self.assertIsNone(layer.base_layer.weight.grad)
+        model.eval()
+        expected = layer.base_layer(inputs) + 3 * (inputs @ layer.lora_A.default.weight.T
+                                                   @ layer.lora_B.default.weight.T)
+        torch.testing.assert_close(model(inputs), expected)
+
+    def test_linear_attributes_preserve_base_parameter_identity(self):
+        """Projection introspection retains the native weight, bias and dimensions."""
+        model = nn.Sequential(nn.Linear(4, 3))
+        weight, bias = model[0].weight, model[0].bias
+        prepare_lora(model, {"target_modules": ["0"], "r": 2})
+        self.assertIs(model[0].weight, weight)
+        self.assertIs(model[0].bias, bias)
+        self.assertEqual((model[0].in_features, model[0].out_features), (4, 3))
+        self.assertEqual(len(tuple(model.parameters())), 4)

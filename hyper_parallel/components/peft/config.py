@@ -18,15 +18,15 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass, fields
+from dataclasses import asdict, dataclass, fields
 from collections.abc import Mapping
 
 
 @dataclass(frozen=True)
-class LoraOptions:
+class LoraConfig:
     """Options consumed by the construction-time LoRA component."""
 
-    target_modules: str | tuple[str, ...]
+    target_modules: str | tuple[str, ...] | list[str]
     r: int = 8
     lora_alpha: float = 8.0
     lora_dropout: float = 0.0
@@ -35,8 +35,11 @@ class LoraOptions:
     adapter_path: str | None = None
 
 
-def normalize_lora_config(raw: Mapping) -> LoraOptions:
-    """Validate a plain configuration without importing optional PEFT.
+LoraOptions = LoraConfig
+
+
+def normalize_lora_config(raw: Mapping | LoraConfig) -> LoraConfig:
+    """Validate a mapping or native Hyper LoRA configuration.
 
     Args:
         raw: YAML-compatible ordinary LoRA settings.
@@ -47,6 +50,8 @@ def normalize_lora_config(raw: Mapping) -> LoraOptions:
     Raises:
         ValueError: Unknown settings or unsupported LoRA variants were requested.
     """
+    if isinstance(raw, LoraConfig):
+        raw = asdict(raw)
     if not isinstance(raw, Mapping):
         raise ValueError("peft must be a configuration mapping")
     values = dict(raw)

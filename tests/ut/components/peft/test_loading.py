@@ -16,7 +16,6 @@
 
 import tempfile
 import unittest
-from importlib.util import find_spec
 from unittest.mock import patch
 
 import torch
@@ -30,7 +29,6 @@ from hyper_parallel.models._transformers.checkpoint_loader import _finalize_mode
 from hyper_parallel.components.checkpoint.load_groups import LoadReport
 
 
-@unittest.skipUnless(find_spec("peft"), "Optional PEFT dependency is not installed")
 class TestLoraLoading(unittest.TestCase):
     """Exercise the actual generic builder on CPU without process groups."""
 

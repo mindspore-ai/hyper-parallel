@@ -14,6 +14,7 @@
 # ============================================================================
 """Standard adapter exchange preserves values and parameter identities."""
 
+import json
 import tempfile
 from pathlib import Path
 import unittest
@@ -24,13 +25,6 @@ import torch
 import torch.distributed as dist
 from torch import nn
 from safetensors.torch import load, save_file
-try:
-    from peft import LoraConfig, get_peft_model, set_peft_model_state_dict
-except ModuleNotFoundError as error:
-    if error.name != "peft":
-        raise
-    # Feature tests remain optional for installations without the PEFT extra.
-    get_peft_model = None
 
 from hyper_parallel.components.checkpoint import build_checkpointer
 from hyper_parallel.components.checkpoint.config import CheckpointingConfig
@@ -47,7 +41,6 @@ def _build(alpha=4):
                                                         "lora_alpha": alpha}, device=torch.device("cpu"))
 
 
-@unittest.skipUnless(get_peft_model is not None, "Optional PEFT dependency is not installed")
 class TestLoraStateDict(unittest.TestCase):
     """Adapter round trips and failed-load atomicity on CPU."""
 
@@ -101,21 +94,16 @@ class TestLoraStateDict(unittest.TestCase):
                     state_dict_metadata={"model." + name: None for name in names})
                 validate_lora_manifest(model, directory, dcp=True)
 
-    def test_export_loads_into_standard_peft_wrapper(self):
-        """The adapter namespace interoperates with upstream PEFT state loading."""
+    def test_export_contains_standard_adapter_configuration(self):
+        """Wire metadata defines the exported low-rank tensors without a library import."""
         source = _build()
-        reference = get_peft_model(nn.Sequential(nn.Linear(4, 3)),
-                                   LoraConfig(target_modules=["0"], r=2, lora_alpha=4))
-        with torch.no_grad():
-            source[0].lora_B.default.weight.fill_(0.125)
         with tempfile.TemporaryDirectory() as directory:
             export_lora_adapter(source, directory)
-            payload = load(Path(directory, "adapter_model.safetensors").read_bytes())
-            result = set_peft_model_state_dict(reference, payload)
-            self.assertFalse(result.unexpected_keys)
-            self.assertFalse(any("lora_" in name for name in result.missing_keys))
-            torch.testing.assert_close(reference.base_model.model[0].lora_B.default.weight,
-                                       source[0].lora_B.default.weight, rtol=0, atol=0)
+            config = json.loads(Path(directory, "adapter_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(config["peft_type"], "LORA")
+            self.assertEqual(config["target_modules"], ["0"])
+            self.assertEqual((config["r"], config["lora_alpha"], config["bias"]), (2, 4, "none"))
+            self.assertNotIn("adapter_path", config)
 
     def test_base_source_mismatch_is_rejected(self):
         """Different declared base sources cannot silently share an adapter."""

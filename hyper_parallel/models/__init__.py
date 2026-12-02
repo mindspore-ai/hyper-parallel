@@ -42,6 +42,7 @@ from hyper_parallel.models.build_options import (
 )
 
 if TYPE_CHECKING:
+    from hyper_parallel.models._transformers.hf_compat import AutoModelForCausalLM
     from hyper_parallel.models._transformers import (
         HyperAutoModelForCausalLM,
         HyperAutoModelForDiT,
@@ -72,6 +73,7 @@ if TYPE_CHECKING:
 
 
 _LAZY_FACADE_EXPORTS = {
+    "AutoModelForCausalLM": "hyper_parallel.models._transformers.hf_compat",
     "HyperAutoModelForCausalLM": "hyper_parallel.models._transformers",
     "HyperAutoModelForDiT": "hyper_parallel.models._transformers",
     "resolve_dit_provider": "hyper_parallel.models._transformers",
@@ -102,6 +104,7 @@ _LAZY_VALIDATION_EXPORTS = {
 }
 
 __all__ = [
+    "AutoModelForCausalLM",
     "CompileConfig",
     "CheckpointValidationSpec",
     "DataValidationSpec",

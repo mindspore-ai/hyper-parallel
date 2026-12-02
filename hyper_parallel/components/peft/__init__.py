@@ -12,4 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Optional parameter-efficient training components."""
+"""Native parameter-efficient training components, with no external adapter dependency."""
+
+from hyper_parallel.components.peft.config import LoraConfig
+
+__all__ = ["LoraConfig"]

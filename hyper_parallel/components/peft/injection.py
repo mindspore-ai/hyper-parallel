@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""In-place PEFT injection before Hyper layout planning and FSDP."""
+"""In-place native LoRA injection before Hyper layout planning and FSDP."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from torch import nn
 
 from hyper_parallel.components.peft.config import LoraOptions, normalize_lora_config
+from hyper_parallel.components.peft.lora import LoraLinear
 
 
 @dataclass(frozen=True)
@@ -47,11 +48,10 @@ def prepare_lora(model: nn.Module, raw_config: object | None) -> LoraBuildState 
 
     Raises:
         ValueError: Targets are invalid or the model already owns an adapter.
-        ImportError: The optional PEFT dependency is unavailable.
     """
     if raw_config is None:
         return None
-    if getattr(model, "peft_config", None):
+    if getattr(model, "_hp_lora_state", None) is not None or getattr(model, "peft_config", None):
         raise ValueError("Model already has PEFT adapters")
     options = normalize_lora_config(raw_config)
     targets = []
@@ -62,6 +62,8 @@ def prepare_lora(model: nn.Module, raw_config: object | None) -> LoraBuildState 
                    any(name == target or name.endswith("." + target) for target in options.target_modules))
         if not matches:
             continue
+        if not name:
+            raise ValueError("LoRA must target named child Linear modules, not the model root")
         if not isinstance(module, nn.Linear):
             raise ValueError(f"LoRA target {name!r} must be an ordinary nn.Linear")
         targets.append(name)
@@ -69,13 +71,13 @@ def prepare_lora(model: nn.Module, raw_config: object | None) -> LoraBuildState 
             mapping[f"{name}.{key}"] = f"{name}.base_layer.{key}"
     if not targets:
         raise ValueError("No Linear modules matched target_modules")
-    # PEFT is optional for every build that does not select this feature.
-    from peft import LoraConfig, inject_adapter_in_model  # pylint: disable=C0415
-
-    config = LoraConfig(r=options.r, lora_alpha=options.lora_alpha,
-                        lora_dropout=options.lora_dropout, bias="none", target_modules=targets)
+    # Validate and allocate every wrapper before freezing or changing the source tree.
+    wrappers = {name: LoraLinear(model.get_submodule(name), options) for name in targets}
     model.requires_grad_(False)
-    inject_adapter_in_model(config, model, adapter_name=options.adapter_name)
+    for name, wrapper in wrappers.items():
+        parent_name, _, child_name = name.rpartition(".")
+        parent = model.get_submodule(parent_name) if parent_name else model
+        setattr(parent, child_name, wrapper)
     names = tuple(sorted(f"{name}.lora_{kind}.{options.adapter_name}.weight"
                          for name in targets for kind in ("A", "B")))
     trainable = {name for name, parameter in model.named_parameters() if parameter.requires_grad}
@@ -84,4 +86,5 @@ def prepare_lora(model: nn.Module, raw_config: object | None) -> LoraBuildState 
     state = LoraBuildState(options, tuple(sorted(targets)), names, mapping,
                            {name: tuple(model.get_parameter(name).shape) for name in names})
     model._hp_lora_state = state  # pylint: disable=protected-access
+    model.peft_config = {options.adapter_name: options}
     return state

@@ -12,10 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Hyper Qwen3-MoE LoRA agrees with upstream PEFT over aligned updates."""
+"""Hyper Qwen3-MoE LoRA agrees with an independent low-rank reference over aligned updates."""
 
 import unittest
-from importlib.util import find_spec
 
 import torch
 
@@ -23,12 +22,11 @@ from hyper_parallel.trainer.config.parallelism import ActivationCheckpointConfig
 from tests.common.lora_validation import build_pair, token_batch
 
 
-@unittest.skipUnless(find_spec("peft"), "Optional PEFT dependency is not installed")
 class TestQwen3MoeLora(unittest.TestCase):
     """Use learned routing, identical tensors and deterministic causal batches."""
 
     def test_ten_step_loss_gradients_and_updates_align(self):
-        """The real Hyper constructor preserves upstream PEFT training semantics."""
+        """The real Hyper constructor preserves an independent low-rank reference training semantics."""
         self._assert_training_alignment()
 
     def test_frozen_base_with_full_recomputation_aligns(self):
@@ -56,6 +54,6 @@ class TestQwen3MoeLora(unittest.TestCase):
             torch.testing.assert_close(losses[0], losses[1], rtol=1e-6, atol=1e-7)
             torch.testing.assert_close(norms[0], norms[1], rtol=1e-6, atol=1e-7)
             for name, parameter in candidate.named_parameters():
-                torch.testing.assert_close(parameter, reference.base_model.model.get_parameter(name),
+                torch.testing.assert_close(parameter, reference.get_parameter(name),
                                            rtol=1e-6, atol=1e-7)
         self.assertFalse(torch.equal(initial_b, candidate.model.layers[0].self_attn.q_proj.lora_B.default.weight))

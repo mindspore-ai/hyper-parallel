@@ -1,25 +1,28 @@
 # Ordinary LoRA through Hyper model construction
 
-Install the optional dependency with `pip install -e '.[peft]'`. The tested combination is
-Torch/torch_npu 2.12.0, Transformers 5.24.1 and PEFT 0.18.1.
+LoRA is implemented natively in Hyper with ordinary Torch modules. No external `peft` package is
+required for construction, training, unit tests or adapter transport. The historical `peft` configuration
+and package names remain compatible; they name a capability, not a third-party runtime dependency.
+The tested environment uses Torch/torch_npu 2.12.0 and Transformers 5.24.1.
 
 ## Build and train
 
-Use the existing model facade and pass a plain mapping through `peft_config`:
+Use the existing model facade and pass a mapping or Hyper-owned `LoraConfig` through `peft_config`:
 
 ```python
 import torch
 from hyper_parallel.models import HyperAutoModelForCausalLM
+from hyper_parallel.components.peft import LoraConfig
 
 model = HyperAutoModelForCausalLM.from_pretrained(
     "/path/to/base-checkpoint",
-    peft_config={
-        "target_modules": ["q_proj", "k_proj", "v_proj", "o_proj"],
-        "r": 8,
-        "lora_alpha": 8,
-        "lora_dropout": 0.0,
-        "seed": 42,
-    },
+    peft_config=LoraConfig(
+        target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
+        r=8,
+        lora_alpha=8,
+        lora_dropout=0.0,
+        seed=42,
+    ),
     torch_dtype=torch.float32,
     model_init_dtype="float32",
     local_files_only=True,
@@ -36,7 +39,16 @@ using an optimized attention implementation: that implementation must call the a
 Ordinary LoRA supports one adapter, bias `none` and standard initialization. A uses a deterministic,
 isolated CPU generator; B starts at zero. Existing pretrained base keys are mapped to `base_layer`
 and strictly checked. Missing base tensors remain errors. Unsupported LoRA variants fail explicitly.
-Not selecting `peft_config` preserves the existing construction path and does not import PEFT.
+Not selecting `peft_config` preserves the existing construction path. The native `LoraLinear` keeps
+`base_layer` parameter identities, creates only A/B, and evaluates `base(x) + (alpha/r) * B(A(dropout(x)))`.
+Neither the training loop nor the FSDP/optimizer implementations change.
+
+For a same-name model import, `from hyper_parallel.models import AutoModelForCausalLM` uses the same
+Hyper builder with CPU/eval pretrained defaults and a CPU train-mode config-only default. It accepts
+`dtype`, legacy `torch_dtype`, single-device placement and the native `peft_config`. The existing
+Hyper-prefixed facade keeps its original defaults. An explicitly supplied distributed mesh selects its
+accelerator instead of the standalone CPU default. This is a model-construction compatibility entry;
+it does not implement or depend on an external library's `get_peft_model`/`PeftModel` wrapper API.
 
 ## Checkpoints and adapter exchange
 
@@ -93,8 +105,11 @@ It does not weaken the materialization hooks' prohibition on changing parameter 
 Trainer checkpoint option is `save_peft_adapter`, appended to preserve positional configuration arguments.
 No distributed tensor, FSDP, optimizer, Trainer loop or parallel-strategy interface is changed.
 
-See [lora_development.md](lora_development.md) for incremental verification and recorded acceptance results.
+Validation passed 106 CPU regression tests and four two-rank Ascend cases.
 The acceptance suite covers explicit native FSDP wrapping in FP32/BF16 and automatic meta/FSDP construction
-through `distributed_setup` in BF16. Each compares 20 steps against upstream PEFT and checks ten steps of
-checkpoint continuation. CPU tests additionally cover full recomputation with a frozen base. These tests
+through both model facades in BF16. Each compares 20 steps against an independent explicit matrix-formula
+reference and checks ten steps of checkpoint continuation. CPU tests additionally cover full recomputation
+with a frozen base. These tests
 use a two-layer scratch Qwen3-MoE with sequence length 16; they do not establish full-model convergence.
+An external-library numerical oracle may be run separately outside this repository; it is not a package
+or test-suite dependency.

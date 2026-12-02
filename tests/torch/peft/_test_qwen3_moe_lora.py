@@ -35,6 +35,7 @@ from hyper_parallel.integration.torch import clip_grad_norm_
 from hyper_parallel.core.fully_shard.state_dict_utils import get_model_state_dict
 from hyper_parallel.distributed.mesh import DistributedSetup, MeshContext
 from hyper_parallel.models.build_options import FSDP2Config, FSDP2MixedPrecisionConfig
+from hyper_parallel.models import AutoModelForCausalLM
 from tests.common.lora_validation import build_pair, token_batch
 
 
@@ -80,7 +81,7 @@ def _train_step(model, optimizer, tokens, *, reference=False):
     return loss.detach().float(), norm.detach().float()
 
 
-def _run(bf16, automatic_build=False):
+def _run(bf16, automatic_build=False, public_entry=False):
     set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("hccl")
     rank, world = dist.get_rank(), dist.get_world_size()
@@ -97,11 +98,12 @@ def _run(bf16, automatic_build=False):
                                    param_dtype="bfloat16" if bf16 else "float32",
                                    reduce_dtype="float32", cast_forward_inputs=False))
         setup = DistributedSetup(mesh_context=context, strategy_config=strategy, fp32_main_params=True)
-    candidate, reference = build_pair(device, distributed_setup=setup)
+    candidate, reference = build_pair(device, distributed_setup=setup,
+                                       model_class=AutoModelForCausalLM if public_entry else None)
     if not automatic_build:
         for parameter in candidate.parameters():
             dist.broadcast(parameter.data, src=0)
-        reference.base_model.model.load_state_dict(candidate.state_dict(), strict=True)
+        reference.load_state_dict(candidate.state_dict(), strict=True)
     starting = {}
     for name, parameter in candidate.named_parameters():
         if parameter.requires_grad:
@@ -110,7 +112,7 @@ def _run(bf16, automatic_build=False):
     if bf16:
         reference.to(torch.bfloat16)
     reference_optimizer = _optimizer(reference)
-    for name, parameter in reference.base_model.model.named_parameters():
+    for name, parameter in reference.named_parameters():
         if parameter.requires_grad:
             parameter.main_param.data.copy_(starting[name])
     if not automatic_build:
@@ -125,7 +127,8 @@ def _run(bf16, automatic_build=False):
     observed_compute_dtypes = set()
     handle = candidate.model.layers[0].self_attn.q_proj.register_forward_pre_hook(
         lambda _module, args: observed_compute_dtypes.add(str(args[0].dtype)))
-    case = ("facade_" if automatic_build else "") + ("bf16" if bf16 else "fp32")
+    case = ("public_" if public_entry else "") + ("facade_" if automatic_build else "")
+    case += "bf16" if bf16 else "fp32"
     root = Path(os.environ.get("HYPER_LORA_EVIDENCE_DIR", "logs/lora_qwen3_moe")) / case
     if rank == 0:
         root.mkdir(parents=True, exist_ok=True)
@@ -212,3 +215,8 @@ def test_bf16():
 def test_facade_bf16():
     """Check the complete meta/layout/FSDP/initialization model-build lifecycle."""
     _run(True, automatic_build=True)
+
+
+def test_public_bf16():
+    """Check the HF-shaped public model entry with native automatic FSDP and LoRA."""
+    _run(True, automatic_build=True, public_entry=True)
