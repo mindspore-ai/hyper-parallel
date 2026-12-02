@@ -614,7 +614,7 @@ class Layout:
         """
         return self._mesh
 
-    def update_mesh(self, init_backend: bool = True):
+    def update_mesh(self, init_backend: bool = True) -> None:
         """Recreate the internal DeviceMesh from current layout properties.
 
         Args:
@@ -623,8 +623,10 @@ class Layout:
                 avoid creating process groups with a stale rank_list from the
                 sender side. Default ``True``.
         """
-        self._mesh = _create_device_mesh("npu", self.mesh_shape, mesh_dim_names=self.alias_name,
-                                         rank_list=self.rank_list, init_backend=init_backend)
+        self._mesh = _create_device_mesh(
+            "npu", self.mesh_shape, mesh_dim_names=self.alias_name, rank_list=self.rank_list,
+            init_backend=init_backend, isolated_group_dims=getattr(self._mesh, "_isolated_group_dims", frozenset()),
+        )
 
     @property
     def rank_list(self):

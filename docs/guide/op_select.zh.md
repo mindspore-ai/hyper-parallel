@@ -57,7 +57,8 @@ swiglu    standard     native
 |------|------|------|------|------|
 | `rms_norm` | `standard`、`fp32_affine`，常规和 FP32 仿射缩放 | `torch_npu` | `native` | `native` |
 | `swiglu` | `standard`、`clamped_fp32`，拼接输入和独立输入裁剪 | `torch_npu` | `native` | `native` |
-| `rope` | `half`、`interleaved`，均支持部分 head 维度旋转 | `torch_npu`, `native` | `native` | `native` |
+| `clipped_swiglu` | `standard`，拼接输入的 FP32 裁剪，返回输入精度 | `native`（可显式选择 `torch_npu`） | `native` | `native` |
+| `rope` | `half`、`interleaved`、`trailing_interleaved`，支持部分 head 维度旋转 | `torch_npu`, `native` | `native` | `native` |
 | `mhc_post` | `standard`，变换输出与残差流混合 | `cann`, `omni`, `native` | `native` | `native` |
 | `sinkhorn` | `standard`，mHC 混合矩阵归一化 | `omni`, `native` | `native` | `native` |
 | `mome` | `standard`，DSA 输出侧的带掩码因果卷积与残差 | `omni`, `native` | `native` | `native` |

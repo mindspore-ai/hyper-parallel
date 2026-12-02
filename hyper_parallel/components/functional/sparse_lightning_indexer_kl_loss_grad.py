@@ -49,8 +49,9 @@ def _load_kl_ops() -> tuple[Callable[..., Any], Callable[..., Any]]:
 
 def validate_fused_kl_inputs(
         query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, indices: torch.Tensor,
+        *, native_topk: int = 512,
 ) -> None:
-    """Check the adapter's ordinary TopK512 contract before preparing the teacher.
+    """Check the adapter's ordinary causal TopK contract before preparing the teacher.
 
     Native operators validate hardware limits, including head dimension,
     head count and sequence length, for the installed operator version.
@@ -61,7 +62,8 @@ def validate_fused_kl_inputs(
         weights: Per-query Indexer head weights.
         indices: Ordinary causal selections, before optional width padding.
             Compact CP banks can retain the global selection width; slots beyond
-            the physical bank are invalid padding, up to the native width of 512.
+            the physical bank are invalid padding, up to the native width.
+        native_topk: Native width selected by the adapter.
 
     Raises:
         ValueError: Tensor relationships or logical selection width are invalid.
@@ -70,8 +72,10 @@ def validate_fused_kl_inputs(
     validate_indexer_tensors(query, key, weights)
     if indices.ndim != 3 or indices.shape[:2] != query.shape[:2]:
         raise ValueError("Fused KL indices must have shape [B, Q, TopK] matching Indexer Q")
-    if key.shape[1] == 0 or not min(512, key.shape[1]) <= indices.shape[-1] <= 512:
-        raise ValueError(f"Fused KL requires ordinary TopK512 selections, allowing padding for a compact bank; "
+    if native_topk not in (512, 1024):
+        raise ValueError("Native Indexer KL supports TopK512 or TopK1024")
+    if key.shape[1] == 0 or not min(native_topk, key.shape[1]) <= indices.shape[-1] <= native_topk:
+        raise ValueError(f"Fused KL requires ordinary TopK{native_topk} selections with compact-bank padding; "
                          f"got K={key.shape[1]}, TopK={indices.shape[-1]}")
     if indices.device != query.device:
         raise ValueError(f"Fused KL indices must share Indexer Q's device, got {indices.device} and {query.device}")
@@ -309,7 +313,7 @@ def _bsnd_sparse_lightning_indexer_kl_loss(
         query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor,
         attention_query: torch.Tensor, main_key: torch.Tensor, indices: torch.Tensor, sinks: torch.Tensor,
         scale: float, coefficient: float, chunk_size: int, ratio: int,
-        segment: tuple[int, int, int, int, int],
+        segment: tuple[int, int, int, int, int], native_topk: int,
 ) -> torch.Tensor:
     """Fuse one document segment per batch item with the original KL denominator.
 
@@ -338,8 +342,8 @@ def _bsnd_sparse_lightning_indexer_kl_loss(
         return total
     selected = indices[:, start:end]
     selected = torch.where(selected >= 0, selected - key_start, -1)
-    if selected.shape[-1] < 512:
-        selected = torch.nn.functional.pad(selected, (0, 512-selected.shape[-1]), value=-1)
+    if selected.shape[-1] < native_topk:
+        selected = torch.nn.functional.pad(selected, (0, native_topk - selected.shape[-1]), value=-1)
     loss = _SparseLightningIndexerKLLoss.apply(
         query[:, start:end], key[:, key_start:key_end], weights[:, start:end],
         attention_query[:, :, start:end], main_key[:, key_start:key_end], selected, sinks,
@@ -401,7 +405,7 @@ class _SparseLightningIndexerKLLossTND(torch.autograd.Function):
 def sparse_lightning_indexer_kl_loss(
         query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, attention_query: torch.Tensor,
         main_key: torch.Tensor, indices: torch.Tensor, sinks: torch.Tensor, scale: float,
-        coefficient: float, chunk_size: int, ratio: int, segments: tuple,
+        coefficient: float, chunk_size: int, ratio: int, segments: tuple, *, native_topk: int = 512,
 ) -> torch.Tensor:
     """Batch packed student KL without changing the detached teacher or normalization.
 
@@ -426,8 +430,10 @@ def sparse_lightning_indexer_kl_loss(
     if len(segments) == 1:
         return _bsnd_sparse_lightning_indexer_kl_loss(
             query, key, weights, attention_query, main_key, indices, sinks,
-            scale, coefficient, chunk_size, ratio, segments[0],
+            scale, coefficient, chunk_size, ratio, segments[0], native_topk,
         )
+    if native_topk != 512:
+        raise NotImplementedError("Packed Indexer KL uses the TopK512 native kernel")
     if query.shape[0] != 1:
         raise ValueError("Packed Lightning Indexer KL requires batch size one")
     total = query[..., :0].float().sum() + key[..., :0].float().sum() + weights[..., :0].float().sum()

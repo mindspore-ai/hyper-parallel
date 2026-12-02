@@ -126,10 +126,8 @@ def get_world_size() -> int:
     return dist.get_world_size()
 
 
-# Process-group cache keyed by the string form of the sorted rank tuple, e.g.
-# ``"(0, 1, 2, 3)"``. Lives here rather than in a module-specific ``utils`` so
-# that every sub-group creator in ``core`` shares one map. Values are
-# framework-native groups, hence ``Any``.
+# Cache default groups by sorted rank tuple and isolated groups by domain and
+# ranks. All subgroup creators in core share this cache.
 EXISTING_COMM_GROUPS: dict[str, Any] = {}
 
 
@@ -149,6 +147,20 @@ def ensure_contiguous(x):
 # ---------------------------------------------------------------------------
 # Process group helpers
 # ---------------------------------------------------------------------------
+
+def get_group_cache_key(rank_list: Union[list[int], tuple[int, ...]], group_desc: Optional[str] = None) -> str:
+    """Key a process group by its ranks and optional communication domain.
+
+    Args:
+        rank_list: Member ranks of the process group.
+        group_desc: Communication domain for groups with the same members.
+
+    Returns:
+        The cache key for the process group.
+    """
+    ranks = tuple(sorted(rank_list))
+    return str(ranks) if group_desc is None else repr((group_desc, ranks))
+
 
 def get_created_group(rank_list: Union[list[int], tuple[int, ...]]):
     """Return an existing process group by rank list, or ``None``."""

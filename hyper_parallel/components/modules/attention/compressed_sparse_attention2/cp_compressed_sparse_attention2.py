@@ -258,7 +258,8 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
     def __init__(self, module: torch.nn.Module | None = None, *, config: Any = None, layer_idx: int = 0,
                  replace_indexer: bool = True, use_fused_ops: bool = False,
                  indexer_load_balance: str = "none", main_kv_comm: str = "all_gather",
-                 indexer_balance_block_size: int | None = None, indexer_zigzag_min_length: int | None = None) -> None:
+                 indexer_balance_block_size: int | None = None, indexer_zigzag_min_length: int | None = None,
+                 native_indexer_kl_top1024: bool = False) -> None:
         """Adopt mathematical children and choose CP stages without creating parameters."""
         indexer_balance_block_size = resolve_indexer_balance_block_size(
             indexer_load_balance, indexer_balance_block_size,
@@ -267,7 +268,8 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
         if main_kv_comm not in ("all_gather", "all_to_all_v"):
             raise ValueError("main_kv_comm must be 'all_gather' or 'all_to_all_v'")
         super().__init__(module, config=config, layer_idx=layer_idx,
-                         replace_indexer=replace_indexer, use_fused_ops=use_fused_ops)
+                         replace_indexer=replace_indexer, use_fused_ops=use_fused_ops,
+                         native_indexer_kl_top1024=native_indexer_kl_top1024)
         self.indexer_load_balance = indexer_load_balance
         self.main_kv_comm = main_kv_comm
         self.indexer_balance_block_size = indexer_balance_block_size
