@@ -63,6 +63,12 @@ def _clamped(x, up, limit):
     return gate * gate.sigmoid() * up
 
 
+def _clipped_packed(x, limit):
+    """Evaluate the independent clamped activation before restoring the input dtype."""
+    gate, up = x.tensor_split(2, dim=-1)
+    return _clamped(gate, up, limit).to(x.dtype)
+
+
 def _rope(x, cos, sin):
     width = cos.shape[-1]
     half = width // 2
@@ -313,6 +319,15 @@ def pointwise_cases(dtype: torch.dtype, hardware: bool = False) -> list[Precisio
         cases.append(PrecisionCase("swiglu", "clamped_fp32", f"limit_{limit}", operators.swiglu_clamped, _clamped,
                                    (inputs.tensor(2, 5, 64, scale=3.0), inputs.tensor(2, 5, 64, scale=3.0), limit),
                                    precision_dtype=dtype))
+    clip_limit = 10.0
+    width, tokens = (3072, 64) if hardware else (8, 5)
+    packed = inputs.tensor(1, tokens, 2 * width, grad=False, scale=4.0)
+    boundaries = torch.tensor([-2 * clip_limit, -clip_limit, clip_limit, 2 * clip_limit], dtype=dtype)
+    packed[0, 0, :4] = boundaries
+    packed[0, 0, width:width + 4] = boundaries
+    cases.append(PrecisionCase("clipped_swiglu", "standard", "clamp_boundaries",
+                               operators.clipped_swiglu, _clipped_packed,
+                               (packed.requires_grad_(), clip_limit), precision_dtype=dtype))
     angles = inputs.tensor(1, 5, 16, grad=False, scale=1.0).repeat(1, 1, 2)
     cos, sin = angles.cos(), angles.sin()
     query, key = inputs.tensor(2, 4, 5, 64), inputs.tensor(2, 2, 5, 64)

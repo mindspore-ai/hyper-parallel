@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from math import isfinite
 from typing import Any
 
 import torch
@@ -30,6 +31,7 @@ from .impl.attention import (
     DenseAttentionFn, MultiLatentAttentionStatsFn, VisionAttentionFn,
 )
 from .impl.causal_conv1d import CAUSAL_CONV1D
+from .impl.clipped_swiglu import CLIPPED_SWIGLU
 from .impl.dsa_indexer import (
     DSA_INDEXER, DSA_PACKED_INDEXER, PackedDsaIndexerFn, indexer_native_only, native_dsa_indexer,
 )
@@ -57,7 +59,7 @@ from .impl.swiglu import SWIGLU, SWIGLU_CLAMPED, ClampedSwiGLUFn, SwiGLUFn
 from .spec import OpSpec
 
 __all__ = [
-    "DsaQueryLayout", "causal_conv1d", "dsa_indexer", "dsa_indexer_kl", "dsa_indexer_kl_dense",
+    "DsaQueryLayout", "causal_conv1d", "clipped_swiglu", "dsa_indexer", "dsa_indexer_kl", "dsa_indexer_kl_dense",
     "dsa_indexer_kl_packed", "dsa_indexer_packed",
     "deepseek_sparse_attention_absorbed", "deepseek_sparse_attention_compressed_banks",
     "deepseek_sparse_attention_with_sink",
@@ -188,6 +190,24 @@ def rope_trailing_interleaved(
     native_only = trailing_interleaved_native_only(x, cos, sin, unsqueeze_dim) if x.device.type == "npu" else None
     operation = _select_for_call(ROPE_TRAILING_INTERLEAVED, x, native_only=native_only)
     return operation(x, cos, sin, unsqueeze_dim=unsqueeze_dim)
+
+
+def clipped_swiglu(x: torch.Tensor, limit: float) -> torch.Tensor:
+    """Apply FP32-clipped SiLU(gate) times clipped up, returning the packed input dtype.
+
+    Args:
+        x: Input whose last dimension packs equally sized Gate and Up projections.
+        limit: Positive, finite bound used before SiLU and on both sides of Up.
+    """
+    if x.ndim == 0 or x.shape[-1] == 0 or x.shape[-1] % 2:
+        raise ValueError("Clipped SwiGLU requires a positive, even packed Gate/Up dimension")
+    if limit <= 0 or not isfinite(limit):
+        raise ValueError("Clipped SwiGLU requires a positive finite limit")
+    blocked = ()
+    if x.device.type == "npu" and (not x.is_contiguous() or x.numel() == 0):
+        blocked = (("torch_npu", "requires a contiguous, nonempty projection"),)
+    operation = _select_for_call(CLIPPED_SWIGLU, x, blocked_backends=blocked)
+    return operation(x, limit)
 
 
 _LINEAR_ATTENTION_BACKENDS = {"eager": "native", "triton": "triton_ascend"}

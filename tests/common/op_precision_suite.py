@@ -27,6 +27,7 @@ from tests.common.op_precision_dsa import dsa_cases
 FAMILY_BUILDERS: dict[str, Callable[..., list[PrecisionCase]]] = {
     "rms_norm": pointwise_cases,
     "swiglu": pointwise_cases,
+    "clipped_swiglu": pointwise_cases,
     "rope": pointwise_cases,
     "mhc_post": pointwise_cases,
     "sinkhorn": pointwise_cases,

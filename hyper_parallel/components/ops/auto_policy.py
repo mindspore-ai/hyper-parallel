@@ -18,6 +18,7 @@ from .impl.attention import (
     GROUPED_QUERY_ATTENTION, MULTI_LATENT_ATTENTION, MULTI_LATENT_ATTENTION_WITH_STATS, VISION_ATTENTION,
 )
 from .impl.causal_conv1d import CAUSAL_CONV1D
+from .impl.clipped_swiglu import CLIPPED_SWIGLU
 from .impl.dsa_indexer import DSA_INDEXER, DSA_PACKED_INDEXER
 from .impl.dsa_indexer_kl import DSA_DENSE_KL, DSA_INDEXER_KL, DSA_PACKED_KL
 from .impl.deepseek_sparse_attention import DSA_ABSORBED, DSA_ABSORBED_SINK, DSA_COMPRESSED_BANKS
@@ -42,6 +43,8 @@ def apply_auto_policy(registry: OpRegistry) -> None:
         registry.set_auto_order(spec, device="npu", candidates=("torch_npu",))
         registry.set_auto_order(spec, device="cuda", candidates=("native",))
         registry.set_auto_order(spec, device="cpu", candidates=("native",))
+    for device in ("cpu", "cuda", "npu"):
+        registry.set_auto_order(CLIPPED_SWIGLU, device=device, candidates=("native",))
     registry.set_auto_order(MHC_POST, device="npu", candidates=("cann", "omni", "native"))
     registry.set_auto_order(MHC_POST, device="cuda", candidates=("native",))
     registry.set_auto_order(MHC_POST, device="cpu", candidates=("native",))
