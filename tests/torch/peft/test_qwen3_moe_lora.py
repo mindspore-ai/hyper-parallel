@@ -34,9 +34,3 @@ def test_qwen3_moe_lora_bf16():
 def test_qwen3_moe_lora_facade_bf16():
     """Check construction-time FSDP through the existing distributed setup facade."""
     torchrun_case("tests/torch/peft/_test_qwen3_moe_lora.py", "test_facade_bf16", num_proc=2)
-
-
-@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="allcards", essential_mark="essential")
-def test_qwen3_moe_lora_public_bf16():
-    """Check native adapter training through the HF-shaped model import."""
-    torchrun_case("tests/torch/peft/_test_qwen3_moe_lora.py", "test_public_bf16", num_proc=2)

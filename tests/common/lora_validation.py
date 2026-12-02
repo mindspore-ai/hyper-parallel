@@ -22,7 +22,7 @@ import torch
 from torch import nn
 from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
 
-from hyper_parallel.models._transformers.auto_model import HyperAutoModelForCausalLM
+from hyper_parallel.models import HyperAutoModelForCausalLM
 
 
 LORA_CONFIG = {"target_modules": ["q_proj", "k_proj", "v_proj", "o_proj"], "r": 4, "lora_alpha": 4}
@@ -47,14 +47,13 @@ class FormulaLinear(nn.Module):
         return output + residual.to(output.dtype)
 
 
-def build_pair(device: str = "cpu", activation_checkpoint=None, distributed_setup=None, model_class=None) -> tuple:
+def build_pair(device: str = "cpu", activation_checkpoint=None, distributed_setup=None) -> tuple:
     """Construct Hyper and independently evaluated low-rank models with identical starting tensors.
 
     Args:
         device: Explicit CPU or accelerator device for the test.
         activation_checkpoint: Optional native Hyper recomputation configuration.
         distributed_setup: Optional native topology and FSDP construction settings.
-        model_class: Optional public model entry; use its actual placement logic.
 
     Returns:
         Hyper candidate and independent low-rank reference.
@@ -66,12 +65,11 @@ def build_pair(device: str = "cpu", activation_checkpoint=None, distributed_setu
         "num_experts": 4, "num_experts_per_tok": 2, "max_position_embeddings": 128,
         "attention_dropout": 0.0, "use_cache": False,
     })
-    placement = (nullcontext() if model_class is not None else
+    placement = (nullcontext() if distributed_setup is not None else
                  patch("hyper_parallel.models._transformers.auto_model._current_device",
                        return_value=torch.device(device)))
-    model_class = model_class or HyperAutoModelForCausalLM
     with placement:
-        candidate = model_class.from_config(
+        candidate = HyperAutoModelForCausalLM.from_config(
             config, peft_config=LORA_CONFIG, attn_implementation="eager",
             torch_dtype=torch.float32, model_init_dtype="float32",
             activation_checkpoint=activation_checkpoint, distributed_setup=distributed_setup)

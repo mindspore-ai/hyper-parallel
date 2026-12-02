@@ -43,12 +43,10 @@ Not selecting `peft_config` preserves the existing construction path. The native
 `base_layer` parameter identities, creates only A/B, and evaluates `base(x) + (alpha/r) * B(A(dropout(x)))`.
 Neither the training loop nor the FSDP/optimizer implementations change.
 
-For a same-name model import, `from hyper_parallel.models import AutoModelForCausalLM` uses the same
-Hyper builder and its existing process-device selection. Pretrained models return in eval mode and
-config-only builds return in training mode. It accepts `dtype`, legacy `torch_dtype` and the native
-`peft_config`. Explicit `device_map` overrides are unsupported; device placement and distributed topology
-remain owned by Hyper's existing setup. This is a model-construction compatibility entry;
-it does not implement or depend on an external library's `get_peft_model`/`PeftModel` wrapper API.
+Model construction continues to use the established `HyperAutoModelForCausalLM` and its existing
+`from_pretrained` / `from_config` inputs, native HF forward outputs and device selection. LoRA is selected
+through the existing `peft_config` / Trainer `peft` configuration. No extra HF-style facade or separate
+device policy is introduced.
 
 ## Checkpoints and adapter exchange
 
@@ -105,9 +103,9 @@ It does not weaken the materialization hooks' prohibition on changing parameter 
 Trainer checkpoint option is `save_peft_adapter`, appended to preserve positional configuration arguments.
 No distributed tensor, FSDP, optimizer, Trainer loop or parallel-strategy interface is changed.
 
-Validation passed 106 CPU regression tests and four two-rank Ascend cases.
+Validation passed 100 CPU regression tests and three two-rank Ascend cases.
 The acceptance suite covers explicit native FSDP wrapping in FP32/BF16 and automatic meta/FSDP construction
-through both model facades in BF16. Each compares 20 steps against an independent explicit matrix-formula
+through the existing Hyper model entry in BF16. Each compares 20 steps against an independent explicit matrix-formula
 reference and checks ten steps of checkpoint continuation. CPU tests additionally cover full recomputation
 with a frozen base. These tests
 use a two-layer scratch Qwen3-MoE with sequence length 16; they do not establish full-model convergence.
