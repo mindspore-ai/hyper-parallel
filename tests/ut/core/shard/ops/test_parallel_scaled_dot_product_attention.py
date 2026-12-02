@@ -20,6 +20,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import torch
 
+from tests.common.shard_signature import check_torch_signature
 from hyper_parallel.core.dtensor.dtensor import _build_layout, _LAYOUT_CACHE, Layout
 from hyper_parallel.core.dtensor.placement_types import Shard, Replicate
 from hyper_parallel.core.shard.ops.parallel_scaled_dot_product_attention import (
@@ -36,6 +37,19 @@ op = ScaledDotProductAttentionDistributedOp("scaled_dot_product_attention")
 
 class TestParallelScaledDotProductAttention(unittest.TestCase):
     """Unit tests for ScaledDotProductAttentionDistributedOp."""
+
+    def test_scale_remains_keyword_only(self) -> None:
+        """Preprocessed SDPA arguments can call the native local kernel directly."""
+        query = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4) / 24
+        local_args, local_kwargs, _ = op.preprocess(
+            (query, query, query), {"scale": 0.25, "enable_gqa": False})
+        self.assertEqual(len(local_args), 6)
+        self.assertEqual(local_kwargs, {"scale": 0.25, "enable_gqa": False})
+        torch.testing.assert_close(
+            torch.nn.functional.scaled_dot_product_attention(*local_args, **local_kwargs),
+            torch.nn.functional.scaled_dot_product_attention(query, query, query, scale=0.25),
+        )
+
     def setUp(self):
         """Set up test fixtures before each test method."""
         EXISTING_COMM_GROUPS.clear()
@@ -567,6 +581,18 @@ class TestParallelScaledDotProductAttention(unittest.TestCase):
         v_layout = _build_layout(mesh, (Replicate(), Replicate(), Shard(3)), 4)
         with self.assertRaisesRegex(NotImplementedError, "sharding the last embedding dimension"):
             op.infer_layout([q_layout, k_layout, v_layout])
+
+    def test_torch_keyword_signatures(self) -> None:
+        """Functional and method keywords retain Torch values, shapes and dtypes."""
+        inputs = (
+            torch.arange(24, dtype=torch.float32).reshape(2, 3, 4) / 24,
+        )
+        calls = (
+            lambda x: torch.nn.functional.scaled_dot_product_attention(query=x, key=x, value=x, scale=0.25),
+        )
+        for index, call in enumerate(calls):
+            with self.subTest(call=index):
+                check_torch_signature(call, *inputs)
 
 
 class TestSdpaHelperMethods(unittest.TestCase):

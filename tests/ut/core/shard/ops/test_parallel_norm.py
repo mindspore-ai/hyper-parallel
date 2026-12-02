@@ -18,6 +18,9 @@ import unittest
 from unittest.mock import MagicMock, patch
 import numpy as np
 
+import torch
+
+from tests.common.shard_signature import check_torch_signature
 from hyper_parallel.core.dtensor.dtensor import _build_layout, _LAYOUT_CACHE
 from hyper_parallel.core.dtensor.placement_types import Shard, Replicate
 from hyper_parallel.core.shard.ops.parallel_norm import NormDistributedOp, LayerNormDistributedOp
@@ -33,6 +36,16 @@ layernorm_op = LayerNormDistributedOp("layernorm")
 
 class TestRmsNorm(unittest.TestCase):
     """Unit tests for RmsNorm distributed operator."""
+
+    def test_rms_norm_input_keyword(self) -> None:
+        """The NPU public input/gamma keywords reach local tensor arguments."""
+        input_tensor, gamma = MagicMock(), MagicMock()
+        local_args, local_kwargs, cache_values = rmsnorm_op.preprocess(
+            (), {"input": input_tensor, "gamma": gamma, "epsilon": 1e-4})
+        self.assertEqual(local_args, (input_tensor.to_local(), gamma.to_local(), 1e-4))
+        self.assertEqual(local_kwargs, {})
+        self.assertEqual(cache_values, [input_tensor.layout, gamma.layout])
+
     def setUp(self):
         """Set up test fixtures before each test method.
 
@@ -530,6 +543,19 @@ class TestLayerNorm(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "has Partial status which is not allowed"):
             layernorm_op.infer_layout(cache_values)
+
+    def test_torch_keyword_signatures(self) -> None:
+        """Functional and method keywords retain Torch values, shapes and dtypes."""
+        inputs = (
+            torch.arange(6, dtype=torch.float32).reshape(2, 3),
+        )
+        calls = (
+            lambda x: torch.nn.functional.layer_norm(input=x, normalized_shape=(3,), eps=1e-4),
+            lambda x: torch.layer_norm(input=x, normalized_shape=(3,), eps=1e-4, cudnn_enable=False),
+        )
+        for index, call in enumerate(calls):
+            with self.subTest(call=index):
+                check_torch_signature(call, *inputs)
 
 
 

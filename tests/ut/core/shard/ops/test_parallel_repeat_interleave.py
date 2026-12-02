@@ -18,6 +18,9 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 
+import torch
+
+from tests.common.shard_signature import check_torch_signature
 from hyper_parallel.core.dtensor.dtensor import _build_layout, _LAYOUT_CACHE
 from hyper_parallel.core.dtensor.placement_types import Partial, Shard, Replicate
 from hyper_parallel.core.shard.ops.parallel_repeat_interleave import (
@@ -394,6 +397,19 @@ class TestParallelRepeatInterleave(unittest.TestCase):
         assert local_args[1] == 3, f"local_args[1] should be 3, got {local_args[1]}"
         assert local_args[2] is None, f"local_args[2] should be None, got {local_args[2]}"
         assert cache_values[1] is None, f"cache_values[1] should be None, got {cache_values[1]}"
+
+    def test_torch_keyword_signatures(self) -> None:
+        """Functional and method keywords retain Torch values, shapes and dtypes."""
+        inputs = (
+            torch.arange(6, dtype=torch.float32).reshape(2, 3),
+        )
+        calls = (
+            lambda x: torch.repeat_interleave(input=x, repeats=2, dim=1, output_size=6),
+            lambda x: x.repeat_interleave(repeats=2, dim=1, output_size=6),
+        )
+        for index, call in enumerate(calls):
+            with self.subTest(call=index):
+                check_torch_signature(call, *inputs)
 
 
 if __name__ == "__main__":

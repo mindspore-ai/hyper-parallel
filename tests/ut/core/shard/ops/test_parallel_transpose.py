@@ -18,6 +18,9 @@ from unittest.mock import MagicMock, patch
 
 # pylint: disable=wrong-import-position
 
+import torch
+
+from tests.common.shard_signature import check_torch_signature
 from hyper_parallel.core.dtensor.dtensor import _build_layout, _LAYOUT_CACHE
 from hyper_parallel.core.dtensor.placement_types import Shard, Replicate
 from hyper_parallel.core.shard.ops.parallel_transpose import TransposeDistributedOp
@@ -392,6 +395,22 @@ class TestParallelTranspose(unittest.TestCase):
         assert cache_values[0] is x_layout, "cache_values[0] should be the input layout"
         assert cache_values[1] == 1, f"cache_values[1] should be dim0=1, got {cache_values[1]}"
         assert cache_values[2] == 2, f"cache_values[2] should be dim1=2, got {cache_values[2]}"
+
+    def test_torch_keyword_signatures(self) -> None:
+        """Functional and method keywords retain Torch values, shapes and dtypes."""
+        inputs = (
+            torch.arange(24, dtype=torch.float32).reshape(2, 3, 4),
+        )
+        calls = (
+            lambda x: torch.transpose(input=x, dim0=0, dim1=2),
+            lambda x: x.transpose(dim0=0, dim1=-1),
+            lambda x: torch.permute(input=x, dims=(2, 0, 1)),
+            lambda x: x.permute(dims=(2, 0, 1)),
+            lambda x: x.permute(2, 0, 1),
+        )
+        for index, call in enumerate(calls):
+            with self.subTest(call=index):
+                check_torch_signature(call, *inputs)
 
 
 class TestParallelTransposeExtView(unittest.TestCase):

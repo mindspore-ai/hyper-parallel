@@ -21,8 +21,10 @@ from typing import Tuple
 from .parallel_ops import DistributedOp
 
 
-def _normalize_pad_args(x, pad, mode='constant', value=None):
-    return (x, pad, mode, value), {}
+# Preserve Torch keyword names for calls forwarded by __torch_function__.
+# pylint: disable-next=redefined-builtin
+def _normalize_pad_args(input, pad, mode='constant', value=None):
+    return (input, pad, mode, value), {}
 
 
 class PadDistributedOp(DistributedOp):

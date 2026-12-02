@@ -26,7 +26,9 @@ from .parallel_ops import DistributedOp
 StrOrTuple = Union[str, Tuple["StrOrTuple", ...], List["StrOrTuple"]]
 
 
-def _normalize_reduce_args(input_tensor, dim=None, keepdim=False, dtype=None):
+# Preserve Torch keyword names for calls forwarded by __torch_function__.
+# pylint: disable-next=redefined-builtin
+def _normalize_reduce_args(input, dim=None, keepdim=False, dtype=None):
     """Normalize reduce-family arguments to consistent positional form.
 
     Handles torch.sum / torch.mean / torch.prod / torch.all, where *dim* and
@@ -35,15 +37,15 @@ def _normalize_reduce_args(input_tensor, dim=None, keepdim=False, dtype=None):
     inference based only on ``input_layout``, ``dim``, and ``keepdim``.
 
     Args:
-        input_tensor: The input tensor (DTensor or Tensor).
+        input: The input tensor (DTensor or Tensor).
         dim: Dimension(s) to reduce. None means all dimensions, () means no reduction.
         keepdim: Whether to retain reduced dimensions.
         dtype: Optional output dtype.
 
     Returns:
-        tuple: ``((input_tensor, dim, keepdim, dtype), {})`` — all-positional, empty kwargs.
+        tuple: ``((input, dim, keepdim, dtype), {})`` — all-positional, empty kwargs.
     """
-    return (input_tensor, dim, keepdim, dtype), {}
+    return (input, dim, keepdim, dtype), {}
 
 
 class ReduceExtDistributedOpBase(DistributedOp):
@@ -85,6 +87,9 @@ class ReduceExtDistributedOpBase(DistributedOp):
         normalized_args, _ = _normalize_reduce_args(*args, **kwargs)
         input_tensor, dim, keepdim, dtype = normalized_args
         local_args = (input_tensor.to_local(), dim, keepdim)
+        # torch.prod has a separate global overload that takes no dim/keepdim.
+        if self.op_name == "prod" and dim is None:
+            local_args = (input_tensor.to_local(),)
         local_kwargs = {}
         if has_dtype_arg:
             if self.op_name in self._TORCH_DTYPE_OP_NAMES:
@@ -350,6 +355,15 @@ class MaxDistributedOp(ReduceExtDistributedOpBase):
         Returns:
             tuple: ``(local_args, local_kwargs, cache_values)``.
         """
+        # Normalize named operands before choosing the elementwise overload.
+        kwargs = dict(kwargs)
+        if not args and "input" in kwargs:
+            args = (kwargs.pop("input"),)
+        if "other" in kwargs:
+            other = kwargs.pop("other")
+            if len(args) != 1 or kwargs:
+                raise TypeError(f"For {self.op_name}, other cannot be combined with reduction arguments.")
+            args += (other,)
         # Element-wise mode: torch.max(a, b) — second arg is a DTensor.
         if len(args) >= 2 and hasattr(args[1], "_layout"):
             input_tensor = args[0]
@@ -441,7 +455,7 @@ class MaxDistributedOp(ReduceExtDistributedOpBase):
 class MinDistributedOp(MaxDistributedOp):
     """
     Distributed implementation for Pytorch style Min operator.
-    
+
     Supports three Pytorch behaviors:
     1. torch.min(input) -> Global reduction (returns single Tensor)
     2. torch.min(input, dim, keepdim=False) -> Dimension reduction (returns (values, indices))

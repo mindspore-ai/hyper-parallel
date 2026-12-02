@@ -18,6 +18,9 @@ import unittest
 from unittest.mock import MagicMock, patch
 import numpy as np
 
+import torch
+
+from tests.common.shard_signature import check_torch_signature
 from hyper_parallel.core.dtensor.dtensor import _build_layout, _LAYOUT_CACHE
 from hyper_parallel import init_device_mesh
 from hyper_parallel.core.dtensor.placement_types import Shard, Replicate
@@ -402,6 +405,20 @@ class TestParallelRepeat(unittest.TestCase):
         assert local_args == (local_tensor, 1, 5), f"Unexpected local_args: {local_args}"
         assert not local_kwargs, f"Repeat should not use kwargs, got {local_kwargs}"
         assert cache_values == [x_layout, (1, 5)], f"Unexpected cache_values: {cache_values}"
+
+    def test_torch_keyword_signatures(self) -> None:
+        """Functional and method keywords retain Torch values, shapes and dtypes."""
+        inputs = (
+            torch.arange(6, dtype=torch.float32).reshape(2, 3),
+        )
+        calls = (
+            lambda x: x.repeat(repeats=(1, 2)),
+            lambda x: x.repeat(1, 2),
+            lambda x: x.repeat((1, 2)),
+        )
+        for index, call in enumerate(calls):
+            with self.subTest(call=index):
+                check_torch_signature(call, *inputs)
 
 
 if __name__ == "__main__":

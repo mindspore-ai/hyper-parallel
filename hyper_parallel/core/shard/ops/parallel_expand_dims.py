@@ -21,10 +21,10 @@ from hyper_parallel.core.dtensor.layout import Layout
 from .parallel_ops import DistributedOp
 
 
-def _normalize_expand_dims_args(x, axis=None, dim=None):
-    if axis is None:
-        axis = dim
-    return (x, axis), {}
+# Preserve Torch keyword names for calls forwarded by __torch_function__.
+# pylint: disable-next=redefined-builtin
+def _normalize_expand_dims_args(input, dim):
+    return (input, dim), {}
 
 
 class ExpandDimsDistributedOp(DistributedOp):

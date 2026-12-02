@@ -21,6 +21,9 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 
+import torch
+
+from tests.common.shard_signature import check_torch_signature
 from hyper_parallel.core.dtensor.dtensor import _LAYOUT_CACHE, _build_layout
 from hyper_parallel.core.dtensor.placement_types import Shard, Replicate
 from hyper_parallel.core.shard.ops.parallel_histc_ext import HistcExtDistributedOp
@@ -314,6 +317,19 @@ class TestHistcExt(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "min should be less than or equal to max"):
             op.infer_layout([x_layout, 100, 5, 3])
+
+    def test_torch_keyword_signatures(self) -> None:
+        """Functional and method keywords retain Torch values, shapes and dtypes."""
+        inputs = (
+            torch.arange(6, dtype=torch.float32).reshape(2, 3),
+        )
+        calls = (
+            lambda x: torch.histc(input=x, bins=4, min=0, max=6),
+            lambda x: x.histc(bins=4, min=0, max=6),
+        )
+        for index, call in enumerate(calls):
+            with self.subTest(call=index):
+                check_torch_signature(call, *inputs)
 
 
 if __name__ == '__main__':

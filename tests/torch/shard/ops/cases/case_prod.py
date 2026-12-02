@@ -49,3 +49,22 @@ register(OpShardCase(
     mesh_dim_names=("dp", "tp"),
     tags=("cpu_level0", "npu_level0"),
 ))
+
+
+def _prod_keyword_signature(x):
+    """Exercise native keyword names on standalone and distributed tensors."""
+    return torch.prod(input=x)
+
+
+register(OpShardCase(
+    name="prod_ops_keyword_signature",
+    fn=_prod_keyword_signature,
+    inputs=[
+        InputSpec(shape=(4, 3), init="randn", seed=42),
+    ],
+    placements=[(Replicate(),)],
+    compare=CompareSpec.allclose(rtol=1e-4, atol=1e-4),
+    mesh_shape=(2,),
+    mesh_dim_names=("dp",),
+    tags=("cpu_level0", "npu_level0"),
+))

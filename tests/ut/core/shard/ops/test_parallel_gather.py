@@ -18,6 +18,9 @@ import unittest
 from unittest.mock import MagicMock, patch
 import numpy as np
 
+import torch
+
+from tests.common.shard_signature import check_torch_signature
 from hyper_parallel.core.dtensor.dtensor import _build_layout
 from hyper_parallel.core.dtensor.dtensor import _LAYOUT_CACHE
 from hyper_parallel.core.dtensor.placement_types import Shard, Replicate, Partial
@@ -370,6 +373,22 @@ class TestParallelGatherD(unittest.TestCase):
         dim = 5
         with self.assertRaisesRegex(ValueError, "out of valid range"):
             _infer_one(self.op, [input_layout, index_layout, dim])
+
+    def test_torch_keyword_signatures(self) -> None:
+        """Functional and method keywords retain Torch values, shapes and dtypes."""
+        inputs = (
+            torch.arange(6, dtype=torch.float32).reshape(2, 3),
+            torch.tensor([[0, 2], [1, 0]]),
+        )
+        calls = (
+            lambda x, index: torch.gather(input=x, dim=1, index=index, sparse_grad=True),
+            lambda x, index: x.gather(dim=1, index=index, sparse_grad=True),
+            lambda x, index: torch.index_select(input=x, dim=1, index=index[0]),
+            lambda x, index: x.index_select(dim=1, index=index[0]),
+        )
+        for index, call in enumerate(calls):
+            with self.subTest(call=index):
+                check_torch_signature(call, *inputs)
 
 
 class TestParallelGatherNd(unittest.TestCase):

@@ -18,6 +18,9 @@ import unittest
 from unittest.mock import MagicMock, patch
 import numpy as np
 
+import torch
+
+from tests.common.shard_signature import check_torch_signature
 from hyper_parallel.core.dtensor.dtensor import _build_layout, _LAYOUT_CACHE
 from hyper_parallel.core.dtensor.placement_types import Shard, Replicate
 from hyper_parallel.core.shard.ops.parallel_activation_with_axis import ActivationWithAxisDistributedOp
@@ -353,6 +356,21 @@ class TestParallelActivationWithAxis(unittest.TestCase):
         assert local_args == (mock_local, 1)
         assert not local_kwargs
         assert cache_values == [x_layout, 1]
+
+    def test_torch_keyword_signatures(self) -> None:
+        """Functional and method keywords retain Torch values, shapes and dtypes."""
+        inputs = (
+            torch.arange(24, dtype=torch.float32).reshape(2, 3, 4),
+        )
+        calls = (
+            lambda x: torch.softmax(input=x, dim=-1, dtype=torch.float64),
+            lambda x: x.softmax(dim=-1, dtype=torch.float64),
+            lambda x: torch.nn.functional.softmax(input=x, dim=-1, dtype=torch.float64),
+            lambda x: torch.nn.functional.softmax(input=x),
+        )
+        for index, call in enumerate(calls):
+            with self.subTest(call=index):
+                check_torch_signature(call, *inputs)
 
 softmax_torch_op = ActivationWithAxisDistributedOp("softmax")
 

@@ -23,11 +23,13 @@ from hyper_parallel.core.dtensor.layout import Layout
 from .parallel_ops import DistributedOp
 
 
-def _normalize_repeat_interleave_args(x, repeats, dim=None, *, output_size=None):
+# Preserve Torch keyword names for calls forwarded by __torch_function__.
+# pylint: disable-next=redefined-builtin
+def _normalize_repeat_interleave_args(input, repeats, dim=None, *, output_size=None):
     """Normalize positional and keyword arguments into a canonical form.
 
     Args:
-        x: Input tensor.
+        input: Input tensor.
         repeats: Number of repetitions (int or Tensor).
         dim: Dimension along which to repeat values. None means flatten first.
         output_size: Total output size (keyword-only in torch).
@@ -38,7 +40,7 @@ def _normalize_repeat_interleave_args(x, repeats, dim=None, *, output_size=None)
     kwargs = {}
     if output_size is not None:
         kwargs['output_size'] = output_size
-    return (x, repeats, dim), kwargs
+    return (input, repeats, dim), kwargs
 
 
 class RepeatInterleaveDistributedOp(DistributedOp):
