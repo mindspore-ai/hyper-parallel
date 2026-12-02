@@ -187,6 +187,27 @@ fsdp_config:
         self.assertTrue(all(storage_ref.expired() for storage_ref in storage_refs))
         self.assertEqual(len(root_state.mp_policy.custom_params), 2)
 
+    def test_early_backward_unit_retains_parameters_after_forward(self) -> None:
+        """Only early Indexer units skip the intervening forward reshard."""
+        model = _DecoderModel()
+        model.layers.append(nn.Linear(4, 4))
+        model.layers[1]._hp_early_backward_unit = True  # pylint: disable=protected-access
+        config = FSDP2Config(reshard_after_forward=True, forward_prefetch_depth=1, backward_prefetch_depth=1)
+        with patch("hyper_parallel.core.dtensor.device_mesh.dist.get_rank", return_value=0), \
+                patch.object(DeviceMesh, "get_group", return_value=None), \
+                patch("hyper_parallel.core.fully_shard.api._get_device_from_mesh", return_value=torch.device("cpu")):
+            mesh = DeviceMesh("cpu", [0, 1], mesh_dim_names=("fsdp_shard",), _init_backend=False)
+            FSDP2Manager(config, MeshContext(fsdp_non_moe_mesh=mesh)).parallelize(model)
+
+        first, indexer, last = model.layers
+        self.assertFalse(indexer.hsdp_scheduler.reshard_after_forward)
+        self.assertTrue(first.hsdp_scheduler.reshard_after_forward)
+        self.assertTrue(model.hsdp_scheduler.reshard_after_forward)
+        self.assertEqual(first.hsdp_scheduler.forward_prefetch_cells, [indexer])
+        self.assertEqual(indexer.hsdp_scheduler.forward_prefetch_cells, [last])
+        self.assertEqual(indexer.hsdp_scheduler.backward_prefetch_cells, [])
+        self.assertEqual(last.hsdp_scheduler.backward_prefetch_cells, [first])
+
     def test_reusing_manager_rebuilds_policy_for_each_model(self) -> None:
         """Feature: Shared precision policy lifetime.
         Description: Wrap two models with one manager, changing global precision between builds.

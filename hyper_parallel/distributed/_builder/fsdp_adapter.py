@@ -669,12 +669,19 @@ class FSDP2Manager:
             hsdp_module.set_modules_to_forward_prefetch(
                 hsdp_modules[module_index + 1:forward_end]
             )
+            if getattr(hsdp_module, "_hp_early_backward_unit", False):
+                hsdp_module.set_modules_to_backward_prefetch([])
 
+        # Indexers have already backpropagated when the main backward begins.
+        backward_modules = [
+            module for module in hsdp_modules if not getattr(module, "_hp_early_backward_unit", False)
+        ]
+        for module_index, hsdp_module in enumerate(backward_modules):
             backward_start = max(
                 0, module_index - self.config.backward_prefetch_depth
             )
             hsdp_module.set_modules_to_backward_prefetch(
-                list(reversed(hsdp_modules[backward_start:module_index]))
+                list(reversed(backward_modules[backward_start:module_index]))
             )
 
     def _order_wrap_modules(
@@ -753,6 +760,13 @@ class FSDP2Manager:
                 fsdp_sublayer_kwargs, _ = self._build_fully_shard_kwargs(
                     self._build_fsdp_actual_mesh(expert=True)
                 )
+            if getattr(wrap_module.module, "_hp_early_backward_unit", False):
+                # The next use is this forward's auxiliary backward. Keep
+                # the same full parameters until that group has reduced.
+                fsdp_sublayer_kwargs = {
+                    **fsdp_sublayer_kwargs,
+                    "reshard_after_forward": False,
+                }
             fully_shard(  # pylint: disable=unexpected-keyword-arg
                 wrap_module.module,
                 source_shard_infos=_source_infos_for_fully_shard(managed_source_info),

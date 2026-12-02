@@ -16,10 +16,12 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 
+from hyper_parallel.components.losses.aux_loss import aux_loss_scale_context, bind_aux_loss_scale
+from hyper_parallel.core.activation_memory.api import checkpoint, checkpoint_wrapper
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention import (
     CPDeepseekSparseAttentionModule,
     DeepseekSparseAttention,
@@ -434,3 +436,56 @@ class TestDeepseekSparseAttention(unittest.TestCase):
 
         expected = (raw_weights.float() / 64).to(torch.bfloat16).expand(1, 2, 32)
         torch.testing.assert_close(index_states[2], expected, rtol=0, atol=0)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_layerwise_sparse_kl_checkpoint_gradient(self) -> None:
+        """Check early gradient timing and accumulated gradients with two different token weights."""
+        config = _config()
+        config.dsa_loss_coeff = 0.25
+        reference = DeepseekSparseAttention(config=config)
+        inputs = torch.randn(1, 4, 16)
+        gradients = []
+        for early in (False, True):
+            for recompute in (False, True):
+                config.dsa_layerwise_indexer_backward = early
+
+                def objective(query, key, weights, *args, **kwargs):
+                    return (query.square().mean() + key.square().mean() + weights.square().mean()) * args[-1]
+
+                with patch.object(
+                    __import__(DeepseekSparseAttentionModule.__module__, fromlist=["dsa_kl_loss"]),
+                    "dsa_kl_loss", side_effect=objective,
+                ) as kl:
+                    module = DeepseekSparseAttention(config=config)
+                    module.load_state_dict(reference.state_dict())
+                    if early:
+                        with self.assertRaisesRegex(ValueError, "non-reentrant"):
+                            checkpoint_wrapper(module, use_reentrant=True)
+                    trunk_gradients = []
+                    for scale in (2.0, 5.0):
+                        hidden = inputs.clone().requires_grad_()
+
+                        def layer(x):
+                            idx, teacher = module.prepare_attention(x, None, use_dense=False)
+                            length = torch.tensor([4], dtype=torch.int32)
+                            stat = torch.ones(4, 2, 1)
+                            out = module._apply_auxiliary_loss(
+                                x.sin(), idx, teacher, length, (stat, stat), length, length,
+                            )
+                            return out.cos()
+
+                        with aux_loss_scale_context(forward_scale=torch.tensor(scale)):
+                            out = checkpoint(layer, hidden, use_reentrant=False) if recompute else layer(hidden)
+                            if not trunk_gradients:
+                                self.assertEqual(module.indexer.wq_b.weight.grad is not None, early)
+                            self.assertIsNone(hidden.grad)
+                            main_loss = out.sum()
+                            bind_aux_loss_scale(main_loss)
+                            (main_loss * scale).backward()
+                            trunk_gradients.append(hidden.grad)
+                    if early:
+                        self.assertEqual(kl.call_count, 2)
+                    gradients.append(trunk_gradients + [p.grad.clone() for p in module.indexer.parameters()])
+        for group in gradients[1:]:
+            for actual, expected in zip(group, gradients[0]):
+                torch.testing.assert_close(actual, expected)

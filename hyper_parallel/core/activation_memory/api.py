@@ -107,6 +107,7 @@ def checkpoint_exclude_wrapper(  # pylint: disable=redefined-outer-name
     swap: bool = False,
     group_swap: bool = False,
     cpu_pool: Any = None,
+    preserve_inputs: bool = False,
 ) -> Any:
     """Wrap a callable whose region is excluded from activation recomputation.
 
@@ -116,6 +117,7 @@ def checkpoint_exclude_wrapper(  # pylint: disable=redefined-outer-name
             use the active activation-swap group. Default: ``False``.
         group_swap: Whether swapped tensors participate in group copy fusion.
         cpu_pool: Optional pinned-memory pool used for swapped tensors.
+        preserve_inputs: Keep tensors saved for backward independent of checkpoint replay.
 
     Returns:
         The checkpoint exclusion wrapper.
@@ -127,6 +129,7 @@ def checkpoint_exclude_wrapper(  # pylint: disable=redefined-outer-name
         swap=swap,
         group_swap=group_swap,
         cpu_pool=cpu_pool,
+        preserve_inputs=preserve_inputs,
     )
 
 

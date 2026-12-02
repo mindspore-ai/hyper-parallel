@@ -124,12 +124,24 @@ class _PackState:
     inputs: Tuple[_InputInfo, ...]
     bindings: List[_InputBinding]
     swap_hooks: Optional[Any] = None
+    preserve_inputs: bool = False
 
 
 _ACTIVE_PACK_STATE: ContextVar[Any] = ContextVar(
     "hyper_parallel_checkpoint_exclude_pack_state",
     default=None,
 )
+
+
+def preserves_checkpoint_inputs() -> bool:
+    """Return whether the active exclusion saves inputs for independent backward."""
+    state = _ACTIVE_PACK_STATE.get()
+    return state is not None and state.preserve_inputs
+
+
+def in_checkpoint_exclusion() -> bool:
+    """Return whether a surrounding exclusion already owns this forward."""
+    return _ACTIVE_PACK_STATE.get() is not None
 
 
 @dataclass(frozen=True)

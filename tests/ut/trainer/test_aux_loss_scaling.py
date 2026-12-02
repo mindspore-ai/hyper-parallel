@@ -19,12 +19,13 @@ from __future__ import annotations
 from contextlib import nullcontext
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock, patch
 
 import torch
 from torch import nn
 
-from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale
+from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale, backward_aux_losses
+from hyper_parallel.components.losses.model_output import ModelOutputLoss
 from hyper_parallel.trainer.base import BaseTrainer
 
 
@@ -57,6 +58,41 @@ class AuxiliaryModel(nn.Module):
 
 class TestTrainerAuxLossScaling(unittest.TestCase):
     """Exercise the actual BaseTrainer microstep and loss aggregation."""
+
+    def test_early_backward_scale_with_single_rank_sequence_parallel(self) -> None:
+        """A TP=1 sequence group has the same loss multiplier before and after forward."""
+        trainer = BaseTrainer.__new__(BaseTrainer)
+        trainer.device = torch.device("cpu")
+        trainer.model = nn.Module()
+        main = nn.Parameter(torch.tensor(2.0))
+        indexer = nn.Parameter(torch.tensor(2.0))
+
+        def forward(input_ids, use_cache):
+            del use_cache
+            backward_aux_losses([indexer.square() * input_ids.mean()])
+            self.assertIsNone(main.grad)
+            return SimpleNamespace(loss=main.square() * input_ids.mean())
+
+        trainer.model.forward = forward
+        trainer.model_fwd_context = nullcontext()
+        trainer.model_bwd_context = nullcontext()
+        trainer.graph_compiler = None
+        trainer.model_integration = Mock()
+        trainer.config = SimpleNamespace(training=SimpleNamespace(empty_cache_before_backward=False))
+        device_mesh = MagicMock(mesh_dim_names=("tp",))
+        trainer.mesh = SimpleNamespace(
+            sequence_parallel=True, tp_size=1, dp_size=2, cp_size=4, dp_cp_mesh=None,
+            device_mesh=device_mesh,
+        )
+        trainer.loss_fn = ModelOutputLoss()
+        trainer.begin_loss_step()
+        trainer.current_token_counts = {"foundation_tokens": torch.tensor(3)}
+        with patch("hyper_parallel.trainer.runtime.metrics.dist.get_world_size", return_value=1), \
+                patch("hyper_parallel.trainer.runtime.metrics.all_reduce", side_effect=lambda value, **kwargs: value):
+            trainer.forward_backward_step({"input_ids": torch.tensor([1.0])})
+
+        torch.testing.assert_close(indexer.grad, torch.tensor(96.0))
+        torch.testing.assert_close(main.grad, indexer.grad)
 
     def test_unequal_microbatches_match_weighted_explicit_objective(self) -> None:
         """

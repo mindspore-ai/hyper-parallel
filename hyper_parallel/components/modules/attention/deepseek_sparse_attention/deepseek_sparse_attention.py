@@ -27,7 +27,9 @@ from torch import nn
 
 from hyper_parallel.components.checkpoint import ConcatenateWithSections
 from hyper_parallel.components.checkpoint.weight_conversion import WeightConverter
-from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale
+from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale, backward_aux_losses
+from hyper_parallel.core.activation_memory.api import checkpoint_exclude_wrapper
+from hyper_parallel.core.activation_memory.recompute_state import is_recomputing
 from hyper_parallel.components.functional.dsa_indexer import dsa_indexer
 from hyper_parallel.components.functional.dsa_kl_loss import dsa_kl_loss
 from hyper_parallel.components.functional.dsa_sparse_attention import dsa_sparse_attention
@@ -234,6 +236,76 @@ def _dense_flash_attention(
     return output, statistics[0], statistics[1]
 
 
+def _project_indexer(indexer, options, hidden_states, q_resid, position_embeddings):
+    """Project the detached Indexer inputs with the configured rotary convention."""
+    batch_size, seq_length = hidden_states.shape[:-1]
+    index_query = indexer.wq_b(q_resid.detach()).view(
+        batch_size, seq_length, options.num_index_heads, options.index_head_dim
+    )
+    index_key = indexer.k_norm(indexer.wk(hidden_states.detach())).unsqueeze(2)
+    merge_weight = indexer.weights_proj(hidden_states.detach())
+    # Avoid intermediate low-precision rounding at the TopK boundary.
+    weight_scale = (options.num_index_heads * options.index_head_dim)**-0.5
+    merge_weight = (merge_weight.float() * weight_scale).to(merge_weight.dtype)
+    index_query, index_key = _apply_index_rope(
+        index_query,
+        index_key,
+        position_embeddings,
+        rope_head_dim=options.qk_rope_head_dim,
+        index_head_dim=options.index_head_dim,
+        interleaved=options.index_rotary_interleaved,
+    )
+    return index_query, index_key, merge_weight
+
+
+class _LayerwiseIndexer(nn.Module):
+    """Own one V3.2 layer's independent Indexer parameters and forward hooks."""
+
+    def __init__(self, attention: nn.Module) -> None:
+        super().__init__()
+        for name in ("wq_b", "wk", "k_norm", "weights_proj"):
+            setattr(self, name, getattr(attention.indexer, name))
+        for name in ("num_index_heads", "index_head_dim", "qk_rope_head_dim", "index_rotary_interleaved"):
+            setattr(self, name, getattr(attention, name))
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        q_resid: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Build indexer query, key, and merge-weight states."""
+        return _project_indexer(self, self, hidden_states, q_resid, position_embeddings)
+
+
+def _dense_objective(module, index_states, sequence_lengths, query, key, query_rope, key_rope, maximum, total):
+    """Compute the dense-stage Indexer objective independently of attention."""
+    # Dense CANN operators are optional for sparse and Omni execution.
+    # pylint: disable=import-outside-toplevel
+    from hyper_parallel.components.functional.dsa_dense import (
+        dsa_dense_indexer_kl_loss,
+        dsa_dense_indexer_lse,
+    )
+    # pylint: enable=import-outside-toplevel
+
+    query_lengths, key_lengths = sequence_lengths
+    index_query, index_key, weights = (tensor.flatten(0, 1) for tensor in index_states)
+    indexer_stats = dsa_dense_indexer_lse(
+        index_query, index_key, weights, query_lengths=query_lengths, key_lengths=key_lengths,
+    )
+    teacher_query, teacher_key, teacher_qrope, teacher_krope, maximum, total = module.prepare_teacher(
+        query.flatten(0, 1), key.flatten(0, 1),
+        query_rope.flatten(0, 1), key_rope.flatten(0, 1), maximum, total,
+        dense=True,
+    )
+    return dsa_dense_indexer_kl_loss(
+        index_query, index_key, weights, teacher_query, teacher_key,
+        maximum, total, indexer_stats, scale=module.scaling,
+        query_rope=teacher_qrope, key_rope=teacher_krope,
+        query_lengths=query_lengths, key_lengths=key_lengths, loss_coefficient=module.dsa_loss_coeff,
+    )
+
+
 def _deepseek_v32_dense_attention(
     module: nn.Module,
     index_states: tuple[torch.Tensor, ...],
@@ -253,31 +325,9 @@ def _deepseek_v32_dense_attention(
         value, sequence_lengths, need_stats=need_stats,
     )
     if need_stats:
-        # Dense CANN operators are optional for sparse and Omni execution.
-        # pylint: disable=import-outside-toplevel
-        from hyper_parallel.components.functional.dsa_dense import (
-            dsa_dense_indexer_kl_loss,
-            dsa_dense_indexer_lse,
-        )
-        # pylint: enable=import-outside-toplevel
-
-        query_lengths, key_lengths = sequence_lengths
-        index_query, index_key, weights = (tensor.flatten(0, 1) for tensor in index_states)
-        indexer_stats = dsa_dense_indexer_lse(
-            index_query, index_key, weights, query_lengths=query_lengths, key_lengths=key_lengths,
-        )
-        teacher_query, teacher_key, teacher_qrope, teacher_krope, maximum, total = module.prepare_teacher(
-            query.flatten(0, 1), key.flatten(0, 1),
-            query_rope.flatten(0, 1), key_rope.flatten(0, 1), maximum, total,
-            dense=True,
-        )
-        loss = dsa_dense_indexer_kl_loss(
-            index_query, index_key, weights, teacher_query, teacher_key,
-            maximum, total, indexer_stats, scale=module.scaling,
-            query_rope=teacher_qrope, key_rope=teacher_krope,
-            query_lengths=query_lengths, key_lengths=key_lengths, loss_coefficient=module.dsa_loss_coeff,
-        )
-        output = aux_loss_auto_scale(output, loss)
+        objective = getattr(module, "_dense_objective", _dense_objective)
+        loss = objective(module, index_states, sequence_lengths, query, key, query_rope, key_rope, maximum, total)
+        output = module._publish_aux_loss(output, loss)
     return output
 
 
@@ -587,6 +637,16 @@ class DeepseekSparseAttentionModule(nn.Module):
                 self._initialize_config_layers(config)
             else:
                 self._initialize_source_layers(module)
+        self.dsa_layerwise_indexer_backward = getattr(self.config, "dsa_layerwise_indexer_backward", False)
+        if not isinstance(self.dsa_layerwise_indexer_backward, bool):
+            raise TypeError("dsa_layerwise_indexer_backward must be boolean")
+        self.requires_non_reentrant_checkpoint = self.dsa_layerwise_indexer_backward
+        if self.dsa_layerwise_indexer_backward:
+            if not isinstance(self.indexer, _LayerwiseIndexer):
+                self.indexer = _LayerwiseIndexer(self)
+            for name, fn in (("_index_projection", self.indexer), ("_index_selection", dsa_indexer),
+                             ("_sparse_objective", dsa_kl_loss), ("_dense_objective", _dense_objective)):
+                object.__setattr__(self, name, checkpoint_exclude_wrapper(fn, preserve_inputs=True))
         if module is not None:
             self.train(module.training)
 
@@ -710,24 +770,7 @@ class DeepseekSparseAttentionModule(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Build indexer query, key, and merge-weight states."""
-        batch_size, seq_length = hidden_states.shape[:-1]
-        index_query = self.indexer.wq_b(q_resid.detach()).view(
-            batch_size, seq_length, self.num_index_heads, self.index_head_dim
-        )
-        index_key = self.indexer.k_norm(self.indexer.wk(hidden_states.detach())).unsqueeze(2)
-        merge_weight = self.indexer.weights_proj(hidden_states.detach())
-        # Avoid intermediate low-precision rounding at the TopK boundary.
-        weight_scale = (self.num_index_heads * self.index_head_dim)**-0.5
-        merge_weight = (merge_weight.float() * weight_scale).to(merge_weight.dtype)
-        index_query, index_key = _apply_index_rope(
-            index_query,
-            index_key,
-            position_embeddings,
-            rope_head_dim=self.qk_rope_head_dim,
-            index_head_dim=self.index_head_dim,
-            interleaved=self.index_rotary_interleaved,
-        )
-        return index_query, index_key, merge_weight
+        return _project_indexer(self.indexer, self, hidden_states, q_resid, position_embeddings)
 
     def _apply_auxiliary_loss(
         self,
@@ -750,13 +793,23 @@ class DeepseekSparseAttentionModule(nn.Module):
             query_tnd, key_tnd, q_rot_tnd, k_rot_tnd, *softmax_stats,
             dense=False,
         )
-        aux_loss = dsa_kl_loss(
+        objective = getattr(self, "_sparse_objective", dsa_kl_loss)
+        aux_loss = objective(
             *index_states, query_tnd, key_tnd,
             topk_indices, maximum, total, q_rot_tnd, k_rot_tnd,
             actual_q_len, actual_kv_len, self.scaling, self.dsa_loss_coeff,
             backend="cann",
         )
-        return aux_loss_auto_scale(attn_output, aux_loss)
+        return self._publish_aux_loss(attn_output, aux_loss)
+
+    def _publish_aux_loss(self, output: torch.Tensor, loss: torch.Tensor) -> torch.Tensor:
+        """Accumulate this layer's independent gradient before the next layer."""
+        if not self.dsa_layerwise_indexer_backward:
+            return aux_loss_auto_scale(output, loss)
+        if torch.is_grad_enabled() and not is_recomputing():
+            scheduler = getattr(self.indexer, "hsdp_scheduler", None)
+            backward_aux_losses([loss], [scheduler] if scheduler is not None else None)
+        return output
 
     def use_dense_attention(self) -> bool:
         """Read the current training stage unless an explicit override pins it."""
@@ -786,7 +839,10 @@ class DeepseekSparseAttentionModule(nn.Module):
         query_rope, key_rope = _apply_attention_rope(
             query_rope, key_rope, position_embeddings, interleaved=self.rotary_interleaved,
         )
-        index_states = self._project_index_states(hidden_states, q_resid, position_embeddings)
+        if self.dsa_layerwise_indexer_backward:
+            index_states = self._index_projection(hidden_states.detach(), q_resid.detach(), position_embeddings)
+        else:
+            index_states = self._project_index_states(hidden_states, q_resid, position_embeddings)
         return index_states, (query, latent_kv, query_rope, key_rope)
 
     def prepare_attention_inputs(
@@ -812,7 +868,8 @@ class DeepseekSparseAttentionModule(nn.Module):
             return _deepseek_v32_dense_attention(
                 self, index_states, attention_states, sequence_lengths,
             ).flatten(2)
-        topk, *flattened = dsa_indexer(
+        select = getattr(self, "_index_selection", dsa_indexer)
+        topk, *flattened = select(
             *index_states, *sequence_lengths, self.index_topk, backend="cann",
         )
         output, maximum, total = dsa_sparse_attention(

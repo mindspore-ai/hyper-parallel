@@ -552,6 +552,9 @@ class CheckpointWrapper(ActivationWrapper):
 
 def ckpt_wrapper(module: Union[nn.Module, Callable], **checkpoint_kwargs: Any) -> CheckpointWrapper:
     """Wrap *module* with activation checkpointing."""
+    if checkpoint_kwargs.get("use_reentrant") and isinstance(module, nn.Module):
+        if any(getattr(child, "requires_non_reentrant_checkpoint", False) for child in module.modules()):
+            raise ValueError("Layerwise Indexer backward requires non-reentrant activation checkpointing")
     return CheckpointWrapper(module, **checkpoint_kwargs)
 
 
@@ -565,10 +568,13 @@ class CheckpointExcludeWrapper(ActivationWrapper):
         swap: bool = False,
         group_swap: bool = False,
         cpu_pool: Optional[PinnedMemoryPool] = None,
+        preserve_inputs: bool = False,
     ) -> None:
         """Initialize a checkpoint exclusion wrapper for a PyTorch module or function."""
         if not callable(module):
             raise ValueError("module must be a PyTorch Module or callable")
+        if not isinstance(preserve_inputs, bool):
+            raise ValueError(f"preserve_inputs must be a bool, got {type(preserve_inputs).__name__}")
         if not isinstance(swap, bool):
             raise ValueError(f"swap must be a bool, got {type(swap).__name__}")
         if not isinstance(group_swap, bool):
@@ -592,6 +598,7 @@ class CheckpointExcludeWrapper(ActivationWrapper):
         self.swap = swap
         self.group_swap = group_swap
         self.cpu_pool = cpu_pool
+        self.preserve_inputs = preserve_inputs
 
     def _make_exclude_swap_hooks(self) -> Optional[AsyncSaveOnCpu]:
         """Create the fallback hooks shared by both exclusion execution modes."""
@@ -614,9 +621,11 @@ class CheckpointExcludeWrapper(ActivationWrapper):
         """Execute normally outside recompute and return the cached output in recompute."""
         wrapped_module = cast(Callable[..., Any], self._wrapped_module)
         frame = current_frame()
-        if frame is not None:
-            return run_exclude(self, wrapped_module, args, kwargs, frame)
         state = get_recompute_state()
+        if frame is not None:
+            if self.preserve_inputs:
+                raise ValueError("preserve_inputs requires non-reentrant activation checkpointing")
+            return run_exclude(self, wrapped_module, args, kwargs, frame)
         if state is None:
             return wrapped_module(*args, **kwargs)
         cache = state.get_resource(_checkpoint_exclude._EXCLUDE_CACHE_KEY, _checkpoint_exclude._ExcludeCache)
@@ -630,10 +639,14 @@ class CheckpointExcludeWrapper(ActivationWrapper):
             )
 
         swap_hooks = self._make_exclude_swap_hooks()
-        input_infos = _checkpoint_exclude._capture_recompute_inputs(args, kwargs)
+        input_infos = (
+            [] if self.preserve_inputs else _checkpoint_exclude._capture_recompute_inputs(args, kwargs)
+        )
         input_bindings = []
         pack_token = _checkpoint_exclude._ACTIVE_PACK_STATE.set(
-            _checkpoint_exclude._PackState(input_infos, input_bindings, swap_hooks=swap_hooks)
+            _checkpoint_exclude._PackState(
+                input_infos, input_bindings, swap_hooks=swap_hooks, preserve_inputs=self.preserve_inputs,
+            )
         )
         try:
             with _checkpoint_exclude._saved_tensors_context():
@@ -670,6 +683,7 @@ def checkpoint_exclude_wrapper(
     swap: bool = False,
     group_swap: bool = False,
     cpu_pool: Optional[PinnedMemoryPool] = None,
+    preserve_inputs: bool = False,
 ) -> CheckpointExcludeWrapper:
     """Wrap a PyTorch module or function so its region is not recomputed.
 
@@ -682,6 +696,8 @@ def checkpoint_exclude_wrapper(
             Only used when ``swap=True`` inside an active checkpoint.
         cpu_pool: Optional pinned-memory pool used for swapped tensors. Only used
             when ``swap=True`` inside an active checkpoint.
+        preserve_inputs: Keep tensors saved for backward independent of checkpoint
+            replay. Requires non-reentrant activation checkpointing.
 
     Returns:
         A wrapper that saves the callable's autograd tensors and reuses its
@@ -697,4 +713,5 @@ def checkpoint_exclude_wrapper(
         swap=swap,
         group_swap=group_swap,
         cpu_pool=cpu_pool,
+        preserve_inputs=preserve_inputs,
     )
