@@ -30,6 +30,7 @@ import torch.distributed as dist
 from torch.nn import functional
 from torch._subclasses.fake_tensor import FakeTensorMode
 
+from hyper_parallel.core.dtensor.device_mesh import clear_device_mesh_cache
 from hyper_parallel.models._transformers import model_builder
 from hyper_parallel.tools.dryrun import __main__ as dryrun_main
 from hyper_parallel.tools.dryrun import examples as dryrun_examples
@@ -809,6 +810,9 @@ class TestDryRunRunnerCoverage(unittest.TestCase):
 
         if dist.is_initialized():
             dist.destroy_process_group()
+        # A preceding test may have cached this topology without process groups.
+        clear_device_mesh_cache()
+        self.addCleanup(clear_device_mesh_cache)
         try:
             init_fake_process_group(rt)
             with self.assertRaisesRegex(RuntimeError, "already|before any process group"):
