@@ -18,14 +18,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
 
 import torch
 from safetensors.torch import load, save_file
-from torch.distributed.checkpoint.state_dict import StateDictOptions
 
 from hyper_parallel.components.checkpoint.load_groups import copy_into_target
+from hyper_parallel.components.peft.injection import get_lora_build_state
 from hyper_parallel.core.distributed_checkpoint import FileSystemReader
 from hyper_parallel.integration.torch import get_model_state_dict
 
@@ -33,8 +34,48 @@ from hyper_parallel.integration.torch import get_model_state_dict
 _MANIFEST = "lora_manifest.json"
 
 
+def _adapter_weight_key(name: str, adapter_name: str) -> str:
+    """Remove only the adapter-name suffix, preserving the module hierarchy."""
+    return name.removesuffix(f".{adapter_name}.weight") + ".weight"
+
+
+def get_peft_model_state_dict(
+    model: torch.nn.Module,
+    state_dict: Mapping[str, torch.Tensor] | None = None,
+    adapter_name: str = "default",
+) -> dict[str, torch.Tensor]:
+    """Select one native adapter without initialization, copying or all-gather.
+
+    Args:
+        model: Idle Hyper model with native LoRA metadata.
+        state_dict: Optional model state using canonical names, including the
+            adapter-name segment. Defaults to the existing Hyper state reader.
+        adapter_name: Adapter to select; this implementation owns one adapter.
+
+    Returns:
+        Only A/B tensor entries, with the adapter-name segment removed from keys.
+        Sharded tensors remain sharded. Export owns gathering and persistence.
+
+    Raises:
+        ValueError: No native adapter, an unknown name or incomplete input state.
+    """
+    state = get_lora_build_state(model)
+    if state is None:
+        raise ValueError("Model has no Hyper LoRA adapter")
+    if adapter_name != state.options.adapter_name:
+        raise ValueError(f"Unknown adapter: {adapter_name!r}")
+    values = get_model_state_dict(model) if state_dict is None else state_dict
+    missing = set(state.adapter_parameter_fqns) - values.keys()
+    if missing:
+        raise ValueError(f"Adapter state is missing tensors: {sorted(missing)}")
+    return {_adapter_weight_key(name, adapter_name): values[name]
+            for name in sorted(state.adapter_parameter_fqns)}
+
+
 def _manifest(model: torch.nn.Module) -> dict:
-    state = model._hp_lora_state  # pylint: disable=protected-access
+    state = get_lora_build_state(model)
+    if state is None:
+        raise ValueError("Model has no Hyper LoRA adapter")
     options = asdict(state.options)
     options.pop("seed", None)
     options.pop("adapter_path", None)
@@ -95,12 +136,13 @@ def export_lora_adapter(model: torch.nn.Module, directory: str) -> None:
         model: Idle built model with LoRA weights and final layouts.
         directory: PEFT-compatible adapter destination.
     """
-    state = model._hp_lora_state  # pylint: disable=protected-access
-    local = get_model_state_dict(model, options=StateDictOptions(ignore_frozen_params=True))
+    state = get_lora_build_state(model)
+    if state is None:
+        raise ValueError("Model has no Hyper LoRA adapter")
+    selected = get_peft_model_state_dict(model, adapter_name=state.options.adapter_name)
     full = {}
     writing = not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
-    for name in sorted(state.adapter_parameter_fqns):
-        value = local[name]
+    for name, value in selected.items():
         if hasattr(value, "full_tensor"):
             value = value.full_tensor()
         if writing:
@@ -108,10 +150,7 @@ def export_lora_adapter(model: torch.nn.Module, directory: str) -> None:
     if writing:
         path = Path(directory)
         path.mkdir(parents=True, exist_ok=True)
-        selected = {name.replace(".lora_A." + state.options.adapter_name + ".", ".lora_A.")
-                    .replace(".lora_B." + state.options.adapter_name + ".", ".lora_B."): value
-                    for name, value in full.items()}
-        save_file({"base_model.model." + key: value for key, value in selected.items()},
+        save_file({"base_model.model." + key: value for key, value in full.items()},
                   str(path / "adapter_model.safetensors"))
         config = {"peft_type": "LORA", "r": state.options.r, "lora_alpha": state.options.lora_alpha,
                   "lora_dropout": state.options.lora_dropout, "bias": "none", "inference_mode": True,
@@ -129,11 +168,10 @@ def load_lora_weights(model: torch.nn.Module, directory: str) -> None:
         directory: Adapter directory exported by Hyper.
     """
     validate_lora_manifest(model, directory)
-    state = model._hp_lora_state  # pylint: disable=protected-access
+    state = get_lora_build_state(model)
     weights = {key.removeprefix("base_model.model."): value for key, value in
                load((Path(directory) / "adapter_model.safetensors").read_bytes()).items()}
-    name_map = {name: name.replace(".lora_A." + state.options.adapter_name + ".", ".lora_A.")
-                .replace(".lora_B." + state.options.adapter_name + ".", ".lora_B.")
+    name_map = {name: _adapter_weight_key(name, state.options.adapter_name)
                 for name in state.adapter_parameter_fqns}
     if set(weights) != set(name_map.values()):
         raise ValueError("Adapter file is missing tensors or contains unexpected tensors")

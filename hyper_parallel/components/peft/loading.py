@@ -43,7 +43,7 @@ def make_lora_initializers(state: LoraBuildState | None) -> dict[str, Callable[[
     for name in state.adapter_parameter_fqns:
         shape = state.global_shapes[name]
         seed = (state.options.seed + int.from_bytes(hashlib.sha256(name.encode()).digest()[:8], "big")) % (2**63)
-        factories[name] = _factory(shape, ".lora_A." in name, seed)
+        factories[name] = _factory(shape, name.endswith(f".lora_A.{state.options.adapter_name}.weight"), seed)
     return factories
 
 

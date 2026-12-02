@@ -22,15 +22,31 @@ import torch
 from torch import nn
 from safetensors.torch import save_file
 
-from hyper_parallel.components.peft.injection import prepare_lora
+from hyper_parallel.components.peft.injection import get_lora_build_state, prepare_lora
 from hyper_parallel.components.peft.loading import make_lora_initializers
-from hyper_parallel.models._transformers.model_builder import apply_model_infrastructure
+from hyper_parallel.models._transformers.model_builder import apply_model_infrastructure, _materialize_and_load_model
 from hyper_parallel.models._transformers.checkpoint_loader import _finalize_model_loading
 from hyper_parallel.components.checkpoint.load_groups import LoadReport
 
 
 class TestLoraLoading(unittest.TestCase):
     """Exercise the actual generic builder on CPU without process groups."""
+
+    def test_materialization_reads_owned_metadata_without_extra_argument(self):
+        """The original materialization signature can initialize a selected adapter."""
+        model = nn.Sequential(nn.Linear(4, 3))
+        self.assertIsNone(get_lora_build_state(model))
+        state = prepare_lora(model, {"target_modules": ["0"], "r": 2})
+        self.assertIs(get_lora_build_state(model), state)
+        base = model[0].weight.detach().clone()
+        parameter = model[0].lora_B.default.weight
+        with torch.no_grad():
+            parameter.fill_(0.25)
+        _materialize_and_load_model(model, is_meta_device=False, device=torch.device("cpu"),
+                                    load_base_model=False, pretrained_path=None, weights_mapping=None)
+        self.assertIs(parameter, model[0].lora_B.default.weight)
+        self.assertEqual(int(parameter.count_nonzero()), 0)
+        torch.testing.assert_close(model[0].weight, base, rtol=0, atol=0)
 
     def test_meta_random_build_preserves_zero_b(self):
         """Generic Linear initialization must not leave adapter B random."""

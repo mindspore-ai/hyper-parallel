@@ -19,7 +19,7 @@ import tempfile
 from pathlib import Path
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 import torch.distributed as dist
@@ -32,7 +32,9 @@ from hyper_parallel.trainer.callbacks.checkpoint_callback import CheckpointerCal
 from hyper_parallel.trainer.state import TrainerState
 
 from hyper_parallel.models._transformers.model_builder import apply_model_infrastructure
-from hyper_parallel.components.peft.state_dict import export_lora_adapter, load_lora_weights, validate_lora_manifest
+from hyper_parallel.components.peft.state_dict import (
+    export_lora_adapter, get_peft_model_state_dict, load_lora_weights, validate_lora_manifest,
+)
 
 
 def _build(alpha=4):
@@ -43,6 +45,95 @@ def _build(alpha=4):
 
 class TestLoraStateDict(unittest.TestCase):
     """Adapter round trips and failed-load atomicity on CPU."""
+
+    def test_accessor_selects_adapter_even_with_other_trainable_weights(self):
+        """Adapter ownership comes from its names, independently of requires_grad."""
+        model = _build()
+        model[0].base_layer.requires_grad_(True)
+        weights = get_peft_model_state_dict(model)
+        self.assertEqual(set(weights), {"0.lora_A.weight", "0.lora_B.weight"})
+        torch.testing.assert_close(weights["0.lora_A.weight"], model[0].lora_A.default.weight, rtol=0, atol=0)
+
+    def test_accessor_uses_supplied_state_without_model_read_or_gather(self):
+        """An explicit sharded state is selected without copying or collecting tensors."""
+        model = _build()
+        first, second = Mock(), Mock()
+        values = {"0.lora_A.default.weight": first, "0.lora_B.default.weight": second,
+                  "0.base_layer.weight": Mock()}
+        with patch("hyper_parallel.components.peft.state_dict.get_model_state_dict") as read:
+            weights = get_peft_model_state_dict(model, state_dict=values)
+        read.assert_not_called()
+        self.assertIs(weights["0.lora_A.weight"], first)
+        self.assertIs(weights["0.lora_B.weight"], second)
+        first.full_tensor.assert_not_called()
+        second.full_tensor.assert_not_called()
+
+    def test_frozen_adapter_can_still_be_extracted_and_exported(self):
+        """Inference-mode freezing must not erase the persisted adapter."""
+        model = _build()
+        model.requires_grad_(False)
+        self.assertEqual(len(get_peft_model_state_dict(model)), 2)
+        with tempfile.TemporaryDirectory() as directory:
+            export_lora_adapter(model, directory)
+            self.assertEqual(len(load(Path(directory, "adapter_model.safetensors").read_bytes())), 2)
+
+    def test_accessor_rejects_missing_state_and_unknown_adapter(self):
+        """An invalid selection must not silently return an incomplete adapter."""
+        with self.assertRaisesRegex(ValueError, "no.*LoRA"):
+            get_peft_model_state_dict(nn.Linear(4, 3))
+        model = _build()
+        with self.assertRaisesRegex(ValueError, "adapter"):
+            get_peft_model_state_dict(model, adapter_name="other")
+        with self.assertRaisesRegex(ValueError, "missing"):
+            get_peft_model_state_dict(model, state_dict={})
+
+    def test_nondefault_adapter_is_normalized_for_export(self):
+        """Selecting a named adapter strips only its adapter-name segment."""
+        model = apply_model_infrastructure(
+            nn.Sequential(nn.Linear(4, 3)), peft_config={"target_modules": ["0"], "r": 2,
+                                                       "adapter_name": "custom"}, device=torch.device("cpu"))
+        weights = get_peft_model_state_dict(model, adapter_name="custom")
+        self.assertEqual(set(weights), {"0.lora_A.weight", "0.lora_B.weight"})
+        with tempfile.TemporaryDirectory() as directory:
+            export_lora_adapter(model, directory)
+            self.assertEqual(set(load(Path(directory, "adapter_model.safetensors").read_bytes())),
+                             {"base_model.model.0.lora_A.weight", "base_model.model.0.lora_B.weight"})
+
+    def test_module_names_are_preserved_when_stripping_adapter_suffix(self):
+        """A module hierarchy containing an adapter-like name remains intact."""
+        model = nn.Module()
+        model.container = nn.Module()
+        model.container.lora_A = nn.ModuleDict({"default": nn.Sequential(nn.Linear(4, 3))})
+        apply_model_infrastructure(model, peft_config={"target_modules": ["container.lora_A.default.0"], "r": 2},
+                                   device=torch.device("cpu"))
+        expected = {"container.lora_A.default.0.lora_A.weight", "container.lora_A.default.0.lora_B.weight"}
+        self.assertEqual(set(get_peft_model_state_dict(model)), expected)
+        parameter = model.container.lora_A.default[0].lora_B.default.weight
+        self.assertEqual(int(parameter.count_nonzero()), 0)
+        with torch.no_grad():
+            parameter.fill_(0.125)
+        with tempfile.TemporaryDirectory() as directory:
+            export_lora_adapter(model, directory)
+            with torch.no_grad():
+                parameter.zero_()
+            load_lora_weights(model, directory)
+        torch.testing.assert_close(parameter, torch.full_like(parameter, 0.125), rtol=0, atol=0)
+
+    def test_nonwriting_rank_still_gathers_selected_adapter_tensors(self):
+        """Every rank participates in selected gathers while rank zero owns persistence."""
+        model = _build()
+        first, second = Mock(), Mock()
+        first.full_tensor.return_value = torch.ones(2, 4)
+        second.full_tensor.return_value = torch.ones(3, 2)
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("hyper_parallel.components.peft.state_dict.get_peft_model_state_dict",
+                      return_value={"0.lora_A.weight": first, "0.lora_B.weight": second}), \
+                patch("torch.distributed.is_initialized", return_value=True), \
+                patch("torch.distributed.get_rank", return_value=1):
+            export_lora_adapter(model, directory)
+            self.assertFalse(Path(directory, "adapter_model.safetensors").exists())
+        first.full_tensor.assert_called_once_with()
+        second.full_tensor.assert_called_once_with()
 
     def test_standard_export_and_reload_in_place(self):
         """Export only A/B and restore without replacing parameter objects."""

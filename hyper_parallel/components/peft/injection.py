@@ -36,6 +36,18 @@ class LoraBuildState:
     global_shapes: dict[str, tuple[int, ...]]
 
 
+def get_lora_build_state(model: nn.Module) -> LoraBuildState | None:
+    """Read construction metadata without copying parameters or collecting weights.
+
+    Args:
+        model: Hyper model before or after its configured sharding.
+
+    Returns:
+        Metadata recorded during injection, or None when LoRA is not selected.
+    """
+    return getattr(model, "_hp_lora_state", None)
+
+
 def prepare_lora(model: nn.Module, raw_config: object | None) -> LoraBuildState | None:
     """Freeze the base and inject ordinary LoRA into selected Linear modules.
 
@@ -51,7 +63,7 @@ def prepare_lora(model: nn.Module, raw_config: object | None) -> LoraBuildState 
     """
     if raw_config is None:
         return None
-    if getattr(model, "_hp_lora_state", None) is not None or getattr(model, "peft_config", None):
+    if get_lora_build_state(model) is not None or getattr(model, "peft_config", None):
         raise ValueError("Model already has PEFT adapters")
     options = normalize_lora_config(raw_config)
     targets = []

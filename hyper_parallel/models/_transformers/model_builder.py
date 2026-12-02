@@ -38,7 +38,7 @@ from hyper_parallel.components.checkpoint.huggingface_checkpointer import (
 )
 
 from hyper_parallel.components.peft.state_dict import load_lora_weights
-from hyper_parallel.components.peft.injection import LoraBuildState, prepare_lora
+from hyper_parallel.components.peft.injection import get_lora_build_state, prepare_lora
 from hyper_parallel.components.peft.loading import (
     compose_lora_weight_mapping, initialize_lora, make_lora_initializers,
 )
@@ -506,10 +506,10 @@ def _materialize_and_load_model(
     load_base_model: bool,
     pretrained_path: Optional[str],
     weights_mapping: Any,
-    lora_state: Optional[LoraBuildState] = None,
 ) -> nn.Module:
     """Materialize model storage and load or initialize meta-device weights."""
     model = _move_model_to_device(model, is_meta_device, device)
+    lora_state = get_lora_build_state(model)
     if is_recovery_bootstrapping():
         # Peers are parked in MindIO. Only allocate persistent local shards;
         # repair installs their values before the first model collective.
@@ -810,7 +810,6 @@ def apply_model_infrastructure(
     model = _materialize_and_load_model(
         model, is_meta_device=is_meta_device, device=device,
         load_base_model=load_base_model, pretrained_path=pretrained_path, weights_mapping=weights_mapping,
-        lora_state=lora_state,
     )
 
     _finalize_materialized_model(model, model_init_dtype, external)

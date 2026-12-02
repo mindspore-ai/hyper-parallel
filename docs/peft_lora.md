@@ -48,6 +48,29 @@ Model construction continues to use the established `HyperAutoModelForCausalLM` 
 through the existing `peft_config` / Trainer `peft` configuration. No extra HF-style facade or separate
 device policy is introduced.
 
+## Metadata and adapter weight access
+
+Construction metadata and tensor state have separate accessors:
+
+```python
+from hyper_parallel.components.peft.injection import get_lora_build_state
+from hyper_parallel.components.peft.state_dict import get_peft_model_state_dict
+
+build_state = get_lora_build_state(model)
+adapter_weights = get_peft_model_state_dict(model, adapter_name="default")
+```
+
+`get_lora_build_state` returns the configuration, canonical names and global shapes recorded on the model,
+or `None` when LoRA is absent. Materialization reads this metadata from the model, so its original function
+signature does not acquire a LoRA-specific parameter. Initializing missing A/B remains separate from
+extracting their values; strict base checkpoint checks are preserved.
+
+`get_peft_model_state_dict` is native Hyper code. It selects only the named adapter's A/B entries, including
+frozen adapters, and strips the adapter-name suffix while preserving the module hierarchy. An optional
+`state_dict=` accepts caller-provided canonical model state. Selection does not initialize, copy or gather
+tensors; sharded entries remain sharded. Keys keep the model's native prefix. For standard adapter files,
+use the export function below, which gathers only the selected tensors and adds the interchange prefix.
+
 ## Checkpoints and adapter exchange
 
 For Trainer-controlled adapter checkpoints, configure:
@@ -103,7 +126,7 @@ It does not weaken the materialization hooks' prohibition on changing parameter 
 Trainer checkpoint option is `save_peft_adapter`, appended to preserve positional configuration arguments.
 No distributed tensor, FSDP, optimizer, Trainer loop or parallel-strategy interface is changed.
 
-Validation passed 100 CPU regression tests and three two-rank Ascend cases.
+Validation covers 108 CPU regression tests and three two-rank Ascend cases.
 The acceptance suite covers explicit native FSDP wrapping in FP32/BF16 and automatic meta/FSDP construction
 through the existing Hyper model entry in BF16. Each compares 20 steps against an independent explicit matrix-formula
 reference and checks ten steps of checkpoint continuation. CPU tests additionally cover full recomputation
