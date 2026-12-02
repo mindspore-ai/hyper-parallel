@@ -9,7 +9,7 @@
 - **主干 Transformer 层间**：每个共享组只复用 leader 的 Indexer 投影和离散 Top-K；每个层仍计算自己的 Query、KV、Attention 和输出投影。
 - **MTP step 间**：step 0 计算并发布 Top-K 与经 CP gather 后的 KV bank；step 1 及以后复用两者，只计算自己的 Query。MTP consumer 不重新计算 KV、不重新执行 Indexer，也不再次进行 CP KV gather。
 
-MTP 的共享 KV bank 包含 "latent_kv" 和已经按 step 0 位置旋转后的 "key_rope"。Query、Query RoPE、MTP 层的 hidden state 和预测 logits 仍按每个 step 独立计算；开启该模式时，各 step 重复使用同一个 MTP layer instance，因此参数共享，但运行时状态仍按 step 独立。
+MTP 的共享 KV bank 包含 "latent_kv" 和已经按 step 0 位置旋转后的 "key_rope"。Query、Query RoPE、MTP 层的 hidden state、MTP 参数和预测 logits 仍按每个 step 独立计算；只有 Indexer Top-K 与 KV bank 在 step 间共享。
 
 Top-K 的第 0 维是 Query 行，需要按 MTP 预测链映射到 consumer 行；Top-K 的最后一维是 KV bank 坐标，直接保留 step 0 的坐标。因为 consumer 使用的就是 step 0 KV bank，所以不做 key "index - step"，也不存在负数过滤或 consumer bank 越界问题。
 
@@ -118,7 +118,7 @@ plan_overrides:
         cp_comm_overlap: true
 ~~~
 
-"index_share_for_mtp_iteration" 只对 "layer_idx >= num_hidden_layers" 的 MTP DSA attention 生效，且必须由 "MultiTokenPrediction" 为所有 step 注册一致的 attention path。共享开启时，MTP layer instance 会在各 prediction step 重复使用，因此 MTP 参数也按 GLM 方案共享；关闭时才由 factory 为每个 depth 构造独立 layer。模型 adapter 仍需负责 MTP 层构造、checkpoint 映射、loss 汇总和 serving 生命周期。
+"index_share_for_mtp_iteration" 只对 "layer_idx >= num_hidden_layers" 的 MTP DSA attention 生效，且必须由 "MultiTokenPrediction" 为所有 step 注册一致的 attention path。无论共享是否开启，factory 都为每个 depth 构造独立的 MTP layer；共享模式只传递 IndexShare/KVShare 的 forward-local 状态。模型 adapter 仍需负责 MTP 层构造、checkpoint 映射、loss 汇总和 serving 生命周期。
 
 ## 7. 验证范围
 

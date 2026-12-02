@@ -307,9 +307,9 @@ class MultiTokenPrediction(nn.Module):
     """Run MTP depths sequentially with ground-truth future tokens.
 
     Args:
-        layers: MTP layer instances with forward(hidden_states, inputs_embeds,
-            **decoder_kwargs) -> Tensor. Shared mode repeats one instance;
-            adapters may supply another layer with the same contract.
+        layers: Independent MTP layer instances with forward(hidden_states,
+            inputs_embeds, **decoder_kwargs) -> Tensor. IndexShare/KVShare is
+            carried between layers, but no MTP parameters are tied.
 
     Note:
         This loop consumes complete, unsharded rows. It does not implement CP halo
@@ -333,8 +333,6 @@ class MultiTokenPrediction(nn.Module):
             raise ValueError("MTP IndexShare requires DSA attention modules in every MTP iteration")
         if enabled != inferred:
             raise ValueError("MTP IndexShare config must match the DSA attention configs")
-        if enabled and any(layer is not layers[0] for layer in layers[1:]):
-            raise ValueError("MTP IndexShare/KVShare requires the same MTP layer instance at every iteration")
         self.index_share_for_mtp_iteration = enabled
         self._mtp_index_share_paths = paths if enabled else ()
         self._requires_explicit_positions = _requires_explicit_mtp_positions(layers) if enabled else False
@@ -512,9 +510,9 @@ def build_mtp(
     Args:
         mtp_num_layers: Megatron-style depth count. None or zero disables MTP;
             a positive integer selects the number of prediction iterations.
-        layer_factory: Model-owned factory. With MTP sharing enabled it is called
-            only at depth zero and the same layer is repeated; otherwise it is
-            called at every zero-based depth to create independent layers.
+        layer_factory: Model-owned factory called at every zero-based depth.
+            MTP parameters remain independent even when IndexShare/KVShare is
+            enabled.
         index_share_for_mtp_iteration: Optional model-config value. When true,
             every constructed layer must contain a DSA attention configured for
             MTP IndexShare.
@@ -539,10 +537,8 @@ def build_mtp(
         if index_share_for_mtp_iteration is True:
             raise ValueError("MTP IndexShare cannot be enabled when MTP is disabled")
         return None
-    first = layer_factory(0)
     share = index_share_for_mtp_iteration
+    layers = [layer_factory(depth) for depth in range(mtp_num_layers)]
     if share is None:
-        share = bool(_mtp_index_share_paths([first]))
-    layers = ([first] * mtp_num_layers if share
-              else [first, *(layer_factory(depth) for depth in range(1, mtp_num_layers))])
+        share = bool(_mtp_index_share_paths(layers))
     return MultiTokenPrediction(layers, index_share_for_mtp_iteration=index_share_for_mtp_iteration)

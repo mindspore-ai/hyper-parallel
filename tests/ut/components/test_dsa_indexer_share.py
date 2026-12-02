@@ -27,7 +27,7 @@ from hyper_parallel.components.modules.attention.deepseek_sparse_attention impor
     deepseek_sparse_attention as impl,
 )
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention.deepseek_sparse_attention import (
-    _IndexShareContext, _install_indexer_share, _resolve_index_share_plan,
+    IndexShareContext, _resolve_index_share_plan,
 )
 from hyper_parallel.components.modules import DeepseekSparseAttention
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention.cp_deepseek_sparse_attention import (
@@ -109,15 +109,16 @@ class Stack(nn.Module):
             for i in range(self.config.num_hidden_layers)
         ])
         self.recompute = recompute
-        _install_indexer_share(self)
 
     def forward(self, hidden, **kwargs):
         """Pass the same invocation carrier to every checkpointed layer."""
+        index_share_context = IndexShareContext()
         for layer in self.layers:
+            layer_kwargs = {**kwargs, "index_share_context": index_share_context}
             if self.recompute:
-                result = checkpoint(layer, hidden, use_reentrant=False, **kwargs)
+                result = checkpoint(layer, hidden, use_reentrant=False, **layer_kwargs)
             else:
-                result = layer(hidden, **kwargs)
+                result = layer(hidden, **layer_kwargs)
             hidden = hidden + result[0]
         return hidden
 

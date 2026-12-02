@@ -123,8 +123,8 @@ class TestMTPIndexShare(unittest.TestCase):
 
     @staticmethod
     def _model(depth=3, **kwargs):
-        layer = MTPLayer(8, _DSADecoder(**kwargs))
-        return MultiTokenPrediction([layer] * depth)
+        layers = [MTPLayer(8, _DSADecoder(**kwargs)) for _ in range(depth)]
+        return MultiTokenPrediction(layers, index_share_for_mtp_iteration=True)
 
     @contextmanager
     def _kernels(self):
@@ -138,15 +138,24 @@ class TestMTPIndexShare(unittest.TestCase):
     def test_consumers_keep_trajectory_routes_and_first_step_kv(self):
         """Changing the query position must not select a later target trajectory."""
         model = self._model()
-        attn = model.layers[0].mtp_block.attn
-        with self._kernels() as (indexer, sparse), \
-                patch.object(attn.linear_qkv, "forward", wraps=attn.linear_qkv.forward) as projection, \
-                patch.object(attn.kv_a_layernorm, "forward", wraps=attn.kv_a_layernorm.forward) as kv_norm:
+        attentions = [layer.mtp_block.attn for layer in model.layers]
+        with self._kernels() as (indexer, sparse), ExitStack() as stack:
+            projections = [
+                stack.enter_context(patch.object(attn.linear_qkv, "forward", wraps=attn.linear_qkv.forward))
+                for attn in attentions
+            ]
+            kv_norms = [
+                stack.enter_context(patch.object(attn.kv_a_layernorm, "forward", wraps=attn.kv_a_layernorm.forward))
+                for attn in attentions
+            ]
             result = model(self.hidden, self.tokens, embedding=self.embedding)
             result.hidden_states[-1].square().sum().backward()
         self.assertEqual(indexer.call_count, 1)
-        self.assertEqual(kv_norm.call_count, 1)
-        self.assertEqual([call.kwargs.get("query_size") for call in projection.call_args_list], [None, 4, 4])
+        self.assertEqual([norm.call_count for norm in kv_norms], [1, 0, 0])
+        self.assertEqual(
+            [projection.call_args_list[0].kwargs.get("query_size") for projection in projections],
+            [None, 4, 4],
+        )
         producer = sparse.call_args_list[0].args
         for step, call in enumerate(sparse.call_args_list):
             consumer = call.args
@@ -154,7 +163,8 @@ class TestMTPIndexShare(unittest.TestCase):
             self.assertIs(consumer[3], producer[3])
             torch.testing.assert_close(consumer[4], producer[4][:6 - step])
             self.assertEqual(consumer[7].tolist(), [6])
-        self.assertGreater(attn.linear_qkv.weight.grad[4:].abs().sum().item(), 0)
+        self.assertTrue(all(attn.linear_qkv.weight.grad is not None for attn in attentions))
+        self.assertGreater(sum(attn.linear_qkv.weight.grad[:4].abs().sum().item() for attn in attentions[1:]), 0)
         self.assertTrue(torch.isfinite(self.hidden.grad).all())
 
     def test_packed_rows_stay_on_their_original_trajectory(self):
@@ -260,34 +270,35 @@ class TestMTPIndexShare(unittest.TestCase):
     def test_dense_warmup_and_fresh_forward(self):
         """Warm-up computes each step's KV and never publishes a sparse state."""
         model = self._model(2)
-        attn = model.layers[0].mtp_block.attn
+        attentions = [layer.mtp_block.attn for layer in model.layers]
         banks = []
 
         def dense(_module, _index_states, states, _lengths, **_kwargs):
             banks.append(states[1])
             return states[0].repeat_interleave(2, dim=-1)
 
-        with self._kernels() as (indexer, sparse), patch.object(dsa, "_deepseek_v32_dense_attention", side_effect=dense):
-            attn.dsa_dense_warm_up = True
+        with self._kernels() as (indexer, sparse), patch.object(
+            dsa, "_deepseek_v32_dense_attention", side_effect=dense,
+        ):
+            for attn in attentions:
+                attn.dsa_dense_warm_up = True
             model(self.hidden, self.tokens, embedding=self.embedding)
             self.assertEqual(indexer.call_count, 0)
+            self.assertEqual(len(banks), 2)
             self.assertIsNot(banks[0], banks[1])
-            attn.dsa_dense_warm_up = False
+            for attn in attentions:
+                attn.dsa_dense_warm_up = False
             for _ in range(2):
                 model(self.hidden, self.tokens, embedding=self.embedding)
             self.assertEqual(indexer.call_count, 2)
             self.assertIsNot(sparse.call_args_list[0].args[1], sparse.call_args_list[2].args[1])
 
-    def test_shared_factory_and_constructor_contract(self):
-        """Sharing repeats one trained module; disabled mode keeps independent layers."""
+    def test_index_share_keeps_independent_mtp_layers(self):
+        """IndexShare/KVShare does not tie MTP parameters across iterations."""
         factory = Mock(side_effect=lambda _: MTPLayer(8, _DSADecoder()))
         model = build_mtp(3, layer_factory=factory, index_share_for_mtp_iteration=True)
-        factory.assert_called_once_with(0)
-        self.assertTrue(all(layer is model.layers[0] for layer in model.layers))
-        with self.assertRaisesRegex(ValueError, "same MTP layer instance"):
-            MultiTokenPrediction([MTPLayer(8, _DSADecoder()) for _ in range(2)])
-        with self._kernels(), torch.no_grad(), self.assertRaisesRegex(ValueError, "non-reentrant"):
-            model(self.hidden, self.tokens, embedding=self.embedding)
+        self.assertEqual([call.args[0] for call in factory.call_args_list], [0, 1, 2])
+        self.assertTrue(all(layer is not model.layers[0] for layer in model.layers[1:]))
 
 
 if __name__ == "__main__":

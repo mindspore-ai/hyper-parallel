@@ -121,7 +121,7 @@ class _IndexShareState:
 
 
 @dataclass
-class _IndexShareContext:
+class IndexShareContext:
     """Explicit carrier shared by layers of one model invocation.
 
     Create a fresh instance for each forward. Do not reuse it for another batch.
@@ -129,45 +129,6 @@ class _IndexShareContext:
     """
 
     groups: dict[int, _IndexShareState] = field(default_factory=dict)
-
-
-def _start_index_share_forward(
-    module: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any],
-) -> tuple[tuple[Any, ...], dict[str, Any]]:
-    """Create an invocation-local carrier at the decoder boundary."""
-    del module
-    if "index_share_context" in kwargs:
-        raise ValueError("The model owns index_share_context; pass it only when calling individual attention layers")
-    return args, {**kwargs, "index_share_context": _IndexShareContext()}
-
-
-def _install_indexer_share(model: nn.Module) -> None:
-    """Install the per-forward Indexer Share carrier on a V3.2 decoder.
-
-    Args:
-        model: HF causal LM or decoder model. All decoder attentions must use
-            DeepseekSparseAttention; call before compilation or checkpoint wrapping.
-    """
-    decoder = getattr(model, "model", model)
-    plan = _resolve_index_share_plan(decoder.config)
-    if not plan.enabled:
-        return
-    layers = getattr(decoder, "layers", ())
-    if len(layers) != len(plan.leaders):
-        raise ValueError("Indexer sharing requires the complete decoder layer stack")
-    for layer in layers:
-        attentions = [
-            module for module in layer.modules()
-            if hasattr(module, "index_share_plan")
-        ]
-        if not attentions:
-            raise ValueError("Indexer sharing requires DeepseekSparseAttention in every decoder layer")
-        if any(module.index_share_plan != plan for module in attentions):
-            raise ValueError("Decoder attention layers must use the same Indexer Share plan as the model config")
-    if getattr(decoder, "_hp_index_share_hook", None) is None:
-        decoder._hp_index_share_hook = decoder.register_forward_pre_hook(  # pylint: disable=protected-access
-            _start_index_share_forward, with_kwargs=True,
-        )
 
 
 @dataclass(frozen=True)
@@ -449,7 +410,7 @@ class _DSALatentProjection(nn.Linear):
 
 
 class DeepseekSparseAttentionModule(nn.Module):
-    """DeepSeek-V3.2 sparse attention with native configuration and source-module construction.
+    """DeepSeek sparse attention with native configuration and source-module construction.
 
     It supports causal training and packed sequences. Packed boundaries must
     be supplied through ``actual_seq_len``. ``attention_mask`` is a compatibility
@@ -745,7 +706,7 @@ class DeepseekSparseAttentionModule(nn.Module):
         super().__init__()
         del module_fqn
         if (config is None) == (module is None):
-            raise ValueError("DeepSeek-V3.2 sparse attention requires exactly one of config or module")
+            raise ValueError("DeepSeek sparse attention requires exactly one of config or module")
         if not isinstance(kv_cp_size, int) or isinstance(kv_cp_size, bool) or kv_cp_size < 1:
             raise ValueError("kv_cp_size must be a positive integer")
         if kv_cp_strategy != "allgather":
@@ -760,15 +721,9 @@ class DeepseekSparseAttentionModule(nn.Module):
             self._reuse_local_member(module)
         else:
             self.config = config if module is None else module.config
-            if hasattr(self.config, "indexer_types"):
-                raise TypeError(
-                    "DeepSeek-V3.2 sparse attention does not support shared-indexer or three-value output contracts"
-                )
             self._initialize_dimensions(module)
             self._initialize_options(module)
             self.index_share_plan = _resolve_index_share_plan(self.config)
-            if self.index_share_plan.enabled and getattr(self.config, "model_type", None) != "deepseek_v32":
-                raise ValueError("Indexer sharing is supported only for DeepSeek-V3.2")
             layer_count = getattr(self.config, "num_hidden_layers", 0)
             self.is_mtp_iteration = type(self.layer_idx) is int and self.layer_idx >= layer_count
             if self.index_share_plan.enabled and not self.is_mtp_iteration and (
@@ -865,7 +820,7 @@ class DeepseekSparseAttentionModule(nn.Module):
         """Validate inputs supported by the DeepSeek sparse-attention path."""
         del attention_mask
         if hidden_states.ndim != 3:
-            raise ValueError("DeepSeek-V3.2 hidden_states must have shape [batch, sequence, hidden]")
+            raise ValueError("DeepSeek sparse attention hidden_states must have shape [batch, sequence, hidden]")
         batch_size, seq_length = hidden_states.shape[:-1]
         if past_key_values is not None:
             raise NotImplementedError("DeepseekSparseAttention does not support KV cache")
@@ -1036,7 +991,7 @@ class DeepseekSparseAttentionModule(nn.Module):
     def run_attention(
         self, index_states: tuple[torch.Tensor, ...], attention_states: tuple[torch.Tensor, ...],
         sequence_lengths: tuple[torch.Tensor, torch.Tensor], *, use_dense: bool,
-        index_share_context: _IndexShareContext | None = None,
+        index_share_context: IndexShareContext | None = None,
         mtp_index_share_context: _MTPIndexShareContext | None = None,
         mtp_iteration: int | None = None,
         mtp_query_positions: torch.Tensor | None = None,
@@ -1046,8 +1001,11 @@ class DeepseekSparseAttentionModule(nn.Module):
         aux_loss_coefficient = self.dsa_loss_coeff
         plan = self.index_share_plan
         if self.index_share_enabled:
-            if not isinstance(index_share_context, _IndexShareContext):
-                raise ValueError("Indexer sharing requires a fresh per-forward context")
+            if not isinstance(index_share_context, IndexShareContext):
+                raise ValueError(
+                    "Indexer sharing requires IndexShareContext in the attention input; "
+                    "create one for each model forward"
+                )
             leader = plan.leaders[self.layer_idx]
             if plan.loss_mode == "served":
                 aux_loss_coefficient /= plan.group_size(self.layer_idx)
@@ -1127,7 +1085,7 @@ class DeepseekSparseAttentionModule(nn.Module):
         attention_mask: torch.Tensor | None = None, past_key_values: Any | None = None,
         position_ids: torch.Tensor | None = None,
         actual_seq_len: torch.Tensor | Sequence[int] | None = None,
-        index_share_context: _IndexShareContext | None = None,
+        index_share_context: IndexShareContext | None = None,
         mtp_index_share_context: _MTPIndexShareContext | None = None,
         mtp_iteration: int | None = None,
         **kwargs: Any,
@@ -1135,8 +1093,11 @@ class DeepseekSparseAttentionModule(nn.Module):
         """Run causal or packed sparse attention while retaining the Transformers output ABI."""
         use_dense = self.use_dense_attention()
         position_ids = self.prepare_position_ids(hidden_states, position_ids)
-        if self.index_share_enabled and not isinstance(index_share_context, _IndexShareContext):
-            raise ValueError("Indexer sharing requires a fresh per-forward context")
+        if self.index_share_enabled and not isinstance(index_share_context, IndexShareContext):
+            raise ValueError(
+                "Indexer sharing requires IndexShareContext in the attention input; "
+                "create one for each model forward"
+            )
         if self.mtp_index_share_enabled:
             if not isinstance(mtp_index_share_context, _MTPIndexShareContext):
                 raise ValueError("MTP IndexShare requires a fresh MTP IndexShare context for each MTP forward")
