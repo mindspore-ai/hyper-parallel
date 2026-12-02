@@ -206,7 +206,7 @@ def update_permissions(path):
 def write_commit_id():
     """Write the current git branch name and latest commit hash to the .commit_id file."""
     ret_code = os.system("git rev-parse --abbrev-ref HEAD > ./hyper_parallel/.commit_id "
-                         "&& git log --abbrev-commit -1 >> ./hyper_parallel/.commit_id")
+                         "&& git rev-parse --short HEAD >> ./hyper_parallel/.commit_id")
     if ret_code != 0:
         sys.stdout.write(
             "Warning: Can not get commit id information. Please make sure git is available.")
