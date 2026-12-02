@@ -16,12 +16,11 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 
 from torch import nn
 
-from hyper_parallel.components.peft.config import LoraOptions, normalize_lora_config
+from hyper_parallel.components.peft.config import LoraConfig, normalize_lora_config
 from hyper_parallel.components.peft.lora import LoraLinear
 
 
@@ -29,7 +28,7 @@ from hyper_parallel.components.peft.lora import LoraLinear
 class LoraBuildState:
     """Canonical names survive wrapping without retaining stale parameters."""
 
-    options: LoraOptions
+    options: LoraConfig
     target_fqns: tuple[str, ...]
     adapter_parameter_fqns: tuple[str, ...]
     base_key_mapping: dict[str, str]
@@ -46,6 +45,22 @@ def get_lora_build_state(model: nn.Module) -> LoraBuildState | None:
         Metadata recorded during injection, or None when LoRA is not selected.
     """
     return getattr(model, "_hp_lora_state", None)
+
+
+def _find_target_linears(model: nn.Module, options: LoraConfig) -> dict[str, nn.Linear]:
+    """Validate all targets before allocating wrappers or changing the model."""
+    targets = {}
+    for name, module in model.named_modules():
+        if not options.matches_target(name):
+            continue
+        if not name:
+            raise ValueError("LoRA must target named child Linear modules, not the model root")
+        if not isinstance(module, nn.Linear):
+            raise ValueError(f"LoRA target {name!r} must be an ordinary nn.Linear")
+        targets[name] = module
+    if not targets:
+        raise ValueError("No Linear modules matched target_modules")
+    return targets
 
 
 def prepare_lora(model: nn.Module, raw_config: object | None) -> LoraBuildState | None:
@@ -66,30 +81,15 @@ def prepare_lora(model: nn.Module, raw_config: object | None) -> LoraBuildState 
     if get_lora_build_state(model) is not None or getattr(model, "peft_config", None):
         raise ValueError("Model already has PEFT adapters")
     options = normalize_lora_config(raw_config)
-    targets = []
-    mapping = {}
-    for name, module in model.named_modules():
-        matches = (re.fullmatch(options.target_modules, name) is not None
-                   if isinstance(options.target_modules, str) else
-                   any(name == target or name.endswith("." + target) for target in options.target_modules))
-        if not matches:
-            continue
-        if not name:
-            raise ValueError("LoRA must target named child Linear modules, not the model root")
-        if not isinstance(module, nn.Linear):
-            raise ValueError(f"LoRA target {name!r} must be an ordinary nn.Linear")
-        targets.append(name)
-        for key, _ in module.named_parameters(recurse=False):
-            mapping[f"{name}.{key}"] = f"{name}.base_layer.{key}"
-    if not targets:
-        raise ValueError("No Linear modules matched target_modules")
+    targets = _find_target_linears(model, options)
+    mapping = {f"{name}.{key}": f"{name}.base_layer.{key}" for name, module in targets.items()
+               for key, _ in module.named_parameters(recurse=False)}
     # Validate and allocate every wrapper before freezing or changing the source tree.
-    wrappers = {name: LoraLinear(model.get_submodule(name), options) for name in targets}
+    wrappers = {name: LoraLinear(module, options) for name, module in targets.items()}
     model.requires_grad_(False)
     for name, wrapper in wrappers.items():
         parent_name, _, child_name = name.rpartition(".")
-        parent = model.get_submodule(parent_name) if parent_name else model
-        setattr(parent, child_name, wrapper)
+        setattr(model.get_submodule(parent_name), child_name, wrapper)
     names = tuple(sorted(f"{name}.lora_{kind}.{options.adapter_name}.weight"
                          for name in targets for kind in ("A", "B")))
     trainable = {name for name, parameter in model.named_parameters() if parameter.requires_grad}

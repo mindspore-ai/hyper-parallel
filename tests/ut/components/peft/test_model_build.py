@@ -32,6 +32,15 @@ from hyper_parallel.models import HyperAutoModelForCausalLM
 class TestLoraModelBuild(unittest.TestCase):
     """Real config and checkpoint builds through the established Hyper entry."""
 
+    def setUp(self):
+        self.config = Qwen3MoeConfig.from_dict({
+            "vocab_size": 64, "hidden_size": 16, "num_hidden_layers": 1,
+            "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 8,
+            "intermediate_size": 32, "moe_intermediate_size": 16,
+            "num_experts": 4, "num_experts_per_tok": 2, "use_cache": False,
+            "_attn_implementation": "eager",
+        })
+
     def test_existing_entry_discovery_remains_lazy(self):
         """Configuration discovery keeps model construction and optional packages unloaded."""
         program = ("import sys; import hyper_parallel.models as models; "
@@ -42,17 +51,11 @@ class TestLoraModelBuild(unittest.TestCase):
 
     def test_real_config_constructor_accepts_native_adapter_config(self):
         """The existing Hyper model entry injects LoRA before the ordinary training loop."""
-        config = Qwen3MoeConfig.from_dict({
-            "vocab_size": 64, "hidden_size": 16, "num_hidden_layers": 1,
-            "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 8,
-            "intermediate_size": 32, "moe_intermediate_size": 16,
-            "num_experts": 4, "num_experts_per_tok": 2, "use_cache": False,
-        })
         options = LoraConfig(target_modules=["q_proj", "k_proj", "v_proj", "o_proj"], r=2)
         with patch("hyper_parallel.models._transformers.auto_model._current_device",
                    return_value=torch.device("cpu")) as resolve_device:
             model = HyperAutoModelForCausalLM.from_config(
-                config, peft_config=options, torch_dtype=torch.float32, attn_implementation="eager",
+                self.config, peft_config=options, torch_dtype=torch.float32, attn_implementation="eager",
             )
         resolve_device.assert_called()
         tokens = torch.tensor([[3, 4, 5, 6]])
@@ -66,14 +69,7 @@ class TestLoraModelBuild(unittest.TestCase):
 
     def test_pretrained_native_lora_keeps_exact_base_weights(self):
         """The existing Hyper entry loads exact base tensors and initializes only A/B."""
-        config = Qwen3MoeConfig.from_dict({
-            "vocab_size": 64, "hidden_size": 16, "num_hidden_layers": 1,
-            "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 8,
-            "intermediate_size": 32, "moe_intermediate_size": 16,
-            "num_experts": 4, "num_experts_per_tok": 2, "use_cache": False,
-            "_attn_implementation": "eager",
-        })
-        base = Qwen3MoeForCausalLM(config)
+        base = Qwen3MoeForCausalLM(self.config)
         with tempfile.TemporaryDirectory() as directory, \
                 patch("hyper_parallel.models._transformers.auto_model._current_device",
                       return_value=torch.device("cpu")) as resolve_device:
@@ -93,18 +89,11 @@ class TestLoraModelBuild(unittest.TestCase):
 
     def test_existing_pretrained_entry_restores_standard_adapter_directory(self):
         """Read config and weights through the unchanged Hyper model construction entry."""
-        config = Qwen3MoeConfig.from_dict({
-            "vocab_size": 64, "hidden_size": 16, "num_hidden_layers": 1,
-            "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 8,
-            "intermediate_size": 32, "moe_intermediate_size": 16,
-            "num_experts": 4, "num_experts_per_tok": 2, "use_cache": False,
-            "_attn_implementation": "eager",
-        })
         with tempfile.TemporaryDirectory() as directory, \
                 patch("hyper_parallel.models._transformers.auto_model._current_device",
                       return_value=torch.device("cpu")):
             base_path, adapter_path = str(Path(directory, "base")), str(Path(directory, "adapter"))
-            Qwen3MoeForCausalLM(config).save_pretrained(base_path)
+            Qwen3MoeForCausalLM(self.config).save_pretrained(base_path)
             source = HyperAutoModelForCausalLM.from_pretrained(
                 base_path, peft_config={"target_modules": ["q_proj", "v_proj"], "r": 2, "lora_alpha": 6},
                 torch_dtype=torch.float32, attn_implementation="eager", local_files_only=True)

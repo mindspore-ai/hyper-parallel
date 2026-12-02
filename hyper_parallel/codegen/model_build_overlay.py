@@ -325,7 +325,6 @@ def _codegen_build_model(
             is_hf_model,
         )
         model_builder._apply_pre_sharding_features(  # pylint: disable=protected-access
-            peft_config,
             qat_config,
             fp8_config,
         )

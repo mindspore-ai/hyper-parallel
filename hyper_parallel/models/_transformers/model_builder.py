@@ -400,13 +400,10 @@ def _apply_model_method_replacements(model: nn.Module, distributed_setup: Any, l
 
 
 def _apply_pre_sharding_features(
-    peft_config: Optional[Any],
     qat_config: Optional[Any],
     fp8_config: Optional[Any],
 ) -> None:
     """Apply or report optional features that precede sharding."""
-    if peft_config is not None:
-        logger.debug("PEFT injection is deferred until after module replacement")
     if qat_config is not None:
         logger.warning("QAT not implemented in stub")
     if fp8_config is not None:
@@ -765,7 +762,7 @@ def apply_model_infrastructure(
     compile_config, compile_for_execution = _resolve_compile_config(
         compile_config, validate_placement, fsdp2_manager
     )
-    _apply_pre_sharding_features(peft_config, qat_config, fp8_config)
+    _apply_pre_sharding_features(qat_config, fp8_config)
 
     model, weights_mapping = _maybe_apply_module_replacements(
         model, distributed_setup, low_precision_config, load_base_model,
@@ -778,13 +775,13 @@ def apply_model_infrastructure(
     if freeze_config is not None:
         _apply_parameter_freezing(model, freeze_config)
 
+    lora_state = None
     if peft_config is not None:
         if is_recovery_bootstrapping() or getattr(resolve_model_adapter(model), "external_state", None) is not None:
             raise ValueError("LoRA does not yet support recovery bootstrapping or external model state")
-        if mesh is not None and any(getattr(mesh, axis + "_size", 1) != 1 for axis in ("tp", "cp", "ep", "pp")):
+        if any(getattr(mesh, axis + "_size", 1) != 1 for axis in ("tp", "cp", "ep", "pp")):
             raise ValueError("LoRA currently supports FSDP/HSDP with TP=CP=EP=PP=1")
-    lora_state = prepare_lora(model, peft_config)
-    if lora_state is not None:
+        lora_state = prepare_lora(model, peft_config)
         model._hp_lora_base_source = pretrained_path or getattr(getattr(model, "config", None), "_name_or_path", "")
     weights_mapping = compose_lora_weight_mapping(weights_mapping, lora_state)
     _apply_model_method_replacements(model, distributed_setup, low_precision_config)

@@ -19,7 +19,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from hyper_parallel.components.peft.config import LoraOptions
+from hyper_parallel.components.peft.config import LoraConfig
 
 
 class LoraLinear(nn.Module):
@@ -30,7 +30,7 @@ class LoraLinear(nn.Module):
         options: Validated configuration for a single ordinary adapter.
     """
 
-    def __init__(self, base_layer: nn.Linear, options: LoraOptions) -> None:
+    def __init__(self, base_layer: nn.Linear, options: LoraConfig) -> None:
         """Create A/B on the base projection's device without replacing its weights."""
         super().__init__()
         self.base_layer = base_layer

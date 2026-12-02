@@ -56,6 +56,12 @@ class LoraConfig:
     seed: int = 0
     adapter_path: str | None = None
 
+    def matches_target(self, name: str) -> bool:
+        """Match a module name using the configured regex or exact/suffix list."""
+        if isinstance(self.target_modules, str):
+            return re.fullmatch(self.target_modules, name) is not None
+        return any(name == target or name.endswith("." + target) for target in self.target_modules)
+
     def to_dict(self) -> dict:
         """Return standard adapter configuration without runtime-only settings."""
         targets = self.target_modules if isinstance(self.target_modules, str) else list(self.target_modules)
@@ -113,9 +119,6 @@ class LoraConfig:
         return normalize_lora_config({key: value for key, value in values.items() if key in known})
 
 
-LoraOptions = LoraConfig
-
-
 def normalize_lora_config(raw: Mapping | LoraConfig) -> LoraConfig:
     """Validate a mapping or native Hyper LoRA configuration.
 
@@ -145,11 +148,11 @@ def normalize_lora_config(raw: Mapping | LoraConfig) -> LoraConfig:
     for key, expected in _STANDARD_DEFAULTS.items():
         if values.pop(key, expected) != expected:
             raise ValueError(f"Only {key}={expected!r} is supported")
-    allowed = {field.name for field in fields(LoraOptions)}
+    allowed = {field.name for field in fields(LoraConfig)}
     if set(values) - allowed:
         raise ValueError(f"Unsupported LoRA settings: {sorted(set(values) - allowed)}")
     values["target_modules"] = _normalize_targets(values.get("target_modules"))
-    result = LoraOptions(**values)
+    result = LoraConfig(**values)
     _validate_lora_scalars(result)
     return result
 
@@ -166,8 +169,6 @@ def _validate_lora_scalars(result: LoraConfig) -> None:
         raise ValueError("adapter_name must contain only letters, digits and underscores")
     if isinstance(result.seed, bool) or not isinstance(result.seed, int) or result.seed < 0:
         raise ValueError("seed must be a nonnegative integer")
-    if result.adapter_path is not None and not isinstance(result.adapter_path, str):
-        raise ValueError("adapter_path must be a directory string or None")
 
 
 def _normalize_targets(targets: object) -> str | tuple[str, ...]:

@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -84,10 +83,7 @@ def _validate_lora_configuration(model: torch.nn.Module, directory: str) -> Lora
             continue
         if any(name.startswith(target + ".") for target in state.target_fqns):
             continue
-        matches = (re.fullmatch(options.target_modules, name) is not None
-                   if isinstance(options.target_modules, str) else
-                   any(name == target or name.endswith("." + target) for target in options.target_modules))
-        if matches:
+        if options.matches_target(name):
             targets.add(name)
     if targets != set(state.target_fqns):
         raise ValueError("LoRA adapter target modules do not match the model")
