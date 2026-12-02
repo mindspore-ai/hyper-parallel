@@ -27,7 +27,9 @@ from torch_npu.npu import get_rng_state, set_device, set_rng_state
 from hyper_parallel.components.checkpoint import build_checkpointer
 from hyper_parallel.components.optim.builders import AdamW
 from hyper_parallel.components.optim.mixed_precision_optimizer import Float16OptimizerWithFloat16Params
-from hyper_parallel.components.peft.state_dict import save_lora_manifest, validate_lora_manifest, export_lora_adapter
+from hyper_parallel.components.peft.state_dict import (
+    save_lora_config, validate_lora_checkpoint, export_lora_adapter, load_lora_weights,
+)
 from hyper_parallel.core.dtensor.device_mesh import init_device_mesh
 from hyper_parallel.core.fully_shard.api import fully_shard
 from hyper_parallel.core.fully_shard.utils import MixedPrecisionPolicy
@@ -80,14 +82,8 @@ def _train_step(model, optimizer, tokens, *, reference=False):
     return loss.detach().float(), norm.detach().float()
 
 
-def _run(bf16, automatic_build=False):
-    set_device(int(os.environ["LOCAL_RANK"]))
-    dist.init_process_group("hccl")
-    rank, world = dist.get_rank(), dist.get_world_size()
-    if world != 2:
-        raise AssertionError("This acceptance case requires exactly two ranks")
-    torch.manual_seed(139)
-    device = f"npu:{int(os.environ['LOCAL_RANK'])}"
+def _build_training_models(bf16, automatic_build, world, device):
+    """Construct matching models, adapter tensors and precision-aware optimizers."""
     setup = None
     if automatic_build:
         context = MeshContext(dp_size=world, dp_shard_size=world, edp_shard_size=world)
@@ -122,6 +118,60 @@ def _run(bf16, automatic_build=False):
             fully_shard(layer, mesh=mesh, mp_policy=policy)
         fully_shard(candidate, mesh=mesh, mp_policy=policy)
     optimizer = _optimizer(candidate)
+    return candidate, reference, optimizer, reference_optimizer
+
+
+def _assert_checkpoint_continuation(candidate, optimizer, checkpointer, directory, rows, rank, world, device):
+    """Restore adapter/optimizer/RNG state and compare ten resumed updates."""
+    final_adapter = _full_adapter(candidate)
+    validate_lora_checkpoint(candidate, directory)
+    state = {"model": get_model_state_dict(candidate, options=StateDictOptions(ignore_frozen_params=True)),
+             "optimizer": optimizer.state_dict(), "extra_state": {}}
+    checkpointer.load(directory, state, strict_model=False,
+                      extra_state_skeleton={"global_step": 0, "data_cursor": 0,
+                                            "cpu_rng": torch.get_rng_state(), "npu_rng": get_rng_state()})
+    candidate.load_state_dict(state["model"], strict=False)
+    optimizer.load_state_dict(state["optimizer"])
+    extra = state["extra_state"]
+    if extra["global_step"] != 10 or extra["data_cursor"] != 10:
+        raise AssertionError("Checkpoint progress did not restore")
+    torch.set_rng_state(extra["cpu_rng"])
+    set_rng_state(extra["npu_rng"])
+    for step in range(10, 20):
+        tokens = token_batch(step)[rank * 2:(rank + 1) * 2].to(device)
+        loss, norm = _train_step(candidate, optimizer, tokens)
+        dist.all_reduce(loss)
+        loss /= world
+        torch.testing.assert_close(loss.cpu(), torch.tensor(rows[step]["loss"]), rtol=1e-6, atol=1e-7)
+        torch.testing.assert_close(norm.cpu(), torch.tensor(rows[step]["grad_norm"]), rtol=1e-6, atol=1e-7)
+    restored = _full_adapter(candidate)
+    for name, expected in final_adapter.items():
+        torch.testing.assert_close(restored[name], expected, rtol=1e-6, atol=1e-7)
+    return restored
+
+
+def _assert_standard_adapter_roundtrip(candidate, expected, root, rank):
+    """Export only standard files and check exact reload into the sharded model."""
+    export_lora_adapter(candidate, str(root / "adapter"))
+    dist.barrier()
+    load_lora_weights(candidate, str(root / "adapter"))
+    for name, value in _full_adapter(candidate).items():
+        torch.testing.assert_close(value, expected[name], rtol=0, atol=0)
+    if rank == 0:
+        if {path.name for path in (root / "adapter").iterdir()} != {"adapter_config.json", "adapter_model.safetensors"}:
+            raise AssertionError("Adapter export must contain only standard configuration and weights")
+
+
+def _run(bf16, automatic_build=False):
+    set_device(int(os.environ["LOCAL_RANK"]))
+    dist.init_process_group("hccl")
+    rank, world = dist.get_rank(), dist.get_world_size()
+    if world != 2:
+        raise AssertionError("This acceptance case requires exactly two ranks")
+    torch.manual_seed(139)
+    device = f"npu:{int(os.environ['LOCAL_RANK'])}"
+    candidate, reference, optimizer, reference_optimizer = _build_training_models(
+        bf16, automatic_build, world, device)
     observed_compute_dtypes = set()
     handle = candidate.model.layers[0].self_attn.q_proj.register_forward_pre_hook(
         lambda _module, args: observed_compute_dtypes.add(str(args[0].dtype)))
@@ -156,37 +206,15 @@ def _run(bf16, automatic_build=False):
                      "extra_state": {"global_step": 10, "data_cursor": 10,
                                      "cpu_rng": torch.get_rng_state(), "npu_rng": get_rng_state()}}
             checkpointer.save(directory, state, global_step=10)
-            save_lora_manifest(candidate, directory)
+            save_lora_config(candidate, directory)
             dist.barrier()
-    final_adapter = _full_adapter(candidate)
-    validate_lora_manifest(candidate, directory, dcp=True)
-    state = {"model": get_model_state_dict(candidate, options=StateDictOptions(ignore_frozen_params=True)),
-             "optimizer": optimizer.state_dict(), "extra_state": {}}
-    checkpointer.load(directory, state, strict_model=False,
-                      extra_state_skeleton={"global_step": 0, "data_cursor": 0,
-                                            "cpu_rng": torch.get_rng_state(), "npu_rng": get_rng_state()})
-    candidate.load_state_dict(state["model"], strict=False)
-    optimizer.load_state_dict(state["optimizer"])
-    extra = state["extra_state"]
-    if extra["global_step"] != 10 or extra["data_cursor"] != 10:
-        raise AssertionError("Checkpoint progress did not restore")
-    torch.set_rng_state(extra["cpu_rng"])
-    set_rng_state(extra["npu_rng"])
-    for step in range(10, 20):
-        tokens = token_batch(step)[rank * 2:(rank + 1) * 2].to(device)
-        loss, norm = _train_step(candidate, optimizer, tokens)
-        dist.all_reduce(loss)
-        loss /= world
-        torch.testing.assert_close(loss.cpu(), torch.tensor(rows[step]["loss"]), rtol=1e-6, atol=1e-7)
-        torch.testing.assert_close(norm.cpu(), torch.tensor(rows[step]["grad_norm"]), rtol=1e-6, atol=1e-7)
-    restored = _full_adapter(candidate)
-    for name, expected in final_adapter.items():
-        torch.testing.assert_close(restored[name], expected, rtol=1e-6, atol=1e-7)
+    restored = _assert_checkpoint_continuation(
+        candidate, optimizer, checkpointer, directory, rows, rank, world, device)
     handle.remove()
     expected_compute_dtype = "torch.bfloat16" if bf16 else "torch.float32"
     if observed_compute_dtypes != {expected_compute_dtype}:
         raise AssertionError(f"Unexpected projection computation dtypes: {observed_compute_dtypes}")
-    export_lora_adapter(candidate, str(root / "adapter"))
+    _assert_standard_adapter_roundtrip(candidate, restored, root, rank)
     if rank == 0:
         report = {"rows": rows, "world_size": world, "compute_dtype": "bf16" if bf16 else "fp32",
                   "construction": "facade_meta_fsdp" if automatic_build else "facade_then_fully_shard",

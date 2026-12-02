@@ -102,15 +102,33 @@ export_lora_adapter(model, "/path/to/adapter")
 ```
 
 Export gathers only A/B tensors. Standard PEFT can load this export using the corresponding base model.
-To initialize a new Hyper build from a Hyper-exported adapter, add
-`adapter_path: /path/to/adapter` to the `peft_config` mapping. The in-place loader checks all names and
-shapes before copying into live storage. It requires Hyper's `lora_manifest.json`; importing arbitrary
-third-party adapters without this manifest is outside the current contract.
+An adapter export contains only the standard files:
 
-The versioned manifest checks adapter settings, canonical targets/shapes, base configuration and declared
-base source. It does not hash all base weights. Retain the same base checkpoint/revision for reload.
-Native DCP loading also rejects a checkpoint missing any expected adapter tensor. Do not use full HF
-weight export as an adapter export, and do not merge the live distributed model for export.
+```text
+adapter/
+├── adapter_config.json
+└── adapter_model.safetensors
+```
+
+To load a standard ordinary Linear adapter, pass `peft_config={"adapter_path": "/path/to/adapter"}`
+through the existing Hyper model entry. Construction reads the targets, rank, alpha and dropout from
+`adapter_config.json`, installs the adapter before sharding, then loads its tensors after materialization.
+Explicit runtime settings such as `adapter_name` and `seed` can be supplied in the same mapping.
+Safetensors is preferred; a legacy `adapter_model.bin` is also accepted using Torch's weights-only reader.
+No additional metadata file or third-party adapter package is required.
+
+`LoraConfig.from_pretrained(directory)` reads configuration only; `save_pretrained(directory)` writes
+configuration only. Use `export_lora_adapter` to save trained weights and configuration together, or
+`load_lora_weights(model, directory)` to restore weights into an already built matching adapter.
+The loader validates numerical configuration, effective target modules, all tensor names and shapes
+before copying into live storage. Unsupported active variants are rejected; unrecognized wire metadata
+emits a warning. Runtime configuration mappings remain strict about unknown options.
+
+The declared base source is informational: moving a copy of the base checkpoint does not invalidate an
+adapter. Select the correct base checkpoint/revision when loading; no base-weight hash is inferred.
+Native DCP checkpoints also write `adapter_config.json` alongside their existing payload. Resume checks
+the standard configuration and DCP's own tensor-name/shape metadata before restoring model or optimizer
+state. Do not use full HF weight export as an adapter export, or merge the live distributed model.
 
 ## Compatibility and validation scope
 
@@ -126,7 +144,7 @@ It does not weaken the materialization hooks' prohibition on changing parameter 
 Trainer checkpoint option is `save_peft_adapter`, appended to preserve positional configuration arguments.
 No distributed tensor, FSDP, optimizer, Trainer loop or parallel-strategy interface is changed.
 
-Validation covers 108 CPU regression tests and three two-rank Ascend cases.
+Validation covers 115 CPU regression tests and three two-rank Ascend cases.
 The acceptance suite covers explicit native FSDP wrapping in FP32/BF16 and automatic meta/FSDP construction
 through the existing Hyper model entry in BF16. Each compares 20 steps against an independent explicit matrix-formula
 reference and checks ten steps of checkpoint continuation. CPU tests additionally cover full recomputation

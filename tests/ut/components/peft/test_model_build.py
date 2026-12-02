@@ -18,12 +18,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import torch
 from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
 
 from hyper_parallel.components.peft import LoraConfig
+from hyper_parallel.components.peft.state_dict import export_lora_adapter
 from hyper_parallel.models import HyperAutoModelForCausalLM
 
 
@@ -88,3 +90,35 @@ class TestLoraModelBuild(unittest.TestCase):
         model.eval()
         base.eval()
         torch.testing.assert_close(model(input_ids=tokens).logits, base(input_ids=tokens).logits, rtol=0, atol=0)
+
+    def test_existing_pretrained_entry_restores_standard_adapter_directory(self):
+        """Read config and weights through the unchanged Hyper model construction entry."""
+        config = Qwen3MoeConfig.from_dict({
+            "vocab_size": 64, "hidden_size": 16, "num_hidden_layers": 1,
+            "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 8,
+            "intermediate_size": 32, "moe_intermediate_size": 16,
+            "num_experts": 4, "num_experts_per_tok": 2, "use_cache": False,
+            "_attn_implementation": "eager",
+        })
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("hyper_parallel.models._transformers.auto_model._current_device",
+                      return_value=torch.device("cpu")):
+            base_path, adapter_path = str(Path(directory, "base")), str(Path(directory, "adapter"))
+            Qwen3MoeForCausalLM(config).save_pretrained(base_path)
+            source = HyperAutoModelForCausalLM.from_pretrained(
+                base_path, peft_config={"target_modules": ["q_proj", "v_proj"], "r": 2, "lora_alpha": 6},
+                torch_dtype=torch.float32, attn_implementation="eager", local_files_only=True)
+            with torch.no_grad():
+                for name in source._hp_lora_state.adapter_parameter_fqns:
+                    if ".lora_B." in name:
+                        source.get_parameter(name).fill_(0.125)
+            export_lora_adapter(source, adapter_path)
+            target = HyperAutoModelForCausalLM.from_pretrained(
+                base_path, peft_config={"adapter_path": adapter_path}, torch_dtype=torch.float32,
+                attn_implementation="eager", local_files_only=True)
+            source.eval()
+            target.eval()
+            tokens = torch.tensor([[3, 4, 5, 6]])
+            torch.testing.assert_close(target(input_ids=tokens).logits, source(input_ids=tokens).logits, rtol=0, atol=0)
+            self.assertEqual({path.name for path in Path(adapter_path).iterdir()},
+                             {"adapter_config.json", "adapter_model.safetensors"})

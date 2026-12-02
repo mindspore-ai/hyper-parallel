@@ -33,7 +33,7 @@ from hyper_parallel.trainer.state import TrainerState
 
 from hyper_parallel.models._transformers.model_builder import apply_model_infrastructure
 from hyper_parallel.components.peft.state_dict import (
-    export_lora_adapter, get_peft_model_state_dict, load_lora_weights, validate_lora_manifest,
+    export_lora_adapter, get_peft_model_state_dict, load_lora_weights, validate_lora_checkpoint,
 )
 
 
@@ -179,11 +179,12 @@ class TestLoraStateDict(unittest.TestCase):
             with patch("hyper_parallel.components.peft.state_dict.FileSystemReader") as reader:
                 reader.return_value.load_metadata.return_value = SimpleNamespace(state_dict_metadata={})
                 with self.assertRaisesRegex(ValueError, "missing adapter"):
-                    validate_lora_manifest(model, directory, dcp=True)
+                    validate_lora_checkpoint(model, directory)
                 names = model._hp_lora_state.adapter_parameter_fqns
                 reader.return_value.load_metadata.return_value = SimpleNamespace(
-                    state_dict_metadata={"model." + name: None for name in names})
-                validate_lora_manifest(model, directory, dcp=True)
+                    state_dict_metadata={"model." + name: SimpleNamespace(size=model.get_parameter(name).shape)
+                                         for name in names})
+                validate_lora_checkpoint(model, directory)
 
     def test_export_contains_standard_adapter_configuration(self):
         """Wire metadata defines the exported low-rank tensors without a library import."""
@@ -195,16 +196,107 @@ class TestLoraStateDict(unittest.TestCase):
             self.assertEqual(config["target_modules"], ["0"])
             self.assertEqual((config["r"], config["lora_alpha"], config["bias"]), (2, 4, "none"))
             self.assertNotIn("adapter_path", config)
+            self.assertEqual({path.name for path in Path(directory).iterdir()},
+                             {"adapter_config.json", "adapter_model.safetensors"})
 
-    def test_base_source_mismatch_is_rejected(self):
-        """Different declared base sources cannot silently share an adapter."""
+    def test_relocated_base_source_does_not_block_standard_loading(self):
+        """Base path is informational; a relocated copy can use the same adapter."""
         source, target = _build(), _build()
         source._hp_lora_base_source = "base-revision-one"
         target._hp_lora_base_source = "base-revision-two"
         with tempfile.TemporaryDirectory() as directory:
             export_lora_adapter(source, directory)
-            with self.assertRaisesRegex(ValueError, "configuration"):
-                load_lora_weights(target, directory)
+            load_lora_weights(target, directory)
+            for name, value in get_peft_model_state_dict(source).items():
+                torch.testing.assert_close(get_peft_model_state_dict(target)[name], value, rtol=0, atol=0)
+
+    def test_standard_adapter_directory_loads_without_extra_metadata(self):
+        """A standard config and tensor file are sufficient for the existing builder."""
+        source = _build()
+        with torch.no_grad():
+            source[0].lora_B.default.weight.fill_(0.125)
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "adapter_config.json").write_text(json.dumps({
+                "peft_type": "LORA", "r": 2, "lora_alpha": 4, "target_modules": ["0"],
+                "bias": "none", "inference_mode": True, "base_model_name_or_path": "/original/base",
+                "use_dora": False, "use_rslora": False, "modules_to_save": None,
+            }), encoding="utf-8")
+            values = {"base_model.model." + key: value.detach().clone()
+                      for key, value in get_peft_model_state_dict(source).items()}
+            save_file(values, str(Path(directory, "adapter_model.safetensors")))
+            target = apply_model_infrastructure(nn.Sequential(nn.Linear(4, 3)),
+                                                peft_config={"adapter_path": directory, "adapter_name": "custom"},
+                                                device=torch.device("cpu"))
+            self.assertEqual({path.name for path in Path(directory).iterdir()},
+                             {"adapter_config.json", "adapter_model.safetensors"})
+        for key, value in get_peft_model_state_dict(target, adapter_name="custom").items():
+            torch.testing.assert_close(value, get_peft_model_state_dict(source)[key], rtol=0, atol=0)
+
+    def test_legacy_bin_adapter_loads_and_safetensors_takes_precedence(self):
+        """Read legacy standard weights, preferring safetensors when both exist."""
+        model = _build()
+        with tempfile.TemporaryDirectory() as directory:
+            export_lora_adapter(model, directory)
+            path = Path(directory, "adapter_model.safetensors")
+            values = load(path.read_bytes())
+            expected = values["base_model.model.0.lora_B.weight"].fill_(0.125)
+            torch.save(values, Path(directory, "adapter_model.bin"))
+            path.unlink()
+            load_lora_weights(model, directory)
+            torch.testing.assert_close(model[0].lora_B.default.weight, expected, rtol=0, atol=0)
+            export_lora_adapter(model, directory)
+            torch.save({}, Path(directory, "adapter_model.bin"))
+            load_lora_weights(model, directory)
+
+    def test_shape_mismatch_fails_before_any_adapter_copy(self):
+        """A valid first tensor must not be copied before a later shape error."""
+        model = _build()
+        before = model[0].lora_A.default.weight.detach().clone()
+        with tempfile.TemporaryDirectory() as directory:
+            export_lora_adapter(model, directory)
+            path = Path(directory, "adapter_model.safetensors")
+            values = load(path.read_bytes())
+            values["base_model.model.0.lora_A.weight"].fill_(123)
+            values["base_model.model.0.lora_B.weight"] = torch.zeros(4, 2)
+            save_file(values, str(path))
+            with self.assertRaisesRegex(ValueError, "shape"):
+                load_lora_weights(model, directory)
+        torch.testing.assert_close(model[0].lora_A.default.weight, before, rtol=0, atol=0)
+
+    def test_target_configuration_mismatch_is_rejected(self):
+        """An otherwise shape-compatible adapter must target the configured modules."""
+        model = _build()
+        with tempfile.TemporaryDirectory() as directory:
+            export_lora_adapter(model, directory)
+            path = Path(directory, "adapter_config.json")
+            values = json.loads(path.read_text(encoding="utf-8"))
+            values["target_modules"] = ["different_projection"]
+            path.write_text(json.dumps(values), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "target"):
+                load_lora_weights(model, directory)
+
+    def test_equivalent_regex_target_and_runtime_name_are_accepted(self):
+        """Wire selectors need not have the same spelling as the construction config."""
+        source = _build()
+        with tempfile.TemporaryDirectory() as directory:
+            export_lora_adapter(source, directory)
+            path = Path(directory, "adapter_config.json")
+            values = json.loads(path.read_text(encoding="utf-8"))
+            values["target_modules"] = "0"
+            path.write_text(json.dumps(values), encoding="utf-8")
+            load_lora_weights(source, directory)
+
+    def test_dcp_tensor_shape_is_checked_from_its_own_metadata(self):
+        """A DCP payload must match the live A/B shapes without a custom sidecar."""
+        model = _build()
+        with tempfile.TemporaryDirectory() as directory:
+            export_lora_adapter(model, directory)
+            names = model._hp_lora_state.adapter_parameter_fqns
+            metadata = {"model." + name: SimpleNamespace(size=torch.Size((1, 1))) for name in names}
+            with patch("hyper_parallel.components.peft.state_dict.FileSystemReader") as reader:
+                reader.return_value.load_metadata.return_value = SimpleNamespace(state_dict_metadata=metadata)
+                with self.assertRaisesRegex(ValueError, "shape"):
+                    validate_lora_checkpoint(model, directory)
 
     def test_callback_filters_base_and_exports_adapter(self):
         """The native callback uses trainable-only DCP and publishes the adapter."""
@@ -220,7 +312,9 @@ class TestLoraStateDict(unittest.TestCase):
                 callback._save_checkpoint(TrainerState(global_step=1))
                 payload = build.return_value.save.call_args.args[1]["model"]
                 self.assertEqual(set(payload), set(model._hp_lora_state.adapter_parameter_fqns))
-                self.assertTrue(Path(directory, "global_step_1", "lora_manifest.json").is_file())
+                self.assertTrue(Path(directory, "global_step_1", "adapter_config.json").is_file())
+                self.assertEqual({path.name for path in Path(directory, "global_step_1").iterdir()},
+                                 {"adapter_config.json", "adapter"})
                 self.assertTrue(Path(directory, "global_step_1", "adapter", "adapter_model.safetensors").is_file())
 
     def test_real_dcp_restores_adapter_and_progress_with_skeleton(self):

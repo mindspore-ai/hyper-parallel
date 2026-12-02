@@ -150,6 +150,12 @@ def normalize_lora_config(raw: Mapping | LoraConfig) -> LoraConfig:
         raise ValueError(f"Unsupported LoRA settings: {sorted(set(values) - allowed)}")
     values["target_modules"] = _normalize_targets(values.get("target_modules"))
     result = LoraOptions(**values)
+    _validate_lora_scalars(result)
+    return result
+
+
+def _validate_lora_scalars(result: LoraConfig) -> None:
+    """Check scalar construction options separately from wire-format parsing."""
     if isinstance(result.r, bool) or not isinstance(result.r, int) or result.r <= 0:
         raise ValueError("LoRA r must be a positive integer")
     if not math.isfinite(result.lora_alpha) or result.lora_alpha <= 0:
@@ -162,7 +168,6 @@ def normalize_lora_config(raw: Mapping | LoraConfig) -> LoraConfig:
         raise ValueError("seed must be a nonnegative integer")
     if result.adapter_path is not None and not isinstance(result.adapter_path, str):
         raise ValueError("adapter_path must be a directory string or None")
-    return result
 
 
 def _normalize_targets(targets: object) -> str | tuple[str, ...]:

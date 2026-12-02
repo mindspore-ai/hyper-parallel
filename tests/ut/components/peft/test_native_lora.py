@@ -29,6 +29,7 @@ class TestNativeLora(unittest.TestCase):
             import importlib.abc
             import sys
             import tempfile
+            from pathlib import Path
             import torch
             from torch import nn
 
@@ -56,6 +57,7 @@ class TestNativeLora(unittest.TestCase):
             expected = model(torch.ones(2, 4)).detach().clone()
             with tempfile.TemporaryDirectory() as directory:
                 export_lora_adapter(model, directory)
+                assert {p.name for p in Path(directory).iterdir()} == {'adapter_config.json', 'adapter_model.safetensors'}
                 with torch.no_grad():
                     model[0].lora_B.default.weight.zero_()
                 load_lora_weights(model, directory)
