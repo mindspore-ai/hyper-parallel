@@ -46,6 +46,7 @@ from hyper_parallel.core.optimizer.sharding_category import (
     build_owner_by_size,
     select_owned_records,
 )
+from tests.common.mark_utils import arg_mark
 
 
 def _muon(params, **kwargs):
@@ -1479,6 +1480,50 @@ class TestMuonSwapHSDPIntegration(unittest.TestCase):
         self.assertEqual({param_id for param_id, _ in wrapped.adapter._slots}, {id(owner)})
         owner_slot = wrapped.adapter._slots[(id(owner), "momentum_buffer")]
         self.assertTrue(torch.equal(owner_slot.cpu_tensor, checkpoint["state"][0]["momentum_buffer"]))
+
+    @arg_mark(
+        plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",
+        card_mark="onecard", essential_mark="essential",
+    )
+    def test_load_checkpoint_keeps_ownerless_frozen_state(self):
+        """Keep frozen checkpoint state that has no HSDP owner.
+
+        Feature: HSDP swap Muon checkpoint restoration.
+        Description: Load owner, frozen ownerless and remote-owner momentum together.
+        Expectation: Owner and frozen state survive while the remote replica is discarded.
+        """
+        owner = torch.nn.Parameter(torch.ones(8, 8))
+        frozen = torch.nn.Parameter(torch.ones(4, 4), requires_grad=False)
+        non_owner = torch.nn.Parameter(torch.ones(8, 8))
+        optimizer = _muon([owner, frozen, non_owner])
+        records = [ParamRecord(index, param) for index, param in enumerate((owner, frozen, non_owner))]
+        owner_by_index = build_owner_by_size(records, (2,))
+        assignment = HSDPGroupAssignment(
+            owned_records=select_owned_records(records, owner_by_index, (0,)),
+            all_records=records,
+            owner_by_index=owner_by_index,
+            replicate_group_ranks=(0,),
+            replicate_sizes=(2,),
+            is_shard=False,
+        )
+        _install_schedule(optimizer, assignments=[assignment], no_comm=[])
+        wrapped = swap_muon(optimizer, _swap_config(min_numel=1))
+        wrapped.runtime.is_swappable_tensor = mock.Mock(return_value=True)
+        checkpoint = {
+            "state": {
+                0: {"momentum_buffer": torch.full_like(owner, 1.0)},
+                1: {"momentum_buffer": torch.full_like(frozen, 2.0)},
+                2: {"momentum_buffer": torch.full_like(non_owner, 3.0)},
+            },
+            "param_groups": optimizer.state_dict()["param_groups"],
+        }
+
+        wrapped.load_state_dict(checkpoint)
+
+        self.assertEqual(set(wrapped.state), {owner, frozen})
+        self.assertEqual({param_id for param_id, _ in wrapped.adapter._slots}, {id(owner), id(frozen)})
+        frozen_slot = wrapped.adapter._slots[(id(frozen), "momentum_buffer")]
+        self.assertTrue(torch.equal(frozen_slot.cpu_tensor, checkpoint["state"][1]["momentum_buffer"]))
 
     def test_units_follow_assignment_order_with_one_flush_each(self):
         """Every assignment keeps its schedule slot and broadcasts exactly once."""
