@@ -49,7 +49,9 @@ from .impl.moe_router import MOE_ROUTER, router_scores
 from .impl.moe_token_reorder import MOE_TOKEN_REORDER, MOE_TOKEN_RESTORE, PermutedTokens
 from .impl.mome import MOME, MomeFn
 from .impl.rms_norm import RMS_NORM, RMS_NORM_FP32_AFFINE, RMSNormFn
-from .impl.rope import ROPE, ROPE_INTERLEAVED, InterleavedRopeFn, RopeFn
+from .impl.rope import (
+    ROPE, ROPE_INTERLEAVED, ROPE_TRAILING_INTERLEAVED, InterleavedRopeFn, RopeFn, trailing_interleaved_native_only,
+)
 from .impl.sinkhorn import SINKHORN, SinkhornFn
 from .impl.swiglu import SWIGLU, SWIGLU_CLAMPED, ClampedSwiGLUFn, SwiGLUFn
 from .spec import OpSpec
@@ -63,7 +65,7 @@ __all__ = [
     "multi_latent_attention_with_stats",
     "moe_router", "moe_token_reorder", "moe_token_restore", "mome", "ops", "rms_norm", "rms_norm_fp32_affine",
     "router_scores",
-    "rope", "rope_interleaved", "rope_qk",
+    "rope", "rope_interleaved", "rope_qk", "rope_trailing_interleaved",
     "sinkhorn", "swiglu", "swiglu_clamped", "vision_attention",
 ]
 
@@ -167,6 +169,25 @@ def rope_qk(
         sin = sin.expand(query.shape[0], -1, -1)
     cos, sin = cos.unsqueeze(unsqueeze_dim), sin.unsqueeze(unsqueeze_dim)
     return rope(query, cos, sin), rope(key, cos, sin)
+
+
+def rope_trailing_interleaved(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, *, unsqueeze_dim: int = 1,
+) -> torch.Tensor:
+    """Rotate trailing channels with one position angle per adjacent pair.
+
+    Args:
+        x: Head states with a trailing rotary suffix.
+        cos: Cosines, with half the rotary width in the last dimension.
+        sin: Sines with the same layout as cos.
+        unsqueeze_dim: Head axis used to broadcast position tables.
+
+    Returns:
+        States with the same layout and dtype as x.
+    """
+    native_only = trailing_interleaved_native_only(x, cos, sin, unsqueeze_dim) if x.device.type == "npu" else None
+    operation = _select_for_call(ROPE_TRAILING_INTERLEAVED, x, native_only=native_only)
+    return operation(x, cos, sin, unsqueeze_dim=unsqueeze_dim)
 
 
 _LINEAR_ATTENTION_BACKENDS = {"eager": "native", "triton": "triton_ascend"}

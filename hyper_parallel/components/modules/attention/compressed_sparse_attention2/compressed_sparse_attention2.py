@@ -28,17 +28,12 @@ from hyper_parallel.components.functional.sparse_flash_mla import (
     supports_fused_attention_inputs, sparse_flash_mla,
 )
 from hyper_parallel.components.modules.common.rms_norm import RMSNorm
+from hyper_parallel.components.ops import rope_trailing_interleaved
 from hyper_parallel.core.activation_memory.recompute_state import is_recomputing
 from .compressor import CSA2Compressor
 from .document_layout import SharedCompressedPackedSequence
 from .indexer import CSA2Indexer
 from .indexer_kl_loss import shared_compressed_indexer_kl_loss
-
-
-def _rotate_half(tensor: torch.Tensor) -> torch.Tensor:
-    """Rotate adjacent real/imaginary pairs for V4 interleaved RoPE."""
-    first, second = tensor.unflatten(-1, (-1, 2)).unbind(-1)
-    return torch.stack((-second, first), dim=-1).flatten(-2)
 
 
 def _apply_v41_rope(
@@ -48,12 +43,7 @@ def _apply_v41_rope(
         unsqueeze_dim: int = 1,
 ) -> torch.Tensor:
     """Apply V4 interleaved RoPE to the trailing rotary channels."""
-    cos = cos.repeat_interleave(2, dim=-1).unsqueeze(unsqueeze_dim)
-    sin = sin.repeat_interleave(2, dim=-1).unsqueeze(unsqueeze_dim)
-    rope_dim = cos.shape[-1]
-    pass_through, rotary = tensor.split((tensor.shape[-1] - rope_dim, rope_dim), dim=-1)
-    rotary = ((rotary.float() * cos) + (_rotate_half(rotary).float() * sin)).to(tensor.dtype)
-    return torch.cat((pass_through, rotary), dim=-1) if pass_through.shape[-1] else rotary
+    return rope_trailing_interleaved(tensor, cos, sin, unsqueeze_dim=unsqueeze_dim)
 
 
 @dataclass
