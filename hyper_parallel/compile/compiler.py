@@ -292,18 +292,19 @@ class GraphCompiler:
         self._expert_param_names = self._discover_expert_param_names()
 
     def _discover_expert_param_names(self) -> set[str]:
-        """Return FQNs of parameters owned by modules exposing local experts."""
+        """Resolve EP parameter owners and their aliases from source layouts or bound local experts."""
         parameters = {
             id(parameter)
             for module in self.model.modules()
             if hasattr(module, "local_expert_count")
             for parameter in module.parameters(recurse=False)
         }
-        return {
-            name
-            for name, parameter in self.model.named_parameters(remove_duplicate=False)
-            if id(parameter) in parameters
-        }
+        named = dict(self.model.named_parameters(remove_duplicate=False))
+        # EP ownership also covers public module families and row-sharded Engram tables.
+        for name, (_, mesh) in (self.source_shard_info or {}).items():
+            if name in named and "ep" in (getattr(mesh, "mesh_dim_names", None) or ()):
+                parameters.add(id(named[name]))
+        return {name for name, parameter in named.items() if id(parameter) in parameters}
 
     def _validate_compile_mode(self) -> None:
         """Reject unsupported ownership and dynamic pipeline combinations."""
