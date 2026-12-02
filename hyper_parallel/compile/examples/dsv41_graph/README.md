@@ -8,13 +8,29 @@ Inside the training container, run this from the repository root:
 bash hyper_parallel/compile/examples/dsv41_graph/run_dsv41.sh
 ```
 
-The default run trains the four-layer, 16-expert DeepSeek V4.1 text demo from
+The launcher defaults to 40 decoder layers and 16 routed experts per layer.
+It trains the DeepSeek V4.1 text demo from
 random initialization on WikiText-2 for up to 30 optimizer steps. It uses
 BF16, GraphCompiler, FSDP4, TP2 with sequence parallelism, and EP2. The
 launcher uses the Python, PyTorch, torch_npu, and CANN/HCCL environment
 already configured in your shell. It prepares the model, tokenizer, Engram
 assets, and training data from the bundled files. Asset preparation and
-training run offline.
+training run offline. Engram uses reduced tables and a head dimension of 32
+at either depth.
+
+Both launchers accept `--num_layers 4` (also `--num-layers 4`) for the
+four-layer validation model and `--eager` to disable GraphCompiler. For
+example, start a short four-layer eager run with:
+
+```bash
+bash hyper_parallel/compile/examples/dsv41_graph/run_dsv41.sh \
+    --num_layers 4 --eager --steps 2
+```
+
+The launchers default to `PET_LOCAL_RANKS_FILTER=0` and
+`HCCL_OP_EXPANSION_MODE=AI_CPU`. An explicit environment value overrides
+either default. In a two-node run, node 1 saves its worker output to files,
+so global rank 0 is the default worker output shown on the console.
 
 ```bash
 # Run a two-step smoke test with AdamW.
@@ -28,7 +44,9 @@ Muon is the default. It uses AdamW for parameters outside its matrix groups.
 Both `--optimizer adam` and `--optimizer adamw` select AdamW for all trainable
 parameters. `--lr` sets the learning rate for every group. Set
 `ASCEND_RT_VISIBLE_DEVICES` to select eight devices. The launcher prints a
-fresh directory under `output/dsv41_graph/run_dsv41.*` with the resolved
+fresh directory under `output/dsv41_graph/`. The name uses UTC in the form
+`run_dsv41.YYYYMMDD_HHMMSS_microsecondsZ`, with a node suffix for a two-node run.
+Each directory contains the resolved
 `train.yaml` and per-rank logs under `logs/`. See [asset sources and
 licenses](assets/README.md).
 

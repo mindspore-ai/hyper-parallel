@@ -15,6 +15,7 @@
 """Prepare the local DeepSeek V4.1 graph recipe and start the NPU workers."""
 
 import argparse
+from datetime import datetime, timezone
 import ipaddress
 import json
 import math
@@ -22,7 +23,6 @@ import os
 from pathlib import Path
 import shutil
 import sys
-import tempfile
 
 import pyarrow.parquet as pq
 import torch
@@ -36,6 +36,7 @@ ASSETS_DIR = EXAMPLE_DIR / "assets"
 RANKS_PER_NODE = 8
 ENGRAM_DIVISOR = 8
 PROFILE_STEP = 20
+RELEASED_LAYERS = 40
 
 
 def _parse_args(num_nodes: int) -> argparse.Namespace:
@@ -66,6 +67,10 @@ def _parse_args(num_nodes: int) -> argparse.Namespace:
                         help=f"record optimizer step {PROFILE_STEP} on Ascend at Level1 (default: off)")
     parser.add_argument("--output-dir", "--output_dir", type=Path,
                         help="root for per-run logs and profiles (default: output/dsv41_graph in the checkout)")
+    parser.add_argument("--eager", action="store_true", help="run in eager mode (default: GraphCompiler)")
+    parser.add_argument("--num-layers", "--num_layers", type=int, choices=range(1, RELEASED_LAYERS + 1),
+                        metavar=f"1..{RELEASED_LAYERS}", default=RELEASED_LAYERS,
+                        help=f"number of decoder layers (default: {RELEASED_LAYERS})")
     args = parser.parse_args()
     if num_nodes == 2:
         if args.master_addr.is_unspecified:
@@ -130,7 +135,12 @@ def _prepare_recipe(args: argparse.Namespace, run_dir: Path, num_nodes: int) -> 
                         output.write(json.dumps(row, ensure_ascii=False) + "\n")
 
     config = yaml.safe_load((EXAMPLE_DIR / "train_demo_graph_muon.yaml").read_text(encoding="utf-8"))
-    config["model"].update(config_path=str(model_dir), engram_assets_path=str(engram_assets))
+    config["model"].update(config_path=str(model_dir), engram_assets_path=str(engram_assets),
+                           num_hidden_layers=args.num_layers)
+    active_ratios = model_config["text_config"]["compress_ratios"][:args.num_layers]
+    config["dataloader"]["get_batch"]["runtime_input_adapter"]["compress_ratios"] = sorted(set(active_ratios) - {0})
+    if args.eager:
+        config["compile"].update(enabled=False, use_joint_graph=False)
     dataset = config["dataset"]
     dataset["model_assets"]["tokenizer"]["pretrained_model_name_or_path"] = str(model_dir)
     dataset["data_path"] = str(dataset_path)
@@ -173,7 +183,10 @@ def main() -> None:
     _check_devices()
     output_dir = args.output_dir or Path("output/dsv41_graph").resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
-    run_dir = Path(tempfile.mkdtemp(prefix="run_dsv41.", dir=output_dir))
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%fZ")
+    node_suffix = f".node{args.node_rank}" if num_nodes == 2 else ""
+    run_dir = output_dir / f"run_dsv41.{timestamp}{node_suffix}"
+    run_dir.mkdir()
     optimizer = "Muon" if args.optimizer == "muon" else "AdamW"
     rendezvous = ["--standalone"]
     node_description = "one node"
@@ -186,9 +199,10 @@ def main() -> None:
     print(f"Preparing DeepSeek V4.1 training with {optimizer} on {node_description}.", flush=True)
     print(f"Run directory: {run_dir}", flush=True)
     recipe = _prepare_recipe(args, run_dir, num_nodes)
+    log_options = ["--redirects", "3", "--tee", "0"] if num_nodes == 2 and args.node_rank == 1 else ["--tee", "3"]
     os.execv(sys.executable, [
         sys.executable, "-m", "torch.distributed.run", *rendezvous,
-        f"--nproc-per-node={RANKS_PER_NODE}", "--log-dir", str(run_dir / "logs"), "--tee", "3",
+        f"--nproc-per-node={RANKS_PER_NODE}", "--log-dir", str(run_dir / "logs"), *log_options,
         "--module", "examples.training_demo.train_text", str(recipe),
     ])
 
