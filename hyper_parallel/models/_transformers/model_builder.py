@@ -37,6 +37,12 @@ from hyper_parallel.components.checkpoint.huggingface_checkpointer import (
     HuggingFaceCheckpointer,
 )
 
+from hyper_parallel.components.peft.state_dict import load_lora_weights
+from hyper_parallel.components.peft.injection import get_lora_build_state, prepare_lora
+from hyper_parallel.components.peft.loading import (
+    compose_lora_weight_mapping, initialize_lora, make_lora_initializers,
+)
+
 from hyper_parallel.models._transformers.checkpoint_loader import (
     _finalize_model_loading,
 )
@@ -409,13 +415,10 @@ def _apply_model_method_replacements(model: nn.Module, distributed_setup: Any, l
 
 
 def _apply_pre_sharding_features(
-    peft_config: Optional[Any],
     qat_config: Optional[Any],
     fp8_config: Optional[Any],
 ) -> None:
     """Apply or report optional features that precede sharding."""
-    if peft_config is not None:
-        logger.warning("PEFT injection not implemented in stub")
     if qat_config is not None:
         logger.warning("QAT not implemented in stub")
     if fp8_config is not None:
@@ -518,6 +521,7 @@ def _materialize_and_load_model(
 ) -> nn.Module:
     """Materialize model storage and load or initialize meta-device weights."""
     model = _move_model_to_device(model, is_meta_device, device)
+    lora_state = get_lora_build_state(model)
     if is_recovery_bootstrapping():
         # Peers are parked in MindIO. Only allocate persistent local shards;
         # repair installs their values before the first model collective.
@@ -526,6 +530,7 @@ def _materialize_and_load_model(
             external.materialize_for_recovery()
         return model
     if not is_meta_device:
+        initialize_lora(model, lora_state)
         return model
     external = get_model_external_state(model)
     external_result = None
@@ -551,13 +556,16 @@ def _materialize_and_load_model(
                 missing_keys=load_report.missing_keys,
                 unexpected_keys=load_report.unexpected_keys,
             )
-        load_report = _finalize_model_loading(model, load_report, strict=True)
+        load_report = _finalize_model_loading(
+            model, load_report, strict=True, parameter_initializers=make_lora_initializers(lora_state),
+        )
         model._hp_checkpoint_load_report = load_report  # pylint: disable=protected-access
         reason = "checkpoint_load"
     else:
         fingerprint = getattr(external, "weight_digests", None)
         before_init = fingerprint() if fingerprint is not None else None
         _initialize_model_weights(model)
+        initialize_lora(model, lora_state)
         if fingerprint is not None and fingerprint() != before_init:
             raise RuntimeError("External model parameters changed during ordinary weight initialization")
         reason = "random_init"
@@ -777,7 +785,7 @@ def apply_model_infrastructure(
     compile_config, compile_for_execution = _resolve_compile_config(
         compile_config, validate_placement, fsdp2_manager
     )
-    _apply_pre_sharding_features(peft_config, qat_config, fp8_config)
+    _apply_pre_sharding_features(qat_config, fp8_config)
 
     model, weights_mapping = _maybe_apply_module_replacements(
         model, distributed_setup, low_precision_config, load_base_model,
@@ -790,6 +798,15 @@ def apply_model_infrastructure(
     if freeze_config is not None:
         _apply_parameter_freezing(model, freeze_config)
 
+    lora_state = None
+    if peft_config is not None:
+        if is_recovery_bootstrapping() or getattr(resolve_model_adapter(model), "external_state", None) is not None:
+            raise ValueError("LoRA does not yet support recovery bootstrapping or external model state")
+        if any(getattr(mesh, axis + "_size", 1) != 1 for axis in ("tp", "cp", "ep", "pp")):
+            raise ValueError("LoRA currently supports FSDP/HSDP with TP=CP=EP=PP=1")
+        lora_state = prepare_lora(model, peft_config)
+        model._hp_lora_base_source = pretrained_path or getattr(getattr(model, "config", None), "_name_or_path", "")
+    weights_mapping = compose_lora_weight_mapping(weights_mapping, lora_state)
     _apply_model_method_replacements(model, distributed_setup, low_precision_config)
 
     _apply_pipeline_partition(model, distributed_setup, compile_config, mesh)
@@ -818,6 +835,8 @@ def apply_model_infrastructure(
     )
 
     _finalize_materialized_model(model, model_init_dtype, external)
+    if lora_state is not None and lora_state.options.adapter_path:
+        load_lora_weights(model, lora_state.options.adapter_path)
 
     if compile_for_execution:
         model = apply_compile(model, compile_config)

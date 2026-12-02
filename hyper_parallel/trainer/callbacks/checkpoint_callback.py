@@ -26,6 +26,9 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import torch
 
+from hyper_parallel.components.peft.state_dict import (
+    export_lora_adapter, save_lora_config, validate_lora_checkpoint,
+)
 from hyper_parallel.components.checkpoint import build_checkpointer
 from hyper_parallel.components.checkpoint.dcp_checkpointer import (
     STEP_PREFIX,
@@ -148,6 +151,12 @@ class CheckpointerCallback(Callback):
         self._save_optimizer = ckpt_cfg.save_optimizer
         self._save_train_state = ckpt_cfg.save_train_state
         self._save_hf_weights = ckpt_cfg.save_hf_weights
+        self._save_peft_adapter = ckpt_cfg.save_peft_adapter
+        lora_state = getattr(getattr(trainer, "model", None), "_hp_lora_state", None)
+        if self._save_peft_adapter and (lora_state is None or not self._save_ckpt):
+            raise ValueError("save_peft_adapter requires a built LoRA model and save_ckpt=true")
+        if lora_state is not None and self._is_async:
+            raise ValueError("LoRA checkpointing currently requires synchronous saving")
         self._save_extra_state_per_rank = ckpt_cfg.save_extra_state_per_rank
 
         if self._save_hf_weights and self._is_peft:
@@ -475,13 +484,23 @@ class CheckpointerCallback(Callback):
         cleanup_targets = (
             [external.optimizer_for_dcp()] if external is not None and optimizers else optimizers
         )
-        for optimizer in cleanup_targets:
+        self._finalize_checkpoint_save(save_dir, state.global_step, save_async, cleanup_targets)
+
+    def _finalize_checkpoint_save(
+        self, save_dir: str, global_step: int, save_async: bool, optimizers: List[Any],
+    ) -> None:
+        """Clean transient optimizer views, export weights and rotate completed saves."""
+        for optimizer in optimizers:
             _cleanup_muon_checkpoint_state(optimizer)
+        if getattr(self.trainer.model, "_hp_lora_state", None) is not None:
+            save_lora_config(self.trainer.model, save_dir)
+            if self._save_peft_adapter:
+                export_lora_adapter(self.trainer.model, os.path.join(save_dir, "adapter"))
         if self._save_hf_weights:
             # The full-weight gather is memory-intensive, so never overlap it
             # with an asynchronous DCP persistence job.
             self.checkpointer.maybe_wait_for_async_save()
-            self._save_hf_checkpoint(save_dir, state.global_step)
+            self._save_hf_checkpoint(save_dir, global_step)
             self._rotate_checkpoints()
         elif not save_async:
             self._rotate_checkpoints()
@@ -767,6 +786,8 @@ class CheckpointerCallback(Callback):
             return
 
         logger.info("Loading checkpoint from %s", restore_path)
+        if getattr(self.trainer.model, "_hp_lora_state", None) is not None:
+            validate_lora_checkpoint(self.trainer.model, restore_path)
         external = get_model_external_state(self.trainer.model)
         runtime = None
         load_plan = None
