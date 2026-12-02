@@ -142,7 +142,7 @@ def write_commit_id(target_lib_dir: str) -> None:
             text=True,
         ).stdout
         commit = subprocess.run(
-            ['git', 'log', '--abbrev-commit', '-1'],
+            ['git', 'rev-parse', '--short', 'HEAD'],
             cwd=ROOT_DIR,
             check=True,
             capture_output=True,
