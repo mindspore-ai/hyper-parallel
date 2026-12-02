@@ -49,6 +49,10 @@ class PipelineStageBase:
         recv_info(P2PInfo, optional): Specify Receive information. Default ``None``.
         send_info(P2PInfo, optional): Specify Send information. Default ``None``.
     """
+
+    args_recv_info: dict[int, Any]
+    grad_recv_info: dict[int, Any]
+
     def __init__(self, submodule: torch.nn.Module, stage_index: int, stage_num: int,
                  group: Optional[dist.ProcessGroup] = None, dyn_shape: bool = False,
                  has_backward: bool = True) -> None:
@@ -227,6 +231,10 @@ class PipelineStageBase:
             self._after_forward_chunk(self.stage_index, micro_index)
         return out
 
+    def _forward_submodule(self, *args, **kwargs) -> Any:
+        """Run the stage computation inside its checkpoint and HSDP lifecycle."""
+        return self.submodule(*args, **kwargs)
+
     def _forward_with_checkpoint(self, micro_index: int, args, kwargs: dict) -> Any:
         """Collect checkpoint frames created during the microbatch's forward."""
         # The scope also catches direct checkpoint() calls inside forward, not
@@ -237,7 +245,7 @@ class PipelineStageBase:
             scope = reentrant_checkpoint_scope(self._get_pp_autograd_params)
         with scope as frames:
             try:
-                out = self.submodule(*args, **kwargs)
+                out = self._forward_submodule(*args, **kwargs)
             except BaseException:
                 for frame in frames:
                     if isinstance(frame, ReentrantCheckpointHandle):
