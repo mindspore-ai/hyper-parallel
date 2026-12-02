@@ -32,7 +32,7 @@ The public [GroupedExperts family](moe/grouped_experts/README.md) selects local 
 See [Module Family](README.module_family.md) for legacy MXFP8 examples, rule semantics, and extension guidance.
 
 For attention replacement parameters, topology settings and framework-injected arguments, see
-[Attention YAML configuration](attention/readme.md). The
+[Attention YAML configuration](attention/README.MD). The
 [DeepSeek Sparse Attention guide](attention/deepseek_sparse_attention/readme.md) explains native `config=`
 construction, source-module replacement, and CP / TP support.
 
@@ -42,7 +42,7 @@ Choose an attention family for the model's mathematical variant:
 
 | Family | Features and guide |
 | --- | --- |
-| [GroupedQueryAttention](attention/grouped_query_attention/README.md) | GQA with fused or separate QKV; Ulysses, KV AllGather and hybrid CP with input overlap |
+| [GroupedQueryAttention](attention/grouped_query_attention/README.md) | GQA with fused or separate QKV; Ulysses, KV AllGather and hybrid CP, plus Ring attention |
 | [GatedGroupedQueryAttention](attention/gated_grouped_query_attention/README.md) | Qwen3.5 full attention with RoPE and a sigmoid output gate |
 | [MultiLatentAttention](attention/multi_latent_attention/README.md) | MLA with expanded or latent KV communication and supported forward/backward overlap |
 | [GatedMultiLatentAttention](attention/gated_multi_latent_attention/README.md) | NoPE MLA with an independent output gate and gate-aware CP scheduling |

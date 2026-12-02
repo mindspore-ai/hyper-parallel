@@ -9,7 +9,7 @@ Ascend C 的 KDA/GDN 共用状态传输和 CP mesh 划分，算子阶段及梯�
 
 | 算法 | 说明 |
 | --- | --- |
-| [Grouped Query Attention](grouped_query_attention/README.md) | 分组查询注意力 |
+| [Grouped Query Attention](grouped_query_attention/README.md) | 分组查询注意力；支持 Ulysses、KV AllGather 和 Ring attention |
 | [Gated Grouped Query Attention](gated_grouped_query_attention/README.md) | 带输出门控的分组查询注意力 |
 | [Multi-head Latent Attention](multi_latent_attention/README.md) | 多头潜变量注意力 |
 | [Gated Multi-head Latent Attention](gated_multi_latent_attention/README.md) | 不使用位置编码、带输出门控的多头潜变量注意力 |
@@ -27,7 +27,7 @@ Ascend C 的 KDA/GDN 共用状态传输和 CP mesh 划分，算子阶段及梯�
 | `<name>_family.py` | 公共工厂、实现选择和并行布局声明 |
 | `cp_<name>.py` | 上下文并行通信与调度 |
 | `__init__.py` | 导出公共入口 |
-| `README.md` / `readme.md` | 使用方式和配置参数 |
+| `README.MD` / `README.md` / `readme.md` | 使用方式和配置参数 |
 
 以 Grouped Query Attention 为例：
 
@@ -36,7 +36,7 @@ grouped_query_attention/
 ├── __init__.py
 ├── grouped_query_attention.py         # GroupedQueryAttentionModule
 ├── grouped_query_attention_family.py  # GroupedQueryAttention
-├── cp_grouped_query_attention.py      # CPGroupedQueryAttentionModule
+├── cp_grouped_query_attention.py   # CPGroupedQueryAttentionModule
 └── README.md
 ```
 
@@ -57,7 +57,7 @@ YAML 指向公共工厂：`accelerator.cp_size` 为 1 时选择本地实现，�
 - 算法参数写在 `replace.implementation` 下，与 `_target_` 同级；来源模块和运行时上下文由框架提供。
 - 作业拓扑写在 `accelerator` 中，各算法的并行参数按对应文档配置。
 
-下面以 Grouped Query Attention 为例，使用 4 张卡进行上下文并行：
+下面以 Grouped Query Attention 为例，使用 4 张卡进行 Ulysses + KV AllGather：
 
 ```yaml
 accelerator:
@@ -71,9 +71,12 @@ plan_overrides:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.GroupedQueryAttention
-        ulysses_degree: 2
-        overlap: true
+        ulysses_cp_size: 2
+        kv_cp_size: 2
+        cp_comm_overlap: true
 ```
 
-`ulysses_degree: 2` 将 4 路上下文并行分为 2 路 Ulysses 与 2 路 KV AllGather，
-`overlap: true` 开启通信重叠。参数说明见 [Grouped Query Attention 文档](grouped_query_attention/README.md)。
+`kv_cp_strategy` 默认是 `allgather`，无需显式配置。Ring 可用 `ring_cp_size: 4`
+启用纯 Ring，或在 `ulysses_cp_size` 大于 1 时组合 Ulysses + Ring；Ring 模式下
+将 `kv_cp_size` 设为 1。参数说明见
+[Grouped Query Attention 文档](grouped_query_attention/README.md)。

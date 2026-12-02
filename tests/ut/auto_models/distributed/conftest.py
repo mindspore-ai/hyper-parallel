@@ -60,6 +60,14 @@ class FakeSubMesh:
         # Fake metadata only: the rank list is not re-derived per coordinate.
         return FakeSubMesh(self.device_type, shape, names, parent=self)
 
+    def _unflatten(self, dim, sizes, names):
+        """Expose the named submeshes used by factorized CP module binding."""
+        del dim
+        return {
+            name: FakeSubMesh(self.device_type, (size,), (name,), parent=self)
+            for size, name in zip(sizes, names)
+        }
+
 
 class FakeDeviceMesh(FakeSubMesh):
     """Top-level fake mesh (``mesh_dim_names=()`` means no active axis)."""

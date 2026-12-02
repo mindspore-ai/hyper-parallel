@@ -45,7 +45,8 @@ class _AttentionModel(nn.Module):
         return self.self_attn(hidden_states, **kwargs)[0]
 
 
-def _build(factory, source, *, cp=1, tp=1, degree=None, overlap=False, fuse_qkv=True):
+def _build(factory, source, *, cp=1, tp=1, degree=None, ring_degree=None,
+           cp_comm_overlap=False, fuse_qkv=True):
     """Construct the family and apply its declared source-weight conversion."""
     arguments = {} if factory is GatedGroupedQueryAttention else {"fuse_qkv": fuse_qkv}
     attention = factory(module=source, **arguments)
@@ -61,9 +62,15 @@ def _build(factory, source, *, cp=1, tp=1, degree=None, overlap=False, fuse_qkv=
         config = deepcopy(source.config)
         config.qk_norm = True
         config.dtype = next(source.parameters()).dtype
+        cp_options = {
+            "ulysses_cp_size": degree,
+            "kv_cp_size": cp // degree if ring_degree is None else 1,
+            "ring_cp_size": 1 if ring_degree is None else ring_degree,
+            "cp_comm_overlap": cp_comm_overlap,
+        }
         with torch.device(next(source.parameters()).device):
             native = factory(config=config, context={"cp_size": cp, "tp_size": tp},
-                             ulysses_degree=degree, overlap=overlap, **arguments)
+                             **cp_options, **arguments)
         state = attention.state_dict()
         if factory is GatedGroupedQueryAttention:
             # This test source is Qwen3.5: its Norm stores gamma - 1, whereas native
@@ -100,7 +107,8 @@ def _check_parameter_gradients(parallel, reference, mesh, tp, tp_rank):
         _close(parameter.grad, expected_grad)
 
 
-def _case(mesh, factory, degree, packed, device, *, tp=1, sp=False, padding=False, fuse_qkv=True):
+def _case(mesh, factory, degree, packed, device, *, tp=1, sp=False, padding=False,
+          fuse_qkv=True, ring_degree=None):
     """Compare overlap off/on with the same representation and unpartitioned reference."""
     from transformers.models.qwen3.modeling_qwen3 import Qwen3Attention, Qwen3Config  # pylint: disable=C0415
     from transformers.models.qwen3_5.modeling_qwen3_5 import (  # pylint: disable=C0415
@@ -110,28 +118,31 @@ def _case(mesh, factory, degree, packed, device, *, tp=1, sp=False, padding=Fals
     cp = mesh["cp"].size()
     cp_rank, tp_rank = mesh["cp"].get_local_rank(), mesh["tp"].get_local_rank()
     gated = factory is GatedGroupedQueryAttention
+    batch_size = 1 if packed and ring_degree is not None else 2
     config_type = Qwen3_5TextConfig if gated else Qwen3Config
     attention_type = Qwen3_5Attention if gated else Qwen3Attention
     config = config_type(hidden_size=128, intermediate_size=256, num_hidden_layers=1,
                          num_attention_heads=8, num_key_value_heads=4, head_dim=16, attention_bias=True)
-    for overlap in (False, True):
+    for cp_comm_overlap in (False, True):
         torch.manual_seed(724)
         source = attention_type(config, 0).to(device=device, dtype=torch.bfloat16)
         reference = _build(factory, deepcopy(source), fuse_qkv=fuse_qkv)
-        parallel = _build(factory, deepcopy(source), cp=cp, tp=tp, degree=degree,
-                          overlap=overlap, fuse_qkv=fuse_qkv)
+        parallel = _build(factory, deepcopy(source), cp=cp, tp=tp, degree=degree, ring_degree=ring_degree,
+                          cp_comm_overlap=cp_comm_overlap, fuse_qkv=fuse_qkv)
         plan = ShardingPlanner().plan(parallel, mesh, tp_size=tp, cp_size=cp, sequence_parallel=sp)
         parallel, _ = apply_sharding_plan(parallel, plan, mesh)
-        options = {"actual_seq_len": (7, 19, 41, 70, 97, 128)} if packed else {}
+        options = ({"actual_seq_len": (7, 19, 41, 64) if batch_size == 1
+                    else (7, 19, 41, 70, 97, 128)} if packed else {})
         if padding:
-            mask = torch.ones(2, 64, device=device, dtype=torch.bool)
+            mask = torch.ones(batch_size, 64, device=device, dtype=torch.bool)
             mask[0, :9], mask[1, 55:] = False, False
             options["attention_mask"] = mask
         for microbatch in range(2):
             torch.manual_seed(881 + microbatch)
-            inputs = torch.randn(2, 64, 128, dtype=torch.bfloat16).to(device).requires_grad_()
+            inputs = torch.randn(batch_size, 64, 128, dtype=torch.bfloat16).to(device).requires_grad_()
             target = torch.randn_like(inputs)
-            frequency = torch.randn(2, 64, 4 if gated else 8, dtype=torch.bfloat16).repeat(1, 1, 2).to(device)
+            frequency = torch.randn(batch_size, 64, 4 if gated else 8,
+                                    dtype=torch.bfloat16).repeat(1, 1, 2).to(device)
             positions = frequency.cos(), frequency.sin()
             local = inputs.detach().chunk(cp, 1)[cp_rank]
             if sp:
@@ -162,7 +173,7 @@ def _case(mesh, factory, degree, packed, device, *, tp=1, sp=False, padding=Fals
 
 def test_gqa_family_npu():
     """Feature: Family-owned GQA CP with packed boundaries and stable backward scheduling.
-    Description: Cover grouped/split/gated, U/AG/hybrid, B2, TP/SP and checkpointed accumulation on four cards.
+    Description: Cover grouped/split/gated, U/AG, Ring, U+Ring, TP/SP and checkpointed accumulation on four cards.
     Expectation: Outputs, dX and all parameter gradients agree with the same unsharded representation.
     """
     import torch_npu  # pylint: disable=C0415,unused-import
@@ -175,8 +186,13 @@ def test_gqa_family_npu():
         for factory, degree, packed, fused in (
             (GroupedQueryAttention, 4, False, True), (GroupedQueryAttention, 1, True, True),
             (GroupedQueryAttention, 2, True, False), (GatedGroupedQueryAttention, 4, True, True),
+            (GatedGroupedQueryAttention, 1, True, True), (GatedGroupedQueryAttention, 2, True, True),
         ):
             _case(mesh, factory, degree, packed, device, fuse_qkv=fused)
+        _case(mesh, GroupedQueryAttention, 2, False, device, ring_degree=2)
+        _case(mesh, GroupedQueryAttention, 2, True, device, ring_degree=2)
+        _case(mesh, GatedGroupedQueryAttention, 1, False, device, ring_degree=4)
+        _case(mesh, GatedGroupedQueryAttention, 2, True, device, ring_degree=2)
         _case(mesh, GroupedQueryAttention, 1, False, device, padding=True)
         mesh = init_device_mesh("npu", (2, 2), mesh_dim_names=("cp", "tp"))
         _case(mesh, GatedGroupedQueryAttention, 2, False, device, tp=2, sp=True)

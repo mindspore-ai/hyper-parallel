@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from copy import copy
 from dataclasses import replace
 from typing import Any
 
@@ -48,7 +49,13 @@ def build_grouped_query_attention(
     gqa_factory = resolve_runtime_symbol(family.gqa_factory)
     local_gqa = gqa_factory(module=module, module_fqn=module_fqn, context={})
     if context.get("cp"):
-        gqa = CPGroupedQueryAttentionModule(module=local_gqa, ulysses_degree=1)
+        mesh = context.get("mesh")
+        cp_size = getattr(mesh, "cp_size", None)
+        if not isinstance(cp_size, int) or isinstance(cp_size, bool) or cp_size < 1:
+            raise ValueError("Unified GQA CP requires a mesh context with a positive cp_size")
+        local_gqa.config = copy(local_gqa.config)
+        local_gqa.config.kv_cp_size = cp_size
+        gqa = CPGroupedQueryAttentionModule(module=local_gqa)
         parallel_spec = gqa.parallel_module_spec()
     else:
         gqa = GroupedQueryAttentionModule(module=local_gqa)

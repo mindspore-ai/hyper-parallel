@@ -27,26 +27,30 @@ from hyper_parallel.models.replacement import module_replacement
 
 
 from ..grouped_query_attention.grouped_query_attention_family import (
-    gqa_local_parallel_spec, gqa_sharding, validate_gqa_family,
+    _store_gqa_cp_options, gqa_local_parallel_spec, gqa_sharding, validate_gqa_family,
 )
 from .gated_grouped_query_attention import GatedGroupedQueryAttentionModule
 
 
 def _build_local(
     *, config: Any = None, module: nn.Module | None = None, module_fqn: str = "", context: Any = None,
-    overlap: bool = False, ulysses_degree: int | None = None,
 ) -> nn.Module:
     """Build gated math; shared layout binding handles TP/SP."""
-    del module_fqn, context, overlap, ulysses_degree
+    del module_fqn, context
     return GatedGroupedQueryAttentionModule(config=config, module=module)
 
 
 @module_replacement
 def GatedGroupedQueryAttention(  # pylint: disable=invalid-name
     *, config: Any = None, module: nn.Module | None = None, module_fqn: str = "",
-    context: Any = None, mesh: Any = None, overlap: bool = False, ulysses_degree: int | None = None,
+    context: Any = None, mesh: Any = None,
+    ulysses_cp_size: int | None = None, ulysses_cp_strategy: str | None = None,
+    kv_cp_size: int | None = None, kv_cp_strategy: str | None = None,
+    ring_cp_size: int | None = None, ring_cp_strategy: str | None = None,
+    ring_cp_load_balance: bool | str | None = None,
+    cp_comm_overlap: bool | None = None, prune_documents: bool | None = None,
 ) -> nn.Module:
-    """Build mandatory gated GQA; CP topology selects the class, overlap only selects scheduling.
+    """Build gated GQA; module-level CP overrides are stored on its attention config.
 
     Args:
         config: Native dimensions/options; mutually exclusive with module. Q/K RMSNorm is opt-in via qk_norm.
@@ -54,14 +58,32 @@ def GatedGroupedQueryAttention(  # pylint: disable=invalid-name
         module_fqn: Source module path supplied by replacement.
         context: Logical parallel configuration, independent of concrete process groups.
         mesh: Existing job mesh, borrowed by the shared execution binder.
-        overlap: Submit ready Q/K/V transfers before independent projection stages.
-        ulysses_degree: Head-parallel CP factor; 1 selects KV AG, None selects pure Ulysses.
+        ulysses_cp_size: Number of ranks exchanging sequence for heads.
+        ulysses_cp_strategy: Currently only ``alltoall`` is supported.
+        kv_cp_size: Number of ranks in the original KV AllGather domain.
+        kv_cp_strategy: Currently only ``allgather`` is supported.
+        ring_cp_size: Number of ranks in Ring; may combine with Ulysses.
+        ring_cp_strategy: Currently only ``p2p`` is supported.
+        ring_cp_load_balance: Optional ``zigzag`` balancing for Ring query work.
+        cp_comm_overlap: Submit supported CP communications asynchronously.
+        prune_documents: Prune unused packed-document KV routes in Ring mode.
 
     Returns:
         The local or CP member with fixed parameter names and family provenance.
     """
+    _store_gqa_cp_options(config, module, {
+        "ulysses_cp_size": ulysses_cp_size,
+        "ulysses_cp_strategy": ulysses_cp_strategy,
+        "kv_cp_size": kv_cp_size,
+        "kv_cp_strategy": kv_cp_strategy,
+        "ring_cp_size": ring_cp_size,
+        "ring_cp_strategy": ring_cp_strategy,
+        "ring_cp_load_balance": ring_cp_load_balance,
+        "cp_comm_overlap": cp_comm_overlap,
+        "prune_documents": prune_documents,
+    })
     return build_family(GatedGroupedQueryAttention, config=config, module=module, module_fqn=module_fqn,
-                        context=context, mesh=mesh, overlap=overlap, ulysses_degree=ulysses_degree)
+                        context=context, mesh=mesh)
 
 
 register_module_family(ModuleFamily(
@@ -72,7 +94,7 @@ register_module_family(ModuleFamily(
     ),
     "cp": (
         "hyper_parallel.components.modules.attention.gated_grouped_query_attention."
-        "cp_gated_grouped_query_attention.CPGatedGroupedQueryAttentionModule"
+        "cp_gated_grouped_query_attention.build_cp_gated_grouped_query_attention"
     )},
     default_variant="local", parallel_axis="cp",
     variant_rules=(VariantRule({"parallel": True}, "cp"),),

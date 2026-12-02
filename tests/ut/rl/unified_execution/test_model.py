@@ -283,6 +283,8 @@ class TestPikModel(unittest.TestCase):
                 self.assertIs(layer.self_attn.o_proj.forward.__func__, PikLinear.forward)
                 bind_parallel_modules(model, plan, mesh)
                 self.assertEqual(layer.self_attn.cp_context.size, 2)
+                self.assertEqual(layer.self_attn.kv_cp_size, 2)
+                self.assertEqual(layer.self_attn.ulysses_cp_size, 1)
 
     def test_shipped_recipes_roundtrip_worker_contract(self) -> None:
         for name in ("qwen3_4b_rl.yaml", "qwen3_moe_4l_rl.yaml", "qwen3_moe_4l_cp_rl.yaml"):
