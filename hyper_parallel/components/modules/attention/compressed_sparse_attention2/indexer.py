@@ -18,7 +18,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from types import SimpleNamespace
 from typing import Any, TYPE_CHECKING
 
 import torch
@@ -27,7 +26,7 @@ from torch import nn
 from hyper_parallel.components.functional.lightning_indexer import (
     lightning_indexer, sort_key_indices, validate_indexer_tensors,
 )
-from hyper_parallel.components.modules.common.rms_norm import NativeRMSNormModule, RMSNorm
+from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
 from hyper_parallel.components.quantization.quantizers.csa2 import CSA2CacheQuantizer
 from hyper_parallel.components.quantization.tensor.csa2_cache_tensor import CSA2CacheTensor
 from hyper_parallel.core.activation_memory.api import checkpoint_exclude_wrapper
@@ -504,12 +503,8 @@ class _IndexerParameters(nn.Module):
         self.weights_proj = nn.Linear(config.hidden_size, self.num_heads, bias=False)
         if self.owns_key:
             self.wk = nn.Linear(config.head_dim, self.head_dim, bias=False)
-            # Keep this source subtree eligible for enclosing CSA2 replacement.
-            norm = NativeRMSNormModule(
-                config=SimpleNamespace(hidden_size=self.head_dim, eps=config.rms_norm_eps),
-                cast_order="before_weight",
-            )
-            self.k_norm = RMSNorm(module=norm)
+            # The enclosing source attention owns family selection for this normalization.
+            self.k_norm = RMSNormModule(hidden_size=self.head_dim, eps=config.rms_norm_eps)
 
 
 class CSA2Indexer(nn.Module):

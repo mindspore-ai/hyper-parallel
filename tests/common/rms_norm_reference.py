@@ -1,0 +1,33 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""CPU stand-in for testing normalization module contracts without an NPU kernel."""
+
+import torch
+
+
+def rms_norm_reference(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """Stand in for FP32 normalization and affine scaling with Torch operations.
+
+    Args:
+        x: Activations normalized over the last dimension.
+        weight: Direct scale supplied by the module under test.
+        eps: Epsilon added to the mean square.
+
+    Returns:
+        Normalized activations with affine scaling in the input dtype.
+    """
+    values = x.float()
+    normalized = values * torch.rsqrt(values.square().mean(dim=-1, keepdim=True) + eps)
+    return (normalized * weight.float()).to(x.dtype)

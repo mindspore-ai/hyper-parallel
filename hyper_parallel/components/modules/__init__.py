@@ -88,8 +88,6 @@ _EXPORT_TO_MODULE = {
     "SharedExpertModule": "moe.shared_expert",
     "SharedExpert": "moe.shared_expert",
     "RMSNormModule": "common.rms_norm",
-    "NativeRMSNormModule": "common.rms_norm",
-    "NativeOffsetRMSNormModule": "common.rms_norm",
     "RMSNorm": "common.rms_norm",
     "OffsetRMSNormModule": "common.rms_norm",
     "OffsetRMSNorm": "common.rms_norm",

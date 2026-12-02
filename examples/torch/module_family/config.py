@@ -144,28 +144,6 @@ class EngramConfig:
 
 
 @dataclass(frozen=True)
-class RMSNormConfig:
-    """Complete direct-scale RMSNorm construction configuration."""
-
-    hidden_size: int
-    eps: float = 1e-5
-    rms_norm_cast_order: str = "after_weight"
-    fp32_weight: bool = False
-
-    def __post_init__(self) -> None:
-        if isinstance(self.hidden_size, bool) or not isinstance(self.hidden_size, int) or self.hidden_size <= 0:
-            raise ValueError("RMSNorm hidden_size must be a positive integer")
-        if isinstance(self.eps, bool) or not isinstance(self.eps, (int, float)):
-            raise TypeError("RMSNorm eps must be a real scalar")
-        if not isfinite(self.eps) or self.eps <= 0:
-            raise ValueError("RMSNorm eps must be finite and positive")
-        if self.rms_norm_cast_order not in ("before_weight", "after_weight"):
-            raise ValueError("rms_norm_cast_order must be before_weight or after_weight")
-        if not isinstance(self.fp32_weight, bool):
-            raise TypeError("fp32_weight must be bool")
-
-
-@dataclass(frozen=True)
 class SwiGLUMLPConfig:
     """Logical projection sizes and bias policy for a SwiGLU MLP."""
 
