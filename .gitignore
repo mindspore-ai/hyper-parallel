@@ -107,3 +107,6 @@ tests/torch/codegen/qwen3_vl_moe/
 docs/codegen-*-verification.md
 docs/codegen-full-regeneration-*.md
 issue_hsdp_prefetch/
+
+# Step-zero checkpoints produced by the DeepSeek V4.1 example.
+saved_ckpt/

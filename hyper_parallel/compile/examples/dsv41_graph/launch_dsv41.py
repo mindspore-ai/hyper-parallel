@@ -16,6 +16,7 @@
 
 import argparse
 from datetime import datetime, timezone
+from hashlib import sha256
 import ipaddress
 import json
 import math
@@ -37,6 +38,7 @@ RANKS_PER_NODE = 8
 ENGRAM_DIVISOR = 8
 PROFILE_STEP = 20
 RELEASED_LAYERS = 40
+CHECKPOINT_SMOKE_STEPS = 5
 
 
 def _parse_args(num_nodes: int) -> argparse.Namespace:
@@ -71,7 +73,19 @@ def _parse_args(num_nodes: int) -> argparse.Namespace:
     parser.add_argument("--num-layers", "--num_layers", type=int, choices=range(1, RELEASED_LAYERS + 1),
                         metavar=f"1..{RELEASED_LAYERS}", default=RELEASED_LAYERS,
                         help=f"number of decoder layers (default: {RELEASED_LAYERS})")
+    checkpoint_mode = parser.add_mutually_exclusive_group()
+    checkpoint_mode.add_argument("--save-ckpt", "--save_ckpt", action="store_true",
+                                 help="save step 0 model weights to ./saved_ckpt, then run five eager steps")
+    checkpoint_mode.add_argument("--load-ckpt", "--load_ckpt", action="store_true",
+                                 help="start from the step 0 model weights in ./saved_ckpt")
     args = parser.parse_args()
+    if args.save_ckpt:
+        if args.steps not in (None, CHECKPOINT_SMOKE_STEPS):
+            parser.error(f"--save_ckpt requires --steps={CHECKPOINT_SMOKE_STEPS} when --steps is supplied")
+        if args.profile:
+            parser.error("--save_ckpt runs five steps and cannot be combined with --profile")
+        args.steps = CHECKPOINT_SMOKE_STEPS
+        args.eager = True
     if num_nodes == 2:
         if args.master_addr.is_unspecified:
             parser.error("--master-addr must be a reachable IP address of node 0")
@@ -84,6 +98,8 @@ def _parse_args(num_nodes: int) -> argparse.Namespace:
     if args.lr is not None and (not math.isfinite(args.lr) or args.lr <= 0):
         parser.error("--lr must be finite and positive")
     caller_dir = Path(os.environ.get("DSV41_CALLER_DIR", "."))
+    if args.save_ckpt or args.load_ckpt:
+        args.checkpoint_root = (caller_dir / "saved_ckpt").resolve()
     if args.output_dir is not None:
         args.output_dir = (caller_dir / args.output_dir.expanduser()).resolve()
     if args.dataset is not None:
@@ -106,6 +122,35 @@ def _check_devices() -> None:
             f"Expected {RANKS_PER_NODE} visible NPUs per node but found {count} (torch_npu {torch_npu.__version__}). "
             "Set ASCEND_RT_VISIBLE_DEVICES to eight available devices."
         )
+
+
+def _configure_initial_checkpoint(args: argparse.Namespace, config: dict, model_dir: Path, engram: Path) -> None:
+    """Record the recipe identity or configure a strict weights-only restore."""
+    if not (args.save_ckpt or args.load_ckpt):
+        return
+    model = {key: value for key, value in config["model"].items() if key not in ("config_path", "engram_assets_path")}
+    identity = {
+        "model": model,
+        "model_init_dtype": config["model_init_dtype"],
+        "assets": {path.name: sha256(path.read_bytes()).hexdigest()
+                   for path in (model_dir / "config.json", engram)},
+    }
+    if args.save_ckpt:
+        metadata = {"seed": config["training"]["seed"], "identity": identity}
+        (model_dir.parent / "step_0_recipe.json").write_text(json.dumps(metadata), encoding="utf-8")
+        return
+
+    checkpoint = args.initial_checkpoint
+    metadata = json.loads((checkpoint / "recipe.json").read_text(encoding="utf-8"))
+    if metadata["identity"] != identity:
+        raise SystemExit(
+            f"Incompatible model configuration for {checkpoint}. Match the saved model depth, dtype, and assets."
+        )
+    config["training"]["seed"] = metadata["seed"]
+    config["checkpoint"].update(
+        restore_from=str(checkpoint), restore_optimizer=False,
+        restore_train_state=False, restore_dataloader_state=False,
+    )
 
 
 def _prepare_recipe(args: argparse.Namespace, run_dir: Path, num_nodes: int) -> Path:
@@ -171,6 +216,7 @@ def _prepare_recipe(args: argparse.Namespace, run_dir: Path, num_nodes: int) -> 
             optimizer["muon_config"]["muon_lr"] = args.lr
         config["lr_scheduler"]["lr_config"]["lr"] = args.lr
 
+    _configure_initial_checkpoint(args, config, model_dir, engram_assets)
     recipe = run_dir / "train.yaml"
     recipe.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
     return recipe
@@ -180,6 +226,10 @@ def main() -> None:
     """Launch the checkout's text trainer with a local or two-node rendezvous."""
     num_nodes = 2 if os.environ.get("DSV41_NUM_NODES") == "2" else 1
     args = _parse_args(num_nodes)
+    if args.load_ckpt:
+        args.initial_checkpoint = (args.checkpoint_root / "step_0").resolve()
+        if not (args.initial_checkpoint / "recipe.json").is_file():
+            raise SystemExit(f"No complete step 0 checkpoint under {args.checkpoint_root}. Run with --save_ckpt first.")
     _check_devices()
     output_dir = args.output_dir or Path("output/dsv41_graph").resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -196,14 +246,16 @@ def main() -> None:
             f"--master-addr={args.master_addr}", f"--master-port={args.master_port}",
         ]
         node_description = f"node {args.node_rank} of 2, rendezvous {args.master_addr} port {args.master_port}"
-    print(f"Preparing DeepSeek V4.1 training with {optimizer} on {node_description}.", flush=True)
+    execution_mode = "eager" if args.eager else "GraphCompiler"
+    print(f"Preparing DeepSeek V4.1 {execution_mode} training with {optimizer} on {node_description}.", flush=True)
     print(f"Run directory: {run_dir}", flush=True)
     recipe = _prepare_recipe(args, run_dir, num_nodes)
     log_options = ["--redirects", "3", "--tee", "0"] if num_nodes == 2 and args.node_rank == 1 else ["--tee", "3"]
+    checkpoint_options = ["--save-path", str(args.checkpoint_root)] if args.save_ckpt else []
     os.execv(sys.executable, [
         sys.executable, "-m", "torch.distributed.run", *rendezvous,
         f"--nproc-per-node={RANKS_PER_NODE}", "--log-dir", str(run_dir / "logs"), *log_options,
-        "--module", "examples.training_demo.train_text", str(recipe),
+        "--module", "hyper_parallel.compile.examples.dsv41_graph.train_dsv41", str(recipe), *checkpoint_options,
     ])
 
 

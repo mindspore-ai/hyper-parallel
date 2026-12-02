@@ -68,6 +68,40 @@ worker logs under `logs/` and, with profiling enabled, the trace under
 `profile/rank_0/`. Both options work with the two-node script. Each node
 writes its own logs, and node 0 writes the global rank 0 trace.
 
+## Shared step 0 weights for precision comparisons
+
+Run these commands from the same working directory. The first command saves
+the model before the first forward pass, then runs five optimizer steps in
+eager mode.
+Both subsequent runs load the same model weights and seed and start a new
+training session.
+
+```bash
+bash hyper_parallel/compile/examples/dsv41_graph/run_dsv41.sh --num_layers 4 --save_ckpt
+bash hyper_parallel/compile/examples/dsv41_graph/run_dsv41.sh --num_layers 4 --load_ckpt --eager
+bash hyper_parallel/compile/examples/dsv41_graph/run_dsv41.sh --num_layers 4 --load_ckpt
+```
+
+`./saved_ckpt/step_0` selects the latest successfully saved initial model.
+Re-saving publishes a new snapshot and keeps earlier snapshots in
+`./saved_ckpt/`. The directory is relative to the directory used to invoke
+the script. `--output-dir` continues to control the training logs and profiles.
+Use the same model depth when loading, and match the dataset and training
+options across runs when comparing numerics. The optimizer, scheduler and
+data iterator start fresh with `--load_ckpt`.
+
+`--save_ckpt` and `--load_ckpt` are mutually exclusive. The save run accepts
+`--steps 5` and requires profiling to be off. The load run supports the
+regular step, profile, optimizer and execution-mode options. Omitting both
+flags starts from random initialization.
+
+Both flags also work with the two-node launcher. Pass the same checkpoint
+flag on both nodes and invoke both launchers from a shared working directory
+so every rank can access `./saved_ckpt`.
+
+The terminal reports the mean step time and mean tokens per second over the
+last 20 completed optimizer steps. Shorter runs emit a warning.
+
 ## Two nodes with eight Ascend NPUs each
 
 Check out the same revision and activate your training environment on both
