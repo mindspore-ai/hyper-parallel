@@ -62,11 +62,11 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
             context: Builder-provided model configuration and initialization facts.
             moonep_replica_capacity: Remote expert slots per rank; None means E/EP.
             overlap_shared_expert: Enable context-owned shared FC1/FC2 scheduling.
-            execution_backend: Differentiable or managed collective strategy.
+            execution_backend: Differentiable collective, managed collective or upstream MegaMoE.
             execution_options: Managed prefetch and gradient accumulation settings.
         """
         super().__init__(config=config, module=module, module_fqn=module_fqn, context=context)
-        if execution_backend not in ("collective_autograd", "collective_managed"):
+        if execution_backend not in ("collective_autograd", "collective_managed", "megamoe_managed"):
             raise ValueError(f"Unknown MoonEP execution_backend: {execution_backend}")
         self.execution_backend = execution_backend
         self.fsdp_lifecycle_hooks_enabled = execution_backend != "collective_autograd"
@@ -176,7 +176,10 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
             bindings[0].prefetch_depth > 0
             and not any(getattr(module, "hsdp_scheduler", None) is not None for module in modules)
         )
-        service = MoonEPExecutionService(bindings, standalone_prefetch=standalone_prefetch)
+        service = MoonEPExecutionService(
+            bindings, standalone_prefetch=standalone_prefetch,
+            use_megamoe=self.execution_backend == "megamoe_managed",
+        )
         for module, binding in zip(modules, bindings):
             module.execution_binding = binding
         for index, module in enumerate(modules):

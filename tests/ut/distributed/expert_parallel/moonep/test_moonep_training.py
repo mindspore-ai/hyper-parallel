@@ -358,7 +358,7 @@ class TestRoutingAdmission(unittest.TestCase):
     def test_execution_preparation_failure_uses_startup_admission(self):
         """Report a failed local stage to peers before sending payloads."""
         executor = SimpleNamespace(top_k=2, experts=4, replica_capacity=2, ranks=2, group=object())
-        service = SimpleNamespace(executors=(executor,), resources=object(), statistics={},
+        service = SimpleNamespace(executors=(executor,), use_megamoe=False, resources=object(), statistics={},
                                   policy=SimpleNamespace(poisoned=False))
         records = []
 

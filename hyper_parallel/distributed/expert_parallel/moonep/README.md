@@ -2,14 +2,15 @@
 
 `MoonEPGroupedExperts` owns the Parameters and calls `MoonEPContext.execute_experts`
 with original tokens and router outputs. `execution_backend` selects the unchanged
-`collective_autograd` default or `collective_managed`. VeOmni exposes `nonfused`
-for managed collective training with per-choice token transport.
+`collective_autograd` default, `collective_managed`, or `megamoe_managed`.
+VeOmni exposes `nonfused` and `megamoe`. Both route per top-k choice. The
+`megamoe` variant uses the upstream BF16 push executor with an HP-owned replica plan.
 
 ## Read the execution path
 
 The managed path enters through `MoonEPExecutionService.execute_experts`. It
 retains one plan per invocation. The EP configuration handshake admits the
-collective execution.
+collective execution or loads the upstream MegaMoE executor.
 
 | Location | Responsibility |
 | --- | --- |
@@ -17,6 +18,7 @@ collective execution.
 | `fsdp.py` | Gradient delivery to the module's FSDP hooks |
 | `moonep_collective.py` | Dense managed NF and its collective forward and backward |
 | `expert_parameters.py` | Shared collective prepare-W, lease, gradient-return and home accumulation |
+| `megamoe_execution.py` | Upstream MegaMoE physical slot mapping and HP W/G binding |
 
 NF dispatches token selections, waits for W at the first expert compute, saves
 activations, releases the original-forward lease and returns choice outputs.
@@ -27,7 +29,8 @@ the last lease for real backward.
 original invocation's routing until its true backward completes. `weight_leases[key]`
 is a shorter-lived physical weight borrow. Returning a lease does not retire a plan.
 Service resolves these registries before passing concrete binding/plan/lease data to
-the shared parameter resources. NF builds its execution plan in `routing/plan.py`.
+the shared parameter resources. `RoutingPlacement` provides counts and destination
+quotas to each lowering. NF builds its execution plan in `routing/plan.py`.
 
 ## Preparation and update boundaries
 
@@ -38,7 +41,7 @@ keys and optimizer ownership remain with the original modules. Expert TP is
 unsupported and EP=1 keeps the family's local fallback.
 
 Managed execution requires output weighting, static top-k, supported SwiGLU and
-`overlap_shared_expert=False`. Managed training uses ordinary `loss.backward()` and call
+`overlap_shared_expert=False`. Both paths use ordinary `loss.backward()` and call
 `service.finish_step()` after
 gradient delivery and before `optimizer.step()`. `close_module_runtimes(model)` closes
 each service through its fixed owner. Every rank must execute the same model
@@ -102,12 +105,25 @@ token rows; `capacity` bounds the number of distinct remote experts received per
 The returned `allocation[expert, compute_rank]` counts rows that rank will execute.
 Status `[7]` contains validity and migration/copy diagnostics plus fallback selection.
 
-NF's device/table-graph path and CPU fallback use `tensor`. The planner returns
-INT64 allocation `[expert, rank]` and status `[7]`.
+NF's standard device/table-graph path and its CPU fallback use `tensor`. The
+eager MegaMoE Plan uses `host` because the upstream executor consumes CPU physical
+counts. Both implementations preserve the same managed allocation policy and
+return INT64 allocation `[expert, rank]` plus status `[7]`.
 Tensor execution defers data-dependent validity to the existing control boundary.
 The default collective-autograd planner keeps its original separate policy.
 
+NF uses collective token transport. Only `megamoe_managed` loads the
+upstream HyperMulticore MegaMoE executor.
+
 `execution_options` configures managed prefetch and gradient accumulation.
+
+For `megamoe_managed`, HP uses the same placement for collective W/G and for the
+virtual expert IDs supplied to MegaMoE. Its FSDP post-unshard can submit the W
+lease before native execution. The native backward consumes that lease and
+delivers physical dW to HP when its fused kernel has been submitted. HP queues
+guest G on the EP stream, publishes the home contribution and passes the packet
+to the original pre-reduce hook. G overlap is limited by the completion of the
+fused kernel, and requires independent work after that boundary.
 
 ## Control communication
 
@@ -116,8 +132,8 @@ startup, backward-entry or W-slot validation collectives. Local shape, ownership
 provider and execution-order checks remain; rank-local failure requires terminating
 the distributed job rather than converging diagnostic results before each phase.
 
-Routing counts and token/W/G payloads use the EP device group. Local D2H metadata
-supplies collective split sizes.
+Routing counts and token/W/G payloads still use the EP device group. Host placement
+also consumes local D2H metadata; that copy is not inter-rank CPU communication.
 SHMEM bootstrap IDs and final lifecycle results remain necessary, and use device
 tensor control frames on HCCL. Symmetric window initialization/free barriers retain
 their HCCL device transport and host completion requirement.

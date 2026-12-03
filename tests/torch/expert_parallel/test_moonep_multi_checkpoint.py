@@ -17,12 +17,15 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from tests.common.mark_utils import arg_mark
 from tests.common.port_utils import allocate_port
 
 
+@pytest.mark.parametrize('variant', ('nf', 'megamoe'))
 @arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='allcards', essential_mark='essential')
-def test_multi_expert_checkpoint(tmp_path):
+def test_multi_expert_checkpoint(variant, tmp_path):
     """Feature: MoonEP execution and replay.
     Description: Compare exact gradients and two real SGD updates with split/whole replay.
     Expectation: The asserted numerical, ordering, ownership and admission contracts hold.
@@ -38,7 +41,7 @@ def test_multi_expert_checkpoint(tmp_path):
             f'--master_port={allocate_port()}',
             str(worker),
             '--variant',
-            'nf',
+            variant,
             '--output',
             str(tmp_path),
         ],
