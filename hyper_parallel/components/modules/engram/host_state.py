@@ -122,7 +122,7 @@ class HostEngramState:
         Args:
             context: Build or load lifecycle context.
         """
-        if int(os.environ.get("LOCAL_RANK", "0")) == 0:
+        if os.environ.get("LOCAL_RANK", "0") == "0":
             local_workers = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
             shard_bytes = sum(weight.numel() * weight.element_size() for weight in self.parameters.values())
             estimated_bytes = shard_bytes * local_workers

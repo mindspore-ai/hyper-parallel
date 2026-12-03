@@ -70,11 +70,29 @@ class TestResolveModelArtifactLayout:
         layout_v3 = resolve_model_artifact_layout("deepseek_v3")
         assert layout_v2.artifact_dir != layout_v3.artifact_dir
 
-    def test_unknown_model_type_gets_its_own_dir(self):
-        layout = resolve_model_artifact_layout("no_such_model_type")
+    @pytest.mark.parametrize("model_type", ["no_such_model_type", "custom-v2.1"])
+    def test_unknown_model_type_gets_its_own_dir(self, model_type):
+        layout = resolve_model_artifact_layout(model_type)
         assert layout.artifact_dir == os.path.join(
-            str(MODELS_ROOT), "no_such_model_type", "generated"
+            str(MODELS_ROOT), model_type, "generated"
         )
+
+    @pytest.mark.parametrize("model_type", ["", ".", "..", "/family", "org/family", r"org\family", "C:family"])
+    def test_model_type_must_be_a_single_name(self, model_type):
+        with pytest.raises(ValueError, match="model_type must be a single directory name"):
+            resolve_model_artifact_layout(model_type)
+
+    @pytest.mark.parametrize("component", ["family", "family/generated"])
+    def test_resolved_layout_stays_in_its_model_directory(self, tmp_path, monkeypatch, component):
+        monkeypatch.setattr(artifact, "__file__", str(tmp_path / "codegen" / "artifact.py"))
+        link = tmp_path / "models" / component
+        link.parent.mkdir(parents=True)
+        alternate = tmp_path / "alternate"
+        alternate.mkdir()
+        link.symlink_to(alternate, target_is_directory=True)
+
+        with pytest.raises(ValueError, match="inside its model directory"):
+            resolve_model_artifact_layout("family")
 
 
 class TestEnsureArtifactDirGuard:
