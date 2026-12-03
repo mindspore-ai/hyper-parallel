@@ -274,7 +274,7 @@ def stage_check(local_bad: bool, mesh_context: Any) -> bool:
     """
     mesh = mesh_context.device_mesh if mesh_context is not None else None
     flag = torch.tensor(int(local_bad), device=_communication_device(mesh))
-    stage_reduce_scalar(flag, mesh_context, dist.ReduceOp.MAX)
+    flag = stage_reduce_scalar(flag, mesh_context, dist.ReduceOp.MAX)
     return bool(flag.item())
 
 

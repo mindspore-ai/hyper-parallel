@@ -334,13 +334,13 @@ def _run_engram(
         v41_engram_table_pad_multiple=1,
     )
     hp = DeepseekV41Engram(hp_config, 0, assets)
-    _cast_parameters(native, torch.device("cpu"), dtype, ("q_weight", "k_weight"))
+    native = _cast_parameters(native, torch.device("cpu"), dtype, ("q_weight", "k_weight"))
     _fill_parameters(native, 101)
     _copy_parameter(hp.embed.weight, native.embed.weight)
     _copy_parameter(hp.wkv.weight, native.wkv.weight)
     _copy_parameter(hp.q_weight, native.q_weight)
     _copy_parameter(hp.k_weight, native.k_weight)
-    _cast_parameters(hp, target_device, dtype, ("q_weight", "k_weight"))
+    hp = _cast_parameters(hp, target_device, dtype, ("q_weight", "k_weight"))
 
     input_ids = torch.tensor([[1, 2, 3, 4, 5, 6], [7, 8, 9, 10, 11, 12]])
     token_mask = torch.tensor(
@@ -455,10 +455,10 @@ def _run_moe(
     )
     native = native_model.MoE(0, args)
     hp = HyperParallelMoE(_moe_config())
-    _cast_parameters(native, torch.device("cpu"), dtype, ("bias", "bias_vl"))
+    native = _cast_parameters(native, torch.device("cpu"), dtype, ("bias", "bias_vl"))
     _fill_parameters(native, 201)
     _copy_moe_weights(native, hp)
-    _cast_parameters(hp, target_device, dtype, ("bias", "bias_vl"))
+    hp = _cast_parameters(hp, target_device, dtype, ("bias", "bias_vl"))
 
     generator = torch.Generator(device="cpu").manual_seed(202)
     source = torch.randn(2, 5, 16, generator=generator, dtype=torch.float32) * 0.3
@@ -666,7 +666,7 @@ def _build_attention_layers(
             # The released high-precision path declares ratio>1 pooling
             # projections in FP32 and casts the compressor input accordingly.
             native_fp32 += ("compressor.wkv.weight", "compressor.wgate.weight")
-        _cast_parameters(native, torch.device("cpu"), dtype, native_fp32)
+        native = _cast_parameters(native, torch.device("cpu"), dtype, native_fp32)
         _fill_parameters(native, 301 + layer_index)
         _copy_attention_weights(native, hp)
         _cast_parameters(hp, target_device, dtype, ("sinks",))

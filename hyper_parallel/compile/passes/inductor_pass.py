@@ -582,7 +582,7 @@ class InductorPass(GraphPass):
         """Compile one graph using its own placeholder metadata as inputs."""
         mode = pass_config.inductor_mode
         output_spec, graph_module = _flatten_nested_outputs(graph_module)
-        _propagate_fake_vals(graph_module, model)
+        graph_module = _propagate_fake_vals(graph_module, model)
         example_inputs = _placeholder_fake_args(graph_module)
         if any(isinstance(value, torch.Tensor) and value.device.type == "npu" for value in example_inputs):
             # standalone_compile bypasses Dynamo's lazy NPU backend setup.
