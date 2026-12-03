@@ -153,10 +153,10 @@ class TestMHCFamily(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "legacy compute injection"):
                     validate_owned_layouts(model, plan, owned, context)
 
-    def test_fused_shifted_member_supports_cp_and_retains_tp_limit(self) -> None:
+    def test_fused_shifted_member_supports_tp_cp(self) -> None:
         """Feature: Shifted mHC topology and selector validation.
-        Description: Build a CP=4 megakernel member and probe the removed selector and TP=2 settings.
-        Expectation: Megakernel selects the native member; the removed selector and unsupported TP fail.
+        Description: Build native shifted members with TP/CP and validate selector combinations.
+        Expectation: TP/CP retain the native member; invalid selector combinations still fail.
         """
         config = SimpleNamespace(num_stream=4, hidden_size=16, sinkhorn_iters=20,
                                  hc_eps=1e-6, norm_eps=1e-6, use_gamma=False)
@@ -168,5 +168,14 @@ class TestMHCFamily(unittest.TestCase):
                          f"megakernel=True must select shifted_npu, got {resolved.variant}")
         self.assertRaisesRegex(TypeError, "use_fused_ops", PipelinedMhc,
                                config=config, shifted=True, use_fused_ops=True)
-        with self.assertRaisesRegex(NotImplementedError, "TP=1"):
-            PipelinedMhc(config=config, context={"tp_size": 2}, shifted=True, megakernel=True)
+        for tp_size, cp_size in ((2, 1), (4, 1), (2, 2), (4, 2)):
+            with self.subTest(tp=tp_size, cp=cp_size):
+                member = PipelinedMhc(config=config, context={"tp_size": tp_size, "cp_size": cp_size},
+                                      shifted=True, megakernel=True)
+                resolved = get_family_build_info(member).resolved
+                self.assertEqual(resolved.variant, "shifted_npu")
+                self.assertEqual(resolved.axis_sizes["tp"], tp_size)
+                self.assertEqual(resolved.axis_sizes["cp"], cp_size)
+                self.assertEqual(type(member).__name__, "NativeShiftedPipelinedMhcModule")
+        with self.assertRaisesRegex(ValueError, "unsupported selector combination"):
+            PipelinedMhc(config=config, shifted=False, megakernel=True)
