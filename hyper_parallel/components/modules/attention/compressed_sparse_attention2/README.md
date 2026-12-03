@@ -27,7 +27,7 @@ To retain loaded weights, pass `module=source_attention` instead of `config`. Pa
 | >1 | false | CP reference CSA2 |
 | >1 | true | CP fused CSA2 |
 
-The boolean selects the existing Lightning Indexer V2, Sparse Flash MLA and sparse Indexer KL adapters together. Unsupported fused inputs raise errors; they do not fall back to reference operations. Fusion and Indexer load balancing currently require TP=1. Reference TP and TP sequence parallel use the family's declared projection layouts and framework-owned TP/SP input/output boundaries.
+The boolean selects the existing Lightning Indexer V2, Sparse Flash MLA and sparse Indexer KL adapters together. Unsupported fused inputs raise errors; they do not fall back to reference operations. Indexer load balancing currently requires TP=1. This experimental branch adds fused TP by replicating complete Indexer heads and summing partial teacher mass across main-head shards. TP/SP input/output boundaries remain framework-owned. Full Trainer/FSDP acceptance is still pending; see the experimental TP contract below.
 
 ## Model configuration
 
@@ -50,6 +50,83 @@ plan_overrides:
 `main_kv_comm` accepts `all_gather` (default) and document-prefix `all_to_all_v`. SWA raw KV uses the existing document-aware halo A2AV path. Index K uses the existing gather path. `indexer_load_balance` accepts `none`, `zigzag`, `greedy` and `hybrid`. Greedy/hybrid accept `indexer_balance_block_size`; hybrid also requires `indexer_zigzag_min_length`. These options preserve the current task planning, low-rank `qr` transport and owner-side KL semantics.
 
 For a family target, remove the old `*.self_attn.forward` replacement and `tp_divide_attrs: [num_groups]` rules. The family layout and CP stage binding own these responsibilities; the former model-owned attention wrapper is no longer an importable entry.
+
+## Hierarchical candidate selection
+
+A candidate-producing Full layer computes token TopK and block candidates. Reindex
+layers select token TopK within those shared blocks; Reuse layers retain their source
+layer's selection. The model's candidate-source ID, block count and block size continue
+to determine these roles. Enabling a kernel does not enable or disable the candidate policy.
+
+With `use_fused_ops: true`, the producer calls the official `lightning_indexer`
+candidate overload; consumers call `sparse_lightning_indexer`. Both return ordinary
+causal token IDs to Sparse Flash MLA and Indexer KL. The adapter retains the global
+compressed-bank coordinates, ascending token IDs and `-1` invalid slots. Multiple
+documents use cumulative-length TND calls; a single document uses BSND.
+
+The candidate backend requires complete Indexer heads and `indexer_load_balance: none`.
+The local fused-TP extension replicates those heads; its acceptance limits below also apply to candidates. Candidate count
+must be a multiple of 64 in [64, 2048], and block size a power of two in [2, 64].
+Document starts in the compressed bank must be aligned to the candidate block size:
+the reference uses global block IDs, whereas the kernel uses document-local blocks.
+Misaligned document starts fail explicitly rather than change block membership.
+When candidates prune the bank, require
+`(candidate_topk_blocks - 1) * candidate_block_size + 1 >= index_topk` as well.
+A partially visible last block can otherwise leave fewer valid tokens than the
+causal SMLA/KL kernels infer, even after TopK sorting. This is checked before the
+fused consumer; the released 2048-block, 8-token, TopK-512 setup satisfies it.
+The selected `index_topk` and remaining shapes must also meet the existing fused
+attention/KL contracts. See the [operator installation guide](../../../functional/README.md)
+for the required source revision; older extensions do not provide candidate selection.
+
+With `use_fused_ops: false`, the reference implementation remains available, including
+its existing TP score reduction. Candidate-key gathering flattens the batch/key axes
+and uses one `index_select` per query chunk. Non-contiguous banks are reshaped once;
+FP32 gathered keys and per-head scores are released before the next chunk. Token ID
+sorting preserves exact integer values, including IDs beyond the FP32 exact range.
+Native and reference scoring can round near-tied scores differently, so identical
+TopK IDs are not guaranteed at the selection boundary.
+
+## Optional fused Compressor
+
+```yaml
+ops:
+  csa2_compressor: cann
+```
+
+This experimental selection calls the official `compressor_v2` forward and backward
+for non-overlapping complete groups. This is the training wrapper in
+`attention/compressor`, using `Compressor`/`CompressorGrad`, not the similarly named
+inference-only `CompressorV2` kernel. It supports FP16/BF16 inputs and weights and
+keeps normalization and RoPE outside the operator. Ratio 1 retains its projection-only
+path. The default (`native`, including `auto`) retains the existing module behavior;
+this operator is not enabled by `use_fused_ops`.
+
+Natural document plans remove incomplete trailing groups and concatenate complete
+groups without mixing documents. Under CP, the fused operation needs hidden rows,
+so the existing boundary exchange runs before projection. The reference path instead
+exchanges projected values/gates. This can increase boundary bytes when hidden width
+exceeds twice the compressed width; it does not gather the full hidden sequence.
+Shared weights and checkpoint names are preserved, and boundary input gradients
+return to their original owners through the same differentiable exchange.
+
+Use an enclosing Compressor/attention FSDP unit, so both projection weights are
+resident for the fused call. Do not wrap its individual projection children in
+separate FSDP units: the operator consumes their weights directly. The stateless
+operator cache/table are shape-cached, contain no model activations, and are not
+cross-step KV state. An empty owner keeps connected zero gradients without launching
+an empty native kernel. Missing extensions and unsupported calls raise explicitly.
+
+Fusion is workload-dependent. On the tested 910B, the candidate consumer still scans
+visible K tiles, and Compressor uses native workspaces and layout conversions. These
+entries therefore do not imply a speedup for every prefix length or compression shape.
+
+The full-width BF16 training shape `[B,S,H,D]=[1,4096,5120,512]`, ratio 2,
+currently fails the shared pointwise `dWkv` precision gate on the tested 910B
+revision, despite passing the relative-L2 limit. That hardware case is included
+in the precision suite. Keep the reference default for production until this
+backward discrepancy is resolved; small-shape or recomputation checks do not
+replace full-width backend precision acceptance.
 
 ## Parameter construction and normalization
 
@@ -107,8 +184,8 @@ All parameter names below are relative to `model.layers.<layer>.self_attn`.
 | `compressor.wkv.weight` | `[d, D]` | `Replicate` | `[d, D]` |
 | `compressor.wgate.weight` | `[d, D]` | `Replicate` | `[d, D]` |
 | `compressor.norm.weight` | `[d]` | `Replicate` | `[d]` |
-| `indexer.q_b_proj.weight` | `[I*di, Rq]` | `Shard(0)`, complete Indexer heads | `[(I/P)*di, Rq]` |
-| `indexer.weights_proj.weight` | `[I, D]` | `Shard(0)`, same Indexer heads | `[I/P, D]` |
+| `indexer.q_b_proj.weight` | `[I*di, Rq]` | Reference: `Shard(0)`; fused: `Replicate` | Reference: `[(I/P)*di, Rq]`; fused: full shape |
+| `indexer.weights_proj.weight` | `[I, D]` | Reference: `Shard(0)`; fused: `Replicate` | Reference: `[I/P, D]`; fused: full shape |
 | `indexer.wk.weight` | `[di, d]` | `Replicate` | `[di, d]` |
 | `indexer.k_norm.weight` | `[di]` | `Replicate` | `[di]` |
 
@@ -118,7 +195,7 @@ the source layer's main KV and Index K; Reuse layers own neither. `wgate` exists
 only for compression ratios greater than one. Current V4.1 projections are
 bias-free. No checkpoint parameter names or global tensor shapes are changed.
 
-`H`, `G`, and, where present, `I` must be divisible by `P`. In particular,
+`H` and `G` must be divisible by `P`; reference Indexer heads `I` must also be divisible by `P`. Fused Indexer heads are replicated. In particular,
 `o_a_proj` keeps each group's full input width `H*d/G`: TP selects whole groups,
 then `o_b_proj` produces a partial hidden output from those local groups. It does
 not split the head dimension or independently split the two output projections.
@@ -150,9 +227,9 @@ an output-only reduction would not provide the same selection or teacher.
 Raw KV, compressed main KV and Index K each have one head shared by the query
 heads within a TP rank,
 while Q and sinks have local heads. `main_kv_comm` selects how CP distributes the
-main activation bank and does not change any parameter placement. Fusion and
-Indexer task balancing still require TP=1; this table does not extend their
-supported topology.
+main activation bank and does not change any parameter placement. Indexer task
+balancing still requires TP=1. The experimental fused-TP extension uses complete
+student heads and the separate teacher reduction described below.
 
 ## Responsibilities and execution
 
@@ -197,4 +274,28 @@ Execution uses class-defined stages rather than assigning a CP wrapper to `forwa
 Old checked-in codegen output is removed with the obsolete wrapper; generate a fresh
 bundle from the current training YAML instead of importing the old artifact.
 
-The native operator adapters, teacher formula, Q chunk size and candidate-pool restrictions retain their existing behavior. CP row addresses are derived from the CP rank and local sequence length; RoPE position IDs may reset within a document and are not used as communication addresses. Packed local/global bounds are still validated. This refactor does not add fused TP, paged Index K or new communication scheduling policies.
+The native operator adapters, teacher formula, Q chunk size and candidate-pool restrictions retain their existing behavior. CP row addresses are derived from the CP rank and local sequence length; RoPE position IDs may reset within a document and are not used as communication addresses. Packed local/global bounds are still validated. The original refactor did not add fused TP, paged Index K or new communication scheduling policies. The local experimental TP extension is described below.
+
+## Experimental fused TP contract
+
+The existing native Indexer performs the complete head reduction and TopK in
+one call. Selecting TopK independently from head shards would change the
+algorithm. Fused TP therefore keeps all Indexer heads, projection parameters,
+Index K and selections replicated across TP ranks. Main Q/output projections
+and sinks retain their declared head/group sharding.
+
+Each rank computes unnormalized teacher mass from its own main heads. An FP32
+TP SUM is applied before normalizing across selected keys. The student uses
+complete Indexer heads and must not apply a second score SUM. Replicated native
+KL gradients are divided by TP for a single logical, loss-parallel objective.
+When loss parallelism is disabled, source-layout FSDP already averages the TP
+loss replicas, so this additional division is not applied. These two reduction
+contracts require separate full Trainer/FSDP validation before production use.
+
+This extension currently uses the forward-computed selected-key teacher. It
+does not adapt the separate backward-teacher implementation or enable Indexer
+load balancing together with TP. Native shape/device validation stays active;
+there is no silent reference fallback. Additional cost includes replicated
+Indexer computation and an FP32 `[B, local_Q, TopK]` teacher collective per
+active KL consumer. Main KV gradient contributions must still be summed across
+main-head shards.

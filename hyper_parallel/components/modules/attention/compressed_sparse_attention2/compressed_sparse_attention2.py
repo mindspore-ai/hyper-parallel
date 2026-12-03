@@ -357,6 +357,14 @@ class CompressedSparseAttention2Module(nn.Module):
         """Keep local head sums; parallel members provide the complete-head reduction."""
         return None
 
+    def indexer_head_reducer(self) -> Callable | None:
+        """Reduce partial student scores only when Indexer heads are partitioned."""
+        return self.head_reducer()
+
+    def indexer_gradient_scale(self) -> float:
+        """Return the local contribution to the Indexer parameter-gradient SUM."""
+        return 1.0
+
     def query_partition(self, sequence_length: int, position_ids: torch.Tensor) -> tuple[int, int]:
         """Return the complete local sequence coordinates."""
         del position_ids
@@ -590,7 +598,7 @@ class CompressedSparseAttention2Module(nn.Module):
             prepare_attention=prepare_attention,
             index_key=index_key,
             candidate_blocks=candidate_blocks,
-            reduce_sum=self.head_reducer(),
+            reduce_sum=self.indexer_head_reducer(),
             query_offset=document.query_offset,
             minimum_key_indices=document.minimum_key_indices,
             query_segments=document.query_segments,
@@ -677,11 +685,18 @@ class CompressedSparseAttention2Module(nn.Module):
                 attention_scale=self.scaling,
                 loss_coeff=self.indexer.loss_coeff,
                 query_chunk_size=self.indexer.query_chunk_size,
-                reduce_sum=self.head_reducer(),
+                reduce_sum=self.indexer_head_reducer(),
                 compress_ratio=self.compress_ratio,
                 query_segments=query_segments,
                 use_fused=self.use_fused_ops,
+                teacher_reduce_sum=self.head_reducer(),
             )
+            gradient_scale = self.indexer_gradient_scale()
+            if gradient_scale != 1.0:
+                # Each replica computes the complete objective; source-layout
+                # gradient SUM must not count that objective once per TP rank.
+                value = indexer_loss.detach()
+                indexer_loss = value + (indexer_loss - value) * gradient_scale
             query = aux_loss_auto_scale(query, indexer_loss)
         return query
 
@@ -695,8 +710,7 @@ class CompressedSparseAttention2Module(nn.Module):
         if self.use_fused_ops:
             expected_topk = min(512, global_key_length if global_key_length is not None
                                 else global_sequence_length // max(1, self.compress_ratio))
-            if not (self.candidate_source_layer_idx is None
-                    and (topk_indices is None or topk_indices.shape[-1] == expected_topk)
+            if not ((topk_indices is None or topk_indices.shape[-1] == expected_topk)
                     and supports_fused_attention_inputs(
                         query, self.compress_ratio, self.sliding_window,
                         0 if topk_indices is None else topk_indices.shape[-1])):

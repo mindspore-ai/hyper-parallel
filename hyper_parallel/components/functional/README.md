@@ -77,6 +77,8 @@ The V4.1 adapters use the optional `cann_ops_transformer` PyTorch extension:
 | Component | Required entry points |
 | --- | --- |
 | Indexer | `lightning_indexer` (LI V2), `lightning_indexer_metadata` when required by the device |
+| Hierarchical candidates | `lightning_indexer` candidate overload (producer), `sparse_lightning_indexer` (consumer) |
+| Optional CSA2 Compressor | `compressor_v2` with its registered native backward, selected by `ops.csa2_compressor: cann` |
 | Attention | `sparse_flash_mla`, `sparse_flash_mla_grad`, `sparse_flash_mla_metadata`; `sparse_flash_mla_grad_metadata` on Ascend 950/A5 |
 | Indexer KL | `sparse_lightning_indexer_kl_loss_grad`, `sparse_lightning_indexer_kl_loss_grad_metadata` |
 
@@ -125,7 +127,33 @@ plan_overrides:
 `true` requires the fused entry points used by the model's execution path and
 raises on missing entries or unsupported inputs, without automatic fallback.
 The fused path supports ordinary causal CSA with compression ratio 1 or 2;
-candidate-pool selection is not supported.
+candidate-pool selection additionally requires the entries and constraints below.
+
+### Candidate and Compressor extension revision
+
+Candidate selection and `compressor_v2` were checked against the official
+[ops-transformer master source](https://gitcode.com/cann/ops-transformer/tree/4dfed386ef1554416ee1c7535800c24786750344),
+commit `4dfed386ef1554416ee1c7535800c24786750344`, with CANN 9.2.0 and
+PyTorch/torch-npu 2.10.0 on Ascend 910B. The earlier source revision in the table
+above is sufficient for the original three entries, but not for these additions.
+Candidate entries live under `experimental/attention`. The autograd-capable Python
+`compressor_v2` entry lives in `attention/compressor/torch_extension/compressor.py`
+and invokes `Compressor`/`CompressorGrad`; it is distinct from the inference-only
+`experimental/attention/compressor_v2` operator. Install the matching native
+operators and Python bindings together. Native-only or wheel-only upgrades do not
+establish compatibility.
+
+The producer uses the public Python `lightning_indexer` entry with
+`candidate_topk_blocks` and `candidate_block_size`, which selects the four-output
+candidate overload. Calling the old two-output dispatcher directly does not enable
+that overload. The consumer requires `sparse_lightning_indexer`, and Compressor
+requires `compressor_v2` plus its gradient kernel. The production package name remains
+`cann_ops_transformer`; custom-vendor package names need their corresponding packaging
+setup and are not alternative import paths in HyperParallel.
+
+See the [CSA2 README](../modules/attention/compressed_sparse_attention2/README.md)
+for candidate counts, document block alignment, TP/load-balancing limits and the
+independent Compressor configuration. The reference path stays available explicitly.
 
 ## SiTU and block attention residuals
 

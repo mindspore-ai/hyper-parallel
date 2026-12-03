@@ -132,6 +132,7 @@ def gather_selected_keys_fp32(bank: torch.Tensor, indices: torch.Tensor) -> torc
 def compressed_attention_teacher(
         query: torch.Tensor, key: torch.Tensor, indices: torch.Tensor, sinks: torch.Tensor,
         scale: float, reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        normalize: bool = True,
 ) -> torch.Tensor:
     """Compute the detached teacher for one Q chunk, using all heads and selected keys.
 
@@ -142,6 +143,8 @@ def compressed_attention_teacher(
         sinks: Scalar attention sink per head.
         scale: Main attention logit scale.
         reduce_sum: Optional TP SUM of head contributions, before normalization.
+        normalize: Normalize globally complete head contributions; False retains
+            partial head mass for one batched TP reduction by the caller.
     """
     with torch.no_grad(), torch.autocast(device_type=query.device.type, enabled=False):
         width = indices.shape[-1]
@@ -158,12 +161,15 @@ def compressed_attention_teacher(
         target = probabilities[..., :-1].masked_fill(~valid.unsqueeze(1), 0).sum(dim=1)
         if reduce_sum is not None:
             target = reduce_sum(target)
-        return target / target.sum(dim=-1, keepdim=True).clamp_min(torch.finfo(torch.float32).tiny)
+        if normalize:
+            target = target / target.sum(dim=-1, keepdim=True).clamp_min(torch.finfo(torch.float32).tiny)
+        return target
 
 
 def causal_attention_teacher(
         query: torch.Tensor, key: torch.Tensor, indices: torch.Tensor, sinks: torch.Tensor,
         scale: float, ratio: int, residual: int, chunk_size: int,
+        reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Preserve the selected-main-plus-sink target without expanding prefix keys.
 
@@ -176,6 +182,7 @@ def causal_attention_teacher(
         ratio: Compression ratio.
         residual: Incomplete raw-token group at the end of the K prefix.
         chunk_size: Maximum queries per teacher chunk, shared with the eager KL path.
+        reduce_sum: Optional SUM of unnormalized main-head mass across TP ranks.
     """
     with torch.no_grad(), torch.autocast(device_type=query.device.type, enabled=False):
         batch, heads, length, _ = query.shape
@@ -199,7 +206,8 @@ def causal_attention_teacher(
                 del scores, sink, probability
             del prefix
             prefix_target = target[:, :partial]
-            prefix_target.div_(prefix_target.sum(-1, keepdim=True).clamp_min(torch.finfo(torch.float32).tiny))
+            if reduce_sum is None:
+                prefix_target.div_(prefix_target.sum(-1, keepdim=True).clamp_min(torch.finfo(torch.float32).tiny))
         # Reuse a bounded FP32 bank across Q chunks within this teacher call.
         # Larger banks remain in their input dtype and are converted only
         # after selected-key gathering; never retain activation caches across
@@ -208,8 +216,11 @@ def causal_attention_teacher(
         for start in range(partial, length, chunk_size):
             end = min(start + chunk_size, length)
             target[:, start:end] = compressed_attention_teacher(
-                query[:, :, start:end], bank, indices[:, start:end], sinks, scale,
+                query[:, :, start:end], bank, indices[:, start:end], sinks, scale, normalize=reduce_sum is None,
             )
+        if reduce_sum is not None:
+            target = reduce_sum(target)
+            target = target / target.sum(-1, keepdim=True).clamp_min(torch.finfo(torch.float32).tiny)
         return target
 
 
@@ -248,6 +259,7 @@ class _SparseLightningIndexerKLLoss(torch.autograd.Function):
             ctx: Any, query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor,
             attention_query: torch.Tensor, main_key: torch.Tensor, indices: torch.Tensor, sinks: torch.Tensor,
             scale: float, coefficient: float, chunk_size: int, ratio: int, residual: int,
+            teacher_reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None,
     ) -> torch.Tensor:
         """Save native gradients while retaining Hyper's detached teacher and loss.
 
@@ -265,6 +277,7 @@ class _SparseLightningIndexerKLLoss(torch.autograd.Function):
             chunk_size: Maximum query count for sparse teacher temporaries.
             ratio: Key compression ratio.
             residual: Raw prefix length modulo the compression ratio.
+            teacher_reduce_sum: Optional TP SUM of partial main-head mass.
 
         Returns:
             Scalar KL normalized by this document segment's batch and query count.
@@ -273,7 +286,7 @@ class _SparseLightningIndexerKLLoss(torch.autograd.Function):
         kl_grad, _ = _load_kl_ops()
         with torch.no_grad(), torch.autocast(device_type=query.device.type, enabled=False):
             target = causal_attention_teacher(
-                attention_query, main_key, indices, sinks, scale, ratio, residual, chunk_size,
+                attention_query, main_key, indices, sinks, scale, ratio, residual, chunk_size, teacher_reduce_sum,
             )
             options, metadata = _kl_metadata(
                 query.device, batch, length, heads, dim, key.shape[1], indices.shape[-1], ratio, residual,
@@ -302,7 +315,7 @@ class _SparseLightningIndexerKLLoss(torch.autograd.Function):
             Student Q/K/weight gradients and None for teacher and sequence metadata.
         """
         gradients = tuple(value.float() * (seed * ctx.factor) for value in ctx.saved_tensors)
-        return (*gradients, *((None,) * 9))
+        return (*gradients, *((None,) * 10))
 
 
 def _bsnd_sparse_lightning_indexer_kl_loss(
@@ -310,6 +323,7 @@ def _bsnd_sparse_lightning_indexer_kl_loss(
         attention_query: torch.Tensor, main_key: torch.Tensor, indices: torch.Tensor, sinks: torch.Tensor,
         scale: float, coefficient: float, chunk_size: int, ratio: int,
         segment: tuple[int, int, int, int, int],
+        teacher_reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Fuse one document segment per batch item with the original KL denominator.
 
@@ -330,6 +344,7 @@ def _bsnd_sparse_lightning_indexer_kl_loss(
         ratio: Compression ratio.
         segment: Local Q start/end, document K start/prefix end and residual,
             shared by all physical batch items.
+        teacher_reduce_sum: Optional TP SUM of partial main-head mass.
     """
     # Zero-length views attach zero gradients even when the segment has no key.
     total = query[..., :0].float().sum() + key[..., :0].float().sum() + weights[..., :0].float().sum()
@@ -343,7 +358,7 @@ def _bsnd_sparse_lightning_indexer_kl_loss(
     loss = _SparseLightningIndexerKLLoss.apply(
         query[:, start:end], key[:, key_start:key_end], weights[:, start:end],
         attention_query[:, :, start:end], main_key[:, key_start:key_end], selected, sinks,
-        scale, coefficient, chunk_size, ratio, residual,
+        scale, coefficient, chunk_size, ratio, residual, teacher_reduce_sum,
     )
     return total + loss * ((end-start) / query.shape[1])
 
@@ -402,6 +417,7 @@ def sparse_lightning_indexer_kl_loss(
         query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, attention_query: torch.Tensor,
         main_key: torch.Tensor, indices: torch.Tensor, sinks: torch.Tensor, scale: float,
         coefficient: float, chunk_size: int, ratio: int, segments: tuple,
+        teacher_reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Batch packed student KL without changing the detached teacher or normalization.
 
@@ -418,6 +434,8 @@ def sparse_lightning_indexer_kl_loss(
         chunk_size: Maximum queries per external teacher/recovery chunk.
         ratio: Compression ratio.
         segments: Local Q start/end, document K start/prefix end and residual.
+        teacher_reduce_sum: Optional TP SUM before teacher normalization; student
+            inputs already contain all Indexer heads and are not reduced.
 
     Returns:
         Scalar KL normalized by all local queries, including empty-prefix rows.
@@ -426,7 +444,7 @@ def sparse_lightning_indexer_kl_loss(
     if len(segments) == 1:
         return _bsnd_sparse_lightning_indexer_kl_loss(
             query, key, weights, attention_query, main_key, indices, sinks,
-            scale, coefficient, chunk_size, ratio, segments[0],
+            scale, coefficient, chunk_size, ratio, segments[0], teacher_reduce_sum,
         )
     if query.shape[0] != 1:
         raise ValueError("Packed Lightning Indexer KL requires batch size one")
@@ -442,6 +460,7 @@ def sparse_lightning_indexer_kl_loss(
             targets.append(causal_attention_teacher(
                 attention_query[:, :, start:end], main_key[:, key_start:key_end],
                 selected[cursor:cursor+end-start, 0].unsqueeze(0), sinks, scale, ratio, residual, chunk_size,
+                teacher_reduce_sum,
             )[0])
             cursor += end-start
     loss = _SparseLightningIndexerKLLossTND.apply(

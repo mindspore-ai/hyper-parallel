@@ -25,7 +25,7 @@ import torch
 from torch import nn
 
 from hyper_parallel.components.functional.lightning_indexer import (
-    lightning_indexer, sort_key_indices, validate_indexer_tensors,
+    lightning_indexer, lightning_indexer_candidates, sort_key_indices, validate_indexer_tensors,
 )
 from hyper_parallel.components.modules.common.rms_norm import NativeRMSNormModule, RMSNorm
 from hyper_parallel.components.quantization.quantizers.csa2 import CSA2CacheQuantizer
@@ -307,6 +307,14 @@ def compressed_causal_candidates(
     return torch.cat(candidate_chunks, dim=1)
 
 
+def _validate_candidate_inputs(query: torch.Tensor, key: torch.Tensor, merge_weight: torch.Tensor) -> None:
+    """Validate the shared input shapes of candidate producers and consumers."""
+    if key.ndim != 3 or key.shape[::2] != (query.shape[0], query.shape[-1]):
+        raise ValueError("compressed index key must have shape [batch, compressed_sequence, head_dim]")
+    if merge_weight.shape != query.shape[:3]:
+        raise ValueError(f"merge_weight must have shape {tuple(query.shape[:3])}, got {tuple(merge_weight.shape)}")
+
+
 def compressed_causal_topk_and_candidates(
         query: torch.Tensor,
         key: torch.Tensor,
@@ -326,20 +334,30 @@ def compressed_causal_topk_and_candidates(
 
     ``causal_upper`` supplies the packed per-query causal bound for eager and
     graph execution; it must be compression-aligned packed input when given.
+
+    Args:
+        query: Index queries [batch, queries, heads, dimension].
+        key: Shared compressed keys [batch, keys, dimension].
+        merge_weight: Per-query weights [batch, queries, heads].
+        compress_ratio: Number of raw tokens represented by one compressed key.
+        sparse_count: Maximum selected token count per query.
+        topk_blocks: Maximum candidate blocks retained per query.
+        block_size: Number of compressed keys per candidate block.
+        query_offset: Raw-token offset of the local query interval.
+        query_chunk_size: Number of queries scored together.
+        reduce_sum: Optional TP reduction of partial head scores before selection.
+        minimum_key_indices: Optional document lower bound [batch, queries].
+        causal_upper: Optional packed causal upper bound in compressed-key coordinates.
+
+    Returns:
+        Selected token IDs and candidate block IDs, with invalid slots set to -1.
     """
     if compress_ratio <= 0:
         raise ValueError(f"compress_ratio must be positive, got {compress_ratio}")
     if query_chunk_size <= 0:
         raise ValueError(f"query_chunk_size must be positive, got {query_chunk_size}")
-    batch_size, sequence_length, _, head_dim = query.shape
-    if key.ndim != 3 or key.shape[::2] != (batch_size, head_dim):
-        raise ValueError(
-            "compressed index key must have shape [batch, compressed_sequence, head_dim]"
-        )
-    if merge_weight.shape != query.shape[:3]:
-        raise ValueError(
-            f"merge_weight must have shape {tuple(query.shape[:3])}, got {tuple(merge_weight.shape)}"
-        )
+    batch_size, sequence_length = query.shape[:2]
+    _validate_candidate_inputs(query, key, merge_weight)
     compressed_length = key.shape[1]
     if minimum_key_indices is not None and minimum_key_indices.shape != query.shape[:2]:
         raise ValueError("minimum_key_indices must have shape [batch, query]")
@@ -374,7 +392,7 @@ def compressed_causal_topk_and_candidates(
             scores.masked_fill_(key_positions < minimum, float("-inf"))
         top = scores.topk(top_k, dim=-1, sorted=False)
         indices = top.indices.masked_fill(~torch.isfinite(top.values), compressed_length)
-        indices = indices.sort(dim=-1).values
+        indices = sort_key_indices(indices, compressed_length)
         selected_chunks.append(indices.masked_fill(indices == compressed_length, -1).to(torch.int32))
         candidate_chunks.append(
             select_candidate_block_indices(
@@ -406,6 +424,23 @@ def compressed_candidate_topk(
 
     ``causal_upper`` supplies the packed per-query causal bound for eager and
     graph execution; it must be compression-aligned packed input when given.
+
+    Args:
+        query: Index queries [batch, queries, heads, dimension].
+        key: Shared compressed keys [batch, keys, dimension].
+        merge_weight: Per-query weights [batch, queries, heads].
+        candidate_blocks: Producer block IDs [batch, queries, candidate count].
+        compress_ratio: Number of raw tokens represented by one compressed key.
+        sparse_count: Maximum selected token count per query.
+        block_size: Number of compressed keys per candidate block.
+        query_offset: Raw-token offset of the local query interval.
+        query_chunk_size: Number of queries scored together.
+        reduce_sum: Optional TP reduction of partial head scores before selection.
+        minimum_key_indices: Optional document lower bound [batch, queries].
+        causal_upper: Optional packed causal upper bound in compressed-key coordinates.
+
+    Returns:
+        Global selected key IDs in bank order, with invalid slots set to -1.
     """
     if compress_ratio <= 0:
         raise ValueError(f"compress_ratio must be positive, got {compress_ratio}")
@@ -414,14 +449,7 @@ def compressed_candidate_topk(
     if query_chunk_size <= 0:
         raise ValueError(f"query_chunk_size must be positive, got {query_chunk_size}")
     batch_size, sequence_length, _, head_dim = query.shape
-    if key.ndim != 3 or key.shape[::2] != (batch_size, head_dim):
-        raise ValueError(
-            "compressed index key must have shape [batch, compressed_sequence, head_dim]"
-        )
-    if merge_weight.shape != query.shape[:3]:
-        raise ValueError(
-            f"merge_weight must have shape {tuple(query.shape[:3])}, got {tuple(merge_weight.shape)}"
-        )
+    _validate_candidate_inputs(query, key, merge_weight)
     if candidate_blocks.ndim != 3 or candidate_blocks.shape[:2] != query.shape[:2]:
         raise ValueError(
             "candidate_blocks must have shape [batch, query, candidate_blocks], "
@@ -443,7 +471,8 @@ def compressed_candidate_topk(
         )
 
     block_offsets = torch.arange(block_size, device=query.device)
-    batch_indices = torch.arange(batch_size, device=query.device).view(-1, 1, 1)
+    batch_offsets = torch.arange(batch_size, device=query.device).view(-1, 1, 1) * compressed_length
+    flat_key = key.reshape(-1, head_dim)
     selected_chunks = []
     for start in range(0, sequence_length, query_chunk_size):
         end = min(start + query_chunk_size, sequence_length)
@@ -459,20 +488,26 @@ def compressed_candidate_topk(
         if minimum_key_indices is not None:
             valid = valid & (positions >= minimum_key_indices[:, start:end].unsqueeze(-1))
         safe_positions = positions.clamp(min=0, max=max(compressed_length - 1, 0))
-        selected_key = key[batch_indices, safe_positions].float()
+        flat_positions = (safe_positions + batch_offsets).reshape(-1)
+        selected_key = flat_key.index_select(0, flat_positions).reshape(
+            batch_size, end - start, -1, head_dim,
+        ).float()
         dots = torch.einsum(
             "bchd,bckd->bchk",
             query[:, start:end].float(),
             selected_key,
         ).relu()
+        # Do not retain a chunk's gathered K while allocating the next chunk.
+        del selected_key
         scores = (dots * merge_weight[:, start:end].float().unsqueeze(-1)).sum(dim=2)
+        del dots
         if reduce_sum is not None:
             scores = reduce_sum(scores)
         scores.masked_fill_(~valid, float("-inf"))
         top = scores.topk(top_k, dim=-1, sorted=False)
         selected = positions.gather(-1, top.indices)
         selected.masked_fill_(~torch.isfinite(top.values), compressed_length)
-        selected = selected.sort(dim=-1).values
+        selected = sort_key_indices(selected, compressed_length)
         selected.masked_fill_(selected == compressed_length, -1)
         selected_chunks.append(selected.to(torch.int32))
     return torch.cat(selected_chunks, dim=1)
@@ -716,7 +751,10 @@ class CSA2Indexer(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Select the requested implementation without changing candidate policies."""
         if self.use_fused and (self.is_candidate_source or self.uses_candidates):
-            raise NotImplementedError("V4.1 fused Indexer does not support candidate-pool selection")
+            return self._select_fused_candidates(
+                query, key, merge_weight, candidate_blocks, query_offset, reduce_sum,
+                minimum_key_indices, query_segments,
+            )
         if self.is_candidate_source:
             topk_indices, candidate_blocks = compressed_causal_topk_and_candidates(
                 query,
@@ -766,3 +804,31 @@ class CSA2Indexer(nn.Module):
                 use_fused=self.use_fused,
             )
         return topk_indices, candidate_blocks
+
+    def _select_fused_candidates(self, query, key, weights, candidates, query_offset,
+                                 reduce_sum, minimum_key_indices, segments):
+        """Preserve candidate ownership while selecting the official native implementation."""
+        if reduce_sum is not None:
+            raise NotImplementedError("Fused candidate selection does not support TP score reduction")
+        if minimum_key_indices is not None and segments is None:
+            raise ValueError("Fused candidate selection requires document query_segments")
+        if self.uses_candidates and candidates is None:
+            raise RuntimeError("a hierarchical Reindex layer requires candidate block ids")
+        block_size = self.candidate_block_size
+        prunes_blocks = self.candidate_topk_blocks * block_size < key.shape[1]
+        minimum_tokens = (self.candidate_topk_blocks - 1) * block_size + 1
+        if self.uses_candidates and prunes_blocks and minimum_tokens < min(self.index_topk, key.shape[1]):
+            # A partially visible last block may leave fewer valid slots than causal SMLA/KL expect.
+            raise ValueError("Fused candidate pool is too narrow for SMLA/KL; increase candidate_topk_blocks "
+                             "so (candidate_topk_blocks - 1) * candidate_block_size + 1 >= index_topk")
+        if segments is None:
+            length = query.shape[1]
+            raw_end = query_offset + length
+            segments = ((0, length, 0, raw_end // self.compress_ratio, raw_end % self.compress_ratio),)
+        count = min(self.index_topk, key.shape[1])
+        selected, produced = lightning_indexer_candidates(
+            query, key, weights, ratio=self.compress_ratio, topk=count, segments=segments,
+            block_size=self.candidate_block_size, pool_size=self.candidate_topk_blocks,
+            candidates=None if self.is_candidate_source else candidates,
+        )
+        return selected, produced if self.is_candidate_source else candidates

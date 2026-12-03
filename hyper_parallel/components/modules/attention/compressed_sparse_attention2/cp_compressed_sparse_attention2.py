@@ -245,6 +245,7 @@ class _TPCompressedSparseAttention2(QuantizeCompressedSparseAttention2Module):
 
     _parallel_bound = False
     _head_sum = None
+    _indexer_gradient_divisor = 1
 
     def bind_parallel(self, binding: Any) -> None:
         """Borrow the existing TP group without installing another TP executor."""
@@ -253,11 +254,21 @@ class _TPCompressedSparseAttention2(QuantizeCompressedSparseAttention2Module):
         if getattr(binding.mesh_binding.mesh_context, "tp_size", 1) > 1:
             mesh = binding.mesh_binding.axis_mesh("tp")
             self._head_sum = partial(sum_head_scores, group=mesh.get_group())
+            context = binding.mesh_binding.mesh_context
+            self._indexer_gradient_divisor = context.tp_size if getattr(context, "loss_parallel", True) else 1
         self._parallel_bound = True
 
     def head_reducer(self) -> Callable | None:
         """Provide head SUM before TopK and KL normalization."""
         return self._head_sum
+
+    def indexer_head_reducer(self) -> Callable | None:
+        """Native LI receives complete Indexer heads; reference heads retain SUM."""
+        return None if self.use_fused_ops else self._head_sum
+
+    def indexer_gradient_scale(self) -> float:
+        """Match source-layout SUM, which averages TP replicas when loss_parallel is off."""
+        return 1.0 / self._indexer_gradient_divisor if self.use_fused_ops else 1.0
 
     def query_partition(self, sequence_length: int, position_ids: torch.Tensor) -> tuple[int, int]:
         """Require binding for a selected parallel member before any model computation."""
