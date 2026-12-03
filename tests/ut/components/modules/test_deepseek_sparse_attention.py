@@ -16,10 +16,11 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 
+import hyper_parallel.components.functional as functional
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention import (
     CPDeepseekSparseAttentionModule,
     DeepseekSparseAttention,
@@ -30,7 +31,7 @@ from hyper_parallel.components.modules.attention.deepseek_sparse_attention.cp_de
     build_cp_sequence_metadata,
 )
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention.deepseek_sparse_attention import (
-    SparseAttentionSequenceMetadata,
+    SparseAttentionSequenceMetadata, _apply_attention_rope,
 )
 from hyper_parallel.components.modules.module_family import FamilyRequest, build_family
 from hyper_parallel.distributed.module_binding import ParallelBinding
@@ -90,6 +91,26 @@ class TestDeepseekSparseAttention(unittest.TestCase):
         torch.manual_seed(7)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_query_rope_uses_single_tensor_operator(self) -> None:
+        """Query-only MTP RoPE uses the single-tensor operator without a dummy key."""
+        query = torch.randn(2, 3, 1, 4)
+        cos, sin = torch.randn(2, 3, 4), torch.randn(2, 3, 4)
+        single_rope = Mock(side_effect=lambda tensor, *_args, **_kwargs: tensor + 1)
+
+        with patch.multiple(
+            functional,
+            apply_rotary_pos_emb=Mock(),
+            apply_rotary_pos_emb_interleave=Mock(),
+            apply_rotary_pos_emb_single=single_rope,
+            create=True,
+        ):
+            actual, key = _apply_attention_rope(query, None, (cos, sin), interleaved=False)
+
+        torch.testing.assert_close(actual, query + 1)
+        self.assertIsNone(key)
+        self.assertEqual(tuple(single_rope.call_args.args[0].shape), (3, 2, 1, 4))
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_native_config_selects_local_and_cp_members(self) -> None:
         """Feature: DSA native family construction.
 
@@ -145,6 +166,26 @@ class TestDeepseekSparseAttention(unittest.TestCase):
         for name, parameter in promoted.named_parameters():
             self.assertIs(parameter, parameters[name])
             torch.testing.assert_close(parameter, values[name], rtol=0, atol=0)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_cp_promotion_keeps_shared_layer_indexer_unregistered(self) -> None:
+        """Shared CP members keep no Indexer child or placeholder parameters."""
+        config = _config()
+        config.num_hidden_layers = 3
+        config.layer_idx = 1
+        config.dsa_indexer_types = ["full", "shared", "shared"]
+        source = DeepseekSparseAttentionModule(config=config)
+        self.assertFalse(source._owns_indexer)
+        self.assertIsNone(source.indexer)
+
+        promoted = DeepseekSparseAttention(
+            module=source, context={"cp_size": 2}, kv_cp_size=2,
+        )
+
+        self.assertIsNone(promoted.indexer)
+        self.assertNotIn("indexer", dict(promoted.named_modules()))
+        self.assertFalse(any(name.startswith("indexer.") for name, _ in promoted.named_parameters()))
+        self.assertEqual(source.aux_loss_coefficient, promoted.aux_loss_coefficient)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_deferred_cp_preparation_preserves_parameters_and_options(self) -> None:

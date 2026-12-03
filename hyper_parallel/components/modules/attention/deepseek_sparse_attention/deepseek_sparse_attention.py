@@ -45,11 +45,7 @@ class _IndexSharePlan:
 
     leaders: tuple[int, ...]
     loss_mode: str
-
-    @property
-    def enabled(self) -> bool:
-        """Whether any layer consumes another layer's selection."""
-        return any(index != leader for index, leader in enumerate(self.leaders))
+    enabled: bool
 
     def group_size(self, layer: int) -> int:
         """Return the actual group size, including a shorter final group."""
@@ -107,7 +103,9 @@ def _resolve_index_share_plan(config: Any) -> _IndexSharePlan:
         if role == "full":
             leader = index
         leaders.append(leader)
-    plan = _IndexSharePlan(tuple(leaders), loss_mode)
+    resolved_leaders = tuple(leaders)
+    enabled = any(index != leader for index, leader in enumerate(resolved_leaders))
+    plan = _IndexSharePlan(resolved_leaders, loss_mode, enabled)
     if plan.enabled and getattr(config, "dsa_index_share_topk_offload", False):
         raise ValueError("Indexer sharing does not yet support Top-K offload")
     return plan
@@ -123,8 +121,6 @@ class _IndexShareState:
 
     index_states: tuple[torch.Tensor, ...]
     topk: torch.Tensor | None
-    use_dense: bool
-    index_topk: int
 
 
 @dataclass
@@ -188,23 +184,39 @@ def _apply_attention_rope(
     position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
     *,
     interleaved: bool,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Apply the configured RoPE convention to an attention query/key pair."""
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Apply RoPE to Q and an optional K, using a single-input path for query-only calls."""
     if position_embeddings is None:
         return query, key
     # The rotary backend imports torch_npu; defer it until positional math is requested.
     from hyper_parallel.components.functional import (  # pylint: disable=import-outside-toplevel
-        apply_rotary_pos_emb, apply_rotary_pos_emb_interleave,
+        apply_rotary_pos_emb, apply_rotary_pos_emb_interleave, apply_rotary_pos_emb_single,
     )
 
     cos, sin = position_embeddings
-    rotary_op = apply_rotary_pos_emb_interleave if interleaved else apply_rotary_pos_emb
     if key is None:
-        # The backend rotates Q and K together. Reuse it for Q without allowing
-        # uninitialized temporary values to enter the kernel.
-        dummy_key = torch.zeros((*query.shape[:2], 1, query.shape[-1]), device=query.device, dtype=query.dtype)
-        query, _ = rotary_op(query, dummy_key, cos, sin, unsqueeze_dim=2)
+        if cos.ndim == 2:
+            cos, sin = cos.unsqueeze(0), sin.unsqueeze(0)
+        if interleaved:
+            cos, sin = (
+                part[..., :part.shape[-1] // 2].repeat_interleave(2, dim=-1)
+                for part in (cos, sin)
+            )
+        cos, sin = (
+            part.expand(query.shape[0], -1, -1).transpose(0, 1)
+            for part in (cos, sin)
+        )
+        query = apply_rotary_pos_emb_single(
+            query.transpose(0, 1), cos, sin,
+            rotary_interleaved=interleaved, use_fused_rotary_pos_emb=True,
+        )
+        if interleaved:
+            query = query.permute(1, 2, 0, 3)
+            query = query.unflatten(-1, (-1, 2)).transpose(-1, -2).flatten(-2).transpose(1, 2)
+        else:
+            query = query.transpose(0, 1)
         return query, None
+    rotary_op = apply_rotary_pos_emb_interleave if interleaved else apply_rotary_pos_emb
     return rotary_op(query, key, cos, sin, unsqueeze_dim=2)
 
 
@@ -350,21 +362,16 @@ def _deepseek_v32_dense_attention(
     index_states: tuple[torch.Tensor, ...],
     attention_states: tuple[torch.Tensor, ...],
     sequence_lengths: tuple[torch.Tensor, torch.Tensor],
-    *, aux_loss_coefficient: float | None = None,
+    *, aux_loss_coefficient: float,
 ) -> torch.Tensor:
-    """Run MLA FA and dense Indexer KL with the effective auxiliary-loss scale.
-
-    ``aux_loss_coefficient`` overrides the configured ``dsa_loss_coeff`` for
-    this layer, which Indexer Share uses to divide ``served`` supervision.
-    """
+    """Run MLA FA and dense Indexer KL with the pre-resolved loss coefficient."""
     query, compressed_kv, query_rope, key_rope = attention_states
     projected_kv = module.kv_b_proj(compressed_kv.squeeze(2)).view(
         *compressed_kv.shape[:2], query.shape[2], module.qk_nope_head_dim + module.v_head_dim,
     )
     key, value = projected_kv.split((module.qk_nope_head_dim, module.v_head_dim), dim=-1)
     key_rope = key_rope.expand(-1, -1, query.shape[2], -1)
-    coefficient = module.dsa_loss_coeff if aux_loss_coefficient is None else aux_loss_coefficient
-    need_stats = bool(module.training and not module.freeze_dsa and coefficient)
+    need_stats = bool(aux_loss_coefficient)
     output, maximum, total = _dense_flash_attention(
         module, torch.cat((query, query_rope), dim=-1), torch.cat((key, key_rope), dim=-1),
         value, sequence_lengths, need_stats=need_stats,
@@ -392,7 +399,7 @@ def _deepseek_v32_dense_attention(
             index_query, index_key, weights, teacher_query, teacher_key,
             maximum, total, indexer_stats, scale=module.scaling,
             query_rope=teacher_qrope, key_rope=teacher_krope,
-            query_lengths=query_lengths, key_lengths=key_lengths, loss_coefficient=coefficient,
+            query_lengths=query_lengths, key_lengths=key_lengths, loss_coefficient=aux_loss_coefficient,
         )
         output = aux_loss_auto_scale(output, loss)
     return output
@@ -675,7 +682,7 @@ class DeepseekSparseAttentionModule(nn.Module):
             "config", "layer_idx", "num_heads", "q_lora_rank", "kv_lora_rank",
             "qk_rope_head_dim", "qk_nope_head_dim", "v_head_dim", "qk_head_dim", "index_head_dim",
             "num_index_heads", "index_topk", "scaling", "rotary_interleaved", "index_rotary_interleaved",
-            "dsa_loss_coeff", "freeze_dsa", "dsa_dense_warm_up",
+            "dsa_loss_coeff", "aux_loss_coefficient", "freeze_dsa", "dsa_dense_warm_up",
             "index_share_plan", "is_index_leader",
             "is_mtp_iteration", "index_share_enabled", "_owns_indexer",
             "index_share_for_mtp_iteration", "mtp_index_share_enabled", "mtp_index_share_key",
@@ -685,11 +692,7 @@ class DeepseekSparseAttentionModule(nn.Module):
             setattr(self, name, getattr(module, name))
         for name in ("linear_qkv", "q_a_layernorm", "kv_a_layernorm", "q_b_proj", "kv_b_proj", "o_proj"):
             setattr(self, name, getattr(module, name))
-        self._modules.pop("indexer", None)
-        if module._owns_indexer:
-            self.indexer = module.indexer
-        else:
-            object.__setattr__(self, "indexer", module.indexer)
+        self.indexer = module.indexer if module._owns_indexer else None
 
     def __init__(
         self, *, config: Any = None, module: nn.Module | None = None,
@@ -741,6 +744,12 @@ class DeepseekSparseAttentionModule(nn.Module):
             self.is_index_leader = (
                 not self.index_share_enabled or self.index_share_plan.leaders[self.layer_idx] == self.layer_idx
             )
+            self.aux_loss_coefficient = self.dsa_loss_coeff
+            if self.index_share_enabled:
+                if self.index_share_plan.loss_mode == "served":
+                    self.aux_loss_coefficient /= self.index_share_plan.group_size(self.layer_idx)
+                elif not self.is_index_leader:
+                    self.aux_loss_coefficient = 0.0
             self._owns_indexer = self.is_index_leader
             if module is None:
                 self._initialize_config_layers(config)
@@ -907,11 +916,10 @@ class DeepseekSparseAttentionModule(nn.Module):
         softmax_stats: tuple[torch.Tensor, torch.Tensor],
         actual_q_len: torch.Tensor,
         actual_kv_len: torch.Tensor,
-        *, aux_loss_coefficient: float | None = None,
+        *, aux_loss_coefficient: float,
     ) -> torch.Tensor:
-        """Attach Indexer KL using the effective per-layer auxiliary-loss scale."""
-        coefficient = self.dsa_loss_coeff if aux_loss_coefficient is None else aux_loss_coefficient
-        if not (self.training and not self.freeze_dsa and coefficient):
+        """Attach Indexer KL when the caller resolved a nonzero coefficient."""
+        if not aux_loss_coefficient:
             return attn_output
         query_tnd, key_tnd, q_rot_tnd, k_rot_tnd = (
             tensor.reshape(-1, tensor.shape[2], tensor.shape[3])
@@ -924,7 +932,7 @@ class DeepseekSparseAttentionModule(nn.Module):
         aux_loss = dsa_kl_loss(
             *index_states, query_tnd, key_tnd,
             topk_indices, maximum, total, q_rot_tnd, k_rot_tnd,
-            actual_q_len, actual_kv_len, self.scaling, coefficient,
+            actual_q_len, actual_kv_len, self.scaling, aux_loss_coefficient,
             backend="cann",
         )
         return aux_loss_auto_scale(attn_output, aux_loss)
@@ -1005,7 +1013,9 @@ class DeepseekSparseAttentionModule(nn.Module):
         mtp_topk_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run selection once per group and supervise with each served layer's teacher."""
-        aux_loss_coefficient = self.dsa_loss_coeff
+        aux_loss_coefficient = self.aux_loss_coefficient
+        if not self.training or self.freeze_dsa or mtp_topk_indices is not None:
+            aux_loss_coefficient = 0.0
         plan = self.index_share_plan
         if self.index_share_enabled:
             if not isinstance(index_share_context, IndexShareContext):
@@ -1014,18 +1024,13 @@ class DeepseekSparseAttentionModule(nn.Module):
                     "create one for each model forward"
                 )
             leader = plan.leaders[self.layer_idx]
-            if plan.loss_mode == "served":
-                aux_loss_coefficient /= plan.group_size(self.layer_idx)
-            elif not self.is_index_leader:
-                aux_loss_coefficient = 0.0
             if not self.is_index_leader:
                 state = index_share_context.groups.get(leader)
                 if state is None:
                     raise ValueError(f"Shared layer {self.layer_idx} requires leader {leader} to run first")
-                if (state.use_dense != use_dense or state.index_topk != self.index_topk
-                        or state.index_states[0].shape[:2] != attention_states[0].shape[:2]
+                if (state.index_states[0].shape[:2] != attention_states[0].shape[:2]
                         or state.index_states[0].device != attention_states[0].device):
-                    raise ValueError("Shared Indexer requires matching stage, Top-K, batch/sequence and device")
+                    raise ValueError("Shared Indexer requires matching batch/sequence shape and device")
                 index_states, topk = state.index_states, state.topk
         if mtp_topk_indices is not None:
             topk = mtp_topk_indices
@@ -1039,7 +1044,7 @@ class DeepseekSparseAttentionModule(nn.Module):
                 )
             if self.index_share_enabled:
                 index_share_context.groups[self.layer_idx] = _IndexShareState(
-                    index_states, None if topk is None else topk.detach(), use_dense, self.index_topk,
+                    index_states, None if topk is None else topk.detach(),
                 )
             if (self.mtp_index_share_enabled and mtp_index_share_context is not None
                     and mtp_iteration == 0 and not use_dense):
@@ -1114,7 +1119,7 @@ class DeepseekSparseAttentionModule(nn.Module):
                 raise ValueError("MTP IndexShare attention must be registered by MultiTokenPrediction")
         if (self.training and not torch.is_grad_enabled() and (
                 self.mtp_index_share_enabled
-                or (self.index_share_enabled and self.dsa_loss_coeff and not self.freeze_dsa))):
+                or (self.index_share_enabled and self.aux_loss_coefficient and not self.freeze_dsa))):
             raise ValueError("Indexer sharing training requires grad-enabled forward and non-reentrant checkpointing")
         metadata = self.preflight_attention(
             hidden_states, attention_mask, past_key_values, position_ids, actual_seq_len, kwargs,

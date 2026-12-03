@@ -99,7 +99,7 @@ Full 层对自己的输入执行完整流程：
 1. 主注意力 Q/KV 投影；
 2. Indexer 投影和 CP Indexer Key gather；
 3. Indexer Top-K；
-4. 将 Indexer projection states、detached Top-K、dense/sparse 阶段和 `index_topk` 写入 `IndexShareContext`；
+4. 将 Indexer projection states 和 detached Top-K 写入 `IndexShareContext`；
 5. 使用自己的主注意力 KV 执行 Sparse 或 Dense attention。
 
 发布的 Indexer projection states 保留计算图，Top-K 只 detach 离散索引。这样同一共享组的多个 Teacher KL 可以共同反传到 leader 的 Indexer 参数。
@@ -109,11 +109,11 @@ Full 层对自己的输入执行完整流程：
 Shared 层不执行 Indexer projection，也不收集 Indexer Key。它从上下文中读取 leader 的：
 
 - Indexer Query/Key/merge-weight states；
-- detached Top-K；
-- dense/sparse 阶段；
-- `index_topk`。
+- Sparse 阶段的 detached Top-K（Dense 阶段为 `None`）。
 
-Shared 层仍使用自己的主注意力 Q、Latent KV 和 RoPE Key，并通过自己的 Attention、Value 上投影和输出投影生成输出。代码会校验共享状态的阶段、Top-K 大小、batch/sequence 形状和 device 是否一致。
+Shared 层仍使用自己的主注意力 Q、Latent KV 和 RoPE Key，并通过自己的 Attention、Value 上投影和输出投影生成输出。
+共享组的 dense/sparse 阶段和 Top-K 配置由模型配置统一确定；forward 只校验共享投影的
+batch/sequence 形状和 device。
 
 ### 3.4 KL 和梯度
 
@@ -121,6 +121,10 @@ Shared 层仍使用自己的主注意力 Q、Latent KV 和 RoPE Key，并通过�
 
 - `leader`：只有 leader 计算 KL，Shared 层的辅助损失系数为 0；
 - `served`：组内每个层用自己的主注意力 Teacher 计算 KL，每层系数为 `lambda / g`，`g` 使用实际组大小，包括尾部短组。
+
+每层的有效系数在 module 初始化时计算并存为 `aux_loss_coefficient`。运行时只需按当前
+`training`、`freeze_dsa` 和 MTP 是否实际带入共享 Top-K 状态，将系数置零或传入 KL 路径。
+这假设 `dsa_loss_coeff` 在训练中固定；若训练流程需要动态调整它，应同步更新各层的有效系数。
 
 Indexer 学生 projection 保留计算图，Top-K 不建立梯度边；主注意力 Teacher 和 Indexer 输入特征保持 detached。Dense warm-up 也使用同一个主干上下文，Full 层发布没有 Top-K 的 dense 状态，Shared 层复用该状态执行自己的 dense attention。
 

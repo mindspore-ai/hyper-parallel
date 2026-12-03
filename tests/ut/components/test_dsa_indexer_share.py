@@ -146,6 +146,16 @@ class TestIndexerShare(unittest.TestCase):
         """Unspecified IndexShare uses one Full layer followed by three Shared layers."""
         plan = _resolve_index_share_plan(SimpleNamespace(num_hidden_layers=8))
         self.assertEqual(plan.leaders, (0, 0, 0, 0, 4, 4, 4, 4))
+        self.assertTrue(plan.enabled)
+        self.assertFalse(_resolve_index_share_plan(SimpleNamespace(num_hidden_layers=1)).enabled)
+
+    def test_auxiliary_loss_coefficients_are_resolved_at_construction(self) -> None:
+        """Each shared layer owns its static leader/served KL scale."""
+        served = Stack(mode="served")
+        leader = Stack(mode="leader")
+        for layer in served.layers:
+            self.assertAlmostEqual(layer.aux_loss_coefficient, 0.1)
+        self.assertEqual([layer.aux_loss_coefficient for layer in leader.layers], [0.3, 0.0, 0.0])
 
     def test_glm_frequency_offset_and_explicit_layer_types(self) -> None:
         glm_config = SimpleNamespace(
