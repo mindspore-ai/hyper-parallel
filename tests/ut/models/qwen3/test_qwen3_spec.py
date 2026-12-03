@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Qwen3 local model implementation and tensor-parallel specification tests."""
+"""Qwen3 local model implementation and model-family specification tests."""
 
 import unittest
 
@@ -25,7 +25,7 @@ from hyper_parallel.components.modules.common.rotary_embedding import RotaryEmbe
 from hyper_parallel.components.modules.mlp import SwiGLUMLP
 from hyper_parallel.models._transformers.config_resolver import get_is_hf_model
 from hyper_parallel.models.qwen3 import qwen3_modeling
-from hyper_parallel.models.qwen3.qwen_spce import MODEL_SPEC, get_replacement_rules
+from hyper_parallel.models.qwen3.qwen3_spec import MODEL_SPEC, get_replacement_rules
 
 
 class TestQwen3ModelingSurface(unittest.TestCase):

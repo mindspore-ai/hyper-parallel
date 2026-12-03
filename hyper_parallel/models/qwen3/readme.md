@@ -2,7 +2,7 @@
 
 此目录在 HP 中实现并注册 Qwen3 Dense 网络，网络结构以 Transformers Qwen3 为参考。`qwen3_modeling.py` 中定义
 Qwen3 网络类，依赖 Transformers 的通用模型基类、attention/cache/mask 工具和 Qwen3Config；不会把 HF 的 Qwen3
-模型类直接转发或当作训练模型。`qwen_spce.py` 通过模型族规格将 RoPE、GQA、SwiGLU、RMSNorm 替换为 HP 通用模块，
+模型类直接转发或当作训练模型。`qwen3_spec.py` 通过模型族规格将 RoPE、GQA、SwiGLU、RMSNorm 替换为 HP 通用模块，
 模块族本身负责参数转换和并行布局。
 
 ## 文件布局
@@ -10,8 +10,7 @@ Qwen3 网络类，依赖 Transformers 的通用模型基类、attention/cache/ma
 ```text
 hyper_parallel/models/qwen3/
 ├── qwen3_modeling.py             # HP 本地实现的 Qwen3 网络
-├── qwen_spce.py                  # Qwen3 ModelAdapterSpec 与模块族替换规则
-├── qwen3_spec.py                 # registry 自动发现入口
+├── qwen3_spec.py                 # ModelAdapterSpec 与模块族替换规则/注册入口
 ├── adapter/
 │   ├── conversion/module_replacement.py # 旧配置兼容入口
 │   └── codegen.py                # Qwen3-MoE 共用的 Codegen 源码渲染器
@@ -40,8 +39,8 @@ torchrun --standalone --nproc_per_node=8 \
 
 ## YAML 说明
 
-- recipe 的 `model` 字段只描述本地 checkpoint、dtype 和 attention backend；Qwen3 模型身份由 `qwen3_spec.py`
-  自动发现，`qwen_spce.py` 统一声明模块族替换，不在 YAML 逐层配置 replacement。
+- recipe 的 `model` 字段只描述本地 checkpoint、dtype 和 attention backend；`qwen3_spec.py` 是模型身份、注册和模块族
+  替换规则的唯一入口，不在 YAML 逐层配置 replacement。
 - Attention 复用 `GroupedQueryAttention` 及其 QKV 转换和 TP/CP 语义；`fuse_qkv: false` 保留 Q/K/V 独立参数布局。
   SwiGLU 使用 `state_layout: separate` 保留 gate/up/down 投影命名，Norm 和 RoPE 复用各自的通用模块族。
 - 已移除 Qwen3 专用 TP naming rules；参数切分与权重转换归模块族所有。`adapter/conversion` 仅保留旧配置/API 兼容。
