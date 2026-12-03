@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shlex
 import signal
@@ -243,7 +243,7 @@ def _start_trainer(args, output: Path, devices: list[str]) -> tuple[str, str]:
     if args.resume:
         launch.extend(("-v", f"{args.resume.resolve()}:/resume:ro"))
     for device in ("davinci_manager", "devmm_svm", "hisi_hdc"):
-        launch.extend(("--device", "/dev/" + device))
+        launch.extend(("--device", str(PurePosixPath("/dev") / device)))
     for path in ("/usr/local/Ascend/driver", "/usr/local/dcmi", "/usr/local/bin/npu-smi",
                  "/usr/local/Ascend/driver/version.info", "/etc/ascend_install.info"):
         launch.extend(("-v", f"{path}:{path}:ro"))

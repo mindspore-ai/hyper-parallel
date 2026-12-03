@@ -25,7 +25,7 @@ import torch
 from hyper_parallel.data.offline.blended_dataset import BlendedDataset
 from hyper_parallel.data.offline.build_dataset import LazyDatasetProxy, build_indexed_dataset
 from hyper_parallel.data.offline.dataset import GPTDataset, GPTFromMRDataset, MockGPTDataset
-from hyper_parallel.data.tools.io import IndexedDatasetBuilder
+from hyper_parallel.data.tools.io import INDEX_HEADER, IndexedDataset, IndexedDatasetBuilder
 
 
 class _Tokenizer:
@@ -62,6 +62,20 @@ def _write_records(directory: str, name: str, records: list[list[int]]) -> str:
 
 class TestIndexedDataset(unittest.TestCase):
     """Preserve native packing, lazy loading and weighted sample counts."""
+
+    def test_reject_invalid_index_signature_and_version(self) -> None:
+        """Reject a changed signature or version before interpreting the index payload."""
+        with TemporaryDirectory() as directory:
+            prefix = _write_records(directory, "text", [[1, 2]])
+            index_path = Path(prefix + ".idx")
+            original = index_path.read_bytes()
+            for offset, message in ((0, "Bad header"), (len(INDEX_HEADER), "Unsupported index version")):
+                with self.subTest(message=message):
+                    modified = bytearray(original)
+                    modified[offset] ^= 1
+                    index_path.write_bytes(modified)
+                    with self.assertRaisesRegex(ValueError, message):
+                        IndexedDataset(prefix)
 
     def test_gpt_and_precut_records_with_eager_and_lazy_loading(self) -> None:
         """Feature: Indexed Dataset storage.

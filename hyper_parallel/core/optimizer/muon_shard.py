@@ -420,7 +420,7 @@ def _pack_and_allgather(
     )[:total_padded_numel]
 
     destinations = []
-    for gi, meta in zip(gather_inputs, param_meta):
+    for _, meta in zip(gather_inputs, param_meta):
         end = meta.offset + meta.actual_numel
         destinations.append(pack_buffer[meta.offset:end])
         if meta.actual_numel < meta.padded_numel:
