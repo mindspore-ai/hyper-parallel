@@ -49,6 +49,9 @@ def qwen3moe_ep_compute_fn(
     ep_mesh: Any,
     use_grouped_gemm: bool = False,
     fix_router: bool = False,
+    moe_num_chunks: int = 0,
+    moe_chunk_size: int = 0,
+    chunk_moe_recompute: bool = False,
 ) -> Callable:
     """Archetype ``qwen3moe_topk_router``: TopKRouter module returning
     (logits, scores, indices), no shared expert (Qwen3-MoE).
@@ -57,6 +60,8 @@ def qwen3moe_ep_compute_fn(
 
     ``fix_router`` selects the framework's benchmark-only balanced router
     (``routing.make_balanced_router``); correctness runs keep it ``False``.
+    Token chunking is disabled by default and can be enabled with
+    ``moe_num_chunks`` or ``moe_chunk_size``.
     """
     del mesh, tp_mesh, cp_mesh
     return build_ep_compute(
@@ -68,6 +73,9 @@ def qwen3moe_ep_compute_fn(
         combine=SHARED_MERGE_MODES["none"],
         use_grouped_gemm=use_grouped_gemm,
         fix_router=fix_router,
+        num_chunks=moe_num_chunks,
+        chunk_size=moe_chunk_size,
+        recompute=chunk_moe_recompute,
     )
 
 

@@ -72,12 +72,16 @@ class _EPDispatch:
     receive_counts: list[int]
     unpermute_indices: Optional[torch.Tensor] = None
     routing_weights: Optional[torch.Tensor] = None
+    received_expert_indices: Optional[torch.Tensor] = None
 
 
 def resolve_swiglu_weights(
     experts: Any,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
     """Resolve SwiGLU weights from the stacked holder (three layouts).
+
+    Args:
+        experts: Stacked expert module holding one of the supported weight layouts.
 
     Returns (w_gate, w_up, w_down):
     - Separate naming: gate_proj/up_proj/down_proj or w1/w3/w2 (all
@@ -219,6 +223,9 @@ def _get_global_expert_count(module):
     """Return the model-level routed expert count for an MoE module."""
     if hasattr(module.experts, "num_experts"):
         return module.experts.num_experts
+    expert_config = getattr(module.experts, "config", None)
+    if hasattr(expert_config, "num_experts"):
+        return expert_config.num_experts
     if hasattr(module, "num_experts"):
         return module.num_experts
     if hasattr(module, "config") and hasattr(module.config, "num_experts"):
@@ -244,6 +251,12 @@ def bind_local_expert_forward(
     point) so nested FSDP hooks unshard/reshard around the local SwiGLU
     computation. ``apply_gate`` supplies model-specific fused gate/up
     semantics when the default activation-times-up rule is insufficient.
+
+    Args:
+        module: MoE block whose ``experts`` child receives the bound forward.
+        ep_size: Number of expert-parallel ranks.
+        use_grouped_gemm: Execute local experts with grouped GEMM.
+        apply_gate: Optional model-specific fused gate/up activation.
     """
     if getattr(module.experts, "requires_ep_grouped_gemm", False) and not use_grouped_gemm:
         raise ValueError(
@@ -328,6 +341,7 @@ def _prepare_ep_dispatch(
     ep_group: Any,
     keep: Optional[torch.Tensor] = None,
     use_fused_moe_token_permute_and_unpermute: bool = False,
+    exchange_counts: bool = True,
 ) -> _EPDispatch:
     """Sort routed tokens and exchange per-rank dispatch counts.
 
@@ -379,9 +393,13 @@ def _prepare_ep_dispatch(
     dispatched_indices = expert_indices[dispatch_order].unsqueeze(-1).contiguous()
     destination_ranks = torch.div(expert_indices, local_expert_count, rounding_mode="floor")
     send_counts_tensor = _expert_token_counts(destination_ranks, ep_size)
-    receive_counts_tensor = ep_exchange_counts(send_counts_tensor, ep_group)
-    send_counts = ep_split_sizes(send_counts_tensor, dispatched_states.shape[0])
-    receive_counts = ep_split_sizes(receive_counts_tensor)
+    if exchange_counts:
+        receive_counts_tensor = ep_exchange_counts(send_counts_tensor, ep_group)
+        send_counts = ep_split_sizes(send_counts_tensor, dispatched_states.shape[0])
+        receive_counts = ep_split_sizes(receive_counts_tensor)
+    else:
+        send_counts = []
+        receive_counts = []
     return _EPDispatch(
         source_indices=source_indices,
         expert_weights=expert_weights,
@@ -487,6 +505,17 @@ def ep_routed_forward(
     homogeneous across TP). Expert weights are only Shard(0) along the
     expert dim -- each rank holds num_experts/ep_size complete experts, so
     there is no all_gather/reduce_scatter pair.
+
+    Args:
+        module: MoE block exposing its bound local ``experts`` child.
+        hidden_states: Local token states, shape ``[B, S, H]``.
+        router_fn: Adapter returning top-k expert indices and weights.
+        ep_group: Expert-parallel process group.
+        use_fused_moe_token_permute_and_unpermute: Enable fused NPU permutation
+            when the device and routing configuration support it.
+
+    Returns:
+        Routed expert output with the same shape as ``hidden_states``.
     """
     ep_size = ep_group.size()
     ep_rank = dist.get_rank(group=ep_group)
@@ -679,6 +708,14 @@ def require_attrs(module: Any, *names: str, owner: str = "") -> None:
     The check is structural (the names the implementation will call exist);
     it does not prove semantic correctness — that is vouched by numeric
     verification.
+
+    Args:
+        module: MoE module to inspect.
+        names: Required attribute names.
+        owner: Optional factory name used to prefix the error message.
+
+    Raises:
+        ValueError: If any required attribute is missing.
     """
     missing = [n for n in names if not hasattr(module, n)]
     if not missing:
@@ -699,8 +736,14 @@ def require_attrs(module: Any, *names: str, owner: str = "") -> None:
 def describe_moe_module(module: Any) -> str:
     """Structural diagnostic for a MoE module: child submodules, direct
     parameter shapes, and expert-related attributes — the facts needed to
-    pick an EP archetype or write a custom factory. Returns the report;
-    also logged at INFO."""
+    pick an EP archetype or write a custom factory.
+
+    Args:
+        module: MoE module to describe.
+
+    Returns:
+        Human-readable module structure report.
+    """
     lines = [f"MoE module: {type(module).__name__}"]
     children = list(module.named_children())
     lines.append(f"children ({len(children)}):")
