@@ -194,11 +194,11 @@ class MuonSwapAdapter(StateSwapAdapter):
         return to_local() if callable(to_local) else tensor
 
     def _scheduled_param_ids(self) -> Optional[set[int]]:
-        """Return parameters this rank owns in the current Muon schedule.
+        """Return parameters whose Muon state remains authoritative on this rank.
 
         ``None`` means the optimizer has no HSDP schedule and therefore all
-        parameters are local.  With HSDP metadata present, only no-comm
-        parameters and assignment owners may carry Muon state on this rank.
+        parameters are local. With HSDP metadata present, no-comm parameters,
+        assignment owners and records without an owner retain local state.
         """
         schedule = getattr(self.optimizer, "_hsdp_assignment_batches", None)
         # ``Muon`` initialises this as an empty dict in non-HSDP runs, so an
@@ -216,25 +216,31 @@ class MuonSwapAdapter(StateSwapAdapter):
             for batch_group in info.get("batch_groups", []):
                 for assignment in batch_group.get("sub_batches", []):
                     scheduled.update(id(param) for param in assignment.owned_params)
+                    # Frozen records have no owner and are never broadcast, so
+                    # their pre-existing state is not a checkpoint replica.
+                    scheduled.update(
+                        id(record.param) for record in assignment.all_records
+                        if record.index not in assignment.owner_by_index
+                    )
         return scheduled
 
     def _params_with_local_state(self, params: Iterable[Any]) -> Iterable[Any]:
-        """Keep checkpoint-restored momentum only for local schedule owners."""
+        """Keep checkpoint-restored momentum only when authoritative locally."""
         scheduled_ids = self._scheduled_param_ids()
         if scheduled_ids is None:
             return params
         return tuple(param for param in params if id(param) in scheduled_ids)
 
     def initial_slots(self) -> Iterable[SwapSlot]:
-        """Discover only local-owner momentum state before the first step."""
+        """Discover authoritative local momentum state before the first step."""
         scheduled_ids = self._scheduled_param_ids()
         slots = []
         for group in self.optimizer.param_groups:
             for param in group["params"]:
                 if scheduled_ids is not None and id(param) not in scheduled_ids:
                     # State may have been primed on every rank before this
-                    # wrapper was created.  Drop non-owner entries before the
-                    # swap runtime publishes any slots.
+                    # wrapper was created. Drop replicated non-owner entries
+                    # before the swap runtime publishes any slots.
                     self.optimizer.state.pop(param, None)
                     continue
                 state = self.optimizer.state.get(param)
