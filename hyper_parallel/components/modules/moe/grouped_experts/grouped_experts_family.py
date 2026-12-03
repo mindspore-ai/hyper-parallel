@@ -133,7 +133,7 @@ def GroupedExperts(  # pylint: disable=invalid-name
         initial_capacity_factor: Mega push receive-capacity factor; None uses the backend default.
         capacity_growth_factor: Mega push growth factor; None uses the backend default.
         moonep_replica_capacity: Maximum remote expert rows per rank; None means E/EP.
-        execution_backend: MoonEP strategy: collective_autograd or collective_managed.
+        execution_backend: MoonEP collective strategy or optional backend module:factory path.
         execution_options: Explicit MoonEP policy, transport and reuse options.
 
     Note:

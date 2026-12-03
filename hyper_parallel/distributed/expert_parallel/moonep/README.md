@@ -1,9 +1,13 @@
 # MoonEP execution
 
 `MoonEPGroupedExperts` owns the Parameters and calls `MoonEPContext.execute_experts`
-with original tokens and router outputs. `execution_backend` selects the default
-`collective_autograd` or `collective_managed`. Managed execution supports NF,
-token deduplication and chunked token execution.
+with original tokens and router outputs. `execution_backend` selects the unchanged
+`collective_autograd` default, `collective_managed`, `megamoe_managed`, or a `module:factory`
+path. VeOmni exposes `nonfused`, `megamoe` and `megakernel`. The `megamoe` variant uses
+the upstream BF16 push executor with an HP-owned replica plan and requires
+`moonep_token_dedup=False`. The existing factory
+`hyper_multicore.routed_experts:create_expert_backend` remains available through
+`megakernel` for dense and grouped execution in builds that provide it.
 
 ## Read the execution path
 
@@ -18,6 +22,8 @@ collective paths are loaded during the EP configuration handshake.
 | `collective.py`, `moonep_collective.py` | Shared collective order and default managed NF implementation |
 | `dedup/dedup_collective.py`, `chunk/chunk_execution.py` | Peer/token-grouped forward and interleaved per-round execution |
 | `expert_parameters.py` | Shared collective prepare-W, lease, gradient-return and home accumulation |
+| `megamoe_execution.py` | Upstream MegaMoE physical slot mapping and HP W/G binding |
+| `external_execution.py` | Factory-based execution and route lowering for the existing routed backend |
 
 NF dispatches token selections, waits for W at the first expert compute, saves
 activations, releases the original-forward lease and returns choice outputs.
@@ -31,8 +37,10 @@ and execution available. Replay retains the last lease for real backward.
 original invocation's routing until its true backward completes. `weight_leases[key]`
 is a shorter-lived physical weight borrow. Returning a lease does not retire a plan.
 Service resolves these registries before passing concrete binding/plan/lease data to
-Resources. The shared `RoutingPlacement` provides counts and destination quotas.
-NF builds its execution plan in `routing/plan.py`.
+Resources. The external backend receives EP geometry, tensors, options and the shared
+statistics counter. It owns physical lowering and workspaces. The shared
+`RoutingPlacement` provides counts and destination quotas to each lowering.
+NF builds its execution plan in `routing/collective_execution_plan.py`.
 
 ## Preparation and update boundaries
 
@@ -43,11 +51,11 @@ keys and optimizer ownership remain with the original modules. Expert TP is
 unsupported and EP=1 keeps the family's local fallback.
 
 Managed execution requires output weighting, static top-k, supported SwiGLU and
-`overlap_shared_expert=False`. Managed paths use ordinary `loss.backward()` and call
+`overlap_shared_expert=False`. Both paths use ordinary `loss.backward()` and call
 `service.finish_step()` after
 gradient delivery and before `optimizer.step()`. `close_module_runtimes(model)` closes
 each service through its fixed owner; repeated close is harmless. Incompatible
-service groups and invalid local schedules fail explicitly. Every rank
+Megakernel service groups and invalid local schedules fail explicitly. Every rank
 must execute the same model schedule; local failures terminate the distributed job.
 
 ## FSDP hooks
@@ -68,7 +76,9 @@ stream. The post-unshard hook copies the data needed by replica preparation
 before the replica stream can read it. Other invocations prepare their replicas
 at their demand boundary. The first replica reader joins the weight-ready event.
 
-Managed paths publish gradients for `fsdp_pre_reduce`.
+Both paths publish gradients for `fsdp_pre_reduce`. The contribution may carry
+a backend completion callback and a stream for compatible FSDP reductions.
+The result consumer waits the recorded event even when EFS has size one.
 For delayed reduction, FSDP also consumes pending gradients before its root fallback.
 
 FSDP gathers each expert parameter using its configured dtype before notifying
@@ -87,13 +97,17 @@ ordered lists; replay uses independent cursors and reuses each original key/plan
 Only routing IDs are cached; scores remain differentiable.
 
 Replay entry calls `Service.begin_checkpoint_replay` with each service's last
-original call in the region. At the next expert bind, the previous replay
-lease is returned once its last reader finishes. True backward completes keys in
-reverse original order. FSDP restores intermediate released leases with a fresh
-home-ready fence. `replay_released` must drain before the next step.
+original call in the region. An ordered backend may restore parked storage
+at this boundary or at the first expert output-gradient hook. Admission at
+either boundary preserves the original trace until its true backward. At the next expert bind, the previous replay
+lease is returned through the backend's last-reader protocol. True backward still
+completes keys in reverse original order. FSDP restores intermediate released leases
+with a fresh home-ready fence; `replay_released` must drain before the next step.
 
 Standalone NF supports repeated bindings/routers in one region. Reusing the same
-FSDP expert module for multiple live original calls remains rejected.
+FSDP expert module for multiple live original calls remains rejected. A backend
+that declares an ordered window requires the registered forward order and
+validates reverse order at the common autograd boundary.
 VeOmni's separate router cache retains its same-router-repeat limitation; HP's ordered
 route helper does not change that adapter's contract.
 
@@ -106,15 +120,32 @@ The returned `allocation[expert, compute_rank]` counts rows that rank will execu
 Status `[7]` contains validity and migration/copy diagnostics plus fallback selection.
 
 NF's standard device/table-graph path and its CPU fallback use `tensor`. NF's NPU
-dedup eager descriptor path uses `host`. The tensor operations remain traceable.
-The host path uses CPU descriptors and preserves its NumPy planning policy. Both implementations preserve the same managed allocation
+dedup/selection-v1 eager descriptor path and Megakernel's admitted host descriptor
+path use `host`. The choice is explicit,
+not inferred from where a tensor happens to reside: tensor operations must remain
+traceable, while the host path already needs CPU descriptors and preserves its
+NumPy planning policy. Both implementations preserve the same managed allocation
 policy and return INT64 allocation `[expert, rank]` plus status `[7]`.
 Tensor execution defers data-dependent validity to the existing control boundary.
 The default collective-autograd planner keeps its original separate policy.
 
-`execution_options` carries the `token_dedup` switch and gradient accumulation fusion.
-`chunk_rows` selects the chunked token pipeline and is mutually exclusive with
-token deduplication.
+Plain NF does not require HyperMulticore. Device FD resolves optional transport
+primitives lazily through `external_execution.py`. The managed factory independently
+owns Megakernel execution and uses the same routed payload, manifest, matching
+Torch schemas and private SHMEM libraries. HP passes native implementations
+only borrowed local views, physical gradient targets and a collective stream.
+
+`execution_options` carries the `token_dedup` switch, gradient accumulation fusion and
+backend-specific options. `chunk_rows` selects the NF token pipeline and cannot be
+combined with Megakernel or dedup execution.
+
+For `megamoe_managed`, HP uses the same placement for collective W/G and for the
+virtual expert IDs supplied to MegaMoE. Its FSDP post-unshard can submit the W
+lease before native execution. The native backward consumes that lease and
+delivers physical dW to HP when its fused kernel has been submitted. HP queues
+guest G on the EP stream, publishes the home contribution and passes the packet
+to the original pre-reduce hook. G overlap is limited by the completion of the
+fused kernel, and requires independent work after that boundary.
 
 ## Control communication
 
@@ -124,4 +155,7 @@ provider and execution-order checks remain; rank-local failure requires terminat
 the distributed job rather than converging diagnostic results before each phase.
 
 Routing counts and token/W/G payloads still use the EP device group. Host placement
-also consumes local D2H metadata.
+also consumes local D2H metadata; that copy is not inter-rank CPU communication.
+SHMEM bootstrap IDs and final lifecycle results remain necessary, and use device
+tensor control frames on HCCL. Symmetric window initialization/free barriers retain
+their HCCL device transport and host completion requirement.

@@ -60,11 +60,13 @@ def run_layout(args, layout, rank, device, ep, efs, reference=None):
     """Train one checkpoint layout and compare each step with the split reference."""
     generator = torch.Generator().manual_seed(1729)
     experts, branches = [], []
+    native = args.variant == 'megakernel'
     step_rows = (64, 95)
     options = {'gradient_accumulation_fusion': False, 'token_dedup': args.variant == 'dedup'}
     if options['token_dedup']:
         options['max_route_tokens_per_rank'] = max(step_rows)
-    options['prefetch_depth'] = args.depth
+    if not native:
+        options['prefetch_depth'] = args.depth
     if args.variant == 'chunk':
         options['chunk_rows'] = 32
     for _ in range(2):
@@ -72,7 +74,9 @@ def run_layout(args, layout, rank, device, ep, efs, reference=None):
         down = torch.randn(6, 128, 128, generator=generator) * 0.025
         expert = MoonEPGroupedExperts(
             config=GroupedExpertsConfig(6, 128, 128, top_k=2, num_layers=2, routing_weight_mode='output'),
-            execution_backend='collective_managed',
+            execution_backend=(
+                'hyper_multicore.routed_experts:create_expert_backend' if native else 'collective_managed'
+            ),
             execution_options=options,
             overlap_shared_expert=False,
         )
@@ -184,7 +188,7 @@ def run(args):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('--variant', choices=('nf', 'dedup', 'chunk'), required=True)
+    parser.add_argument('--variant', choices=('nf', 'dedup', 'chunk', 'megakernel'), required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--depth', type=int, choices=(0, 1), default=1)
     run(parser.parse_args())

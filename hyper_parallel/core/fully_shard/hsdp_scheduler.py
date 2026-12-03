@@ -17,6 +17,7 @@ import functools
 import inspect
 import weakref
 from collections import deque
+from contextlib import nullcontext
 from itertools import chain
 from typing import Any, Callable, List, Mapping, Optional, ParamSpec, Tuple, TypeVar, Union
 
@@ -487,17 +488,20 @@ class HSDPSchedulerV2:
             logger.debug("hook=backward_hook action=post_backward module=%s", self.hsdp_state)
             # An empty root would consume a child's tail without issuing its own work.
             if not self.scheduler_ctx.defer_grad_finalize or self.hsdp_state.hsdp_params:
-                self._notify_pre_reduce()
-                self.hsdp_state.post_backward()
+                with self._gradient_delivery_context():
+                    self.hsdp_state.post_backward()
         if self._fsdp_group_post_pending is not None:
             self._fsdp_group_post_pending.clear()
 
-    def _notify_pre_reduce(self) -> None:
-        """Deliver module-owned gradients before FSDP reduction."""
+    def _gradient_delivery_context(self):
+        """Take module-owned gradients before either FSDP reduction entry."""
         delivery = _resolve_module_hook(getattr(self, "_module_pre_reduce_hook", None))
         if delivery is not None:
             with torch.profiler.record_function("fsdp::gradient_delivery"):
-                delivery(self.hsdp_state)
+                context = delivery(self.hsdp_state)
+            if context is not None:
+                return context
+        return nullcontext()
 
     # pylint: disable=W0613
     @staticmethod
@@ -675,19 +679,19 @@ class HSDPSchedulerV2:
         state = self.hsdp_state
         if not state.hsdp_params:
             return
-        self._notify_pre_reduce()
-        state.accumulate_grads_in_reduce_dtype_and_reshard()
-        if not state.reduce_grads:
-            return
-        if any(
-            param.reduce_scatter_comm_ctx.reduce_scatter_output is not None
-            and (param.unsharded_param.grad is not None or param.unsharded_accumulated_grad_data is not None)
-            for param in state.hsdp_params
-        ):
-            # Keep the full gradient on the parameter until the previous RS releases its slot.
-            return
-        state.issue_reduce_scatter_for_current_module()
-        self.scheduler_ctx.merge_reduce_scatter_tail()
+        with self._gradient_delivery_context():
+            state.accumulate_grads_in_reduce_dtype_and_reshard()
+            if not state.reduce_grads:
+                return
+            if any(
+                param.reduce_scatter_comm_ctx.reduce_scatter_output is not None
+                and (param.unsharded_param.grad is not None or param.unsharded_accumulated_grad_data is not None)
+                for param in state.hsdp_params
+            ):
+                # Keep the full gradient on the parameter until the previous RS releases its slot.
+                return
+            state.issue_reduce_scatter_for_current_module()
+            self.scheduler_ctx.merge_reduce_scatter_tail()
 
     def _finalize_unused_prefetches(self) -> None:
         """Wait and release this scheduler's unused all-gathers after backward.

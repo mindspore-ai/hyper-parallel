@@ -225,6 +225,48 @@ class TokenDedup:
         )
 
 
+@dataclass(frozen=True)
+class GroupedTokenRoute:
+    """Native peer/token coordinates; packet-only NF tables stay construction-local.
+
+    Tokens index original source rows; source_choices retains the original
+    selection extent. Send/recv tuples are EP-peer counts. Source members are
+    INT32 row-group tables with -1 for absent members. The common plan owns
+    these coordinates through the last replay or backward reader.
+    """
+
+    forward_tokens: torch.Tensor
+    forward_send: tuple[int, ...]
+    forward_recv: tuple[int, ...]
+    backward_tokens: torch.Tensor
+    backward_send: tuple[int, ...]
+    backward_recv: tuple[int, ...]
+    source_choices: torch.Tensor
+    forward_source_members: torch.Tensor
+    backward_source_members: torch.Tensor
+    width: int
+    reduction_scales: torch.Tensor
+    forward_singleton_slots: torch.Tensor
+
+    @property
+    def saved_rows(self) -> int:
+        """Count omitted forward vectors using the original selection extent."""
+        return self.source_choices.numel() - sum(self.forward_send)
+
+    def combine_forward(self, values: torch.Tensor, scores: torch.Tensor, tokens: int) -> torch.Tensor:
+        """Weight raw singleton rows during the same source reduction as FP32 partials."""
+        scales = self.reduction_scales
+        if scores.dtype == torch.float32 and self.width % 32 == 0 and scores.numel():
+            slots = self.forward_singleton_slots
+            weights = scores.flatten().gather(0, slots.clamp_min(0).flatten().long()).view_as(slots)
+            scales = torch.where(slots >= 0, weights, scales)
+        return _sum_rows(values, self.forward_tokens, tokens, self.forward_source_members, self.width, scales)
+
+    def sum_rows(self, values: torch.Tensor, lookup: torch.Tensor, rows: int, members: torch.Tensor) -> torch.Tensor:
+        """Reduce native partials with the same implementation used by NF."""
+        return _sum_rows(values, lookup, rows, members, self.width, self.reduction_scales)
+
+
 def _sum_rows(
     values: torch.Tensor,
     lookup: torch.Tensor,
@@ -381,3 +423,17 @@ class _ReturnVectors(torch.autograd.Function):
         values, scores = ctx.saved_tensors
         dv, ds = plan.backward_weighted_outputs(values, received, scores)
         return dv, None, None, ds, None
+
+
+@dataclass(frozen=True)
+class GroupPlan:
+    """Original choice identities and expert row maps shared by all packet phases."""
+
+    token_transport: GroupedTokenRoute
+    source_forward: torch.Tensor
+    source_backward: torch.Tensor
+    target_forward: torch.Tensor
+    target_backward: torch.Tensor
+    row_slots: torch.Tensor
+    score_bf16: bool
+    receive_geometry: Any

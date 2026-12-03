@@ -26,9 +26,34 @@ import torch.distributed as dist
 from .routing.plan import record_collective_plan_statistics
 from .expert_parameters import CollectiveExpertParameterResources
 from .moonep_collective import MoonEPCollectiveExecution
-from .checkpoint_replay import bind_execution
+from .checkpoint_replay import bind_execution, is_replaying
+from .collective_exchange import communication_stream
 from .lifecycle import ExecutionKey, ExpertExecutionPolicy, MoonEPExecutionLifecycle
-from .routing.device_routing_tables import HostControl, gather_route_counts
+from .external_execution import BackendExpertFunction, compile_routed_rank_route
+from .fsdp import validate_parameter_ownership
+from .routing.device_routing_tables import HostControl, gather_route_counts, inverse_permutation, route_histogram
+from .routing.placement import plan_host_placement
+
+class ExpertBinding:
+    """Own the Python module and expose only plain geometry to an external backend."""
+
+    def __init__(self, owner: torch.nn.Module, read_weights: Callable, geometry: dict, options: dict) -> None:
+        self.owner, self.read_weights = owner, read_weights
+        self.group, self.ranks = geometry["ep_group"], geometry["ep_size"]
+        self.rank = dist.get_rank(self.group) if dist.is_initialized() else 0
+        self.experts, self.top_k = geometry["num_experts"], geometry["top_k"]
+        self.home_count = self.experts // self.ranks
+        self.replica_capacity = geometry["replica_capacity"]
+        if self.replica_capacity is None:
+            self.replica_capacity = self.home_count
+        self.gradient_accumulation_fusion = options.get("gradient_accumulation_fusion")
+        self.token_dedup = options.get("token_dedup", False)
+        self.max_route_tokens_per_rank = options.get("max_route_tokens_per_rank")
+        self.geometry = dict(geometry, ep_rank=self.rank)
+        self.options = options
+        self.runtime = self.gradient_owner = None
+        self.layer = -1
+
 
 class CollectiveExpertBinding:
     """接收原始router结果，在实际experts模块边界内执行脚本MoonEP。"""
@@ -88,16 +113,34 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
         self,
         executors: list,
         *,
+        backend_factory: Callable | None = None,
         standalone_prefetch: bool = False,
+        use_megamoe: bool = False,
     ) -> None:
         """Bind common owners and construct optional physical resources lazily."""
         super().__init__(executors)
         self.policy = ExpertExecutionPolicy(standalone_prefetch)
+        self._backward_window = False
         self._routing_admitted = False
         self._route_buffers = {}
+        self.use_megamoe = use_megamoe
+        self.megamoe = None
         self._configure_groups()
-        self.resources = CollectiveExpertParameterResources(executors, self.statistics)
-        self.stages = ()
+        self.backend = self.resources = None
+        if backend_factory is None:
+            self.resources = CollectiveExpertParameterResources(executors, self.statistics)
+            self.stages = ()
+        else:
+            weight_slots = 2
+            for executor in executors:
+                scheduler = getattr(executor.owner, "hsdp_scheduler", None)
+                if scheduler is not None:
+                    depth = max(len(scheduler.forward_prefetch_cells), len(scheduler.backward_prefetch_cells))
+                    weight_slots = max(weight_slots, 1 + depth)
+            self.backend = backend_factory(
+                [(executor.geometry, executor.options) for executor in executors], self.statistics, weight_slots
+            )
+            self.weight_slots = weight_slots
 
     def _select_collective(self, executor):
         """Load only the configured execution path."""
@@ -114,9 +157,11 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
         return implementation(executor, self.resources, self.statistics)
 
     def create_execution_key(self, executor: Any) -> ExecutionKey:
-        """Create one original invocation in the retained trace."""
+        """Create one original invocation after opening its forward resource window."""
         if self.policy.closed or self.policy.poisoned:
             raise RuntimeError("MoonEP is closed or has failed")
+        if self.backend is not None and executor.layer == 0 and not self.trace:
+            self.backend.begin_forward_window()
         key = super().create_execution_key(executor)
         self.policy.record_new_execution(key)
         return key
@@ -126,10 +171,17 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
         if key.version != self.version:
             raise RuntimeError("An old execution cannot read weights after an optimizer update")
         if key in self.weight_leases:
-            self.statistics["weight_lease_hits"] += 1
+            if self.backend is None:
+                self.statistics["weight_lease_hits"] += 1
             return self.weight_leases[key]
         binding, plan = self.executions[key]
-        lease = self.resources.prepare_expert_weights(binding, plan, key, ready_events=ready_events)
+        if self.backend is None:
+            lease = self.resources.prepare_expert_weights(binding, plan, key, ready_events=ready_events)
+        else:
+            if self.backend.parked or len(self.weight_leases) >= self.weight_slots:
+                raise RuntimeError("Weight preparation requires an admitted window and an available lease")
+            with torch.no_grad():
+                lease = self.backend.prepare_weights(binding.layer, plan, binding.read_weights(), ready_events)
         self.weight_leases[key] = lease
         self.statistics["materializations"] += 1
         self.statistics["max_live_weight_leases"] = max(
@@ -141,38 +193,61 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
         """Borrow fresh views of the currently restored home parameters."""
         lease = self.require_weight_lease(key)
         binding, plan = self.executions[key]
-        return self.resources.acquire_expert_weight_views(binding, plan, lease)
+        if self.backend is None:
+            return self.resources.acquire_expert_weight_views(binding, plan, lease)
+        return self.backend.acquire_weights(binding.layer, plan, lease, binding.read_weights())
 
     def release_expert_weight_lease(self, key: ExecutionKey) -> None:
         """Release the physical lease before retiring its shared invocation."""
         lease = self.weight_leases[key]
-        self.resources.release_expert_weight_lease(lease)
+        if self.backend is None:
+            self.resources.release_expert_weight_lease(lease)
+        else:
+            self.backend.release(lease)
         del self.weight_leases[key]
 
     def complete_expert_execution(self, key: ExecutionKey) -> None:
         """Retire per-call resources while keeping the parameter version intact."""
         executor, plan = super().complete_expert_execution(key)
         self.policy.retire_completed_execution(self, key, executor, plan)
-        self.stages[key.layer].retire_plan(plan)
+        if self.backend is None:
+            if self.megamoe is None:
+                self.stages[key.layer].retire_plan(plan)
+        else:
+            self.backend.retire(plan)
+            if self._backward_window and not self.trace:
+                self.backend.end_backward_window()
+                self._backward_window = False
 
     def finish_step(self) -> None:
         """Require complete gradient delivery before advancing the parameter version."""
         if self.policy.closed:
             raise RuntimeError("MoonEP service is closed")
         self.policy.validate_parameter_version_end(self)
-        self.resources.weight_workspace.clear()
+        if self._backward_window:
+            raise RuntimeError("MoonEP still owns a backward resource window")
+        if self.backend is None:
+            self.resources.weight_workspace.clear()
         self.fsdp_prefetch_candidates.clear()
         self.version += 1
 
     def external_memory_bytes(self) -> int:
-        """Report memory allocated outside the Torch allocator."""
-        return 0
+        """Report off-allocator memory without knowing the provider's workspace type."""
+        if self.backend is not None:
+            return self.backend.external_memory_bytes()
+        return 0 if self.megamoe is None else self.megamoe.external_memory_bytes()
 
     def close(self) -> None:
         """Validate ownership and drain the selected physical backend."""
         if self.policy.closed:
             return
+        if self.backend is not None and self.backend.initialization_failed:
+            self.backend.close()
         self.policy.validate_parameter_version_end(self)
+        if self.backend is not None:
+            self.backend.close()
+        if self.megamoe is not None:
+            self.megamoe.close()
         self._route_buffers.clear()
         self.fsdp_prefetch_candidates.clear()
         self.policy.closed = True
@@ -185,13 +260,32 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
         if key.version != self.version or key not in self.executions:
             self.policy.poisoned = True
             raise RuntimeError("MoonEP backward received a retired execution")
+        if self.backend is not None and not self._backward_window:
+            try:
+                if not self.backend.initialized or self.backend.ordered_window and (
+                    len(self.trace) != len(self.executors)
+                    or len(self.executions) != len(self.trace)
+                    or any(
+                        item.version != self.version or item.layer != layer
+                        or item.invocation != key.invocation - len(self.trace) + layer + 1
+                        for layer, item in enumerate(self.trace)
+                    )
+                ):
+                    raise RuntimeError("MoonEP backend requires a complete original forward window")
+                if self.backend.parked:
+                    self.backend.begin_backward_window()
+                self._backward_window = True
+            except BaseException:
+                self.policy.poisoned = True
+                raise
         return grad
 
     def prepare_backward_weight_access(self, executor: Any, key: ExecutionKey) -> None:
         """Restore standalone weights at their original replay and prefetch boundary."""
         if executor.layer not in self.fsdp_layers:
             self.prepare_expert_weights(key)
-            self.policy.prefetch_previous(self, key)
+            if self.backend is None:
+                self.policy.prefetch_previous(self, key)
 
     def prepare_forward_execution(
         self,
@@ -206,13 +300,17 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
         """Build the original route once; checkpoint replay reuses its retained plan."""
         if not self._routing_admitted:
             self._admit_routing_configuration(executor, hidden.device)
-        self._collective_forward_execution(executor, key, hidden, ids, scores, expert_weights=expert_weights)
+        if self.backend is None:
+            self._collective_forward_execution(executor, key, hidden, ids, scores, expert_weights=expert_weights)
+        else:
+            self._prepare_backend_execution(executor, key, hidden, ids, scores, expert_weights)
 
     def _admit_routing_configuration(self, executor, device):
         """Agree on the mode and fixed frame sizes before variable route or native payloads."""
         error = None
         layers = ()
         backend_identity = ()
+        megamoe = None
         try:
             layers = tuple(
                 (item.token_dedup, item.max_route_tokens_per_rank, item.top_k, item.experts, item.replica_capacity,
@@ -226,16 +324,30 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
                     from .dedup.dedup_plan import RouteFrameBuffers, route_capacity
 
                     route_capacity(cap, top_k, executor.ranks)
+            if self.backend is not None and any(layer[0] for layer in layers):
+                from hyper_multicore import routed_experts
+
+                backend_identity = routed_experts.capabilities(("grouped_megakernel_v1", "forward_dedup_v1"))
+                if routed_experts.vector_core_count() != 48:
+                    raise ValueError("grouped MoonEP requires the 24 Cube / 48 Vector launch geometry")
             for enabled, cap, top_k, experts, _, _ in layers:
                 if enabled and (cap, top_k, experts) not in self._route_buffers:
                     self._route_buffers[cap, top_k, experts] = RouteFrameBuffers.allocate(
                         cap, top_k, executor.ranks, device, experts
                     )
-            self.stages = tuple(self._select_collective(item) for item in self.executors)
+            if getattr(self, "use_megamoe", False):
+                if any(layer[0] or layer[-1] is not None for layer in layers):
+                    raise ValueError("Managed MegaMoE currently supports per-choice routing without chunking")
+                from .megamoe_execution import MegaMoeExecution
+
+                megamoe = MegaMoeExecution(executor)
+                backend_identity = ("megamoe",)
+            elif self.backend is None:
+                self.stages = tuple(self._select_collective(item) for item in self.executors)
         except Exception as exc:
             error = exc
         digest = hashlib.sha256(repr((4, layers, backend_identity)).encode()).digest()
-        record = torch.tensor((0, len(layers), *digest, int(error is not None)),
+        record = torch.tensor((int(self.backend is not None), len(layers), *digest, int(error is not None)),
                               dtype=torch.int32, device="cpu")
         if device.type != "cpu":
             record = record.pin_memory().to(device, non_blocking=True)
@@ -249,6 +361,7 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
             self._route_buffers.clear()
             raise RuntimeError("MoonEP EP ranks disagreed on the backend, dedup layout, capacity or ABI"
                                + (f": {error}" if error is not None else "")) from error
+        self.megamoe = megamoe
         self._routing_admitted = True
 
     def execute_experts(
@@ -261,12 +374,14 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
         expert_weights: tuple[torch.Tensor, torch.Tensor] | None = None,
         output_shape: tuple | None = None,
     ) -> torch.Tensor:
-        """Execute original tokens through the selected collective path."""
+        """Execute original tokens and attach admission before the FSDP output hook."""
         executor = self.executors[execution_layer_index]
         key = self.resolve_forward_execution_key(executor, hidden_states, topk_ids, topk_weights, expert_weights)
         output = self._execute_expert_graph(executor, key, hidden_states, topk_ids, topk_weights, expert_weights)
         if output_shape is not None:
             output = output.reshape(output_shape)
+        if self.backend is not None and key in self.executions and output.requires_grad and not is_replaying():
+            output.register_hook(partial(self.admit_backward, key))
         return output
 
     def _configure_groups(self) -> None:
@@ -299,11 +414,23 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
     ) -> torch.Tensor:
         """Preserve graph-external weighting and inference retirement for each ABI."""
         weights = expert_weights if expert_weights is not None else executor.read_weights()
-        return self.stages[key.layer].run_forward(self, key, hidden, scores, weights)
+        if self.megamoe is not None:
+            return self.megamoe.run_forward(self, key, hidden, scores, weights)
+        if self.backend is None:
+            return self.stages[key.layer].run_forward(self, key, hidden, scores, weights)
+        scores = scores.contiguous()
+        self.backend.validate_inputs(executor.layer, hidden, ids, scores, weights)
+        raw = BackendExpertFunction.apply(hidden.reshape(-1, hidden.shape[-1]), scores, *weights, key, self)
+        self.finish_raw(key, raw)
+        return raw.reshape_as(hidden)
 
     def finish_raw(self, key, raw):
         """Retire inference calls before path-specific output combination."""
         requires_backward = torch.is_grad_enabled() and raw.requires_grad
+        if self.backend is not None and not is_replaying() and key.layer == len(self.executors) - 1:
+            if requires_backward and self.weight_leases:
+                raise RuntimeError("Cannot park weights during a live forward lease")
+            self.backend.end_forward_window(park_weights=requires_backward)
         if not requires_backward:
             self.complete_expert_execution(key)
 
@@ -376,20 +503,29 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
             return
         with torch.profiler.record_function("moonep::plan"):
             try:
-                admit_dedup = (
-                    partial(self._admit_full_dedup, executor, key, hidden, ids, scores)
-                    if executor.token_dedup else None
-                )
-                plan = self.stages[key.layer].build_token_plan(
-                    key, hidden, ids, scores, graphs=self.resources.planning_graphs,
-                    prepare_home_layout=partial(self.prepare_home_layout, executor, key), admit_dedup=admit_dedup,
-                )
+                if self.megamoe is not None:
+                    home = executor.read_weights()
+                    plan = self.megamoe.build_token_plan(
+                        executor, ids, admit_counts=partial(
+                            self._admit_route_counts, executor, key, hidden, ids, scores, home, True,
+                            managed=True,
+                        )
+                    )
+                else:
+                    admit_dedup = (
+                        partial(self._admit_full_dedup, executor, key, hidden, ids, scores)
+                        if executor.token_dedup else None
+                    )
+                    plan = self.stages[key.layer].build_token_plan(
+                        key, hidden, ids, scores, graphs=self.resources.planning_graphs,
+                        prepare_home_layout=partial(self.prepare_home_layout, executor, key), admit_dedup=admit_dedup,
+                    )
                 self.statistics["plans"] += 1
                 record_collective_plan_statistics(self.statistics, plan)
                 self.executions[key] = executor, plan
             except BaseException:
                 self.resources.cancel_home_layout(key)
-                if executor.token_dedup:
+                if executor.token_dedup or self.megamoe is not None:
                     self.policy.poisoned = True
                 raise
 
@@ -397,19 +533,126 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
         from .dedup.dedup_plan import admit_full_dedup
 
         invalid = (
-            invalid or self.policy.poisoned or self.policy.closed
+            invalid or self.policy.poisoned or self.policy.closed or self._backward_window
             or key.version != self.version or key.invocation != self.sequence or key.layer != executor.layer
             or not self.trace or self.trace[-1] != key
         )
         buffers = self._route_buffers[executor.max_route_tokens_per_rank, executor.top_k, executor.experts]
         route = admit_full_dedup(
             executor, key, hidden, ids, scores, invalid=invalid, buffers=buffers,
-            prefetch_home_layout=prefetch_home_layout,
+            prefetch_home_layout=prefetch_home_layout, keep_target_slots=self.backend is None,
         )
         self.statistics["dedup_route_frames"] += 1
         self.statistics["dedup_choice_rows"] += sum(route.source.selection_counts)
         self.statistics["dedup_group_rows"] += sum(route.source.group_counts)
         return route
+
+    def _prepare_backend_execution(
+        self, executor: Any, key: ExecutionKey, hidden: torch.Tensor, ids: torch.Tensor,
+        scores: torch.Tensor, expert_weights: tuple | None,
+    ) -> None:
+        """Compile the selected backend from admitted counts and logical row intervals."""
+        home = executor.read_weights() if expert_weights is None else expert_weights
+        try:
+            if not self.backend.initialized:
+                validate_parameter_ownership(tuple(binding.owner for binding in self.executors))
+                stream = communication_stream(executor.group, home[0].device)
+                self.backend.initialize(executor.layer, home, stream)
+            if key in self.executions:
+                self.backend.validate_inputs(executor.layer, hidden, ids, scores, home)
+                return
+            if executor.token_dedup:
+                input_error = None
+                try:
+                    self.backend.validate_inputs(executor.layer, hidden, ids, scores, home)
+                except Exception as exc:
+                    input_error = exc
+                logical = self._admit_full_dedup(executor, key, hidden, ids, scores, invalid=input_error is not None)
+                placement = logical.placement
+                order = logical.entry_order
+                inverse = inverse_permutation(order)
+            else:
+                counts, order, inverse = self._admit_route_counts(executor, key, hidden, ids, scores, home, False)
+                placement = plan_host_placement(counts, executor.replica_capacity)
+            route = compile_routed_rank_route(placement.counts, placement.allocation, executor.rank)
+            grouped = (
+                logical.native(scores, hidden.shape[-1], self.backend.receive_geometry, route.boundaries)
+                if executor.token_dedup else None
+            )
+            self.executions[key] = executor, self.backend.compile(
+                executor.layer, route, placement, order, inverse, grouped
+            )
+            self.statistics["max_selection_rows"] = max(self.statistics["max_selection_rows"], ids.numel())
+            self.statistics["max_received_rows"] = max(self.statistics["max_received_rows"], route.received_rows)
+            self.statistics["remote_experts_max"] = max(
+                self.statistics["remote_experts_max"],
+                sum(expert // executor.home_count != executor.rank for expert in route.active_experts),
+            )
+            self.statistics["plans"] += 1
+            self.statistics["planner_fallbacks"] += int(placement.fallback)
+        except BaseException:
+            self.policy.poisoned = True
+            raise
+
+    def _admit_route_counts(self, executor: Any, key: ExecutionKey, hidden: torch.Tensor, ids: torch.Tensor,
+                           scores: torch.Tensor, home: tuple, overlap_sort: bool, *, managed: bool = False) -> tuple:
+        """Exchange extent and execution identity together before replica or token payloads."""
+        error = None
+        flat = ids.reshape(-1)
+        try:
+            if managed:
+                self.megamoe.validate_inputs(hidden, ids, scores, home, executor)
+            else:
+                self.backend.validate_inputs(executor.layer, hidden, ids, scores, home)
+            if ids.numel() > 2**20 or not 1 <= executor.experts <= 2**20:
+                raise ValueError("expert counts exceed the exact histogram extent")
+            local = route_histogram(flat, executor.experts)
+        except Exception as exc:
+            error = exc
+            local = torch.zeros(executor.experts, dtype=torch.int64, device=ids.device)
+        expected = (key.invocation - 1) % len(self.executors)
+        invalid = (
+            error is not None or self._backward_window or self.policy.poisoned or self.policy.closed
+            or key.version != self.version or key.invocation != self.sequence or key.layer != executor.layer
+            or not self.trace or self.trace[-1] != key
+            or self.backend is not None and self.backend.ordered_window and (expected != executor.layer or len(self.trace) > len(self.executors))
+        )
+        identity = (key.layer, key.invocation, key.version, len(self.executors), expected)
+        if managed:
+            mask = sum(int(value.requires_grad) << i for i, value in enumerate((hidden, scores, *home)))
+            identity += (int(torch.is_grad_enabled()), mask)
+            if error is None and ids.shape[1] > 1:
+                sorted_choices = ids.float().sort(dim=1).values
+                duplicate = (sorted_choices[:, 1:] == sorted_choices[:, :-1]).any()
+            else:
+                duplicate = None
+        header = torch.tensor((*identity, int(invalid)), dtype=torch.int64)
+        payload = torch.cat((local, header.pin_memory(device=ids.device).to(ids.device, non_blocking=True)))
+        payload[-1].bitwise_or_((local.sum() != ids.numel()).long())
+        if managed and duplicate is not None:
+            payload[-1].bitwise_or_(duplicate.long())
+        gathered, work = gather_route_counts(
+            payload, executor.ranks, executor.group, async_op=overlap_sort, force_collective=not managed
+        )
+        order = inverse = None
+        if work is not None:
+            work.wait()
+            snapshot = HostControl(gathered)
+            if error is None:
+                order = torch.argsort(flat.float(), stable=True)
+                if not managed:
+                    inverse = inverse_permutation(order)
+            host = snapshot.wait()
+        else:
+            host = gathered.cpu()
+        rows = host[:, executor.experts:].tolist()
+        if not rows or any(row[-1] or row[:-1] != rows[0][:-1] for row in rows):
+            raise RuntimeError(f"MoonEP route admission failed across the EP group: {rows}") from error
+        if order is None:
+            order = torch.argsort(flat.float(), stable=True)
+            if not managed:
+                inverse = inverse_permutation(order)
+        return host[:, :executor.experts], order, inverse
 
     def begin_checkpoint_replay(self, backward_key: ExecutionKey, *, error: Any = None) -> None:
         """Allow replay before the output gradient hook without consuming the true B key."""
@@ -420,9 +663,15 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
         ):
             error = RuntimeError("MoonEP replay requires a live original invocation")
         if error is not None:
+            if self.backend is not None:
+                self.policy.poisoned = True
             raise error
         if self.trace[-1] == backward_key:
             self.admit_backward(backward_key)
+        elif self.backend is not None and self.backend.ordered_window:
+            self.policy.poisoned = True
+            raise RuntimeError("Ordered MoonEP replay requires the current backward region")
+
     def release_replay_lease(self, key: ExecutionKey) -> None:
         """Return only a live intermediate R lease, retaining its original plan/trace."""
         if key not in self.executions or key not in self.trace:

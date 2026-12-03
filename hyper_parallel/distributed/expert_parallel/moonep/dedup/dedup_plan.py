@@ -22,7 +22,7 @@ import torch.distributed as dist
 from .dedup_device_geometry import _order, _prefix, _take_masked, compile_device_geometry
 from ..routing.device_routing_tables import expand_segments, inverse_permutation
 from ..routing.placement import plan_host_placement
-from .dedup_transport import MixedReturn, PacketRows, TokenDedup
+from .dedup_transport import GroupPlan, GroupedTokenRoute, MixedReturn, PacketRows, TokenDedup
 
 _HEADER = 16
 _MAGIC = 0x4D455031
@@ -144,6 +144,34 @@ class FullDedupPlan:
     token_groups: np.ndarray
     top_k: int
     entry_order: np.ndarray | torch.Tensor
+
+    def native(self, scores, width, receive_geometry, boundaries):
+        """Create native descriptors from the shared choice and group coordinates."""
+        source = self.source.on(scores.device)
+        target = self.target.on(scores.device)
+        token_groups = _tensor(self.token_groups, scores.device)
+        lengths = tuple(b - a for a, b in zip((0, *boundaries[:-1]), boundaries))
+        rows = torch.arange(sum(lengths), dtype=torch.int32, device=scores.device)
+        lengths_cpu = torch.tensor(lengths, dtype=torch.int32, device="cpu")
+        experts = torch.repeat_interleave(
+            torch.arange(len(lengths), dtype=torch.int32, device=scores.device),
+            lengths_cpu.to(scores.device, non_blocking=True), output_size=sum(lengths),
+        )
+        starts = (_prefix(lengths_cpu)).to(scores.device, non_blocking=True)
+        slots = torch.stack((experts, (rows - starts.index_select(0, experts)) // 128), 1)
+        choice_groups = inverse_permutation(source.choices).view(-1, self.top_k)
+        singleton_choices = torch.where(_singletons(source), source.members[:, 0], -1)
+        singleton_slots = torch.cat((singleton_choices, singleton_choices.new_full((1,), -1))).index_select(
+            0, torch.where(token_groups >= 0, token_groups, singleton_choices.numel()).flatten(),
+        ).view_as(token_groups)
+        transport = GroupedTokenRoute(
+            source.tokens, source.group_counts, target.group_counts,
+            source.choices // self.top_k, source.selection_counts, target.selection_counts, source.choices,
+            token_groups, choice_groups, width, torch.ones_like(token_groups, dtype=torch.float32), singleton_slots,
+        )
+        return GroupPlan(transport, source.members, source.choices[:, None].contiguous(),
+                         target.members, target.rows[:, None].contiguous(), slots, scores.dtype == torch.bfloat16,
+                         receive_geometry(boundaries, scores.device))
 
     def collective(self, hidden, scores, group):
         """Lower the shared device coordinates into peer-local NF packets."""

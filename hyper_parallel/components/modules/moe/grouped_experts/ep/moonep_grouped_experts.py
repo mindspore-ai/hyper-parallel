@@ -17,7 +17,9 @@
 from __future__ import annotations
 
 import inspect
-from typing import Any
+from contextlib import contextmanager
+from importlib import import_module
+from typing import Any, Callable
 
 import torch
 from torch import Tensor, nn
@@ -34,6 +36,7 @@ from hyper_parallel.distributed.expert_parallel.moonep_context import MoonEPCont
 from hyper_parallel.distributed.expert_parallel.moonep.runtime import (
     MoonEPExecutionService,
     CollectiveExpertBinding,
+    ExpertBinding,
 )
 from hyper_parallel.distributed.module_binding import ParallelBinding, ParallelModuleSpec
 
@@ -62,11 +65,11 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
             context: Builder-provided model configuration and initialization facts.
             moonep_replica_capacity: Remote expert slots per rank; None means E/EP.
             overlap_shared_expert: Enable context-owned shared FC1/FC2 scheduling.
-            execution_backend: Differentiable or managed collective strategy.
+            execution_backend: Differentiable collective, managed collective or native routed strategy.
             execution_options: Explicit backend policy and physical token pipeline options.
         """
         super().__init__(config=config, module=module, module_fqn=module_fqn, context=context)
-        if execution_backend not in ("collective_autograd", "collective_managed"):
+        if execution_backend not in ("collective_autograd", "collective_managed", "megamoe_managed") and ":" not in execution_backend:
             raise ValueError(f"Unknown MoonEP execution_backend: {execution_backend}")
         self.execution_backend = execution_backend
         self.fsdp_lifecycle_hooks_enabled = execution_backend != "collective_autograd"
@@ -148,12 +151,32 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
                 config.top_k, config.swiglu_limit, self.moonep_replica_capacity,
                 tuple(sorted(self.execution_options.items())), self.gate_up_proj.dtype)
 
+    def _resolve_backend_factory(self) -> Callable | None:
+        """Resolve the configured factory at runtime preparation."""
+        path = self.execution_backend
+        if path in ("collective_autograd", "collective_managed", "megamoe_managed"):
+            return None
+        module, separator, factory_name = path.partition(":")
+        if not separator or not module or not factory_name:
+            raise ValueError("MoonEP backends require a module:factory path")
+        factory = getattr(import_module(module), factory_name, None)
+        if not callable(factory):
+            raise ValueError(f"MoonEP backend factory is not available: {path}")
+        if getattr(factory, "contract_revision", None) != 1:
+            raise ValueError(f"Unsupported MoonEP backend contract: {path}")
+        return factory
+
+    def runtime_resource_domain(self) -> str | None:
+        """Expose exclusivity required by an optional backend resource provider."""
+        return getattr(self._resolve_backend_factory(), "resource_domain", None)
+
     def prepare_runtime_group(self, modules: list[nn.Module]) -> None:
         """Bind one compatible service after FSDP and parameter materialization."""
         if self.execution_backend == "collective_autograd":
             return
         if any(module.execution_binding is not None for module in modules):
             raise ValueError("MoonEP runtimes are already prepared")
+        factory = self._resolve_backend_factory()
         bindings = []
         for module in modules:
             if module.ep_context is None:
@@ -167,18 +190,27 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
             )
             options = dict(module.execution_options)
             chunk_rows = options.pop("chunk_rows", None)
-            options.update(
-                activation="swiglu" if module.config.swiglu_limit is None else "clipped",
-                swiglu_limit=module.config.swiglu_limit or 0.0,
-            )
-            binding = CollectiveExpertBinding(module, module.read_expert_weights, **geometry,
-                                              chunk_rows=chunk_rows, **options)
+            if factory is None:
+                options.update(
+                    activation="swiglu" if module.config.swiglu_limit is None else "clipped",
+                    swiglu_limit=module.config.swiglu_limit or 0.0,
+                )
+                binding = CollectiveExpertBinding(module, module.read_expert_weights, **geometry,
+                                                  chunk_rows=chunk_rows, **options)
+            else:
+                if chunk_rows is not None:
+                    raise ValueError("chunk_rows requires collective_managed")
+                options["swiglu_limit"] = module.config.swiglu_limit
+                binding = ExpertBinding(module, module.read_expert_weights, geometry, options)
             bindings.append(binding)
         standalone_prefetch = (
-            bindings[0].prefetch_depth > 0
+            factory is None and bindings[0].prefetch_depth > 0
             and not any(getattr(module, "hsdp_scheduler", None) is not None for module in modules)
         )
-        service = MoonEPExecutionService(bindings, standalone_prefetch=standalone_prefetch)
+        service = MoonEPExecutionService(
+            bindings, backend_factory=factory, standalone_prefetch=standalone_prefetch,
+            use_megamoe=self.execution_backend == "megamoe_managed",
+        )
         for module, binding in zip(modules, bindings):
             module.execution_binding = binding
         for index, module in enumerate(modules):
@@ -290,16 +322,32 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
             buffers.append(target)
         return tuple(buffers)
 
+    def mapped_gradient_allocator(self) -> Callable[[], tuple] | None:
+        """Lazily borrow FP32 outputs at the backend's established allocation boundary."""
+        state = self.hsdp_scheduler.hsdp_state
+        if not self.uses_accumulated_grad(state):
+            return None
+
+        def allocate() -> tuple:
+            return self.accumulation_buffers(state), tuple(transposed for _, transposed in self._layouts(state))
+
+        return allocate
+
     def publish_expert_gradients(
         self,
         home: tuple[torch.Tensor, torch.Tensor] | None,
         remote: Any = None,
+        *,
+        complete_remote: Callable[[Any], tuple[torch.Tensor, torch.Tensor]] | None = None,
+        reduction_stream: Any = None,
     ) -> None:
         """Publish private dW or completed g writes before custom backward returns.
 
         Args:
             home: Complete local home dW, or None for direct FP32 accumulation.
             remote: Optional pending replica return owned by this invocation.
+            complete_remote: Optional backend consumer that finishes the owner merge.
+            reduction_stream: Optional stream on which FSDP can submit the reduction.
         """
         if self._moonep_gradient_pending:
             raise RuntimeError('MoonEP must consume the previous gradient delivery before another backward')
@@ -312,7 +360,7 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
             ready = backend.Event()
             ready.record(backend.current_stream(device))
         self._moonep_gradient_pending.append(
-            _GradientDelivery(home, remote, ready)
+            _GradientDelivery(home, remote, ready, complete_remote, reduction_stream)
         )
 
     def _install_home(self, layouts: tuple, home: tuple) -> None:
@@ -339,11 +387,18 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
 
     @torch.no_grad()
     def fsdp_pre_reduce(self, state: Any) -> Any:
-        """Consume the pending collective contribution before FSDP reduction."""
+        """Consume the pending contribution and optionally run FSDP on its stream."""
         if not getattr(self, "_moonep_gradient_pending", ()):
             return None
         self._check_parameters(state)
-        self._consume_gradient_deliveries(self._layouts(state))
+        layouts = self._layouts(state)
+        stream = self._moonep_gradient_pending[0].reduction_stream
+        if (
+            stream is not None and state.reduce_grads and not state.comm_fusion_policy.enable_comm_fusion
+            and not state.scheduler_ctx.defer_grad_finalize
+        ):
+            return self._gradient_reduction_context(layouts, stream)
+        self._consume_gradient_deliveries(layouts)
         return None
 
     def _consume_gradient_deliveries(self, layouts: tuple) -> None:
@@ -363,6 +418,12 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
                     )
                 ):
                     raise RuntimeError('MoonEP must publish actual accumulated gradient storage')
+            if delivery.complete_remote is not None:
+                home = delivery.complete_remote(delivery.remote)
+                if not accumulated:
+                    self._install_home(layouts, home)
+                self.ep_context.execution_service.statistics['gradient_waits'] += 1
+                continue
             if not accumulated:
                 self._install_home(layouts, delivery.home)
             packet = delivery.remote
@@ -396,6 +457,19 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
                     target.index_add_(0, packet.plan.send_ids, contribution)
             self.ep_context.execution_service.statistics['gradient_waits'] += 1
         self._moonep_gradient_pending.clear()
+
+    @contextmanager
+    def _gradient_reduction_context(self, layouts: tuple, stream: Any):
+        """Join the delivery stream at FSDP's existing reduction-consumption boundary."""
+        device = self._local(layouts[0][0].unsharded_param).device
+        backend = torch.get_device_module(device)
+        with torch.no_grad(), backend.stream(stream):
+            self._consume_gradient_deliveries(layouts)
+            yield
+            ready = backend.Event()
+            ready.record(stream)
+            for parameter, _ in layouts:
+                parameter.reduce_scatter_comm_ctx.ready_event = ready
 
     def fsdp_pre_forward(self, _state: Any, args: tuple, kwargs: dict) -> None:
         """Capture FSDP's cast routing inputs before restoring expert parameters."""

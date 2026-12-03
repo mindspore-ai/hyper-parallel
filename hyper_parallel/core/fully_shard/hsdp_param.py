@@ -18,7 +18,7 @@
 """HSDP parameter"""
 # pylint: disable=W0212
 from dataclasses import dataclass
-from typing import Callable, List, Optional, cast
+from typing import Any, Callable, List, Optional, cast
 
 import torch
 import torch.distributed as dist
@@ -55,10 +55,11 @@ def _copy_without_bumping_version(dst: torch.Tensor, src: torch.Tensor) -> None:
 
 @dataclass
 class ReduceScatterCommCtx:
-    """Per-parameter reduce-scatter output and asynchronous work."""
+    """Per-parameter reduce-scatter output and optional producer-stream fence."""
 
     reduce_scatter_output: Optional[torch.Tensor] = None
     reduce_scatter_handle: Optional[dist.Work] = None
+    ready_event: Any = None
 
 
 @dataclass
@@ -420,6 +421,10 @@ class HSDPParamV2:
         The current gradient slots belong to a later backward and must remain
         untouched. Results stay in ``reduce_scatter_comm_ctx`` until consumed.
         """
+        ready = self.reduce_scatter_comm_ctx.ready_event
+        if ready is not None:
+            torch.get_device_module(self.device).current_stream(self.device).wait_event(ready)
+            self.reduce_scatter_comm_ctx.ready_event = None
         if self.reduce_scatter_comm_ctx.reduce_scatter_handle is not None:
             self.reduce_scatter_comm_ctx.reduce_scatter_handle.wait()
             self._grad.untyped_storage().resize_(0)

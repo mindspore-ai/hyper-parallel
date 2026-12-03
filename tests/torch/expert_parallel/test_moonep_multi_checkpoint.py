@@ -23,7 +23,7 @@ from tests.common.mark_utils import arg_mark
 from tests.common.port_utils import allocate_port
 
 
-@pytest.mark.parametrize('variant', ('nf', 'dedup', 'chunk'))
+@pytest.mark.parametrize('variant', ('nf', 'dedup', 'chunk', 'megakernel'))
 @arg_mark(plat_marks=['platform_ascend910b'], level_mark='level0', card_mark='allcards', essential_mark='essential')
 def test_multi_expert_checkpoint(variant, tmp_path):
     """Feature: MoonEP execution and replay.

@@ -19,8 +19,11 @@ import inspect
 import types
 import unittest
 from collections import defaultdict
+from contextlib import contextmanager
+from dataclasses import astuple
 from types import MethodType, SimpleNamespace
 from typing import Any
+from unittest import TestCase
 from unittest.mock import Mock, patch
 
 import torch
@@ -29,7 +32,9 @@ from torch.multiprocessing.reductions import StorageWeakRef
 from torch.nn import functional
 from torch.utils.checkpoint import DefaultDeviceType
 
+import hyper_parallel.distributed.expert_parallel.moonep.runtime as service_module
 import hyper_parallel.distributed.expert_parallel.moonep.dedup.dedup_transport as dedup_module
+from hyper_multicore.routed_experts import PhaseArena
 from hyper_parallel.components.modules.moe.grouped_experts.ep.moonep_grouped_experts import MoonEPGroupedExperts
 from hyper_parallel.core.activation_memory.api import checkpoint
 from hyper_parallel.core.fully_shard.hook_function import PostBackwardFunction
@@ -37,6 +42,7 @@ from hyper_parallel.core.fully_shard.hsdp_param import HSDPParamV2, ReduceScatte
 from hyper_parallel.core.fully_shard.hsdp_scheduler import HSDPSchedulerContext, HSDPSchedulerV2
 from hyper_parallel.core.fully_shard.hsdp_state import HSDPStateV2
 from hyper_parallel.core.fully_shard.hsdp_utils import ParamModuleInfo
+from hyper_parallel.distributed.expert_parallel.moonep import external_execution as functions
 from hyper_parallel.distributed.expert_parallel.moonep import expert_parameters
 from hyper_parallel.distributed.expert_parallel.moonep.dedup.dedup_collective import (
     DedupCollectiveExecution, DedupExpertFunction,
@@ -45,9 +51,17 @@ from hyper_parallel.distributed.expert_parallel.moonep.dedup.dedup_plan import R
 from hyper_parallel.distributed.expert_parallel.moonep.moonep_collective import (
     MoonEPCollectiveExecution, DenseExpertFunction,
 )
+from hyper_multicore.modules.routed_experts.replica_domain import TransferDomain
+from hyper_multicore.modules.routed_experts.replica_transfer import compile_replica_transfer
+from hyper_multicore.modules.routed_experts.execution_stages import MegakernelStageOperations
+from hyper_multicore.routed_experts import create_expert_backend
+from hyper_parallel.distributed.expert_parallel.moonep.external_execution import compile_routed_rank_route
 from hyper_parallel.distributed.expert_parallel.moonep.runtime import MoonEPExecutionService
 from hyper_parallel.distributed.expert_parallel.moonep.lifecycle import ExecutionKey, MoonEPExecutionLifecycle
-from hyper_parallel.distributed.expert_parallel.moonep.fsdp import publish_parameter_gradient_delivery
+from hyper_parallel.distributed.expert_parallel.moonep.fsdp import (
+    _GradientDelivery,
+    publish_parameter_gradient_delivery,
+)
 from tests.common.mark_utils import arg_mark
 
 
@@ -194,19 +208,16 @@ class TestPreReduceDelivery(unittest.TestCase):
         for parameter in params:
             parameter.reduce_scatter_comm_ctx = ReduceScatterCommCtx()
 
-        def wait_remote(packet):
+        def merge(remote):
             events.append("merge")
-            return tuple(tensor + 1 for tensor in packet.receive_buffer.unbind())
+            return tuple(tensor + 1 for tensor in remote)
 
         home = tuple(torch.full_like(parameter.unsharded_param, 2) for parameter in params)
-        packet = SimpleNamespace(receive_buffer=torch.stack(home), plan=SimpleNamespace(send_ids=torch.tensor([0])))
-        runtime = extension.ep_context.execution_service
-        runtime.wait_gradient_return = wait_remote
-        runtime.statistics = {"gradient_waits": 0}
-        extension.publish_expert_gradients(home, packet)
+        extension.publish_expert_gradients(home, home, complete_remote=merge)
+        extension.ep_context.execution_service.statistics = {"gradient_waits": 0}
         scheduler._launch_remaining_backward_reductions()
         self.assertEqual(events, ["merge", "consume"])
-        self.assertEqual(tuple(tensor.item() for tensor in reduced[0]), (5, 5))
+        self.assertEqual(tuple(tensor.item() for tensor in reduced[0]), (3, 3))
         self.assertFalse(extension.has_pending_expert_gradients())
 
     def test_transposed_bf16_delivery_respects_freezing(self):
@@ -436,7 +447,7 @@ class TestLocalTokenDedup(unittest.TestCase):
 
         executor = SimpleNamespace(token_dedup=True, max_route_tokens_per_rank=3, top_k=2, experts=4,
                                    replica_capacity=2, ranks=2, group=object())
-        service = SimpleNamespace(executors=(executor,), _route_buffers={},
+        service = SimpleNamespace(executors=(executor,), backend=None, _route_buffers={},
                                   policy=SimpleNamespace(poisoned=False))
         records = []
 
@@ -498,6 +509,7 @@ class _Context:
         self.shapes = tensor.shape, tensor.shape
         self.input_shape = self.score_shape = tensor.shape
         self.score_dtype = tensor.dtype
+        self.backend_saved_meta = object()
         self._saved = (tensor,) * 5
         self.unpack_error = self.save_error = None
 
@@ -515,7 +527,7 @@ class _Context:
         return self._saved
 
 
-def _phase_fixture():
+def _phase_fixture(megakernel):
     events = []
 
     def action(name, result=None):
@@ -527,9 +539,9 @@ def _phase_fixture():
 
     tensor = torch.ones(2, 3)
     key = ExecutionKey(0, 1, 0)
-    plan = SimpleNamespace(order=tensor)
-    extension = SimpleNamespace(publish_expert_gradients=action('publish'))
-    binding = SimpleNamespace(gradient_owner=extension)
+    plan = SimpleNamespace(grouped=None, order=tensor)
+    extension = SimpleNamespace(publish_expert_gradients=action('publish'), mapped_gradient_allocator=lambda: None)
+    binding = SimpleNamespace(gradient_owner=extension, backward_ratio=0.0)
     prepared = SimpleNamespace(fused=False, gradient=SimpleNamespace(accumulated=False, outputs=(tensor, tensor)), group_metadata=None)
     saved = SimpleNamespace(x=tensor, preact=tensor, intermediate=tensor, boundaries=tensor)
     operations = SimpleNamespace(
@@ -537,6 +549,7 @@ def _phase_fixture():
         dispatch_forward_tokens=action('dispatch_X', object()),
         compute_forward_experts=action('compute_F', (tensor, saved)),
         return_forward_outputs_to_source=action('return_Y', tensor),
+        combine_forward_outputs=action('combine_Y', (tensor, saved, tensor) if megakernel else tensor),
         prepare_backward_operands=action('prepare_B', prepared),
         dispatch_output_gradients=action('dispatch_dY', object()),
         submit_input_gradient_return=action('submit_dX', object()),
@@ -561,37 +574,100 @@ def _phase_fixture():
     def compute(plan, *_args):
         events.append('compute_B')
         dx_return = operations.submit_input_gradient_return(plan, object())
+        if megakernel:
+            operations.submit_replica_weight_gradients(object())
+            return tensor, dx_return
         return dx_return, publish_parameter_gradient_delivery(binding, (tensor, tensor), 'remote')
 
     operations.compute_expert_gradients = Mock(side_effect=compute)
     operations.run_backward = MethodType(MoonEPCollectiveExecution.run_backward, operations)
 
+    def backend_backward(_layer, routed_plan, _saved, _metadata, _shapes, dy, weights, _targets, _deferred):
+        phase = operations.prepare_backward_operands(routed_plan, dy, weights)
+        incoming = operations.dispatch_output_gradients(routed_plan, phase)
+        ds, returned = operations.compute_expert_gradients(routed_plan, phase, incoming, weights)
+        dx, ds = operations.combine_input_and_score_gradients(routed_plan, phase, ds, returned)
+        domain = operations.resources.gradient_domain
+        return dx, ds, phase.gradient.outputs, phase.gradient, domain.complete_gradients, domain.stream
+
+    service.backend = SimpleNamespace(backward=backend_backward)
     ctx = _Context(events, service, key, tensor)
-    function = DenseExpertFunction
+    function = functions.BackendExpertFunction if megakernel else DenseExpertFunction
     return events, service, operations, tensor, extension, ctx, function
 
 
 class TestExpertAutogradFunctions(unittest.TestCase):
-    """Check the expert autograd lifecycle."""
+    """Concrete Functions preserve each backend's different ownership points."""
+
+    def test_external_backend_real_autograd_context(self):
+        """Store provider replay state on the real PyTorch autograd context."""
+        key = ExecutionKey(0, 1, 0)
+        hidden, scores, gate, down = (torch.ones(2, requires_grad=True) for _ in range(4))
+        binding = SimpleNamespace(gradient_owner=None)
+        backend = SimpleNamespace(
+            forward=lambda _layer, _plan, x, s, *_: (x + s, (x, s), "saved"),
+            backward=lambda _layer, _plan, saved, meta, _shapes, dy, *_: (
+                dy, dy, tuple(value.new_ones(value.shape) for value in saved) if meta == "saved" else None,
+                None, None, None,
+            ),
+        )
+        runtime = SimpleNamespace(
+            backend=backend, executions={key: (binding, None)}, policy=Mock(),
+            acquire_expert_weight_views=Mock(return_value=None), release_expert_weight_lease=Mock(),
+            prepare_backward_weight_access=Mock(), complete_expert_execution=Mock(),
+            prepare_next_weights_after_backward=Mock(),
+        )
+        functions.BackendExpertFunction.apply(hidden, scores, gate, down, key, runtime).sum().backward()
+        for value in (hidden, scores, gate, down):
+            torch.testing.assert_close(value.grad, torch.ones_like(value))
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
     def test_backward_release_delivery_and_prefetch_order(self):
         """Feature: Direct expert backward lifecycle.
         Description: Observe gradient publication, physical release, retirement and next prefetch.
-        Expectation: The collective path preserves its required order and six-entry autograd return ABI.
+        Expectation: Each backend preserves its required order and six-entry autograd return ABI.
         """
-        events, service, _, tensor, extension, ctx, function = _phase_fixture()
-        result = function.backward(ctx, tensor)
-        expected = [
-            'begin_backward', 'load', 'restore', 'acquire', 'dispatch_dY', 'compute_B',
-            'submit_dX', 'publish', 'release', 'combine_dX', 'complete', 'prefetch',
-        ]
-        self.assertEqual(events, expected)
-        self.assertEqual(len(result), 6)
-        self.assertEqual(result[1:3], (None, None))
-        extension.publish_expert_gradients.assert_called_once()
-        service.release_expert_weight_lease.assert_called_once_with(ctx.key)
-        service.complete_expert_execution.assert_called_once_with(ctx.key)
+        for mega in (False, True):
+            events, service, _, tensor, extension, ctx, function = _phase_fixture(mega)
+            result = function.backward(ctx, tensor)
+            expected = [
+                'begin_backward',
+                'load',
+                'restore',
+                'acquire',
+            ]
+            if mega:
+                expected.append('prepare_B')
+            expected += ['dispatch_dY', 'compute_B', 'submit_dX']
+            expected += (
+                ['submit_G', 'combine_dX', 'release', 'complete', 'publish', 'prefetch']
+                if mega
+                else ['publish', 'release', 'combine_dX', 'complete', 'prefetch']
+            )
+            self.assertEqual(events, expected)
+            self.assertEqual(len(result), 6)
+            self.assertEqual(result[2:4] if mega else result[1:3], (None, None))
+            extension.publish_expert_gradients.assert_called_once()
+            service.release_expert_weight_lease.assert_called_once_with(ctx.key)
+            service.complete_expert_execution.assert_called_once_with(ctx.key)
+            if mega:
+                self.assertIsNone(ctx.backend_saved_meta)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
+    def test_megakernel_checkpoint_unpack_failure_poisons_without_completion(self):
+        """Feature: Megakernel checkpoint failures.
+        Description: Fail while backward unpacks checkpoint activations.
+        Expectation: The runtime is poisoned without releasing or falsely completing the execution.
+        """
+        _, service, _, tensor, _, ctx, function = _phase_fixture(True)
+        service.fsdp_prefetch_candidates = {ctx.key: object()}
+        ctx.unpack_error = ValueError('checkpoint replay')
+        with self.assertRaisesRegex(ValueError, 'checkpoint replay'):
+            function.backward(ctx, tensor)
+        self.assertTrue(service.policy.poisoned)
+        self.assertEqual(service.fsdp_prefetch_candidates, {})
+        service.complete_expert_execution.assert_not_called()
+        service.release_expert_weight_lease.assert_not_called()
 
 
 class TestSavedActivationLifetime(unittest.TestCase):
@@ -605,7 +681,7 @@ class TestSavedActivationLifetime(unittest.TestCase):
         """
         for dedup in (False, True):
             with self.subTest(dedup=dedup):
-                events, service, operations, tensor, _, _, _ = _phase_fixture()
+                events, service, operations, tensor, _, _, _ = _phase_fixture(False)
 
                 class UnpackedContext(_Context):
                     @property
@@ -758,6 +834,255 @@ class TestGradientOverlap(unittest.TestCase):
                     self._run(True, dedup, empty)
 
 
+class TestMegakernelGradientOrdering(unittest.TestCase):
+    """Order the full kernel before the existing early-readiness fence and G."""
+
+    def test_stage_submits_token_return_before_g_dependency(self):
+        """Feature: Megakernel token/gradient stream ordering.
+        Description: Publish early dW and token readiness from a joint backward producer.
+        Expectation: T is queued before G, so G's complete-kernel fence cannot delay T.
+        """
+        events = []
+        prepared = SimpleNamespace(
+            fused=False, output_gradient=torch.zeros(1), compute=object(), returned=object(), gradient=object()
+        )
+
+        def run(_work, publish, _dependency, *, submit_return):
+            events.append("kernel_queued")
+            publish("down", None)
+            publish("gate", None)
+            self.assertNotIn("G", events, f"G must follow early T submission; actual={events}")
+            submit_return()
+
+        pending = object()
+
+        def token(payload):
+            self.assertIs(payload, prepared.returned)
+            events.append("T")
+            return pending
+
+        def gradient(payload):
+            self.assertIs(payload, prepared.gradient)
+            events.append("G")
+
+        current = SimpleNamespace(wait_event=lambda _ready: events.append("weight_ready"))
+        resources = SimpleNamespace(gradient_domain=SimpleNamespace(submit_gradient_payload=gradient))
+        stages = MegakernelStageOperations(object(), resources, {})
+        with patch("torch.npu", SimpleNamespace(current_stream=lambda _device: current), create=True), patch.object(
+            stages, "_submit_input_gradient_return", side_effect=token
+        ):
+            scores, returned = stages.compute_expert_gradients(
+                SimpleNamespace(compute=SimpleNamespace(run_backward=run)),
+                prepared,
+                (SimpleNamespace(ready=object()), "scores"),
+                (None, None, object()),
+            )
+        self.assertEqual(scores, "scores")
+        self.assertIs(returned, pending)
+        self.assertEqual(events, ["weight_ready", "kernel_queued", "T", "G"], f"unexpected order: {events}")
+
+
+class TestGradientDeliveryStream(TestCase):
+    """A stream context preserves native ordering and joins before gradient use."""
+
+    def test_shard_world_one_still_joins_delivery_before_consumption(self):
+        parameter = object.__new__(HSDPParamV2)
+        parameter.device = torch.device('cpu')
+        output = torch.arange(7.)
+        event = object()
+        parameter.reduce_scatter_comm_ctx = ReduceScatterCommCtx(output, None, event)
+        stream = Mock()
+        with patch.object(torch, 'get_device_module', return_value=SimpleNamespace(current_stream=lambda _: stream)):
+            self.assertIs(parameter.reduce_scatter_output(), output)
+            self.assertIs(parameter.reduce_scatter_output(), output)
+        stream.wait_event.assert_called_once_with(event)
+        self.assertIsNone(parameter.reduce_scatter_comm_ctx.ready_event)
+        torch.testing.assert_close(output, torch.arange(7.))
+
+    def test_megakernel_merge_and_native_reduction_share_delivery_stream(self):
+        compute, communication = object(), Mock()
+        active = [compute]
+        targets = (torch.zeros((1, 2, 3)), torch.zeros((1, 3, 2)))
+        parameters = [SimpleNamespace(unsharded_param=torch.nn.Parameter(torch.empty_like(t)),
+                                      unsharded_accumulated_grad_data=t,
+                                      reduce_scatter_comm_ctx=ReduceScatterCommCtx()) for t in targets]
+        state = SimpleNamespace(scheduler_ctx=SimpleNamespace(defer_grad_finalize=False), reduce_grads=True, comm_fusion_policy=SimpleNamespace(enable_comm_fusion=False))
+        packet, produced = object(), object()
+
+        def merge(value):
+            self.assertIs(value, packet)
+            self.assertIs(active[0], communication)
+            for target in targets:
+                target.add_(2)
+            return targets
+
+        runtime = SimpleNamespace(statistics={'gradient_waits': 0})
+        owner = make_module_hook_owner(SimpleNamespace(), runtime)
+        owner._moonep_gradient_pending = [_GradientDelivery(None, packet, produced, merge, communication)]
+        event = Mock()
+
+        @contextmanager
+        def stream_context(stream):
+            previous, active[0] = active[0], stream
+            try:
+                yield
+            finally:
+                active[0] = previous
+
+        backend = SimpleNamespace(stream=stream_context, Event=lambda: event, current_stream=lambda _: active[0])
+        with patch.object(owner, '_layouts', return_value=tuple((p, False) for p in parameters)), \
+                patch.object(torch, 'get_device_module', return_value=backend):
+            context = owner.fsdp_pre_reduce(state)
+            self.assertIs(active[0], compute)
+            with context:
+                self.assertIs(active[0], communication)
+                self.assertTrue(all(torch.equal(t, torch.full_like(t, 2)) for t in targets))
+                self.assertTrue(all(p.reduce_scatter_comm_ctx.ready_event is None for p in parameters))
+            self.assertIs(active[0], compute)
+        communication.wait_event.assert_called_once_with(produced)
+        event.record.assert_called_once_with(communication)
+        self.assertTrue(all(p.reduce_scatter_comm_ctx.ready_event is event for p in parameters))
+        self.assertFalse(owner.has_pending_expert_gradients())
+
+
+class TestDirectGradientSend(unittest.TestCase):
+    """Exercise three peer destinations independently of active expert ordering."""
+
+    def setUp(self) -> None:
+        """Prepare physical owner matrices and three peer-ordered send regions."""
+        self.domain = TransferDomain.__new__(TransferDomain)
+        self.domain.admitted, self.domain.parked = True, False
+        self.domain.dtype, self.domain.device = torch.float32, torch.device("cpu")
+        self.domain.rank, self.domain._ranks = 0, 4
+        self.domain._pool = SimpleNamespace(home_count=2, shapes=((4, 8), (4, 4)), transposed=(True, False))
+        self.outputs = (torch.full((2, 8, 4), 17.0), torch.full((2, 4, 4), 29.0))
+        self.active = (6, 0, 4, 3)
+        allocation = torch.zeros(8, 4, dtype=torch.int64)
+        for expert in range(8):
+            allocation[expert, expert // 2] = 2
+        allocation[[3, 4, 6], 0] = 1
+        allocation[0, 2] = 1
+        self.transfer = compile_replica_transfer(allocation, (("gate", 32), ("down", 16)), reverse=True)
+        self.local = self.transfer.local(0)
+        self.staging = (torch.empty(sum(self.local.send_sizes)), torch.empty(sum(self.local.receive_sizes)))
+
+    def _targets(self):
+        targets, self.prepared_transfer, self.prepared_buffers = self.domain.prepare_accumulation_targets(
+            self.active, 2, self.outputs, self.transfer, staging=self.staging
+        )
+        self.prepared_staging = self.prepared_transfer, self.prepared_buffers
+        return targets
+
+    def test_prepared_phase_reuses_metadata_but_checks_final_addresses(self):
+        """Feature: Direct gradient phase preparation.
+        Description: Reuse the exact transfer then pass an invalidated producer view.
+        Expectation: No duplicate transfer parsing; final peer-address checks remain active.
+        """
+        targets = self._targets()
+        prepared = self.prepared_transfer, self.prepared_buffers
+        with patch.object(self.domain, "_prepare_transfer", side_effect=AssertionError("duplicate parse")):
+            packet = self.domain.prepare_accumulated_payload(
+                self.active,
+                2,
+                targets,
+                self.transfer,
+                object(),
+                outputs=self.outputs,
+                staging=self.staging,
+                prepared_staging=prepared,
+            )
+        self.assertIs(packet.transfer, self.local)
+        wrong = [list(role) for role in targets]
+        wrong[0][0] = wrong[0][0].clone()
+        with self.assertRaisesRegex(ValueError, "exact owner or peer-ordered send slice"):
+            self.domain.prepare_accumulated_payload(
+                self.active,
+                2,
+                wrong,
+                self.transfer,
+                object(),
+                outputs=self.outputs,
+                staging=self.staging,
+                prepared_staging=prepared,
+            )
+        with self.assertRaisesRegex(ValueError, "this phase"):
+            self.domain.prepare_accumulated_payload(
+                self.active,
+                2,
+                targets,
+                self.transfer,
+                object(),
+                outputs=self.outputs,
+                staging=self.staging,
+                prepared_staging=(None, self.staging),
+            )
+
+
+@arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
+class TestSparsePlan(unittest.TestCase):
+    """Validate individual selection ownership, including empty ranks and tails."""
+
+    def test_local_first_is_bijective_and_maximizes_local_rows(self):
+        """An independent token oracle checks coverage, expert identity and inverse return."""
+        generator = torch.Generator().manual_seed(9917)
+        for ranks in (1, 2, 3, 16):
+            for trial in range(3):
+                experts = 2 * ranks
+                counts = torch.randint(0, 5, (ranks, experts), generator=generator)
+                allocation = torch.zeros(experts, ranks, dtype=torch.int64)
+                source_rows = [[] for _ in range(ranks)]
+                for expert in range(experts):
+                    for source in range(ranks):
+                        for ordinal in range(int(counts[source, expert])):
+                            source_rows[source].append((source, expert, ordinal))
+                            allocation[expert, int(torch.randint(ranks, (), generator=generator))] += 1
+                original = [compile_routed_rank_route(counts, allocation, rank) for rank in range(ranks)]
+                routes = [compile_routed_rank_route(counts, allocation, rank, local_first=True)
+                          for rank in range(ranks)]
+                targets = [[None] * route.received_rows for route in routes]
+                returned = [[None] * len(rows) for rows in source_rows]
+                seen = [set() for _ in range(ranks)]
+                for rank, route in enumerate(routes):
+                    route.validate()
+                    self.assertEqual(route.active_experts, original[rank].active_experts)
+                    self.assertEqual(route.boundaries, original[rank].boundaries)
+                    self.assertEqual(route.source_rows, original[rank].source_rows)
+                    for edge in route.outgoing:
+                        for offset in range(edge.rows):
+                            source_row, target_row = edge.source_row + offset, edge.target_row + offset
+                            self.assertNotIn(source_row, seen[rank])
+                            seen[rank].add(source_row)
+                            self.assertIsNone(targets[edge.target][target_row])
+                            token = source_rows[rank][source_row]
+                            self.assertEqual(token[1], edge.expert)
+                            targets[edge.target][target_row] = token
+                for route in routes:
+                    for edge in route.incoming:
+                        for offset in range(edge.rows):
+                            token = targets[route.rank][edge.target_row + offset]
+                            self.assertIsNone(returned[edge.source][edge.source_row + offset])
+                            returned[edge.source][edge.source_row + offset] = (
+                                (token[0] * 100 + token[2]) * (edge.expert + 1)
+                            )
+                with self.subTest(ranks=ranks, trial=trial):
+                    self.assertEqual(sorted(astuple(edge) for route in routes for edge in route.outgoing),
+                                     sorted(astuple(edge) for route in routes for edge in route.incoming))
+                    self.assertEqual([len(rows) for rows in seen], [len(rows) for rows in source_rows])
+                    for rank, rows in enumerate(targets):
+                        expected_experts = [expert for expert in range(experts)
+                                            for _ in range(int(allocation[expert, rank]))]
+                        self.assertEqual([row[1] for row in rows], expected_experts)
+                        expected = [(src * 100 + ordinal) * (expert + 1)
+                                    for src, expert, ordinal in source_rows[rank]]
+                        self.assertEqual(returned[rank], expected)
+                    local = sum(edge.rows for route in routes for edge in route.outgoing
+                                if edge.source == edge.target)
+                    self.assertEqual(local, int(torch.minimum(counts, allocation.t()).sum()))
+                    original_local = sum(edge.rows for route in original for edge in route.outgoing
+                                         if edge.source == edge.target)
+                    self.assertGreaterEqual(local, original_local)
+
+
 _BACKWARD = ("selections", "incoming", "down_gradient", "gate_gradient", "activation", "backward_activation")
 
 
@@ -765,3 +1090,137 @@ _FORWARD = ("project", "forward_activation")
 
 
 _RETIRED = (*_BACKWARD, *_FORWARD, "gradient_staging", "backward_project")
+
+
+def make_routed_runtime():
+    """Bind two CPU test holders without instantiating any device resource."""
+    geometry = dict(ep_group=None, ep_size=2, num_experts=4, top_k=2, replica_capacity=None)
+    experts = [service_module.ExpertBinding(nn.Module(), Mock(), geometry, {}) for _ in range(2)]
+    runtime = service_module.MoonEPExecutionService(experts, backend_factory=create_expert_backend)
+    resources = runtime.backend.resources
+    resources.workspace = SimpleNamespace(metadata={}, spec=SimpleNamespace(block_rows=256))
+    resources.weight_domain = Mock(parked=False)
+    resources.gradient_domain = Mock()
+    return experts, runtime, resources
+
+
+@arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
+class TestLastSparseScratch(unittest.TestCase):
+    """Keep real CPU storage while mocking communication and completion markers."""
+
+    def setUp(self) -> None:
+        """Create two registered experts without initializing native resources."""
+        self.experts, self.runtime, self.resources = make_routed_runtime()
+        self.resources.arena = PhaseArena("cpu")
+        self.resources.forward_vector_workers = 8
+
+    def _trace(self) -> tuple[ExecutionKey, ...]:
+        keys = []
+        for expert in self.experts:
+            key = self.runtime.create_execution_key(expert)
+            route = object()
+            self.runtime.executions[key] = expert, SimpleNamespace(route=route)
+            for phase in (False, True, "readiness"):
+                self.resources.workspace.metadata[route, phase] = object()
+            self.resources.workspace.metadata[route, "host_transport", 256] = object()
+            keys.append(key)
+        return tuple(keys)
+
+    def _populate(self, *, elements: int = 3) -> dict[str, torch.Tensor]:
+        token = self.resources.arena.begin()
+        values = {}
+        for name in (*_BACKWARD, *_FORWARD):
+            dtype = torch.float32 if name.endswith("gradient") else torch.bfloat16
+            values[name] = self.resources.arena.allocate(name, (elements,), dtype)
+            values[name].fill_(7)
+        self.resources.arena.end(token)
+        return values
+
+    def _complete(self, key: ExecutionKey) -> None:
+        self.runtime.admit_backward(key)
+        self.runtime.complete_expert_execution(key)
+
+    def test_last_completion_retires_after_cleanup_without_finishing_backward(self) -> None:
+        """The final true backward retires native scratch before the optimizer version changes."""
+        keys = self._trace()
+        values = self._populate()
+        with self.assertRaisesRegex(RuntimeError, "未完成"):
+            self.runtime.finish_step()
+        self.runtime.begin_checkpoint_replay(keys[-1])
+        self.assertEqual(self.runtime.trace, list(keys))
+        original_release = self.resources.arena.release_regions
+
+        def _release(names: tuple[str, ...]) -> int:
+            for name in ("trace", "executions", "weight_leases"):
+                self.assertFalse(getattr(self.runtime, name), name)
+            self.assertFalse(self.resources.workspace.metadata)
+            self.assertIsNone(self.resources.arena._active)
+            return original_release(names)
+
+        with patch.object(self.resources.arena, "release_regions", side_effect=_release) as release:
+            self._complete(keys[-1])
+            release.assert_not_called()
+            self.assertEqual(set(self.resources.arena._regions), set((*_BACKWARD, *_FORWARD)))
+            self._complete(keys[0])
+            release.assert_called_once_with(_RETIRED)
+        self.assertFalse(self.runtime._backward_window)
+        self.assertEqual(self.runtime.version, 0)
+        self.assertEqual(self.runtime.sequence, len(keys))
+        self.assertFalse(self.resources.arena._regions)
+        self.assertEqual(self.runtime.statistics["scratch_reserved_bytes"], 0)
+        for value in values.values():
+            torch.testing.assert_close(value, torch.full_like(value, 7))
+        self.resources.weight_domain.retire_storage.assert_not_called()
+        self.resources.weight_domain.drain.assert_not_called()
+        self.resources.gradient_domain.drain.assert_not_called()
+        self.runtime.finish_step()
+        self.assertEqual(self.runtime.version, 1)
+
+
+@arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
+class TestMicrobatchRetirement(unittest.TestCase):
+    """Keep actual CPU storage while mocking stream events and communication."""
+
+    def setUp(self) -> None:
+        """Create two registered executors without initializing native resources."""
+        self.experts, self.runtime, self.resources = make_routed_runtime()
+
+    def test_second_pair_retires_regions_without_advancing_optimizer_version(self) -> None:
+        """A second original F drops prior B regions while queued views retain valid bytes."""
+        arena = self.resources.arena = PhaseArena("cpu")
+        regions = (
+            ("selections", torch.bfloat16),
+            ("incoming", torch.bfloat16),
+            ("down_gradient", torch.float32),
+            ("gate_gradient", torch.float32),
+            ("activation", torch.bfloat16),
+        )
+        previous = []
+        for pair in range(2):
+            keys = []
+            for expert in self.experts:
+                key = self.runtime.create_execution_key(expert)
+                if expert.layer == 0:
+                    self.assertEqual(arena.reserved_bytes, 0)
+                    self.assertEqual(self.runtime.version, 0)
+                    for tensor in previous:
+                        torch.testing.assert_close(tensor, torch.full_like(tensor, 7))
+                self.runtime.executions[key] = expert, SimpleNamespace(route=object())
+                keys.append(key)
+            token = arena.begin()
+            current = []
+            for name, dtype in regions:
+                tensor = arena.allocate(name, (3,), dtype)
+                tensor.fill_(7)
+                current.append(tensor)
+            arena.end(token)
+            self.assertEqual(arena.reserved_bytes, len(regions) * 2 * 1024 * 1024)
+            if pair:
+                for old, new in zip(previous, current):
+                    self.assertNotEqual(old.data_ptr(), new.data_ptr())
+            previous = current
+            for key in reversed(keys):
+                self.runtime.complete_expert_execution(key)
+        self.runtime.finish_step()
+        self.assertEqual(self.runtime.version, 1)
+        arena.close()
