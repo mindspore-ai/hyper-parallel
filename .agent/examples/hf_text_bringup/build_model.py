@@ -95,9 +95,9 @@ class HfCausalLmOptions:
 
 
 def _resolve_build_options(
-        legacy_args: tuple[Any, ...],
-        legacy_kwargs: dict[str, Any],
-        options: HfCausalLmOptions | None,
+    legacy_args: tuple[Any, ...],
+    legacy_kwargs: dict[str, Any],
+    options: HfCausalLmOptions | None,
 ) -> HfCausalLmOptions:
     """Bind the original build arguments while supporting grouped options."""
     option_names = tuple(field.name for field in fields(HfCausalLmOptions))
@@ -108,26 +108,20 @@ def _resolve_build_options(
             f"but {len(legacy_args) + 1} were given"
         )
 
-    positional_names = option_names[:len(legacy_args)]
+    positional_names = option_names[: len(legacy_args)]
     duplicated_name = next(
         (name for name in positional_names if name in legacy_kwargs),
         None,
     )
     if duplicated_name is not None:
-        raise TypeError(
-            "build_hf_causal_lm() got multiple values for argument "
-            f"'{duplicated_name}'"
-        )
+        raise TypeError("build_hf_causal_lm() got multiple values for argument " f"'{duplicated_name}'")
 
     unexpected_name = next(
         (name for name in legacy_kwargs if name not in option_names),
         None,
     )
     if unexpected_name is not None:
-        raise TypeError(
-            "build_hf_causal_lm() got an unexpected keyword argument "
-            f"'{unexpected_name}'"
-        )
+        raise TypeError("build_hf_causal_lm() got an unexpected keyword argument " f"'{unexpected_name}'")
 
     option_updates = dict(zip(positional_names, legacy_args))
     option_updates.update(legacy_kwargs)
@@ -147,17 +141,19 @@ def _selection_requests_regions(selection: Any) -> bool:
     if selection is None:
         return False
     if hasattr(selection, "source"):
-        return (getattr(selection, "source") != "default"
-                or getattr(selection, "layer_count", None) is not None
-                or getattr(selection, "layer_indices", None) is not None)
+        return (
+            getattr(selection, "source") != "default"
+            or getattr(selection, "layer_count", None) is not None
+            or getattr(selection, "layer_indices", None) is not None
+        )
     return bool(selection)
 
 
 def build_hf_causal_lm(
-        config_path: str,
-        *legacy_args: Any,
-        options: HfCausalLmOptions | None = None,
-        **legacy_kwargs: Any,
+    config_path: str,
+    *legacy_args: Any,
+    options: HfCausalLmOptions | None = None,
+    **legacy_kwargs: Any,
 ) -> PreTrainedModel:
     """Create any HF-native causal-LM with random weights from its config.
 
@@ -183,8 +179,7 @@ def build_hf_causal_lm(
         local_files_only=options.local_files_only,
         trust_remote_code=False,
     )
-    if options.expected_model_type is not None and (
-            getattr(config, "model_type", None) != options.expected_model_type):
+    if options.expected_model_type is not None and (getattr(config, "model_type", None) != options.expected_model_type):
         raise ValueError(
             f"config_path must carry model_type={options.expected_model_type!r}; "
             f"got {getattr(config, 'model_type', None)!r}"
@@ -202,10 +197,10 @@ def build_hf_causal_lm(
         codegen_options["codegen_config"] = options.codegen_config
 
     if options.load_pretrained:
-        if _selection_requests_regions(options.activation_checkpoint_selection):
-            raise ValueError(
-                "activation_checkpoint_selection is not supported together "
-                "with load_pretrained yet")
+        if _selection_requests_regions(options.activation_checkpoint_selection) and not hasattr(
+            options.activation_checkpoint_selection, "source"
+        ):
+            raise ValueError("activation_checkpoint_selection requires a typed selection object")
         overrides = {"use_cache": False}
         if options.num_hidden_layers is not None:
             overrides["num_hidden_layers"] = options.num_hidden_layers
@@ -220,6 +215,7 @@ def build_hf_causal_lm(
             validate_placement=options.validate_placement,
             compile_config=options.compile_config,
             activation_checkpoint=options.activation_checkpoint,
+            activation_checkpoint_selection=options.activation_checkpoint_selection,
             swap_inputs=options.swap_inputs,
             allow_cache_entry_mutation=options.allow_cache_entry_mutation,
             activation_swap=options.activation_swap,

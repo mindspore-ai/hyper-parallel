@@ -227,3 +227,13 @@
 
 "hyper-parallel/hyper_parallel/components/functional/kimi_delta_attention_ascendc.py" "forbidden-backend-import"
 "hyper-parallel/hyper_parallel/components/functional/gated_delta_net_ascendc.py" "forbidden-backend-import"
+
+# Astroid3.3 cannot infer native C-callable exports; runtime parity proves these exact calls.
+"hyper_parallel/components/losses/native_projection_cross_entropy.py" "functional.linear is not callable"
+"hyper_parallel/models/llama/adapter/native_training.py" "functional.scaled_dot_product_attention is not callable"
+"hyper_parallel/models/llama/adapter/native_training.py" "functional.linear is not callable"
+"tests/ut/auto_models/_transformers/test_llama_execution.py" "F.scaled_dot_product_attention is not callable"
+"tests/ut/auto_models/test_logits_chunk_loss.py" "functional.linear is not callable"
+"tests/ut/auto_models/test_native_projection_cross_entropy.py" "functional.linear is not callable"
+"hyper_parallel/components/losses/row_projection_cross_entropy.py" "functional.linear is not callable"
+"tests/ut/auto_models/test_row_projection_cross_entropy.py" "functional.linear is not callable"

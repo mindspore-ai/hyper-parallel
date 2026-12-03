@@ -1,0 +1,138 @@
+model:
+  _target_: hf_text_bringup.native_llama.build_model
+  save_attention_layers: 2
+  rematerialize_up: true
+  rotary_layout: true
+  retain_up_layers: 0
+  load_pretrained: true
+  config_path: data/SmolLM2-360M
+  expected_model_type: null
+  local_files_only: true
+  torch_dtype: bfloat16
+  attn_implementation: sdpa
+  validate_placement: false
+model_init_dtype: float32
+training:
+  train_iters: 50
+  lr_scheduler_iters: 51
+  train_samples: null
+  eval_iters: 0
+  global_batch_size: 36
+  micro_batch_size: 9
+  backend: hccl
+  init_device: cpu
+  loss_aggregation: token_weighted
+  max_grad_norm: 1.0
+  seed: 42
+  enable_full_determinism: true
+accelerator:
+  tp_size: 1
+  cp_size: 1
+  ep_size: 1
+  pp_size: 1
+  sequence_parallel: false
+  loss_parallel: false
+fsdp_config:
+  dp_shard_size: 1
+  edp_shard_size: 1
+  replicate_params: []
+  mix_precision:
+    param_dtype: bfloat16
+    reduce_dtype: float32
+    cast_forward_inputs: false
+  reshard_after_forward: true
+  reshard_after_backward: true
+  requires_grad_sync: true
+  forward_prefetch_depth: 1
+  backward_prefetch_depth: 1
+  comm_fusion: false
+plan_overrides: []
+activation_checkpoint:
+  mode: full
+  selection:
+    source: model_adapter_safe_regions
+    layer_count: 2
+dataset:
+  model_assets:
+    chat_template: null
+    tokenizer:
+      _target_: hyper_parallel.data.text.build_tokenizer.AutoTokenizer.from_pretrained
+      pretrained_model_name_or_path: data/SmolLM2-360M
+      local_files_only: true
+      use_fast: true
+      trust_remote_code: false
+  data_transform:
+    _target_: hf_text_bringup.cached_plaintext.build_cached_plaintext_transform
+    data_type: plaintext
+    text_keys: text
+    max_seq_len: 4096
+  _target_: hyper_parallel.data.text.build_dataset.build_online_text_mapping_dataset
+  data_path: data/smollm2-uniform.jsonl
+  data_config:
+    create_attention_mask_in_dataloader: false
+    labels_are_shifted: true
+dataloader:
+  _target_: hyper_parallel.data.batching.TokenBatchLoader
+  min_buffered_samples: 8
+  collate_fn:
+    _target_: hf_text_bringup.row_collator.build_row_collator
+  get_batch:
+    _target_: hyper_parallel.data.batching.TextParallelBatch
+    source_type: online
+    attention_mode: dense
+  sampler_type: single
+  data_rearrange_map: null
+  data_sharding: false
+  drop_last: true
+  use_background_prefetcher: false
+  num_workers: 0
+  pin_memory: false
+  prefetch_factor: null
+optimizer:
+  _target_: hyper_parallel.components.optim.Muon
+  fp32_main_params: true
+  no_decay_params:
+  - bias
+  - norm
+  - ln_
+  muon_config:
+    muon_lr: 3.0e-05
+    muon_weight_decay: 0.0
+    muon_momentum: 0.95
+    muon_nesterov: true
+    muon_ns_steps: 5
+    muon_ns_variant: asym5
+  adamw_config:
+    adamw_lr: 1.0e-05
+    adamw_weight_decay: 0.01
+    adamw_betas:
+    - 0.9
+    - 0.999
+    adamw_eps: 1.0e-08
+lr_scheduler:
+  _target_: hyper_parallel.components.optim.MultiLRScheduler
+  lr_decay_style: cosine
+  lr_config:
+    lr: 3.0e-05
+    lr_warmup_steps: 1
+    min_lr: 0.0
+checkpoint:
+  save_ckpt: false
+  save_steps: 51
+  save_epochs: 0
+  save_total_limit: 1
+  checkpoint_dir: output/smollm2-native/checkpoints
+  restore_from: null
+  restore_dataloader_state: false
+debug:
+  check_nan_inf: false
+  check_dataset: debug
+
+model_integration:
+  mode: build
+
+
+loss_fn:
+  _target_: hyper_parallel.components.losses.native_projection_cross_entropy.NativeProjectionCausalLMLoss
+  chunk_size: 256
+  ce_backward: npu_triton

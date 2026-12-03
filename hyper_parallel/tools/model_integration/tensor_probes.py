@@ -39,6 +39,7 @@ from hyper_parallel.tools.model_integration.optimizer_layout import (
 
 _SMALL_TENSOR_NUMEL = 8192
 
+
 def _tensor_numel(tensor: Any) -> int:
     shape = getattr(tensor, "shape", ())
     return math.prod(int(size) for size in shape)
@@ -64,9 +65,7 @@ def _shard_identity(tensor: Any) -> tuple[tuple[int, int], ...]:
     for mesh_dim, placement in enumerate(placements or ()):
         is_shard = getattr(placement, "is_shard", None)
         is_ragged = getattr(placement, "is_ragged_shard", None)
-        if (callable(is_shard) and is_shard()) or (
-            callable(is_ragged) and is_ragged()
-        ):
+        if (callable(is_shard) and is_shard()) or (callable(is_ragged) and is_ragged()):
             shard_coordinates.append((mesh_dim, int(coordinate[mesh_dim])))
     return tuple(shard_coordinates)
 
@@ -79,9 +78,7 @@ def _local_shards_follow_flattened_order(tensor: Any) -> bool:
     for placement in placements or ():
         is_shard = getattr(placement, "is_shard", None)
         is_ragged = getattr(placement, "is_ragged_shard", None)
-        if (callable(is_shard) and is_shard()) or (
-            callable(is_ragged) and is_ragged()
-        ):
+        if (callable(is_shard) and is_shard()) or (callable(is_ragged) and is_ragged()):
             shard_placements.append(placement)
     if not shard_placements:
         return True
@@ -129,15 +126,12 @@ def _gather_shard_summaries(
             continue
         shard = tuple(tuple(item) for item in summary["shard"])
         by_shard.setdefault(shard, []).append(summary)
-    shards = [
-        min(replicas, key=lambda item: item["rank"])
-        for replicas in by_shard.values()
-    ]
+    shards = [min(replicas, key=lambda item: item["rank"]) for replicas in by_shard.values()]
     return shards, rank_summaries
 
 
 def _replica_digest_groups(
-        rank_summaries: list[Optional[dict[str, Any]]],
+    rank_summaries: list[Optional[dict[str, Any]]],
 ) -> dict[tuple[Any, ...], set[str]]:
     """Group per-rank payload digests by their logical shard identity."""
     replica_groups: dict[tuple[Any, ...], set[str]] = {}
@@ -171,10 +165,10 @@ def _flattened_shard_values(tensor: Any, shards: list[dict[str, Any]]) -> Option
 
 
 def _global_shard_summary(
-        name: str,
-        tensor: Any,
-        shards: list[dict[str, Any]],
-        rank_summaries: list[Optional[dict[str, Any]]],
+    name: str,
+    tensor: Any,
+    shards: list[dict[str, Any]],
+    rank_summaries: list[Optional[dict[str, Any]]],
 ) -> dict[str, Any]:
     """Aggregate sorted shard summaries into one canonical global record."""
     replica_groups = _replica_digest_groups(rank_summaries)
@@ -197,9 +191,7 @@ def _global_shard_summary(
             "logical_shards": len(replica_groups),
             "replicas_equal": all(len(digests) == 1 for digests in replica_groups.values()),
         },
-        "missing_ranks": [
-            rank for rank, rank_summary in enumerate(rank_summaries) if rank_summary is None
-        ],
+        "missing_ranks": [rank for rank, rank_summary in enumerate(rank_summaries) if rank_summary is None],
     }
     values = _flattened_shard_values(tensor, shards)
     if values is not None:
@@ -231,9 +223,9 @@ class InputIdentityRecorder:
     """Hash global step inputs from deterministic per-rank tensor payloads."""
 
     def __init__(
-            self,
-            mesh_context: Any = None,
-            cp_replicated_forward_fields: Iterable[str] = (),
+        self,
+        mesh_context: Any = None,
+        cp_replicated_forward_fields: Iterable[str] = (),
     ) -> None:
         """Configure mesh-aware canonicalization for one Trainer run."""
         self.mesh_context = mesh_context
@@ -259,21 +251,17 @@ class InputIdentityRecorder:
                 for tensor in InputIdentityRecorder._tensor_leaves(field_value)
             ]
         if isinstance(value, Mapping):
-            return [
-                tensor
-                for name in sorted(value)
-                for tensor in InputIdentityRecorder._tensor_leaves(value[name])
-            ]
+            return [tensor for name in sorted(value) for tensor in InputIdentityRecorder._tensor_leaves(value[name])]
         if isinstance(value, (list, tuple)):
-            return [
-                tensor
-                for child in value
-                for tensor in InputIdentityRecorder._tensor_leaves(child)
-            ]
+            return [tensor for child in value for tensor in InputIdentityRecorder._tensor_leaves(child)]
         return []
 
     def record(self, model_inputs: Mapping[str, Any], loss_inputs: Mapping[str, Any]) -> None:
-        """Add model/loss tensor fields without changing their device or values."""
+        """Add model/loss tensor fields without changing their device or values.
+
+        Args:
+            model_inputs: Model inputs supplied by the caller.
+            loss_inputs: Loss inputs supplied by the caller."""
         for owner, values in (("model", model_inputs), ("loss", loss_inputs)):
             for field_name in sorted(values):
                 flattened = self._tensor_leaves(values[field_name])
@@ -288,26 +276,20 @@ class InputIdentityRecorder:
                             "owner": owner,
                             "field": field_name,
                             "value_index": value_index,
-                            "cp_replicated": (
-                                owner == "model"
-                                and field_name in self.cp_replicated_forward_fields
-                            ),
+                            "cp_replicated": (owner == "model" and field_name in self.cp_replicated_forward_fields),
                             "tensor": local.cpu().contiguous(),
                         }
                     )
         self._micro_steps += 1
 
     def _coordinates(self) -> dict[str, int]:
-        return {
-            name: int(getattr(self.mesh_context, f"{name}_rank", 0))
-            for name in ("dp", "cp", "tp", "pp")
-        }
+        return {name: int(getattr(self.mesh_context, f"{name}_rank", 0)) for name in ("dp", "cp", "tp", "pp")}
 
     @staticmethod
     def _hash_tensor(value: torch.Tensor) -> str:
         hasher = hashlib.sha256()
         hasher.update(f"{tuple(value.shape)}:{value.dtype}".encode())
-        byte_view = value.contiguous().view(torch.uint8)
+        byte_view = value.contiguous().reshape(-1).view(torch.uint8)
         hasher.update(byte_view.numpy().tobytes())
         return hasher.hexdigest()
 
@@ -317,9 +299,7 @@ class InputIdentityRecorder:
         malformed_ranks = [
             rank
             for rank, payload in enumerate(rank_payloads)
-            if not isinstance(payload, Mapping)
-            or "coordinates" not in payload
-            or "entries" not in payload
+            if not isinstance(payload, Mapping) or "coordinates" not in payload or "entries" not in payload
         ]
         if malformed_ranks:
             raise RuntimeError(
@@ -330,7 +310,7 @@ class InputIdentityRecorder:
 
     @staticmethod
     def _group_input_entries(
-            rank_payloads: list[dict[str, Any]],
+        rank_payloads: list[dict[str, Any]],
     ) -> dict[tuple[Any, ...], list[tuple[int, torch.Tensor, bool]]]:
         """Group entry shards by logical field across tp0/pp0 ranks."""
         selected = [
@@ -360,16 +340,14 @@ class InputIdentityRecorder:
 
     @staticmethod
     def _merge_entry_shards(
-            shards: list[tuple[int, torch.Tensor, bool]],
+        shards: list[tuple[int, torch.Tensor, bool]],
     ) -> torch.Tensor:
         """Rebuild one logical field tensor from ordered CP shards."""
         ordered_shards = sorted(shards, key=lambda item: item[0])
         ordered = [tensor for _, tensor, _ in ordered_shards]
         tensor = ordered[0]
         cp_replicated = all(replicated for _, _, replicated in ordered_shards)
-        if cp_replicated and any(
-                not torch.equal(tensor, replica) for replica in ordered[1:]
-        ):
+        if cp_replicated and any(not torch.equal(tensor, replica) for replica in ordered[1:]):
             cp_replicated = False
         if len(ordered) > 1 and tensor.ndim > 0 and not cp_replicated:
             try:
@@ -380,8 +358,8 @@ class InputIdentityRecorder:
 
     @classmethod
     def _entry_component_hashes(
-            cls,
-            grouped: dict[tuple[Any, ...], list[tuple[int, torch.Tensor, bool]]],
+        cls,
+        grouped: dict[tuple[Any, ...], list[tuple[int, torch.Tensor, bool]]],
     ) -> list[str]:
         """Hash every logical field occurrence independently of rank order."""
         component_hashes = []
@@ -390,9 +368,7 @@ class InputIdentityRecorder:
             field_identity = f"{key[2]}:{key[3]}:{key[4]}"
             if tensor.ndim > 0:
                 values = tensor.reshape(tensor.shape[0], -1)
-                component_hashes.extend(
-                    f"{field_identity}:{cls._hash_tensor(value)}" for value in values
-                )
+                component_hashes.extend(f"{field_identity}:{cls._hash_tensor(value)}" for value in values)
             else:
                 component_hashes.append(f"{field_identity}:{cls._hash_tensor(tensor)}")
         return component_hashes
@@ -413,12 +389,32 @@ class InputIdentityRecorder:
             "coordinates": self._coordinates(),
             "entries": self._entries,
         }
+        digest_only = int(getattr(self.mesh_context, "cp_size", 1)) == 1
+        if digest_only:
+            # CP1 owns complete logical rows locally. Hash exactly the same
+            # components before the collective instead of exchanging their tensors.
+            local_payload["component_hashes"] = self._entry_component_hashes(self._group_input_entries([local_payload]))
+            local_payload["entries"] = []
         rank_payloads = [local_payload]
         if dist.is_available() and dist.is_initialized():
             rank_payloads = [None] * dist.get_world_size()
             dist.all_gather_object(rank_payloads, local_payload)
+        if digest_only:
+            self._require_input_payloads(rank_payloads)
+            components = []
+            for payload in rank_payloads:
+                values = payload.get("component_hashes")
+                if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
+                    raise RuntimeError("input-identity digest collective received malformed components")
+                components.extend(values)
+            hasher = hashlib.sha256()
+            for component in sorted(components):
+                hasher.update(component.encode())
+            global_hash = hasher.hexdigest()
+        else:
+            global_hash = self._canonical_global_hash(rank_payloads)
         return {
-            "global_sha256": self._canonical_global_hash(rank_payloads),
+            "global_sha256": global_hash,
             "rank_count": len(rank_payloads),
             "micro_steps": self._micro_steps,
         }
@@ -454,14 +450,11 @@ class ParameterProbeRecorder:
     def _resolve_probes(self) -> dict[str, ParameterProbeSpec]:
         probes = {}
         declared = self.validation_spec.parameter_probes if self.validation_spec else ()
-        replaced_module_fqns = tuple(
-            getattr(self.model, "_hp_replaced_module_fqns", ()) or ()
-        )
+        replaced_module_fqns = tuple(getattr(self.model, "_hp_replaced_module_fqns", ()) or ())
         for parameter_name, parameter in self._named_parameters.items():
             main_parameter = getattr(parameter, "main_param", parameter)
             replacement_parameter = any(
-                parameter_name == module_fqn
-                or parameter_name.startswith(f"{module_fqn}.")
+                parameter_name == module_fqn or parameter_name.startswith(f"{module_fqn}.")
                 for module_fqn in replaced_module_fqns
             )
             if (
@@ -489,12 +482,8 @@ class ParameterProbeRecorder:
 
     def _validate_required_patterns(self) -> None:
         for probe in self.validation_spec.parameter_probes if self.validation_spec else ():
-            if probe.required and not any(
-                fnmatch.fnmatchcase(name, probe.match) for name in self._named_parameters
-            ):
-                raise ValueError(
-                    f"required parameter probe {probe.match!r} matched no final parameter"
-                )
+            if probe.required and not any(fnmatch.fnmatchcase(name, probe.match) for name in self._named_parameters):
+                raise ValueError(f"required parameter probe {probe.match!r} matched no final parameter")
 
     @property
     def watched_parameter_names(self) -> tuple[str, ...]:
@@ -502,7 +491,10 @@ class ParameterProbeRecorder:
         return tuple(self._probes)
 
     def begin_step(self, step: int) -> None:
-        """Start evidence for one optimizer step."""
+        """Start evidence for one optimizer step.
+
+        Args:
+            step: Global optimizer step represented by this record."""
         self._step = step
         self.capture("model_before")
         self.capture("main_before")
@@ -520,16 +512,9 @@ class ParameterProbeRecorder:
         return None
 
     def _optimizer_state(self, parameter: Any) -> dict[str, Any]:
-        main_parameter = (
-            None if parameter is None else getattr(parameter, "main_param", parameter)
-        )
-        state = (
-            {} if main_parameter is None
-            else optimizer_state_for_parameter(self.optimizer, main_parameter)
-        )
-        state_names = _global_tensor_state_names(
-            name for name, value in state.items() if torch.is_tensor(value)
-        )
+        main_parameter = None if parameter is None else getattr(parameter, "main_param", parameter)
+        state = {} if main_parameter is None else optimizer_state_for_parameter(self.optimizer, main_parameter)
+        state_names = _global_tensor_state_names(name for name, value in state.items() if torch.is_tensor(value))
         summaries = {}
         for name in state_names:
             value = state.get(name)
@@ -539,7 +524,10 @@ class ParameterProbeRecorder:
         return summaries
 
     def capture(self, stage: str) -> None:
-        """Capture global summaries and persist one canonical rank-zero copy."""
+        """Capture global summaries and persist one canonical rank-zero copy.
+
+        Args:
+            stage: Stage supplied by the caller."""
         records = []
         for parameter_name, probe in self._probes.items():
             if stage not in probe.stages:

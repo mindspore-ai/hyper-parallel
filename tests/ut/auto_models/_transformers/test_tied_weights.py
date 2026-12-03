@@ -16,11 +16,14 @@
 
 import unittest
 
+import torch
 from torch import nn
 
 from hyper_parallel.models._transformers.model_builder import (
     _tie_model_weights_before_parallelism,
+    _move_model_to_device,
 )
+from tests.common.mark_utils import arg_mark
 
 
 class _DeferredTiedModel(nn.Module):
@@ -36,7 +39,10 @@ class _DeferredTiedModel(nn.Module):
         self.tie_calls = 0
 
     def tie_weights(self, recompute_mapping: bool = True) -> None:
-        """Apply the declared alias unless this fixture is configured invalidly."""
+        """Apply the declared alias unless this fixture is configured invalidly.
+
+        Args:
+            recompute_mapping: Recompute mapping supplied by the caller."""
         self.tie_calls += 1
         if recompute_mapping:
             raise AssertionError("deferred construction must use the static tied mapping")
@@ -44,15 +50,22 @@ class _DeferredTiedModel(nn.Module):
             self.lm_head.weight = self.embed_tokens.weight
 
     def get_parameter_or_buffer(self, target: str) -> nn.Parameter:
-        """Resolve one parameter FQN using the Transformers public contract."""
+        """Resolve one parameter FQN using the Transformers public contract.
+
+        Args:
+            target: Target supplied by the caller."""
         return self.get_parameter(target)
 
 
+@arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
 class TestDeferredTiedWeights(unittest.TestCase):
     """Ensure FSDP receives shared parameter identity, not storage aliases."""
 
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
     def test_ties_parameters_before_distributed_wrapping(self) -> None:
-        """The declared source becomes the exact parameter used by the target."""
+        """Feature: tied weights.
+        Description: Ties parameters before distributed wrapping.
+        Expectation: The declared source becomes the exact parameter used by the target."""
         model = _DeferredTiedModel()
         self.assertIsNot(model.lm_head.weight, model.embed_tokens.weight)
 
@@ -61,12 +74,44 @@ class TestDeferredTiedWeights(unittest.TestCase):
         self.assertEqual(model.tie_calls, 1)
         self.assertIs(model.lm_head.weight, model.embed_tokens.weight)
 
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
     def test_rejects_tie_implementation_that_leaves_distinct_parameters(self) -> None:
-        """A broken model tying contract fails before FSDP creates two owners."""
+        """Feature: tied weights.
+        Description: Rejects tie implementation that leaves distinct parameters.
+        Expectation: A broken model tying contract fails before FSDP creates two owners."""
         model = _DeferredTiedModel(resolve_alias=False)
 
         with self.assertRaisesRegex(ValueError, "did not establish parameter identity"):
             _tie_model_weights_before_parallelism(model)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
+    def test_materialization_preserves_parameter_aliases(self) -> None:
+        """Feature: tied weights.
+        Description: Materialization preserves parameter aliases.
+        Expectation: Meta-to-CPU materialization keeps the shared parameter contract."""
+        with torch.device("meta"):
+            model = _DeferredTiedModel()
+        model.tie_weights(recompute_mapping=False)
+
+        _move_model_to_device(model, True, torch.device("cpu"))
+
+        self.assertIs(model.lm_head.weight, model.embed_tokens.weight)
+        self.assertEqual(model.lm_head.weight.device.type, "cpu")
+        model.embed_tokens.weight.data.fill_(3.0)
+        self.assertTrue(torch.equal(model.lm_head.weight, model.embed_tokens.weight))
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
+    def test_materialization_keeps_unrelated_parameters_distinct(self) -> None:
+        """Feature: tied weights.
+        Description: Materialization keeps unrelated parameters distinct.
+        Expectation: Equal shapes alone must never create parameter sharing."""
+        with torch.device("meta"):
+            model = _DeferredTiedModel(resolve_alias=False)
+
+        _move_model_to_device(model, True, torch.device("cpu"))
+
+        self.assertIsNot(model.lm_head.weight, model.embed_tokens.weight)
+        self.assertNotEqual(model.lm_head.weight.data_ptr(), model.embed_tokens.weight.data_ptr())
 
 
 if __name__ == "__main__":

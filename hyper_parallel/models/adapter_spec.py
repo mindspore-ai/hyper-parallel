@@ -69,6 +69,8 @@ class RecomputePolicy:
     exclude_patterns: tuple[str, ...] = ()
     exclude_predicate: Optional[Callable[[str, Any], bool]] = None
     on_applied: Optional[Callable[[Any], None]] = None
+    # False keeps the legacy full policy unless a recipe explicitly selects these regions.
+    auto_apply_full: bool = True
 
 
 @dataclass(frozen=True)

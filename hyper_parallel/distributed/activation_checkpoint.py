@@ -37,6 +37,7 @@ from hyper_parallel.core.activation_memory.swap import (
     SwapManager,
     _teardown_wired_swap_layers,
 )
+from hyper_parallel.core.activation_memory.wrapper import CheckpointWrapper
 from hyper_parallel.models.adapter_spec import RecomputePolicy
 from hyper_parallel.models.registry import get_model_adapter
 
@@ -237,9 +238,7 @@ def _find_transformer_block_modules(
             children = list(container.named_children())
             if not children:
                 continue
-            container_fqn = (
-                f"{owner_fqn}.{container_name}" if owner_fqn else container_name
-            )
+            container_fqn = f"{owner_fqn}.{container_name}" if owner_fqn else container_name
             for block_name, block in children:
                 if id(block) in discovered_block_ids:
                     continue
@@ -269,8 +268,7 @@ def ignore_sac_ops(ops: list[object | None]) -> None:
 
     Args:
         ops: Backend operators to ignore. ``None`` entries represent optional
-            operators that are unavailable in the installed PyTorch version.
-    """
+            operators that are unavailable in the installed native framework version."""
     _ignore_sac_ops(ops)
 
 
@@ -323,6 +321,66 @@ def ensure_fsdp_ops_sac_ignored() -> None:
     activations, and therefore must not be matched against the forward replay.
     """
     ignore_sac_ops(_FSDP_SAC_IGNORED_OPS)
+
+
+_ATTENTION_FORWARD_OP_NAMES = frozenset(
+    {
+        "aten.scaled_dot_product_attention.default",
+        "aten._scaled_dot_product_cudnn_attention.default",
+        "aten._scaled_dot_product_efficient_attention.default",
+        "aten._scaled_dot_product_flash_attention.default",
+        "aten._scaled_dot_product_flash_attention_for_cpu.default",
+        "aten._scaled_dot_product_fused_attention_overrideable.default",
+        "npu.npu_fusion_attention_v3.default",
+    }
+)
+
+
+def attention_checkpoint_policy(ctx: Any, func: Any, *args: Any, **kwargs: Any) -> CheckpointPolicy:
+    """Cache known fused attention forward outputs and recompute other operators.
+
+    Args:
+        ctx: Autograd context retaining the required source tensors.
+        func: Operator considered by the selective-checkpoint policy."""
+    del ctx, args, kwargs
+    if str(func) in _ATTENTION_FORWARD_OP_NAMES:
+        return CheckpointPolicy.MUST_SAVE
+    return CheckpointPolicy.MUST_RECOMPUTE
+
+
+def configure_attention_checkpoint_cache(model: nn.Module, region_count: int) -> nn.Module:
+    """Cache attention in the first existing checkpoint regions in module order.
+
+    This opt-in configuration changes policy kwargs on existing HyperParallel
+    checkpoint wrappers. It never introduces wrappers or changes parameters.
+    An existing unrelated selective policy/context is rejected before mutation.
+
+    Args:
+        model: Already constructed model with explicit checkpoint regions.
+        region_count: Number of existing regions using attention-only caching.
+
+    Returns:
+        The same model with exactly the requested prefix using this policy.
+    """
+    regions = [module for module in model.modules() if isinstance(module, CheckpointWrapper)]
+    if isinstance(region_count, bool) or not isinstance(region_count, int):
+        raise ValueError("region_count must be an integer")
+    if not 0 <= region_count <= len(regions):
+        raise ValueError("region_count must fit existing checkpoint regions")
+    for module in regions[:region_count]:
+        options = module.checkpoint_kwargs
+        policy = options.get("policy_fn")
+        if (policy is not None and policy is not attention_checkpoint_policy) or options.get("context_fn") is not None:
+            raise ValueError("attention cache cannot replace an existing selective policy or context")
+    ensure_profiler_ops_sac_ignored()
+    ensure_fsdp_ops_sac_ignored()
+    for index, module in enumerate(regions):
+        if index < region_count:
+            module.checkpoint_kwargs["policy_fn"] = attention_checkpoint_policy
+        elif module.checkpoint_kwargs.get("policy_fn") is attention_checkpoint_policy:
+            module.checkpoint_kwargs.pop("policy_fn")
+    logger.info("Attention-only caching configured for %d existing checkpoint regions", region_count)
+    return model
 
 
 def compile_selective_checkpoint_policy(
@@ -394,7 +452,7 @@ def _make_selective_checkpoint_policy_fn() -> Callable:
 
 
 def make_selective_checkpoint_context_fn(
-        allow_cache_entry_mutation: bool = False,
+    allow_cache_entry_mutation: bool = False,
 ) -> Callable[[], tuple[object, object]]:
     """Create a per-checkpoint-region selective activation policy context.
 
@@ -473,11 +531,7 @@ def _flatten_layer_container_infos(
     containers: list[_LayerContainerInfo],
 ) -> list[nn.Module]:
     """Expand discovered containers into individual transformer blocks."""
-    return [
-        block_info.module
-        for container in containers
-        for block_info in container.blocks
-    ]
+    return [block_info.module for container in containers for block_info in container.blocks]
 
 
 def _should_use_hf_native_gradient_checkpointing(
@@ -490,10 +544,7 @@ def _should_use_hf_native_gradient_checkpointing(
     if enable_compile:
         return False
 
-    if not layers or any(
-        not any(parameter.requires_grad for parameter in layer.parameters())
-        for layer in layers
-    ):
+    if not layers or any(not any(parameter.requires_grad for parameter in layer.parameters()) for layer in layers):
         return False
 
     try:
@@ -557,8 +608,8 @@ def _warn_if_nothing_wrapped(
     layer_count = sum(len(container.blocks) for container in containers)
     logger.warning(
         "%s activation checkpointing wrapped no module on %d layer(s) in %s; the "
-        "model is running without activation checkpointing. Expected submodule "
-        "names may not match this architecture, or the layers are already wrapped.",
+        + "model is running without activation checkpointing. Expected submodule "
+        + "names may not match this architecture, or the layers are already wrapped.",
         activation_checkpoint.capitalize(),
         layer_count,
         ", ".join(container.path for container in containers),
@@ -627,11 +678,7 @@ def _wrap_first_existing_attr(
         if not isinstance(child, nn.Module):
             continue
         child_name = next(
-            (
-                name
-                for name, registered_child in module.named_children()
-                if registered_child is child
-            ),
+            (name for name, registered_child in module.named_children() if registered_child is child),
             None,
         )
         if child_name is None:
@@ -672,7 +719,10 @@ def apply_submodule_checkpointing(
     checkpoint_kwargs = {} if enable_compile else _eager_checkpoint_kwargs(swap_inputs)
 
     def submodule_checkpoint_wrapper(module: nn.Module) -> nn.Module:
-        """Wrap one selected layer submodule with checkpointing."""
+        """Wrap one selected layer submodule with checkpointing.
+
+        Args:
+            module: Source module selected by the declared execution provider."""
         return checkpoint_wrapper(module, **checkpoint_kwargs)
 
     wrapped_count = 0
@@ -729,9 +779,7 @@ def _detect_kv_sharing_and_maybe_disable_cache(model: nn.Module) -> bool:
     }
     sub_configs = (getattr(config, name, None) for name in sub_config_names)
     for sub_config in (config, *sub_configs):
-        if sub_config is None or (
-            sub_config is not config and not hasattr(sub_config, "use_cache")
-        ):
+        if sub_config is None or (sub_config is not config and not hasattr(sub_config, "use_cache")):
             continue
         if getattr(sub_config, "use_cache", None) is not False:
             _try_disable_use_cache(sub_config)
@@ -764,19 +812,15 @@ def _validate_activation_checkpoint_config(
     """
     if activation_checkpoint not in ("full", "selective"):
         raise ValueError(
-            "activation_checkpoint.mode must be 'full' or 'selective', but got "
-            f"{activation_checkpoint!r}"
+            "activation_checkpoint.mode must be 'full' or 'selective', but got " + f"{activation_checkpoint!r}"
         )
     if not isinstance(swap_inputs, bool):
-        raise ValueError(
-            "activation_checkpoint.swap_inputs must be bool, but got "
-            f"{type(swap_inputs).__name__}"
-        )
+        raise ValueError("activation_checkpoint.swap_inputs must be bool, but got " + f"{type(swap_inputs).__name__}")
 
     if swap_inputs and enable_compile:
         logger.warning(
             "activation_checkpoint.swap_inputs is not supported with torch.compile; "
-            "input swapping will be disabled."
+            + "input swapping will be disabled."
         )
 
 
@@ -797,8 +841,7 @@ def _adapter_recompute_spec(model: nn.Module, *, required: bool = True):
         if not required:
             return None
         raise ValueError(
-            "activation_checkpoint.selection.source=model_adapter_safe_regions "
-            "requires ModelAdapterSpec.recompute"
+            "activation_checkpoint.selection.source=model_adapter_safe_regions " + "requires ModelAdapterSpec.recompute"
         )
     recompute_policy = provider()  # pylint: disable=not-callable
     if not isinstance(recompute_policy, RecomputePolicy):
@@ -812,25 +855,15 @@ def _validate_selected_layer_indices(
 ) -> None:
     """Validate an explicit list of layer indices against the blocks."""
     if not isinstance(layer_indices, (list, tuple)) or not layer_indices:
-        raise ValueError(
-            "model-adapter safe recompute layer_indices must be a non-empty sequence"
-        )
-    if any(
-        isinstance(index, bool) or not isinstance(index, int) or index < 0
-        for index in layer_indices
-    ):
-        raise ValueError(
-            "model-adapter safe recompute layer_indices must contain only "
-            "non-negative integers"
-        )
+        raise ValueError("model-adapter safe recompute layer_indices must be a non-empty sequence")
+    if any(isinstance(index, bool) or not isinstance(index, int) or index < 0 for index in layer_indices):
+        raise ValueError("model-adapter safe recompute layer_indices must contain only " + "non-negative integers")
     if len(set(layer_indices)) != len(layer_indices):
-        raise ValueError(
-            "model-adapter safe recompute layer_indices must not contain duplicates"
-        )
+        raise ValueError("model-adapter safe recompute layer_indices must not contain duplicates")
     if max(layer_indices) >= len(blocks):
         raise ValueError(
             "model-adapter safe recompute layer index "
-            f"{max(layer_indices)} exceeds the maximum index {len(blocks) - 1}"
+            + f"{max(layer_indices)} exceeds the maximum index {len(blocks) - 1}"
         )
 
 
@@ -840,13 +873,9 @@ def _validate_selected_layer_count(
 ) -> None:
     """Validate a leading layer count against the blocks."""
     if isinstance(layer_count, bool) or not isinstance(layer_count, int) or layer_count < 0:
-        raise ValueError(
-            "model-adapter safe recompute layer_count must be a non-negative integer"
-        )
+        raise ValueError("model-adapter safe recompute layer_count must be a non-negative integer")
     if layer_count > len(blocks):
-        raise ValueError(
-            f"adapter recompute layer_count {layer_count} exceeds discovered layers {len(blocks)}"
-        )
+        raise ValueError(f"adapter recompute layer_count {layer_count} exceeds discovered layers {len(blocks)}")
 
 
 def _selected_checkpoint_layer_fqns(
@@ -859,8 +888,7 @@ def _selected_checkpoint_layer_fqns(
     layer_indices = getattr(selection, "layer_indices", None)
     if (layer_count is None) == (layer_indices is None):
         raise ValueError(
-            "model-adapter safe recompute requires exactly one of "
-            "selection.layer_count or selection.layer_indices"
+            "model-adapter safe recompute requires exactly one of " + "selection.layer_count or selection.layer_indices"
         )
     if layer_indices is not None:
         _validate_selected_layer_indices(layer_indices, blocks)
@@ -881,36 +909,23 @@ def _select_layer_region_roots(
     matched = [
         (module_fqn, module)
         for module_fqn, module in module_by_fqn.items()
-        if module_fqn
-        and any(
-            fnmatch.fnmatchcase(module_fqn, pattern)
-            for pattern in recompute_spec.region_patterns
-        )
+        if module_fqn and any(fnmatch.fnmatchcase(module_fqn, pattern) for pattern in recompute_spec.region_patterns)
     ]
     outermost = [
         (module_fqn, module)
         for module_fqn, module in matched
-        if not any(
-            module_fqn != other_fqn and module_fqn.startswith(f"{other_fqn}.")
-            for other_fqn, _ in matched
-        )
+        if not any(module_fqn != other_fqn and module_fqn.startswith(f"{other_fqn}.") for other_fqn, _ in matched)
     ]
     return [
         (module_fqn, module)
         for module_fqn, module in outermost
-        if any(
-            module_fqn == layer_fqn or module_fqn.startswith(f"{layer_fqn}.")
-            for layer_fqn in selected_layer_fqns
-        )
+        if any(module_fqn == layer_fqn or module_fqn.startswith(f"{layer_fqn}.") for layer_fqn in selected_layer_fqns)
     ]
 
 
 def _matches_exclusion(module_fqn: str, module: nn.Module, recompute_spec: Any) -> bool:
     """Return whether one module is declared to stay outside the recompute region."""
-    if any(
-        fnmatch.fnmatchcase(module_fqn, pattern)
-        for pattern in recompute_spec.exclude_patterns
-    ):
+    if any(fnmatch.fnmatchcase(module_fqn, pattern) for pattern in recompute_spec.exclude_patterns):
         return True
     predicate = recompute_spec.exclude_predicate
     return bool(predicate is not None and predicate(module_fqn, module))
@@ -925,10 +940,7 @@ def _select_excluded_targets(
     root_fqns = tuple(root_fqn for root_fqn, _ in region_roots)
     selected_targets = []
     for module_fqn, module in module_by_fqn.items():
-        if not any(
-            module_fqn == root_fqn or module_fqn.startswith(f"{root_fqn}.")
-            for root_fqn in root_fqns
-        ):
+        if not any(module_fqn == root_fqn or module_fqn.startswith(f"{root_fqn}.") for root_fqn in root_fqns):
             continue
         if _matches_exclusion(module_fqn, module, recompute_spec):
             selected_targets.append((module_fqn, module))
@@ -960,19 +972,11 @@ def _validate_region_exclusions(roots: list, exclude_targets: list) -> None:
     root_fqns = {root_fqn for root_fqn, _ in roots}
     for module_fqn, _ in exclude_targets:
         if module_fqn in root_fqns:
-            raise ValueError(
-                f"recompute region root {module_fqn!r} is also excluded "
-                "from the recompute"
-            )
+            raise ValueError(f"recompute region root {module_fqn!r} is also excluded " + "from the recompute")
     root_ids = {id(module) for _, module in roots}
     for module_fqn, module in exclude_targets:
-        if any(
-            child is not module and id(child) in root_ids
-            for child in module.modules()
-        ):
-            raise ValueError(
-                f"excluded recompute region {module_fqn!r} contains a recompute region root"
-            )
+        if any(child is not module and id(child) in root_ids for child in module.modules()):
+            raise ValueError(f"excluded recompute region {module_fqn!r} contains a recompute region root")
 
 
 def _apply_model_adapter_regions_checkpointing(
@@ -998,7 +1002,7 @@ def _apply_model_adapter_regions_checkpointing(
     if not recompute_spec.region_patterns:
         raise ValueError(
             "activation_checkpoint.selection.source=model_adapter_safe_regions "
-            "requires RecomputePolicy.region_patterns"
+            + "requires RecomputePolicy.region_patterns"
         )
     selected_layer_fqns = _selected_checkpoint_layer_fqns(containers, selection)
     if not selected_layer_fqns:
@@ -1011,9 +1015,7 @@ def _apply_model_adapter_regions_checkpointing(
     module_by_fqn = dict(model.named_modules())
     roots = _select_layer_region_roots(module_by_fqn, selected_layer_fqns, recompute_spec)
     if not roots:
-        raise ValueError(
-            "model adapter recompute patterns matched no region in the selected layers"
-        )
+        raise ValueError("model adapter recompute patterns matched no region in the selected layers")
     excluded_count = _wrap_declared_exclusions(module_by_fqn, roots, recompute_spec)
     wrapped_count = _wrap_region_roots(model, module_by_fqn, roots, checkpoint_kwargs)
     if swap_inputs and not enable_compile:
@@ -1021,8 +1023,7 @@ def _apply_model_adapter_regions_checkpointing(
     if recompute_spec.on_applied is not None:
         recompute_spec.on_applied(model)
     logger.info(
-        "Model-adapter recompute wrapped %d region(s) and excluded %d region(s) "
-        "across %d/%d discovered layers",
+        "Model-adapter recompute wrapped %d region(s) and excluded %d region(s) " + "across %d/%d discovered layers",
         wrapped_count,
         excluded_count,
         len(selected_layer_fqns),
@@ -1036,10 +1037,7 @@ def _wrap_declared_exclusions(module_by_fqn: dict, roots: list, recompute_spec: 
     exclude_targets = _select_excluded_targets(module_by_fqn, roots, recompute_spec)
     # A predicate may select decoder-only exclusions while the chosen regions are visual blocks.
     if recompute_spec.exclude_patterns and not exclude_targets:
-        raise ValueError(
-            "model adapter recompute exclusions matched no module "
-            "inside the selected regions"
-        )
+        raise ValueError("model adapter recompute exclusions matched no module " + "inside the selected regions")
     _validate_region_exclusions(roots, exclude_targets)
     return _wrap_excluded_targets(module_by_fqn, exclude_targets)
 
@@ -1081,7 +1079,7 @@ def _resolve_activation_checkpoint_containers(
     if not containers:
         raise ValueError(
             f"{type(model).__name__} has no module with a 'gradient_checkpointing' "
-            "attribute and a non-empty repeated block container"
+            + "attribute and a non-empty repeated block container"
         )
     return containers
 
@@ -1117,7 +1115,7 @@ def _apply_selective_checkpointing(
     if has_kv_sharing:
         logger.warning(
             "Selective activation checkpointing is not supported for KV-shared models; "
-            "falling back to submodule activation checkpointing."
+            + "falling back to submodule activation checkpointing."
         )
         return apply_submodule_checkpointing(
             ac_layers,
@@ -1127,8 +1125,12 @@ def _apply_selective_checkpointing(
         )
 
     if enable_compile:
+
         def compile_checkpoint_wrapper(layer: nn.Module) -> nn.Module:
-            """Wrap one layer with the compile-compatible SAC policy."""
+            """Wrap one layer with the compile-compatible SAC policy.
+
+            Args:
+                layer: Layer supplied by the caller."""
             return checkpoint_wrapper(
                 layer,
                 policy_fn=compile_selective_checkpoint_policy,
@@ -1137,7 +1139,10 @@ def _apply_selective_checkpointing(
         return _wrap_layer_containers(containers, compile_checkpoint_wrapper)
 
     def eager_checkpoint_wrapper(layer: nn.Module, **checkpoint_kwargs: Any) -> nn.Module:
-        """Wrap one layer with eager selective checkpointing."""
+        """Wrap one layer with eager selective checkpointing.
+
+        Args:
+            layer: Layer supplied by the caller."""
         return checkpoint_wrapper(
             layer,
             swap_inputs=swap_inputs,
@@ -1147,8 +1152,7 @@ def _apply_selective_checkpointing(
     return _wrap_layer_containers(
         containers,
         eager_checkpoint_wrapper,
-        context_fn=make_selective_checkpoint_context_fn(
-            allow_cache_entry_mutation),
+        context_fn=make_selective_checkpoint_context_fn(allow_cache_entry_mutation),
     )
 
 
@@ -1189,7 +1193,7 @@ def _apply_full_checkpointing(
         if swap_inputs:
             logger.warning(
                 "activation_checkpoint.swap_inputs is not supported by Hugging Face native "
-                "gradient checkpointing for now; input swapping will be disabled."
+                + "gradient checkpointing for now; input swapping will be disabled."
             )
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
         logger.info("Using HuggingFace native gradient checkpointing for discovered layers.")
@@ -1204,7 +1208,10 @@ def _apply_full_checkpointing(
         )
 
     def full_checkpoint_wrapper(layer: nn.Module) -> nn.Module:
-        """Wrap one complete transformer layer for full recomputation."""
+        """Wrap one complete transformer layer for full recomputation.
+
+        Args:
+            layer: Layer supplied by the caller."""
         if enable_compile:
             return checkpoint_wrapper(layer)
         return checkpoint_wrapper(layer, **_eager_checkpoint_kwargs(swap_inputs))
@@ -1240,7 +1247,7 @@ def _apply_activation_checkpointing(
     recompute_spec = None
     if selection_source == "default" and activation_checkpoint == "full" and not enable_compile:
         recompute_spec = _adapter_recompute_spec(model, required=False)
-        if recompute_spec is not None:
+        if recompute_spec is not None and recompute_spec.auto_apply_full:
             # Model-owned regions also cover non-decoder towers and their replay state.
             selection = SimpleNamespace(layer_count=len(ac_layers), layer_indices=None)
             selection_source = "model_adapter_safe_regions"

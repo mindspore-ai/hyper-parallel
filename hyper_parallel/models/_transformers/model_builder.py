@@ -66,7 +66,10 @@ from hyper_parallel.distributed._builder.planner import ShardingPlanner
 from hyper_parallel.models.registry import _resolve_custom_model_cls, resolve_model_adapter
 from hyper_parallel.components.modules.module_family import collect_family_modules
 from hyper_parallel.models.module_build import (
-    attach_build_context, build_module_context, prepare_model_components, resolve_effective_model_spec,
+    attach_build_context,
+    build_module_context,
+    prepare_model_components,
+    resolve_effective_model_spec,
 )
 from hyper_parallel.models.external_state import (
     ExternalBuildContext,
@@ -112,14 +115,10 @@ def instantiate_infrastructure(
         # F4b escape hatch (accuracy_fix_plan.md §2): exploratory debugging
         # only — downgrades the uncovered-trainable-param hard error to a
         # warning. Defaults to fail-fast.
-        allow_uncovered_params=getattr(
-            distributed_setup, "allow_uncovered_params", False))
-
-    graph_mode_requested = (
-        compile_config.selects_graph_compiler()
-        if compile_config is not None
-        else False
+        allow_uncovered_params=getattr(distributed_setup, "allow_uncovered_params", False),
     )
+
+    graph_mode_requested = compile_config.selects_graph_compiler() if compile_config is not None else False
 
     # FSDP2Manager: build from strategy config if available
     fsdp2_manager = None
@@ -143,9 +142,9 @@ def instantiate_infrastructure(
 
 
 def _init_model(
-    cls,                          # HyperAutoModelForCausalLM etc.
+    cls,  # HyperAutoModelForCausalLM etc.
     pretrained_model_name_or_path: Optional[str],
-    hf_config,                    # AutoConfig.from_pretrained() result
+    hf_config,  # AutoConfig.from_pretrained() result
     attn_implementation: str,
     torch_dtype,
     is_hf_model: bool,
@@ -207,9 +206,7 @@ def _init_model(
             if torch_dtype != "auto":
                 config_kwargs["dtype"] = torch_dtype
             config_kwargs["attn_implementation"] = attn_implementation
-            model = getattr(cls, "_from_config_parent_class")(
-                hf_config, **config_kwargs
-            )
+            model = getattr(cls, "_from_config_parent_class")(hf_config, **config_kwargs)
         else:
             model = getattr(cls, "_from_pretrained_parent_class")(
                 pretrained_model_name_or_path,
@@ -256,10 +253,7 @@ def _plan_and_apply_sharding(
     validate_placement: bool,
 ) -> tuple[nn.Module, Optional[dict]]:
     """Plan parameter layouts and apply dual-mode sharding when requested."""
-    model_sharding_requested = (
-        mesh is not None
-        and any(size > 1 for size in (mesh.tp_size, mesh.cp_size, mesh.ep_size))
-    )
+    model_sharding_requested = mesh is not None and any(size > 1 for size in (mesh.tp_size, mesh.cp_size, mesh.ep_size))
     if (
         sharding_planner is None
         or mesh is None
@@ -271,8 +265,7 @@ def _plan_and_apply_sharding(
         return model, None
 
     logger.info(
-        "Running ShardingPlanner.plan(tp=%d, cp=%d, ep=%d, "
-        "sequence_parallel=%s, loss_parallel=%s)",
+        "Running ShardingPlanner.plan(tp=%d, cp=%d, ep=%d, " + "sequence_parallel=%s, loss_parallel=%s)",
         mesh.tp_size,
         mesh.cp_size,
         mesh.ep_size,
@@ -311,7 +304,21 @@ def _move_model_to_device(
         logger.info("Model moved to %s", device)
         return model
 
+    parameter_names: dict[int, list[str]] = {}
+    for name, parameter in model.named_parameters(remove_duplicate=False):
+        parameter_names.setdefault(id(parameter), []).append(name)
+    aliases = [names for names in parameter_names.values() if len(names) > 1]
+
     model.to_empty(device=device)
+    # Meta-to-real conversion can replace each module's Parameter independently.
+    # Restore only aliases that already existed, before any weight is loaded.
+    for names in aliases:
+        shared_parameter = model.get_parameter(names[0])
+        for name in names[1:]:
+            parent_name, _, parameter_name = name.rpartition(".")
+            parent = model.get_submodule(parent_name) if parent_name else model
+            if parent.get_parameter(parameter_name) is not shared_parameter:
+                setattr(parent, parameter_name, shared_parameter)
     return model
 
 
@@ -412,12 +419,15 @@ def _apply_parameter_freezing(model: nn.Module, freeze_config: Any) -> None:
     if not matched:
         raise ValueError(
             f"freeze_config={patterns!r} matched no parameter in the model; the names are "
-            "matched with fnmatch against each module's fully qualified name "
-            "(e.g. 'model.vision_tower*')"
+            + "matched with fnmatch against each module's fully qualified name "
+            + "(e.g. 'model.vision_tower*')"
         )
     logger.info(
         "Froze %d parameter tensors (%.1fM elements) under %d module(s) matching %s",
-        frozen_tensors, frozen_numel / 1e6, len(matched), patterns,
+        frozen_tensors,
+        frozen_numel / 1e6,
+        len(matched),
+        patterns,
     )
 
 
@@ -491,17 +501,21 @@ def _materialize_and_load_model(
     external = get_model_external_state(model)
     external_result = None
     if external is not None:
-        external_result = external.materialize(ExternalLoadContext(
-            load_base_model=load_base_model,
-            pretrained_path=pretrained_path,
-            weights_mapping=weights_mapping,
-        ))
+        external_result = external.materialize(
+            ExternalLoadContext(
+                load_base_model=load_base_model,
+                pretrained_path=pretrained_path,
+                weights_mapping=weights_mapping,
+            )
+        )
         if external_result.target_fqns != frozenset(external.parameters):
             raise RuntimeError("External materialization did not cover exactly its parameters")
     if load_base_model:
         state = {"model": model}
         HuggingFaceCheckpointer(weights_mapping=weights_mapping).load(
-            pretrained_path, state, strict_model=False,
+            pretrained_path,
+            state,
+            strict_model=False,
             external_target_fqns=(external_result.target_fqns if external_result else frozenset()),
             claimed_source_keys=(external_result.source_keys if external_result else frozenset()),
         )
@@ -535,10 +549,13 @@ def _materialize_and_load_model(
     return model
 
 
-def _validate_external_state_build(external: Any, compile_for_execution: bool,
-                                   distributed_setup: Any,
-                                   fsdp2_manager: Optional[FSDP2Manager],
-                                   model_init_dtype: Optional[torch.dtype]) -> None:
+def _validate_external_state_build(
+    external: Any,
+    compile_for_execution: bool,
+    distributed_setup: Any,
+    fsdp2_manager: Optional[FSDP2Manager],
+    model_init_dtype: Optional[torch.dtype],
+) -> None:
     """Reject unsupported optimizer, compile, and FSDP precision settings."""
     if external is None:
         return
@@ -550,33 +567,49 @@ def _validate_external_state_build(external: Any, compile_for_execution: bool,
         (torch.bfloat16, False): "bfloat16",
     }.get((model_init_dtype, fp32_main_params))
     if expected_reduce_dtype is None:
-        raise ValueError("External Host state requires float32 with fp32 main parameters "
-                         "or bfloat16 without fp32 main parameters")
+        raise ValueError(
+            "External Host state requires float32 with fp32 main parameters "
+            + "or bfloat16 without fp32 main parameters"
+        )
     precision = getattr(getattr(fsdp2_manager, "config", None), "mix_precision", None)
-    if (precision is None or precision.param_dtype != "bfloat16"
-            or precision.reduce_dtype != expected_reduce_dtype
-            or precision.cast_forward_inputs or precision.output_dtype is not None):
+    if (
+        precision is None
+        or precision.param_dtype != "bfloat16"
+        or precision.reduce_dtype != expected_reduce_dtype
+        or precision.cast_forward_inputs
+        or precision.output_dtype is not None
+    ):
         raise ValueError(f"External Host state requires BF16 forward and {expected_reduce_dtype} reduction policy")
 
 
-def _create_external_state(model: nn.Module, mesh: Optional[MeshContext],
-                           source_shard_info: Any, device: Optional[torch.device],
-                           is_meta_device: bool, model_init_dtype: Optional[str],
-                           validate_placement: bool, compile_for_execution: bool,
-                           distributed_setup: Any, fsdp2_manager: Optional[FSDP2Manager]) -> Any:
+def _create_external_state(
+    model: nn.Module,
+    mesh: Optional[MeshContext],
+    source_shard_info: Any,
+    device: Optional[torch.device],
+    is_meta_device: bool,
+    model_init_dtype: Optional[str],
+    validate_placement: bool,
+    compile_for_execution: bool,
+    distributed_setup: Any,
+    fsdp2_manager: Optional[FSDP2Manager],
+) -> Any:
     """Create and validate the model-owned external state after sharding."""
     adapter_spec = resolve_model_adapter(model)
     provider = getattr(adapter_spec, "external_state", None)
     if provider is None:
         return None
     resolved_dtype = _resolve_model_init_dtype(model_init_dtype)
-    external = provider(model, ExternalBuildContext(  # pylint: disable=not-callable
-        mesh_context=mesh,
-        source_shard_info=source_shard_info,
-        init_device=device if is_meta_device else None,
-        model_init_dtype=resolved_dtype,
-        validate_placement=validate_placement,
-    ))
+    external = provider(
+        model,
+        ExternalBuildContext(  # pylint: disable=not-callable
+            mesh_context=mesh,
+            source_shard_info=source_shard_info,
+            init_device=device if is_meta_device else None,
+            model_init_dtype=resolved_dtype,
+            validate_placement=validate_placement,
+        ),
+    )
     model._hp_external_state = external  # pylint: disable=protected-access
     _validate_external_state_build(external, compile_for_execution, distributed_setup, fsdp2_manager, resolved_dtype)
     return external
@@ -593,7 +626,9 @@ def _maybe_apply_module_replacements(
     if context is None:
         spec = resolve_effective_model_spec(getattr(model, "config", None))
         context = build_module_context(
-            distributed_setup, low_precision_config=low_precision_config, model_spec=spec,
+            distributed_setup,
+            low_precision_config=low_precision_config,
+            model_spec=spec,
         )
         attach_build_context(model, context)
     return prepare_model_components(model, context, capture_checkpoint_metadata=load_base_model)
@@ -620,8 +655,7 @@ def _tie_model_weights_before_parallelism(model: nn.Module) -> None:
         source = model.get_parameter_or_buffer(source_name)
         if target is not source:
             raise ValueError(
-                "Model tie_weights() did not establish parameter identity for "
-                f"{target_name} and {source_name}"
+                "Model tie_weights() did not establish parameter identity for " + f"{target_name} and {source_name}"
             )
 
 
@@ -709,16 +743,15 @@ def apply_model_infrastructure(
     """
 
     distributed_setup = kwargs.get("distributed_setup")
-    compile_config, compile_for_execution = _resolve_compile_config(
-        compile_config, validate_placement, fsdp2_manager
-    )
-    graph_mode_requested = bool(
-        compile_config is not None and compile_config.selects_graph_compiler()
-    )
+    compile_config, compile_for_execution = _resolve_compile_config(compile_config, validate_placement, fsdp2_manager)
+    graph_mode_requested = bool(compile_config is not None and compile_config.selects_graph_compiler())
     _apply_pre_sharding_features(peft_config, qat_config, fp8_config)
 
     model, weights_mapping = _maybe_apply_module_replacements(
-        model, distributed_setup, low_precision_config, load_base_model,
+        model,
+        distributed_setup,
+        low_precision_config,
+        load_base_model,
     )
     if is_meta_device:
         _apply_materialization_adapter(model)
@@ -732,25 +765,46 @@ def apply_model_infrastructure(
 
     # Steps 7-8: plan and apply parameter/activation layouts.
     model, source_shard_info = _plan_and_apply_sharding(
-        model, mesh, sharding_planner, is_hf_model, validate_placement,
+        model,
+        mesh,
+        sharding_planner,
+        is_hf_model,
+        validate_placement,
     )
 
     model = _apply_activation_features(
-        model, activation_checkpoint, activation_swap, compile_for_execution, mesh,
-        swap_inputs=swap_inputs, selection=activation_checkpoint_selection,
+        model,
+        activation_checkpoint,
+        activation_swap,
+        compile_for_execution,
+        mesh,
+        swap_inputs=swap_inputs,
+        selection=activation_checkpoint_selection,
         allow_cache_entry_mutation=allow_cache_entry_mutation,
         apply_checkpoint=not graph_mode_requested,
         apply_swap=not graph_mode_requested,
     )
     external = _create_external_state(
-        model, mesh, source_shard_info, device, is_meta_device, model_init_dtype,
-        validate_placement, compile_for_execution, distributed_setup, fsdp2_manager,
+        model,
+        mesh,
+        source_shard_info,
+        device,
+        is_meta_device,
+        model_init_dtype,
+        validate_placement,
+        compile_for_execution,
+        distributed_setup,
+        fsdp2_manager,
     )
     model = _apply_fsdp2_with_external(model, fsdp2_manager, source_shard_info, external)
 
     model = _materialize_and_load_model(
-        model, is_meta_device=is_meta_device, device=device,
-        load_base_model=load_base_model, pretrained_path=pretrained_path, weights_mapping=weights_mapping,
+        model,
+        is_meta_device=is_meta_device,
+        device=device,
+        load_base_model=load_base_model,
+        pretrained_path=pretrained_path,
+        weights_mapping=weights_mapping,
     )
 
     # Final dtype conversion belongs to the atomic build (05 stage-5 item
@@ -774,15 +828,14 @@ _MODEL_INIT_DTYPES = {
 
 
 def _resolve_model_init_dtype(
-        model_init_dtype: Optional[Literal["float16", "bfloat16", "float32"]],
+    model_init_dtype: Optional[Literal["float16", "bfloat16", "float32"]],
 ) -> Optional[torch.dtype]:
     """Resolve the configured final model initialization dtype."""
     if model_init_dtype is None:
         return None
     if model_init_dtype not in _MODEL_INIT_DTYPES:
         raise ValueError(
-            "model_init_dtype must be one of float16, bfloat16, float32, "
-            f"or null; got {model_init_dtype!r}"
+            "model_init_dtype must be one of float16, bfloat16, float32, " + f"or null; got {model_init_dtype!r}"
         )
     return _MODEL_INIT_DTYPES[model_init_dtype]
 
@@ -790,14 +843,15 @@ def _resolve_model_init_dtype(
 def _model_tensor_identities(model: nn.Module) -> Dict[str, int]:
     """Capture Parameter and DTensor-buffer identities by FQN."""
     identities = {
-        f"parameter:{name}": id(parameter)
-        for name, parameter in model.named_parameters(remove_duplicate=False)
+        f"parameter:{name}": id(parameter) for name, parameter in model.named_parameters(remove_duplicate=False)
     }
-    identities.update({
-        f"buffer:{name}": id(buffer)
-        for name, buffer in model.named_buffers(remove_duplicate=False)
-        if isinstance(buffer, DTensor)
-    })
+    identities.update(
+        {
+            f"buffer:{name}": id(buffer)
+            for name, buffer in model.named_buffers(remove_duplicate=False)
+            if isinstance(buffer, DTensor)
+        }
+    )
     return identities
 
 
@@ -834,8 +888,8 @@ def _model_fp32_parameter_ids(model: nn.Module) -> set[int]:
 
 
 def _validate_model_state_dtype(
-        model: nn.Module,
-        target_dtype: torch.dtype,
+    model: nn.Module,
+    target_dtype: torch.dtype,
 ) -> None:
     """Validate floating model parameters and buffers against a resolved dtype."""
     external = get_model_external_state(model)
@@ -844,23 +898,22 @@ def _validate_model_state_dtype(
     mismatched = [
         name
         for name, tensor in model.named_parameters(remove_duplicate=False)
-        if id(tensor) not in external_ids and (tensor.is_floating_point() or id(tensor) in fp32_ids)
+        if id(tensor) not in external_ids
+        and (tensor.is_floating_point() or id(tensor) in fp32_ids)
         and tensor.dtype != (torch.float32 if id(tensor) in fp32_ids else target_dtype)
     ]
     mismatched.extend(
-        name for name, tensor in model.named_buffers(remove_duplicate=False)
+        name
+        for name, tensor in model.named_buffers(remove_duplicate=False)
         if tensor.is_floating_point() and tensor.dtype != target_dtype
     )
     if mismatched:
-        raise RuntimeError(
-            "Model initialization dtype validation failed for: "
-            f"{', '.join(sorted(mismatched))}"
-        )
+        raise RuntimeError("Model initialization dtype validation failed for: " + f"{', '.join(sorted(mismatched))}")
 
 
 def validate_model_init_dtype(
-        model: nn.Module,
-        model_init_dtype: Optional[Literal["float16", "bfloat16", "float32"]],
+    model: nn.Module,
+    model_init_dtype: Optional[Literal["float16", "bfloat16", "float32"]],
 ) -> None:
     """Validate model state without converting live parameters.
 
@@ -880,8 +933,8 @@ def validate_model_init_dtype(
 
 
 def apply_model_init_dtype(
-        model: nn.Module,
-        model_init_dtype: Optional[Literal["float16", "bfloat16", "float32"]],
+    model: nn.Module,
+    model_init_dtype: Optional[Literal["float16", "bfloat16", "float32"]],
 ) -> None:
     """Convert initialized model floating state to the configured final dtype.
 
@@ -907,28 +960,21 @@ def apply_model_init_dtype(
         torch.__future__.set_swap_module_params_on_conversion(swap_on_conversion)
 
     if _model_tensor_identities(model) != identities_before:
-        raise RuntimeError(
-            "Model initialization dtype conversion replaced a Parameter or DTensor identity"
-        )
+        raise RuntimeError("Model initialization dtype conversion replaced a Parameter or DTensor identity")
     for tensor in list(model.parameters()) + list(model.buffers()):
         previous_layout = layouts_before.get(id(tensor))
         if previous_layout is None:
             continue
-        if (
-            tensor.device_mesh is not previous_layout[0]
-            or tuple(tensor.placements) != previous_layout[1]
-        ):
-            raise RuntimeError(
-                "Model initialization dtype conversion changed a DTensor layout"
-            )
+        if tensor.device_mesh is not previous_layout[0] or tuple(tensor.placements) != previous_layout[1]:
+            raise RuntimeError("Model initialization dtype conversion changed a DTensor layout")
 
     _refresh_hsdp_precision_state(model)
     _validate_model_state_dtype(model, target_dtype)
 
 
 def _validate_optimize_dtype(
-        model: nn.Module,
-        fp32_main_params: bool,
+    model: nn.Module,
+    fp32_main_params: bool,
 ) -> None:
     """Reject FP16 parameters without FP32 main parameters.
 
@@ -939,11 +985,7 @@ def _validate_optimize_dtype(
     if fp32_main_params:
         return
 
-    fp16_parameters = [
-        name
-        for name, parameter in model.named_parameters()
-        if parameter.dtype == torch.float16
-    ]
+    fp16_parameters = [name for name, parameter in model.named_parameters() if parameter.dtype == torch.float16]
     if not fp16_parameters:
         return
 
@@ -952,5 +994,5 @@ def _validate_optimize_dtype(
         parameter_summary += ", ..."
     raise ValueError(
         "FP16 optimizer updates require optimizer.fp32_main_params=true; "
-        f"found FP16 parameters: {parameter_summary}. Set model_init_dtype: bfloat16 or float32."
+        + f"found FP16 parameters: {parameter_summary}. Set model_init_dtype: bfloat16 or float32."
     )

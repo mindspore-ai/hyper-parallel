@@ -39,7 +39,10 @@ from hyper_parallel.models._transformers.model_builder import (
 )
 from hyper_parallel.models._transformers.config_resolver import get_hf_config, get_is_hf_model
 from hyper_parallel.models.module_build import (
-    attach_build_context, build_module_context, construct_family_model, resolve_effective_model_spec,
+    attach_build_context,
+    build_module_context,
+    construct_family_model,
+    resolve_effective_model_spec,
 )
 from hyper_parallel.distributed.mesh import DistributedSetup
 from hyper_parallel.models.build_options import (  # pylint: disable=syntax-error
@@ -50,6 +53,7 @@ from hyper_parallel.models.build_options import (  # pylint: disable=syntax-erro
 from hyper_parallel.components.checkpoint.quantized_hf_storage import supports_hf_dequantization
 
 logger = logging.getLogger(__name__)
+
 
 def _current_device() -> torch.device:
     """Return the current accelerator device, or CPU when no accelerator exists."""
@@ -83,11 +87,7 @@ def _model_init_kwargs(
     """Drop config/download-only kwargs when constructing directly from config."""
     if load_base_model:
         return dict(kwargs)
-    return {
-        key: value
-        for key, value in kwargs.items()
-        if key not in _CONFIG_ONLY_KWARGS
-    }
+    return {key: value for key, value in kwargs.items() if key not in _CONFIG_ONLY_KWARGS}
 
 
 def _requires_quantized_initialization(
@@ -116,26 +116,27 @@ def _model_init_context(is_meta_device: bool) -> Any:
     # pylint: disable=import-outside-toplevel
     from contextlib import nullcontext
     from transformers.modeling_utils import ContextManagers
+
     try:
         from transformers.modeling_utils import no_init_weights
     except ImportError:
         from transformers.initialization import no_init_weights
     from hyper_parallel import init_empty_weights
+
     # pylint: enable=import-outside-toplevel
 
     return ContextManagers([no_init_weights(), init_empty_weights()]) if is_meta_device else nullcontext()
 
 
 def _load_pretrained_config(
-        pretrained_model_name_or_path: str,
-        attn_implementation: str,
-        torch_dtype: Union[str, torch.dtype],
-        config_overrides: Optional[dict[str, Any]],
-        kwargs: dict[str, Any],
+    pretrained_model_name_or_path: str,
+    attn_implementation: str,
+    torch_dtype: Union[str, torch.dtype],
+    config_overrides: Optional[dict[str, Any]],
+    kwargs: dict[str, Any],
 ) -> PretrainedConfig:
     """Load the HF configuration with call-time overrides."""
-    config_kwargs = {name: value for name, value in kwargs.items()
-                     if name not in {"model_factory", "model_spec"}}
+    config_kwargs = {name: value for name, value in kwargs.items() if name not in {"model_factory", "model_spec"}}
     config_kwargs.update(config_overrides or {})
     return get_hf_config(pretrained_model_name_or_path, attn_implementation, torch_dtype, **config_kwargs)
 
@@ -147,14 +148,14 @@ def _validate_weight_check_options(verify_hf_weights: Optional[str], load_base_m
 
 
 def _prepare_pretrained_build(
-        distributed_setup: DistributedSetup,
-        compile_config: Optional[Union[CompileConfig, dict]],
-        pretrained_model_name_or_path: str,
-        attn_implementation: str,
-        torch_dtype: Union[str, torch.dtype],
-        config_overrides: Optional[dict[str, Any]],
-        kwargs: dict[str, Any],
-        force_hf: bool,
+    distributed_setup: DistributedSetup,
+    compile_config: Optional[Union[CompileConfig, dict]],
+    pretrained_model_name_or_path: str,
+    attn_implementation: str,
+    torch_dtype: Union[str, torch.dtype],
+    config_overrides: Optional[dict[str, Any]],
+    kwargs: dict[str, Any],
+    force_hf: bool,
 ) -> tuple[Any, Any, PretrainedConfig, bool]:
     """Prepare infrastructure, HF configuration and model-path selection."""
     # ② Instantiate infrastructure
@@ -166,7 +167,11 @@ def _prepare_pretrained_build(
 
     # ③ Get HF config
     hf_config = _load_pretrained_config(
-        pretrained_model_name_or_path, attn_implementation, torch_dtype, config_overrides, kwargs,
+        pretrained_model_name_or_path,
+        attn_implementation,
+        torch_dtype,
+        config_overrides,
+        kwargs,
     )
     # ④ Determine model path
     is_hf_model = get_is_hf_model(hf_config, force_hf)
@@ -179,7 +184,10 @@ def _resolve_module_construction(kwargs, hf_config, distributed_setup, dtype):
     factory = kwargs.pop("model_factory", None)
     spec = resolve_effective_model_spec(hf_config, kwargs.pop("model_spec", None))
     context = build_module_context(
-        distributed_setup, device=_current_device(), dtype=dtype, model_spec=spec,
+        distributed_setup,
+        device=_current_device(),
+        dtype=dtype,
+        model_spec=spec,
     )
     return factory, context
 
@@ -230,6 +238,7 @@ class _BaseHyperAutoModelClass:
         compile_config: Optional[Union[CompileConfig, dict]] = None,
         freeze_config: Optional[Any] = None,
         activation_checkpoint: Optional[str] = None,
+        activation_checkpoint_selection: Optional[Any] = None,
         swap_inputs: bool = False,
         allow_cache_entry_mutation: bool = False,
         activation_swap: str = "none",
@@ -295,6 +304,7 @@ class _BaseHyperAutoModelClass:
             compile_config=compile_config,
             freeze_config=freeze_config,
             activation_checkpoint=activation_checkpoint,
+            activation_checkpoint_selection=activation_checkpoint_selection,
             swap_inputs=swap_inputs,
             allow_cache_entry_mutation=allow_cache_entry_mutation,
             activation_swap=activation_swap,
@@ -302,8 +312,9 @@ class _BaseHyperAutoModelClass:
             **kwargs,
         )
         if verify_hf_weights is not None:
-            check_hf_weights(model, pretrained_model_name_or_path, verify_hf_weights,
-                             phase="after_load_before_first_forward")
+            check_hf_weights(
+                model, pretrained_model_name_or_path, verify_hf_weights, phase="after_load_before_first_forward"
+            )
         return model
 
     @classmethod
@@ -334,7 +345,9 @@ class _BaseHyperAutoModelClass:
 
         No checkpoint is loaded, so the from-config random initialization path
         is preserved.
-        """
+
+        Args:
+            config: Authoritative model configuration."""
         if distributed_setup is None:
             distributed_setup = DistributedSetup()
         mesh = distributed_setup.mesh_context
@@ -412,22 +425,23 @@ class _BaseHyperAutoModelClass:
         # must not import the trainer runtime).
         world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
         quantized_init = _requires_quantized_initialization(
-            hf_config, kwargs.get("quantization_config"), load_base_model=load_base_model,
+            hf_config,
+            kwargs.get("quantization_config"),
+            load_base_model=load_base_model,
         )
         defer_hf_load = load_base_model and not quantized_init
-        is_meta_device = (
-            world_size > 1 or not is_hf_model or defer_hf_load
-        ) and not quantized_init
+        is_meta_device = (world_size > 1 or not is_hf_model or defer_hf_load) and not quantized_init
 
         model_factory, module_context = _resolve_module_construction(
-            kwargs, hf_config, distributed_setup, model_init_dtype or torch_dtype,
+            kwargs,
+            hf_config,
+            distributed_setup,
+            model_init_dtype or torch_dtype,
         )
         init_ctx = _model_init_context(is_meta_device)
 
         # Step 2: Config-first construction defers pretrained I/O until after sharding.
-        init_pretrained_path = (
-            pretrained_model_name_or_path if load_base_model and not defer_hf_load else None
-        )
+        init_pretrained_path = pretrained_model_name_or_path if load_base_model and not defer_hf_load else None
         init_kwargs = _model_init_kwargs(
             dict(kwargs),
             load_base_model=init_pretrained_path is not None,
@@ -441,8 +455,14 @@ class _BaseHyperAutoModelClass:
                 model = construct_family_model(model_factory, hf_config, context=module_context)
             else:
                 _, model = _init_model(
-                    cls, init_pretrained_path, hf_config, attn_implementation,
-                    torch_dtype, is_hf_model, *model_args, **init_kwargs,
+                    cls,
+                    init_pretrained_path,
+                    hf_config,
+                    attn_implementation,
+                    torch_dtype,
+                    is_hf_model,
+                    *model_args,
+                    **init_kwargs,
                 )
                 attach_build_context(model, module_context)
 

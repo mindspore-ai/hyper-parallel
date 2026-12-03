@@ -136,15 +136,11 @@ def _require_precision_handoff(
         if not source.is_absolute():
             source = handoff_path.parent / source
         if not source.is_file():
-            raise ManifestError(
-                f"integration_handoff {handoff_key} evidence does not exist: {source}"
-            )
+            raise ManifestError(f"integration_handoff {handoff_key} evidence does not exist: {source}")
         try:
             payload = json.loads(source.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as error:
-            raise ManifestError(
-                f"could not read integration_handoff {handoff_key} evidence: {error}"
-            ) from error
+            raise ManifestError(f"could not read integration_handoff {handoff_key} evidence: {error}") from error
         store.write_json(destination, payload)
         imported_evidence.append(destination)
     for state in (
@@ -164,17 +160,13 @@ def _build_declared_model(manifest: ValidationManifest, section_name: str) -> An
     section = getattr(manifest, section_name)
     builder = section.get("builder")
     if not isinstance(builder, Mapping):
-        raise ManifestError(
-            f"{section_name}.builder is required and must contain _target_ for this command"
-        )
+        raise ManifestError(f"{section_name}.builder is required and must contain _target_ for this command")
     target = builder.get("_target_")
     callable_value = manifest.import_callable(target)
     kwargs = {name: value for name, value in builder.items() if name != "_target_"}
     result = callable_value(**kwargs)
     if not hasattr(result, "named_modules"):
-        raise ManifestError(
-            f"{section_name}.builder returned {type(result).__name__}, expected a module"
-        )
+        raise ManifestError(f"{section_name}.builder returned {type(result).__name__}, expected a module")
     return result
 
 
@@ -202,9 +194,7 @@ def _inspect_side(
         )
     path = manifest.model_path if section_name == "model" else manifest.reference_path
     if path is None:
-        raise ManifestError(
-            f"{section_name} requires either a local path or an explicit builder"
-        )
+        raise ManifestError(f"{section_name} requires either a local path or an explicit builder")
     return _static_inventory(
         inspect_local_model_assets(path),
         {"section": section_name, "path": str(path), "revision": section.get("revision")},
@@ -212,7 +202,10 @@ def _inspect_side(
 
 
 def command_inspect(args: argparse.Namespace) -> int:
-    """Create reference/candidate inventories and a classified diff."""
+    """Create reference/candidate inventories and a classified diff.
+
+    Args:
+        args: Parsed command options for this operation."""
     manifest = _manifest_from_args(args)
     store = _store(manifest)
     candidate = _inspect_side(manifest, "model")
@@ -221,10 +214,7 @@ def command_inspect(args: argparse.Namespace) -> int:
     if manifest.reference:
         reference = _inspect_side(manifest, "reference")
         store.write_json("inventory/reference.json", reference.to_dict())
-        differences = [
-            difference.to_dict()
-            for difference in diff_inventories(reference, candidate)
-        ]
+        differences = [difference.to_dict() for difference in diff_inventories(reference, candidate)]
     store.write_json(
         "inventory/structure_diff.json",
         {"status": "REVIEW_REQUIRED" if differences else "PASS", "differences": differences},
@@ -261,7 +251,10 @@ _LICENSE = """# Copyright 2026 Huawei Technologies Co., Ltd
 
 
 def command_scaffold(args: argparse.Namespace) -> int:
-    """Generate a minimal adapter/validation skeleton in a new directory."""
+    """Generate a minimal adapter/validation skeleton in a new directory.
+
+    Args:
+        args: Parsed command options for this operation."""
     manifest = _manifest_from_args(args)
     destination = Path(args.scaffold_dir).expanduser().resolve()
     if destination.exists() and any(destination.iterdir()):
@@ -292,7 +285,8 @@ def command_scaffold(args: argparse.Namespace) -> int:
         + "def get_validation_spec() -> ModelValidationSpec:\n"
         + '    """Return model-owned validation declarations."""\n'
         + "    return ModelValidationSpec()\n",
-        destination / "validation.yaml": (
+        destination
+        / "validation.yaml": (
             "schema_version: 2\n"
             f"model:\n  adapter: {family}\n"
             "launcher:\n"
@@ -327,7 +321,10 @@ def command_scaffold(args: argparse.Namespace) -> int:
 
 
 def command_check(args: argparse.Namespace) -> int:
-    """Run strict final-tree/materialization/FSDP ownership diagnostics."""
+    """Run strict final-tree/materialization/FSDP ownership diagnostics.
+
+    Args:
+        args: Parsed command options for this operation."""
     manifest = _manifest_from_args(args)
     store = _store(manifest)
     try:
@@ -402,9 +399,7 @@ def _validation_spec(manifest: ValidationManifest) -> ModelValidationSpec:
         raise ManifestError(f"no model adapter registered for {manifest.family!r}")
     provider = adapter.validation
     if provider is None or not callable(provider):
-        raise ManifestError(
-            f"model adapter {manifest.family!r} does not declare a validation provider"
-        )
+        raise ManifestError(f"model adapter {manifest.family!r} does not declare a validation provider")
     validation_spec = provider()
     if not isinstance(validation_spec, ModelValidationSpec):
         raise ManifestError("adapter validation provider returned the wrong type")
@@ -424,19 +419,15 @@ def _recompute_policy(manifest: ValidationManifest) -> Optional[RecomputePolicy]
 
 
 def _parameter_tolerance(
-        acceptance: Mapping[str, Any],
-        profile: str,
+    acceptance: Mapping[str, Any],
+    profile: str,
 ) -> dict[str, Any]:
     """Resolve strict base parameter limits plus an optional named override."""
     parameters = acceptance.get("parameters", {})
     if not isinstance(parameters, Mapping):
         raise ManifestError("acceptance.parameters must be a mapping")
     profile_names = ("module_parity", "same_topology", "cross_topology")
-    tolerance = {
-        name: value
-        for name, value in parameters.items()
-        if name not in profile_names
-    }
+    tolerance = {name: value for name, value in parameters.items() if name not in profile_names}
     override = parameters.get(profile)
     if override is None:
         return tolerance
@@ -447,16 +438,17 @@ def _parameter_tolerance(
         base_summary = tolerance.get("summary", {})
         override_summary = override["summary"]
         if not isinstance(base_summary, Mapping) or not isinstance(override_summary, Mapping):
-            raise ManifestError(
-                f"acceptance.parameters.{profile}.summary must be a mapping"
-            )
+            raise ManifestError(f"acceptance.parameters.{profile}.summary must be a mapping")
         override["summary"] = {**base_summary, **override_summary}
     tolerance.update(override)
     return tolerance
 
 
 def command_parity(args: argparse.Namespace) -> int:
-    """Run final-module authoritative parity cases from the model provider."""
+    """Run final-module authoritative parity cases from the model provider.
+
+    Args:
+        args: Parsed command options for this operation."""
     manifest = _manifest_from_args(args)
     store = _store(manifest)
     _require_state(store, IntegrationState.STRUCTURE_VALIDATED, "parity")
@@ -503,43 +495,36 @@ def _phase_train_iters(phase: str, steps: int, split_step: int) -> int:
 
 
 def _shared_checkpoint_overrides(
-        manifest: ValidationManifest,
-        phase: str,
+    manifest: ValidationManifest,
+    phase: str,
 ) -> dict[str, Any]:
     """Replay every measured case from the same warm-start checkpoint."""
     if not bool(manifest.matrix.get("shared_initial_checkpoint")):
         return {}
     if phase in ("initialize", "restore"):
         return {}
-    initial_checkpoint_dir = (
-        manifest.output_dir / "cases" / "baseline" / "initial_checkpoint"
-    )
+    initial_checkpoint_dir = manifest.output_dir / "cases" / "baseline" / "initial_checkpoint"
     # The warm-start step exists to align model/optimizer/RNG state. Every
     # measured case must replay from the same configured data start; a
     # stateful Online cursor may also be impossible to restore after TP/CP
     # changes the DP world size. True resume phases keep the default and
     # restore the cursor saved at resume_split_step.
     return {
-        "checkpoint.restore_from": str(
-            initial_checkpoint_dir
-            / f"{STEP_PREFIX}{_SHARED_INITIAL_CHECKPOINT_STEP}"
-        ),
+        "checkpoint.restore_from": str(initial_checkpoint_dir / f"{STEP_PREFIX}{_SHARED_INITIAL_CHECKPOINT_STEP}"),
         "checkpoint.restore_dataloader_state": False,
     }
 
 
 def _phase_checkpoint_overrides(
-        manifest: ValidationManifest,
-        case: Any,
-        phase: str,
-        evidence_dir: Path,
-        resume_dir: Path,
-        split_step: int,
+    manifest: ValidationManifest,
+    case: Any,
+    phase: str,
+    evidence_dir: Path,
+    resume_dir: Path,
+    split_step: int,
 ) -> dict[str, Any]:
     """Resolve checkpoint save/restore overrides for one launch phase."""
-    initial_checkpoint_dir = (
-        manifest.output_dir / "cases" / "baseline" / "initial_checkpoint"
-    )
+    initial_checkpoint_dir = manifest.output_dir / "cases" / "baseline" / "initial_checkpoint"
     if phase == "initialize":
         return {
             "checkpoint.save_ckpt": True,
@@ -561,8 +546,7 @@ def _phase_checkpoint_overrides(
             "checkpoint.checkpoint_dir": str(resume_dir),
         }
     checkpoint_enabled = case.name == "baseline" and bool(
-        manifest.matrix.get("same_topology_resume")
-        or manifest.matrix.get("cross_topology_resume")
+        manifest.matrix.get("same_topology_resume") or manifest.matrix.get("cross_topology_resume")
     )
     overrides: dict[str, Any] = {"checkpoint.save_ckpt": checkpoint_enabled}
     if checkpoint_enabled:
@@ -631,10 +615,7 @@ def _trainer_launch_argv(
             split_step,
         )
     )
-    tokens.extend(
-        f"--{name}={value}"
-        for name, value in controlled_overrides.items()
-    )
+    tokens.extend(f"--{name}={value}" for name, value in controlled_overrides.items())
     return tokens
 
 
@@ -665,9 +646,7 @@ def _resolve_case_launches(
         launches.append(
             (
                 "train",
-                _trainer_launch_argv(
-                    manifest, case, "train", case_dir, resume_dir
-                ),
+                _trainer_launch_argv(manifest, case, "train", case_dir, resume_dir),
                 case_dir,
             )
         )
@@ -689,9 +668,7 @@ def _resolve_case_launches(
         ),
         (
             "restore",
-            _trainer_launch_argv(
-                manifest, case, "restore", case_dir, resume_dir
-            ),
+            _trainer_launch_argv(manifest, case, "restore", case_dir, resume_dir),
             case_dir,
         ),
     ]
@@ -914,8 +891,7 @@ def _finalize_validation(
 ) -> int:
     """Persist the matrix result and advance the evidence state machine."""
     status = _aggregate_statuses(
-        [result["status"] for result in results]
-        + [comparison["status"] for comparison in comparisons.values()]
+        [result["status"] for result in results] + [comparison["status"] for comparison in comparisons.values()]
     )
     store.write_json(
         "comparison.json",
@@ -935,7 +911,10 @@ def _finalize_validation(
 
 
 def command_validate(args: argparse.Namespace) -> int:
-    """Generate and optionally execute the minimum precision matrix."""
+    """Generate and optionally execute the minimum precision matrix.
+
+    Args:
+        args: Parsed command options for this operation."""
     manifest = _manifest_from_args(args)
     store = _store(manifest)
     _require_precision_handoff(store, manifest)
@@ -952,10 +931,7 @@ def command_validate(args: argparse.Namespace) -> int:
     if args.generate_only:
         print(store.path("cases/resolved_cases.json"))
         return 0
-    results = [
-        _run_validation_case(manifest, store, case, case_index)
-        for case_index, case in enumerate(cases)
-    ]
+    results = [_run_validation_case(manifest, store, case, case_index) for case_index, case in enumerate(cases)]
     results_by_name = {result["case"]: result for result in results}
     baseline_dir = store.path("cases/baseline")
     warmup_steps = int(manifest.matrix.get("performance_warmup_steps", 1))
@@ -996,8 +972,7 @@ def _report_entries(
     structure_entries = ["not executed"]
     if findings is not None:
         structure_entries = [
-            f"{finding['severity']}: {finding['message']} "
-            f"(fix: {finding.get('remediation') or 'n/a'})"
+            f"{finding['severity']}: {finding['message']} " f"(fix: {finding.get('remediation') or 'n/a'})"
             for finding in findings.get("findings", ())
         ] or ["PASS: no ERROR findings"]
     parity_entries = ["not executed"]
@@ -1011,8 +986,7 @@ def _report_entries(
     performance_entries = ["not executed"]
     if comparison is not None:
         precision_entries = [
-            f"{name}: {value.get('status')}"
-            for name, value in comparison.get("comparisons", {}).items()
+            f"{name}: {value.get('status')}" for name, value in comparison.get("comparisons", {}).items()
         ] or [f"{comparison.get('status')}: baseline only"]
         performance_entries = [
             f"{name}: step_p50={value.get('step_time_p50_seconds')}, "
@@ -1103,10 +1077,7 @@ def _precision_coverage_entries(store: EvidenceStore, language: str = "en") -> l
 
     manifest = _report_manifest(store)
     exclusion_prefix = "排除项" if language == "zh" else "excluded"
-    entries.extend(
-        f"{exclusion_prefix}: {note}"
-        for note in _coverage_notes(manifest, language)
-    )
+    entries.extend(f"{exclusion_prefix}: {note}" for note in _coverage_notes(manifest, language))
     return entries
 
 
@@ -1130,7 +1101,10 @@ def _scalar_case_summary(comparison: Mapping[str, Any]) -> dict[str, Any]:
     steps = comparison.get("scalar", {}).get("steps", ())
 
     def maximum(name: str) -> Optional[float]:
-        """Return the largest observed value without converting absent evidence."""
+        """Return the largest observed value without converting absent evidence.
+
+        Args:
+            name: Name supplied by the caller."""
         values = [float(row[name]) for row in steps if row.get(name) is not None]
         return max(values, default=None)
 
@@ -1143,17 +1117,15 @@ def _scalar_case_summary(comparison: Mapping[str, Any]) -> dict[str, Any]:
         "max_post_clip_norm": maximum("post_clip_norm_max_abs"),
         "max_post_clip_norm_rel": maximum("post_clip_norm_max_rel"),
         "input_identity": all(bool(row.get("input_identity")) for row in steps) if steps else False,
-        "learning_rate_identity": (
-            all(bool(row.get("learning_rate_equal")) for row in steps) if steps else False
-        ),
+        "learning_rate_identity": (all(bool(row.get("learning_rate_equal")) for row in steps) if steps else False),
         "finite": all(bool(row.get("finite")) for row in steps) if steps else False,
     }
 
 
 def _parameter_acceptance_entry(
-        tolerance: Mapping[str, Any],
-        label: str,
-        language: str,
+    tolerance: Mapping[str, Any],
+    label: str,
+    language: str,
 ) -> str:
     """Render exact-value and summary-only parameter limits without conflating them."""
     summary = tolerance.get("summary", {})
@@ -1224,48 +1196,40 @@ def _acceptance_entries(manifest: Mapping[str, Any], language: str) -> list[str]
 
 
 def _baseline_detail_entry(
-        category: str,
-        name: str,
-        topology: str,
-        default_steps: Any,
-        language: str,
+    category: str,
+    name: str,
+    topology: str,
+    default_steps: Any,
+    language: str,
 ) -> str:
     """Render the reference-curve entry for the baseline case."""
     if language == "zh":
-        return (
-            f"[{category}] `{name}`：{topology}；正式步数={default_steps}；作为参考曲线。"
-        )
-    return (
-        f"[{category}] `{name}`: {topology}; measured_steps={default_steps}; reference curve."
-    )
+        return f"[{category}] `{name}`：{topology}；正式步数={default_steps}；作为参考曲线。"
+    return f"[{category}] `{name}`: {topology}; measured_steps={default_steps}; reference curve."
 
 
 def _checkpoint_layout_status(
-        case: Mapping[str, Any],
-        case_comparison: Mapping[str, Any],
-        language: str,
+    case: Mapping[str, Any],
+    case_comparison: Mapping[str, Any],
+    language: str,
 ) -> str:
     """Render the DCP layout verdict or explain why none was recorded."""
     checkpoint = case_comparison.get("checkpoint_layout")
     if isinstance(checkpoint, Mapping):
         return checkpoint.get("status", "n/a")
     if case.get("kind") != "resume":
-        return (
-            "not applicable (non-resume case)"
-            if language == "en"
-            else "不适用（非断点续训用例）"
-        )
+        return "not applicable (non-resume case)" if language == "en" else "不适用（非断点续训用例）"
     return "not recorded" if language == "en" else "未记录"
 
 
 def _case_detail_entry(
-        case: Mapping[str, Any],
-        name: str,
-        category: str,
-        topology: str,
-        comparisons: Mapping[str, Any],
-        acceptance: Any,
-        language: str,
+    case: Mapping[str, Any],
+    name: str,
+    category: str,
+    topology: str,
+    comparisons: Mapping[str, Any],
+    acceptance: Any,
+    language: str,
 ) -> str:
     """Render thresholds, scalar gates, probes, and DCP for one case."""
     case_comparison = comparisons.get(name, {})
@@ -1354,9 +1318,7 @@ def _precision_detail_entries(
         category = category_names[language][_case_category(case)]
         topology = _format_topology(case.get("topology", {}))
         if name == "baseline":
-            entries.append(
-                _baseline_detail_entry(category, name, topology, default_steps, language)
-            )
+            entries.append(_baseline_detail_entry(category, name, topology, default_steps, language))
             continue
         entries.append(
             _case_detail_entry(
@@ -1404,6 +1366,51 @@ def _worst_case_entries(
     ]
 
 
+def _structured_observation_entries(observations: Any) -> tuple[list[str], Any]:
+    """Preserve isolated native structured facts without rewriting their evidence."""
+    if isinstance(observations, Mapping):
+        entries = [
+            f"`{name}`: `{json.dumps(value, ensure_ascii=False, sort_keys=True)}`"
+            for name, value in observations.items()
+        ]
+        return entries, ()
+    return [], observations
+
+
+def _native_observation_entries(observations: Any, language: str) -> list[str]:
+    """Format native module measurements using the original evidence precision."""
+    entries = []
+    for observation in observations:
+        metrics = observation.get("metrics")
+        errors = observation.get("max_abs_errors", {})
+        maximum = (
+            metrics.get("max_abs")
+            if isinstance(metrics, Mapping)
+            else max((float(value) for value in errors.values()), default=None)
+        )
+        relative_l2 = metrics.get("relative_l2") if isinstance(metrics, Mapping) else None
+        if language == "zh":
+            detail = (
+                f"最大绝对误差={_format_report_number(maximum)}；" f"相对 L2 误差={_format_report_number(relative_l2)}"
+                if maximum is not None
+                else f"精确一致性={observation.get('status')}"
+            )
+            entries.append(
+                f"模块 `{observation.get('name', '<unnamed>')}`：{observation.get('status')}；" f"{detail}。"
+            )
+        else:
+            detail = (
+                f"maximum absolute error={_format_report_number(maximum)}; "
+                f"relative L2 error={_format_report_number(relative_l2)}"
+                if maximum is not None
+                else f"exact equality={observation.get('status')}"
+            )
+            entries.append(
+                f"module `{observation.get('name', '<unnamed>')}`: {observation.get('status')}; " f"{detail}."
+            )
+    return entries
+
+
 def _detailed_parity_entries(
     parity: Optional[Mapping[str, Any]],
     language: str,
@@ -1415,8 +1422,7 @@ def _detailed_parity_entries(
     for case in parity.get("cases", ()):
         case_name = case.get("case", "<unnamed>")
         entries.append(
-            f"`{case_name}`：{case.get('status')}。" if language == "zh"
-            else f"`{case_name}`: {case.get('status')}."
+            f"`{case_name}`：{case.get('status')}。" if language == "zh" else f"`{case_name}`: {case.get('status')}."
         )
         metric_rows = case.get("metrics", ())
         for metric in metric_rows:
@@ -1434,37 +1440,9 @@ def _detailed_parity_entries(
                     f"maximum absolute error={_format_report_number(maximum)}; "
                     f"relative L2 error={_format_report_number(relative_l2)}."
                 )
-        for observation in case.get("observations", ()):
-            metrics = observation.get("metrics")
-            errors = observation.get("max_abs_errors", {})
-            maximum = (
-                metrics.get("max_abs")
-                if isinstance(metrics, Mapping)
-                else max((float(value) for value in errors.values()), default=None)
-            )
-            relative_l2 = metrics.get("relative_l2") if isinstance(metrics, Mapping) else None
-            if language == "zh":
-                detail = (
-                    f"最大绝对误差={_format_report_number(maximum)}；"
-                    f"相对 L2 误差={_format_report_number(relative_l2)}"
-                    if maximum is not None
-                    else f"精确一致性={observation.get('status')}"
-                )
-                entries.append(
-                    f"模块 `{observation.get('name', '<unnamed>')}`：{observation.get('status')}；"
-                    f"{detail}。"
-                )
-            else:
-                detail = (
-                    f"maximum absolute error={_format_report_number(maximum)}; "
-                    f"relative L2 error={_format_report_number(relative_l2)}"
-                    if maximum is not None
-                    else f"exact equality={observation.get('status')}"
-                )
-                entries.append(
-                    f"module `{observation.get('name', '<unnamed>')}`: {observation.get('status')}; "
-                    f"{detail}."
-                )
+        rendered, observations = _structured_observation_entries(case.get("observations", ()))
+        entries.extend(rendered)
+        entries.extend(_native_observation_entries(observations, language))
         for note in case.get("compatibility", ()):
             prefix = "兼容性说明（原文）" if language == "zh" else "compatibility note"
             entries.append(f"{prefix}: {note}")
@@ -1481,8 +1459,8 @@ def _detailed_performance_entries(
     for name, value in performance.items():
         allocated = value.get("peak_memory_allocated_bytes")
         reserved = value.get("peak_memory_reserved_bytes")
-        allocated_mib = None if allocated is None else float(allocated) / (1024 ** 2)
-        reserved_mib = None if reserved is None else float(reserved) / (1024 ** 2)
+        allocated_mib = None if allocated is None else float(allocated) / (1024**2)
+        reserved_mib = None if reserved is None else float(reserved) / (1024**2)
         if language == "zh":
             entries.append(
                 f"`{name}`：稳态步数={value.get('steady_steps', 'n/a')}；"
@@ -1527,8 +1505,7 @@ def _reproducibility_entries(
         f"{labels[1]}: `{store.path('environment.json').name}`",
         f"{labels[2]}: `{environment.get('git_revision', 'n/a')}`",
         f"{labels[3]}: `{framework_info.get('import_path', 'n/a')}`",
-        f"PyTorch: `{torch_info.get('version', 'n/a')}`; Transformers: "
-        f"`{transformers_info.get('version', 'n/a')}`",
+        f"PyTorch: `{torch_info.get('version', 'n/a')}`; Transformers: " f"`{transformers_info.get('version', 'n/a')}`",
         f"{labels[4]}: `{reference.get('source_path', 'n/a')}`",
     ]
 
@@ -1592,8 +1569,7 @@ def _verdict_entries(
     checkpoint_status = (checkpoint or {}).get("status", "NOT_EXECUTED")
     if language == "zh":
         return [
-            f"已执行门禁：结构={statuses[0]}；原生模块对齐={statuses[1]}；"
-            f"已声明精度矩阵={statuses[2]}。",
+            f"已执行门禁：结构={statuses[0]}；原生模块对齐={statuses[1]}；" f"已声明精度矩阵={statuses[2]}。",
             "首行 PASS 只适用于 resolved cases 中实际执行的范围；未执行或明确排除的能力不会因该 PASS "
             f"自动视为已覆盖。严格 Validate={strict_validate}；预训练 checkpoint={checkpoint_status}。",
         ]
@@ -1651,13 +1627,10 @@ def _parallel_ownership_entries(store: EvidenceStore, language: str) -> list[str
         return ["未记录"] if language == "zh" else ["not recorded"]
     if language == "zh":
         entries = [
-            f"审计状态={audit.get('status', 'n/a')}；证据拓扑="
-            f"{_format_topology(audit.get('topology', {}))}。"
+            f"审计状态={audit.get('status', 'n/a')}；证据拓扑=" f"{_format_topology(audit.get('topology', {}))}。"
         ]
         for subtree in audit.get("subtrees", ()):
-            examples = "；".join(
-                subtree.get("placement_evidence_zh", subtree.get("placement_evidence", ()))
-            ) or "n/a"
+            examples = "；".join(subtree.get("placement_evidence_zh", subtree.get("placement_evidence", ()))) or "n/a"
             conclusion = _localized_sentence(subtree, "conclusion", language)
             entries.append(
                 f"{_localized_value(subtree, 'name', language)}："
@@ -1813,7 +1786,10 @@ def _report_sections(
 
 
 def command_report(args: argparse.Namespace) -> int:
-    """Render detailed English and Chinese PASS/FAIL/BLOCKED summaries."""
+    """Render detailed English and Chinese PASS/FAIL/BLOCKED summaries.
+
+    Args:
+        args: Parsed command options for this operation."""
     store = EvidenceStore(args.output_dir)
     findings = _read_json(store.path("check/findings.json"))
     parity = _read_json(store.path("module_parity/comparison.json"))
@@ -1889,7 +1865,10 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    """Execute the selected model-integration command."""
+    """Execute the selected model-integration command.
+
+    Args:
+        argv: Argv supplied by the caller."""
     args = _parser().parse_args(argv)
     try:
         return int(args.handler(args))
