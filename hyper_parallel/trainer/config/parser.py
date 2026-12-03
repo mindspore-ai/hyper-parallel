@@ -39,6 +39,7 @@ class _TrainingConfigLoader(yaml.SafeLoader):
     """Reject duplicate keys in the YAML ops mapping."""
 
     def get_single_data(self) -> object:
+        """Construct one configuration document after checking for duplicate ops keys."""
         root = self.get_single_node()
         if root is None:
             return None

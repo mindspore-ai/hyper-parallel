@@ -161,10 +161,12 @@ class WanConditionModel(torch.nn.Module):
 
     @property
     def vae_scale_factor_temporal(self) -> int:
+        """Return the VAE temporal downsampling factor."""
         return int(getattr(self.vae.config, "scale_factor_temporal", 4))
 
     @property
     def vae_scale_factor_spatial(self) -> int:
+        """Return the VAE spatial downsampling factor."""
         return int(getattr(self.vae.config, "scale_factor_spatial", 8))
 
     def _load_components(self) -> None:

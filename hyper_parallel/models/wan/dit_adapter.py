@@ -73,6 +73,7 @@ class WanDiTModelProvider(DiffusersDiTModelProvider):
 
     @staticmethod
     def prepare(distributed_setup: Any, *, peft_config: Any = None, **kwargs: Any) -> None:
+        """Validate full-finetuning settings and configure FSDP input casting for Wan."""
         del kwargs
         if peft_config is not None:
             raise ValueError("Wan full-finetune config must not set peft/lora options.")
@@ -91,6 +92,7 @@ class WanDiTModelProvider(DiffusersDiTModelProvider):
 
     @staticmethod
     def resolve_condition_model_path(model_target: Any) -> str | None:
+        """Resolve the conditioning repository from an explicit path or the transformer path."""
         condition_path = getattr(model_target, "condition_model_name_or_path", None)
         model_path = getattr(model_target, "pretrained_model_name_or_path", None)
         if condition_path and str(condition_path).lower() != "auto":
@@ -102,6 +104,7 @@ class WanDiTModelProvider(DiffusersDiTModelProvider):
 
     @staticmethod
     def build_condition_model(*, model_target: Any, device: Any, dp_rank: int, seed: int) -> Any:
+        """Build the Wan conditioning pipeline for this data-parallel rank."""
         condition_path = WanDiTModelProvider.resolve_condition_model_path(model_target)
         if condition_path is None:
             raise ValueError("Wan DiT training requires model.condition_model_name_or_path")

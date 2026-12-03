@@ -13,20 +13,30 @@
 # limitations under the License.
 # ============================================================================
 """Colocated reward service execution."""
+import logging
 import time
 from typing import Any
+
 from rl.data.contracts import ExperienceBatch
 from rl.reward_model import score_model_batch
 from rl.weight_sync.sync import coordinator_call
-
-import logging
 
 logger = logging.getLogger(__name__)
 
 class RewardScorer:
     """Own reward service wake, scoring and sleep ordering."""
 
-    def __init__(self, *, reward_model_client: Any = None, reward_model_scorer: Any = None, reward_model_scorer_id: Any = None, reward_model_config: Any = None, parallel_dims: Any = None, rollout_engine: Any = None, residency: Any = None) -> None:
+    def __init__(
+        self,
+        *,
+        reward_model_client: Any = None,
+        reward_model_scorer: Any = None,
+        reward_model_scorer_id: Any = None,
+        reward_model_config: Any = None,
+        parallel_dims: Any = None,
+        rollout_engine: Any = None,
+        residency: Any = None,
+    ) -> None:
         """Bind explicit dependencies for this lifecycle boundary."""
         self.reward_model_client = reward_model_client
         self.reward_model_scorer = reward_model_scorer

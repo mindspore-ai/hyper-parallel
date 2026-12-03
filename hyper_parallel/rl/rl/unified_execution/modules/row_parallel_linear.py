@@ -23,7 +23,12 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
-from hyper_parallel.components.parallelism_invariant.row_parallel_linear import PikContext, PikPlan, pik_linear, prepare_pik
+from hyper_parallel.components.parallelism_invariant.row_parallel_linear import (
+    PikContext,
+    PikPlan,
+    pik_linear,
+    prepare_pik,
+)
 from hyper_parallel.models.replacement import module_replacement
 
 

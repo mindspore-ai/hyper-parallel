@@ -20,7 +20,15 @@ from hyper_parallel import hsdp_sync_stream
 class PolicyPublication:
     """Publish Actor parameters while enforcing training and rollout residency."""
 
-    def __init__(self, *, actor: Any = None, model_registration: Any = None, rollout_engine: Any = None, residency: Any = None, reward_model_client: Any = None) -> None:
+    def __init__(
+        self,
+        *,
+        actor: Any = None,
+        model_registration: Any = None,
+        rollout_engine: Any = None,
+        residency: Any = None,
+        reward_model_client: Any = None,
+    ) -> None:
         """Bind explicit dependencies for this lifecycle boundary."""
         self.actor = actor
         self.model_registration = model_registration

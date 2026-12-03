@@ -24,18 +24,19 @@ from typing import Any
 
 from torch import nn
 
-from hyper_parallel.components.modules.attention.grouped_query_attention.grouped_query_attention import (
-    GroupedQueryAttentionModule,
-)
-from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import GroupedExpertsModule
-from hyper_parallel.core.activation_memory.wrapper import CheckpointExcludeWrapper, CheckpointWrapper, SwapWrapper
-from hyper_parallel.distributed._builder import forward_rewriter
 from rl.unified_execution.contract import fingerprint, parse_unified_payload
 from rl.unified_execution.execution_plan import (
     pik_row_matches,
     pik_row_options,
 )
 from rl.unified_execution.models import get_model_family
+
+from hyper_parallel.components.modules.attention.grouped_query_attention.grouped_query_attention import (
+    GroupedQueryAttentionModule,
+)
+from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import GroupedExpertsModule
+from hyper_parallel.core.activation_memory.wrapper import CheckpointExcludeWrapper, CheckpointWrapper, SwapWrapper
+from hyper_parallel.distributed._builder import forward_rewriter
 
 
 def _module_type(module: Any) -> str:

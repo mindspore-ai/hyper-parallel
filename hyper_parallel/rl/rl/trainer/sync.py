@@ -13,10 +13,13 @@
 # limitations under the License.
 # ============================================================================
 """Synchronous generation, learning and policy publication."""
+import logging
 import time
 from typing import Any, Mapping, Optional
+
 import torch
 import torch.distributed as dist
+
 from rl.distillation.monitoring import validate_probability_gate
 from rl.config.schema import required_mapping, uses_colocated_vllm
 from rl.data.experience import pad_agent_call_batch_for_dp
@@ -26,7 +29,6 @@ from rl.utils.failure_reporting import report_failure
 from rl.weight_sync.sync import PolicySnapshot
 from rl.utils.monitoring.metrics import build_training_metrics, enforce_learning_gate, summarize_rollout
 from rl.trainer.distributed import run_synchronized, add_step_timing_metrics
-import logging
 
 logger = logging.getLogger(__name__)
 
@@ -347,10 +349,10 @@ class SyncTrainer:
 
     def _close_rollout_for_final_checkpoint(self) -> None:
         """Release inference processes and IPC consumers before the final save."""
-        if self.lifecycle._rollout_closed_for_final_checkpoint:
+        if self.lifecycle.rollout_closed_for_final_checkpoint:
             return
         self.rollout_engine.close()
-        self.lifecycle._rollout_closed_for_final_checkpoint = True
+        self.lifecycle.rollout_closed_for_final_checkpoint = True
         self.residency.move(offload=False)
         self.residency.release()
 

@@ -23,14 +23,6 @@ from typing import Any
 import torch
 from torch import nn
 
-from hyper_parallel.components.modules.attention.grouped_query_attention.grouped_query_attention import (
-    GroupedQueryAttentionModule,
-)
-from hyper_parallel.components.parallelism_invariant.row_parallel_linear import pik_linear_inference
-from hyper_parallel.core.dtensor.dtensor import DTensor, distribute_tensor
-from hyper_parallel.core.dtensor.placement_types import Replicate
-from hyper_parallel.distributed._builder.tp_collective_lowering import create_tp_collective_lowerer
-from hyper_parallel.distributed.recipe_spec import resolve_placements
 from rl.unified_execution.batch_invariant import initialize_batch_invariant, verify_batch_invariant
 from rl.unified_execution.models import get_model_family
 from rl.unified_execution.modules.row_parallel_linear import PikLinear
@@ -43,6 +35,15 @@ from rl.unified_execution.vllm.moe.grouped_experts import register_expert_backen
 from rl.unified_execution.vllm.pcp_log_probs import install_pcp_log_probs
 from rl.unified_execution.vllm.parallel_context import build_parallel_context, payload_from_vllm_config
 from rl.unified_execution.vllm.weight_loader import LogicalWeightLoader
+
+from hyper_parallel.components.modules.attention.grouped_query_attention.grouped_query_attention import (
+    GroupedQueryAttentionModule,
+)
+from hyper_parallel.components.parallelism_invariant.row_parallel_linear import pik_linear_inference
+from hyper_parallel.core.dtensor.dtensor import DTensor, distribute_tensor
+from hyper_parallel.core.dtensor.placement_types import Replicate
+from hyper_parallel.distributed._builder.tp_collective_lowering import create_tp_collective_lowerer
+from hyper_parallel.distributed.recipe_spec import resolve_placements
 
 logger = logging.getLogger(__name__)
 

@@ -60,7 +60,11 @@ from rl.reward_model.runtime import RewardScorer
 from rl.unified_execution.models.structure import capture_training_structure
 from rl.unified_execution.training.grouped_experts import bind_native_unpermute
 from rl.unified_execution.training.grouped_query_attention import bind_gqa_v4_backend
-from rl.unified_execution.batch_invariant import guard_training_numerics, initialize_batch_invariant, verify_batch_invariant
+from rl.unified_execution.batch_invariant import (
+    guard_training_numerics,
+    initialize_batch_invariant,
+    verify_batch_invariant,
+)
 from hyper_parallel.core.fully_shard.hsdp_utils import GroupInfo
 from hyper_parallel.trainer.config import normalize_distributed_setup_overrides
 from hyper_parallel.trainer.runtime.distributed import create_distributed_setup_from_config, initialize_distributed

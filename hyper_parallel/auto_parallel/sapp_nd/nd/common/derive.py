@@ -473,10 +473,12 @@ def derive_byte_widths(ccfg: Any, run: Mapping[str, Any]) -> None:
 
 
 def derive_resharding(ccfg: Any, run: Mapping[str, Any]) -> None:
-    """Set whether FSDP frees a layer's gathered parameters once it has run, ``reshards``,
-    whether it holds each layer's reduce-scatter output until the backward ends,
-    ``defers_grads``, and whether it reduces a layer's gradients while the next
-    layer's backward runs, ``overlaps_grad_reduce``."""
+    """Derive when FSDP releases parameters and reduces gradients.
+
+    ``reshards`` releases gathered parameters after each layer. ``defers_grads`` keeps
+    reduce-scatter outputs until the end of backward. ``overlaps_grad_reduce`` overlaps a layer's
+    gradient reduction with the next layer's backward pass.
+    """
     ccfg.reshards = bool(_stated(ccfg, "reshard_params", run))
     ccfg.defers_grads = bool(_stated(ccfg, "deferred_grad_accumulation", run))
     ccfg.overlaps_grad_reduce = bool(_stated(ccfg, "overlapped_grad_reduce", run))
