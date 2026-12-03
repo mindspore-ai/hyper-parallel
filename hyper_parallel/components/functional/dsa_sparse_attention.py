@@ -14,6 +14,8 @@
 # ============================================================================
 """DSA sparse-attention function."""
 
+from __future__ import annotations
+
 from typing import Any, Tuple
 
 import torch
@@ -27,9 +29,18 @@ logger = get_logger()
 
 def _load_sparse_attention_grad():
     """Defer the optional NPU dependency until sparse-attention backward."""
+    import torch_npu  # pylint: disable=import-outside-toplevel
+
+    if hasattr(torch_npu, "npu_sparse_flash_attention_grad"):
+        return torch_npu.npu_sparse_flash_attention_grad
+
     from cann_ops_transformer.ops import sparse_flash_attention_grad  # pylint: disable=import-outside-toplevel
 
-    return sparse_flash_attention_grad
+    def legacy_grad(*args, **kwargs):
+        """Translate the older extension's positional pse argument."""
+        return sparse_flash_attention_grad(*args[:8], None, *args[8:], **kwargs)
+
+    return legacy_grad
 
 
 def _sparse_attention_forward(
@@ -82,7 +93,7 @@ def _sparse_attention_backward(
     result = grad_op(
         query.contiguous(), key, key,
         indices.contiguous(), grad_output.contiguous(),
-        output.contiguous(), maximum.contiguous(), total.contiguous(), None, scale, 1,
+        output.contiguous(), maximum.contiguous(), total.contiguous(), scale, 1,
         query_rope=None if query_rope is None else query_rope.contiguous(),
         key_rope=None if key_rope is None else key_rope.contiguous(),
         actual_seq_qlen=query_lengths,
@@ -91,7 +102,7 @@ def _sparse_attention_backward(
         sparse_mode=3,
         attention_mode=2,
     )
-    grad_query, grad_key, grad_value, grad_query_rope, grad_key_rope, _ = result
+    grad_query, grad_key, grad_value, grad_query_rope, grad_key_rope = result[:5]
     shared_key_gradient = grad_key + grad_value
     return (
         grad_query,

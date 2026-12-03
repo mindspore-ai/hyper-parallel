@@ -21,12 +21,29 @@ from unittest.mock import patch
 
 import torch
 
+from hyper_parallel.components.ops.impl.kda import _native
 from tests.common.op_precision import check_case
 from tests.common.op_precision_suite import precision_cases
 
 
 class TestKdaPrecision(unittest.TestCase):
     """Verify every variant against independent formulas in all training dtypes."""
+
+    def test_bfloat16_normalization_rounds_only_the_normalized_vector(self) -> None:
+        """A one-token update isolates Q/K normalization from recurrent gate math."""
+        generator = torch.Generator().manual_seed(0)
+        query, key = (torch.randn(1, 1, 1, 128, generator=generator).to(torch.bfloat16) for _ in range(2))
+        value = torch.ones_like(query)
+        output = _native(
+            query, key, value, torch.zeros_like(query), torch.zeros(1, 1, 1, dtype=query.dtype),
+            a_log=torch.zeros(1), dt_bias=torch.zeros(128), lower_bound=-3.0, scale=1.0,
+        )
+        normalized = [
+            (tensor.float() / (tensor.float().square().sum(-1, keepdim=True) + 1e-6).sqrt()).to(tensor.dtype).float()
+            for tensor in (query, key)
+        ]
+        expected = ((normalized[0] * normalized[1]).sum(-1, keepdim=True) * 0.5).expand_as(value).to(value.dtype)
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
     def test_native_forward_and_gradients(self) -> None:
         """Check outputs, all differentiable arguments, discrete metadata and input immutability."""
