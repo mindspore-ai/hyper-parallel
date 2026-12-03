@@ -45,6 +45,18 @@ objects never enter this source-emission decision.
 
 from __future__ import annotations
 
+__all__ = [
+    "BoundaryForm",
+    "FORM_GENERIC",
+    "FORM_IDENTITY",
+    "FORM_REGION",
+    "FORM_TP_COLLECTIVE",
+    "TransitionOp",
+    "classify_boundary_form",
+    "declared_out_names",
+    "is_boundary_entry",
+]
+
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -347,16 +359,3 @@ def is_boundary_entry(entry: Any) -> bool:
 #: Frozen-entry keys that make an entry a boundary: the in/out placement
 #: contracts plus the declared output order a local-region forward wraps by.
 _ENTRY_META_FIELDS = ("in_src", "in_dst", "out_src", "out_dst", "out_names")
-
-
-__all__ = [
-    "BoundaryForm",
-    "FORM_GENERIC",
-    "FORM_IDENTITY",
-    "FORM_REGION",
-    "FORM_TP_COLLECTIVE",
-    "TransitionOp",
-    "classify_boundary_form",
-    "declared_out_names",
-    "is_boundary_entry",
-]

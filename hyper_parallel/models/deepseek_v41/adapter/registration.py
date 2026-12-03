@@ -14,11 +14,11 @@
 # ============================================================================
 """Compatibility entry for the canonical V4.1 model specification."""
 
+__all__ = ["DEEPSEEK_V41_ADAPTER_SPEC"]
+
 from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import MODEL_SPEC
 from hyper_parallel.models.registry import register_model_adapter
 
 DEEPSEEK_V41_ADAPTER_SPEC = MODEL_SPEC
 
 register_model_adapter(MODEL_SPEC)
-
-__all__ = ["DEEPSEEK_V41_ADAPTER_SPEC"]

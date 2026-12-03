@@ -11,8 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-# ============================================================================
-"""Versioned CPU wire data, configuration and durable asynchronous snapshots."""
+# ====================================================================="""Versioned CPU wire data, configuration and durable asynchronous snapshots."""
+
+__all__ = ["AsyncTrainingConfig", "validate_async_config", "SamplingTask", "SampleGroup", "ExperienceBuffer",
+           "AsyncCheckpoint", "behavior_segments", "validate_behavior", "decode_group", "configuration_fingerprint"]
+
 import base64
 import hashlib
 import json
@@ -32,9 +35,6 @@ from rl.config.schema import AsyncTrainingConfig, _require_async as _require, _a
 from rl.config.validate import validate_async_config
 from rl.data.episodes import episode_rows
 from rl.data.contracts import Message, PromptRecord, RouterTrace, Trajectory, Turn
-
-__all__ = ["AsyncTrainingConfig", "validate_async_config", "SamplingTask", "SampleGroup", "ExperienceBuffer",
-           "AsyncCheckpoint", "behavior_segments", "validate_behavior", "decode_group", "configuration_fingerprint"]
 
 logger = logging.getLogger(__name__)
 

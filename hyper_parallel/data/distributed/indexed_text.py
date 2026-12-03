@@ -17,6 +17,8 @@
 
 from __future__ import annotations
 
+__all__ = ["collate_indexed_text_sequences", "pack_indexed_text_samples", "split_packed_text_sample"]
+
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -177,6 +179,3 @@ def collate_indexed_text_sequences(packed_sequences: Sequence[Any]) -> dict[str,
         "labels": labels,
         "cu_seq_lens": torch.cat(boundary_parts),
     }
-
-
-__all__ = ["collate_indexed_text_sequences", "pack_indexed_text_samples", "split_packed_text_sample"]

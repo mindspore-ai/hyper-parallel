@@ -14,6 +14,8 @@
 # ============================================================================
 """Shared Dense low-precision autograd flow and format strategy interface."""
 
+__all__ = ["LinearStrategy", "_LinearFunction"]
+
 from abc import ABC, abstractmethod
 from typing import Optional
 
@@ -208,6 +210,3 @@ class _LinearFunction(torch.autograd.Function):  # pylint: disable=abstract-meth
 
         grad_input, grad_weight = ctx.strategy.backward(ctx, grad_output)
         return grad_input, grad_weight, None
-
-
-__all__ = ["LinearStrategy", "_LinearFunction"]

@@ -14,6 +14,12 @@
 # ============================================================================
 """DeepSeek-V3.2 replacements backed by shared high-performance components."""
 
+__all__ = [
+    "replace_deepseek_v32_sparse_attention",
+    "replace_deepseek_v32_grouped_experts",
+    "replace_deepseek_v32_rms_norm",
+]
+
 from collections.abc import Mapping
 from typing import Any
 
@@ -67,10 +73,3 @@ def replace_deepseek_v32_grouped_experts(
     from hyper_parallel.components.modules import GroupedExperts  # pylint: disable=C0415
 
     return GroupedExperts(module=module, module_fqn=module_fqn, context=context)
-
-
-__all__ = [
-    "replace_deepseek_v32_sparse_attention",
-    "replace_deepseek_v32_grouped_experts",
-    "replace_deepseek_v32_rms_norm",
-]

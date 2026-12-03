@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["memory_profiler"]
+
 import logging
 import os
 import stat
@@ -300,6 +302,3 @@ class MemoryProfiler:
 
 
 memory_profiler = MemoryProfiler()
-
-
-__all__ = ["memory_profiler"]

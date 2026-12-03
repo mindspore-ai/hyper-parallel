@@ -14,6 +14,8 @@
 # ============================================================================
 """Declare DeepSeek-V2/V3 MLA parameter sharding roles."""
 
+__all__ = ["build_parameter_sharding_rules"]
+
 from typing import Any
 
 
@@ -27,6 +29,3 @@ def build_parameter_sharding_rules() -> list[tuple[list[str], Any]]:
         (["q_a_proj", "kv_a_proj_with_mqa", "linear_qkv"], ParamRole.REPLICATED),
         (["q_b_proj", "kv_b_proj"], ParamRole.COLWISE),
     ]
-
-
-__all__ = ["build_parameter_sharding_rules"]

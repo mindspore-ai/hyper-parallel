@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["SwiGLUMLP"]
+
 from collections.abc import Mapping
 from typing import Any
 
@@ -57,5 +59,3 @@ register_module_family(ModuleFamily(
                    VariantRule({"state_layout": "separate", "parallel": False}, "separate")),
     default_variant="local",
 ))
-
-__all__ = ["SwiGLUMLP"]

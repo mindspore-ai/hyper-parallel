@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["sequence_load_balancing_loss", "accumulate_router_load", "update_modality_bias"]
+
 import torch
 
 from hyper_parallel.components.losses.aux_loss import sequence_load_balancing_loss
@@ -68,6 +70,3 @@ def update_modality_bias(
     update_router_bias(bias, counts[0], update_rate)
     if vision_bias is not None:
         update_router_bias(vision_bias, counts[1], update_rate)
-
-
-__all__ = ["sequence_load_balancing_loss", "accumulate_router_load", "update_modality_bias"]

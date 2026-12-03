@@ -16,6 +16,11 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "IterableTransformDataset",
+    "build_online_iterable_source",
+]
+
 import random
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
@@ -434,9 +439,3 @@ class _OnlineIterableSourceBuilder(_OnlineSourceBuilder):
 
         shuffled_dataset = source_dataset.shuffle(seed=self._random_seed, buffer_size=buffer_size)
         return shuffled_dataset
-
-
-__all__ = [
-    "IterableTransformDataset",
-    "build_online_iterable_source",
-]

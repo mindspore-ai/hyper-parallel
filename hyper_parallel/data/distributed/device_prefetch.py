@@ -17,6 +17,8 @@
 
 from __future__ import annotations
 
+__all__ = ["DeviceStepPrefetcher"]
+
 from collections.abc import Mapping
 from typing import Any
 
@@ -232,6 +234,3 @@ def _create_device_prefetcher(device: Any = None) -> DeviceStepPrefetcher | None
     if device.type == "cpu":
         return None
     return DeviceStepPrefetcher(device)
-
-
-__all__ = ["DeviceStepPrefetcher"]

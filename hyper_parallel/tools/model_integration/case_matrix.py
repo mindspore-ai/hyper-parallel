@@ -16,6 +16,11 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "ValidationCase",
+    "generate_validation_cases",
+]
+
 import dataclasses
 import json
 from dataclasses import asdict, dataclass, field
@@ -326,9 +331,3 @@ def generate_validation_cases(
     cases.extend(_production_validate_cases(matrix, baseline))
     cases.extend(_resume_cases(matrix, baseline))
     return _finalize_cases(cases, baseline, topology_constraints)
-
-
-__all__ = [
-    "ValidationCase",
-    "generate_validation_cases",
-]

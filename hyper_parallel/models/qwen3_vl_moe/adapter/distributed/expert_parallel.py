@@ -14,6 +14,8 @@
 # ============================================================================
 """Expert-parallel semantics for Qwen3-VL-MoE text sparse blocks."""
 
+__all__ = ["qwen3_vl_moe_ep_compute_fn"]
+
 from collections.abc import Callable
 from typing import Any
 
@@ -53,6 +55,3 @@ def qwen3_vl_moe_ep_compute_fn(
         combine=lambda module, hidden_states, routed: routed,
         use_grouped_gemm=use_grouped_gemm,
     )
-
-
-__all__ = ["qwen3_vl_moe_ep_compute_fn"]

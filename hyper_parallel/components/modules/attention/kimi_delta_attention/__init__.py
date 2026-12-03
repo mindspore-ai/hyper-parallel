@@ -13,7 +13,8 @@
 # limitations under the License.
 # ============================================================================
 """KimiDeltaAttention family and its complete local algorithm."""
-from .kimi_delta_attention_family import KimiDeltaAttention
-from .kimi_delta_attention import KimiDeltaAttentionModule
 
 __all__ = ["KimiDeltaAttention", "KimiDeltaAttentionModule"]
+
+from .kimi_delta_attention_family import KimiDeltaAttention
+from .kimi_delta_attention import KimiDeltaAttentionModule

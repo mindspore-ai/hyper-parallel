@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["DeepseekV41HostState", "build_deepseek_v41_external_state"]
+
 from torch import nn
 
 from hyper_parallel.components.modules.engram.host_state import (
@@ -40,6 +42,3 @@ def build_deepseek_v41_external_state(
                for module in model.modules()):
             raise ValueError("Host Engram configuration still contains a device replacement")
     return build_engram_external_state(model, context)
-
-
-__all__ = ["DeepseekV41HostState", "build_deepseek_v41_external_state"]

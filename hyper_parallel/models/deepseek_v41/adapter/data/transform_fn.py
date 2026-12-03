@@ -16,6 +16,11 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "DeepseekV41SFTTransform", "DeepseekV41PretrainTransform",
+    "build_deepseek_v41_omni_transform",
+]
+
 import logging
 import os
 from collections.abc import Mapping, Sequence
@@ -497,9 +502,3 @@ def build_deepseek_v41_omni_transform(
         raise ValueError(f"Unsupported DeepSeek-V4.1 dataset training mode: {training_mode!r}")
 
     return data_transform
-
-
-__all__ = [
-    "DeepseekV41SFTTransform", "DeepseekV41PretrainTransform",
-    "build_deepseek_v41_omni_transform",
-]

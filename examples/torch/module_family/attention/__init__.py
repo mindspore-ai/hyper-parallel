@@ -16,6 +16,6 @@
 
 from __future__ import annotations
 
-from examples.torch.module_family.attention.family import CausalAttention
-
 __all__ = ["CausalAttention"]
+
+from examples.torch.module_family.attention.family import CausalAttention

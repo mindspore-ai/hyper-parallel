@@ -16,6 +16,13 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "build_cropped_deepseek_v41",
+    "build_deepseek_v41_validation_config",
+    "build_layer_cropped_config",
+    "select_layer_crop_parameters",
+]
+
 import json
 import math
 import tempfile
@@ -807,11 +814,3 @@ def _write_hf_crop_index(source: Path, view: Path, selected: dict[str, str], qua
             selected[name] = link.name
     (view / "model.safetensors.index.json").write_text(
         json.dumps({"metadata": {"total_size": total_size}, "weight_map": selected}), encoding="utf-8")
-
-
-__all__ = [
-    "build_cropped_deepseek_v41",
-    "build_deepseek_v41_validation_config",
-    "build_layer_cropped_config",
-    "select_layer_crop_parameters",
-]

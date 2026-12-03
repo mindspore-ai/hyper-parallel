@@ -14,12 +14,6 @@
 # ============================================================================
 """Public shared compressed sparse attention family (CSA2)."""
 
-from .compressed_sparse_attention2_family import CompressedSparseAttention2
-from .compressed_sparse_attention2 import CompressedSparseAttention2Module
-from .quantized_compressed_sparse_attention2 import QuantizedCompressedSparseAttention2Module
-from .document_layout import GraphPackedSequence, SharedCompressedPackedSequence
-from .compressed_sparse_attention2 import SharedCompressedAttentionState
-
 __all__ = [
     "CompressedSparseAttention2",
     "CompressedSparseAttention2Module",
@@ -28,3 +22,9 @@ __all__ = [
     "SharedCompressedPackedSequence",
     "GraphPackedSequence",
 ]
+
+from .compressed_sparse_attention2_family import CompressedSparseAttention2
+from .compressed_sparse_attention2 import CompressedSparseAttention2Module
+from .quantized_compressed_sparse_attention2 import QuantizedCompressedSparseAttention2Module
+from .document_layout import GraphPackedSequence, SharedCompressedPackedSequence
+from .compressed_sparse_attention2 import SharedCompressedAttentionState

@@ -24,6 +24,17 @@ assets exercise only ``v41_model_mode="validation_crop"``.
 
 from __future__ import annotations
 
+__all__ = [
+    "DeepseekV41Attention",
+    "DeepseekV41Engram",
+    "DeepseekV41ForCausalLM",
+    "DeepseekV41Indexer",
+    "DeepseekV41Model",
+    "DeepseekV41PipelinedHyperConnection",
+    "DeepseekV41TopKRouter",
+    "SharedAttentionState",
+]
+
 import json
 import math
 from pathlib import Path
@@ -1357,15 +1368,3 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
         """
         del kwargs
         return cls(config)
-
-
-__all__ = [
-    "DeepseekV41Attention",
-    "DeepseekV41Engram",
-    "DeepseekV41ForCausalLM",
-    "DeepseekV41Indexer",
-    "DeepseekV41Model",
-    "DeepseekV41PipelinedHyperConnection",
-    "DeepseekV41TopKRouter",
-    "SharedAttentionState",
-]

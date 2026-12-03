@@ -16,6 +16,17 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "ComparisonMetric",
+    "ModelIntegrationReport",
+    "FindingSeverity",
+    "IntegrationState",
+    "ModelIntegrationFinding",
+    "ModelIntegrationValidationError",
+    "SCHEMA_VERSION",
+    "tolerance_value",
+]
+
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any, Iterable, Mapping, Optional
@@ -162,15 +173,3 @@ class ComparisonMetric:
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable representation."""
         return asdict(self)
-
-
-__all__ = [
-    "ComparisonMetric",
-    "ModelIntegrationReport",
-    "FindingSeverity",
-    "IntegrationState",
-    "ModelIntegrationFinding",
-    "ModelIntegrationValidationError",
-    "SCHEMA_VERSION",
-    "tolerance_value",
-]

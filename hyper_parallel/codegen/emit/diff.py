@@ -8,6 +8,8 @@ CLI / review tool without pulling in the file-format logic.
 """
 from __future__ import annotations
 
+__all__ = ["unified_diff"]
+
 import difflib
 
 
@@ -32,6 +34,3 @@ def unified_diff(
             tofile=tofile,
         )
     )
-
-
-__all__ = ["unified_diff"]

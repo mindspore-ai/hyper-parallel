@@ -14,6 +14,8 @@
 # ============================================================================
 """Declare Qwen3.5 Gated DeltaNet parameter sharding roles."""
 
+__all__ = ["build_parameter_sharding_rules"]
+
 from typing import Any
 
 
@@ -29,6 +31,3 @@ def build_parameter_sharding_rules() -> list[tuple[list[str] | str, Any]]:
         (["A_log", "dt_bias"], ParamRole.COLWISE),
         ("out_proj", ParamRole.ROWWISE),
     ]
-
-
-__all__ = ["build_parameter_sharding_rules"]

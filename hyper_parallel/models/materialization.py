@@ -16,6 +16,16 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "MaterializationContext",
+    "MaterializationReason",
+    "MaterializedStateHook",
+    "RebuildableBufferSpec",
+    "rebuild_materialized_state",
+    "register_materialized_state_hook",
+    "register_rebuildable_buffer",
+]
+
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
@@ -347,14 +357,3 @@ def rebuild_materialized_state(
             ) from exc
     if context.strict:
         _validate_protected_model_state(model, protected)
-
-
-__all__ = [
-    "MaterializationContext",
-    "MaterializationReason",
-    "MaterializedStateHook",
-    "RebuildableBufferSpec",
-    "rebuild_materialized_state",
-    "register_materialized_state_hook",
-    "register_rebuildable_buffer",
-]

@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["begin_shared_state_trace", "finish_shared_state_trace"]
+
 import contextvars
 import functools
 import weakref
@@ -178,6 +180,3 @@ def finish_shared_state_trace(
         for method_name, original in token.original_methods.items():
             setattr(SharedCompressedAttentionState, method_name, original)
         _ACTIVE_TRACE.reset(token.context_token)
-
-
-__all__ = ["begin_shared_state_trace", "finish_shared_state_trace"]

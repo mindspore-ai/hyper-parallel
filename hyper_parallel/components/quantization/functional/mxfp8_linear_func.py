@@ -14,6 +14,8 @@
 # ============================================================================
 """MXFP8 hooks for the shared Dense low-precision autograd flow."""
 
+__all__ = ["MXFP8LinearStrategy"]
+
 from typing import Optional
 
 import torch
@@ -95,6 +97,3 @@ class MXFP8LinearStrategy(LinearStrategy):
             layout=layout,
             output_dtype=output_dtype,
         )
-
-
-__all__ = ["MXFP8LinearStrategy"]

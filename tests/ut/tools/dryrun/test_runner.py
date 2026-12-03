@@ -31,6 +31,7 @@ from torch.nn import functional
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from hyper_parallel.core.dtensor.device_mesh import clear_device_mesh_cache
+from hyper_parallel.distributed.mesh import DistributedSetup
 from hyper_parallel.models._transformers import model_builder
 from hyper_parallel.tools.dryrun import __main__ as dryrun_main
 from hyper_parallel.tools.dryrun import examples as dryrun_examples
@@ -321,6 +322,15 @@ class TestDryRunModelAndData(unittest.TestCase):
         self.assertEqual(captured["config_path"], "config-only-model")
         self.assertTrue(captured["deferred"])
         self.assertFalse(getattr(model_builder, "is_model_materialization_deferred")())
+
+    def test_prepare_base_validates_materialized_model_dtype(self) -> None:
+        """Apply the Trainer's optimizer dtype check to the existing fake parameters."""
+        runner = HyperModelsDryRunRunner(_config(), DryRunRuntime(0, 1, 0))
+        setup = DistributedSetup()
+        with FakeTensorMode() as fake_mode, patch("hyper_parallel.tools.dryrun.runner.set_seed"):
+            model = torch.nn.Linear(2, 2, dtype=torch.float16)
+            with self.assertRaisesRegex(ValueError, "FP16 optimizer updates require"):
+                runner._prepare_base(setup, model, fake_mode)
 
     def test_data_adapter_counts_tokens_from_the_real_batch(self):
         """Adapt real CPU batches and derive counts before fake conversion."""

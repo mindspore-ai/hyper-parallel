@@ -26,6 +26,14 @@ Native Trainer continues to apply its own per-instance plan and wrappers.
 """
 from __future__ import annotations
 
+__all__ = [
+    "TP_FORM_ATTRIBUTE",
+    "TP_FORM_MARKER",
+    "iter_emitted_forms",
+    "lower_forward_boundaries",
+    "resolve_emitted_form",
+]
+
 import ast
 import json
 import logging
@@ -903,12 +911,3 @@ def _validate_no_circular(edits: list[TextEdit]) -> list[str]:
         else:
             seen[key] = edit.replacement[:30]
     return problems
-
-
-__all__ = [
-    "TP_FORM_ATTRIBUTE",
-    "TP_FORM_MARKER",
-    "iter_emitted_forms",
-    "lower_forward_boundaries",
-    "resolve_emitted_form",
-]

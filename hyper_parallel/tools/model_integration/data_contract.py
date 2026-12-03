@@ -16,6 +16,13 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "build_field_ownership",
+    "modality_gradient_parameters",
+    "validate_data_contract",
+    "validate_observed_forward_fields",
+]
+
 import fnmatch
 from collections.abc import Mapping
 from typing import Any, Optional
@@ -199,11 +206,3 @@ def modality_gradient_parameters(
                 finite_gradients.append(bool(local.isfinite().all()))
         result[pattern] = bool(finite_gradients) and all(finite_gradients)
     return result
-
-
-__all__ = [
-    "build_field_ownership",
-    "modality_gradient_parameters",
-    "validate_data_contract",
-    "validate_observed_forward_fields",
-]

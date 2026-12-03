@@ -23,6 +23,8 @@ layouts and checkpoint key mapping. No model-specific routing policy lives here.
 
 from __future__ import annotations
 
+__all__ = ["MTPLayer", "MultiTokenPrediction", "MTPOutput", "build_mtp"]
+
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -31,8 +33,6 @@ from typing import Any
 
 import torch
 from torch import nn
-
-__all__ = ["MTPLayer", "MultiTokenPrediction", "MTPOutput", "build_mtp"]
 
 
 class _MTPRMSNorm(nn.Module):

@@ -29,6 +29,12 @@ Trainer; preflight validates syntax and the recorded generation contract.
 
 from __future__ import annotations
 
+__all__ = [
+    "copy_original_modeling",
+    "emit_modeling_file",
+    "rewrite_relative_imports",
+]
+
 import ast
 import io
 import keyword
@@ -919,10 +925,3 @@ def _source_dict(source: Any) -> dict[str, Any]:
         "file_path": getattr(source, "file_path", ""),
         "architecture": getattr(source, "architecture", ""),
     }
-
-
-__all__ = [
-    "copy_original_modeling",
-    "emit_modeling_file",
-    "rewrite_relative_imports",
-]

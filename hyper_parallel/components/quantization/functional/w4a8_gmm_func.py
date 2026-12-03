@@ -14,6 +14,8 @@
 # ============================================================================
 """W4A8 format hooks for the shared native grouped-linear flow."""
 
+__all__ = ["W4A8GroupedLinear"]
+
 import torch
 
 from hyper_parallel.components.quantization.config import (
@@ -176,5 +178,3 @@ class W4A8GroupedLinear(GroupedLinear):
             split_item=GMM_SPLIT_SCALE if use_e8m0_scale else GMM_SPLIT_ANTIQ,
             native_w4=native_w4,
         )
-
-__all__ = ["W4A8GroupedLinear"]

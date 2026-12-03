@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["DynamicPackingPlanner", "OversizedPolicy"]
+
 import math
 from collections.abc import Mapping, Sequence
 from copy import copy
@@ -362,6 +364,3 @@ class DynamicPackingPlanner:
         ):
             raise ValueError("balancing_algorithm.objective must return a finite, non-negative number.")
         return float(score)
-
-
-__all__ = ["DynamicPackingPlanner", "OversizedPolicy"]

@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["DeepseekV41Runtime"]
+
 from collections.abc import Mapping
 from math import lcm
 from typing import Any
@@ -159,6 +161,3 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
             else:
                 runtime_inputs["image_sequence_start"] = cp_start
         return runtime_inputs
-
-
-__all__ = ["DeepseekV41Runtime"]

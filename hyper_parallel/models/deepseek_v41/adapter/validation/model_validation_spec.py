@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["get_validation_spec"]
+
 import json
 import subprocess
 import sys
@@ -337,6 +339,3 @@ def get_validation_spec() -> ModelValidationSpec:
             "high_precision_only": True,
         },
     )
-
-
-__all__ = ["get_validation_spec"]

@@ -14,6 +14,8 @@
 # ============================================================================
 """Directional storage for native W4A8 operands."""
 
+__all__ = ["W4A8Tensor", "W4A8TensorStorage"]
+
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional
 
 import torch
@@ -191,6 +193,3 @@ class W4A8Tensor(W4A8TensorStorage, QuantizedTensor):
             f"shape={tuple(self.shape)}, dtype={self.dtype}, device={self.device}, "
             f"rowwise={self.is_rowwise()}, colwise={self.is_colwise()})"
         )
-
-
-__all__ = ["W4A8Tensor", "W4A8TensorStorage"]

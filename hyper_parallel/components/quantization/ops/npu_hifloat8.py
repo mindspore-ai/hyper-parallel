@@ -14,6 +14,14 @@
 # ============================================================================
 """A5 HiFloat8 current-quantization, MM, and GMM adapters."""
 
+__all__ = [
+    "HiFloat8NpuOps",
+    "hifloat8_grouped_matmul",
+    "hifloat8_matmul",
+    "validate_hifloat8_gmm_runtime",
+    "validate_hifloat8_runtime",
+]
+
 from functools import lru_cache
 from typing import Any, Optional
 
@@ -323,12 +331,3 @@ def hifloat8_grouped_matmul(
         output_dtype=output_dtype or left.dtype,
         bias=None if bias is None else [bias],
     )
-
-
-__all__ = [
-    "HiFloat8NpuOps",
-    "hifloat8_grouped_matmul",
-    "hifloat8_matmul",
-    "validate_hifloat8_gmm_runtime",
-    "validate_hifloat8_runtime",
-]

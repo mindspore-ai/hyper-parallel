@@ -14,6 +14,12 @@
 # ============================================================================
 """Ascend native W4A8 operator adapter."""
 
+__all__ = [
+    "W4A8CapabilityError",
+    "W4A8NpuOps",
+    "validate_w4a8_gmm_runtime",
+]
+
 from functools import lru_cache
 from types import ModuleType
 from typing import Optional
@@ -279,10 +285,3 @@ def validate_w4a8_gmm_runtime() -> None:
     """Fail during model setup when native W4A8 is unavailable."""
 
     _get_w4a8_npu_ops()
-
-
-__all__ = [
-    "W4A8CapabilityError",
-    "W4A8NpuOps",
-    "validate_w4a8_gmm_runtime",
-]
