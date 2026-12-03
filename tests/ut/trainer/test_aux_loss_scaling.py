@@ -24,7 +24,9 @@ from unittest.mock import Mock
 import torch
 from torch import nn
 
-from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale
+from hyper_parallel.components.losses.aux_loss import (
+    aux_loss_auto_scale, aux_loss_scale_context, capture_aux_loss_metric, take_aux_loss_metrics,
+)
 from hyper_parallel.trainer.base import BaseTrainer
 
 
@@ -57,6 +59,34 @@ class AuxiliaryModel(nn.Module):
 
 class TestTrainerAuxLossScaling(unittest.TestCase):
     """Exercise the actual BaseTrainer microstep and loss aggregation."""
+
+    def test_deferred_metrics_use_token_weights_without_changing_gradients(self) -> None:
+        """Feature: Deferred metric aggregation across gradient accumulation.
+        Description: Record backward metrics under unequal token counts and task-loss scales.
+        Expectation: Logging uses token weights once; main gradients and task metrics stay unchanged.
+        """
+        trainer = BaseTrainer.__new__(BaseTrainer)
+        trainer.mesh = SimpleNamespace(tp_size=1, dp_cp_mesh=None)
+        trainer.loss_names = ("foundation_loss",)
+        trainer.begin_loss_step()
+        main = torch.tensor(2.0, requires_grad=True)
+        reference = torch.tensor(1.0, requires_grad=True)
+        for tokens, metric, scale in ((1, 2.0, 17.0), (3, 6.0, 29.0), (0, 99.0, 53.0)):
+            trainer.current_token_counts = {"foundation_tokens": torch.tensor(tokens)}
+            with aux_loss_scale_context():
+                record = capture_aux_loss_metric("indexer_kl", reference)
+                loss = main.square()
+                loss.register_hook(lambda gradient, callback=record, value=metric: callback(reference * value))
+                (loss * scale).backward()
+                trainer._accumulate_aux_loss_metrics(take_aux_loss_metrics())
+        metrics = {"foundation_loss": 7.0}
+        trainer._finalize_aux_loss_metrics(metrics, 4.0)
+        self.assertEqual(metrics, {"foundation_loss": 7.0, "indexer_kl": 5.0})
+        self.assertEqual(trainer._step_aux_loss_metrics, {})
+        torch.testing.assert_close(main.grad, torch.tensor(4.0 * (17 + 29 + 53)), rtol=0, atol=0)
+        self.assertIsNone(reference.grad)
+        trainer.begin_loss_step()
+        self.assertEqual(trainer._step_aux_loss_metrics, {})
 
     def test_unequal_microbatches_match_weighted_explicit_objective(self) -> None:
         """

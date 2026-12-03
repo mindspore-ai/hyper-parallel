@@ -66,6 +66,16 @@ def sort_key_indices(indices: torch.Tensor, maximum: int) -> torch.Tensor:
     return indices.sort(dim=-1).values
 
 
+def _sort_indexer_scores(indices: torch.Tensor, scores: torch.Tensor, maximum: int) -> tuple:
+    """Keep native TopK scores paired with their IDs through the bank-order sort."""
+    sortable = indices.float() if maximum <= _FP32_EXACT_INT_LIMIT else indices
+    permutation = sortable.argsort(dim=-1)
+    indices = indices.gather(-1, permutation)
+    scores = scores.float().gather(-1, permutation)
+    scores = scores.masked_fill(indices == maximum, torch.finfo(torch.float32).min)
+    return indices, scores
+
+
 @lru_cache(maxsize=1)
 def _load_indexer_op() -> Callable[..., Any]:
     """Import the LI V2 entry only when fused selection is requested."""
@@ -135,8 +145,8 @@ def _bsnd_indexer_metadata(device, batch, length, heads, dim, key_length, topk, 
 @torch.no_grad()
 def _bsnd_lightning_indexer(
         query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, ratio: int, topk: int,
-        segment: tuple[int, int, int, int, int],
-) -> torch.Tensor:
+        segment: tuple[int, int, int, int, int], return_scores: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Select one document segment per batch item in one BSND call.
 
     Query tiling is owned by the operator, independently of the external
@@ -150,12 +160,15 @@ def _bsnd_lightning_indexer(
         topk: Output selection width, including invalid tail slots.
         segment: Local Q start/end, global compressed K start/end, and raw
             prefix length modulo ratio, shared by all physical batch items.
+        return_scores: Return matching detached student logits alongside the IDs.
     """
     batch, length, heads, dim = query.shape
     result = torch.full((batch, length, topk), -1, device=query.device, dtype=torch.int32)
+    scores = (torch.full_like(result, torch.finfo(torch.float32).min, dtype=torch.float32)
+              if return_scores else None)
     start, end, key_start, key_end, residual = segment
     if key_end <= key_start or start == end:
-        return result
+        return (result, scores) if return_scores else result
     indexer = _load_indexer_op()
     residue, metadata = _bsnd_indexer_metadata(
         query.device, batch, end-start, heads, dim, key_end-key_start, topk, ratio, residual,
@@ -165,17 +178,22 @@ def _bsnd_lightning_indexer(
     with torch.autocast(device_type=query.device.type, enabled=False):
         # Singleton batch strides may survive contiguous(); view canonicalizes the native BSND layout.
         native_key = key[:, key_start:key_end].contiguous().view(batch, key_end-key_start, 1, dim)
-        indices, _ = indexer(
+        indices, native_scores = indexer(
             query[:, start:end].contiguous(), native_key,
             weights[:, start:end].float().contiguous(), topk,
             cmp_residual_k=residue, metadata=metadata,
             layout_q="BSND", layout_k="BSND", mask_mode=3, cmp_ratio=ratio,
+            **({"return_value": 1} if return_scores else {}),
         )
     indices = indices[:, :, 0]
     indices = torch.where(indices >= 0, indices + key_start, key.shape[1])
-    indices = sort_key_indices(indices, key.shape[1])
+    if scores is not None:
+        indices, native_scores = _sort_indexer_scores(indices, native_scores[:, :, 0], key.shape[1])
+        scores[:, start:end] = native_scores
+    else:
+        indices = sort_key_indices(indices, key.shape[1])
     result[:, start:end] = indices.masked_fill(indices == key.shape[1], -1)
-    return result
+    return (result, scores) if return_scores else result
 
 
 @lru_cache(maxsize=128)
@@ -195,7 +213,8 @@ def _tnd_indexer_metadata(plan, device, heads, dim, topk, ratio):
 @torch.no_grad()
 def lightning_indexer(
         query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, ratio: int, topk: int, segments: tuple,
-) -> torch.Tensor:
+        *, return_scores: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Select packed document prefixes in one TND call; single documents use BSND.
 
     Args:
@@ -206,29 +225,42 @@ def lightning_indexer(
         topk: Selection width, including invalid tail slots.
         segments: Local Q start/end, global document K start/prefix end and
             raw-prefix residual. Packed documents require batch size one.
+        return_scores: Also return detached FP32 student logits, reordered by the
+            same permutation as IDs. Invalid scores use a finite negative sentinel.
 
     Returns:
         Sorted global key IDs [batch, queries, topk], with invalid slots -1.
+        When requested, return ``(indices, scores)`` with identical shapes.
     """
     if len(segments) == 1:
-        return _bsnd_lightning_indexer(query, key, weights, ratio, topk, segments[0])
+        return _bsnd_lightning_indexer(query, key, weights, ratio, topk, segments[0], return_scores)
     if query.shape[0] != 1:
         raise ValueError("Packed Lightning Indexer requires batch size one")
     plan = csa_tnd_plan(segments, ratio)
     if plan is None:
-        return torch.full((*query.shape[:2], topk), -1, device=query.device, dtype=torch.int32)
+        result = torch.full((*query.shape[:2], topk), -1, device=query.device, dtype=torch.int32)
+        if return_scores:
+            return result, torch.full_like(result, torch.finfo(torch.float32).min, dtype=torch.float32)
+        return result
     options, metadata = _tnd_indexer_metadata(plan, query.device, query.shape[2], query.shape[3], topk, ratio)
     with torch.autocast(device_type=query.device.type, enabled=False):
-        indices, _ = _load_indexer_op()(
+        indices, scores = _load_indexer_op()(
             plan.query(query), plan.key(key).unsqueeze(1), plan.query(weights).float(), topk,
-            metadata=metadata, **options,
+            metadata=metadata, **options, **({"return_value": 1} if return_scores else {}),
         )
     offsets = plan.lengths(query.device)[3]
     indices = torch.where(indices[:, 0] >= 0, indices[:, 0] + offsets, key.shape[1])
-    indices = sort_key_indices(indices, key.shape[1])
+    if return_scores:
+        indices, scores = _sort_indexer_scores(indices, scores[:, 0], key.shape[1])
+    else:
+        indices = sort_key_indices(indices, key.shape[1])
     indices = indices.masked_fill(indices == key.shape[1], -1)
     if plan.covers_queries(query.shape[1]):
-        return indices.unsqueeze(0)
+        return (indices.unsqueeze(0), scores.unsqueeze(0)) if return_scores else indices.unsqueeze(0)
     result = torch.full((*query.shape[:2], topk), -1, device=query.device, dtype=torch.int32)
     plan.restore(indices, result)
+    if return_scores:
+        output_scores = torch.full_like(result, torch.finfo(torch.float32).min, dtype=torch.float32)
+        plan.restore(scores, output_scores)
+        return result, output_scores
     return result

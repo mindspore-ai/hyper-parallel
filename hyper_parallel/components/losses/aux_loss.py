@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -143,6 +143,7 @@ class _AuxLossScaleState:
     scale: torch.Tensor | float = 1.0
     active: bool = False
     handles: list[Any] = field(default_factory=list)
+    metrics: dict[str, torch.Tensor] = field(default_factory=dict)
 
 
 _AUX_LOSS_STATE: ContextVar[_AuxLossScaleState | None] = ContextVar("aux_loss_state", default=None)
@@ -166,6 +167,7 @@ def aux_loss_scale_context(scale: torch.Tensor | float = 1.0) -> Iterator[None]:
     finally:
         for handle in state.handles:
             handle.remove()
+        state.metrics.clear()
         _AUX_LOSS_STATE.reset(token)
 
 
@@ -254,6 +256,79 @@ def aux_loss_auto_scale(output: torch.Tensor, aux_loss: torch.Tensor) -> torch.T
     if state is not None:
         state.active = True
     return _AuxLossAutoScaler.apply(output, aux_loss)
+
+
+def capture_aux_loss_scale() -> Callable[[], torch.Tensor | float]:
+    """Capture this microstep's live gradient scale for a deferred auxiliary VJP.
+
+    The task-loss hook may bind the actual multiplier after model forward.
+    Resolve the captured state during backward, without copying its current
+    value or reading a tensor on the host.
+    """
+    state = _AUX_LOSS_STATE.get()
+    if state is not None:
+        state.active = True
+
+    def current_scale() -> torch.Tensor | float:
+        """Resolve the live scale from the microstep captured during forward."""
+        return state.scale if state is not None else _AuxLossAutoScaler.main_loss_backward_scale
+
+    return current_scale
+
+
+def capture_aux_loss_metric(name: str, reference: torch.Tensor) -> Callable[[torch.Tensor], None]:
+    """Bind a detached backward metric to the current forward's microstep.
+
+    Args:
+        name: Stable metric name, shared by all DP/CP query owners.
+        reference: Tensor supplying the device for a scalar FP32 accumulator.
+
+    Returns:
+        A recorder for contributions to an already coefficient-weighted local
+        auxiliary mean. It captures the state before autograd executes, rather
+        than depending on context variables in an autograd worker thread.
+        Outside a Trainer auxiliary context the recorder is a no-op.
+
+    Note:
+        Registration supplies a zero even on owners with no contributing
+        queries. Recording never injects gradients or applies task-loss scaling.
+        The Trainer aggregates the local mean with the same valid-task-token
+        weights used by its auxiliary gradient policy.
+    """
+    if not name:
+        raise ValueError("Auxiliary metric name must not be empty")
+    state = _AUX_LOSS_STATE.get()
+    if state is not None and name not in state.metrics:
+        state.metrics[name] = reference.new_zeros((), dtype=torch.float32)
+
+    def record(value: torch.Tensor) -> None:
+        """Accumulate one detached scalar without retaining its activation graph.
+
+        Args:
+            value: Scalar contribution to the coefficient-weighted local auxiliary mean.
+        """
+        if state is None:
+            return
+        if value.numel() != 1:
+            raise ValueError("Auxiliary metric contributions must be scalar")
+        state.metrics[name] = state.metrics[name] + value.detach().float().reshape(())
+
+    return record
+
+
+def take_aux_loss_metrics() -> dict[str, torch.Tensor]:
+    """Consume this microstep's detached auxiliary metrics after backward.
+
+    The returned values are coefficient-weighted local means, without the
+    upstream backward multiplier. The caller owns step aggregation and DP/CP
+    reduction. A second call returns no entries.
+    """
+    state = _AUX_LOSS_STATE.get()
+    if state is None:
+        return {}
+    result = dict(state.metrics)
+    state.metrics.clear()
+    return result
 
 
 def set_aux_loss_scale(scale: torch.Tensor) -> None:

@@ -91,6 +91,30 @@ def _pad_packed_token_field(
     return output
 
 
+def _pad_packed_token_valid_mask(
+        packed_samples: Sequence[Mapping[str, Any]],
+        sequence_lengths: Sequence[int],
+        target_length: int,
+) -> torch.Tensor:
+    """Preserve each packed row's validity and mark its padded tail invalid.
+
+    Args:
+        packed_samples: Packed rows with optional boolean token_valid_mask.
+        sequence_lengths: Unpadded lengths of the packed rows.
+        target_length: Common padded row length.
+
+    Returns:
+        Boolean validity with all source tokens valid when the mask is absent.
+    """
+    validity = [sample.get("token_valid_mask", torch.ones_like(sample["input_ids"], dtype=torch.bool))
+                for sample in packed_samples]
+    if any(value.dtype != torch.bool for value in validity):
+        raise ValueError("token_valid_mask must be boolean")
+    return _pad_packed_token_field(
+        "token_valid_mask", validity, packed_samples, sequence_lengths, target_length,
+    )
+
+
 def _collate_packed_boundaries(
         packed_samples: Sequence[Mapping[str, Any]],
         sequence_lengths: Sequence[int],
@@ -163,7 +187,9 @@ def _collate_packed_samples(
 
     # Token fields become [B, T]; media retain their modality-specific leading dimension.
     batch = {}
-    fields = set().union(*(sample.keys() for sample in packed_samples)) - {"cu_seq_lens", "packing_length"}
+    fields = set().union(*(sample.keys() for sample in packed_samples)) - {
+        "cu_seq_lens", "packing_length", "token_valid_mask",
+    }
     image_fields = {"image_patch_lengths", "image_vit_grid_hw", "image_llm_grid_hw", "image_token_starts"}
 
     for name in fields:
@@ -177,6 +203,7 @@ def _collate_packed_samples(
         else:
             batch[name] = default_collate(values)
 
+    batch["token_valid_mask"] = _pad_packed_token_valid_mask(packed_samples, sequence_lengths, target_length)
     batch["cu_seq_lens"] = _collate_packed_boundaries(packed_samples, sequence_lengths, target_length)
 
     if "image_patch_lengths" in fields:
@@ -315,6 +342,22 @@ def _sft_row_boundaries(boundaries: Any, sequence_length: int) -> list[int]:
     return row.tolist()
 
 
+def _sft_token_valid_mask(sample: Mapping[str, Any], tokens: torch.Tensor) -> torch.Tensor:
+    """Normalize SFT validity without treating ignored targets as padding.
+
+    Args:
+        sample: SFT record with an optional boolean token_valid_mask.
+        tokens: Source token rows whose shape the mask must match.
+
+    Returns:
+        Boolean validity, defaulting to all source tokens being valid.
+    """
+    valid = torch.as_tensor(sample.get("token_valid_mask", torch.ones_like(tokens, dtype=torch.bool)))
+    if valid.dtype != torch.bool or valid.shape != tokens.shape:
+        raise ValueError("SFT token_valid_mask must be boolean and match input_ids")
+    return valid
+
+
 def _collate_sft_samples(batch: list[Any], *, alignment_size: int) -> Any:
     """Stack SFT rows and retain per-row boundaries without sentinel padding.
 
@@ -325,7 +368,7 @@ def _collate_sft_samples(batch: list[Any], *, alignment_size: int) -> Any:
     if not isinstance(batch[0], Mapping) or "cu_seq_lens" not in batch[0]:
         return default_collate(batch)
 
-    token_rows, label_rows, boundary_rows = [], [], []
+    token_rows, label_rows, boundary_rows, valid_rows = [], [], [], []
 
     for sample in batch:
         tokens, labels = torch.as_tensor(sample["input_ids"]), torch.as_tensor(sample["labels"])
@@ -334,9 +377,11 @@ def _collate_sft_samples(batch: list[Any], *, alignment_size: int) -> Any:
             raise ValueError("SFT tokens and labels must have matching nonempty [S] or [rows, S] shapes")
 
         boundaries = sample["cu_seq_lens"]
+        valid = _sft_token_valid_mask(sample, tokens)
 
         if tokens.ndim == 1:
             tokens, labels, boundaries = tokens.unsqueeze(0), labels.unsqueeze(0), [boundaries]
+            valid = valid.unsqueeze(0)
 
         if len(boundaries) != len(tokens):
             raise ValueError("cu_seq_lens must have one boundary array per token row")
@@ -345,15 +390,17 @@ def _collate_sft_samples(batch: list[Any], *, alignment_size: int) -> Any:
             boundary_rows.append(_sft_row_boundaries(row, tokens.shape[-1]))
         token_rows.extend(tokens.unbind(0))
         label_rows.extend(labels.unbind(0))
+        valid_rows.extend(valid.unbind(0))
 
     sequence_length = max(row.numel() for row in token_rows)
     sequence_length += (-sequence_length) % alignment_size
-    packed_keys = {"input_ids", "labels", "cu_seq_lens"}
+    packed_keys = {"input_ids", "labels", "cu_seq_lens", "token_valid_mask"}
     result = default_collate([
         {key: value for key, value in sample.items() if key not in packed_keys} for sample in batch
     ])
 
-    for key, rows, value in (("input_ids", token_rows, 0), ("labels", label_rows, IGNORE_INDEX)):
+    for key, rows, value in (("input_ids", token_rows, 0), ("labels", label_rows, IGNORE_INDEX),
+                             ("token_valid_mask", valid_rows, False)):
         result[key] = torch.stack([
             torch.nn.functional.pad(row, (0, sequence_length - row.numel()), value=value) for row in rows
         ])

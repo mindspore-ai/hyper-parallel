@@ -303,7 +303,7 @@ def get_validation_spec() -> ModelValidationSpec:
         ),
         data=DataValidationSpec(
             required_forward_fields=("input_ids", "labels"),
-            runtime_fields=("packed_seq_params",),
+            runtime_fields=("packed_seq_params", "indexer_valid_query_mask", "router_token_mask"),
             cp_replicated_forward_fields=(
                 "packed_seq_params",
                 "pixel_values",

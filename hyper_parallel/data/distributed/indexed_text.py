@@ -41,6 +41,23 @@ def _validate_pad_token_id(pad_token_id: int) -> None:
         raise ValueError("pad_token_id must be a non-negative integer")
 
 
+def _sample_token_valid_mask(sample: Mapping[str, Any], input_ids: torch.Tensor) -> torch.Tensor:
+    """Normalize source validity, accepting an absent or None mask as all valid.
+
+    Args:
+        sample: Source record with an optional boolean token_valid_mask.
+        input_ids: Source tokens whose shape the mask must match.
+
+    Returns:
+        Boolean validity preserving every explicitly supplied token flag.
+    """
+    validity = sample.get("token_valid_mask")
+    validity = torch.ones_like(input_ids, dtype=torch.bool) if validity is None else torch.as_tensor(validity)
+    if validity.dtype != torch.bool or validity.shape != input_ids.shape:
+        raise ValueError("token_valid_mask must be boolean and match input_ids")
+    return validity
+
+
 def split_packed_text_sample(
         sample: Mapping[str, Any], *, pad_token_id: int | None = None,
 ) -> tuple[dict[str, torch.Tensor], ...]:
@@ -77,8 +94,10 @@ def split_packed_text_sample(
         if not non_padding.numel():
             raise ValueError("Packed record must contain at least one non-padding token")
         valid_length = int(non_padding[-1]) + 1
+    validity = _sample_token_valid_mask(sample, input_ids)
     return tuple(
-        {"input_ids": input_ids[start:min(end, valid_length)], "labels": labels[start:min(end, valid_length)]}
+        {"input_ids": input_ids[start:min(end, valid_length)], "labels": labels[start:min(end, valid_length)],
+         "token_valid_mask": validity[start:min(end, valid_length)]}
         for start, end in zip(offsets[:-1], offsets[1:])
         if start < valid_length
     )
@@ -106,6 +125,7 @@ def pack_indexed_text_samples(
 
     input_parts = []
     label_parts = []
+    validity_parts = []
     sample_lengths = []
     for sample in samples:
         if not isinstance(sample, Mapping):
@@ -117,8 +137,10 @@ def pack_indexed_text_samples(
             raise ValueError(f"Indexed text sample is missing required field {exc.args[0]!r}") from exc
         if input_ids.shape != labels.shape:
             raise ValueError("Indexed text input_ids and labels must have identical shapes")
+        validity = _sample_token_valid_mask(sample, input_ids)
         input_parts.append(input_ids)
         label_parts.append(labels)
+        validity_parts.append(validity)
         sample_lengths.append(input_ids.numel())
 
     packed_length = sum(sample_lengths)
@@ -126,10 +148,12 @@ def pack_indexed_text_samples(
         raise ValueError(f"Indexed text bin has {packed_length} tokens, exceeding seq_len={seq_len}")
     input_ids = torch.cat(input_parts)
     labels = torch.cat(label_parts)
+    validity = torch.cat(validity_parts)
     padding_length = seq_len - packed_length
     if padding_length:
         input_ids = torch.cat((input_ids, input_ids.new_full((padding_length,), pad_token_id)))
         labels = torch.cat((labels, labels.new_full((padding_length,), _IGNORE_INDEX)))
+        validity = torch.cat((validity, validity.new_zeros(padding_length)))
 
     sequence_ends = torch.tensor(sample_lengths, dtype=torch.int32).cumsum(dim=0, dtype=torch.int32)
     if padding_length:
@@ -139,7 +163,25 @@ def pack_indexed_text_samples(
         "input_ids": input_ids,
         "labels": labels,
         "cu_seq_lens": cu_seq_lens,
+        "token_valid_mask": validity,
     }
+
+
+def _collate_token_valid_masks(packed_sequences: Sequence[Any], input_ids: torch.Tensor) -> torch.Tensor:
+    """Stack packed-row validity and check it matches the batched token shape.
+
+    Args:
+        packed_sequences: Packed rows with optional boolean token_valid_mask.
+        input_ids: Stacked token rows whose shape the mask must match.
+
+    Returns:
+        Boolean validity with missing row masks defaulted to all valid.
+    """
+    validity = torch.stack([sequence.get("token_valid_mask", torch.ones_like(sequence["input_ids"], dtype=torch.bool))
+                            for sequence in packed_sequences])
+    if validity.dtype != torch.bool or validity.shape != input_ids.shape:
+        raise ValueError("token_valid_mask must be boolean and match input_ids")
+    return validity
 
 
 def collate_indexed_text_sequences(packed_sequences: Sequence[Any]) -> dict[str, torch.Tensor]:
@@ -161,6 +203,7 @@ def collate_indexed_text_sequences(packed_sequences: Sequence[Any]) -> dict[str,
     if input_ids.shape != labels.shape or input_ids.ndim != 2:
         raise ValueError("Indexed packed input_ids and labels must form equal two-dimensional batches")
 
+    validity = _collate_token_valid_masks(packed_sequences, input_ids)
     seq_len = input_ids.shape[1]
     boundary_parts = [input_ids.new_zeros(1, dtype=torch.int32)]
     for row_index, sequence in enumerate(packed_sequences):
@@ -176,6 +219,7 @@ def collate_indexed_text_sequences(packed_sequences: Sequence[Any]) -> dict[str,
         "input_ids": input_ids,
         "labels": labels,
         "cu_seq_lens": torch.cat(boundary_parts),
+        "token_valid_mask": validity,
     }
 
 

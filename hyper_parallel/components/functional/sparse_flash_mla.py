@@ -199,16 +199,61 @@ def _attention_metadata(
     return residue, metadata
 
 
+def _teacher_carrier_gradient(
+        probability: torch.Tensor | None, indices: torch.Tensor | None, carrier: torch.Tensor | None,
+        observer: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None] | None,
+        query_mask: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Pass native head-mean attention mass through the dedicated carrier protocol."""
+    if carrier is None:
+        return None
+    if indices is None:
+        teacher = torch.zeros_like(carrier)
+        valid = torch.zeros_like(carrier, dtype=torch.bool)
+    else:
+        if probability is None:
+            raise RuntimeError("SparseFlashMlaGrad did not return compressed attention probabilities")
+        teacher = probability.detach().squeeze(-2)
+        if teacher.shape != carrier.shape:
+            raise RuntimeError("Compressed attention probabilities must match teacher_carrier after removing KV heads")
+        valid = indices.squeeze(-2) >= 0
+        teacher = teacher.masked_fill(~valid, 0)
+    if query_mask is not None:
+        valid = valid & query_mask.unsqueeze(-1)
+        teacher = teacher.masked_fill(~valid, 0)
+    if observer is not None:
+        observer(teacher.detach(), carrier.detach(), valid.detach())
+    return teacher.to(carrier.dtype)
+
+
 class _SparseFlashMla(torch.autograd.Function):
-    """Wrap SparseFlashMla and SparseFlashMlaGrad without substituting the KL teacher."""
+    """Wrap native attention and optionally export its backward teacher through a carrier."""
 
     @staticmethod
     def forward(
             ctx: Any, query: torch.Tensor, raw: torch.Tensor, main: torch.Tensor | None,
             indices: torch.Tensor | None, sinks: torch.Tensor, scale: float,
-            ratio: int, residual: int, window: int,
+            ratio: int, residual: int, window: int, teacher_carrier: torch.Tensor | None = None,
+            teacher_observer: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None] | None = None,
+            teacher_query_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Save the native output and LSE required by the training backward."""
+        """Save the native output and LSE required by the training backward.
+
+        Args:
+            ctx: Autograd context for saved tensors and native options.
+            query: Main attention queries.
+            raw: Raw sliding-window key/value bank.
+            main: Optional compressed key/value bank.
+            indices: Optional selected compressed-key IDs.
+            sinks: Per-head sink logits.
+            scale: Main attention logit scale.
+            ratio: Compressed-key pooling ratio.
+            residual: Document compression offset for the local query interval.
+            window: Causal raw-key window size.
+            teacher_carrier: Optional student edge receiving detached compressed probabilities.
+            teacher_observer: Optional backward callback recording the detached teacher objective.
+            teacher_query_mask: Optional boolean mask excluding padding query rows.
+        """
         batch, length, heads, dim = query.shape
         residue, metadata = _attention_metadata(
             query.device, batch, length, heads, dim, raw.shape[1], 0 if main is None else main.shape[1],
@@ -221,20 +266,32 @@ class _SparseFlashMla(torch.autograd.Function):
             query, ori_kv=raw, cmp_kv=main, cmp_sparse_indices=indices, sinks=sinks,
             cmp_residual_kv=residue if ratio > 1 else None, metadata=metadata, return_softmax_lse=True, **options,
         )
-        ctx.save_for_backward(query, raw, main, indices, sinks, residue, output, lse)
+        ctx.save_for_backward(query, raw, main, indices, sinks, residue, output, lse, teacher_carrier,
+                              teacher_query_mask)
         ctx.options = options
+        ctx.teacher_observer = teacher_observer
         return output
 
     @staticmethod
     def backward(ctx: Any, grad_output: torch.Tensor) -> tuple:
-        """Return main-branch gradients without substituting the KL teacher."""
-        query, raw, main, indices, sinks, residue, output, lse = ctx.saved_tensors
+        """Return native main gradients and the unscaled teacher carrier message.
+
+        Args:
+            ctx: Context retaining forward tensors and native options.
+            grad_output: Upstream gradient of the main attention output.
+        """
+        (query, raw, main, indices, sinks, residue, output, lse, teacher_carrier,
+         teacher_query_mask) = ctx.saved_tensors
         _, attention_grad, _ = _load_attention_ops()
-        grad_query, grad_raw, grad_main, grad_sinks, _, _ = attention_grad(
+        grad_query, grad_raw, grad_main, grad_sinks, _, probability = attention_grad(
             query, grad_output.contiguous(), output, lse, ori_kv=raw, cmp_kv=main,
             cmp_sparse_indices=indices, sinks=sinks, cmp_residual_kv=residue, **ctx.options,
         )
-        return grad_query, grad_raw, grad_main if main is not None else None, None, grad_sinks, None, None, None, None
+        grad_teacher = _teacher_carrier_gradient(
+            probability, indices, teacher_carrier, ctx.teacher_observer, teacher_query_mask,
+        )
+        return (grad_query, grad_raw, grad_main if main is not None else None, None, grad_sinks,
+                None, None, None, None, grad_teacher, None, None)
 
 
 def _bsnd_sparse_flash_mla(
@@ -242,7 +299,9 @@ def _bsnd_sparse_flash_mla(
         indices: torch.Tensor | None, sinks: torch.Tensor, scale: float, ratio: int,
         window: int, query_offset: int,
         segment: tuple[int, int, int, int, int], raw_key_offset: int = 0, main_key_offset: int = 0,
-        raw_document_starts: tuple = (),
+        raw_document_starts: tuple = (), teacher_carrier: torch.Tensor | None = None,
+        teacher_observer: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None] | None = None,
+        teacher_query_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run one document segment per batch item with independently routed KV banks.
 
@@ -261,6 +320,8 @@ def _bsnd_sparse_flash_mla(
         query_offset: Global position of the first local query.
         segment: Local Q start/end, compressed document start/prefix end and residual,
             shared by all physical batch items.
+        teacher_carrier: Paired indexer logits [B, Q, topk] carrying native teacher probabilities in backward.
+        teacher_observer: Optional detached teacher/logits/validity observer, called during backward.
 
     Returns:
         Attention output in [B, Q, H, D].
@@ -287,6 +348,8 @@ def _bsnd_sparse_flash_mla(
     return _SparseFlashMla.apply(
         query[:, :, start:end].transpose(1, 2).contiguous(), raw, main, selected, sinks.float(),
         scale, max(ratio, 1) if main is not None else 1, residual if main is not None else 0, window,
+        teacher_carrier[:, start:end] if teacher_carrier is not None else None, teacher_observer,
+        teacher_query_mask[:, start:end] if teacher_query_mask is not None else None,
     )
 
 
@@ -318,9 +381,28 @@ class _SparseFlashMlaTND(torch.autograd.Function):
     def forward(
             ctx: Any, query: torch.Tensor, raw: torch.Tensor, main: torch.Tensor | None,
             indices: torch.Tensor | None, sinks: torch.Tensor, scale: float, ratio: int, window: int,
-            plan: CSATNDPlan, raw_ranges: tuple,
+            plan: CSATNDPlan, raw_ranges: tuple, teacher_carrier: torch.Tensor | None = None,
+            teacher_observer: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None] | None = None,
+            teacher_query_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Save native output/LSE and independent raw/compressed cumulative lengths."""
+        """Save native output/LSE and independent raw/compressed cumulative lengths.
+
+        Args:
+            ctx: Autograd context for saved tensors and native options.
+            query: Main attention queries.
+            raw: Raw sliding-window key/value bank.
+            main: Optional compressed key/value bank.
+            indices: Optional selected compressed-key IDs.
+            sinks: Per-head sink logits.
+            scale: Main attention logit scale.
+            ratio: Compressed-key pooling ratio.
+            window: Causal raw-key window size.
+            plan: Packed query and compressed-key layout.
+            raw_ranges: Raw-key intervals for the packed documents.
+            teacher_carrier: Optional student edge receiving detached compressed probabilities.
+            teacher_observer: Optional backward callback recording the detached teacher objective.
+            teacher_query_mask: Optional boolean mask excluding padding query rows.
+        """
         cu_q, cu_raw, cu_k, residuals, metadata = _tnd_attention_metadata(
             plan, query.device, query.shape[1], query.shape[2], raw_ranges, ratio, window, main is not None,
             0 if indices is None else indices.shape[-1],
@@ -334,28 +416,42 @@ class _SparseFlashMlaTND(torch.autograd.Function):
             cmp_residual_kv=residuals if ratio > 1 else None, metadata=metadata,
             return_softmax_lse=True, **options,
         )
-        ctx.save_for_backward(query, raw, main, indices, sinks, output, lse, cu_q, cu_raw, cu_k, residuals)
+        ctx.save_for_backward(query, raw, main, indices, sinks, output, lse, cu_q, cu_raw, cu_k, residuals,
+                              teacher_carrier, teacher_query_mask)
         ctx.options = options
+        ctx.teacher_observer = teacher_observer
         return output
 
     @staticmethod
     def backward(ctx: Any, grad_output: torch.Tensor) -> tuple:
-        """Return each physical bank's gradient to its autograd communication owner."""
-        query, raw, main, indices, sinks, output, lse, cu_q, cu_raw, cu_k, residuals = ctx.saved_tensors
+        """Return each physical bank's gradient to its autograd communication owner.
+
+        Args:
+            ctx: Context retaining forward tensors and native options.
+            grad_output: Upstream gradient of the main attention output.
+        """
+        (query, raw, main, indices, sinks, output, lse, cu_q, cu_raw, cu_k,
+         residuals, teacher_carrier, teacher_query_mask) = ctx.saved_tensors
         _, backward, _ = _load_attention_ops()
-        dq, dr, dm, ds, _, _ = backward(
+        dq, dr, dm, ds, _, probability = backward(
             query, grad_output.contiguous(), output, lse, ori_kv=raw, cmp_kv=main,
             cmp_sparse_indices=indices, sinks=sinks, cu_seqlens_q=cu_q, cu_seqlens_ori_kv=cu_raw,
             cu_seqlens_cmp_kv=cu_k, cmp_residual_kv=residuals, **ctx.options,
         )
-        return dq, dr, dm if main is not None else None, None, ds, None, None, None, None, None
+        grad_teacher = _teacher_carrier_gradient(
+            probability, indices, teacher_carrier, ctx.teacher_observer, teacher_query_mask,
+        )
+        return (dq, dr, dm if main is not None else None, None, ds, None, None, None, None, None,
+                grad_teacher, None, None)
 
 
 def sparse_flash_mla(
         query: torch.Tensor, raw_key: torch.Tensor, main_key: torch.Tensor | None,
         indices: torch.Tensor | None, sinks: torch.Tensor, scale: float, ratio: int,
         window: int, query_offset: int, segments: tuple, raw_key_offset: int = 0, main_key_offset: int = 0,
-        raw_document_starts: tuple = (),
+        raw_document_starts: tuple = (), teacher_carrier: torch.Tensor | None = None,
+        teacher_observer: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None] | None = None,
+        teacher_query_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Batch packed documents in native TND with independently routed KV banks.
 
@@ -373,16 +469,39 @@ def sparse_flash_mla(
         raw_document_starts: Explicit (local Q start, raw document start) pairs for natural lengths.
         raw_key_offset: Global position of the first row in the compact raw KV bank.
         main_key_offset: Global compressed ID represented by row zero of main_key.
+        teacher_carrier: Optional paired indexer logits [batch, queries, topk]. Its backward receives native
+            compressed attention probability averaged over query heads, with invalid slots zeroed. This dedicated
+            carrier protocol preserves total compressed mass and does not differentiate the discrete TopK indices
+            or scale the teacher by the output gradient or a KL coefficient. The carrier creator owns the indexer
+            gradient and its loss coefficient; ordinary logits must not be passed directly as the carrier.
+        teacher_observer: Optional backward callback receiving detached (teacher, carrier logits, valid mask).
+            Shapes follow each native group: [batch, queries, topk] for BSND or [tokens, topk] for TND.
+            SWA-only groups receive zero probability and an all-false mask. Requires teacher_carrier.
+        teacher_query_mask: Optional boolean [batch, queries] real-token mask. Padding rows contribute zero
+            teacher mass before consumer observations and source-carrier gradient accumulation.
 
     Returns:
         Attention output [batch, queries, heads, 512]. A single document or
         ordinary physical batch uses BSND. Empty compressed prefixes form a
         separate SWA-only TND group without inventing compressed keys.
     """
+    if teacher_observer is not None and (teacher_carrier is None or not callable(teacher_observer)):
+        raise ValueError("teacher_observer must be callable and requires teacher_carrier")
+    if teacher_carrier is not None:
+        if teacher_carrier.ndim != 3 or teacher_carrier.shape[:2] != (query.shape[0], query.shape[2]):
+            raise ValueError("teacher_carrier must have shape [batch, queries, topk]")
+        if indices is not None and teacher_carrier.shape != indices.shape:
+            raise ValueError("teacher_carrier must have the same shape as indices")
+        if teacher_carrier.device != query.device or not teacher_carrier.is_floating_point():
+            raise ValueError("teacher_carrier must be floating point and on the query device")
+    if teacher_query_mask is not None:
+        if (teacher_query_mask.dtype != torch.bool or teacher_query_mask.shape != (query.shape[0], query.shape[2])
+                or teacher_query_mask.device != query.device):
+            raise ValueError("teacher_query_mask must be boolean [batch, queries] on the query device")
     if len(segments) == 1:
         return _bsnd_sparse_flash_mla(
             query, raw_key, main_key, indices, sinks, scale, ratio, window, query_offset, segments[0],
-            raw_key_offset, main_key_offset, raw_document_starts,
+            raw_key_offset, main_key_offset, raw_document_starts, teacher_carrier, teacher_observer, teacher_query_mask,
         )
     if query.shape[0] != 1:
         raise ValueError("Packed Sparse Flash MLA requires batch size one")
@@ -405,6 +524,8 @@ def sparse_flash_mla(
         part = _SparseFlashMlaTND.apply(
             plan.query(query.transpose(1, 2)), raw, main, selected, sinks.float(),
             scale, max(ratio, 1) if has_keys else 1, window, plan, raw_ranges,
+            plan.query(teacher_carrier) if teacher_carrier is not None else None, teacher_observer,
+            plan.query(teacher_query_mask) if teacher_query_mask is not None else None,
         )
         # A complete Q partition is already ordered; a canvas would retain another full output.
         if plan.covers_queries(query.shape[2]):

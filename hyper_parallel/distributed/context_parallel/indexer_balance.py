@@ -16,8 +16,9 @@
 
 Main attention, teacher and KL retain the original sequence ownership. Selection
 exchanges low-rank query residuals, merge weights and original rotary embeddings;
-receivers project Indexer Q and return integer TopK results. The canonical Index K
-bank remains differentiable and is never repacked by this communication layer.
+receivers project Indexer Q and return integer TopK results, optionally with paired
+FP32 student scores. The canonical Index K bank remains differentiable and is
+never repacked by this communication layer.
 """
 from __future__ import annotations
 
@@ -515,6 +516,18 @@ class _PendingRows:
 
 
 @dataclass
+class _PendingIndexerResult:
+    """Keep paired ID/score transfers alive until both reach the query owner."""
+
+    indices: _PendingRows
+    scores: _PendingRows
+
+    def wait(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Restore both fields with identical row routing, consuming each handle once."""
+        return self.indices.wait(), self.scores.wait()
+
+
+@dataclass
 class IndexerInputExchange:
     """One balanced query dispatch with original routing and dtype groups."""
 
@@ -542,8 +555,33 @@ class IndexerInputExchange:
         return tuple(outputs)
 
     @torch.no_grad()
-    def launch_result(self, selected: torch.Tensor) -> _PendingRows:
-        """Return selection IDs while owner-side differentiable projections run."""
+    def launch_result(
+            self, selected: torch.Tensor, scores: torch.Tensor | None = None,
+    ) -> _PendingRows | _PendingIndexerResult:
+        """Return IDs and optional paired scores while owner projections run.
+
+        Args:
+            selected: Integer IDs [worker queries, TopK], including -1 slots.
+            scores: Optional matching FP32 logits in exactly the same slot order.
+                All CP ranks must agree on whether this field is present.
+
+        Returns:
+            Single-use receipt yielding IDs, or an ``(IDs, scores)`` pair. Scores
+            use a separate collective so large IDs never pass through FP32.
+        """
+        if scores is not None:
+            if (selected.ndim != 2 or selected.shape[0] != self.route.query_count
+                    or selected.dtype not in (torch.int32, torch.int64)):
+                raise ValueError("Paired Indexer IDs must be int32/int64 [worker queries, TopK]")
+            if scores.shape != selected.shape or scores.device != selected.device or scores.dtype != torch.float32:
+                raise ValueError("Paired Indexer scores must be matching FP32 logits on the IDs' device")
+        indices = self._launch_result_rows(selected)
+        if scores is None:
+            return indices
+        return _PendingIndexerResult(indices, self._launch_result_rows(scores))
+
+    def _launch_result_rows(self, selected: torch.Tensor) -> _PendingRows:
+        """Apply the same inverse route independently to each result field."""
         send_rows, receive_rows, local_sources, local_targets = self.rows
         send = selected.index_select(0, receive_rows).contiguous()
         received = selected.new_empty((sum(self.route.input_splits), selected.shape[-1]))

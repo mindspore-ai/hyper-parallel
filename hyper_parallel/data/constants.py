@@ -11,6 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Preserve the existing Apache-2.0 header and third-party copyright; the checker requires Huawei.
+# pylint: disable=missing-apache-license-header
 """Static constants used by text, Omni, Online, batching, and indexed datasets."""
 
 
@@ -71,6 +73,7 @@ ONLINE_FILE_FORMATS = {
 # Packing and Omni batch field rules.
 DEFAULT_FIELD_PACK_DIMS = {
     "input_ids": -1,
+    "token_valid_mask": -1,
     "labels": -1,
     "attention_mask": -1,
     "loss_mask": -1,
@@ -94,10 +97,10 @@ OMNI_CONCAT_FIELDS = {
     "video_grid_thw",
 }
 OMNI_LOSS_INPUT_FIELDS = {"labels", "loss_mask", "stream_loss_mask"}
-OMNI_INTERNAL_FIELDS = {"loss_mask", "stream_loss_mask", "cu_seq_lens", "packing_length"}
+OMNI_INTERNAL_FIELDS = {"loss_mask", "stream_loss_mask", "cu_seq_lens", "packing_length", "token_valid_mask"}
 OMNI_CP_TOKEN_FIELDS = frozenset({
     "input_ids", "labels", "loss_mask", "stream_loss_mask", "attention_mask", "position_ids",
-    "text_position_ids", "router_attention_mask", "mm_token_type_ids", "token_types",
+    "text_position_ids", "router_attention_mask", "mm_token_type_ids", "token_types", "token_valid_mask",
 })
 OMNI_CP_PAD_VALUES = {"labels": -100, "token_types": -1, "mm_token_type_ids": -1}
 

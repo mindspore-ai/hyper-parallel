@@ -233,6 +233,16 @@ class CPBatchSharder:
             "labels": canonical_batch["labels"],
         }
 
+        token_valid_mask = canonical_batch.get("token_valid_mask")
+        padding_mask = canonical_batch.get("attention_mask")
+        if (token_valid_mask is None and isinstance(padding_mask, torch.Tensor)
+                and padding_mask.shape == input_ids.shape):
+            token_valid_mask = padding_mask.to(torch.bool)
+        if token_valid_mask is not None:
+            if token_valid_mask.dtype != torch.bool or token_valid_mask.shape != input_ids.shape:
+                raise ValueError("token_valid_mask must be boolean and match input_ids before CP sharding")
+            cp_batch["token_valid_mask"] = token_valid_mask
+
         cp_size = self.parallel_context.cp_world_size
         if cp_size <= 1:
             return cp_batch
@@ -362,10 +372,7 @@ class TPBatchBroadcaster:
         tp_rank = self.parallel_context.tp_rank
         source_rank = self.parallel_context.tp_source_rank
         if source_rank is None or tp_rank == source_rank:
-            parallel_batch = {
-                field: value.to(self.device, dtype=torch.int64, non_blocking=True)
-                for field, value in cp_local_batch.items()
-            }
+            parallel_batch = self._move_text_batch_to_device(cp_local_batch)
             local_cu_seq_lens = None
             if cu_seq_lens is not None:
                 local_cu_seq_lens = cu_seq_lens.to(self.device, dtype=torch.int32, non_blocking=True)
@@ -384,26 +391,19 @@ class TPBatchBroadcaster:
             batch_size, seq_len = parallel_batch["input_ids"].shape
             num_boundaries = 0 if local_cu_seq_lens is None else local_cu_seq_lens.numel()
             batch_meta = torch.tensor(
-                [batch_size, seq_len, num_boundaries],
+                [batch_size, seq_len, num_boundaries, int("token_valid_mask" in parallel_batch)],
                 dtype=torch.int64,
                 device=self.device,
             )
         else:
-            batch_meta = torch.empty((3,), dtype=torch.int64, device=self.device)
+            batch_meta = torch.empty((4,), dtype=torch.int64, device=self.device)
 
         tp_group = self.parallel_context.tp_group
         dist.broadcast(batch_meta, group=tp_group, group_src=source_rank)
 
         # Non-source TP ranks allocate the same device shapes and dtypes.
         if tp_rank != source_rank:
-            batch_size, seq_len, num_boundaries = [int(value) for value in batch_meta.tolist()]
-            shape = (batch_size, seq_len)
-            parallel_batch = {
-                "input_ids": torch.empty(shape, dtype=torch.int64, device=self.device),
-                "labels": torch.empty(shape, dtype=torch.int64, device=self.device),
-            }
-            if num_boundaries > 0:
-                local_cu_seq_lens = torch.empty((num_boundaries,), dtype=torch.int32, device=self.device)
+            parallel_batch, local_cu_seq_lens = self._allocate_received_text_batch(batch_meta)
 
         # Broadcast only model fields that cannot be regenerated locally.
         for field in ("input_ids", "labels"):
@@ -413,6 +413,9 @@ class TPBatchBroadcaster:
 
             dist.broadcast(tensor, group=tp_group, group_src=source_rank)
 
+        if "token_valid_mask" in parallel_batch:
+            dist.broadcast(parallel_batch["token_valid_mask"], group=tp_group, group_src=source_rank)
+
         # Packed boundaries remain global across CP ranks and variable in size.
         if local_cu_seq_lens is not None:
             dist.broadcast(local_cu_seq_lens, group=tp_group, group_src=source_rank)
@@ -420,6 +423,31 @@ class TPBatchBroadcaster:
         parallel_batch["cu_seq_lens"] = local_cu_seq_lens
 
         return parallel_batch
+
+    def _move_text_batch_to_device(self, batch: Mapping[str, Any] | None) -> dict[str, Any]:
+        """Move text fields while retaining boolean padding validity."""
+        return {
+            field: value.to(self.device, dtype=torch.bool if field == "token_valid_mask" else torch.int64,
+                            non_blocking=True)
+            for field, value in batch.items()
+        }
+
+    def _allocate_received_text_batch(
+            self, batch_meta: torch.Tensor,
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor | None]:
+        """Allocate source-declared text fields, optional validity, and packed boundaries."""
+        batch_size, seq_len, num_boundaries, has_valid_mask = [int(value) for value in batch_meta.tolist()]
+        shape = (batch_size, seq_len)
+        parallel_batch = {
+            "input_ids": torch.empty(shape, dtype=torch.int64, device=self.device),
+            "labels": torch.empty(shape, dtype=torch.int64, device=self.device),
+        }
+        if has_valid_mask:
+            parallel_batch["token_valid_mask"] = torch.empty(shape, dtype=torch.bool, device=self.device)
+        local_cu_seq_lens = None
+        if num_boundaries > 0:
+            local_cu_seq_lens = torch.empty((num_boundaries,), dtype=torch.int32, device=self.device)
+        return parallel_batch, local_cu_seq_lens
 
     def _broadcast_mapping(self, cp_local_batch: Mapping[str, Any] | None) -> dict[str, Any]:
         """Broadcast variable-shaped Omni tensors and scalar metadata."""

@@ -20,6 +20,7 @@ import copy
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
+from functools import partial
 from typing import Any
 
 import torch
@@ -34,7 +35,8 @@ from hyper_parallel.data.batching.dynamic_batch import (
     _OmniPackingPipeline,
     _TokenBatchPipeline,
 )
-from hyper_parallel.data.batching.build_collate_fn import TextPackingCollator
+from hyper_parallel.data.batching.build_collate_fn import OmniCollator, TextPackingCollator, _collate_sft_samples
+from hyper_parallel.data.offline.dataset import GPTDataset, GPTFromMRDataset, MockGPTDataset, SFTFromMRDataset
 from hyper_parallel.data.dataset_logging import get_dataset_logger
 from hyper_parallel.data.parallel import build_dataset_batch_sampler
 from hyper_parallel.data.parallel.batch_sampler import (
@@ -202,25 +204,44 @@ def _native_dataloader_kwargs(dataloader_target: Any) -> dict[str, Any]:
     }
 
 
+def _builtin_token_validity(collate_fn: Any, data_config: Mapping[str, Any]) -> bool:
+    """Recognize producers whose token-validity field is guaranteed without reading data."""
+    if type(collate_fn) in (TextPackingCollator, OmniCollator):
+        return True
+    is_sft_collator = isinstance(collate_fn, partial) and collate_fn.func is _collate_sft_samples
+    if collate_fn is not default_collate and not is_sft_collator:
+        return False
+    # Ordinary collation preserves its provider's fields; its identity alone proves nothing.
+    source = data_config.get("low_level_dataset")
+    if isinstance(source, Mapping):
+        source = source.get("_target_")
+    providers = (GPTDataset, GPTFromMRDataset, MockGPTDataset, SFTFromMRDataset)
+    provider_targets = tuple(f"{provider.__module__}.{provider.__name__}" for provider in providers)
+    return source in providers or source in provider_targets
+
+
 def _trainer_model_batch_spec(target: Any, collate_fn: Any, data_config: Mapping[str, Any]) -> Any:
     """Resolve declared model fields without reading samples on model peers."""
     configured = getattr(target, "model_batch_spec", None)
-
     if configured is not None:
-
-        return configured.build() if callable(getattr(configured, "build", None)) else configured
-
-    declared = getattr(collate_fn, "model_batch_spec", None)
-
-    if declared is not None:
-
-        return declared
+        configured = configured.build() if callable(getattr(configured, "build", None)) else configured
+    else:
+        configured = getattr(collate_fn, "model_batch_spec", None)
+    has_validity = _builtin_token_validity(collate_fn, data_config)
+    if configured is not None:
+        if has_validity and isinstance(configured, Mapping) and "token_valid_mask" not in configured:
+            tokens = configured.get("input_ids")
+            if isinstance(tokens, TensorFieldSpec):
+                configured = dict(configured)
+                configured["token_valid_mask"] = TensorFieldSpec(tokens.shape, torch.bool, tokens.device)
+        return configured
 
     if isinstance(collate_fn, TextPackingCollator):
 
         return {
             "input_ids": TensorFieldSpec((1, None), torch.int64),
             "labels": TensorFieldSpec((1, None), torch.int64),
+            "token_valid_mask": TensorFieldSpec((1, None), torch.bool),
             "cu_seq_lens": TensorFieldSpec((None,), torch.int32),
         }
 
@@ -229,6 +250,8 @@ def _trainer_model_batch_spec(target: Any, collate_fn: Any, data_config: Mapping
 
     if collate_fn is default_collate and not data_config.get("is_instruction_dataset", False):
         spec = {name: TensorFieldSpec((None, None), torch.int64) for name in ("input_ids", "labels")}
+        if has_validity:
+            spec["token_valid_mask"] = TensorFieldSpec((None, None), torch.bool)
 
         if data_config.get("inter_document_masking", False):
             spec["cu_seq_lens"] = TensorFieldSpec((None, None), torch.int32)

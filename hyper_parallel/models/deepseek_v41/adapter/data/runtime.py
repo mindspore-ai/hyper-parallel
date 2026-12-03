@@ -103,7 +103,7 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
 
     def runtime_input_fields(self) -> tuple[str, ...]:
         """Declare the stable set of model inputs produced by this instance."""
-        fields = ["packed_seq_params"]
+        fields = ["packed_seq_params", "indexer_valid_query_mask", "router_token_mask"]
         if self.include_position_ids:
             fields.append("position_ids")
         if self.include_image_sequence_start:
@@ -137,6 +137,13 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
                 global_sequence_length=cp_size * local_sequence_length,
             )
         }
+        valid_query_mask = batch.get("token_valid_mask")
+        if valid_query_mask is not None:
+            if (not isinstance(valid_query_mask, torch.Tensor) or valid_query_mask.dtype != torch.bool
+                    or tuple(valid_query_mask.shape) != tuple(local_input_shape)):
+                raise ValueError("token_valid_mask must be boolean and match the CP-local input_ids")
+            runtime_inputs["indexer_valid_query_mask"] = valid_query_mask
+            runtime_inputs["router_token_mask"] = valid_query_mask
         cp_start = runtime_inputs["packed_seq_params"].local_query_start
         if self.include_position_ids:
             input_ids = batch["input_ids"]
