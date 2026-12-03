@@ -29,7 +29,6 @@ import torch.distributed as dist
 
 from hyper_parallel.core.optimizer.muon import (
     Muon,
-    _BroadcastShardBatch,
     _ShardBatch,
     _ShardPipelineBuffers,
 )
@@ -901,7 +900,7 @@ class _MuonCrossPartitionPipeline:
         self._active_key = None
         self._active_batch = None
         self._active_inputs = None
-        self._active_coords = None
+        self._active_stages = None
         self._pending = None
         self._buffers = None
         self._devices = set()
@@ -984,7 +983,7 @@ class _MuonCrossPartitionPipeline:
         self._active_key = key
         self._buffers = _ShardPipelineBuffers()
         self._active_batch = batch
-        self._active_inputs, self._active_coords = self.optimizer._prepare_shard_batch(
+        self._active_inputs, self._active_stages = self.optimizer._prepare_shard_batch(
             batch,
             self._buffers,
             lambda: None,
@@ -995,14 +994,14 @@ class _MuonCrossPartitionPipeline:
 
     def _advance_pipeline(self, owner: int, batch: _ShardBatch) -> None:
         """Gather the following shard while computing and broadcasting the active one."""
-        inputs, coords = self.optimizer._prepare_shard_batch(
+        inputs, stages = self.optimizer._prepare_shard_batch(
             batch,
             self._buffers,
             self._compute_active,
         )
         self._active_batch = batch
         self._active_inputs = inputs
-        self._active_coords = coords
+        self._active_stages = stages
         self._complete_operation(owner)
 
     def _compute_active(self) -> None:
@@ -1019,17 +1018,7 @@ class _MuonCrossPartitionPipeline:
         if self._pending is not None:
             self.optimizer._apply_pipeline_batch(self._pending, self.broadcaster)
 
-        with torch.profiler.record_function("muon.pipeline.broadcast"):
-            packed = self.optimizer._pack_shard_updates(
-                batch.params,
-                updates,
-                self._active_coords,
-                (dist.get_rank(pg),),
-                device=self._active_key[0],
-                buffer_cache=self._buffers.broadcast,
-            )
-            works = self.optimizer._launch_shard_axis_broadcasts(packed, pg, 0, ())
-        self._pending = _BroadcastShardBatch(batch, packed, works)
+        self._pending = self.optimizer._scatter_pipeline_batch(batch, updates, self._active_stages, self._buffers)
 
     def _flush_segment(self) -> None:
         """Finish the current key, retaining Muon's serial single-batch behavior."""
@@ -1049,7 +1038,7 @@ class _MuonCrossPartitionPipeline:
         self._active_key = None
         self._active_batch = None
         self._active_inputs = None
-        self._active_coords = None
+        self._active_stages = None
         self._pending = None
         self._buffers = None
 
