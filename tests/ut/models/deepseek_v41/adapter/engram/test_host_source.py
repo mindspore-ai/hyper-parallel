@@ -15,6 +15,7 @@
 """Load unpadded HF Engram tables into padded EP owner shards on CPU."""
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -24,6 +25,7 @@ import torch
 from safetensors.torch import save_file
 
 from hyper_parallel.components.checkpoint.quantized_hf_storage import QuantizedHuggingFaceStorageReader
+from hyper_parallel.components.modules.engram import host_state
 from hyper_parallel.components.modules.engram.host_source import materialize_owner_rows
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
 from hyper_parallel.models.external_state import ExternalLoadContext
@@ -109,3 +111,49 @@ class TestHostSourcePadding(unittest.TestCase):
                     materialize_owner_rows(
                         model, {"embed": model.embed}, ExternalLoadContext(True, directory, None),
                     )
+
+
+class TestHostWeightWarning(unittest.TestCase):
+    """Check the advisory at the materialization entry without allocating large tables."""
+
+    def test_warning_allows_real_owner_rows_to_materialize(self) -> None:
+        """Exercise a warning followed by successful CPU allocation on a small table."""
+        model = torch.nn.Module()
+        model.embed = _owner_table(0)
+        state = host_state.HostEngramState(model, {"embed": model.embed}, mesh_context=None)
+        with (patch.dict(os.environ, {"LOCAL_WORLD_SIZE": "1", "LOCAL_RANK": "0"}),
+              patch.object(host_state, "_HOST_WEIGHT_WARNING_GIB", 0),
+              self.assertLogs(host_state.logger, level="WARNING") as logs):
+            state.materialize(ExternalLoadContext(False, None, None))
+        self.assertEqual(len(logs.records), 1)
+        self.assertEqual(model.embed.weight.device.type, "cpu")
+
+    def test_local_weights_warn_at_500_gib_only_on_local_rank_zero(self) -> None:
+        """Check the inclusive threshold across two tables and eight workers."""
+        local_workers = 8
+        threshold_gib = 500
+        element_bytes = torch.empty((), dtype=torch.float32).element_size()
+        boundary_rows = threshold_gib * 1024**3 // (local_workers * element_bytes)
+        for extra_rows, rank, expected_logs in ((-1, 0, 0), (0, 0, 1), (1, 0, 1), (0, 1, 0), (1, 1, 0)):
+            with self.subTest(extra_rows=extra_rows, rank=rank):
+                model = torch.nn.Module()
+                for name, rows in (("first", boundary_rows // 2), ("second", boundary_rows // 2 + extra_rows)):
+                    weight = torch.nn.Parameter(torch.empty((rows, 1), dtype=torch.float32, device="meta"))
+                    model.add_module(name, HostEngramTable(source_weight=weight, logical_rows=rows))
+                state = host_state.HostEngramState(model, dict(model.named_children()), mesh_context=None)
+                env = {"LOCAL_WORLD_SIZE": str(local_workers), "LOCAL_RANK": str(rank)}
+                # Stop at the allocator after observing the actual startup decision.
+                with (patch.dict(os.environ, env), patch.object(host_state.logger, "warning") as warning,
+                      patch.object(host_state, "materialize_owner_rows", side_effect=StopIteration) as allocate):
+                    with self.assertRaises(StopIteration):
+                        state.materialize(ExternalLoadContext(False, None, None))
+                allocate.assert_called_once()
+                self.assertEqual(warning.call_count, expected_logs)
+                if expected_logs:
+                    template, *args = warning.call_args.args
+                    message = template % tuple(args)
+                    expected_bytes = (boundary_rows + extra_rows) * local_workers * element_bytes
+                    self.assertIn(f"{expected_bytes} bytes across {local_workers} local workers", message)
+                    self.assertIn(f"{threshold_gib} GiB", message)
+                    self.assertIn("host OOM", message)
+                    self.assertIn("crash", message)
