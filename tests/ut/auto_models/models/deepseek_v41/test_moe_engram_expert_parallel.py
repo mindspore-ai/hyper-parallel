@@ -37,6 +37,7 @@ from hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_pa
     _deepseek_v41_grouped_expert_forward,
     deepseek_v41_ep_compute_fn,
 )
+from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import _ClippedSwiGLU
 from hyper_parallel.trainer.config.parallelism import PlanOverride, entries_to_plan_overrides
 from hyper_parallel.trainer.config.resolver import resolve_component
 
@@ -84,6 +85,29 @@ class TestV41ClampedGroupedGemm(unittest.TestCase):
             outputs.append(inputs[group_start:group_end] @ weight[expert_id])
             group_start = group_end
         return torch.cat(outputs, dim=0)
+
+    def test_clipped_swiglu_arch22_order_keeps_clamp_boundary_gradients(self) -> None:
+        """Check the multiply order at BF16 rounding and clamp boundaries."""
+        gate = torch.tensor([1.5, 1.75, -0.5, 0.5, 1.2734375, 0.78515625],
+                            dtype=torch.bfloat16, requires_grad=True)
+        up = torch.tensor([-1.5, 1.5, -1.75, 1.75, 0.07568359375, 1.078125],
+                          dtype=torch.bfloat16, requires_grad=True)
+        dy = torch.tensor([1.0, 1.0, 1.0, 1.0, 1.7890625, 3.484375])
+        activation = _ClippedSwiGLU.apply(gate, up, 1.5)
+        d_gate, d_up = torch.autograd.grad(activation, (gate, up), dy)
+
+        clipped_gate = gate.detach().float().clamp(max=1.5)
+        clipped_up = up.detach().float().clamp(-1.5, 1.5)
+        divisor = torch.exp(-clipped_gate) + 1.0
+        sigmoid = torch.ones_like(clipped_gate) / divisor
+        derivative = ((sigmoid.neg().add(1.0) * clipped_gate) + 1.0) * sigmoid
+        expected_d_gate = ((derivative * clipped_up) * dy).bfloat16()
+        expected_d_up = ((clipped_gate * sigmoid) * dy).bfloat16()
+        expected_d_gate[1] = 0.0
+        expected_d_up[2:4] = 0.0
+        torch.testing.assert_close(activation, functional.silu(clipped_gate) * clipped_up, rtol=0, atol=0)
+        torch.testing.assert_close(d_gate, expected_d_gate, rtol=0, atol=0)
+        torch.testing.assert_close(d_up, expected_d_up, rtol=0, atol=0)
 
     def test_hf_grouped_forward_and_backward_preserve_clamp(self) -> None:
         """
