@@ -32,11 +32,11 @@ from hyper_parallel.components.modules.attention.deepseek_sparse_attention.cp_de
 )
 
 
-def _config(layer_idx=4):
+def _config(layer_idx=4, index_topk=2):
     return SimpleNamespace(
         hidden_size=8, num_attention_heads=2, q_lora_rank=4, kv_lora_rank=4,
         qk_rope_head_dim=2, qk_nope_head_dim=2, v_head_dim=4,
-        index_n_heads=2, index_head_dim=4, index_topk=2, num_hidden_layers=4,
+        index_n_heads=2, index_head_dim=4, index_topk=index_topk, num_hidden_layers=4,
         layer_idx=layer_idx, model_type="deepseek_v32", dsa_loss_coeff=0.0,
         index_share_for_mtp_iteration=True, rotary_interleaved=False,
     )
@@ -59,13 +59,15 @@ def _rotate(query, key, positions, *, interleaved):
 
 
 class _DSADecoder(nn.Module):
-    def __init__(self, *, cp_rank=None, overlap=False, hp_checkpoint_attention=False):
+    def __init__(self, *, cp_rank=None, overlap=False, hp_checkpoint_attention=False, index_topk=2):
         super().__init__()
         self.hp_checkpoint_attention = hp_checkpoint_attention
         if cp_rank is None:
-            self.attn = DeepseekSparseAttention(config=_config())
+            self.attn = DeepseekSparseAttention(config=_config(index_topk=index_topk))
         else:
-            self.attn = CPDeepseekSparseAttentionModule(config=_config(), kv_cp_size=2, cp_comm_overlap=overlap)
+            self.attn = CPDeepseekSparseAttentionModule(
+                config=_config(index_topk=index_topk), kv_cp_size=2, cp_comm_overlap=overlap,
+            )
             context = Mock(size=2, rank=cp_rank)
             context.gather_sequence.side_effect = lambda value, dim: (torch.cat((value, value), dim), None)
             context.launch_gather_sequence.side_effect = lambda value, dim: SimpleNamespace(
@@ -365,6 +367,15 @@ class TestMTPIndexShare(unittest.TestCase):
         model = build_mtp(3, layer_factory=factory, index_share_for_mtp_iteration=True)
         self.assertEqual([call.args[0] for call in factory.call_args_list], [0, 1, 2])
         self.assertTrue(all(layer is not model.layers[0] for layer in model.layers[1:]))
+
+    def test_mtp_rejects_index_topk_mismatch_during_construction(self):
+        """MTP shared-selection dimensions are checked once before any forward."""
+        layers = [
+            MTPLayer(8, _DSADecoder(index_topk=topk))
+            for topk in (2, 3)
+        ]
+        with self.assertRaisesRegex(ValueError, "same DSA index_topk"):
+            MultiTokenPrediction(layers, index_share_for_mtp_iteration=True)
 
 
 if __name__ == "__main__":

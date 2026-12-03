@@ -1058,7 +1058,7 @@ class DeepseekSparseAttentionModule(nn.Module):
                 mtp_index_share_context.publish(
                     self.mtp_index_share_key,
                     _MTPIndexShareState(
-                        topk.detach(), query_ends, key_ends, positions, self.index_topk,
+                        topk.detach(), query_ends, key_ends, positions,
                         kv_bank=(attention_states[1], attention_states[3]),
                         kv_prefix_length=attention_states[1].shape[1],
                     ),
@@ -1142,7 +1142,7 @@ class DeepseekSparseAttentionModule(nn.Module):
                 mtp_view = mtp_state.view_for_query(
                     metadata.query_ends, metadata.key_ends, query_positions=position_ids,
                     query_batch_size=hidden_states.shape[0], query_seq_length=hidden_states.shape[1],
-                    index_topk=self.index_topk, iteration=mtp_iteration,
+                    iteration=mtp_iteration,
                 )
         inputs = self.prepare_attention_inputs(
             hidden_states, self.prepare_positions(hidden_states, position_embeddings), metadata, use_dense=use_dense,

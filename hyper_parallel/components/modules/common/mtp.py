@@ -58,6 +58,10 @@ def _mtp_index_share_paths(layers: Sequence[nn.Module]) -> tuple[str, ...]:
     for modules in per_layer:
         for path, module in modules.items():
             module.mtp_index_share_key = path
+    for path in paths:
+        topk_values = {modules[path].index_topk for modules in per_layer}
+        if len(topk_values) != 1:
+            raise ValueError("MTP IndexShare requires the same DSA index_topk at every iteration")
     return paths
 
 
@@ -105,7 +109,6 @@ class _MTPIndexShareState:
     query_ends: torch.Tensor
     key_ends: torch.Tensor
     query_positions: tuple[int, ...] | None
-    index_topk: int
     kv_bank: tuple[torch.Tensor, torch.Tensor]
     kv_prefix_length: int
 
@@ -117,12 +120,9 @@ class _MTPIndexShareState:
         query_positions: torch.Tensor | None,
         query_batch_size: int,
         query_seq_length: int,
-        index_topk: int,
         iteration: int,
     ) -> _MTPIndexShareView:
         """Select producer Top-K rows aligned to this step's query positions."""
-        if self.index_topk != index_topk:
-            raise ValueError("MTP steps must use the same DSA index_topk")
         source_ends = _as_ints(self.query_ends)
         target_ends = _as_ints(query_ends)
         if len(source_ends) != len(target_ends):
