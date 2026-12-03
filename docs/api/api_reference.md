@@ -527,43 +527,6 @@ class HookRole(enum.Enum):
 
 ---
 
-## CP Context Parallelism
-
-### `ContextParallel`
-
-Basic context parallelism.
-
-```python
-class ContextParallel(ParallelStyle)
-```
-
----
-
-### `AsyncContextParallel`
-
-Asynchronous context parallelism.
-
-```python
-class AsyncContextParallel(ParallelStyle)
-```
-
----
-
-### DSA Variants
-
-| Class | Description |
-|----|------|
-| `DSAIndexerContextParallel` | DSA indexer CP |
-| `AsyncDSAIndexerContextParallel` | Asynchronous DSA indexer CP |
-| `DSAIndexerLossContextParallel` | DSA indexer + loss CP |
-| `AsyncDSAIndexerLossContextParallel` | Asynchronous DSA indexer + loss CP |
-| `DSASparseAttentionContextParallel` | DSA Sparse Attention CP |
-| `AsyncDSASparseAttentionContextParallel` | Asynchronous DSA sparse attention CP |
-
-All DSA classes inherit `ParallelStyle` and support `apply(module, device_mesh)`.
-
----
-
 ## EP Expert Parallelism
 
 Select a routed-expert compute factory in the model recipe. Custom callers can import `EPContext` from `hyper_parallel.distributed.expert_parallel.ep_context` to dispatch already-selected slots on a one-dimensional expert mesh. Compute and weight the slots, then combine with the receipt from that dispatch. See the [EP guide](../guide/expert_parallel.md).
@@ -918,10 +881,6 @@ __all__ = ["DFunction", "fully_shard", "hsdp_sync_stream", "HSDPModule", "DTenso
            "ScheduleMPipeTranspose",
            "init_process_group", "destroy_process_group", "get_process_group_ranks", "get_backend", "split_group",
            "get_group_local_rank", "mark_created_groups",
-           "ContextParallel", "AsyncContextParallel",
-           "AsyncDSAIndexerContextParallel", "AsyncDSAIndexerLossContextParallel",
-           "AsyncDSASparseAttentionContextParallel",
-           "DSAIndexerContextParallel", "DSAIndexerLossContextParallel", "DSASparseAttentionContextParallel",
            "ColwiseParallel", "MC2ColwiseParallel", "MC2RowwiseParallel", "MC2Linear",
            "NoParallel", "RowwiseParallel", "SequenceParallel",
            "PrepareModuleInput", "PrepareModuleInputOutput", "PrepareModuleOutput",

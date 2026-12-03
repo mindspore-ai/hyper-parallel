@@ -48,7 +48,6 @@ import torch.distributed as dist
 from torch import nn
 
 from hyper_parallel import PipelineStage, init_device_mesh
-from hyper_parallel.core.context_parallel.utils import all_to_all_single
 from hyper_parallel.core.pipeline_parallel import (
     CommComputeOverlap,
     MetaStepType,
@@ -134,9 +133,10 @@ class OverlapExpertParallel(ExpertParallel):
         # ``num_tokens_per_expert`` would make backward replay a phantom
         # counts collective and inflate the per-OVERLAP_B_F a2a count.
         with torch.no_grad():
-            counts_out, handle = all_to_all_single(
+            counts_out = torch.empty_like(num_tokens_per_expert)
+            handle = dist.all_to_all_single(
+                counts_out,
                 num_tokens_per_expert,
-                output_shape=[num_tokens_per_expert.shape[0]],
                 group=ep_group,
                 async_op=True,
             )

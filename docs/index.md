@@ -17,7 +17,7 @@ Documentation for the distributed parallel acceleration library optimized for As
 | [HSDP / FSDP Data Parallelism](./guide/fsdp.md) | fully_shard, HSDPModule, overlap, and gradient scaling |
 | [TP Tensor Parallelism](./guide/tensor_parallel.md) | ColwiseParallel, RowwiseParallel, parallelize_module, and Loss Parallel |
 | [PP Pipeline Parallelism](./guide/pipeline_parallel.md) | PipelineStage, schedules, overlap_b_f, PP+FSDP, P2P prefetch, and Mpipe |
-| [CP Context Parallelism](./guide/context_parallel.md) | ContextParallel, AsyncContextParallel, and DSA variants |
+| [DeepSeek V4.1 Indexer Load Balancing and CP Communication (Chinese)](./guide/deepseek_v41_indexer_cp.md) | Model-specific Indexer load balancing and context-parallel communication |
 | [KDA Context Parallelism](./guide/kda_context_parallel.md) | Configuration and memory usage for KDA P2P, AllGather, Ulysses, and hybrid strategies |
 | [KDA Recursive Doubling and Ulysses Hybrid CP](./guide/kda_recursive_doubling.md) | RD state scans, TND reset pruning, and transition caching |
 | [Linear Attention TND Context Parallelism](./guide/linear_attention_tnd_cp.md) | KDA / GDN document boundaries, configuration, state exchange, and numerical semantics |

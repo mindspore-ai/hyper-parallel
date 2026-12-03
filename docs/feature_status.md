@@ -54,12 +54,8 @@ This document records HyperParallel's supported and planned model and system cap
 
 #### CP
 
-- [x] ContextParallel basic context parallelism
-- [x] AsyncContextParallel asynchronous context parallelism
-- [x] DSA variants (Indexer / Loss / SparseAttention)
-- [x] TP DTensor local rewrap
+- [x] Distributed context-parallel collectives and Ring Attention
 - [ ] DeepSpeed Ulysses
-- [ ] Ring Attention
 - [ ] 3D sequence parallelism
 
 - [ ] Overlap

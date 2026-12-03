@@ -141,7 +141,7 @@ Check the HCCL configuration:
 | Cause | Solution |
 |------|------|
 | Model is too large | Shard parameters and optimizer states with FSDP (fully_shard) |
-| Sequence is too long | Partition the sequence dimension with CP (ContextParallel) |
+| Sequence is too long | Use a context-parallel implementation supported by the selected model |
 | Too many micro-batches | Reduce micro_batch_num or use Activation Swap |
 | Unbalanced PP stages | Use SAPP-PPB for automatic balancing |
 

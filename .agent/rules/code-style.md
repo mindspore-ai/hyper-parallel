@@ -141,7 +141,7 @@ subprocess.run("git status", shell=True, check=True)
 ## Collective Reference Convention
 
 - Import `torch.distributed` once at module scope and call `dist.*` directly, or use the shared
-  helpers in `hyper_parallel/core/context_parallel/utils.py` and
+  helpers in `hyper_parallel/core/utils/communication.py` and
   `hyper_parallel/core/dtensor/_utils.py` when the shape is fixed.
 - When copying code between methods, check which collective variant the context needs —
   `differentiable_*` in forward/backward paths, the eager ones elsewhere.
