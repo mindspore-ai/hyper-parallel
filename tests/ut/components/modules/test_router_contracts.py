@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import replace
+from itertools import product
 from types import SimpleNamespace
 import unittest
 
@@ -133,14 +134,14 @@ class TestRouterContracts(unittest.TestCase):
         self.assertEqual(tuple(empty[1].shape), (0, 2))
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
-    def test_model_router_reuses_math_without_owning_model_state(self):
+    def test_model_router_replacement_preserves_routing_math(self):
         """Feature: Router contracts.
-        Description: Model correction bias/state stays outside the public math boundary.
-        Expectation: Model router reuses math without owning model state.
+        Description: The local replacement preserves model correction biases and routing outputs.
+        Expectation: Model and public local routers select the same experts and weights.
         """
         config = SimpleNamespace(hidden_size=4, num_local_experts=6, num_experts_per_tok=2,
                                  scoring_func="sigmoid", routed_scaling_factor=1.5,
-                                 v41_vision_enabled=True, router_aux_loss_coef=0.0)
+                                 v41_vision_enabled=True, router_aux_loss_coef=0.0, router_bias_update_rate=0.0)
         model = DeepseekV41TopKRouter(config).eval()
         nn.init.normal_(model.weight, std=0.2)
         model.bias.data.copy_(torch.arange(6).float() * 0.1)
@@ -156,19 +157,25 @@ class TestRouterContracts(unittest.TestCase):
         torch.testing.assert_close(actual[1].gather(1, actual_order), expected[1].gather(1, target_order))
         self.assertIn("bias_vl", model.state_dict())
         self.assertNotIn("tokens_per_expert", model.state_dict())
-        with self.assertRaises(TypeError):
-            Gate(module=model)
-        copied = deepcopy(model)
-        self.assertIsNot(copied.weight, model.weight)
+        member = Gate(module=model)
+        self.assertIs(member.bias, model.bias)
+        self.assertIs(member.bias_vl, model.bias_vl)
+        for output, target in zip(member(hidden, image_mask=mask), actual):
+            torch.testing.assert_close(output, target)
+        model.register_buffer("extra_state", torch.ones(1))
+        for megakernel in (False, True):
+            with self.subTest(megakernel=megakernel), self.assertRaises(TypeError):
+                Gate(module=model, megakernel=megakernel)
 
-    def test_v41_public_mega_gate_preserves_training_and_recomputation(self) -> None:
-        """Feature: Public MegaGate source adoption.
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_v41_public_gate_preserves_training_and_recomputation(self) -> None:
+        """Feature: Public Gate source adoption.
         Description: Compare text and visual routing with checkpoint replay against the source router.
         Expectation: Parameters, auxiliary gradients, modality counts and bias updates are preserved.
         """
-        for vision in (False, True):
+        for vision, megakernel in product((False, True), repeat=2):
             for recompute in (False, True):
-                with self.subTest(vision=vision, recompute=recompute):
+                with self.subTest(vision=vision, recompute=recompute, megakernel=megakernel):
                     torch.manual_seed(142)
                     config = SimpleNamespace(
                         hidden_size=4, num_local_experts=6, num_experts_per_tok=2,
@@ -185,7 +192,7 @@ class TestRouterContracts(unittest.TestCase):
                     model, _ = prepare_model_components(nn.Sequential(source), {
                         "module_replacement_requests": (
                             ModuleReplacementRequest(("0",), Gate, kwargs={
-                                "megakernel": True,
+                                "megakernel": megakernel,
                             }),
                         ),
                     })
@@ -272,6 +279,45 @@ class TestRouterContracts(unittest.TestCase):
         for bias in (torch.ones(3), torch.ones(2, 6), torch.ones(6, dtype=torch.long)):
             with self.subTest(shape=bias.shape), self.assertRaises(ValueError):
                 select_topk_scores(torch.rand(3, 6), top_k=2, correction_bias=bias)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_source_rejects_invalid_vision_correction_bias(self) -> None:
+        """Feature: Router correction-state adoption.
+        Description: Replace a source with non-Parameter, wrong-shape, FP16 or meta vision bias.
+        Expectation: Both Gate variants reject incompatible state with a descriptive ValueError.
+        """
+        invalid_biases = (torch.zeros(6), nn.Parameter(torch.zeros(5)),
+                          nn.Parameter(torch.zeros(6, dtype=torch.float16)),
+                          nn.Parameter(torch.empty(6, device="meta")))
+        for megakernel, bias in product((False, True), invalid_biases):
+            with self.subTest(megakernel=megakernel, shape=bias.shape, dtype=bias.dtype, device=bias.device):
+                source = CoreMegaGate(hidden_size=4, num_experts=6, top_k=2, vision_enabled=True,
+                                      scoring_func="sigmoid", routed_scaling_factor=1.0)
+                del source.bias_vl
+                source.bias_vl = bias
+                with self.assertRaisesRegex(ValueError, "source bias_vl must be an FP32 Parameter"):
+                    Gate(module=source, megakernel=megakernel)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_local_gate_rejects_invalid_image_masks(self) -> None:
+        """Feature: Local Gate image metadata validation.
+        Description: Pass a mask without vision bias, or masks with incompatible shape, dtype or device.
+        Expectation: Invalid masks raise the corresponding ValueError before routing.
+        """
+        hidden = torch.randn(2, 3, 4)
+        text = Gate(config=GateConfig(4, 6, 2))
+        with self.assertRaisesRegex(ValueError, "image_mask requires a vision correction bias"):
+            text(hidden, image_mask=torch.zeros(2, 3, dtype=torch.bool))
+        source = CoreMegaGate(hidden_size=4, num_experts=6, top_k=2, vision_enabled=True,
+                              scoring_func="sigmoid", routed_scaling_factor=1.0)
+        visual = Gate(module=source)
+        for mask, message in (
+                (torch.zeros(2, 2, dtype=torch.bool), "router metadata must match"),
+                (torch.zeros(2, 3), "image_mask must be BOOL"),
+                (torch.empty(2, 3, dtype=torch.bool, device="meta"), "image_mask must be BOOL")):
+            with self.subTest(shape=mask.shape, dtype=mask.dtype, device=mask.device):
+                with self.assertRaisesRegex(ValueError, message):
+                    visual(hidden, image_mask=mask)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_projection_preserves_enclosing_autocast_policy(self):
