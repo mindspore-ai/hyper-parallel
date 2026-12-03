@@ -37,6 +37,7 @@ lookup.
 
 import importlib
 import logging
+import re
 from collections import OrderedDict
 from functools import lru_cache
 from pathlib import Path
@@ -140,6 +141,33 @@ _ARTIFACT_MODEL_TYPE_ALIASES = {
 }
 
 
+def validate_model_type(model_type: str) -> str:
+    """Validate a model identity before using it as a directory component.
+
+    Args:
+        model_type: Untrusted model identity, without any implicit string conversion.
+
+    Returns:
+        The unchanged ASCII model identity.
+
+    Raises:
+        ValueError: If the identity is empty, not a string, or contains path syntax.
+    """
+    if (
+        not isinstance(model_type, str)
+        or re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", model_type) is None
+        or ".." in model_type
+        or model_type.endswith(".")
+    ):
+        raise ValueError(
+            "model_type must be a single directory name containing only ASCII "
+            "letters, digits, underscores, hyphens or isolated dots, starting with "
+            "a letter, digit or underscore, without '..' or a trailing dot; "
+            f"got {model_type!r}"
+        )
+    return model_type
+
+
 def family_dir_for_model_type(model_type: str) -> str:
     """Map an HF ``model_type`` onto the library family directory name.
 
@@ -149,15 +177,36 @@ def family_dir_for_model_type(model_type: str) -> str:
     assets to the family directory — the codegen bundle layout in
     particular — must normalize through this mapping so the CLI and the
     trainer agree on one location.
+
+    Args:
+        model_type: Model identity or a supported family alias.
+
+    Returns:
+        A validated family directory name, preserving safe unknown identities.
+
+    Raises:
+        ValueError: If the identity or its mapped directory is not a safe model type.
     """
-    key = str(model_type).replace("_", "").replace("-", "").lower()
-    return _FAMILY_DIR_ALIASES.get(key, model_type)
+    model_type = validate_model_type(model_type)
+    key = model_type.replace("_", "").replace("-", "").lower()
+    return validate_model_type(_FAMILY_DIR_ALIASES.get(key, model_type))
 
 
 def artifact_model_type(model_type: str) -> str:
-    """Return the public model identity used in generated artifact filenames."""
-    key = str(model_type).replace("_", "").replace("-", "").lower()
-    return _ARTIFACT_MODEL_TYPE_ALIASES.get(key, model_type)
+    """Return the public model identity used in generated artifact filenames.
+
+    Args:
+        model_type: Model identity or a supported artifact alias.
+
+    Returns:
+        A validated public model identity.
+
+    Raises:
+        ValueError: If the identity or its mapped value is not a safe model type.
+    """
+    model_type = validate_model_type(model_type)
+    key = model_type.replace("_", "").replace("-", "").lower()
+    return validate_model_type(_ARTIFACT_MODEL_TYPE_ALIASES.get(key, model_type))
 
 # normalized family directory name → registration module path; built lazily.
 _DISCOVERED_PROVIDERS: Optional[Dict[str, str]] = None
