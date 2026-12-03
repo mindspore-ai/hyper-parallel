@@ -43,7 +43,16 @@ def prepare_module_runtimes(model: nn.Module) -> None:
     Args:
         model: Final module tree. Ordinary modules declare no runtime group.
     """
-    for modules in _runtime_groups(model):
+    groups = list(_runtime_groups(model))
+    domains = set()
+    for modules in groups:
+        resource_domain = getattr(modules[0], "runtime_resource_domain", None)
+        domain = resource_domain() if resource_domain is not None else None
+        if domain is not None:
+            if domain in domains:
+                raise ValueError(f"Multiple incompatible runtime groups claim resource domain {domain}")
+            domains.add(domain)
+    for modules in groups:
         modules[0].prepare_runtime_group(modules)
 
 

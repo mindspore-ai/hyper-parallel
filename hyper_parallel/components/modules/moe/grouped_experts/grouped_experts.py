@@ -25,7 +25,7 @@ from typing import Any, Literal
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
-from transformers.activations import SiLUActivation
+from transformers.activations import ACT2FN
 
 from hyper_parallel.components.checkpoint.weight_conversion import Transpose, WeightConverter
 from hyper_parallel.components.functional import grouped_matmul
@@ -170,7 +170,7 @@ def _packed_parameters(module, module_fqn, configs, activation):
     act_fn = getattr(module, "act_fn", None)
     hidden_act = _match_expert_config_value(configs, "hidden_act", "silu")
     if activation is None and (hidden_act != "silu" or (
-            act_fn is not None and type(act_fn) not in (nn.SiLU, SiLUActivation) and act_fn is not F.silu)):
+            act_fn is not None and type(act_fn) not in (nn.SiLU, type(ACT2FN["silu"])) and act_fn is not F.silu)):
         raise ValueError(f"{module_fqn}: supply the activation for packed experts with non-SwiGLU math")
     return parameters
 
