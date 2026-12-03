@@ -1,0 +1,246 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""Tensor-only small-table planning; token rows never pass through the host."""
+
+from __future__ import annotations
+
+from typing import Callable
+
+import torch
+import torch.distributed as dist
+from torch.fx.experimental.proxy_tensor import make_fx
+
+
+def route_histogram(ids: torch.Tensor, experts: int) -> torch.Tensor:
+    """Count admitted choices without downloading their maximum or dynamic shape."""
+    return torch.histc(ids.float(), bins=experts, min=-0.5, max=experts - 0.5).long()
+
+
+def gather_route_counts(
+    payload: torch.Tensor,
+    ranks: int,
+    group: dist.ProcessGroup,
+    *,
+    async_op: bool,
+) -> tuple[torch.Tensor, dist.Work | None]:
+    """Gather one count payload and leave any local sort overlap to the caller."""
+    if ranks == 1:
+        return payload.unsqueeze(0), None
+    gathered = payload.new_empty(ranks * payload.numel())
+    work = dist.all_gather_into_tensor(gathered, payload, group=group, async_op=async_op)
+    return gathered.view(ranks, payload.numel()), work
+
+
+def _descending_positions(values: torch.Tensor) -> torch.Tensor:
+    """Return each small-axis element's exact stable rank."""
+    width = values.shape[-1]
+    flat = values.reshape(-1, width)
+    indices = torch.arange(width, device=values.device)
+    higher = (flat[:, None, :] > flat[:, :, None]).int()
+    tied = (flat[:, None, :] == flat[:, :, None]).int()
+    before = higher + tied * (indices[None] < indices[:, None]).int()
+    return before.sum(2, dtype=torch.int32).reshape_as(values)
+
+
+def _invert_small_axis_permutation(order: torch.Tensor) -> torch.Tensor:
+    """Invert small permutations with a reduction instead of INT64 ScatterElements."""
+    width = order.shape[-1]
+    flat = order.reshape(-1, width)
+    indices = torch.arange(width, device=order.device, dtype=order.dtype)
+    result = ((flat[:, :, None] == indices) * indices.int()[:, None]).sum(1, dtype=torch.int32)
+    return result.reshape_as(order).long()
+
+
+def stable_descending(values: torch.Tensor) -> torch.Tensor:
+    """Sort a small axis with deterministic vector comparisons and no AiCPU scatter."""
+    return _invert_small_axis_permutation(_descending_positions(values))
+
+
+def candidate_metrics(allocation: torch.Tensor, totals: torch.Tensor, capacity: int) -> torch.Tensor:
+    """Return [valid, moved, peak, copies, lower_bound, certificate] for each candidate."""
+    batches, experts, ranks = allocation.shape
+    homes = torch.arange(experts, device=allocation.device) // (experts // ranks)
+    rank_ids = torch.arange(ranks, device=allocation.device)
+    remote = (homes[:, None] != rank_ids[None]).to(allocation.dtype)
+    enabled = (allocation > 0).to(allocation.dtype) * remote
+    incoming = enabled.sum(1, dtype=allocation.dtype)
+    outgoing = enabled.reshape(batches, ranks, experts // ranks, ranks).sum((2, 3), dtype=allocation.dtype)
+    total = totals.sum(dtype=totals.dtype)
+    targets = total // ranks + (rank_ids.to(totals.dtype) < total % ranks)
+    valid = ((allocation >= 0).int().reshape(batches, -1).sum(1, dtype=torch.int32) == experts * ranks).int()
+    valid = valid * ((totals >= 0).int().sum(dtype=torch.int32) == experts).int()
+    conserved = (allocation.sum(2, dtype=allocation.dtype) == totals).int()
+    balanced = (allocation.sum(1, dtype=allocation.dtype) == targets).int()
+    bounded = (incoming <= capacity).int()
+    valid = valid * (conserved.sum(1, dtype=torch.int32) == experts).int()
+    valid = valid * (balanced.sum(1, dtype=torch.int32) == ranks).int()
+    valid = valid * (bounded.sum(1, dtype=torch.int32) == ranks).int()
+    moved = (allocation * remote).sum((1, 2), dtype=allocation.dtype)
+    peak_dtype = torch.float32 if experts * ranks < 2**24 else torch.int64
+    peak = torch.maximum(incoming.to(peak_dtype).max(1).values, outgoing.to(peak_dtype).max(1).values).to(totals.dtype)
+    lower = (totals.reshape(ranks, -1).sum(1, dtype=totals.dtype) - targets).clamp_min(0)
+    lower = lower.sum(dtype=totals.dtype).expand(batches)
+    return torch.stack(
+        (
+            valid.long(),
+            moved,
+            peak,
+            enabled.sum((1, 2), dtype=allocation.dtype),
+            lower,
+            (valid * (moved == lower).int()).long(),
+        ),
+        1,
+    )
+
+
+def allocation_candidates(totals: torch.Tensor, ranks: int) -> torch.Tensor:
+    """Batch both bounded policies, preserving first-rank and stable-sort ties.
+
+    Only the R-1 load updates are sequential. Expert/target interval intersections
+    and both policies share tensor operations rather than per-expert launches.
+    """
+    experts = totals.numel()
+    home_count = experts // ranks
+    rank_ids = torch.arange(ranks, device=totals.device, dtype=totals.dtype)
+    total = totals.sum(dtype=totals.dtype)
+    targets = total // ranks + (rank_ids < total % ranks)
+    home = totals.reshape(ranks, home_count)
+    balance = (home.sum(1, dtype=totals.dtype) - targets).expand(2, ranks).clone()
+    quotas = totals.new_zeros((2, ranks, ranks))
+    fill = torch.arange(2, device=totals.device, dtype=totals.dtype)
+    for _ in range(ranks - 1):
+        source_index = balance.argmax(1)[:, None]
+        target_index = balance.argmin(1)[:, None]
+        surplus = balance.gather(1, source_index).squeeze(1)
+        deficit = -balance.gather(1, target_index).squeeze(1)
+        source = (rank_ids[None] == source_index.to(rank_ids.dtype)).to(totals.dtype)
+        target = (rank_ids[None] == target_index.to(rank_ids.dtype)).to(totals.dtype)
+        amount = fill * deficit + (1 - fill) * torch.minimum(surplus, deficit)
+        quotas = quotas + source[:, :, None] * target[:, None] * amount[:, None, None]
+        balance = balance + (target - source) * amount[:, None]
+    # Match the existing CPU candidate's FP32 stable ordering, including ties.
+    expert_order = stable_descending(home.float())
+    ordered_experts = home.gather(1, expert_order)
+    expert_ends = ordered_experts.cumsum(1, dtype=totals.dtype)[None, :, :, None]
+    target_order = stable_descending(quotas.float())
+    ordered_quotas = quotas.gather(2, target_order)
+    target_ends = ordered_quotas.cumsum(2, dtype=totals.dtype)[:, :, None, :]
+    moved = (
+        torch.minimum(expert_ends, target_ends)
+        - torch.maximum(expert_ends - ordered_experts[None, :, :, None], target_ends - ordered_quotas[:, :, None, :])
+    ).clamp_min(0)
+    by_expert = moved.gather(3, _invert_small_axis_permutation(target_order)[:, :, None].expand_as(moved))
+    result = by_expert.gather(2, _invert_small_axis_permutation(expert_order)[None, :, :, None].expand_as(by_expert))
+    remaining = home[None] - result.sum(3, dtype=totals.dtype)
+    diagonal = rank_ids[:, None] == rank_ids[None]
+    result = result + diagonal[None, :, None] * remaining[..., None]
+    return result.reshape(2, experts, ranks)
+
+
+def _select_tensor_allocation(counts: torch.Tensor, capacity: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select on device; defer validity/error handling to the final host control packet."""
+    ranks = counts.shape[0]
+    # Histogram admission bounds each source by 2**20. This is a numerical
+    # dtype choice, not an EP support limit; larger domains retain INT64.
+    counter_dtype = torch.int32 if counts.device.type != 'cpu' and ranks * 2**20 < 2**31 else torch.int64
+    totals = counts.sum(0, dtype=counter_dtype)
+    if ranks == 1:
+        allocation = totals[:, None]
+        return (
+            allocation.long(),
+            torch.cat((candidate_metrics(allocation[None], totals, capacity)[0], totals.new_zeros(1))).long(),
+        )
+    candidates = allocation_candidates(totals, ranks)
+    metrics = candidate_metrics(candidates, totals, capacity)
+    use_first = metrics[0, 5].bool()
+    selected = torch.where(use_first, candidates[0], candidates[0 if ranks == 2 else 1])
+    score = torch.where(use_first, metrics[0], metrics[0 if ranks == 2 else 1])
+    return selected.long(), torch.cat((score, (~use_first).long().reshape(1))).long()
+
+
+def expand_segments(starts: torch.Tensor, counts: torch.Tensor, total: int) -> torch.Tensor:
+    """Expand interval starts/counts to one 1-D row map without data-dependent shapes."""
+    counts = counts.reshape(-1)
+    offsets = starts.reshape(-1) - (counts.cumsum(0, dtype=counts.dtype) - counts)
+    return torch.repeat_interleave(offsets, counts, output_size=total) + torch.arange(total, device=counts.device)
+
+
+class HostControl:
+    """Start a small D2H before submitting work independent of its host values.
+
+    The copy and its completion event use the producer's current stream. Waiting
+    for that event does not wait for device maps submitted after the event.
+    """
+
+    def __init__(self, values: torch.Tensor) -> None:
+        """Enqueue a pinned copy while retaining both buffers until consumption."""
+        self.source = values
+        self.ready = None
+        self.host = values
+        if values.device.type != 'cpu':
+            self.host = torch.empty_like(values, device='cpu', pin_memory=True)
+            self.host.copy_(values, non_blocking=True)
+            module = torch.get_device_module(values.device)
+            # This fence gates a host read. Untimed NPU events have exposed
+            # unwritten control buffers under sustained asynchronous submission.
+            self.ready = module.Event(enable_timing=True)
+            self.ready.record(module.current_stream(values.device))
+
+    def wait(self) -> torch.Tensor:
+        """Return the host tensor after its copy, without waiting for later device work."""
+        if self.ready is not None:
+            self.ready.synchronize()
+            self.ready = None
+        return self.host
+
+    def tolist(self) -> list:
+        """Wait only for the control copy, then decode it for collective submission."""
+        return self.wait().tolist()
+
+
+class TableGraph:
+    """Compile small CANN tensor programs, retaining separately owned plan outputs."""
+
+    def __init__(self, function: Callable, example: torch.Tensor) -> None:
+        """Bind one topology program; CPU callers need neither NPU nor compiler imports."""
+        self.function = function
+        self.device = example.device
+        self.compiled = None
+
+    def __call__(self, value: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """Fuse vector expressions instead of merely replaying hundreds of eager tasks."""
+        if value.device != self.device:
+            raise ValueError('table compiler inputs must stay on its bound device')
+        if value.device.type != 'npu':
+            result = self.function(value)
+            return (result,) if isinstance(result, torch.Tensor) else result
+        if self.compiled is None:
+            # TorchAir is an optional Ascend dependency; CPU and CUDA imports
+            # must not initialize its NPU registrations or compiler runtime.
+            from torch_npu.dynamo import torchair  # pylint: disable=C0415
+
+            # Pure tensor programs need no Dynamo frame/guard cache. Trace a
+            # fixed-shape FX graph and keep routing counts as tensor inputs.
+            def tensor_outputs(counts: torch.Tensor) -> tuple[torch.Tensor, ...]:
+                """Normalize topology-program results to the tuple expected by the compiler."""
+                result = self.function(counts)
+                return (result,) if isinstance(result, torch.Tensor) else result
+
+            graph = make_fx(tensor_outputs, tracing_mode='fake')(value)
+            self.compiled = torchair.get_npu_backend()(graph, [value])
+        result = self.compiled(value)
+        outputs = (result,) if isinstance(result, torch.Tensor) else result
+        # Retained plans outlive subsequent invocations of the same compiler.
+        return tuple(output.clone() for output in outputs)
