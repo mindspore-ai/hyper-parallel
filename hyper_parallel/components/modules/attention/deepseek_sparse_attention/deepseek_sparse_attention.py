@@ -1034,7 +1034,6 @@ class DeepseekSparseAttentionModule(nn.Module):
                 index_states, topk = state.index_states, state.topk
         if mtp_topk_indices is not None:
             topk = mtp_topk_indices
-            aux_loss_coefficient = 0.0
         elif self.is_index_leader:
             if use_dense:
                 topk = None
