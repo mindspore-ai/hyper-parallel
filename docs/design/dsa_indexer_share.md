@@ -53,7 +53,7 @@ Context Parallel（CP）下，Local/CP DSA 模块需要收集 Key bank：
 2. `indexer_types`；
 3. `dsa_index_topk_freq` / `dsa_index_skip_topk_offset`；
 4. `index_topk_freq` / `index_skip_topk_offset`；
-5. 没有共享配置时，默认每层都是 Full。
+5. 没有共享配置时，默认按 GLM cadence 每 4 层一组：`[full, shared, shared, shared]`，末尾允许短组。
 
 显式角色列表的长度必须等于 `num_hidden_layers`，角色只能是 `full` 或 `shared`，并且第 0 层必须为 `full`。每个 `full` 角色开始一个新组，后续 `shared` 角色使用最近一个 Full 层作为 leader。例如：
 
@@ -219,9 +219,19 @@ DSA sharding 根据模块实际拥有的参数生成。主干 Shared 层没有 I
 
 带共享状态的训练路径使用非重入 checkpoint：
 
-- 主干 DSA 的 `IndexShareContext` 作为输入捕获到各层 checkpoint closure 中；
-- MTP 编排器在 replay 时保留 `_MTPIndexShareContext`，producer replay 只校验已有状态，不覆盖首遍发布的 KV 计算图；
-- 训练态在 `no_grad` 的重入式 checkpoint 中使用共享状态会直接报错，避免 producer/consumer 的可微状态被截断。
+- 主干 DSA 的 `IndexShareContext` 作为输入捕获到各层 checkpoint closure 中。每次完整模型 forward 都创建新 context，并将同一个 context 传给所有主干 DSA 层；
+- `MultiTokenPrediction(checkpoint_layers=True)` 使用 Hyper-Parallel activation-memory API 的非重入
+  checkpoint。单个 MTP layer 或 DSA attention 重算时沿用原 forward 的私有 context，step 0 producer
+  不覆盖已发布的 KV 图；
+- 若 checkpoint 包住整个 MTP forward，重算会重新进入 `MultiTokenPrediction.forward` 并创建新 context，
+  因此重算中的 producer 必须重新发布，之后的 consumer 使用本次重算生成的状态。稀疏和 dense warm-up
+  两条路径都遵循此规则；
+- 训练态的 MTP KVShare，或需要反传 Indexer KL 的主干 IndexShare，不能使用首遍 `no_grad` 的重入式
+  checkpoint；模块会检测并报错。使用 Hyper-Parallel `checkpoint` 时显式设 `use_reentrant=False`，
+  或启用 `checkpoint_layers=True`；
+- 重算不会消除所有共享状态占用：主干共享组需要保留 leader 的 Indexer 投影图以供多层 KL 使用，MTP
+  consumer 需要保留 step 0 的 KV bank 及其梯度边。checkpoint 能重算 layer 内其他激活，但这些跨层
+  共享的 live state 不能在 consumer 用完前释放。
 
 ## 6. 配置和接入契约
 

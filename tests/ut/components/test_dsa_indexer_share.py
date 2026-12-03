@@ -21,8 +21,9 @@ from unittest.mock import MagicMock, patch
 
 import torch
 from torch import nn
-from torch.utils.checkpoint import checkpoint, DefaultDeviceType
+from torch.utils.checkpoint import DefaultDeviceType
 
+from hyper_parallel.core.activation_memory.api import checkpoint
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention import (
     deepseek_sparse_attention as impl,
 )
@@ -141,6 +142,11 @@ class TestIndexerShare(unittest.TestCase):
         self.assertEqual(plan.leaders, (0, 0, 0, 3, 3, 3))
         self.assertEqual(_resolve_index_share_plan(config(dsa_index_topk_freq=99)).leaders, (0, 0, 0))
 
+    def test_default_layout_matches_glm(self) -> None:
+        """Unspecified IndexShare uses one Full layer followed by three Shared layers."""
+        plan = _resolve_index_share_plan(SimpleNamespace(num_hidden_layers=8))
+        self.assertEqual(plan.leaders, (0, 0, 0, 0, 4, 4, 4, 4))
+
     def test_glm_frequency_offset_and_explicit_layer_types(self) -> None:
         glm_config = SimpleNamespace(
             num_hidden_layers=10, index_topk_freq=4, index_skip_topk_offset=3,
@@ -152,7 +158,7 @@ class TestIndexerShare(unittest.TestCase):
                                     "full", "shared", "shared", "shared"]
         self.assertEqual(_resolve_index_share_plan(glm_config).leaders, (0, 1, 2, 2, 2, 2, 6, 6, 6, 6))
 
-        self.assertEqual(_resolve_index_share_plan(SimpleNamespace(num_hidden_layers=4)).leaders, (0, 1, 2, 3))
+        self.assertEqual(_resolve_index_share_plan(SimpleNamespace(num_hidden_layers=4)).leaders, (0, 0, 0, 0))
 
 
     def test_selection_is_computed_once_and_reused(self) -> None:

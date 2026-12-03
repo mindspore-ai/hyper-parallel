@@ -75,9 +75,9 @@ CP 按序列维切分输入和输出，不切分参数。例如 TP2 × CP2 时�
 
 V3.2 local/CP member 支持 `dsa_indexer_types`、`dsa_index_topk_freq`、
 `dsa_index_skip_topk_offset` 和 `dsa_index_share_loss`；未设置这些覆盖项时，会读取模型配置中的
-`indexer_types`、`index_topk_freq` 和 `index_skip_topk_offset`。GLM-5.3 配置为频率 4、offset 3，
-并提供显式层类型；通用配置的频率默认仍为 1（每层重新计算）。Shared 层复用前方 Full 层的选择，
-不含自身 Indexer 参数。MTP decoder 通过 `MultiTokenPrediction` 接入时，训练路径支持
+`indexer_types`、`index_topk_freq` 和 `index_skip_topk_offset`。未提供角色列表和频率配置时，默认按
+GLM cadence 使用 `[full, shared, shared, shared]`，即频率 4、offset 0；模型显式配置仍优先。
+Shared 层复用前方 Full 层的选择，不含自身 Indexer 参数。MTP decoder 通过 `MultiTokenPrediction` 接入时，训练路径支持
 `index_share_for_mtp_iteration: true`：step 0 发布 Top-K 和经 CP gather 后的 KV bank，后续 step
 按 Query 位置减去 MTP iteration 复用同一预测链的 Top-K 行和同一 KV bank，只计算本步 Query 并跳过 Indexer、KV projection
 和 CP gather；配置写在 `model.config_overrides`。该实现不包含推理引擎的 request cache、speculative

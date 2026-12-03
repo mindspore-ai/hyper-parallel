@@ -32,8 +32,8 @@ from typing import Any
 
 import torch
 from torch import nn
-from torch.utils.checkpoint import checkpoint
 
+from hyper_parallel.core.activation_memory.api import checkpoint
 from hyper_parallel.core.activation_memory.recompute_state import is_recomputing
 
 __all__ = ["MTPLayer", "MultiTokenPrediction", "MTPOutput", "build_mtp"]
@@ -202,9 +202,9 @@ class _MTPIndexShareContext:
         """Publish step-zero tensors once, retaining the original graph on replay."""
         if not self.enabled:
             return
-        if self.is_recomputing:
-            if key not in self.states:
-                raise RuntimeError("MTP IndexShare producer was recomputed without its forward state")
+        if self._recompute_depth and key not in self.states:
+            raise RuntimeError("MTP IndexShare producer was recomputed without its forward state")
+        if self.is_recomputing and key in self.states:
             return
         if key in self.states or key in self.dense_keys:
             raise RuntimeError(f"MTP IndexShare key {key!r} was published more than once in one forward")
@@ -214,8 +214,13 @@ class _MTPIndexShareContext:
         """Disable sharing for this attention path during a dense warm-up forward."""
         if key in self.states:
             raise ValueError("MTP steps must use the same dense/sparse stage")
-        if self.enabled and not self.is_recomputing:
-            self.dense_keys.add(key)
+        if not self.enabled:
+            return
+        if self._recompute_depth and key not in self.dense_keys:
+            raise RuntimeError("MTP dense producer was recomputed without its forward state")
+        if self.is_recomputing and key in self.dense_keys:
+            return
+        self.dense_keys.add(key)
 
     def consumer_state(self, key: str, step: int) -> _MTPIndexShareState | None:
         """Return the step-zero Top-K and KV state, or report a missing producer."""
@@ -356,8 +361,8 @@ class MultiTokenPrediction(nn.Module):
             packed_seq_lengths: Optional document lengths over the flattened
                 batch. Each MTP depth shifts independently within each document.
             checkpoint_layers: Recompute each complete MTP layer with non-reentrant
-                checkpointing. MTP IndexShare state remains invocation-local and is
-                read-only during checkpoint replay.
+                Hyper-Parallel checkpointing. Per-layer replay reuses that forward's
+                IndexShare state; replaying the whole MTP call creates a fresh state.
 
         Returns:
             Per-depth states and optional logits. At depth k, position i fuses

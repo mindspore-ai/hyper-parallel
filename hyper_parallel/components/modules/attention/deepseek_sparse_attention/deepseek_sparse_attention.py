@@ -73,16 +73,23 @@ def _resolve_index_share_plan(config: Any) -> _IndexSharePlan:
     roles = getattr(config, "dsa_indexer_types", None)
     if roles is None:
         roles = getattr(config, "indexer_types", None)
-    has_dsa_schedule = (hasattr(config, "dsa_index_topk_freq")
-                        or hasattr(config, "dsa_index_skip_topk_offset"))
-    frequency = getattr(config, "dsa_index_topk_freq", getattr(config, "index_topk_freq", 1))
+    has_schedule = any(hasattr(config, name) for name in (
+        "dsa_index_topk_freq", "dsa_index_skip_topk_offset", "index_topk_freq", "index_skip_topk_offset",
+    ))
+    frequency = getattr(config, "dsa_index_topk_freq", getattr(config, "index_topk_freq", 4))
     offset = getattr(config, "dsa_index_skip_topk_offset", getattr(config, "index_skip_topk_offset", None))
     if offset is None:
-        offset = 0 if has_dsa_schedule else 2
+        # Match GLM's default one-Full/three-Shared cadence when the model does
+        # not provide an explicit role list or schedule.
+        offset = 0
+    if roles is None and count == 0 and not has_schedule:
+        # A stand-alone attention module has no model-wide layer layout to
+        # resolve; keep it as an ordinary Full layer.
+        roles = ()
     if roles is not None:
-        if not isinstance(roles, (tuple, list)) or len(roles) != count or not roles:
+        if (not isinstance(roles, (tuple, list)) or len(roles) != count or (count > 0 and not roles)):
             raise ValueError("dsa_indexer_types must have num_hidden_layers entries")
-        if any(role not in ("full", "shared") for role in roles) or roles[0] != "full":
+        if roles and (any(role not in ("full", "shared") for role in roles) or roles[0] != "full"):
             raise ValueError("dsa_indexer_types must start with 'full' and contain only 'full'/'shared'")
     else:
         if type(frequency) is not int or frequency < 1 or type(offset) is not int or offset < 0:

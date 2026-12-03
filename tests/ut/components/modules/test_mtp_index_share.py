@@ -24,6 +24,7 @@ import torch
 from torch import nn
 from torch.utils.checkpoint import DefaultDeviceType
 
+from hyper_parallel.core.activation_memory.api import checkpoint as hp_checkpoint
 from hyper_parallel.components.modules import DeepseekSparseAttention, MTPLayer, MultiTokenPrediction, build_mtp
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention import deepseek_sparse_attention as dsa
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention.cp_deepseek_sparse_attention import (
@@ -58,8 +59,9 @@ def _rotate(query, key, positions, *, interleaved):
 
 
 class _DSADecoder(nn.Module):
-    def __init__(self, *, cp_rank=None, overlap=False):
+    def __init__(self, *, cp_rank=None, overlap=False, hp_checkpoint_attention=False):
         super().__init__()
+        self.hp_checkpoint_attention = hp_checkpoint_attention
         if cp_rank is None:
             self.attn = DeepseekSparseAttention(config=_config())
         else:
@@ -76,6 +78,8 @@ class _DSADecoder(nn.Module):
         if positions is not None:
             angle = positions.float().unsqueeze(-1).expand(-1, -1, 2)
             kwargs["position_embeddings"] = (angle.cos(), angle.sin())
+        if self.hp_checkpoint_attention:
+            return hp_checkpoint(self.attn, hidden_states, use_reentrant=False, **kwargs)[0]
         return self.attn(hidden_states, **kwargs)[0]
 
 
@@ -201,6 +205,68 @@ class TestMTPIndexShare(unittest.TestCase):
                 torch.testing.assert_close(reference_embedding.weight.grad, replay_embedding.weight.grad)
                 for (name, left), (_, right) in zip(model.named_parameters(), replay.named_parameters()):
                     torch.testing.assert_close(left.grad, right.grad, msg=name)
+
+    def test_hp_checkpoint_attention_replay_preserves_mtp_state(self):
+        """HP replay must retain step-zero KV/Top-K and match every gradient."""
+        with self._kernels():
+            model = self._model(2)
+            replay = MultiTokenPrediction(
+                [MTPLayer(8, _DSADecoder(hp_checkpoint_attention=True)) for _ in range(2)],
+                index_share_for_mtp_iteration=True,
+            )
+            replay.load_state_dict(model.state_dict())
+            reference_input = self.hidden.detach().clone().requires_grad_()
+            replay_input = reference_input.detach().clone().requires_grad_()
+            reference_embedding = copy.deepcopy(self.embedding)
+            replay_embedding = copy.deepcopy(self.embedding)
+
+            expected = model(reference_input, self.tokens, embedding=reference_embedding)
+            actual = replay(replay_input, self.tokens, embedding=replay_embedding)
+            sum(value.square().sum() for value in expected.hidden_states).backward()
+            sum(value.square().sum() for value in actual.hidden_states).backward()
+
+        for left, right in zip(expected.hidden_states, actual.hidden_states):
+            torch.testing.assert_close(left, right)
+        torch.testing.assert_close(reference_input.grad, replay_input.grad)
+        torch.testing.assert_close(reference_embedding.weight.grad, replay_embedding.weight.grad)
+        for (name, left), (_, right) in zip(model.named_parameters(), replay.named_parameters()):
+            torch.testing.assert_close(left.grad, right.grad, msg=name)
+
+    def test_hp_checkpoint_around_mtp_rebuilds_forward_local_state(self):
+        """Whole-call replay must rebuild sparse or dense producer state."""
+        for dense in (False, True):
+            with self.subTest(dense=dense), self._kernels(), patch.object(
+                dsa,
+                "_deepseek_v32_dense_attention",
+                side_effect=lambda _module, _index, states, _lengths, **_kwargs:
+                    states[0].repeat_interleave(2, dim=-1),
+            ):
+                model = self._model(2)
+                replay = self._model(2)
+                replay.load_state_dict(model.state_dict())
+                for candidate in (model, replay):
+                    for layer in candidate.layers:
+                        layer.mtp_block.attn.dsa_dense_warm_up = dense
+                reference_input = self.hidden.detach().clone().requires_grad_()
+                replay_input = reference_input.detach().clone().requires_grad_()
+                reference_embedding = copy.deepcopy(self.embedding)
+                replay_embedding = copy.deepcopy(self.embedding)
+
+                expected = model(reference_input, self.tokens, embedding=reference_embedding).hidden_states
+                actual = hp_checkpoint(
+                    lambda value: replay(value, self.tokens, embedding=replay_embedding).hidden_states,
+                    replay_input,
+                    use_reentrant=False,
+                )
+                sum(value.square().sum() for value in expected).backward()
+                sum(value.square().sum() for value in actual).backward()
+
+            for left, right in zip(expected, actual):
+                torch.testing.assert_close(left, right)
+            torch.testing.assert_close(reference_input.grad, replay_input.grad)
+            torch.testing.assert_close(reference_embedding.weight.grad, replay_embedding.weight.grad)
+            for (name, left), (_, right) in zip(model.named_parameters(), replay.named_parameters()):
+                torch.testing.assert_close(left.grad, right.grad, msg=name)
 
     def test_future_and_other_document_tokens_do_not_change_prediction(self):
         """An MTP trajectory keeps its original context even as its query advances."""
