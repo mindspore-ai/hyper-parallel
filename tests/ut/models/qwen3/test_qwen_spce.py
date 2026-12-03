@@ -19,14 +19,13 @@ import unittest
 import torch
 from transformers.models.qwen3.modeling_qwen3 import Qwen3ForCausalLM as HfQwen3ForCausalLM
 
-from hyper_parallel.distributed.tensor_parallel.param_role import ParamRole
+from hyper_parallel.components.modules.attention.grouped_query_attention import GroupedQueryAttention
+from hyper_parallel.components.modules.common.rms_norm import RMSNorm
+from hyper_parallel.components.modules.common.rotary_embedding import RotaryEmbedding
+from hyper_parallel.components.modules.mlp import SwiGLUMLP
 from hyper_parallel.models._transformers.config_resolver import get_is_hf_model
 from hyper_parallel.models.qwen3 import qwen3_modeling
-from hyper_parallel.models.qwen3.adapter.policies.sharding import (
-    build_parameter_sharding_rules as adapter_rules,
-)
-from hyper_parallel.models.qwen3.adapter.registration import QWEN3_ADAPTER_SPEC
-from hyper_parallel.models.qwen3.qwen_spce import build_parameter_sharding_rules
+from hyper_parallel.models.qwen3.qwen_spce import MODEL_SPEC, get_replacement_rules
 
 
 class TestQwen3ModelingSurface(unittest.TestCase):
@@ -71,22 +70,20 @@ class TestQwen3ModelingSurface(unittest.TestCase):
         torch.testing.assert_close(output.loss, reference_output.loss, rtol=0, atol=0)
 
 
-class TestQwen3TensorParallelSpecification(unittest.TestCase):
-    """The fused SwiGLU parameters retain their intended TP split roles."""
+class TestQwen3ModelFamilySpecification(unittest.TestCase):
+    """The model-family spec owns Qwen3's generic module replacements."""
 
-    def test_fused_swiglu_parameter_roles(self) -> None:
-        """Declare fused gate/up projection and row-wise down projection roles."""
-        rules = build_parameter_sharding_rules()
-        expected = [
-            ("linear_fc1.weight", ParamRole.FUSED_GATE_UP),
-            ("linear_fc2.weight", ParamRole.ROWWISE),
-        ]
-        self.assertEqual(rules, expected, f"expected TP rules={expected!r}, got={rules!r}")
-
-    def test_adapter_registration_uses_public_spec(self) -> None:
-        """Keep the adapter registry on the same Qwen3 TP specification."""
-        self.assertIs(adapter_rules, build_parameter_sharding_rules)
-        self.assertIs(QWEN3_ADAPTER_SPEC.sharding_rules, build_parameter_sharding_rules)
+    def test_qwen3_replacements_select_module_families(self) -> None:
+        """Declare the same GQA, SwiGLU, RMSNorm and RoPE families as hp_demo."""
+        rules = get_replacement_rules()
+        self.assertEqual(MODEL_SPEC.model_type, "qwen3")
+        self.assertEqual(len(rules), 4)
+        self.assertIs(rules[0].target, RotaryEmbedding)
+        self.assertIs(rules[1].target, GroupedQueryAttention)
+        self.assertEqual(rules[1].kwargs["fuse_qkv"], False)
+        self.assertIs(rules[2].target, SwiGLUMLP)
+        self.assertEqual(rules[2].kwargs["state_layout"], "separate")
+        self.assertIs(rules[3].target, RMSNorm)
 
 
 if __name__ == "__main__":

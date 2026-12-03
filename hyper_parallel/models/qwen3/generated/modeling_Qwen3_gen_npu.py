@@ -12,15 +12,16 @@
 # [HYPER PLAN] training derives a live plan from its YAML and this model;
 # Regenerate this file from the training YAML after strategy changes.
 #
-#   model.layers.0.input_layernorm: Qwen3RMSNorm -> RMSNormModule
-#   model.layers.0.post_attention_layernorm: Qwen3RMSNorm -> RMSNormModule
-#   model.layers.1.input_layernorm: Qwen3RMSNorm -> RMSNormModule
-#   model.layers.1.post_attention_layernorm: Qwen3RMSNorm -> RMSNormModule
-#   model.norm: Qwen3RMSNorm -> RMSNormModule
+#   model.rotary_emb: Qwen3RotaryEmbedding -> RotaryEmbeddingModule
 #   model.layers.0.self_attn: Qwen3Attention -> GroupedQueryAttentionModule
 #   model.layers.1.self_attn: Qwen3Attention -> GroupedQueryAttentionModule
-#   model.layers.0.mlp: Qwen3MLP -> SwiGLUMLPModule
-#   model.layers.1.mlp: Qwen3MLP -> SwiGLUMLPModule
+#   model.layers.0.mlp: Qwen3MLP -> SeparateSwiGLUMLPModule
+#   model.layers.1.mlp: Qwen3MLP -> SeparateSwiGLUMLPModule
+#   model.layers.0.input_layernorm: Qwen3RMSNorm -> NativeRMSNormModule
+#   model.layers.0.post_attention_layernorm: Qwen3RMSNorm -> NativeRMSNormModule
+#   model.layers.1.input_layernorm: Qwen3RMSNorm -> NativeRMSNormModule
+#   model.layers.1.post_attention_layernorm: Qwen3RMSNorm -> NativeRMSNormModule
+#   model.norm: Qwen3RMSNorm -> NativeRMSNormModule
 #
 # Copyright 2025 The Qwen team, Alibaba Group and the HuggingFace Inc. team. All rights reserved.
 # Copyright 2026 Huawei Technologies Co., Ltd.
@@ -73,8 +74,9 @@ from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 
 
 from hyper_parallel.components.modules.attention.grouped_query_attention.grouped_query_attention import GroupedQueryAttentionModule
-from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
-from hyper_parallel.components.modules.mlp.swiglu_mlp import SwiGLUMLPModule
+from hyper_parallel.components.modules.common.rms_norm import NativeRMSNormModule
+from hyper_parallel.components.modules.common.rotary_embedding import RotaryEmbeddingModule
+from hyper_parallel.components.modules.mlp.swiglu_mlp import SeparateSwiGLUMLPModule
 
 
 
@@ -309,11 +311,11 @@ class Qwen3DecoderLayer(GradientCheckpointingLayer):
         super().__init__()
         self.hidden_size = config.hidden_size
 
-        self.self_attn = GroupedQueryAttentionModule(module=Qwen3Attention(config=config, layer_idx=layer_idx), fuse_qkv=True)
+        self.self_attn = GroupedQueryAttentionModule(module=Qwen3Attention(config=config, layer_idx=layer_idx), fuse_qkv=False)
 
-        self.mlp = SwiGLUMLPModule(module=Qwen3MLP(config))
-        self.input_layernorm = RMSNormModule(config.hidden_size, eps=config.rms_norm_eps, cast_order='after_weight', fp32_weight=False)
-        self.post_attention_layernorm = RMSNormModule(config.hidden_size, eps=config.rms_norm_eps, cast_order='after_weight', fp32_weight=False)
+        self.mlp = SeparateSwiGLUMLPModule(module=Qwen3MLP(config))
+        self.input_layernorm = NativeRMSNormModule(config.hidden_size, eps=config.rms_norm_eps, cast_order='before_weight', fp32_weight=False)
+        self.post_attention_layernorm = NativeRMSNormModule(config.hidden_size, eps=config.rms_norm_eps, cast_order='before_weight', fp32_weight=False)
 
     def forward(
         self,
@@ -377,8 +379,8 @@ class Qwen3Model(Qwen3PreTrainedModel):
         self.layers = nn.ModuleList(
             [Qwen3DecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
-        self.norm = RMSNormModule(config.hidden_size, eps=config.rms_norm_eps, cast_order='after_weight', fp32_weight=False)
-        self.rotary_emb = Qwen3RotaryEmbedding(config=config)
+        self.norm = NativeRMSNormModule(config.hidden_size, eps=config.rms_norm_eps, cast_order='before_weight', fp32_weight=False)
+        self.rotary_emb = RotaryEmbeddingModule(module=Qwen3RotaryEmbedding(config=config))
         self.gradient_checkpointing = False
         self.has_sliding_layers = "sliding_attention" in self.config.layer_types
 

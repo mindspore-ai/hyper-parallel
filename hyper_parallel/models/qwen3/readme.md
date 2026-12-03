@@ -2,20 +2,19 @@
 
 此目录在 HP 中实现并注册 Qwen3 Dense 网络，网络结构以 Transformers Qwen3 为参考。`qwen3_modeling.py` 中定义
 Qwen3 网络类，依赖 Transformers 的通用模型基类、attention/cache/mask 工具和 Qwen3Config；不会把 HF 的 Qwen3
-模型类直接转发或当作训练模型。adapter 将注意力、SwiGLU 和 RMSNorm 替换为 HP 通用模块，并声明 TP 参数角色。
+模型类直接转发或当作训练模型。`qwen_spce.py` 通过模型族规格将 RoPE、GQA、SwiGLU、RMSNorm 替换为 HP 通用模块，
+模块族本身负责参数转换和并行布局。
 
 ## 文件布局
 
 ```text
 hyper_parallel/models/qwen3/
 ├── qwen3_modeling.py             # HP 本地实现的 Qwen3 网络
-├── qwen_spce.py                  # 替换后 SwiGLU 参数的 TP 切分角色
+├── qwen_spce.py                  # Qwen3 ModelAdapterSpec 与模块族替换规则
+├── qwen3_spec.py                 # registry 自动发现入口
 ├── adapter/
-│   ├── registration.py           # Qwen3 ModelAdapterSpec
-│   ├── conversion/module_replacement.py
-│   ├── policies/sharding.py      # 并行规格兼容入口
-│   ├── runtime/attention.py      # Qwen3 attention runtime contract
-│   └── codegen.py                # Codegen 组件源码渲染器
+│   ├── conversion/module_replacement.py # 旧配置兼容入口
+│   └── codegen.py                # Qwen3-MoE 共用的 Codegen 源码渲染器
 ├── recipe/qwen3_single_node.yaml # 单机 8 卡功能 bring-up recipe
 └── generated/                    # 由 HP Codegen 生成；不要手工编辑
 ```
@@ -41,12 +40,11 @@ torchrun --standalone --nproc_per_node=8 \
 
 ## YAML 说明
 
-- `plan_overrides` 覆盖 HP 本地 Qwen3 的 `self_attn`、`mlp` 和 RMSNorm 模块。`source_type` 检查本地模型类，
-  `adapter/registration.py` 注册自定义模型类，避免 HyperAutoModel 回退到 HF AutoModel。
-- Attention 复用 `GroupedQueryAttention` 及其 QKV 转换和 TP/CP 语义；SwiGLU 复用 `SwiGLUMLP`；Norm 复用融合
-  `RMSNorm`。源模块的权重/配置由 replacement executor 注入，不在 `model` 顶层复制每层参数。
-- `qwen_spce.py` 为新建的 `linear_fc1.weight` 声明 fused gate/up TP 角色，为 `linear_fc2.weight` 声明 row-wise
-  角色。原始 Q/K/V 的分片与权重变换由 GQA family 提供。
+- recipe 的 `model` 字段只描述本地 checkpoint、dtype 和 attention backend；Qwen3 模型身份由 `qwen3_spec.py`
+  自动发现，`qwen_spce.py` 统一声明模块族替换，不在 YAML 逐层配置 replacement。
+- Attention 复用 `GroupedQueryAttention` 及其 QKV 转换和 TP/CP 语义；`fuse_qkv: false` 保留 Q/K/V 独立参数布局。
+  SwiGLU 使用 `state_layout: separate` 保留 gate/up/down 投影命名，Norm 和 RoPE 复用各自的通用模块族。
+- 已移除 Qwen3 专用 TP naming rules；参数切分与权重转换归模块族所有。`adapter/conversion` 仅保留旧配置/API 兼容。
 - `TP2` 要求 Q/KV heads 和 MLP projection 切分满足整除约束；改动 TP/CP/DP 时同步检查模型配置、mesh 与
   `global_batch_size`。不要仅凭 TP1 结果推断 TP2 正确。
 - `local_files_only: true` 使训练从已经存在的本地模型/tokenizer 读取资源。`data_path` 必须指向准备好的本地 JSONL。

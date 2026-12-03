@@ -45,29 +45,6 @@ fsdp_config:
   backward_prefetch_depth: 1
   comm_fusion: false
 
-plan_overrides:
-  - match:
-      - "*.input_layernorm"
-      - "*.post_attention_layernorm"
-      - model.norm
-    replace:
-      kind: module
-      source_type: hyper_parallel.models.qwen3.qwen3_modeling.Qwen3RMSNorm
-      implementation:
-        _target_: hyper_parallel.models.qwen3.adapter.conversion.module_replacement.replace_qwen3_rms_norm
-  - match: "*.self_attn"
-    replace:
-      kind: module
-      source_type: hyper_parallel.models.qwen3.qwen3_modeling.Qwen3Attention
-      implementation:
-        _target_: hyper_parallel.models.qwen3.adapter.conversion.module_replacement.replace_qwen3_flash_attention
-  - match: "*.mlp"
-    replace:
-      kind: module
-      source_type: hyper_parallel.models.qwen3.qwen3_modeling.Qwen3MLP
-      implementation:
-        _target_: hyper_parallel.models.qwen3.adapter.conversion.module_replacement.replace_qwen3_swiglu_mlp
-
 activation_checkpoint:
   mode: off
 

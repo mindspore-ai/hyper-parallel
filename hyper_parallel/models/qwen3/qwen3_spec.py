@@ -12,4 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Qwen3 dense model-forward and attention adapters."""
+"""Registry entry point for the Qwen3 model-family specification."""
+
+from hyper_parallel.models.qwen3.qwen_spce import MODEL_SPEC, get_replacement_rules
+
+__all__ = ["MODEL_SPEC", "get_replacement_rules"]

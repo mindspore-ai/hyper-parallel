@@ -12,23 +12,68 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Qwen3 parameter roles introduced by the fused SwiGLU replacement."""
+"""Qwen3 model identity and default module-family replacements."""
 
-from typing import Any
+from importlib import import_module
+from types import ModuleType
+
+from hyper_parallel.components.modules.attention.grouped_query_attention import GroupedQueryAttention
+from hyper_parallel.components.modules.common.rms_norm import RMSNorm
+from hyper_parallel.components.modules.common.rotary_embedding import RotaryEmbedding
+from hyper_parallel.components.modules.mlp import SwiGLUMLP
+from hyper_parallel.models.adapter_spec import ModelAdapterSpec
+from hyper_parallel.models.registry import register_custom_model, register_model_adapter
+from hyper_parallel.models.replacement import ModuleReplacementRequest
 
 
-def build_parameter_sharding_rules() -> list[tuple[str, Any]]:
-    """Return tensor-parallel roles for Qwen3 replacement parameters.
+def get_replacement_rules() -> tuple[ModuleReplacementRequest, ...]:
+    """Select HP module families for the Qwen3 source module boundaries.
 
-    The attention family owns the Q/K/V projection transforms. The fused
-    SwiGLU replacement introduces ``linear_fc1`` and ``linear_fc2`` names,
-    which need explicit gate/up and row-wise TP roles.
+    The separate projection layouts preserve the checkpoint parameter names;
+    the family members provide their own TP layouts and parameter transforms.
     """
-    from hyper_parallel.distributed.tensor_parallel.param_role import (  # pylint: disable=C0415
-        ParamRole,
+    return (
+        ModuleReplacementRequest(match=("model.rotary_emb",), target=RotaryEmbedding),
+        ModuleReplacementRequest(
+            match=("model.layers.*.self_attn",),
+            target=GroupedQueryAttention,
+            kwargs={"fuse_qkv": False},
+        ),
+        ModuleReplacementRequest(
+            match=("model.layers.*.mlp",),
+            target=SwiGLUMLP,
+            kwargs={"state_layout": "separate"},
+        ),
+        ModuleReplacementRequest(
+            match=(
+                "model.layers.*.input_layernorm",
+                "model.layers.*.post_attention_layernorm",
+                "model.norm",
+            ),
+            target=RMSNorm,
+            kwargs={"cast_order": "before_weight"},
+        ),
     )
 
-    return [
-        ("linear_fc1.weight", ParamRole.FUSED_GATE_UP),
-        ("linear_fc2.weight", ParamRole.ROWWISE),
-    ]
+
+def _codegen_provider() -> ModuleType:
+    """Return the shared Qwen3 code renderer used by Qwen3-MoE as well."""
+    return import_module("hyper_parallel.models.qwen3.adapter.codegen")
+
+
+MODEL_SPEC = ModelAdapterSpec(
+    architecture="Qwen3ForCausalLM",
+    model_type="qwen3",
+    replacements=get_replacement_rules,
+    codegen=_codegen_provider,
+)
+
+register_model_adapter(MODEL_SPEC)
+register_custom_model(
+    "Qwen3ForCausalLM",
+    "hyper_parallel.models.qwen3.qwen3_modeling",
+    "Qwen3ForCausalLM",
+)
+
+
+__all__ = ["MODEL_SPEC", "get_replacement_rules"]
