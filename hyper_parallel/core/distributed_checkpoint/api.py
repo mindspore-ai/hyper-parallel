@@ -417,9 +417,13 @@ def async_save(
         name="AsyncCheckpointPersistJoin",
     )
     response.join_thread = join_thread
-    proc.start()
-    join_thread.start()
-    dist.barrier()
+    try:
+        proc.start()
+        join_thread.start()
+    except BaseException:
+        # The caller cannot own this response until we return it.
+        response.abort()
+        raise
     return response
 
 

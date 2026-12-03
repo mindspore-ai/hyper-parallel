@@ -14,6 +14,7 @@
 # ============================================================================
 """Four-rank Host Engram toy fixture from the design document."""
 
+import json
 import math
 import os
 import shutil
@@ -124,18 +125,10 @@ def _assert_aligned_failures(state, table, rank, device, runtime):
     assert torch.equal(moments["exp_avg"], torch.full_like(moments["exp_avg"], rank + 21))
     assert torch.equal(moments["exp_avg_sq"], torch.full_like(moments["exp_avg_sq"], rank + 31))
 
-    dist.barrier()
-    if rank == 0:
-        sidecar = next((Path(runtime.step_dir) / "engram_host").glob("*.pt"))
-        with sidecar.open("ab") as target:
-            target.write(b"corrupt")
-    dist.barrier()
-    try:
-        state.before_checkpoint_load(runtime)
-    except RuntimeError as exc:
-        assert "checksum mismatch" in str(exc)
-    else:
-        raise AssertionError("Corrupt Host owner sidecar must reject the checkpoint")
+    schema_path = Path(runtime.step_dir) / "engram_host" / "schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    assert all("sha256" not in entry for entry in schema["files"])
+    state.before_checkpoint_load(runtime)
 
 
 def _run_host_engram(backend, device_type):
