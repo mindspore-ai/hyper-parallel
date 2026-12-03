@@ -29,6 +29,7 @@ class FSDPCommController:
         if micro_batch_num <= 0:
             raise ValueError("micro_batch_num must be positive")
         self.micro_batch_num = micro_batch_num
+        self.stage_microbatches = {stage.stage_index: range(micro_batch_num) for stage in stages}
         self.stage_schedulers = {}
         self.stage_contexts = {}
         self.user_settings = {}
@@ -206,7 +207,7 @@ class FSDPCommController:
         for stage_index in self.stage_schedulers:
             if self.dx_microbatches[stage_index]:
                 raise RuntimeError(f"Stage {stage_index} has unfinished weight backwards")
-            if self.completed_microbatches[stage_index] != set(range(self.micro_batch_num)):
+            if self.completed_microbatches[stage_index] != set(self.stage_microbatches[stage_index]):
                 raise RuntimeError(f"Stage {stage_index} did not complete every backward microbatch")
 
         self.finish_handed_off_tail()

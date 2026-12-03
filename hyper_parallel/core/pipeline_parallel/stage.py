@@ -13,6 +13,7 @@
 # limitations under the License.
 # ============================================================================
 """pipeline stage"""
+import pickle
 from typing import Optional
 
 import torch
@@ -122,6 +123,7 @@ class PipelineStage(PipelineStageBase):
         self.dst_stage = self._check_dst_stage(dst_stage)
         self._has_init = False
         self.last_stage_outputs = None
+        self._stage_to_rank: Optional[dict[int, int]] = None
         self.args_recv_info = {}
         self.grad_recv_info = {}
         # micro_index -> list of metas (matching ``_extract_meta_from_tensor``).  Captured at fwd-send
@@ -130,6 +132,10 @@ class PipelineStage(PipelineStageBase):
         self._fwd_output_meta = {}
         self._meta_been_send = False
         self._meta_been_recv = False
+        self._meta_group = None
+        self._fwd_group = None
+        self._bwd_group = None
+        self._meta_send_handles = []
         self._dyn_shape = dyn_shape
         self._shared_parameters = self._check_shared_parameters(shared_parameters)
         self._virtual_chunk_num = 1
@@ -182,6 +188,13 @@ class PipelineStage(PipelineStageBase):
                 else dist.new_group(rank_ids, use_local_synchronization=True)
             )
 
+    def _wait_metadata_sends(self) -> None:
+        """Keep serialized metadata alive until its sends complete."""
+        for handles, _, _ in self._meta_send_handles:
+            for handle in handles:
+                handle.wait()
+        self._meta_send_handles.clear()
+
     def clear_states(self):
         """clear fwd and bwd recv_info list."""
         self.args_recv_info.clear()
@@ -227,7 +240,10 @@ class PipelineStage(PipelineStageBase):
 
     def _global_rank(self, stage_index):
         real_stage_num = self.stage_num // self._virtual_chunk_num
-        real_stage_index = stage_index % real_stage_num
+        if self._stage_to_rank is None:
+            real_stage_index = stage_index % real_stage_num
+        else:
+            real_stage_index = self._stage_to_rank[stage_index]
         if self.mesh is not None:
             # mesh is a 1-D PP sub-mesh; rank_list[i] is the global rank of stage i.
             return self.mesh.rank_list[real_stage_index]
@@ -330,7 +346,10 @@ class PipelineStage(PipelineStageBase):
             device_num = dist.get_world_size()
             real_stage_num = self.stage_num // self._virtual_chunk_num
             device_num_per_stage = device_num // real_stage_num
-            index = self.stage_index % real_stage_num
+            if self._stage_to_rank is None:
+                index = self.stage_index % real_stage_num
+            else:
+                index = self._stage_to_rank[self.stage_index]
             rank_list = tuple(range(index * device_num_per_stage, (index + 1) * device_num_per_stage))
         layout.rank_list = rank_list
         layout.update_mesh()
@@ -406,13 +425,24 @@ class PipelineStage(PipelineStageBase):
         """communicate meta."""
         if meta_send is not None:
             if self._dyn_shape or not self._meta_been_send:
-                dist.send_object_list([meta_send], global_rank)
+                if self._meta_group is not None:
+                    payload = pickle.dumps(meta_send)
+                    device = "cpu" if dist.get_backend(self._meta_group) == "gloo" else self.device
+                    size = torch.tensor([len(payload)], dtype=torch.int64, device=device)
+                    data = torch.tensor(list(payload), dtype=torch.uint8, device=device)
+                    handles = [dist.isend(tensor, global_rank, group=self._meta_group) for tensor in (size, data)]
+                    self._meta_send_handles.append((handles, size, data))
+                else:
+                    dist.send_object_list([meta_send], global_rank)
                 self._meta_been_send = True
             return None
 
         if self._dyn_shape or not self._meta_been_recv:
             obj_list = [None]
-            dist.recv_object_list(obj_list, global_rank)
+            device = None
+            if self._meta_group is not None:
+                device = "cpu" if dist.get_backend(self._meta_group) == "gloo" else self.device
+            dist.recv_object_list(obj_list, global_rank, group=self._meta_group, device=device)
             self._meta_been_recv = True
             if not self._dyn_shape:
                 self._meta_cache = obj_list
@@ -447,7 +477,7 @@ class PipelineStage(PipelineStageBase):
 
     def exec_fwd_recv_ops(self, micro_index):
         """Execute the forward recv operation."""
-        return [dist.irecv(tensor, rank) for _, tensor, rank in self.fwd_recv_specs(micro_index)]
+        return [dist.irecv(tensor, rank, group=self._fwd_group) for _, tensor, rank in self.fwd_recv_specs(micro_index)]
 
     def _construct_backward_recv_info(self, micro_index, idx, global_rank):
         """Reserve backward recv bookkeeping without allocating its device buffer."""
@@ -491,7 +521,7 @@ class PipelineStage(PipelineStageBase):
         The full output meta list is also stashed in ``_fwd_output_meta``
         so backward receive buffers match the grad-requiring output slots.
         """
-        return [dist.isend(tensor, rank) for _, tensor, rank in self.fwd_send_specs(micro_index)]
+        return [dist.isend(tensor, rank, group=self._fwd_group) for _, tensor, rank in self.fwd_send_specs(micro_index)]
 
     def fwd_send_specs(self, micro_index):
         """Prepare forward-send tensors (+ bookkeeping) without launching.
@@ -548,7 +578,7 @@ class PipelineStage(PipelineStageBase):
 
     def exec_bwd_recv_ops(self, micro_index):
         """Execute the backward recv operation."""
-        return [dist.irecv(tensor, rank) for _, tensor, rank in self.bwd_recv_specs(micro_index)]
+        return [dist.irecv(tensor, rank, group=self._bwd_group) for _, tensor, rank in self.bwd_recv_specs(micro_index)]
 
     def exec_bwd_send_ops(self, micro_index):
         """Execute the backward send operation.
@@ -559,7 +589,7 @@ class PipelineStage(PipelineStageBase):
         ``grad_recv_info``).  Pairing via ``zip`` keeps send count and
         peer irecv count consistent.
         """
-        return [dist.isend(tensor, rank) for _, tensor, rank in self.bwd_send_specs(micro_index)]
+        return [dist.isend(tensor, rank, group=self._bwd_group) for _, tensor, rank in self.bwd_send_specs(micro_index)]
 
     def bwd_send_specs(self, micro_index):
         """Prepare backward-send (input-grad) tensors without launching.

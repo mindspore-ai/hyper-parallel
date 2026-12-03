@@ -30,22 +30,24 @@ class PipelineConfig:
         schedule: Microbatch forward/backward order.
         split_points: Global decoder indices starting stages after stage zero.
             An empty list selects an even contiguous partition.
-        virtual_stages_per_rank: Number of round-robin chunks on each physical stage.
-            Defaults to two for interleaved 1F1B and MPipe, and one for 1F1B and GPipe.
+        virtual_stages_per_rank: Number of chunks on each physical stage. DualPipeV uses mirrored chunks.
+            Defaults to two for interleaved 1F1B, MPipe and DualPipeV, and one for 1F1B and GPipe.
     """
 
-    schedule: Literal["1f1b", "gpipe", "interleaved_1f1b", "mpipe"] = "1f1b"
+    schedule: Literal["1f1b", "gpipe", "interleaved_1f1b", "mpipe", "dualpipev"] = "1f1b"
     split_points: list[int] = field(default_factory=list)
     virtual_stages_per_rank: Optional[int] = None
 
     def __post_init__(self) -> None:
-        if self.schedule not in ("1f1b", "gpipe", "interleaved_1f1b", "mpipe"):
-            raise ValueError("pipeline.schedule must be '1f1b', 'gpipe', 'interleaved_1f1b' or 'mpipe'")
+        if self.schedule not in ("1f1b", "gpipe", "interleaved_1f1b", "mpipe", "dualpipev"):
+            raise ValueError("pipeline.schedule must be '1f1b', 'gpipe', 'interleaved_1f1b', 'mpipe' or 'dualpipev'")
         count = self.local_stage_count
         if not isinstance(count, int) or isinstance(count, bool) or count < 1:
             raise ValueError("pipeline.virtual_stages_per_rank must be a positive integer")
-        if count > 1 and self.schedule not in ("interleaved_1f1b", "mpipe"):
-            raise ValueError("multiple virtual stages per rank require interleaved_1f1b or mpipe")
+        if count > 1 and self.schedule not in ("interleaved_1f1b", "mpipe", "dualpipev"):
+            raise ValueError("multiple virtual stages per rank require interleaved_1f1b, mpipe or dualpipev")
+        if self.schedule == "dualpipev" and count != 2:
+            raise ValueError("DualPipeV requires exactly two virtual stages per rank")
         if any(not isinstance(point, int) or isinstance(point, bool) for point in self.split_points):
             raise TypeError("pipeline.split_points must contain integer layer indices")
 
@@ -53,7 +55,7 @@ class PipelineConfig:
     def local_stage_count(self) -> int:
         """Resolve the schedule default after YAML and CLI overrides."""
         if self.virtual_stages_per_rank is None:
-            return 2 if self.schedule in ("interleaved_1f1b", "mpipe") else 1
+            return 2 if self.schedule in ("interleaved_1f1b", "mpipe", "dualpipev") else 1
         return self.virtual_stages_per_rank
 
 
@@ -135,6 +137,8 @@ def partition_model(model: nn.Module, mesh: object, config: Optional[PipelineCon
     if len(points) != stage_count - 1 or any(left >= right for left, right in zip(boundaries, boundaries[1:])):
         raise ValueError("pipeline.split_points must define one nonempty ordered layer range per pipeline stage")
     rank = mesh.pp_rank + chunk_index * pp_size
+    if config.schedule == "dualpipev" and chunk_index == 1:
+        rank = stage_count - 1 - mesh.pp_rank
     partition = PipelinePartition(rank, stage_count, boundaries[rank], boundaries[rank + 1],
                                   mpipe=config.schedule == "mpipe",
                                   preprocess_replica=config.schedule == "mpipe" and chunk_index == 0)

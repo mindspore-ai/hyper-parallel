@@ -15,7 +15,7 @@
 """pipeline schedule"""
 from abc import ABC, abstractmethod
 from contextlib import nullcontext
-from collections import defaultdict
+from collections import defaultdict, deque
 import itertools
 import bisect
 import logging
@@ -36,7 +36,7 @@ from hyper_parallel.core.pipeline_parallel.pipeline_swap import (
     swap_wait_offload,
     unregister_layer_swap_hooks,
 )
-from hyper_parallel.core.pipeline_parallel.utils import BatchDimSpec, MetaStep, MetaStepType
+from hyper_parallel.core.pipeline_parallel.utils import BatchDimSpec, MetaStep, MetaStepType, _RecvInfo
 from hyper_parallel.core.pipeline_parallel._microbatch import _MicroBatch
 from hyper_parallel.core.pipeline_parallel._p2p import (
     create_p2p_multi_stream_groups,
@@ -1040,7 +1040,7 @@ class PipelineScheduleRuntime(ABC):
         """
         self._ensure_batch_p2p_group_initialized()
         self._ensure_p2p_multi_stream_groups_initialized()
-        real_stage_index = self.stages[0].stage_index % self.real_stage_num
+        real_stage_index = self._stage_to_rank_index[self.stages[0].stage_index]
         self.fsdp_comm_controller.begin()
         self._send_handles = []
         self._boundary_issued = set()
@@ -2548,3 +2548,318 @@ def validate_pipeline_execution(order_list: dict[int, list[MetaStep]],
         'has_cycle': bool(cycle_path)
     }
     return result
+
+
+class ScheduleDualPipeV(PipelineScheduleRuntime):
+    """DualPipeV: V-shaped bidirectional schedule (DeepSeek DualPipe cut-in-half).
+
+    Each rank owns two stages: the forward half at stage ``rank`` and the
+    mirrored half at stage ``stage_num - 1 - rank``. Micro-batches flow down
+    the first half and back up the second half (V shape), with the loss on the
+    last stage (rank 0's second half). The eight-phase order follows DeepSeek's
+    DualPipeV: forward warmup, alternating halves, bidirectional forward/backward
+    steady state, then backward cooldown with FIFO weight-gradient deferral.
+    Register an ``OVERLAP_F_B`` callback to overlap paired computations with
+    a model-specific implementation. The default executes each pair in
+    forward-then-backward order.
+
+    Supply inputs with ``run()``. Each rank owns stages ``rank`` and
+    ``2 * pp_size - 1 - rank`` on the same PP group.
+
+    Reference: https://github.com/deepseek-ai/DualPipe (dualpipev.py ``step``).
+    """
+
+    def __init__(self,
+                 stages: list,
+                 micro_batch_num: int,
+                 args_batch_dim: Any = None,
+                 kwargs_batch_dim: Any = None,
+                 output_concat_dim: Any = None,
+                 swap: bool = False) -> None:
+        """Initialize the two-local-stage DualPipeV schedule."""
+        if not isinstance(stages, (list, tuple)) or len(stages) != 2:
+            raise ValueError("DualPipe schedules require two stages per rank")
+        super().__init__(stages,
+                         micro_batch_num,
+                         args_batch_dim=args_batch_dim,
+                         kwargs_batch_dim=kwargs_batch_dim,
+                         output_concat_dim=output_concat_dim,
+                         overlap_p2p=True,
+                         swap=swap)
+        if self._stage_num != 2 * self.real_stage_num:
+            raise ValueError("DualPipe schedules require two stages per rank")
+        self.build_exec_order()
+        self._configure_dualpipe_groups()
+
+    def _configure_dualpipe_groups(self) -> None:
+        """Create dedicated P2P groups for the local pipeline stages."""
+        group = self._resolve_batch_p2p_group()
+        ranks = dist.get_process_group_ranks(group)
+        rank = dist.get_rank(group)
+        expected = {rank, self._stage_num - 1 - rank}
+        if len(ranks) != self.real_stage_num or set(self._stage_dict) != expected:
+            raise ValueError(f"DualPipe rank {rank} requires local stages {sorted(expected)}")
+        # Activation, gradient and metadata receives can be posted in a different
+        # order from their sends on the same peer. Give each stream its own FIFO.
+        backend = dist.get_backend(group)
+        channels = [
+            dist.new_group(ranks, backend=backend, use_local_synchronization=True)
+            for _ in range(3)
+        ]
+        for stage in self.stages:
+            stage._fwd_group, stage._bwd_group, stage._meta_group = channels  # pylint: disable=protected-access
+
+    def _drain_inflight_p2p(self) -> None:
+        super()._drain_inflight_p2p()
+        for stage in self.stages:
+            stage._wait_metadata_sends()  # pylint: disable=protected-access
+
+    def _build_stage_to_rank_index(self) -> None:
+        self._stage_to_rank_index = generate_stage_to_rank_mapping(
+            self.real_stage_num, self._stage_num, style='v'
+        )
+        for stage in self.stages:
+            stage._stage_to_rank = self._stage_to_rank_index  # pylint: disable=protected-access
+            stage._split_backward_from_outputs = True  # pylint: disable=protected-access
+
+    def run_with_dataiterator(self, data_iterator: Iterator, pp_fsdp_composed: bool,
+                              dp_group_info: object = None, **kwargs: object) -> list:
+        """Reject iterator-driven data forwarding for the opposing pipelines."""
+        raise NotImplementedError("DualPipe schedules accept pre-staged inputs via run()")
+
+    def _is_local_fold(self, stage_index: int, forward: bool) -> bool:
+        boundary = self.real_stage_num if forward else self.real_stage_num - 1
+        return stage_index == boundary
+
+    def recv_fwd(self, stage: "hyper_parallel.PipelineStage", micro_index: int) -> None:
+        """Connect the V-shaped fold locally; receive other inputs from the peer."""
+        if not self._is_local_fold(stage.stage_index, forward=True):
+            super().recv_fwd(stage, micro_index)
+            return
+        source = self._stage_dict[stage.stage_index - 1]
+        outputs = source.fwd_outputs_cache.pop(micro_index)
+        source.grad_recv_info[micro_index] = [
+            _RecvInfo(dist.get_rank()) for output in outputs if output.requires_grad
+        ]
+        recv_infos = []
+        for output in outputs:
+            requires_grad = output.requires_grad
+            buffer = output.detach().requires_grad_(requires_grad)
+            recv_infos.append(_RecvInfo(dist.get_rank(), buffer, requires_grad=requires_grad))
+        stage.args_recv_info[micro_index] = recv_infos
+
+    def send_fwd(self, stage: "hyper_parallel.PipelineStage", micro_index: int) -> None:
+        """Complete local forward handoff, or send output to the next rank."""
+        if not self._is_local_fold(stage.stage_index, forward=False):
+            super().send_fwd(stage, micro_index)
+
+    def recv_bwd(self, stage: "hyper_parallel.PipelineStage", micro_index: int) -> None:
+        """Use gradients handed off by the local second half, or receive from the peer."""
+        if not self._is_local_fold(stage.stage_index, forward=False):
+            super().recv_bwd(stage, micro_index)
+
+    def send_bwd(self, stage: "hyper_parallel.PipelineStage", micro_index: int) -> None:
+        """Return local fold gradients directly to the first half's receive buffers."""
+        if not self._is_local_fold(stage.stage_index, forward=True):
+            super().send_bwd(stage, micro_index)
+            return
+        destination = self._stage_dict[stage.stage_index - 1]
+        gradients = stage.bwd_cache.pop(micro_index)
+        for recv_info, gradient in zip(destination.grad_recv_info[micro_index], gradients):
+            recv_info.buffer = gradient
+
+    def construct_exec_order(self) -> None:
+        """Expand DualPipeV's eight phases into per-rank FWD/BWD steps."""
+        if self.micro_batch_num < 2 * self.real_stage_num:
+            raise ValueError(
+                f"DualPipeV requires at least {2 * self.real_stage_num} micro-batches, "
+                f"got {self.micro_batch_num}"
+            )
+        for rank in range(self.real_stage_num):
+            self.exec_order[rank] = self._construct_rank_exec_order(rank)
+
+    def _construct_rank_exec_order(self, rank: int) -> list:
+        """Translate DualPipeV's per-rank phases into this rank's mixed step sequence."""
+        num_ranks = self.real_stage_num
+        num_chunks = self.micro_batch_num
+        return self._build_phase_order(
+            rank, num_ranks, num_chunks, (rank, self._stage_num - 1 - rank),
+        )
+
+    def _build_phase_order(
+        self, rank: int, num_ranks: int, num_chunks: int, stages: tuple[int, int],
+        *, separate_middle_steps: bool = False,
+    ) -> list[MetaStep]:
+        """Build the common phase sequence for two opposing local stages."""
+        first_half, second_half = stages
+        warmup = (num_ranks - rank - 1) * 2
+        start = rank + 1
+        first_bwd = num_ranks - rank - 1
+        main = num_chunks - 2 * num_ranks + rank + 1
+        tail_bwd = num_ranks - rank - 1
+        last_bwd = rank + 1
+        steps = []
+        pending_steps = []
+        pending_recvs = []
+        pending_sends = []
+        first_stages, last_stages = self._pipeline_endpoints()
+
+        deferred_weights = deque()
+
+        def flush(pair: bool = False) -> None:
+            """Emit pending receives, ready computations, then their sends."""
+            steps.extend(pending_recvs)
+            if pair and len(pending_steps) >= 2:
+                # The pair is at the tail, before any local gradient handoff.
+                end = len(pending_steps)
+                if pending_steps[-1].type == MetaStepType.BWD_SEND:
+                    end -= 1
+                if end >= 2:
+                    forward, backward = pending_steps[end - 2:end]
+                    if forward.type == MetaStepType.FWD and backward.type == MetaStepType.BWD:
+                        pending_steps[end - 2:end] = [
+                            MetaStep(None, MetaStepType.OVERLAP_F_B, None, sub_steps=(forward, backward)),
+                        ]
+            steps.extend(pending_steps)
+            steps.extend(pending_sends)
+            pending_recvs.clear()
+            pending_sends.clear()
+            pending_steps.clear()
+
+        def fwd(stage: int, micro: int) -> None:
+            """Queue one stage forward and its boundary operations."""
+            micro += self._microbatch_offset(stage)
+            if self._is_local_fold(stage, forward=True):
+                pending_steps.append(MetaStep(micro, MetaStepType.FWD_RECV, stage))
+            elif stage not in first_stages:
+                pending_recvs.append(MetaStep(micro, MetaStepType.FWD_RECV, stage))
+            pending_steps.append(MetaStep(micro, MetaStepType.FWD, stage))
+            if stage not in last_stages and not self._is_local_fold(stage, forward=False):
+                pending_sends.append(MetaStep(micro, MetaStepType.FWD_SEND, stage))
+
+        def bwd(stage: int, micro: int, defer_weights: bool = False) -> None:
+            """Queue one stage backward and its boundary operations."""
+            micro += self._microbatch_offset(stage)
+            if stage not in last_stages and not self._is_local_fold(stage, forward=False):
+                pending_recvs.append(MetaStep(micro, MetaStepType.BWD_RECV, stage))
+            kind = MetaStepType.BWD
+            if defer_weights:
+                kind = MetaStepType.BWD_INPUT
+                deferred_weights.append(MetaStep(micro, MetaStepType.BWD_WEIGHT, stage))
+            pending_steps.append(MetaStep(micro, kind, stage))
+            if self._is_local_fold(stage, forward=True):
+                pending_steps.append(MetaStep(micro, MetaStepType.BWD_SEND, stage))
+            elif stage not in first_stages:
+                pending_sends.append(MetaStep(micro, MetaStepType.BWD_SEND, stage))
+
+        # Step 1 (nF0): forward warmup on the first half.
+        for micro in range(warmup):
+            fwd(first_half, micro)
+            flush()
+        # Step 2 (nF0F1): alternate both halves' forwards.
+        for i in range(start):
+            fwd(first_half, warmup + i)
+            flush()
+            fwd(second_half, i)
+            flush()
+        # Step 3 (nB1W1F1): second-half backward, then more forwards.
+        for i in range(first_bwd):
+            bwd(second_half, i, defer_weights=True)
+            flush()
+            pending_steps.append(deferred_weights.popleft())
+            fwd(second_half, start + i)
+            flush()
+        # Step 4 (main): overlapped F0B1 and F1B0 alternating per iteration.
+        for i in range(main):
+            fwd(first_half, warmup + start + i)
+            # Opposing ranks at the midpoint must send before waiting on each other.
+            if i == 0 and separate_middle_steps:
+                flush()
+            bwd(second_half, first_bwd + i)
+            flush(pair=i != 0 or rank != num_ranks - 1)
+            fwd(second_half, start + first_bwd + i)
+            if separate_middle_steps:
+                flush()
+            bwd(first_half, i)
+            flush(pair=True)
+        # Step 5 (nB1F1B0): second-half backward, then forward+backward.
+        for i in range(tail_bwd):
+            bwd(second_half, first_bwd + main + i)
+            fwd(second_half, start + first_bwd + main + i)
+            bwd(first_half, main + i)
+            flush(pair=True)
+        # Step 6 (nB1B0): backward on both halves.
+        for i in range(last_bwd):
+            defer_second = i > last_bwd // 2 or (i == last_bwd // 2 and rank % 2 == 1)
+            bwd(second_half, first_bwd + main + tail_bwd + i, defer_weights=defer_second)
+            if separate_middle_steps:
+                flush()
+            bwd(first_half, main + tail_bwd + i, defer_weights=i >= last_bwd // 2)
+            flush()
+        # Step 7 (nWB0): remaining backward on the first half.
+        for i in range(num_ranks - rank - 1):
+            steps.append(deferred_weights.popleft())
+            bwd(first_half, main + tail_bwd + last_bwd + i, defer_weights=True)
+            flush()
+        # Step 8 (nW): drain weight backwards in their original order.
+        steps.extend(deferred_weights)
+        return steps
+
+
+    def _pipeline_endpoints(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        return (0,), (self._stage_num - 1,)
+
+    def _microbatch_offset(self, stage: int) -> int:
+        del stage
+        return 0
+
+
+class ScheduleDualPipe(ScheduleDualPipeV):
+    """Run two mirrored replicas of a pipeline across an even number of ranks.
+
+    Each rank holds stages ``rank`` and ``2 * pp_size - 1 - rank`` from two
+    independent chains. The first half of the microbatches enters rank 0 and
+    the second half enters the last rank. Each endpoint returns the losses
+    for the chain ending there. Callers own replica initialization and gradient
+    synchronization.
+    """
+
+    def _build_stage_to_rank_index(self) -> None:
+        super()._build_stage_to_rank_index()
+        for stage in self.stages:
+            stage._pipeline_chain_length = self.real_stage_num  # pylint: disable=protected-access
+
+    def _configure_dualpipe_groups(self) -> None:
+        super()._configure_dualpipe_groups()
+        for stage_index in self._stage_dict:
+            offset = self._microbatch_offset(stage_index)
+            self.fsdp_comm_controller.stage_microbatches[stage_index] = range(
+                offset, offset + self.micro_batch_num // 2,
+            )
+
+    def _is_local_fold(self, stage_index: int, forward: bool) -> bool:
+        return False
+
+    def _pipeline_endpoints(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        return (0, self.real_stage_num), (self.real_stage_num - 1, self._stage_num - 1)
+
+    def _microbatch_offset(self, stage: int) -> int:
+        return self.micro_batch_num // 2 if stage >= self.real_stage_num else 0
+
+    def construct_exec_order(self) -> None:
+        """Build the two opposing chains with even rank and microbatch counts."""
+        if self.real_stage_num < 2 or self.real_stage_num % 2:
+            raise ValueError("DualPipe requires an even number of pipeline ranks")
+        if self.micro_batch_num % 2 or self.micro_batch_num < 2 * self.real_stage_num:
+            raise ValueError(
+                f"DualPipe requires an even number of micro-batches, at least {2 * self.real_stage_num}"
+            )
+        for rank in range(self.real_stage_num):
+            mirror = self.real_stage_num - 1 - rank
+            stages = (rank, self._stage_num - 1 - rank)
+            if rank > mirror:
+                stages = stages[::-1]
+            self.exec_order[rank] = self._build_phase_order(
+                min(rank, mirror), self.real_stage_num // 2, self.micro_batch_num // 2, stages,
+                separate_middle_steps=abs(rank - mirror) == 1,
+            )

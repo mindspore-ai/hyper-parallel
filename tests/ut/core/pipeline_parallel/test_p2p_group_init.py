@@ -47,6 +47,7 @@ class TestBatchP2PGroupInitialization(unittest.TestCase):
             check_weight_backward_complete=mock.Mock(),
         )]
         schedule.real_stage_num = 2
+        schedule._stage_to_rank_index = {0: 0}
         schedule.exec_order = {0: []}
         schedule.micro_batch_num = 1
         schedule.fsdp_comm_controller = FSDPCommController(schedule.stages, schedule.micro_batch_num)

@@ -26,7 +26,8 @@ from torch import distributed as dist, nn
 from hyper_parallel.components.losses.aux_loss import aux_loss_scale_context
 from hyper_parallel.trainer.callbacks.moe_monitor_callback import MoEMonitorCallback
 from hyper_parallel.core.pipeline_parallel import (
-    MetaStepType, PipelineStage, Schedule1F1B, ScheduleGPipe, ScheduleInterleaved1F1B, ScheduleMPipeTranspose,
+    MetaStepType, PipelineStage, Schedule1F1B, ScheduleDualPipeV, ScheduleGPipe,
+    ScheduleInterleaved1F1B, ScheduleMPipeTranspose,
 )
 from hyper_parallel.trainer.runtime.memory import empty_cache
 from hyper_parallel.trainer.runtime.loss_aggregation import count_loss_token
@@ -111,13 +112,31 @@ class _TrainerStage(PipelineStage):
         Args:
             micro_index: Index of the corresponding saved forward context.
         """
+        self._run_backward(super().backward_one_chunk, micro_index)
+
+    def backward_input_one_chunk(self, micro_index: int) -> None:
+        """Compute input gradients under the saved forward context."""
+        context, _ = self.contexts[micro_index]
+        with self.runtime.trainer.model_bwd_context:
+            context.run(super().backward_input_one_chunk, micro_index)
+
+    def backward_weight_one_chunk(self, micro_index: int) -> None:
+        """Finish the microbatch context once parameter gradients are computed."""
+        if self.is_first_stage or self._dw_cache.get(micro_index) is None:
+            # The base stage delegates these paths to our full backward.
+            super().backward_weight_one_chunk(micro_index)
+            return
+        self._run_backward(super().backward_weight_one_chunk, micro_index)
+
+    def _run_backward(self, backward, micro_index: int) -> None:
+        """Finish one microbatch under its original forward context."""
         context, scope = self.contexts.pop(micro_index)
         trainer = self.runtime.trainer
         try:
             if trainer.config.training.empty_cache_before_backward:
                 empty_cache()
             with trainer.model_bwd_context:
-                context.run(super().backward_one_chunk, micro_index)
+                context.run(backward, micro_index)
             prefetch = getattr(trainer.train_dataloader, "prefetch", None)
             if self is self.runtime.stages[0] and callable(prefetch):
                 prefetch()
@@ -199,7 +218,8 @@ class TrainerPipeline:
         """Publish per-microbatch callbacks and the same step numerators on every stage."""
         trainer = self.trainer
         group = trainer.mesh.pp_mesh.get_group()
-        source = trainer.mesh.pp_mesh.rank_list[-1]
+        source_index = 0 if trainer.config.pipeline.schedule == "dualpipev" else -1
+        source = trainer.mesh.pp_mesh.rank_list[source_index]
         keys = [tuple(self.metrics[i]) for i in range(count)] if self.partition.is_last else None
         metadata = [(keys, trainer.loss_names) if self.partition.is_last else None]
         dist.broadcast_object_list(metadata, src=source, group=group)
@@ -240,6 +260,7 @@ class TrainerPipeline:
             else:
                 schedule_type = {
                     "1f1b": Schedule1F1B, "gpipe": ScheduleGPipe, "interleaved_1f1b": ScheduleInterleaved1F1B,
+                    "dualpipev": ScheduleDualPipeV,
                 }[self.trainer.config.pipeline.schedule]
                 self.schedule = schedule_type(self.stages, count)
         self.batches = iter(batches)

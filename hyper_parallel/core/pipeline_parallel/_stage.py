@@ -66,11 +66,13 @@ class PipelineStageBase:
         self.group = self._check_pp_group(group)
         self.stage_index = stage_index
         self.stage_num = stage_num
+        self._pipeline_chain_length = stage_num
         self.fwd_outputs_cache = {}
         self.last_stage_outputs = None  # Initialized in forward_one_chunk()
         self._pp_autograd_params = None
         self._pending_autograd_params = []
         self._dw_cache = {}
+        self._split_backward_from_outputs = False
         self._reentrant_frames = {}
         # Discover the units before first forward, when their shards can still be on meta.
         self.all_hsdp_schedulers = list(dict.fromkeys(
@@ -107,13 +109,14 @@ class PipelineStageBase:
         """Configure a gradient-producing backward without consuming old communication."""
         if self.fsdp_comm_controller is None:
             return
-        if micro_index not in range(self.fsdp_comm_controller.micro_batch_num):
+        microbatches = self.fsdp_comm_controller.stage_microbatches[self.stage_index]
+        if micro_index not in microbatches:
             raise ValueError(f"Invalid backward microbatch {micro_index}")
         if micro_index in self.fsdp_comm_controller.completed_microbatches[self.stage_index]:
             raise RuntimeError(f"Stage {self.stage_index} already completed backward for microbatch {micro_index}")
         is_last_backward = (
             len(self.fsdp_comm_controller.completed_microbatches[self.stage_index])
-            == self.fsdp_comm_controller.micro_batch_num - 1
+            == len(microbatches) - 1
         )
         for scheduler in self.all_hsdp_schedulers:
             requires_gradient_sync = (
@@ -140,7 +143,8 @@ class PipelineStageBase:
         """Protect split-backward graphs and disable every gradient communication action."""
         if self.fsdp_comm_controller is None:
             return
-        if micro_index not in range(self.fsdp_comm_controller.micro_batch_num):
+        microbatches = self.fsdp_comm_controller.stage_microbatches[self.stage_index]
+        if micro_index not in microbatches:
             raise ValueError(f"Invalid input-backward microbatch {micro_index}")
         if (
             micro_index in self.fsdp_comm_controller.dx_microbatches[self.stage_index]
@@ -200,12 +204,12 @@ class PipelineStageBase:
     @property
     def is_first_stage(self) -> bool:
         """return if is first stage."""
-        return self.stage_index == 0
+        return self.stage_index % self._pipeline_chain_length == 0
 
     @property
     def is_last_stage(self) -> bool:
         """return if is last stage."""
-        return self.stage_index == self.stage_num - 1
+        return self.stage_index % self._pipeline_chain_length == self._pipeline_chain_length - 1
 
     def forward_one_chunk(self, micro_index: int, args: Optional[tuple] = None,
                           kwargs: Optional[dict] = None) -> Any:
@@ -266,20 +270,15 @@ class PipelineStageBase:
                 local_output.append(local_tensor)
         return local_output
 
-    def _build_last_stage_sens(self):
-        """Sens tensors for the last stage, aligned 1:1 with rg=True outputs."""
-        sens_all = self.get_last_stage_sens(self.last_stage_outputs)
-        if not isinstance(sens_all, list):
-            return sens_all
-        outputs_iter = (self.last_stage_outputs
-                        if isinstance(self.last_stage_outputs, (list, tuple))
-                        else [self.last_stage_outputs])
-        sens = []
-        for sensitivity, output in zip(sens_all, outputs_iter):
-            local_output = output.to_local() if isinstance(output, hyper_parallel.DTensor) else output
-            if local_output.requires_grad:
-                sens.append(sensitivity)
-        return sens
+    def _build_last_stage_sens(self, outputs: tuple) -> list:
+        """Build sensitivities for the microbatch's differentiable outputs."""
+        sensitivities = self.get_last_stage_sens(outputs)
+        result = []
+        for sensitivity, output in zip(sensitivities, outputs):
+            local = output.to_local() if isinstance(output, hyper_parallel.DTensor) else output
+            if local.requires_grad:
+                result.append(sensitivity)
+        return result
 
     def _populate_bwd_cache(self, micro_index):
         """Stash rg=True input grads so they align with peer's grad_recv_info."""
@@ -392,7 +391,7 @@ class PipelineStageBase:
             self._finish_backward(micro_index)
             return
 
-        grad_tensors = self._build_last_stage_sens() if self.is_last_stage else recv_args
+        grad_tensors = self._build_last_stage_sens(fwd_output) if self.is_last_stage else recv_args
         if micro_index in self._reentrant_frames:
             try:
                 self._dw_cache[micro_index] = (local_output, grad_tensors)
@@ -436,7 +435,7 @@ class PipelineStageBase:
             recv_args = [recv_info.buffer for recv_info in self.grad_recv_info[micro_index]]
         fwd_output = self.fwd_cache.pop(micro_index)
         local_output = self._filter_grad_outputs(fwd_output)
-        grad_tensors = self._build_last_stage_sens() if self.is_last_stage else recv_args
+        grad_tensors = self._build_last_stage_sens(fwd_output) if self.is_last_stage else recv_args
         if not isinstance(grad_tensors, (list, tuple)):
             grad_tensors = [grad_tensors]
         if micro_index in self._reentrant_frames:
@@ -454,13 +453,17 @@ class PipelineStageBase:
                 self._clear_recv_buffer(self.args_recv_info, micro_index)
                 raise
             return
-        _, param_groups = stage_backward_input(
-            local_output,
-            list(grad_tensors),
-            input_values,
-            iter(self._get_pp_autograd_params()),
-        )
-        self._dw_cache[micro_index] = param_groups
+        if self._split_backward_from_outputs:
+            self._dw_cache[micro_index] = (local_output, grad_tensors)
+            self._backward_from_outputs(micro_index, input_values, retain_graph=True)
+        else:
+            _, param_groups = stage_backward_input(
+                local_output,
+                list(grad_tensors),
+                input_values,
+                iter(self._get_pp_autograd_params()),
+            )
+            self._dw_cache[micro_index] = param_groups
         self._populate_bwd_cache(micro_index)
 
     def backward_weight_one_chunk(self, micro_index: int) -> None:
@@ -492,7 +495,11 @@ class PipelineStageBase:
                     self.fwd_outputs_cache.pop(micro_index, None)
             return
 
-        stage_backward_weight(iter(self._get_pp_autograd_params()), self._dw_cache[micro_index])
+        params = self._get_pp_autograd_params()
+        if self._split_backward_from_outputs:
+            self._backward_from_outputs(micro_index, params, retain_graph=self.retain_backward_graph)
+        else:
+            stage_backward_weight(iter(params), self._dw_cache[micro_index])
         if self.fsdp_comm_controller is not None:
             self.fsdp_comm_controller.reduce_dw_gradients(self.stage_index)
             self.fsdp_comm_controller.dx_microbatches[self.stage_index].remove(micro_index)
@@ -502,6 +509,20 @@ class PipelineStageBase:
         self._clear_recv_buffer(self.args_recv_info, micro_index)
         if self.is_last_stage:
             self.fwd_outputs_cache.pop(micro_index, None)
+
+    def _backward_from_outputs(self, micro_index: int, targets, *, retain_graph: bool) -> None:
+        """Differentiate from the output graph, including parameter-only branches."""
+        outputs, gradients = self._dw_cache[micro_index]
+        if not outputs or not targets:
+            return
+        grads = torch.autograd.grad(outputs, targets, grad_outputs=gradients,
+                                    retain_graph=retain_graph, allow_unused=True)
+        for target, grad in zip(targets, grads):
+            if grad is not None:
+                if target.grad is None:
+                    target.grad = grad
+                else:
+                    target.grad += grad
 
     @staticmethod
     def get_last_stage_sens(last_stage_outputs: Any) -> Any:
