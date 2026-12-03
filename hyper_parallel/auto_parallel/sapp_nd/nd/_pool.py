@@ -100,8 +100,13 @@ class Workers:
 def _warm_up() -> None:
     """A worker's start: its output silenced, the search's modules imported; the runner comes with a task."""
     devnull = os.open(os.devnull, os.O_WRONLY)
-    os.dup2(devnull, 1)
-    os.dup2(devnull, 2)
+    try:
+        os.dup2(devnull, 1)
+        os.dup2(devnull, 2)
+    finally:
+        # A worker can inherit an already closed stdout or stderr.
+        if devnull not in (1, 2):
+            os.close(devnull)
     # pylint: disable=import-outside-toplevel,unused-import
     import hyper_parallel.auto_parallel.sapp_nd.nd.parallelize  # noqa: F401
 

@@ -26,6 +26,7 @@ import runpy
 import sys
 import tempfile
 import unittest
+from collections import Counter
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -3339,6 +3340,7 @@ class TestSappNDRunND(unittest.TestCase):
         Expectation: No multiprocessing, model parsing, memory estimation or performance solver is invoked.
         """
         runner = object.__new__(Par.ParallelizeLayer)
+        runner.refused = Counter()
         writes = []
         config_state = SimpleNamespace(
             ccfg=SimpleNamespace(),

@@ -27,6 +27,7 @@ How to run:
 """
 import os
 import unittest
+from collections import Counter
 from types import SimpleNamespace
 
 from hyper_parallel.auto_parallel.sapp_nd.memory_estimation.evaluators.body import EvalBody
@@ -2457,8 +2458,8 @@ class TestResolveCPAlgoBranches(unittest.TestCase):
 class TestParallelizeLayerCPValidation(unittest.TestCase):
     """Cover ParallelizeLayer.is_valid CP branch (parallelize.py:164-202).
 
-    is_valid is a pure validation function over (self.config, self.machine,
-    parallel_config). We bypass __init__ via ``object.__new__`` and inject
+    is_valid checks a candidate and records each refusal.
+    We bypass __init__ via ``object.__new__`` and inject
     lightweight ``SimpleNamespace`` doubles — the same pattern used in
     ``test_run_nd.py:691`` (``object.__new__(GC.GlobalConfig)``) and
     ``test_memory_estimation.py:237`` (``SimpleNamespace`` as a config
@@ -2478,6 +2479,7 @@ class TestParallelizeLayerCPValidation(unittest.TestCase):
             device=SimpleNamespace(intra_node_num=lambda: 8),
         )
         layer = object.__new__(ParallelizeLayer)
+        layer.refused = Counter()
         layer.config = config
         layer.machine = machine
         layer.global_batch_size = gbs
@@ -2513,6 +2515,7 @@ class TestParallelizeLayerCPValidation(unittest.TestCase):
         layer = self._make_layer(ccfg)
         pc = self._make_pc({Dim.CP: 4, Dim.TP: 1, Dim.PP: 1})
         self.assertFalse(layer.is_valid(pc))
+        self.assertEqual(layer.refused, {"CP constraints": 1})
 
     def test_cp_warning_does_not_reject(self):
         """

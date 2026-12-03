@@ -121,6 +121,7 @@ class ParallelizeLayer:
     ) -> None:
         """Build the search driver for one evaluator and machine."""
         self.enable_debug = logger.level < logging.CRITICAL
+        self.refused = Counter()
         self.machine = machine
         if "mppb" in extra_config:
             manual_ppb = extra_config.pop("mppb")
@@ -322,7 +323,7 @@ class ParallelizeLayer:
 
     def _refuse(self, reason: str) -> bool:
         """Count a candidate refused for *reason*, for the search's summary, and return False."""
-        self.__dict__.setdefault("refused", Counter())[reason] += 1
+        self.refused[reason] += 1
         return False
 
     def is_valid(self, parallel_config: Any) -> bool:
@@ -431,12 +432,11 @@ class ParallelizeLayer:
 
     def _summarise_search(self, size: int, priced: int, fitting: int) -> None:
         """The search's two counts: what was tested, refused and priced, and what fits."""
-        refused = self.__dict__.get("refused", Counter())
-        reasons = ", ".join(f"{reason} {count}" for reason, count in refused.most_common())
+        reasons = ", ".join(f"{reason} {count}" for reason, count in self.refused.most_common())
         logger.output(
             "%d configurations tested: %d refused%s, %d priced for memory",
             size,
-            sum(refused.values()),
+            sum(self.refused.values()),
             f" ({reasons})" if reasons else "",
             priced,
         )

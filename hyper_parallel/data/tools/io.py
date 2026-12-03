@@ -411,10 +411,12 @@ class _IndexReader:
 
         with open(idx_path, "rb") as f:
             header = f.read(len(INDEX_HEADER))
-            assert header == INDEX_HEADER, f"Bad header in {idx_path}"
+            if header != INDEX_HEADER:
+                raise ValueError(f"Bad header in {idx_path}")
 
             version = struct.unpack("<Q", f.read(8))[0]
-            assert version == INDEX_VERSION, f"Unsupported index version {version} in {idx_path}"
+            if version != INDEX_VERSION:
+                raise ValueError(f"Unsupported index version {version} in {idx_path}")
 
             code = struct.unpack("<B", f.read(1))[0]
             self.dtype = DType.dtype_from_code(code)
