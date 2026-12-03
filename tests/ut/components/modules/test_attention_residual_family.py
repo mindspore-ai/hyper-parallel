@@ -16,6 +16,7 @@
 
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -29,6 +30,7 @@ class TestAttentionResidualFamily(unittest.TestCase):
     """Check config construction, source adoption and declared sequence layouts."""
 
     def setUp(self) -> None:
+        """Build a default eager AttentionResidual module for family tests."""
         self.config = SimpleNamespace(
             hidden_size=8,
             rms_norm_eps=1e-6,
@@ -70,10 +72,10 @@ class TestAttentionResidualFamily(unittest.TestCase):
         self.assertIs(replacement.projection, self.module.projection)
         self.assertIs(replacement.norm_weight, self.module.norm_weight)
 
-    def test_backend_and_recompute_are_read_from_config(self) -> None:
-        """Feature: config-owned Attention Residual execution options.
-        Description: Build the family with runtime choices carried by its config.
-        Expectation: Backend aliases are normalized and checkpoint recompute is enabled.
+    def test_backend_is_read_from_config_and_legacy_recompute_is_ignored(self) -> None:
+        """Feature: config-owned Attention Residual backend selection.
+        Description: Build the family with backend alias and legacy recompute flags in config.
+        Expectation: Backend aliases are normalized and legacy recompute flags are ignored.
         """
         config = SimpleNamespace(
             hidden_size=8,
@@ -81,10 +83,11 @@ class TestAttentionResidualFamily(unittest.TestCase):
             initializer_range=0.02,
             attention_residual_backend="torch",
             attention_residual_recompute=True,
+            attn_res_recompute=True,
         )
         module = AttentionResidual(config=config)
         self.assertEqual(module.backend, "eager")
-        self.assertTrue(module.recompute)
+        self.assertFalse(hasattr(module, "recompute"))
 
     def test_sharding_tracks_cp_and_tensor_sequence_parallelism(self) -> None:
         """Feature: module-owned token layout.
@@ -106,3 +109,33 @@ class TestAttentionResidualFamily(unittest.TestCase):
         self.assertEqual(spec.in_src["prefix"], {"tp": Shard(1), "cp": Shard(1), "dp": Replicate()})
         self.assertEqual(spec.in_src["history"], spec.in_src["prefix"])
         self.assertEqual(spec.out_dst["output"], spec.in_src["prefix"])
+
+    def test_ascendc_backend_delegates_to_functional_api(self) -> None:
+        """Feature: ascendc backend delegation on AttentionResidualModule.
+        Description: Run forward with attention_residual_backend='ascendc' and mocked functional op.
+        Expectation: Delegates flattened tensors, parameters, and backend='ascendc' to block_attention_residuals.
+        """
+        config = SimpleNamespace(
+            hidden_size=8,
+            rms_norm_eps=1e-6,
+            initializer_range=0.02,
+            attention_residual_backend="ascendc",
+        )
+        module = AttentionResidual(config=config)
+        prefix = torch.randn(2, 3, 8, dtype=torch.bfloat16)
+        history = torch.randn(2, 3, 2, 8, dtype=torch.bfloat16)
+        expected = torch.randn(2, 3, 8, dtype=torch.bfloat16)
+
+        with patch(
+            "hyper_parallel.components.modules.common.attention_residual.block_attention_residuals",
+            return_value=expected.reshape(-1, 8),
+        ) as mock_op:
+            output = module(prefix, history)
+
+        mock_op.assert_called_once()
+        args, kwargs = mock_op.call_args
+        self.assertIs(args[2], module.projection)
+        self.assertIs(args[3], module.norm_weight)
+        self.assertEqual(kwargs["backend"], "ascendc")
+        self.assertEqual(kwargs["norm_eps"], 1e-6)
+        torch.testing.assert_close(output, expected)

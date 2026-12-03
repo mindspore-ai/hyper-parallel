@@ -260,3 +260,23 @@ SwapManager().set_forward_prefetch_layer(model.layers[i], model.layers[i + 1])
    - Compute-intensive layers such as softmax: use checkpoint when recomputation overhead is acceptable.
    - Memory-intensive layers such as large MLPs: use swap for lower DMA transfer overhead.
 4. **Combined configuration**: Mix checkpointing and swapping to maximize memory savings while minimizing computation and transfer overhead.
+5. **`save` (`checkpoint_exclude_wrapper`) boundary design**:
+   - Declarative `exclude_region.save` targets named `nn.Module` submodules; only extract compute-heavy operators into dedicated submodules when excluding them saves meaningful time, and let lightweight operators stay in the outer recompute region.
+   - Because `CheckpointExcludeWrapper` rebuilds boundary inputs from outer checkpoint replay without retaining them, keep tensor-allocating preprocessing ops (such as `cast` or `.contiguous()`) outside the `save` boundary and feed inputs directly into the operator.
+   - Because `save` outputs are always retained until backward, cast outputs down to the target activation dtype and omit unnecessary auxiliary tensors before returning from the `save` module.
+
+---
+
+## Adapting Shared-State Modules for Recomputation
+
+When checkpointed layers read or write cross-layer shared state, backward replays layers in reverse order. Mutating a shared container in place or re-publishing during replay can corrupt dependencies or pin tensors in memory. Follow these rules:
+
+1. **Avoid in-place shared-container mutation; use immutable prefixes or producer-keyed per-forward state**:
+   - **Immutable prefix tuples (`AttentionResidual` example)**: When passing completed block history across layers, build a new tuple (`blocks = blocks + (prefix,)`) rather than mutating a shared `list` (`append`). Each layer's checkpoint captures only its own prefix slice, allowing later block tensors to be freed in LIFO order as soon as downstream consumers finish backward.
+   - **Producer-keyed per-forward state (`CSA2` example)**: In `SharedCompressedAttentionState` (`hyper_parallel/components/modules/attention/compressed_sparse_attention2/compressed_sparse_attention2.py`), allocate one state object per model `forward` and index entries by `source_layer` (e.g., `compressed_kv_by_source[source_layer]`, `index_key_by_source[source_layer]`) instead of a single mutable slot, so multiple Full/Reindex groups and replayed consumers never overwrite each other.
+2. **Suppress state writes during recomputation replay (`is_recomputing()`)**:
+   - Guard shared-state `publish_*` methods with `hyper_parallel.core.activation_memory.recompute_state.is_recomputing()`. During replay, return `False` without overwriting so replayed consumers still read the original autograd-connected tensors published in the initial forward (see `CSA2`'s `publish_compressed_kv` and `publish_topk_indices`).
+3. **Pin only discrete or non-replayable boundaries**:
+   - When discrete decisions (such as Top-K indices) or non-replayable producer logic must stay fixed across replay, wrap only that minimal boundary with `checkpoint_exclude_wrapper`. For example, `CSA2` uses the model post-install hook `configure_deepseek_v41_activation_checkpointing` to call `indexer.enable_selection_exclude()`, pinning only `indexer._select_tokens` while still recomputing projections in the enclosing layer; meanwhile, lightweight stateless modules like `AttentionResidual` should stay inside the outer recompute region without separate `save` exclusions.
+4. **Preserve cross-rank collective symmetry during replay**:
+   - If a recomputed region contains collectives across ranks, ensure `early_stop=True` cannot skip collectives unevenly across ranks (set `early_stop=False` where needed).

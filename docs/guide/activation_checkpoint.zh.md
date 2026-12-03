@@ -260,3 +260,23 @@ SwapManager().set_forward_prefetch_layer(model.layers[i], model.layers[i + 1])
    - 计算密集层（如 softmax）：用 checkpoint，重计算开销可接受
    - 内存密集层（如大型 MLP）：用 swap，DMA 传输开销更低
 4. **协同配置**：混合使用 checkpoint 和 swap 可最大化内存节省并最小化计算/传输开销
+5. **`save`（`checkpoint_exclude_wrapper`）边界设计**：
+   - 声明式 `exclude_region.save` 以 `nn.Module` 为配置粒度；仅对重计算开销显著的重算子才拆分为独立子 `nn.Module` 暴露给外界，轻量级算子直接跟随外层重算更省显存；
+   - `recompute -> save` 边界来自输入的激活可通过外层重放重建而免于保存，因此应把 `cast`、`.contiguous()` 等会分配新张量的预处理留在 `save` 外部，让输入直接喂入核心算子；
+   - `save` 区域的输出会被保留至反向，应在返回前转为目标激活精度并裁剪不必要的附加输出，使保留体积尽可能小。
+
+---
+
+## 共享状态写入与重计算适配
+
+当被重计算的层之间存在跨层共享状态写入/读取时，反向传播会按逆序重放各层前向，直接复用或原地修改共享容器会破坏依赖或阻止显存释放。适配时应遵循以下规则：
+
+1. **避免原地修改共享容器，采用不可变传递或按源层索引隔离**：
+   - **不可变前缀传递（以 `AttentionResidual` 为例）**：跨层传递已完成块的 `history` 时，使用不可变 `tuple` 拼接（`blocks = blocks + (prefix,)`），不要用可变 `list.append(prefix)`。这样每一层的 checkpoint 只捕获到当前层为止的前缀，反向经过下游消费层后，后续 block 张量即可按 LIFO 顺序及时释放。
+   - **按 `source_layer` 键控的每轮独立状态（以 `CSA2` 为例）**：在 `SharedCompressedAttentionState`（`hyper_parallel/components/modules/attention/compressed_sparse_attention2/compressed_sparse_attention2.py`）中，每次模型 `forward` 新建状态对象，并按生产者层号存储共享激活（如 `compressed_kv_by_source[source_layer]`、`index_key_by_source[source_layer]`），而不是共用单个可覆盖字段，保证多个 Full/Reindex 组与后续重放消费互不踩踏。
+2. **在重放阶段屏蔽重复写入（`is_recomputing()`）**：
+   - `publish_*` 写入接口应检测 `hyper_parallel.core.activation_memory.recompute_state.is_recomputing()`；当处于重计算重放时直接跳过写入（`return False`），让被重放的消费者继续读取首次前向发布的、带完整 autograd 图的张量，避免版本冲突或图断裂（参考 `CSA2` 的 `publish_compressed_kv` / `publish_topk_indices`）。
+3. **只对不可重放或离散决策边界做局部排除，避免整块取消重算**：
+   - 对会跨重放保持一致的离散选择（例如 Top-K 索引）或不可重放的生产者，仅在最小边界接入 `checkpoint_exclude_wrapper`：如 `CSA2` 通过模型级后置钩子 `configure_deepseek_v41_activation_checkpointing` 调用 `indexer.enable_selection_exclude()`，仅固定 `indexer._select_tokens` 的离散 Top-K 输出，而投影等其余计算仍正常参与层内重计算；而像 `AttentionResidual` 这类纯局部无共享写入的轻量模块，则无需单独配置 `save`，直接跟随外层重计算即可。
+4. **注意重放时的跨卡通信对称性**：
+   - 若重计算区域内部包含跨卡集合通信，需在 `checkpoint_wrapper` 上确认不会因 `early_stop=True` 导致不同 rank 提前终止重放而出现集合通信次数不一致（必要时显式设置 `early_stop=False`）。
