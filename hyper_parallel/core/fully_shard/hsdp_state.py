@@ -34,6 +34,7 @@ from hyper_parallel.core.fully_shard.utils import (
     SourceShardMetaInfo,
 )
 from hyper_parallel.core.fully_shard.hsdp_param import HSDPParamV2
+from hyper_parallel.core.fully_shard.hsdp_scheduler import _resolve_module_hook
 from hyper_parallel.core.fully_shard.param_group import HSDPParamGroup, AllReduceParamGroup
 
 logger = get_logger("FSDP")
@@ -582,6 +583,8 @@ class HSDPStateV2:
             self.hsdp_params,
         )
         if not self.is_shard:
+            if not async_op:
+                self._notify_home_ready()
             return
 
         if self.comm_fusion_policy.enable_comm_fusion and self.param_group is not None:
@@ -609,6 +612,7 @@ class HSDPStateV2:
             self.hsdp_params,
         )
         if not self.is_shard:
+            self._notify_home_ready()
             return
 
         if self.comm_fusion_policy.enable_comm_fusion and self.param_group is not None:
@@ -617,6 +621,13 @@ class HSDPStateV2:
             for param in self.hsdp_params:
                 param.wait_for_unshard()
         self.is_shard = False
+        self._notify_home_ready()
+
+    def _notify_home_ready(self) -> None:
+        """Notify the module at demand, including when its home weights are already installed."""
+        hook = _resolve_module_hook(getattr(self, "_module_post_unshard_hook", None))
+        if hook is not None:
+            hook(self)
 
     def set_gradient_scaling_factor(self, factor):
         """Propagate the gradient scaling factor to the layer that applies it.

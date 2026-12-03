@@ -15,6 +15,7 @@
 """HSDP scheduler"""
 import functools
 import inspect
+import weakref
 from collections import deque
 from itertools import chain
 from typing import Any, Callable, List, Mapping, Optional, ParamSpec, Tuple, TypeVar, Union
@@ -109,6 +110,16 @@ class HSDPSchedulerContext:
         self.pre_all_reduce_groups[-1].extend(groups)
 
 
+def _resolve_module_hook(reference):
+    """Resolve a cached weak method without extending its module's lifetime."""
+    if reference is None:
+        return None
+    hook = reference()
+    if hook is None:
+        raise RuntimeError("FSDP module hook owner was released before its unit")
+    return hook
+
+
 class HSDPSchedulerV2:
     """HSDPScheduler is used to scheduler hsdp"""
 
@@ -167,6 +178,9 @@ class HSDPSchedulerV2:
         # so unshard / PostBackward / reshard run once per forward (aligned with PyTorch FSDP2).
         self._fsdp_group_post_pending: Optional[set] = set() if len(self.modules) > 1 else None
         self._new_cell_state()
+        self._module_pre_forward_hook = None
+        self._module_pre_reduce_hook = None
+        self._discover_module_hooks()
         self._register_hooks()
 
     def _new_cell_state(self):
@@ -190,6 +204,42 @@ class HSDPSchedulerV2:
             self.device,
             source_shard_infos=self.source_shard_infos,
         )
+
+    def _discover_module_hooks(self) -> None:
+        """Discover enabled unit-root hooks and reject swallowed child providers."""
+        state = self.hsdp_state
+        state._module_post_unshard_hook = None
+        self._module_prefetch_hook = None
+        owners = {}
+        for param in state.hsdp_params:
+            info = param._module_info
+            for owner in (info.module, *info.shared_modules):
+                if getattr(owner, "fsdp_lifecycle_hooks_enabled", False):
+                    owners[id(owner)] = owner
+        enabled_roots = [owner for owner in self.modules if getattr(owner, "fsdp_lifecycle_hooks_enabled", False)]
+        if owners and (len(self.modules) != 1 or any(owner is not self.cell for owner in owners.values())):
+            raise ValueError("enabled expert lifecycle providers must form an independent FSDP unit")
+        if not enabled_roots:
+            return
+        if len(self.modules) != 1 or len(enabled_roots) != 1:
+            raise ValueError("module lifecycle hooks require an independent single-root FSDP unit")
+        owner = enabled_roots[0]
+        for name, arguments, target, attribute in (
+            ("fsdp_pre_forward", (state, (), {}), self, "_module_pre_forward_hook"),
+            ("fsdp_post_unshard", (state,), state, "_module_post_unshard_hook"),
+            ("fsdp_pre_reduce", (state,), self, "_module_pre_reduce_hook"),
+            ("fsdp_prefetch_submitted", (state, "backward"), self, "_module_prefetch_hook"),
+        ):
+            hook = getattr(owner, name, None)
+            if hook is None and name == "fsdp_prefetch_submitted":
+                continue
+            if not callable(hook):
+                raise ValueError(f"enabled FSDP module must implement {name}")
+            try:
+                inspect.signature(hook).bind(*arguments)
+            except TypeError as error:
+                raise ValueError(f"invalid module hook signature: {name}") from error
+            setattr(target, attribute, weakref.WeakMethod(hook))
 
     def _register_hooks(self):
         """Register the forward and backward hooks driving shard/unshard."""
@@ -316,7 +366,13 @@ class HSDPSchedulerV2:
     def _hsdp_forward_pre_hook(self, unused_cell, args, kwargs):
         """Forward pre hook to unsharded parameter for forward process."""
         logger.debug("hook=forward_pre enter module=%s", self.hsdp_state)
+        prepare = _resolve_module_hook(getattr(self, "_module_pre_forward_hook", None))
         if self.scheduler_state == FSDPSchedulerState.PRE_BACKWARD:
+            if prepare is not None:
+                if self.hsdp_state.is_shard:
+                    raise RuntimeError("FSDP replay requires restored home parameters")
+                prepare(self.hsdp_state, args, kwargs)
+                self.hsdp_state.wait_for_unshard()
             logger.debug("hook=forward_pre skip module=%s reason=pre_backward", self.hsdp_state)
             return args, kwargs
         if self.scheduler_ctx.root_bp_state:
@@ -327,6 +383,8 @@ class HSDPSchedulerV2:
             cast_fn = functools.partial(cast_fp_tensor, self.mp_policy.param_dtype)
             args = apply_to_tensors(cast_fn, args)
             kwargs = apply_to_tensors(cast_fn, kwargs)
+        if prepare is not None:
+            prepare(self.hsdp_state, args, kwargs)
         with profiler_record(f"pre_forward unshard:{self.hsdp_state.module_name}"):
             logger.debug("hook=forward_pre action=unshard module=%s", self.hsdp_state)
             self.hsdp_state.unshard()
@@ -407,15 +465,18 @@ class HSDPSchedulerV2:
             logger.debug("hook=backward_pre action=unshard module=%s", self.hsdp_state)
             self.hsdp_state.unshard()
         for prefetch_cell in self.backward_prefetch_cells:
-            prefetch_state = prefetch_cell.hsdp_scheduler.hsdp_state
-            with profiler_record(f"pre_backward prefetch:"
-                                 f"{prefetch_state.module_name}"):
+            target = prefetch_cell.hsdp_scheduler
+            prefetch_state = target.hsdp_state
+            with profiler_record(f"pre_backward prefetch:" f"{prefetch_state.module_name}"):
                 logger.debug(
                     "hook=backward_pre action=prefetch module=%s target=%s",
                     self.hsdp_state,
                     prefetch_state,
                 )
                 prefetch_state.prefetch()
+                notify = _resolve_module_hook(getattr(target, "_module_prefetch_hook", None))
+                if notify is not None:
+                    notify(prefetch_state, "backward")
 
     # pylint: disable=W0613
     def _hsdp_backward_hook(self, cell, grad_inputs, grad_outputs):
@@ -426,9 +487,17 @@ class HSDPSchedulerV2:
             logger.debug("hook=backward_hook action=post_backward module=%s", self.hsdp_state)
             # An empty root would consume a child's tail without issuing its own work.
             if not self.scheduler_ctx.defer_grad_finalize or self.hsdp_state.hsdp_params:
+                self._notify_pre_reduce()
                 self.hsdp_state.post_backward()
         if self._fsdp_group_post_pending is not None:
             self._fsdp_group_post_pending.clear()
+
+    def _notify_pre_reduce(self) -> None:
+        """Deliver module-owned gradients before FSDP reduction."""
+        delivery = _resolve_module_hook(getattr(self, "_module_pre_reduce_hook", None))
+        if delivery is not None:
+            with torch.profiler.record_function("fsdp::gradient_delivery"):
+                delivery(self.hsdp_state)
 
     # pylint: disable=W0613
     @staticmethod
@@ -606,6 +675,7 @@ class HSDPSchedulerV2:
         state = self.hsdp_state
         if not state.hsdp_params:
             return
+        self._notify_pre_reduce()
         state.accumulate_grads_in_reduce_dtype_and_reshard()
         if not state.reduce_grads:
             return

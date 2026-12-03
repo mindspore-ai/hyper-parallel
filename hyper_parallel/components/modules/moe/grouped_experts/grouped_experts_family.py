@@ -20,8 +20,8 @@ The MoE package exports the factory and config; the legacy production entry is u
 
 from __future__ import annotations
 
-import warnings
 from typing import Any
+import warnings
 
 from torch import nn
 
@@ -48,6 +48,10 @@ def validate_grouped_experts(
 ) -> None:
     """Validate expert ownership and backend-specific transport options."""
     del context
+    if not member.selectors["moonep"] and (
+            member.arguments.get("execution_backend", "collective_autograd") != "collective_autograd"
+            or member.arguments.get("execution_options")):
+        raise ValueError("MoonEP execution backend/options require moonep=True")
     if not isinstance(member.arguments.get("overlap_shared_expert", True), bool):
         raise ValueError("overlap_shared_expert must be bool")
     if module is not None and not isinstance(module, GroupedExpertsModule):
@@ -94,12 +98,23 @@ def grouped_experts_sharding(
 
 @module_replacement
 def GroupedExperts(  # pylint: disable=invalid-name
-    *, config: GroupedExpertsConfig | None = None, module: nn.Module | None = None,
-    module_fqn: str = "", context: Any = None, mesh: Any = None,
-    megakernel: bool = False, moonep: bool = False, overlap_shared_expert: bool = True,
-    activation_dtype: str = "input", swiglu_limit: float | None = None,
-    dispatch_mode: str = "push", initial_capacity_factor: float | None = None,
-    capacity_growth_factor: float | None = None, moonep_replica_capacity: int | None = None,
+    *,
+    config: GroupedExpertsConfig | None = None,
+    module: nn.Module | None = None,
+    module_fqn: str = "",
+    context: Any = None,
+    mesh: Any = None,
+    megakernel: bool = False,
+    moonep: bool = False,
+    overlap_shared_expert: bool = True,
+    activation_dtype: str = "input",
+    swiglu_limit: float | None = None,
+    dispatch_mode: str = "push",
+    initial_capacity_factor: float | None = None,
+    capacity_growth_factor: float | None = None,
+    moonep_replica_capacity: int | None = None,
+    execution_backend: str = "collective_autograd",
+    execution_options: dict | None = None,
 ) -> nn.Module:
     """Construct the local/EP member through the existing shared builder.
 
@@ -118,38 +133,62 @@ def GroupedExperts(  # pylint: disable=invalid-name
         initial_capacity_factor: Mega push receive-capacity factor; None uses the backend default.
         capacity_growth_factor: Mega push growth factor; None uses the backend default.
         moonep_replica_capacity: Maximum remote expert rows per rank; None means E/EP.
+        execution_backend: MoonEP strategy: collective_autograd or collective_managed.
+        execution_options: Explicit MoonEP policy, transport and reuse options.
 
     Note:
         Local NPU grouped-GEMM and ordinary EP slot transport are implemented.
         Dense TP uses TP-extend-EP with complete expert matrices (ETP=1).
         Mega uses the optional HyperMulticore executor. MoonEP uses ordinary differentiable collective transport.
     """
-    return build_family(GroupedExperts, config=config, module=module, module_fqn=module_fqn,
-                        context=context, mesh=mesh, megakernel=megakernel, moonep=moonep,
-                        overlap_shared_expert=overlap_shared_expert,
-                        activation_dtype=activation_dtype, swiglu_limit=swiglu_limit,
-                        dispatch_mode=dispatch_mode, initial_capacity_factor=initial_capacity_factor,
-                        capacity_growth_factor=capacity_growth_factor, moonep_replica_capacity=moonep_replica_capacity)
+    return build_family(
+        GroupedExperts,
+        config=config,
+        module=module,
+        module_fqn=module_fqn,
+        context=context,
+        mesh=mesh,
+        megakernel=megakernel,
+        moonep=moonep,
+        overlap_shared_expert=overlap_shared_expert,
+        activation_dtype=activation_dtype,
+        swiglu_limit=swiglu_limit,
+        dispatch_mode=dispatch_mode,
+        initial_capacity_factor=initial_capacity_factor,
+        capacity_growth_factor=capacity_growth_factor,
+        moonep_replica_capacity=moonep_replica_capacity,
+        execution_backend=execution_backend,
+        execution_options=execution_options,
+    )
 
 
-register_module_family(ModuleFamily(
-    name="routed_grouped_experts", baseline=GroupedExperts,
-    variants={
-        "local": "hyper_parallel.components.modules.moe.grouped_experts.grouped_experts.GroupedExpertsModule",
-        "ep": "hyper_parallel.components.modules.moe.grouped_experts.ep.ep_grouped_experts.EPGroupedExperts",
-        "ep_mega": ("hyper_parallel.components.modules.moe.grouped_experts.ep."
-                    "ep_mega_grouped_experts.EPMegaGroupedExperts"),
-        "ep_moonep": ("hyper_parallel.components.modules.moe.grouped_experts.ep."
-                      "moonep_grouped_experts.MoonEPGroupedExperts"),
-    },
-    default_variant="local", parallel_axis="ep",
-    selector_specs={"megakernel": SelectorSpec(bool, False), "moonep": SelectorSpec(bool, False)},
-    variant_rules=(
-        VariantRule({"megakernel": False, "moonep": False, "parallel": True}, "ep"),
-        VariantRule({"megakernel": True, "moonep": False, "parallel": False}, "local"),
-        VariantRule({"megakernel": True, "moonep": False, "parallel": True}, "ep_mega"),
-        VariantRule({"megakernel": False, "moonep": True, "parallel": False}, "local"),
-        VariantRule({"megakernel": False, "moonep": True, "parallel": True}, "ep_moonep"),
-    ),
-    sharding=grouped_experts_sharding, validate=validate_grouped_experts,
-))
+register_module_family(
+    ModuleFamily(
+        name="routed_grouped_experts",
+        baseline=GroupedExperts,
+        variants={
+            "local": "hyper_parallel.components.modules.moe.grouped_experts.grouped_experts.GroupedExpertsModule",
+            "ep": "hyper_parallel.components.modules.moe.grouped_experts.ep.ep_grouped_experts.EPGroupedExperts",
+            "ep_mega": (
+                "hyper_parallel.components.modules.moe.grouped_experts.ep."
+                "ep_mega_grouped_experts.EPMegaGroupedExperts"
+            ),
+            "ep_moonep": (
+                "hyper_parallel.components.modules.moe.grouped_experts.ep."
+                "moonep_grouped_experts.MoonEPGroupedExperts"
+            ),
+        },
+        default_variant="local",
+        parallel_axis="ep",
+        selector_specs={"megakernel": SelectorSpec(bool, False), "moonep": SelectorSpec(bool, False)},
+        variant_rules=(
+            VariantRule({"megakernel": False, "moonep": False, "parallel": True}, "ep"),
+            VariantRule({"megakernel": True, "moonep": False, "parallel": False}, "local"),
+            VariantRule({"megakernel": True, "moonep": False, "parallel": True}, "ep_mega"),
+            VariantRule({"megakernel": False, "moonep": True, "parallel": False}, "local"),
+            VariantRule({"megakernel": False, "moonep": True, "parallel": True}, "ep_moonep"),
+        ),
+        sharding=grouped_experts_sharding,
+        validate=validate_grouped_experts,
+    )
+)
