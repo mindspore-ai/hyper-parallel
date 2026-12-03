@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["DiTTrainer"]
+
 import inspect
 from collections import defaultdict
 from typing import Any, Dict
@@ -360,6 +362,3 @@ class DiTTrainer:
         self.base.on_train_end()
         synchronize()
         self.base.destroy_distributed()
-
-
-__all__ = ["DiTTrainer"]

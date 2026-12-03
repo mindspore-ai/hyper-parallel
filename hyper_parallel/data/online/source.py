@@ -16,6 +16,11 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "OnlineDataPath",
+    "OnlinePathSpec",
+]
+
 import glob
 import os
 from collections.abc import Callable, Mapping, Sequence
@@ -446,9 +451,3 @@ class _OnlineLeafSourceLoader:
 
         online_split_expressions = (split_expressions[0], split_expressions[1], split_expressions[2])
         return online_split_expressions
-
-
-__all__ = [
-    "OnlineDataPath",
-    "OnlinePathSpec",
-]

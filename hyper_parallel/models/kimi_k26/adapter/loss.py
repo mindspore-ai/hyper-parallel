@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["KimiChunkedCausalLMLoss"]
+
 from typing import Any, Mapping
 
 import torch
@@ -84,6 +86,3 @@ class KimiChunkedCausalLMLoss(ChunkedCausalLMLoss):
                 prepared_loss_inputs["loss_mask"] = self._causal_shift(
                     loss_mask.to(torch.bool), False)
         return super().prepare_model_inputs(model_inputs, prepared_loss_inputs)
-
-
-__all__ = ["KimiChunkedCausalLMLoss"]

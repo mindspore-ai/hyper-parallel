@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["render_component_source", "observe_wrapper_source"]
+
 import ast
 import importlib
 import inspect
@@ -134,9 +136,6 @@ def _unchanged_component_base(node: ast.AST) -> str | None:
     component = getattr(importlib.import_module(module), node.name)
     expected = ast.parse(render_component_source(component).source).body[0]
     return module if ast.dump(node) == ast.dump(expected) else None
-
-
-__all__ = ["render_component_source", "observe_wrapper_source"]
 
 
 def observe_wrapper_source(

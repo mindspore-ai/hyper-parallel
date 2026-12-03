@@ -17,6 +17,14 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "DataGroups",
+    "DataPlaneTransport",
+    "ModelParallelTransport",
+    "PreparedPayloadExchange",
+    "create_data_groups",
+]
+
 import math
 import pickle
 import struct
@@ -1064,12 +1072,3 @@ class ModelParallelTransport:
         if device_type == "cpu" or self._groups.model_parallel_tensor_group is None:
             return self._groups.model_parallel_group
         return self._groups.model_parallel_tensor_group
-
-
-__all__ = [
-    "DataGroups",
-    "DataPlaneTransport",
-    "ModelParallelTransport",
-    "PreparedPayloadExchange",
-    "create_data_groups",
-]

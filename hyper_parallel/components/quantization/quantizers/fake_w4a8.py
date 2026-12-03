@@ -20,6 +20,8 @@ that the all-MXFP8 GMM consumes after an on-the-fly MXFP4 quantize/dequantize
 step.
 """
 
+__all__ = ["FakeW4A8Quantizer"]
+
 from typing import Any, Optional
 
 import torch
@@ -308,6 +310,3 @@ class FakeW4A8Quantizer(Quantizer):
     ) -> MXFP8Tensor:
         """Quantize grouped weights through the fake-MXFP4 path."""
         return self.quantize(tensor, role="weight", **kwargs)
-
-
-__all__ = ["FakeW4A8Quantizer"]

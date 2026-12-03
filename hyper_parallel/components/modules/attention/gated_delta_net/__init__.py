@@ -13,7 +13,8 @@
 # limitations under the License.
 # ============================================================================
 """GatedDeltaNet family and its complete local algorithm."""
-from .gated_delta_net_family import GatedDeltaNet
-from .gated_delta_net import GatedDeltaNetModule
 
 __all__ = ["GatedDeltaNet", "GatedDeltaNetModule"]
+
+from .gated_delta_net_family import GatedDeltaNet
+from .gated_delta_net import GatedDeltaNetModule

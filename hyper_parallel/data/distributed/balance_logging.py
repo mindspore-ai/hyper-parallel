@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["format_balance_stats", "log_balance_stats"]
+
 import logging
 from collections.abc import Sequence
 from typing import Any
@@ -100,6 +102,3 @@ def log_balance_stats(stats: dict[str, Any], step: int) -> None:
         step: One-based delivered step number.
     """
     logger.info("%s", format_balance_stats(stats, step))
-
-
-__all__ = ["format_balance_stats", "log_balance_stats"]

@@ -27,6 +27,8 @@ scores, so loss / grad_norm / expert-load statistics from that mode are meaningl
 and must not be reported as an efficiency result; correctness runs keep it off.
 """
 
+__all__ = ["kimi_k26_ep_compute_fn"]
+
 import logging
 from typing import Any, Callable, Optional
 
@@ -112,6 +114,3 @@ def kimi_k26_ep_compute_fn(
         capacity_factor=capacity_factor,
         overlap_fn=overlap_shared if overlap_shared_expert else None,
     )
-
-
-__all__ = ["kimi_k26_ep_compute_fn"]

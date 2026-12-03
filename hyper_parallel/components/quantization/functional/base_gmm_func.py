@@ -21,6 +21,12 @@ direction, group normalization, and backend calls. The shared template derives
 the dgrad direction and owns weight-view cleanup.
 """
 
+__all__ = [
+    "GroupedLinear",
+    "_GroupedLinearFunction",
+    "validate_grouped_linear_inputs",
+]
+
 from abc import ABC, abstractmethod
 from typing import Optional
 
@@ -425,10 +431,3 @@ class _GroupedLinearFunction(torch.autograd.Function):  # pylint: disable=abstra
 
         grad_input, grad_weight = ctx.strategy.backward(ctx, grad_output)
         return grad_input, grad_weight, None, None, None
-
-
-__all__ = [
-    "GroupedLinear",
-    "_GroupedLinearFunction",
-    "validate_grouped_linear_inputs",
-]

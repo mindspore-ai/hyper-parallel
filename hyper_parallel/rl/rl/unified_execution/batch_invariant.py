@@ -15,6 +15,8 @@
 """Guard the shared TorchNPU policy against conflicting vLLM worker patches."""
 from __future__ import annotations
 
+__all__ = ["guard_training_numerics", "initialize_batch_invariant", "normalize_policy", "verify_batch_invariant"]
+
 import os
 import sys
 from collections.abc import Mapping
@@ -26,8 +28,6 @@ from hyper_parallel.components.parallelism_invariant.utils.batch_invariant impor
 
 if TYPE_CHECKING:
     from torch import nn
-
-__all__ = ["guard_training_numerics", "initialize_batch_invariant", "normalize_policy", "verify_batch_invariant"]
 
 
 def _check_conflicts() -> None:

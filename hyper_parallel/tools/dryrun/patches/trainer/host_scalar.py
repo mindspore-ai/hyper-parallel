@@ -14,6 +14,11 @@
 # ============================================================================
 """Training-flow host-scalar shim and token-count binding for FakeTensors."""
 
+__all__ = [
+    "FakeHostScalarShim",
+    "token_count_scalar_context",
+]
+
 from contextlib import AbstractContextManager, contextmanager
 from typing import Any, Callable, Dict, Iterator, Mapping
 
@@ -129,9 +134,3 @@ def token_count_scalar_context(
     finally:
         base_module.count_loss_token = original_base_count
         text_trainer_module.count_loss_token = original_text_count
-
-
-__all__ = [
-    "FakeHostScalarShim",
-    "token_count_scalar_context",
-]

@@ -14,6 +14,8 @@
 # ============================================================================
 """Declare Qwen2-MoE parameter sharding roles."""
 
+__all__ = ["build_parameter_sharding_rules"]
+
 from typing import Any
 
 
@@ -24,6 +26,3 @@ def build_parameter_sharding_rules() -> list[tuple[list[str], Any]]:
     )
 
     return [(["shared_expert_gate"], ParamRole.REPLICATED)]
-
-
-__all__ = ["build_parameter_sharding_rules"]

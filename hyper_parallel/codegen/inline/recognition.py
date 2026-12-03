@@ -29,6 +29,17 @@ is covered the moment its runtime factory exists.
 
 from __future__ import annotations
 
+__all__ = [
+    "InnerWrapperTarget",
+    "ReplacementArgument",
+    "ReplacementTarget",
+    "adapter_path_parts",
+    "class_name_of",
+    "family_from_target",
+    "inner_wrapper_target",
+    "replacement_target",
+]
+
 import ast
 import inspect
 import os
@@ -798,15 +809,3 @@ def _original_forward_binding(tree: ast.AST) -> str | None:
         ):
             return target.id
     return None
-
-
-__all__ = [
-    "InnerWrapperTarget",
-    "ReplacementArgument",
-    "ReplacementTarget",
-    "adapter_path_parts",
-    "class_name_of",
-    "family_from_target",
-    "inner_wrapper_target",
-    "replacement_target",
-]

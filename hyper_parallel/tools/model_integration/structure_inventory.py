@@ -16,6 +16,15 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "DifferenceCategory",
+    "InventoryDifference",
+    "ModelInventory",
+    "build_model_inventory",
+    "diff_inventories",
+    "inspect_local_model_assets",
+]
+
 import inspect
 import json
 from dataclasses import asdict, dataclass, field
@@ -79,6 +88,7 @@ def _shape(value: Any) -> list[int]:
 
 
 def _layout(value: Any) -> dict[str, Any] | None:
+    """Describe a tensor's mesh and placements when distributed layout information is available."""
     layout = getattr(value, "layout", None)
     if layout is None:
         placements = getattr(value, "placements", None)
@@ -106,6 +116,7 @@ def _forward_signature(module: Any) -> str | None:
 
 
 def _config_dict(model: Any) -> dict[str, Any]:
+    """Represent the model configuration for the structure inventory."""
     config = getattr(model, "config", None)
     if config is None:
         return {}
@@ -314,13 +325,3 @@ def diff_inventories(
             InventoryDifference("config", reference.config, candidate.config, category, reason)
         )
     return differences
-
-
-__all__ = [
-    "DifferenceCategory",
-    "InventoryDifference",
-    "ModelInventory",
-    "build_model_inventory",
-    "diff_inventories",
-    "inspect_local_model_assets",
-]

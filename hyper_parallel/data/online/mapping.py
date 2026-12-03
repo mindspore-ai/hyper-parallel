@@ -16,6 +16,11 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "build_online_mapping_source",
+    "MappingTransformDataset",
+]
+
 import glob
 import json
 import os
@@ -637,9 +642,3 @@ class _OnlineMappingSourceBuilder(_OnlineSourceBuilder):
             raise ValueError("Online Mapping sample targets must be non-negative")
 
         return normalized_sizes
-
-
-__all__ = [
-    "build_online_mapping_source",
-    "MappingTransformDataset",
-]

@@ -16,6 +16,12 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "replace_hif8_linear",
+    "replace_linear_with_policy",
+    "replace_mxfp8_linear",
+]
+
 from collections.abc import Mapping
 from typing import Any
 
@@ -141,9 +147,3 @@ register_module_family(ModuleFamily(
         ),
     ),
 ))
-
-__all__ = [
-    "replace_hif8_linear",
-    "replace_linear_with_policy",
-    "replace_mxfp8_linear",
-]

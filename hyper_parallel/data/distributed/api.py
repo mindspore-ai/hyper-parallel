@@ -65,6 +65,8 @@ consistent across ranks and compatible with restored checkpoints.
 
 from __future__ import annotations
 
+__all__ = ["DistributedDatasetConfig", "build_distributed_dataloader"]
+
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -851,6 +853,3 @@ def _build_distributed_dataloader_impl(
             ),
             device_prefetch=device_prefetch if state.topology.is_constructor else None,
         )
-
-
-__all__ = ["DistributedDatasetConfig", "build_distributed_dataloader"]

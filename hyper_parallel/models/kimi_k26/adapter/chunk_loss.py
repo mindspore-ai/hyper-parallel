@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["bind_chunk_loss"]
+
 import functools
 from typing import Any
 
@@ -164,6 +166,3 @@ def bind_chunk_loss(model: nn.Module) -> None:
             companion_attrs={"_hp_kimi_k26_chunk_loss_bound": True},
         )
     )
-
-
-__all__ = ["bind_chunk_loss"]

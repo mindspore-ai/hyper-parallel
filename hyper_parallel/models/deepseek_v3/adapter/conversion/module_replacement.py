@@ -14,6 +14,6 @@
 # ============================================================================
 """Compatibility imports for existing DeepSeek-V3 Dense Linear replacement configurations."""
 
-from hyper_parallel.components.quantization.modules.replacement import replace_linear
-
 __all__ = ["replace_linear"]
+
+from hyper_parallel.components.quantization.modules.replacement import replace_linear

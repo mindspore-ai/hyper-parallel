@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["start_codegen_sidecar"]
+
 import logging
 import os
 from pathlib import Path
@@ -119,6 +121,3 @@ def start_codegen_sidecar(
     monitor.start()
     logger.info("Started Codegen sidecar process %s for %s", process.pid, resolved_config)
     return process
-
-
-__all__ = ["start_codegen_sidecar"]

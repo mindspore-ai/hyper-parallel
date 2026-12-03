@@ -14,6 +14,8 @@
 # ============================================================================
 """Declare Kimi Delta Attention parameter sharding roles."""
 
+__all__ = ["build_parameter_sharding_rules"]
+
 from typing import Any
 
 
@@ -34,6 +36,3 @@ def build_parameter_sharding_rules() -> list[tuple[list[str], Any]]:
         (["f_b_proj", "b_proj", "g_proj", "g_b_proj"], ParamRole.COLWISE),
         (["vision_tower.", "mm_projector."], ParamRole.REPLICATED),
     ]
-
-
-__all__ = ["build_parameter_sharding_rules"]

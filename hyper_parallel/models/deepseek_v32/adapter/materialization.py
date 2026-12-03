@@ -14,6 +14,8 @@
 # ============================================================================
 """Rebuild DeepSeek-V3.2 rotary buffers after empty materialization."""
 
+__all__ = ["register_rotary_materialization"]
+
 import torch
 from torch import nn
 from transformers.models.deepseek_v32.modeling_deepseek_v32 import DeepseekV32RotaryEmbedding
@@ -32,6 +34,3 @@ def register_rotary_materialization(model: nn.Module) -> None:
             register_rebuildable_buffer(
                 module, name, value=value.to(dtype=getattr(module, name).dtype), persistent=False,
             )
-
-
-__all__ = ["register_rotary_materialization"]

@@ -14,6 +14,8 @@
 # ============================================================================
 """Build an independent Dense Linear strategy from resolved policy data."""
 
+__all__ = ["build_linear_strategy"]
+
 from typing import Optional
 
 from hyper_parallel.components.quantization.config import (
@@ -90,6 +92,3 @@ def build_linear_strategy(
         f"fake={config.is_fake_quantize}, weight_format={config.weight_format!r}, "
         f"act_format={config.act_format!r}."
     )
-
-
-__all__ = ["build_linear_strategy"]

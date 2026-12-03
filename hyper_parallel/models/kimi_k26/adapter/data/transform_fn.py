@@ -44,6 +44,14 @@ which stays importable for callers that drive it directly.
 
 from __future__ import annotations
 
+__all__ = [
+    "KimiOmniTransform",
+    "KimiPackingOmniTransform",
+    "KimiVLMChatTransform",
+    "build_kimi_omni_transform",
+    "build_kimi_vlm_data_transform",
+]
+
 import math
 import os
 import re
@@ -757,12 +765,3 @@ def build_kimi_vlm_data_transform(
                                 pad_granularity=pad_granularity,
                                 image_max_pixels=image_max_pixels,
                                 truncate_mode=truncate_mode)
-
-
-__all__ = [
-    "KimiOmniTransform",
-    "KimiPackingOmniTransform",
-    "KimiVLMChatTransform",
-    "build_kimi_omni_transform",
-    "build_kimi_vlm_data_transform",
-]

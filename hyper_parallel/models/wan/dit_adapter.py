@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["WanDiTModelProvider"]
+
 import logging
 from typing import Any
 
@@ -117,6 +119,3 @@ class WanDiTModelProvider(DiffusersDiTModelProvider):
             seed=seed,
             **condition_kwargs,
         )
-
-
-__all__ = ["WanDiTModelProvider"]

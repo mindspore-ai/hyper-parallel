@@ -14,6 +14,8 @@
 # ============================================================================
 """Model-independent logical storage tracking with native snapshot output."""
 
+__all__ = ["LogicalMemoryTracker", "write_memory_snapshot"]
+
 import copy
 import functools
 import importlib
@@ -327,6 +329,3 @@ def write_memory_snapshot(snapshot: dict[str, Any], output_path: str) -> str:
             os.unlink(temporary_path)
         raise
     return str(destination)
-
-
-__all__ = ["LogicalMemoryTracker", "write_memory_snapshot"]

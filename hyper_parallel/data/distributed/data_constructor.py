@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["PackingDataConstructor", "default_collate_fn", "default_pack_fn"]
+
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -119,6 +121,3 @@ class PackingDataConstructor:
             raw_samples = [payloads[key] for key in packing_bin.sample_keys]
             packed_sequences.append(self._pack_fn(raw_samples, self._seq_len))
         return self._collate_fn(packed_sequences)
-
-
-__all__ = ["PackingDataConstructor", "default_collate_fn", "default_pack_fn"]

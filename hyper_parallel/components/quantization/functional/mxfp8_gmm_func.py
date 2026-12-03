@@ -14,6 +14,8 @@
 # ============================================================================
 """MXFP8 format hooks for the shared native grouped-linear flow."""
 
+__all__ = ["MXFP8GroupedLinear"]
+
 from typing import Optional
 
 import torch
@@ -131,6 +133,3 @@ class MXFP8GroupedLinear(GroupedLinear):
             group_list_type=group_list_type,
             output_dtype=output_dtype,
         )
-
-
-__all__ = ["MXFP8GroupedLinear"]

@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["DeepseekV41MegaGate"]
+
 from collections.abc import Mapping
 from typing import Any
 
@@ -150,6 +152,3 @@ class DeepseekV41MegaGate(MegaGate):
             lr = self.expert_bias_update_rate
         update_modality_bias(self.bias, self.tokens_per_expert, lr, vision_bias=self.bias_vl)
         self.tokens_per_expert.zero_()
-
-
-__all__ = ["DeepseekV41MegaGate"]

@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["build_online_omni_mapping_dataset"]
+
 from collections.abc import Mapping
 from typing import Any
 
@@ -120,6 +122,3 @@ class _OmniMappingDataset(MappingTransformDataset):
         """Apply the transform's final batch encoding hook."""
         encoded_batch = self.data_transform.encode_batch(batch)
         return encoded_batch
-
-
-__all__ = ["build_online_omni_mapping_dataset"]

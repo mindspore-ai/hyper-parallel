@@ -14,7 +14,7 @@
 # ============================================================================
 """Public multi_latent_attention construction and concrete algorithm."""
 
+__all__ = ["MultiLatentAttention", "MultiLatentAttentionModule"]
+
 from .multi_latent_attention import MultiLatentAttentionModule
 from .multi_latent_attention_family import MultiLatentAttention
-
-__all__ = ["MultiLatentAttention", "MultiLatentAttentionModule"]

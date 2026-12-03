@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["load_wan_transformer_config"]
+
 import json
 from pathlib import Path
 from typing import Any
@@ -84,6 +86,3 @@ def load_wan_transformer_config(
     config = _convert_veomni_wan_config(_load_json_config(config_source))
     config.update(overrides)
     return config
-
-
-__all__ = ["load_wan_transformer_config"]

@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["LocalBalancingDataLoader", "build_local_balancing_dataloader"]
+
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import replace
@@ -313,6 +315,3 @@ def build_local_balancing_dataloader(
             device_prefetch=device_prefetch,
             balance_stats_callback=log_balance_stats if config.log_balance else None,
         )
-
-
-__all__ = ["LocalBalancingDataLoader", "build_local_balancing_dataloader"]

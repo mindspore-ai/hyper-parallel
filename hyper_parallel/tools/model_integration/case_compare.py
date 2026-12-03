@@ -16,6 +16,15 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "compare_checkpoint_layouts",
+    "compare_parameter_probes",
+    "compare_preflight_configs",
+    "compare_scalar_curves",
+    "load_jsonl",
+    "summarize_performance",
+]
+
 import json
 import math
 import statistics
@@ -313,6 +322,7 @@ def _numeric_summary_delta(
         candidate: Mapping[str, Any],
         tolerance: Mapping[str, Any],
 ) -> dict[str, Any]:
+    """Compare captured parameter values or aggregate statistics against their tolerances."""
     max_abs_limit = tolerance_value(tolerance, "max_abs", "atol")
     relative_l2_limit = tolerance_value(tolerance, "relative_l2", "rtol")
     tolerance_combination = tolerance.get("combination", "all")
@@ -799,13 +809,3 @@ def compare_checkpoint_layouts(
         "candidate_event": candidate_event,
         "initialized_optimizer_entries": initialized_optimizer_entries,
     }
-
-
-__all__ = [
-    "compare_checkpoint_layouts",
-    "compare_parameter_probes",
-    "compare_preflight_configs",
-    "compare_scalar_curves",
-    "load_jsonl",
-    "summarize_performance",
-]

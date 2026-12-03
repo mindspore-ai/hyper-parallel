@@ -16,6 +16,15 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "BaseCandidateBuffer",
+    "FullSampleCheckpoint",
+    "IndexReplayCheckpoint",
+    "MappingReplayDataset",
+    "PackingCandidateBuffer",
+    "TokenBudgetCandidateBuffer",
+]
+
 import operator
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
@@ -538,13 +547,3 @@ class _OmniPackingPipeline(_BatchPipeline):
         """Apply the composed final batch encoder."""
         encoded_batch = self.batch_encoder(batch)
         return encoded_batch
-
-
-__all__ = [
-    "BaseCandidateBuffer",
-    "FullSampleCheckpoint",
-    "IndexReplayCheckpoint",
-    "MappingReplayDataset",
-    "PackingCandidateBuffer",
-    "TokenBudgetCandidateBuffer",
-]

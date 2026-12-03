@@ -14,6 +14,12 @@
 # ============================================================================
 """Dry-run configuration for logical LLM memory analysis."""
 
+__all__ = [
+    "DryRunConfig",
+    "DryRunSnapshotConfig",
+    "resolve_dryrun_config",
+]
+
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, Optional
@@ -126,10 +132,3 @@ def resolve_dryrun_config(value: object) -> DryRunConfig:
         except TypeError as error:
             raise ValueError(f"Invalid dry_run configuration: {error}") from error
     raise TypeError("TrainerConfig.dry_run must resolve to a DryRunConfig, mapping, or null")
-
-
-__all__ = [
-    "DryRunConfig",
-    "DryRunSnapshotConfig",
-    "resolve_dryrun_config",
-]

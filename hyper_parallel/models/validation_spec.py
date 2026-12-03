@@ -21,6 +21,18 @@ choose devices, topology, data, steps, and acceptance tolerances.
 
 from __future__ import annotations
 
+__all__ = [
+    "CheckpointValidationSpec",
+    "DataValidationSpec",
+    "ModelValidationSpec",
+    "ModuleParityCase",
+    "ObservationSpec",
+    "ParameterProbeSpec",
+    "SharedStateValidationSpec",
+    "StateInvariantSpec",
+    "TopologyConstraint",
+]
+
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal, Optional
 
@@ -208,16 +220,3 @@ class ModelValidationSpec:
     checkpoint: Optional[CheckpointValidationSpec] = None
     topology_constraints: tuple[TopologyConstraint, ...] = ()
     metadata: dict[str, Any] = field(default_factory=dict)
-
-
-__all__ = [
-    "CheckpointValidationSpec",
-    "DataValidationSpec",
-    "ModelValidationSpec",
-    "ModuleParityCase",
-    "ObservationSpec",
-    "ParameterProbeSpec",
-    "SharedStateValidationSpec",
-    "StateInvariantSpec",
-    "TopologyConstraint",
-]

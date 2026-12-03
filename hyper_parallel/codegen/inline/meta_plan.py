@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["normalize_inline_meta"]
+
 import logging
 from copy import copy
 from typing import Any
@@ -74,6 +76,3 @@ def _mark_shared_class_boundaries(meta: Any, full_class_map: dict[str, str]) -> 
                 "class forward is preserved for native per-instance application",
                 fqn, class_name,
             )
-
-
-__all__ = ["normalize_inline_meta"]

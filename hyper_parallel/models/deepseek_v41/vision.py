@@ -16,6 +16,12 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "DeepseekV41VisionAligner",
+    "DeepseekV41VisionTower",
+    "DeepseekV41VisionRMSNorm",
+]
+
 from typing import Any
 from types import SimpleNamespace
 
@@ -282,10 +288,3 @@ class DeepseekV41VisionAligner(SpatialMergeProjectorModule):
             input_size=int(config.v41_vision_hidden_size), hidden_size=int(config.hidden_size),
             output_size=int(config.hidden_size), downsample_ratio=int(config.v41_vision_downsample_ratio), bias=True,
         ))
-
-
-__all__ = [
-    "DeepseekV41VisionAligner",
-    "DeepseekV41VisionTower",
-    "DeepseekV41VisionRMSNorm",
-]

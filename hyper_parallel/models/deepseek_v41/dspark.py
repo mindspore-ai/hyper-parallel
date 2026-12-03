@@ -48,6 +48,14 @@ runtime-semantic deltas to revisit):
 
 from __future__ import annotations
 
+__all__ = [
+    "DSparkConfidenceHead",
+    "DSparkDraftAttention",
+    "DSparkMarkovHead",
+    "DSparkStage",
+    "DeepseekV41DSpark",
+]
+
 from typing import Any
 
 import torch
@@ -576,12 +584,3 @@ class DeepseekV41DSpark(nn.Module):
             "dspark_supervised_tokens": supervised.detach(),
         }
         return loss, metrics
-
-
-__all__ = [
-    "DSparkConfidenceHead",
-    "DSparkDraftAttention",
-    "DSparkMarkovHead",
-    "DSparkStage",
-    "DeepseekV41DSpark",
-]

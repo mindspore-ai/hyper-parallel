@@ -14,9 +14,9 @@
 # ============================================================================
 """Kimi K2.5/K2.6 model-family integration (registered as ``kimi_k26``)."""
 
-from typing import Any
-
 __all__ = ["get_adapter_spec"]
+
+from typing import Any
 
 
 def get_adapter_spec() -> Any:

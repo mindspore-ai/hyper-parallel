@@ -14,6 +14,16 @@
 # ============================================================================
 """Runtime resource, device, and virtual process-group management for dry-run."""
 
+__all__ = [
+    "DryRunRuntime",
+    "fake_process_group",
+    "init_fake_process_group",
+    "neutralize_device_capability_probes",
+    "resolve_target_device",
+    "select_simulation_device",
+    "simulation_runtime_context",
+]
+
 import logging
 import os
 from contextlib import contextmanager
@@ -232,14 +242,3 @@ def simulation_runtime_context(simulation_device: str) -> Iterator[None]:
         release_simulated_stream_holds()
         torch._dynamo.config.fake_tensor_cache_enabled = previous_cache_enabled  # pylint: disable=protected-access
         simulate_device_runtime(was_simulated, accelerator=previous_accelerator)
-
-
-__all__ = [
-    "DryRunRuntime",
-    "fake_process_group",
-    "init_fake_process_group",
-    "neutralize_device_capability_probes",
-    "resolve_target_device",
-    "select_simulation_device",
-    "simulation_runtime_context",
-]

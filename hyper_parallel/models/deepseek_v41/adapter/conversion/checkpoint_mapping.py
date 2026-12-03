@@ -16,6 +16,11 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "build_deepseek_v41_checkpoint_mapping",
+    "register_deepseek_v41_checkpoint_mapping",
+]
+
 from typing import Any
 
 
@@ -111,9 +116,3 @@ def register_deepseek_v41_checkpoint_mapping() -> bool:
         overwrite=True,
     )
     return True
-
-
-__all__ = [
-    "build_deepseek_v41_checkpoint_mapping",
-    "register_deepseek_v41_checkpoint_mapping",
-]

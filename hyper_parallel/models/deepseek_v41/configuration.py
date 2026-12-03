@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["build_scaled_engram_buckets"]
+
 import math
 from typing import Iterable
 
@@ -86,6 +88,3 @@ def build_scaled_engram_buckets(
         all_primes.append(layer_primes)
         table_sizes.append(sum(prime for row in layer_primes for prime in row))
     return all_primes, table_sizes
-
-
-__all__ = ["build_scaled_engram_buckets"]

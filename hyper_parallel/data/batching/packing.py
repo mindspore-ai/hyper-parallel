@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["FirstFitPackingSelector", "PackingSelector", "SamplePacker"]
+
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -254,6 +256,3 @@ class SamplePacker:
             )
 
         return sequence_boundaries
-
-
-__all__ = ["FirstFitPackingSelector", "PackingSelector", "SamplePacker"]
