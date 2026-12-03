@@ -16,18 +16,24 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Callable, Mapping
 import hashlib
 import logging
 import os
+from pathlib import Path
+import socket
+import sys
 import time
 from typing import Any
 
 import numpy as np
+import psutil
 import torch
 import torch.distributed as dist
 from torch import nn
 
+from hyper_parallel.high_availability.group_registry import is_recovery_bootstrapping
 from hyper_parallel.core.dtensor.placement_types import Shard
 from hyper_parallel.core.utils.clip_grad import (
     build_norm_shard_plan,
@@ -46,6 +52,7 @@ from hyper_parallel.models.external_state import (
     ExternalLoadContext,
     ExternalMaterializationResult,
     GradientPreparation,
+    get_model_external_state,
 )
 from hyper_parallel.components.modules.engram.host_checkpoint import (
     HostSidecarLoadPlan,
@@ -54,7 +61,7 @@ from hyper_parallel.components.modules.engram.host_checkpoint import (
     before_checkpoint_load,
     before_checkpoint_save,
 )
-from hyper_parallel.components.modules.engram.host_source import materialize_owner_rows
+from hyper_parallel.components.modules.engram import host_source
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
 from hyper_parallel.components.modules.engram.host_optimizer import (
     HostSparseOptimizerCoordinator,
@@ -64,6 +71,62 @@ logger = logging.getLogger(__name__)
 
 _BYTES_PER_GIB = 1 << 30
 _HOST_WEIGHT_WARNING_GIB = 500
+_HOST_MEMORY_RESERVE_GIB = 50
+
+
+def _host_memory_report(pending_bytes: int, distributed: bool) -> tuple[str | None, int, int | None, str | None]:
+    """Keep the shard size reportable even when the platform cannot supply a RAM reading."""
+    node = None
+    try:
+        if distributed and sys.platform == "linux":
+            # Containers on one Linux host can have different hostnames but share the kernel boot ID.
+            node = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        else:
+            node = socket.gethostname() if distributed else "localhost"
+        if not node:
+            raise ValueError("empty host identifier")
+        memory = psutil.virtual_memory()
+        if memory.total <= 0 or not 0 <= memory.available <= memory.total:
+            raise ValueError("invalid total or available RAM")
+        return node, pending_bytes, memory.available, None
+    except Exception as exc:
+        return node, pending_bytes, None, f"{type(exc).__name__}: {exc}"
+
+
+def _check_host_memory(pending_bytes: int, phase: str, *, collective: bool) -> None:
+    """Stop before a nonempty allocation leaves at most the host RAM reserve."""
+    distributed = collective and dist.is_initialized() and not is_recovery_bootstrapping()
+    local = _host_memory_report(pending_bytes, distributed)
+    reports = [local]
+    if distributed:
+        reports = [None] * dist.get_world_size()
+        dist.all_gather_object(reports, local)
+
+    planned = defaultdict(int)
+    failed = None
+    for rank, (node, size, _, error) in enumerate(reports):
+        planned[node] += size
+        if error and failed is None:
+            failed = f"rank {rank}: {error}" if distributed else error
+    if failed and (not distributed or dist.get_rank() == 0):
+        logger.warning("Host Engram %s memory probe unavailable (%s). Checking hosts with usable readings.",
+                       phase, failed)
+    for node, _, available, _ in reports:
+        if available is None or not planned[node]:
+            continue
+        remaining = available - planned[node]
+        if remaining <= _HOST_MEMORY_RESERVE_GIB * _BYTES_PER_GIB:
+            raise MemoryError(f"Host Engram {phase} on {node}: {planned[node]} bytes planned, "
+                              f"{available} bytes available. Projected headroom {remaining / _BYTES_PER_GIB:.2f} GiB "
+                              f"is at or below the {_HOST_MEMORY_RESERVE_GIB} GiB reserve. Host OOM risk.")
+
+
+def materialize_owner_rows(model: nn.Module, tables: Mapping[str, HostEngramTable],
+                           context: ExternalLoadContext) -> frozenset[str]:
+    """Admit the final owner shards immediately before loading or initializing their CPU rows."""
+    weight_bytes = sum(table.weight.nbytes for table in tables.values())
+    _check_host_memory(weight_bytes, "weights", collective=get_model_external_state(model) is not None)
+    return host_source.materialize_owner_rows(model, tables, context)
 
 
 class HostEngramState:
@@ -138,6 +201,8 @@ class HostEngramState:
 
     def materialize_for_recovery(self) -> None:
         """Allocate owner-local CPU receive storage without reading or initializing weights."""
+        missing = sum(weight.nbytes for weight in self.parameters.values() if weight.is_meta)
+        _check_host_memory(missing, "recovery weights", collective=False)
         for table in self.tables.values():
             if table.weight.is_meta:
                 rows = torch.empty_like(table.weight, device="cpu")
@@ -182,6 +247,9 @@ class HostEngramState:
         Args:
             optimizer_config: Dense optimizer configuration.
         """
+        # SparseAdam materializes two weight-shaped moment tensors on CPU.
+        moments = 2 * sum(weight.nbytes for weight in self.parameters.values())
+        _check_host_memory(moments, "SparseAdam moments", collective=get_model_external_state(self.model) is self)
         host_ids = {id(parameter) for parameter in self.parameters.values()}
         dense_raw = optimizer_config.target.build(
             model=self.model, excluded_param_ids=host_ids,
