@@ -36,6 +36,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from rl.agentic.codex.protocol import CodexResponsesProtocol
 from rl.agentic.codex.cli_contract import prepare_isolated_request, tool_argument_failure
 from rl.tool_protocol.protocol import inspect_tool_response
+from rl.agentic.core.session_history import ReleasedSessions
 
 
 logger = logging.getLogger(__name__)
@@ -163,7 +164,7 @@ class _State:
         self.idle = threading.Condition(self.lock)
         self.backend_slots = threading.BoundedSemaphore(max_inflight_requests)
         self.sessions: dict[str, _Session] = {}
-        self.released_sessions: set[str] = set()
+        self.released_sessions = ReleasedSessions()
         self.closing = False
         self.policy_gate = policy_gate
         self.active_policy_version: int | None = None
@@ -979,6 +980,7 @@ class CodexGateway:
         """Stop request serving and release the listening socket."""
         if self._thread is None:
             self._server.server_close()
+            self._server.state.released_sessions.close()
             return
         self._server.shutdown()
         try:
@@ -989,3 +991,4 @@ class CodexGateway:
         if self._thread.is_alive():
             raise RuntimeError("Codex gateway thread did not stop")
         self._thread = None
+        self._server.state.released_sessions.close()

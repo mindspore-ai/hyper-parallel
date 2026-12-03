@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import importlib
 import importlib.metadata
 import json
@@ -27,7 +28,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
-from typing import Any
+from typing import Union, Any
 from urllib.parse import urlparse
 
 from rl.agentic.core.program_runner import (
@@ -40,10 +41,11 @@ from rl.agentic.core.program_runner import (
     request_gateway_json,
 )
 from rl.agentic.core.types import RewardResult
+from rl.agentic.core.gateway_transport import _response_byte_limit
 from rl.agentic.ds_harness.gateway import DeepSeekGateway
 from rl.data.contracts import PromptRecord, Trajectory
 DEFAULT_DEEPSEEK_HARNESS_VERSION = "0.1.1rc1"
-RewardCallable = Callable[[str, PromptRecord], float | RewardResult]
+RewardCallable = Callable[[str, PromptRecord], Union[float, RewardResult]]
 _MAX_GENERATION_PREFIX_REWRITE = 16
 
 
@@ -133,8 +135,9 @@ def _http_json(
     url: str,
     payload: Mapping[str, Any] | None,
     timeout: float,
+    max_response_bytes: int | None = None,
 ) -> dict[str, Any]:
-    return request_gateway_json("DeepSeek", method, url, payload, timeout)
+    return request_gateway_json("DeepSeek", method, url, payload, timeout, max_response_bytes=max_response_bytes)
 
 
 def _json_value(value: Any) -> Any:
@@ -154,7 +157,9 @@ class DeepSeekRuntime(HarnessRuntime):
 
     def __init__(self, engine: Any, config: Mapping[str, Any]) -> None:
         """Bind the independent runtime to the existing shared rollout engine."""
-        super().__init__(engine, config, DeepSeekGateway, "DeepSeek", 8300, "/v1")
+        options = {name: int(config.get(name, default)) for name, default in
+                   (("max_request_bytes", 8 * 1024 * 1024), ("max_response_bytes", 32 * 1024 * 1024))}
+        super().__init__(engine, config, DeepSeekGateway, "DeepSeek", 8300, "/v1", gateway_options=options)
 
 
 class DeepSeekAgentProgram:
@@ -187,10 +192,12 @@ class DeepSeekAgentProgram:
             session_id
         )
         timeout = float(self.config.get("request_timeout", 600.0))
-        registered = False
+        failure = None
+        request_json = _http_json
+        token = _response_byte_limit.set(int(self.config.get("max_response_bytes", 32 * 1024 * 1024)))
         try:
-            await asyncio.to_thread(
-                _http_json,
+            await _settled_request(
+                request_json,
                 "POST",
                 f"{self.admin_url}/internal/sessions",
                 {
@@ -202,7 +209,6 @@ class DeepSeekAgentProgram:
                 },
                 timeout,
             )
-            registered = True
             started = time.perf_counter()
             final_answer, finish_reason, events = await asyncio.to_thread(
                 self._run_harness,
@@ -211,8 +217,8 @@ class DeepSeekAgentProgram:
                 workspace_dir,
                 session_root,
             )
-            captured = await asyncio.to_thread(
-                _http_json,
+            captured = await _settled_request(
+                request_json,
                 "GET",
                 f"{self.admin_url}/internal/sessions/{session_id}",
                 None,
@@ -250,15 +256,21 @@ class DeepSeekAgentProgram:
                     **dict(reward_result.metadata),
                 },
             )
+        except BaseException as error:
+            failure = error
+            raise
         finally:
-            if registered:
-                await asyncio.to_thread(
-                    _http_json,
-                    "DELETE",
-                    f"{self.admin_url}/internal/sessions/{session_id}",
-                    None,
-                    timeout,
+            try:
+                await _settled_request(
+                    request_json, "DELETE", f"{self.admin_url}/internal/sessions/{session_id}", None, timeout,
                 )
+            except BaseException as cleanup_error:
+                if failure is None:
+                    raise
+                logging.getLogger(__name__).exception("Session cleanup failed while preserving original error")
+                raise failure from cleanup_error
+            finally:
+                _response_byte_limit.reset(token)
 
     def _score_capture(
         self, final_answer: str, finish_reason: str, captured: Mapping[str, Any],
@@ -517,3 +529,13 @@ def _captured_tool_calls(captured):
                     )
                     tool_names.append(str(name or ""))
     return actual_tool_calls, tool_names
+
+
+async def _settled_request(callback, *args):
+    """Settle a control request before cancellation cleanup can overtake it."""
+    task = asyncio.create_task(asyncio.to_thread(callback, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.gather(task, return_exceptions=True)
+        raise

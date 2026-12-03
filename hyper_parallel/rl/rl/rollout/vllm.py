@@ -14,6 +14,7 @@
 # ============================================================================
 """Process-isolated vLLM rollout adapter."""
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -1389,8 +1390,8 @@ class VLLMGenerationEngine:
     def _validate_tp_request(self, request: GenerationRequest) -> None:
         """Require TP siblings to submit the same logical generation request."""
         contract = (
-            request.input_ids.detach().cpu().tolist(),
-            request.attention_mask.detach().cpu().tolist(),
+            _tensor_contract(request.input_ids),
+            _tensor_contract(request.attention_mask),
             request.row_seeds,
             repr(request.settings),
         )
@@ -1568,10 +1569,26 @@ class VLLMGenerationEngine:
 
     def close(self) -> None:
         """Release weight-transfer resources and stop an owned vLLM server."""
-        if isinstance(self._client, _VLLMHTTPClient):
-            synchronized_call("shared vLLM server shutdown", self._client.close)
-            self._client = None
-        self._weight_sync.close()
+        completed = False
+        try:
+            if isinstance(self._client, _VLLMHTTPClient):
+                synchronized_call("shared vLLM server shutdown", self._client.close)
+                self._client = None
+            completed = True
+        finally:
+            error = None if completed else sys.exc_info()[1]
+            try:
+                self._weight_sync.close()
+            finally:
+                if error is not None:
+                    raise error
+
+
+def _tensor_contract(value: torch.Tensor) -> tuple:
+    """Compare complete input content without gathering Python token lists."""
+    host = value.detach().contiguous().cpu()
+    digest = hashlib.sha256(memoryview(host.view(torch.uint8).numpy())).hexdigest()
+    return tuple(host.shape), str(host.dtype), digest
 
 
 def build_vllm_engine(
