@@ -68,6 +68,20 @@ class TestLoraStateDict(unittest.TestCase):
         first.full_tensor.assert_not_called()
         second.full_tensor.assert_not_called()
 
+    def test_accessor_does_not_convert_or_gather_unrelated_expert_layouts(self):
+        """Frozen EP weights may use layouts unsupported by Torch checkpoint views."""
+        model = _build()
+        values = model.state_dict()
+        expert = Mock()
+        values["frozen_experts.weight"] = expert
+        with patch.object(model, "state_dict", return_value=values), \
+                patch("hyper_parallel.integration.torch.fsdp.to_torch_view",
+                      side_effect=AssertionError("Adapter selection must preserve Hyper layouts")) as convert:
+            selected = get_peft_model_state_dict(model)
+        self.assertEqual(set(selected), {"0.lora_A.weight", "0.lora_B.weight"})
+        convert.assert_not_called()
+        expert.full_tensor.assert_not_called()
+
     def test_frozen_adapter_can_still_be_extracted_and_exported(self):
         """Inference-mode freezing must not erase the persisted adapter."""
         model = _build()

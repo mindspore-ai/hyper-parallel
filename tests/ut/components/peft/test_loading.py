@@ -22,6 +22,8 @@ import torch
 from torch import nn
 from safetensors.torch import save_file
 
+from hyper_parallel.components.checkpoint.conversion_ops import AddScalar
+from hyper_parallel.components.checkpoint.weight_conversion import WeightConverter
 from hyper_parallel.components.peft.injection import get_lora_build_state, prepare_lora
 from hyper_parallel.components.peft.loading import make_lora_initializers
 from hyper_parallel.models._transformers.model_builder import apply_model_infrastructure, _materialize_and_load_model
@@ -38,7 +40,7 @@ class TestLoraLoading(unittest.TestCase):
         self.assertIsNone(get_lora_build_state(model))
         state = prepare_lora(model, {"target_modules": ["0"], "r": 2})
         self.assertIs(get_lora_build_state(model), state)
-        base = model[0].weight.detach().clone()
+        base = model.get_parameter("0.base_layer.weight").detach().clone()
         parameter = model[0].lora_B.default.weight
         with torch.no_grad():
             parameter.fill_(0.25)
@@ -82,6 +84,29 @@ class TestLoraLoading(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "base_layer"):
             _finalize_model_loading(model, report, strict=True,
                                     parameter_initializers=make_lora_initializers(state))
+
+    def test_dcp_pretrained_base_loads_after_module_replacement_and_lora(self):
+        """Two-stage DCP conversion retains base weights outside replaced modules."""
+        original = nn.Sequential(nn.Linear(4, 3), nn.Linear(3, 2))
+        with tempfile.TemporaryDirectory() as directory:
+            save_file(original.state_dict(), directory + "/model.safetensors")
+            with torch.device("meta"):
+                model = nn.Sequential(nn.Linear(4, 3), nn.Linear(3, 2))
+            replacement = WeightConverter("weight", "weight", operations=[AddScalar(0)])
+            replacement.scope_prefix = "1"
+            model._hp_checkpoint_source_shapes = {name: tuple(value.shape)
+                                                  for name, value in model.state_dict().items()}
+            model._hp_replacement_weight_conversions = [replacement]
+            with patch("hyper_parallel.models._transformers.model_builder._maybe_apply_module_replacements",
+                       return_value=(model, [replacement])), \
+                    patch.dict("os.environ", {"HYPER_PARALLEL_HF_LOADER": "dcp"}):
+                apply_model_infrastructure(model, peft_config={"target_modules": ["0"], "r": 2},
+                                           is_meta_device=True, device=torch.device("cpu"),
+                                           load_base_model=True, pretrained_path=directory)
+            for name, value in original.state_dict().items():
+                live_name = name.replace("0.", "0.base_layer.", 1) if name.startswith("0.") else name
+                torch.testing.assert_close(model.get_parameter(live_name), value, rtol=0, atol=0)
+            self.assertEqual(int(model[0].lora_B.default.weight.count_nonzero()), 0)
 
     def test_initializers_are_deterministic_and_rng_isolated(self):
         """Global shapes and local generators produce reproducible rank replicas."""

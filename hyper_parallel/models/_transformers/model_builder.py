@@ -38,7 +38,7 @@ from hyper_parallel.components.checkpoint.huggingface_checkpointer import (
 )
 
 from hyper_parallel.components.peft.state_dict import load_lora_weights
-from hyper_parallel.components.peft.injection import get_lora_build_state, prepare_lora
+from hyper_parallel.components.peft.injection import get_lora_build_state, prepare_lora, validate_lora_sharding
 from hyper_parallel.components.peft.loading import (
     compose_lora_weight_mapping, initialize_lora, make_lora_initializers,
 )
@@ -292,6 +292,7 @@ def _plan_and_apply_sharding(
         sequence_parallel=mesh.sequence_parallel,
         loss_parallel=mesh.loss_parallel,
     )
+    validate_lora_sharding(model, plan)
     model, source_shard_info = apply_sharding_plan(
         model,
         plan,
@@ -694,6 +695,21 @@ def _finalize_materialized_model(model: nn.Module, model_init_dtype: Optional[st
         external.check_identities()
 
 
+def _apply_parameter_adaptation(model, freeze_config, peft_config, mesh, pretrained_path):
+    """Apply freezing and optional LoRA before parameter layout planning."""
+    if freeze_config is not None:
+        _apply_parameter_freezing(model, freeze_config)
+    if peft_config is None:
+        return None
+    if is_recovery_bootstrapping() or getattr(resolve_model_adapter(model), "external_state", None) is not None:
+        raise ValueError("LoRA does not yet support recovery bootstrapping or external model state")
+    if any(getattr(mesh, axis + "_size", 1) != 1 for axis in ("tp", "cp", "pp")):
+        raise ValueError("LoRA currently supports FSDP/HSDP and EP with TP=CP=PP=1")
+    state = prepare_lora(model, peft_config)
+    model._hp_lora_base_source = pretrained_path or getattr(getattr(model, "config", None), "_name_or_path", "")
+    return state
+
+
 def apply_model_infrastructure(
     model: nn.Module,
     mesh: Optional[MeshContext] = None,
@@ -772,18 +788,8 @@ def apply_model_infrastructure(
 
     _tie_model_weights_before_parallelism(model)
 
-    if freeze_config is not None:
-        _apply_parameter_freezing(model, freeze_config)
-
-    lora_state = None
-    if peft_config is not None:
-        if is_recovery_bootstrapping() or getattr(resolve_model_adapter(model), "external_state", None) is not None:
-            raise ValueError("LoRA does not yet support recovery bootstrapping or external model state")
-        if any(getattr(mesh, axis + "_size", 1) != 1 for axis in ("tp", "cp", "ep", "pp")):
-            raise ValueError("LoRA currently supports FSDP/HSDP with TP=CP=EP=PP=1")
-        lora_state = prepare_lora(model, peft_config)
-        model._hp_lora_base_source = pretrained_path or getattr(getattr(model, "config", None), "_name_or_path", "")
-    weights_mapping = compose_lora_weight_mapping(weights_mapping, lora_state)
+    lora_state = _apply_parameter_adaptation(model, freeze_config, peft_config, mesh, pretrained_path)
+    weights_mapping = compose_lora_weight_mapping(weights_mapping, lora_state, model)
     _apply_model_method_replacements(model, distributed_setup, low_precision_config)
 
     # Steps 7-8: plan and apply parameter/activation layouts.

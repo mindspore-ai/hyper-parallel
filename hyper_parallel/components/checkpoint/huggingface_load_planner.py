@@ -45,6 +45,7 @@ from hyper_parallel.components.checkpoint.weight_conversion import (
     WeightRenaming,
     dot_natural_key,
     get_model_conversion_mapping,
+    normalize_weight_mapping,
 )
 from hyper_parallel.core.distributed_checkpoint.api import load
 from hyper_parallel.components.checkpoint.hf_storage import HuggingFaceStorageReader
@@ -481,7 +482,7 @@ class HFLoadPlanner(RemapLoadPlanner):
             if id(transform) not in seen:
                 seen.add(id(transform))
                 mapping.append(transform)
-        return mapping
+        return normalize_weight_mapping(mapping)
 
     def _checkpoint_keys(self, metadata: Metadata) -> dict[str, str]:
         """Every checkpoint tensor the rules see, by the name they see it under."""
@@ -527,7 +528,18 @@ class HFLoadPlanner(RemapLoadPlanner):
     ) -> None:
         """Plan a model whose replacement modules convert the normalized weights a second time."""
         replacement_mapping, source_shapes = replacements
-        base_mapping = base_weights_mapping(mapping, replacement_mapping)
+        # LoRA wraps the base Linear, so the live parameter is ``<name>.base_layer.weight``
+        # while ``source_shapes`` was captured before the adapter was injected and still says
+        # ``<name>.weight``. Those renames therefore cannot be matched against the
+        # pre-replacement names here; they are applied to the converted name below instead.
+        lora_key_mapping = getattr(self.model, "_hp_lora_base_key_mapping", None) or {}
+        lora_targets = set(lora_key_mapping.values())
+        base_mapping = [
+            transform for transform in base_weights_mapping(mapping, replacement_mapping)
+            if not (isinstance(transform, WeightRenaming)
+                    and transform.target_patterns
+                    and transform.target_patterns[0] in lora_targets)
+        ]
         source_model = SourceModelView(self.model, source_shapes)
         base_groups, unexpected, _ = build_load_groups(
             source_model, sorted_checkpoint_keys(keys), source_model.targets, weights_mapping=base_mapping,
@@ -541,7 +553,7 @@ class HFLoadPlanner(RemapLoadPlanner):
             for source_name, value in self._plan_conversion(_conversion_of(group, source_model)).items():
                 route = routes.get(source_name)
                 if route is None:
-                    self._claim(plan, source_name, value)
+                    self._claim(plan, lora_key_mapping.get(source_name, source_name), value)
                     continue
                 state, _, source_pattern = route
                 pending.setdefault(id(state), []).append((source_pattern, value))
@@ -625,7 +637,7 @@ class HFLoadPlanner(RemapLoadPlanner):
     @staticmethod
     def _check_target(
             name: str, target: torch.Tensor, view: Any, value: Any,
-            logical_shape: tuple[int, ...] | None = None,
+            logical_shape: Optional[tuple[int, ...]] = None,
     ) -> None:
         """Refuse a model tensor that cannot take ``value``, as the legacy loader refuses it."""
         if local_target_tensor(target).is_meta:

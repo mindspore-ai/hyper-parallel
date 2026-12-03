@@ -20,8 +20,10 @@ from types import SimpleNamespace
 import unittest
 
 from safetensors.torch import save_file
+import pytest
 import torch
 from torch import nn
+from transformers import __version__ as transformers_version
 from transformers.conversion_mapping import get_checkpoint_conversion_mapping
 
 from hyper_parallel.components.checkpoint.huggingface_checkpointer import HuggingFaceCheckpointer
@@ -142,53 +144,59 @@ class TestRoutedGroupedExpertsCheckpoint(unittest.TestCase):
                     )[name]
                     self.assertTrue(torch.equal(reverse, expected), f"expected={expected}, actual={reverse}")
 
-    @arg_mark(
-        plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",
-        card_mark="onecard", essential_mark="essential",
-    )
-    def test_common_hf_expert_formats_load_and_supported_formats_reverse_exactly(self) -> None:
-        """Feature: Two-stage HF model and expert replacement conversion.
-        Description: Load packed, individual-expert and legacy VL checkpoints through both HF loaders.
-        Expectation: All formats load exactly; supported inverse mappings also recover the HF checkpoint.
-        """
-        formats = ("canonical", "qwen3_moe", "deepseek_v32", "qwen3_5_moe_text", "kimi_k25",
-                   "deepseek_v41", "qwen3_vl_moe")
-        for format_name in formats:
-            tensors, gate_up, down = _checkpoint_weights(format_name)
-            with tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                save_file(tensors, root / "model.safetensors")
-                for loader in ("legacy", "dcp"):
-                    for ep_size in (1, 2):
-                        with self.subTest(format=format_name, loader=loader, ep_size=ep_size):
-                            if format_name == "canonical":
-                                mapping = []
-                            elif format_name == "deepseek_v41":
-                                mapping = build_deepseek_v41_checkpoint_mapping()
-                            else:
-                                mapping = get_checkpoint_conversion_mapping(format_name)
-                            with torch.device("meta"):
-                                model = _model()
-                            plan = compile_module_replacements(model, [ModuleReplacementSpec(
-                                match=("mlp.experts",), factory=GroupedExperts,
-                            )])
-                            apply_module_replacements(
-                                model, plan, weights_mapping=mapping, context={"ep_size": ep_size},
-                            )
-                            model.to_empty(device="cpu")
-                            report = HuggingFaceCheckpointer(loader=loader, weights_mapping=mapping).load(
-                                directory, {"model": model}, strict_model=True,
-                            )["load_report"]
-                            self.assertEqual(report.missing_keys, ())
-                            self.assertEqual(report.unexpected_keys, ())
-                            self.assertTrue(torch.equal(model.mlp.experts.gate_up_proj, gate_up))
-                            self.assertTrue(torch.equal(model.mlp.experts.down_proj, down))
-                            # HF's legacy VL transpose keeps check_dims on reversal, so it cannot
-                            # recover input-major checkpoint shapes even without module replacement.
-                            if format_name != "qwen3_vl_moe":
-                                result = verify_hf_weights(model, directory, str(root / "verification"))
-                                self.assertTrue(result["exact_reference_match"])
-                                self.assertEqual(result["incomplete_tensors"], 0)
+
+@arg_mark(
+    plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",
+    card_mark="onecard", essential_mark="essential",
+)
+@pytest.mark.parametrize("format_name", (
+    "canonical", "qwen3_moe", "deepseek_v3", "deepseek_v32", "qwen3_5_moe_text",
+    "kimi_k25", "deepseek_v41", "qwen3_vl_moe",
+))
+@pytest.mark.parametrize("loader", ("legacy", "dcp"))
+@pytest.mark.parametrize("ep_size", (1, 2))
+def test_common_hf_expert_formats_load_and_supported_formats_reverse_exactly(
+    format_name: str, loader: str, ep_size: int,
+) -> None:
+    """Load HF expert formats exactly and report unavailable upstream mappings separately."""
+    if format_name == "canonical":
+        mapping = []
+    elif format_name == "deepseek_v41":
+        mapping = build_deepseek_v41_checkpoint_mapping()
+    else:
+        mapping = get_checkpoint_conversion_mapping(format_name)
+        if mapping is None:
+            pytest.skip(f"Transformers {transformers_version} has no {format_name} checkpoint mapping")
+    fixture_format = format_name
+    if format_name == "qwen3_vl_moe" and any(
+        ".*." in pattern for transform in mapping for pattern in transform.source_patterns
+    ):
+        # Older HF releases merge individual VL experts before transposing them.
+        fixture_format = "qwen3_moe"
+    tensors, gate_up, down = _checkpoint_weights(fixture_format)
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        save_file(tensors, root / "model.safetensors")
+        with torch.device("meta"):
+            model = _model()
+        plan = compile_module_replacements(model, [ModuleReplacementSpec(
+            match=("mlp.experts",), factory=GroupedExperts,
+        )])
+        apply_module_replacements(model, plan, weights_mapping=mapping, context={"ep_size": ep_size})
+        model.to_empty(device="cpu")
+        report = HuggingFaceCheckpointer(loader=loader, weights_mapping=mapping).load(
+            directory, {"model": model}, strict_model=True,
+        )["load_report"]
+        assert report.missing_keys == (), f"missing={report.missing_keys}, expected=()"
+        assert report.unexpected_keys == (), f"unexpected={report.unexpected_keys}, expected=()"
+        torch.testing.assert_close(model.mlp.experts.gate_up_proj, gate_up, rtol=0, atol=0)
+        torch.testing.assert_close(model.mlp.experts.down_proj, down, rtol=0, atol=0)
+        # HF's legacy VL transpose keeps check_dims on reversal, so it cannot
+        # recover input-major checkpoint shapes even without module replacement.
+        if format_name != "qwen3_vl_moe":
+            result = verify_hf_weights(model, directory, str(root / "verification"))
+            assert result["exact_reference_match"], f"reference comparison failed: {result}"
+            assert result["incomplete_tensors"] == 0, f"incomplete={result['incomplete_tensors']}, expected=0"
 
 
 if __name__ == "__main__":

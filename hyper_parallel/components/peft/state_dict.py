@@ -28,7 +28,7 @@ from hyper_parallel.components.peft.config import LoraConfig
 from hyper_parallel.components.peft.injection import LoraBuildState, get_lora_build_state
 from hyper_parallel.components.peft.lora import LoraLinear
 from hyper_parallel.core.distributed_checkpoint import FileSystemReader
-from hyper_parallel.integration.torch import get_model_state_dict
+from hyper_parallel.core.fully_shard.state_dict_utils import get_model_state_dict
 
 
 def _adapter_weight_key(name: str, adapter_name: str) -> str:

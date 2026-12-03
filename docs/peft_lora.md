@@ -3,7 +3,8 @@
 LoRA is implemented natively in Hyper with ordinary Torch modules. No external `peft` package is
 required for construction, training, unit tests or adapter transport. The historical `peft` configuration
 and package names remain compatible; they name a capability, not a third-party runtime dependency.
-The tested environment uses Torch/torch_npu 2.12.0 and Transformers 5.24.1.
+Model-family availability depends on the installed Transformers version. The local EP integration
+uses Torch/torch_npu 2.12.0 and Transformers 5.0.0.
 
 ## Build and train
 
@@ -132,8 +133,9 @@ state. Do not use full HF weight export as an adapter export, or merge the live 
 
 ## Compatibility and validation scope
 
-The first implementation covers ordinary floating-point Linear LoRA and the FSDP lifecycle.
-TP, CP, EP and PP sizes must be one. Codegen, recovery bootstrap, external model state and asynchronous
+The implementation covers ordinary floating-point Linear LoRA and the FSDP lifecycle, including
+EP for adapters outside expert-sharded parameters. TP, CP and PP sizes must be one.
+Codegen, recovery bootstrap, external model state and asynchronous
 LoRA checkpointing are rejected. Quantized LoRA, expert-parameter LoRA, multiple adapters and DoRA
 are outside this implementation. HSDP, other replacement combinations and graph compilation require
 their own numerical qualification before production use.
@@ -144,7 +146,7 @@ It does not weaken the materialization hooks' prohibition on changing parameter 
 Trainer checkpoint option is `save_peft_adapter`, appended to preserve positional configuration arguments.
 No distributed tensor, FSDP, optimizer, Trainer loop or parallel-strategy interface is changed.
 
-Validation covers 115 CPU regression tests and three two-rank Ascend cases.
+Initial validation covered 115 related CPU regression tests and three two-rank Ascend cases.
 The acceptance suite covers explicit native FSDP wrapping in FP32/BF16 and automatic meta/FSDP construction
 through the existing Hyper model entry in BF16. Each compares 20 steps against an independent explicit matrix-formula
 reference and checks ten steps of checkpoint continuation. CPU tests additionally cover full recomputation
@@ -152,3 +154,60 @@ with a frozen base. These tests
 use a two-layer scratch Qwen3-MoE with sequence length 16; they do not establish full-model convergence.
 An external-library numerical oracle may be run separately outside this repository; it is not a package
 or test-suite dependency.
+
+## Expert parallelism
+
+EP uses the existing Hyper mesh, expert parameter layouts and compute patches. It does not introduce
+a second training loop or change the LoRA formula. Dense adapters remain in the dense DP/FSDP domain;
+expert weights are sharded in the expert domain and must still propagate activation gradients even
+when frozen. Adapters inside EP-sharded expert weights are rejected before applying their layouts.
+
+For an eight-rank EP2 topology, the parallel configuration can use:
+
+```yaml
+accelerator:
+  tp_size: 1
+  cp_size: 1
+  ep_size: 2
+  pp_size: 1
+  sequence_parallel: false
+  loss_parallel: false
+fsdp_config:
+  dp_shard_size: 8
+  edp_shard_size: 4
+```
+
+EP does not divide the dense data-parallel batch degree in this topology. Configure the model's
+EP-aware computation explicitly through `plan_overrides`. For canonical packed experts, reuse the
+existing module family:
+
+```yaml
+plan_overrides:
+  - match: "model.layers.*.mlp.experts"
+    replace:
+      kind: module
+      implementation:
+        _target_: hyper_parallel.components.modules.GroupedExperts
+```
+
+The family automatically selects `EPGroupedExperts` when EP is active and the local member at EP1.
+It preserves the packed parameters and keeps routing, shared experts and auxiliary loss in the
+model's original MoE forward. The same expert mathematical implementation retains its routing-weight
+placement while EP overrides dispatch and combine. No parent `.mlp.forward` patch, new router option
+or model-specific EP factory is needed for this contract. Dense MLP layers do not match this rule.
+
+Other model contracts can continue to use their existing explicit `when: ep` method factories,
+including Qwen3-MoE's `qwen3moe_ep_compute_fn`. Keep `fix_router: false` for numerical and performance
+acceptance; fixed routing is diagnostic only.
+
+Standard adapter export reads native Hyper state, selects A/B first and gathers only those tensors.
+It does not convert unrelated frozen expert layouts into Torch checkpoint views. Native DCP remains
+responsible for optimizer and training-state continuation.
+
+The EP acceptance suite uses the same two-layer scratch Qwen3-MoE with sequence length 16.
+It checks EP2/FP32 on two ranks, EP2/BF16 with expert FSDP2 on four ranks, EP4/BF16 on four
+ranks, and EP2/BF16 with explicit full-layer recomputation on two ranks. Each case starts with
+nonzero B, compares loss, global pre-clip norm, full adapter gradients and updates for 20 steps,
+then checks ten resumed updates and exact standard adapter reload. BF16 compute uses FP32 main
+parameters, gradient reduction and optimizer moments. These cases establish interface correctness
+within their stated tolerances; they do not establish full-size convergence or a throughput gain.

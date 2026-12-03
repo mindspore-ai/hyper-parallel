@@ -25,6 +25,7 @@ from torch.distributed.checkpoint.state_dict import StateDictOptions
 from torch_npu.npu import get_rng_state, set_device, set_rng_state
 
 from hyper_parallel.components.checkpoint import build_checkpointer
+from hyper_parallel.components.checkpoint.load_groups import copy_into_target
 from hyper_parallel.components.optim.builders import AdamW
 from hyper_parallel.components.optim.mixed_precision_optimizer import Float16OptimizerWithFloat16Params
 from hyper_parallel.components.peft.state_dict import (
@@ -36,7 +37,10 @@ from hyper_parallel.core.fully_shard.utils import MixedPrecisionPolicy
 from hyper_parallel.integration.torch import clip_grad_norm_
 from hyper_parallel.core.fully_shard.state_dict_utils import get_model_state_dict
 from hyper_parallel.distributed.mesh import DistributedSetup, MeshContext
+from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.build_options import FSDP2Config, FSDP2MixedPrecisionConfig
+from hyper_parallel.models.qwen3_moe.adapter.distributed.expert_parallel import qwen3moe_ep_compute_fn
+from hyper_parallel.trainer.config.parallelism import ActivationCheckpointConfig, FullCheckpointConfig
 from tests.common.lora_validation import build_pair, token_batch
 
 
@@ -55,18 +59,42 @@ def _full_adapter(model):
     return result
 
 
-def _train_step(model, optimizer, tokens, *, reference=False):
+def _assert_main_gradients(model):
+    """Check the precision route before clipping or updating any parameter."""
+    for parameter in model.parameters():
+        if parameter.requires_grad:
+            main = parameter.main_param
+            if main.dtype != torch.float32 or main.grad is None or main.grad.dtype != torch.float32:
+                raise AssertionError("Optimizer main parameters and gradients must stay FP32")
+
+
+def _snapshot_adapter_gradients(model):
+    """Gather complete pre-clip adapter gradients for the numerical oracle."""
+    result = {}
+    for name in model._hp_lora_state.adapter_parameter_fqns:
+        value = model.get_parameter(name).main_param.grad
+        result[name] = (value.full_tensor() if hasattr(value, "full_tensor") else value).detach().cpu().clone()
+    return result
+
+
+def _assert_optimizer_moments(optimizer):
+    """Verify lazy Adam moments after the update has created them."""
+    for leaf in optimizer.chained_optimizers:
+        for state in leaf.state.values():
+            if any(state[key].dtype != torch.float32 for key in ("exp_avg", "exp_avg_sq")):
+                raise AssertionError("AdamW moments must stay FP32")
+
+
+def _train_step(model, optimizer, tokens, *, reference=False, gradients=None):
     optimizer.zero_grad()
     loss = model(input_ids=tokens, labels=tokens, use_cache=False).loss
     if loss.dtype != torch.float32:
         raise AssertionError("Causal loss must stay FP32")
     loss.backward()
     optimizer.prepare_grads()
-    for parameter in model.parameters():
-        if parameter.requires_grad:
-            main = parameter.main_param
-            if main.dtype != torch.float32 or main.grad is None or main.grad.dtype != torch.float32:
-                raise AssertionError("Optimizer main parameters and gradients must stay FP32")
+    _assert_main_gradients(model)
+    if gradients is not None:
+        gradients.update(_snapshot_adapter_gradients(model))
     if reference:
         parameters = [p.main_param for p in model.parameters() if p.requires_grad]
         norm = torch.nn.utils.clip_grad_norm_(parameters, 1.0)
@@ -74,26 +102,56 @@ def _train_step(model, optimizer, tokens, *, reference=False):
         parameters = [p for p in model.parameters() if p.requires_grad]
         norm = clip_grad_norm_(parameters, 1.0)
     optimizer.step_with_ready_grads()
-    for leaf in optimizer.chained_optimizers:
-        for state in leaf.state.values():
-            if any(state[key].dtype != torch.float32 for key in ("exp_avg", "exp_avg_sq")):
-                raise AssertionError("AdamW moments must stay FP32")
+    _assert_optimizer_moments(optimizer)
     norm = norm.full_tensor() if hasattr(norm, "full_tensor") else norm
     return loss.detach().float(), norm.detach().float()
 
 
-def _build_training_models(bf16, automatic_build, world, device):
+def _automatic_setup(bf16, world, ep_size):
+    """Use the production mesh and compute-patch entry without a test-only EP engine."""
+    context = MeshContext(dp_size=world, dp_shard_size=world, edp_shard_size=world // ep_size, ep_size=ep_size)
+    context.build_meshs("npu", world)
+    strategy = FSDP2Config(dp_shard_size=world, edp_shard_size=world // ep_size,
+                          mix_precision=FSDP2MixedPrecisionConfig(
+                              param_dtype="bfloat16" if bf16 else "float32",
+                              reduce_dtype="float32", cast_forward_inputs=False))
+    setup = DistributedSetup(mesh_context=context, strategy_config=strategy, fp32_main_params=True)
+    if ep_size > 1:
+        setup.plan_overrides = {"model.layers.*.mlp": ModuleShardingSpec(
+            local_compute_fn=qwen3moe_ep_compute_fn, region_dispatch=False,
+        )}
+    return setup
+
+
+def _set_nonzero_adapter_b(candidate, reference, device):
+    """Exercise both low-rank factors from the first measured update."""
+    with torch.no_grad():
+        for name in candidate._hp_lora_state.adapter_parameter_fqns:
+            if ".lora_B." in name:
+                shape = candidate._hp_lora_state.global_shapes[name]
+                value = torch.linspace(-0.02, 0.02, torch.tensor(shape).prod().item()).reshape(shape)
+                copy_into_target(name, value, candidate.get_parameter(name))
+                reference.get_parameter(name).copy_(value.to(device))
+
+
+def _initial_model_hash(model):
+    """Fingerprint the complete common reference state before any measured update."""
+    digest = hashlib.sha256()
+    for name, value in sorted(model.state_dict().items()):
+        digest.update(name.encode())
+        digest.update(str(tuple(value.shape)).encode())
+        digest.update(value.detach().cpu().contiguous().numpy().tobytes())
+    return digest.hexdigest()
+
+
+def _build_training_models(bf16, automatic_build, world, device, ep_size=1, full_recompute=False):
     """Construct matching models, adapter tensors and precision-aware optimizers."""
-    setup = None
-    if automatic_build:
-        context = MeshContext(dp_size=world, dp_shard_size=world, edp_shard_size=world)
-        context.build_meshs("npu", world)
-        strategy = FSDP2Config(dp_shard_size=world, edp_shard_size=world,
-                               mix_precision=FSDP2MixedPrecisionConfig(
-                                   param_dtype="bfloat16" if bf16 else "float32",
-                                   reduce_dtype="float32", cast_forward_inputs=False))
-        setup = DistributedSetup(mesh_context=context, strategy_config=strategy, fp32_main_params=True)
-    candidate, reference = build_pair(device, distributed_setup=setup)
+    setup = _automatic_setup(bf16, world, ep_size) if automatic_build else None
+    checkpoint = (ActivationCheckpointConfig(mode="full", full=FullCheckpointConfig(recompute_layer=[0, 1]))
+                  if full_recompute else None)
+    candidate, reference = build_pair(device, distributed_setup=setup, activation_checkpoint=checkpoint)
+    if ep_size > 1:
+        _set_nonzero_adapter_b(candidate, reference, device)
     if not automatic_build:
         for parameter in candidate.parameters():
             dist.broadcast(parameter.data, src=0)
@@ -103,6 +161,7 @@ def _build_training_models(bf16, automatic_build, world, device):
         if parameter.requires_grad:
             value = parameter.full_tensor() if hasattr(parameter, "full_tensor") else parameter
             starting[name] = value.detach().clone()
+    candidate._test_initial_model_hash = _initial_model_hash(reference)
     if bf16:
         reference.to(torch.bfloat16)
     reference_optimizer = _optimizer(reference)
@@ -138,7 +197,7 @@ def _assert_checkpoint_continuation(candidate, optimizer, checkpointer, director
     torch.set_rng_state(extra["cpu_rng"])
     set_rng_state(extra["npu_rng"])
     for step in range(10, 20):
-        tokens = token_batch(step)[rank * 2:(rank + 1) * 2].to(device)
+        tokens = token_batch(step, batch_size=world * 2)[rank * 2:(rank + 1) * 2].to(device)
         loss, norm = _train_step(candidate, optimizer, tokens)
         dist.all_reduce(loss)
         loss /= world
@@ -162,21 +221,54 @@ def _assert_standard_adapter_roundtrip(candidate, expected, root, rank):
             raise AssertionError("Adapter export must contain only standard configuration and weights")
 
 
-def _run(bf16, automatic_build=False):
+def _relative_difference(actual, expected):
+    """Compare complete adapter gradients without unstable per-element division."""
+    left = torch.cat([actual[name].float().flatten() for name in sorted(actual)])
+    right = torch.cat([expected[name].float().flatten() for name in sorted(expected)])
+    return ((left - right).norm() / right.norm().clamp_min(1e-12)).item()
+
+
+def _assert_ep_update(candidate, reference, gradients, ref_norm, bf16):
+    """Compare pre-clip gradients and the updated complete adapter tensors."""
+    reference_gradients = {name: reference.get_parameter(name).main_param.grad.detach().cpu()
+                           for name in candidate._hp_lora_state.adapter_parameter_fqns}
+    # The reference clip is in-place; undo only its common clip factor for this diagnostic.
+    factor = min(1.0, 1.0 / (ref_norm.item() + 1e-6))
+    reference_gradients = {name: value / factor for name, value in reference_gradients.items()}
+    relative = _relative_difference(gradients, reference_gradients)
+    if relative > (0.05 if bf16 else 5e-4):
+        raise AssertionError(f"EP adapter gradient relative L2 mismatch: {relative}")
+    actual = _full_adapter(candidate)
+    expected = {name: reference.get_parameter(name).detach().cpu() for name in actual}
+    parameter_difference = _relative_difference(actual, expected)
+    if parameter_difference > (0.03 if bf16 else 5e-4):
+        raise AssertionError(f"EP adapter update relative L2 mismatch: {parameter_difference}")
+    return {"adapter_gradient_relative_l2": relative, "adapter_parameter_relative_l2": parameter_difference}
+
+
+def _case_name(bf16, automatic_build, ep_size, world, full_recompute):
+    """Keep evidence directories distinct across dtype, topology and recomputation."""
+    case = "facade_" if automatic_build else ""
+    case += "bf16" if bf16 else "fp32"
+    if ep_size > 1:
+        case += f"_ep{ep_size}_world{world}"
+    return case + ("_recompute" if full_recompute else "")
+
+
+def _run(bf16, automatic_build=False, ep_size=1, full_recompute=False):
     set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("hccl")
     rank, world = dist.get_rank(), dist.get_world_size()
-    if world != 2:
-        raise AssertionError("This acceptance case requires exactly two ranks")
+    if world not in (2, 4) or world % ep_size:
+        raise AssertionError("LoRA acceptance requires two or four ranks divisible by EP size")
     torch.manual_seed(139)
     device = f"npu:{int(os.environ['LOCAL_RANK'])}"
     candidate, reference, optimizer, reference_optimizer = _build_training_models(
-        bf16, automatic_build, world, device)
+        bf16, automatic_build, world, device, ep_size=ep_size, full_recompute=full_recompute)
     observed_compute_dtypes = set()
     handle = candidate.model.layers[0].self_attn.q_proj.register_forward_pre_hook(
         lambda _module, args: observed_compute_dtypes.add(str(args[0].dtype)))
-    case = "facade_" if automatic_build else ""
-    case += "bf16" if bf16 else "fp32"
+    case = _case_name(bf16, automatic_build, ep_size, world, full_recompute)
     root = Path(os.environ.get("HYPER_LORA_EVIDENCE_DIR", "logs/lora_qwen3_moe")) / case
     if rank == 0:
         root.mkdir(parents=True, exist_ok=True)
@@ -186,9 +278,10 @@ def _run(bf16, automatic_build=False):
     rows = []
     loss_rtol, norm_rtol = (3e-3, 3e-2) if bf16 else (1e-5, 2e-4)
     for step in range(20):
-        global_tokens = token_batch(step)
+        global_tokens = token_batch(step, batch_size=world * 2)
         local_tokens = global_tokens[rank * 2:(rank + 1) * 2].to(device)
-        loss, norm = _train_step(candidate, optimizer, local_tokens)
+        gradients = {} if ep_size > 1 else None
+        loss, norm = _train_step(candidate, optimizer, local_tokens, gradients=gradients)
         dist.all_reduce(loss)
         loss /= world
         ref_loss, ref_norm = _train_step(reference, reference_optimizer, global_tokens.to(device), reference=True)
@@ -197,6 +290,8 @@ def _run(bf16, automatic_build=False):
         row = {"step": step, "loss": loss.item(), "reference_loss": ref_loss.item(),
                "grad_norm": norm.item(), "reference_grad_norm": ref_norm.item(),
                "input_sha256": hashlib.sha256(global_tokens.numpy().tobytes()).hexdigest()}
+        if ep_size > 1:
+            row.update(_assert_ep_update(candidate, reference, gradients, ref_norm, bf16))
         rows.append(row)
         if rank == 0:
             print("LORA_PRECISION " + json.dumps(row), flush=True)
@@ -217,6 +312,8 @@ def _run(bf16, automatic_build=False):
     _assert_standard_adapter_roundtrip(candidate, restored, root, rank)
     if rank == 0:
         report = {"rows": rows, "world_size": world, "compute_dtype": "bf16" if bf16 else "fp32",
+                  "ep_size": ep_size, "expert_fsdp_size": world // ep_size, "full_recompute": full_recompute,
+                  "initial_model_sha256": candidate._test_initial_model_hash,
                   "construction": "facade_meta_fsdp" if automatic_build else "facade_then_fully_shard",
                   "resume_compared_steps": 10, "loss_rtol": loss_rtol, "norm_rtol": norm_rtol,
                   "precision_contract": {"projection_inputs": sorted(observed_compute_dtypes),
@@ -241,3 +338,23 @@ def test_bf16():
 def test_facade_bf16():
     """Check the complete meta/layout/FSDP/initialization model-build lifecycle."""
     _run(True, automatic_build=True)
+
+
+def test_ep2_fp32():
+    """Check real EP routing, nonzero-B gradients, updates and resumed state."""
+    _run(False, automatic_build=True, ep_size=2)
+
+
+def test_ep2_bf16():
+    """Check BF16 EP plus optional expert data sharding under FP32 main parameters."""
+    _run(True, automatic_build=True, ep_size=2)
+
+
+def test_ep4_bf16():
+    """Check the largest expert group supported by the small validation model."""
+    _run(True, automatic_build=True, ep_size=4)
+
+
+def test_ep2_bf16_recompute():
+    """Check EP collective replay under explicit full-layer activation recomputation."""
+    _run(True, automatic_build=True, ep_size=2, full_recompute=True)

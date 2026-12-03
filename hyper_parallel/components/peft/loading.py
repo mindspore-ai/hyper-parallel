@@ -68,18 +68,33 @@ def initialize_lora(model: torch.nn.Module, state: LoraBuildState | None) -> Non
         copy_into_target(name, factory(), model.get_parameter(name))
 
 
-def compose_lora_weight_mapping(weights_mapping: list | None, state: LoraBuildState | None) -> list | None:
+def compose_lora_weight_mapping(
+    weights_mapping: list | None,
+    state: LoraBuildState | None,
+    model: torch.nn.Module | None = None,
+) -> list | None:
     """Add exact checkpoint renames for the selected base-layer wrappers.
 
     Args:
         weights_mapping: Existing model conversion rules.
         state: Selected adapter targets, or None.
+        model: Model receiving the adapter, so the plain renaming can also be
+            published for loaders that normalize names before matching.
 
     Returns:
         Existing mapping unchanged when disabled; otherwise augmented conversion rules.
+
+    Note:
+        ``model._hp_lora_base_key_mapping`` carries the same renames in plain
+        ``source -> target`` form. Loaders that route a checkpoint through
+        replacement conversions match against pre-replacement parameter names
+        (captured before the adapter was injected), so there the renaming has
+        to be applied to the converted name instead of the checkpoint key.
     """
     if state is None:
         return weights_mapping
+    if model is not None:
+        model._hp_lora_base_key_mapping = dict(state.base_key_mapping)  # pylint: disable=protected-access
     renames = [WeightRenaming(source_patterns="^" + re.escape(source) + "$", target_patterns=target)
                for source, target in state.base_key_mapping.items()]
     return [*(weights_mapping or ()), *renames]

@@ -17,11 +17,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from torch import nn
 
 from hyper_parallel.components.peft.config import LoraConfig, normalize_lora_config
 from hyper_parallel.components.peft.lora import LoraLinear
+from hyper_parallel.core.dtensor.placement_types import Replicate
 
 
 @dataclass(frozen=True)
@@ -45,6 +47,29 @@ def get_lora_build_state(model: nn.Module) -> LoraBuildState | None:
         Metadata recorded during injection, or None when LoRA is not selected.
     """
     return getattr(model, "_hp_lora_state", None)
+
+
+def validate_lora_sharding(model: nn.Module, plan: Any) -> None:
+    """Reject expert-sharded adapters before their low-rank axis is misinterpreted.
+
+    Args:
+        model: Model with optional native LoRA construction metadata.
+        plan: Final Hyper plan, before parameter layouts are applied.
+
+    Raises:
+        ValueError: A selected adapter would be partitioned along the expert axis.
+    """
+    state = get_lora_build_state(model)
+    if state is None:
+        return
+    adapter_names = set(state.adapter_parameter_fqns)
+    for boundary, spec in plan.modules.items():
+        for name, placements in (spec.params or {}).items():
+            parameter_name = f"{boundary}.{name}" if boundary else name
+            expert_layout = (placements or {}).get("ep")
+            if (parameter_name in adapter_names and expert_layout is not None
+                    and not isinstance(expert_layout, Replicate)):
+                raise ValueError(f"LoRA inside EP-sharded experts is not supported: {parameter_name}")
 
 
 def _find_target_linears(model: nn.Module, options: LoraConfig) -> dict[str, nn.Linear]:

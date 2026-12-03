@@ -34,3 +34,27 @@ def test_qwen3_moe_lora_bf16():
 def test_qwen3_moe_lora_facade_bf16():
     """Check construction-time FSDP through the existing distributed setup facade."""
     torchrun_case("tests/torch/peft/_test_qwen3_moe_lora.py", "test_facade_bf16", num_proc=2)
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+def test_qwen3_moe_lora_ep2_fp32():
+    """Compare EP2 LoRA gradients and twenty updates with a standalone reference."""
+    torchrun_case("tests/torch/peft/_test_qwen3_moe_lora.py", "test_ep2_fp32", num_proc=2)
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+def test_qwen3_moe_lora_ep2_bf16_fsdp2():
+    """Check EP2 with two-way expert data sharding on four ranks."""
+    torchrun_case("tests/torch/peft/_test_qwen3_moe_lora.py", "test_ep2_bf16", num_proc=4)
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+def test_qwen3_moe_lora_ep4_bf16():
+    """Check EP4 with expert data sharding size one on four ranks."""
+    torchrun_case("tests/torch/peft/_test_qwen3_moe_lora.py", "test_ep4_bf16", num_proc=4)
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+def test_qwen3_moe_lora_ep2_bf16_recompute():
+    """Check explicit full recomputation, EP replay and checkpoint continuation."""
+    torchrun_case("tests/torch/peft/_test_qwen3_moe_lora.py", "test_ep2_bf16_recompute", num_proc=2)
