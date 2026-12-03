@@ -105,6 +105,7 @@ __all__ = [
     "validate_fake_w4a8_gmm_runtime",
 ]
 
+
 def __getattr__(name: str) -> Any:  # pylint: disable=invalid-name
     """Defer the Linear compatibility export to avoid a cycle with its canonical package."""
     if name != "LowPrecisionLinear":

@@ -103,16 +103,16 @@ def test_final_checkpoint_shutdown_is_once_and_preserves_retry_on_failure() -> N
     trainer.residency = SimpleNamespace(move=lambda **kw: None, release=lambda: None, offload_manager=None, metrics={})
     events = []
     trainer.rollout_engine = SimpleNamespace(close=lambda: events.append("close"))
-    trainer.lifecycle = SimpleNamespace(_rollout_closed_for_final_checkpoint=False)
+    trainer.lifecycle = SimpleNamespace(rollout_closed_for_final_checkpoint=False)
     trainer.residency.release = lambda: events.append("release")
     trainer._close_rollout_for_final_checkpoint()
     trainer._close_rollout_for_final_checkpoint()
     assert events == ["close", "release"]
-    trainer.lifecycle._rollout_closed_for_final_checkpoint = False
+    trainer.lifecycle.rollout_closed_for_final_checkpoint = False
     trainer.rollout_engine.close = Mock(side_effect=RuntimeError("close failed"))
     with pytest.raises(RuntimeError, match="close failed"):
         trainer._close_rollout_for_final_checkpoint()
-    assert not trainer.lifecycle._rollout_closed_for_final_checkpoint
+    assert not trainer.lifecycle.rollout_closed_for_final_checkpoint
 
 
 @pytest.mark.parametrize("runner", ["codex", "deepseek"])

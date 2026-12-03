@@ -62,6 +62,7 @@ def _run_lightning_indexer(
         query_segments = ((0, length, 0, raw_end // compress_ratio, raw_end % compress_ratio),)
     return lightning_indexer(query, key, merge_weight, compress_ratio, top_k, query_segments)
 
+
 def _causal_key_bounds(
         query: torch.Tensor, ratio: int, query_offset: int,
         minimum_key_indices: torch.Tensor | None, segments: tuple | None,
@@ -89,6 +90,7 @@ def _causal_key_bounds(
         upper[begin:end] = (positions + 1) // ratio
         lower[begin:end] = key_start
     return upper.unsqueeze(0), lower.unsqueeze(0).expand(batch_size, -1)
+
 
 @torch.no_grad()
 def compressed_causal_topk(
@@ -181,6 +183,7 @@ def compressed_causal_topk(
         selected_chunks.append(indices.to(torch.int32))
     return torch.cat(selected_chunks, dim=1)
 
+
 def select_candidate_blocks(
         logits: torch.Tensor,
         compress_lens: torch.Tensor | int,
@@ -215,6 +218,7 @@ def select_candidate_blocks(
     keep.scatter_(-1, top.indices, top.values > float("-inf"))
     return keep.repeat_interleave(block_size, dim=-1)[..., :width]
 
+
 def select_candidate_block_indices(
         logits: torch.Tensor,
         compress_lens: torch.Tensor | int,
@@ -246,6 +250,7 @@ def select_candidate_block_indices(
     scores = scores.masked_fill(block_positions == last, float("inf"))
     top = scores.topk(min(topk_blocks, num_blocks), dim=-1, sorted=False)
     return top.indices.masked_fill(top.values == float("-inf"), -1).to(torch.int32)
+
 
 def compressed_causal_candidates(
         query: torch.Tensor,
@@ -290,6 +295,7 @@ def compressed_causal_candidates(
             )
         )
     return torch.cat(candidate_chunks, dim=1)
+
 
 def compressed_causal_topk_and_candidates(
         query: torch.Tensor,
@@ -369,6 +375,7 @@ def compressed_causal_topk_and_candidates(
             )
         )
     return torch.cat(selected_chunks, dim=1), torch.cat(candidate_chunks, dim=1)
+
 
 def compressed_candidate_topk(
         query: torch.Tensor,
@@ -459,6 +466,7 @@ def compressed_candidate_topk(
         selected.masked_fill_(selected == compressed_length, -1)
         selected_chunks.append(selected.to(torch.int32))
     return torch.cat(selected_chunks, dim=1)
+
 
 class _IndexerParameters(nn.Module):
     """Construct the released Full or Reindex Lightning Indexer state."""

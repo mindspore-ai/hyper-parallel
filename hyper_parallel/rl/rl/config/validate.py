@@ -870,6 +870,7 @@ def _validate_accelerator_options(
     if "plan_overrides" not in train or not isinstance(train["plan_overrides"], list):
         raise ValueError("train.plan_overrides must explicitly declare a list of HP rules")
 
+
 def validate_config(config: Mapping[str, Any], algorithm: RLAlgorithm) -> None:
     """Validate Hyper-RL configuration before distributed startup."""
     validate_unified_config(config)

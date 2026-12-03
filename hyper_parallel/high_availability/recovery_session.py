@@ -309,6 +309,7 @@ class RecoverySession:
         """
         if not self._processor_initialized or self.model_state is None or self._running:
             raise RuntimeError("initialize and attach once before running a recovery body")
+
         # The SDK retries training and teardown in one loop. A teardown error
         # followed by RETRY may reenter an already completed training body;
         # handling that exit-stage retry is outside the current recovery scope.

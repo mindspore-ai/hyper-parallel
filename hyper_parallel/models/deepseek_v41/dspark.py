@@ -479,6 +479,7 @@ class DeepseekV41DSpark(nn.Module):
         for stage in self.stages:
             streams, pre_mix = stage(streams, pre_mix, main_states, rope_cos,
                                      rope_sin, draft_ids, use_checkpoint=gradient_active)
+
         def _collapse(streams_in: torch.Tensor, pre_mix_in: torch.Tensor) -> torch.Tensor:
             merged = (pre_mix_in.unsqueeze(-1)
                       * streams_in.reshape(batch, seq * block, self.hc_mult, -1).float())

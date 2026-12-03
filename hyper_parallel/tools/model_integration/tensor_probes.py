@@ -38,6 +38,7 @@ from hyper_parallel.tools.model_integration.optimizer_layout import (
 
 _SMALL_TENSOR_NUMEL = 8192
 
+
 def _tensor_numel(tensor: Any) -> int:
     shape = getattr(tensor, "shape", ())
     return math.prod(int(size) for size in shape)
@@ -451,6 +452,7 @@ class ParameterProbeRecorder:
         self._step = 0
 
     def _resolve_probes(self) -> dict[str, ParameterProbeSpec]:
+        """Select parameter probes and apply matching declarations over automatic selections."""
         probes = {}
         declared = self.validation_spec.parameter_probes if self.validation_spec else ()
         replaced_module_fqns = tuple(
@@ -508,6 +510,7 @@ class ParameterProbeRecorder:
 
     @staticmethod
     def _stage_tensor(parameter: Any, stage: str) -> Any:
+        """Select the model weight, main weight or gradient captured at this stage."""
         main_parameter = getattr(parameter, "main_param", parameter)
         if stage in ("model_before", "model_after_copy_back"):
             return parameter
@@ -519,6 +522,7 @@ class ParameterProbeRecorder:
         return None
 
     def _optimizer_state(self, parameter: Any) -> dict[str, Any]:
+        """Summarize optimizer state tensors for the parameter across ranks."""
         main_parameter = (
             None if parameter is None else getattr(parameter, "main_param", parameter)
         )

@@ -107,6 +107,7 @@ def safe_import(
 HAS_BOTO3, boto3 = safe_import("boto3")
 HAS_MSC, multi_storage_client = safe_import("multi_storage_client")
 
+
 @dataclass
 class ObjectStorageConfig:
     """Configuration for reading ``.bin``/``.idx`` files from object storage.

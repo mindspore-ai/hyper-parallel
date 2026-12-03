@@ -40,6 +40,7 @@ from hyper_parallel.components.quantization.functional._saved_quantized import (
     save_quantized_operands,
 )
 
+
 class GroupedLinear(ABC):
     """Own the common grouped-linear flow and expose format-specific hooks.
 
