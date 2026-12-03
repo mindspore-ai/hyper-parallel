@@ -52,6 +52,7 @@ def _make_stage(outputs: tuple[_FakeTensor, ...], micro_index: int = 0) -> Pipel
     stage = object.__new__(PipelineStage)
     stage.stage_index = 0
     stage.stage_num = 2
+    stage._pipeline_chain_length = stage.stage_num  # pylint: disable=protected-access
     stage.dst_stage = 1
     stage.device = "test_device"
     stage._has_backward = True

@@ -64,4 +64,6 @@ def make_config(directory: str) -> DeepseekV4Config:
     config.v41_vision_enabled = False
     config.v41_dspark_depth = 0
     setattr(config, "_attn_implementation", "eager")
+    # Pin the CPU reference backend before nested Transformers models share the config.
+    setattr(config, "_experts_implementation", "eager")
     return config

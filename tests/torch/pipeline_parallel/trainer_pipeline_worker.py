@@ -70,7 +70,7 @@ def _run_reference_batches(reference, trainer, multimodal):
     batches = []
     expected_loss = 0.0
     expected_router_loss = 0.0
-    for ignored in (0, 3, 1):
+    for ignored in (0, 3, 1, 2):
         ids = torch.randint(0, 64, (1, 8))
         labels = ids.clone()
         labels[:, :ignored] = -100
@@ -157,8 +157,8 @@ def test_pipeline_gradients(tmp_path: Path, indexer_loss: float, multimodal: boo
     )
     pipeline_batches = [({**inputs, "channel_id": i}, labels) for i, (inputs, labels) in enumerate(batches)]
     parameters = dict(reference.named_parameters())
-    for schedule in ("1f1b", "gpipe", "interleaved_1f1b"):
-        interleaved = schedule == "interleaved_1f1b"
+    for schedule in ("1f1b", "gpipe", "interleaved_1f1b", "dualpipev"):
+        interleaved = schedule in ("interleaved_1f1b", "dualpipev")
         cuts = [10, 22, 30] if interleaved else [22]
         config = PipelineConfig(schedule=schedule, split_points=cuts)
         chunks = tuple(copy.deepcopy(reference) for _ in range(config.local_stage_count))
@@ -179,7 +179,9 @@ def test_pipeline_gradients(tmp_path: Path, indexer_loss: float, multimodal: boo
             assert not set(all_names[0]).intersection(all_names[1])
             assert set(all_names[0]).union(all_names[1]) == parameters.keys()
             owned_stages = [getattr(part, "_hp_pipeline_partition").stage_index for part in chunks]
-            assert owned_stages == [dist.get_rank(), dist.get_rank() + 2]
+            rank = dist.get_rank()
+            expected_stages = [rank, 3 - rank if schedule == "dualpipev" else rank + 2]
+            assert owned_stages == expected_stages, f"expected {expected_stages}, got {owned_stages}"
         trainer.model = model
         trainer.moe_monitor = MoEMonitorCallback(model)
         trainer.config = SimpleNamespace(

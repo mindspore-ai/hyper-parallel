@@ -158,6 +158,21 @@ class TestPipelinePartition(unittest.TestCase):
                 partition_model(model, SimpleNamespace(pp_size=3, pp_rank=0), PipelineConfig(split_points=[20, 10]))
             self.assertEqual(len(model.model.layers), 40)
 
+    def test_dualpipev_partitions_the_second_chunk_in_reverse_rank_order(self) -> None:
+        """Each rank owns one ascending and one mirrored decoder partition."""
+        config = PipelineConfig(schedule="dualpipev", split_points=[10, 22, 30])
+        with self.assertRaisesRegex(ValueError, "exactly two virtual stages"):
+            PipelineConfig(schedule="dualpipev", virtual_stages_per_rank=3)
+        with tempfile.TemporaryDirectory() as directory, torch.device("meta"):
+            reference = DeepseekV41ForCausalLM(make_config(directory))
+            for rank, expected in enumerate(((0, 3), (1, 2))):
+                mesh = SimpleNamespace(pp_size=2, pp_rank=rank)
+                models = [copy.deepcopy(reference) for _ in expected]
+                for chunk, model in enumerate(models):
+                    partition_model(model, mesh, config, chunk_index=chunk)
+                actual = tuple(getattr(model, "_hp_pipeline_partition").stage_index for model in models)
+                self.assertEqual(actual, expected, f"rank {rank}: expected {expected}, got {actual}")
+
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_virtual_stage_configuration(self) -> None:
         """Feature: Interleaved Trainer pipeline layout.

@@ -15,7 +15,7 @@
 """pipeline parallel interface"""
 from hyper_parallel.core.pipeline_parallel.stage import PipelineStage
 from hyper_parallel.core.pipeline_parallel.scheduler import (
-    ScheduleInterleaved1F1B, PipelineContext,
+    ScheduleDualPipe, ScheduleDualPipeV, ScheduleInterleaved1F1B, PipelineContext,
 )
 from hyper_parallel.core.pipeline_parallel.scheduler import ScheduleGPipe, Schedule1F1B
 from hyper_parallel.core.pipeline_parallel.scheduler import auto_align_and_add_send_recv

@@ -111,7 +111,7 @@ class TrainerConfig:
         if self.compile.enabled and not graph_mode and self.accelerator.pp_size > 1:
             raise ValueError("compile is not supported together with pipeline parallelism")
         eager_pipeline = self.accelerator.pp_size > 1 and not graph_mode
-        if self.pipeline.schedule in ("interleaved_1f1b", "mpipe") and not eager_pipeline:
+        if self.pipeline.schedule in ("interleaved_1f1b", "mpipe", "dualpipev") and not eager_pipeline:
             raise ValueError(f"{self.pipeline.schedule} requires eager Trainer PP with pp_size > 1")
         if self.pipeline.schedule == "mpipe" and (self.accelerator.tp_size != 1 or self.accelerator.cp_size != 1
                                                   or self.accelerator.encoder_parallel.enabled):
