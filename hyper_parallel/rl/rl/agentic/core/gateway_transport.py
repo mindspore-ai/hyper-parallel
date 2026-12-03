@@ -16,11 +16,15 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 import http.client
 import json
 from typing import Any, Mapping
 import urllib.error
 import urllib.request
+
+
+_response_byte_limit = ContextVar("gateway_response_byte_limit", default=None)
 
 
 class GatewayTransportError(RuntimeError):
@@ -34,9 +38,14 @@ def request_gateway_json(
     payload: Mapping[str, Any] | None,
     timeout: float,
     admin_token: str | None = None,
-    max_response_bytes: int | None = None,
+    max_response_bytes: int | None = 32 * 1024 * 1024,
 ) -> dict[str, Any]:
     """Exchange one JSON object with an external harness gateway."""
+    if max_response_bytes is None:
+        max_response_bytes = _response_byte_limit.get() or 32 * 1024 * 1024
+    if max_response_bytes is not None and (
+            isinstance(max_response_bytes, bool) or not isinstance(max_response_bytes, int) or max_response_bytes <= 0):
+        raise ValueError("max_response_bytes must be a positive integer")
     data = None if payload is None else json.dumps(dict(payload)).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     if admin_token:
@@ -63,3 +72,11 @@ def request_gateway_json(
     if not isinstance(decoded, dict):
         raise RuntimeError(f"{label} gateway returned a non-object response")
     return decoded
+
+
+def read_bounded(stream: Any, limit: int) -> bytes:
+    """Reject an oversized body before JSON decoding without silently truncating it."""
+    content = stream.read(limit + 1)
+    if len(content) > limit:
+        raise ValueError("Gateway body exceeds its byte limit")
+    return content

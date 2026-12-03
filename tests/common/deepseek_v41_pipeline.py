@@ -64,4 +64,6 @@ def make_config(directory: str) -> DeepseekV4Config:
     config.v41_vision_enabled = False
     config.v41_dspark_depth = 0
     setattr(config, "_attn_implementation", "eager")
+    # Keep CPU reference models on the same expert backend when sharing their config.
+    setattr(config, "_experts_implementation", "eager")
     return config

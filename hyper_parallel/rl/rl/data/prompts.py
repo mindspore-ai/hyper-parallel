@@ -22,6 +22,7 @@ import random
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator, Mapping, Optional, Sequence
 
+import pyarrow.parquet as pq
 import pandas as pd
 import torch
 
@@ -228,6 +229,30 @@ def validate_chat_template_kwargs(value: Optional[Mapping[str, Any]]) -> dict[st
     return options
 
 
+def _prompt_byte_limit(value: int) -> int:
+    """Validate the allocation budget before dataset loading."""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError("max_prompt_bytes must be positive")
+    return value
+
+
+def _read_prompt_frame(path: Path, limit: int | None) -> pd.DataFrame:
+    """Read only the requested prefix instead of materializing the entire file."""
+    if limit is None:
+        return pd.read_parquet(path)
+    if limit <= 0:
+        raise ValueError("max_samples must be positive or null")
+    with pq.ParquetFile(path) as source:
+        frames = []
+        remaining = limit
+        for batch in source.iter_batches(batch_size=min(limit, 1024)):
+            frames.append(batch.slice(0, remaining).to_pandas())
+            remaining -= len(frames[-1])
+            if remaining <= 0:
+                break
+        return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=source.schema.names)
+
+
 class PromptDataset:
     """Read tokenized prompt records from supported text parquet layouts."""
 
@@ -243,6 +268,7 @@ class PromptDataset:
             max_samples=None if limit is None else int(limit),
             row_adapter=config.get("row_adapter"), metadata_columns=config.get("metadata_columns"),
             chat_template_kwargs=config.get("chat_template_kwargs"),
+            max_prompt_bytes=int(config.get("max_prompt_bytes", 8 * 1024 * 1024)),
             **{key: None if config.get(key) is None else str(config[key])
                for key in ("prompt_column", "answer_column", "prompt_instruction")})
 
@@ -258,6 +284,7 @@ class PromptDataset:
         row_adapter: Optional[str] = None,
         metadata_columns: Optional[Sequence[str]] = None,
         chat_template_kwargs: Optional[Mapping[str, Any]] = None,
+        max_prompt_bytes: int = 8 * 1024 * 1024,
     ) -> None:
         """Load and validate a tokenized prompt dataset from parquet."""
         self._chat_template_kwargs = validate_chat_template_kwargs(chat_template_kwargs)
@@ -272,7 +299,8 @@ class PromptDataset:
             if not isinstance(prompt_instruction, str) or not prompt_instruction.strip():
                 raise ValueError("prompt_instruction must be non-empty text when provided")
             prompt_instruction = prompt_instruction.strip()
-        frame = pd.read_parquet(path)
+        self._max_prompt_bytes = _prompt_byte_limit(max_prompt_bytes)
+        frame = _read_prompt_frame(path, max_samples)
         if frame.empty:
             raise ValueError(f"Prompt parquet contains no rows: {path}")
         self._row_adapter = _load_row_adapter(row_adapter, prompt_column, answer_column, prompt_instruction)
@@ -327,6 +355,10 @@ class PromptDataset:
             tokenizer_kwargs={"return_attention_mask": True},
             **self._chat_template_kwargs,
         )
+        if messages is not None and len(encoded["input_ids"]) > self._max_prompt_length:
+            raise ValueError(
+                f"Adapted prompt {index} exceeds max_prompt_length={self._max_prompt_length}; preprocess it"
+            )
         input_ids = torch.tensor(encoded["input_ids"], dtype=torch.long)
         attention_mask = torch.tensor(
             encoded.get("attention_mask", [1] * len(encoded["input_ids"])),
@@ -363,6 +395,9 @@ class PromptDataset:
             raise ValueError("data.row_adapter returned invalid messages")
         if not isinstance(adapted.metadata, dict):
             raise ValueError("data.row_adapter metadata must be a dictionary")
+        if (sum(len(message.content) for message in adapted.messages) > self._max_prompt_bytes
+                or sum(len(message.content.encode("utf-8")) for message in adapted.messages) > self._max_prompt_bytes):
+            raise ValueError(f"Adapted prompt {index} exceeds max_prompt_bytes; preprocess it")
         prompt = "\n".join(message.content for message in adapted.messages)
         input_ids, attention_mask = self._tokenize(prompt, index, tuple(adapted.messages))
         return {
@@ -522,6 +557,7 @@ class StatefulPromptSource:
 
     def __init__(self, config: Mapping[str, Any], tokenizer: Any, seed: int,
                  state: dict | None = None) -> None:
+        """Create a recoverable prompt stream from the supplied dataset configuration."""
         dataset = PromptDataset.from_config(config, tokenizer)
         self.loader, self.sampler = build_train_dataloader(
             dataset, functools.partial(collate_prompt_samples, pad_token_id=tokenizer.pad_token_id),

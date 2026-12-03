@@ -5,6 +5,8 @@ This catalog describes the agent workflows, standalone tooling, and examples
 in this directory. Model bring-up and performance experiments use the
 training interfaces available in the selected checkout.
 
+## Workflow catalog
+
 ### Skills
 
 | Skill | Entry point |
@@ -22,6 +24,7 @@ training interfaces available in the selected checkout.
 | **feature-doc** | [Feature and model documentation](skills/feature-doc/SKILL.md) |
 | **formal-verification** | [Training contracts and formal verification](skills/formal-verification/SKILL.md) |
 | **gate-doctor** | [CI gate diagnosis](skills/gate-doctor/SKILL.md) |
+| **op-select-dev** | [OpSelect operator family development](skills/op-select-dev/SKILL.md) |
 | **hf-model-integration** | [Model adaptation and migration](skills/hf-model-integration/SKILL.md) |
 | **hf-model-precision-validation** | [Model parity and numerical acceptance](skills/hf-model-precision-validation/SKILL.md) |
 | **knowledge-retrieval** | [Repository evidence retrieval](skills/knowledge-retrieval/SKILL.md) |
