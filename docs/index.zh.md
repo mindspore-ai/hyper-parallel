@@ -32,6 +32,7 @@
 | [LlamaFactory + HyperParallel SFT 训练](./guide/llama_factory_hyperparallel_sft_guide.zh.md) | 基于 LlamaFactory 和 HyperParallel 的 SFT 配置、启动、精度与性能验证 |
 | [文本预测](./guide/predict.zh.md) | Python Predictor、独立 CLI、静态组批与生成配置 |
 | [模型接入验证使用指南](./guide/trainer/model_integration_validation.zh.md) | Adapter 声明、结构检查、模块对齐、精度矩阵与证据报告 |
+| [独立 Loss/PPL 评估](./guide/trainer/evaluation.zh.md) | checkpoint 比较、范围限制与自定义指标；[设计](./design/eval_design.zh.md) |
 
 ## API 参考
 

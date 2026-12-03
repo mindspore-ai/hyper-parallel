@@ -452,6 +452,6 @@ class DistributedSetup:
             low_precision_config=getattr(
                 getattr(config, "training", None), "low_precision", None
             ),
-            fp32_main_params=config.optimizer.fp32_main_params,
+            fp32_main_params=getattr(config.optimizer, "fp32_main_params", False),
             pipeline_config=getattr(config, "pipeline", None),
         )

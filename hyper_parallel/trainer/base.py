@@ -436,7 +436,7 @@ class BaseTrainer(Stateful, ABC):
             self.model = self._combine_pipeline_chunks(build)
         _validate_optimize_dtype(
             self.model,
-            fp32_main_params=self.config.optimizer.fp32_main_params,
+            fp32_main_params=getattr(self.config.optimizer, "fp32_main_params", False),
         )
         self.model_config = self.model.config
         if self.global_rank == 0:

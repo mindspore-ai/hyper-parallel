@@ -32,6 +32,7 @@ Documentation for the distributed parallel acceleration library optimized for As
 | [LlamaFactory + HyperParallel SFT Training](./guide/llama_factory_hyperparallel_sft_guide.md) | SFT configuration, launch, numerical validation, and performance validation |
 | [Text Prediction](./guide/predict.md) | Python Predictor, standalone CLI, static batching, and generation configuration |
 | [Model Integration Validation](./guide/trainer/model_integration_validation.md) | Adapter declarations, structural checks, module parity, numerical validation matrices, and evidence reports |
+| [Standalone Loss/PPL Evaluation](./guide/trainer/evaluation.md) | Checkpoint comparison, bounded evaluation and custom metrics; [Design](./design/eval_design.md) |
 
 ## API Reference
 

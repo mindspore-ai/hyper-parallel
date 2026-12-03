@@ -29,6 +29,7 @@ from hyper_parallel.components.ops.catalog import builtin_registry
 
 from hyper_parallel.trainer.config.data import DataLoaderConfig, DatasetConfig
 from hyper_parallel.auto_parallel.hyper_offload.api.config import HyperOffloadConfig
+from hyper_parallel.trainer.config.tasks import EvaluationConfig
 from hyper_parallel.trainer.config.optimization import (
     MixedPrecisionConfig,
     OptimizerConfig,
@@ -55,7 +56,10 @@ class TrainerConfig:
     """Resolved component tree; runtime objects are built by the task trainer."""
 
     model: Target[Any]
-    optimizer: OptimizerConfig
+    # ``optimizer`` is required by the training assembly only. Standalone eval
+    # never builds one, so the section is optional here and
+    # the run-mode validator enforces it for ``run_mode: train``.
+    optimizer: Optional[OptimizerConfig] = None
 
     lr_scheduler: Optional[Target[Any]] = None
     loss_fn: Optional[Target[Any]] = None
@@ -93,6 +97,10 @@ class TrainerConfig:
     peft: Optional[Any] = None
     ops: dict[str, str] = field(default_factory=dict)
     pipeline: PipelineConfig = field(default_factory=PipelineConfig)
+
+    run_mode: Literal["train", "eval"] = "train"
+
+    evaluation: EvaluationConfig = field(default_factory=EvaluationConfig)
 
     def _validate_hyper_offload(self) -> None:
         """Validate offload combinations with compilation, PP, and activation swapping."""
@@ -134,6 +142,15 @@ class TrainerConfig:
             )
         self._validate_hyper_offload()
         self._validate_pipeline()
+        self._validate_optimizer()
+
+    def _validate_optimizer(self) -> None:
+        """Require an optimizer for training and validate its precision policy."""
+        if self.optimizer is None:
+            if self.run_mode == "train":
+                raise ValueError("run_mode='train' requires an 'optimizer' configuration section")
+            return
+
         reduce_dtype = self.fsdp_config.mix_precision.reduce_dtype
         if self.optimizer.fp32_main_params and reduce_dtype != "float32":
             raise ValueError(

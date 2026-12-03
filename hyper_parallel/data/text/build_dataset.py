@@ -84,6 +84,8 @@ def build_online_text_mapping_dataset(
     transform: Callable[[Any], Any] | None = None,
     training_config: Any = None,
     sampler_type: str = "single",
+    train_valid_test_num_samples: Sequence[int] | None = None,
+    use_training_sample_plan: bool = True,
 ) -> Any:
     """Build an Online Mapping Dataset and apply its text transform.
 
@@ -93,8 +95,12 @@ def build_online_text_mapping_dataset(
             train/valid/test path mapping. Use ``data_config.sources`` for
             multiple sources.
         transform: Plaintext or conversation sample transform.
-        training_config: Training plan providing the random seed and split sizes.
+        training_config: Training configuration providing the random seed.
         sampler_type: Mapping sampler policy controlling source-level shuffle.
+        train_valid_test_num_samples: Optional evaluation split caps, applied only
+            when use_training_sample_plan is false. Training uses a natural source epoch.
+        use_training_sample_plan: Keep the normal training source policy when true.
+            False selects a finite evaluation pass without repeating source records.
 
     Returns:
         A transformed Online Dataset on each DataLoader-owning rank.
@@ -109,12 +115,16 @@ def build_online_text_mapping_dataset(
     dataset_config = dict(data_config)
     training_seed = training_config.seed if training_config is not None else None
     dataset_config["random_seed"] = 42 if training_seed is None else int(training_seed)
+    # Evaluation treats explicit split sizes as bounds without repeating documents.
+    clamp_split_sizes = not use_training_sample_plan
     sample_filter = transform.is_valid_sample
     source_dataset = build_online_mapping_source(
         data_path=data_path,
         data_config=dataset_config,
         sample_filter=sample_filter,
         sampler_type=sampler_type,
+        train_valid_test_num_samples=train_valid_test_num_samples,
+        clamp_split_sizes=clamp_split_sizes,
     )
     text_dataset = MappingTransformDataset.apply(source_dataset, transform)
     return text_dataset
