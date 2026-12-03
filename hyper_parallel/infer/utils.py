@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Generation configuration and mask helpers."""
+"""Generation configuration, structured results, and mask helpers."""
+
+from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, List, Optional
 
@@ -29,7 +31,7 @@ class GenerationConfig:
     top_k: int = 50
     top_p: float = 1.0
     do_sample: bool = False
-    eos_token_id: Optional[int] = 2
+    eos_token_id: Optional[int | list[int]] = 2
     pad_token_id: int = 0
     repetition_penalty: float = 1.0
     use_cache: bool = True
@@ -49,6 +51,7 @@ class GenerationConfig:
     mask_dtype: Optional[torch.dtype] = None
     logits_processor: Optional[List[Callable]] = None
     stopping_criteria: Optional[List[Callable]] = None
+    rng: Optional[torch.Generator] = None
 
     def __post_init__(self):
         self._validate_sampling()
@@ -117,6 +120,20 @@ class GenerationConfig:
             raise ValueError(f"{field_name} must be a list of callables")
         if not all(callable(item) for item in values):
             raise ValueError(f"{field_name} must contain only callables")
+
+
+@dataclass
+class GenerationResult:
+    """Final sequences with left padding removed and per-request stopping metadata.
+
+    Generated lengths include a terminating EOS token, and exclude right padding.
+    Completion tokens occupy ``[prompt_length:prompt_length + generated_length]``.
+    """
+
+    sequences: torch.Tensor
+    prompt_lengths: torch.Tensor
+    generated_lengths: torch.Tensor
+    finish_reasons: list[str]
 
 
 def build_position_ids(

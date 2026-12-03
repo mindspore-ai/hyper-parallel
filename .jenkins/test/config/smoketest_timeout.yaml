@@ -22,3 +22,4 @@ ascend910b:
   ops: 1200
   compile: 3600
   tools: 960
+  predict: 720

@@ -32,6 +32,7 @@ from hyper_parallel.infer.sampler import (
 )
 from hyper_parallel.infer.utils import (
     GenerationConfig,
+    GenerationResult,
     apply_logits_processors,
     build_causal_mask,
     build_position_ids,
@@ -43,6 +44,7 @@ from hyper_parallel.infer.utils import (
 
 __all__ = [
     "GenerationConfig",
+    "GenerationResult",
     "GenerateMixin",
     "KVCache",
     "ContextParallelKVCache",
