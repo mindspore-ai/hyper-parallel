@@ -28,3 +28,15 @@ def test_family_mxfp8_ep() -> None:
     """
     torchrun_case(file_name=__file__.replace("test_family_", "_test_family_"),
                   case_name="test_family_mxfp8_ep", num_proc=2)
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1",
+          card_mark="allcards", essential_mark="essential")
+def test_all_schemes_native_ep_and_moonep_a5() -> None:
+    """
+    Feature: Low-Precision GroupedExperts Family across EP=2 and MoonEP.
+    Description: Run dedicated MXFP8, Fused MXFP8, W8A8, W4A8, Fake-W4A8, and HiF8 on two NPUs.
+    Expectation: Outputs and local parameter/input gradients stay valid across balanced and empty-rank loads.
+    """
+    torchrun_case(file_name=__file__.replace("test_family_", "_test_family_"),
+                  case_name="test_all_schemes_native_ep_and_moonep_a5", num_proc=2)

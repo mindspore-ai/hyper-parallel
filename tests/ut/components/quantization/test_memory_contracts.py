@@ -27,7 +27,9 @@ from hyper_parallel.components.quantization.functional.base_linear_func import _
 from hyper_parallel.components.quantization.functional.hifloat8_linear_func import HiFloat8LinearStrategy
 from hyper_parallel.components.quantization.functional.hifloat8_gmm_func import HiFloat8GroupedLinear
 from hyper_parallel.components.quantization.ops.npu_hifloat8 import hifloat8_matmul
-from hyper_parallel.components.quantization.modules.grouped_experts import GroupedExperts
+from hyper_parallel.components.modules.moe.grouped_experts.low_precision_grouped_experts import (
+    LowPrecisionGroupedExperts,
+)
 
 
 class IdentityOps:
@@ -186,7 +188,7 @@ class MemoryContractsTests(unittest.TestCase):
     def test_from_module_keeps_weights_and_rng(self) -> None:
         """
         Feature: Low-precision memory contracts.
-        Description: Convert existing expert parameters.
+        Description: Convert existing expert parameters through LowPrecisionGroupedExperts.
         Expectation: Parameter identity and RNG state are preserved.
         """
         source = nn.Module()
@@ -194,8 +196,11 @@ class MemoryContractsTests(unittest.TestCase):
         source.down_proj = nn.Parameter(torch.randn(2, 4, 6))
         source.act_fn = nn.SiLU()
         rng = torch.get_rng_state()
-        target = GroupedExperts.from_module(
-            source, fqn='experts', grouped_linear=HiFloat8GroupedLinear()
+        target = LowPrecisionGroupedExperts(
+            module=source,
+            module_fqn='experts',
+            context={'num_layers': 1},
+            strategy=HiFloat8GroupedLinear(),
         )
         self.assertIs(target.gate_up_proj, source.gate_up_proj)
         self.assertIs(target.down_proj, source.down_proj)

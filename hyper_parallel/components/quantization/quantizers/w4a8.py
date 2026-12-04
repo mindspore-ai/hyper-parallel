@@ -145,17 +145,17 @@ class W4A8Quantizer(Quantizer):
             )
         row_data = row_scale = col_data = col_scale = None
         if rowwise:
-            # Forward GMM consumes [E, K/2, N] packed NZ data. Quantizing the
-            # live [E, N, K] source along K gives that native contract.
+            # Forward NT GMM consumes [E, K/2, O] packed NZ data. Quantizing the
+            # live [E, O, K] source along K directly gives that native contract.
             row_data, row_scale = self.npu_ops.pack_mxfp4_weight(
-                tensor.transpose(-2, -1).contiguous(),
+                tensor.contiguous(),
                 block_size=MX_BLOCK_SIZE_32,
             )
         if colwise:
-            # Dgrad uses the other matrix direction, so its FP4 scales must be
-            # generated independently from the [E, K, N] source.
+            # Dgrad NN GMM uses the opposite matrix direction, so its FP4 scales
+            # are generated from the transposed [E, K, O] orientation.
             col_data, col_scale = self.npu_ops.pack_mxfp4_weight(
-                tensor,
+                tensor.transpose(-2, -1).contiguous(),
                 block_size=MX_BLOCK_SIZE_32,
             )
         return W4A8Tensor(

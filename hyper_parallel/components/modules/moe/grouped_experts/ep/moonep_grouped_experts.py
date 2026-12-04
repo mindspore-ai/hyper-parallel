@@ -36,6 +36,7 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
         self, *, config: GroupedExpertsConfig | None = None, module: nn.Module | None = None,
         module_fqn: str = "", context: Any = None, moonep_replica_capacity: int | None = None,
         overlap_shared_expert: bool = True,
+        activation_dtype: str = "input", swiglu_limit: float | None = None,
     ) -> None:
         """Construct the shared algorithm without acquiring runtime resources.
 
@@ -46,8 +47,13 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
             context: Builder-provided model configuration and initialization facts.
             moonep_replica_capacity: Remote expert slots per rank; None means E/EP.
             overlap_shared_expert: Enable context-owned shared FC1/FC2 scheduling.
+            activation_dtype: SwiGLU precision when adopting a packed source without a canonical config.
+            swiglu_limit: Clamp override when adopting a packed source without a canonical config.
         """
-        super().__init__(config=config, module=module, module_fqn=module_fqn, context=context)
+        super().__init__(
+            config=config, module=module, module_fqn=module_fqn, context=context,
+            activation_dtype=activation_dtype, swiglu_limit=swiglu_limit,
+        )
         self.moonep_replica_capacity = moonep_replica_capacity
         self.overlap_shared_expert = overlap_shared_expert
         self.ep_context: MoonEPContext | None = None

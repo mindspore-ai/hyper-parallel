@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Preserve the pre-refactor precision of routed expert contributions."""
+"""Preserve routed-expert precision contracts across unified ModuleFamily strategies."""
 
 import unittest
 from typing import Optional
@@ -21,11 +21,18 @@ from unittest import mock
 import torch
 from torch import nn
 
+from hyper_parallel.components.modules.mlp import swiglu_activation
+from hyper_parallel.components.modules.moe.grouped_experts.low_precision_grouped_experts import (
+    LowPrecisionGroupedExperts,
+)
 from hyper_parallel.components.quantization.functional.fake_w4a8_gmm_func import FakeW4A8GroupedLinear
 from hyper_parallel.components.quantization.functional.hifloat8_gmm_func import HiFloat8GroupedLinear
 from hyper_parallel.components.quantization.functional.mxfp8_gmm_func import MXFP8GroupedLinear
 from hyper_parallel.components.quantization.functional.w4a8_gmm_func import W4A8GroupedLinear
-from hyper_parallel.components.quantization.modules.grouped_experts import GroupedExperts
+from tests.common.grouped_experts_family import cpu_token_permute, cpu_token_unpermute
+
+_GE_MOD = "hyper_parallel.components.modules.moe.grouped_experts.grouped_experts."
+_LOW_PRECISION_MODULE = "hyper_parallel.components.modules.moe.grouped_experts.low_precision_grouped_experts."
 
 
 def _cpu_projection(
@@ -42,27 +49,25 @@ def _cpu_projection(
 
 
 def _reference_output(
-    module: GroupedExperts, hidden: torch.Tensor, indices: torch.Tensor,
+    module: LowPrecisionGroupedExperts,
+    hidden: torch.Tensor,
+    indices: torch.Tensor,
     probabilities: torch.Tensor,
     activation_limit: Optional[float] = None,
 ) -> torch.Tensor:
-    """Mirror the expert projection and routing contract with CPU matmuls."""
-    top_k = indices.shape[1]
-    order = indices.flatten().argsort()
-    counts = indices.new_zeros(module.num_experts)
-    counts.scatter_add_(0, indices.flatten(), torch.ones_like(indices.flatten()))
-    # Gather in expert order so the input-gradient accumulation order also
-    # matches the historical shell; repeat_interleave would sum by route.
-    routed = hidden[order // top_k]
+    """Mirror the canonical staged expert permutation, SwiGLU, and unpermute contract on CPU."""
+    routed, unpermute_indices = cpu_token_permute(hidden.contiguous(), indices.to(torch.int32).contiguous())
+    ids = indices.reshape(-1).to(torch.int64)
+    counts = ids.new_zeros(module.config.num_experts).scatter_add_(0, ids, torch.ones_like(ids))
     gate_up = _cpu_projection(routed, module.gate_up_proj, counts, None, 1)
     gate, up = gate_up.chunk(2, dim=-1)
-    if activation_limit is not None:
-        gate = gate.clamp(max=activation_limit)
-        up = up.clamp(min=-activation_limit, max=activation_limit)
-    outputs = _cpu_projection(module.act_fn(gate) * up, module.down_proj, counts, None, 1)
-    weighted = outputs * probabilities.flatten()[order, None]
-    routed = weighted[order.argsort()].reshape(hidden.shape[0], top_k, hidden.shape[1]).sum(dim=1)
-    return routed.to(dtype=hidden.dtype)
+    precision = "float32" if activation_limit is not None else module.config.activation_dtype
+    activated = swiglu_activation(
+        gate, up, activation_dtype=precision, limit=activation_limit or 0.0,
+    ).to(hidden.dtype)
+    outputs = _cpu_projection(activated, module.down_proj, counts, None, 1)
+    combined = cpu_token_unpermute(outputs.contiguous(), unpermute_indices, probabilities.contiguous())
+    return combined.to(dtype=hidden.dtype)
 
 
 class TestGroupedExpertsRoutingPrecision(unittest.TestCase):
@@ -75,13 +80,12 @@ class TestGroupedExpertsRoutingPrecision(unittest.TestCase):
     @staticmethod
     def _source(dtype: torch.dtype, activation_limit: Optional[float] = None) -> nn.Module:
         source = nn.Module()
-        source.gate_up_proj = nn.Parameter(torch.randn(6, 12, 4, dtype=dtype) * 0.25)
-        source.down_proj = nn.Parameter(torch.randn(6, 4, 6, dtype=dtype) * 0.25)
+        source.gate_up_proj = nn.Parameter(torch.randn(6, 128, 32, dtype=dtype) * 0.25)
+        source.down_proj = nn.Parameter(torch.randn(6, 32, 64, dtype=dtype) * 0.25)
         source.act_fn = nn.SiLU()
         if activation_limit is not None:
             source.limit = activation_limit
         return source
-
 
     def _check_case(
         self,
@@ -93,15 +97,19 @@ class TestGroupedExpertsRoutingPrecision(unittest.TestCase):
     ):
         """Compare one format and routing configuration with the output-dtype contract."""
         torch.manual_seed(20261020)
-        module = GroupedExperts.from_module(
-            self._source(dtype, activation_limit), fqn="experts", grouped_linear=factory()
+        module = LowPrecisionGroupedExperts(
+            module=self._source(dtype, activation_limit),
+            module_fqn="experts",
+            context={"num_layers": 1},
+            strategy=factory(),
         )
-        hidden = torch.randn(5, 4, dtype=dtype, requires_grad=True)
+        hidden = torch.randn(5, 32, dtype=dtype, requires_grad=True)
         indices = torch.stack([torch.arange(top_k).roll(token) for token in range(hidden.shape[0])])
         probabilities = torch.softmax(torch.randn(5, top_k), dim=-1).to(route_dtype).requires_grad_(True)
-        with mock.patch(
-            "hyper_parallel.components.quantization.modules.grouped_experts._GroupedLinearFunction.apply",
-            side_effect=_cpu_projection,
+        with (
+            mock.patch(_GE_MOD + "moe_token_permute", side_effect=cpu_token_permute),
+            mock.patch(_GE_MOD + "moe_token_unpermute", side_effect=cpu_token_unpermute),
+            mock.patch(_LOW_PRECISION_MODULE + "_GroupedLinearFunction.apply", side_effect=_cpu_projection),
         ):
             actual = module(hidden, indices, probabilities)
         expected = _reference_output(module, hidden, indices, probabilities, activation_limit)
@@ -120,7 +128,6 @@ class TestGroupedExpertsRoutingPrecision(unittest.TestCase):
             parameter.grad = gradient
         for parameter, gradient in zip(reference_parameters, expected_gradients[1:]):
             parameter.grad = gradient
-        # NPU foreach autodetection queries a device even for CPU parameters.
         torch.optim.SGD(parameters, lr=0.01, foreach=False).step()
         torch.optim.SGD(reference_parameters, lr=0.01, foreach=False).step()
         for parameter, reference_parameter in zip(parameters, reference_parameters):
@@ -147,7 +154,7 @@ class TestGroupedExpertsRoutingPrecision(unittest.TestCase):
                             )
 
     def test_v41_activation_limit_is_preserved(self) -> None:
-        """V4.1's clipped SwiGLU is retained by the shared expert replacement."""
+        """V4.1's clipped SwiGLU is retained by the unified expert replacement."""
         self._check_case(
             FakeW4A8GroupedLinear,
             torch.bfloat16,
