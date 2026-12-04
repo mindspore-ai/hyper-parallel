@@ -35,9 +35,9 @@ model:
 ```
 
 该字段属于模型 config，不属于 attention replacement 的 `implementation` 参数。每个 MTP DSA
-attention 的 config 必须将 `layer_idx` 标记为 MTP 层（`layer_idx >= num_hidden_layers`），MTP 模型
-adapter 需通过 `MultiTokenPrediction` 创建每步 attention 路径一致的 decoder；否则配置会在构建时或
-forward 时失败，不会静默退回共享。通用组件当前不负责把被 DeepSeek-V3.2 adapter 忽略的 MTP checkpoint
+attention 的 config 必须将 `layer_idx` 标记为 MTP 层（`layer_idx >= num_hidden_layers`），且每个 MTP
+iteration 固定包含一个 DSA attention；`MultiTokenPrediction` 在 step 0 发布共享状态，后续 step 复用该状态。
+各 iteration 的共享配置必须一致，否则构建失败。通用组件当前不负责把被 DeepSeek-V3.2 adapter 忽略的 MTP checkpoint
 加载回来，也不提供 serving 引擎的 request cache 生命周期。
 
 这些构造选项写在 `replace.implementation` 下：

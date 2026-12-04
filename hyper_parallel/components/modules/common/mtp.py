@@ -26,7 +26,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
@@ -39,34 +39,8 @@ from hyper_parallel.core.activation_memory.recompute_state import is_recomputing
 __all__ = ["MTPLayer", "MultiTokenPrediction", "MTPOutput", "build_mtp"]
 
 
-def _mtp_index_share_paths(layers: Sequence[nn.Module]) -> tuple[str, ...]:
-    """Resolve matching enabled DSA paths without tying any layer parameters."""
-    per_layer = [
-        {
-            name: module for name, module in layer.named_modules()
-            if bool(getattr(module, "mtp_index_share_enabled", False))
-        }
-        for layer in layers
-    ]
-    if not any(per_layer):
-        return ()
-    if any(not modules for modules in per_layer):
-        raise ValueError("MTP IndexShare requires DSA attention at every MTP iteration")
-    paths = tuple(per_layer[0])
-    if any(tuple(modules) != paths for modules in per_layer[1:]):
-        raise ValueError("MTP IndexShare requires matching DSA attention paths at every iteration")
-    for modules in per_layer:
-        for path, module in modules.items():
-            module.mtp_index_share_key = path
-    for path in paths:
-        topk_values = {modules[path].index_topk for modules in per_layer}
-        if len(topk_values) != 1:
-            raise ValueError("MTP IndexShare requires the same DSA index_topk at every iteration")
-    return paths
-
-
 def _requires_explicit_mtp_positions(layers: Sequence[nn.Module]) -> bool:
-    """Whether any enabled DSA path is configured for context parallelism."""
+    """Whether an MTP DSA layer is configured for context parallelism."""
     return any(
         bool(getattr(module, "mtp_index_share_enabled", False))
         and getattr(module, "kv_cp_size", 1) > 1
@@ -176,12 +150,10 @@ class _MTPIndexShareState:
 
 @dataclass
 class _MTPIndexShareContext:
-    """Forward-local carrier; never store it on a module or reuse across batches."""
+    """Carry the first MTP iteration's shared state for one forward only."""
 
-    enabled: bool = True
-    states: dict[str, _MTPIndexShareState] = field(default_factory=dict)
-    dense_keys: set[str] = field(default_factory=set)
-    expected_keys: tuple[str, ...] = ()
+    state: _MTPIndexShareState | None = None
+    dense: bool = False
     _recompute_depth: int = 0
 
     @contextmanager
@@ -198,48 +170,42 @@ class _MTPIndexShareContext:
         """Combine this module's checkpoint marker with HP's outer replay state."""
         return self._recompute_depth > 0 or is_recomputing()
 
-    def publish(self, key: str, state: _MTPIndexShareState) -> None:
+    def publish(self, state: _MTPIndexShareState) -> None:
         """Publish step-zero tensors once, retaining the original graph on replay."""
-        if not self.enabled:
-            return
-        if self._recompute_depth and key not in self.states:
+        if self._recompute_depth and self.state is None:
             raise RuntimeError("MTP IndexShare producer was recomputed without its forward state")
-        if self.is_recomputing and key in self.states:
+        if self.is_recomputing and self.state is not None:
             return
-        if key in self.states or key in self.dense_keys:
-            raise RuntimeError(f"MTP IndexShare key {key!r} was published more than once in one forward")
-        self.states[key] = state
+        if self.state is not None or self.dense:
+            raise RuntimeError("MTP IndexShare state was published more than once in one forward")
+        self.state = state
 
-    def mark_dense(self, key: str) -> None:
-        """Disable sharing for this attention path during a dense warm-up forward."""
-        if key in self.states:
+    def mark_dense(self) -> None:
+        """Disable sharing during a dense warm-up forward."""
+        if self.state is not None:
             raise ValueError("MTP steps must use the same dense/sparse stage")
-        if not self.enabled:
-            return
-        if self._recompute_depth and key not in self.dense_keys:
+        if self._recompute_depth and not self.dense:
             raise RuntimeError("MTP dense producer was recomputed without its forward state")
-        if self.is_recomputing and key in self.dense_keys:
+        if self.is_recomputing and self.dense:
             return
-        self.dense_keys.add(key)
+        self.dense = True
 
-    def consumer_state(self, key: str, step: int) -> _MTPIndexShareState | None:
+    def consumer_state(self, step: int) -> _MTPIndexShareState | None:
         """Return the step-zero Top-K and KV state, or report a missing producer."""
-        if not self.enabled or step == 0:
+        if step == 0:
             return None
-        if key in self.dense_keys:
+        if self.dense:
             raise ValueError("MTP steps must use the same dense/sparse stage")
         if step < 0:
             raise ValueError("mtp_iteration must be a nonnegative integer")
-        state = self.states.get(key)
-        if state is None:
-            raise RuntimeError(f"MTP iteration {step} requires step-zero state for attention {key!r}")
-        return state
+        if self.state is None:
+            raise RuntimeError(f"MTP iteration {step} requires step-zero state")
+        return self.state
 
     def validate_complete(self) -> None:
-        """Fail if the model adapter did not route the state through its DSA blocks."""
-        missing = [key for key in self.expected_keys if key not in self.states and key not in self.dense_keys]
-        if missing:
-            raise RuntimeError(f"MTP IndexShare was enabled but step zero did not publish: {missing}")
+        """Fail if the model adapter did not route step zero through its DSA block."""
+        if self.state is None and not self.dense:
+            raise RuntimeError("MTP IndexShare was enabled but step zero did not publish state")
 
 
 class _MTPRMSNorm(nn.Module):
@@ -329,17 +295,19 @@ class MultiTokenPrediction(nn.Module):
         super().__init__()
         if not layers:
             raise ValueError("MTP requires at least one prediction layer")
-        paths = _mtp_index_share_paths(layers)
-        inferred = bool(paths)
+        per_layer_enabled = [
+            any(bool(getattr(module, "mtp_index_share_enabled", False)) for module in layer.modules())
+            for layer in layers
+        ]
+        inferred = any(per_layer_enabled)
         if index_share_for_mtp_iteration is not None and not isinstance(index_share_for_mtp_iteration, bool):
             raise ValueError("index_share_for_mtp_iteration must be a boolean or None")
         enabled = inferred if index_share_for_mtp_iteration is None else index_share_for_mtp_iteration
-        if enabled and not paths:
-            raise ValueError("MTP IndexShare requires DSA attention modules in every MTP iteration")
         if enabled != inferred:
             raise ValueError("MTP IndexShare config must match the DSA attention configs")
+        if enabled and not all(per_layer_enabled):
+            raise ValueError("MTP IndexShare requires DSA attention at every MTP iteration")
         self.index_share_for_mtp_iteration = enabled
-        self._mtp_index_share_paths = paths if enabled else ()
         self._requires_explicit_positions = _requires_explicit_mtp_positions(layers) if enabled else False
         self.layers = nn.ModuleList(layers)
 
@@ -384,7 +352,7 @@ class MultiTokenPrediction(nn.Module):
             )
         states, logits = [], []
         mtp_share_context = (
-            _MTPIndexShareContext(expected_keys=self._mtp_index_share_paths)
+            _MTPIndexShareContext()
             if self.index_share_for_mtp_iteration else None
         )
         for index, layer in enumerate(self.layers):
@@ -442,7 +410,7 @@ class MultiTokenPrediction(nn.Module):
         flat_ids = input_ids.reshape(-1)
         states, logits = [], []
         context = (
-            _MTPIndexShareContext(expected_keys=self._mtp_index_share_paths)
+            _MTPIndexShareContext()
             if self.index_share_for_mtp_iteration else None
         )
 
@@ -542,8 +510,5 @@ def build_mtp(
         if index_share_for_mtp_iteration is True:
             raise ValueError("MTP IndexShare cannot be enabled when MTP is disabled")
         return None
-    share = index_share_for_mtp_iteration
     layers = [layer_factory(depth) for depth in range(mtp_num_layers)]
-    if share is None:
-        share = bool(_mtp_index_share_paths(layers))
     return MultiTokenPrediction(layers, index_share_for_mtp_iteration=index_share_for_mtp_iteration)

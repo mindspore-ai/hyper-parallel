@@ -142,7 +142,7 @@ mtp = MultiTokenPrediction(
 )
 ```
 
-即使开启 MTP IndexShare/KVShare，`layers[0]`、`layers[1]` 等也必须是不同的模块实例。`MultiTokenPrediction` 会检查所有 MTP layer 中启用的 DSA attention path 是否一致，并为每个 path 设置 `mtp_index_share_key`。
+即使开启 MTP IndexShare/KVShare，`layers[0]`、`layers[1]` 等也必须是不同的模块实例。当前 MTP 结构固定为每个 iteration 一个 DSA attention；step 0 产生共享状态，后续 iteration 复用这一份状态。
 
 MTP DSA layer 的 `layer_idx >= num_hidden_layers`，因此不会加入主干的 Full/Shared leader 计划。每个 MTP DSA layer 保留自己的完整参数树；Sparse consumer 只是在当前 forward 中跳过未使用的投影路径，不会把这些参数替换为 step 0 的参数。
 
@@ -154,7 +154,7 @@ MTP DSA layer 的 `layer_idx >= num_hidden_layers`，因此不会加入主干的
 - `mtp_iteration`；
 - 非 CP 场景下自动生成的 `position_ids`，或 adapter 显式提供的位置和 packed metadata。
 
-调用方不能覆盖 `mtp_index_share_context` 和 `mtp_iteration`。MTP context 不属于公共模块状态，也不能跨 forward、micro-batch 或 request 复用。forward 结束时会校验所有注册的 attention path 都完成了 Sparse 发布或 Dense 标记。
+调用方不能覆盖 `mtp_index_share_context` 和 `mtp_iteration`。MTP context 不属于公共模块状态，也不能跨 forward、micro-batch 或 request 复用。context 只保存 step 0 发布的一份状态，或记录当前 forward 处于 Dense warm-up；forward 结束时会检查 step 0 是否完成发布或 Dense 标记。
 
 ### 4.3 Step 0 producer
 
@@ -205,7 +205,7 @@ Packed local 和 CP packed 路径按文档 segment 处理，不跨文档选择�
 
 ### 4.7 Dense warm-up
 
-Dense warm-up 没有 Sparse Top-K。step 0 会在 MTP context 中标记对应 attention path 为 dense；后续 step 看到该标记后不读取 Sparse producer state，而是各自执行独立的 dense attention。每次 MTP forward 都使用新的 context，不会混用上一轮 Sparse 状态。
+Dense warm-up 没有 Sparse Top-K。step 0 会在 MTP context 中标记当前 forward 为 dense；后续 step 不读取 Sparse producer state，而是各自执行独立的 dense attention。每次 MTP forward 都使用新的 context，不会混用上一轮 Sparse 状态。
 
 ## 5. CP、TP/FSDP 和 checkpoint
 
@@ -272,12 +272,12 @@ plan_overrides:
 
 1. 所有启用主干共享的 DSA layer 具有合法的全局 `layer_idx`，并按从小到大的顺序执行；
 2. 模型 forward 为每次调用新建 `IndexShareContext`，并把它传入所有主干 DSA layer；
-3. MTP factory 为每个 depth 创建独立 layer，并让所有 depth 的 DSA path 一致；
+3. MTP factory 为每个 depth 创建独立 layer，每个 iteration 包含一个 DSA attention；
 4. MTP DSA layer 的 `layer_idx` 大于等于 `num_hidden_layers`；
 5. CP MTP 为每个 step 提供正确的 `position_ids` 和 sequence metadata；
 6. 不在 caller 中手工传入 MTP context/iteration，统一由 `MultiTokenPrediction` 编排。
 
-实现会对以下情况 fail-fast：共享计划非法、缺少 layer id、Shared layer 在 leader 之前执行、共享状态的 Top-K/shape/device/stage 不一致、MTP attention path 不一致、MTP `index_topk` 不一致、producer 状态缺失、CP MTP trajectory 不可映射，以及共享训练使用重入式 checkpoint。
+实现会对以下情况 fail-fast：共享计划非法、缺少 layer id、Shared layer 在 leader 之前执行、共享状态的 Top-K/shape/device/stage 不一致、MTP iteration 的共享配置不一致、producer 状态缺失、CP MTP trajectory 不可映射，以及共享训练使用重入式 checkpoint。
 
 ## 7. 实现位置
 

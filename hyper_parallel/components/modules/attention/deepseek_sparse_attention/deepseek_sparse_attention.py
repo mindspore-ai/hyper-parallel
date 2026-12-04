@@ -587,7 +587,6 @@ class DeepseekSparseAttentionModule(nn.Module):
         layer_count = getattr(config, "num_hidden_layers", 0)
         self.is_mtp_iteration = type(self.layer_idx) is int and self.layer_idx >= layer_count
         self.mtp_index_share_enabled = self.index_share_for_mtp_iteration and self.is_mtp_iteration
-        self.mtp_index_share_key = ""
 
     def _config_scaling(self, config: Any) -> float:
         """Apply the source-compatible YaRN factor for native construction."""
@@ -685,7 +684,7 @@ class DeepseekSparseAttentionModule(nn.Module):
             "dsa_loss_coeff", "aux_loss_coefficient", "freeze_dsa", "dsa_dense_warm_up",
             "index_share_plan", "is_index_leader",
             "is_mtp_iteration", "index_share_enabled", "_owns_indexer",
-            "index_share_for_mtp_iteration", "mtp_index_share_enabled", "mtp_index_share_key",
+            "index_share_for_mtp_iteration", "mtp_index_share_enabled",
             "_q_latent_output_size", "_kv_latent_output_size", "_tp_size", "_tp_group",
         )
         for name in fields:
@@ -1056,7 +1055,6 @@ class DeepseekSparseAttentionModule(nn.Module):
                         mtp_query_positions = mtp_query_positions.expand(attention_states[0].shape[0], -1)
                     positions = tuple(int(value) for value in mtp_query_positions.detach().reshape(-1).cpu().tolist())
                 mtp_index_share_context.publish(
-                    self.mtp_index_share_key,
                     _MTPIndexShareState(
                         topk.detach(), query_ends, key_ends, positions,
                         kv_bank=(attention_states[1], attention_states[3]),
@@ -1114,8 +1112,6 @@ class DeepseekSparseAttentionModule(nn.Module):
                 raise ValueError("MTP IndexShare requires a fresh MTP IndexShare context for each MTP forward")
             if isinstance(mtp_iteration, bool) or not isinstance(mtp_iteration, int) or mtp_iteration < 0:
                 raise ValueError("MTP IndexShare requires a nonnegative mtp_iteration")
-            if not self.mtp_index_share_key:
-                raise ValueError("MTP IndexShare attention must be registered by MultiTokenPrediction")
         if (self.training and not torch.is_grad_enabled() and (
                 self.mtp_index_share_enabled
                 or (self.index_share_enabled and self.aux_loss_coefficient and not self.freeze_dsa))):
@@ -1130,9 +1126,9 @@ class DeepseekSparseAttentionModule(nn.Module):
             if getattr(self, "_cp_context", None) is not None and position_ids is None:
                 raise ValueError("MTP IndexShare under CP requires position_ids for every step")
             if use_dense:
-                mtp_index_share_context.mark_dense(self.mtp_index_share_key)
+                mtp_index_share_context.mark_dense()
             elif mtp_iteration > 0:
-                mtp_state = mtp_index_share_context.consumer_state(self.mtp_index_share_key, mtp_iteration)
+                mtp_state = mtp_index_share_context.consumer_state(mtp_iteration)
             if mtp_state is not None:
                 metadata = replace(
                     metadata,
