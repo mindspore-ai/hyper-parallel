@@ -17,9 +17,11 @@
 from __future__ import annotations
 
 import unittest
+import gc
 from unittest.mock import patch
 
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from hyper_parallel.auto_parallel.hyper_offload.execution.warmup import WarmupExecutor
 from hyper_parallel.auto_parallel.hyper_offload.execution.warmup.tracker import ActivationTracker
@@ -62,6 +64,9 @@ class _FakeResidencyManager:
         self._resident[sid] = tensor.untyped_storage().size()
         return buf
 
+    def record_access(self, storage_ids: set[int]) -> None:
+        """CPU fake has no asynchronous device kernels."""
+
     def clear_runtime(self) -> None:
         self._resident.clear()
         self.calls.clear()
@@ -88,6 +93,48 @@ class TestWarmupExecutor(unittest.TestCase):
     def tearDown(self) -> None:
         self._timer_patch.stop()
 
+    def test_framework_allocations_evict_managed_storage(self) -> None:
+        """Coexisting framework bytes reduce the managed activation budget."""
+        self.executor._memory_limit_bytes = 1024  # pylint: disable=protected-access
+        self.manager._resident.update({1: 512, 2: 512})  # pylint: disable=protected-access
+        self.executor._sid_produced_at_op.update({1: 0, 2: 1})  # pylint: disable=protected-access
+        self.executor.record_framework_allocation(100)
+        self.executor.record_framework_allocation(60)
+        self.assertEqual(self.executor._framework_allocation_bytes, 160)  # pylint: disable=protected-access
+        self.assertLessEqual(self.manager.resident_bytes + 160, 1024)
+        self.assertEqual(self.manager.calls, ["copy_d2h(1)", "release_device(1)"])
+
+    def test_framework_storage_lifetime_and_alias_accounting(self) -> None:
+        """Aliases count once and the last surviving view keeps its storage live."""
+        value = torch.zeros(100, dtype=torch.uint8)
+        alias = value.view(10, 10)
+        other = torch.zeros(60, dtype=torch.uint8)
+        for tensor in (value, alias, other):
+            self.executor.record_framework_allocation(
+                tensor.untyped_storage().nbytes(), storages=(tensor.untyped_storage(),),
+            )
+        del tensor
+        self.assertEqual(self.executor._live_framework_bytes(), 160)  # pylint: disable=protected-access
+        del value
+        gc.collect()
+        self.assertEqual(self.executor._live_framework_bytes(), 160)  # pylint: disable=protected-access
+        del alias
+        gc.collect()
+        self.assertEqual(self.executor._live_framework_bytes(), 60)  # pylint: disable=protected-access
+
+    def test_framework_budget_warns_and_continues_for_protected_overflow(self) -> None:
+        """Framework allocations warn but do not abort when live inputs exceed the target."""
+        self.executor._memory_limit_bytes = 1024  # pylint: disable=protected-access
+        self.manager._resident[1] = 1024  # pylint: disable=protected-access
+        self.executor._sid_produced_at_op[1] = 0  # pylint: disable=protected-access
+        self.executor._input_leases[1] = 1  # pylint: disable=protected-access
+        with self.assertLogs(
+            "hyper_parallel.auto_parallel.hyper_offload.execution.warmup.executor", level="WARNING",
+        ) as logs:
+            self.executor.record_framework_allocation(100)
+        self.assertIn("framework_bytes=100", logs.output[0])
+        self.assertEqual(self.manager.resident_bytes, 1024)
+
     def test_initial_state(self) -> None:
         self.assertEqual(self.executor.op_idx, -1)
         self.assertEqual(len(self.executor._ops), 0)  # pylint: disable=protected-access
@@ -103,6 +150,54 @@ class TestWarmupExecutor(unittest.TestCase):
         self.assertEqual(self.manager.resident_bytes, 16)
         self.assertEqual(self.manager.calls, ["release_device(2)", "release_host(2)"])
         self.assertEqual(live.storage_id, 1)
+
+    def test_dead_retirement_is_claimed_before_reentrant_release(self) -> None:
+        """A backend callback must not retire the same dead SID twice."""
+        shadow = self.executor.make_shadow(9, torch.ones(4))
+        del shadow
+        original_release = self.manager.release_device
+        reentered = False
+
+        def release_with_reentry(sid):
+            nonlocal reentered
+            if not reentered:
+                reentered = True
+                self.executor._enforce_budget(set())  # pylint: disable=protected-access
+            original_release(sid)
+
+        with patch.object(self.manager, "release_device", side_effect=release_with_reentry):
+            self.executor._enforce_budget(set())  # pylint: disable=protected-access
+        self.assertTrue(reentered)
+        self.assertEqual(self.manager.calls, ["release_device(9)", "release_host(9)"])
+        self.assertNotIn(9, self.executor._alive_shadows)  # pylint: disable=protected-access
+
+    def test_lifecycle_bookkeeping_does_not_dispatch_internal_ops(self) -> None:
+        """Internal timing operations must not become nested training trace ops."""
+        seen = []
+
+        class ObserveMode(TorchDispatchMode):
+            """Observe any operation escaping the lifecycle guard."""
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                seen.append(func)
+                return func(*args, **(kwargs or {}))
+
+        def timer_start():
+            torch.ones(1)
+
+        def timer_stop():
+            torch.zeros(1)
+            return 0.0
+
+        self.executor._timer.start.side_effect = timer_start  # pylint: disable=protected-access
+        self.executor._timer.stop.side_effect = timer_stop  # pylint: disable=protected-access
+        value = torch.ones(2)
+        with ObserveMode():
+            self.executor.on_op_begin(torch.neg, (value,), {})
+            self.executor.on_op_end(value)
+        self.assertEqual(seen, [])
+        self.assertEqual(len(self.executor._ops), 1)  # pylint: disable=protected-access
+        self.assertEqual(self.executor.op_idx, 0)
 
     def test_raw_input_protects_a_dead_shadow_storage(self) -> None:
         """A raw view in the current operator still protects its tracked storage."""
@@ -207,8 +302,8 @@ class TestWarmupExecutor(unittest.TestCase):
         self.assertLessEqual(manager.resident_bytes, 16)
         self.assertEqual([shadow.storage_id for shadow in live_shadows], [1, 2])
 
-    def test_enforce_budget_protects_sids_raises_when_over_budget(self) -> None:
-        """When all SIDs are protected and over budget, should raise RuntimeError."""
+    def test_enforce_budget_warns_when_all_sids_are_protected(self) -> None:
+        """When all SIDs are protected and over target, warmup should continue."""
         manager = _FakeResidencyManager()
         executor = WarmupExecutor(
             residency_manager=manager,
@@ -220,10 +315,11 @@ class TestWarmupExecutor(unittest.TestCase):
         executor._sid_produced_at_op[1] = 0  # pylint: disable=protected-access
 
         self.assertGreater(manager.resident_bytes, 16)
-        with self.assertRaises(RuntimeError):
+        with self.assertLogs(
+            "hyper_parallel.auto_parallel.hyper_offload.execution.warmup.executor", level="WARNING",
+        ):
             executor._enforce_budget(protected_sids={1})  # pylint: disable=protected-access
 
-        # Sid 1 should still be on device (not evicted, but budget violation surfaced)
         self.assertIsNotNone(manager.device_resident_size(1))
 
     def test_enforce_budget_prefers_oldest_first(self) -> None:
@@ -266,8 +362,8 @@ class TestWarmupExecutor(unittest.TestCase):
         op = self.executor._ops[0]  # pylint: disable=protected-access
         self.assertGreaterEqual(op.duration_ms, 0.0)
 
-    def test_enforce_budget_raises_when_all_protected(self) -> None:
-        """_enforce_budget should raise RuntimeError when all sids are protected."""
+    def test_enforce_budget_warns_when_all_protected(self) -> None:
+        """_enforce_budget should warn and continue when all sids are protected."""
         manager = _FakeResidencyManager()
         executor = WarmupExecutor(
             residency_manager=manager,
@@ -278,8 +374,11 @@ class TestWarmupExecutor(unittest.TestCase):
         executor._sid_produced_at_op[1] = 0  # pylint: disable=protected-access
 
         self.assertGreater(manager.resident_bytes, 16)
-        with self.assertRaisesRegex(RuntimeError, "no evictable activation"):
+        with self.assertLogs(
+            "hyper_parallel.auto_parallel.hyper_offload.execution.warmup.executor", level="WARNING",
+        ):
             executor._enforce_budget(protected_sids={1})  # pylint: disable=protected-access
+        self.assertIsNotNone(manager.device_resident_size(1))
 
     def test_mutated_input_detected_as_write(self) -> None:
         """An in-place op (add_) should mark its mutated input as WRITE access."""

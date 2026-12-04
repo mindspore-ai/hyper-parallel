@@ -21,6 +21,7 @@ from bisect import bisect_left
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Protocol
+from threading import RLock, get_ident
 
 import torch
 
@@ -58,9 +59,12 @@ class SavedTensorRecorder:
             executor: Warmup executor recording the same step.
         """
         self.executor = executor
+        self._lock = RLock()
         self.slots: list[SavedSlot] = []
         self.unpacks: list[tuple[int, int]] = []
         self.save_unpack_counts: list[int] = []
+        self.unpack_workers: set[int] = set()
+        self.pack_workers: set[int] = set()
 
     def pack(self, tensor: torch.Tensor) -> tuple:
         """Record a save without retaining a tensor in the persistent guide.
@@ -68,12 +72,14 @@ class SavedTensorRecorder:
         Args:
             tensor: Tensor being saved by autograd.
         """
-        sid = (tensor.storage_id if isinstance(tensor, ShadowTensor)
-               else self.executor._tracker.get_activation_sid(tensor))  # pylint: disable=protected-access
-        index = len(self.slots)
-        self.slots.append(SavedSlot(sid, tensor_metadata(tensor), self.executor.op_idx))
-        self.save_unpack_counts.append(len(self.unpacks))
-        return index, tensor.detach(), tensor._version  # pylint: disable=protected-access
+        with self._lock:
+            self.pack_workers.add(get_ident())
+            sid = (tensor.storage_id if isinstance(tensor, ShadowTensor)
+                   else self.executor._tracker.get_activation_sid(tensor))  # pylint: disable=protected-access
+            index = len(self.slots)
+            self.slots.append(SavedSlot(sid, tensor_metadata(tensor), self.executor._sequence_counter))
+            self.save_unpack_counts.append(len(self.unpacks))
+            return index, tensor.detach(), tensor._version  # pylint: disable=protected-access
 
     def unpack(self, packed: tuple) -> torch.Tensor:
         """Record the backward access anchor and restore the saved tensor.
@@ -84,7 +90,9 @@ class SavedTensorRecorder:
         index, tensor, version = packed
         if tensor._version != version:  # pylint: disable=protected-access
             raise RuntimeError("a tensor saved for backward was modified in place")
-        self.unpacks.append((index, self.executor.op_idx))
+        with self._lock:
+            self.unpack_workers.add(get_ident())
+            self.unpacks.append((index, self.executor._sequence_counter))
         return tensor
 
 
@@ -168,6 +176,7 @@ class SavedTensorReplay:
         if not recorder.unpacks:
             return
         backward = recorder.unpacks[0][1]
+        trace.backward_start_op = backward
         used = {recorder.slots[index].storage_id for index, _ in recorder.unpacks}
         first_saves = {}
         for slot in recorder.slots:
@@ -251,7 +260,9 @@ class SavedTensorReplay:
         selected = {action.storage_id for action in copies}
         if not cls._can_replay(copies, selected, recorder, trace):
             return None
-        replay = cls(manager, recorder.slots, selected)
+        concurrent = len(getattr(recorder, "unpack_workers", ())) > 1
+        replay_type = ConcurrentSavedTensorReplay if concurrent else cls
+        replay = replay_type(manager, recorder.slots, selected)
         replay.save_unpack_counts = getattr(recorder, "save_unpack_counts", None)
         replay.unpack_slots = [index for index, _ in recorder.unpacks]
         replay._forward_slot_count = (
@@ -264,19 +275,43 @@ class SavedTensorReplay:
         replay._remaining_uses = dict(replay._use_counts)
         replay._compile_prefetch(copies, recorder)
         replay._compile_releases(schedule, recorder)
+        if concurrent:
+            replay.configure_unpacks(recorder)
         return replay
 
     @classmethod
     def _can_replay(cls, copies: list, selected: set[int], recorder: SavedTensorRecorder, trace: Any) -> bool:
         """Require complete immutable forward-save/backward-use transfers."""
+        return cls.rejection_reason(copies, selected, recorder, trace) is None
+
+    @classmethod
+    def rejection_reason(
+        cls,
+        copies: list,
+        selected: set[int],
+        recorder: SavedTensorRecorder,
+        trace: Any,
+    ) -> str | None:
+        """Explain why a plan requires operator replay without weakening eligibility."""
         counts = Counter((action.storage_id, action.kind) for action in copies)
-        if not selected or not recorder.unpacks or selected & trace.retained_sids:
-            return False
+        if len(getattr(recorder, "pack_workers", ())) > 1:
+            return "multiple_pack_workers"
+        if len(getattr(recorder, "unpack_workers", ())) > 1 and recorder.unpacks:
+            if any(slot.op_id >= recorder.unpacks[0][1] for slot in recorder.slots):
+                return "concurrent_backward_saves"
+        if not selected:
+            return "no_transfers"
+        if not recorder.unpacks:
+            return "no_saved_tensor_reads"
+        if selected & trace.retained_sids:
+            return "selected_storage_retained"
         if any(counts[sid, kind] != 1 for sid in selected for kind in (Action.COPY_D2H, Action.COPY_H2D)):
-            return False
-        return cls._forward_intervals(copies, recorder) and all(
-            cls._immutable_save_slots(sid, recorder, trace) for sid in selected
-        )
+            return "multiple_storage_intervals"
+        if not cls._forward_intervals(copies, recorder):
+            return "transfers_outside_forward_save_backward_read"
+        if not all(cls._immutable_save_slots(sid, recorder, trace) for sid in selected):
+            return "selected_storage_mutable_or_unsaved"
+        return None
 
     @staticmethod
     def _forward_intervals(copies: list, recorder: SavedTensorRecorder) -> bool:
@@ -443,3 +478,50 @@ class SavedTensorReplay:
             raise RuntimeError("saved-tensor replay backward use count differs from warmup")
         for sid in self.selected:
             self.manager.release_device(sid)
+
+
+class ConcurrentSavedTensorReplay(SavedTensorReplay):
+    """Resolve immutable forward saves independently of worker arrival order.
+
+    Restores are demand driven: a linear warmup prefetch anchor must never
+    trigger releases in a different concurrent backward interleaving.
+    """
+
+    def __init__(self, manager: Any, slots: list[SavedSlot], selected: set[int]) -> None:
+        """Initialize order-independent saved-tensor replay state.
+
+        Args:
+            manager: Residency manager used to restore saved storage.
+            slots: Saved tensor slots recorded during warmup.
+            selected: Storage IDs managed by the offload plan.
+        """
+        super().__init__(manager, slots, selected)
+        self._unpack_lock = RLock()
+        self._slot_uses: Counter = Counter()
+        self._remaining_slot_uses: Counter = Counter()
+
+    def configure_unpacks(self, recorder: SavedTensorRecorder) -> None:
+        """Compile per-slot use counts without imposing a cross-worker order."""
+        self._slot_uses = Counter(index for index, _ in recorder.unpacks)
+        self._remaining_slot_uses = self._slot_uses.copy()
+        self.unpack_slots = None
+        self.prefetch_at.clear()
+
+    def reset(self) -> None:
+        """Start another pass with independent slot-use counters."""
+        super().reset()
+        self._remaining_slot_uses = self._slot_uses.copy()
+
+    def unpack(self, packed: NativeSavedValue | SavedActivation) -> torch.Tensor:
+        """Restore the requested storage once while protecting shared metadata."""
+        with self._unpack_lock:
+            index = packed.slot_index
+            if self._remaining_slot_uses[index] <= 0:
+                raise RuntimeError("concurrent saved-tensor replay slot use differs from warmup")
+            if not self._prefetched:
+                self._validate_forward()
+            if isinstance(packed, SavedActivation) and packed.storage_id not in self._restored:
+                self._prefetch(packed.storage_id)
+            result = super().unpack(packed)
+            self._remaining_slot_uses[index] -= 1
+            return result

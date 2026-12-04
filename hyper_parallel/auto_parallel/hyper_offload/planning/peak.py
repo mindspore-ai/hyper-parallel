@@ -202,7 +202,7 @@ class PeakResidencyPlanner:
     def _reserve_framework_workspace(
         self, trace: ActivationTrace, profile: PeakProfile, selected: list[EvictionGap], limit: int,
     ) -> int:
-        """Select extra native intervals and return the workspace-adjusted limit.
+        """Select extra intervals and return the workspace-adjusted limit.
 
         Args:
             trace: Recorded framework allocation sizes and native interval hints.
@@ -217,12 +217,13 @@ class PeakResidencyPlanner:
             return limit
         # Framework dtype conversions are outside activation ownership.
         # Leave room for their large contiguous allocation plus allocator
-        # split slack, using only native-save intervals for extra offload.
+        # split slack. Prefer native-save intervals, but allow other safe
+        # gaps when those are necessary to meet the adjusted budget.
         limit = max(0, limit - 2 * workspace)
         preferred = set(trace.preferred_eviction_gaps)
         remaining = [
             gap for gap in profile.gaps
-            if gap not in selected and (gap.storage_id, gap.start, gap.end) in preferred
+            if gap not in selected
         ]
         selected.extend(_select_gaps(profile.resident_bytes, remaining, limit, self.weights, preferred))
         return limit
@@ -243,10 +244,30 @@ class PeakResidencyPlanner:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
             raise ValueError("memory_limit_bytes must be a nonnegative integer or None")
         profile = build_profile(trace)
+        preferred = set(trace.preferred_eviction_gaps)
+        native_profile = build_profile(trace)
+        native_gaps = [gap for gap in native_profile.gaps
+                       if (gap.storage_id, gap.start, gap.end) in preferred]
+        workspace = trace.framework_allocation_bytes
+        if isinstance(workspace, bool) or not isinstance(workspace, int) or workspace < 0:
+            raise ValueError("framework_allocation_bytes must be a nonnegative integer")
+        native_limit = max(0, limit - 2 * workspace)
+        native_selected = _select_gaps(
+            native_profile.resident_bytes, native_gaps, native_limit, self.weights, preferred,
+        ) if native_gaps else []
+        use_native = bool(native_selected) and max(native_profile.resident_bytes, default=0) <= native_limit
+        logger.info(
+            "Native-only planning: feasible=%s peak=%d budget=%d selected=%d eligible=%d",
+            use_native, max(native_profile.resident_bytes, default=0), native_limit,
+            len(native_selected), len(native_gaps),
+        )
         selected = _select_gaps(
             profile.resident_bytes, profile.gaps, limit, self.weights, set(trace.preferred_eviction_gaps)
         )
-        limit = self._reserve_framework_workspace(trace, profile, selected, limit)
+        if use_native:
+            profile, selected, limit = native_profile, native_selected, native_limit
+        else:
+            limit = self._reserve_framework_workspace(trace, profile, selected, limit)
         if self.enable_communication_masking:
             placements = mask_communications(selected, profile.resident_bytes, limit)
             limit_prefetch_advance(
@@ -260,8 +281,23 @@ class PeakResidencyPlanner:
                 TransferPlacement(gap, gap.start, gap.start, gap.end)
                 for gap in selected
             ]
+        if use_native and trace.backward_start_op is not None:
+            for placement in placements:
+                # A later restore reduces residency and keeps copies inside
+                # the forward-save/backward-read contract of saved hooks.
+                placement.prefetch_before = max(placement.prefetch_before, trace.backward_start_op)
         peak = max(profile.resident_bytes, default=0)
         if peak > limit:
+            peak_op = max(range(len(profile.resident_bytes)), key=profile.resident_bytes.__getitem__)
+            born = {access.storage_id for op in trace.ops[:peak_op + 1] for access in op.accesses}
+            unavoidable = sum(trace.storage_sizes[sid] for sid in born & trace.retained_sids)
+            live_operands = {access.storage_id for access in trace.ops[peak_op].accesses}
+            unavoidable += sum(trace.storage_sizes[sid] for sid in live_operands if sid not in trace.retained_sids)
+            logger.warning(
+                "Peak budget detail: op=%d name=%s unavoidable_bytes=%d excess_bytes=%d "
+                "framework_workspace_bytes=%d; live operands and retained outputs cannot be evicted",
+                peak_op, trace.ops[peak_op].name, unavoidable, peak - limit, trace.framework_allocation_bytes,
+            )
             logger.warning(
                 "Peak planner cannot meet budget: planned peak=%d bytes, limit=%d bytes",
                 peak,

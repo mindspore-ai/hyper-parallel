@@ -26,7 +26,9 @@ class OffloadConfig:
     """Configuration for the offload system.
 
     Args:
-        max_resident_activation_mb: Maximum resident activation memory on device, in MiB.
+        max_resident_activation_mb: Target maximum resident activation memory on device, in MiB.
+            HyperOffload evicts available activations and warns if a protected working set
+            prevents the target from being met; it does not impose a hard cap.
         max_offload_activation_mb:  Maximum pinned host memory for offload buffers, in MiB.
             Defaults to 65536 (64 GiB).
         planner: Optional residency planner implementation. Defaults to peak planning
