@@ -57,6 +57,7 @@ class TrainingConfig:
     attention over the real sequence boundaries.
     """
     low_precision: LowPrecisionConfig = field(default_factory=LowPrecisionConfig)
+    logging_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
 
     def __post_init__(self) -> None:
         """Keep explicit epoch plans separate from legacy global run limits."""
