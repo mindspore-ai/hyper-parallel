@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""SparseLightningIndexerKLLossGrad adapter with CSA teacher and scalar KL."""
+"""Sparse Indexer KL adapters for selected and attention-backward teachers."""
 
 from __future__ import annotations
 
@@ -449,3 +449,258 @@ def sparse_lightning_indexer_kl_loss(
         torch.cat(targets).contiguous(), ratio, plan, chunk_size,
     )
     return total + loss * (coefficient / query.shape[1])
+
+
+def weighted_attention_indexer_kl(
+        logits: torch.Tensor, target: torch.Tensor, indices: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Sum mass-weighted KL from selected student logits and a detached teacher.
+
+    Args:
+        logits: Selected Indexer logits, with shape [..., TopK].
+        target: Nonnegative aggregate attention probabilities with the same shape.
+            Each row may have any mass, including zero. The teacher is detached.
+        indices: Optional matching IDs; negative slots are ignored.
+
+    Returns:
+        Sum of ``p * (log(p / sum(p)) - log_softmax(logits))``. Teacher
+        normalization affects only the scalar; its logit derivative is
+        ``softmax(logits) * sum(p) - p``.
+
+    Note:
+        Log each consumer separately. Summing teachers preserves the student
+        gradient but does not preserve the sum of consumer entropy terms.
+
+    Raises:
+        ValueError: Inputs lack a selection dimension or disagree in shape/device.
+    """
+    if logits.ndim == 0 or logits.shape != target.shape or (indices is not None and indices.shape != logits.shape):
+        raise ValueError("Indexer logits, teacher probabilities and optional IDs must have matching shapes")
+    if target.device != logits.device or (indices is not None and indices.device != logits.device):
+        raise ValueError("Indexer logits, teacher probabilities and optional IDs must share a device")
+    with torch.autocast(device_type=logits.device.type, enabled=False):
+        target = target.detach().float()
+        logits = logits.float()
+        if indices is not None:
+            valid = indices >= 0
+            target = target.masked_fill(~valid, 0)
+            logits = logits.masked_fill(~valid, torch.finfo(torch.float32).min)
+        mass = target.sum(-1, keepdim=True)
+        # A zero-mass row contributes no loss even if its unused logits are nonfinite.
+        logits = logits.masked_fill(mass == 0, 0)
+        log_prediction = logits.log_softmax(-1)
+        positive = target > 0
+        log_prediction = log_prediction.masked_fill(~positive, 0)
+        # Subtract logs to avoid underflow in p / mass; use log(1) only at zero mass.
+        log_target = target.masked_fill(~positive, 1).log()
+        log_mass = mass.masked_fill(mass == 0, 1).log()
+        return (target * (log_target - log_mass - log_prediction)).sum()
+
+
+def _selected_indexer_logits(
+        query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, indices: torch.Tensor,
+) -> torch.Tensor:
+    """Recompute selected scores only for the portable reference backward."""
+    selected = gather_selected_keys_fp32(key, indices.clamp_min(0).long())
+    dots = torch.einsum("bqhd,bqkd->bqhk", query.float(), selected)
+    return (dots.relu() * weights.float().unsqueeze(-1)).sum(2)
+
+
+def _reference_attention_indexer_grad(
+        query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, indices: torch.Tensor,
+        logits: torch.Tensor, target: torch.Tensor, plan: CSATNDPlan | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Apply the selected IndexQK VJP to the unnormalized teacher derivative."""
+    with torch.enable_grad():
+        query, key, weights = (value.detach().requires_grad_() for value in (query, key, weights))
+        if plan is None:
+            scores = _selected_indexer_logits(query, key, weights, indices)
+        else:
+            parts = []
+            q_start = k_start = 0
+            for q_length, k_length in zip(plan.q_lengths, plan.k_lengths):
+                q_slice = slice(q_start, q_start+q_length)
+                parts.append(_selected_indexer_logits(
+                    query[q_slice].unsqueeze(0), key[k_start:k_start+k_length].unsqueeze(0),
+                    weights[q_slice].unsqueeze(0), indices[q_slice].unsqueeze(0),
+                )[0])
+                q_start += q_length
+                k_start += k_length
+            scores = torch.cat(parts)
+        valid = indices >= 0
+        target = target.detach().float().masked_fill(~valid, 0)
+        mass = target.sum(-1, keepdim=True)
+        logits = logits.detach().float().masked_fill(~valid, torch.finfo(torch.float32).min)
+        prediction = logits.masked_fill(mass == 0, 0).softmax(-1)
+        derivative = (prediction * mass - target).masked_fill(~valid, 0)
+        return torch.autograd.grad(scores, (query, key, weights), derivative)
+
+
+def _native_attention_indexer_grad(
+        query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, indices: torch.Tensor,
+        target: torch.Tensor, ratio: int, residual: int, plan: CSATNDPlan | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run SLIKG only after attention backward supplies the aggregate teacher."""
+    target = target.detach().float().masked_fill(indices < 0, 0)
+    if indices.shape[-1] < 512:
+        padding = (0, 512-indices.shape[-1])
+        indices = torch.nn.functional.pad(indices, padding, value=-1)
+        target = torch.nn.functional.pad(target, padding)
+    if plan is None:
+        batch, length, heads, dim = query.shape
+        options, metadata = _kl_metadata(
+            query.device, batch, length, heads, dim, key.shape[1], 512, ratio, residual,
+        )
+    else:
+        options, metadata = _tnd_kl_metadata(plan, query.device, query.shape[1], query.shape[2], ratio)
+    kernel, _ = _load_kl_ops()
+    native_key = key.contiguous().view(*key.shape[:-1], 1, key.shape[-1])
+    dq, dk, dw, _ = kernel(
+        query.contiguous(), native_key, weights.float().contiguous(),
+        indices.unsqueeze(-2).int().contiguous(), target.unsqueeze(-2).contiguous(),
+        metadata=metadata, **options,
+    )
+    return dq, dk.squeeze(-2), dw
+
+
+class _AttentionIndexerLossCarrier(torch.autograd.Function):
+    """Carry selected logits forward and consume attention probabilities backward."""
+
+    @staticmethod
+    def forward(
+            ctx: Any, query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor,
+            indices: torch.Tensor, logits: torch.Tensor, ratio: int, residual: int,
+            plan: CSATNDPlan | None, factor: float | torch.Tensor | Callable[[], float | torch.Tensor],
+            use_fused_ops: bool,
+    ) -> torch.Tensor:
+        """Retain student inputs without constructing any external attention teacher.
+
+        Args:
+            ctx: Autograd context for the deferred student backward.
+            query: Student query projections.
+            key: Student key projections.
+            weights: Student head weights.
+            indices: Selected local compressed-key IDs.
+            logits: Detached logits paired with the selected IDs.
+            ratio: Compressed-key pooling ratio.
+            residual: Document compression offset for the query interval.
+            plan: Optional packed-document layout.
+            factor: Scalar or deferred coefficient including the live auxiliary scale.
+            use_fused_ops: Whether backward uses the native student-gradient operator.
+        """
+        ctx.save_for_backward(query, key, weights, indices, logits)
+        ctx.ratio, ctx.residual, ctx.plan = ratio, residual, plan
+        ctx.factor, ctx.use_fused_ops = factor, use_fused_ops
+        return logits.detach()
+
+    @staticmethod
+    def backward(ctx: Any, target: torch.Tensor) -> tuple:
+        """Convert the teacher carrier gradient into the three student gradients.
+
+        Args:
+            ctx: Context retaining student tensors and scaling policy.
+            target: Unnormalized detached compressed attention probabilities.
+        """
+        query, key, weights, indices, logits = ctx.saved_tensors
+        with torch.autocast(device_type=query.device.type, enabled=False):
+            if ctx.use_fused_ops:
+                gradients = _native_attention_indexer_grad(
+                    query, key, weights, indices, target, ctx.ratio, ctx.residual, ctx.plan,
+                )
+            else:
+                gradients = _reference_attention_indexer_grad(
+                    query, key, weights, indices, logits, target, ctx.plan,
+                )
+            factor = ctx.factor() if callable(ctx.factor) else ctx.factor
+            if isinstance(factor, torch.Tensor):
+                if factor.numel() != 1:
+                    raise ValueError("Indexer loss factor must be a scalar")
+                factor = factor.detach().to(device=query.device, dtype=torch.float32).reshape(())
+            gradients = tuple(value.float() * factor for value in gradients)
+        return (*gradients, *((None,) * 7))
+
+
+def _validate_attention_indexer_carrier_inputs(
+        query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor,
+        indices: torch.Tensor, logits: torch.Tensor, ratio: int,
+) -> None:
+    """Validate student tensors and their paired selection before building a carrier."""
+    validate_indexer_tensors(query, key, weights)
+    if indices.ndim != 3 or indices.shape[:2] != query.shape[:2] or logits.shape != indices.shape:
+        raise ValueError("Indexer carrier IDs and logits must have shape [B, Q, TopK] matching Indexer Q")
+    if indices.device != query.device or logits.device != query.device:
+        raise ValueError("Indexer carrier IDs and logits must share the student device")
+    if indices.dtype not in (torch.int32, torch.int64) or not logits.is_floating_point():
+        raise ValueError("Indexer carrier IDs must be int32/int64 and logits must be floating point")
+    if ratio < 1:
+        raise ValueError("Indexer carrier compression ratio must be positive")
+
+
+def attention_indexer_loss_carrier(
+        query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor,
+        indices: torch.Tensor, logits: torch.Tensor, ratio: int,
+        segments: tuple[tuple[int, int, int, int, int], ...], *,
+        factor: float | torch.Tensor | Callable[[], float | torch.Tensor] = 1.0,
+        use_fused_ops: bool = True,
+) -> torch.Tensor:
+    """Attach Indexer gradients to probabilities produced by attention backward.
+
+    Args:
+        query: Student queries [batch, queries, heads, dimension].
+        key: Student key bank [batch, keys, dimension].
+        weights: Matching student head weights, including model scaling.
+        indices: Sorted bank-local selected IDs [batch, queries, TopK], padded with -1.
+        logits: Matching detached selected logits from Lightning Indexer.
+        ratio: Key compression ratio.
+        segments: Local Q start/end, bank-local K start/prefix end and residual.
+            Packed documents require batch one. Empty prefixes are ignored.
+        factor: Coefficient divided by the loss normalizer, including the trainer
+            gradient scale. A callable is resolved once during backward so the
+            trainer can bind its scale after model forward without a host read.
+        use_fused_ops: Use native SLIKG; false selects the portable reference VJP.
+
+    Returns:
+        A tensor equal to detached ``logits``. Its upstream gradient must contain
+        the unnormalized, detached attention teacher ``p``. This edge returns
+        ``factor * (dQ, dK, dW)`` and never differentiates the supplied logits or
+        teacher. It is a gradient carrier, not an ordinary logits function.
+
+    Raises:
+        ValueError: Student/selection layouts or the compression ratio are invalid.
+        RuntimeError: Native gradients are requested for non-NPU inputs.
+    """
+    _validate_attention_indexer_carrier_inputs(query, key, weights, indices, logits, ratio)
+    active = any(end > start and key_end > key_start for start, end, key_start, key_end, _ in segments)
+    if not active or indices.shape[-1] == 0:
+        # Empty views attach zero gradients without reading student values.
+        zero = query[..., :0].float().sum() + key[..., :0].float().sum() + weights[..., :0].float().sum()
+        return logits.detach() + zero
+    if len(segments) == 1:
+        start, end, key_start, key_end, residual = segments[0]
+        if use_fused_ops:
+            validate_fused_kl_inputs(query, key, weights, indices)
+        selected = indices[:, start:end]
+        selected = torch.where(selected >= 0, selected-key_start, -1)
+        carrier = _AttentionIndexerLossCarrier.apply(
+            query[:, start:end], key[:, key_start:key_end], weights[:, start:end],
+            selected, logits[:, start:end], ratio, residual, None, factor, use_fused_ops,
+        )
+        if start == 0 and end == query.shape[1]:
+            return carrier
+        result = logits.detach().clone()
+        result[:, start:end] = carrier
+        return result
+    if query.shape[0] != 1:
+        raise ValueError("Packed Indexer loss carriers require batch size one")
+    plan = csa_tnd_plan(segments, ratio)
+    if use_fused_ops:
+        validate_fused_kl_inputs(query, key, weights, indices)
+    carrier = _AttentionIndexerLossCarrier.apply(
+        plan.query(query), plan.key(key), plan.query(weights), plan.local_indices(indices).squeeze(1),
+        plan.query(logits), ratio, 0, plan, factor, use_fused_ops,
+    )
+    if plan.covers_queries(query.shape[1]):
+        return carrier.unsqueeze(0)
+    result = logits.detach().clone()
+    plan.restore(carrier, result)
+    return result

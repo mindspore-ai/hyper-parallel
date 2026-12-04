@@ -76,6 +76,12 @@ class _DeepseekV41OmniTransformBase(OmniDataTransform):
     def _align_sample(self, sample: dict[str, Any]) -> dict[str, Any] | None:
         """Align samples before selection so packing costs and image offsets include padding."""
         sequence_length = sample["input_ids"].numel()
+        valid_query_mask = sample.get("token_valid_mask")
+        if valid_query_mask is None:
+            sample["token_valid_mask"] = torch.ones_like(sample["input_ids"], dtype=torch.bool)
+        elif (not isinstance(valid_query_mask, torch.Tensor) or valid_query_mask.dtype != torch.bool
+              or valid_query_mask.shape != sample["input_ids"].shape):
+            raise ValueError("token_valid_mask must be boolean and match input_ids before sample alignment")
         pad_length = (-sequence_length) % self.sample_alignment_size
         if not pad_length:
             return sample
@@ -93,7 +99,8 @@ class _DeepseekV41OmniTransformBase(OmniDataTransform):
         if pad_token_id is None:
             raise ValueError("Sample alignment requires a tokenizer pad_token_id or eos_token_id")
 
-        for field, pad_value in (("input_ids", pad_token_id), ("labels", IGNORE_INDEX), ("token_types", TEXT)):
+        for field, pad_value in (("input_ids", pad_token_id), ("labels", IGNORE_INDEX),
+                                 ("token_types", TEXT), ("token_valid_mask", False)):
             sample[field] = torch.nn.functional.pad(sample[field], (0, pad_length), value=pad_value)
         return sample
 

@@ -40,6 +40,7 @@ class CSA2IndexerOutput:
     candidate_blocks: torch.Tensor | None
     index_query: torch.Tensor
     merge_weight: torch.Tensor
+    topk_scores: torch.Tensor | None = None
 
 
 def _run_lightning_indexer(
@@ -47,7 +48,8 @@ def _run_lightning_indexer(
         top_k: int, compress_ratio: int, query_offset: int,
         reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None,
         minimum_key_indices: torch.Tensor | None, query_segments: tuple | None,
-) -> torch.Tensor:
+        return_scores: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Run LI V2 with explicit adapter errors and native capability validation."""
     if reduce_sum is not None:
         raise NotImplementedError("Fused LightningIndexer does not support TP score reduction before TopK")
@@ -60,7 +62,9 @@ def _run_lightning_indexer(
         length = query.shape[1]
         raw_end = query_offset + length
         query_segments = ((0, length, 0, raw_end // compress_ratio, raw_end % compress_ratio),)
-    return lightning_indexer(query, key, merge_weight, compress_ratio, top_k, query_segments)
+    return lightning_indexer(query, key, merge_weight, compress_ratio, top_k, query_segments,
+                             return_scores=return_scores)
+
 
 def _causal_key_bounds(
         query: torch.Tensor, ratio: int, query_offset: int,
@@ -90,6 +94,28 @@ def _causal_key_bounds(
         lower[begin:end] = key_start
     return upper.unsqueeze(0), lower.unsqueeze(0).expand(batch_size, -1)
 
+
+def _selected_topk_result(
+        indices: torch.Tensor, scores: torch.Tensor | None, return_scores: bool,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Optionally pair sorted IDs with FP32 logits, preserving every invalid slot."""
+    if not return_scores:
+        return indices
+    if scores is None:
+        return indices, indices.new_empty(indices.shape, dtype=torch.float32)
+    logits = scores.gather(-1, indices.clamp_min(0).long()).masked_fill(indices < 0, -1.0e30)
+    return indices, logits
+
+
+def _concatenate_topk_chunks(
+        chunks: list[torch.Tensor | tuple[torch.Tensor, torch.Tensor]], return_scores: bool,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Join query chunks while keeping optional logits paired with their selected IDs."""
+    if return_scores:
+        return tuple(torch.cat(parts, dim=1) for parts in zip(*chunks))
+    return torch.cat(chunks, dim=1)
+
+
 @torch.no_grad()
 def compressed_causal_topk(
         query: torch.Tensor,
@@ -105,7 +131,8 @@ def compressed_causal_topk(
         query_segments: tuple[tuple[int, int, int, int, int], ...] | None = None,
         causal_upper: torch.Tensor | None = None,
         use_fused: bool = False,
-) -> torch.Tensor:
+        return_scores: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Select compressed positions with V4.1's ratio-aware causal rule.
 
     CSA2 keys represent closed groups of ``compress_ratio`` source tokens.
@@ -120,6 +147,7 @@ def compressed_causal_topk(
             selection when provided.
         use_fused: Select LI V2 and raise if a nonempty call is unsupported.
             False explicitly selects the numerical reference.
+        return_scores: Return detached FP32 logits paired with the selected IDs.
     """
     if compress_ratio <= 0:
         raise ValueError(f"compress_ratio must be positive, got {compress_ratio}")
@@ -141,18 +169,19 @@ def compressed_causal_topk(
         raise ValueError("minimum_key_indices must have shape [batch, query]")
     top_k = min(sparse_count, compressed_length)
     if top_k <= 0 or sequence_length == 0:
-        return torch.empty(
+        empty = torch.empty(
             batch_size,
             sequence_length,
             max(top_k, 0),
             dtype=torch.int32,
             device=query.device,
         )
+        return _selected_topk_result(empty, None, return_scores)
 
     if use_fused:
         return _run_lightning_indexer(
             query, key, merge_weight, top_k, compress_ratio, query_offset,
-            reduce_sum, minimum_key_indices, query_segments,
+            reduce_sum, minimum_key_indices, query_segments, return_scores,
         )
 
     visible_keys, minimum_key_indices = _causal_key_bounds(
@@ -178,8 +207,10 @@ def compressed_causal_topk(
         indices = top.indices.masked_fill(~torch.isfinite(top.values), compressed_length)
         indices = sort_key_indices(indices, compressed_length)
         indices = indices.masked_fill(indices == compressed_length, -1)
-        selected_chunks.append(indices.to(torch.int32))
-    return torch.cat(selected_chunks, dim=1)
+        indices = indices.to(torch.int32)
+        selected_chunks.append(_selected_topk_result(indices, scores, return_scores))
+    return _concatenate_topk_chunks(selected_chunks, return_scores)
+
 
 def select_candidate_blocks(
         logits: torch.Tensor,
@@ -521,6 +552,7 @@ class CSA2Indexer(nn.Module):
         if self.apply_rope is None:
             raise ValueError("CSA2 Indexer requires the enclosing attention's rotary function")
         self.use_fused = getattr(module, "use_fused", False)
+        self.return_scores = getattr(module, "return_scores", False)
         self.compress_ratio = module.compress_ratio
         self.global_num_heads = getattr(module, "global_num_heads", getattr(module, "num_heads", None))
         self.head_dim = module.head_dim
@@ -638,8 +670,27 @@ class CSA2Indexer(nn.Module):
             block_plan: Any = None, key_position_embeddings: tuple | None = None,
             causal_upper: torch.Tensor | None = None,
     ) -> CSA2IndexerOutput:
-        """Project owner queries and select keys; exclusion fixes TopK during replay."""
+        """Project owner queries and select keys; exclusion fixes TopK during replay.
+
+        Args:
+            hidden_states: Owner activations used to project student head weights.
+            query_residual: Low-rank query activations for the student projection.
+            latent: Optional compressed latent activations for an owned key bank.
+            compress_position_embeddings: Cosine and sine embeddings for compressed attention.
+            index_key: Optional shared bank from a preceding key source.
+            candidate_blocks: Optional candidate-pool block IDs.
+            reduce_sum: Optional reduction of student scores across query heads.
+            query_offset: Global sequence offset of the local query interval.
+            minimum_key_indices: Optional per-query lower bound on visible key IDs.
+            query_segments: Optional packed query/key segment descriptors.
+            document_lengths: Global document lengths used by balanced dispatch.
+            prepare_attention: Optional callback submitting main-attention preparation.
+            block_plan: Optional distributed compressed-key partition plan.
+            key_position_embeddings: Optional embeddings for the owned compressed-key rows.
+            causal_upper: Optional per-query exclusive upper bound on visible key IDs.
+        """
         del document_lengths
+        return_scores = self.return_scores and self.training and torch.is_grad_enabled() and bool(self.loss_coeff)
         cos, sin = compress_position_embeddings
         prepared_key = self.prepare_key(latent, cos, sin, index_key, block_plan, key_position_embeddings)
         if prepare_attention is not None:
@@ -652,9 +703,12 @@ class CSA2Indexer(nn.Module):
         key = self.exchange_key(prepared_key)
         selected, candidates = self._run_selection(
             query, key, weights, candidate_blocks, query_offset, reduce_sum,
-            minimum_key_indices, query_segments, causal_upper,
+            minimum_key_indices, query_segments, causal_upper, return_scores=return_scores,
         )
-        return CSA2IndexerOutput(selected, key, candidates, query, weights)
+        scores = None
+        if return_scores:
+            selected, scores = selected
+        return CSA2IndexerOutput(selected, key, candidates, query, weights, topk_scores=scores)
 
     def enable_selection_exclude(self) -> None:
         """Reuse the discrete selection during activation recomputation."""
@@ -674,9 +728,11 @@ class CSA2Indexer(nn.Module):
             candidate_blocks: torch.Tensor | None, query_offset: int,
             reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None,
             minimum_key_indices: torch.Tensor | None, query_segments: tuple | None,
-            causal_upper: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+            causal_upper: torch.Tensor | None = None, *, return_scores: bool = False,
+    ) -> tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor], torch.Tensor | None]:
         """Select the requested implementation without changing candidate policies."""
+        if return_scores and (self.is_candidate_source or self.uses_candidates):
+            raise NotImplementedError("Attention teacher does not support candidate-pool selection")
         if self.use_fused and (self.is_candidate_source or self.uses_candidates):
             raise NotImplementedError("V4.1 fused Indexer does not support candidate-pool selection")
         if self.is_candidate_source:
@@ -726,5 +782,6 @@ class CSA2Indexer(nn.Module):
                 query_segments=query_segments,
                 causal_upper=causal_upper,
                 use_fused=self.use_fused,
+                return_scores=return_scores,
             )
         return topk_indices, candidate_blocks

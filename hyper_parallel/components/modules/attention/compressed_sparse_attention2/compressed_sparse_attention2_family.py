@@ -73,6 +73,10 @@ def _validate_layout(*, module: nn.Module, sharding: Any, context: Any) -> None:
     expected = _sharding(module=module, module_fqn="", member=None, context=context)
     validate_tp_boundary(sharding, expected, name="CSA2")
     tp_size = context.axis_sizes["tp"]
+    if module.indexer_teacher == "attention" and context.axis_sizes.get("pp", 1) > 1:
+        raise NotImplementedError("Attention Indexer teacher currently requires PP=1")
+    if module.indexer_teacher == "attention" and tp_size > 1:
+        raise NotImplementedError("Attention Indexer teacher currently requires TP=1")
     if (module.config.o_groups % tp_size or module.num_heads % tp_size
             or (module.is_index_source and module.indexer.global_num_heads % tp_size)):
         raise ValueError("CSA2 main heads, Indexer heads and output groups must be divisible by TP")
@@ -98,6 +102,17 @@ def _parallel_spec(*, module: nn.Module, member: Any) -> ParallelModuleSpec:
     return ParallelModuleSpec("attention.csa2.local", validate=_validate_layout)
 
 
+def _validate_backward_overlap(member: Any) -> None:
+    """Keep the optional gradient schedule within its supported CP/teacher contract."""
+    arguments = member.arguments
+    overlap = arguments.get("overlap_main_kv_backward", False)
+    if not isinstance(overlap, bool):
+        raise ValueError("overlap_main_kv_backward must be a bool")
+    if overlap and (member.axis_sizes["cp"] <= 1 or arguments.get("indexer_teacher", "selected") != "attention"
+                    or arguments.get("main_kv_comm", "all_gather") != "all_to_all_v"):
+        raise ValueError("Main KV backward overlap requires CP>1, attention teacher and all_to_all_v")
+
+
 def _validate(*, config: Any, module: nn.Module | None, context: Any, member: Any) -> None:
     """Validate the source contract and supported fusion, balance and communication options."""
     del context
@@ -109,6 +124,14 @@ def _validate(*, config: Any, module: nn.Module | None, context: Any, member: An
             raise ValueError("CSA2 config must include compression ratios and Full/Reindex source layers")
     arguments = member.arguments
     mode = arguments.get("indexer_load_balance", "none")
+    teacher = arguments.get("indexer_teacher", "selected")
+    _validate_backward_overlap(member)
+    if teacher not in ("selected", "attention"):
+        raise ValueError("indexer_teacher must be 'selected' or 'attention'")
+    if teacher == "attention" and member.axis_sizes["pp"] > 1:
+        raise NotImplementedError("Attention Indexer teacher currently requires PP=1")
+    if teacher == "attention" and member.axis_sizes["tp"] > 1:
+        raise NotImplementedError("Attention Indexer teacher requires TP=1")
     resolve_indexer_balance_block_size(mode, arguments.get("indexer_balance_block_size"))
     validate_indexer_hybrid_threshold(mode, arguments.get("indexer_zigzag_min_length"))
     if arguments.get("main_kv_comm", "all_gather") not in ("all_gather", "all_to_all_v"):
@@ -121,12 +144,15 @@ def _build_local(*, config: Any = None, module: nn.Module | None = None, layer_i
                  module_fqn: str = "", context: Any = None, use_fused_ops: bool = False,
                  indexer_load_balance: str = "none", main_kv_comm: str = "all_gather",
                  indexer_balance_block_size: int | None = None,
-                 indexer_zigzag_min_length: int | None = None) -> nn.Module:
+                 indexer_zigzag_min_length: int | None = None,
+                 indexer_teacher: str = "selected", overlap_main_kv_backward: bool = False) -> nn.Module:
     """Retain CP options in family provenance without adding them to local math."""
     del module_fqn, indexer_load_balance, main_kv_comm, indexer_balance_block_size, indexer_zigzag_min_length
+    del overlap_main_kv_backward
     implementation = (_TPCompressedSparseAttention2 if context is not None and context.get("tp_size", 1) > 1
                       else CompressedSparseAttention2Module)
-    return implementation(module, config=config, layer_idx=layer_idx, use_fused_ops=use_fused_ops)
+    return implementation(module, config=config, layer_idx=layer_idx, use_fused_ops=use_fused_ops,
+                          indexer_teacher=indexer_teacher)
 
 
 _reference = partial(_build_local, use_fused_ops=False)
@@ -142,6 +168,7 @@ def CompressedSparseAttention2(  # pylint: disable=invalid-name
         use_fused_ops: bool = False, indexer_load_balance: str = "none",
         main_kv_comm: str = "all_gather", indexer_balance_block_size: int | None = None,
         indexer_zigzag_min_length: int | None = None,
+        indexer_teacher: str = "selected", overlap_main_kv_backward: bool = False,
 ) -> nn.Module:
     """Build complete CSA2, choosing CP automatically from the job's existing mesh.
 
@@ -155,6 +182,9 @@ def CompressedSparseAttention2(  # pylint: disable=invalid-name
         use_fused_ops: Select all three native entries; unsupported calls raise explicitly.
         indexer_load_balance: none, zigzag, greedy or hybrid; only selection tasks move.
         main_kv_comm: all_gather or document-prefix all_to_all_v.
+        indexer_teacher: selected retains the existing auxiliary objective; attention
+            uses the full attention distribution in backward and requires TP=PP=1.
+        overlap_main_kv_backward: Overlap shared main-bank reverse exchange with source VJPs.
         indexer_balance_block_size: Greedy/hybrid task size, defaulting to 2048.
         indexer_zigzag_min_length: Hybrid-only long-document threshold in raw tokens.
     """
@@ -164,6 +194,7 @@ def CompressedSparseAttention2(  # pylint: disable=invalid-name
         indexer_load_balance=indexer_load_balance, main_kv_comm=main_kv_comm,
         indexer_balance_block_size=indexer_balance_block_size,
         indexer_zigzag_min_length=indexer_zigzag_min_length,
+        indexer_teacher=indexer_teacher, overlap_main_kv_backward=overlap_main_kv_backward,
     )
 
 

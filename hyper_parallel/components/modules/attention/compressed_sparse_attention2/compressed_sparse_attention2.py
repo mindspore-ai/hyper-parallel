@@ -19,19 +19,27 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
+from weakref import ref
 
 import torch
 from torch import nn
+from torch._subclasses.fake_tensor import FakeTensor
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
-from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale
+from hyper_parallel.components.functional.sparse_lightning_indexer_kl_loss_grad import (
+    attention_indexer_loss_carrier, weighted_attention_indexer_kl,
+)
 from hyper_parallel.components.functional.sparse_flash_mla import (
     supports_fused_attention_inputs, sparse_flash_mla,
+)
+from hyper_parallel.components.losses.aux_loss import (
+    aux_loss_auto_scale, capture_aux_loss_metric, capture_aux_loss_scale,
 )
 from hyper_parallel.components.modules.common.rms_norm import RMSNorm
 from hyper_parallel.core.activation_memory.recompute_state import is_recomputing
 from .compressor import CSA2Compressor
 from .document_layout import SharedCompressedPackedSequence
-from .indexer import CSA2Indexer
+from .indexer import CSA2Indexer, CSA2IndexerOutput
 from .indexer_kl_loss import shared_compressed_indexer_kl_loss
 
 
@@ -82,6 +90,10 @@ class SharedCompressedAttentionState:
     topk_indices_by_source: dict[int, torch.Tensor] = field(default_factory=dict)
     candidate_blocks_by_source: dict[int, torch.Tensor] = field(default_factory=dict)
     compressed_kv_offsets: dict[int, int] = field(default_factory=dict)
+    # Forward student edges; actual teacher probabilities arrive during backward.
+    indexer_loss_carriers: dict[int, torch.Tensor] = field(default_factory=dict)
+    attention_kl_by_layer: dict[int, torch.Tensor] = field(default_factory=dict)
+    indexer_loss_coefficients: dict[int, float] = field(default_factory=dict)
 
     @staticmethod
     def _require(
@@ -181,6 +193,8 @@ class CSA2DocumentInputs:
     causal_upper: torch.Tensor | None
     raw_document_starts: tuple
     global_key_length: int
+    valid_query_mask: torch.Tensor | None = None
+    valid_query_count: torch.Tensor | None = None
 
 
 @dataclass
@@ -191,6 +205,7 @@ class CSA2AttentionInputs:
     key_value: torch.Tensor
     indexer_output: Any = None
     raw_key_offset: int = 0
+    backward_schedule: Any = None
 
 
 def build_sliding_window_indices(
@@ -217,14 +232,54 @@ def build_sliding_window_indices(
     return indices.unsqueeze(0).expand(batch_size, -1, -1)
 
 
+class _ReferenceAttentionTeacher(torch.autograd.Function):
+    """Expose a detached full-attention teacher to the student loss carrier."""
+
+    @staticmethod
+    def forward(
+            ctx: Any, output: torch.Tensor, carrier: torch.Tensor, target: torch.Tensor,
+            valid: torch.Tensor,
+            observer: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None] | None,
+    ) -> torch.Tensor:
+        """Retain detached teacher data without changing the main attention value.
+
+        Args:
+            ctx: Autograd context retaining teacher tensors and the observer.
+            output: Main attention value returned unchanged.
+            carrier: Student edge receiving the teacher during backward.
+            target: Detached compressed attention probabilities.
+            valid: Boolean mask of valid query/selection slots.
+            observer: Optional callback recording the detached teacher objective.
+        """
+        ctx.save_for_backward(carrier, target, valid)
+        ctx.observer = observer
+        return output
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple:
+        """Forward the main gradient and send unscaled teacher mass to the student.
+
+        Args:
+            ctx: Context retaining the detached teacher and student carrier.
+            grad_output: Upstream gradient returned to the main attention branch.
+        """
+        carrier, target, valid = ctx.saved_tensors
+        if ctx.observer is not None:
+            ctx.observer(target, carrier.detach(), valid)
+        return grad_output, target, None, None, None
+
+
 def reference_sparse_attention(
         query: torch.Tensor,
         key_value: torch.Tensor,
         sparse_indices: torch.Tensor,
         sinks: torch.Tensor,
         scale: float,
+        teacher_carrier: torch.Tensor | None = None,
+        teacher_observer: Callable | None = None,
+        teacher_query_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Compute sink attention with eager Torch operations on any device.
+    """Compute sink attention with eager tensor operations on any device.
 
     Args:
         query: Main queries [batch, heads, local queries, head dimension].
@@ -233,6 +288,9 @@ def reference_sparse_attention(
             negative entries are padding and repeated IDs count only once.
         sinks: Learnable scalar sink logits [heads], with zero-valued output.
         scale: Main attention logit scale.
+        teacher_carrier: Optional student edge receiving compressed attention probabilities.
+        teacher_observer: Optional callback recording the detached teacher objective.
+        teacher_query_mask: Optional boolean mask excluding padding query rows.
 
     Returns:
         Attention values [batch, local queries, heads, head dimension].
@@ -259,7 +317,21 @@ def reference_sparse_attention(
     logits = logits.masked_fill(~allowed.unsqueeze(1), float("-inf"))
     sink_logits = sinks.view(1, num_heads, 1, 1).expand(batch_size, -1, sequence_length, -1)
     probabilities = torch.cat((logits, sink_logits), dim=-1).softmax(dim=-1, dtype=torch.float32)
-    return torch.matmul(probabilities[..., :-1].to(key_value.dtype), key_value).transpose(1, 2)
+    output = torch.matmul(probabilities[..., :-1].to(key_value.dtype), key_value).transpose(1, 2)
+    if teacher_carrier is not None:
+        width = teacher_carrier.shape[-1]
+        selected = sparse_indices[..., -width:] if width else sparse_indices[..., :0]
+        selected_prob = probabilities[..., :-1].detach().gather(
+            -1, selected.clamp_min(0).unsqueeze(1).expand(-1, num_heads, -1, -1),
+        ).masked_fill(selected.unsqueeze(1) < 0, 0).mean(1)
+        valid = selected >= 0
+        if teacher_query_mask is not None:
+            valid = valid & teacher_query_mask.unsqueeze(-1)
+            selected_prob = selected_prob.masked_fill(~valid, 0)
+        output = _ReferenceAttentionTeacher.apply(
+            output, teacher_carrier, selected_prob, valid, teacher_observer,
+        )
+    return output
 
 
 def _build_parameters(config: Any, layer_idx: int) -> nn.Module:
@@ -308,12 +380,15 @@ class CompressedSparseAttention2Module(nn.Module):
             layer_idx: int = 0,
             replace_indexer: bool = True,
             use_fused_ops: bool = False,
+            indexer_teacher: str = "selected",
     ) -> None:
         """Create from config or adopt a source module without replacing its parameters."""
         if (module is None) == (config is None):
             raise ValueError("CSA2 requires exactly one of config or module")
         if not isinstance(use_fused_ops, bool):
             raise ValueError("use_fused_ops must be a bool")
+        if indexer_teacher not in ("selected", "attention"):
+            raise ValueError("indexer_teacher must be selected or attention")
         if module is None:
             module = _build_parameters(config, layer_idx)
         super().__init__()
@@ -346,8 +421,12 @@ class CompressedSparseAttention2Module(nn.Module):
         self.sliding_window = module.sliding_window
         self.scaling = module.scaling
         self.use_fused_ops = use_fused_ops
+        self.indexer_teacher = indexer_teacher
         if self.is_index_source:
             self.indexer.use_fused = use_fused_ops
+            self.indexer.return_scores = indexer_teacher == "attention"
+            if self.indexer.return_scores and (self.indexer.is_candidate_source or self.indexer.uses_candidates):
+                raise ValueError("attention teacher does not support candidate pools")
         # Children are adopted by identity; preserve their individual training modes.
         self.training = module.training
 
@@ -465,10 +544,45 @@ class CompressedSparseAttention2Module(nn.Module):
             )
         return segment_starts, minimum_key_indices, query_segments, causal_upper
 
-    def prepare_document_inputs(self, hidden_states: torch.Tensor, position_ids: torch.Tensor,
-                                packed: SharedCompressedPackedSequence | None) -> CSA2DocumentInputs:
-        """Prepare mathematical document bounds without launching communication."""
+    def _prepare_valid_queries(
+            self, hidden_states: torch.Tensor, valid_query_mask: torch.Tensor | None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Validate padding metadata and prepare the attention teacher's local Q normalizer."""
         batch, length = hidden_states.shape[:2]
+        if valid_query_mask is not None:
+            if (not isinstance(valid_query_mask, torch.Tensor) or valid_query_mask.dtype != torch.bool
+                    or valid_query_mask.shape != (batch, length) or valid_query_mask.device != hidden_states.device):
+                raise ValueError(
+                    "indexer_valid_query_mask must be a boolean [batch, local queries] tensor on the input device"
+                )
+            valid_query_mask = valid_query_mask.detach()
+            valid_query_count = (valid_query_mask.sum(dtype=torch.float32)
+                                 if self.indexer_teacher == "attention" else None)
+        else:
+            valid_query_count = (hidden_states.new_tensor(batch * length, dtype=torch.float32)
+                                 if self.indexer_teacher == "attention" else None)
+        return valid_query_mask, valid_query_count
+
+
+    def prepare_document_inputs(
+            self, hidden_states: torch.Tensor, position_ids: torch.Tensor,
+            packed: SharedCompressedPackedSequence | None, valid_query_mask: torch.Tensor | None = None,
+    ) -> CSA2DocumentInputs:
+        """Prepare mathematical document bounds without launching communication.
+
+        Args:
+            hidden_states: Local activations supplying batch, sequence, and device information.
+            position_ids: Position IDs used to validate the local query partition.
+            packed: Optional prepared packed-document layout.
+            valid_query_mask: Optional boolean validity mask for the local query rows.
+        """
+        if self.indexer_teacher == "attention" and (
+                torch.compiler.is_compiling() or isinstance(hidden_states, FakeTensor)
+                or get_proxy_mode() is not None or getattr(packed, "_restored_from_packing_tensors", False)):
+            # Backward observers are Python side effects, not joint-graph outputs.
+            raise NotImplementedError("Attention Indexer teacher and deferred KL metrics require eager execution")
+        batch, length = hidden_states.shape[:2]
+        valid_query_mask, valid_query_count = self._prepare_valid_queries(hidden_states, valid_query_mask)
         offset, global_length = self.query_partition(length, position_ids)
         if packed is not None:
             packed = packed.prepare(hidden_states.device, (self.compress_ratio,))
@@ -482,7 +596,8 @@ class CompressedSparseAttention2Module(nn.Module):
         keys = (packed.compressed_key_length(self.compress_ratio) if packed is not None
                 else global_length // max(1, self.compress_ratio))
         return CSA2DocumentInputs(packed, offset, global_length, starts, minima, segments, upper,
-                                  () if packed is None else packed.raw_document_starts(), keys)
+                                  () if packed is None else packed.raw_document_starts(), keys,
+                                  valid_query_mask=valid_query_mask, valid_query_count=valid_query_count)
 
     def prepare_compression(self, document: CSA2DocumentInputs, embeddings: dict,
                             device: torch.device) -> tuple:
@@ -656,11 +771,87 @@ class CompressedSparseAttention2Module(nn.Module):
             query = aux_loss_auto_scale(query, indexer_loss)
         return query
 
+    def _prepare_attention_teacher(
+            self, indexer_output: CSA2IndexerOutput | None, shared: SharedCompressedAttentionState,
+            document: CSA2DocumentInputs,
+    ) -> tuple[torch.Tensor | None, Callable | None]:
+        """Connect each consumer's attention teacher to its source student's gradient edge.
+
+        The edge carries selected logits forward and detached probability mass
+        backward. Local weighted metrics become available only after backward;
+        they are not added to the main loss a second time.
+        """
+        if not self.training or not torch.is_grad_enabled() or not self.compress_ratio:
+            return None, None
+        if indexer_output is not None:
+            coefficient = float(self.indexer.loss_coeff)
+            if not is_recomputing():
+                shared.indexer_loss_coefficients[self.layer_idx] = coefficient
+        else:
+            source = self.index_source_layer_idx
+            if source not in shared.indexer_loss_coefficients:
+                raise RuntimeError(f"layer {self.layer_idx} requires teacher coefficient from source {source}")
+            coefficient = shared.indexer_loss_coefficients[source]
+        if not coefficient:
+            return None, None
+        if self.head_reducer() is not None:
+            raise ValueError("attention teacher requires unsharded attention/Indexer heads")
+        if indexer_output is not None:
+            if indexer_output.topk_scores is None:
+                raise RuntimeError("attention teacher requires scores paired with the source Indexer's TopK IDs")
+            key = indexer_output.index_key
+            selected = indexer_output.topk_indices
+            segments = document.query_segments
+            normalizer = (document.valid_query_count.clamp_min(1) if document.valid_query_count is not None
+                          else indexer_output.index_query.shape[0] * indexer_output.index_query.shape[1])
+            scale = capture_aux_loss_scale()
+            carrier = attention_indexer_loss_carrier(
+                indexer_output.index_query, key, indexer_output.merge_weight,
+                selected, indexer_output.topk_scores, self.compress_ratio, segments,
+                factor=lambda: (coefficient / normalizer) * scale(), use_fused_ops=self.use_fused_ops,
+            )
+            if not is_recomputing():
+                shared.indexer_loss_carriers[self.layer_idx] = carrier
+        else:
+            carrier = shared._require(  # pylint: disable=protected-access
+                shared.indexer_loss_carriers, self.index_source_layer_idx, "attention teacher edge", self.layer_idx,
+            )
+            normalizer = (document.valid_query_count.clamp_min(1) if document.valid_query_count is not None
+                          else carrier.shape[0] * carrier.shape[1])
+
+        record_total = capture_aux_loss_metric("indexer_kl", carrier)
+        record_layer = capture_aux_loss_metric(f"indexer_kl_layer_{self.layer_idx}", carrier)
+        shared_ref = ref(shared)
+
+        def observe(target: torch.Tensor, logits: torch.Tensor, valid: torch.Tensor) -> None:
+            """Record one detached teacher contribution for this attention consumer.
+
+            Args:
+                target: Detached compressed attention probabilities.
+                logits: Detached student logits paired with selected IDs.
+                valid: Boolean mask of valid query/selection slots.
+            """
+            ids = torch.where(valid, 0, -1)
+            loss = weighted_attention_indexer_kl(logits, target, ids).detach() * (coefficient / normalizer)
+            # Packed SMLA may use multiple groups; each contributes once in backward.
+            # A strong observer -> state -> autograd edge cycle retains whole banks
+            # until Python's cyclic GC runs, even after backward has finished.
+            current = shared_ref()
+            if current is not None:
+                previous = current.attention_kl_by_layer.get(self.layer_idx)
+                current.attention_kl_by_layer[self.layer_idx] = loss if previous is None else previous + loss
+            record_total(loss)
+            record_layer(loss)
+
+        return carrier, observe
+
     def _run_sparse_attention(
             self, query: torch.Tensor, key_value: torch.Tensor, compressed_kv: torch.Tensor | None,
             topk_indices: torch.Tensor | None, query_offset: int, global_sequence_length: int,
             segment_starts: torch.Tensor | None, query_segments: tuple, raw_key_offset: int = 0,
             main_key_offset: int = 0, raw_document_starts: tuple = (), global_key_length: int | None = None,
+            teacher_carrier: torch.Tensor | None = None, teacher_observer: Callable | None = None,
+            teacher_query_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run the chosen implementation; unsupported explicit fusion always raises."""
         if self.use_fused_ops:
@@ -680,7 +871,8 @@ class CompressedSparseAttention2Module(nn.Module):
             output = sparse_flash_mla(
                 query, key_value, compressed_kv, topk_indices, self.sinks, self.scaling,
                 self.compress_ratio, self.sliding_window, query_offset, query_segments, raw_key_offset, main_key_offset,
-                raw_document_starts,
+                raw_document_starts, teacher_carrier=teacher_carrier, teacher_observer=teacher_observer,
+                teacher_query_mask=teacher_query_mask,
             )
             if compressed_kv is not None and all(end == start for _, _, start, end, _ in query_segments):
                 # Empty-prefix ranks must still participate in the shared bank's collective backward.
@@ -690,7 +882,10 @@ class CompressedSparseAttention2Module(nn.Module):
             key_value, compressed_kv, topk_indices, query.shape[2], query_offset,
             global_sequence_length, segment_starts, raw_key_offset, main_key_offset,
         )
-        return reference_sparse_attention(query, combined_key_value, sparse_indices, self.sinks, self.scaling)
+        return reference_sparse_attention(
+            query, combined_key_value, sparse_indices, self.sinks, self.scaling, teacher_carrier, teacher_observer,
+            teacher_query_mask,
+        )
 
     def _project_output(
             self,
@@ -714,17 +909,41 @@ class CompressedSparseAttention2Module(nn.Module):
         projected = projected.reshape(batch_size, sequence_length, -1)
         return self.o_b_proj(projected)
 
+    def finalize_attention_inputs(self, inputs: CSA2AttentionInputs, compressed: torch.Tensor | None,
+                                  carrier: torch.Tensor | None, shared: SharedCompressedAttentionState) -> tuple:
+        """Expose local attention operands; CP may attach a backward schedule.
+
+        Args:
+            inputs: Prepared local query and raw KV operands.
+            compressed: Shared compressed bank, if present.
+            carrier: Source student edge, if auxiliary learning is enabled.
+            shared: Cross-layer state used by distributed implementations.
+        """
+        del shared
+        return inputs.query, compressed, carrier
+
     def forward(
             self, hidden_states: torch.Tensor,
             position_embeddings: dict[str, tuple[torch.Tensor, torch.Tensor]],
             position_ids: torch.Tensor, attention_mask: torch.Tensor | None,
             past_key_values: Any | None = None, **kwargs: Any,
     ) -> tuple[torch.Tensor, None]:
-        """Run common math; the family/framework owns distributed port conversion."""
+        """Run common math; the family/framework owns distributed port conversion.
+
+        Args:
+            hidden_states: Local input activations.
+            position_embeddings: Main and compressed rotary embeddings.
+            position_ids: Local position IDs within the input documents.
+            attention_mask: Optional attention mask validated against the supported layout.
+            past_key_values: Cache argument; cached decoding is unsupported.
+            **kwargs: Shared attention state, packed layout, and optional query validity.
+        """
         shared, packed, batch, length = self._validate_forward_inputs(
             hidden_states, attention_mask, past_key_values, kwargs,
         )
-        document = self.prepare_document_inputs(hidden_states, position_ids, packed)
+        document = self.prepare_document_inputs(
+            hidden_states, position_ids, packed, kwargs.get("indexer_valid_query_mask"),
+        )
         prepared = self.prepare_attention_inputs(hidden_states, position_embeddings, shared, document)
         inputs = self.exchange_attention(prepared, shared)
         del prepared
@@ -733,12 +952,19 @@ class CompressedSparseAttention2Module(nn.Module):
             compressed = shared.require_compressed_kv(self.kv_source_layer_idx, self.layer_idx)
             selected = shared.require_topk_indices(self.index_source_layer_idx, self.layer_idx)
             main_offset = shared.compressed_kv_offsets.get(self.kv_source_layer_idx, 0)
-        query = self._apply_indexer_loss(inputs.indexer_output, inputs.query, compressed,
-                                        document.query_segments, main_offset)
+        carrier, observer = None, None
+        query = inputs.query
+        if self.indexer_teacher == "attention":
+            carrier, observer = self._prepare_attention_teacher(inputs.indexer_output, shared, document)
+            query, compressed, carrier = self.finalize_attention_inputs(inputs, compressed, carrier, shared)
+        else:
+            query = self._apply_indexer_loss(inputs.indexer_output, query, compressed,
+                                            document.query_segments, main_offset)
         output = self._run_sparse_attention(
             query, inputs.key_value, compressed, selected, document.query_offset, document.global_length,
             document.segment_starts, document.query_segments, inputs.raw_key_offset, main_offset,
-            document.raw_document_starts, document.global_key_length,
+            document.raw_document_starts, document.global_key_length, carrier, observer,
+            document.valid_query_mask if carrier is not None else None,
         )
         del inputs
         cos, sin = position_embeddings["compress" if self.compress_ratio else "main"]

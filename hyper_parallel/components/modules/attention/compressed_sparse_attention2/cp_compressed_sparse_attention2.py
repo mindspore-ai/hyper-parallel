@@ -22,6 +22,8 @@ from functools import partial
 from typing import Any
 
 import torch
+import torch.distributed as dist
+from torch.autograd.function import once_differentiable
 import torch.distributed._functional_collectives as funcol
 
 from hyper_parallel.core.activation_memory.api import checkpoint_exclude_wrapper
@@ -69,6 +71,195 @@ def _exchange_boundary(tensor: torch.Tensor, route: Any, context: Any) -> torch.
     return torch.cat((received, local), dim=0).movedim(0, 1).contiguous()
 
 
+class _MainGradientInput(torch.autograd.Function):
+    """Delay the owned bank gradient until the independent query VJPs finish."""
+
+    @staticmethod
+    def forward(ctx: Any, session: Any, bank: torch.Tensor, qr: torch.Tensor) -> tuple:
+        """Route the query dependency while retaining the owned-bank input edge.
+
+        Args:
+            ctx: Autograd invocation context.
+            session: Per-forward communication state.
+            bank: Locally owned bank with its Compressor gradient edge.
+            qr: Query input whose backward can run during the exchange.
+        """
+        ctx.session = session
+        return qr, bank.new_empty(0)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx: Any, grad_qr: torch.Tensor, _token: torch.Tensor) -> tuple:
+        """Deliver the owned bank gradient only after the inverse exchange completes.
+
+        Args:
+            ctx: Context carrying the matching communication state.
+            grad_qr: Completed low-rank query gradient.
+            _token: Empty dependency gradient after the student branch completes.
+        """
+        return None, ctx.session.finish_backward(), grad_qr
+
+
+class _StudentGradientDependency(torch.autograd.Function):
+    """Connect the detached student branch to the main bank's wait boundary."""
+
+    @staticmethod
+    def forward(ctx: Any, query: torch.Tensor, weights: torch.Tensor, token: torch.Tensor) -> tuple:
+        """Attach student projections to the main-bank completion dependency.
+
+        Args:
+            ctx: Autograd invocation context.
+            query: Detached-input Index Q projection output.
+            weights: Owner Indexer head weights.
+            token: Empty dependency attached to the bank wait boundary.
+        """
+        ctx.token_device, ctx.token_dtype = token.device, token.dtype
+        return query, weights
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx: Any, grad_query: torch.Tensor, grad_weights: torch.Tensor) -> tuple:
+        """Release the dependency after the student projection gradients are ready.
+
+        Args:
+            ctx: Context retaining the dependency tensor metadata.
+            grad_query: Index Q gradient.
+            grad_weights: Indexer head-weight gradient.
+        """
+        return grad_query, grad_weights, torch.empty(0, device=ctx.token_device, dtype=ctx.token_dtype)
+
+
+class _MainGradientOutput(torch.autograd.Function):
+    """Submit the sum of all bank consumers before releasing the source VJPs."""
+
+    @staticmethod
+    def forward(ctx: Any, session: Any, token: torch.Tensor, query: torch.Tensor,
+                carrier: torch.Tensor, bank: torch.Tensor) -> tuple:
+        """Expose one bank edge shared by all downstream attention consumers.
+
+        Args:
+            ctx: Autograd invocation context.
+            session: Per-forward communication state.
+            token: Empty dependency attached to the bank wait boundary.
+            query: Expanded source main query.
+            carrier: Student edge that accumulates teacher contributions.
+            bank: Communicated main bank shared by downstream layers.
+        """
+        ctx.session = session
+        ctx.token_device, ctx.token_dtype = token.device, token.dtype
+        return query, carrier, bank
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx: Any, grad_query: torch.Tensor, grad_carrier: torch.Tensor, grad_bank: torch.Tensor) -> tuple:
+        """Submit the accumulated bank gradient before releasing source computation.
+
+        Args:
+            ctx: Context retaining this forward's communication state.
+            grad_query: Main query gradient.
+            grad_carrier: Teacher contributions for the source student.
+            grad_bank: Accumulated main bank gradient from all consumers.
+        """
+        ctx.session.launch_backward(grad_bank)
+        token = torch.empty(0, device=ctx.token_device, dtype=ctx.token_dtype)
+        return None, token, grad_query, grad_carrier, None
+
+
+class _MainGradientSchedule:
+    """Per-forward main-bank lifetime; only complete first-order backward is supported.
+
+    All shared consumers use the same output edge. The token also gates the
+    source query and detached student branches, so the owner bank cannot be
+    consumed before the inverse exchange completes. No global engine state or
+    source-layer mutable slot is used.
+    """
+
+    def __init__(self, route: Any, group: Any) -> None:
+        self.route, self.group = route, group
+        self.forward_handle = None
+        self.token = None
+        self.pending = None
+
+    def attach(self, bank: torch.Tensor, qr: torch.Tensor) -> torch.Tensor:
+        """Keep the gradient edge before main query expansion.
+
+        Args:
+            bank: Locally owned compressed KV before communication.
+            qr: Source low-rank query before head expansion.
+        """
+        qr, self.token = _MainGradientInput.apply(self, bank, qr)
+        return qr
+
+    def attach_student(self, indexed: CSA2IndexerOutput) -> None:
+        """Preserve the real Indexer detach while gating the later KL gradient.
+
+        Args:
+            indexed: Owner student projections and discrete selection.
+        """
+        indexed.index_query, indexed.merge_weight = _StudentGradientDependency.apply(
+            indexed.index_query, indexed.merge_weight, self.token,
+        )
+
+    def wait_forward(self) -> torch.Tensor:
+        """Complete the forward transfer; the paired nodes own its derivative."""
+        handle, self.forward_handle = self.forward_handle, None
+        if handle is None:
+            raise RuntimeError("Main backward schedule has no forward receipt")
+        with torch.no_grad():
+            return handle.wait()
+
+    def drain_forward(self) -> None:
+        """Release an outstanding forward receipt when checkpoint replay stops early."""
+        if self.forward_handle is not None:
+            self.wait_forward()
+
+    def expose(self, query: torch.Tensor, carrier: torch.Tensor, bank: torch.Tensor) -> tuple:
+        """Use this exact bank and carrier for every downstream shared consumer.
+
+        Args:
+            query: Source main query after expansion and RoPE.
+            carrier: Source student edge that accumulates detached teachers.
+            bank: Forward communication result consumed by shared attention.
+        """
+        outputs = _MainGradientOutput.apply(self, self.token, query, carrier, bank)
+        self.token = None
+        return outputs
+
+    def launch_backward(self, grad: torch.Tensor) -> None:
+        """Submit the inverse exchange without changing baseline SUM precision/order.
+
+        Args:
+            grad: Bank gradient accumulated from all shared consumers.
+        """
+        if self.pending is not None:
+            raise RuntimeError("Main bank gradient exchange was submitted twice")
+        grad = grad.movedim(1, 0)
+        route = self.route
+        first, last = route.local_output_start, route.local_output_start + route.local_length
+        send = torch.cat((grad[:first], grad[last:]), dim=0)
+        received = grad.new_empty((sum(route.input_splits), *grad.shape[1:]))
+        work = dist.all_to_all_single(
+            received, send, output_split_sizes=list(route.input_splits),
+            input_split_sizes=list(route.output_splits), group=self.group, async_op=True,
+        )
+        local = grad[first:last].clone(memory_format=torch.contiguous_format)
+        self.pending = local, send, received, work
+
+    def finish_backward(self) -> torch.Tensor:
+        """Wait at the first compressor-gradient consumer and release all buffers."""
+        if self.pending is None:
+            raise RuntimeError("Main bank gradient reached its consumer before submission")
+        local, _send, received, work = self.pending
+        work.wait()
+        cursor = 0
+        for offset, count in self.route.owner_ranges():
+            if count:
+                local.narrow(0, offset, count).add_(received.narrow(0, cursor, count))
+                cursor += count
+        self.pending = None
+        return local.movedim(0, 1).contiguous()
+
+
 class _CPCompressor(CSA2Compressor):
     """Keep projection and boundary exchange inside the managed compressor call."""
 
@@ -107,6 +298,7 @@ class _MainAttentionWork:
     launch_main_bank: Callable[[], Any] | None
     compressed_handle: Any = None
     query: torch.Tensor | None = None
+    backward_schedule: Any = None
 
 
 @dataclass
@@ -119,6 +311,7 @@ class _PendingAttention:
     indexer_output: Any
     raw_offset: int
     main_offset: int
+    backward_schedule: Any = None
 
 
 class _CPIndexer(CSA2Indexer):
@@ -155,7 +348,28 @@ class _CPIndexer(CSA2Indexer):
             block_plan: Any = None, key_position_embeddings: tuple | None = None,
             causal_upper: torch.Tensor | None = None,
     ) -> CSA2IndexerOutput:
-        """Reuse local math or dispatch only the discrete selection workload."""
+        """Reuse local math or dispatch only the discrete selection workload.
+
+        Args:
+            hidden_states: Owner activations used to project student head weights.
+            query_residual: Low-rank query activations for the student projection.
+            latent: Optional compressed latent activations for an owned key bank.
+            compress_position_embeddings: Cosine and sine embeddings for compressed attention.
+            index_key: Optional shared bank from a preceding key source.
+            candidate_blocks: Optional candidate-pool block IDs.
+            reduce_sum: Optional reduction of student scores across query heads.
+            query_offset: Global sequence offset of the local query interval.
+            minimum_key_indices: Optional per-query lower bound on visible key IDs.
+            query_segments: Optional packed query/key segment descriptors.
+            document_lengths: Global document lengths used by balanced dispatch.
+            prepare_attention: Optional callback submitting main-attention preparation.
+            block_plan: Optional distributed compressed-key partition plan.
+            key_position_embeddings: Optional embeddings for the owned compressed-key rows.
+            causal_upper: Optional per-query exclusive upper bound on visible key IDs.
+        """
+        return_scores = self.return_scores and self.training and torch.is_grad_enabled() and bool(self.loss_coeff)
+        if self.return_scores and reduce_sum is not None:
+            raise NotImplementedError("Attention Indexer teacher requires TP=1")
         if self.balance_mode == "none":
             return super().forward(
                 hidden_states, query_residual, latent, compress_position_embeddings,
@@ -178,13 +392,17 @@ class _CPIndexer(CSA2Indexer):
         prepared = self._prepare_dispatched(wave)
         key = self.exchange_key(prepared_key)
         select = self._select_dispatched if self._result_region is None else self._result_region
-        result = select(prepared, key)
+        result = select(prepared, key, return_scores=return_scores)
         del prepared
         query = self._project_index_query(query_residual, cos, sin)
         if weights.shape[-1] != query.shape[2]:
             raise ValueError("Indexer query and merge weights must have matching head counts")
         finish = self._finish_selection if self._wait_region is None else self._wait_region
-        return CSA2IndexerOutput(finish(result), key, None, query, weights)
+        selected = finish(result)
+        scores = None
+        if return_scores:
+            selected, scores = selected
+        return CSA2IndexerOutput(selected, key, None, query, weights, topk_scores=scores)
 
     def enable_selection_exclude(self) -> None:
         """Reuse input/selection/result transfers instead of waiting on consumed handles."""
@@ -211,17 +429,24 @@ class _CPIndexer(CSA2Indexer):
         return query, weights, wave
 
     @torch.no_grad()
-    def _select_dispatched(self, prepared: tuple, key: torch.Tensor) -> Any:
-        """Consume worker Q once and launch the inverse ID transfer."""
+    def _select_dispatched(self, prepared: tuple, key: torch.Tensor, *, return_scores: bool = False) -> Any:
+        """Consume worker Q once and launch paired results in the original slot order."""
         query, weights, wave = prepared
-        selected = self._select_indices(query, key, weights, None, 0, None, None, wave.route.segments)[0]
+        selected = self._select_indices(query, key, weights, None, 0, None, None, wave.route.segments,
+                                        return_scores=return_scores)[0]
+        if return_scores:
+            indices, scores = selected
+            return wave.launch_result(indices[0], scores[0])
         return wave.launch_result(selected[0])
 
     @staticmethod
     @torch.no_grad()
-    def _finish_selection(result: Any) -> torch.Tensor:
-        """Cache completed IDs; replay never consumes an already finished handle."""
-        return result.wait().unsqueeze(0)
+    def _finish_selection(result: Any) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Cache completed fields; replay never consumes an already finished handle."""
+        selected = result.wait()
+        if isinstance(selected, tuple):
+            return tuple(value.unsqueeze(0) for value in selected)
+        return selected.unsqueeze(0)
 
 
 class _TPCompressedSparseAttention2(CompressedSparseAttention2Module):
@@ -231,10 +456,16 @@ class _TPCompressedSparseAttention2(CompressedSparseAttention2Module):
     _head_sum = None
 
     def bind_parallel(self, binding: Any) -> None:
-        """Borrow the existing TP group without installing another TP executor."""
+        """Borrow the existing TP group without installing another TP executor.
+
+        Args:
+            binding: Family-owned mesh and existing parallel execution resources.
+        """
         if self._parallel_bound:
             raise ValueError("CSA2 parallel resources are already bound")
         if getattr(binding.mesh_binding.mesh_context, "tp_size", 1) > 1:
+            if self.indexer_teacher == "attention":
+                raise NotImplementedError("Attention Indexer teacher currently requires TP=1")
             mesh = binding.mesh_binding.axis_mesh("tp")
             self._head_sum = partial(_reduce_scores, group=mesh.get_group())
         self._parallel_bound = True
@@ -258,7 +489,8 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
     def __init__(self, module: torch.nn.Module | None = None, *, config: Any = None, layer_idx: int = 0,
                  replace_indexer: bool = True, use_fused_ops: bool = False,
                  indexer_load_balance: str = "none", main_kv_comm: str = "all_gather",
-                 indexer_balance_block_size: int | None = None, indexer_zigzag_min_length: int | None = None) -> None:
+                 indexer_balance_block_size: int | None = None, indexer_zigzag_min_length: int | None = None,
+                 indexer_teacher: str = "selected", overlap_main_kv_backward: bool = False) -> None:
         """Adopt mathematical children and choose CP stages without creating parameters."""
         indexer_balance_block_size = resolve_indexer_balance_block_size(
             indexer_load_balance, indexer_balance_block_size,
@@ -267,9 +499,13 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
         if main_kv_comm not in ("all_gather", "all_to_all_v"):
             raise ValueError("main_kv_comm must be 'all_gather' or 'all_to_all_v'")
         super().__init__(module, config=config, layer_idx=layer_idx,
-                         replace_indexer=replace_indexer, use_fused_ops=use_fused_ops)
+                         replace_indexer=replace_indexer, use_fused_ops=use_fused_ops,
+                         indexer_teacher=indexer_teacher)
         self.indexer_load_balance = indexer_load_balance
         self.main_kv_comm = main_kv_comm
+        if overlap_main_kv_backward and (main_kv_comm != "all_to_all_v" or indexer_teacher != "attention"):
+            raise ValueError("Main KV backward overlap requires all_to_all_v and attention teacher")
+        self.overlap_main_kv_backward = overlap_main_kv_backward
         self.indexer_balance_block_size = indexer_balance_block_size
         self.indexer_zigzag_min_length = indexer_zigzag_min_length
         if self.is_index_source:
@@ -345,17 +581,51 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
             return launch_compressed_bank(compressed, plan.counts, self.launch_bank)
         return self.launch_bank(compressed, 1)
 
+    def _prepare_backward_schedule(self, compressed: torch.Tensor | None, route: Any,
+                                   qr: torch.Tensor) -> tuple:
+        """Create a source-owned schedule only for a live auxiliary training graph."""
+        if (self.overlap_main_kv_backward and compressed is not None and route.needs_exchange
+                and self.is_index_source and self.training and torch.is_grad_enabled() and self.indexer.loss_coeff):
+            schedule = _MainGradientSchedule(route, self.cp_context.mesh.get_group())
+            return schedule.attach(compressed, qr), schedule
+        return qr, None
+
+    def _run_scheduled_indexer(self, schedule: Any, *args: Any, **kwargs: Any) -> CSA2IndexerOutput:
+        """Drain a submitted main receipt if Indexer checkpoint replay stops early."""
+        try:
+            indexed = self._run_indexer(*args, **kwargs)
+        except BaseException:
+            if schedule is not None:
+                schedule.drain_forward()
+            raise
+        if schedule is not None:
+            schedule.attach_student(indexed)
+        return indexed
+
     def prepare_attention(self, work: _MainAttentionWork) -> None:
-        """Submit delayed main KV behind Index K, then compute the main query."""
+        """Submit delayed main KV behind Index K, then compute the main query.
+
+        Args:
+            work: Source query projection and pending main-bank transfer.
+        """
         if work.launch_main_bank is not None:
             work.compressed_handle = work.launch_main_bank()
+            if work.backward_schedule is not None:
+                work.backward_schedule.forward_handle = work.compressed_handle
             work.launch_main_bank = None
         work.query = self._expand_query(work.query_residual, work.cos, work.sin)
 
     def prepare_attention_inputs(self, hidden_states: torch.Tensor, embeddings: dict,
                                  shared_state: SharedCompressedAttentionState,
                                  document: CSA2DocumentInputs) -> _PendingAttention:
-        """Retain the original Full/Reindex launch order and owner/worker projection windows."""
+        """Retain the Full/Reindex launch order and owner/worker projection windows.
+
+        Args:
+            hidden_states: CP-local hidden token rows.
+            embeddings: Main and compressed RoPE embeddings.
+            shared_state: Banks and selections shared by attention layers.
+            document: Local and global document boundaries and compression plan.
+        """
         plan, key_positions = self.prepare_compression(document, embeddings, hidden_states.device)
         length = hidden_states.shape[1]
         context = self.cp_context
@@ -376,23 +646,50 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
         latent, compressed = self.compress_key_value(hidden_states, embeddings, plan, key_positions)
         launch_main = (None if compressed is None
                        else partial(self._launch_compressed_bank, compressed, main_route, plan))
-        work = _MainAttentionWork(qr, cos, sin, launch_main) if self.is_index_source else None
+        qr, schedule = self._prepare_backward_schedule(compressed, main_route, qr)
+        work = (_MainAttentionWork(qr, cos, sin, launch_main, backward_schedule=schedule)
+                if self.is_index_source else None)
         compressed_handle = launch_main() if work is None and launch_main is not None else None
-        indexed = self._run_indexer(
-            hidden_states, qr, latent, embeddings, shared_state, document, lengths,
+        indexed = self._run_scheduled_indexer(
+            schedule, hidden_states, qr, latent, embeddings, shared_state, document, lengths,
             block_plan=plan, key_position_embeddings=key_positions,
             prepare_attention=partial(self.prepare_attention, work) if work is not None else None,
         )
         if work is not None:
             query, compressed_handle = work.query, work.compressed_handle
         return _PendingAttention(query, raw_handle, compressed_handle, indexed, raw_route.global_start,
-                                  0 if main_route is None else main_route.global_start)
+                                  0 if main_route is None else main_route.global_start, schedule)
 
     def exchange_attention(self, prepared: _PendingAttention,
                            shared_state: SharedCompressedAttentionState) -> CSA2AttentionInputs:
-        """Resolve banks only when the owner teacher and sparse attention can consume them."""
+        """Resolve banks when the owner teacher and attention can consume them.
+
+        Args:
+            prepared: Queries, selections and pending communication receipts.
+            shared_state: State receiving newly produced compressed banks.
+        """
         raw = prepared.raw_handle.wait()
         if prepared.compressed_handle is not None:
-            compressed = prepared.compressed_handle.wait()
+            compressed = (prepared.compressed_handle.wait() if prepared.backward_schedule is None
+                          else prepared.backward_schedule.wait_forward())
             shared_state.publish_compressed_kv(self.layer_idx, compressed, prepared.main_offset)
-        return CSA2AttentionInputs(prepared.query, raw, prepared.indexer_output, prepared.raw_offset)
+        return CSA2AttentionInputs(prepared.query, raw, prepared.indexer_output, prepared.raw_offset,
+                                   prepared.backward_schedule)
+
+    def finalize_attention_inputs(self, inputs: CSA2AttentionInputs, compressed: torch.Tensor | None,
+                                  carrier: torch.Tensor | None, shared: SharedCompressedAttentionState) -> tuple:
+        """Publish one aggregate bank edge only after the source student exists.
+
+        Args:
+            inputs: Local query and optional backward schedule.
+            compressed: Main compressed bank, including remote rows.
+            carrier: Source student edge, or None when auxiliary learning is off.
+            shared: Cross-layer state that retains the original shared edges.
+        """
+        if inputs.backward_schedule is None:
+            return inputs.query, compressed, carrier
+        query, carrier, compressed = inputs.backward_schedule.expose(inputs.query, carrier, compressed)
+        if not is_recomputing():
+            shared.compressed_kv_by_source[self.layer_idx] = compressed
+            shared.indexer_loss_carriers[self.layer_idx] = carrier
+        return query, compressed, carrier

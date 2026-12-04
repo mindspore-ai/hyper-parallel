@@ -51,6 +51,153 @@ plan_overrides:
 
 For a family target, remove the old `*.self_attn.forward` replacement and `tp_divide_attrs: [num_groups]` rules. The family layout and CP stage binding own these responsibilities; the former model-owned attention wrapper is no longer an importable entry.
 
+## Attention-derived Indexer teacher (experimental)
+
+The default `indexer_teacher="selected"` retains the existing forward teacher and
+KL objective. The opt-in `"attention"` mode obtains the compressed probabilities
+from `SparseFlashMlaGrad` during backward and supplies them to
+`SparseLightningIndexerKLLossGrad`. It removes the external teacher QK computation.
+The reference implementation provides the same new objective for comparison.
+
+```python
+attention = CompressedSparseAttention2(
+    config=config,  # Candidate pools must be disabled in this configuration.
+    layer_idx=layer_idx,
+    mesh=mesh_context,
+    use_fused_ops=True,
+    indexer_teacher="attention",
+    indexer_load_balance="none",
+)
+```
+
+This mode currently requires TP=1, PP=1 and no candidate pool. Unsupported combinations
+raise explicitly. Graph capture is rejected because the deferred Python observers are not graph
+outputs. It is an experimental eager-training integration; full-model validation and long-run convergence must be evaluated separately from operator
+and attention-chain checks.
+
+The teacher is the query-head mean of the actual compressed-slot attention
+probability. Its denominator includes raw SWA keys, compressed keys and the sink.
+For selected student logits `z`, teacher `p` and compressed row mass
+`M = sum(p)`, the scalar objective per row is:
+
+```text
+y = softmax(z)
+F = sum_j p_j * (log(p_j / M) - log(y_j))
+dF/dz = M * y - p
+```
+
+Zero-mass rows contribute zero. The row mass is retained, so this is
+`M * KL(p/M || y)`. It changes the teacher from the default selected-key
+objective; it is not a numerically equivalent implementation of that default.
+
+The execution order is:
+
+1. A Full/Reindex source selects paired IDs and FP32 logits. It creates one
+   student gradient carrier from owner Index Q, Index K and head weights.
+2. Full/Reindex/Reuse attention consumers use that source's selection. Each
+   attention backward passes its detached compressed teacher through the carrier.
+3. Autograd accumulates teachers from all consumers of the same source. The
+   carrier runs KLGrad once with the aggregate teacher and applies the source
+   coefficient, local query normalizer and the microstep's live auxiliary scale.
+4. Each consumer records its detached, coefficient-weighted local KL in
+   `SharedCompressedAttentionState.attention_kl_by_layer` and in the current
+   Trainer microstep. Native KLGrad does not return a scalar KL; paired logits
+   provide a stable log-softmax for this diagnostic, including student
+   probability underflow.
+
+`indexer_loss_carriers` holds forward student edges, not precomputed teachers.
+The carrier's upstream message is a probability tensor, not an ordinary gradient
+of its logits value. Only the matching attention adapter may produce that
+message. The main output gradient does not define or scale the teacher; auxiliary
+scaling is applied once at the student source. Separate Reindex students do not
+share a carrier. This contract targets complete first-order training backward.
+
+Paired scores are requested only in gradient-enabled training with a nonzero
+source KL coefficient. Eval, `no_grad` and zero-coefficient calls skip this
+diagnostic path. Non-reentrant checkpoint replay reuses discrete selections and
+does not republish shared student edges; CP banks may still be recomputed.
+
+The data path preserves a boolean `token_valid_mask` while padding. The V4.1
+runtime receives it alongside CP-local tokens and passes `indexer_valid_query_mask` to
+attention. Masked Q rows contribute neither teacher gradients nor KL metrics;
+the local normalizer is the number of valid Q rows, clamped to one for an empty
+owner. SFT prompt labels of `-100` do not mark padding. A custom data provider
+must supply the mask if its stored tokens include padding; an absent mask means
+all physical Q rows are valid. This mask affects the new teacher objective, not
+the default selected-key objective or the main attention mask. The same genuine
+valid-token mask also feeds the model's existing `router_token_mask` input, so
+padding does not contribute to MoE auxiliary statistics. Excluding padding from
+CE alone does not exclude it from either auxiliary objective.
+
+After each backward, Trainer consumes the detached microstep metrics exactly
+once. At the optimizer-step boundary it reduces their valid-task-token-weighted
+numerators across DP/CP and divides by the same step token denominator as the
+auxiliary gradient policy. `indexer_kl` sums all participating consumers;
+`indexer_kl_layer_N` identifies each consumer. Both include the source KL
+coefficient, but not the upstream backward multiplier. No extra GAS division is
+applied. This is a task-token-weighted mean of local valid-Q means, not an
+unweighted global Q mean when those counts differ. Metrics do not enter the
+backward loss again and standalone attention calls only retain the shared-state
+diagnostic.
+
+Load balancing preserves paired IDs and FP32 logits through the same inverse
+row routing. Scores use an additional typed result A2AV, retaining full integer
+ID precision and every invalid slot. At TopK 512 this adds 2 KiB per remote Q
+plus one collective; IDs-only execution is unchanged. Checkpoint selection
+exclusions retain paired outputs together. This return transport does not change
+backward Index K communication. Main-KV backward overlap is a separate opt-in below.
+
+Remaining boundaries include TP head reductions, cross-stage PP carriers, candidate pools, static graph
+metric collection, and the native metadata failure previously observed for an
+empty compressed owner in one AG combination. The backward teacher also provides the computation window used by the optional
+main-KV schedule below.
+
+## Optional main-KV backward overlap
+
+With CP greater than one, `indexer_teacher="attention"` and
+`main_kv_comm="all_to_all_v"`, `overlap_main_kv_backward=True` submits the inverse
+main-KV exchange after all shared attention consumers have contributed their
+bank gradients. It runs the source KLGrad and independent query-projection
+backward work before waiting at the Compressor gradient input. The default is
+`False`; `all_gather` and the selected-key teacher do not use this schedule.
+
+```python
+attention = CompressedSparseAttention2(
+    config=config,
+    layer_idx=layer_idx,
+    mesh=mesh_context,
+    use_fused_ops=True,
+    indexer_teacher="attention",
+    main_kv_comm="all_to_all_v",
+    overlap_main_kv_backward=True,
+)
+```
+
+Each forward owns its communication state. Shared consumers use one bank output
+edge; a dependency edge keeps the owned gradient unavailable until the exchange
+and the baseline owner SUM complete. The reduction dtype and order are unchanged.
+The option does not delay raw KV or Index K gradients, and it does not change the
+forward collective order. Non-reentrant checkpoint early stop drains a pending
+main-KV forward receipt; replay does not replace the original shared edges.
+
+The supported contract is complete first-order eager training backward. Partial
+`autograd.grad` graph pruning, higher-order gradients and graph capture are not
+supported. Evaluation and zero-KL calls use the existing schedule. CP2 checks
+cover a six-layer MoE/mHC TextTrainer with FSDP2, GAS2, full checkpoint and FSDP
+prefetch; CP8 checks cover Full/Reindex/Reuse, natural documents, empty compressed
+owners and checkpoint early stop on/off. CP4 additionally checks greedy with
+the same shared-layer and replay cases. These finite-step checks do not establish
+long-run convergence or support for every distributed configuration.
+
+A local CP8 comparison at local Q=4096, main H64/D512 and Indexer H32/D128 showed
+actual KLGrad/communication overlap but no clear end-to-end speedup: six-layer
+forward/backward medians were 359.02/359.35 ms with determinism and
+247.37/246.43 ms without it (disabled/enabled). Hidden/projection ranks were
+cropped; these timings exclude FSDP, checkpoint and optimizer. A separate greedy
+CP8 comparison without determinism measured 240.49/240.41 ms. Whether overlap
+helps depends on exposed transfer time, rank arrival skew and other collectives,
+so it remains an independent option rather than the default.
+
 ## Parameter construction and normalization
 
 Direct construction currently uses the Transformers `deepseek_v4` parameter skeleton,
@@ -197,4 +344,8 @@ Execution uses class-defined stages rather than assigning a CP wrapper to `forwa
 Old checked-in codegen output is removed with the obsolete wrapper; generate a fresh
 bundle from the current training YAML instead of importing the old artifact.
 
-The native operator adapters, teacher formula, Q chunk size and candidate-pool restrictions retain their existing behavior. CP row addresses are derived from the CP rank and local sequence length; RoPE position IDs may reset within a document and are not used as communication addresses. Packed local/global bounds are still validated. This refactor does not add fused TP, paged Index K or new communication scheduling policies.
+With the default selected teacher, the teacher formula, Q chunk size and
+candidate-pool restrictions retain their existing behavior. CP row addresses are derived from the CP rank and local
+sequence length; RoPE position IDs may reset within a document and are not used
+as communication addresses. Packed local/global bounds are still validated.
+This mode does not add paged Index K or change the existing collective submission order.

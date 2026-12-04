@@ -24,7 +24,9 @@ from hyper_parallel.components.losses.aux_loss import (
     aux_loss_auto_scale,
     aux_loss_scale_context,
     bind_aux_loss_scale,
+    capture_aux_loss_metric,
     set_aux_loss_scale,
+    take_aux_loss_metrics,
 )
 
 
@@ -39,6 +41,33 @@ class TestAuxLossScale(unittest.TestCase):
     def tearDown(self) -> None:
         """Restore the standalone API's default scale."""
         set_aux_loss_scale(torch.tensor(1.0))
+
+    def test_deferred_metrics_are_detached_and_scoped_to_one_microstep(self) -> None:
+        """Feature: Deferred auxiliary metrics.
+        Description: Register empty owners and isolate nested/failed microsteps.
+        Expectation: Metrics are detached, consumed once, and never leak across contexts.
+        """
+        value = torch.tensor(2.0, requires_grad=True)
+        capture_aux_loss_metric("outside", value)(value)
+        self.assertEqual(take_aux_loss_metrics(), {})
+        with aux_loss_scale_context():
+            record = capture_aux_loss_metric("indexer_kl", value)
+            capture_aux_loss_metric("empty_owner", value)
+            record(value.square())
+            with aux_loss_scale_context():
+                capture_aux_loss_metric("inner", value)(value)
+                self.assertEqual(set(take_aux_loss_metrics()), {"inner"})
+            metrics = take_aux_loss_metrics()
+            self.assertEqual(metrics["indexer_kl"].item(), 4.0)
+            self.assertEqual(metrics["empty_owner"].item(), 0.0)
+            self.assertFalse(metrics["indexer_kl"].requires_grad)
+            self.assertEqual(take_aux_loss_metrics(), {})
+        with self.assertRaisesRegex(RuntimeError, "failed microstep"), aux_loss_scale_context():
+            capture_aux_loss_metric("discarded", value)(value)
+            raise RuntimeError("failed microstep")
+        with aux_loss_scale_context():
+            self.assertEqual(take_aux_loss_metrics(), {})
+        self.assertIsNone(value.grad)
 
     def test_scaling_exports_belong_to_losses(self) -> None:
         """Resolve the package exports to the scaler and microstep context in losses."""

@@ -749,6 +749,31 @@ def build_distributed_dataloader(
     )
 
 
+def _resolve_text_model_batch_spec(
+        collate_fn: Callable | None, config: DistributedDatasetConfig, model_batch_spec: Any,
+) -> Any:
+    """Resolve a built-in text schema and add its explicit padding-validity field."""
+    if model_batch_spec is None:
+        model_batch_spec = getattr(collate_fn, "model_batch_spec", None)
+    builtin_text_collator = (
+        collate_fn is collate_indexed_text_sequences or (config.repack_sequences and collate_fn is None)
+    )
+    if builtin_text_collator and isinstance(model_batch_spec, Mapping) and "token_valid_mask" not in model_batch_spec:
+        tokens = model_batch_spec.get("input_ids")
+        if isinstance(tokens, TensorFieldSpec):
+            model_batch_spec = dict(model_batch_spec)
+            model_batch_spec["token_valid_mask"] = TensorFieldSpec(tokens.shape, torch.bool, tokens.device)
+    if model_batch_spec is None and builtin_text_collator:
+        shape = (config.local_batch_size, config.seq_len)
+        model_batch_spec = {
+            "input_ids": TensorFieldSpec(shape, torch.int64),
+            "labels": TensorFieldSpec(shape, torch.int64),
+            "token_valid_mask": TensorFieldSpec(shape, torch.bool),
+            "cu_seq_lens": TensorFieldSpec((None,), torch.int32),
+        }
+    return model_batch_spec
+
+
 def _build_distributed_dataloader_impl(
         dataset: Any | None,
         mesh: Any,
@@ -792,17 +817,7 @@ def _build_distributed_dataloader_impl(
     # Validate device/stream support on every rank before any group is created.
     device_prefetch = _create_device_prefetcher(device)
     communication_device = device if config.communication_backend == "hccl" else None
-    if model_batch_spec is None:
-        model_batch_spec = getattr(collate_fn, "model_batch_spec", None)
-    if model_batch_spec is None and (
-            collate_fn is collate_indexed_text_sequences or (config.repack_sequences and collate_fn is None)
-    ):
-        shape = (config.local_batch_size, config.seq_len)
-        model_batch_spec = {
-            "input_ids": TensorFieldSpec(shape, torch.int64),
-            "labels": TensorFieldSpec(shape, torch.int64),
-            "cu_seq_lens": TensorFieldSpec((None,), torch.int32),
-        }
+    model_batch_spec = _resolve_text_model_batch_spec(collate_fn, config, model_batch_spec)
     if model_batch_spec is None and len(state.topology.model_parallel_ranks) > 1:
         raise ValueError("Model-parallel loading requires the same model_batch_spec on every rank.")
     groups = create_data_groups(

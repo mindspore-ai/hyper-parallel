@@ -327,6 +327,7 @@ class MockGPTDataset(_MockDataset):
         raw_sample = {
             "input_ids": tokens,
             "labels": labels,
+            "token_valid_mask": np.arange(tokens.size) < min(int(length) + 2, tokens.size),
         }
         raw_sample.update(ltor_fields)
 
@@ -505,6 +506,8 @@ class GPTDataset(_IndexedPretrainDataset):
             labels = np.roll(text, shift=-1)
             labels[-1] = self._pad_token_id
 
+        # Preserve actual input lengths before padding is folded into document geometry.
+        valid_input_length = min(sum(document_lengths), tokens.size)
         document_boundaries = None
         if self.config.inter_document_masking:
             document_lengths = [length for length in document_lengths if length > 0]
@@ -539,6 +542,7 @@ class GPTDataset(_IndexedPretrainDataset):
         raw_sample = {
             "input_ids": tokens,
             "labels": labels,
+            "token_valid_mask": np.arange(tokens.size) < valid_input_length,
         }
         raw_sample.update(ltor_fields)
 
@@ -710,6 +714,7 @@ class GPTFromMRDataset(_IndexedPretrainDataset):
         raw_sample = {
             "input_ids": tokens,
             "labels": labels,
+            "token_valid_mask": np.ones(tokens.shape, dtype=np.bool_),
         }
         raw_sample.update(ltor_fields)
 
@@ -864,8 +869,12 @@ class SFTFromMRDataset:
             labels[mask == 0] = IGNORE_INDEX
         if not np.any(labels != IGNORE_INDEX):
             raise ValueError("Prepared record has no effective targets")
+        valid = sample.get(fields.get("token_valid_mask_key", "token_valid_mask"))
+        valid = np.ones(tokens.shape, dtype=np.bool_) if valid is None else np.asarray(valid)
+        if valid.shape != tokens.shape or not np.isin(valid, (0, 1)).all():
+            raise ValueError("token_valid_mask must be binary and match input_ids")
         return {"input_ids": tokens.astype(np.int64), "labels": labels,
-                "cu_seq_lens": boundaries.astype(np.int32)}
+                "cu_seq_lens": boundaries.astype(np.int32), "token_valid_mask": valid.astype(np.bool_)}
 
     def _validate_record_layout(
         self, tokens: np.ndarray, labels: np.ndarray, boundaries: np.ndarray, record_index: int,
