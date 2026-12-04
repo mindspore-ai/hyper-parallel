@@ -9,7 +9,7 @@ paths:
 
 Canonical how-to: `.agent/skills/add-unit-test/` (see `SKILL.md` + `references/guide.md`).
 
-- **Runner:** pytest (`pytest tests/ut`, markers via `@arg_mark` only where ST requires — UT typically no `@arg_mark`).
+- **Runner:** pytest (`pytest tests/ut`). Do **not** add `@arg_mark` to UT — that decorator is ST-only.
 - **Authoring:** prefer `unittest.TestCase` matching existing UT; do not invent a parallel pytest-native style for the same tree without cause.
 - UT must be **hardware-agnostic** and **mock distributed** (no real multi-card for logic UT).
 - Naming: `test_<src>.py` mirroring source layout under `tests/ut/`.

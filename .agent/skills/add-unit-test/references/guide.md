@@ -16,6 +16,9 @@ Procedural reference for the **add-unit-test** skill. Hard constraints:
 discovers and runs them). Do not treat "unittest" and "pytest" as competing
 frameworks — one is the case style, the other is the runner.
 
+Do **not** add `@arg_mark` to UT. That decorator (and the platform/level/card
+markers it applies) is for system tests (`tests/torch/`) only.
+
 Layout:
 
 | Component | Description                                                                                                         | Location Pattern                        |

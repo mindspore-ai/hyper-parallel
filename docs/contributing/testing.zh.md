@@ -4,7 +4,7 @@
 
 ## 测试框架
 
-使用 pytest，配合项目自定义标记 `@arg_mark`（定义在 `tests/common/mark_utils.py`）。
+使用 pytest。项目自定义标记 `@arg_mark`（定义在 `tests/common/mark_utils.py`）仅用于**系统测试（ST）**；不要在 `tests/ut/` 下的单元测试中添加。
 
 ## 测试目录结构
 
@@ -55,7 +55,9 @@ python -m pytest -vs tests/ut/core/shard/
 python -m pytest -vs tests/ut/core/activation_memory/
 ```
 
-## 测试标记
+## 测试标记（仅 ST）
+
+`@arg_mark` 仅用于系统测试；`tests/ut/` 下的单元测试不得使用。
 
 使用 [mark_utils.py](../../tests/common/mark_utils.py) 支持的参数：
 
