@@ -16,6 +16,7 @@
 import os
 import unittest
 import warnings
+from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 import numpy as np
 
@@ -59,6 +60,33 @@ class TestParallelNpuFlashAttentionScore(unittest.TestCase):
         """Configure common mock-platform attributes used across tests."""
         mock_platform.get_rank.return_value = 0
         mock_platform.get_world_size.return_value = world_size
+
+    def test_static_tnd_sequence_lengths_use_cpu(self) -> None:
+        """Adjust both KV layouts without allocating accelerator tensors."""
+        # Meta tensors cannot return concrete lengths, even on accelerator hosts.
+        query = SimpleNamespace(shape=(4,), device="meta")
+        for kv_is_sharded, key_size, expected_kv in (
+            (True, 6, [0, 3, 6]),
+            (False, 12, [3, 9, 12]),
+        ):
+            with self.subTest(kv_is_sharded=kv_is_sharded):
+                key = SimpleNamespace(shape=(key_size,))
+                expected = ([0, 3, 4], expected_kv)
+                actual = op._adjust_actual_seq_len_for_tnd_cp(
+                    query, key, [2, 7, 10], [3, 9, 12], split_id=1, kv_is_sharded=kv_is_sharded
+                )
+                assert actual == expected, f"Adjusted TND lengths: expected={expected}, got={actual}"
+
+    def test_dynamic_tnd_sequence_lengths_keep_query_device(self) -> None:
+        """Route dynamic lengths to the device of the query."""
+        query = SimpleNamespace(shape=(4,), device="cuda")
+        key = SimpleNamespace(shape=(-1,))
+        with patch.object(op, "_adjust_actual_seq_len") as adjust:
+            op._adjust_actual_seq_len_for_tnd_cp(query, key, [4], [4], split_id=1, kv_is_sharded=True)
+
+        expected = (4, -1, [4], [4], 1, True, True, query.device)
+        actual = adjust.call_args.args
+        assert actual == expected, f"Dynamic TND adjustment arguments: expected={expected}, got={actual}"
 
     def _make_2x2x2_mesh(self, mock_platform):
         """Set up mock and return a standard 2x2x2 (dp, sp, mp) mesh via init_device_mesh."""
