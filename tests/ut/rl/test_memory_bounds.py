@@ -84,10 +84,11 @@ def test_failed_registration_is_released_and_cannot_arrive_late(monkeypatch, tmp
     monkeypatch.setattr(program, "_prepare_directories", lambda identity: (tmp_path, tmp_path, tmp_path))
     monkeypatch.setattr(program, "_generation_settings", lambda: {})
     program.admin_url = "http://gateway"
+    program.admin_token = "test-admin-token"
     released = []
     entered, release = threading.Event(), threading.Event()
     def request(method, url, payload, timeout, **options):
-        assert timeout > 0 and not options
+        assert timeout > 0 and options == {"admin_token": program.admin_token}
         if method == "POST":
             state.register(payload["session_id"], payload)
             if cancelled:

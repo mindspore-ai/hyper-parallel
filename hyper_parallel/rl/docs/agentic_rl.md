@@ -173,7 +173,7 @@ Public Codex exports load on demand so host executors can import container funct
 ### Repository Codex Code Agent
 
 `agentic.codex.program_callable=examples.swe_smith.agent:SWESmithProgram` selects repository tasks,
-reusing Search-R1's program extension mechanism. `admin_auth=true` explicitly enables management authentication; examples own orchestration and grading.
+reusing Search-R1's program extension mechanism. Management authentication is mandatory for Codex and DeepSeek gateways. Codex accepts an omitted `admin_auth` or `true`. Examples own orchestration and grading.
 Candidates and graders each use offline Docker workspaces from pinned images, without NPU or Docker-socket mounts.
 Controller management interfaces authenticate; candidates hold only session tokens and access the shared model through a relay. Original requests and forwarded
 container contexts are retained separately; pinned-CLI tool schemas and compaction requests are validated.

@@ -596,6 +596,7 @@ def test_harness_http_helpers_and_runtime(
 
     class Gateway:
         def __init__(self, **kwargs: Any):
+            self.admin_token = kwargs["admin_token"]
             events.append(kwargs)
 
         def start(self) -> None:
@@ -607,6 +608,7 @@ def test_harness_http_helpers_and_runtime(
     monkeypatch.setattr(harness, gateway_class.__name__, Gateway)
     monkeypatch.setattr(shared.dist, "get_rank", lambda: 0)
     monkeypatch.setattr(shared.dist, "barrier", lambda: events.append("barrier"))
+    monkeypatch.setattr(shared.dist, "broadcast_object_list", lambda values, src: None)
     runtime = runtime_class(engine, {})
     runtime.ensure_started()
     assert "start" in events and engine.errors[-1][0] is None
@@ -740,6 +742,8 @@ def test_gateway_http_routes_and_lifecycle(gateway_module: str) -> None:
         headers: dict[str, str] | None = None,
     ) -> tuple[int, dict[str, Any]]:
         data = None if payload is None else json.dumps(payload).encode("utf-8")
+        if path.startswith("/internal/") and headers is None:
+            headers = {"Authorization": f"Bearer {server.admin_token}"}
         http_request = urllib.request.Request(
             base_url + path,
             data=data,
@@ -754,6 +758,7 @@ def test_gateway_http_routes_and_lifecycle(gateway_module: str) -> None:
             return response.status, json.loads(response.read())
 
     try:
+        assert request("POST", "/internal/sessions", headers={})[0] == 401
         assert request("GET", "/healthz")[0] == 200
         assert request("GET", "/unknown")[0] == 404
         assert request("GET", "/internal/sessions/missing")[0] == 404

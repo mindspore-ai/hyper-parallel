@@ -32,6 +32,13 @@ from hyper_parallel.core.optimizer.adamw import AdamW
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
 
 
+@pytest.mark.parametrize("options", [{}, {"fp32_main_params": False}])
+def test_fp16_model_requires_fp32_main_parameters(options):
+    model = torch.nn.Linear(2, 1).half()
+    with pytest.raises(ValueError, match="fp32_main_params"):
+        build_role_optimizer(SimpleNamespace(optimizer=SimpleNamespace(**options)), model)
+
+
 def _role(kind: str) -> tuple[torch.nn.Module, object, torch.nn.Module]:
     """Build real core AdamW through the RL optimizer boundary."""
     model = torch.nn.Linear(1, 1, bias=False).to(dtype=torch.bfloat16)

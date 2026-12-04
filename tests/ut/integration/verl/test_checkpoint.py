@@ -58,6 +58,14 @@ class TestCheckpointAdapter(unittest.TestCase):
                 lr_scheduler=self.scheduler, processing_class=self.processing,
             )
 
+    def test_failed_export_releases_checkpoint_replicas(self):
+        with TemporaryDirectory() as directory, patch.object(
+            self.optimizer, "state_dict", side_effect=RuntimeError("export failed"),
+        ), patch.object(checkpoint, "_cleanup_muon_checkpoint_state") as cleanup:
+            with self.assertRaisesRegex(RuntimeError, "export failed"):
+                self.manager.save_checkpoint(directory)
+            cleanup.assert_called_once_with(self.optimizer)
+
     def test_save_and_load_restores_training_state(self) -> None:
         """Check parameters, Adam moments, scheduler and RNG."""
         captured = {}

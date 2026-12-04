@@ -528,8 +528,6 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             session_id = body.pop("session_id", None)
             try:
-                if body.get("isolated_cli") is True and not self.server.require_admin_auth:
-                    raise ValueError("Repository sessions require authenticated management")
                 self.server.state.register(str(session_id or ""), body)
             except (KeyError, TypeError, ValueError) as error:
                 self._error(HTTPStatus.BAD_REQUEST, str(error))
@@ -796,8 +794,6 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _authorize_admin(self) -> bool:
         """Authenticate management requests before reading bodies or touching session state."""
-        if not self.server.require_admin_auth:
-            return True
         supplied = self.headers.get("Authorization", "")
         if secrets.compare_digest(supplied.encode(), ("Bearer " + self.server.admin_token).encode()):
             return True
@@ -912,7 +908,6 @@ class _GatewayServer(ThreadingHTTPServer):
             if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value <= 0):
                 raise ValueError(f"Gateway {name} must be a positive integer")
         self.admin_token = admin_token or secrets.token_urlsafe(32)
-        self.require_admin_auth = admin_token is not None
         self.max_request_bytes = max_request_bytes
         self.max_response_bytes = max_response_bytes
         self.router_capture_spec = None if router_capture_spec is None else dict(router_capture_spec)

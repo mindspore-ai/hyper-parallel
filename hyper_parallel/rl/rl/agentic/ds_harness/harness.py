@@ -17,16 +17,18 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import importlib
 import importlib.metadata
 import json
+import logging
+import secrets
 import os
 import shutil
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, is_dataclass
+from functools import partial
 from pathlib import Path
 from typing import Union, Any
 from urllib.parse import urlparse
@@ -136,8 +138,10 @@ def _http_json(
     payload: Mapping[str, Any] | None,
     timeout: float,
     max_response_bytes: int | None = None,
+    *, admin_token: str | None = None,
 ) -> dict[str, Any]:
-    return request_gateway_json("DeepSeek", method, url, payload, timeout, max_response_bytes=max_response_bytes)
+    return request_gateway_json("DeepSeek", method, url, payload, timeout, admin_token=admin_token,
+                                max_response_bytes=max_response_bytes)
 
 
 def _json_value(value: Any) -> Any:
@@ -159,6 +163,7 @@ class DeepSeekRuntime(HarnessRuntime):
         """Bind the independent runtime to the existing shared rollout engine."""
         options = {name: int(config.get(name, default)) for name, default in
                    (("max_request_bytes", 8 * 1024 * 1024), ("max_response_bytes", 32 * 1024 * 1024))}
+        options["admin_token"] = secrets.token_urlsafe(32)
         super().__init__(engine, config, DeepSeekGateway, "DeepSeek", 8300, "/v1", gateway_options=options)
 
 
@@ -174,12 +179,14 @@ class DeepSeekAgentProgram:
         admin_url: str,
         config: Mapping[str, Any],
         end_of_turn_token_id: int | None,
+        admin_token: str | None = None,
     ) -> None:
         """Capture the episode identity and immutable Harness settings."""
         self.prompt = prompt
         self.policy_version = policy_version
         self.sample_index = sample_index
         self.gateway_url = gateway_url.rstrip("/")
+        self.admin_token = admin_token
         self.admin_url = admin_url.rstrip("/")
         self.config = dict(config)
         self.end_of_turn_token_id = end_of_turn_token_id
@@ -193,7 +200,7 @@ class DeepSeekAgentProgram:
         )
         timeout = float(self.config.get("request_timeout", 600.0))
         failure = None
-        request_json = _http_json
+        request_json = partial(_http_json, admin_token=self.admin_token) if self.admin_token else _http_json
         token = _response_byte_limit.set(int(self.config.get("max_response_bytes", 32 * 1024 * 1024)))
         try:
             await _settled_request(

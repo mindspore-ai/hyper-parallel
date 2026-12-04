@@ -307,7 +307,7 @@ def test_gateway_keeps_rejected_calls_and_reports_terminal_failure(monkeypatch: 
     """A real HTTP gateway records every model call and preserves its terminal attribution."""
     response = _response('<tool_call>{"name":</tool_call>', [])
     monkeypatch.setattr(_Handler, "_backend_request", lambda _self, _payload: deepcopy(response))
-    gateway = CodexGateway("127.0.0.1", 0, "http://unused", "test", 2)
+    gateway = CodexGateway("127.0.0.1", 0, "http://unused", "test", 2, admin_token="s")
     gateway.start()
     address = f"http://127.0.0.1:{gateway.address[1]}"
 
@@ -324,7 +324,9 @@ def test_gateway_keeps_rejected_calls_and_reports_terminal_failure(monkeypatch: 
             request("/v1/responses", {"input": "question"})
         error = json.loads(raised.value.read())["error"]
         assert error["failure_origin"] == "model" and error["trainable"] is True
-        with urllib.request.urlopen(address + "/internal/sessions/s", timeout=3) as result:
+        snapshot_request = urllib.request.Request(address + "/internal/sessions/s",
+                                                  headers={"Authorization": "Bearer s"})
+        with urllib.request.urlopen(snapshot_request, timeout=3) as result:
             captured = json.load(result)
         assert captured["failure"]["failure_reason"] == "tool_format_budget_exhausted"
         assert [record["ordinal"] for record in captured["completions"]] == [0, 1]

@@ -18,7 +18,6 @@ import json
 import math
 import os
 from pathlib import Path
-import pickle
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
@@ -29,6 +28,7 @@ from torch.nn.parallel import DistributedDataParallel
 
 from rl.algorithm import build_algorithm
 from rl.algorithm.rollout_correction import correction_metrics, prepare_rollout_correction
+from rl.async_runtime.protocol import AsyncCheckpoint, decode_group
 from rl.async_runtime.producer import AsyncRuntime
 from rl.trainer.colocate_async import ColocateAsyncTrainer
 from rl.config.schema import RolloutCorrectionConfig
@@ -102,7 +102,7 @@ class OutlierQueue:
 
     def put(self, payload: bytes) -> None:
         """Retain complete identities while injecting controlled finite outlier scores."""
-        group = pickle.loads(payload)
+        group = decode_group(payload, 2, 65536)
         if group.task.identity < 2:
             rows = tuple(replace(row, rollout_log_probs=torch.full_like(row.rollout_log_probs, -10.))
                          for row in group.trajectories)
@@ -137,20 +137,20 @@ def test_rejection_refill() -> None:
     }
     client = Mock()
 
-    def sampler(*args: Any) -> AsyncRuntime:
+    def sampler(*args: Any, **kwargs: Any) -> AsyncRuntime:
         """Keep the real spawned producer and coordinator control path."""
-        return AsyncRuntime(*args, target=outlier_producer, control_client=client)
+        return AsyncRuntime(*args, **kwargs, target=outlier_producer, control_client=client)
 
-    with patch("rl.trainer.colocate_async._ColocateRoleRuntime", ColocateTinyRuntime), patch(
+    with patch("rl.trainer.colocate_async.build_resources", ColocateTinyRuntime), patch(
             "rl.trainer.colocate_async.AsyncGenerationClient.from_config", return_value=Mock()), patch(
             "rl.async_runtime.colocated.AsyncRuntime", sampler):
         trainer = ColocateAsyncTrainer(config)
         trainer.train()
-    assert trainer.roles.publications == [1, 2]
-    assert trainer.roles.state.global_step == 1 and trainer.optimizer_steps == 1
+    assert trainer.checkpoints.runtime.publications == [1, 2]
+    assert trainer.state.global_step == 1 and trainer.optimizer_steps == 1
     if dist.get_rank() == 0:
         assert [call.args[0] for call in client.resume_sampling.call_args_list] == [1, 1, 2]
-        state = pickle.loads((Path(output)/"step_1/async_state.pkl").read_bytes())
+        state = AsyncCheckpoint.load(str(Path(output) / "step_1"), trainer.config)
         assert state["buffer"]["dropped_groups"] == 2
         assert state["buffer"]["consumed_groups"] == 2
         manifest = json.loads((Path(output)/"step_1/async_complete.json").read_text(encoding="utf-8"))

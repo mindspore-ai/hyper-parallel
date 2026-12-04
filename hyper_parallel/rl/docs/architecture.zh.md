@@ -102,7 +102,7 @@ colocated 使用 NPU IPC，disjoint 使用 HCCL；具体模型和并行组合以
 新格式 `schema=2`。不兼容历史 checkpoint；缺失或不匹配的版本在加载模型前报错。
 HP DCP 保存模型及 rank-local optimizer、scheduler、dataloader 和 RNG；完成标记最后提交。
 恢复保持 FP32 主参数精度、并行拓扑、Critic 所有权及 Teacher/RM 身份校验；恢复 RNG 放在其他状态加载之后。
-异步完成标记链接样本状态校验和和配置指纹，样本使用版本化字段表示，不保存 RL 类的 Python 导入路径。
+异步快照单独使用 schema 3。`async_state.json` 保存带类型的字段，张量使用 safetensors 编码。自动恢复和显式恢复均拒绝旧 pickle 快照。完成标记校验状态摘要和配置指纹。请将 checkpoint 写权限授予可信生产者，以保护训练数据本身。
 恢复要求 producer 已 drain、没有在途或 selected 未提交组；损坏和不兼容快照不能被悄悄接受。
 
 ## 扩展点

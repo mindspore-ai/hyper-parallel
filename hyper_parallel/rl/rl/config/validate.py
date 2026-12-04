@@ -562,8 +562,8 @@ def _validate_codex_agentic(agentic: Mapping[str, Any]) -> None:
     reward = codex.get("reward_callable")
     if not isinstance(reward, str) or reward.count(":") != 1 or not all(reward.split(":")):
         raise ValueError("agentic.codex.reward_callable must use module:function syntax")
-    if not isinstance(codex.get("admin_auth", False), bool):
-        raise ValueError("agentic.codex.admin_auth must be a boolean")
+    if codex.get("admin_auth", True) is not True:
+        raise ValueError("agentic.codex.admin_auth must be true")
     if codex["version"] != "0.152.1":
         raise ValueError("The Codex runner protocol is validated only for codex-cli 0.152.1")
     _validate_gateway_config(codex, "agentic.codex")

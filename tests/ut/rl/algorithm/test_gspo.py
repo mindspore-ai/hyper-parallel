@@ -95,7 +95,7 @@ def _cpu_optimizer_context() -> ExitStack:
     """Mock only hardware orchestration, retaining Torch backward and SGD."""
     stack = ExitStack()
     stack.enter_context(patch("rl.workers.engine.optimizer.hsdp_sync_stream"))
-    stack.enter_context(patch("rl.workers.engine.optimizer.SkipDTensorDispatch", nullcontext))
+    stack.enter_context(patch("rl.workers.engine.optimizer.SkipDTensorDispatch", lambda **_kwargs: nullcontext()))
     stack.enter_context(patch("rl.workers.engine.optimizer.clip_grad_norm_", torch.nn.utils.clip_grad_norm_))
     return stack
 
