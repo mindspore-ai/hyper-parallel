@@ -14,6 +14,7 @@
 # ============================================================================
 """Torch-facing descriptors around native Hyper FSDP, not a second scheduler."""
 
+from functools import partial
 from inspect import signature
 from typing import Any
 
@@ -68,24 +69,15 @@ def fully_shard(module: torch.nn.Module, **kwargs: Any) -> torch.nn.Module:
         kwargs["mesh"] = to_hyper_mesh(kwargs["mesh"])
     policy = kwargs.get("mp_policy")
     if policy is not None and not isinstance(policy, MixedPrecisionPolicy):
+        fields = ("param_dtype", "reduce_dtype", "output_dtype", "cast_forward_inputs")
         kwargs["mp_policy"] = MixedPrecisionPolicy(
-            **{
-                key: getattr(policy, key)
-                for key in (
-                    "param_dtype",
-                    "reduce_dtype",
-                    "output_dtype",
-                    "cast_forward_inputs",
-                )
-            }
+            **{key: getattr(policy, key) for key in fields}
         )
     offload = kwargs.get("offload_policy")
     if offload is not None and not isinstance(offload, OffloadPolicy):
         converters = {
             TorchOffloadPolicy: lambda policy: OffloadPolicy(),
-            TorchCPUOffloadPolicy: lambda policy: CPUOffloadPolicy(
-                pin_memory=policy.pin_memory
-            ),
+            TorchCPUOffloadPolicy: lambda policy: CPUOffloadPolicy(pin_memory=policy.pin_memory),
         }
         convert = converters.get(type(offload))
         if convert is None:
@@ -95,9 +87,10 @@ def fully_shard(module: torch.nn.Module, **kwargs: Any) -> torch.nn.Module:
         kwargs["offload_policy"] = convert(offload)
     placement = kwargs.get("shard_placement_fn")
     if placement is not None:
-        kwargs["shard_placement_fn"] = lambda parameter: to_hyper_placement(
-            placement(parameter)
-        )
+        def _convert_placement(parameter: torch.nn.Parameter) -> Any:
+            return to_hyper_placement(placement(parameter))
+
+        kwargs["shard_placement_fn"] = _convert_placement
     return hyper_fully_shard(module, **kwargs)
 
 
@@ -145,17 +138,12 @@ def set_model_state_dict(
         raise NotImplementedError("The adapter restores sharded DCP state only.")
     _reshard_for_checkpoint(model)
     targets = model.state_dict()
-    restored = {
-        name: tree_map(
-            lambda tensor, target=targets[name]: from_torch_view(
-                tensor, reference=target
-            ),
-            value,
-        )
-        if isinstance(targets.get(name), HyperDTensor)
-        else value
-        for name, value in model_state_dict.items()
-    }
+    restored = {}
+    for name, value in model_state_dict.items():
+        target = targets.get(name)
+        if isinstance(target, HyperDTensor):
+            value = tree_map(partial(from_torch_view, reference=target), value)
+        restored[name] = value
     with torch.no_grad(), SkipDTensorDispatch():
         return model.load_state_dict(
             restored, strict=getattr(options, "strict", True), assign=False

@@ -132,12 +132,12 @@ def _sink_attention_backward(ctx, grad_rescaled_output, saved_tensors):
         sink_softmax_max, sink_softmax_sum, rescaled_output, _, sink_scale,
     ) = saved_tensors
     query = rearrange(torch.cat([query_nope, query_rope], dim=-1), "b s n d -> s b (n d)")
-    grad_output = rearrange(sink_scale * grad_rescaled_output, "b s n d -> s b (n d)")
+    grad_rescaled_output = rearrange(sink_scale * grad_rescaled_output, "b s n d -> s b (n d)")
     grad_query, grad_key, grad_value = torch_npu.npu_fusion_attention_grad(
         query,
         rearrange(sink_key, "b s n d -> s b (n d)"),
         rearrange(sink_value, "b s n d -> s b (n d)"),
-        grad_output.to(sink_key.dtype), ctx.num_heads, "SBH",
+        grad_rescaled_output.to(sink_key.dtype), ctx.num_heads, "SBH",
         pse=None,
         padding_mask=None,
         atten_mask=None,

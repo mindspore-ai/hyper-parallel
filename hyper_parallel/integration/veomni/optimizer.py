@@ -16,7 +16,7 @@
 
 import math
 from copy import copy
-from functools import wraps
+from functools import partial, wraps
 from importlib import import_module
 from inspect import Parameter, signature
 from typing import Any
@@ -76,6 +76,7 @@ def build_optimizer_state_binding(native_class: type) -> tuple:
         """Distinguish DCP-loaded Muon settings from missing template entries."""
 
         def state_dict(self) -> dict:
+            """Mark load-only Muon options so missing DCP entries can be detected."""
             state = super().state_dict()
             if self._load and isinstance(self.optimizer, HyperOptimizerAdapter):
                 return self.optimizer.dcp_load_template(state)
@@ -269,7 +270,8 @@ class HyperOptimizerAdapter:
         self.optimizers_dict = optimizers
         self.key_names = list(optimizers)
 
-    def dcp_load_template(self, state: dict) -> dict:
+    @staticmethod
+    def dcp_load_template(state: dict) -> dict:
         """Poison invariant defaults so partial DCP loads cannot impersonate saved values."""
         result = dict(state)
         for key, value in state.items():
@@ -342,9 +344,8 @@ class HyperOptimizerAdapter:
         """Serialize only initialized state for native checkpoint discovery."""
         return self._checkpoint_state_dict(include_uninitialized=False)
 
-    def _validate_muon_checkpoint(
-        self, state_dict: dict, configured: dict, prefix: str
-    ) -> None:
+    @staticmethod
+    def _validate_muon_checkpoint(state_dict: dict, configured: dict, prefix: str) -> None:
         """Validate saved metadata against the active optimizer before restoring."""
         if "head_blocks" in configured and configured["head_blocks"] != state_dict.get(
             prefix + "head_blocks"
@@ -390,20 +391,14 @@ class HyperOptimizerAdapter:
                 parameter = parameters[fqn]
                 if isinstance(parameter, DTensor):
                     restored[fqn] = tree_map(
-                        lambda value, target=parameter: _restore_hyper_state_view(
-                            value, target
-                        ),
+                        partial(_restore_hyper_state_view, parameter=parameter),
                         entries,
                     )
                 elif isinstance(parameter, TorchDTensor):
                     restored[fqn] = entries
                 else:
                     restored[fqn] = tree_map(
-                        lambda value: (
-                            value.to_local()
-                            if isinstance(value, TorchDTensor)
-                            else value
-                        ),
+                        lambda value: value.to_local() if isinstance(value, TorchDTensor) else value,
                         entries,
                     )
             set_optim_state_dict(self.model, optimizer, {**payload, "state": restored})
@@ -540,10 +535,10 @@ def _build_native_optimizer_adapter(
     return _NativeOptimizerAdapter(model, view_model, optimizer)
 
 
-def _extra_parallel_adamw_groups(model, source, names, factory_options, native_module):
-    """Partition one input group without duplicating native decay rules."""
+def _bucket_extra_parallel_parameters(parameters, names):
+    """Group trainable parameters by their extra-parallel FSDP mesh axis."""
     buckets = {name: [] for name in (*names, "non_extra_parallel")}
-    for parameter in source["params"]:
+    for parameter in parameters:
         if not parameter.requires_grad:
             continue
         mesh = getattr(parameter, "device_mesh", None)
@@ -553,6 +548,12 @@ def _extra_parallel_adamw_groups(model, source, names, factory_options, native_m
             "non_extra_parallel",
         )
         buckets[owner].append(parameter)
+    return buckets
+
+
+def _extra_parallel_adamw_groups(model, source, names, factory_options, native_module):
+    """Partition one input group without duplicating native decay rules."""
+    buckets = _bucket_extra_parallel_parameters(source["params"], names)
     groups = {}
     for name, parameters in buckets.items():
         if not parameters:
@@ -667,6 +668,16 @@ def _infer_muon_head_blocks(model, options, native_muon):
     )
 
 
+def _muon_matched_adamw_rms(shape, blocks, policy):
+    """Encode the native Muon learning-rate scale for a logical matrix."""
+    rows, columns = shape[-2:]
+    rows //= blocks
+    if policy != "original":
+        return 0.2
+    # Hyper multiplies by sqrt(max(logical_dims)) * matched_adamw_rms.
+    return math.sqrt(max(1.0, rows / columns)) / math.sqrt(max(rows, columns))
+
+
 def _muon_layout_options(
     model: torch.nn.Module, parameters: list, options: dict, native_muon: Any
 ) -> tuple:
@@ -688,16 +699,9 @@ def _muon_layout_options(
             raise ValueError(
                 f"Muon head blocks must evenly divide a 2D parameter: {parameter.model_name}."
             )
-        rows, columns = shape[-2:]
-        rows //= blocks
+        rms = _muon_matched_adamw_rms(shape, blocks, policy)
         if len(shape) == 3 and shape[1] == 1:
             singleton_experts.add(parameter.model_name)
-        rms = 0.2
-        if policy == "original":
-            # Hyper multiplies by sqrt(max(logical_dims)) * matched_adamw_rms.
-            # Encode the native original scale in the group, keeping LR and
-            # decoupled weight decay unchanged, including scheduler updates.
-            rms = math.sqrt(max(1.0, rows / columns)) / math.sqrt(max(rows, columns))
         group = groups.setdefault(
             (blocks, rms),
             {"params": [], "matched_adamw_rms": rms, "adjust_lr_fn": policy},
@@ -789,6 +793,24 @@ def _build_hyper_muon_adapter(
         model, muon_params, muon_options, native_muon_module
     )
     detect_dtensor_backend([], [{"params": muon_params}])
+    optimizers = {
+        "muon": _build_muon_leaf(
+            muon_class, muon_groups, reshape_fn, optimizer_options,
+            muon_options, native_muon_module,
+        )
+    }
+    if adamw_params:
+        optimizers.update(
+            _build_muon_adamw_leaves(
+                model, adamw_params, optimizer_options, native_optimizer_module
+            )
+        )
+    _register_torch_extra_parallel_clipping(model, native_optimizer_module)
+    return HyperOptimizerAdapter(model, optimizers)
+
+
+def _build_muon_leaf(muon_class, muon_groups, reshape_fn, optimizer_options, muon_options, native_muon_module):
+    """Build Hyper Muon with VeOmni's chosen Newton–Schulz implementation."""
     coefficients = muon_options.get("ns_coefficients", (3.4445, -4.775, 2.0315))
     steps = muon_options.get("ns_steps", 5)
     callback = None
@@ -824,31 +846,21 @@ def _build_hyper_muon_adapter(
         if muon_options.get("lr") is None
         else muon_options["lr"]
     )
-    optimizers = {
-        "muon": muon_class(
-            muon_groups,
-            lr=muon_lr,
-            momentum=muon_options.get("momentum", 0.95),
-            # VeOmni uses EMA momentum rather than Hyper's legacy accumulation.
-            momentum_mode="vanilla",
-            nesterov=muon_options.get("nesterov", True),
-            weight_decay=muon_options.get("weight_decay", 0.0),
-            ns_variant="custom",
-            ns_steps=steps,
-            ns_coefficients=[coefficients] * steps,
-            ns_epsilon=muon_options.get("eps", 1e-7),
-            zeropower_fn=callback,
-            reshape_fn=reshape_fn,
-        )
-    }
-    if adamw_params:
-        optimizers.update(
-            _build_muon_adamw_leaves(
-                model, adamw_params, optimizer_options, native_optimizer_module
-            )
-        )
-    _register_torch_extra_parallel_clipping(model, native_optimizer_module)
-    return HyperOptimizerAdapter(model, optimizers)
+    return muon_class(
+        muon_groups,
+        lr=muon_lr,
+        momentum=muon_options.get("momentum", 0.95),
+        # VeOmni uses EMA momentum rather than Hyper's legacy accumulation.
+        momentum_mode="vanilla",
+        nesterov=muon_options.get("nesterov", True),
+        weight_decay=muon_options.get("weight_decay", 0.0),
+        ns_variant="custom",
+        ns_steps=steps,
+        ns_coefficients=[coefficients] * steps,
+        ns_epsilon=muon_options.get("eps", 1e-7),
+        zeropower_fn=callback,
+        reshape_fn=reshape_fn,
+    )
 
 
 def _register_torch_extra_parallel_clipping(model: torch.nn.Module, native_module: Any) -> None:
