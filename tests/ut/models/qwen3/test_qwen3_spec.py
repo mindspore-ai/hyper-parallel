@@ -19,6 +19,7 @@ import unittest
 import torch
 from transformers.models.qwen3.modeling_qwen3 import Qwen3ForCausalLM as HfQwen3ForCausalLM
 
+from hyper_parallel.codegen.inline import component_source
 from hyper_parallel.components.modules.attention.grouped_query_attention import GroupedQueryAttention
 from hyper_parallel.components.modules.common.rms_norm import RMSNorm
 from hyper_parallel.components.modules.common.rotary_embedding import RotaryEmbedding
@@ -72,6 +73,10 @@ class TestQwen3ModelingSurface(unittest.TestCase):
 
 class TestQwen3ModelFamilySpecification(unittest.TestCase):
     """The model-family spec owns Qwen3's generic module replacements."""
+
+    def test_codegen_uses_generic_component_source_renderer(self) -> None:
+        """Resolve the shared renderer outside the model package."""
+        self.assertIs(MODEL_SPEC.codegen(), component_source)
 
     def test_qwen3_replacements_select_module_families(self) -> None:
         """Declare the same GQA, SwiGLU, RMSNorm and RoPE families as hp_demo."""

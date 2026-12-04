@@ -14,7 +14,6 @@
 # ============================================================================
 """Qwen3 model identity and default module-family replacements."""
 
-from importlib import import_module
 from types import ModuleType
 
 from hyper_parallel.components.modules.attention.grouped_query_attention import GroupedQueryAttention
@@ -57,8 +56,10 @@ def get_replacement_rules() -> tuple[ModuleReplacementRequest, ...]:
 
 
 def _codegen_provider() -> ModuleType:
-    """Return the shared Qwen3 code renderer used by Qwen3-MoE as well."""
-    return import_module("hyper_parallel.models.qwen3.adapter.codegen")
+    """Return the generic source renderer for module-family replacements."""
+    from hyper_parallel.codegen.inline import component_source  # pylint: disable=C0415
+
+    return component_source
 
 
 MODEL_SPEC = ModelAdapterSpec(
