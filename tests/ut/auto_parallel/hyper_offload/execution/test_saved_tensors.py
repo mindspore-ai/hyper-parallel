@@ -32,7 +32,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from hyper_parallel.auto_parallel.hyper_offload import OffloadConfig, OffloadSession, skip_offload
 from hyper_parallel.auto_parallel.hyper_offload.execution.saved_tensors import (
-    SavedNative, SavedSlot, SavedTensorReplay, tensor_metadata,
+    ConcurrentSavedTensorReplay, SavedNative, SavedSlot, SavedTensorReplay, tensor_metadata,
 )
 from hyper_parallel.auto_parallel.hyper_offload.ir.schedule import ResidencyActionType as Action
 from hyper_parallel.auto_parallel.hyper_offload.ir.schedule import ResidencySchedule
@@ -85,6 +85,9 @@ class TestSavedTensorReplay(unittest.TestCase):
         """Replace accelerator queues while preserving real tensor storage copies."""
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
+        # This suite exercises the native single-lane optimization. Concurrent
+        # graph replay has separate tests with native multithreading enabled.
+        self.stack.enter_context(torch.autograd.set_multithreading_enabled(False))
         # CPU checkpoint recomputation must not query an installed accelerator's autocast capabilities.
         self.stack.enter_context(patch("torch.utils.checkpoint.DefaultDeviceType.get_device_type", return_value="cpu"))
         for name in ("torch.accelerator.current_stream", "torch.Event", "torch.Tensor.record_stream"):
@@ -173,6 +176,28 @@ class TestSavedTensorReplay(unittest.TestCase):
         torch.testing.assert_close(value.grad, reference.grad, rtol=0, atol=0)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="allcards", essential_mark="essential")
+    def test_native_replay_preserves_multithreading_and_binary_gradients(self) -> None:
+        """Feature: Fast replay with the native concurrent autograd engine.
+
+        Description: Warm up and replay without changing the caller's thread setting.
+        Expectation: Use saved hooks and match the no-offload loss and gradient bytes.
+        """
+        with torch.autograd.set_multithreading_enabled(True):
+            session = self._session()
+            self._warmup(session, mutate=True)
+            self.assertIsNotNone(session._saved_replay)
+            for _ in range(3):
+                reference = self.data.clone().requires_grad_()
+                expected = self._compute(reference, mutate=True)
+                value = self.data.clone().requires_grad_()
+                with session:
+                    actual = self._compute(value, mutate=True)
+                self.assertTrue(torch.autograd.is_multithreading_enabled())
+                self.assertTrue(torch.equal(actual.detach().reshape(-1).view(torch.uint8),
+                                            expected.detach().reshape(-1).view(torch.uint8)))
+                self.assertTrue(torch.equal(value.grad.view(torch.uint8), reference.grad.view(torch.uint8)))
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="allcards", essential_mark="essential")
     def test_split_and_unbind_aliases_use_native_replay(self) -> None:
         """Feature: Native replay for multiple saved views.
 
@@ -205,11 +230,11 @@ class TestSavedTensorReplay(unittest.TestCase):
         torch.testing.assert_close(value.grad, reference.grad, rtol=0, atol=0)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="allcards", essential_mark="essential")
-    def test_restore_allocates_on_copy_stream_and_fences_consumer(self) -> None:
+    def test_restore_allocates_on_consumer_stream_and_fences_consumer(self) -> None:
         """Feature: Restore buffer allocation stream.
 
         Description: Restore actual bytes on a mocked copy stream and access them from the consumer.
-        Expectation: Allocate in the copy stream context and wait for its event before reading.
+        Expectation: Allocate on the consumer stream and wait for the copy event before reading.
         """
         manager = self._session().residency_manager
         source = self.data.clone()
@@ -223,8 +248,8 @@ class TestSavedTensorReplay(unittest.TestCase):
         original_empty = torch.empty
 
         def allocate(*args: Any, **kwargs: Any) -> torch.Tensor:
-            """Verify the allocator observes the stream that owns the H2D copy."""
-            self.assertEqual(active, [True])
+            """Verify allocation occurs before entering the H2D copy stream."""
+            self.assertEqual(active, [])
             return original_empty(*args, **kwargs)
 
         with patch("torch.empty", side_effect=allocate) as allocation:
@@ -439,6 +464,13 @@ class TestSavedTensorReplay(unittest.TestCase):
         recorder.unpacks = [(1, 20), (0, 30)]
         SavedTensorReplay.add_planning_hints(recorder, trace)
         self.assertEqual(trace.preferred_eviction_gaps, [])
+
+    def test_concurrent_unpack_workers_require_graph_replay(self) -> None:
+        """Concurrent backward workers use order-independent saved replay."""
+        recorder, trace, schedule = self._recorded_plan()
+        recorder.unpack_workers = {101, 202}
+        replay = SavedTensorReplay.from_trace(MagicMock(), recorder, trace, schedule)
+        self.assertIsInstance(replay, ConcurrentSavedTensorReplay)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="allcards", essential_mark="essential")
     def test_three_activations_restore_at_separate_compiled_anchors(self) -> None:

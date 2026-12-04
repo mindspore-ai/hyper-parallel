@@ -26,13 +26,14 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
+from torch.utils._python_dispatch import _disable_current_modes
 from torch.utils._pytree import tree_flatten
 
 from hyper_parallel.auto_parallel.hyper_offload.execution.base import BaseExecutor
 from hyper_parallel.auto_parallel.hyper_offload.execution.framework import dispatch_framework_read
 from hyper_parallel.auto_parallel.hyper_offload.execution.tensor import ShadowTensor
 from hyper_parallel.auto_parallel.hyper_offload.ir.replay import OpGuide
-from hyper_parallel.auto_parallel.hyper_offload.ir.schedule import ResidencyActionType, ResidencySchedule
+from hyper_parallel.auto_parallel.hyper_offload.ir.schedule import ResidencyActionType, ResidencySchedule, copy_actions
 from hyper_parallel.auto_parallel.hyper_offload.runtime.residency import ResidencyManager
 
 logger = logging.getLogger(__name__)
@@ -50,6 +51,8 @@ class ReplayExecutor(BaseExecutor):
         residency_manager: ResidencyManager,
         schedule: ResidencySchedule,
         guide: list[OpGuide],
+        *,
+        graph_replay: bool = False,
     ) -> None:
         """Bind a recorded trace and select the storages requiring replay management."""
         super().__init__(residency_manager)
@@ -60,13 +63,11 @@ class ReplayExecutor(BaseExecutor):
         # native. Wrapper replay can add detach and virtual FSDP-read records
         # that native replay omits, so on_op_begin advances over those entries.
         # Keep legacy hand-built guides on their original contract.
-        transfer_sids = {
-            action.storage_id
-            for phase in (schedule.pre, schedule.post)
-            for actions in phase.values()
-            for action in actions
-            if action.kind in (ResidencyActionType.COPY_D2H, ResidencyActionType.COPY_H2D)
-        }
+        transfer_sids = {action.storage_id for action in copy_actions(schedule)}
+        if graph_replay:
+            self._managed_sids = None
+            self._requires_dispatch = bool(transfer_sids)
+            return
         self._managed_sids = self._select_managed_sids(guide, transfer_sids)
         self._requires_dispatch = self._managed_sids is None or bool(transfer_sids)
         self._replay_output_bindings = [self._managed_bindings(op.output_bindings) for op in guide]
@@ -84,6 +85,11 @@ class ReplayExecutor(BaseExecutor):
             sum(len(bindings) for bindings in self._replay_output_bindings),
             sum(len(op.output_bindings) for op in guide),
         )
+
+    @property
+    def schedule(self) -> ResidencySchedule:
+        """Return the residency schedule used by this replay executor."""
+        return self._schedule
 
     @property
     def requires_dispatch(self) -> bool:
@@ -183,6 +189,15 @@ class ReplayExecutor(BaseExecutor):
             and not func.__name__.startswith("framework_read:")
         ):
             if func.__name__ != self._guide[index].name:
+                # Scope imports the execution package during initialization.
+                from hyper_parallel.auto_parallel.hyper_offload.api.scope import (  # pylint: disable=import-outside-toplevel
+                    has_managed_inputs, inside_fsdp_runtime,
+                )
+                # Framework buffers can be initialized on the first pass and
+                # accumulated on later passes. Native-only framework work has
+                # no activation ownership and must not consume a model record.
+                if not has_managed_inputs(args, kwargs) and inside_fsdp_runtime():
+                    return func(*args, **kwargs)
                 raise RuntimeError(
                     f"replay operator differs at op={index}: expected={self._guide[index].name}, actual={func.__name__}"
                 )
@@ -223,7 +238,8 @@ class ReplayExecutor(BaseExecutor):
     # Lifecycle hooks
     # ------------------------------------------------------------------
 
-    def on_op_begin(self, func, args, kwargs) -> None:
+    @_disable_current_modes()
+    def on_op_begin(self, func: Callable[..., Any], args: tuple, kwargs: dict) -> None:
         """Before op: execute pre-actions."""
         super().on_op_begin(func, args, kwargs)
         if self.op_idx >= len(self._guide):
@@ -272,7 +288,8 @@ class ReplayExecutor(BaseExecutor):
             else:
                 raise RuntimeError(f"unsupported pre action {action} at op={self.op_idx}")
 
-    def on_op_end(self, result) -> Any:
+    @_disable_current_modes()
+    def on_op_end(self, result: Any) -> Any:
         """After op: validate output structure, shadow outputs, then execute post-actions.
 
         The order is critical: :meth:`apply_shadows` must run **before**

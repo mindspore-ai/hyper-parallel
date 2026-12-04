@@ -97,7 +97,7 @@ class TestCommunicationRuntime(unittest.TestCase):
         self.manager.release_device(1)
         self.copy.wait_stream.reset_mock()
         self.manager.copy_h2d(1)
-        self.copy.wait_stream.assert_not_called()
+        self.copy.wait_stream.assert_called_once_with(self.compute)
         self.d2h_event.wait.assert_any_call(self.copy)
         self.h2d_event.record.assert_called_once_with(self.copy)
         self.h2d_event.wait.assert_not_called()

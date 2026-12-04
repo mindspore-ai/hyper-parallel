@@ -44,6 +44,30 @@ from hyper_parallel.auto_parallel.hyper_offload.runtime.residency import (
 class TestHostDispatch(unittest.TestCase):
     """Use real CPU storage and inspect externally visible contracts."""
 
+    def test_extra_native_framework_accumulation_keeps_model_cursor(self) -> None:
+        """Later gradient accumulation may add work absent from warmup."""
+        replay = ReplayExecutor(ResidencyManager(1024), ResidencySchedule(), [
+            OpGuide(name="sin.default", output_leaf_count=1, output_bindings={}, input_bindings={}),
+        ])
+        target, gradient = torch.ones(4), torch.ones(4)
+        with patch(
+            "hyper_parallel.auto_parallel.hyper_offload.api.scope.inside_fsdp_runtime",
+            return_value=True,
+        ):
+            result = replay.dispatch(torch.ops.aten.add_.Tensor, (target, gradient), {})
+        self.assertIs(result, target)
+        torch.testing.assert_close(result, torch.full((4,), 2.0))
+        self.assertEqual(replay.op_idx, -1)
+        replay.dispatch(torch.ops.aten.sin.default, (target,), {})
+        replay.finish()
+        replay.reset()
+        with patch(
+            "hyper_parallel.auto_parallel.hyper_offload.api.scope.inside_fsdp_runtime",
+            return_value=False,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "operator differs"):
+                replay.dispatch(torch.ops.aten.add_.Tensor, (target, gradient), {})
+
     def test_binding_alias_reuses_view_and_transfer_fences(self) -> None:
         """Alias binding preserves the existing byte view and pending events."""
         manager = ResidencyManager(1024)

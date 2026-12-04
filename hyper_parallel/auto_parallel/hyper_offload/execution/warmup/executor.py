@@ -14,10 +14,10 @@
 # ============================================================================
 """Warmup-phase executor.
 
-During warmup, the executor records the execution trace while applying
-online greedy eviction to keep device memory within budget.  Every
-input tensor that was evicted in an earlier op is faulted back
-synchronously (demand-paging) before dispatch.
+During warmup, the executor records the execution trace while treating the
+device residency budget as a best-effort target. It evicts available
+activations and warns when the active working set cannot fit. Every input
+tensor evicted in an earlier op is faulted back synchronously before dispatch.
 
 Physical state transitions are delegated to
 :class:`~offload.runtime.residency.ResidencyManager`.
@@ -26,9 +26,11 @@ Physical state transitions are delegated to
 from __future__ import annotations
 
 import logging
+import weakref
 from typing import Any, Callable
 
 import torch
+from torch.utils._python_dispatch import _disable_current_modes
 from torch.utils._pytree import tree_flatten
 
 from hyper_parallel.auto_parallel.hyper_offload.execution.base import BaseExecutor
@@ -52,8 +54,9 @@ def iter_tensors(value: Any) -> list[torch.Tensor]:
 class WarmupExecutor(BaseExecutor):
     """Executor for the warmup phase.
 
-    Records the execution trace while applying online greedy eviction
-    to keep device memory within the configured budget.  Evicts the
+    Records the execution trace while applying online best-effort budget
+    enforcement. Warns when protected activations or framework allocations
+    keep device memory above the configured target. Evicts the
     **oldest** activations first when the memory budget is exceeded
     (oldest-first within the same op, largest-sized entries are
     preferred as tie-breaker to minimise eviction count).
@@ -73,6 +76,8 @@ class WarmupExecutor(BaseExecutor):
         self._ops: list[TraceOp] = []
         self._input_bindings = {}
         self._framework_allocation_bytes = 0
+        self._framework_storages: dict[int, Any] = {}
+        self._framework_untracked_bytes = 0
         #: sid -> the op index that first produced this activation.
         self._sid_produced_at_op: dict[int, int] = {}
 
@@ -81,17 +86,21 @@ class WarmupExecutor(BaseExecutor):
     # ------------------------------------------------------------------
 
     def _enforce_budget(self, protected_sids: set[int]) -> None:
-        """Evict warmup activations until resident bytes fit the configured budget."""
+        """Evict available warmup activations and warn if the target remains exceeded."""
         # The residency table owns buffers, not tensor lifetimes. Retire dead
         # temporaries before considering live activations for host offload.
         for sid, shadows in tuple(self._alive_shadows.items()):
             if not shadows and sid not in protected_sids:
+                # Claim retirement before backend calls can re-enter dispatch.
+                # A stale snapshot must not release an already-retired SID.
+                if self._alive_shadows.pop(sid, None) is None:
+                    continue
+                self._sid_produced_at_op.pop(sid, None)
                 self.residency_manager.release_device(sid)
                 self.residency_manager.release_host(sid)
-                del self._alive_shadows[sid]
-                self._sid_produced_at_op.pop(sid, None)
-        while self.residency_manager.resident_bytes > self._memory_limit_bytes:
-            # Greedy: evict oldest first; within the same op, evict largest first.
+        framework_bytes = self._live_framework_bytes()
+        while self.residency_manager.resident_bytes + framework_bytes > self._memory_limit_bytes:
+            # Evict oldest first; within the same op, evict largest first.
             victim_sid: int | None = None
             victim_key: tuple[int, int] | None = None
 
@@ -107,12 +116,15 @@ class WarmupExecutor(BaseExecutor):
                     victim_sid = sid
 
             if victim_sid is None:
-                raise RuntimeError(
-                    "Warmup memory budget exceeded but no evictable activation found. "
-                    f"resident_bytes={self.residency_manager.resident_bytes}, "
-                    f"limit={self._memory_limit_bytes}, "
-                    f"protected_sids={protected_sids}"
+                logger.warning(
+                    "Warmup memory budget exceeded; continuing with the protected working set. "
+                    "resident_bytes=%d framework_bytes=%d limit=%d protected_sids=%s",
+                    self.residency_manager.resident_bytes,
+                    framework_bytes,
+                    self._memory_limit_bytes,
+                    sorted(protected_sids),
                 )
+                return
 
             self.residency_manager.copy_d2h(victim_sid)
             self.residency_manager.release_device(victim_sid)
@@ -121,24 +133,32 @@ class WarmupExecutor(BaseExecutor):
     # Lifecycle hooks
     # ------------------------------------------------------------------
 
-    def on_op_begin(self, func, args, kwargs) -> None:
+    @_disable_current_modes()
+    def on_op_begin(self, func: Callable[..., Any], args: tuple, kwargs: dict) -> None:
         """Before op: enforce memory budget and fault inputs back to device."""
+        self.op_idx = self.sequence_counter
         super().on_op_begin(func, args, kwargs)
+        self.sequence_counter = self.op_idx
 
         protected_sids: set[int] = set()
         for t in iter_tensors((args, kwargs)):
             if (sid := self._tracker.get_activation_sid(t)) is not None:
                 protected_sids.add(sid)
+        protected_sids.update(sid for sid, count in self._input_leases.items() if count)
         self._enforce_budget(protected_sids)
 
-        self._input_bindings = {
+        self._thread_state.input_bindings = {
             index: value.storage_id
             for index, value in enumerate(self._last_flat_inputs[0])
             if isinstance(value, ShadowTensor)
         }
+        self._thread_state.current_lane = self.execution_lane()
+        self._ops.append(None)
+        self._guide.append(None)
         self._timer.start()
 
-    def on_op_end(self, result) -> Any:
+    @_disable_current_modes()
+    def on_op_end(self, result: Any) -> Any:
         """After op: record trace, residency metadata, and return shadowed result."""
         op_duration_ms = self._timer.stop()
 
@@ -189,11 +209,16 @@ class WarmupExecutor(BaseExecutor):
             name=func.__name__,
             output_leaf_count=len(leaves),
             output_bindings=output_bindings,
-            input_bindings=self._input_bindings,
+            input_bindings=self._thread_state.input_bindings,
+            execution_lane=self._thread_state.current_lane,
+            output_metadata=tuple(
+                (tuple(value.shape), tuple(value.stride()), value.storage_offset(), value.dtype, value.device)
+                if isinstance(value, torch.Tensor) else None for value in leaves
+            ),
         )
 
-        self._ops.append(op)
-        self._guide.append(guide)
+        self._ops[self.op_idx] = op
+        self._guide[self.op_idx] = guide
 
         return self.apply_shadows(result, output_bindings, flattened=(leaves, output_spec))
 
@@ -213,13 +238,36 @@ class WarmupExecutor(BaseExecutor):
 
         return mutated_tensor_ids
 
-    def record_framework_allocation(self, size_bytes: int) -> None:
-        """Remember framework workspace sizes without adopting their storage.
+    def _live_framework_bytes(self) -> int:
+        """Count unique live framework storages without retaining their tensors."""
+        live = {}
+        size = self._framework_untracked_bytes
+        for key, reference in self._framework_storages.items():
+            storage = reference()
+            if storage is not None:
+                live[key] = reference
+                size += storage.nbytes()
+        self._framework_storages = live
+        return size
+
+    def record_framework_allocation(self, size_bytes: int, *, storages: tuple = ()) -> None:
+        """Account for concurrent framework storage and enforce the warmup budget.
 
         Args:
-            size_bytes: Fresh storage allocated by one framework operation.
+            size_bytes: Fresh allocation bytes; retained conservatively without storage identities.
+            storages: Unique fresh storages whose live sizes can be observed without ownership.
         """
-        self._framework_allocation_bytes = max(self._framework_allocation_bytes, size_bytes)
+        if isinstance(size_bytes, bool) or not isinstance(size_bytes, int) or size_bytes < 0:
+            raise ValueError("framework allocation size must be a nonnegative integer")
+        with self._dispatch_lock:
+            if storages:
+                for storage in storages:
+                    self._framework_storages[storage._cdata] = weakref.ref(storage)  # pylint: disable=protected-access
+            else:
+                self._framework_untracked_bytes += size_bytes
+            self._framework_allocation_bytes = max(self._framework_allocation_bytes, self._live_framework_bytes())
+            protected = {sid for sid, count in self._input_leases.items() if count}
+            self._enforce_budget(protected)
 
     def finish(self) -> tuple[ActivationTrace, list[OpGuide]]:
         """Finish warmup and return recorded trace and replay guide."""
@@ -242,9 +290,12 @@ class WarmupExecutor(BaseExecutor):
     def reset(self) -> None:
         """Reset."""
         self._sid_produced_at_op.clear()
+        self._timer.reset()
         self._ops = []
         self._guide = []
         self._input_bindings = {}
         self._framework_allocation_bytes = 0
+        self._framework_storages: dict[int, Any] = {}
+        self._framework_untracked_bytes = 0
         self._tracker.clear_activations()
         super().reset()
