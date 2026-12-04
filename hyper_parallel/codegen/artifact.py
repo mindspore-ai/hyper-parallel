@@ -38,6 +38,8 @@ import tempfile
 import time
 from typing import Iterator
 
+from hyper_parallel.models.registry import validate_model_type
+
 # Bundle directory name shared by every layout constructor.
 _GENERATED_DIR = "generated"
 
@@ -87,11 +89,28 @@ class ArtifactLayout:
         warning is emitted and the directory is created on demand, so a
         model without a family directory still gets its own bundle home
         instead of silently falling back to another location.
+
+        Args:
+            model_type: ASCII model family name used as a single directory component.
+            model_name: Optional model name used in the generated filename.
+
+        Raises:
+            ValueError: If ``model_type`` is not an ASCII family name or
+                existing links redirect the bundle away from its requested location.
         """
+        validate_model_type(model_type)
         # ``artifact.py`` lives in ``hyper_parallel/codegen/``; the models
         # tree is its sibling — package-relative, never cwd-dependent.
-        models_root = Path(__file__).resolve().parents[1] / "models"
-        family_root = models_root / model_type
+        models_root = (Path(__file__).resolve().parents[1] / "models").resolve()
+        family_root = (models_root / model_type).resolve()
+        bundle_root = (family_root / _GENERATED_DIR).resolve()
+        # A valid family token can still name a pre-existing link or junction.
+        if (
+            family_root.parent != models_root
+            or family_root != models_root / model_type
+            or bundle_root != family_root / _GENERATED_DIR
+        ):
+            raise ValueError(f"model_type {model_type!r} redirects the bundle away from its requested location")
         if not family_root.is_dir():
             _LOGGER.warning(
                 "codegen: model type %r has no directory under "
@@ -101,7 +120,7 @@ class ArtifactLayout:
                 model_type,
                 os.path.join(str(family_root), _GENERATED_DIR),
             )
-        artifact_dir = os.path.join(str(family_root), _GENERATED_DIR)
+        artifact_dir = str(bundle_root)
         modeling_name = _default_modeling_name(model_name)
         return cls(
             artifact_dir=artifact_dir,
