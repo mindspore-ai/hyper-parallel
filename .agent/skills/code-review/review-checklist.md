@@ -179,7 +179,7 @@ When a change introduces new API patterns, evaluate broader implications:
 
 ### Test Patterns
 
-- [ ] **Proper markers** — `@arg_mark(plat_marks=..., level_mark=..., card_mark=..., essential_mark=...)`
+- [ ] **Proper markers** — ST may use `@arg_mark(plat_marks=..., level_mark=..., card_mark=..., essential_mark=...)`; UT must not use `@arg_mark`
 - [ ] **Distributed tests use helpers** — `torchrun_case()` for distributed test launch
 - [ ] **Graceful hardware skip** — Tests skip cleanly when required hardware unavailable
 - [ ] **Self-contained** — No shared mutable state between tests

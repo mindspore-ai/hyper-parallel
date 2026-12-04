@@ -4,7 +4,7 @@
 
 ## Test Framework
 
-Use pytest with the project's `@arg_mark` decorator, defined in `tests/common/mark_utils.py`.
+Use pytest. The project's `@arg_mark` decorator (defined in `tests/common/mark_utils.py`) is for **system tests (ST) only**; do not add it to unit tests under `tests/ut/`.
 
 ## Test Directory Structure
 
@@ -57,7 +57,9 @@ python -m pytest -vs tests/ut/core/shard/
 python -m pytest -vs tests/ut/core/activation_memory/
 ```
 
-## Test Markers
+## Test Markers (ST Only)
+
+`@arg_mark` is for system tests. Unit tests under `tests/ut/` must not use it.
 
 Use the arguments accepted by [mark_utils.py](../../tests/common/mark_utils.py):
 
