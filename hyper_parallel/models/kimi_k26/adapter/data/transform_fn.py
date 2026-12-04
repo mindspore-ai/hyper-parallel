@@ -47,6 +47,7 @@ from __future__ import annotations
 import math
 import os
 import re
+from contextlib import nullcontext
 from typing import Any, Optional
 
 import torch
@@ -292,8 +293,8 @@ class KimiVLMChatTransform:
         The contract is MindSpeed-MM's ``_preprocess_image``: when the pixel
         count exceeds the budget, both sides are scaled by
         ``sqrt(image_max_pixels / (width * height))`` and truncated with ``int()``
-        (floored at one pixel), so the aspect ratio is preserved and the result
-        covers the budget from below. No rounding to the processor's patch grid
+        (bounded by one pixel and the budget), so the aspect ratio is preserved
+        as far as integer dimensions allow. No rounding to the processor's patch grid
         is applied here -- the processor rounds each side up to a multiple of
         ``patch_size * merge_size`` itself, so an area budget of 262144 turns a
         1024x1024 image into 512x512, which the checkpoint renders as a 38x38
@@ -308,19 +309,21 @@ class KimiVLMChatTransform:
         """
         from PIL import Image  # pylint: disable=C0415
 
-        if isinstance(media, str):
-            image = Image.open(media)
-        elif isinstance(media, Image.Image):
-            image = media
-        else:
+        if not isinstance(media, (str, Image.Image)):
             return media  # an already-loaded tensor/array: leave it alone
-        image = image.convert("RGB")
-        width, height = image.size
-        if self.image_max_pixels is None or width * height <= self.image_max_pixels:
-            return image
-        scale = math.sqrt(self.image_max_pixels / (width * height))
-        size = (max(1, int(width * scale)), max(1, int(height * scale)))
-        return image.resize(size, Image.BICUBIC)  # pylint: disable=no-member
+        with Image.open(media) if isinstance(media, str) else nullcontext(media) as image:
+            width, height = image.size
+            budget = self.image_max_pixels
+            if budget is None or width * height <= budget:
+                return image.convert("RGB")
+            scale = math.sqrt(budget / (width * height))
+            size = (min(budget, max(1, int(width * scale))), min(budget, max(1, int(height * scale))))
+            # Bicubic is channel-wise for RGB and L. Other modes can change the
+            # filter or alpha handling, so convert those before resampling.
+            if image.mode not in ("RGB", "L"):
+                image = image.convert("RGB")
+            resized = image.resize(size, Image.Resampling.BICUBIC)
+            return resized if resized.mode == "RGB" else resized.convert("RGB")
 
     def _resize_media_images(self, messages: Any) -> Any:
         """Swap media items for downscaled images (a no-op when not configured)."""
@@ -347,7 +350,7 @@ class KimiVLMChatTransform:
             tokenizer = getattr(self.processor, "tokenizer", None)
             chat_template = getattr(tokenizer, "chat_template", None)
         return self.processor.apply_chat_template(
-            self._resize_media_images(messages),
+            messages,
             tokenize=True,
             return_dict=True,
             add_generation_prompt=add_generation_prompt,
@@ -363,9 +366,9 @@ class KimiVLMChatTransform:
         deferred pipeline renders a conversation exactly once.
         """
         messages = self._normalize_messages(record["messages"], record.get("images"))
+        messages = self._resize_media_images(messages)
         full = self._encode(messages, add_generation_prompt=False)
-        prompt = self._encode(messages[:-1], add_generation_prompt=True)
-        prompt_len = len(prompt["input_ids"][0])
+        prompt_len = len(self._encode(messages[:-1], add_generation_prompt=True)["input_ids"][0])
 
         input_ids = torch.tensor(full["input_ids"][0], dtype=torch.long)
         input_ids = self._renumber_media_ids(input_ids)
@@ -435,8 +438,10 @@ class KimiVLMChatTransform:
         sample["labels"] = labels
 
         pixel_rows = sum(int(g[0]) * int(g[1]) * int(g[2]) for g in grid[:keep])
-        sample["pixel_values"] = sample["pixel_values"][:pixel_rows]
-        sample["image_grid_thw"] = grid[:keep]
+        # Samples can wait in packing queues. Owning these prefixes releases the
+        # storage of discarded images, even when the retained prefix is empty.
+        sample["pixel_values"] = sample["pixel_values"][:pixel_rows].clone()
+        sample["image_grid_thw"] = grid[:keep].clone()
         return sample
 
     def _pad_target(self, seq_len: int) -> int:
