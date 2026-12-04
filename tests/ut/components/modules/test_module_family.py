@@ -212,7 +212,7 @@ class TestModuleFamilyConstruction(unittest.TestCase):
                 self.assertIs(type(converted), expected)
                 self.assertIs(converted.weight, source.weight)
                 torch.testing.assert_close(direct(torch.ones(2, 4)), converted(torch.ones(2, 4)))
-                self.assertEqual(get_family_build_info(direct).resolved.arguments, {})
+                self.assertEqual(get_family_build_info(direct).resolved.arguments, {"backend": backend})
         with self.assertRaisesRegex(ValueError, "unsupported selector combination"):
             BackendLinear(config=LinearConfig(), backend="missing")
         with self.assertRaisesRegex(ValueError, "unsupported selector combination"):
