@@ -723,6 +723,35 @@ class TestParseAndValidate(unittest.TestCase):
         session.close.assert_called_once()
         self.assertIsNone(schedule._swap_session)
 
+    def test_iterator_run_creates_and_closes_swap_session(self):
+        """Iterator runs initialize swap again after a failed iteration."""
+        # pylint: disable=protected-access
+        schedule = object.__new__(Schedule1F1B)
+        schedule.micro_batch_num = 1
+        schedule._pp_swap_enabled = True
+        schedule._swap_keys = frozenset({(0, 0)})
+        schedule._swap_session = None
+        schedule._drain_inflight_p2p = Mock()
+        failed_session, next_session = Mock(), Mock()
+        seen_sessions = []
+
+        def run_microbatches(*_args):
+            seen_sessions.append(schedule._swap_session)
+            if schedule._swap_session is failed_session:
+                raise ValueError("training failed")
+
+        schedule.run_microbatches = run_microbatches
+        with patch.object(scheduler_module, "PipelineSwapSession", side_effect=[failed_session, next_session]):
+            with self.assertRaisesRegex(ValueError, "training failed"):
+                schedule.run_with_dataiterator(iter(()), pp_fsdp_composed=True)
+            self.assertIsNone(schedule._swap_session)
+            schedule.run_with_dataiterator(iter(()), pp_fsdp_composed=True)
+
+        self.assertEqual(seen_sessions, [failed_session, next_session])
+        failed_session.close.assert_called_once_with()
+        next_session.close.assert_called_once_with()
+        self.assertIsNone(schedule._swap_session)
+
     def test_pipeline_swap_accepts_pytorch_backend(self):
         """The PyTorch backend builds the same swap metastep lifecycle."""
         stage = Mock(stage_index=0, stage_num=4, submodule=Mock(), pp_group=None, all_hsdp_schedulers=[])
@@ -752,9 +781,12 @@ class TestParseAndValidate(unittest.TestCase):
         persistent_buffer = object()
         non_persistent_buffer = object()
         recv_buffer = object()
+        shard, full_buffer = object(), object()
+        managed_param = Mock(sharded_param=shard, unsharded_param_buffers=[full_buffer])
         stage = Mock(
             is_first_stage=False,
             args_recv_info={2: [Mock(buffer=recv_buffer)]},
+            all_hsdp_schedulers=[Mock(hsdp_state=Mock(hsdp_params=[managed_param]))],
         )
         schedule = Mock(_stage_dict={1: stage})
         manager = Mock()
@@ -776,7 +808,7 @@ class TestParseAndValidate(unittest.TestCase):
 
         manager.protect_alias_tensors.assert_called_once_with(
             "physical_group",
-            ((parameter,), (persistent_buffer, non_persistent_buffer), (recv_buffer,)),
+            ((parameter,), (shard, full_buffer), (persistent_buffer, non_persistent_buffer), (recv_buffer,)),
         )
 
     def test_pipeline_swap_protects_first_stage_inputs_in_one_pass(self):
@@ -784,7 +816,7 @@ class TestParseAndValidate(unittest.TestCase):
         parameter = object()
         positional_input = object()
         keyword_input = object()
-        stage = Mock(is_first_stage=True)
+        stage = Mock(is_first_stage=True, all_hsdp_schedulers=[])
         schedule = Mock(_stage_dict={0: stage})
         manager = Mock()
         step = MetaStep(1, MetaStepType.SWAP_LAUNCH_OFFLOAD, 0)
@@ -802,7 +834,7 @@ class TestParseAndValidate(unittest.TestCase):
 
         manager.protect_alias_tensors.assert_called_once_with(
             "physical_group",
-            ((parameter,), (), ((positional_input,), {"hidden_states": keyword_input})),
+            ((parameter,), (), (), ((positional_input,), {"hidden_states": keyword_input})),
         )
 
     def test_invalid_value_type(self):

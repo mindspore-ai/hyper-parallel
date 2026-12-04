@@ -379,6 +379,13 @@ def _protect_pipeline_owned_tensors(step, schedule, arg_mbs, kwarg_mbs, group_na
     # backends do not preserve parameter metadata on that view, so protect by
     # storage ownership before any group member can be resized.
     parameters = tuple(stage.submodule.parameters())
+    # After reshard, saved views can still refer to the full parameter buffers
+    # even though the module exposes only the shards.
+    sharded_and_full_parameters = []
+    for scheduler in stage.all_hsdp_schedulers:
+        for param in scheduler.hsdp_state.hsdp_params:
+            sharded_and_full_parameters.append(param.sharded_param)
+            sharded_and_full_parameters.extend(param.unsharded_param_buffers)
     buffers = tuple(stage.submodule.buffers())
     if stage.is_first_stage:
         # First-stage inputs come from split_microbatches(), outside the
@@ -394,7 +401,9 @@ def _protect_pipeline_owned_tensors(step, schedule, arg_mbs, kwarg_mbs, group_na
     # pass over the collected saved tensors. Forward outputs are protected
     # earlier by execute_fwd_leaf(), while the direct return value is still
     # available.
-    manager.protect_alias_tensors(group_name, (parameters, buffers, boundary_inputs))
+    manager.protect_alias_tensors(
+        group_name, (parameters, tuple(sharded_and_full_parameters), buffers, boundary_inputs)
+    )
 
 
 def swap_launch_offload(

@@ -32,9 +32,13 @@ from hyper_parallel.data.parallel import build_dataset_batch_sampler
 from hyper_parallel.data.distributed import (
     DistributedDatasetConfig,
     SampleMetadata,
+    TensorFieldSpec,
     WorkloadCost,
     build_distributed_dataloader,
 )
+
+SEQ_LEN = 16
+LOCAL_BATCH_SIZE = 2
 
 
 class TokenDataset:
@@ -80,20 +84,20 @@ def metadata_fn(sample: dict[str, Any]) -> SampleMetadata:
     )
 
 
-def collate_fn(samples: Sequence[dict[str, Any]]) -> dict[str, Any]:
+def collate_fn(samples: Sequence[dict[str, Any]]) -> dict[str, torch.Tensor]:
     """Pad complete samples to equal widths without cross-sample packing.
 
     Args:
         samples: Whole Dataset outputs assigned to this Constructor.
     """
-    padded = torch.full((len(samples), 16), -1, dtype=torch.int64)
+    padded = torch.full((len(samples), SEQ_LEN), -1, dtype=torch.int64)
     for row, sample in enumerate(samples):
         tokens = sample["input_ids"]
         padded[row, :tokens.numel()] = tokens
     return {
         "input_ids": padded,
-        "sample_ids": tuple(sample["sample_id"] for sample in samples),
-        "valid_tokens": tuple(sample["input_ids"].numel() for sample in samples),
+        "sample_ids": torch.tensor([sample["sample_id"] for sample in samples], dtype=torch.int64),
+        "valid_tokens": torch.tensor([sample["input_ids"].numel() for sample in samples], dtype=torch.int64),
     }
 
 
@@ -104,19 +108,26 @@ def main() -> None:
     dataset = TokenDataset()
     metadata = [metadata_fn(dataset[index]) for index in range(len(dataset))]
     batch_sampler = build_dataset_batch_sampler(
-        total_samples=len(dataset), micro_batch_size=2, global_batch_size=4,
+        total_samples=len(dataset), micro_batch_size=LOCAL_BATCH_SIZE, global_batch_size=4,
         dp_world_size=2, dp_rank=rank // 2,
     )
     with build_distributed_dataloader(
         dataset,
         _Mesh(),
         DistributedDatasetConfig(
-            seq_len=16,
-            local_batch_size=2,
+            seq_len=SEQ_LEN,
+            local_batch_size=LOCAL_BATCH_SIZE,
+            metadata_mode=True,
+            communication_backend="gloo",
         ),
         metadata=metadata,
         batch_sampler=batch_sampler,
         collate_fn=collate_fn,
+        model_batch_spec={
+            "input_ids": TensorFieldSpec((LOCAL_BATCH_SIZE, SEQ_LEN), torch.int64),
+            "sample_ids": TensorFieldSpec((LOCAL_BATCH_SIZE,), torch.int64),
+            "valid_tokens": TensorFieldSpec((LOCAL_BATCH_SIZE,), torch.int64),
+        },
         cost_model=lambda sample: WorkloadCost(llm=float(sample.pack_tokens)),
     ) as loader:
         for step, batch in enumerate(loader):

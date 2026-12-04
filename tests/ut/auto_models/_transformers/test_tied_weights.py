@@ -14,12 +14,21 @@
 # ============================================================================
 """Unit tests for tied parameters in deferred Transformers construction."""
 
+import os
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
+from safetensors.torch import save_file
+import torch
 from torch import nn
+from transformers import Qwen3Config, Qwen3ForCausalLM
 
 from hyper_parallel.models._transformers.model_builder import (
+    _materialize_and_load_model,
     _tie_model_weights_before_parallelism,
+    _to_empty_preserving_nonpersistent_buffers,
 )
 
 
@@ -67,6 +76,58 @@ class TestDeferredTiedWeights(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "did not establish parameter identity"):
             _tie_model_weights_before_parallelism(model)
+
+    def test_meta_tied_model_loads_checkpoint_with_one_embedding_copy(self) -> None:
+        """Materialization and both loaders preserve a real Qwen3 shared BF16 embedding."""
+        config = Qwen3Config.from_dict({
+            "vocab_size": 32, "hidden_size": 16, "intermediate_size": 32,
+            "num_hidden_layers": 1, "num_attention_heads": 2, "num_key_value_heads": 1,
+            "head_dim": 8, "max_position_embeddings": 32, "tie_word_embeddings": True,
+        })
+        reference = Qwen3ForCausalLM(config).to(dtype=torch.bfloat16)
+        weights = {name: tensor for name, tensor in reference.state_dict().items() if name != "lm_head.weight"}
+        self.assertIs(reference.lm_head.weight, reference.model.embed_tokens.weight)
+
+        with tempfile.TemporaryDirectory() as directory:
+            config.save_pretrained(directory)
+            save_file(weights, str(Path(directory) / "model.safetensors"))
+            for loader in ("dcp", "legacy"):
+                with self.subTest(loader=loader):
+                    with torch.device("meta"):
+                        model = Qwen3ForCausalLM(config).to(dtype=torch.bfloat16)
+                    _tie_model_weights_before_parallelism(model)
+                    self.assertTrue(model.model.embed_tokens.weight.is_meta)
+                    self.assertIs(model.lm_head.weight, model.model.embed_tokens.weight)
+
+                    with patch.dict(os.environ, {"HYPER_PARALLEL_HF_LOADER": loader}):
+                        _materialize_and_load_model(
+                            model, is_meta_device=True, device=torch.device("cpu"),
+                            load_base_model=True, pretrained_path=directory, weights_mapping=None,
+                        )
+
+                    self.assertIs(model.lm_head.weight, model.model.embed_tokens.weight)
+                    self.assertEqual(model.lm_head.weight.dtype, torch.bfloat16)
+                    self.assertEqual(model.lm_head.weight.device.type, "cpu")
+                    for name, expected in weights.items():
+                        torch.testing.assert_close(model.state_dict()[name], expected, rtol=0, atol=0)
+                    torch.testing.assert_close(model.lm_head.weight, weights["model.embed_tokens.weight"],
+                                               rtol=0, atol=0)
+
+    def test_materialization_does_not_retie_distinct_parameters(self) -> None:
+        """Existing separate parameters stay separate even when the model declares a tie."""
+        for device in ("meta", "cpu"):
+            with self.subTest(device=device):
+                with torch.device(device):
+                    model = _DeferredTiedModel()
+                model.lm_head.weight = nn.Parameter(model.embed_tokens.weight.detach())
+                self.assertIsNot(model.lm_head.weight, model.embed_tokens.weight)
+                if device == "cpu":
+                    self.assertEqual(model.lm_head.weight.data_ptr(), model.embed_tokens.weight.data_ptr())
+
+                _to_empty_preserving_nonpersistent_buffers(model, torch.device("cpu"))
+
+                self.assertIsNot(model.lm_head.weight, model.embed_tokens.weight)
+                self.assertEqual(model.tie_calls, 0)
 
 
 if __name__ == "__main__":

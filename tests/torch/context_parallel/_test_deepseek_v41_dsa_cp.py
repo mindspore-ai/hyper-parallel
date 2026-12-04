@@ -24,7 +24,7 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.in
     compressed_causal_topk_and_candidates,
 )
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.cp_compressed_sparse_attention2 import (
-    _reduce_scores,
+    sum_head_scores,
 )
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.indexer_kl_loss import (
     shared_compressed_indexer_kl_loss,
@@ -43,52 +43,32 @@ def test_deepseek_v41_indexer_tp_gloo():
         index_key = torch.randn(1, 4, 3)
         merge_weight = torch.randn(1, 8, 4)
         local_head_slice = slice(rank * 2, (rank + 1) * 2)
-        reduce_sum = partial(_reduce_scores, group=dist.group.WORLD)
+        reduce_sum = partial(sum_head_scores, group=dist.group.WORLD)
 
-        expected_topk, expected_candidates = compressed_causal_topk_and_candidates(
-            index_query,
-            index_key,
-            merge_weight,
-            compress_ratio=2,
-            sparse_count=2,
-            topk_blocks=1,
-            block_size=2,
-            query_chunk_size=2,
+        select_topk = partial(
+            compressed_causal_topk_and_candidates,
+            compress_ratio=2, sparse_count=2, topk_blocks=1, block_size=2, query_chunk_size=2,
         )
-        actual_topk, actual_candidates = compressed_causal_topk_and_candidates(
+        expected_topk, expected_candidates = select_topk(index_query, index_key, merge_weight)
+        actual_topk, actual_candidates = select_topk(
             index_query[:, :, local_head_slice],
             index_key,
             merge_weight[:, :, local_head_slice],
-            compress_ratio=2,
-            sparse_count=2,
-            topk_blocks=1,
-            block_size=2,
-            query_chunk_size=2,
             reduce_sum=reduce_sum,
         )
         torch.testing.assert_close(actual_topk, expected_topk)
         torch.testing.assert_close(actual_candidates, expected_candidates)
-        actual_reindex = compressed_candidate_topk(
+        select_candidates = partial(
+            compressed_candidate_topk, compress_ratio=2, sparse_count=2, block_size=2, query_chunk_size=2,
+        )
+        actual_reindex = select_candidates(
             index_query[:, :, local_head_slice],
             index_key,
             merge_weight[:, :, local_head_slice],
             actual_candidates,
-            compress_ratio=2,
-            sparse_count=2,
-            block_size=2,
-            query_chunk_size=2,
             reduce_sum=reduce_sum,
         )
-        expected_reindex = compressed_candidate_topk(
-            index_query,
-            index_key,
-            merge_weight,
-            expected_candidates,
-            compress_ratio=2,
-            sparse_count=2,
-            block_size=2,
-            query_chunk_size=2,
-        )
+        expected_reindex = select_candidates(index_query, index_key, merge_weight, expected_candidates)
         torch.testing.assert_close(actual_reindex, expected_reindex)
 
         full_inputs = [

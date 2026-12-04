@@ -87,7 +87,7 @@ Distributed ST helpers: `torchrun_case()` via `tests.common.distributed_launcher
 
 > Full details: `.agent/rules/testing.md`. How-to for new UT: skill `add-unit-test`.
 
-- **Runner:** pytest + `@arg_mark` (`tests/common/mark_utils.py`)
+- **Runner:** pytest; `@arg_mark` (`tests/common/mark_utils.py`) is **ST only** — do not use it in UT
 - **Authoring:** prefer `unittest.TestCase` where existing UT does (pytest still runs them)
 - UT: `tests/ut/` — no distributed setup
 - ST: `torchrun_case` / `parallel_case` (multi-card) — **launchers must not import** `torch` / `hyper_parallel` (see testing.md § ST launcher import rule)

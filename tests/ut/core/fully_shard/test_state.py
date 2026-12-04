@@ -854,6 +854,16 @@ class TestHSDPStateV2(unittest.TestCase):
         self.assertIs(param.sharded_param.grad, grad)
         self.assertIs(param.sharded_param.main_grad, main_grad)
 
+    def test_state_reset_skips_unmaterialized_prefetched_parameter(self):
+        """An unused prefetch may allocate buffers without creating the parameter."""
+        param = _FakeHSDPParam()
+        param.unsharded_param_buffers = [torch.empty(0)]
+        del param._unsharded_param
+
+        _new_state([param]).reset_iter_state()
+
+        self.assertFalse(hasattr(param, "_unsharded_param"))
+
     def test_state_reset_clears_shared_queues_without_touching_another_state(self):
         """State reset should clear shared queues and only release its own parameter contexts."""
         current_param = _FakeHSDPParam(unsharded_grad=torch.ones(2))

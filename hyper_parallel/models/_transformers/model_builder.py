@@ -329,9 +329,13 @@ def _move_model_to_device(
 
 
 def _to_empty_preserving_nonpersistent_buffers(model: nn.Module, device: torch.device) -> None:
-    """Materialize parameters without discarding config-derived buffers."""
+    """Materialize storage while preserving parameter aliases and config-derived buffers."""
     snapshots = []
+    parameter_slots: dict[int, list[tuple[nn.Module, str]]] = {}
     for module in model.modules():
+        for name, parameter in module._parameters.items():  # pylint: disable=W0212
+            if parameter is not None:
+                parameter_slots.setdefault(id(parameter), []).append((module, name))
         for name in module._non_persistent_buffers_set:  # pylint: disable=W0212
             buffer = module._buffers.get(name)  # pylint: disable=W0212
             if buffer is None:
@@ -353,6 +357,14 @@ def _to_empty_preserving_nonpersistent_buffers(model: nn.Module, device: torch.d
             snapshots.append((module, name, buffer.detach().clone()))
 
     model.to_empty(device=device)
+    # Module._apply may replace a shared meta Parameter separately in each slot.
+    # Preserve only aliases that still exist after distributed wrapping.
+    for slots in parameter_slots.values():
+        if len(slots) > 1:
+            owner, name = slots[0]
+            parameter = owner._parameters[name]  # pylint: disable=W0212
+            for module, name in slots[1:]:
+                module._parameters[name] = parameter  # pylint: disable=W0212
     for module, name, buffer in snapshots:
         current = module._buffers[name]  # pylint: disable=W0212
         module._buffers[name] = buffer.to(device=current.device)  # pylint: disable=W0212

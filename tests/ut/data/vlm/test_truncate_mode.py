@@ -39,27 +39,18 @@ from typing import Optional
 os.environ.setdefault("HYPER_PARALLEL_PLATFORM", "torch")
 
 import torch
+from pytest import importorskip
 
 
-# The VLM package facade pulls transformers.AutoProcessor, whose lazy import chain
-# ends in torchvision; some CI pythons lack liblzma and cannot import it.
-def _has_vlm_chain() -> bool:
-    """Probe the fragile transformers endpoint instead of a liblzma proxy.
-
-    The VLM facade pulls transformers.AutoProcessor, whose lazy import chain
-    can die in minimal CI images (missing liblzma/torchvision, or a torch_npu
-    install without libhccl).
-    """
-    try:
-        from transformers import AutoProcessor  # noqa: F401
-    except ImportError:
-        return False
-    return True
-
-
-_HAS_VLM_CHAIN = _has_vlm_chain()
+# The VLM facade can fail to import AutoProcessor in minimal CI images.
+importorskip("transformers.models.auto.processing_auto")
 
 from hyper_parallel.data.constants import IGNORE_INDEX
+from hyper_parallel.models.kimi_k26.adapter.data.transform_fn import (
+    KimiVLMChatTransform,
+    _infer_seqlen,
+    build_kimi_vlm_data_transform,
+)
 
 
 def _sample(seq_len: int, supervised_from: Optional[int] = None) -> dict:
@@ -87,47 +78,35 @@ def _run(transform, sample: dict) -> dict:
     return transform._truncate_and_pad({key: value.clone() for key, value in sample.items()})
 
 
-@unittest.skipIf(not _HAS_VLM_CHAIN, "transformers AutoProcessor import chain unavailable")
 class TestInferSeqlen(unittest.TestCase):
     """The MindSpeed-MM budget split, one case per branch."""
 
-    @staticmethod
-    def _infer_seqlen():
-        from hyper_parallel.models.kimi_k26.adapter.data.transform_fn import _infer_seqlen
-
-        return _infer_seqlen
-
     def test_small_response_keeps_everything_it_needs(self):
         """``target_len * 2 < cutoff_len``: the response is not cut."""
-        self.assertEqual(self._infer_seqlen()(900, 100, 1000), (900, 100))
+        self.assertEqual(_infer_seqlen(900, 100, 1000), (900, 100))
 
     def test_small_prompt_gives_the_rest_to_the_response(self):
         """``source_len * 2 < cutoff_len``: target gets ``cutoff_len - source_len``."""
-        self.assertEqual(self._infer_seqlen()(200, 900, 1000), (200, 800))
+        self.assertEqual(_infer_seqlen(200, 900, 1000), (200, 800))
 
     def test_both_large_splits_proportionally(self):
         """Both sides large: the budget is split by size, truncated with ``int()``."""
         # The real mock-dataset shape: 8803 prompt tokens, 5131 response tokens.
-        self.assertEqual(self._infer_seqlen()(8803, 5131, 8192), (5176, 3016))
+        self.assertEqual(_infer_seqlen(8803, 5131, 8192), (5176, 3016))
         # Pins the ``int()`` truncation of 8192 * 5131/13934 = 3016.3 -> 3016.
         self.assertEqual(int(8192 * (5131 / 13934)), 3016)
 
 
-@unittest.skipIf(not _HAS_VLM_CHAIN, "transformers AutoProcessor import chain unavailable")
 class TestTruncateMode(unittest.TestCase):
     """Truncation keeps the response head under ``"proportional"``."""
 
     @staticmethod
-    def _transform(truncate_mode: str = "proportional", **kwargs):
-        from hyper_parallel.models.kimi_k26.adapter.data.transform_fn import KimiVLMChatTransform
-
-        return KimiVLMChatTransform(processor=object(), max_seq_len=600,
+    def _transform(truncate_mode: str = "proportional", max_seq_len: int = 600, **kwargs):
+        return KimiVLMChatTransform(processor=object(), max_seq_len=max_seq_len,
                                     truncate_mode=truncate_mode, **kwargs)
 
     def test_proportional_keeps_the_head_of_the_response(self):
         """Half the sample is supervised: the cut lands inside the response."""
-        from hyper_parallel.models.kimi_k26.adapter.data.transform_fn import _infer_seqlen
-
         transform = self._transform("proportional")
         sample = _sample(1000, supervised_from=500)
         out = _run(transform, sample)
@@ -181,6 +160,23 @@ class TestTruncateMode(unittest.TestCase):
         self.assertTrue(torch.equal(out["input_ids"][:600], torch.arange(600)))
         self.assertEqual(int((out["labels"] != IGNORE_INDEX).sum()), 0)
 
+    def test_image_truncation_releases_discarded_storage(self):
+        """Retain only pixels and grid rows for complete images at the cutoff."""
+        sample = _sample(20, supervised_from=18)
+        sample["mm_token_type_ids"][1:4] = 1
+        sample["mm_token_type_ids"][6:10] = 1
+        sample["image_grid_thw"] = torch.tensor([[1, 2, 2], [1, 2, 4]])
+        sample["pixel_values"] = torch.arange(36, dtype=torch.bfloat16).reshape(12, 3)
+
+        for max_len, kept_images, kept_rows in ((3, 0, 0), (8, 1, 4)):
+            with self.subTest(max_len=max_len):
+                out = _run(self._transform("head", max_seq_len=max_len), sample)
+
+                for field, count in (("pixel_values", kept_rows), ("image_grid_thw", kept_images)):
+                    value = out[field]
+                    torch.testing.assert_close(value, sample[field][:count], rtol=0, atol=0)
+                    self.assertEqual(value.untyped_storage().nbytes(), value.numel() * value.element_size())
+
     def test_short_sample_is_untouched_by_either_mode(self):
         """Below ``max_seq_len`` neither mode cuts: only padding is applied."""
         sample = _sample(300, supervised_from=200)
@@ -208,8 +204,6 @@ class TestTruncateMode(unittest.TestCase):
 
     def test_builder_forwards_the_option(self):
         """The builder passes ``truncate_mode`` through and defaults to proportional."""
-        from hyper_parallel.models.kimi_k26.adapter.data.transform_fn import build_kimi_vlm_data_transform
-
         self.assertEqual(
             build_kimi_vlm_data_transform(
                 processor=object(), max_seq_len=600, truncate_mode="head").truncate_mode,

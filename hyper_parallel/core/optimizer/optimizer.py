@@ -359,7 +359,7 @@ class ChainedOptimizer:
     def _synchronize_steps(self) -> Optional[int]:
         """Synchronize the step of all optimizers.
 
-        TE FusedAdam will not accumulate "step" for empty param groups,
+        Transformer Engine FusedAdam will not accumulate "step" for empty param groups,
         so we need to align the step across param groups before saving and after loading.
         """
         steps = []
@@ -809,14 +809,14 @@ class BaseDistributedOptimizer(torch.optim.Optimizer):
             elif target == "state" and state_keys:
                 param_state = self.state.setdefault(p, {})
                 for key in state_keys:
-                    if key in param_state:
-                        state_tensor = param_state[key]
-                        local_tensor = to_local_if_dtensor(state_tensor)
-                    else:
-                        local_tensor = torch.empty_like(p, dtype=torch.float32)
-                        param_state[key] = local_tensor
-                        local_tensor = to_local_if_dtensor(local_tensor)
-
+                    if key not in param_state:
+                        # Muon initializes owner state from its gradient, which has the parameter dtype.
+                        param_state[key] = torch.empty_like(p)
+                    state_tensor = param_state[key]
+                    local_tensor = to_local_if_dtensor(state_tensor)
+                    if local_tensor is state_tensor:
+                        # State initialized with dispatch disabled can be a plain local shard.
+                        param_state[key] = _restore_dtensor_metadata(p, local_tensor)
                     rank_dtype_tensors[(src_coord, local_tensor.dtype, replicate_pgs)].append(local_tensor)
 
         return rank_dtype_tensors

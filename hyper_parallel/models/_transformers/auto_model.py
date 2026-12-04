@@ -17,7 +17,6 @@
 Following design doc 01_hf_compatibility_layer.md §6.
 Stub — provides from_pretrained/from_config as entry points.
 """
-# pylint: disable=forbidden-backend-import
 
 import importlib
 import logging
@@ -39,7 +38,9 @@ from hyper_parallel.models._transformers.model_builder import (
     apply_model_infrastructure,
     instantiate_infrastructure,
 )
-from hyper_parallel.models._transformers.config_resolver import get_hf_config, get_is_hf_model
+from hyper_parallel.models._transformers.config_resolver import (
+    get_hf_config, get_hf_generation_config, get_is_hf_model,
+)
 from hyper_parallel.models.module_build import (
     attach_build_context, build_module_context, construct_family_model, resolve_effective_model_spec,
 )
@@ -443,6 +444,7 @@ class _BaseHyperAutoModelClass:
             hf_config, kwargs.get("quantization_config"), load_base_model=load_base_model,
         )
         defer_hf_load = load_base_model and not quantized_init
+        generation_config = kwargs.pop("generation_config", None) if defer_hf_load else None
         is_meta_device = (
             world_size > 1 or not is_hf_model or defer_hf_load
         ) and not quantized_init
@@ -473,6 +475,15 @@ class _BaseHyperAutoModelClass:
                     torch_dtype, is_hf_model, *model_args, **init_kwargs,
                 )
                 attach_build_context(model, module_context)
+
+        if defer_hf_load and getattr(model, "generation_config", None) is not None:
+            generation_kwargs = dict(kwargs)
+            generation_kwargs.setdefault("_commit_hash", getattr(hf_config, "_commit_hash", None))
+            generation_config = get_hf_generation_config(
+                pretrained_model_name_or_path, generation_config, **generation_kwargs,
+            )
+            if generation_config is not None:
+                model.generation_config = generation_config
 
         # Step 3-12: Apply infrastructure
         model = apply_model_infrastructure(

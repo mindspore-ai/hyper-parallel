@@ -29,6 +29,12 @@ The delivered Qwen3-MoE AutoModel training recipe lives at
 package (shipped in the wheel). Model, dataset, optimizer, and parallel
 components are selected through typed targets in `train.yaml`.
 
+## Text Prediction
+
+The [standalone prediction example](predict/run_predict.py) loads an HF model and calls `Predictor` without
+Trainer or a training YAML file. Pass requests with `--prompt` or `--messages`; results are printed as JSON.
+See the [prediction guide](../docs/guide/predict.md) for Python usage, generation options and batching.
+
 ## Expert Parallel Training
 
 Use the [Qwen3-MoE AutoModel recipe](../hyper_parallel/models/qwen3_moe/recipes/train.yaml) with the [EP guide](../docs/guide/expert_parallel.md).

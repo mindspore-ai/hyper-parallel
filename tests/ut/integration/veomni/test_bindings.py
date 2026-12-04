@@ -302,12 +302,13 @@ class TestConstructionBindings(unittest.TestCase):
         """Depth counts native VeOmni blocks, not parameters or individual children."""
         blocks = [
             SimpleNamespace(
-                _fsdp_modules=[object()],
                 set_modules_to_forward_prefetch=MagicMock(),
                 set_modules_to_backward_prefetch=MagicMock(),
             )
             for _ in range(4)
         ]
+        for block in blocks:
+            block._fsdp_modules = [block]
         config = SimpleNamespace(
             forward_prefetch=True,
             hyper_parallel=SimpleNamespace(forward_prefetch_depth=2, backward_prefetch_depth=1),
@@ -324,15 +325,17 @@ class TestConstructionBindings(unittest.TestCase):
         blocks[0].set_modules_to_forward_prefetch.assert_called_with([])
 
     def test_backward_prefetch_depth_two_uses_nearest_block_first(self):
-        """Backward depth is independent and clips targets at the first block."""
+        """The inner FSDP module prefetches earlier blocks in nearest-first order."""
         blocks = [
             SimpleNamespace(
-                _fsdp_modules=[object()],
                 set_modules_to_forward_prefetch=MagicMock(),
                 set_modules_to_backward_prefetch=MagicMock(),
             )
             for _ in range(4)
         ]
+        for block in blocks:
+            expert = SimpleNamespace(set_modules_to_backward_prefetch=MagicMock())
+            block._fsdp_modules = [expert, block]
         config = SimpleNamespace(
             forward_prefetch=False,
             hyper_parallel=SimpleNamespace(
@@ -342,10 +345,12 @@ class TestConstructionBindings(unittest.TestCase):
         _configure_block_prefetch(blocks, config)
         for index, block in enumerate(blocks):
             expected = [
-                blocks[target]._fsdp_modules[0]
+                module
                 for target in range(index - 1, max(-1, index - 3), -1)
+                for module in reversed(blocks[target]._fsdp_modules)
             ]
-            block.set_modules_to_backward_prefetch.assert_called_once_with(expected)
+            block._fsdp_modules[0].set_modules_to_backward_prefetch.assert_called_once_with(expected)
+            block.set_modules_to_backward_prefetch.assert_not_called()
             block.set_modules_to_forward_prefetch.assert_called_once_with([])
 
     def test_block_build_reuses_native_pipeline_and_backward_reshard(self):

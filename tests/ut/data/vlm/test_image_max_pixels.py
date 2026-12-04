@@ -29,36 +29,26 @@ processor, so no checkpoint, tokenizer or Hub access is involved.
 # white-box access to protected members is intended.
 # pylint: disable=wrong-import-position,protected-access
 
-import importlib.util
 import os
 import pathlib
 import tempfile
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("HYPER_PARALLEL_PLATFORM", "torch")
 
 import torch
+from pytest import importorskip
 
 
-# The VLM facade pulls transformers.AutoProcessor, whose lazy import chain ends
-# in torchvision; some CI pythons lack liblzma and cannot import it.
-def _has_vlm_chain() -> bool:
-    """Probe the fragile transformers endpoint instead of a liblzma proxy.
+# The VLM facade can fail to import AutoProcessor in minimal CI images.
+Image = importorskip("PIL.Image")
+importorskip("transformers.models.auto.processing_auto")
 
-    The VLM facade pulls transformers.AutoProcessor, whose lazy import chain
-    can die in minimal CI images (missing liblzma/torchvision, or a torch_npu
-    install without libhccl).
-    """
-    try:
-        from transformers import AutoProcessor  # noqa: F401
-    except ImportError:
-        return False
-    return True
-
-
-_HAS_VLM_CHAIN = _has_vlm_chain()
-# The transform imports PIL lazily, so probe it before relying on it too.
-_HAS_PIL = importlib.util.find_spec("PIL") is not None
+from hyper_parallel.models.kimi_k26.adapter.data.transform_fn import (
+    KimiVLMChatTransform,
+    build_kimi_vlm_data_transform,
+)
 
 
 class _StubImageProcessor:
@@ -81,20 +71,15 @@ class _StubProcessor:
 
 def _image(size, color=(16, 32, 64)):
     """Build a plain RGB PIL image of ``size``."""
-    from PIL import Image  # pylint: disable=C0415
-
     return Image.new("RGB", size, color=color)
 
 
 def _transform(image_max_pixels):
     """Build the transform over the stub processor for one pixel budget."""
-    from hyper_parallel.models.kimi_k26.adapter.data.transform_fn import KimiVLMChatTransform
-
     return KimiVLMChatTransform(processor=_StubProcessor(),
                                 image_max_pixels=image_max_pixels)
 
 
-@unittest.skipIf(not (_HAS_VLM_CHAIN and _HAS_PIL), "needs the transformers AutoProcessor chain and PIL")
 class TestResizeMediaAreaBudget(unittest.TestCase):
     """``_resize_media`` applies MindSpeed's area budget to a single image."""
 
@@ -142,6 +127,37 @@ class TestResizeMediaAreaBudget(unittest.TestCase):
         self.assertEqual(out.size, (512, 512))
         self.assertEqual(out.mode, "RGB")
 
+    def test_oversize_rgb_is_resized_without_copying_the_source(self):
+        """An already-RGB image needs no original-resolution conversion."""
+        image = Image.frombytes("RGB", (64, 32), bytes(range(256)) * 24)
+        expected = image.resize((32, 16), Image.Resampling.BICUBIC)
+        with patch.object(Image.Image, "convert", autospec=True, side_effect=Image.Image.convert) as convert:
+            out = _transform(32 * 16)._resize_media(image)
+
+        convert.assert_not_called()
+        self.assertEqual(out.mode, expected.mode)
+        self.assertEqual(out.size, expected.size)
+        self.assertEqual(out.tobytes(), expected.tobytes())
+
+    def test_resize_preserves_rgb_before_resampling_pixels(self):
+        """Keep the same output for gray, palette, and alpha-bearing inputs."""
+        pixels = Image.frombytes("L", (16, 16), bytes(range(256)))
+        for mode in ("L", "P", "RGBA"):
+            with self.subTest(mode=mode):
+                image = pixels.convert(mode)
+                if mode == "RGBA":
+                    image.putalpha(pixels)
+                expected = image.convert("RGB").resize((8, 8), Image.Resampling.BICUBIC)
+                out = _transform(8 * 8)._resize_media(image)
+
+                self.assertEqual(out.tobytes(), expected.tobytes())
+
+    def test_one_pixel_side_still_respects_area_budget(self):
+        """Rounding a narrow dimension to one pixel still obeys the area limit."""
+        out = _transform(4)._resize_media(_image((64, 1)))
+
+        self.assertEqual(out.size, (4, 1))
+
     def test_non_image_media_is_returned_as_is(self):
         """Tensors, arrays and path-like objects are left for the processor."""
         transform = _transform(262144)
@@ -151,7 +167,6 @@ class TestResizeMediaAreaBudget(unittest.TestCase):
                 self.assertIs(transform._resize_media(media), media)
 
 
-@unittest.skipIf(not (_HAS_VLM_CHAIN and _HAS_PIL), "needs the transformers AutoProcessor chain and PIL")
 class TestResizeMediaImagesRewrite(unittest.TestCase):
     """``_resize_media_images`` rewrites only ``image`` content items."""
 
@@ -194,7 +209,6 @@ class TestResizeMediaImagesRewrite(unittest.TestCase):
         )
 
 
-@unittest.skipIf(not (_HAS_VLM_CHAIN and _HAS_PIL), "needs the transformers AutoProcessor chain and PIL")
 class TestImageMaxPixelsOption(unittest.TestCase):
     """The option is validated on the class and forwarded by the builder."""
 
@@ -212,11 +226,6 @@ class TestImageMaxPixelsOption(unittest.TestCase):
 
     def test_builder_forwards_the_option_and_patch_rounding_is_gone(self):
         """The builder wires ``image_max_pixels`` and no patch grid is needed."""
-        from hyper_parallel.models.kimi_k26.adapter.data.transform_fn import (
-            KimiVLMChatTransform,
-            build_kimi_vlm_data_transform,
-        )
-
         transform = build_kimi_vlm_data_transform(
             processor=_StubProcessor(), image_max_pixels=262144
         )

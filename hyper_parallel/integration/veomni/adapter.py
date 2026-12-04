@@ -389,7 +389,11 @@ def _configure_block_prefetch(blocks: list, config: Any) -> None:
             else []
         )
         block.set_modules_to_forward_prefetch(forward)
-        block.set_modules_to_backward_prefetch(
+        # With recomputation, the outer block's hook fires before the current
+        # layer's experts run. Match VeOmni's inner FSDP backward trigger.
+        managed_modules = block._fsdp_modules  # pylint: disable=protected-access
+        trigger = managed_modules[0] if managed_modules else block
+        trigger.set_modules_to_backward_prefetch(
             units(blocks[max(0, index - backward_depth) : index][::-1])
         )
 

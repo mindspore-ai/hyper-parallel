@@ -1,3 +1,6 @@
+# Portions copyright (c) Meta Platforms, Inc. and affiliates.
+# Licensed under the BSD-3-Clause license; see
+# Third_Party_Open_Source_Software_Notice.
 # Copyright 2026 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");

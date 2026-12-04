@@ -179,7 +179,7 @@ class GateModule(nn.Module):
     bias-update load accounting always follows the actual dispatch IDs.
     """
 
-    fp32_parameter_names = ("bias",)
+    fp32_parameter_names = ("bias", "bias_vl")
 
     def __init__(self, *, config: Any = None, module: nn.Module | None = None,
                  context: Mapping[str, Any] | None = None) -> None:
@@ -204,6 +204,27 @@ class GateModule(nn.Module):
             self.weight = weight
             self.train(module.training)
         self._init_router_training(source, context, self.weight, module)
+        if self.source_has_correction_bias:
+            self._initialize_correction_state(module, getattr(module, "bias_vl", None) is not None)
+
+    def _initialize_correction_state(self, module: nn.Module | None, vision_enabled: bool) -> None:
+        """Initialize or adopt text and optional image correction biases."""
+        vision_enabled = vision_enabled or getattr(self, "bias_vl", None) is not None
+        for name in ("bias", "bias_vl"):
+            if name == "bias_vl" and not vision_enabled:
+                self.register_parameter(name, None)
+                continue
+            existing = getattr(self, name, None)
+            if existing is not None:
+                continue
+            if module is None:
+                parameter = nn.Parameter(torch.zeros(self.num_experts, dtype=torch.float32, device=self.weight.device))
+            else:
+                parameter = getattr(module, name, None)
+                if (not isinstance(parameter, nn.Parameter) or tuple(parameter.shape) != (self.num_experts,)
+                        or parameter.device != self.weight.device or parameter.dtype != torch.float32):
+                    raise ValueError(f"source {name} must be an FP32 Parameter [num_experts] on the weight device")
+            setattr(self, name, parameter)
 
     def _set_routing_settings(self, source: Any) -> None:
         """Validate dimensions, scoring, TopK normalization and initialization policy."""
@@ -233,8 +254,18 @@ class GateModule(nn.Module):
 
     @classmethod
     def _validate_source(cls, module: nn.Module) -> None:
-        if module.__class__ is not cls:
-            raise TypeError("model routers own extra state; reuse routing math rather than replacing the whole router")
+        """Reject source routers whose state cannot be preserved by the shared Gate."""
+        if module.__class__ is cls:
+            return
+        required = ("hidden_size", "num_experts", "top_k", "scoring_func",
+                    "routed_scaling_factor", "initializer_range")
+        parameters = set(dict(module.named_parameters()))
+        buffers = set(dict(module.named_buffers()))
+        if (not all(hasattr(module, name) for name in required)
+                or not {"weight", "bias"}.issubset(parameters)
+                or parameters - {"weight", "bias", "bias_vl"}
+                or buffers - {"tokens_per_expert"} or any(module.children())):
+            raise TypeError("model routers must expose compatible routing settings, weight/bias and optional bias_vl")
 
     def reset_parameters(self) -> None:
         """Initialize the projection after direct/meta construction."""
@@ -242,6 +273,8 @@ class GateModule(nn.Module):
         bias = getattr(self, "bias", None)
         if bias is not None:
             nn.init.zeros_(bias)
+        if getattr(self, "bias_vl", None) is not None:
+            nn.init.zeros_(self.bias_vl)
 
     def make_transforms(self) -> list[WeightRenaming | WeightConverter]:
         """Map native projection/state and derive optional training-only correction bias.
@@ -254,12 +287,14 @@ class GateModule(nn.Module):
     def forward(self, hidden_states: torch.Tensor,
                 correction_bias: torch.Tensor | None = None, token_mask: torch.Tensor | None = None,
                 sequence_partition_groups: tuple | None = None,
-                sequence_ids: torch.Tensor | None = None, num_sequences: int | None = None) -> tuple[torch.Tensor, ...]:
+                sequence_ids: torch.Tensor | None = None, num_sequences: int | None = None,
+                *, image_mask: torch.Tensor | None = None) -> tuple[torch.Tensor, ...]:
         """Return logits [T,E], learned weights [T,K] and actual dispatch IDs [T,K].
 
         Args:
             hidden_states: Source activations [..., hidden_size].
             correction_bias: Optional additional selection-only expert bias.
+            image_mask: Boolean local token metadata selecting the image correction bias.
             token_mask: Boolean token metadata excluding padding from balancing statistics.
             sequence_partition_groups: Override existing token-partition groups for aux-loss.
             sequence_ids: Int64 logical sample IDs for packed/partitioned sequences.
@@ -268,7 +303,15 @@ class GateModule(nn.Module):
         if hidden_states.ndim < 2 or hidden_states.shape[-1] != self.hidden_size:
             raise ValueError("hidden_states must end in hidden_size and include a token dimension")
         token_mask, sequence_ids = self._metadata(hidden_states, token_mask, sequence_ids)
+        image_mask = local_router_metadata(image_mask, hidden_states, self.router_tp_mesh)
         own_bias = getattr(self, "bias", None)
+        if image_mask is not None:
+            if getattr(self, "bias_vl", None) is None:
+                raise ValueError("image_mask requires a vision correction bias")
+            if (image_mask.shape != hidden_states.shape[:-1] or image_mask.dtype != torch.bool
+                    or image_mask.device != hidden_states.device):
+                raise ValueError("image_mask must be BOOL [batch, sequence] on the hidden_states device")
+            own_bias = torch.where(image_mask.reshape(-1, 1), self.bias_vl, own_bias)
         if own_bias is not None:
             correction_bias = own_bias if correction_bias is None else own_bias + correction_bias
         logits = F.linear(  # pylint: disable=not-callable
@@ -280,7 +323,7 @@ class GateModule(nn.Module):
             normalize_topk=self.normalize_topk, sorted_indices=self.sorted_indices)
         weights, indices = self._finish_routing(
             hidden_states, logits, weights, indices, token_mask, sequence_ids,
-            num_sequences, sequence_partition_groups, scores=scores,
+            num_sequences, sequence_partition_groups, scores=scores, image_mask=image_mask,
         )
         return logits, weights, indices
 
@@ -493,8 +536,6 @@ class MegaGateModule(GateModule):
     supplies the native function and plan, without owning this module's state.
     """
 
-    fp32_parameter_names = ("bias", "bias_vl")
-
     def __init__(self, *, config: Any = None, module: nn.Module | None = None,
                  module_fqn: str = "", context: Mapping[str, Any] | None = None) -> None:
         """Adopt compatible projection, correction biases and optional modality counters."""
@@ -514,62 +555,10 @@ class MegaGateModule(GateModule):
         super().__init__(config=config, module=module, context=context)
         self._initialize_correction_state(module, vision_enabled)
 
-    def _initialize_correction_state(self, module: nn.Module | None, vision_enabled: bool) -> None:
-        """Initialize or adopt the fused backend's text and optional image biases."""
-        vision_enabled = vision_enabled or getattr(self, "bias_vl", None) is not None
-        for name in ("bias", "bias_vl"):
-            if name == "bias_vl" and not vision_enabled:
-                self.register_parameter(name, None)
-                continue
-            existing = getattr(self, name, None)
-            if existing is not None:
-                continue
-            if module is None:
-                parameter = nn.Parameter(torch.zeros(self.num_experts, dtype=torch.float32, device=self.weight.device))
-            else:
-                parameter = getattr(module, name, None)
-                if (not isinstance(parameter, nn.Parameter) or tuple(parameter.shape) != (self.num_experts,)
-                        or parameter.device != self.weight.device or parameter.dtype != torch.float32):
-                    raise ValueError(f"source {name} must be an FP32 Parameter [num_experts] on the weight device")
-            setattr(self, name, parameter)
-
-    def reset_parameters(self) -> None:
-        """Reset common projection/bias and the fused variant's optional vision bias."""
-        super().reset_parameters()
-        if getattr(self, "bias_vl", None) is not None:
-            nn.init.zeros_(self.bias_vl)
-
-    @classmethod
-    def _validate_source(cls, module: nn.Module) -> None:
-        if module.__class__ is cls:
-            return
-        required = ("hidden_size", "num_experts", "top_k", "scoring_func",
-                    "routed_scaling_factor", "initializer_range")
-        parameters = set(dict(module.named_parameters()))
-        buffers = set(dict(module.named_buffers()))
-        if (not all(hasattr(module, name) for name in required)
-                or not {"weight", "bias"}.issubset(parameters)
-                or parameters - {"weight", "bias", "bias_vl"}
-                or buffers - {"tokens_per_expert"} or any(module.children())):
-            raise TypeError("MegaGate source must expose compatible routing settings, weight/bias and optional bias_vl")
-
     def _torch_forward(self, hidden_states: torch.Tensor,
                        image_mask: torch.Tensor | None, **metadata: Any) -> tuple[torch.Tensor, ...]:
-        """Keep fused vision selection local to this variant; training counts stay standard."""
-        if image_mask is None:
-            return super().forward(hidden_states, **metadata)
-        correction_bias = torch.where(image_mask.reshape(-1, 1), self.bias_vl, self.bias)
-        logits = F.linear(  # pylint: disable=not-callable
-            hidden_states.reshape(-1, self.hidden_size).float(), self.weight.float())
-        scores = routing_scores(logits, self.scoring_func)
-        weights, indices = select_topk_scores(
-            scores, top_k=self.top_k, correction_bias=correction_bias,
-            routed_scaling_factor=self.routed_scaling_factor,
-            normalize_topk=self.normalize_topk, sorted_indices=self.sorted_indices)
-        weights, indices = self._finish_routing(
-            hidden_states, logits, weights, indices, scores=scores, image_mask=image_mask, **metadata,
-        )
-        return logits, weights, indices
+        """Reuse ordinary Gate math and modality training state for the unfused path."""
+        return super().forward(hidden_states, image_mask=image_mask, **metadata)
 
     def _native_forward(self, hidden_states: torch.Tensor,
                         image_mask: torch.Tensor | None) -> tuple[torch.Tensor, ...]:
@@ -581,8 +570,8 @@ class MegaGateModule(GateModule):
                          image_mask=None if image_mask is None else image_mask.view(-1),
                          top_k=self.top_k, routed_scaling_factor=self.routed_scaling_factor)
 
-    # The fused NPU API takes a modality mask in the second argument.
-    def forward(self, hidden_states: torch.Tensor,  # pylint: disable=arguments-renamed
+    # Preserve MegaGate's positional image_mask API; Gate also accepts correction_bias.
+    def forward(self, hidden_states: torch.Tensor,  # pylint: disable=arguments-renamed,arguments-differ
                 image_mask: torch.Tensor | None = None, token_mask: torch.Tensor | None = None,
                 sequence_partition_groups: tuple | None = None,
                 sequence_ids: torch.Tensor | None = None, num_sequences: int | None = None) -> tuple[torch.Tensor, ...]:
@@ -724,7 +713,11 @@ class ScoreCorrectedTopKRouterModule(nn.Module):
         return []
 
     def forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        """Select groups with biased scores and return normalized unbiased expert weights."""
+        """Select groups with biased scores and return normalized unbiased expert weights.
+
+        Args:
+            hidden_states: Token activations ending in the hidden dimension.
+        """
         if hidden_states.ndim < 2 or hidden_states.shape[-1] != self.hidden_size:
             raise ValueError("Router inputs must end in hidden_size and include token dimensions")
         with torch.autocast(device_type=hidden_states.device.type, enabled=False):

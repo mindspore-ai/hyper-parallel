@@ -106,5 +106,3 @@ def _validate_pipelined(*, config: Any, module: nn.Module | None, context: Any, 
     del config, module, context
     if member.selectors["megakernel"] and not member.selectors["shifted"]:
         raise ValueError("Native pipelined mHC requires shifted=True")
-    if member.selectors["megakernel"] and member.axis_sizes["tp"] > 1:
-        raise NotImplementedError("Native shifted mHC requires TP=1 until its TP advance boundary is qualified")

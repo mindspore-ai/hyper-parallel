@@ -16,7 +16,8 @@ hyper_parallel/models/qwen3/
 └── generated/                          # Codegen 产物，不要手工编辑
     ├── __init__.py
     ├── modeling_Qwen3_gen_npu.py
-    └── modeling_Qwen3_gen_npu.py.diff
+    ├── modeling_Qwen3_gen_npu.py.diff
+    └── modeling_Qwen3_gen_npu_standalone.py # 上游生成的 standalone 版本
 ```
 
 ## 模型与模块替换
