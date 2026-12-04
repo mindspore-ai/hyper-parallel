@@ -18,7 +18,7 @@ FX-level activation recomputation for the joint forward+backward graph,
 following torchtitan graph_trainer's ``tag_with_memory_policy_pass`` +
 ``selective_activation_remat_pass`` design while reusing the dynamic-graph
 configuration vocabulary (``ActivationCheckpointConfig``: ``mode`` =
-off/full/selective, with layer selection):
+off/full/selective/hybrid, with layer selection):
 
 1. Tag: forward ``call_function`` nodes inside the checkpoint scope get a
    ``CheckpointPolicy`` in ``node.meta["recompute"]``. ``full`` scopes the
@@ -27,11 +27,15 @@ off/full/selective, with layer selection):
    ``selective`` scopes only the eager-aligned module/region targets
    (``selective.recompute`` projected onto ``ac_selective_recompute_*``), so
    it recomputes the same modules as the eager path and saves everything
-   else. Nodes outside the scope (embedding, head, the ``train_fn`` loss
-   chain) stay saved. Structural exceptions are always saved: RNG ops (the
-   graph cannot replay random state), in-place mutations with their consumers
-   and the readers of every tensor sharing the mutated storage (including view
-   aliases), SymInt scalars.
+   else. ``hybrid`` unions the selected full-layer blocks with the selective
+   targets, and ``full.exclude_region.save`` (projected onto
+   ``PassConfig.ac_save_regions``) keeps the named modules saved inside the
+   full-layer scope, matching the eager hybrid wrappers. Nodes outside the
+   scope (embedding, head, the ``train_fn`` loss chain) stay saved. Structural
+   exceptions are always saved: RNG ops (the graph cannot replay random
+   state), in-place mutations with their consumers and the readers of every
+   tensor sharing the mutated storage (including view aliases), SymInt
+   scalars.
 2. Remat: every tagged node that the backward half consumes (transitively
    through other tagged nodes) is duplicated in front of its earliest
    backward consumer and the backward consumers are redirected to the
@@ -39,9 +43,11 @@ off/full/selective, with layer selection):
    still read by forward code stays, and its backward readers now rebuild
    the value during backward. Either way the activation's forward lifetime
    ends at its last forward use instead of spanning the whole step. A
-   cross-unit forward consumer forces the producing node to stay saved
-   (recreating it would only waste compute), which keeps each recompute
-   chain inside one block.
+   cross-unit forward consumer forces a full-layer producing node to stay
+   saved (recreating it would only waste compute), which keeps each full-block
+   recompute chain inside one block. Selective-target outputs are exempt: they
+   are the activations worth rebuilding (``lm_head`` logits, embedding output,
+   router scores), so they recompute in backward like an eager module wrap.
 
 The backward half is identified by ``meta["autograd_backward"]``, which the
 joint tracer guarantees on every supported torch (engine tag on patched
@@ -214,12 +220,22 @@ class _CheckpointScope:
     Attributes:
         region_fqns: FQNs whose subtree may recompute. Empty (or ``None``)
             makes every node ineligible (the pass becomes a no-op).
-        exclude_fqns: FQNs whose subtree must stay saved. No production
-            caller sets this now that the model-adapter region source is gone;
-            retained for direct callers that narrow the scope. The layer
-            selectors leave it empty.
+        exclude_fqns: FQNs whose subtree must stay saved. Set from the
+            projected ``full.exclude_region.save`` regions (``full`` /
+            ``hybrid``); a node under an excluded module is never tagged even
+            when its enclosing block recomputes. The layer selectors otherwise
+            leave it empty, and direct callers may narrow the scope the same
+            way.
         unit_fqns: Boundary units for the cross-unit save rule. Empty (or
             ``None``) disables the rule.
+        selective_fqns: FQNs whose subtree is a selective recompute target.
+            A node whose innermost unit is one of these recomputes its output
+            even when a forward consumer in another unit keeps the original
+            alive until its last forward use; the original is freed there and
+            rebuilt before its first backward consumer, matching eager module
+            wrapping (``lm_head`` / ``embed_tokens`` / router outputs). Full
+            layer blocks are not included, so the cross-unit save rule still
+            bounds them.
         on_applied: Optional hook run before the model's forward is traced.
             No production caller sets this now that the model-adapter region
             source is gone; retained for direct callers. The layer selectors
@@ -232,12 +248,14 @@ class _CheckpointScope:
         exclude_fqns: frozenset = frozenset(),
         unit_fqns: Optional[frozenset] = None,
         on_applied: Optional[Callable[[torch.nn.Module], None]] = None,
+        selective_fqns: frozenset = frozenset(),
     ) -> None:
         """Store the resolved scope membership sets."""
         self.region_fqns = region_fqns
         self.exclude_fqns = exclude_fqns
         self.unit_fqns = unit_fqns
         self.on_applied = on_applied
+        self.selective_fqns = selective_fqns
 
 
 def _validate_selected_layer_indices(layer_indices: Any, blocks: list) -> None:
@@ -305,6 +323,38 @@ def _selected_checkpoint_layer_fqns(
     return {blocks[index].fqn for index in range(layer_count)}
 
 
+def _resolve_layer_region_fqns(
+    blocks: list,
+    module_by_fqn: Dict[str, torch.nn.Module],
+    regions: Any,
+    *,
+    kind: str,
+) -> frozenset:
+    """Expand layer-relative ``(module_path, layer_indices)`` regions to FQNs.
+
+    ``<block_fqn>.<module_path>`` mirrors the eager region contract; every
+    resolved FQN must name a live module.
+    """
+    fqns = set()
+    for module_path, layer_indices in regions or ():
+        for layer_index in layer_indices:
+            if layer_index >= len(blocks):
+                raise ValueError(
+                    f"activation checkpoint {kind} layer index "
+                    f"{layer_index} exceeds the maximum index {len(blocks) - 1}"
+                )
+            block = blocks[layer_index]
+            fqn = f"{block.fqn}.{module_path}" if module_path else block.fqn
+            if fqn not in module_by_fqn:
+                raise ValueError(
+                    f"activation checkpoint {kind} "
+                    f"{module_path!r} does not resolve to a module in layer "
+                    f"{block.fqn}"
+                )
+            fqns.add(fqn)
+    return frozenset(fqns)
+
+
 def _resolve_selective_target_fqns(
     model: torch.nn.Module,
     pass_config: PassConfig,
@@ -319,23 +369,14 @@ def _resolve_selective_target_fqns(
     """
     blocks = _flatten_layer_container_infos(containers)
     module_by_fqn = dict(model.named_modules())
-    target_fqns = set()
-    for module_path, layer_indices in pass_config.ac_selective_recompute_regions or ():
-        for layer_index in layer_indices:
-            if layer_index >= len(blocks):
-                raise ValueError(
-                    "activation checkpoint selective target layer index "
-                    f"{layer_index} exceeds the maximum index {len(blocks) - 1}"
-                )
-            block = blocks[layer_index]
-            fqn = f"{block.fqn}.{module_path}" if module_path else block.fqn
-            if fqn not in module_by_fqn:
-                raise ValueError(
-                    "activation checkpoint selective target "
-                    f"{module_path!r} does not resolve to a module in layer "
-                    f"{block.fqn}"
-                )
-            target_fqns.add(fqn)
+    target_fqns = set(
+        _resolve_layer_region_fqns(
+            blocks,
+            module_by_fqn,
+            pass_config.ac_selective_recompute_regions,
+            kind="selective target",
+        )
+    )
     for module_path in pass_config.ac_selective_recompute_modules or ():
         if module_path not in module_by_fqn:
             raise ValueError(
@@ -344,6 +385,41 @@ def _resolve_selective_target_fqns(
             )
         target_fqns.add(module_path)
     return frozenset(target_fqns)
+
+
+def _resolve_save_exclusion_fqns(
+    model: torch.nn.Module,
+    pass_config: PassConfig,
+    blocks: list,
+    full_region: frozenset,
+) -> frozenset:
+    """Resolve ``full.exclude_region.save`` modules to FQNs kept saved.
+
+    Every save-exclusion layer must sit inside the full recompute scope
+    (mirroring eager ``FullCheckpointConfig.validate_active``), so graph full
+    and hybrid never exclude a module from a non-recomputed layer.
+    """
+    if not pass_config.ac_save_regions:
+        return frozenset()
+    for module_path, layer_indices in pass_config.ac_save_regions:
+        for layer_index in layer_indices:
+            if layer_index >= len(blocks):
+                raise ValueError(
+                    "activation checkpoint save-exclusion layer index "
+                    f"{layer_index} exceeds the maximum index {len(blocks) - 1}"
+                )
+            if blocks[layer_index].fqn not in full_region:
+                raise ValueError(
+                    "activation checkpoint save-exclusion module "
+                    f"{module_path!r} on layer {layer_index} is outside the "
+                    "full recompute layer selection"
+                )
+    return _resolve_layer_region_fqns(
+        blocks,
+        dict(model.named_modules()),
+        pass_config.ac_save_regions,
+        kind="save-exclusion target",
+    )
 
 
 def _resolve_scope(
@@ -361,11 +437,15 @@ def _resolve_scope(
     ``full`` recomputes every discovered block, or only the blocks chosen by
     ``ac_layer_count`` / ``ac_layer_indices``. ``selective`` recomputes only
     the eager-aligned module/region targets in ``ac_selective_recompute_*``;
-    each target module is its own boundary unit.
+    each target module is its own boundary unit. ``hybrid`` unions the selected
+    full-layer blocks with the selective targets, and
+    ``full.exclude_region.save`` (``ac_save_regions``) becomes
+    ``exclude_fqns`` so those modules stay saved inside the full scope.
 
     Raises:
         ValueError: When the live model is missing, no transformer blocks are
-            discovered, or a selective target does not resolve in the model.
+            discovered, a selective/save target does not resolve in the model,
+            or a save-exclusion layer is outside the full recompute scope.
     """
     if model is None:
         raise ValueError(
@@ -385,29 +465,54 @@ def _resolve_scope(
         target_fqns = _resolve_selective_target_fqns(model, pass_config, containers)
         if not target_fqns:
             _LOG.info("activation checkpoint selective targets matched no module")
-        return _CheckpointScope(region_fqns=target_fqns, unit_fqns=target_fqns)
+        return _CheckpointScope(
+            region_fqns=target_fqns,
+            unit_fqns=target_fqns,
+            selective_fqns=target_fqns,
+        )
     if not containers:
         raise ValueError(
             f"{type(model).__name__} has no module with a 'gradient_checkpointing' "
             "attribute and a non-empty repeated block container; activation "
             "checkpointing cannot resolve its layers"
         )
-    block_fqns = frozenset(
-        block.fqn for container in containers for block in container.blocks
-    )
+    blocks = _flatten_layer_container_infos(containers)
+    all_block_fqns = frozenset(block.fqn for block in blocks)
     has_count = pass_config.ac_layer_count is not None
     has_indices = pass_config.ac_layer_indices is not None
-    if not has_count and not has_indices:
-        return _CheckpointScope(region_fqns=block_fqns, unit_fqns=block_fqns)
-    selection = SimpleNamespace(
-        layer_count=pass_config.ac_layer_count,
-        layer_indices=pass_config.ac_layer_indices,
+    if has_count or has_indices:
+        selection = SimpleNamespace(
+            layer_count=pass_config.ac_layer_count,
+            layer_indices=pass_config.ac_layer_indices,
+        )
+        full_region = frozenset(_selected_checkpoint_layer_fqns(containers, selection))
+        if not full_region and pass_config.ac_mode == "full":
+            # Zero selected layers is a no-op, not an error.
+            _LOG.info("activation checkpoint layer selection matched zero layers")
+    else:
+        full_region = all_block_fqns
+
+    if pass_config.ac_mode == "full":
+        region_fqns = full_region
+        # Preserve the existing full-mode boundary: every discovered block can
+        # bound a cross-unit save, independent of the layer selection.
+        unit_fqns = all_block_fqns
+        selective_fqns = frozenset()
+    else:  # hybrid
+        selective_fqns = _resolve_selective_target_fqns(model, pass_config, containers)
+        region_fqns = full_region | selective_fqns
+        # Units are the recompute regions themselves: a selected full block or
+        # a selective target module. Non-selected blocks are not units, so a
+        # selective target nested in one still saves values read outside it.
+        unit_fqns = full_region | selective_fqns
+
+    save_fqns = _resolve_save_exclusion_fqns(model, pass_config, blocks, full_region)
+    return _CheckpointScope(
+        region_fqns=region_fqns,
+        exclude_fqns=save_fqns,
+        unit_fqns=unit_fqns,
+        selective_fqns=selective_fqns,
     )
-    selected_layers = frozenset(_selected_checkpoint_layer_fqns(containers, selection))
-    if not selected_layers:
-        # Zero selected layers is a no-op, not an error.
-        _LOG.info("activation checkpoint layer selection matched zero layers")
-    return _CheckpointScope(region_fqns=selected_layers, unit_fqns=block_fqns)
 
 
 def prepare_activation_checkpoint(
@@ -536,6 +641,19 @@ def _mutated_arg_nodes(node: fx.Node) -> List[fx.Node]:
     return mutated
 
 
+def _argument_shares_output_storage(
+    alias_info: Any, result_names: Set[str], wildcard_result: bool
+) -> bool:
+    """Return whether an argument's alias set intersects the output storage."""
+    arg_names = set(alias_info.before_set) | set(alias_info.after_set)
+    return bool(
+        getattr(alias_info, "is_write", False)
+        or wildcard_result
+        or "*" in arg_names
+        or bool(arg_names & result_names)
+    )
+
+
 def _aliased_input_nodes(node: fx.Node) -> List[fx.Node]:
     """Return input nodes whose storage ``node``'s outputs may share.
 
@@ -567,12 +685,8 @@ def _aliased_input_nodes(node: fx.Node) -> List[fx.Node]:
         alias_info = getattr(schema_arg, "alias_info", None)
         if alias_info is None:
             continue
-        arg_names = set(alias_info.before_set) | set(alias_info.after_set)
-        if not (
-            getattr(alias_info, "is_write", False)
-            or wildcard_result
-            or "*" in arg_names
-            or bool(arg_names & result_names)
+        if not _argument_shares_output_storage(
+            alias_info, result_names, wildcard_result
         ):
             continue
         arg = (
@@ -678,7 +792,11 @@ def _tag_cross_unit_saves(
     """Save recomputable nodes read forward across a unit boundary.
 
     Their original activation stays alive for the forward consumer anyway, so
-    recomputing them in backward would be pure waste.
+    recomputing them in backward would be pure waste. Selective targets are
+    exempt: their output is the activation worth rebuilding (``lm_head`` logits,
+    embedding output, router scores), so it recomputes in backward and the
+    forward original is freed at its last forward use — the eager module-wrap
+    behaviour. Full-layer boundaries keep the save rule.
     """
     for node in graph_module.graph.nodes:
         if (
@@ -686,6 +804,8 @@ def _tag_cross_unit_saves(
             or node.meta.get("autograd_backward", False)
             or node.meta.get("recompute") not in _RECOMPUTE_POLICIES
         ):
+            continue
+        if scope.selective_fqns and _unit_of(node, scope) in scope.selective_fqns:
             continue
         if _has_cross_unit_forward_consumer(node, scope):
             node.meta["recompute"] = CheckpointPolicy.MUST_SAVE
@@ -702,7 +822,8 @@ def _tag_sac_policy(
     on in-place mutations, their consumers and the forward readers of the
     mutated storage (view aliases included); pass 3 forces saves on
     recomputable nodes read forward across a unit boundary (their original
-    stays alive anyway, so the backward recompute would be pure waste).
+    stays alive anyway, so the backward recompute would be pure waste), except
+    selective-target outputs, which recompute like eager module wraps.
     """
     if not scope.region_fqns:
         return
@@ -871,11 +992,13 @@ class ActivationCheckpointPass(GraphPass):
     """Static-graph activation checkpointing (tag + recompute-materialize).
 
     Configure through ``PassConfig.ac_mode`` (``"off"`` / ``"full"`` /
-    ``"selective"``). ``"full"`` uses the optional ``ac_layer_count`` /
-    ``ac_layer_indices`` layer selectors; ``"selective"`` uses the
-    ``ac_selective_recompute_regions`` / ``ac_selective_recompute_modules``
-    targets. The trainer-level ``activation_checkpoint`` section is projected
-    onto these fields by ``build_pass_config_from_trainer_config``.
+    ``"selective"`` / ``"hybrid"``). ``"full"`` uses the optional
+    ``ac_layer_count`` / ``ac_layer_indices`` layer selectors; ``"selective"``
+    uses the ``ac_selective_recompute_regions`` /
+    ``ac_selective_recompute_modules`` targets; ``"hybrid"`` composes both
+    plus ``ac_save_regions``. The trainer-level ``activation_checkpoint``
+    section is projected onto these fields by
+    ``build_pass_config_from_trainer_config``.
     """
 
     name = "activation_checkpoint"
