@@ -703,15 +703,17 @@ def _apply_module_replacement_actions(
         weights_mapping = get_model_conversion_mapping(model)
     context = context or {}
     active_model_parallel_axes = [
-        axis.upper()
-        for axis in ("tp", "cp", "ep", "pp")
-        if context.get(axis)
+        axis for axis in ("tp", "cp", "ep", "pp") if context.get(axis)
     ]
-    if context.get("low_precision") is not None and active_model_parallel_axes:
-        raise NotImplementedError(
-            "Low-precision online training currently requires TP=CP=EP=PP=1; "
-            f"active axes: {active_model_parallel_axes}."
-        )
+    low_precision = context.get("low_precision")
+    if low_precision is not None and low_precision.enabled and active_model_parallel_axes:
+        supported_axes = low_precision.supported_parallel_axes
+        unsupported_axes = [axis.upper() for axis in active_model_parallel_axes if axis not in supported_axes]
+        if unsupported_axes:
+            raise NotImplementedError(
+                "The configured low-precision formats do not support parallel axes "
+                f"{unsupported_axes}; supported axes: {sorted(supported_axes)}."
+            )
     plan = (replacement_rules if isinstance(replacement_rules, ModuleReplacementPlan)
             else compile_module_replacements(model, tuple(replacement_rules or ())))
     return apply_module_replacements(

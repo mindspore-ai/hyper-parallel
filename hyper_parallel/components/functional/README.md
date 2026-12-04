@@ -77,7 +77,7 @@ The V4.1 adapters use the optional `cann_ops_transformer` PyTorch extension:
 | Component | Required entry points |
 | --- | --- |
 | Indexer | `lightning_indexer` (LI V2), `lightning_indexer_metadata` when required by the device |
-| Attention | `sparse_flash_mla`, `sparse_flash_mla_grad`, `sparse_flash_mla_metadata` |
+| Attention | `sparse_flash_mla`, `sparse_flash_mla_grad`, `sparse_flash_mla_metadata`; `sparse_flash_mla_grad_metadata` on Ascend 950/A5 |
 | Indexer KL | `sparse_lightning_indexer_kl_loss_grad`, `sparse_lightning_indexer_kl_loss_grad_metadata` |
 
 ### Installation

@@ -30,6 +30,7 @@ from transformers import BertConfig
 from hyper_parallel.components.modules import family as family_registry
 from hyper_parallel.components.modules.family import VariantRule
 from hyper_parallel.components.modules.module_family import get_family_build_info
+from hyper_parallel.components.quantization.config import LowPrecisionConfig
 from hyper_parallel.models import HyperAutoModelForCausalLM, HyperAutoModelForSequenceClassification, registry
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.build_context import collect_module_contexts
@@ -951,7 +952,7 @@ class TestModuleBuild(unittest.TestCase):
             variant_rules=(*declaration.variant_rules, VariantRule(
                 {"kernel": "default", "precision": "test_precision", "parallel": False}, "test_precision")),
         ))
-        setup = SimpleNamespace(mesh_context=None, low_precision_config=SimpleNamespace(enabled=True))
+        setup = SimpleNamespace(mesh_context=None, low_precision_config=LowPrecisionConfig(enabled=True))
         normalize_distributed_setup_overrides(setup, SimpleNamespace(plan_overrides=[]))
         context = build_module_context(setup)
         selected = nn.Sequential(LinearFamily(config=LinearConfig(), precision="test_precision", context=context))
