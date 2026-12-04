@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""CLI entry point for running FakeTensor memory dry-run under ``torchrun``."""
+"""CLI entry point for running the FakeTensor memory dry-run under ``torchrun``."""
 
 import logging
 
@@ -25,14 +25,22 @@ logger = logging.getLogger(__name__)
 
 
 def main() -> None:
-    """Run dry-run from a resolved training YAML and optional CLI overrides."""
+    """Run the rank selected by ``dry_run.rank_id`` from a resolved training YAML."""
     config = parse_training_args()
     dry_run = resolve_dryrun_config(config.dry_run)
     config.dry_run = dry_run
     runtime = DryRunRuntime.from_torchrun_env()
+    # Validated before the skip: a rank_id the launch cannot contain must fail
+    # instead of letting every worker return 0 without writing a snapshot.
     dry_run.validate(world_size=runtime.world_size)
-    if runtime.rank not in dry_run.ranks:
-        logger.info("Skipping dry-run rank %s; dry_run.ranks=%s", runtime.rank, dry_run.ranks)
+    if runtime.rank != dry_run.rank_id:
+        if runtime.rank == 0:
+            logger.warning(
+                "This launch simulates dry-run rank %s only; the other %s worker(s), including "
+                "this rank 0, exit after rendezvous. Their exit code says nothing about whether "
+                "the snapshot was written.",
+                dry_run.rank_id, runtime.world_size - 1,
+            )
         return
     HyperModelsDryRunRunner(config, runtime).run()
 
