@@ -88,6 +88,7 @@ class ModelAdapterSpec:
         encoder_parallel: lazy provider returning construction-time visual
             replacement/isolation rules and a factory for a model-bound
             Encoder-DP/Encoder-CP bridge.
+        requires_encoder_parallel: whether VLM training must enable the encoder runtime.
         sharding: provider returning complete module-owned parameter and activation layouts.
         native_parallel: provider declaring explicit CP/EP stage protocols without replacing modules.
         codegen: lazy provider for model-owned source compatibility and source
@@ -120,3 +121,4 @@ class ModelAdapterSpec:
     native_parallel: Optional[Callable[..., Any]] = None
     dit: Optional[Callable[..., Any]] = None
     pipeline_parallel: Optional[Callable[..., Any]] = None
+    requires_encoder_parallel: bool = False

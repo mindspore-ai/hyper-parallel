@@ -24,7 +24,8 @@ from torch import nn
 from hyper_parallel.core.dtensor.device_mesh import _DEVICE_MESH_MAP, init_device_mesh
 from hyper_parallel.distributed.encoder_parallel.batch_input import EncoderParallelInputAdapter
 from hyper_parallel.distributed.encoder_parallel.config import EncoderParallelConfig
-from hyper_parallel.distributed.encoder_parallel.runtime import EncoderParallelRuntime
+from hyper_parallel.distributed.encoder_parallel.runtime import EncoderParallelRuntime, build_encoder_parallel_runtime
+from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.deepseek_v41.adapter.data.runtime import DeepseekV41Runtime
 from hyper_parallel.models.deepseek_v41.adapter.distributed.encoder_parallel import (
     get_deepseek_v41_encoder_parallel_spec,
@@ -33,10 +34,12 @@ from hyper_parallel.models.deepseek_v41.vision import (
     DeepseekV41VisionAligner,
     DeepseekV41VisionTower,
 )
+from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import MODEL_SPEC
 from hyper_parallel.models.replacement import apply_module_replacements, compile_module_replacements
 from hyper_parallel.trainer.config import entries_to_module_replacements
 from hyper_parallel.trainer.config.parallelism import PlanOverride
 from hyper_parallel.trainer.config.resolver import resolve_component
+from tests.common.mark_utils import arg_mark
 
 _VISUAL_RECIPE_RULE = """
 match: "model.vision.blocks.*.attn"
@@ -87,9 +90,9 @@ class TestEncoderRuntime(unittest.TestCase):
         context = SimpleNamespace(device_mesh=mesh, cp_size=1, tp_size=1, cp_rank=0, tp_rank=0,
                                   pp_size=1, sequence_parallel=False, loss_parallel=False)
         self.context = context
-        self.runtime = EncoderParallelRuntime(
+        self.runtime = build_encoder_parallel_runtime(
             config=EncoderParallelConfig(enabled=True), mesh_context=context,
-            model=self.model, spec=get_deepseek_v41_encoder_parallel_spec(),
+            model=self.model, model_adapter_spec=MODEL_SPEC,
             execution_options={"micro_batch_size": 1, "compile_enabled": False,
                                "validate_placement": False},
         )
@@ -97,6 +100,37 @@ class TestEncoderRuntime(unittest.TestCase):
     def tearDown(self) -> None:
         """Evict backend-less cached sub-meshes so later suites rebuild real groups."""
         _DEVICE_MESH_MAP.clear()
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_deepseek_disabled_encoder_is_rejected(self):
+        """Feature: required encoder runtime for DeepSeek-V4.1 VLM training.
+
+        Description: Build with explicit false and the disabled default.
+        Expectation: Both fail with the configuration path before accessing the mesh.
+        """
+        for config in (EncoderParallelConfig(), EncoderParallelConfig(enabled=False)):
+            with self.subTest(config=config):
+                with self.assertRaisesRegex(
+                    ValueError, r"deepseek_v41 VLM training requires accelerator\.encoder_parallel\.enabled=true"
+                ):
+                    build_encoder_parallel_runtime(
+                        config=config, mesh_context=None, model=self.model,
+                        model_adapter_spec=MODEL_SPEC, execution_options=None,
+                    )
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_optional_encoder_can_remain_disabled(self):
+        """Feature: optional encoder runtimes for other model families.
+
+        Description: Disable the runtime with an optional or absent model adapter.
+        Expectation: Return None without accessing the model or mesh.
+        """
+        for adapter in (None, ModelAdapterSpec(architecture="TestModel", model_type="test")):
+            with self.subTest(adapter=adapter):
+                self.assertIsNone(build_encoder_parallel_runtime(
+                    config=EncoderParallelConfig(enabled=False), mesh_context=None,
+                    model=None, model_adapter_spec=adapter, execution_options=None,
+                ))
 
     def test_recipe_wrapper_keeps_native_forward_and_backward(self):
         """Feature: recipe-selected ViT wrapper preserves the native path.
