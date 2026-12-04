@@ -28,6 +28,9 @@ if TYPE_CHECKING:
     from hyper_parallel.components.modules.common.attention_residual import (
         AttentionResidual, AttentionResidualModule,
     )
+    from hyper_parallel.components.modules.common.gated_residual import (
+        GatedResidual, GatedResidualModule,
+    )
     from hyper_parallel.components.modules.attention.multi_latent_attention import (
         MultiLatentAttention, MultiLatentAttentionModule,
     )
@@ -59,6 +62,8 @@ if TYPE_CHECKING:
 _EXPORT_TO_MODULE = {
     "AttentionResidual": "common.attention_residual",
     "AttentionResidualModule": "common.attention_residual",
+    "GatedResidual": "common.gated_residual",
+    "GatedResidualModule": "common.gated_residual",
     "CausalLMHead": "common.causal_lm_head",
     "CausalLMHeadModule": "common.causal_lm_head",
     "SiTUMLP": "common.situ_mlp",

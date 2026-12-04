@@ -182,6 +182,7 @@ Install both the native operators and the matching standalone Python extension:
 | --- | --- | --- |
 | SiTU | `cann_ops_nn`: `situ_glu`, `situ_glu_grad` | `situ_glu,situ_glu_grad` |
 | Block attention residuals | `cann_ops_transformer`: `block_attention_residuals`, `block_attention_residuals_backward` | `block_attention_residuals,block_attention_residuals_grad` |
+| Gated residual | `cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual` | `text_gated_residual,text_gated_residual_grad` |
 
 Follow the installation instructions in [ops-nn](https://gitcode.com/cann/ops-nn)
 and [ops-transformer](https://gitcode.com/cann/ops-transformer), building for the
@@ -200,6 +201,19 @@ loading failures raise an informative `ImportError` with the original cause pres
 - Native input, compilation and execution errors propagate unchanged. The dispatcher
   and upstream entry points validate their device, shape and dtype contracts; the
   wrapper does not duplicate those checks or silently select eager.
+
+### Gated Residual backend
+
+`gated_residual` exposes the Qwen4-Exp grouped RMSNorm, low-rank input mixer and
+optional block-injection gate as one functional call. The `GatedResidual` module
+family owns the parameters and selects the backend from
+`config.gated_residual_backend` (`gated_res_backend` is an alias; `eager` is the
+default and `ascendc` enables fusion). The AscendC
+path uses the differentiable Python wrapper in ops-transformer, which dispatches
+both `TextGatedResidual` and its `TextGatedResidualGrad` kernel. It accepts NPU
+FP16/BF16 inputs; missing packages or native kernels raise instead of falling
+back to eager. `backend="torch"` and `backend="cann"` are aliases for the two
+backend choices.
 
 ### Evaluated versions
 
