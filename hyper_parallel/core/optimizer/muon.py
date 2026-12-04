@@ -183,14 +183,81 @@ def _resolve_ns_coefficients(
     raise ValueError(f"ns_variant must be 'legacy', 'asym5', or 'custom', got {ns_variant!r}")
 
 
+def _validate_ns_algorithm(ns_algorithm: str) -> None:
+    """Validate the built-in Newton-Schulz algorithm name."""
+    if ns_algorithm not in ("standard", "gram"):
+        raise ValueError(f"ns_algorithm must be 'standard' or 'gram', got {ns_algorithm!r}")
+
+
+def _gram_ns_segment(
+        mat_x: torch.Tensor,
+        identity: torch.Tensor,
+        step_coeffs: Sequence[Tuple[float, float, float]],
+) -> torch.Tensor:
+    """Accumulate one segment in Gram space, then apply it to the matrix."""
+    tall = mat_x.size(-2) > mat_x.size(-1)
+    gram = mat_x.mT @ mat_x if tall else mat_x @ mat_x.mT
+    factor = None
+    for index, (coeff_a, coeff_b, coeff_c) in enumerate(step_coeffs):
+        polynomial = torch.baddbmm(gram, gram, gram, beta=coeff_b, alpha=coeff_c)
+        if factor is None:
+            factor = polynomial + coeff_a * identity
+        else:
+            factor = torch.baddbmm(factor, factor, polynomial, beta=coeff_a)
+        if index + 1 < len(step_coeffs):
+            gram_times_factor = torch.baddbmm(gram, gram, polynomial, beta=coeff_a)
+            gram = torch.baddbmm(gram_times_factor, polynomial, gram_times_factor, beta=coeff_a)
+    return mat_x @ factor if tall else factor @ mat_x
+
+
+def _gram_newton_schulz(
+        ns_inputs: torch.Tensor,
+        steps: int,
+        ns_variant: str,
+        epsilon: float,
+        ns_coefficients: Optional[Sequence[Tuple[float, float, float]]],
+        *,
+        gram_newton_schulz_reset_iterations: Optional[Sequence[int]],
+) -> torch.Tensor:
+    """Use the Dao-AILab Torch recurrence and restore the input shape and dtype."""
+    step_coeffs = _resolve_ns_coefficients(steps, ns_variant, ns_coefficients)
+    if not step_coeffs or ns_inputs.numel() == 0:
+        return ns_inputs / (ns_inputs.norm(dim=(-2, -1), keepdim=True) + epsilon)
+
+    shape = ns_inputs.shape
+    rows, cols = shape[-2:]
+    mat_x = ns_inputs.reshape(-1, rows, cols).float()
+    mat_x = (mat_x / (mat_x.norm(dim=(-2, -1), keepdim=True) + epsilon)).half()
+    if rows == cols:
+        # The upstream Gram entry point uses its FP16 standard recurrence for squares.
+        for coeff_a, coeff_b, coeff_c in step_coeffs:
+            gram = mat_x @ mat_x.mT
+            polynomial = torch.baddbmm(gram, gram, gram, beta=coeff_b, alpha=coeff_c)
+            mat_x = torch.baddbmm(mat_x, polynomial, mat_x, beta=coeff_a)
+    else:
+        reset_steps = {2} if gram_newton_schulz_reset_iterations is None else set(gram_newton_schulz_reset_iterations)
+        segment_ends = [step for step in range(1, len(step_coeffs)) if step in reset_steps]
+        segment_ends.append(len(step_coeffs))
+        identity = torch.eye(min(rows, cols), dtype=mat_x.dtype, device=mat_x.device)
+        identity = identity.expand(mat_x.size(0), -1, -1).contiguous()
+        start = 0
+        for end in segment_ends:
+            mat_x = _gram_ns_segment(mat_x, identity, step_coeffs[start:end])
+            start = end
+    return mat_x.to(ns_inputs.dtype).reshape(shape)
+
+
 def zeropower_via_newtonschulz5(
         ns_inputs: torch.Tensor,
         steps: int,
         ns_variant: str = "asym5",
         epsilon: float = 1e-10,
         ns_coefficients: Optional[Sequence[Tuple[float, float, float]]] = None,
+        *,
+        ns_algorithm: str = "standard",
+        gram_newton_schulz_reset_iterations: Optional[Sequence[int]] = None,
 ) -> torch.Tensor:
-    """Newton-Schulz orthogonalization with preallocated matmul buffers.
+    """Orthogonalize matrices with standard or Gram Newton-Schulz.
 
     Args:
         ns_inputs: Matrix or matrix batch to orthogonalize.
@@ -198,14 +265,28 @@ def zeropower_via_newtonschulz5(
         ns_variant: Built-in legacy/asym5 schedule or an explicit custom schedule.
         epsilon: Normalization epsilon added to the input norm.
         ns_coefficients: Coefficient triples required by the custom variant.
+        ns_algorithm: "standard" selects the existing NS path. "gram" uses Gram for
+            non-square matrices and the upstream FP16 standard recurrence for squares.
+        gram_newton_schulz_reset_iterations: Completed iteration counts after which
+            Gram rebuilds its Gram matrix. None restarts after step two. An empty
+            sequence disables restarts.
 
     Returns:
         Orthogonalized updates with the input shape, dtype and device.
     """
+    _validate_ns_algorithm(ns_algorithm)
+    if ns_algorithm == "gram":
+        return _gram_newton_schulz(
+            ns_inputs, steps, ns_variant, epsilon, ns_coefficients,
+            gram_newton_schulz_reset_iterations=gram_newton_schulz_reset_iterations,
+        )
+
     mat_x = ns_inputs
     transposed = ns_inputs.size(-2) > ns_inputs.size(-1)
     if transposed:
         mat_x = mat_x.mT
+
+    step_coeffs = _resolve_ns_coefficients(steps, ns_variant, ns_coefficients)
 
     # Normalize input before Newton-Schulz iteration.
     mat_x = mat_x / (mat_x.norm(dim=(-2, -1), keepdim=True) + epsilon)
@@ -214,8 +295,6 @@ def zeropower_via_newtonschulz5(
     buf_a = torch.empty(mat_x.shape[:-2] + (n_size, n_size), dtype=mat_x.dtype, device=mat_x.device)
     buf_b = torch.empty_like(buf_a)
     buf_c = torch.empty(mat_x.shape, dtype=mat_x.dtype, device=mat_x.device)
-
-    step_coeffs = _resolve_ns_coefficients(steps, ns_variant, ns_coefficients)
 
     for coeff_a, coeff_b, coeff_c in step_coeffs:
         torch.matmul(mat_x, mat_x.mT, out=buf_a)
@@ -272,6 +351,9 @@ class Muon(BaseDistributedOptimizer):
             ns_variant: str = "asym5",
             hsdp_replica_count: Optional[Union[int, Tuple[int, ...]]] = None,
             momentum_mode: str = "legacy",
+            *,
+            ns_algorithm: str = "standard",
+            gram_newton_schulz_reset_iterations: Optional[Sequence[int]] = None,
             **advanced_options: Any,
     ) -> None:
         """Initialize Muon and build parameter-identity runtime caches.
@@ -285,6 +367,12 @@ class Muon(BaseDistributedOptimizer):
             nesterov: Whether to use Nesterov momentum.
             ns_steps: Newton-Schulz iteration count.
             ns_variant: Newton-Schulz coefficient variant.
+            ns_algorithm: Built-in algorithm, either "standard" or "gram".
+                Recreate this setting when restoring an optimizer checkpoint.
+            gram_newton_schulz_reset_iterations: Completed step counts after which
+                the built-in Gram path restarts. None defaults to restarting after
+                step two. An empty sequence disables restarts. Recreate this setting
+                when restoring an optimizer checkpoint.
             ns_coefficients: Optional custom Newton-Schulz coefficients.
             ns_epsilon: Numerical stability term used during normalization.
             zeropower_fn: Optional ``fn(local_tensor, steps=ns_steps)`` override.
@@ -310,6 +398,9 @@ class Muon(BaseDistributedOptimizer):
                 Both modes support distinct update and buffer coefficients.
         """
         advanced = _resolve_muon_advanced_options(advanced_options)
+        _validate_ns_algorithm(ns_algorithm)
+        if ns_algorithm == "gram" and advanced.zeropower_fn is not None:
+            raise ValueError("ns_algorithm='gram' cannot be combined with an explicit zeropower_fn")
         if not isinstance(advanced.overlap_shard_comm, bool):
             raise TypeError("overlap_shard_comm must be a bool")
         if momentum_mode not in ("legacy", "vanilla"):
@@ -350,6 +441,10 @@ class Muon(BaseDistributedOptimizer):
         super().__init__(params, defaults, is_muon=True, hsdp_replica_count=hsdp_replica_count)
         self.reshape_fn = advanced.reshape_fn
         self.zeropower_fn = advanced.zeropower_fn
+        self.ns_algorithm = ns_algorithm
+        self.gram_newton_schulz_reset_iterations = (
+            None if gram_newton_schulz_reset_iterations is None else tuple(gram_newton_schulz_reset_iterations)
+        )
         self.momentum_update_fn = advanced.momentum_update_fn
         self._update_muon_momentum_mode = momentum_mode
         self.ns_transform_fn = advanced.ns_transform_fn
@@ -1225,6 +1320,8 @@ class Muon(BaseDistributedOptimizer):
                 ns_variant=ns_variant,
                 epsilon=ns_epsilon,
                 ns_coefficients=ns_coefficients,
+                ns_algorithm=self.ns_algorithm,
+                gram_newton_schulz_reset_iterations=self.gram_newton_schulz_reset_iterations,
             )
         else:
             merged_update = self.zeropower_fn(merged_input, steps=ns_steps)

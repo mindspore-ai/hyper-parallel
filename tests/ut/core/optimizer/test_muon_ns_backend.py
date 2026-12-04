@@ -23,7 +23,12 @@ from unittest.mock import Mock, patch
 import torch
 
 from hyper_parallel.core.optimizer import get_hyper_optimizer
-from hyper_parallel.core.optimizer.muon import _NS_ASYM5_COEFFS, _NS_LEGACY_COEFFS
+from hyper_parallel.core.optimizer.muon import (
+    _NS_ASYM5_COEFFS,
+    _NS_LEGACY_COEFFS,
+    compute_muon_slice_scale,
+    zeropower_via_newtonschulz5,
+)
 
 
 class TestMuonNSBackendFactory(unittest.TestCase):
@@ -67,6 +72,60 @@ class TestMuonNSBackendFactory(unittest.TestCase):
             self.model, self.parameters, [], muon_kwargs={"zeropower_fn": self.callback},
         )
         self.assertIs(chain.optimizer.zeropower_fn, self.callback)
+        self.builder.assert_not_called()
+
+    def test_native_gram_uses_each_group_settings(self) -> None:
+        """Feature: Native Gram scheduling per Muon group.
+
+        Description: Use different coefficients and step counts across groups.
+        Expectation: Each group matches its direct Gram update with the configured restarts.
+        """
+        groups = [
+            {"params": [self.parameters[0]], "ns_steps": 3, "ns_epsilon": 1e-6},
+            {"params": [self.parameters[1]], "ns_steps": 6, "ns_variant": "legacy"},
+        ]
+        chain = get_hyper_optimizer(
+            self.model, groups, [], muon_kwargs={
+                "muon_ns_algorithm": "gram",
+                "muon_gram_newton_schulz_reset_iterations": [1, 4],
+                "momentum": 0.0,
+            },
+        )
+        self.assertIsNone(chain.optimizer.zeropower_fn)
+        self.assertNotIn("ns_algorithm", chain.optimizer.param_groups[0])
+        generator = torch.Generator().manual_seed(23)
+        expected_params = []
+        for param, group in zip(self.parameters, chain.optimizer.param_groups):
+            param.grad = torch.randn(param.shape, generator=generator)
+            update = zeropower_via_newtonschulz5(
+                param.grad.bfloat16(), group["ns_steps"], group["ns_variant"], group["ns_epsilon"],
+                ns_algorithm="gram", gram_newton_schulz_reset_iterations=[1, 4],
+            )
+            update.mul_(compute_muon_slice_scale(update, group["matched_adamw_rms"]))
+            expected = param.detach() * (1 - group["lr"] * group["weight_decay"])
+            expected_params.append(expected.add_(update, alpha=-group["lr"]))
+        chain.step()
+        for param, expected in zip(self.parameters, expected_params):
+            torch.testing.assert_close(param, expected, rtol=0, atol=0)
+        self.builder.assert_not_called()
+
+    def test_native_gram_rejects_callback_and_optional_backend(self) -> None:
+        """Feature: Native Gram configuration validation.
+
+        Description: Choose native Gram with a callback or an optional backend.
+        Expectation: The factory rejects the conflict before loading the dependency.
+        """
+        with self.assertRaisesRegex(ValueError, "ns_algorithm.*zeropower_fn"):
+            get_hyper_optimizer(
+                self.model, self.parameters, [],
+                muon_kwargs={"ns_algorithm": "gram", "zeropower_fn": self.callback},
+            )
+        for backend in ("gram", "gram_quack"):
+            with self.subTest(backend=backend), self.assertRaisesRegex(ValueError, "muon_ns_backend.*ns_algorithm"):
+                get_hyper_optimizer(
+                    self.model, self.parameters, [], muon_ns_backend=backend,
+                    muon_kwargs={"ns_algorithm": "gram"},
+                )
         self.builder.assert_not_called()
 
     def test_invalid_backend_and_callback_conflict(self) -> None:
