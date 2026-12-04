@@ -22,6 +22,8 @@ from typing import Any
 
 import torch
 
+from hyper_parallel.tools.dryrun.simulation import is_device_runtime_simulated
+
 
 def _get_device_module(device: torch.device) -> Any:
     """Return the PyTorch device module that owns streams and events."""
@@ -227,7 +229,15 @@ def _resolve_device(device: Any = None, *, communication_backend: str = "hccl") 
 
 
 def _create_device_prefetcher(device: Any = None) -> DeviceStepPrefetcher | None:
-    """Create an H2D copy stage only when an accelerator is selected."""
+    """Create an H2D copy stage only when an accelerator is selected.
+
+    A simulated run is excluded on purpose: the stage binds the device and
+    copies for real, which is the opposite of a run that must not touch an
+    accelerator, and its pinned staging buffers are host traffic a logical
+    memory tracker does not attribute.
+    """
+    if is_device_runtime_simulated():
+        return None
     device = _resolve_device(device)
     if device.type == "cpu":
         return None
