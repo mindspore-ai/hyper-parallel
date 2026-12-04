@@ -16,7 +16,7 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 from torch import nn
@@ -41,9 +41,12 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2 im
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.compressed_sparse_attention2 import (
     reference_sparse_attention,
 )
+from hyper_parallel.components.quantization.quantizers.csa2 import csa2_cache as cache_ops
+from hyper_parallel.components.quantization.quantizers.csa2 import CSA2CacheQuantizer
 from hyper_parallel.distributed.context_parallel.indexer_balance import indexer_task_plan, indexer_route
 from hyper_parallel.distributed.context_parallel.sequence_dispatch import document_prefix_route, sliding_window_route
 from hyper_parallel.trainer.config import PlanOverride, ReplaceAction, Target, entries_to_module_replacements
+from tests.ut.components.quantization.csa2_cpu_reference import install_cache_standins
 
 
 def _source(index_source=False):
@@ -379,6 +382,349 @@ class TestNaturalDocumentCompression(unittest.TestCase):
                 )
         native.assert_called_once()
         torch.testing.assert_close(output, query.transpose(1, 2), rtol=0, atol=0)
+
+
+class TestPackedCacheAttentionRouting(unittest.TestCase):
+    """Packed KV changes the bank values while retaining each attention implementation."""
+
+    def setUp(self) -> None:
+        """Install CPU codecs only for routing and STE tests."""
+        install_cache_standins(self)
+        source = _source()
+        source.num_heads = 2
+        source.sinks = nn.Parameter(torch.tensor([-.2, .3], dtype=torch.bfloat16))
+        source.sliding_window = 3
+        source.scaling = .2
+        self.source = source
+
+    def test_shared_state_read_keeps_main_kv_packed_until_consumer(self):
+        """Reuse the existing read API without eagerly decoding the Main cache."""
+        state = attention_impl.SharedCompressedAttentionState()
+        main = torch.randn(1, 3, 32, dtype=torch.bfloat16)
+        packed = CSA2CacheQuantizer("main_kv").quantize(main)
+        state.publish_compressed_kv(0, packed)
+        with patch.object(attention_impl.CSA2CacheQuantizer, "dequantize", side_effect=AssertionError("eager decode")):
+            self.assertIs(state.require_compressed_kv(0, 1), packed)
+
+        state.publish_compressed_kv(2, main)
+        self.assertIs(state.require_compressed_kv(2, 3), main)
+
+    def test_unfused_uses_reference_for_packed_multibatch_and_preserves_gradients(self):
+        """Both KV producers and the sink receive the original reference gradient."""
+        torch.manual_seed(37)
+        module = CompressedSparseAttention2(module=self.source, use_fused_ops=False)
+        query = torch.randn(2, 2, 3, 32, dtype=torch.bfloat16, requires_grad=True)
+        raw = torch.randn(2, 1, 5, 32, dtype=torch.bfloat16, requires_grad=True)
+        main = torch.randn(2, 3, 32, dtype=torch.bfloat16, requires_grad=True)
+        raw_cache = CSA2CacheQuantizer("swa_kv").quantize(raw)
+        main_cache = CSA2CacheQuantizer("main_kv").quantize(main)
+        topk = torch.tensor([[[0, 1], [1, 2], [2, -1]], [[0, -1], [1, 1], [2, 0]]])
+        with patch.object(attention_impl, "reference_sparse_attention", wraps=reference_sparse_attention) as reference:
+            output = module._run_sparse_attention(  # pylint: disable=protected-access
+                query, raw_cache, main_cache, topk, 2, 5, None, ((0, 3, 0, 3, 0),),
+            )
+        reference.assert_called_once()
+        self.assertIs(type(reference.call_args.args[1]), torch.Tensor)
+        gradients = torch.autograd.grad(output.float().square().sum(), (query, raw, main, module.sinks))
+
+        query_ref = query.detach().requires_grad_()
+        raw_ref = CSA2CacheQuantizer.dequantize(raw_cache).detach().requires_grad_()
+        main_ref = CSA2CacheQuantizer.dequantize(main_cache).detach().requires_grad_()
+        sinks_ref = module.sinks.detach().requires_grad_()
+        bank, indices = module._build_sparse_indices(  # pylint: disable=protected-access
+            raw_ref, main_ref, topk, 3, 2, 5, None,
+        )
+        expected = reference_sparse_attention(query_ref, bank, indices, sinks_ref, .2)
+        expected_gradients = torch.autograd.grad(
+            expected.float().square().sum(), (query_ref, raw_ref, main_ref, sinks_ref),
+        )
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
+        for observed, target in zip(gradients, expected_gradients):
+            torch.testing.assert_close(observed, target, rtol=0, atol=0)
+
+    def test_fused_decodes_packed_banks_before_original_smla_and_keeps_ste(self):
+        """The fused call receives BF16 banks and its gradient reaches both producers."""
+        self.source.compress_ratio = 2
+        module = CompressedSparseAttention2(module=self.source, use_fused_ops=True)
+        query = torch.ones(1, 2, 2, 32, dtype=torch.bfloat16, requires_grad=True)
+        raw = torch.ones(1, 1, 3, 32, dtype=torch.bfloat16, requires_grad=True)
+        main = torch.ones(1, 2, 32, dtype=torch.bfloat16, requires_grad=True)
+        topk = torch.zeros(1, 2, 2, dtype=torch.int32)
+
+        def fused_stub(q, raw_bank, main_bank, indices, sinks, *args):
+            """Use a differentiable stand-in for SMLA's Q/KV/sink outputs."""
+            del indices, args
+            return (q.transpose(1, 2) + raw_bank.mean(dim=2).unsqueeze(1)
+                    + main_bank.mean(dim=1).view(1, 1, 1, 32) + sinks.view(1, 1, 2, 1))
+
+        with patch.object(attention_impl, "supports_fused_attention_inputs", return_value=True):
+            with patch.object(attention_impl, "sparse_flash_mla", side_effect=fused_stub) as fused:
+                output = module._run_sparse_attention(  # pylint: disable=protected-access
+                    query, CSA2CacheQuantizer("swa_kv").quantize(raw), CSA2CacheQuantizer("main_kv").quantize(main),
+                    topk, 0, 4, None, ((0, 2, 0, 2, 0),),
+                )
+        fused.assert_called_once()
+        self.assertIs(type(fused.call_args.args[1]), torch.Tensor)
+        self.assertIs(type(fused.call_args.args[2]), torch.Tensor)
+        output.sum().backward()
+        for value in (query, raw, main, module.sinks):
+            self.assertIsNotNone(value.grad)
+            self.assertTrue(torch.count_nonzero(value.grad))
+
+    def test_fused_forward_shares_main_decode_without_teacher_gradients(self):
+        """One layer reuses its decoded Main bank while shared storage remains packed."""
+        module = CompressedSparseAttention2(module=_source(index_source=True), use_fused_ops=True)
+        query = torch.ones(1, 1, 2, 32, dtype=torch.bfloat16, requires_grad=True)
+        main = torch.ones(1, 2, 32, dtype=torch.bfloat16, requires_grad=True)
+        cache = CSA2CacheQuantizer("main_kv").quantize(main)
+        indices = torch.zeros(1, 2, 2, dtype=torch.int32)
+        student = torch.ones(1, 2, 1, 16, requires_grad=True)
+        indexed = SimpleNamespace(index_query=student, index_key=torch.ones(1, 2, 16),
+                                  merge_weight=torch.ones(1, 2, 1), topk_indices=indices)
+        inputs = SimpleNamespace(query=query, key_value=torch.ones(1, 1, 2, 32, dtype=torch.bfloat16),
+                                 indexer_output=indexed, raw_key_offset=0)
+        document = SimpleNamespace(query_segments=((0, 2, 0, 2, 0),), query_offset=0, global_length=2,
+                                   segment_starts=None, raw_document_starts=(), global_key_length=2)
+        state = attention_impl.SharedCompressedAttentionState()
+        state.publish_compressed_kv(0, cache)
+        state.publish_topk_indices(0, indices)
+
+        def attention_stub(q, _raw, bank, *_args):
+            return q.transpose(1, 2) + bank.mean(dim=1).view(1, 1, 1, 32)
+
+        def teacher_stub(index_q, _key, _weights, _q, bank, *_args):
+            return index_q.sum() * bank.float().sum()
+
+        with (
+            patch.multiple(module, _validate_forward_inputs=Mock(return_value=(state, None, 1, 2)),
+                           prepare_document_inputs=Mock(return_value=document),
+                           prepare_attention_inputs=Mock(return_value=None),
+                           exchange_attention=Mock(return_value=inputs), _project_output=lambda output, *_args: output),
+            patch.object(attention_impl, "supports_fused_attention_inputs", return_value=True),
+            patch.object(attention_impl, "sparse_flash_mla", side_effect=attention_stub) as attention_call,
+            patch.object(loss_impl, "validate_fused_kl_inputs"),
+            patch.object(loss_impl, "sparse_lightning_indexer_kl_loss", side_effect=teacher_stub) as teacher_call,
+            patch.object(cache_ops, "dequantize_main_kv", wraps=cache_ops.dequantize_main_kv) as decode,
+        ):
+            output, _ = module(torch.ones(1, 2, 2), {"compress": (None, None)}, None, None)
+        decode.assert_called_once()
+        teacher_bank = teacher_call.call_args.args[4]
+        attention_bank = attention_call.call_args.args[2]
+        self.assertEqual(teacher_bank.data_ptr(), attention_bank.data_ptr())
+        self.assertFalse(teacher_bank.requires_grad)
+        self.assertTrue(attention_bank.requires_grad)
+        self.assertIs(state.require_compressed_kv(0, 1), cache)
+        output.sum().backward()
+        torch.testing.assert_close(main.grad, torch.ones_like(main), rtol=0, atol=0)
+        torch.testing.assert_close(query.grad, torch.ones_like(query), rtol=0, atol=0)
+        self.assertTrue(torch.count_nonzero(student.grad))
+
+
+class TestPackedCacheIndexerKL(unittest.TestCase):
+    """KL reads the Main teacher at the granularity required by its implementation."""
+
+    def setUp(self) -> None:
+        """Use CPU codecs while exercising the real KL and cache boundaries."""
+        install_cache_standins(self)
+
+    def test_reference_kl_decodes_only_selected_main_rows_and_matches_dense_gradients(self):
+        """Sparse teacher reads preserve loss and student gradients across batches and empty rows."""
+        torch.manual_seed(41)
+        query = torch.randn(2, 3, 2, 16, requires_grad=True)
+        key = torch.randn(2, 5, 16, requires_grad=True)
+        weights = torch.randn(2, 3, 2, requires_grad=True)
+        dense_inputs = tuple(value.detach().clone().requires_grad_() for value in (query, key, weights))
+        main = torch.randn(2, 5, 16, requires_grad=True)
+        cache = CSA2CacheQuantizer("main_kv").quantize(main)
+        dense_main = CSA2CacheQuantizer.dequantize(cache).detach()
+        teacher_query = torch.randn(2, 2, 3, 16, requires_grad=True)
+        sinks = torch.tensor([.1, -.2], requires_grad=True)
+        indices = torch.tensor([[[0, 2, 2], [-1, -1, -1], [4, 1, -1]],
+                                [[3, 0, -1], [1, 4, 2], [-1, -1, -1]]])
+        options = {"attention_scale": .25, "loss_coeff": .7, "query_chunk_size": 2}
+
+        dense_loss = loss_impl.shared_compressed_indexer_kl_loss(
+            *dense_inputs, teacher_query, dense_main, indices, sinks, **options,
+        )
+        with patch.object(loss_impl.CSA2CacheQuantizer, "dequantize", side_effect=AssertionError("dense KL read")):
+            with patch.object(cache_ops, "dequantize_main_kv", wraps=cache_ops.dequantize_main_kv) as unpack:
+                packed_loss = loss_impl.shared_compressed_indexer_kl_loss(
+                    query, key, weights, teacher_query, cache, indices, sinks, **options,
+                )
+        self.assertEqual(unpack.call_count, 2)
+        self.assertEqual([call.args[0].shape for call in unpack.call_args_list],
+                         [torch.Size((2, 2, 3, 9)), torch.Size((2, 1, 3, 9))])
+        torch.testing.assert_close(packed_loss, dense_loss, rtol=0, atol=0)
+        packed_gradients = torch.autograd.grad(packed_loss, (query, key, weights))
+        dense_gradients = torch.autograd.grad(dense_loss, dense_inputs)
+        for observed, expected in zip(packed_gradients, dense_gradients):
+            torch.testing.assert_close(observed, expected, rtol=0, atol=0)
+        self.assertIsNone(main.grad)
+        self.assertIsNone(teacher_query.grad)
+        self.assertIsNone(sinks.grad)
+
+    @staticmethod
+    def _low_precision_inputs(dtype, scale_format="e4m3", teacher_length=4):
+        """Build repeated, invalid, and rank-local out-of-range teacher rows."""
+        torch.manual_seed(43)
+        query = torch.randn(2, 5, 2, 16, dtype=dtype, requires_grad=True)
+        key = torch.randn(2, 6, 16, dtype=dtype, requires_grad=True)
+        weights = torch.randn(2, 5, 2, dtype=dtype, requires_grad=True)
+        teacher_query = torch.randn(2, 2, 5, 16, dtype=dtype, requires_grad=True)
+        main = torch.randn(2, teacher_length, 16, dtype=dtype, requires_grad=True)
+        cache = CSA2CacheQuantizer("main_kv", scale_format).quantize(main)
+        rows = torch.tensor([[0, 2, 2, -1, 3, 5], [-1, -1, -1, -1, -1, -1],
+                             [4, 1, 1, 0, -1, 3], [1, 3, 0, 0, 2, -1],
+                             [2, 2, 5, 4, -1, 0]])
+        rows = torch.cat((rows, rows[:, :2]), dim=-1)
+        indices = torch.stack((rows, rows.flip(0)))
+        sinks = torch.tensor([.1, -.2], dtype=dtype, requires_grad=True)
+        return (query, key, weights, teacher_query, cache, indices, sinks), main
+
+    def test_reference_kl_reuses_bounded_low_precision_bank_with_exact_gradients(self):
+        """Reuse BF16/FP16 decode rounding with exact loss and student gradients."""
+        options = {"attention_scale": .25, "loss_coeff": .7, "query_chunk_size": 2}
+        for dtype in (torch.bfloat16, torch.float16):
+            for scale_format in ("e4m3", "e8m7"):
+                with self.subTest(dtype=dtype, scale_format=scale_format):
+                    inputs, main = self._low_precision_inputs(dtype, scale_format)
+                    students = inputs[:3]
+                    teachers = (main, inputs[3], inputs[6])
+                    with patch.object(loss_impl, "_MAX_FP32_BANK_BYTES", 0):
+                        old_loss = loss_impl.shared_compressed_indexer_kl_loss(*inputs, **options)
+                    old_grads = torch.autograd.grad(old_loss, (*students, *teachers), allow_unused=True)
+                    with patch.object(cache_ops, "dequantize_main_kv", wraps=cache_ops.dequantize_main_kv) as codec:
+                        with patch.object(loss_impl.CSA2CacheQuantizer, "dequantize_selected",
+                                          side_effect=AssertionError("repeated selected decode")):
+                            new_loss = loss_impl.shared_compressed_indexer_kl_loss(*inputs, **options)
+                    new_grads = torch.autograd.grad(new_loss, (*students, *teachers), allow_unused=True)
+
+                    self.assertEqual(codec.call_count, 1)
+                    self.assertEqual(codec.call_args.args[0].shape, inputs[4].packed.shape)
+                    self.assertEqual(codec.call_args.args[2], dtype)
+                    torch.testing.assert_close(new_loss, old_loss, rtol=0, atol=0)
+                    for observed, expected in zip(new_grads[:3], old_grads[:3]):
+                        torch.testing.assert_close(observed, expected, rtol=0, atol=0)
+                    self.assertEqual(new_grads[3:], (None, None, None))
+                    self.assertEqual(old_grads[3:], (None, None, None))
+                    self.assertTrue(torch.equal(new_grads[0][0, 1], torch.zeros_like(new_grads[0][0, 1])))
+                    self.assertTrue(torch.equal(new_grads[2][0, 1], torch.zeros_like(new_grads[2][0, 1])))
+
+    def test_packed_teacher_sentinels_match_selected_codec_at_every_boundary(self):
+        """Sentinel gathers preserve local rows, duplicates, and both out-of-range directions."""
+        for dtype in (torch.bfloat16, torch.float16):
+            for scale_format in ("e4m3", "e8m7"):
+                with self.subTest(dtype=dtype, scale_format=scale_format):
+                    inputs, _ = self._low_precision_inputs(dtype, scale_format)
+                    cache = inputs[4].detach()
+                    indices = torch.tensor([[[-7, -1, 0, 3, 4, 99, 2, 2]]], dtype=torch.int32)
+                    indices = indices.expand(2, -1, -1)
+                    with torch.no_grad():
+                        expected = CSA2CacheQuantizer.dequantize_selected(cache, indices).float()
+                        bank = loss_impl._prepare_packed_teacher_bank(cache, selected_count=100)
+                        self.assertEqual(bank.shape, (2, 6, 16))
+                        self.assertEqual(bank.dtype, torch.float32)
+                        self.assertTrue(torch.equal(bank[:, 0], torch.zeros_like(bank[:, 0])))
+                        self.assertTrue(torch.equal(bank[:, -1], torch.zeros_like(bank[:, -1])))
+                        decoded = CSA2CacheQuantizer.dequantize(cache).float()
+                        torch.testing.assert_close(bank[:, 1:-1], decoded, rtol=0, atol=0)
+                        observed = loss_impl.gather_selected_keys(
+                            bank, indices.clamp(min=-1, max=cache.shape[1]).long() + 1,
+                        )
+                    torch.testing.assert_close(observed, expected, rtol=0, atol=0)
+                    self.assertFalse(bank.requires_grad)
+
+    def test_reference_kl_respects_fp32_bank_cap_and_strict_selected_budget(self):
+        """Decode once only within both byte budgets, keeping FP32 selected reads."""
+        options = {"attention_scale": .25, "loss_coeff": .7, "query_chunk_size": 2}
+        cases = ((torch.bfloat16, 8, 768, True), (torch.bfloat16, 8, 767, False),
+                 (torch.bfloat16, 6, 768, False), (torch.bfloat16, 5, 768, False),
+                 (torch.float32, 8, 768, False))
+        for dtype, topk, cap_bytes, full_decode in cases:
+            with self.subTest(dtype=dtype, topk=topk, cap_bytes=cap_bytes):
+                inputs, _ = self._low_precision_inputs(dtype)
+                inputs = (*inputs[:5], inputs[5][..., :topk], inputs[6])
+                with patch.object(loss_impl, "_MAX_FP32_BANK_BYTES", cap_bytes):
+                    with patch.object(loss_impl.CSA2CacheQuantizer, "dequantize",
+                                      wraps=loss_impl.CSA2CacheQuantizer.dequantize) as full:
+                        with patch.object(loss_impl.CSA2CacheQuantizer, "dequantize_selected",
+                                          wraps=loss_impl.CSA2CacheQuantizer.dequantize_selected) as selected:
+                            loss = loss_impl.shared_compressed_indexer_kl_loss(*inputs, **options)
+                self.assertTrue(torch.isfinite(loss))
+                self.assertEqual(full.call_count, int(full_decode))
+                self.assertEqual(selected.call_count, 0 if full_decode else 3)
+
+    def test_reference_kl_empty_teacher_matches_zero_rows_without_decoding(self):
+        """An empty received teacher still supplies zero rows for valid student IDs."""
+        inputs, main = self._low_precision_inputs(torch.bfloat16, teacher_length=0)
+        options = {"attention_scale": .25, "loss_coeff": .7, "query_chunk_size": 2}
+        dense_inputs = (*inputs[:4], torch.zeros_like(inputs[1]), *inputs[5:])
+        expected = loss_impl.shared_compressed_indexer_kl_loss(*dense_inputs, **options)
+        expected_grads = torch.autograd.grad(expected, inputs[:3])
+        with patch.object(loss_impl.CSA2CacheQuantizer, "dequantize", side_effect=AssertionError("empty full read")):
+            with patch.object(cache_ops, "dequantize_main_kv", side_effect=AssertionError("empty codec read")):
+                observed = loss_impl.shared_compressed_indexer_kl_loss(*inputs, **options)
+        observed_grads = torch.autograd.grad(observed, (*inputs[:3], main), allow_unused=True)
+        torch.testing.assert_close(observed, expected, rtol=0, atol=0)
+        for actual, reference in zip(observed_grads[:3], expected_grads):
+            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+        self.assertIsNone(observed_grads[3])
+
+    def test_reference_kl_empty_queries_and_student_bank_skip_teacher_decode(self):
+        """Empty work returns connected zero student gradients without reading bytes."""
+        for empty in ("queries", "student_bank"):
+            with self.subTest(empty=empty):
+                inputs, main = self._low_precision_inputs(torch.bfloat16)
+                query, key, weights, teacher_query, cache, indices, sinks = inputs
+                if empty == "queries":
+                    query = query[:, :0].detach().requires_grad_()
+                    weights = weights[:, :0].detach().requires_grad_()
+                    teacher_query = teacher_query[:, :, :0]
+                    indices = indices[:, :0]
+                else:
+                    key = key[:, :0].detach().requires_grad_()
+                    indices = torch.full_like(indices, -1)
+                with patch.object(loss_impl.CSA2CacheQuantizer, "dequantize",
+                                  side_effect=AssertionError("empty full read")):
+                    with patch.object(loss_impl.CSA2CacheQuantizer, "dequantize_selected",
+                                      side_effect=AssertionError("empty selected read")):
+                        loss = loss_impl.shared_compressed_indexer_kl_loss(
+                            query, key, weights, teacher_query, cache, indices, sinks,
+                            attention_scale=.25, loss_coeff=.7, query_chunk_size=2,
+                        )
+                grads = torch.autograd.grad(loss, (query, key, weights, main), allow_unused=True)
+                self.assertEqual(loss.item(), 0.0)
+                for grad in grads[:3]:
+                    self.assertTrue(torch.equal(grad, torch.zeros_like(grad)))
+                self.assertIsNone(grads[3])
+
+    def test_fused_kl_decodes_full_main_once_and_detaches_teacher(self):
+        """The existing fused interface receives a floating, detached Main bank."""
+        query = torch.randn(1, 2, 2, 16, requires_grad=True)
+        key = torch.randn(1, 5, 16, requires_grad=True)
+        weights = torch.randn(1, 2, 2, requires_grad=True)
+        teacher_query = torch.randn(1, 2, 2, 16, requires_grad=True)
+        main = torch.randn(1, 5, 16, requires_grad=True)
+        cache = CSA2CacheQuantizer("main_kv").quantize(main)
+        indices = torch.tensor([[[0, 2], [1, 4]]], dtype=torch.int32)
+        sinks = torch.zeros(2, requires_grad=True)
+        with patch.object(loss_impl, "validate_fused_kl_inputs") as validate:
+            with patch.object(loss_impl, "sparse_lightning_indexer_kl_loss", return_value=query.sum()) as fused:
+                with patch.object(cache_ops, "dequantize_main_kv", wraps=cache_ops.dequantize_main_kv) as unpack:
+                    result = loss_impl.shared_compressed_indexer_kl_loss(
+                        query, key, weights, teacher_query, cache, indices, sinks,
+                        attention_scale=.25, loss_coeff=.7, query_segments=((0, 2, 0, 5, 0),), use_fused=True,
+                    )
+        validate.assert_called_once()
+        fused.assert_called_once()
+        self.assertIs(result, fused.return_value)
+        self.assertEqual(unpack.call_count, 1)
+        self.assertEqual(unpack.call_args.args[0].shape, torch.Size((1, 5, 9)))
+        self.assertIs(type(fused.call_args.args[4]), torch.Tensor)
+        self.assertEqual(fused.call_args.args[4].shape, main.shape)
+        self.assertFalse(fused.call_args.args[3].requires_grad)
+        self.assertFalse(fused.call_args.args[4].requires_grad)
+        self.assertFalse(fused.call_args.args[6].requires_grad)
 
 
 class TestSharedCompressedCPPlans(unittest.TestCase):

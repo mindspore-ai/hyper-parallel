@@ -997,6 +997,32 @@ def entries_to_module_replacement_requests(
     return tuple(result)
 
 
+def _replacement_dtype_scheme(
+    entry: PlanOverride, config: Optional[LowPrecisionConfig], direct_formats: frozenset[str],
+) -> Optional[LowPrecisionDtypeScheme]:
+    """Resolve a weight/activation policy for an active module replacement."""
+    implementation = entry.replace.implementation
+    target = (implementation.requested_target if isinstance(implementation, ReplacementTarget)
+              else implementation.callable)
+    consumes_direct_format = not direct_formats.isdisjoint(getattr(target, "low_precision_formats", ()))
+    scheme_name = getattr(implementation, "low_precision_dtype_scheme", None)
+    if consumes_direct_format and (entry.low_precision_dtype_scheme is not None or scheme_name is not None):
+        raise ValueError(
+            f"plan_overrides match={entry.match!r} cannot select a W/A dtype scheme "
+            "and CSA2 formats on the same replacement"
+        )
+    if scheme_name is not None:
+        if entry.low_precision_dtype_scheme is not None:
+            raise ValueError(
+                f"plan_overrides match={entry.match!r}: specify dtype scheme only inside replace.implementation")
+        if config is None:
+            raise ValueError(f"plan_overrides match={entry.match!r}: dtype scheme requires training.low_precision")
+        return config.resolve_dtype_scheme(scheme_name)
+    if entry.when == "low_precision" and config is not None and not consumes_direct_format:
+        return config.resolve_dtype_scheme(entry.low_precision_dtype_scheme)
+    return None
+
+
 def entries_to_module_replacements(
     entries: List[PlanOverride],
     *,
@@ -1012,6 +1038,7 @@ def entries_to_module_replacements(
     """
 
     effective_config = low_precision_config if low_precision_enabled else None
+    direct_formats = effective_config.active_direct_formats() if effective_config is not None else frozenset()
     rules = []
     for entry_index, entry in enumerate(entries):
         if entry.replace is None or entry.replace.kind != "module":
@@ -1020,17 +1047,7 @@ def entries_to_module_replacements(
             continue
         _validate_replacement_entry(entry, effective_config)
         patterns = (entry.match,) if isinstance(entry.match, str) else tuple(entry.match)
-        policy = None
-        scheme_name = getattr(entry.replace.implementation, "low_precision_dtype_scheme", None)
-        if scheme_name is not None:
-            if entry.low_precision_dtype_scheme is not None:
-                raise ValueError(
-                    f"plan_overrides match={entry.match!r}: specify dtype scheme only inside replace.implementation")
-            if low_precision_config is None:
-                raise ValueError(f"plan_overrides match={entry.match!r}: dtype scheme requires training.low_precision")
-            policy = low_precision_config.resolve_dtype_scheme(scheme_name)
-        elif entry.when == "low_precision" and effective_config is not None:
-            policy = effective_config.resolve_dtype_scheme(entry.low_precision_dtype_scheme)
+        policy = _replacement_dtype_scheme(entry, low_precision_config, direct_formats)
         serialized_target = entry.replace.implementation.to_dict()
         rules.append(
             ModuleReplacementSpec(

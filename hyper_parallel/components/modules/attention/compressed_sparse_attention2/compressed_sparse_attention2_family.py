@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from functools import partial
 from typing import Any
 
@@ -24,6 +25,7 @@ from torch import nn
 from hyper_parallel.components.modules.module_family import (
     ModuleFamily, SelectorSpec, VariantRule, build_family, register_module_family,
 )
+from hyper_parallel.components.quantization.config import LowPrecisionConfig
 from hyper_parallel.core.dtensor.placement_types import Partial, Replicate, Shard
 from hyper_parallel.distributed._builder.family_layout import validate_tp_boundary
 from hyper_parallel.distributed.context_parallel.indexer_balance import (
@@ -34,7 +36,7 @@ from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.replacement import module_replacement
 from .compressed_sparse_attention2 import CompressedSparseAttention2Module
 from .cp_compressed_sparse_attention2 import CPCompressedSparseAttention2, _TPCompressedSparseAttention2
-
+from .quantize_compressed_sparse_attention2 import QuantizeCompressedSparseAttention2Module
 
 def _sharding(*, module: nn.Module, module_fqn: str, member: Any, context: Any) -> ModuleShardingSpec:
     """Declare parameter roles and let the framework execute the TP/SP boundary."""
@@ -125,14 +127,37 @@ def _build_local(*, config: Any = None, module: nn.Module | None = None, layer_i
     """Retain CP options in family provenance without adding them to local math."""
     del module_fqn, indexer_load_balance, main_kv_comm, indexer_balance_block_size, indexer_zigzag_min_length
     implementation = (_TPCompressedSparseAttention2 if context is not None and context.get("tp_size", 1) > 1
-                      else CompressedSparseAttention2Module)
-    return implementation(module, config=config, layer_idx=layer_idx, use_fused_ops=use_fused_ops)
+                      else QuantizeCompressedSparseAttention2Module)
+    return implementation(module, config=config, layer_idx=layer_idx, use_fused_ops=use_fused_ops,
+                          low_precision=_active_low_precision_config(context))
+
+
+def _build_cp(*, config: Any = None, module: nn.Module | None = None, layer_idx: int = 0,
+              module_fqn: str = "", context: Any = None, use_fused_ops: bool = False,
+              indexer_load_balance: str = "none", main_kv_comm: str = "all_gather",
+              indexer_balance_block_size: int | None = None,
+              indexer_zigzag_min_length: int | None = None) -> nn.Module:
+    """Build the CP variant with the active low-precision policy."""
+    del module_fqn
+    return CPCompressedSparseAttention2(
+        module, config=config, layer_idx=layer_idx, use_fused_ops=use_fused_ops,
+        indexer_load_balance=indexer_load_balance, main_kv_comm=main_kv_comm,
+        indexer_balance_block_size=indexer_balance_block_size,
+        indexer_zigzag_min_length=indexer_zigzag_min_length,
+        low_precision=_active_low_precision_config(context),
+    )
+
+
+def _active_low_precision_config(context: Any) -> LowPrecisionConfig | None:
+    """Return the enabled low-precision policy from the build context."""
+    policy = context.get("low_precision") if isinstance(context, Mapping) else None
+    return policy if isinstance(policy, LowPrecisionConfig) and policy.enabled else None
 
 
 _reference = partial(_build_local, use_fused_ops=False)
 _fused = partial(_build_local, use_fused_ops=True)
-_cp_reference = partial(CPCompressedSparseAttention2, use_fused_ops=False)
-_cp_fused = partial(CPCompressedSparseAttention2, use_fused_ops=True)
+_cp_reference = partial(_build_cp, use_fused_ops=False)
+_cp_fused = partial(_build_cp, use_fused_ops=True)
 
 
 @module_replacement
@@ -166,6 +191,8 @@ def CompressedSparseAttention2(  # pylint: disable=invalid-name
         indexer_zigzag_min_length=indexer_zigzag_min_length,
     )
 
+# Declare direct cache formats separately from W/A quantization.
+CompressedSparseAttention2.low_precision_formats = frozenset(("indexer_qk", "main_kv", "swa_kv"))
 
 _PATH = __name__
 register_module_family(ModuleFamily(

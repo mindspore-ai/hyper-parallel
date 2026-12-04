@@ -33,7 +33,7 @@ class TestTPScoreGraph(unittest.TestCase):
     @staticmethod
     def _callback() -> Callable[[torch.Tensor], torch.Tensor]:
         """Build a reducer using a fake two-rank TP group."""
-        return partial(adapter._reduce_scores, group="mock-group")
+        return partial(adapter.sum_head_scores, group="mock-group")
 
     def test_eager_preserves_native_functional_autograd(self) -> None:
         """Feature: Functional Indexer score SUM in ordinary eager execution.
