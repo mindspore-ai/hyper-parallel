@@ -21,11 +21,14 @@ __all__ = [
     "chunk_update_by_layout",
     "fused_allgather_dtensor_params",
     "get_or_alloc_buffer",
+    "ShardExchange",
+    "gather_ns_inputs_to_owners",
 ]
 
 import math
 import logging
 
+from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -600,3 +603,165 @@ def fused_allgather_dtensor_params(
         current_tensors = new_tensors  # type: ignore[assignment]
 
     return current_tensors
+
+
+@dataclass
+class ShardExchange:
+    """One shard-axis exchange, with both layouts in process-group rank order."""
+
+    group: dist.ProcessGroup
+    by_owner: List[List[torch.Tensor]]
+    owned: List[torch.Tensor]
+    metadata: Dict[torch.Tensor, ParamShardStageMeta]
+    shard_splits: List[int]
+    owner_splits: List[int]
+    device: torch.device
+
+    def _exchange(
+            self, pieces: List[torch.Tensor], send_splits: List[int], recv_splits: List[int],
+            buffer_cache: Optional[Dict],
+    ) -> Tuple[torch.Tensor, torch.Tensor, dist.Work]:
+        """Retain both buffers until the caller joins the exchange."""
+        size = sum(send_splits)
+        comm_device = _comm_device_for_group(self.group, self.device)
+        key = ("muon_a2av_send", comm_device)
+        send = get_or_alloc_buffer(buffer_cache, key, size, torch.bfloat16, comm_device)[:size]
+        if size:
+            torch.cat([piece.reshape(-1).to(comm_device) for piece in pieces], out=send)
+        recv = send.new_empty((sum(recv_splits),))
+        work = dist.all_to_all_single(
+            recv, send, output_split_sizes=recv_splits, input_split_sizes=send_splits, group=self.group, async_op=True,
+        )
+        return send, recv, work
+
+    def gather(
+            self, inputs: Dict[torch.Tensor, torch.Tensor], buffer_cache: Optional[Dict],
+            while_gathering: Optional[Callable[[], None]],
+    ) -> Dict[torch.Tensor, torch.Tensor]:
+        """Run independent work while peers route the input shards to their owners.
+
+        Args:
+            inputs: Parameter to input shard on the local compute device.
+            buffer_cache: Reusable send buffers for this pipeline stage.
+            while_gathering: Independent work to run before joining the collective.
+        """
+        pieces = [inputs[p] for params in self.by_owner for p in params]
+        _, recv, work = self._exchange(pieces, self.shard_splits, self.owner_splits, buffer_cache)
+        try:
+            if while_gathering is not None:
+                while_gathering()
+        finally:
+            work.wait()
+        recv = recv.to(self.device)
+        chunks = defaultdict(list)
+        offset = 0
+        for peer in range(len(self.by_owner)):
+            for param in self.owned:
+                shape = self.metadata[param].rank_shapes[peer]
+                count = math.prod(shape)
+                chunks[param].append(recv.narrow(0, offset, count).view(shape))
+                offset += count
+        return {p: torch.cat(chunks[p], dim=self.metadata[p].tensor_dim) for p in self.owned}
+
+    def scatter(
+            self, updates: Dict[torch.Tensor, torch.Tensor], buffer_cache: Optional[Dict],
+    ) -> "PendingShardUpdates":
+        """Submit the inverse exchange and defer reading its results.
+
+        Args:
+            updates: Full updates for this rank's compute assignments.
+            buffer_cache: Reusable send buffers for the return exchange.
+        """
+        chunks = {
+            p: updates[p].split(self.metadata[p].split_sizes, dim=self.metadata[p].tensor_dim) for p in self.owned
+        }
+        pieces = [chunks[p][peer] for peer in range(len(self.by_owner)) for p in self.owned]
+        send, recv, work = self._exchange(pieces, self.owner_splits, self.shard_splits, buffer_cache)
+        return PendingShardUpdates(self, send, recv, work)
+
+    def unpack(self, recv: torch.Tensor) -> Dict[torch.Tensor, torch.Tensor]:
+        """Restore each shard's local shape after the return exchange completes.
+
+        Args:
+            recv: Completed receive buffer in compute-owner rank order.
+        """
+        recv = recv.to(self.device)
+        shards = {}
+        offset = 0
+        for params in self.by_owner:
+            for param in params:
+                meta = self.metadata[param]
+                shape = meta.rank_shapes[meta.cur_rank_in_shard_group]
+                count = math.prod(shape)
+                shards[param] = recv.narrow(0, offset, count).view(shape)
+                offset += count
+        return shards
+
+
+@dataclass
+class PendingShardUpdates:
+    """Keep the send and receive buffers alive until the update shards are consumed."""
+
+    route: ShardExchange
+    send: torch.Tensor
+    recv: torch.Tensor
+    work: dist.Work
+
+    def wait(self, while_scattering: Optional[Callable[[], None]] = None) -> Dict[torch.Tensor, torch.Tensor]:
+        """Join the collective before reading its output, including on callback failure.
+
+        Args:
+            while_scattering: Independent work to run before the wait.
+        """
+        try:
+            if while_scattering is not None:
+                while_scattering()
+        finally:
+            self.work.wait()
+        return self.route.unpack(self.recv)
+
+
+def gather_ns_inputs_to_owners(
+        params: List[torch.Tensor], ns_inputs: Dict[torch.Tensor, torch.Tensor],
+        owners: Dict[torch.Tensor, Tuple[int, ...]], shard_pgs: Sequence[dist.ProcessGroup],
+        metadata: Dict[torch.Tensor, ParamShardMeta], buffer_cache: Optional[Dict],
+        while_gathering: Optional[Callable[[], None]] = None,
+) -> Tuple[Dict[torch.Tensor, torch.Tensor], List[ShardExchange]]:
+    """Gather a sub-batch to its NS owners one shard axis at a time.
+
+    Args:
+        params: Ordered communication membership, including empty local shards.
+        ns_inputs: Local BF16 inputs for parameters with gradients.
+        owners: Shard coordinates of the NS compute owner for each parameter.
+        shard_pgs: Process groups in layout reconstruction order.
+        metadata: Per-axis shard shapes measured during optimizer initialization.
+        buffer_cache: Reusable send buffers.
+        while_gathering: Independent work to submit during a stage's exchange.
+
+    Returns:
+        Owner-local NS inputs and the stages to traverse in reverse after NS.
+    """
+    if not params:
+        return {}, []
+    device = to_local_if_dtensor(params[0].data).device
+    current = {
+        p: ns_inputs[p] if p in ns_inputs else torch.zeros(metadata[p].local_shape, device=device, dtype=torch.bfloat16)
+        for p in params
+    }
+    stages = []
+    for axis, pg in enumerate(shard_pgs):
+        if pg is None or dist.get_world_size(pg) == 1 or not current:
+            continue
+        peers = dist.get_world_size(pg)
+        rank = dist.get_rank(pg)
+        by_owner = [[] for _ in range(peers)]
+        stage_meta = {p: metadata[p].stage_metas[axis] for p in current}
+        for param in current:
+            by_owner[owners[param][axis]].append(param)
+        owned = by_owner[rank]
+        shard_splits = [sum(current[p].numel() for p in params_for_peer) for params_for_peer in by_owner]
+        owner_splits = [sum(math.prod(stage_meta[p].rank_shapes[peer]) for p in owned) for peer in range(peers)]
+        stage = ShardExchange(pg, by_owner, owned, stage_meta, shard_splits, owner_splits, device)
+        current = stage.gather(current, buffer_cache, while_gathering)
+        stages.append(stage)
+    return current, stages
