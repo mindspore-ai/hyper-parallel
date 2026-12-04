@@ -21,12 +21,13 @@ import tempfile
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
 from torch import nn
 
-from hyper_parallel.components.modules.engram import EngramModule
+from hyper_parallel.components.modules.engram import EngramModule, host_state
 from hyper_parallel.distributed.mesh import MeshContext
 from hyper_parallel.models.deepseek_v41.adapter.engram.host_state import DeepseekV41HostState
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
@@ -226,8 +227,18 @@ def _run_host_engram(backend, device_type):
 
 
 def test_host_engram_four_rank_gloo():
-    """Verify the complete toy step on CPU/Gloo."""
-    _run_host_engram("gloo", "cpu")
+    """Save and reload owner replicas despite different norm reduction rounding."""
+    dense_norm = host_state.dense_grad_norm_sq_and_refs
+
+    def _dense_norm_with_group_rounding(*args):
+        squared_norm, refs = dense_norm(*args)
+        if dist.get_rank() >= 2:
+            # Model a few ULPs of reduction rounding in the second rank group.
+            squared_norm = squared_norm + 1.0e-5
+        return squared_norm, refs
+
+    with patch.object(host_state, "dense_grad_norm_sq_and_refs", _dense_norm_with_group_rounding):
+        _run_host_engram("gloo", "cpu")
 
 
 def test_host_engram_four_rank_hccl():
