@@ -24,12 +24,13 @@ import torch
 from torch import nn
 from torch.utils.checkpoint import DefaultDeviceType, checkpoint
 
+from hyper_parallel.core.activation_memory import swap_wrapper
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh, clear_device_mesh_cache
 from hyper_parallel.core.fully_shard.api import fully_shard
 from hyper_parallel.core.fully_shard.utils import CPUOffloadPolicy
 from hyper_parallel.core.dtensor.dtensor import SkipDTensorDispatch
 from hyper_parallel.core.pipeline_parallel.fsdp_comm_controller import FSDPCommController
-from hyper_parallel.core.pipeline_parallel.scheduler import Schedule1F1B, ScheduleGPipe
+from hyper_parallel.core.pipeline_parallel.scheduler import Schedule1F1B, ScheduleGPipe, ScheduleInterleaved1F1B
 from hyper_parallel.core.pipeline_parallel.stage import PipelineStage
 
 
@@ -249,6 +250,20 @@ class TestFSDPStageAutograd(unittest.TestCase):
         self.assertTrue(root.scheduler_ctx.lazy_init_done)
         self.assertIs(root.scheduler_ctx, child.scheduler_ctx)
         torch.testing.assert_close(model[0].weight.grad.to_local(), torch.full((2, 2), 2.0))
+
+    def test_hsdp_activation_swap_requires_supported_schedule_and_flag(self):
+        """Supported schedules accept wrapped sharded stages with swap enabled."""
+        for schedule_type in (ScheduleGPipe, Schedule1F1B, ScheduleInterleaved1F1B):
+            with self.subTest(schedule=schedule_type.__name__):
+                model = nn.Sequential(nn.Linear(2, 2))
+                fully_shard(model, mesh=self.mesh)
+                model[0] = swap_wrapper(model[0])
+                stage = PipelineStage(model, 0, 1, device=torch.device("cpu"), mesh=self.mesh)
+
+                with self.assertRaisesRegex(ValueError, "require swap=True"):
+                    schedule_type(stage, 2)
+                schedule = schedule_type(stage, 2, swap=True)
+                self.assertTrue(schedule._pp_swap_enabled)
 
     def test_deferred_finalization_requires_interval_one(self):
         """Reject incompatible settings before initialization and when enabling defer later."""
