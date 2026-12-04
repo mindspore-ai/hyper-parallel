@@ -213,6 +213,71 @@ PyTorch/torch-npu `2.10.0` at these source revisions:
 
 ## Linear attention backends
 
+### Triton / FLA
+
+KDA and GDN use the unmodified official
+[FLA v0.6.0 release](https://github.com/fla-org/flash-linear-attention/releases/tag/v0.6.0),
+source `413ad2c655ece57b94bc9ddc51fdbd43cf09d984`. Some development commits report
+`0.6.0` as well; install the release tag rather than identifying it only by `__version__`.
+The evaluated NPU runtime is Torch `2.10.0`, torch-npu `2.10.0.post7`,
+Triton-Ascend `3.6.0`, and CANN `9.1.0-beta.3`. Follow Triton-Ascend's installation
+instructions for the platform plugin and its matching Triton package.
+
+```bash
+python -m pip install 'flash-linear-attention @ git+https://github.com/fla-org/flash-linear-attention.git@v0.6.0'
+```
+
+GDN local and pure Ulysses execution reuse FLA's release forward stages and
+a small local autograd adapter; local and state CP share the backward finish.
+State P2P, AllGather, recursive doubling, grouped AllGather + P2P and sparse
+TND AllToAllV reuse FLA's prepare, h/dhu, local backward, S/M and G/N primitives.
+Each composes with Ulysses; sparse AllToAllV uses full AllGather for dense calls. Hyper owns communication, document boundaries
+and checkpoint entry lifetimes; it does not use FLA's distributed `cp_context`.
+Compact GVA Q/K are passed directly. Dense batches become independent token
+windows for state execution; batch is never folded into heads. The released
+G/N primitive handles one window, so backward summaries are invoked per sample.
+The adapter preserves FLA's log2 cumulative-gate convention across all stages.
+The copied GDN kernel directory is no longer required. On the fixed NPU
+K=V=128 state path, the adapter launches FLA's original summary kernels with
+BV128 when the BV64 grid would require multiple core waves; small grids retain
+FLA's default. Matrix arithmetic and accumulation order remain unchanged.
+The WY backward adapter reuses FLA's six kernels, bounds compiler buffering,
+reuses a consumed dA buffer and releases its temporary before the final stages.
+Both paths release recomputed h/v_new and other consumed private work before WY.
+WY consumes its private dw/du references after the KV stage rather than retaining
+these tensors through all six stages. This can move the peak to an earlier stage.
+Saved forward inputs, actual entry states and pending send payloads retain their
+original lifetimes; no cross-invocation workspace is shared.
+No dependency files or global FLA callbacks are modified.
+
+KDA retains its Ascend h/dhu-paired S/G, explicit-M and protocol-specific merge
+kernels. FLA's generic CP S/G have different finite-precision feedback, and its
+G/N primitive also generates a backward transition that cached-M protocols do
+not need. Thus the release migration does not automatically substitute every
+KDA summary with a generic CP operation. ShortConv and normalization imports
+follow the release's `fla.modules.causal_conv1d` and `fla.modules.norm` layout.
+
+The FLA GDN backward rebuilds W/U and h/v_new from saved inputs, A and the actual
+entry state. These local computations do not replay state communication.
+`reuse_cp_state_on_recompute` supports Triton GDN P2P, AllGather, recursive
+doubling, grouped AllGather + P2P, sparse TND AllToAllV and their Ulysses hybrids
+under Hyper's outer checkpoint mechanism. Each checkpoint invocation owns its
+actual FP32 entry snapshot. Replay skips forward S/M and state exchange; normal
+backward communication, convolution halo, Ulysses and TP communication remain.
+The option defaults to false; it does not enable sparse internal state checkpoints.
+The convolution backend remains
+independent of the attention backend.
+
+A faster local core does not imply a lower memory peak: this release's GDN WY
+backward has FP32 intermediates and grid-sized compiler workspace. The local
+and state adapters reduce this temporary peak without changing saved activations
+or communication. This does not reduce the saved working set accumulated across
+layers. Include workspace in memory planning for large token/head
+counts and microbatch sizes. State CP also executes S/M and G/N outside the
+local core; measure its time and memory separately from the local core.
+
+### Ascend C / FLA-NPU
+
 `backend="ascendc"` for KDA/GDN local, Ulysses and supported state CP requires
 [fla-npu](https://github.com/flashserve/flash-linear-attention-npu), installed with
 matching Python bindings, stable launcher and native operator libraries.

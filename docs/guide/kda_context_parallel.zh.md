@@ -111,7 +111,7 @@ Triton AG 和分组 AG 都只为每次在途调用保留一份本地 M，反向�
 ## 本地算子与数值范围
 
 Triton 路径复用 FLA 的 prepare、h、dAv、dhu 和局部梯度算子，自研摘要只输出通信所需的状态。
-当前配对验证的 FLA 提交为 `6b6f546f9bd10a97be1e8cf2f0120de70cfca482`；最低版本检查不代表所有后续版本均已验证。
+当前配对验证的 FLA release 为 `v0.6.0` (`413ad2c655ece57b94bc9ddc51fdbd43cf09d984`)；最低版本检查不代表所有后续版本均已验证。
 S 按 Ascend FLA h 的 FP32 状态与残差反馈生成，对应零初态 h 的最终状态；G 保留 Ascend FLA dhu
 先缩放、再转换矩阵输入 dtype 的顺序，以及两组 K64 的加减组织，对应零终态梯度 dhu 的输出状态梯度。
 

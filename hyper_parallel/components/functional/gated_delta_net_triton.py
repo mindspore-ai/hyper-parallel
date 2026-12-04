@@ -12,1297 +12,406 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-# Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
+"""Thin GDN adapters over the released FLA local and CP primitives.
 
-# Keep the validated kernel adapter close to its upstream implementation.
-# pylint: disable=line-too-long,missing-public-type-hints,missing-public-docstring
-# pylint: disable=non-google-docstring,disallowed-name,unused-argument,invalid-name
-# pylint: disable=missing-module-docstring,missing-function-docstring
-# pylint: disable=abstract-method,arguments-differ
+All gates passed between stages are cumulative log2 values. Hyper owns state
+communication; FLA's cp_context is deliberately not used by this adapter.
+"""
+from __future__ import annotations
 
-import warnings
-from typing import Any, Optional
+from functools import lru_cache
+from types import SimpleNamespace
+from typing import Any
 
 import torch
-import triton
-
-from ._triton.gated_delta_net.state_summary import (
-    gdn_packed_state_summary_kernel, gdn_state_grad_ext_kernel,
-)
-from ._triton.gated_delta_net.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu, chunk_gated_delta_rule_fwd_h
-from ._triton.gated_delta_net.chunk_o import chunk_bwd_dqkwg, chunk_bwd_dv_local, chunk_fwd_o
-from ._triton.gated_delta_net.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd
-from ._triton.gated_delta_net.cumsum import chunk_local_cumsum
-from ._triton.gated_delta_net.solve_tril import solve_tril
-from ._triton.gated_delta_net.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
-from ._triton.gated_delta_net.wy_fast import prepare_wy_repr_bwd, recompute_w_u_fwd
+from torch.autograd.function import once_differentiable
 
 
-def _l2norm(x: torch.Tensor, eps: float = 1e-6) -> tuple[torch.Tensor, torch.Tensor]:
-    inv_norm = torch.rsqrt((x * x).sum(dim=-1, keepdim=True) + eps)
-    return (x * inv_norm).to(x.dtype), inv_norm
-
-
-def chunk_gated_delta_rule_fwd_prepare(
-        k: torch.Tensor,
-        v: torch.Tensor,
-        g: torch.Tensor,
-        beta: torch.Tensor,
-        cu_seqlens: Optional[torch.LongTensor] = None,
-        chunk_size: int = 64,
-) -> tuple:
-    """Compute forward intermediates that do not depend on the initial state.
-
-    Args:
-        k: Key activations in token-major layout.
-        v: Value activations in token-major layout.
-        g: Log-decay gates, cumulative when supplied by prepare.
-        beta: Activated delta-rule update weights.
-        cu_seqlens: Optional cumulative offsets delimiting packed documents.
-        chunk_size: Tokens per recurrence chunk.
-    """
-    g = chunk_local_cumsum(g, chunk_size=chunk_size, cu_seqlens=cu_seqlens, head_first=False)
-    matrix_a = chunk_scaled_dot_kkt_fwd(
-        k=k,
-        g=g,
-        beta=beta,
-        cu_seqlens=cu_seqlens,
-        chunk_size=chunk_size,
-        output_dtype=torch.float32,
-    )
-    matrix_a = solve_tril(A=matrix_a, cu_seqlens=cu_seqlens, output_dtype=k.dtype)
-    w, u = recompute_w_u_fwd(
-        k=k,
-        v=v,
-        beta=beta,
-        A=matrix_a,
-        g=g,
-        cu_seqlens=cu_seqlens,
-    )
-    return g, matrix_a, w, u
-
-
-def chunk_gated_delta_rule_fwd_apply_state(
-        k: torch.Tensor,
-        g: torch.Tensor,
-        w: torch.Tensor,
-        u: torch.Tensor,
-        initial_state: Optional[torch.Tensor],
-        output_final_state: bool,
-        cu_seqlens: Optional[torch.LongTensor] = None,
-        chunk_size: int = 64,
-) -> tuple:
-    """Apply the recurrent initial state and return local state intermediates.
-
-    Args:
-        k: Key activations in token-major layout.
-        g: Log-decay gates, cumulative when supplied by prepare.
-        w: Prepared key/update projection for the recurrent state.
-        u: Prepared value/update projection.
-        initial_state: Optional state entering the local sequence.
-        output_final_state: Whether to return the terminal state.
-        cu_seqlens: Optional cumulative offsets delimiting packed documents.
-        chunk_size: Tokens per recurrence chunk.
-    """
-    return chunk_gated_delta_rule_fwd_h(
-        k=k,
-        w=w,
-        u=u,
-        g=g,
-        initial_state=initial_state,
-        output_final_state=output_final_state,
-        chunk_size=chunk_size,
-        cu_seqlens=cu_seqlens,
+@lru_cache(maxsize=1)
+def get_fla_gdn_ops() -> Any:
+    """Load optional FLA release operations without importing kernels at startup."""
+    # OpSelect imports functional adapters while registering implementations.
+    from hyper_parallel.components.ops._dependency import import_fla_module  # pylint: disable=import-outside-toplevel
+    return SimpleNamespace(
+        local=import_fla_module("fla.ops.gated_delta_rule.chunk"),
+        summary_fwd=_gdn_summary_forward,
+        summary_bwd=_gdn_summary_backward,
+        merge_state=import_fla_module("fla.ops.cp.chunk_merge").chunk_cp_merge,
     )
 
 
-def chunk_gated_delta_rule_fwd_output(
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v_new: torch.Tensor,
-        h: torch.Tensor,
-        g: torch.Tensor,
-        scale: float,
-        cu_seqlens: Optional[torch.LongTensor] = None,
-        chunk_size: int = 64,
-) -> torch.Tensor:
-    """Compute local outputs after recurrent states have been applied.
+@lru_cache(maxsize=1)
+def _get_gdn_state_kernels() -> Any:
+    """Load NPU-only launch primitives after the state-CP contract is checked."""
+    # A local/GPU FLA core must not import the optional Ascend backend.
+    from hyper_parallel.components.ops._dependency import import_fla_module  # pylint: disable=import-outside-toplevel
 
-    Args:
-        q: Query activations in token-major layout.
-        k: Key activations in token-major layout.
-        v_new: Values corrected by their incoming chunk states.
-        h: Saved chunk-entry recurrent states.
-        g: Log-decay gates, cumulative when supplied by prepare.
-        scale: Attention output scaling factor.
-        cu_seqlens: Optional cumulative offsets delimiting packed documents.
-        chunk_size: Tokens per recurrence chunk.
-    """
-    return chunk_fwd_o(
-        q=q,
-        k=k,
-        v=v_new,
-        h=h,
-        g=g,
-        scale=scale,
-        cu_seqlens=cu_seqlens,
-        chunk_size=chunk_size,
+    def jit_kernel(kernel: Any) -> Any:
+        """Unwrap autotuning policy while retaining the release JIT function."""
+        # FLA's public summary wrapper fixes BV=64 before autotuning; select the
+        # value tile here while reusing its unchanged JIT implementation.
+        while hasattr(kernel, "fn") and not hasattr(kernel, "src"):
+            kernel = kernel.fn
+        return kernel
+
+    forward = import_fla_module("fla.ops.cp.chunk_fwd")
+    backward = import_fla_module("fla.ops.cp.chunk_bwd")
+    wy = import_fla_module("fla.ops.gated_delta_rule.backends.triton_ascend.wy_fast")
+    # FLA has no public per-call WY workspace policy. Pin its launch helpers
+    # explicitly; importing them here keeps the Ascend dependency optional.
+    from fla.ops.gated_delta_rule.backends.triton_ascend.wy_fast import (  # pylint: disable=import-outside-toplevel
+        _MAX_TILE_BWD as max_tile_bwd,
+        _MAX_TILE_BWD_KV as max_tile_bwd_kv,
+        _PREPARE_BWD_K_MEM_MULT as prepare_bwd_k_mem_mult,
+        _PREPARE_BWD_KV_MEM_MULT as prepare_bwd_kv_mem_mult,
+        _beta_npu_arg as beta_npu_arg,
+        _bwd_col_tile as bwd_col_tile,
+        _g_npu_arg as g_npu_arg,
+        _launch_wy_core_grid as launch_wy_core_grid,
+        _launch_wy_kernel as launch_wy_kernel,
+        _t_npu_buf as t_npu_buf,
+    )
+    return SimpleNamespace(
+        forward=jit_kernel(forward.chunk_cp_fwd_kernel_h),
+        backward=jit_kernel(backward.chunk_cp_bwd_kernel_dh),
+        forward_default=forward.chunk_cp_fwd_h,
+        backward_default=backward.chunk_cp_bwd_dh,
+        num_cores=wy.get_npu_properties()["num_aicore"],
+        wy=wy,
+        max_tile_bwd=max_tile_bwd,
+        max_tile_bwd_kv=max_tile_bwd_kv,
+        prepare_bwd_k_mem_mult=prepare_bwd_k_mem_mult,
+        prepare_bwd_kv_mem_mult=prepare_bwd_kv_mem_mult,
+        beta_npu_arg=beta_npu_arg,
+        bwd_col_tile=bwd_col_tile,
+        g_npu_arg=g_npu_arg,
+        launch_wy_core_grid=launch_wy_core_grid,
+        launch_wy_kernel=launch_wy_kernel,
+        t_npu_buf=t_npu_buf,
     )
 
 
-def chunk_gated_delta_rule_fwd(
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        g: torch.Tensor,
-        beta: torch.Tensor,
-        scale: float,
-        initial_state: torch.Tensor,
-        output_final_state: bool,
-        cu_seqlens: Optional[torch.LongTensor] = None,
-        chunk_size: int = 64,
-) -> tuple:
-    """Prepare chunks, apply their incoming state and finalize token outputs.
-
-    Args:
-        q: Query activations in token-major layout.
-        k: Key activations in token-major layout.
-        v: Value activations in token-major layout.
-        g: Log-decay gates, cumulative when supplied by prepare.
-        beta: Activated delta-rule update weights.
-        scale: Attention output scaling factor.
-        initial_state: Optional state entering the local sequence.
-        output_final_state: Whether to return the terminal state.
-        cu_seqlens: Optional cumulative offsets delimiting packed documents.
-        chunk_size: Tokens per recurrence chunk.
-    """
-    g, matrix_a, w, u = chunk_gated_delta_rule_fwd_prepare(
-        k=k,
-        v=v,
-        g=g,
-        beta=beta,
-        cu_seqlens=cu_seqlens,
-        chunk_size=chunk_size,
-    )
-    h, v_new, final_state = chunk_gated_delta_rule_fwd_apply_state(
-        k=k,
-        g=g,
-        w=w,
-        u=u,
-        initial_state=initial_state,
-        output_final_state=output_final_state,
-        cu_seqlens=cu_seqlens,
-        chunk_size=chunk_size,
-    )
-    output = chunk_gated_delta_rule_fwd_output(
-        q=q,
-        k=k,
-        v_new=v_new,
-        h=h,
-        g=g,
-        scale=scale,
-        cu_seqlens=cu_seqlens,
-        chunk_size=chunk_size,
-    )
-    return g, output, matrix_a, final_state
-
-
-def chunk_gated_delta_rule_bwd_prepare(
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        g: torch.Tensor,
-        beta: torch.Tensor,
-        A: torch.Tensor,
-        scale: float,
-        initial_state: Optional[torch.Tensor],
-        do: torch.Tensor,
-        cu_seqlens: Optional[torch.LongTensor] = None,
-        chunk_size: int = 64,
-) -> tuple:
-    """Compute backward intermediates that do not depend on final-state grad.
-
-    Args:
-        q: Query activations in token-major layout.
-        k: Key activations in token-major layout.
-        v: Value activations in token-major layout.
-        g: Log-decay gates, cumulative when supplied by prepare.
-        beta: Activated delta-rule update weights.
-        A: Solved per-chunk WY representation.
-        scale: Attention output scaling factor.
-        initial_state: Optional state entering the local sequence.
-        do: Gradient of the local output.
-        cu_seqlens: Optional cumulative offsets delimiting packed documents.
-        chunk_size: Tokens per recurrence chunk.
-    """
-    w, u = recompute_w_u_fwd(
-        k=k,
-        v=v,
-        beta=beta,
-        A=A,
-        g=g,
-        cu_seqlens=cu_seqlens,
-    )
-    h, v_new, _ = chunk_gated_delta_rule_fwd_apply_state(
-        k=k,
-        g=g,
-        w=w,
-        u=u,
-        initial_state=initial_state,
-        output_final_state=False,
-        cu_seqlens=cu_seqlens,
-        chunk_size=chunk_size,
-    )
-    dv = chunk_bwd_dv_local(
-        q=q,
-        k=k,
-        g=g,
-        do=do,
-        scale=scale,
-        cu_seqlens=cu_seqlens,
-        chunk_size=chunk_size,
-    )
-    return w, h, v_new, dv
-
-
-def chunk_gated_delta_rule_bwd_state(
-        q: torch.Tensor,
-        k: torch.Tensor,
-        w: torch.Tensor,
-        g: torch.Tensor,
-        initial_state: Optional[torch.Tensor],
-        dht: Optional[torch.Tensor],
-        do: torch.Tensor,
-        dv: torch.Tensor,
-        scale: float,
-        cu_seqlens: Optional[torch.LongTensor] = None,
-        chunk_size: int = 64,
-) -> tuple:
-    """Apply the final-state gradient and produce the initial-state gradient.
-
-    Args:
-        q: Query activations in token-major layout.
-        k: Key activations in token-major layout.
-        w: Prepared key/update projection for the recurrent state.
-        g: Log-decay gates, cumulative when supplied by prepare.
-        initial_state: Optional state entering the local sequence.
-        dht: Optional gradient of the terminal recurrent state.
-        do: Gradient of the local output.
-        dv: Value gradient to propagate through the next local stage.
-        scale: Attention output scaling factor.
-        cu_seqlens: Optional cumulative offsets delimiting packed documents.
-        chunk_size: Tokens per recurrence chunk.
-    """
-    return chunk_gated_delta_rule_bwd_dhu(
-        q=q,
-        k=k,
-        w=w,
-        g=g,
-        h0=initial_state,
-        dht=dht,
-        do=do,
-        dv=dv,
-        scale=scale,
-        cu_seqlens=cu_seqlens,
-        chunk_size=chunk_size,
+def _gdn_summary_forward(*, k, w, u, g, hm, cu_seqlens, multi_seqs=False):
+    """Launch unchanged FLA S/M arithmetic with a full value tile at K=V=128."""
+    _, tokens, heads, _ = k.shape
+    value_heads = u.shape[2]
+    kernels = _get_gdn_state_kernels()
+    sequences = hm.shape[0] if multi_seqs else 1
+    # Widen only when the original four-column-block grid needs multiple waves;
+    # for very few heads, halving its programs can reduce useful parallelism.
+    if 4 * value_heads * sequences <= kernels.num_cores:
+        kernels.forward_default(k=k, w=w, u=u, g=g, hm=hm, cu_seqlens=cu_seqlens, multi_seqs=multi_seqs)
+        return
+    grid = (2, value_heads, sequences) if multi_seqs else (2, value_heads)
+    kernels.forward[grid](
+        k=k, v=u, w=w, g=g, gk=None, bg=None, u=u, hm=hm, cu_seqlens=cu_seqlens,
+        T=0 if multi_seqs else tokens, H=heads, HV=value_heads, K=128, V=128, BT=64, BV=128, BK=128,
+        USE_G=True, USE_GK=False, USE_BG=False, IS_VARLEN=cu_seqlens is not None, MULTI_SEQS=multi_seqs,
+        num_warps=4, num_stages=1, multibuffer=False, set_workspace_multibuffer=1,
     )
 
 
-def chunk_gated_delta_rule_bwd_finish(
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        g: torch.Tensor,
-        beta: torch.Tensor,
-        A: torch.Tensor,
-        w: torch.Tensor,
-        h: torch.Tensor,
-        v_new: torch.Tensor,
-        dv: torch.Tensor,
-        do: torch.Tensor,
-        dh: torch.Tensor,
-        scale: float,
-        cu_seqlens: Optional[torch.LongTensor] = None,
-        chunk_size: int = 64,
-) -> tuple:
-    """Finish local tensor gradients after the state-gradient handoff.
-
-    Args:
-        q: Query activations in token-major layout.
-        k: Key activations in token-major layout.
-        v: Value activations in token-major layout.
-        g: Log-decay gates, cumulative when supplied by prepare.
-        beta: Activated delta-rule update weights.
-        A: Solved per-chunk WY representation.
-        w: Prepared key/update projection for the recurrent state.
-        h: Saved chunk-entry recurrent states.
-        v_new: Values corrected by their incoming chunk states.
-        dv: Value gradient to propagate through the next local stage.
-        do: Gradient of the local output.
-        dh: Gradients of chunk-entry recurrent states.
-        scale: Attention output scaling factor.
-        cu_seqlens: Optional cumulative offsets delimiting packed documents.
-        chunk_size: Tokens per recurrence chunk.
-    """
-    dq, dk, dw, dg = chunk_bwd_dqkwg(
-        q=q,
-        k=k,
-        v=v_new,
-        w=w,
-        g=g,
-        h=h,
-        dv=dv,
-        do=do,
-        dh=dh,
-        chunk_size=chunk_size,
-        scale=scale,
-        cu_seqlens=cu_seqlens,
+def _gdn_summary_backward(*, q, k, w, do, dv, g, dhm, cu_seqlens, scale):
+    """Launch unchanged FLA G/N arithmetic for one boundary sample window."""
+    _, tokens, heads, _ = k.shape
+    value_heads = do.shape[2]
+    kernels = _get_gdn_state_kernels()
+    if 4 * value_heads <= kernels.num_cores:
+        kernels.backward_default(q=q, k=k, w=w, do=do, dv=dv, g=g, dhm=dhm, cu_seqlens=cu_seqlens, scale=scale)
+        return
+    kernels.backward[(2, value_heads)](
+        q=q, k=k, w=w, do=do, dv=dv, g=g, gk=None, dhm=dhm, cu_seqlens=cu_seqlens, scale=scale,
+        T=tokens, H=heads, HV=value_heads, K=128, V=128, BT=64, BV=128, BK=128,
+        USE_G=True, USE_GK=False, USE_BG=False, IS_VARLEN=cu_seqlens is not None,
+        num_warps=4, num_stages=1, multibuffer=False, set_workspace_multibuffer=1,
     )
-    dk2, dv, db, dg2 = prepare_wy_repr_bwd(
-        k=k,
-        v=v,
-        beta=beta,
-        g=g,
-        A=A,
-        dw=dw,
-        du=dv,
-        cu_seqlens=cu_seqlens,
-        chunk_size=chunk_size,
-    )
-    dk.add_(dk2)
-    dg.add_(dg2)
-    if dg.dtype != torch.float32:
-        raise ValueError(f"dg current type is {dg.dtype} , should be float32")
-    dg = chunk_local_cumsum(
-        dg,
-        chunk_size=chunk_size,
-        reverse=True,
-        cu_seqlens=cu_seqlens,
-        head_first=False,
-    )
-    return dq, dk, dv, db, dg
-
-
-def chunk_gated_delta_rule_bwd(
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        g: torch.Tensor,
-        beta: torch.Tensor,
-        A: torch.Tensor,
-        scale: float,
-        initial_state: torch.Tensor,
-        do: torch.Tensor,
-        dht: torch.Tensor,
-        cu_seqlens: Optional[torch.LongTensor] = None,
-        chunk_size: int = 64,
-) -> tuple:
-    """Reconstruct local intermediates and return raw input gradients.
-
-    Args:
-        q: Query activations in token-major layout.
-        k: Key activations in token-major layout.
-        v: Value activations in token-major layout.
-        g: Log-decay gates, cumulative when supplied by prepare.
-        beta: Activated delta-rule update weights.
-        A: Solved per-chunk WY representation.
-        scale: Attention output scaling factor.
-        initial_state: Optional state entering the local sequence.
-        do: Gradient of the local output.
-        dht: Optional gradient of the terminal recurrent state.
-        cu_seqlens: Optional cumulative offsets delimiting packed documents.
-        chunk_size: Tokens per recurrence chunk.
-    """
-    w, h, v_new, dv = chunk_gated_delta_rule_bwd_prepare(
-        q=q,
-        k=k,
-        v=v,
-        g=g,
-        beta=beta,
-        A=A,
-        scale=scale,
-        initial_state=initial_state,
-        do=do,
-        cu_seqlens=cu_seqlens,
-        chunk_size=chunk_size,
-    )
-    dh, dh0, dv = chunk_gated_delta_rule_bwd_state(
-        q=q,
-        k=k,
-        w=w,
-        g=g,
-        initial_state=initial_state,
-        dht=dht,
-        do=do,
-        dv=dv,
-        scale=scale,
-        cu_seqlens=cu_seqlens,
-        chunk_size=chunk_size,
-    )
-    dq, dk, dv, db, dg = chunk_gated_delta_rule_bwd_finish(
-        q=q,
-        k=k,
-        v=v,
-        g=g,
-        beta=beta,
-        A=A,
-        w=w,
-        h=h,
-        v_new=v_new,
-        dv=dv,
-        do=do,
-        dh=dh,
-        scale=scale,
-        cu_seqlens=cu_seqlens,
-        chunk_size=chunk_size,
-    )
-    return dq, dk, dv, db, dg, dh0
-
-
-@torch.compiler.disable
-@input_guard
-def chunk_gated_delta_rule_fwd_prepare_saved(
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        g: torch.Tensor,
-        beta: torch.Tensor,
-        scale: float = None,
-        use_qk_l2norm_in_kernel: bool = False,
-        chunk_size: int = 64,
-        cu_seqlens: torch.Tensor = None,
-) -> tuple:
-    """Prepare fused GDN forward tensors without consuming the initial state.
-
-    Args:
-        q: Query activations in token-major layout.
-        k: Key activations in token-major layout.
-        v: Value activations in token-major layout.
-        g: Log-decay gates, cumulative when supplied by prepare.
-        beta: Activated delta-rule update weights.
-        scale: Attention output scaling factor.
-        use_qk_l2norm_in_kernel: Whether local stages normalize Q/K and differentiate that normalization.
-        chunk_size: Tokens per recurrence chunk.
-        cu_seqlens: Optional cumulative offsets delimiting packed documents.
-    """
-    if scale is None:
-        scale = k.shape[-1] ** -0.5
-
-    q_norm, q_inv_norm = q, q.new_empty(0)
-    k_norm, k_inv_norm = k, k.new_empty(0)
-    if use_qk_l2norm_in_kernel:
-        q_norm, q_inv_norm = _l2norm(q)
-        k_norm, k_inv_norm = _l2norm(k)
-
-    g_cumsum, matrix_a, w, u = chunk_gated_delta_rule_fwd_prepare(
-        k=k_norm,
-        v=v,
-        g=g,
-        beta=beta,
-        chunk_size=chunk_size,
-        cu_seqlens=cu_seqlens,
-    )
-    return (
-        q_norm,
-        k_norm,
-        q_inv_norm,
-        k_inv_norm,
-        g_cumsum,
-        matrix_a,
-        w,
-        u,
-        scale,
-    )
-
-
-@torch.compiler.disable
-@input_guard
-def chunk_gated_delta_rule_fwd_apply_state_saved(
-        k_norm: torch.Tensor,
-        g_cumsum: torch.Tensor,
-        w: torch.Tensor,
-        u: torch.Tensor,
-        initial_state: torch.Tensor = None,
-        output_final_state: bool = True,
-        chunk_size: int = 64,
-        cu_seqlens: torch.Tensor = None,
-) -> tuple:
-    """Apply an initial state to fused prepared forward tensors.
-
-    Args:
-        k_norm: Normalized key activations.
-        g_cumsum: Per-chunk cumulative log-decay gates.
-        w: Prepared key/update projection for the recurrent state.
-        u: Prepared value/update projection.
-        initial_state: Optional state entering the local sequence.
-        output_final_state: Whether to return the terminal state.
-        chunk_size: Tokens per recurrence chunk.
-        cu_seqlens: Optional cumulative offsets delimiting packed documents.
-    """
-    return chunk_gated_delta_rule_fwd_apply_state(
-        k=k_norm,
-        g=g_cumsum,
-        w=w,
-        u=u,
-        initial_state=initial_state,
-        output_final_state=output_final_state,
-        chunk_size=chunk_size,
-        cu_seqlens=cu_seqlens,
-    )
-
-
-@torch.compiler.disable
-@input_guard
-def chunk_gated_delta_rule_fwd_output_saved(
-        q_norm: torch.Tensor,
-        k_norm: torch.Tensor,
-        g_cumsum: torch.Tensor,
-        h: torch.Tensor,
-        v_new: torch.Tensor,
-        scale: float,
-        chunk_size: int = 64,
-        cu_seqlens: torch.Tensor = None,
-) -> torch.Tensor:
-    """Compute fused GDN output from prepared, state-applied tensors.
-
-    Args:
-        q_norm: Normalized query activations.
-        k_norm: Normalized key activations.
-        g_cumsum: Per-chunk cumulative log-decay gates.
-        h: Saved chunk-entry recurrent states.
-        v_new: Values corrected by their incoming chunk states.
-        scale: Attention output scaling factor.
-        chunk_size: Tokens per recurrence chunk.
-        cu_seqlens: Optional cumulative offsets delimiting packed documents.
-    """
-    return chunk_gated_delta_rule_fwd_output(
-        q=q_norm,
-        k=k_norm,
-        v_new=v_new,
-        h=h,
-        g=g_cumsum,
-        scale=scale,
-        chunk_size=chunk_size,
-        cu_seqlens=cu_seqlens,
-    )
-
-
-@torch.compiler.disable
-@input_guard
-def chunk_gated_delta_rule_fwd_saved(
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        g: torch.Tensor,
-        beta: torch.Tensor,
-        scale: float = None,
-        initial_state: torch.Tensor = None,
-        use_qk_l2norm_in_kernel: bool = False,
-        chunk_size: int = 64,
-        cu_seqlens: torch.Tensor = None,
-) -> tuple:
-    """Run fused GDN forward and return the tensors required by its backward.
-
-    Args:
-        q: Query activations in token-major layout.
-        k: Key activations in token-major layout.
-        v: Value activations in token-major layout.
-        g: Log-decay gates, cumulative when supplied by prepare.
-        beta: Activated delta-rule update weights.
-        scale: Attention output scaling factor.
-        initial_state: Optional state entering the local sequence.
-        use_qk_l2norm_in_kernel: Whether local stages normalize Q/K and differentiate that normalization.
-        chunk_size: Tokens per recurrence chunk.
-        cu_seqlens: Optional cumulative offsets delimiting packed documents.
-    """
-    (
-        q_norm,
-        k_norm,
-        q_inv_norm,
-        k_inv_norm,
-        g_cumsum,
-        matrix_a,
-        w,
-        u,
-        scale,
-    ) = chunk_gated_delta_rule_fwd_prepare_saved(
-        q,
-        k,
-        v,
-        g,
-        beta,
-        scale=scale,
-        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
-        chunk_size=chunk_size,
-        cu_seqlens=cu_seqlens,
-    )
-    h, v_new, final_state = chunk_gated_delta_rule_fwd_apply_state_saved(
-        k_norm,
-        g_cumsum,
-        w,
-        u,
-        initial_state=initial_state,
-        output_final_state=True,
-        chunk_size=chunk_size,
-        cu_seqlens=cu_seqlens,
-    )
-    output = chunk_gated_delta_rule_fwd_output_saved(
-        q_norm,
-        k_norm,
-        g_cumsum,
-        h,
-        v_new,
-        scale,
-        chunk_size=chunk_size,
-        cu_seqlens=cu_seqlens,
-    )
-    return (
-        output.to(q.dtype),
-        final_state,
-        q_norm,
-        k_norm,
-        q_inv_norm,
-        k_inv_norm,
-        g_cumsum,
-        matrix_a,
-        scale,
-    )
-
-
-@torch.compiler.disable
-@input_guard
-def chunk_gated_delta_rule_bwd_prepare_saved(
-        q_norm: torch.Tensor,
-        k_norm: torch.Tensor,
-        v: torch.Tensor,
-        g_cumsum: torch.Tensor,
-        beta: torch.Tensor,
-        A: torch.Tensor,
-        initial_state: torch.Tensor,
-        grad_output: torch.Tensor,
-        scale: float,
-        chunk_size: int = 64,
-        cu_seqlens: torch.Tensor = None,
-) -> tuple:
-    """Prepare fused backward tensors before the final-state grad arrives.
-
-    Args:
-        q_norm: Normalized query activations.
-        k_norm: Normalized key activations.
-        v: Value activations in token-major layout.
-        g_cumsum: Per-chunk cumulative log-decay gates.
-        beta: Activated delta-rule update weights.
-        A: Solved per-chunk WY representation.
-        initial_state: Optional state entering the local sequence.
-        grad_output: Gradient of the local output.
-        scale: Attention output scaling factor.
-        chunk_size: Tokens per recurrence chunk.
-        cu_seqlens: Optional cumulative offsets delimiting packed documents.
-    """
-    return chunk_gated_delta_rule_bwd_prepare(
-        q=q_norm,
-        k=k_norm,
-        v=v,
-        g=g_cumsum,
-        beta=beta,
-        A=A,
-        scale=scale,
-        initial_state=initial_state,
-        do=grad_output,
-        chunk_size=chunk_size,
-        cu_seqlens=cu_seqlens,
-    )
-
-
-@torch.compiler.disable
-@input_guard
-def chunk_gated_delta_rule_bwd_state_saved(
-        q_norm: torch.Tensor,
-        k_norm: torch.Tensor,
-        g_cumsum: torch.Tensor,
-        w: torch.Tensor,
-        initial_state: torch.Tensor,
-        grad_final_state: torch.Tensor,
-        grad_output: torch.Tensor,
-        dv_local: torch.Tensor,
-        scale: float,
-        chunk_size: int = 64,
-        cu_seqlens: torch.Tensor = None,
-) -> tuple:
-    """Consume the final-state grad and produce the initial-state grad.
-
-    Args:
-        q_norm: Normalized query activations.
-        k_norm: Normalized key activations.
-        g_cumsum: Per-chunk cumulative log-decay gates.
-        w: Prepared key/update projection for the recurrent state.
-        initial_state: Optional state entering the local sequence.
-        grad_final_state: Optional gradient of the terminal recurrent state.
-        grad_output: Gradient of the local output.
-        dv_local: Output-stage value gradient before recurrent correction.
-        scale: Attention output scaling factor.
-        chunk_size: Tokens per recurrence chunk.
-        cu_seqlens: Optional cumulative offsets delimiting packed documents.
-    """
-    return chunk_gated_delta_rule_bwd_state(
-        q=q_norm,
-        k=k_norm,
-        w=w,
-        g=g_cumsum,
-        initial_state=initial_state,
-        dht=grad_final_state,
-        do=grad_output,
-        dv=dv_local,
-        scale=scale,
-        chunk_size=chunk_size,
-        cu_seqlens=cu_seqlens,
-    )
-
-
-@torch.compiler.disable
-@input_guard
-def chunk_gated_delta_rule_bwd_finish_saved(
-        q: torch.Tensor,
-        k: torch.Tensor,
-        q_norm: torch.Tensor,
-        k_norm: torch.Tensor,
-        v: torch.Tensor,
-        g_cumsum: torch.Tensor,
-        beta: torch.Tensor,
-        A: torch.Tensor,
-        w: torch.Tensor,
-        h: torch.Tensor,
-        v_new: torch.Tensor,
-        dv: torch.Tensor,
-        grad_output: torch.Tensor,
-        dh: torch.Tensor,
-        q_inv_norm: torch.Tensor,
-        k_inv_norm: torch.Tensor,
-        scale: float,
-        use_qk_l2norm_in_kernel: bool = False,
-        chunk_size: int = 64,
-        cu_seqlens: torch.Tensor = None,
-) -> tuple:
-    """Finish local fused gradients after the P2P state-gradient handoff.
-
-    Args:
-        q: Query activations in token-major layout.
-        k: Key activations in token-major layout.
-        q_norm: Normalized query activations.
-        k_norm: Normalized key activations.
-        v: Value activations in token-major layout.
-        g_cumsum: Per-chunk cumulative log-decay gates.
-        beta: Activated delta-rule update weights.
-        A: Solved per-chunk WY representation.
-        w: Prepared key/update projection for the recurrent state.
-        h: Saved chunk-entry recurrent states.
-        v_new: Values corrected by their incoming chunk states.
-        dv: Value gradient to propagate through the next local stage.
-        grad_output: Gradient of the local output.
-        dh: Gradients of chunk-entry recurrent states.
-        q_inv_norm: Saved query inverse L2 norms.
-        k_inv_norm: Saved key inverse L2 norms.
-        scale: Attention output scaling factor.
-        use_qk_l2norm_in_kernel: Whether local stages normalize Q/K and differentiate that normalization.
-        chunk_size: Tokens per recurrence chunk.
-        cu_seqlens: Optional cumulative offsets delimiting packed documents.
-    """
-    dq, dk, dv, dbeta, dg = chunk_gated_delta_rule_bwd_finish(
-        q=q_norm,
-        k=k_norm,
-        v=v,
-        g=g_cumsum,
-        beta=beta,
-        A=A,
-        w=w,
-        h=h,
-        v_new=v_new,
-        dv=dv,
-        do=grad_output,
-        dh=dh,
-        scale=scale,
-        chunk_size=chunk_size,
-        cu_seqlens=cu_seqlens,
-    )
-    if use_qk_l2norm_in_kernel:
-        with torch.enable_grad():
-            q_leaf = q.detach().requires_grad_(True)
-            k_leaf = k.detach().requires_grad_(True)
-            q_recomputed, _ = _l2norm(q_leaf)
-            k_recomputed, _ = _l2norm(k_leaf)
-            dq, dk = torch.autograd.grad(
-                (q_recomputed, k_recomputed),
-                (q_leaf, k_leaf),
-                grad_outputs=(dq, dk),
-            )
-    del q_inv_norm, k_inv_norm
-    return dq, dk, dv, dg, dbeta
-
-
-@torch.compiler.disable
-@input_guard
-def chunk_gated_delta_rule_bwd_saved(
-        q: torch.Tensor,
-        k: torch.Tensor,
-        q_norm: torch.Tensor,
-        k_norm: torch.Tensor,
-        v: torch.Tensor,
-        g_cumsum: torch.Tensor,
-        beta: torch.Tensor,
-        A: torch.Tensor,
-        initial_state: torch.Tensor,
-        grad_output: torch.Tensor,
-        grad_final_state: torch.Tensor,
-        q_inv_norm: torch.Tensor,
-        k_inv_norm: torch.Tensor,
-        scale: float,
-        use_qk_l2norm_in_kernel: bool = False,
-        chunk_size: int = 64,
-        cu_seqlens: torch.Tensor = None,
-) -> tuple:
-    """Run fused GDN backward from a context saved by the forward helper.
-
-    Args:
-        q: Query activations in token-major layout.
-        k: Key activations in token-major layout.
-        q_norm: Normalized query activations.
-        k_norm: Normalized key activations.
-        v: Value activations in token-major layout.
-        g_cumsum: Per-chunk cumulative log-decay gates.
-        beta: Activated delta-rule update weights.
-        A: Solved per-chunk WY representation.
-        initial_state: Optional state entering the local sequence.
-        grad_output: Gradient of the local output.
-        grad_final_state: Optional gradient of the terminal recurrent state.
-        q_inv_norm: Saved query inverse L2 norms.
-        k_inv_norm: Saved key inverse L2 norms.
-        scale: Attention output scaling factor.
-        use_qk_l2norm_in_kernel: Whether local stages normalize Q/K and differentiate that normalization.
-        chunk_size: Tokens per recurrence chunk.
-        cu_seqlens: Optional cumulative offsets delimiting packed documents.
-    """
-    w, h, v_new, dv = chunk_gated_delta_rule_bwd_prepare_saved(
-        q_norm,
-        k_norm,
-        v,
-        g_cumsum,
-        beta,
-        A,
-        initial_state,
-        grad_output,
-        scale,
-        chunk_size=chunk_size,
-        cu_seqlens=cu_seqlens,
-    )
-    dh, dh0, dv = chunk_gated_delta_rule_bwd_state_saved(
-        q_norm,
-        k_norm,
-        g_cumsum,
-        w,
-        initial_state,
-        grad_final_state,
-        grad_output,
-        dv,
-        scale,
-        chunk_size=chunk_size,
-        cu_seqlens=cu_seqlens,
-    )
-    dq, dk, dv, dg, dbeta = chunk_gated_delta_rule_bwd_finish_saved(
-        q,
-        k,
-        q_norm,
-        k_norm,
-        v,
-        g_cumsum,
-        beta,
-        A,
-        w,
-        h,
-        v_new,
-        dv,
-        grad_output,
-        dh,
-        q_inv_norm,
-        k_inv_norm,
-        scale,
-        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
-        chunk_size=chunk_size,
-        cu_seqlens=cu_seqlens,
-    )
-    return dq, dk, dv, dg, dbeta, dh0
-
-
-class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
-    """Autograd wrapper for the Triton-Ascend chunk Gated Delta Rule."""
-
-    @staticmethod
-    @input_guard
-    @autocast_custom_fwd
-    def forward(
-            ctx: Any,
-            q: torch.Tensor,
-            k: torch.Tensor,
-            v: torch.Tensor,
-            g: torch.Tensor,
-            beta: torch.Tensor,
-            scale: float,
-            initial_state: torch.Tensor,
-            output_final_state: bool,
-            cu_seqlens: Optional[torch.LongTensor] = None,
-            use_qk_l2norm_in_kernel: bool = False,
-            chunk_size: int = 64,
-    ) -> tuple:
-        """Save the local recurrence inputs and normalization auxiliaries.
-
-        Args:
-            ctx: Autograd context owned by this invocation.
-            q: Query activations in token-major layout.
-            k: Key activations in token-major layout.
-            v: Value activations in token-major layout.
-            g: Log-decay gates, cumulative when supplied by prepare.
-            beta: Activated delta-rule update weights.
-            scale: Attention output scaling factor.
-            initial_state: Optional state entering the local sequence.
-            output_final_state: Whether to return the terminal state.
-            cu_seqlens: Optional cumulative offsets delimiting packed documents.
-            use_qk_l2norm_in_kernel: Whether local stages normalize Q/K and differentiate that normalization.
-            chunk_size: Tokens per recurrence chunk.
-        """
-        g, output, matrix_a, final_state = chunk_gated_delta_rule_fwd(
-            q=q,
-            k=k,
-            v=v,
-            g=g,
-            beta=beta,
-            scale=scale,
-            initial_state=initial_state,
-            output_final_state=output_final_state,
-            cu_seqlens=cu_seqlens,
-            chunk_size=chunk_size,
-        )
-
-        saved_initial_state = initial_state if initial_state is not None else q.new_empty(0)
-        saved_cu_seqlens = cu_seqlens if cu_seqlens is not None else q.new_empty(0, dtype=torch.long)
-        ctx.save_for_backward(q, k, v, g, beta, matrix_a, saved_initial_state, saved_cu_seqlens)
-        ctx.has_initial_state = initial_state is not None
-        ctx.has_cu_seqlens = cu_seqlens is not None
-        ctx.scale = scale
-        ctx.chunk_size = chunk_size
-        return output.to(q.dtype), final_state
-
-    @staticmethod
-    @input_guard
-    @autocast_custom_bwd
-    def backward(
-            ctx: Any,
-            do: torch.Tensor,
-            dht: torch.Tensor
-    ) -> tuple:
-        """Differentiate the local recurrence and restore input normalization gradients.
-
-        Args:
-            ctx: Autograd context owned by this invocation.
-            do: Gradient of the local output.
-            dht: Optional gradient of the terminal recurrent state.
-        """
-        q, k, v, g, beta, matrix_a, initial_state, cu_seqlens = ctx.saved_tensors
-        if not ctx.has_initial_state:
-            initial_state = None
-        if not ctx.has_cu_seqlens:
-            cu_seqlens = None
-        dq, dk, dv, db, dg, dh0 = chunk_gated_delta_rule_bwd(
-            q=q,
-            k=k,
-            v=v,
-            g=g,
-            beta=beta,
-            A=matrix_a,
-            scale=ctx.scale,
-            initial_state=initial_state,
-            do=do,
-            dht=dht,
-            cu_seqlens=cu_seqlens,
-            chunk_size=ctx.chunk_size,
-        )
-        return dq.to(q), dk.to(k), dv.to(v), dg.to(g), db.to(beta), None, dh0, None, None, None, None
 
 
 @torch.compiler.disable
 def chunk_gated_delta_rule(
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        g: torch.Tensor,
-        beta: torch.Tensor,
-        scale: float = None,
-        initial_state: torch.Tensor = None,
-        output_final_state: bool = False,
-        use_qk_l2norm_in_kernel: bool = False,
-        cu_seqlens: Optional[torch.LongTensor] = None,
-        chunk_size: int = 64,
-        head_first: bool = False,
-) -> tuple:
-    """Execute the local fused GDN recurrence and its paired backward.
-
-    Args:
-        q (Tensor):
-            queries of shape `[B, T, H, K]`.
-        k (Tensor):
-            keys of shape `[B, T, H, K]`.
-        v (Tensor):
-            values of shape `[B, T, H, V]`.
-        g (Tensor):
-            (forget) gating tensor (in log space!) of shape `[B, T, H]`.
-        beta (Tensor):
-            betas of shape `[B, T, H]`.
-        scale (Optional[float]):
-            Scale factor for the RetNet attention scores.
-            If not provided, it will default to `1 / sqrt(K)`. Default: `None`.
-        initial_state (Optional[Tensor]):
-            Initial state of shape `[N, H, K, V]` for `N` input sequences.
-            For equal-length input sequences, `N` equals the batch size `B`.
-            Default: `None`.
-        output_final_state (Optional[bool]):
-            Whether to output the final state of shape `[N, H, K, V]`. Default: `False`.
-        use_qk_l2norm_in_kernel (bool):
-            Whether to apply L2norm to the q/k tensor internally. Default: `False`.
-        cu_seqlens (Tensor):
-            Cumulative sequence lengths of shape `[N+1]` used for variable-length training,
-            consistent with the FlashAttention API.
-        head_first (Optional[bool]):
-            Whether the inputs are in the head-first format. Default: `False`.
-            This argument has been deprecated.
-    Returns:
-        o (Tensor):
-            Outputs of shape `[B, T, H, V]`.
-        final_state (Tensor):
-            Final state of shape `[N, H, K, V]` if `output_final_state=True` else `None`.
-    """
-    if q.dtype != k.dtype or k.dtype != v.dtype:
-        raise ValueError(
-            f"q current type is {q.dtype}, k current type is {k.dtype}, "
-            f"v current type is {v.dtype}, they should be equal"
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, g: torch.Tensor, beta: torch.Tensor,
+    *, initial_state: torch.Tensor | None = None, output_final_state: bool = False,
+    use_qk_l2norm_in_kernel: bool = False, chunk_size: int = 64,
+    cu_seqlens: torch.Tensor | None = None, use_beta_sigmoid_in_kernel: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Run release kernels with per-call NPU workspace and lifetime control."""
+    if q.device.type != "npu":
+        return get_fla_gdn_ops().local.chunk_gated_delta_rule(
+            q, k, v, g, beta, initial_state=initial_state, output_final_state=output_final_state,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
+            cu_seqlens=cu_seqlens, chunk_size=chunk_size,
         )
-    if q.dtype == torch.float32:
-        raise ValueError(
-            "ChunkGatedDeltaRuleFunction does not support float32. Please use bfloat16."
-        )
-    if len(beta.shape) != 3:
-        raise ValueError(
-            f"beta current shape len is {len(beta.shape)}, beta must be of shape [B, T, H] if head_first=False, or [B, H, T] otherwise."
-        )
-
-    if head_first:
-        warnings.warn(
-            "head_first is deprecated and will be removed in a future version. "
-            "Please use head_first=False for now instead."
-        )
-    if not head_first and q.shape[1] < q.shape[2]:
-        warnings.warn(
-            f"Input tensor shape suggests potential format mismatch: seq_len ({q.shape[1]}) < num_heads ({q.shape[2]}). "
-            "This may indicate the inputs were passed in head-first format [B, H, T, ...] "
-            "when head_first=False was specified. "
-            "Please verify your input tensor format matches the expected shape [B, T, H, ...]."
-        )
+    if q.shape[2] != k.shape[2] or v.shape[2] % q.shape[2]:
+        raise ValueError("GDN requires equal Q/K heads and an integer V-to-Q head ratio.")
     if cu_seqlens is not None:
         if q.shape[0] != 1:
-            raise ValueError(
-                f"The batch size is expected to be 1 rather than {q.shape[0]} when using `cu_seqlens`."
-                f"Please flatten variable-length inputs before processing."
-            )
+            raise ValueError("Packed GDN requires physical batch size one.")
         if initial_state is not None and initial_state.shape[0] != len(cu_seqlens) - 1:
-            raise ValueError(
-                f"The number of initial states is expected to be equal to the number of input sequences, "
-                f"i.e., {len(cu_seqlens) - 1} rather than {initial_state.shape[0]}."
-            )
-    if scale is None:
-        scale = k.shape[-1] ** -0.5
-
-    if use_qk_l2norm_in_kernel:
-        q, _ = _l2norm(q)
-        k, _ = _l2norm(k)
-
-    output, final_state = ChunkGatedDeltaRuleFunction.apply(
-        q, k, v, g, beta, scale, initial_state, output_final_state, cu_seqlens, False, chunk_size,
+            raise ValueError("Packed GDN requires one initial state per document.")
+    if chunk_size != 64:
+        raise ValueError("The GDN Triton-Ascend adapter requires chunk_size=64.")
+    return _FLAGDNLocal.apply(
+        *(tensor.contiguous() for tensor in (q, k, v, g, beta)),
+        None if initial_state is None else initial_state.contiguous(), output_final_state,
+        use_qk_l2norm_in_kernel, use_beta_sigmoid_in_kernel,
+        None if cu_seqlens is None else cu_seqlens.contiguous(),
     )
-    return output, final_state
 
 
-def _validate_fixed_summary_shape(
-    key_dim: int,
-    value_dim: int,
-    chunk_size: int,
-) -> None:
-    if key_dim != 128 or value_dim != 128 or chunk_size != 64:
-        raise NotImplementedError(
-            "Triton GDN state summary requires key_dim=value_dim=128 and "
-            "chunk_size=64."
-        )
+class _FLAGDNLocal(torch.autograd.Function):
+    """Own local saved tensors without replacing FLA's global backend registry.
 
-
-@torch.compiler.disable
-def chunk_gated_delta_rule_state_summary_fwd(
-    key: torch.Tensor,
-    w: torch.Tensor,
-    u: torch.Tensor,
-    g: torch.Tensor,
-    *,
-    chunk_size: int = 64,
-    block_size: int = 128,
-    output_transition: bool = True,
-) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
-    """Return S and optionally M of ``state_out = M @ state_in + S``.
-
-    Set output_transition=False only when the caller has no consumer for M.
-    Both modes retain the same packed kernel; omitting M avoids its output
-    copy and saved-state lifetime, not its arithmetic.
-
-    Args:
-        key: Prepared key with shape [B,T,H,K].
-        w: WY correction with the same shape as key.
-        u: Prepared value with shape [B,T,H,V].
-        g: Chunk cumulative log-decay with shape [B,T,H].
-        chunk_size: Number of tokens in each recurrent chunk.
-        block_size: Width of each output tile.
-        output_transition: Whether the caller consumes the transition M.
-
-    Returns:
-        FP32 additive state S and transition M, or None when M is omitted.
+    Forward preparation/state/output and all backward kernels remain in FLA.
+    Only the Python lifetime and WY launch policy are shared with state CP.
     """
-    if (key.ndim, w.ndim, u.ndim, g.ndim) != (4, 4, 4, 3):
-        raise ValueError("GDN state summary expects key/w/u [B,T,H,D] and g [B,T,H].")
-    batch, seq_len, heads, key_dim = key.shape
-    value_dim = u.shape[-1]
-    _validate_fixed_summary_shape(key_dim, value_dim, chunk_size)
-    if block_size not in (64, 128):
-        raise ValueError(f"GDN state-summary block_size must be 64 or 128, got {block_size}.")
-    if seq_len <= 0:
-        raise ValueError("State summary requires a nonempty sample fragment.")
-    if w.shape != key.shape or u.shape[:3] != key.shape[:3] or g.shape != key.shape[:3]:
-        raise ValueError(
-            "Incompatible GDN state-summary shapes: "
-            f"key={tuple(key.shape)}, w={tuple(w.shape)}, "
-            f"u={tuple(u.shape)}, g={tuple(g.shape)}."
-        )
 
-    key, w, u, g = (tensor.contiguous() for tensor in (key, w, u, g))
-    packed_summary = torch.empty(
-        batch,
-        heads,
-        key_dim,
-        value_dim + key_dim,
-        device=key.device,
-        dtype=torch.float32,
-    )
-    gdn_packed_state_summary_kernel[
-        (triton.cdiv(value_dim + key_dim, block_size), batch * heads)
-    ](
-        key,
-        w,
-        u,
-        g,
-        packed_summary,
-        seq_len,
-        H=heads,
-        K=key_dim,
-        V=value_dim,
-        BT=chunk_size,
-        BV=block_size,
-        NT=triton.cdiv(seq_len, chunk_size),
-    )
-    state_ext = packed_summary[..., :value_dim].contiguous()
-    if not output_transition:
-        return state_ext, None
-    transition = packed_summary[..., value_dim:].contiguous()
-    return state_ext, transition
+    @staticmethod
+    @torch.amp.custom_fwd(device_type="npu")
+    def forward(ctx: Any, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
+                gate: torch.Tensor, beta: torch.Tensor, initial: torch.Tensor | None,
+                output_final: bool, normalize: bool, sigmoid: bool,
+                offsets: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Preserve the release's norm/beta and saved-input contract."""
+        ops = get_fla_gdn_ops().local
+        with torch.npu.device(query.device):
+            q_rstd, k_rstd = None, None
+            if normalize:
+                query, q_rstd = ops.l2norm_fwd(query)
+                key, k_rstd = ops.l2norm_fwd(key)
+            beta_raw = beta
+            if sigmoid:
+                beta = ops.fused_beta_sigmoid(beta)
+            indices = None if offsets is None else ops.prepare_chunk_indices(offsets, 64)
+            metadata = {"cu_seqlens": offsets, "chunk_indices": indices}
+            gate, output, matrix, final, initial, _ = ops.chunk_gated_delta_rule_fwd(
+                q=query, k=key, v=value, g=gate, beta=beta, scale=key.shape[-1] ** -0.5,
+                initial_state=initial, output_final_state=output_final, chunk_size=64, **metadata)
+        ctx.save_for_backward(query, key, value, gate, beta, matrix, q_rstd, k_rstd,
+                              initial, beta_raw, offsets, indices)
+        ctx.sigmoid = sigmoid
+        return output.to(query.dtype), final
 
-
-def _validate_gdn_gradient_summary_inputs(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    w: torch.Tensor,
-    g: torch.Tensor,
-    grad_output: torch.Tensor,
-    dv: torch.Tensor,
-    chunk_size: int,
-) -> tuple[int, int, int, int, int]:
-    """Validate the reverse summary inputs before launching its kernel."""
-    batch, seq_len, heads, key_dim = query.shape
-    value_dim = grad_output.shape[-1]
-    _validate_fixed_summary_shape(key_dim, value_dim, chunk_size)
-    if seq_len <= 0:
-        raise ValueError("State summary requires a nonempty sample fragment.")
-    qk_shape = (batch, seq_len, heads, key_dim)
-    value_shape = (batch, seq_len, heads, value_dim)
-    if (key.shape, w.shape, g.shape, grad_output.shape, dv.shape) != (
-        qk_shape, qk_shape, qk_shape[:3], value_shape, value_shape
-    ):
-        raise ValueError(
-            "Incompatible GDN state-gradient summary shapes: "
-            f"query={tuple(query.shape)}, key={tuple(key.shape)}, "
-            f"w={tuple(w.shape)}, g={tuple(g.shape)}, "
-            f"grad_output={tuple(grad_output.shape)}, dv={tuple(dv.shape)}."
-        )
-    return batch, seq_len, heads, key_dim, value_dim
+    @staticmethod
+    @once_differentiable
+    @torch.amp.custom_bwd(device_type="npu")
+    def backward(ctx: Any, grad_output: torch.Tensor, terminal: torch.Tensor | None) -> tuple:
+        """Recompute local state and release it before the shared WY stage."""
+        saved = ctx.saved_tensors
+        query, key, value, gate, beta, matrix, _, _, initial, beta_raw, offsets, indices = saved
+        metadata = {"cu_seqlens": offsets, "chunk_indices": indices}
+        ops = get_fla_gdn_ops().local
+        with torch.npu.device(query.device):
+            grad_output = grad_output.contiguous()
+            terminal = None if terminal is None else terminal.contiguous()
+            weights, updates = ops.recompute_w_u_fwd(k=key, v=value, beta=beta, A=matrix, g=gate, **metadata)
+            hidden, values, _ = ops.chunk_gated_delta_rule_fwd_h(
+                k=key, w=weights, u=updates, g=gate, initial_state=initial,
+                output_final_state=False, chunk_size=64, **metadata)
+            del updates
+            dv_local = ops.chunk_bwd_dv_local(q=query, k=key, g=gate, do=grad_output,
+                                             scale=key.shape[-1] ** -0.5, chunk_size=64, **metadata)
+            work = [weights, hidden, values, dv_local]
+            del weights, hidden, values, dv_local
+            dq, dk, dv, dg, db, dh0 = finish_gdn_fla_backward(
+                saved[:8], work, grad_output, terminal, initial, metadata)
+            if ctx.sigmoid:
+                db = ops.fused_beta_sigmoid_bwd(beta_raw, db)
+        return dq.to(query), dk.to(key), dv.to(value), dg.to(gate), db.to(beta_raw), dh0, None, None, None, None
 
 
-@torch.compiler.disable
-def chunk_gated_delta_rule_state_gradient_summary_bwd(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    w: torch.Tensor,
-    g: torch.Tensor,
-    grad_output: torch.Tensor,
-    dv: torch.Tensor,
-    scale: float,
-    *,
-    chunk_size: int = 64,
-) -> torch.Tensor:
-    """Return the local-loss contribution to the incoming state gradient.
+def prepare_gdn_fla(inputs: tuple, metadata: dict) -> tuple:
+    """Normalize compact Q/K and prepare the FLA log2-domain WY representation."""
+    ops = get_fla_gdn_ops().local
+    query, key, value, gate, beta = inputs
+    query, q_rstd = ops.l2norm_fwd(query)
+    key, k_rstd = ops.l2norm_fwd(key)
+    gate = ops.chunk_local_cumsum(gate, chunk_size=64, scale=ops.RCP_LN2, **metadata)
+    weights, updates, matrix = ops.chunk_gated_delta_rule_fwd_intra(
+        k=key, v=value, g=gate, beta=beta, chunk_size=64, **metadata)
+    return query, key, q_rstd, k_rstd, gate, matrix, weights, updates
 
-    Args:
-        query: Prepared query with shape [B,T,H,K].
-        key: Prepared key with the same shape as query.
-        w: WY correction with the same shape as query.
-        g: Chunk cumulative log-decay with shape [B,T,H].
-        grad_output: Attention output gradient with shape [B,T,H,V].
-        dv: Local value-gradient contribution with the same shape as grad_output.
-        scale: Attention scaling factor.
-        chunk_size: Number of tokens in each recurrent chunk.
 
-    Returns:
-        FP32 incoming-state gradient with zero outgoing-state gradient.
+def finish_gdn_fla_backward(
+    inputs: tuple, work: list, grad_output: torch.Tensor, terminal: torch.Tensor | None,
+    initial: torch.Tensor | None, metadata: dict,
+) -> tuple:
+    """Consume private work tensors and complete release backward arithmetic.
+
+    The caller must transfer its only references into ``work``. Clearing this
+    list lets h/v_new and their gradients die before WY allocates its workspace;
+    saved forward inputs and asynchronous communication payloads are untouched.
     """
-    batch, seq_len, heads, key_dim, value_dim = _validate_gdn_gradient_summary_inputs(
-        query, key, w, g, grad_output, dv, chunk_size
-    )
+    ops = get_fla_gdn_ops().local
+    query, key, value, gate, beta, matrix, q_rstd, k_rstd = inputs
+    weights, hidden, values, dv_local = work
+    work.clear()
+    scale = key.shape[-1] ** -0.5
+    dh, dh0, du = ops.chunk_gated_delta_rule_bwd_dhu(
+        q=query, k=key, w=weights, g=gate, do=grad_output, dv=dv_local,
+        h0=initial, dht=terminal, scale=scale, chunk_size=64, **metadata)
+    del dv_local
+    dq, dk, dw, dg = ops.chunk_bwd_dqkwg(
+        q=query, k=key, v=values, w=weights, g=gate, h=hidden, dv=du,
+        do=grad_output, dh=dh, scale=scale, chunk_size=64, **metadata)
+    del weights, hidden, values, dh
+    wy_work = [dw, du]
+    del dw, du
+    dk_extra, dv, dbeta, dg_extra = _prepare_gdn_wy_backward(
+        k=key, v=value, beta=beta, g=gate, matrix=matrix, work=wy_work, **metadata)
+    dk.add_(dk_extra)
+    dg.add_(dg_extra)
+    del dk_extra, dg_extra
+    dg = ops.chunk_local_cumsum(dg, chunk_size=64, reverse=True, **metadata)
+    if q_rstd is not None:
+        dq = ops.l2norm_bwd(query, q_rstd, dq)
+        dk = ops.l2norm_bwd(key, k_rstd, dk)
+    return dq, dk, dv, dg, dbeta, dh0
 
-    query, key, w, g, grad_output, dv = (
-        tensor.contiguous() for tensor in (query, key, w, g, grad_output, dv)
+
+# Local and WY orchestration is adapted from FLA chunk.py and triton_ascend/wy_fast.py.
+# MIT License
+#
+# Copyright (c) 2023-2026 Songlin Yang, Yu Zhang, Zhiyuan Li
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+
+def _prepare_gdn_wy_gate_buffers(kernels, k, g, value_heads, is_varlen):
+    """Keep gate allocation and optional exponentiation before the KV launch."""
+    batch, tokens = k.shape[:2]
+    dg, dg_t_contig = None, False
+    g_gate, g_t_contig = None, False
+    g_k_arg = k
+    g_exp_precomp = False
+    if g is not None:
+        dg, dg_t_contig = kernels.t_npu_buf(batch, tokens, value_heads, dtype=g.dtype, device=k.device)
+        g_gate, g_t_contig = kernels.g_npu_arg(g, value_heads)
+        g_k_arg = g_gate
+        if not is_varlen:
+            g_k_arg = torch.exp2(g_gate.float()).to(g_gate.dtype)
+            g_exp_precomp = True
+    return dg, dg_t_contig, g_gate, g_t_contig, g_k_arg, g_exp_precomp
+
+
+# FLA's public WY wrapper has no per-call workspace controls; use its release
+# launch helpers to retain the dtype/layout contract. The caller transfers
+# private dw/du references through work for release after the sole KV consumer.
+def _prepare_gdn_wy_backward(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    beta: torch.Tensor,
+    matrix: torch.Tensor,
+    work: list,
+    g: torch.Tensor = None,
+    cu_seqlens: torch.LongTensor | None = None,
+    chunk_indices: torch.LongTensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Run WY backward with bounded workspace and dead dA storage reuse."""
+    dw, du = work
+    work.clear()
+    kernels = _get_gdn_state_kernels()
+    wy = kernels.wy
+    batch, tokens, heads, key_dim, value_dim, value_heads = *k.shape, v.shape[-1], v.shape[2]
+    chunk_size = matrix.shape[-1]
+    if chunk_indices is None and cu_seqlens is not None:
+        chunk_indices = wy.prepare_chunk_indices(cu_seqlens, chunk_size)
+    num_chunks = (tokens + chunk_size - 1) // chunk_size if cu_seqlens is None else len(chunk_indices)
+    key_tile = kernels.bwd_col_tile(
+        chunk_size, key_dim, kernels.prepare_bwd_kv_mem_mult, kernels.max_tile_bwd_kv)
+    value_tile = kernels.bwd_col_tile(
+        chunk_size, value_dim, kernels.prepare_bwd_kv_mem_mult, kernels.max_tile_bwd_kv)
+    final_key_tile = kernels.bwd_col_tile(chunk_size, key_dim, kernels.prepare_bwd_k_mem_mult, kernels.max_tile_bwd)
+    use_g = g is not None
+    is_varlen = cu_seqlens is not None
+
+    dk = k.new_empty(batch, tokens, value_heads, key_dim)
+    dv = torch.empty_like(v)
+    db, db_t_contig = kernels.t_npu_buf(batch, tokens, value_heads, dtype=beta.dtype, device=k.device)
+    beta_arg, beta_t_contig = kernels.beta_npu_arg(beta, value_heads)
+    dg, dg_t_contig, g_gate, g_t_contig, g_k_arg, g_exp_precomp = _prepare_gdn_wy_gate_buffers(
+        kernels, k, g, value_heads, is_varlen)
+    dg_arg = dg if use_g else beta
+    da_scratch = torch.empty_like(matrix, dtype=torch.float32)
+    da_middle = torch.empty_like(matrix, dtype=torch.float32)
+    # The first dot has consumed da_scratch before the second dot overwrites it.
+    da_output = da_scratch
+
+    base = {"cu_seqlens": cu_seqlens, "chunk_indices": chunk_indices,
+            "T": tokens, "BT": chunk_size, "IS_VARLEN": is_varlen}
+    core_base = {"B": batch, **base}
+    grid_base = dict(base, **wy.ascend_compile_kwargs())
+    task_num = num_chunks * batch * value_heads
+    kernels.launch_wy_core_grid(
+        wy.prepare_wy_repr_bwd_kv_npu,
+        task_num=task_num,
+        kernel_kwargs={
+            "k": k, "v": v, "beta": beta_arg, "g": g_k_arg, "A": matrix, "dw": dw, "du": du,
+            "dk": dk, "dv": dv, "dA_scr": da_scratch, "db": db, "dg": dg_arg,
+            "H": heads, "HV": value_heads, "K": key_dim, "V": value_dim,
+            "BK": key_tile, "BV": value_tile, "USE_G": use_g,
+            "G_T_CONTIG": g_t_contig, "BETA_T_CONTIG": beta_t_contig,
+            "DG_T_CONTIG": dg_t_contig, "DB_T_CONTIG": db_t_contig,
+            "G_EXP_PRECOMP": g_exp_precomp,
+            **core_base,
+        },
     )
-    grad_state_ext = torch.empty(
-        batch,
-        heads,
-        key_dim,
-        value_dim,
-        device=query.device,
-        dtype=torch.float32,
+    # Only KV reads dw/du; same-stream reuse needs no device synchronization.
+    del dw, du
+    kernels.launch_wy_kernel(
+        wy.prepare_wy_repr_bwd_da_mask_dot1_npu, NT=num_chunks, bh_total=batch * value_heads,
+        kernel_kwargs={"A": matrix, "dA_scr": da_scratch, "dA_mid": da_middle, "HV": value_heads, **grid_base},
     )
-    gdn_state_grad_ext_kernel[(1, batch * heads)](
-        query,
-        key,
-        w,
-        g,
-        grad_output,
-        dv,
-        grad_state_ext,
-        scale,
-        seq_len,
-        H=heads,
-        K=key_dim,
-        V=value_dim,
-        BT=chunk_size,
-        BV=128,
-        NT=triton.cdiv(seq_len, chunk_size),
+    kernels.launch_wy_kernel(
+        wy.prepare_wy_repr_bwd_da_dot2_npu, NT=num_chunks, bh_total=batch * value_heads,
+        kernel_kwargs={"A": matrix, "dA_mid": da_middle, "dA_out": da_output, "HV": value_heads, **grid_base},
     )
-    return grad_state_ext
+    # Same-stream allocator reuse is safe after the last enqueued reader.
+    del da_middle
+    if use_g:
+        kernels.launch_wy_kernel(
+            wy.prepare_wy_repr_bwd_da_gate_npu, NT=num_chunks, bh_total=batch * value_heads,
+            kernel_kwargs={
+                "g": g_gate, "dA_out": da_output, "HV": value_heads, "G_T_CONTIG": g_t_contig, **grid_base},
+        )
+    kernels.launch_wy_core_grid(
+        wy.prepare_wy_repr_bwd_finalize_k_npu,
+        task_num=task_num,
+        kernel_kwargs={
+            "k": k, "beta": beta_arg, "dA_out": da_output, "dk": dk, "db": db,
+            "H": heads, "HV": value_heads, "K": key_dim, "BK": final_key_tile,
+            "BETA_T_CONTIG": beta_t_contig, "DB_T_CONTIG": db_t_contig, **core_base,
+        },
+    )
+    if use_g:
+        kernels.launch_wy_kernel(
+            wy.prepare_wy_repr_bwd_finalize_a2_dg_npu, NT=num_chunks, bh_total=batch * value_heads,
+            kernel_kwargs={
+                "k": k, "beta": beta_arg, "dA_out": da_output, "dg": dg_arg,
+                "H": heads, "HV": value_heads, "K": key_dim, "BK": final_key_tile,
+                "BETA_T_CONTIG": beta_t_contig, "DG_T_CONTIG": dg_t_contig, **grid_base,
+            },
+        )
+    if heads != value_heads:
+        dk = dk.view(batch, tokens, heads, value_heads // heads, key_dim).sum(3)
+    if db_t_contig:
+        db = db.transpose(1, 2).contiguous()
+    if use_g and dg_t_contig:
+        dg = dg.transpose(1, 2).contiguous()
+    return dk, dv, db, dg
