@@ -44,6 +44,7 @@ from hyper_parallel.auto_parallel.hyper_offload.runtime.residency import (
 class TestHostDispatch(unittest.TestCase):
     """Use real CPU storage and inspect externally visible contracts."""
 
+
     def test_binding_alias_reuses_view_and_transfer_fences(self) -> None:
         """Alias binding preserves the existing byte view and pending events."""
         manager = ResidencyManager(1024)

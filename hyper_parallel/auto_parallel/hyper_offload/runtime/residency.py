@@ -21,13 +21,26 @@ the control-plane (:class:`ResidencyManager`) for raw byte buffers.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import wraps
+from threading import RLock
+from typing import Any, Callable
 
 import torch
 
 from hyper_parallel.auto_parallel.hyper_offload.runtime.pinned_memory import PinnedMemoryPool
 
 logger = logging.getLogger(__name__)
+
+
+def _locked(method: Callable[..., Any]) -> Callable[..., Any]:
+    """Serialize a physical transition while leaving kernels asynchronous."""
+    @wraps(method)
+    def run(self: Any, *args: Any, **kwargs: Any) -> Any:
+        """Run the transition under the manager lock."""
+        with self.residency_lock:
+            return method(self, *args, **kwargs)
+    return run
 
 
 @dataclass
@@ -57,10 +70,27 @@ class PhysicalBuffer:
     device_event: torch.Event | None = None
     """:class:`torch.Event` recorded after the latest H2D copy completes."""
 
+    producer_event: torch.Event | None = None
+    use_events: dict = field(default_factory=dict, repr=False)
+    residency_lock: Any = field(default_factory=RLock, repr=False, compare=False)
+    on_resident_delta: Any = field(default=None, repr=False, compare=False)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        """Account for buffer changes, including demand restores through saved aliases."""
+        if name != "device_buffer":
+            object.__setattr__(self, name, value)
+            return
+        previous = self.__dict__.get("device_buffer")
+        callback = self.__dict__.get("on_resident_delta")
+        object.__setattr__(self, name, value)
+        if callback is not None:
+            callback((0 if value is None else value.numel()) - (0 if previous is None else previous.numel()))
+
     # ------------------------------------------------------------------
     # Device-storage access (called by ShadowTensor)
     # ------------------------------------------------------------------
 
+    @_locked
     def device_storage(self) -> torch.UntypedStorage:
         """Return the device storage, waiting for any in-flight H2D event.
 
@@ -93,7 +123,12 @@ class PhysicalBuffer:
             current_stream = torch.accelerator.current_stream()
             self.device_event.wait(current_stream)
             self.device_buffer.record_stream(current_stream)
-            self.device_event = None
+            # Keep the event: every consumer stream must establish its own
+            # dependency, even after a different worker has already waited.
+        if self.producer_event is not None:
+            self.producer_event.wait(torch.accelerator.current_stream())
+        if self.device_buffer.device.type != "cpu":
+            self.device_buffer.record_stream(torch.accelerator.current_stream())
         return self.device_buffer.untyped_storage()
 
 
@@ -113,10 +148,13 @@ class ResidencyManager:
         max_host_bytes: int,
     ) -> None:
         """Initialize deferred copy streams and the bounded pinned-memory pool."""
+        self.residency_lock = RLock()
         self._copy_stream = None
         self._host_pool = PinnedMemoryPool(max_host_bytes)
         self._residency: dict[int, PhysicalBuffer] = {}
+        self._resident_bytes = 0
 
+    @_locked
     def _get_copy_stream(self) -> torch.Stream:
         """Return the internal copy stream, creating it lazily on first access.
 
@@ -133,14 +171,16 @@ class ResidencyManager:
     # ------------------------------------------------------------------
 
     @property
+    @_locked
     def resident_bytes(self) -> int:
         """Total bytes currently resident on the device side across all storage IDs."""
-        total = 0
-        for buf in self._residency.values():
-            if buf.device_buffer is not None:
-                total += buf.device_buffer.numel()
-        return total
+        return self._resident_bytes
 
+    def _update_resident_bytes(self, delta: int) -> None:
+        with self.residency_lock:
+            self._resident_bytes += delta
+
+    @_locked
     def device_resident_size(self, sid: int) -> int | None:
         """Return the device buffer size in bytes, or ``None`` if not device-resident."""
         buffer = self._residency.get(sid)
@@ -148,6 +188,7 @@ class ResidencyManager:
             return None
         return buffer.device_buffer.numel()
 
+    @_locked
     def device_storage(self, sid: int) -> torch.UntypedStorage:
         """Return device storage, preserving transfer waits and demand paging.
 
@@ -162,6 +203,7 @@ class ResidencyManager:
         """
         return self._residency[sid].device_storage()
 
+    @_locked
     def device_storage_id(self, sid: int) -> int:
         """Return the current native identity of a registered device storage.
 
@@ -180,10 +222,12 @@ class ResidencyManager:
     # Stream synchronisation
     # ------------------------------------------------------------------
 
+    @_locked
     def wait_for_transfers(self) -> None:
         """Make the current accelerator stream wait for pending async transfers on the copy stream."""
         torch.accelerator.current_stream().wait_stream(self._get_copy_stream())
 
+    @_locked
     def sync_all_transfers(self) -> None:
         """Synchronise streams."""
         self._get_copy_stream().synchronize()
@@ -192,6 +236,7 @@ class ResidencyManager:
     # Registration: bind a storage ID to a tensor's device storage
     # ------------------------------------------------------------------
 
+    @_locked
     def bind(self, sid: int, tensor: torch.Tensor) -> PhysicalBuffer:
         """Point the physical buffer for *sid* at *tensor*'s device storage.
 
@@ -199,7 +244,9 @@ class ResidencyManager:
         it to a new :class:`~offload.execution.tensor.ShadowTensor`.
         """
         if sid not in self._residency:
-            self._residency[sid] = PhysicalBuffer()
+            self._residency[sid] = PhysicalBuffer(
+                residency_lock=self.residency_lock, on_resident_delta=self._update_resident_bytes,
+            )
         buffer = self._residency[sid]
         buffer.device = tensor.device
 
@@ -215,12 +262,51 @@ class ResidencyManager:
         dev_view = torch.empty(0, dtype=torch.uint8, device=tensor.device)
         dev_view.set_(storage, 0, (storage.size(),), (1,))
         buffer.device_buffer = dev_view
+        if tensor.device.type != "cpu":
+            buffer.producer_event = torch.Event()
+            buffer.producer_event.record(torch.accelerator.current_stream())
         return buffer
+
+    @_locked
+    def ensure_registered(self, sid: int, buffer: PhysicalBuffer) -> PhysicalBuffer:
+        """Reattach a live shadow's physical buffer after a runtime reset.
+
+        Graph replay can retain a ``ShadowTensor`` across worker-local dispatch
+        boundaries. If its residency entry was cleared while the wrapper stayed
+        live, preserve the wrapper's physical storage and restore manager
+        accounting before scheduling transfers.
+        """
+        current = self._residency.get(sid)
+        if current is not None:
+            return current
+        if buffer.device_buffer is None and buffer.host_buffer is None:
+            raise RuntimeError(
+                f"cannot re-register sid={sid}: shadow has no device or host buffer"
+            )
+        buffer.on_resident_delta = self._update_resident_bytes
+        self._residency[sid] = buffer
+        if buffer.device_buffer is not None:
+            self._resident_bytes += buffer.device_buffer.numel()
+        logger.warning("Re-registered live shadow storage sid=%d after residency entry was cleared", sid)
+        return buffer
+
+    @_locked
+    def record_access(self, storage_ids: set[int]) -> None:
+        """Fence kernel uses from every worker stream before a later eviction."""
+        for sid in storage_ids:
+            buffer = self._residency.get(sid)
+            if buffer is None or buffer.device_buffer is None or buffer.device_buffer.device.type == "cpu":
+                continue
+            stream = torch.accelerator.current_stream()
+            event = torch.Event()
+            event.record(stream)
+            buffer.use_events[stream.stream_id] = event
 
     # ------------------------------------------------------------------
     # State transition: copy D2H
     # ------------------------------------------------------------------
 
+    @_locked
     def copy_d2h(self, sid: int) -> None:
         """Copy the physical storage for *sid* from device to host.
 
@@ -269,6 +355,10 @@ class ResidencyManager:
             event = torch.Event()
             with copy_stream:
                 copy_stream.wait_stream(producer_stream)
+                if buffer.producer_event is not None:
+                    buffer.producer_event.wait(copy_stream)
+                for use_event in buffer.use_events.values():
+                    use_event.wait(copy_stream)
                 host_buf.copy_(dev_src, non_blocking=True)
                 event.record(copy_stream)
 
@@ -282,6 +372,7 @@ class ResidencyManager:
     # State transition: copy H2D
     # ------------------------------------------------------------------
 
+    @_locked
     def copy_h2d(self, sid: int) -> None:
         """Asynchronously copy (H2D) the physical storage for *sid* to device.
 
@@ -319,20 +410,19 @@ class ResidencyManager:
             buffer.device,
         )
 
-        # Keep restored activations in the copy stream's allocation pool so
-        # their varied lifetimes do not split the compute stream's large blocks.
         copy_stream = self._get_copy_stream()
         event = None
+        # Reuse blocks on the consumer stream. A separate allocator segment
+        # for all restored activations competes with the model's workspaces.
+        dev_bytes = torch.empty(size_bytes, dtype=torch.uint8, device=buffer.device)
         if buffer.device != copy_stream.device:
-            dev_bytes = torch.empty(size_bytes, dtype=torch.uint8, device=buffer.device)
             dev_bytes.copy_(buffer.host_buffer, non_blocking=False)
         else:
             event = torch.Event()
+            # The block may have pending users from its previous allocation.
+            # Order the copy after them, then let subsequent compute overlap.
+            copy_stream.wait_stream(torch.accelerator.current_stream())
             with copy_stream:
-                # The destination belongs to this stream's allocator pool.
-                # Only the host snapshot must be ready; waiting for unrelated
-                # compute here prevents early H2D from overlapping its work.
-                dev_bytes = torch.empty(size_bytes, dtype=torch.uint8, device=buffer.device)
                 if buffer.host_event is not None:
                     buffer.host_event.wait(copy_stream)
                 dev_bytes.copy_(buffer.host_buffer, non_blocking=True)
@@ -343,11 +433,23 @@ class ResidencyManager:
             dev_bytes.record_stream(copy_stream)
         buffer.device_buffer = dev_bytes
         buffer.device_event = event
+        buffer.producer_event = None
+        buffer.use_events.clear()
+
+    @_locked
+    def try_prefetch(self, sid: int) -> bool:
+        """Issue an available planned restore; defer a not-yet-produced snapshot."""
+        buffer = self._residency.get(sid)
+        if buffer is None or buffer.host_buffer is None:
+            return False
+        self.copy_h2d(sid)
+        return True
 
     # ------------------------------------------------------------------
     # Release helpers
     # ------------------------------------------------------------------
 
+    @_locked
     def try_release_device(self, sid: int) -> bool:
         """Retire an idle D2H source only if its copy has already completed.
 
@@ -368,6 +470,7 @@ class ResidencyManager:
         buffer.device_buffer = None
         return True
 
+    @_locked
     def release_device(self, sid: int) -> None:
         """Release device-resident bytes for a storage ID.
 
@@ -389,9 +492,11 @@ class ResidencyManager:
             buffer.device_event = None
 
         buffer.device_buffer = None
+        buffer.producer_event = None
         if buffer.host_buffer is None:
             del self._residency[sid]
 
+    @_locked
     def release_host(self, sid: int) -> None:
         """Release host-resident bytes for a storage ID.
 
@@ -415,6 +520,7 @@ class ResidencyManager:
     # Runtime clear
     # ------------------------------------------------------------------
 
+    @_locked
     def clear_runtime(self) -> None:
         """Release all physical resources and reset tracking."""
         for buffer in self._residency.values():
@@ -425,4 +531,7 @@ class ResidencyManager:
                     else buffer.host_event
                 )
                 self._host_pool.release(buffer.host_buffer, event=event_to_wait)
+        for buffer in self._residency.values():
+            buffer.on_resident_delta = None
         self._residency.clear()
+        self._resident_bytes = 0

@@ -80,7 +80,7 @@ def _mock_accelerator_if_needed() -> Any:
     def _pin_memory(tensor: torch.Tensor) -> torch.Tensor:
         return tensor
 
-    def _is_pinned(*args: Any, **kwargs: Any) -> bool:
+    def _is_pinned(*_args: Any, **_kwargs: Any) -> bool:
         return True
 
     patchers.append(patch("torch.Tensor.pin_memory", _pin_memory))
@@ -88,7 +88,7 @@ def _mock_accelerator_if_needed() -> Any:
 
     # Patch torch.Tensor.record_stream so mocked streams work on CPU.
     def _record_stream(tensor: torch.Tensor, stream: object) -> None:
-        pass
+        del tensor, stream
 
     patchers.append(patch("torch.Tensor.record_stream", _record_stream))
 
@@ -281,6 +281,7 @@ class TestResidencyManagerBind(unittest.TestCase):
         self.manager.bind(1, t)
         self.assertEqual(self.manager.resident_bytes, t.untyped_storage().size())
 
+
     def test_resident_bytes_multiple_binds(self) -> None:
         t1 = torch.randn(8)  # 32 bytes
         t2 = torch.randn(16)  # 64 bytes
@@ -458,9 +459,7 @@ class TestResidencyManagerTransitions(unittest.TestCase):
         self.manager.bind(1, t)
         self.manager.copy_d2h(1)
         # Set a dummy host_event
-        self.manager._residency[1].host_event = torch.Event(
-            enable_timing=False
-        )  # pylint: disable=protected-access
+        self.manager._residency[1].host_event = unittest.mock.Mock()  # pylint: disable=protected-access
         # release device so copy_h2d has something to do
         self.manager.release_device(1)
         # Should not raise
@@ -541,11 +540,10 @@ class TestResidencyManagerTransitions(unittest.TestCase):
         self.manager.bind(1, t)
         self.manager.copy_d2h(1)
         # Set a dummy host_event
-        self.manager._residency[1].host_event = torch.Event(
-            enable_timing=False
-        )  # pylint: disable=protected-access
+        # Use a queue stub, matching the CPU-only stream replacement.
+        self.manager._residency[1].host_event = unittest.mock.Mock()  # pylint: disable=protected-access
         self.manager.release_device(1)
-        # Should not raise (host_event.wait is a no-op for unrecorded event)
+        # The pending D2H fence is preserved for the subsequent restore.
         self.manager.copy_h2d(1)
         self.assertIsNotNone(
             self.manager._residency[1].device_buffer

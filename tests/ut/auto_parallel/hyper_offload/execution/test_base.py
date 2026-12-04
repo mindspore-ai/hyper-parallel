@@ -22,6 +22,7 @@ from unittest.mock import MagicMock
 import torch
 
 from hyper_parallel.auto_parallel.hyper_offload.execution.base import BaseExecutor
+from hyper_parallel.auto_parallel.hyper_offload.execution.tensor import ShadowTensor
 from hyper_parallel.auto_parallel.hyper_offload.runtime.residency import PhysicalBuffer, ResidencyManager
 
 
@@ -49,6 +50,9 @@ class _FakeResidencyManager:
         buf = PhysicalBuffer(device=tensor.device)
         self._residency[sid] = buf
         return buf
+
+    def record_access(self, storage_ids: set[int]) -> None:
+        """CPU fake has no queued device work to fence."""
 
     def clear_runtime(self) -> None:
         self._residency.clear()
@@ -122,7 +126,6 @@ class TestBaseExecutor(unittest.TestCase):
     def test_make_shadow_creates_shadow(self) -> None:
         t = torch.randn(2, 3)
         shadow = self.executor.make_shadow(42, t)
-        from hyper_parallel.auto_parallel.hyper_offload.execution.tensor import ShadowTensor
         self.assertIsInstance(shadow, ShadowTensor)
         self.assertEqual(shadow.storage_id, 42)
         # Should be tracked in _alive_shadows
@@ -146,7 +149,6 @@ class TestBaseExecutor(unittest.TestCase):
     def test_apply_shadows_wraps_bindings(self) -> None:
         leaves = [torch.randn(2), torch.randn(3), torch.randn(4)]
         result = self.executor.apply_shadows(leaves, {0: 10, 2: 20})
-        from hyper_parallel.auto_parallel.hyper_offload.execution.tensor import ShadowTensor
         self.assertIsInstance(result[0], ShadowTensor)
         self.assertNotIsInstance(result[1], ShadowTensor)
         self.assertIsInstance(result[2], ShadowTensor)
