@@ -67,14 +67,15 @@ class TestHostMemoryAdmission(unittest.TestCase):
 
     def test_unavailable_and_invalid_memory_reports(self):
         """Keep the host and planned bytes when a memory reading is unavailable."""
-        with patch.object(host_state.psutil, "virtual_memory", side_effect=PermissionError("denied")):
-            self.assertEqual(
-                _host_memory_report(17, False),
-                ("localhost", 17, None, "PermissionError: denied"),
-            )
-            with patch.object(host_state.logger, "warning") as warning:
-                _check_host_memory(17, "weights", collective=False)
-                warning.assert_called_once()
+        for error in (PermissionError("denied"), RuntimeError("probe failed")):
+            with self.subTest(error=error), patch.object(host_state.psutil, "virtual_memory", side_effect=error):
+                self.assertEqual(
+                    _host_memory_report(17, False),
+                    ("localhost", 17, None, f"{type(error).__name__}: {error}"),
+                )
+                with patch.object(host_state.logger, "warning") as warning:
+                    _check_host_memory(17, "weights", collective=False)
+                    warning.assert_called_once()
         for reading in (SimpleNamespace(total=0, available=0),
                         SimpleNamespace(total=100, available=-1),
                         SimpleNamespace(total=100, available=101)):

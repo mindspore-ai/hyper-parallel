@@ -89,7 +89,8 @@ def _host_memory_report(pending_bytes: int, distributed: bool) -> tuple[str | No
         if memory.total <= 0 or not 0 <= memory.available <= memory.total:
             raise ValueError("invalid total or available RAM")
         return node, pending_bytes, memory.available, None
-    except Exception as exc:
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        # All ranks must still report their planned shards if an OS probe fails.
         return node, pending_bytes, None, f"{type(exc).__name__}: {exc}"
 
 
