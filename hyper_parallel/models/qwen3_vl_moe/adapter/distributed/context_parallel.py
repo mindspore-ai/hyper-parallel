@@ -152,22 +152,14 @@ def _run_flash_attention(
     return output.transpose(1, 2).contiguous(), None
 
 
-def _async_ulysses_forward(
+def _exchange_ulysses_qkv(
     module: Any,
     hidden_states: torch.Tensor,
     position_embeddings: tuple[torch.Tensor, torch.Tensor],
-    attention_mask: torch.Tensor | None,
-    past_key_values: Any | None = None,
-    *,
     cp_mesh: Any,
-    **kwargs: Any,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Run Qwen3-VL-MoE text attention with asynchronous Ulysses exchange."""
-    if past_key_values is not None:
-        raise ValueError("Qwen3-VL-MoE async CP supports training without KV cache")
-
-    input_shape = hidden_states.shape[:-1]
-    hidden_shape = (*input_shape, -1, module.head_dim)
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Project QKV and launch each exchange before waiting on the results."""
+    hidden_shape = (*hidden_states.shape[:-1], -1, module.head_dim)
     cos, sin = (term.unsqueeze(1) for term in position_embeddings)
 
     import torch_npu  # pylint: disable=C0415
@@ -202,6 +194,25 @@ def _async_ulysses_forward(
     query = query_pending.wait()
     key = key_pending.wait()
     value = value_pending.wait()
+    return query, key, value
+
+
+def _async_ulysses_forward(
+    module: Any,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    attention_mask: torch.Tensor | None,
+    past_key_values: Any | None = None,
+    *,
+    cp_mesh: Any,
+    **kwargs: Any,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Run Qwen3-VL-MoE text attention with asynchronous Ulysses exchange."""
+    if past_key_values is not None:
+        raise ValueError("Qwen3-VL-MoE async CP supports training without KV cache")
+
+    input_shape = hidden_states.shape[:-1]
+    query, key, value = _exchange_ulysses_qkv(module, hidden_states, position_embeddings, cp_mesh)
     attention_mask = _prepare_attention_mask(attention_mask, query, key)
     attention_output, attention_weights = _run_flash_attention(
         module, query, key, value, attention_mask, **kwargs
@@ -297,6 +308,16 @@ def _slice_dense_visual_features(
     return features.index_select(0, feature_indices.to(features.device))
 
 
+def _local_sequence_bounds(seq_len: int, cp_mesh: Any) -> tuple[int, int]:
+    """Return the token slice owned by this context-parallel rank."""
+    cp_size = cp_mesh.size()
+    if seq_len % cp_size:
+        raise ValueError(f"Qwen3-VL-MoE sequence length ({seq_len}) must be divisible by CP size ({cp_size})")
+    local_seq_len = seq_len // cp_size
+    start = cp_mesh.get_local_rank() * local_seq_len
+    return start, start + local_seq_len
+
+
 @inner_wrapper
 def qwen3_vl_moe_text_input_cp_wrapper(
     target_module: Any,
@@ -339,13 +360,7 @@ def qwen3_vl_moe_text_input_cp_wrapper(
                 **kwargs,
             )
 
-        seq_len = sequence.shape[1]
-        cp_size = cp_mesh.size()
-        if seq_len % cp_size:
-            raise ValueError(f"Qwen3-VL-MoE sequence length ({seq_len}) must be divisible by CP size ({cp_size})")
-        local_seq_len = seq_len // cp_size
-        start = cp_mesh.get_local_rank() * local_seq_len
-        end = start + local_seq_len
+        start, end = _local_sequence_bounds(sequence.shape[1], cp_mesh)
 
         if inputs_embeds is not None:
             inputs_embeds = inputs_embeds[:, start:end, :].contiguous()

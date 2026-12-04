@@ -193,7 +193,7 @@ def _build_sharding_binding(
             and not isinstance(vit_policy.visual, HSDPModule)
         ):
             # Isolate patch embedding / merger leftovers before the mixed VLM root
-            # claims them. Existing visual block wrappers remain unchanged.
+            # claims them. The recursive shard call wraps the visual module in place.
             shard(
                 vit_policy.visual,
                 **{**kwargs, "reshard_after_forward": vit_policy.reshard_after_forward},
@@ -206,8 +206,9 @@ def _build_sharding_binding(
             if vit_policy is not None and module in vit_policy.modules:
                 kwargs["comm_fusion"] = vit_policy.comm_fusion
         result = fully_shard(module, **kwargs)
-        if isinstance(result, HSDPModule) and kwargs.get("mesh") is not None:
-            bind_gradient_divisor(result, kwargs["mesh"].size())
+        mesh = kwargs.get("mesh")
+        if isinstance(result, HSDPModule) and mesh is not None:
+            bind_gradient_divisor(result, mesh.size())
         return result
 
     return original_shard, shard

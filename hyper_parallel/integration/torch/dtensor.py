@@ -158,9 +158,12 @@ def _check_reference_partition(
         Shard(placement.dim) if type(placement) is Shard else placement  # pylint: disable=unidiomatic-typecheck
         for placement in reference.placements
     ]
-    if (
+    shape_mismatch = (
         tuple(value.shape) != tuple(reference.shape)
         or tuple(value.to_local().shape) != tuple(reference.to_local().shape)
+    )
+    if (
+        shape_mismatch
         or placements != reference_axes
         or value.device_mesh.mesh.tolist() != reference.device_mesh.mesh.tolist()
     ):

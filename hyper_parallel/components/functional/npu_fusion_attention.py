@@ -19,7 +19,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from numbers import Integral
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 import torch
 
@@ -60,6 +60,17 @@ class _FusionAttentionContext:
     is_packed: bool
     valid_rows: Optional[torch.Tensor]
     indices: Optional[torch.Tensor] = None
+
+
+class _AttentionInputs(NamedTuple):
+    """Tensors and kernel options after mask and layout preparation."""
+
+    query: torch.Tensor
+    key: torch.Tensor
+    value: torch.Tensor
+    layout: str
+    mask: Optional[torch.Tensor]
+    sparse_mode: int
 
 
 def _npu_attention_mask(attention_mask: torch.Tensor) -> torch.Tensor:
@@ -198,8 +209,9 @@ def _attention_options(
     next_tokens = kwargs.get("next_tokens", getattr(module, "next_tockens", 0 if is_causal else 2147483647))
     if sliding_window is not None:
         pre_tokens = sliding_window
-    elif not is_packed and is_causal and query_length == key_length and pre_tokens < query_length:
-        sliding_window = pre_tokens + 1
+    elif not is_packed and is_causal:
+        if query_length == key_length and pre_tokens < query_length:
+            sliding_window = pre_tokens + 1
     return pre_tokens, next_tokens, sparse_mode, sliding_window, is_causal
 
 
@@ -213,7 +225,7 @@ def _prepare_attention_inputs(
     is_causal: bool,
     sliding_window: Optional[int],
     sparse_mode: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, str, Optional[torch.Tensor], int]:
+) -> _AttentionInputs:
     """Prepare QKV layout, mask, and sparse mode for the NPU operator."""
     if is_packed:
         query = query.transpose(1, 2).reshape(-1, query.shape[1], query.shape[-1])
@@ -224,18 +236,21 @@ def _prepare_attention_inputs(
             sparse_mode = 4 if sliding_window is not None and sliding_window > 0 else 3
         else:
             npu_mask = None if attention_mask is None else _npu_attention_mask(attention_mask)
-        return query, key, value, "TND", npu_mask, sparse_mode
+        return _AttentionInputs(query, key, value, "TND", npu_mask, sparse_mode)
     if attention_mask is None and is_causal:
         if sparse_mode in (2, 4):
-            return query, key, value, "BNSD", _get_compressed_causal_mask(query.device), sparse_mode
-        return query, key, value, "BNSD", _causal_attention_mask(query, key, sliding_window), 0
+            npu_mask = _get_compressed_causal_mask(query.device)
+        else:
+            npu_mask = _causal_attention_mask(query, key, sliding_window)
+            sparse_mode = 0
+        return _AttentionInputs(query, key, value, "BNSD", npu_mask, sparse_mode)
     if attention_mask is not None and attention_mask.ndim == 2:
         attention_mask = attention_mask.to(device=query.device, dtype=torch.bool)[:, None, None, :]
         attention_mask = attention_mask.expand(-1, 1, query.shape[2], -1)
     npu_mask = None if attention_mask is None else _npu_attention_mask(attention_mask)
     if npu_mask is not None and is_causal and sparse_mode == 0:
         npu_mask = npu_mask | _causal_attention_mask(query, key, sliding_window)
-    return query, key, value, "BNSD", npu_mask, sparse_mode
+    return _AttentionInputs(query, key, value, "BNSD", npu_mask, sparse_mode)
 
 
 def _prepare_padding_attention(
@@ -304,10 +319,12 @@ def _prepare_attention_mask(
         sliding_window=sliding_window,
         sparse_mode=context.sparse_mode,
     )
-    (
-        context.query, context.key, context.value,
-        context.input_layout, context.attention_mask, context.sparse_mode,
-    ) = prepared
+    context.query = prepared.query
+    context.key = prepared.key
+    context.value = prepared.value
+    context.input_layout = prepared.layout
+    context.attention_mask = prepared.mask
+    context.sparse_mode = prepared.sparse_mode
 
 
 def _prepare_fusion_attention_context(

@@ -102,12 +102,8 @@ def bind_gradient_divisor(module: torch.nn.Module, group_size: int) -> None:
     """
 
     def set_gradient_divide_factor(self: torch.nn.Module, factor: float) -> None:
-        if (
-            isinstance(factor, bool)
-            or not isinstance(factor, (float, int))
-            or not math.isfinite(factor)
-            or factor <= 0
-        ):
+        invalid_type = isinstance(factor, bool) or not isinstance(factor, (float, int))
+        if invalid_type or not math.isfinite(factor) or factor <= 0:
             raise ValueError("Gradient divide factor must be a finite positive number.")
         self.set_gradient_scaling_factor(group_size / factor)
 

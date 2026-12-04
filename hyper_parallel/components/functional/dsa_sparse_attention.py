@@ -207,22 +207,23 @@ def dsa_sparse_attention(
     """
     if backend not in ("cann", "omni"):
         raise ValueError(f"backend must be 'cann' or 'omni', got {backend!r}")
-    query_tnd = rearrange(query_nope, "b s n d -> (b s) n d")
-    key_tnd = rearrange(compressed_kv, "b s n d -> (b s) n d")
-    query_rope_tnd = rearrange(query_rope, "b s n d -> (b s) n d")
-    key_rope_tnd = rearrange(key_rope, "b s n d -> (b s) n d")
+    batch_size = query_nope.shape[0]
+    query_nope = rearrange(query_nope, "b s n d -> (b s) n d")
+    compressed_kv = rearrange(compressed_kv, "b s n d -> (b s) n d")
+    query_rope = rearrange(query_rope, "b s n d -> (b s) n d")
+    key_rope = rearrange(key_rope, "b s n d -> (b s) n d")
     # Load only the selected optional backend so either can be used independently.
     # pylint: disable=import-outside-toplevel
     if backend == "cann":
         import torch_npu
 
         output, softmax_max, softmax_sum = _cann_sparse_attention(
-            query_tnd,
-            key_tnd,
+            query_nope,
+            compressed_kv,
             topk_indices,
             scale,
-            query_rope=query_rope_tnd,
-            key_rope=key_rope_tnd,
+            query_rope=query_rope,
+            key_rope=key_rope,
             query_lengths=actual_seq_qlen,
             key_lengths=actual_seq_kvlen,
             layout="TND",
@@ -237,16 +238,16 @@ def dsa_sparse_attention(
         import omni_training_custom_ops  # noqa: F401  # pylint: disable=unused-import
 
         output, softmax_max, softmax_sum = torch.ops.custom.npu_sparse_flash_attention_enhance(
-            query_tnd,
-            key_tnd,
-            key_tnd,
+            query_nope,
+            compressed_kv,
+            compressed_kv,
             topk_indices,
             scale,
             block_table=None,
             actual_seq_lengths_query=actual_seq_qlen,
             actual_seq_lengths_kv=actual_seq_kvlen,
-            query_rope=query_rope_tnd,
-            key_rope=key_rope_tnd,
+            query_rope=query_rope,
+            key_rope=key_rope,
             sparse_block_size=1,
             layout_query="TND",
             layout_kv="TND",
@@ -257,5 +258,5 @@ def dsa_sparse_attention(
     # pylint: enable=import-outside-toplevel
     if query_rope.size(-1) > 0:
         output = F.pad(output, [0, query_rope.size(-1)])
-    output = rearrange(output, "(b s) n d -> b s n d", b=query_nope.shape[0])
+    output = rearrange(output, "(b s) n d -> b s n d", b=batch_size)
     return output, softmax_max, softmax_sum
