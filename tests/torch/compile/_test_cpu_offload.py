@@ -18,8 +18,8 @@ Runs on a single accelerator. The same toy attention LM is trained three ways
 from identical weights:
 
 - eager (uncompiled reference),
-- joint graph with ``activation_swap="none"`` (graph baseline),
-- joint graph with ``activation_swap="attention"`` (host offload enabled).
+- joint graph without swap (graph baseline),
+- joint graph with ``activation_checkpoint.selective.swap`` (host offload enabled).
 
 Loss, gradients and updated parameters must agree, proving the ``ao::``
 offload/reload round trip does not change the numerics.
@@ -105,6 +105,7 @@ class _TinyLM(nn.Module):
         """Build the toy causal LM."""
         super().__init__()
         self.vocab = vocab
+        self.gradient_checkpointing = False
         self.embed = nn.Embedding(vocab, dim)
         self.layers = nn.ModuleList(
             _Block(dim, hidden_dim, num_heads) for _ in range(num_layers)
@@ -252,22 +253,30 @@ def _run_case(dtype: torch.dtype) -> None:
     baseline = copy.deepcopy(model)
     offload = copy.deepcopy(model)
 
-    def _compiler(target: nn.Module, swap: str) -> GraphCompiler:
+    def _compiler(target: nn.Module, swap: bool) -> GraphCompiler:
         """Build a single-card joint-graph compiler for ``target``."""
+        activation = (
+            {
+                "ac_mode": "selective",
+                "ac_selective_swap_regions": [("self_attn", [0, 1])],
+            }
+            if swap
+            else {}
+        )
         return GraphCompiler(
             target,
             _train_fn,
             pass_config=PassConfig(
                 fsdp_enabled=False,
                 enable_overlap=False,
-                activation_swap=swap,
                 offload_prefetch_n_layers=1,
+                **activation,
             ),
             device=device,
         )
 
-    baseline_compiler = _compiler(baseline, "none")
-    offload_compiler = _compiler(offload, "attention")
+    baseline_compiler = _compiler(baseline, False)
+    offload_compiler = _compiler(offload, True)
 
     optimizers = [
         torch.optim.SGD(target.parameters(), lr=0.01)
@@ -309,7 +318,7 @@ def _run_case(dtype: torch.dtype) -> None:
 def test_attention_cpu_offload_loss(dtype: torch.dtype) -> None:
     """Feature: Graph-mode attention activation CPU offload.
     Description: Train the same toy LM eager, as a plain joint graph, and with
-        ``activation_swap="attention"`` from identical weights.
+        ``activation_checkpoint.selective.swap`` from identical weights.
     Expectation: Offload loss, gradients and updated parameters match the
         no-offload graph and eager baselines; the offload graph contains paired
         ``ao.offload``/``ao.reload``/``ao.wait_tensor`` nodes.

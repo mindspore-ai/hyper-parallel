@@ -14,6 +14,9 @@
 # ============================================================================
 """Unit tests for graph-mode integration helpers."""
 
+# The platform selector must be set before importing torch or HyperParallel.
+# pylint: disable=wrong-import-position
+
 import math
 import os
 import unittest
@@ -46,7 +49,9 @@ from hyper_parallel.trainer.base import BaseTrainer
 from hyper_parallel.trainer.config import (
     AcceleratorConfig,
     ActivationCheckpointConfig,
+    FullCheckpointConfig,
     OptimizerConfig,
+    SelectiveCheckpointConfig,
     Target,
     TrainerConfig,
 )
@@ -78,6 +83,7 @@ def _make_kw_model() -> torch.nn.Module:
             self, input_ids: torch.Tensor, use_cache: bool = False
         ) -> torch.Tensor:
             """Run the linear layer; ``use_cache`` is accepted but ignored."""
+            del use_cache
             return self.linear(input_ids)
 
     return _KWModel()
@@ -444,7 +450,9 @@ class TestGraphModeIntegration(unittest.TestCase):
             _target_=_build_optimizer,
             target_path="tests.ut.compile.test_graphtrainer_config._build_optimizer",
         ))
-        checkpoint = ActivationCheckpointConfig(mode="full")
+        checkpoint = ActivationCheckpointConfig(
+            mode="full", full=FullCheckpointConfig(recompute_layer=[0])
+        )
 
         config = TrainerConfig(
             model=model_target,
@@ -514,7 +522,12 @@ class TestGraphModeIntegration(unittest.TestCase):
         """Graph-only offload budget/prefetch are reachable from trainer config."""
         config = SimpleNamespace(
             fsdp_config=SimpleNamespace(dp_shard_size=1, edp_shard_size=1),
-            activation_swap="attention",
+            activation_checkpoint=ActivationCheckpointConfig(
+                mode="selective",
+                selective=SelectiveCheckpointConfig(
+                    swap={"self_attn": [0]},
+                ),
+            ),
             compile=SimpleNamespace(
                 offload_budget_gb=8.0,
                 offload_prefetch_n_layers=2,
@@ -523,7 +536,7 @@ class TestGraphModeIntegration(unittest.TestCase):
 
         pass_config = build_pass_config_from_trainer_config(config)
 
-        self.assertEqual(pass_config.activation_swap, "attention")
+        self.assertEqual(pass_config.ac_selective_swap_regions, [("self_attn", [0])])
         self.assertEqual(pass_config.offload_budget_gb, 8.0)
         self.assertEqual(pass_config.offload_prefetch_n_layers, 2)
 

@@ -21,7 +21,7 @@ FX-level activation recomputation for the joint forward+backward graph,
 following torchtitan graph_trainer's ``tag_with_memory_policy_pass`` +
 ``selective_activation_remat_pass`` design while reusing the dynamic-graph
 configuration vocabulary (``ActivationCheckpointConfig``: ``mode`` =
-off/full/selective, with layer selection):
+off/full/selective/hybrid, with exact recompute/save/swap targets):
 
 1. Tag: forward ``call_function`` nodes inside the checkpoint scope get a
    ``CheckpointPolicy`` in ``node.meta["recompute"]``. ``full`` scopes the
@@ -83,6 +83,7 @@ from torch._functorch import compile_utils
 from torch._ops import OpOverload
 from torch.utils.checkpoint import CheckpointPolicy
 
+from hyper_parallel.core.activation_memory import ActivationWrapper
 # Transformer-block discovery is shared with the eager path: one HF-marker
 # contract decides which modules form recompute units in both modes.
 from hyper_parallel.distributed.activation_checkpoint import (
@@ -218,15 +219,15 @@ class _CheckpointScope:
         region_fqns: FQNs whose subtree may recompute. Empty (or ``None``)
             makes every node ineligible (the pass becomes a no-op).
         exclude_fqns: FQNs whose subtree must stay saved. No production
-            caller sets this now that the model-adapter region source is gone;
-            retained for direct callers that narrow the scope. The layer
-            selectors leave it empty.
+            node beneath a full-mode save/swap exclusion is recomputed.
         unit_fqns: Boundary units for the cross-unit save rule. Empty (or
             ``None``) disables the rule.
         on_applied: Optional hook run before the model's forward is traced.
             No production caller sets this now that the model-adapter region
             source is gone; retained for direct callers. The layer selectors
             leave it ``None``.
+        full_swap_fqns: Exact full-mode swap exclusion roots.
+        selective_swap_fqns: Exact selective swap roots.
     """
 
     def __init__(
@@ -235,12 +236,16 @@ class _CheckpointScope:
         exclude_fqns: frozenset = frozenset(),
         unit_fqns: Optional[frozenset] = None,
         on_applied: Optional[Callable[[torch.nn.Module], None]] = None,
+        full_swap_fqns: frozenset = frozenset(),
+        selective_swap_fqns: frozenset = frozenset(),
     ) -> None:
         """Store the resolved scope membership sets."""
         self.region_fqns = region_fqns
         self.exclude_fqns = exclude_fqns
         self.unit_fqns = unit_fqns
         self.on_applied = on_applied
+        self.full_swap_fqns = full_swap_fqns
+        self.selective_swap_fqns = selective_swap_fqns
 
 
 def _validate_selected_layer_indices(layer_indices: Any, blocks: list) -> None:
@@ -308,45 +313,86 @@ def _selected_checkpoint_layer_fqns(
     return {blocks[index].fqn for index in range(layer_count)}
 
 
-def _resolve_selective_target_fqns(
+def _resolve_region_target_fqns(
     model: torch.nn.Module,
-    pass_config: PassConfig,
     containers: list,
+    regions: Any,
+    *,
+    config_path: str,
 ) -> frozenset:
-    """Resolve eager-aligned selective recompute targets to module FQNs.
+    """Resolve exact layer-relative activation targets to module FQNs.
 
     Layer-relative region targets are expanded per selected transformer block
-    (``<block_fqn>.<module_path>``); model-root targets are used as-is. Every
-    resolved FQN must name a module of the live model, mirroring the eager
-    ``activation_checkpoint.selective.recompute`` contract.
+    (``<block_fqn>.<module_path>``). Every resolved FQN must name a live model
+    module, mirroring the eager target contract.
     """
     blocks = _flatten_layer_container_infos(containers)
-    module_by_fqn = dict(model.named_modules())
     target_fqns = set()
-    for module_path, layer_indices in pass_config.ac_selective_recompute_regions or ():
+    for module_path, layer_indices in regions or ():
         for layer_index in layer_indices:
             if layer_index >= len(blocks):
                 raise ValueError(
-                    "activation checkpoint selective target layer index "
+                    f"{config_path} layer index "
                     f"{layer_index} exceeds the maximum index {len(blocks) - 1}"
                 )
             block = blocks[layer_index]
             fqn = f"{block.fqn}.{module_path}" if module_path else block.fqn
-            if fqn not in module_by_fqn:
+            try:
+                model.get_submodule(fqn)
+            except AttributeError as exc:
                 raise ValueError(
-                    "activation checkpoint selective target "
+                    f"{config_path} target "
                     f"{module_path!r} does not resolve to a module in layer "
                     f"{block.fqn}"
-                )
+                ) from exc
             target_fqns.add(fqn)
-    for module_path in pass_config.ac_selective_recompute_modules or ():
-        if module_path not in module_by_fqn:
+    return frozenset(target_fqns)
+
+
+def _resolve_model_target_fqns(
+    model: torch.nn.Module,
+    module_paths: Any,
+    containers: list,
+) -> frozenset:
+    """Resolve model-root targets and reject overlap with transformer layers."""
+    blocks = _flatten_layer_container_infos(containers)
+    target_fqns = set()
+    for module_path in module_paths or ():
+        try:
+            target = model.get_submodule(module_path)
+        except AttributeError as exc:
             raise ValueError(
                 "activation checkpoint selective target "
                 f"{module_path!r} is not a module of the model"
-            )
+            ) from exc
+        target_ids = {id(module) for module in target.modules()}
+        for layer_index, block in enumerate(blocks):
+            layer = block.module
+            layer_ids = {id(module) for module in layer.modules()}
+            if id(target) in layer_ids or id(layer) in target_ids:
+                raise ValueError(
+                    "activation checkpoint selective model target "
+                    f"{module_path!r} overlaps layer {layer_index} ({block.fqn})"
+                )
         target_fqns.add(module_path)
     return frozenset(target_fqns)
+
+
+def _validate_target_aliases(
+    model: torch.nn.Module,
+    target_fqns: Any,
+) -> None:
+    """Reject one module object selected through multiple exact target FQNs."""
+    by_identity = {}
+    for fqn in target_fqns:
+        module = model.get_submodule(fqn)
+        previous = by_identity.get(id(module))
+        if previous is not None:
+            raise ValueError(
+                "activation checkpoint targets "
+                f"{previous!r} and {fqn!r} alias the same module"
+            )
+        by_identity[id(module)] = fqn
 
 
 def _resolve_scope(
@@ -361,10 +407,9 @@ def _resolve_scope(
     which also keeps the head/epilogue backward from pulling the whole forward
     into one recompute chain.
 
-    ``full`` recomputes every discovered block, or only the blocks chosen by
-    ``ac_layer_count`` / ``ac_layer_indices``. ``selective`` recomputes only
-    the eager-aligned module/region targets in ``ac_selective_recompute_*``;
-    each target module is its own boundary unit.
+    ``full`` recomputes selected blocks except exact save/swap exclusions.
+    ``selective`` recomputes exact targets and records exact swap roots.
+    ``hybrid`` combines those disjoint scopes.
 
     Raises:
         ValueError: When the live model is missing, no transformer blocks are
@@ -377,18 +422,66 @@ def _resolve_scope(
             "checkpoint"
         )
     containers = _find_transformer_layer_container_infos(model)
+    layer_relative_fields = (
+        pass_config.ac_full_save_regions,
+        pass_config.ac_full_swap_regions,
+        pass_config.ac_selective_recompute_regions,
+        pass_config.ac_selective_swap_regions,
+    )
+    if any(layer_relative_fields) and not containers:
+        raise ValueError(
+            f"{type(model).__name__} has no module with a "
+            "'gradient_checkpointing' attribute and a non-empty repeated "
+            "block container; layer-relative activation targets cannot "
+            "resolve their layers"
+        )
+
+    selective_recompute = _resolve_region_target_fqns(
+        model,
+        containers,
+        pass_config.ac_selective_recompute_regions,
+        config_path="activation_checkpoint.selective.recompute",
+    ) | _resolve_model_target_fqns(
+        model,
+        pass_config.ac_selective_recompute_modules,
+        containers,
+    )
+    selective_swap = _resolve_region_target_fqns(
+        model,
+        containers,
+        pass_config.ac_selective_swap_regions,
+        config_path="activation_checkpoint.selective.swap",
+    )
+    full_save = _resolve_region_target_fqns(
+        model,
+        containers,
+        pass_config.ac_full_save_regions,
+        config_path="activation_checkpoint.full.exclude_region.save",
+    )
+    full_swap = _resolve_region_target_fqns(
+        model,
+        containers,
+        pass_config.ac_full_swap_regions,
+        config_path="activation_checkpoint.full.exclude_region.swap",
+    )
+    _validate_target_aliases(
+        model,
+        full_save
+        | full_swap
+        | selective_recompute
+        | selective_swap,
+    )
+
     if pass_config.ac_mode == "selective":
-        if pass_config.ac_selective_recompute_regions and not containers:
+        if not selective_recompute and not selective_swap:
             raise ValueError(
-                f"{type(model).__name__} has no module with a "
-                "'gradient_checkpointing' attribute and a non-empty repeated "
-                "block container; selective layer-relative targets cannot "
-                "resolve their layers"
+                "activation_checkpoint.selective matched no recompute or swap module"
             )
-        target_fqns = _resolve_selective_target_fqns(model, pass_config, containers)
-        if not target_fqns:
-            _LOG.info("activation checkpoint selective targets matched no module")
-        return _CheckpointScope(region_fqns=target_fqns, unit_fqns=target_fqns)
+        return _CheckpointScope(
+            region_fqns=selective_recompute,
+            unit_fqns=selective_recompute,
+            selective_swap_fqns=selective_swap,
+        )
     if not containers:
         raise ValueError(
             f"{type(model).__name__} has no module with a 'gradient_checkpointing' "
@@ -401,16 +494,27 @@ def _resolve_scope(
     has_count = pass_config.ac_layer_count is not None
     has_indices = pass_config.ac_layer_indices is not None
     if not has_count and not has_indices:
-        return _CheckpointScope(region_fqns=block_fqns, unit_fqns=block_fqns)
-    selection = SimpleNamespace(
-        layer_count=pass_config.ac_layer_count,
-        layer_indices=pass_config.ac_layer_indices,
-    )
-    selected_layers = frozenset(_selected_checkpoint_layer_fqns(containers, selection))
+        selected_layers = block_fqns
+    else:
+        selection = SimpleNamespace(
+            layer_count=pass_config.ac_layer_count,
+            layer_indices=pass_config.ac_layer_indices,
+        )
+        selected_layers = frozenset(
+            _selected_checkpoint_layer_fqns(containers, selection)
+        )
     if not selected_layers:
         # Zero selected layers is a no-op, not an error.
         _LOG.info("activation checkpoint layer selection matched zero layers")
-    return _CheckpointScope(region_fqns=selected_layers, unit_fqns=block_fqns)
+    region_fqns = selected_layers | selective_recompute
+    unit_fqns = selected_layers | selective_recompute
+    return _CheckpointScope(
+        region_fqns=region_fqns,
+        exclude_fqns=full_save | full_swap,
+        unit_fqns=unit_fqns,
+        full_swap_fqns=full_swap,
+        selective_swap_fqns=selective_swap,
+    )
 
 
 def prepare_activation_checkpoint(
@@ -680,8 +784,10 @@ def _tag_cross_unit_saves(
 ) -> None:
     """Save recomputable nodes read forward across a unit boundary.
 
-    Their original activation stays alive for the forward consumer anyway, so
-    recomputing them in backward would be pure waste.
+    A consumer in another recompute unit would otherwise pull one unit's
+    replay chain through another. Consumers outside every recompute unit do
+    not force a save: their forward read ends before backward, matching eager
+    checkpoint wrappers around exact leaf-module targets.
     """
     for node in graph_module.graph.nodes:
         if (
@@ -719,8 +825,8 @@ def _has_cross_unit_forward_consumer(node: fx.Node, scope: _CheckpointScope) -> 
     """Whether ``node`` is read forward outside its own boundary unit.
 
     Transparent (inherited) getitem/wait_tensor chains are walked through;
-    any other forward consumer in a different unit (or outside every unit,
-    e.g. the epilogue) means the original must stay alive anyway.
+    a forward consumer in a different recompute unit forces a save. Consumers
+    outside every unit do not: their read only extends the forward lifetime.
     """
     node_unit = _unit_of(node, scope)
     policy = node.meta["recompute"]
@@ -741,7 +847,8 @@ def _has_cross_unit_forward_consumer(node: fx.Node, scope: _CheckpointScope) -> 
             ):
                 stack.append(user)
                 continue
-            if _unit_of(user, scope) != node_unit:
+            user_unit = _unit_of(user, scope)
+            if user_unit is not None and user_unit != node_unit:
                 return True
     return False
 
@@ -874,11 +981,11 @@ class ActivationCheckpointPass(GraphPass):
     """Static-graph activation checkpointing (tag + recompute-materialize).
 
     Configure through ``PassConfig.ac_mode`` (``"off"`` / ``"full"`` /
-    ``"selective"``). ``"full"`` uses the optional ``ac_layer_count`` /
-    ``ac_layer_indices`` layer selectors; ``"selective"`` uses the
-    ``ac_selective_recompute_regions`` / ``ac_selective_recompute_modules``
-    targets. The trainer-level ``activation_checkpoint`` section is projected
-    onto these fields by ``build_pass_config_from_trainer_config``.
+    ``"selective"`` / ``"hybrid"``). ``"full"`` uses the optional
+    ``ac_layer_count`` / ``ac_layer_indices`` layer selectors; ``"selective"``
+    uses exact recompute targets; ``"hybrid"`` combines disjoint full and
+    selective scopes. The trainer-level ``activation_checkpoint`` section is
+    projected onto these fields by ``build_pass_config_from_trainer_config``.
     """
 
     name = "activation_checkpoint"
@@ -904,11 +1011,20 @@ class ActivationCheckpointPass(GraphPass):
         Returns:
             The transformed graph module.
         """
-        if pass_config.ac_mode == "off":
+        if not pass_config.ac_recompute_enabled:
+            return graph_module
+        model = kwargs.get("model")
+        if model is not None and any(
+            isinstance(module, ActivationWrapper) for module in model.modules()
+        ):
+            _LOG.warning(
+                "activation checkpointing found eager activation wrappers; "
+                "skipping graph-mode recompute to avoid duplicate checkpointing"
+            )
             return graph_module
         scope = kwargs.get("ac_scope")
         if scope is None:
-            scope = prepare_activation_checkpoint(kwargs.get("model"), pass_config)
+            scope = prepare_activation_checkpoint(model, pass_config)
         already_rematted = any(
             node.meta.get("ac_recomputed") for node in graph_module.graph.nodes
         )

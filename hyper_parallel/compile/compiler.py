@@ -390,7 +390,7 @@ class GraphCompiler:
         # directly injected scope's optional runtime hook also runs here, before
         # the model's forward reads the state it configures.
         ac_scope = None
-        if self.pass_config.ac_mode != "off":
+        if self.pass_config.ac_recompute_enabled or self.pass_config.ac_swap_enabled:
             ac_scope = prepare_activation_checkpoint(self.model, self.pass_config)
 
         self._bind_parameter_meshes()
