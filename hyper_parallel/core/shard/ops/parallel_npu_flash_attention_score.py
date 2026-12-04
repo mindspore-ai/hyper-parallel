@@ -408,11 +408,14 @@ class NPUFlashAttentionScoreDistributedOp(DistributedOp):
 
         is_dynamic = self._is_dynamic_shape(query, 0) or self._is_dynamic_shape(key, 0)
 
+        # Concrete sequence lengths are host metadata. Keep the adjustment on
+        # CPU to avoid synchronizing the accelerator when returning the lists.
+        device = query.device if is_dynamic else torch.device("cpu")
         return self._adjust_actual_seq_len(
             slice_tq, slice_tk,
             actual_seq_qlen, actual_seq_kvlen,
             split_id, kv_is_sharded,
-            is_dynamic, query.device,
+            is_dynamic, device,
         )
 
     def _adjust_actual_seq_len(
