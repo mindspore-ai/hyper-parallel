@@ -61,6 +61,13 @@ than through a device number. The ordinal comes from the backend on every path,
 including the runner that materializes the model, so a snapshot's `devices` key
 is `npu:0` even when `rank_id` is 7.
 
+Workers that are not the simulated rank stop before anything imports torch, so
+`--nproc_per_node` does not have to match the devices this host owns: the launch
+asks for one worker per simulated rank, and only the simulated one loads the
+accelerator stack. Simulating rank 3 of an 8-rank job on a one-card host
+therefore keeps one live process on one card and leaves the other seven as
+short-lived processes that never touch a device.
+
 ## Add A Custom Operator
 
 If dry-run reports `UnsupportedOperatorException`, register a shape-only
