@@ -84,6 +84,7 @@ class TestResolveModelArtifactLayout:
 
     @pytest.mark.parametrize("component", ["family", "family/generated"])
     def test_resolved_layout_stays_in_its_model_directory(self, tmp_path, monkeypatch, component):
+        """Reject family or generated-directory symlinks that redirect the bundle."""
         monkeypatch.setattr(artifact, "__file__", str(tmp_path / "codegen" / "artifact.py"))
         link = tmp_path / "models" / component
         link.parent.mkdir(parents=True)
