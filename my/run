@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -eo pipefail
+REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+source /home/hzk/rsi-1130/use_env.sh
+cd "$REPO_DIR"
+export PYTHONPATH="$REPO_DIR:$REPO_DIR/.agent/examples:$PYTHONPATH"
+export PYTHONDONTWRITEBYTECODE=1
+export ASCEND_RT_VISIBLE_DEVICES="${DEVICE:-0}"
+export HCCL_DETERMINISTIC=true
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+OUT="${OUTPUT_DIR:-$REPO_DIR/../benchmark30/$(TZ=Asia/Shanghai date +%Y%m%d-%H%M%S)}"
+MODEL="${MODEL_DIR:-/home/hzk/rsi-1130/data/SmolLM2-360M}"
+python -m pip install -e . --no-deps --no-build-isolation
+DATA_ARGS=()
+if [ -n "${DATA_PATH:-}" ]; then DATA_ARGS=(--data "$DATA_PATH"); fi
+python -m my.prepare --output "$OUT" --model "$MODEL" "${DATA_ARGS[@]}"
+python -m torch.distributed.run --standalone --nproc-per-node=1 \
+    --module my.benchmark --recipe "$OUT/recipe.yaml" --output "$OUT" 2>&1 | tee "$OUT/train.log"
