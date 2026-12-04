@@ -576,12 +576,12 @@ def encode_arguments_to_dsml(tool_call: Dict[str, Any]) -> str:
 
     arguments = tool_call["arguments"]
     if not isinstance(arguments, dict):
-        # Tolerate JSON strings, including double-encoded ones.
+        # Keep the original argument if decoding either JSON layer fails.
         for _ in range(2):
             if isinstance(arguments, str):
                 try:
                     arguments = json.loads(arguments)
-                except (ValueError, RecursionError):
+                except Exception:  # pylint: disable=broad-exception-caught
                     break
             else:
                 break
