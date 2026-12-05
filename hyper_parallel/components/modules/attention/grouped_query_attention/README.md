@@ -35,6 +35,22 @@ The public controls follow the CP factorization:
 | `cp_comm_overlap` | `false` | Enables supported asynchronous Ulysses, KV AllGather and Ring communication. |
 | `prune_documents` | `true` | Preserves the packed-document pruning option; it applies to TND Ring execution. |
 
+## Attention masks
+
+Local GQA and the Ulysses/KV AllGather members accept query-key visibility masks
+with shape `[Q, K]`, `[B, Q, K]` or `[B, 1, Q, K]`. A two-dimensional mask whose
+shape matches the query and key lengths is treated as query-key visibility and
+expanded to `[1, 1, Q, K]` before calling the attention interface. This also
+applies to cached attention where `Q` and `K` differ.
+
+For a two-dimensional padding mask `[B, K]`, pass
+`attention_mask_kind="padding"` when `B == Q`; shape alone cannot distinguish
+padding from query-key visibility in that case. The default `"auto"` gives
+query-key visibility priority. `attention_mask_kind="qk"` can also make that
+intent explicit. Boolean visibility and additive masks retain their existing
+values. The shared attention interface still treats two-dimensional masks as
+padding masks; GQA normalizes visibility masks at its own boundary.
+
 ## Supported layouts
 
 The CP mesh rank order is `[ring, kv, ulysses]`, with Ulysses ranks adjacent.

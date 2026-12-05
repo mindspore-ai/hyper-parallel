@@ -30,7 +30,7 @@ from hyper_parallel.components.functional.npu_fusion_attention import (
 from hyper_parallel.distributed.context_parallel.cp_context import CPContext
 from hyper_parallel.distributed.context_parallel.ring_attention import ring_attention
 from hyper_parallel.distributed.module_binding import ParallelModuleSpec
-from .grouped_query_attention import GQAInputs, GroupedQueryAttentionModule
+from .grouped_query_attention import GQAInputs, GroupedQueryAttentionModule, _prepare_attention_mask
 from .grouped_query_attention_family import _gqa_cp_options, validate_gqa_layout
 
 
@@ -76,11 +76,9 @@ def _select_document_keys(tensor: torch.Tensor, ranges: tuple) -> torch.Tensor:
 
 def _local_mask(mask: torch.Tensor, global_length: int, query_length: int,
                 query_begin: int, key_end: int) -> torch.Tensor:
-    """Slice global Q/K masks; two-dimensional non-square masks are batch padding."""
+    """Slice normalized masks: two dimensions mean padding, higher dimensions mean Q/K."""
     if mask.shape[-1] != global_length:
         raise ValueError("GQA CP mask must cover the global key sequence")
-    if mask.ndim == 2 and mask.shape == (global_length, global_length):
-        mask = mask[None, None]
     if mask.ndim >= 3 and mask.shape[-2] not in (1, query_length):
         if mask.shape[-2] != global_length:
             raise ValueError("GQA CP query mask must cover the local or global query interval")
@@ -96,7 +94,7 @@ def _valid_query_rows(mask: torch.Tensor | None, batch: int, global_length: int,
     when Q/K cover the same tokens. Here the CP rank owns a query interval
     inside global KV; slice its rows explicitly after FA.
     """
-    if mask is None or mask.ndim != 2 or mask.shape == (global_length, global_length):
+    if mask is None or mask.ndim != 2:
         return None
     if mask.shape != (batch, global_length):
         raise ValueError("GQA CP padding mask must have shape [batch, global_sequence]")
@@ -380,6 +378,8 @@ class CPGroupedQueryAttentionModule(_CPGroupedQueryAttentionBase):
         causal = options.pop("is_causal", self.is_causal)
         window = options.pop("sliding_window", self.sliding_window)
         packed_options = {}
+        attention_mask = _prepare_attention_mask(
+            attention_mask, global_length, global_length, options.pop("attention_mask_kind", "auto"))
         valid_queries = _valid_query_rows(attention_mask, batch, global_length, query_length, query_rank)
         if lengths is not None and self.kv_cp_size == 1:
             # Pure Ulysses already owns the complete sequence. Do not repack KV

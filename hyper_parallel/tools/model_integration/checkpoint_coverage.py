@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import fnmatch
 import re
+from copy import deepcopy
 from typing import Any, Optional
 
 from hyper_parallel.tools.model_integration.schemas import (
@@ -27,36 +28,36 @@ from hyper_parallel.tools.model_integration.schemas import (
 from hyper_parallel.models.validation_spec import CheckpointValidationSpec
 
 
-def _matches_target(transform: Any, target_name: str) -> bool:
-    """Match processed WeightTransform regexes, not adapter-owned FQN globs."""
-    scope = getattr(transform, "scope_prefix", None)
-    scoped_name = target_name
-    if scope and target_name.startswith(f"{scope}."):
-        scoped_name = target_name.removeprefix(f"{scope}.")
-    for pattern in getattr(transform, "target_patterns", ()):
-        normalized = str(pattern).replace(".*.", ".0.")
-        if re.search(normalized, scoped_name):
-            return True
-    return False
+_TRANSFORM_ERRORS = (AttributeError, NotImplementedError, TypeError, ValueError, IndexError, re.error)
+
+
+def _matches_target(reverse: Any, target_name: str) -> bool:
+    """Use the inverse's source matcher; a replacement template is not a regex."""
+    _, matched_pattern = reverse.rename_source_key(target_name)
+    return matched_pattern is not None
 
 
 def _matches_any(name: str, patterns: tuple[str, ...]) -> bool:
     return any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns)
 
 
-def _non_reversible_transforms(transforms: tuple[Any, ...]) -> list[str]:
-    """Probe each declared transform for an executable reverse transform."""
-    non_reversible = []
+def _prepare_reverse_transforms(transforms: tuple[Any, ...]) -> tuple[tuple, list[dict[str, Any]]]:
+    """Inspect independent inverse transforms without mutating live conversion state."""
+    reverses, failures = [], []
     for transform in transforms:
-        reverse_transform = getattr(transform, "reverse_transform", None)
-        if not callable(reverse_transform):
-            non_reversible.append(type(transform).__name__)
-            continue
         try:
-            reverse_transform()
-        except (AttributeError, NotImplementedError, TypeError, ValueError):
-            non_reversible.append(type(transform).__name__)
-    return non_reversible
+            reverse = deepcopy(transform).reverse_transform()
+            if not callable(getattr(reverse, "rename_source_key", None)):
+                raise TypeError("reverse transform does not expose rename_source_key")
+            reverses.append((transform, reverse))
+        except _TRANSFORM_ERRORS as exc:
+            failures.append({
+                "transform": type(transform).__name__,
+                "source_patterns": list(getattr(transform, "source_patterns", ())),
+                "target_patterns": list(getattr(transform, "target_patterns", ())),
+                "error": f"{type(exc).__name__}: {exc}",
+            })
+    return tuple(reverses), failures
 
 
 def _target_category(
@@ -88,15 +89,23 @@ def _coverage_entries(
         unsupported_missing: set[str],
         unexpected: set[str],
         inference_only: set[str],
+        transform_failures: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """Build one coverage entry per target and per unexpected source key."""
     entries = []
     for target_name in sorted(model.state_dict()):
-        matching = [transform for transform in transforms if _matches_target(transform, target_name)]
+        matching = []
+        for transform, reverse in transforms:
+            try:
+                if _matches_target(reverse, target_name):
+                    matching.append(transform)
+            except _TRANSFORM_ERRORS as exc:
+                transform_failures.append({"transform": type(transform).__name__, "target_key": target_name,
+                                           "error": f"{type(exc).__name__}: {exc}"})
         entries.append(
             {
                 "target_key": target_name,
-                "category": _target_category(
+                "category": "unverified_transform" if transform_failures and not matching else _target_category(
                     target_name,
                     matching,
                     loaded,
@@ -123,7 +132,7 @@ def _coverage_entries(
 def _coverage_findings(
         unsupported_missing: set[str],
         unsupported_unexpected: set[str],
-        non_reversible: list[str],
+        non_reversible: list[dict[str, Any]],
 ) -> list[ModelIntegrationFinding]:
     """Emit ERROR findings for unsupported keys and one-way transforms."""
     findings = []
@@ -172,7 +181,15 @@ def build_checkpoint_coverage(
         model: Any,
         validation_spec: Optional[CheckpointValidationSpec] = None,
 ) -> tuple[dict[str, Any], list[ModelIntegrationFinding]]:
-    """Classify every finalized persistent state key using the last load report."""
+    """Classify every finalized persistent state key using the last load report.
+
+    Args:
+        model: Finalized model with its retained checkpoint load report and conversion rules.
+        validation_spec: Explicit policies for intentionally omitted source or target keys.
+
+    Returns:
+        The coverage summary and structured findings, including reverse-conversion failures.
+    """
     report = getattr(model, "_hp_checkpoint_load_report", None)
     if report is None:
         return {
@@ -197,15 +214,16 @@ def build_checkpoint_coverage(
     unsupported_missing = missing - intentional_missing
     unsupported_unexpected = unexpected - inference_only
     transforms = tuple(getattr(model, "_weight_conversions", ()) or ())
-    non_reversible = _non_reversible_transforms(transforms)
+    reverses, non_reversible = _prepare_reverse_transforms(transforms)
     entries = _coverage_entries(
         model,
-        transforms,
+        reverses,
         loaded,
         intentional_missing,
         unsupported_missing,
         unexpected,
         inference_only,
+        non_reversible,
     )
     findings = _coverage_findings(
         unsupported_missing,
