@@ -75,6 +75,26 @@ def apply_gqa_position(tensor: torch.Tensor, positions: Any, interleaved: bool) 
     return result
 
 
+def _prepare_attention_mask(mask: torch.Tensor | None, query_length: int, key_length: int,
+                            kind: str = "auto") -> torch.Tensor | None:
+    """Disambiguate Q/K matrices without changing the shared FA padding contract."""
+    if kind not in ("auto", "padding", "qk"):
+        raise ValueError("attention_mask_kind must be 'auto', 'padding' or 'qk'")
+    if mask is None:
+        return None
+    if kind == "padding":
+        if mask.ndim != 2:
+            raise ValueError("A padding attention mask must have shape [batch, key_sequence]")
+        return mask
+    if mask.ndim == 2 and (kind == "qk" or mask.shape == (query_length, key_length)):
+        if mask.shape != (query_length, key_length):
+            raise ValueError("A two-dimensional Q/K mask must match the query and key sequence lengths")
+        return mask[None, None]
+    if kind == "qk" and mask.ndim not in (3, 4):
+        raise ValueError("A Q/K attention mask must have two, three or four dimensions")
+    return mask
+
+
 @dataclass(frozen=True)
 class GQAInputs:
     """Attention operands in BNSD order and metadata for this invocation."""
@@ -456,6 +476,8 @@ class GroupedQueryAttentionModule(nn.Module):
         query, key, value = (tensor.transpose(1, 2) for tensor in (query, key, value))
         if past_key_values is not None:
             key, value = past_key_values.update(key, value, self.layer_idx)
+        attention_mask = _prepare_attention_mask(
+            attention_mask, query.shape[2], key.shape[2], kwargs.pop("attention_mask_kind", "auto"))
         if attention_mask is not None and attention_mask.ndim == 4:
             # HF cache masks may reserve more KV slots than the cache currently exposes.
             attention_mask = attention_mask[..., :key.shape[2]]
@@ -506,7 +528,10 @@ class GroupedQueryAttentionModule(nn.Module):
         Args:
             hidden_states: Local input tokens in BSH layout.
             position_embeddings: Optional precomputed cosine/sine tables.
-            attention_mask: Optional padding or explicit visibility mask.
+            attention_mask: Padding [B,K] or Q/K visibility mask. In auto mode a
+                two-dimensional [Q,K] matrix takes precedence, including B == Q.
+                Pass attention_mask_kind="padding" to disambiguate square padding
+                masks, or "qk" to explicitly select visibility semantics.
             past_key_values: Optional local inference cache.
             actual_seq_len: Optional cumulative document endpoints.
             **kwargs: Additional attention options.

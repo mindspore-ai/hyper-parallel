@@ -1249,15 +1249,13 @@ class ShardingPlanner:
         owner = module.get_submodule(owner_path) if owner_path else module
         if isinstance(owner, nn.Linear):
             return True
-        logger.warning(
-            "boundary %s: rowwise Linear %r carries a bias and the boundary out_src is TP Partial — but "
-            "the owner type is %s (not nn.Linear), so the framework does not touch its forward semantics: "
-            "the bias will be counted multiple times by the Partial reduction (production output = correct "
-            "value + tp_size × bias). Move the bias after the boundary communication, switch to nn.Linear, "
-            "or take over the region with local_compute_fn",
-            module_fqn, owner_path, type(owner).__name__,
+        raise ValueError(
+            f"boundary {module_fqn!r}: rowwise bias {param_name!r} belongs to "
+            f"{type(owner).__name__}, not nn.Linear, and out_src is TP Partial. "
+            "The framework cannot safely defer this owner's bias; adding it before the reduction "
+            "produces an error of (tp_size - 1) * bias. Use nn.Linear, or handle reduction and bias "
+            "inside local_compute_fn and declare the resulting output TP Replicate."
         )
-        return False
 
     @staticmethod
     def _validate_colwise_bias(
@@ -1350,8 +1348,8 @@ class ShardingPlanner:
           (Partial) → the fused bias would be counted once per TP rank by the
           exit reduction → defer it (bias stays Replicate, added exactly once
           after the reduction). Fail-fast guards: a declared non-Replicate
-          bias placement is rejected; a non-nn.Linear owner gets a WARNING
-          and is skipped (its forward semantics are not touched); a
+          bias placement is rejected; a non-nn.Linear owner is rejected
+          because its bias semantics cannot be safely rewritten; a
           multi-output boundary cannot attribute the bias to one output →
           fail-fast (use local_compute_fn).
         - sibling ``X.weight`` TP placement is an output-dim ``Shard(d)``

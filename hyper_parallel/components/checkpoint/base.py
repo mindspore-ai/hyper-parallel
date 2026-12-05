@@ -85,8 +85,8 @@ class CheckpointerBase(ABC):
             path: Directory holding the checkpoint.
             state: Payload to fill; its existing keys define what is read.
             strict_model: Require every requested ``model`` key to exist in the
-                checkpoint. Disable for adapter-only (PEFT) checkpoints, which
-                legitimately omit frozen base weights.
+                checkpoint. PEFT callers request only their trainable subset and
+                must keep this enabled; frozen base weights are not requested.
             extra_state_skeleton: A dict shaped like the ``extra_state`` that
                 was saved. Required to restore a bundle that was embedded in
                 the payload, because a backend fills only the keys the caller
@@ -95,6 +95,18 @@ class CheckpointerBase(ABC):
         Returns:
             The same ``state`` object, filled.
         """
+
+    def validate_model_keys(self, path: str, expected_keys: set[str]) -> None:
+        """Require the persisted model keys to equal the requested keys across ranks.
+
+        Args:
+            path: Checkpoint directory to inspect before restoring any tensors.
+            expected_keys: Model state keys owned by this rank, without a model prefix.
+
+        Raises:
+            NotImplementedError: The backend cannot validate exact model coverage.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not support exact PEFT model-key validation")
 
     def maybe_wait_for_async_save(self) -> None:
         """Block until an in-flight async save is fully persisted.

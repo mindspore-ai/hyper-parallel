@@ -299,6 +299,18 @@ def _build_parameters(config: Any, layer_idx: int) -> nn.Module:
     return module
 
 
+def _validate_source(module: nn.Module) -> None:
+    """Reject obsolete or incomplete V4.1 trees before adopting their children."""
+    if hasattr(module, "q_b_norm"):
+        raise ValueError("CSA2 V4.1 source must not contain the obsolete q_b_norm module")
+    required = ("config", "layer_idx", "num_heads", "num_key_value_groups", "compress_ratio",
+                "is_kv_source", "is_index_source", "kv_source_layer_idx", "index_source_layer_idx",
+                "candidate_source_layer_idx", "head_dim", "sliding_window", "scaling")
+    missing = [name for name in required if not hasattr(module, name)]
+    if missing:
+        raise ValueError(f"CSA2 source is missing V4.1 attributes: {missing}")
+
+
 class CompressedSparseAttention2Module(nn.Module):
     """Complete CSA2 algorithm with local preparation and identity exchange stages."""
 
@@ -318,6 +330,8 @@ class CompressedSparseAttention2Module(nn.Module):
             raise ValueError("use_fused_ops must be a bool")
         if module is None:
             module = _build_parameters(config, layer_idx)
+        else:
+            _validate_source(module)
         super().__init__()
         for name, child in module._modules.items():  # pylint: disable=protected-access
             self.add_module(name, child)

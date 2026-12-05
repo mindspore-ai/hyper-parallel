@@ -81,6 +81,11 @@ The same rule can target `kv_norm`, `compressor.norm` or `indexer.k_norm` where 
 Changing normalization kernels needs its own numerical comparison; the refactor keeps
 the reference normalization default.
 
+An adopted source must already implement the V4.1 source-layer contract and
+must not carry V4's `q_b_norm`. Construction rejects obsolete or incomplete
+sources before adopting any child modules. It does not silently delete source
+normalization or other registered state.
+
 ## Parameter and activation sharding
 
 The source of truth is `_sharding` in
