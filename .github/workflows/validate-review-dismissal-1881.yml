@@ -1,103 +1,88 @@
-name: Validate approval reset on the protected Draft fixture
+name: Verify the approval dismissal App installation
 on:
   push:
     branches: [codex/validate-review-dismissal-1881]
     paths: [.github/workflows/validate-review-dismissal-1881.yml]
-permissions:
-  pull-requests: write
+permissions: {}
 jobs:
-  fixture:
-    if: ${{ github.repository == 'mindspore-ai/hyper-parallel' && github.ref == 'refs/heads/codex/validate-review-dismissal-1881' }}
+  verify:
+    if: ${{ github.repository == 'mindspore-ai/hyper-parallel' && github.ref == 'refs/heads/codex/validate-review-dismissal-1881' && github.actor == 'liuchongming74' && github.triggering_actor == 'liuchongming74' }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      PR_NUMBER: "1882"
-      EVENT_HEAD_SHA: "69e7831b752e93df0dee55614c869e55a69e09ff"
+    environment: review-dismissal
     steps:
-      - name: Confirm the isolated fixture
-        id: fixture
+      - name: Verify the installation and repository access
+        env:
+          APP_CLIENT_ID: ${{ vars.REVIEW_DISMISSAL_APP_CLIENT_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.REVIEW_DISMISSAL_APP_PRIVATE_KEY }}
         shell: bash
         run: |
-          set -euo pipefail
-          pull="$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}")"
-          jq -e --arg head "${EVENT_HEAD_SHA}" --arg repo "${GH_REPO}" '
-            .draft and .state == "open" and .base.ref == "master" and
-            .head.repo.full_name == $repo and .head.ref == "codex/approval-reset-fixture-1881" and
-            .head.sha == $head and .user.login == "github-actions[bot]"
-          ' <<< "${pull}" >/dev/null
-      - name: Remove CI results from the previous head
-        if: ${{ !cancelled() && steps.fixture.outcome == 'success' }}
-        shell: bash
-        run: |
-          set -euo pipefail
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import subprocess
+          import tempfile
+          import time
+          import urllib.error
+          import urllib.request
 
-          for label in ci-pipeline-passed ci-pipeline-passed-but-overtime; do
-            pull_json="$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}")"
-            current_head="$(jq -r '.head.sha' <<< "${pull_json}")"
-            current_state="$(jq -r '.state' <<< "${pull_json}")"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
 
-            if [[ "${current_state}" != "open" || "${current_head}" != "${EVENT_HEAD_SHA}" ]]; then
-              echo "The PR is closed or has a newer head; skip this outdated event."
-              exit 0
-            fi
+          api = "https://api.github.com"
+          http = urllib.request.build_opener(NoRedirect())
 
-            has_label="$(jq -r --arg label_name "${label}" '.labels | any(.name == $label_name)' <<< "${pull_json}")"
-            if [[ "${has_label}" != "true" ]]; then
-              continue
-            fi
+          def request(path, token, method="GET", body=None):
+              headers = {
+                  "Authorization": "Bearer " + token,
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2026-03-10",
+                  "Content-Type": "application/json",
+              }
+              data = json.dumps(body).encode() if body is not None else None
+              message = urllib.request.Request(api + path, data=data, headers=headers, method=method)
+              try:
+                  with http.open(message, timeout=12) as response:
+                      raw = response.read()
+                      return json.loads(raw) if raw else None
+              except urllib.error.HTTPError as error:
+                  detail = json.load(error).get("message")
+                  raise SystemExit(f"{method} {path} failed: HTTP {error.code} {detail}") from None
 
-            if gh api --method DELETE "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${label}" >/dev/null; then
-              echo "Removed ${label}; the new head needs a fresh CI result."
-            else
-              # Another actor may have removed it already. Re-read instead of
-              # hiding permission or network failures with an unconditional fallback.
-              pull_json="$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}")"
-              has_label="$(jq -r --arg label_name "${label}" '.labels | any(.name == $label_name)' <<< "${pull_json}")"
-              if [[ "${has_label}" == "true" ]]; then
-                echo "::error::Unable to remove ${label}."
-                exit 1
-              fi
-            fi
-          done
-      - name: Dismiss approvals for previous commits
-        if: ${{ !cancelled() && steps.fixture.outcome == 'success' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          pull="repos/${GH_REPO}/pulls/${PR_NUMBER}"
-          reviews="$(gh api --paginate --slurp "${pull}/reviews?per_page=100")"
-          force_push_at=""
-          if jq -e --arg head "${EVENT_HEAD_SHA}" '
-            any(.[][]; .state == "APPROVED" and .commit_id == $head)
-          ' <<< "${reviews}" >/dev/null; then
-            # GitHub can move old approvals to the new SHA when a rebase preserves the patch.
-            timeline="$(gh api --paginate --slurp "repos/${GH_REPO}/issues/${PR_NUMBER}/timeline?per_page=100")"
-            force_push_at="$(jq -r --arg head "${EVENT_HEAD_SHA}" '
-              [.[][] | select(.event == "head_ref_force_pushed" and .commit_id == $head) | .created_at]
-              | max // ""
-            ' <<< "${timeline}")"
-          fi
+          def b64(value):
+              return base64.urlsafe_b64encode(value).rstrip(b"=")
 
-          stale_ids="$(jq -r --arg head "${EVENT_HEAD_SHA}" --arg force_push_at "${force_push_at}" '
-            .[][] | select(.state == "APPROVED") |
-            select(
-              (.commit_id != null and .commit_id != $head) or
-              # Equal timestamps do not establish whether the approval preceded the push.
-              ($force_push_at != "" and .submitted_at != null and .submitted_at < $force_push_at)
-            ) | .id
-          ' <<< "${reviews}")"
-
-          for id in ${stale_ids}; do
-            current_head="$(gh api "${pull}" --jq 'select(.state == "open") | .head.sha')"
-            if [[ "${current_head}" != "${EVENT_HEAD_SHA}" ]]; then
-              exit 0
-            fi
-            if ! gh api --method PUT "${pull}/reviews/${id}/dismissals" \
-                -f message="New commits were pushed. Please review the updated code." >/dev/null; then
-              # Native branch rules may already have dismissed this review.
-              state="$(gh api "${pull}/reviews/${id}" --jq '.state')"
-              [[ "${state}" == "DISMISSED" ]] || exit 1
-            fi
-          done
+          now = int(time.time())
+          claims = {"iss": os.environ["APP_CLIENT_ID"], "iat": now - 60, "exp": now + 480}
+          data = b".".join((b64(b'{"alg":"RS256","typ":"JWT"}'), b64(json.dumps(claims).encode())))
+          with tempfile.TemporaryFile() as key:
+              key.write(os.environ["APP_PRIVATE_KEY"].encode())
+              key.seek(0)
+              signature = subprocess.run(
+                  ["openssl", "dgst", "-sha256", "-sign", f"/dev/fd/{key.fileno()}"],
+                  input=data, capture_output=True, pass_fds=(key.fileno(),), check=True,
+              ).stdout
+          jwt = (data + b"." + b64(signature)).decode()
+          app = request("/app", jwt)
+          assert app["id"] == 6073007 and app["slug"] == "hyperparallel-review-reset"
+          assert app["owner"]["login"] == "mindspore-ai"
+          assert app["permissions"] == {"metadata": "read", "pull_requests": "write"}
+          installs = request("/app/installations?per_page=100", jwt)
+          assert len(installs) == 1, "Expected exactly one organization installation."
+          install = request("/repos/mindspore-ai/hyper-parallel/installation", jwt)
+          assert install["id"] == installs[0]["id"] and install["suspended_at"] is None
+          assert install["repository_selection"] == "selected"
+          assert install["permissions"] == {"metadata": "read", "pull_requests": "write"}
+          record = request(f"/app/installations/{install['id']}/access_tokens", jwt, "POST",
+                           {"permissions": {"metadata": "read"}})
+          try:
+              assert record["permissions"] == {"metadata": "read"}
+              accessible = request("/installation/repositories?per_page=100", record["token"])
+              assert accessible["total_count"] == 1
+              assert accessible["repositories"][0]["full_name"] == "mindspore-ai/hyper-parallel"
+          finally:
+              request("/installation/token", record["token"], "DELETE")
+          print(f"Verified GitHub App installation {install['id']} for mindspore-ai/hyper-parallel only.")
+          PY
