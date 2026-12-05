@@ -26,6 +26,7 @@ from hyper_parallel.components.modules.module_family import (
     ModuleFamily,
     SelectorSpec,
     VariantRule,
+    get_family_build_info,
     register_module_family,
 )
 from hyper_parallel.components.quantization.config import LowPrecisionConfig, LowPrecisionDtypeScheme
@@ -43,19 +44,31 @@ def replace_linear_with_policy(
     context: Mapping[str, Any],
     scheme: LowPrecisionDtypeScheme | LowPrecisionConfig | None,
 ) -> LowPrecisionLinear:
-    """Validate an exact Dense Linear boundary and bind its resolved compute strategy.
+    """Bind a compute strategy to a supported Linear while retaining its layout owner.
 
     Args:
-        module: Source Linear whose loaded parameters are retained.
+        module: Exact nn.Linear or public Linear whose loaded parameters are retained.
         module_fqn: Module path for diagnostics.
         context: Replacement context containing parallel topology.
         scheme: Explicit or policy-resolved low-precision dtype scheme.
 
     Returns:
-        A ``LowPrecisionLinear`` sharing the source parameters without reinitializing them.
+        A ``LowPrecisionLinear`` sharing the source parameters and family provenance.
+
+    Raises:
+        TypeError: The source is not one of the supported exact Linear types.
+        ValueError: The source has already entered distributed execution.
     """
-    if type(module) is not nn.Linear:  # pylint: disable=unidiomatic-typecheck
-        raise TypeError(f"{module_fqn!r} must be exact nn.Linear, got {type(module).__name__}")
+    if type(module) not in (nn.Linear, Linear):  # pylint: disable=unidiomatic-typecheck
+        raise TypeError(f"{module_fqn!r} must be exact nn.Linear or Linear, got {type(module).__name__}")
+    info = get_family_build_info(module)
+    if ((info is not None and info.layout is not None)
+            or getattr(module, "_hp_parallel_binding", None) is not None
+            or getattr(module, "hsdp_scheduler", None) is not None):
+        raise ValueError(
+            f"Low-precision Linear target {module_fqn!r} must be replaced before sharding, "
+            "communication binding and FSDP"
+        )
     if context.get("pp"):
         raise NotImplementedError(
             "Low-precision Linear training is not yet supported with pipeline parallelism."
@@ -70,7 +83,11 @@ def replace_linear_with_policy(
         raise ValueError(
             f"Low-precision Linear target {module_fqn!r} is invalid: {error}"
         ) from error
-    return LowPrecisionLinear.from_linear(module, strategy=strategy)
+    converted = LowPrecisionLinear.from_linear(module, strategy=strategy)
+    if info is not None:
+        # Numerical replacement must not discard the owning family's layout contract.
+        converted._hp_family_build_info = info  # pylint: disable=protected-access
+    return converted
 
 
 @module_replacement
@@ -80,7 +97,7 @@ def replace_mxfp8_linear(
     """Bind the MXFP8 Dense strategy selected by the Linear Family rule.
 
     Args:
-        module: Exact nn.Linear source with feature dimensions divisible by 32.
+        module: Exact nn.Linear or public Linear with feature dimensions divisible by 32.
         module_fqn: Module path for diagnostics.
         context: Replacement context containing parallel topology.
 
@@ -102,7 +119,7 @@ def replace_hif8_linear(
     """Bind the HiFloat8 Dense strategy selected by the Linear Family rule.
 
     Args:
-        module: Exact nn.Linear source; MX block alignment is not required.
+        module: Exact nn.Linear or public Linear; MX block alignment is not required.
         module_fqn: Module path for diagnostics.
         context: Replacement context containing parallel topology.
 
