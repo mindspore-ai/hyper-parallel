@@ -16,6 +16,7 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -74,3 +75,28 @@ class TestHostState(unittest.TestCase):
     def test_device_backend_keeps_native_module(self) -> None:
         """Device-only construction continues without external Host ownership."""
         self.assertIsNone(build_deepseek_v41_external_state(_model(), self.context))
+
+    @patch("hyper_parallel.components.modules.engram.host_state.dist")
+    def test_prepare_optimizer_step_uses_broadcast_norm(self, collectives) -> None:
+        """Clip with the norm received from rank 0 on a stage without Host tables."""
+        model = torch.nn.Linear(1, 1, bias=False, dtype=torch.float32)
+        model.weight.grad = torch.full_like(model.weight, 4.0)
+        mesh = SimpleNamespace(device_mesh=None, dp_size=1, cp_size=1, tp_size=1, pp_size=1, loss_parallel=False)
+        state = HostEngramState(model, {}, mesh)
+        state.optimizer = SimpleNamespace(state="ACCUMULATING")
+        rank_zero_norm = torch.tensor(8.0, dtype=torch.float32)
+
+        def receive_norm(local_norm, src):
+            self.assertEqual(src, 0)
+            torch.testing.assert_close(local_norm, torch.tensor(4.0, dtype=torch.float32))
+            local_norm.copy_(rank_zero_norm)
+
+        collectives.is_initialized.return_value = True
+        collectives.get_world_size.return_value = 2
+        collectives.broadcast.side_effect = receive_norm
+
+        preparation = state.prepare_optimizer_step(max_norm=2.0)
+
+        collectives.broadcast.assert_called_once()
+        torch.testing.assert_close(preparation.global_norm, rank_zero_norm)
+        torch.testing.assert_close(model.weight.grad, torch.ones_like(model.weight))

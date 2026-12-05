@@ -302,7 +302,12 @@ class HostEngramState:
             global_sq.div_(mesh.dp_size * mesh.cp_size * mesh.tp_size)
         if not bool(torch.isfinite(global_sq)):
             raise RuntimeError("Non-finite combined Engram gradient norm")
-        return global_sq.sqrt(), dense_refs
+        global_norm = global_sq.sqrt()
+        if mesh is not None and dist.is_initialized() and dist.get_world_size() > 1:
+            # Replica owners need bitwise-identical clipping even if floating-point
+            # reductions on different mesh groups round differently.
+            dist.broadcast(global_norm, src=0)
+        return global_norm, dense_refs
 
     def prepare_optimizer_step(self, *, max_norm: float, gradient_divisor: float = 1.0) -> GradientPreparation:
         """Normalize owned sparse gradients, then clip jointly with dense gradients.
