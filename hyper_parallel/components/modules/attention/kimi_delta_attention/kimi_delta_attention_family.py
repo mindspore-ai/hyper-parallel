@@ -139,7 +139,8 @@ def KimiDeltaAttention(  # pylint: disable=invalid-name
         state_cp_method: Ordered state exchange: p2p, allgather, alltoallv, grouped_allgather_p2p or recursive_doubling.
         allgather_group_size: Contiguous state-group width for grouped_allgather_p2p.
         p2p_head_chunks: Head packets for Ascend C state P2P; does not split local kernel production.
-        reuse_cp_state_on_recompute: Retain the native CP entry across outer checkpoint replay; default False.
+        reuse_cp_state_on_recompute: Retain the CP entry and required backward transfers
+            across outer checkpoint replay; default False.
         hidden_size: Legacy direct-construction model width; exclusive with config and module.
         num_heads: Query/key head count for direct construction.
         num_v_heads: Value head count; defaults to num_heads.

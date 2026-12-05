@@ -145,45 +145,8 @@ def torch_chunk_gated_delta_rule(
     return core_attn_out, last_recurrent_state
 
 
-def apply_gdn_state_summary(
-    state_ext: torch.Tensor,
-    transition: Optional[torch.Tensor],
-    initial_state: Optional[torch.Tensor],
-) -> torch.Tensor:
-    """Apply GDN's existing local affine state program.
-
-    Args:
-        state_ext: Local zero-entry state S.
-        transition: Local transfer M, omitted only for a zero entry.
-        initial_state: Incoming state, or None for a zero entry.
-    """
-    if initial_state is None:
-        return state_ext
-    return torch.matmul(transition, initial_state.float()) + state_ext
-
-
-def apply_gdn_state_gradient_summary(
-    grad_state_ext: torch.Tensor,
-    transition: Optional[torch.Tensor],
-    grad_final_state: Optional[torch.Tensor],
-) -> torch.Tensor:
-    """Apply the adjoint summary to a gradient from the next rank.
-
-    Args:
-        grad_state_ext: Local gradient contribution G.
-        transition: Forward transfer M used by this backend's existing adjoint.
-        grad_final_state: Incoming terminal-state gradient, or None for zero exit.
-    """
-    if grad_final_state is None:
-        return grad_state_ext
-    return (
-        torch.matmul(transition.transpose(-2, -1), grad_final_state.float())
-        + grad_state_ext
-    )
-
-
 _GDN_BACKENDS = frozenset({"eager", "triton", "ascendc"})
-_MIN_TRITON_ASCEND_VERSION = (3, 2, 1)
+_MIN_TRITON_ASCEND_VERSION = (3, 6, 0)
 _TRITON_GDN_HEAD_DIM = 128
 _TRITON_GDN_CHUNK_SIZE = 64
 
@@ -215,7 +178,9 @@ def _is_triton_gdn_input_supported(
         and query.ndim == key.ndim == value.ndim == 4
         and g.ndim == beta.ndim == 3
         and query.shape == key.shape
-        and query.shape[:3] == value.shape[:3] == g.shape == beta.shape
+        and query.shape[:2] == value.shape[:2]
+        and value.shape[:-1] == g.shape == beta.shape
+        and query.shape[2] > 0 and value.shape[2] % query.shape[2] == 0
         and query.shape[-1] == value.shape[-1] == _TRITON_GDN_HEAD_DIM
     ):
         return False
@@ -258,7 +223,8 @@ def is_triton_gdn_available(
         return False
     try:
         importlib.import_module("triton")
-        return importlib.util.find_spec("triton.backends.ascend") is not None
+        return (importlib.util.find_spec("triton.backends.ascend") is not None
+                and importlib.util.find_spec("fla") is not None)
     except (AttributeError, ImportError, ModuleNotFoundError):
         return False
 
@@ -307,7 +273,7 @@ def chunk_gated_delta_rule(
             f"unsupported GDN backend {backend!r}; "
             f"expected one of {sorted(_GDN_BACKENDS)}."
         )
-    if use_beta_sigmoid_in_kernel and backend != "ascendc":
+    if use_beta_sigmoid_in_kernel and backend == "eager":
         beta = beta.sigmoid()
     if backend == "eager":
         return torch_chunk_gated_delta_rule(
@@ -336,13 +302,13 @@ def chunk_gated_delta_rule(
         query, key, value, g, beta, chunk_size=chunk_size,
     ):
         raise RuntimeError(
-            "GDN backend='triton' requires triton-ascend >= 3.2.1 "
+            "GDN backend='triton' requires FLA v0.6.0 and triton-ascend >= 3.6.0 "
             "installation with the Ascend backend and NPU inputs "
             "q/k/v/beta=bf16, g=fp32, head_k_dim=head_v_dim=128, "
             "and chunk_size=64."
         )
 
-    # The vendored Triton kernels are an optional NPU dependency.
+    # FLA is optional; do not load its kernels when registering eager operators.
     from hyper_parallel.components.functional.gated_delta_net_triton import (  # pylint: disable=import-outside-toplevel
         chunk_gated_delta_rule as triton_chunk_gated_delta_rule,
     )
@@ -358,4 +324,5 @@ def chunk_gated_delta_rule(
         use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
         chunk_size=chunk_size,
         cu_seqlens=cu_seqlens,
+        use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
     )

@@ -107,14 +107,31 @@ class TestLinearAttentionFamily(unittest.TestCase):
             _layer("gdn", context={"tp_size": 2, "cp_size": 2}, ulysses_degree=2)
         config = SimpleNamespace(hidden_size=16, linear_num_key_heads=4, linear_num_value_heads=12,
                                  linear_key_head_dim=128, linear_value_head_dim=128)
-        for method in ("p2p", "allgather"):
-            for degree in (1, 2):
-                module = GatedDeltaNet(config=config, backend="ascendc", context={"cp_size": 4},
-                                      ulysses_degree=degree, state_cp_method=method)
-                self.assertEqual(module.state_cp_method, method)
-                self.assertEqual(module.ulysses_degree, degree)
-        with self.assertRaisesRegex(NotImplementedError, "AllGather"):
-            GatedDeltaNet(config=config, backend="triton", context={"cp_size": 4}, state_cp_method="allgather")
+        for backend in ("triton", "ascendc"):
+            methods = ("p2p", "allgather", "alltoallv") if backend == "ascendc" else (
+                "p2p", "allgather", "recursive_doubling", "grouped_allgather_p2p", "alltoallv")
+            for method in methods:
+                for degree in (1, 2):
+                    module = GatedDeltaNet(config=config, backend=backend, context={"cp_size": 4},
+                                          ulysses_degree=degree, state_cp_method=method,
+                                          allgather_group_size=2 if method == "grouped_allgather_p2p" else 1)
+                    self.assertEqual(module.state_cp_method, method)
+                    self.assertEqual(module.ulysses_degree, degree)
+        with self.assertRaisesRegex(NotImplementedError, "currently require Triton"):
+            GatedDeltaNet(config=config, backend="ascendc", context={"cp_size": 4},
+                          state_cp_method="recursive_doubling")
+        for method in ("recursive_doubling", "grouped_allgather_p2p", "alltoallv"):
+            layer = GatedDeltaNet(config=config, backend="triton", context={"cp_size": 4},
+                                 state_cp_method=method, reuse_cp_state_on_recompute=True,
+                                 allgather_group_size=2 if method == "grouped_allgather_p2p" else 1)
+            self.assertTrue(layer.reuse_cp_state_on_recompute)
+        cached_kda = KimiDeltaAttention(hidden_size=16, num_heads=4, context={"cp_size": 4},
+                                       backend="triton", state_cp_method="recursive_doubling",
+                                       reuse_cp_state_on_recompute=True)
+        self.assertTrue(cached_kda.reuse_cp_state_on_recompute)
+        with self.assertRaisesRegex(ValueError, "allgather_group_size"):
+            GatedDeltaNet(config=config, backend="triton", context={"cp_size": 4},
+                          state_cp_method="grouped_allgather_p2p", allgather_group_size=3)
         with self.assertRaisesRegex(ValueError, "ulysses_degree"):
             _layer("kda", context={"cp_size": 4}, ulysses_degree=3)
 

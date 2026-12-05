@@ -112,12 +112,12 @@ Different combinations change floating-point operation order and do not guarante
 ## Local Operators and Numerical Scope
 
 The Triton path reuses FLA prepare, h, dAv, dhu, and local gradient operators; custom summaries output only states needed for communication.
-The currently validated FLA commit is `6b6f546f9bd10a97be1e8cf2f0120de70cfca482`. Passing the minimum-version check does not imply all later versions have been validated.
+The currently validated FLA release is `v0.6.0` (`413ad2c655ece57b94bc9ddc51fdbd43cf09d984`). Passing the minimum-version check does not imply all later versions have been validated.
 S follows Ascend FLA h's FP32 state and residual feedback, corresponding to the final h state from zero initialization. G preserves Ascend FLA dhu's
 order of scaling before conversion to matrix-input dtype and its two K64 groups' addition/subtraction structure, matching dhu's output-state gradient with zero terminal gradient.
 
 M follows the FLA CP formulation, first constructing each chunk's explicit transition matrix, then multiplying the chain in FP32 without BF16 conversion during feedback.
-Its output doubles as exclusive loop-feedback storage for each program, avoiding a full-segment chunk-transition workspace. The compiler may still allocate temporary workspace,
+Each program carries its FP32 transition through the chunk loop and writes its final output once, avoiding explicit global-memory feedback after every chunk. The compiler may still allocate temporary workspace,
 so local M cache size is not the operator's peak runtime memory. Backward reuses the transpose of forward's local M;
 generic FLA CP instead regenerates transition matrices during backward. The real-number formulas are equivalent, but floating-point multiplication order and recomputed inputs may differ.
 
@@ -192,7 +192,8 @@ It releases gk/W/U/qg/kg and h/v_new after forward. Backward rebuilds WY with `c
 then h/v_new with `chunk_fwd_h` from the saved entry; neither step communicates states.
 This default save/rebuild structure matches Triton, without requiring bitwise equality across backends.
 An outer checkpoint covering the whole CP module normally replays forward communication.
-For native P2P/AllGather, `reuse_cp_state_on_recompute: true` can retain the actual entry state and skip state-protocol replay;
+For Triton and native state protocols, `reuse_cp_state_on_recompute: true` can retain the actual entry state and skip state-protocol replay;
+Triton also retains the forward transfers required by its backward (including active per-round RD transfers).
 see the [checkpoint entry-cache contract](linear_attention_module_families.md).
 
 TND calls pass global document offsets; after Ulysses exchange, local operators execute using complete document boundaries.
