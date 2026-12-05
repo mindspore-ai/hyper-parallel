@@ -167,8 +167,9 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
             a_log: Optional parameter view used by the projected-stage caller.
             dt_bias: Optional parameter view used by the projected-stage caller.
         """
-        a_log = self.A_log if a_log is None else a_log
-        dt_bias = self.dt_bias if dt_bias is None else dt_bias
+        source_a, source_bias = self.state_gate_parameters()
+        a_log = source_a if a_log is None else a_log
+        dt_bias = source_bias if dt_bias is None else dt_bias
         if self.ulysses_mesh is None:
             return self._run_state_backend(operands, info, a_log, dt_bias)
         inputs = tuple(exchange_sequence_heads(tensor, self.ulysses_mesh, split_dim=2, concat_dim=1)
@@ -198,9 +199,14 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
         if not self.use_short_conv:
             return *(F.silu(tensor) for tensor in (query, key, value)), gate, beta
         convolved = []
-        for tensor, conv in zip((query, key, value), (self.q_conv1d, self.k_conv1d, self.v_conv1d)):
+        combined = hasattr(self, "conv1d")
+        convolutions = (self.conv1d,) * 3 if combined else (self.q_conv1d, self.k_conv1d, self.v_conv1d)
+        offset = 0
+        for tensor, conv in zip((query, key, value), convolutions):
             channels = tensor.shape[-1]
-            start = self.cp_rank * channels
+            start = self.cp_rank * channels + offset
+            if combined:
+                offset += channels * self.cp_size
             weight = conv.weight.narrow(0, start, channels)
             bias = None if conv.bias is None else conv.bias.narrow(0, start, channels)
             if info is not None:
@@ -235,12 +241,18 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
             operands = self._exchange_raw_inputs(operands)
             operands = self.shape_inputs(self._convolve_local_heads(operands, exchanged_info), self.cp_size)
             heads = self.num_v_heads // self.cp_size
-            a_log = self.A_log.reshape(self.num_v_heads).narrow(0, self.cp_rank * heads, heads)
-            dt_bias = self.dt_bias.reshape(self.num_v_heads, self.head_k_dim).narrow(0, self.cp_rank * heads, heads)
+            source_a, source_bias = self.state_gate_parameters()
+            a_log = source_a.reshape(self.num_v_heads).narrow(0, self.cp_rank * heads, heads)
+            dt_bias = source_bias.reshape(self.num_v_heads, self.head_k_dim).narrow(0, self.cp_rank * heads, heads)
             output = self._run_state_backend(operands, exchanged_info, a_log, dt_bias)
             return exchange_sequence_heads(output, self.cp_context.mesh, split_dim=1, concat_dim=2), output_gate
         query, key, value = projected
-        if self.use_short_conv:
+        if hasattr(self, "conv1d"):
+            mixed, = causal_convolutions_with_halo(
+                (torch.cat(projected, dim=-1),), (self.conv1d,), self.cp_context.mesh,
+                self.cp_rank, self.cp_size, sequence_info=info, backend=self.conv_backend)
+            query, key, value = mixed.split((self.key_dim, self.key_dim, self.value_dim), dim=-1)
+        elif self.use_short_conv:
             query, key, value = causal_convolutions_with_halo(
                 (query, key, value), (self.q_conv1d, self.k_conv1d, self.v_conv1d),
                 self.cp_context.mesh, self.cp_rank, self.cp_size, sequence_info=info, backend=self.conv_backend)

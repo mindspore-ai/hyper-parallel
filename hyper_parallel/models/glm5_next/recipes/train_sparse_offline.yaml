@@ -1,0 +1,134 @@
+model:
+  _target_: hyper_parallel.models._transformers.HyperAutoModelForImageTextToText.from_config
+  config:
+    _target_: transformers.AutoConfig.from_pretrained
+    pretrained_model_name_or_path: /path/to/model-config
+    local_files_only: true
+    indexer_loss_coeff: 0.01
+    architectures: [Glm5NextForConditionalGeneration]
+    linear_attention_backend: ascendc
+    mhc_backend: cann
+  torch_dtype: float32
+  attn_implementation: eager
+  validate_placement: false
+  freeze_config: model.visual*
+training:
+  train_iters: 3
+  train_samples: null
+  eval_iters: 0
+  global_batch_size: 4
+  micro_batch_size: 1
+  backend: hccl
+  init_device: meta
+  loss_aggregation: token_weighted
+  max_grad_norm: 1.0
+  seed: 42
+  enable_full_determinism: false
+accelerator:
+  tp_size: 1
+  cp_size: 2
+  ep_size: 1
+  pp_size: 1
+  sequence_parallel: false
+  loss_parallel: false
+fsdp_config:
+  dp_shard_size: 2
+  edp_shard_size: 1
+  replicate_params: []
+  reshard_after_forward: true
+  reshard_after_backward: true
+  requires_grad_sync: true
+  forward_prefetch_depth: 1
+  backward_prefetch_depth: 1
+  comm_fusion: false
+  mix_precision:
+    param_dtype: bfloat16
+    reduce_dtype: float32
+    cast_forward_inputs: false
+mixed_precision:
+  enabled: false
+# Teacher CPU offload uses the existing swap option. Layer ids below are illustrative;
+# select the actual full-indexer layers from the global checkpoint layer order.
+activation_checkpoint:
+  mode: full
+  # full:
+  #   recompute_layer: [0, 1, 2]
+  #   exclude_region:
+  #     swap:
+  #       self_attn.indexer.teacher: [0, 2]
+dataset:
+  model_assets:
+    chat_template: null
+    tokenizer:
+      _target_: hyper_parallel.data.text.build_tokenizer.AutoTokenizer.from_pretrained
+      pretrained_model_name_or_path: /path/to/model-config
+      local_files_only: true
+      tokenizer_type: pretokenized
+      vocab_size: 256
+      eod_token_id: 1
+      pad_token_id: 0
+  _target_: hyper_parallel.data.text.build_dataset.build_indexed_text_dataset
+  data_path: /path/to/indexed_text_document
+  data_config:
+    max_seq_len: 2304
+    split: 1, 0, 0
+    mock_data: false
+    distributed_walk: true
+    is_dataset_from_mr: false
+    simple_blend: 'no'
+    data_lazy_load: true
+    skip_data_check: true
+    labels_are_shifted: true
+    create_attention_mask_in_dataloader: false
+    create_ltor_fields_in_dataloader: false
+    reset_position_ids: false
+    reset_attention_mask: false
+    eod_mask_loss: false
+    low_level_dataset:
+      _target_: hyper_parallel.data.offline.dataset.GPTDataset
+dataloader:
+  _target_: hyper_parallel.data.batching.FixedBatchDataLoader
+  collate_fn:
+    _target_: hyper_parallel.data.batching.build_indexed_collate_fn
+  get_batch:
+    _target_: hyper_parallel.data.batching.TextParallelBatch
+    source_type: offline
+    attention_mode: compressed
+    reset_position_ids: false
+  sampler_type: single
+  data_rearrange_map: null
+  data_sharding: false
+  use_background_prefetcher: false
+optimizer:
+  _target_: hyper_parallel.components.optim.AdamW
+  fp32_main_params: true
+  adamw_config:
+    adamw_lr: 1.0e-05
+    adamw_weight_decay: 0.01
+    adamw_betas:
+    - 0.9
+    - 0.999
+    adamw_eps: 1.0e-08
+lr_scheduler:
+  _target_: hyper_parallel.components.optim.MultiLRScheduler
+  lr_decay_style: constant
+  lr_config:
+    lr: 1.0e-05
+    lr_warmup_steps: 0
+    min_lr: 0.0
+checkpoint:
+  save_ckpt: false
+  checkpoint_dir: ''
+  restore_from: null
+debug:
+  check_nan_inf: false
+  check_dataset: null
+model_init_dtype: float32
+ops:
+  pooled_indexer: cann
+  block_sparse_mla: cann
+  pooled_indexer_kl: cann
+  rope: native
+  rms_norm: native
+
+loss_fn: null

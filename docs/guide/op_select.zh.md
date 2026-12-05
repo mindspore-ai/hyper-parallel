@@ -66,6 +66,10 @@ swiglu    standard     native
 | `rope` | `half` | 半分布局旋转，支持部分 head 维度 | `torch_npu`, `native` | `native` | `native` |
 |  | `interleaved` | 相邻对布局旋转，支持部分 head 维度 | `torch_npu`, `native` | `native` | `native` |
 |  | `interleaved_single` | 单 Tensor 相邻对旋转，避免重复计算 | `torch_npu`, `native` | `native` | `native` |
+| `pooled_indexer` | `standard` | 完整池化块评分／TopK 与原始 token 路由 | `native`；`cann` 显式选择 | `native` | `native` |
+| `block_sparse_attention` | `standard` | QSA 独立 Q/K/V 的块稀疏 attention | `native`；`cann` 显式选择 | `native` | `native` |
+| `block_sparse_mla` | `standard` | GLM 共享 latent KV 的块稀疏 MLA | `native`；`cann` 显式选择 | `native` | `native` |
+| `pooled_indexer_kl` | `standard` | 外部块级 teacher 的 student KL sum | `native`；`cann` 显式选择 | `native` | `native` |
 | `mhc_post` | `standard` | 变换输出与残差流混合 | `cann`, `omni`, `native` | `native` | `native` |
 | `sinkhorn` | `standard` | mHC 混合矩阵归一化 | `omni`, `native` | `native` | `native` |
 | `aggregate_hidden` | `standard` | `[S,B,H]` 带输出掩码的因果深度卷积，无 bias/残差；Omni 限 BF16 | `omni`, `native` | `native` | `native` |
@@ -228,3 +232,16 @@ Protocol 用于表达后端类型契约，当前没有强制的静态类型检�
 公共函数调用 `factory._select_for_call(spec, device=execution_device)`，执行设备由算子语义明确指定，例如 `x.device` 或 `query.device`；第一个公共参数可以是 module 或 Python 标量。缓存 key 为 `(family, variant, selection, device)`，不保存 Tensor、dtype、shape 或排除候选。每次读取配置，配置替换时清空缓存。输入验证在每次实际执行中生效，不因缓存命中而跳过。`registry.py` 持有共享实例，`catalog.py` 组装并封存，factory 不导入 catalog，避免循环依赖。
 
 IDE 补全、参数提示、跳转和文档直接来自公共函数源码及 `ops/__init__.py` 中的显式导入。新增或删除接口时，同步修改族文件、包导入和 `__all__`，并运行公共 API 和相关算子测试。保留并打包 `py.typed`，不再生成或维护 `.pyi`，构建和 CI 无需执行接口生成步骤。
+
+## Qwen 门控残差与池化稀疏训练
+
+GR 复用公共 `GatedResidual` 模块及其 `gated_residual_backend` 配置。`pooled_indexer`、
+`block_sparse_attention` / `block_sparse_mla`、`pooled_indexer_kl` 分别负责池化选路、主 attention 和 student KL。
+GLM 的共享 D512 KV 使用 `block_sparse_mla`；QSA 的独立 K/V 使用 `block_sparse_attention`。两者均保留 `native` 参考。
+这些新增族的 `auto` 默认选择 `native`，安装配套官方算子后可显式选择 `cann`。
+
+混合模型配置显式选择 GR、KDA/GDN 与 mHC 的融合后端；单独配置 sparse attention 不会自动切换这些模块。
+融合路径的浮点结果不要求逐 bit 一致，正式使用前仍需按目标模型、形状和并行组合验收。
+QSA/KPool 的模型接入与输入范围分别见
+[QSA](../../hyper_parallel/components/modules/attention/qwen_sparse_attention/README.md) 和
+[KPool](../../hyper_parallel/components/modules/attention/kpool_sparse_attention/README.md)。

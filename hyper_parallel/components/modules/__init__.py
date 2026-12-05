@@ -31,6 +31,10 @@ if TYPE_CHECKING:
     from hyper_parallel.components.modules.common.gated_residual import (
         GatedResidual, GatedResidualModule,
     )
+    from hyper_parallel.components.modules.attention.kpool_sparse_attention.kpool_indexer import KPoolIndexer
+    from hyper_parallel.components.modules.attention.qwen_sparse_attention.qsa_indexer import QSAIndexer
+    from hyper_parallel.components.modules.attention.kpool_sparse_attention import KPoolSparseAttention
+    from hyper_parallel.components.modules.attention.qwen_sparse_attention import QwenSparseAttention
     from hyper_parallel.components.modules.attention.multi_latent_attention import (
         MultiLatentAttention, MultiLatentAttentionModule,
     )
@@ -68,6 +72,10 @@ _EXPORT_TO_MODULE = {
     "CausalLMHeadModule": "common.causal_lm_head",
     "SiTUMLP": "common.situ_mlp",
     "SiTUMLPModule": "common.situ_mlp",
+    "KPoolIndexer": "attention.kpool_sparse_attention.kpool_indexer",
+    "KPoolSparseAttention": "attention.kpool_sparse_attention",
+    "QSAIndexer": "attention.qwen_sparse_attention.qsa_indexer",
+    "QwenSparseAttention": "attention.qwen_sparse_attention",
     "CompressedSparseAttention2": "attention.compressed_sparse_attention2",
     "Gate": "moe.router",
     "GateModule": "moe.router",

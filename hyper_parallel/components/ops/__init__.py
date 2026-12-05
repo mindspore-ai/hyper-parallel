@@ -24,6 +24,10 @@ from .impl.attention import (
     multi_latent_attention,
     multi_latent_attention_with_stats,
 )
+from .impl.block_sparse_attention import block_sparse_attention
+from .impl.block_sparse_mla import block_sparse_mla
+from .impl.pooled_indexer import pooled_indexer, select_block_routes, prepare_block_routes
+from .impl.pooled_indexer_kl import pooled_indexer_kl, pooled_attention_kl
 from .impl.causal_conv1d import causal_conv1d
 from .impl.dsa.sparse_attention import (
     deepseek_sparse_attention_compressed_banks,
@@ -46,6 +50,13 @@ from .impl.sinkhorn import sinkhorn
 from .impl.swiglu import swiglu, swiglu_clamped
 
 __all__ = [
+    "block_sparse_attention",
+    "block_sparse_mla",
+    "pooled_indexer",
+    "pooled_indexer_kl",
+    "select_block_routes",
+    "prepare_block_routes",
+    "pooled_attention_kl",
     "DsaQueryLayout",
     "ops",
     "router_scores",

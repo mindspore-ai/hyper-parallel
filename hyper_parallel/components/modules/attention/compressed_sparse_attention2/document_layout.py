@@ -23,6 +23,8 @@ from functools import lru_cache
 import torch
 from torch.utils._pytree import register_pytree_node
 
+from hyper_parallel.components.functional.npu_fusion_attention import resolve_packed_sequence_lengths
+
 
 
 @dataclass(frozen=True)
@@ -419,3 +421,50 @@ class GraphPackedSequence(SharedCompressedPackedSequence):
 
 register_pytree_node(GraphPackedSequence, GraphPackedSequence.pytree_flatten,
                     GraphPackedSequence.pytree_unflatten)
+
+
+
+
+def document_ranges(batch: int, length: int, actual_seq_len: tuple[int, ...] | None) -> list[tuple[int, int, int]]:
+    """Resolve contiguous packed documents from the standard cumulative endpoints."""
+    if batch < 1 or length < 1:
+        raise ValueError("pooled indexer requires nonempty batch and sequence dimensions")
+    ends = tuple((i + 1) * length for i in range(batch)) if actual_seq_len is None else actual_seq_len
+    if not isinstance(ends, (tuple, list)) or not ends or ends[-1] != batch * length:
+        raise ValueError("actual_seq_len must contain cumulative ends covering B*S tokens")
+    start, ranges = 0, []
+    for end in ends:
+        if isinstance(end, bool) or not isinstance(end, int) or end <= start:
+            raise ValueError("packed cumulative ends must be strictly increasing integers")
+        if start // length != (end - 1) // length:
+            raise ValueError("a packed document cannot cross a batch boundary")
+        ranges.append((start // length, start % length, (end - 1) % length + 1))
+        start = end
+    return ranges
+
+
+def packed_lengths(actual_seq_len: tuple[int, ...] | None,
+                   cu_seq_lens: torch.Tensor | tuple[int, ...] | None,
+                   cu_seq_lens_q: torch.Tensor | tuple[int, ...] | None = None,
+                   cu_seq_lens_k: torch.Tensor | tuple[int, ...] | None = None,
+                   *, total_tokens: int) -> tuple[int, ...] | None:
+    """Use the common attention metadata contract for a global self-attention batch."""
+    arguments = {"actual_seq_len": actual_seq_len, "cu_seq_lens": cu_seq_lens,
+                 "cu_seq_lens_q": cu_seq_lens_q, "cu_seq_lens_k": cu_seq_lens_k}
+    # Pooling needs host document boundaries; avoid a device synchronization in every layer.
+    if any(isinstance(value, torch.Tensor) and value.device.type != "cpu" for value in arguments.values()):
+        raise ValueError("prepare packed lengths on the host before model forward")
+    query, key = resolve_packed_sequence_lengths(arguments, total_tokens, total_tokens)
+    if query != key:
+        raise ValueError("global self-attention document boundaries must agree for Q and K")
+    return None if query is None else tuple(query)
+
+
+def document_pool_indices(lengths: tuple[int, ...], pool_size: int, device: torch.device) -> torch.Tensor:
+    """Use CSA2's cached whole-block indices; a pool never spans two documents."""
+    start, blocks = 0, []
+    for length in lengths:
+        blocks.append((start, length // pool_size))
+        start += length
+    rows, _ = DocumentBlockPlan(pool_size, tuple(blocks)).indices(device)
+    return rows.reshape(-1, pool_size)
