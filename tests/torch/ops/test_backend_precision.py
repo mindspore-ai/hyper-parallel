@@ -14,22 +14,35 @@
 # ============================================================================
 """Lightweight single-card launcher for registered backend/native precision parity."""
 
+import importlib.util
 from pathlib import Path
+
+import pytest
 
 from tests.common.distributed_launcher import torchrun_case
 from tests.common.mark_utils import arg_mark
+from tests.torch.multicore._integration import activate_multicore_environment
 
 _WORKER = str(Path(__file__).with_name("_test_backend_precision.py"))
 
 
-@arg_mark(plat_marks=["platform_ascend910b", "platform_gpu"], level_mark="level1",
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level0",
           card_mark="onecard", essential_mark="essential")
-def test_backend_precision() -> None:
-    """Compare actual registered accelerator kernels with same-device native, including VJPs."""
+def test_backend_precision(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Gate registered NPU kernels against same-device native, including VJPs."""
+    if importlib.util.find_spec("hyper_multicore") is not None:
+        activate_multicore_environment(monkeypatch)
     torchrun_case(file_name=_WORKER, case_name="test_backend_precision", num_proc=1)
 
 
-@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1",
+@arg_mark(plat_marks=["platform_gpu"], level_mark="level1",
+          card_mark="onecard", essential_mark="essential")
+def test_backend_precision_cuda() -> None:
+    """Compare registered CUDA kernels with same-device native in the extended suite."""
+    torchrun_case(file_name=_WORKER, case_name="test_backend_precision", num_proc=1)
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level0",
           card_mark="onecard", essential_mark="essential")
 def test_native_precision() -> None:
     """Validate same-device native baselines against independent formulas on Ascend."""

@@ -28,7 +28,7 @@ OpSelect 管理本地算子调用。DTensor 分布式规则开发遵循 [dist-op
 
 ### 2.1 定义可观察行为
 
-在 `components/ops/impl/<配置键>.py` 中用 `Protocol` 描述接口，用 `OpSpec` 定义算子族和 variant。文件名必须与 YAML 的 `ops` 配置键一致。
+在 `components/ops/impl/` 的算子族模块中用 `Protocol` 描述接口，用 `OpSpec` 定义算子族和 variant。独立族使用 `<配置键>.py`；共享布局和实现逻辑的关联族可归入领域子包，例如 `dsa/indexer.py`、`dsa/indexer_kl.py` 和 `dsa/sparse_attention.py`。配置键由 `OpSpec` 定义，不随内部路径调整而改变。公共布局类型在领域包的 `layout.py` 中维护，并由 ops 包入口显式导出；`_utils.py` 等内部辅助模块不供 functional/module 直接导入。
 
 契约应明确：
 
@@ -56,23 +56,30 @@ native 使用基础 PyTorch 运算表达契约，并通过独立公式或独立�
 
 | 位置 | 职责 |
 | --- | --- |
-| [impl/](../../hyper_parallel/components/ops/impl/) | Protocol、OpSpec、实现和该族的注册函数 |
-| [registry.py](../../hyper_parallel/components/ops/registry.py) | `register_family`、`register_impl` 和解析接口 |
+| [impl/](../../hyper_parallel/components/ops/impl/) | Protocol、OpSpec、显式公共函数、参数适配、实现及注册函数 |
+| [registry.py](../../hyper_parallel/components/ops/registry.py) | 共享注册表实例、`register_family`、`register_impl` 和解析接口 |
+| [factory.py](../../hyper_parallel/components/ops/factory.py) | 进程级配置、统一实现选择、缓存及实际后端记录 |
 | [catalog.py](../../hyper_parallel/components/ops/catalog.py) | 组装并封存内置算子目录 |
 | [auto_policy.py](../../hyper_parallel/components/ops/auto_policy.py) | 每个 variant、设备的 `auto` 候选顺序 |
-| [包入口](../../hyper_parallel/components/ops/__init__.py) | 对外导出算子函数并处理调用级约束 |
+| [包入口](../../hyper_parallel/components/ops/__init__.py) | 显式导入公共函数并维护静态 `__all__`；调用级约束归属族文件 |
+
+共享注册表位于 registry，依赖方向为 `catalog → impl → factory → registry`；factory 不导入 catalog，避免族文件调用选择器时形成循环。Protocol 约束后端类型，公共函数维护调用者签名，两者分别保留；当前没有强制静态类型检查门禁，运行时 callable 检查不能代替签名、shape 和数值验收。
 
 `register_impl` 的 `load` 是无参加载器，可返回函数、可调用对象或 `nn.Module`，实现内部可以使用 `torch.autograd.Function` 定义自定义反向。构造参数由加载器绑定；训练参数由模型模块持有，并在调用时传入，避免隐藏在全局缓存的实现对象中。
 
-兼容性处理遵循以下分工：
+选型与输入验证遵循以下分工：
 
-1. `check_compatibility(x)` 根据主输入设备、dtype 等判定能力，返回 `None` 表示可用，字符串表示拒绝原因。
-2. 形状、布局和多个输入之间的约束在公共入口检查，将不兼容候选传入解析逻辑，使结果与解析缓存保持一致。
-3. 可选包和算子按需加载；依赖缺失使用 `ImplementationUnavailable` 表达。普通包导入无需安装所有硬件扩展。
-4. `auto` 只在既定候选中选择；是否允许 native 回退取决于该 variant 的设备策略。显式后端不可用或不兼容时应报错。
-5. 实际内核执行异常直接暴露，不能捕获所有异常后静默改用 native。
+1. 公共函数显式传入执行设备：`_select_for_call(spec, device=x.device)`；不按第一个参数推断。
+2. 缓存 key 只有 `(family, variant, selection, device)`，不使用 dtype、shape 或输入约束排除候选。
+3. 公共入口检查通用契约，所选实现逐次检查后端限制；缓存命中不绕过输入验证。
+4. `auto` 按设备注册顺序加载候选，依赖缺失可以继续。输入不支持和内核运行错误直接报出，不自动改用 native。
+5. 注册表不接受 `check_compatibility`；选择器不接受 `native_only` 或 `blocked_backends`。
 
 注册片段见[注册新算子族或后端](../guide/op_select.zh.md#注册新算子族或后端)。调整 `auto` 优先级时，同时记录所依据的正确性、能力范围和性能证据。
+
+公共接口在 `components/ops/impl/` 对应的算子族模块中显式定义，由 `components/ops/__init__.py` 显式导入并列入 `__all__`。Protocol 保留为后端契约，公共函数维护完整的签名、算法说明及 Google 风格参数文档，并调用统一选择器完成适配和后端调用。
+
+新增或删除公共接口时，同步维护族文件、包导入和 `__all__`，运行 `tests/ut/components/ops/test_factory.py` 的静态导出检查及相关算子测试。源码直接提供 IDE 补全、跳转和文档；构建继续打包 `py.typed`，无需生成声明文件或安装提交钩子。详见[注册与公共 API](../guide/op_select.zh.md#注册新算子族或后端)。
 
 ## 4. 在模块中使用公共接口
 
@@ -180,6 +187,11 @@ relative_l2 = norm(actual - reference, 2) / norm(reference, 2)
 | BF16 | `1e-2 / 1e-2` | ≤ `5e-3` | `2e-2 / 2e-2` | ≤ `1e-2` |
 
 `precision_dtype` 按计算路径显式选择，不能仅按返回张量的 dtype 推断。例如 BF16 计算链路中的 FP32 系数梯度仍需考虑中间舍入；内部全 FP32 计算的变体则需据其契约判断使用的门槛。
+
+KDA 的 Q/K 归一化在 FP32 中计算，完成后将归一化向量舍入到输入 dtype；不能先舍入归一化系数再乘输入，否则会额外引入一次低精度舍入。
+packed DSA-KL 的 CANN 实现保留融合算子提供的学生梯度，标量损失通过分块 FP32 `log_softmax` 计算；CANN 9.1 内核的标量损失对概率设有 `1e-8` 下限，在大分差输入上不等价于公共 KL 契约。
+Omni 参数 sink attention 的反向同时计算各分支输出梯度和 softmax 合并权重的梯度，包含 sink value 的 rotary 尾部；返回的 sparse max/sum 仍是不可导的 teacher 统计量。
+上述标量重算及归一化梯度补偿带来额外计算，需单独测量性能，不能由精度通过推断性能收益。
 
 参考张量全零时不计算相对误差，直接要求结果精确全零。局部结构性零值，如未使用专家的梯度和被屏蔽行，应单独断言。`max_abs`、`max_rel`、cosine 及最差位置用于诊断，其中 cosine 目前不作为额外通过条件。
 
