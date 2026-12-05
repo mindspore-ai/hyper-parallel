@@ -57,10 +57,22 @@ jobs:
           now = int(time.time())
           claims = {"iss": os.environ["APP_CLIENT_ID"], "iat": now - 60, "exp": now + 480}
           data = b".".join((b64(b'{"alg":"RS256","typ":"JWT"}'), b64(json.dumps(claims).encode())))
-          pem = os.environ["APP_PRIVATE_KEY"].replace("\\n", "\n").strip() + "\n"
-          assert pem.startswith(("-----BEGIN RSA PRIVATE KEY-----", "-----BEGIN PRIVATE KEY-----")), (
-              "The GitHub App Secret must contain the PEM private key."
-          )
+          import re
+          raw = os.environ["APP_PRIVATE_KEY"].lstrip("\ufeff").replace("\\n", "\n")
+          pattern = r"-----BEGIN ((?:RSA )?PRIVATE KEY)-----[\s\S]+?-----END \1-----"
+          match = re.search(pattern, raw)
+          if match is None:
+              try:
+                  decoded = base64.b64decode("".join(raw.split()), validate=True).decode()
+              except (ValueError, UnicodeError):
+                  decoded = ""
+              match = re.search(pattern, decoded)
+              if match is not None:
+                  print("The saved secret encodes a PEM in Base64.")
+          elif not raw.strip().startswith("-----BEGIN"):
+              print("The saved secret contains a PEM surrounded by extra text.")
+          assert match is not None, "The saved secret does not contain a recognizable PEM private key."
+          pem = match.group() + "\n"
           with tempfile.NamedTemporaryFile(mode="wb", suffix=".pem") as key:
               key.write(pem.encode())
               key.flush()
