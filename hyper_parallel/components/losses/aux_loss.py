@@ -74,7 +74,7 @@ def sequence_load_balancing_loss(
     counts = scores.new_zeros(num_sequences * num_experts).scatter_add(
         0, indices.reshape(-1), valid.unsqueeze(-1).expand(-1, top_k).reshape(-1),
     ).view(num_sequences, num_experts)
-    probability_sum = scores.new_zeros(num_sequences, num_experts).index_add(
+    probability_sum = scores.new_zeros((num_sequences, num_experts)).index_add(
         0, sequence_ids, probabilities * valid.unsqueeze(-1),
     )
     for group in sequence_partition_groups:
@@ -236,7 +236,11 @@ class _AuxLossAutoScaler(torch.autograd.Function):
 
     @staticmethod
     def set_loss_scale(scale: torch.Tensor) -> None:
-        """Set the auxiliary-loss gradient scale."""
+        """Set the auxiliary-loss gradient scale.
+
+        Args:
+            scale: Gradient multiplier applied to the auxiliary loss.
+        """
         _AuxLossAutoScaler.main_loss_backward_scale = scale
 
 
