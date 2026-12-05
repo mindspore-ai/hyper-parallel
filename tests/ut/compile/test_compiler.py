@@ -75,6 +75,50 @@ def _fixed_batch():
 class TestGraphCompilerForwardBackward(unittest.TestCase):
     """``compile`` / lazy ``forward_backward`` without distributed."""
 
+    def test_failed_restore_hook_prevents_first_and_subsequent_graph_execution(self) -> None:
+        """Feature: Fail closed on post-compile restore errors.
+
+        Description: A registered restore hook raises after the graph passes finish.
+        Expectation: Neither the first nor subsequent calls execute the compiled graph.
+        """
+        model = _make_model()
+        x, y = _fixed_batch()
+        compiler = GraphCompiler(model, _mse_train_fn, device=torch.device("cpu"))
+        restore = MagicMock(side_effect=RuntimeError("optimizer load failed"))
+        compiler.add_post_compile_hook(restore)
+        with patch.object(compiler, "_run_graph") as run:
+            with self.assertRaisesRegex(RuntimeError, "optimizer load failed"):
+                compiler.forward_backward(x=x, y=y)
+            with self.assertRaisesRegex(RuntimeError, "post-compile initialization failed"):
+                compiler.forward_backward(x=x, y=y)
+            with self.assertRaisesRegex(RuntimeError, "post-compile initialization failed"):
+                compiler.add_post_compile_hook(MagicMock())
+        restore.assert_called_once()
+        run.assert_not_called()
+
+    def test_restore_hook_precedes_first_graph_execution(self) -> None:
+        """Feature: Restore before the first graph execution.
+
+        Description: Register a restore hook and execute two forward/backward calls.
+        Expectation: The hook runs once with final layouts and no accumulated gradients.
+        """
+        model = _make_model()
+        x, y = _fixed_batch()
+        compiler = GraphCompiler(model, _mse_train_fn, device=torch.device("cpu"))
+        calls = []
+
+        def restore() -> None:
+            """Check the restore boundary before the first actual backward."""
+            self.assertTrue(compiler.is_compiled)
+            self.assertTrue(all(parameter.grad is None for parameter in model.parameters()))
+            calls.append("restore")
+
+        compiler.add_post_compile_hook(restore)
+        compiler.forward_backward(x=x, y=y)
+        compiler.forward_backward(x=x, y=y)
+        self.assertEqual(calls, ["restore"])
+        self.assertTrue(all(parameter.grad is not None for parameter in model.parameters()))
+
     def test_unit_bindings_reach_passes_with_tied_expert(self) -> None:
         """Claim nested experts before the root and keep every alias on EDP."""
         model = nn.Module()

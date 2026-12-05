@@ -154,6 +154,7 @@ class GraphCompiler:
         self._source_parameter_layouts = None
         self._source_layout_signature = None
         self._post_compile_hooks: List[Callable[[], None]] = []
+        self._post_compile_error: Optional[BaseException] = None
         self._compile_started = False
         self.device = device or torch.device(get_device_type())
 
@@ -428,8 +429,16 @@ class GraphCompiler:
             joint_graph.input_guards.refresh()
         self._joint_graph = joint_graph
         hooks, self._post_compile_hooks = self._post_compile_hooks, []
-        for hook in hooks:
-            hook()
+        self._run_post_compile_hooks(hooks)
+
+    def _run_post_compile_hooks(self, hooks: List[Callable[[], None]]) -> None:
+        """Keep a failed initialization from exposing a partially restored graph."""
+        try:
+            for hook in hooks:
+                hook()
+        except BaseException as exc:
+            self._post_compile_error = exc
+            raise
 
     def add_post_compile_hook(self, hook: Callable[[], None]) -> None:
         """Run ``hook`` once the next lazy compile has sharded the live model.
@@ -438,8 +447,12 @@ class GraphCompiler:
             hook: No-argument callable invoked after the passes mutate the live
                 model; if compilation already happened it runs immediately.
         """
+        if self._post_compile_error is not None:
+            raise RuntimeError(
+                "Graph post-compile initialization failed; rebuild the trainer"
+            ) from self._post_compile_error
         if self.is_compiled:
-            hook()
+            self._run_post_compile_hooks([hook])
             return
         self._post_compile_hooks.append(hook)
 
@@ -490,6 +503,10 @@ class GraphCompiler:
             the gradients (empty when ``train_fn`` returned a bare loss
             tensor).
         """
+        if self._post_compile_error is not None:
+            raise RuntimeError(
+                "Graph post-compile initialization failed; rebuild the trainer"
+            ) from self._post_compile_error
         if self._joint_graph is None:
             self.compile(**inputs)
 
