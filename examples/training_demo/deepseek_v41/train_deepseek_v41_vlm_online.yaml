@@ -1,7 +1,7 @@
 # Single host: 16 Ascend dies, TP1/CP4/EP8, dense DP4, GBS8/micro1.
 # Retain all 40 decoder layers and 32 vision blocks, divide parameter widths by 4,
 # and use 16 routed experts for a 4096-token image-caption pretraining smoke.
-# Use Host Engram, fused CSA2 attention, MegaMoe, MegaMhc, and MegaGate.
+# Use Host Engram, fused CSA2 attention, ordinary EP with EPLB, and local mHC/Gate.
 # Candidate pools are disabled; fixed expert destinations are for benchmarking.
 # Initialize in FP32, use BF16 forward parameters, and reduce gradients in FP32.
 
@@ -116,9 +116,12 @@ plan_overrides:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.GroupedExperts
-        megakernel: true
-        dispatch_mode: push  # Set to pull for GET dispatch.
-  # Retain the shifted coefficient protocol with the public fused mHC member.
+        megakernel: false
+        enable_expert_relocation: true
+        expert_relocation_initial_iteration: 20
+        expert_relocation_freq: 50
+        print_expert_load: false
+  # Retain the shifted coefficient protocol with the public local mHC member.
   - match:
       - "model.layers.*.attn_hc"
       - "model.layers.*.ffn_hc"
@@ -127,14 +130,14 @@ plan_overrides:
       implementation:
         _target_: hyper_parallel.components.modules.PipelinedMhc
         shifted: true
-        megakernel: true
-  # MegaGate fused router: requires the multicore native build.
+        megakernel: false
+  # Local Gate keeps model-owned routing and correction-bias semantics.
   - match: "model.layers.*.mlp.gate"
     replace:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.Gate
-        megakernel: true
+        megakernel: false
 
 mixed_precision:
   enabled: false
