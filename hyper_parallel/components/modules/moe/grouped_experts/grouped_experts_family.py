@@ -36,6 +36,7 @@ from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts impor
 )
 from hyper_parallel.core.dtensor.placement_types import Shard
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
+from hyper_parallel.distributed.expert_parallel.eplb_planner import validate_relocation_options
 from hyper_parallel.models.replacement import module_replacement
 
 _LOW_PRECISION_PACKAGE = "hyper_parallel.components.modules.moe.grouped_experts.low_precision_grouped_experts"
@@ -64,6 +65,20 @@ _LOW_PRECISION_SELECTOR_MODES: tuple[tuple[dict[str, Any], str], ...] = (
 )
 
 
+def _validate_relocation_member(member: ResolvedFamily) -> None:
+    """Validate relocation-specific arguments without changing ordinary member validation."""
+    for name in ("enable_expert_relocation", "print_expert_load"):
+        if not isinstance(member.arguments.get(name, False), bool):
+            raise TypeError(f"{name} must be bool")
+    if member.arguments.get("enable_expert_relocation") or member.arguments.get("print_expert_load"):
+        if member.variant != "ep":
+            raise ValueError("expert relocation and load observation require the ordinary EP member")
+        validate_relocation_options(member.arguments.get("expert_relocation_initial_iteration", 20),
+                                    member.arguments.get("expert_relocation_freq", 50))
+        if member.arguments.get("moonep_replica_capacity") is not None:
+            raise ValueError("moonep_replica_capacity requires the MoonEP member")
+
+
 def validate_grouped_experts(
     *, config: GroupedExpertsConfig | None, module: nn.Module | None, context: Any, member: ResolvedFamily,
 ) -> None:
@@ -71,6 +86,7 @@ def validate_grouped_experts(
     del context
     if not isinstance(member.arguments.get("overlap_shared_expert", True), bool):
         raise ValueError("overlap_shared_expert must be bool")
+    _validate_relocation_member(member)
     if module is not None and not isinstance(module, GroupedExpertsModule):
         gate_up = getattr(module, "gate_up_proj", None)
         if not isinstance(gate_up, nn.Parameter) or gate_up.ndim != 3:
@@ -121,6 +137,8 @@ def GroupedExperts(  # pylint: disable=invalid-name
     activation_dtype: str = "input", swiglu_limit: float | None = None,
     dispatch_mode: str = "push", initial_capacity_factor: float | None = None,
     capacity_growth_factor: float | None = None, moonep_replica_capacity: int | None = None,
+    enable_expert_relocation: bool = False, print_expert_load: bool = False,
+    expert_relocation_initial_iteration: int = 20, expert_relocation_freq: int = 50,
     use_mxfp8: bool = False, fused: bool = False,
     weight_format: str = "", act_format: str = "", is_fake_quantize: bool = False,
 ) -> nn.Module:
@@ -141,6 +159,10 @@ def GroupedExperts(  # pylint: disable=invalid-name
         initial_capacity_factor: Mega push receive-capacity factor; None uses the backend default.
         capacity_growth_factor: Mega push growth factor; None uses the backend default.
         moonep_replica_capacity: Maximum remote expert rows per rank; None means E/EP.
+        enable_expert_relocation: Enable periodic weight and optimizer-state relocation on ordinary EP.
+        print_expert_load: Observe ordinary EP loads, with optional relocation.
+        expert_relocation_initial_iteration: First completed optimizer step eligible for relocation.
+        expert_relocation_freq: Optimizer steps between relocation attempts.
         use_mxfp8: Explicit MXFP8 selector when not using a named dtype scheme.
         fused: Select fused MXFP8 SwiGLU dual-axis quantization when paired with MXFP8.
         weight_format: Quantized weight format selector injected from a dtype scheme.
@@ -153,6 +175,9 @@ def GroupedExperts(  # pylint: disable=invalid-name
                         activation_dtype=activation_dtype, swiglu_limit=swiglu_limit,
                         dispatch_mode=dispatch_mode, initial_capacity_factor=initial_capacity_factor,
                         capacity_growth_factor=capacity_growth_factor, moonep_replica_capacity=moonep_replica_capacity,
+                        enable_expert_relocation=enable_expert_relocation, print_expert_load=print_expert_load,
+                        expert_relocation_initial_iteration=expert_relocation_initial_iteration,
+                        expert_relocation_freq=expert_relocation_freq,
                         use_mxfp8=use_mxfp8, fused=fused, weight_format=weight_format,
                         act_format=act_format, is_fake_quantize=is_fake_quantize)
 
@@ -161,7 +186,7 @@ register_module_family(ModuleFamily(
     name="routed_grouped_experts", baseline=GroupedExperts,
     variants={
         "local": "hyper_parallel.components.modules.moe.grouped_experts.grouped_experts.GroupedExpertsModule",
-        "ep": "hyper_parallel.components.modules.moe.grouped_experts.ep.ep_grouped_experts.EPGroupedExperts",
+        "ep": "hyper_parallel.components.modules.moe.grouped_experts.ep.eplb_grouped_experts.build_ep_grouped_experts",
         "ep_mega": ("hyper_parallel.components.modules.moe.grouped_experts.ep."
                     "ep_mega_grouped_experts.EPMegaGroupedExperts"),
         "ep_moonep": ("hyper_parallel.components.modules.moe.grouped_experts.ep."

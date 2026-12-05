@@ -80,6 +80,7 @@ from hyper_parallel.trainer.runtime.loss_aggregation import count_loss_token
 from hyper_parallel.trainer.runtime.metrics import mean_global_loss
 from hyper_parallel.components.losses.aux_loss import aux_loss_scale_context, bind_aux_loss_scale
 from hyper_parallel.trainer.callbacks.moe_monitor_callback import MoEMonitorCallback
+from hyper_parallel.trainer.callbacks.expert_migrate_callback import ExpertMigrateCallback
 from hyper_parallel.components.ops import ops
 from hyper_parallel.trainer.runtime.pipeline import TrainerPipeline
 from hyper_parallel.models._transformers.loss_parallel import causal_lm_loss_parallel
@@ -823,6 +824,10 @@ class BaseTrainer(Stateful, ABC):
             dp_group=dp_cp_mesh.get_group() if dp_cp_mesh is not None else None,
             tp_group=self.device_mesh["tp"].get_group() if self.mesh.sequence_parallel else None,
         )
+        expert_migrate = ExpertMigrateCallback(self.model, self.optimizer)
+        self.expert_migrate = expert_migrate if expert_migrate.modules else None
+        if self.expert_migrate is not None:
+            self.expert_migrate.validate_trainer(self.config)
         self.state = TrainerState()
         # Raw AUX is not normalized with the backward loss; average its observations.
         self.environ_meter_callback = EnvironMeterCallback(self, microbatch_mean_metrics=("router_aux_loss",))
@@ -868,6 +873,9 @@ class BaseTrainer(Stateful, ABC):
 
     def on_train_end(self) -> None:
         """Run all registered callbacks at the end of training."""
+        expert_migrate = getattr(self, "expert_migrate", None)
+        if expert_migrate is not None:
+            expert_migrate.restore_expert_placement()
         for callback in self._callbacks:
             callback.on_train_end(self.state)
 
@@ -1313,6 +1321,9 @@ class BaseTrainer(Stateful, ABC):
         moe_monitor = getattr(self, "moe_monitor", None)
         if moe_monitor is not None:
             moe_monitor.on_step_end()
+        expert_migrate = getattr(self, "expert_migrate", None)
+        if expert_migrate is not None:
+            expert_migrate.on_step_end(self.state.global_step)
         self.model_integration.after_optimizer()
 
         schedulers = (

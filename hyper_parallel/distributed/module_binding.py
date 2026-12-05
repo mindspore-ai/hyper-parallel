@@ -30,6 +30,7 @@ from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.components.modules.moe.shared_expert_overlap import bind_shared_expert_overlap
 from hyper_parallel.distributed.context_parallel.cp_context import CPContext
 from hyper_parallel.distributed.expert_parallel.ep_context import EPContext
+from hyper_parallel.distributed.expert_parallel.eplb_context import EPLBContext
 from hyper_parallel.distributed.expert_parallel.moonep_context import MoonEPContext
 
 
@@ -170,6 +171,8 @@ def _build_ep_context(mesh_binding: MeshBinding, parallel: ParallelModuleSpec) -
         raise ValueError("the moonep runtime option must be bool")
     mesh = mesh_binding.axis_mesh("ep")
     overlap = parallel.options.get("overlap_shared_expert", True)
+    if parallel.options.get("enable_expert_relocation") or parallel.options.get("print_expert_load"):
+        return EPLBContext(mesh, **parallel.options)
     if moonep:
         return MoonEPContext(mesh, num_experts=parallel.options["num_experts"],
                              replica_capacity=parallel.options.get("moonep_replica_capacity"),

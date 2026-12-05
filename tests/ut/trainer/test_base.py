@@ -45,7 +45,8 @@ class TestBaseTrainerCallbacks(unittest.TestCase):
             with self.subTest(save=save, export=export, restore=restore):
                 trainer = SimpleNamespace(
                     mesh=SimpleNamespace(dp_cp_mesh=None, sequence_parallel=False),
-                    model=object(),
+                    model=torch.nn.Module(),
+                    optimizer=object(),
                     config=SimpleNamespace(
                         checkpoint=SimpleNamespace(save_ckpt=save, save_hf_weights=export, restore_from=restore),
                         stress_detect=SimpleNamespace(op_stress_detect=SimpleNamespace(detection_interval=0)),
@@ -166,6 +167,7 @@ class TestStepOneOperatorBackends(unittest.TestCase):
         remote = (*local, ("rms_norm", "fp32_affine", "native"), ("swiglu", "standard", "native"))
 
         def gather(reports: list, usage: tuple) -> None:
+            """Populate gathered backend reports for both simulated ranks."""
             self.assertEqual(usage, local)
             reports[:] = [local, remote]
 
