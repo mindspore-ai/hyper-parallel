@@ -23,7 +23,6 @@ import torch
 import torch.distributed as dist
 from torch.nn import functional
 
-from hyper_parallel.core.context_parallel.utils import all_to_all_single
 from hyper_parallel.core.utils.communication import differentiable_all_to_all_single
 from hyper_parallel.distributed.expert_parallel import experts as ep_experts
 from hyper_parallel.distributed.expert_parallel.experts import _aggregate_ep_outputs
@@ -579,11 +578,9 @@ class _MoERoutingRuntime:
             ep_group = self._ep_mesh().get_group()
         except (KeyError, TypeError, AttributeError, ValueError) as error:
             raise ValueError("Configured MoE dry-run requires an accessible EP process group") from error
-        counts_output, handle = all_to_all_single(
-            counts_input,
-            output_shape=[counts_input.shape[0]],
-            group=ep_group,
-            async_op=True,
+        counts_output = torch.empty_like(counts_input)
+        handle = dist.all_to_all_single(
+            counts_output, counts_input, group=ep_group, async_op=True
         )
         if handle is not None:
             handle.wait()

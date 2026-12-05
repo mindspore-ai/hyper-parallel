@@ -54,12 +54,8 @@
 
 #### CP
 
-- [x] ContextParallel 基础上下文并行
-- [x] AsyncContextParallel 异步上下文并行
-- [x] DSA 系列（Indexer / Loss / SparseAttention）
-- [x] TP DTensor local rewrap
+- [x] 分布式上下文并行通信原语与 Ring Attention
 - [ ] DeepSpeed Ulysses
-- [ ] Ring Attention
 - [ ] 3D 序列并行
 
 - [ ] Overlap

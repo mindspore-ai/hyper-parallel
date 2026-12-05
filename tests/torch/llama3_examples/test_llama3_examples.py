@@ -23,7 +23,6 @@ from pathlib import Path
 
 from tests.common.mark_utils import arg_mark
 from tests.common.parallel_case import parallel_run, TorchCase
-from tests.common.distributed_launcher import torchrun_case
 
 # Resolve from this file so the worker path is independent of the launcher's
 # cwd (the gate runs pytest from the test file's directory, not the repo root,
@@ -50,37 +49,3 @@ def test_llama3_tensor_parallel_and_fsdp_tp():
         TorchCase(_WORKER, "test_tensor_parallel_example_npu", 13700, 2),
         TorchCase(_WORKER, "test_fsdp_tp_example_npu", 13702, 4),
     ])
-
-
-@arg_mark(
-    plat_marks=["platform_ascend910b"],
-    level_mark="level1",
-    card_mark="allcards",
-    essential_mark="essential",
-)
-def test_llama3_tp_cp_example():
-    """
-    Feature: smoke coverage for ``tp_cp_example.py`` (TP=2 × CP=2 on a 2-D mesh).
-    Description: Run ``tp_cp_example.main()`` on 4 NPUs; CP=2 splits the
-        sequence dimension and TP=2 shards heads + sequence-parallel norms.
-    Expectation: Example completes without raising.
-    """
-    torchrun_case(_WORKER, "test_tp_cp_example_npu", 13710, num_proc=4)
-
-
-@arg_mark(
-    plat_marks=["platform_ascend910b"],
-    level_mark="level1",
-    card_mark="allcards",
-    essential_mark="essential",
-)
-def test_llama3_dp_tp_cp_sp_fsdp_example():
-    """
-    Feature: smoke coverage for ``dp_tp_cp_sp_fsdp_example.py`` —
-        full 4-D ``(dp, fsdp, cp, tp) = (1, 2, 2, 2)`` combo on 8 NPUs.
-    Description: Run ``dp_tp_cp_sp_fsdp_example.main()`` which composes
-        ``parallelize_llama3`` (TP+SP), ``ContextParallel`` on every
-        ``sdpa_core``, and ``fully_shard`` over the ``(dp, fsdp)`` HSDP slice.
-    Expectation: Example completes without raising.
-    """
-    torchrun_case(_WORKER, "test_dp_tp_cp_sp_fsdp_example_npu", 13720, num_proc=8)

@@ -107,7 +107,7 @@ def repeat_kv_bshd(x_bshd: torch.Tensor, n_rep: int) -> torch.Tensor:
 
 
 class Llama3BshdSdpaCore(nn.Module):
-    """Causal SDPA exposed as a submodule so ``ContextParallel`` can hook ``forward(q,k,v)``."""
+    """Causal SDPA over Q/K/V tensors in BSHD layout."""
 
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
         """Run causal scaled dot-product attention on **BSHD** Q/K/V tensors.
@@ -287,8 +287,7 @@ class Llama3Model(nn.Module):
         """Build embeddings, ``cfg.n_layers`` transformer blocks, final norm and LM head.
 
         Also precomputes the RoPE frequency table (``freqs_cis``) and registers it as a
-        non-persistent buffer; CP scenarios slice into it with ``rope_seq_start`` so RoPE
-        positions stay aligned with each rank's global sequence window.
+        non-persistent buffer.
         """
         super().__init__()
         self.cfg = cfg
@@ -309,28 +308,20 @@ class Llama3Model(nn.Module):
         self,
         token_ids: torch.Tensor,
         freqs_cis: Optional[torch.Tensor] = None,
-        *,
-        rope_seq_start: int = 0,
     ) -> torch.Tensor:
         """Run the full Llama3 forward and return logits ``[B, S, vocab_size]``.
 
-        When ``freqs_cis`` is ``None`` (typical), the RoPE slice is taken from
-        ``self.freqs_cis[rope_seq_start : rope_seq_start + S_local]``; pass
-        ``rope_seq_start = cp_rank * (S / cp_size)`` under context parallel so the slice matches
-        each rank's global token positions.
+        When ``freqs_cis`` is ``None`` (typical), use the first ``S`` positions from
+        the precomputed RoPE table.
 
         Args:
-            token_ids: Token id tensor ``[B, S_local]`` (the rank's local sequence slice
-                under CP, or the full sequence on a single card).
-            freqs_cis: Optional pre-sliced RoPE table; when supplied it bypasses
-                ``rope_seq_start`` and is used directly.
-            rope_seq_start: Global position of ``token_ids[0]`` along the sequence axis;
-                ignored if ``freqs_cis`` is supplied explicitly.
+            token_ids: Token id tensor ``[B, S]``.
+            freqs_cis: Optional pre-sliced RoPE table; when supplied it is used directly.
         """
         h = self.tok_embeddings(token_ids)
         seq_loc = h.shape[1]
         if freqs_cis is None:
-            freqs = self.freqs_cis[rope_seq_start : rope_seq_start + seq_loc]
+            freqs = self.freqs_cis[:seq_loc]
         else:
             freqs = freqs_cis
         for layer in self.layers:

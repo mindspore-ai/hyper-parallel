@@ -34,6 +34,7 @@ GPU operations execute asynchronously on streams. CPU code ordering does NOT gua
 #### 1. Missing handle.wait()
 
 **Bad:**
+
 ```python
 handle = all_gather(output, input, async_op=True)
 # BUG: using output before wait
@@ -41,6 +42,7 @@ result = output.reshape(...)
 ```
 
 **Good:**
+
 ```python
 handle = all_gather(output, input, async_op=True)
 handle.wait()  # GPU-side dependency via cudaStreamWaitEvent
@@ -50,6 +52,7 @@ result = output.reshape(...)
 #### 2. non_blocking Without Sync
 
 **Bad:**
+
 ```python
 gpu_tensor = cpu_tensor.to(device, non_blocking=True)
 # BUG: gpu_tensor may not be ready
@@ -57,6 +60,7 @@ loss = model(gpu_tensor)
 ```
 
 **Good:**
+
 ```python
 gpu_tensor = cpu_tensor.to(device, non_blocking=True)
 torch.cuda.current_stream().synchronize()  # or use event wait
@@ -66,6 +70,7 @@ loss = model(gpu_tensor)
 #### 3. Cross-Stream Access Without Event
 
 **Bad:**
+
 ```python
 with torch.cuda.stream(comm_stream):
     all_reduce(grad)
@@ -74,6 +79,7 @@ optimizer.step()
 ```
 
 **Good:**
+
 ```python
 with torch.cuda.stream(comm_stream):
     all_reduce(grad)
@@ -86,6 +92,7 @@ optimizer.step()
 #### 4. Activation Swap Stream Mismatch
 
 **Bad:**
+
 ```python
 swap_group.launch_load()  # runs on copy_stream
 # BUG: compute stream doesn't wait for copy_stream
@@ -93,6 +100,7 @@ output = layer(activation)
 ```
 
 **Good:**
+
 ```python
 swap_group.launch_load()
 swap_group.wait_load()  # event wait: copy_stream → compute stream
@@ -134,6 +142,7 @@ Device memory is scarce. Tensors used as intermediate buffers (all-gather output
 #### 1. Missing Storage Free
 
 **Bad:**
+
 ```python
 unsharded = all_gather(sharded_param)
 output = compute(unsharded)
@@ -141,6 +150,7 @@ output = compute(unsharded)
 ```
 
 **Good:**
+
 ```python
 unsharded = all_gather(sharded_param)
 output = compute(unsharded)
@@ -150,6 +160,7 @@ unsharded.untyped_storage().resize_(0)  # free immediately
 #### 2. Stale Gradient Reference
 
 **Bad:**
+
 ```python
 reduced_grad = reduce_scatter(grad)
 param.data -= lr * reduced_grad
@@ -157,6 +168,7 @@ param.data -= lr * reduced_grad
 ```
 
 **Good:**
+
 ```python
 reduced_grad = reduce_scatter(grad)
 param.data -= lr * reduced_grad
@@ -166,6 +178,7 @@ param.grad = None  # release reference
 #### 3. Pipeline Buffer Accumulation
 
 **Bad:**
+
 ```python
 for micro_batch in micro_batches:
     output = stage.forward(micro_batch)
@@ -174,6 +187,7 @@ for micro_batch in micro_batches:
 ```
 
 **Good:**
+
 ```python
 for micro_batch in micro_batches:
     output = stage.forward(micro_batch)
@@ -185,6 +199,7 @@ for micro_batch in micro_batches:
 #### 4. Incomplete Activation Swap
 
 **Bad:**
+
 ```python
 swap_group.launch_offload()
 swap_group.wait_offload()
@@ -204,7 +219,7 @@ The `wait_load()` implementation should free CPU storage after loading back to d
 1. **Autograd paths go through the `differentiable_*` helpers** — `differentiable_all_reduce`,
    `differentiable_reduce_scatter`, `differentiable_all_to_all_single(_async)`,
    `differentiable_variable_all_gather` in `core/dtensor/_utils.py` and
-   `core/context_parallel/utils.py`. Raw `dist.*` calls there drop the graph.
+   `core/utils/communication.py`. Raw `dist.*` calls there drop the graph.
 2. **Group arguments are process groups**, not rank lists — resolve once with
    `create_group(rank_list)` or `layout.get_comm_group_by_axis(dev_dim)`, then pass `group`
    down; no positional group juggling at the call site.
@@ -232,6 +247,7 @@ Checklist: `review-checklist.md`. Below: one Bad/Good set for review speed.
 rank list where the helper expects an already-resolved process group.
 
 **Good:**
+
 ```python
 from hyper_parallel.core.dtensor._utils import create_group, differentiable_reduce_scatter
 
