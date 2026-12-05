@@ -12,12 +12,13 @@ weights and activations are not allocated on an accelerator.
 - `memory_tracker.py`: `LogicalMemoryTracker` and atomic `write_memory_snapshot`
 - `ops/`: FakeTensor operator registration (`ops/registry.py`) separated from built-in kernel implementations (`ops/fake_kernels.py`)
 - `patches/`: process-local patches separated into `patches/trainer/` (model builder, distributed, optimizer, host scalars) and `patches/models/` (MoE routing, loss parallel, plus `register_model_patch` for model-specific modules)
-- `runner.py` & `__main__.py`: end-to-end orchestrator (`HyperModelsDryRunRunner`) and `torchrun` CLI
+- `runner.py` & `__main__.py`: end-to-end orchestrator (`HyperModelsDryRunRunner`) and CLI
 
 ## Run
 
-Launch with `torchrun` matching the target `WORLD_SIZE`; each worker reads the
-same YAML and only ranks listed in `dry_run.ranks` (default `[0]`) execute:
+Launch with `torchrun` for the cluster shape being simulated, exactly as a real
+run is launched. Every worker resolves the same YAML, and only the rank named by
+`dry_run.rank_id` (default `0`) executes; the others exit after rendezvous:
 
 ```bash
 torchrun --standalone --nproc_per_node=8 -m hyper_parallel.tools.dryrun path/to/training.yaml
@@ -27,22 +28,45 @@ The YAML uses the normal trainer sections plus optional dry-run settings:
 
 ```yaml
 dry_run:
-  ranks: [0, 7]
+  rank_id: 3            # the only rank this launch simulates
   snapshot:
     path: "outputs/dry_run"
     stack_depth: 64
 ```
 
+Cluster size is taken from the launcher, so it is not configured here:
+`world_size` is what `torchrun` derives from `nnodes * nproc_per_node`. To cover
+another rank, launch the same command with a different `rank_id`; every run
+writes its own `snapshot.path/rank_{rank_id}/memory.pickle`.
+
 `target_device` defaults to `npu` and can be omitted unless simulating GPU
 (`target_device: cuda`). Step count comes from the normal `training.train_iters`
 or `training.train_samples` settings.
 
-`snapshot.path` is the output root (`rank_{rank}/memory.pickle` is created
+`snapshot.path` is the output root (`rank_{rank_id}/memory.pickle` is created
 under it automatically); setting `snapshot.path: null` keeps the snapshot in
 memory without writing a pickle. `snapshot.stack_depth` controls Python
 allocation stack depth (`0` disables stack capture to reduce overhead for very
-large models). `ranks` must be unique, non-negative, and smaller than the
-launched `WORLD_SIZE`.
+large models). `rank_id` must be in `[0, world_size)`; it selects the single
+worker that executes, and the runner asserts that worker really is the configured
+rank. A `rank_id` outside the launched world size fails at startup instead of
+letting every worker exit `0` without a snapshot.
+
+Device ordinals are not simulated: a dry-run process never binds a card, so the
+backend answers `0` for every rank and model construction, optimizer staging,
+gradient reduction, and the dataloader all agree on that one card. `rank_id`
+only decides which rank's shard and collective topology the process plays; it
+has no effect on the device, and the snapshot records it in its metadata rather
+than through a device number. The ordinal comes from the backend on every path,
+including the runner that materializes the model, so a snapshot's `devices` key
+is `npu:0` even when `rank_id` is 7.
+
+Workers that are not the simulated rank stop before anything imports torch, so
+`--nproc_per_node` does not have to match the devices this host owns: the launch
+asks for one worker per simulated rank, and only the simulated one loads the
+accelerator stack. Simulating rank 3 of an 8-rank job on a one-card host
+therefore keeps one live process on one card and leaves the other seven as
+short-lived processes that never touch a device.
 
 ## Add A Custom Operator
 

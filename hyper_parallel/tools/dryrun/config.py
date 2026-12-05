@@ -24,7 +24,7 @@ class DryRunSnapshotConfig:
     """Logical memory snapshot output settings.
 
     Args:
-        path: Output root directory where ``rank_{rank}/memory.pickle`` is
+        path: Output root directory where ``rank_{rank_id}/memory.pickle`` is
             written, or ``None`` to keep the snapshot in memory only.
         stack_depth: Maximum Python call-stack depth recorded per allocation.
             Set to ``0`` to disable stack capture.
@@ -49,14 +49,19 @@ class DryRunSnapshotConfig:
 class DryRunConfig:
     """Configuration for logical LLM memory analysis.
 
+    One execution simulates exactly one rank. The cluster size and the local
+    device index come from the launcher exactly as they do for a real run, so
+    only the rank to simulate has to be named here; covering several ranks
+    means launching once per rank.
+
     Args:
         target_device: Target accelerator type to simulate (``"npu"`` or ``"cuda"``).
-        ranks: Global ranks to execute under ``torchrun``; defaults to ``[0]``.
+        rank_id: Global rank this execution simulates.
         snapshot: Snapshot persistence and stack-capture settings.
     """
 
     target_device: Literal["npu", "cuda"] = "npu"
-    ranks: list[int] = field(default_factory=lambda: [0])
+    rank_id: int = 0
     snapshot: DryRunSnapshotConfig = field(default_factory=DryRunSnapshotConfig)
 
     @classmethod
@@ -75,35 +80,25 @@ class DryRunConfig:
             raw_fields["snapshot"] = DryRunSnapshotConfig(path=None)
         elif isinstance(snapshot, Mapping):
             raw_fields["snapshot"] = DryRunSnapshotConfig(**dict(snapshot))
-        if raw_fields.get("ranks") is None:
-            raw_fields.pop("ranks", None)
         return cls(**raw_fields)
 
     def validate(self, world_size: Optional[int] = None) -> None:
-        """Validate ranks and snapshot settings.
+        """Validate the simulated rank identity and snapshot settings.
 
         Args:
-            world_size: Optional launched world size to check rank upper bounds.
+            world_size: Launched world size, used to check the rank upper bound.
         """
         if not isinstance(self.snapshot, DryRunSnapshotConfig):
             raise TypeError("dry_run.snapshot must resolve to DryRunSnapshotConfig")
         self.snapshot.validate()
-        if (
-                not isinstance(self.ranks, list)
-                or not self.ranks
-                or any(
-                    isinstance(rank, bool) or not isinstance(rank, int) or rank < 0
-                    for rank in self.ranks
-                )
-                or len(set(self.ranks)) != len(self.ranks)
-        ):
-            raise ValueError("dry_run.ranks must be a non-empty list of unique non-negative integers")
+        if isinstance(self.rank_id, bool) or not isinstance(self.rank_id, int) or self.rank_id < 0:
+            raise ValueError("dry_run.rank_id must be a non-negative integer")
         if world_size is not None:
             if isinstance(world_size, bool) or not isinstance(world_size, int) or world_size < 1:
                 raise ValueError("WORLD_SIZE must be a positive integer")
-            if any(rank >= world_size for rank in self.ranks):
+            if self.rank_id >= world_size:
                 raise ValueError(
-                    f"dry_run.ranks must be smaller than virtual world size {world_size}"
+                    f"dry_run.rank_id must be smaller than launcher world size {world_size}"
                 )
 
 

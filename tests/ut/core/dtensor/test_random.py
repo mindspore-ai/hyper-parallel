@@ -213,20 +213,28 @@ class TestForkRng(unittest.TestCase):
 
 class TestResolveDevice(unittest.TestCase):
     """Tests for ResolveDevice."""
-    @patch("hyper_parallel.core.dtensor.random.dist")
+    @patch("hyper_parallel.core.dtensor.random.torch")
     @patch("hyper_parallel.core.dtensor.random._utils")
-    def test_basic(self, mock_utils, mock_dist):
-        """Test basic."""
-        mock_handle = MagicMock()
-        mock_utils.get_device_handle.return_value = mock_handle
-        mock_dist.get_rank.return_value = 3
-        mock_utils.device_count.return_value = 2
-        mock_utils.device.return_value = "device_1"
+    def test_takes_the_ordinal_from_the_backend(self, mock_utils, mock_torch):
+        """The ordinal is the backend's answer, not the global rank modulo the card count."""
+        mock_utils.device_type.return_value = "npu"
+        mock_torch.npu.device_count.return_value = 8
+        mock_torch.npu.current_device.return_value = 5
+        mock_utils.device.return_value = "device_5"
 
-        result = _resolve_device()
-        # rank 3 % 2 = 1
-        mock_utils.device.assert_called_once_with(1)
-        self.assertEqual(result, "device_1")
+        self.assertEqual(_resolve_device(), "device_5")
+        mock_utils.device.assert_called_once_with(5)
+
+    @patch("hyper_parallel.core.dtensor.random.torch")
+    @patch("hyper_parallel.core.dtensor.random._utils")
+    def test_falls_back_to_cpu_without_visible_devices(self, mock_utils, mock_torch):
+        """A host with no visible card keeps the RNG state on the CPU."""
+        mock_utils.device_type.return_value = "npu"
+        mock_torch.npu.device_count.return_value = 0
+
+        self.assertEqual(_resolve_device(), mock_torch.device.return_value)
+        mock_torch.device.assert_called_once_with("cpu")
+        mock_torch.npu.current_device.assert_not_called()
 
 
 # ===========================================================================

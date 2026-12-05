@@ -159,12 +159,18 @@ class TestDryRunRuntimeHelpers(unittest.TestCase):
     """Tests for runtime device/PG management, data mocking, and scalar shim."""
 
     def test_from_torchrun_env_valid_and_errors(self):
-        """Validate torchrun env parsing, torch_device, and boundary checks."""
+        """Read the identity from the launcher and reject a missing or bad one."""
         with patch.dict(os.environ, {"RANK": "2", "WORLD_SIZE": "8", "LOCAL_RANK": "2"}, clear=True):
             rt = DryRunRuntime.from_torchrun_env()
-            self.assertEqual(rt, DryRunRuntime(rank=2, world_size=8, local_rank=2))
-            self.assertEqual(rt.torch_device("cpu"), torch.device("cpu"))
-            self.assertEqual(rt.torch_device("cuda"), torch.device("cuda", 2))
+        self.assertEqual(rt, DryRunRuntime(rank=2, world_size=8, local_rank=2))
+        self.assertEqual(rt.torch_device("cpu"), torch.device("cpu"))
+        with patch.object(torch.cuda, "current_device", return_value=0):
+            # The ordinal is the backend's answer, not this worker's local rank (2).
+            self.assertEqual(rt.torch_device("cuda"), torch.device("cuda", 0))
+
+        with patch.dict(os.environ, {"RANK": "11", "WORLD_SIZE": "16", "LOCAL_RANK": "3"}, clear=True):
+            second_node = DryRunRuntime.from_torchrun_env()
+        self.assertEqual(second_node.local_rank, 3)
 
         with patch.dict(os.environ, {}, clear=True):
             with self.assertRaisesRegex(RuntimeError, "missing environment variables"):
