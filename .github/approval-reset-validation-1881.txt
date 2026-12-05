@@ -1,1 +1,2 @@
 Synthetic fixture for upstream approval reset validation.
+Ordinary push changes the synthetic patch.
