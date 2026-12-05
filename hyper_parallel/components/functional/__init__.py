@@ -28,6 +28,7 @@ import importlib
 from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from hyper_parallel.components.functional.gated_residual import gated_residual
     from hyper_parallel.components.functional.swiglu import swiglu
 
 _EXPORT_TO_MODULE = {

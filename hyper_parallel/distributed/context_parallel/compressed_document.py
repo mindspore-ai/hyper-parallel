@@ -25,6 +25,8 @@ from typing import Any
 import torch
 from torch.nn import functional
 
+from hyper_parallel.core.utils.communication import differentiable_all_to_all_single
+
 
 @dataclass(frozen=True)
 class CompressionBoundaryRoute:
@@ -217,3 +219,118 @@ def launch_compressed_bank(tensor: torch.Tensor, counts: tuple[int, ...], launch
         tensor, (0, 0, 0, capacity - tensor.shape[1]),
     )
     return CompactBankGather(launch(padded, 1), tensor, _bank_slots(counts, tensor.device))
+
+
+def exchange_compression_boundary(tensor: torch.Tensor, route: CompressionBoundaryRoute,
+                                  context: Any) -> torch.Tensor:
+    """Complete owned blocks with only their missing source rows.
+
+    Every rank joins the exchange, including empty receivers, so backward
+    returns gradients to all boundary-token owners.
+
+    Args:
+        tensor: Locally owned source rows [B,S,D].
+        route: Peer send/receive intervals for complete block ownership.
+        context: Bound CP communication context."""
+    if not route.needs_exchange:
+        return tensor
+    local = tensor.movedim(1, 0).contiguous()
+    parts = [local.narrow(0, offset, count)
+             for offset, count in zip(route.send_offsets, route.input_splits) if count]
+    send = torch.cat(parts, dim=0) if parts else local[:0]
+    received = differentiable_all_to_all_single(
+        send, list(route.input_splits), list(route.output_splits), group=context.mesh.get_group(),
+    )
+    return torch.cat((received, local), dim=0).movedim(0, 1).contiguous()
+
+
+@dataclass
+class RawCompressedGather:
+    """One in-flight payload; retain shape metadata rather than source activations."""
+
+    pending: Any
+    shapes: tuple[tuple[int, ...], ...]
+    features: tuple[int, ...]
+    counts: tuple[tuple[int, ...], ...]
+    size: int
+    capacity: int
+    bank_dim: int
+
+    def wait(self) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
+        """Wait once, then recover batch/document order for raw and pooled banks."""
+        received, _ = self.pending.wait()
+        self.pending = None
+        batch, length = self.shapes[0][:2]
+        main_elements = batch * length * sum(self.features)
+        received = received.reshape(self.size, -1)
+        main = received[:, :main_elements].reshape(self.size, batch, length, sum(self.features))
+        main = main.transpose(0, 1).flatten(1, 2)
+        outputs = tuple(piece.reshape(batch, length*self.size, *shape[2:])
+                        for piece, shape in zip(main.split(self.features, dim=-1), self.shapes))
+        pooled = received[:, main_elements:].reshape(self.size, self.capacity, self.bank_dim)
+        offsets = [0]*self.size
+        full_banks = []
+        for row in self.counts:
+            full_banks.append(torch.cat([pooled[peer, offset:offset+count]
+                                        for peer, (offset, count) in enumerate(zip(offsets, row))], dim=0))
+            offsets = [offset+count for offset, count in zip(offsets, row)]
+        return outputs, tuple(full_banks)
+
+
+def launch_raw_and_compressed(
+    raw: tuple[torch.Tensor, ...], banks: tuple[torch.Tensor, ...],
+    counts: tuple[tuple[int, ...], ...], context: Any,
+) -> RawCompressedGather:
+    """Launch raw KV and pooled indexer banks together, leaving independent Q work before wait.
+
+    Args:
+        raw: Source-owned [B,S,...] main-attention operands.
+        banks: One [owned_blocks,D] indexer bank per batch item, in document order.
+        counts: Per-batch complete-block counts on each CP rank.
+        context: Existing CPContext; backward uses its SUM ReduceScatter.
+
+    One payload preserves backward collective ordering even when KL is disabled.
+    Capacity padding is transport-only and is removed before attention.
+    """
+    flat = [tensor.flatten(2) for tensor in raw]
+    main = torch.cat(flat, dim=-1)
+    owned = torch.cat(banks, dim=0)
+    capacity = max(sum(row[peer] for row in counts) for peer in range(context.size))
+    packed_bank = functional.pad(owned, (0, 0, 0, capacity-owned.shape[0]))
+    payload = torch.cat((main.reshape(-1), packed_bank.reshape(-1))).unsqueeze(0)
+    pending = context.launch_gather_sequence(payload, dim=1)
+    return RawCompressedGather(pending, tuple(tuple(t.shape) for t in raw),
+                               tuple(t.shape[-1] for t in flat), counts,
+                               context.size, capacity, owned.shape[-1])
+
+
+def gather_raw_and_compressed(
+    raw: tuple[torch.Tensor, ...], banks: tuple[torch.Tensor, ...],
+    counts: tuple[tuple[int, ...], ...], context: Any,
+) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
+    """Gather raw KV and pooled banks synchronously using the same packing and autograd path."""
+    return launch_raw_and_compressed(raw, banks, counts, context).wait()
+
+
+def select_compressed_prefixes(
+    banks: tuple[torch.Tensor, ...], documents: list[tuple[int, int, int]],
+    local_length: int, rank: int, ratio: int,
+) -> torch.Tensor:
+    """Select pools for the document prefixes used by QueryPrefixPartition.
+
+    Args:
+        banks: Gathered complete-block banks, one per batch item.
+        documents: Global (batch, start, end) document intervals.
+        local_length: Number of source tokens owned by each CP rank.
+        rank: Query owner's rank within CP.
+        ratio: Number of original tokens per complete block."""
+    begin, stop = rank*local_length, (rank+1)*local_length
+    offsets = [0]*len(banks)
+    selected = []
+    for batch, start, end in documents:
+        left, right = max(start, begin), min(end, stop)
+        if left < right:
+            count = (right-start)//ratio
+            selected.append(banks[batch][offsets[batch]:offsets[batch]+count])
+        offsets[batch] += (end-start)//ratio
+    return torch.cat(selected, dim=0).unsqueeze(0)

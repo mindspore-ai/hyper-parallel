@@ -16,6 +16,10 @@
 
 from .auto_policy import apply_auto_policy
 from .impl.aggregate_hidden import register_aggregate_hidden
+from .impl.block_sparse_attention import register_block_sparse_attention
+from .impl.block_sparse_mla import register_block_sparse_mla
+from .impl.pooled_indexer import register_pooled_indexer
+from .impl.pooled_indexer_kl import register_pooled_indexer_kl
 from .impl.attention import register_attention
 from .impl.causal_conv1d import register_causal_conv1d
 from .impl.dsa.indexer import register_dsa_indexer
@@ -53,5 +57,9 @@ register_sinkhorn(builtin_registry)
 register_dsa_indexer(builtin_registry)
 register_deepseek_sparse_attention(builtin_registry)
 register_dsa_indexer_kl(builtin_registry)
+register_block_sparse_attention(builtin_registry)
+register_block_sparse_mla(builtin_registry)
+register_pooled_indexer_kl(builtin_registry)
+register_pooled_indexer(builtin_registry)
 apply_auto_policy(builtin_registry)
 builtin_registry.seal()

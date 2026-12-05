@@ -35,6 +35,7 @@ import pytest
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.registry import (
     MODEL_ADAPTER_REGISTRY,
+    family_dir_for_model_type,
     get_model_adapter,
     register_model_adapter,
 )
@@ -71,12 +72,20 @@ def test_models_import_boundary_subprocess():
     subprocess.run([sys.executable, "-c", code], check=True)
 
 
-def test_lazy_family_discovery():
-    """qwen3_moe self-registers on first lookup with the declared identity."""
-    spec = get_model_adapter("qwen3_moe")
+@pytest.mark.parametrize("identity,architecture,model_type,directory", [
+    ("qwen3_moe", "Qwen3MoeForCausalLM", "qwen3_moe", "qwen3_moe"),
+    ("Qwen4ExpForCausalLM", "Qwen4ExpForCausalLM", "qwen4_exp_text", "qwen3_8_flash_next"),
+    ("qwen4_exp_text", "Qwen4ExpForCausalLM", "qwen4_exp_text", "qwen3_8_flash_next"),
+    ("Glm5NextForConditionalGeneration", "Glm5NextForConditionalGeneration", "glm5_next", "glm5_3_flash"),
+    ("glm5_next", "Glm5NextForConditionalGeneration", "glm5_next", "glm5_3_flash"),
+])
+def test_lazy_family_discovery(identity, architecture, model_type, directory):
+    """Resolve source identities even when the published family directory differs."""
+    spec = get_model_adapter(identity)
     assert isinstance(spec, ModelAdapterSpec), "case: spec_type"
-    assert spec.architecture == "Qwen3MoeForCausalLM", "case: architecture"
-    assert spec.model_type == "qwen3_moe", "case: model_type"
+    assert spec.architecture == architecture, "case: architecture"
+    assert spec.model_type == model_type, "case: model_type"
+    assert family_dir_for_model_type(model_type) == directory, "case: family_directory"
 
 
 def test_unknown_family_resolves_to_none():

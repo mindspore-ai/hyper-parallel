@@ -111,6 +111,42 @@ class TestSparseLightningIndexerKL(unittest.TestCase):
         grad_metadata_loader.assert_called()
         self.assertEqual(metadata_modes, [False, False])
 
+    def test_original_token_attention_reuses_metadata_and_masks_empty_rows(self):
+        """Original-token BSND/TND use the same A5 backward, without modifying routes."""
+        def forward(query, **kwargs):
+            self.assertIsNone(kwargs.get("cmp_kv"))
+            return query.clone(), query.new_zeros(query.shape[:-1])
+
+        def backward(query, grad, output, lse, **kwargs):
+            del query, output, lse
+            torch.testing.assert_close(kwargs["metadata"], torch.ones(1, dtype=torch.int32))
+            return grad, torch.zeros_like(kwargs["ori_kv"]), None, torch.zeros_like(kwargs["sinks"]), None, None
+
+        metadata = unittest.mock.Mock(return_value=torch.zeros(1, dtype=torch.int32))
+        for layout in (None, attention_ops.causal_prefix_plan((1, 1), (2, 2))):
+            with (
+                self.subTest(layout=layout),
+                patch.object(attention_ops, "_load_attention_ops", return_value=(forward, backward, metadata)),
+                patch.object(attention_ops, "_uses_attention_grad_metadata", return_value=True),
+                patch.object(attention_ops, "_load_attention_grad_metadata_op", return_value=metadata),
+            ):
+                metadata.side_effect = [torch.zeros(1, dtype=torch.int32), torch.ones(1, dtype=torch.int32)]
+                query = torch.ones(1, 2, 2, 3, requires_grad=True)
+                key = torch.ones(1, 4, 1, 3, requires_grad=True)
+                indices = torch.tensor([[[[-1, -1]], [[0, -1]]]], dtype=torch.int32)
+                original = indices.clone()
+                lengths = torch.tensor([[[0], [1]]], dtype=torch.int32)
+                output, lse = attention_ops.indexed_sparse_flash_mla(query, key, indices, lengths, .5, layout)
+                self.assertFalse(lse.requires_grad)
+                self.assertTrue(lse[:, 0].isneginf().all())
+                torch.testing.assert_close(indices, original)
+                torch.testing.assert_close(output[:, 0], torch.zeros_like(output[:, 0]))
+                output.sum().backward()
+                torch.testing.assert_close(query.grad[:, 0], torch.zeros_like(query.grad[:, 0]))
+                torch.testing.assert_close(query.grad[:, 1], torch.ones_like(query.grad[:, 1]))
+                self.assertEqual(metadata.call_args.kwargs["max_seqlen_ori_kv"], 4 if layout is None else 2)
+                metadata.reset_mock()
+
     def test_attention_grad_metadata_is_enabled_only_on_a5(self):
         """Select the backward planner from the SoC generation, not quantization."""
         self.addCleanup(attention_ops._uses_attention_grad_metadata.cache_clear)
@@ -245,13 +281,13 @@ class TestSparseLightningIndexerKL(unittest.TestCase):
 
         def _forward(query, **kwargs):
             forward_modes.append(kwargs["cmp_mask_mode"])
-            self.assertIsNone(kwargs["cmp_kv"])
+            self.assertIsNone(kwargs.get("cmp_kv"))
             return query.clone(), torch.zeros(query.shape[:-1])
 
         def _backward(query, grad, *_args, **kwargs):
             del query
             backward_modes.append(kwargs["cmp_mask_mode"])
-            self.assertIsNone(kwargs["cmp_kv"])
+            self.assertIsNone(kwargs.get("cmp_kv"))
             torch.testing.assert_close(kwargs["metadata"], torch.ones(1, dtype=torch.int32))
             return grad, torch.zeros_like(kwargs["ori_kv"]), None, torch.zeros_like(kwargs["sinks"]), None, None
 
