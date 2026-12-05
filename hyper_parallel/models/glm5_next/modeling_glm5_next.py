@@ -1,0 +1,180 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""Native HF Glm5Next composition with compact sparse attention metadata."""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import torch
+from torch import nn
+from transformers.models.glm5_next.modeling_glm5_next import (
+    Glm5NextForConditionalGeneration as HFGlm5NextForConditionalGeneration,
+    Glm5NextModel as HFGlm5NextModel, Glm5NextPreTrainedModel,
+    Glm5NextTextModel as HFGlm5NextTextModel, Glm5NextTextForgetGate, Glm5NextVisionModel,
+    Glm5NextTextDecoderLayer, Glm5NextTextHyperConnection,
+)
+
+from hyper_parallel.components.functional.mhc_pre import mhc_pre
+from hyper_parallel.components.functional.mhc_post import mhc_post
+
+from hyper_parallel.components.modules.attention.kpool_sparse_attention.kpool_sparse_attention import (
+    KPoolSparseAttentionModule,
+)
+
+
+class Glm5NextFusedHyperConnection(Glm5NextTextHyperConnection):
+    """Preserve HF coefficient owners while using Ascend C pre/Sinkhorn backward."""
+
+    def __init__(self, source: Glm5NextTextHyperConnection) -> None:
+        """Adopt initialized HF parameters without allocating a second copy."""
+        nn.Module.__init__(self)  # pylint: disable=non-parent-init-called
+        self.input_norm = source.input_norm
+        self.fn, self.base, self.scale = source.fn, source.base, source.scale
+        self.hc_mult, self.hc_sinkhorn_iters, self.hc_eps = source.hc_mult, source.hc_sinkhorn_iters, source.hc_eps
+
+    def forward(self, hidden_streams: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return the HF order: post gates, residual matrix, collapsed input."""
+        collapsed, post, comb, _ = mhc_pre(
+            hidden_streams.flatten(2), self.fn, self.scale, self.base, self.hc_mult,
+            sinkhorn_iters=self.hc_sinkhorn_iters, norm_eps=self.input_norm.variance_epsilon,
+            hc_eps=self.hc_eps, backend="cann")
+        return post, comb, collapsed
+
+
+class Glm5NextFusedDecoderLayer(Glm5NextTextDecoderLayer):
+    """Use the source decoder equations with fused mHC before and after each block."""
+
+    def __init__(self, source: Glm5NextTextDecoderLayer) -> None:
+        """Reuse source blocks and replace only the mHC execution boundary."""
+        nn.Module.__init__(self)  # pylint: disable=non-parent-init-called
+        self.block_type, self.hidden_size = source.block_type, source.hidden_size
+        for name, child in source.named_children():
+            self.add_module(name, Glm5NextFusedHyperConnection(child)
+                            if isinstance(child, Glm5NextTextHyperConnection) else child)
+
+    def forward(self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None = None,
+                position_ids: torch.Tensor | None = None, cache: Any = None, use_cache: bool = False,
+                position_embeddings: Any = None, prev_topk_indices: torch.Tensor | None = None,
+                **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Keep the original recurrent/sparse branch and shared discrete route handoff."""
+        residual = hidden_states
+        post, comb, hidden_states = self.attn_hc(hidden_states)
+        hidden_states = self.input_layernorm(hidden_states)
+        topk_indices = None
+        if self.block_type == "linear_attention":
+            hidden_states = self.self_attn(hidden_states=hidden_states, cache=cache,
+                                           attention_mask=attention_mask, **kwargs)
+        else:
+            hidden_states, _, topk_indices = self.self_attn(
+                hidden_states=hidden_states, attention_mask=attention_mask, position_ids=position_ids,
+                cache=cache, use_cache=use_cache, position_embeddings=position_embeddings,
+                prev_topk_indices=prev_topk_indices, **kwargs)
+        streams = self.attn_hc.hc_mult
+        hidden_states = mhc_post(hidden_states, residual.flatten(2), post, comb, streams,
+                                backend="cann").unflatten(-1, (streams, self.hidden_size))
+        residual = hidden_states
+        post, comb, hidden_states = self.ffn_hc(hidden_states)
+        hidden_states = self.mlp(self.post_attention_layernorm(hidden_states))
+        hidden_states = mhc_post(hidden_states, residual.flatten(2), post, comb, streams,
+                                backend="cann").unflatten(-1, (streams, self.hidden_size))
+        return hidden_states, topk_indices
+
+
+class Glm5NextTextModel(HFGlm5NextTextModel):
+    """Keep the HF decoder and forward document boundaries to the attention family."""
+
+    def __init__(self, config: Any) -> None:
+        """Build the HF layer tree, optionally binding fused mHC equations."""
+        super().__init__(config)
+        backend = getattr(config, "mhc_backend", "eager")
+        if backend not in ("eager", "cann"):
+            raise ValueError("GLM mhc_backend must be eager or cann")
+        if backend == "cann":
+            self.layers = nn.ModuleList(Glm5NextFusedDecoderLayer(layer) for layer in self.layers)
+
+    @torch.no_grad()
+    def _init_weights(self, module: nn.Module) -> None:
+        """Preserve HF's decay initialization after sharded meta materialization."""
+        if isinstance(module, Glm5NextTextForgetGate):
+            if module.safe_gate_lower_bound is not None:
+                module.A_log.zero_()
+            else:
+                module.A_log.uniform_(1.0, 16.0)
+                decay = module.A_log.to_local() if hasattr(module.A_log, "to_local") else module.A_log
+                decay.log_()
+            module.dt_bias.uniform_(math.log(1e-3), math.log(1e-1))
+            # These elementwise transforms need no collective. Apply them to the
+            # local shard; expm1 has no Hyper DTensor dispatch registration.
+            bias = module.dt_bias.to_local() if hasattr(module.dt_bias, "to_local") else module.dt_bias
+            dt = bias.exp().clamp_min(1e-4)
+            bias.copy_(dt + torch.log(-torch.expm1(-dt)))
+            return
+        super()._init_weights(module)
+
+    def forward(self, *args: Any, attention_mask: Any = None, **kwargs: Any) -> Any:
+        """Bypass dense mask construction only for the integrated sparse text path."""
+        packed = any(kwargs.get(name) is not None for name in ("actual_seq_len", "cu_seq_lens_q", "cu_seq_lens_k"))
+        indexed = [layer for layer in self.layers if layer.block_type != "linear_attention"]
+        sparse = bool(indexed) and all(isinstance(layer.self_attn, KPoolSparseAttentionModule) for layer in indexed)
+        if packed and (not sparse or len(indexed) != len(self.layers)):
+            raise ValueError("Packed recurrent-layer reset has not been integrated")
+        if sparse:
+            # Unpadded recurrent layers accept None; only the original HF indexer needs a dense token mask.
+            if attention_mask is not None:
+                raise ValueError("Sparse training uses cumulative document boundaries, not custom masks")
+            if kwargs.get("cache") is not None or kwargs.get("past_key_values") is not None or kwargs.get("use_cache"):
+                raise ValueError("Sparse training does not support KV cache")
+            attention_mask = dict.fromkeys(self.config.layer_types)
+        # These belong to the enclosing HF LM loss, not attention or its kernels.
+        kwargs.pop("shift_labels", None)
+        kwargs.pop("num_items_in_batch", None)
+        return super().forward(*args, attention_mask=attention_mask, **kwargs)
+
+
+class Glm5NextModel(HFGlm5NextModel):
+    """Preserve the vision/text composition and specialize only the text decoder."""
+
+    def __init__(self, config: Any) -> None:
+        """Construct each HF submodel once, preserving checkpoint paths."""
+        # Skip the stock constructor: it would allocate a second vision/text tree.
+        Glm5NextPreTrainedModel.__init__(self, config)  # pylint: disable=non-parent-init-called
+        self.visual = Glm5NextVisionModel._from_config(config.vision_config)
+        self.language_model = Glm5NextTextModel._from_config(config.text_config)
+        self.post_init()
+
+
+class Glm5NextForConditionalGeneration(HFGlm5NextForConditionalGeneration):
+    """Retain the HF LM and multimodal forward; packed support currently covers text."""
+
+    @classmethod
+    def from_config(cls, config: Any, **kwargs: Any) -> Any:
+        """Use the HF construction lifecycle through the framework's native-model API."""
+        return cls._from_config(config, **kwargs)
+
+    def __init__(self, config: Any) -> None:
+        """Use the original HF parameter names and initialization lifecycle."""
+        # Skip the stock constructor: it would allocate a second vision/text tree.
+        Glm5NextPreTrainedModel.__init__(self, config)  # pylint: disable=non-parent-init-called
+        for name in ("linear_attention_backend", "mhc_backend"):
+            if hasattr(config, name):
+                setattr(config.text_config, name, getattr(config, name))
+        self.model = Glm5NextModel(config)
+        self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
+        self.router_aux_loss_coef = config.text_config.router_aux_loss_coef
+        self.num_experts = config.text_config.num_local_experts
+        self.num_experts_per_tok = config.text_config.num_experts_per_tok
+        self.post_init()

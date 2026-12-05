@@ -101,8 +101,9 @@ class KimiDeltaAttentionModule(nn.Module):
     def _validate_local_contract(self) -> None:
         """Reject unsupported source semantics before running any local kernels."""
         if self.use_short_conv:
-            for name in ("q_conv1d", "k_conv1d", "v_conv1d"):
-                validate_causal_convolution(getattr(self, name), require_activation=True)
+            names = ("conv1d",) if hasattr(self, "conv1d") else ("q_conv1d", "k_conv1d", "v_conv1d")
+            for name in names:
+                validate_causal_convolution(getattr(self, name), require_activation=name != "conv1d")
         if self.backend not in ("eager", "triton", "ascendc"):
             raise ValueError("KDA backend must be eager, triton or ascendc")
         if self.backend != "eager" and (self.head_k_dim != 128 or self.head_v_dim != 128 or self.chunk_size != 64):
@@ -180,6 +181,9 @@ class KimiDeltaAttentionModule(nn.Module):
 
     def _adopt_source(self, module: nn.Module) -> None:
         """Adopt source parameters and dimensions without changing checkpoint keys."""
+        if hasattr(module, "forget_gate"):
+            self._adopt_glm_source(module)
+            return
         required = ("q_proj", "k_proj", "v_proj", "b_proj", "o_norm", "o_proj", "A_log", "dt_bias",
                     "num_heads", "head_k_dim")
         missing = [name for name in required if not hasattr(module, name)]
@@ -209,6 +213,24 @@ class KimiDeltaAttentionModule(nn.Module):
         self.allow_neg_eigval = getattr(module, "allow_neg_eigval", False)
         self.use_short_conv = getattr(module, "use_short_conv", hasattr(module, "q_conv1d"))
         self._returns_tuple = getattr(module, "_returns_tuple", not hasattr(module, "f_a_proj"))
+
+    def _adopt_glm_source(self, module: nn.Module) -> None:
+        """Keep GLM's combined convolution and nested forget-gate checkpoint owners."""
+        owners = ("q_proj", "k_proj", "v_proj", "conv1d", "forget_gate", "b_proj",
+                  "g_a_proj", "g_b_proj", "o_norm", "o_proj")
+        adopt_source_parameters(self, module, owners)
+        self.num_heads = self.num_k_heads = self.num_v_heads = module.num_heads
+        self.head_dim = self.head_k_dim = self.head_v_dim = module.head_dim
+        self.key_dim = self.value_dim = self.num_heads * self.head_dim
+        self.hidden_size, self.layer_idx = module.hidden_size, module.layer_idx
+        self.lower_bound = self.gate_lower_bound = module.forget_gate.safe_gate_lower_bound
+        self.safe_gate, self.allow_neg_eigval, self.use_short_conv = True, False, True
+        self._returns_tuple = False
+
+    def state_gate_parameters(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Read decay parameters from their source owner without registering aliases."""
+        owner = self.forget_gate if hasattr(self, "forget_gate") else self
+        return owner.A_log, owner.dt_bias
 
     @staticmethod
     def make_transforms() -> list:
@@ -246,7 +268,9 @@ class KimiDeltaAttentionModule(nn.Module):
         Args:
             hidden_states: Local hidden activations in BSH or flat TH layout.
         """
-        gate = self.f_proj(hidden_states) if hasattr(self, "f_proj") else self.f_b_proj(self.f_a_proj(hidden_states))
+        owner = self.forget_gate if hasattr(self, "forget_gate") else self
+        gate = (owner.f_proj(hidden_states) if hasattr(owner, "f_proj")
+                else owner.f_b_proj(owner.f_a_proj(hidden_states)))
         return gate, self.b_proj(hidden_states)
 
     def project_output_gate(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -266,6 +290,10 @@ class KimiDeltaAttentionModule(nn.Module):
             info: Immutable packed-sequence metadata, or None for dense input.
         """
         query, key, value = operands
+        if hasattr(self, "conv1d"):
+            mixed = run_causal_short_conv(torch.cat(operands, dim=-1), self.conv1d,
+                                          sequence_info=info, backend=self.conv_backend)
+            return mixed.split((self.key_dim, self.key_dim, self.value_dim), dim=-1)
         if self.use_short_conv:
             query, key, value = (run_causal_short_conv(tensor, conv, sequence_info=info, backend=self.conv_backend)
                                  for tensor, conv in zip((query, key, value),
@@ -303,8 +331,9 @@ class KimiDeltaAttentionModule(nn.Module):
         if info is not None:
             offsets = (info.local_offsets if self.backend in ("eager", "ascendc") else
                        info.materialize(operands[0].device, self.chunk_size).cu_seqlens)
-        return chunk_kda(*operands, a_log=self.A_log if a_log is None else a_log,
-                         dt_bias=self.dt_bias if dt_bias is None else dt_bias,
+        source_a, source_bias = self.state_gate_parameters()
+        return chunk_kda(*operands, a_log=source_a if a_log is None else a_log,
+                         dt_bias=source_bias if dt_bias is None else dt_bias,
                          initial_state=None, output_final_state=False, chunk_size=self.chunk_size,
                          use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True,
                          use_beta_sigmoid_in_kernel=True, lower_bound=self.lower_bound,
