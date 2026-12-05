@@ -41,6 +41,7 @@ from rl.utils.monitoring.metrics import (
 from hyper_parallel import HSDPModule
 from hyper_parallel.core.fully_shard.utils import CPUOffloadPolicy
 
+
 # Role execution uses explicit compute/update APIs; forward remains the Module default.
 class Actor(torch.nn.Module):  # pylint: disable=abstract-method
     """Own one policy model and, when trainable, its optimization runtime."""

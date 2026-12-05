@@ -36,6 +36,7 @@ from hyper_parallel.components.modules.attention.linear_attention_utils.layer_ad
     adopt_source_parameters, copy_unbound_linear_attention, prepare_linear_attention_input,
 )
 
+
 class KimiRMSNormGated(nn.Module):
     """Per-head RMSNorm followed by the sigmoid output gate used by KDA."""
 

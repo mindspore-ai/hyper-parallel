@@ -67,6 +67,7 @@ def _validate_mla_topology(config, cp, tp, degree, exchange):
         if tp > 1 and cp != degree:
             raise ValueError("MLA KV AllGather and hybrid CP currently require TP1")
 
+
 def mla_sharding(*, module: nn.Module, module_fqn: str, member: Any, context: Any) -> ModuleShardingSpec:
     """Own all MLA parameters and declare the actual external token layout."""
     del module_fqn, member

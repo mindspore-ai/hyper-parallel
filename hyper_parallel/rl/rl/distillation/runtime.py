@@ -19,6 +19,7 @@ from rl.distillation.teacher import attach_teacher_scores
 from rl.data.contracts import ExperienceBatch
 from rl.trainer.distributed import run_synchronized
 
+
 class TeacherScorer:
     """Score and align teacher outputs across tensor-parallel ranks."""
 

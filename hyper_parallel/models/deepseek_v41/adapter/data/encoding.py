@@ -84,6 +84,7 @@ tool_output_template: str = (
 # Utility Functions
 # ============================================================
 
+
 def to_json(value: Any) -> str:
     """Serialize a value to JSON string."""
     try:
@@ -571,16 +572,16 @@ def encode_arguments_to_dsml(tool_call: Dict[str, Any]) -> str:
         '<{dsml_token}{tool_parameter_tag_name} name="{key}" string="{is_str}">'
         '{value}</{dsml_token}{tool_parameter_tag_name}>'
     )
-    P_dsml_strs = []
+    encoded_parameters = []
 
     arguments = tool_call["arguments"]
     if not isinstance(arguments, dict):
-        # Tolerate JSON strings, including double-encoded ones.
+        # Keep the original argument if decoding either JSON layer fails.
         for _ in range(2):
             if isinstance(arguments, str):
                 try:
                     arguments = json.loads(arguments)
-                except Exception:
+                except Exception:  # pylint: disable=broad-exception-caught
                     break
             else:
                 break
@@ -588,7 +589,7 @@ def encode_arguments_to_dsml(tool_call: Dict[str, Any]) -> str:
             arguments = {"arguments": tool_call["arguments"]}
 
     for k, v in arguments.items():
-        P_dsml_strs.append(p_dsml_template.format(
+        encoded_parameters.append(p_dsml_template.format(
             dsml_token=dsml_token,
             tool_parameter_tag_name=tool_parameter_tag_name,
             key=k,
@@ -596,7 +597,7 @@ def encode_arguments_to_dsml(tool_call: Dict[str, Any]) -> str:
             value=v if isinstance(v, str) else to_json(v),
         ))
 
-    encoded_arguments = "\n".join(P_dsml_strs)
+    encoded_arguments = "\n".join(encoded_parameters)
     return encoded_arguments
 
 

@@ -225,6 +225,7 @@ class _Checkpoint(torch.autograd.Function):
         if not outputs:
             raise ValueError("Reentrant checkpoint requires at least one Tensor output")
         originals = (value for value in leaves if isinstance(value, torch.Tensor))
+
         def differentiable(original: torch.Tensor) -> bool:
             """Match only the same live detached object, never a reused Python id."""
             matched = frame.excluded_output_mask.get(id(original))

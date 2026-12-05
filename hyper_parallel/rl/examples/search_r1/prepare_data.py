@@ -196,6 +196,7 @@ def independent_splits(train_source: pd.DataFrame, validation_source: pd.DataFra
     """Select fixed holdouts from dev and reject cross-source ID/question leakage."""
     for frame in (train_source, validation_source):
         _validate_source(frame)
+
     def normalize(values):
         """Normalize question text before checking split overlap."""
         return set(values.str.casefold().str.split().str.join(" "))

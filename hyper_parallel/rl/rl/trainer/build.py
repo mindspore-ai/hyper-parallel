@@ -65,6 +65,7 @@ from hyper_parallel.core.fully_shard.hsdp_utils import GroupInfo
 from hyper_parallel.trainer.config import normalize_distributed_setup_overrides
 from hyper_parallel.trainer.runtime.distributed import create_distributed_setup_from_config, initialize_distributed
 
+
 def _configure_batch_invariant_communication(config: Mapping[str, Any]) -> None:
     """Align HCCL options before Trainer and rollout process groups initialize."""
     rollout = config.get("rollout")
@@ -77,6 +78,7 @@ def _configure_batch_invariant_communication(config: Mapping[str, Any]) -> None:
     # them at first initialization, so the Trainer must use the same values.
     os.environ["HCCL_DETERMINISTIC"] = "strict"
     os.environ["LCCL_DETERMINISTIC"] = "1"
+
 
 def _resolve_eos_token_ids(model: Any, tokenizer: Any) -> tuple[int, ...]:
     """Return every model EOS ID with the tokenizer EOS as a fallback."""
@@ -95,6 +97,7 @@ def _resolve_eos_token_ids(model: Any, tokenizer: Any) -> tuple[int, ...]:
     if not normalized_ids:
         raise ValueError("Model or tokenizer must define at least one EOS token ID")
     return normalized_ids
+
 
 def _validate_shared_vllm_metadata(
     metadata: list[Any], deployment: str, world_size: int, expected_devices: int,
@@ -128,6 +131,7 @@ def _validate_shared_vllm_metadata(
             f"Shared {deployment} rollout requires the same full physical NPU set on every rank: "
             f"mappings={device_mappings!r}"
         )
+
 
 class _TrainerBuilder:
     """Assemble selected resources once; loops retain only the resources they use."""

@@ -13,18 +13,29 @@
 # limitations under the License.
 # ============================================================================
 """Run resource ownership and failure cleanup."""
+import logging
 from typing import Any
+
 from rl.utils.process_cleanup import cleanup_processes
 from rl.utils.failure_reporting import report_failure
 
-import logging
-
 logger = logging.getLogger(__name__)
+
 
 class RunLifecycle:
     """Close owned services and distributed resources, preserving primary failures."""
 
-    def __init__(self, *, _tracker: Any = None, rollout_manager: Any = None, rollout_engine: Any = None, reward_model_client: Any = None, _router_replay: Any = None, _runtime_started: Any = None, state: Any = None) -> None:
+    def __init__(
+        self,
+        *,
+        _tracker: Any = None,
+        rollout_manager: Any = None,
+        rollout_engine: Any = None,
+        reward_model_client: Any = None,
+        _router_replay: Any = None,
+        _runtime_started: Any = None,
+        state: Any = None,
+    ) -> None:
         """Bind explicit dependencies for this lifecycle boundary."""
         self._tracker = _tracker
         self.rollout_manager = rollout_manager
@@ -33,7 +44,7 @@ class RunLifecycle:
         self._router_replay = _router_replay
         self._runtime_started = _runtime_started
         self.state = state
-        self._rollout_closed_for_final_checkpoint = False
+        self.rollout_closed_for_final_checkpoint = False
 
     def fail(self, error: BaseException, stage: str) -> None:
         """Expose the original failure before entering service or collective teardown."""
@@ -56,7 +67,7 @@ class RunLifecycle:
             cleanup_processes(
                 self._tracker,
                 getattr(self, "rollout_manager", None),
-                (None if getattr(self, "_rollout_closed_for_final_checkpoint", False)
+                (None if getattr(self, "rollout_closed_for_final_checkpoint", False)
                  else getattr(self, "rollout_engine", None)),
                 self._runtime_started,
             )
