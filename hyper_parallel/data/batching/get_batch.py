@@ -21,6 +21,8 @@ from typing import Any
 
 import torch
 
+from hyper_parallel.trainer.runtime.monitor.interface import report_statistics
+from hyper_parallel.trainer.runtime.timers import get_timers
 from hyper_parallel.data.batching.runtime_input import (
     AttentionRuntime,
     IndexedBoundaryResolver,
@@ -95,6 +97,7 @@ class OmniParallelBatch:
 
         self.mpipe_mesh = mesh_context.pp_mesh if mpipe else None
         self.device = device
+        self.statistics_callback = None
         self.sequence_parallel = bool(mesh_context.sequence_parallel)
         self.runtime_input_adapter = runtime_input_adapter
         self.cp_sharder = CPBatchSharder(self.parallel_context, token_fields=OMNI_CP_TOKEN_FIELDS)
@@ -110,13 +113,15 @@ class OmniParallelBatch:
             mpipe_owner: int | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Read on source owners, slice for CP, and distribute only if needed."""
+        timers = get_timers()
         self._batch_index += 1
         local_batch = None
 
         if self.parallel_context.build_on_rank():
             logger.debug("Omni get_batch: batch=%d source_read_begin", self._batch_index, enabled=True)
+            timers("data_wait").start()
             source_batch = external_batch if external_batch is not None else next(data_iterator)
-
+            timers("data_wait").stop()
             if not isinstance(source_batch, Mapping):
                 raise TypeError("Omni DataLoader must yield a mapping batch")
 
@@ -132,6 +137,7 @@ class OmniParallelBatch:
                 if pixels is not None:
                     source_batch["pixel_values"] = pixels
             normalized_batch = self._normalize_source_batch(source_batch)
+            report_statistics("dataset", self, batch=normalized_batch)
             local_batch = self.cp_sharder.shard(normalized_batch)
             logger.debug(
                 "Omni get_batch: batch=%d source_ready global_shape=%s local_shape=%s tp=%d cp=%d cp_rank=%d",
@@ -267,6 +273,7 @@ class TextParallelBatch:
             shared_storage=not bool(data_config.get("no_shared_storage", False)),
         )
         self.device = device
+        self.statistics_callback = None
         self.tokenizer = tokenizer
         self.data_config = dict(data_config)
         self.source_type = source_type
@@ -360,13 +367,26 @@ class TextParallelBatch:
         Returns:
             Model inputs and loss inputs for one forward-backward step.
         """
+        timers = get_timers()
+        timers("data_wait").start()
         canonical_batch = self._read_source_batch(data_iterator)
+        timers("data_wait").stop()
         cu_seq_lens = self._resolve_sequence_boundaries(canonical_batch)
+        if canonical_batch is not None:
+            report_statistics(
+                "dataset", self, batch={**canonical_batch, "cu_seq_lens": cu_seq_lens},
+                labels_are_shifted=self.labels_are_shifted,
+                eod_mask_loss=self.eod_mask_loss, eod_token_id=getattr(self.tokenizer, "eod", None),
+                packing_policy="isolated" if self.attention_runtime.reset_mask else "concatenated",
+                reset_position_ids=self.reset_position_ids,
+            )
         cp_local_batch = self.cp_sharder.shard(canonical_batch)
+        timers("batch_h2d_transport").start()
         parallel_batch = self.tp_broadcaster.broadcast(
             cp_local_batch,
             cu_seq_lens,
         )
+        timers("batch_h2d_transport").stop()
         self._log_batch_flow(canonical_batch, parallel_batch)
 
         position_ids = self._build_local_position_ids(

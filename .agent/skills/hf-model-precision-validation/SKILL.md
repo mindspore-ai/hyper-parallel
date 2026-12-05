@@ -5,7 +5,8 @@ description: >
   and optimized-module parity, paired replacement performance experiments,
   deterministic full-state continuation, parallel-strategy self-consistency,
   recomputation-depth coverage, and
-  Production/Validate comparison. Use for numerical acceptance and diagnosis.
+  Production/Validate comparison. Also use for general Trainer startup, packing,
+  loss/gradient, EP, checkpoint and throughput/per-device TFLOP/s diagnosis against a runnable baseline.
 ---
 
 # HF and Custom Model Precision Validation
@@ -13,7 +14,24 @@ description: >
 Prove that the same model state and global batch produce aligned loss and FP32
 global gradient norm across supported execution modes.
 
-## Load
+## Choose the task
+
+For general Trainer log or monitor diagnosis, first read
+[the diagnosis guide](../../../docs/trainer_monitor_diagnostics.md). Use
+[the config and field reference](../../../docs/trainer_monitor_usage.md) only to
+select collection, decode records or locate implementation code. Establish or
+reuse the runnable baseline in training order before investigating regressions;
+use only the relevant diagnostic blocks. Run the guide's log/JSONL extraction
+commands on current-run artifacts. State the
+guide and blocks used, baseline status, file/line plus rank/step evidence, next
+action and comparison result in the reply. Reading this skill alone
+does not replace reading the guide.
+
+This diagnosis path preserves the user's recipe. It does not require applying the
+formal precision policy, changing dtype, or launching the acceptance matrix.
+For formal numerical acceptance, follow the remaining validation workflow below.
+
+## Load for formal validation
 
 Before acceptance, follow [criterion selection](../../rules/precision-acceptance.md):
 ask for the user's window, metrics and tolerances unless already supplied. Use
@@ -293,6 +311,21 @@ rows in `comparison.json` for every formal case.
    precision and performance verdicts independently for every optimized target.
    The built-in matrix's descriptive throughput is not a substitute for the paired
    optimization experiment.
+
+## Trainer Monitor Diagnosis Boundaries
+
+- Initial log triage uses existing artifacts and the relevant diagnostic block;
+  it does not require a new full precision-validation run or a dtype/topology change.
+- Align original step, rank, micro-step and module. Missing, unsampled, unsupported
+  or delayed observations are not zero. Use current-run coverage and output,
+  rather than a historical acceptance report, to decide what the evidence proves.
+- When testing monitor overhead, keep inputs and topology fixed. Compare complete
+  training-loop wall time as well as meter step time, which excludes later output.
+  Separate recorder, scalar sink and distribution Table costs; show actual records
+  and paired measurements instead of inferring correctness from YAML switches.
+- If evidence is insufficient, identify the exact replayable batch, rank stack or
+  short profiler window needed. Report a hypothesis until that observation or a
+  controlled comparison distinguishes the candidate causes.
 
 ## Stop Conditions
 

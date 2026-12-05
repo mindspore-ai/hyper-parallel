@@ -50,6 +50,7 @@ from transformers import PretrainedConfig, PreTrainedModel, PreTrainedTokenizerB
 from transformers.modeling_outputs import ModelOutput
 
 from hyper_parallel import DTensor, HSDPModule, SkipDTensorDispatch
+from hyper_parallel.trainer.runtime.timers import configure_timers, get_timers
 from hyper_parallel.auto_parallel.hyper_offload import OffloadSession
 from hyper_parallel.core.tensor_parallel import loss_parallel
 from hyper_parallel.core.utils import clip_grad_norm_
@@ -110,6 +111,7 @@ from hyper_parallel.trainer.runtime.device import (  # pylint: disable=syntax-er
     synchronize,
 )
 
+from hyper_parallel.trainer.runtime.monitor.session import MonitorSession
 from hyper_parallel.trainer.callbacks import (
     EnvironMeterCallback,
     EvaluateCallback,
@@ -117,7 +119,6 @@ from hyper_parallel.trainer.callbacks import (
     LoggingCallback,
     ProfilerCallback,
     StressDetectCallback,
-    TqdmCallback,
     CheckpointerCallback,
     TrainerState,
 )
@@ -214,7 +215,7 @@ class BaseTrainer(Stateful, ABC):
     Callback Hooks:
         The trainer calls callback methods at various stages:
         - evaluate_callback: evaluation callback
-        - trace_callback: tracing callback (meter, wandb, tqdm, profile)
+        - environ_meter_callback: shared step metrics and monitor finalization
         - checkpoint_callback: checkpointing callback
     """
 
@@ -272,7 +273,7 @@ class BaseTrainer(Stateful, ABC):
 
     # # Runtime metrics, controlled by trace_callback
     # environ_meter: helper.EnvironMeter  # see in trace_callback.EnvironMeterCallback
-    # step_env_metrics: Dict[str, Any]  # mfu, flops, tokens, etc
+    # step_env_metrics: Dict[str, Any]  # flops, tokens, etc
     # step_train_metrics: Dict[str, Any]  # loss, grad_norm, lr, etc
 
     # # Checkpointer
@@ -303,6 +304,7 @@ class BaseTrainer(Stateful, ABC):
         # ``_build_distributed_setup`` remains a reserved backend hook; the
         # trainer only defines its contract here.
         self._setup()
+        timers = get_timers()
         memory_profiler.reset(
             self.config.memory,
             global_rank=self.global_rank,
@@ -326,11 +328,19 @@ class BaseTrainer(Stateful, ABC):
         self._build_loss()
 
         # Build trainer-owned data components after the model finalizes parameters and sharding.
+        timers("tokenizer_processor_load").start()
         self._build_model_assets()
+        timers("tokenizer_processor_load").stop()
+        timers("data_transform_build").start()
         self._build_data_transform()
+        timers("data_transform_build").stop()
+        timers("dataset_build").start()
         self._build_dataset()
+        timers("dataset_build").stop()
         self._build_collate_fn()
+        timers("dataloader_build").start()
         self._build_dataloader()
+        timers("dataloader_build").stop()
         self._compute_train_iters()
 
         self._build_optimizer()
@@ -343,19 +353,23 @@ class BaseTrainer(Stateful, ABC):
         """Initialize logging, distributed state, and the local device."""
         # log args
         setup_logging()
+        timers = configure_timers(self.config.monitor.enabled and self.config.monitor.timing)
+        self.monitor = MonitorSession(self)
 
         # Initialize distributed process group
         backend = getattr(self.config.training, "backend", "nccl")
         if backend == "hccl" and self.config.training.enable_full_determinism:
             # HCCL reads this when creating communicators, before set_seed runs below.
             os.environ["HCCL_DETERMINISTIC"] = "true"
+        timers("distributed_init").start()
         initialize_distributed(backend=backend)
+        timers("distributed_init").stop()
 
         self.local_rank = get_local_rank_safe()
         self.global_rank = get_global_rank_safe()
         self.world_size = get_world_size_safe()
-        if self.config.debug.check_dataset:
-            enable_dataset_logging(self.config.debug.check_dataset)
+        if self.config.monitor.enabled and self.config.monitor.datasets.log_level:
+            enable_dataset_logging(self.config.monitor.datasets.log_level)
 
         if self.config.training.seed is None:
             self.config.training.seed = self.default_seed
@@ -376,11 +390,15 @@ class BaseTrainer(Stateful, ABC):
         # Register distributed_setup; the Trainer-side desugar fills its
         # normalized plan_overrides/module_replacements (05 §15.2.6) so the
         # AutoModels build pipeline never sees raw YAML PlanOverride DTOs.
+        timers("process_groups").start()
         self.distributed_setup = create_distributed_setup_from_config(self.config)
+        timers("process_groups").stop()
         normalize_distributed_setup_overrides(self.distributed_setup, self.config)
         self.mesh = self.distributed_setup.mesh_context
         self.device_mesh = self.mesh.device_mesh
         self.dp_cp_mesh = self.mesh.dp_cp_mesh
+
+        self.monitor.initialize()
 
         # Set random seed
         set_seed(self.config.training.seed, self.config.training.enable_full_determinism)
@@ -429,16 +447,21 @@ class BaseTrainer(Stateful, ABC):
         """Validate parameter dtypes and derive Trainer-owned model runtime state."""
         if self.config.pipeline.schedule == "mpipe" and self.mesh.dp_size != 1:
             raise ValueError("MPipe currently requires DP1 for variable-image visual FSDP execution")
+        timers = get_timers()
+        timers("model_build").start()
         self.model = build(distributed_setup=self.distributed_setup)
         if self.config.accelerator.pp_size > 1 and not self.config.compile.selects_graph_compiler():
             if getattr(self.model, "_hp_pipeline_partition", None) is None:
                 raise ValueError("Eager Trainer PP requires a model factory that installs a pipeline partition")
             self.model = self._combine_pipeline_chunks(build)
+        timers("model_build").stop()
         _validate_optimize_dtype(
             self.model,
             fp32_main_params=self.config.optimizer.fp32_main_params,
         )
         self.model_config = self.model.config
+        if getattr(self, "monitor", None) is not None:
+            self.monitor.bind_model()
         if self.global_rank == 0:
             logger.info(
                 "Model config:\n%s",
@@ -460,6 +483,7 @@ class BaseTrainer(Stateful, ABC):
             self.global_rank,
             self.mesh,
         )
+
         self.fsdp_runtime_diagnostics = (
             fsdp_runtime.build_fsdp_runtime_diagnostics(self.hsdp_model_parts)
             if getattr(self.config.debug, "check_fsdp_runtime", False)
@@ -699,6 +723,7 @@ class BaseTrainer(Stateful, ABC):
         """Build the configured optimizer with the runtime model context."""
         config: TrainerConfig = self.config
         self._optimizer_needs_layouts = False
+        monitor = getattr(self, "monitor", None)
         external = get_model_external_state(self.model)
 
         if external is not None:
@@ -708,6 +733,8 @@ class BaseTrainer(Stateful, ABC):
                 Args:
                     dense_raw: Constructed dense optimizer.
                 """
+                if monitor is not None:
+                    monitor.bind_optimizer(dense_raw)
                 dense = (
                     Float16OptimizerWithFloat16Params(dense_raw, self.model)
                     if config.optimizer.fp32_main_params else dense_raw
@@ -722,6 +749,8 @@ class BaseTrainer(Stateful, ABC):
             return
 
         optimizer = config.optimizer.target.build(model=self.model).get_optimizer()
+        if monitor is not None:
+            monitor.bind_optimizer(optimizer)
         if config.compile.selects_graph_compiler() and (
                 config.optimizer.fp32_main_params
                 or any(getattr(leaf, "is_muon", False) for leaf in optimizer.chained_optimizers)):
@@ -826,7 +855,6 @@ class BaseTrainer(Stateful, ABC):
         self.state = TrainerState()
         # Raw AUX is not normalized with the backward loss; average its observations.
         self.environ_meter_callback = EnvironMeterCallback(self, microbatch_mean_metrics=("router_aux_loss",))
-        self.tqdm_callback = TqdmCallback(self)
         self.logging_callback = LoggingCallback(self)
         self.evaluate_callback = EvaluateCallback(self)
         self.garbage_collection_callback = GarbageCollectionCallback(self)
@@ -834,7 +862,6 @@ class BaseTrainer(Stateful, ABC):
         self._callbacks = [
             self.environ_meter_callback,
             self.logging_callback,
-            self.tqdm_callback,
             self.evaluate_callback,
             self.garbage_collection_callback,
             self.profiler_callback,
@@ -865,11 +892,15 @@ class BaseTrainer(Stateful, ABC):
         # If collectives are required, process recovery must be adapted for that scenario.
         for callback in self._callbacks:
             callback.on_train_begin(self.state)
+        if getattr(self, "monitor", None) is not None:
+            self.monitor.start_output()
 
     def on_train_end(self) -> None:
         """Run all registered callbacks at the end of training."""
         for callback in self._callbacks:
             callback.on_train_end(self.state)
+        if getattr(self, "monitor", None) is not None:
+            self.monitor.close()
 
     def on_epoch_begin(self) -> None:
         """Run all registered callbacks at the start of an epoch."""
@@ -883,6 +914,10 @@ class BaseTrainer(Stateful, ABC):
 
     def on_step_begin(self, **kwargs: Any) -> None:
         """Run all registered callbacks at the start of a training step."""
+        step = self.state.global_step if "micro_batches" in kwargs else self.state.global_step + 1
+        get_timers().begin_step(step)
+        if getattr(self, "monitor", None) is not None:
+            self.monitor.begin_step(step)
         for callback in self._callbacks:
             callback.on_step_begin(self.state, **kwargs)
 
@@ -893,6 +928,9 @@ class BaseTrainer(Stateful, ABC):
             micro_batch: Prepared inputs for the current micro step.
             **kwargs: Additional callback context.
         """
+        monitor = getattr(self, "monitor", None)
+        if monitor is not None:
+            monitor.forward_active = True
         for callback in self._callbacks:
             callback.on_micro_step_begin(self.state, micro_batch, **kwargs)
 
@@ -960,6 +998,7 @@ class BaseTrainer(Stateful, ABC):
         Returns:
             Batch fields with tensors moved to the training device.
         """
+        timers = get_timers()
 
         def _to_device(v: Any) -> Any:
             if isinstance(v, torch.Tensor):
@@ -972,7 +1011,13 @@ class BaseTrainer(Stateful, ABC):
 
         # chunk_mbs_config = getattr(self.config.training, "chunk_mbs_config", None)
         # self._chunk_mbs_ranges = build_chunk_mbs_ranges(micro_batch, chunk_mbs_config)
+        if getattr(self, "monitor", None) is not None and "input_ids" in micro_batch:
+            # Text get-batch records the canonical source before its distributed transfer.
+            if not hasattr(self, "get_batch"):
+                self.monitor.record_component("dataset", self, {"batch": micro_batch})
+        timers("h2d_submit").start()
         micro_batch = {k: _to_device(v) for k, v in micro_batch.items()}  # type: ignore
+        timers("h2d_submit").stop()
         # if getattr(self, "LOG_SAMPLE", True):
         #     self.LOG_SAMPLE = False
         return micro_batch
@@ -992,6 +1037,9 @@ class BaseTrainer(Stateful, ABC):
         Returns:
             Backward loss and named globally aggregated loss values.
         """
+        monitor = getattr(self, "monitor", None)
+        if monitor is not None and not torch.compiler.is_compiling():
+            monitor.forward_active = False
         # The default empty-shard guard must use the same aligned supervision
         # count as loss weighting, including already-shifted packed targets.
         if isinstance(self.loss_fn, ModelOutputLoss):
@@ -1001,6 +1049,9 @@ class BaseTrainer(Stateful, ABC):
             )
         else:
             local_loss = self.loss_fn(model_output=outputs, labels=labels)
+        if (monitor is not None and getattr(self, "graph_compiler", None) is None
+                and not torch.compiler.is_compiling()):
+            monitor.record_loss(local_loss, current_token_counts)
         # Names are static graph metadata; diagnostics added below are not losses.
         self.loss_names = tuple(local_loss) if isinstance(local_loss, dict) else ("foundation_loss",)
         # Every foundation-family objective receives the same external token weight.
@@ -1052,6 +1103,7 @@ class BaseTrainer(Stateful, ABC):
         Returns:
             Backward loss and the named globally aggregated loss mapping.
         """
+        timers = get_timers()
         for name, count in self.current_token_counts.items():
             self.step_token_counts[name] = self.step_token_counts.get(name, 0) + count.detach()
         channel_loss_callback = getattr(self, "channel_loss_callback", None)
@@ -1100,11 +1152,13 @@ class BaseTrainer(Stateful, ABC):
                 # The traced ``loss_dict`` values flow back as extra graph
                 # outputs (emitted after the gradients), so the logging
                 # metrics keep per-key parity with the eager path.
+                timers("forward_backward_joint").start()
                 loss, loss_dict = self.graph_compiler.forward_backward(
                     model_inputs=micro_batch,
                     labels=labels,
                     current_token_counts=self.current_token_counts,
                 )
+                timers("forward_backward_joint").stop()
             else:
                 model_fwd_context = (
                     self.model_fwd_context()
@@ -1112,7 +1166,9 @@ class BaseTrainer(Stateful, ABC):
                     else self.model_fwd_context
                 )
                 with model_fwd_context:
+                    timers("forward").start()
                     outputs: ModelOutput = self.model(**micro_batch, use_cache=False)
+                    timers("forward").stop()
 
                 # with use_parallel_state("base"):
                 loss, loss_dict = self.postforward(
@@ -1131,7 +1187,9 @@ class BaseTrainer(Stateful, ABC):
 
                 # Backward pass
                 with self.model_bwd_context:
+                    timers("backward").start()
                     loss.backward()
+                    timers("backward").stop()
             prefetch = getattr(self.train_dataloader, "prefetch", None)
             if callable(prefetch):
                 prefetch()  # pylint: disable=not-callable  # Guarded dynamic hook.
@@ -1264,22 +1322,34 @@ class BaseTrainer(Stateful, ABC):
 
     def clip_grad_norm(self, *, gradient_divisor: float = 1.0) -> Any:
         """Run pre-optimizer diagnostics and clipping in their required order."""
+        timers = get_timers()
+        timers("gradient_prepare_clip").start()
         self.model_integration.after_backward_before_clip()
         self.validate_fsdp_runtime_before_optimizer()
         max_grad_norm = self.config.training.max_grad_norm
         external = get_model_external_state(self.model)
 
         if external is not None:
-            preparation = external.prepare_optimizer_step(max_norm=max_grad_norm, gradient_divisor=gradient_divisor)
+            monitor = getattr(self, "monitor", None)
+            if monitor is not None and monitor.sampled(monitor.config.local_grad_norm):
+                monitor.unavailable("local_grad_norm", "external gradient owner has no monitor adapter")
+            preparation = external.prepare_optimizer_step(
+                max_norm=max_grad_norm, gradient_divisor=gradient_divisor)
             self.model_integration.after_clip(preparation.post_clip_norm)
+            timers("gradient_prepare_clip").stop()
             return preparation.global_norm
-
+        if (getattr(self, "monitor", None) is not None and max_grad_norm <= 0
+                and not self.model_integration.runtime_enabled):
+            self.monitor.record_gradients()
         grad_norm: Any = 0.0
         post_clip_norm = None
         compiler = getattr(self, "graph_compiler", None)
         clip_kwargs = {"parameter_layouts": compiler.parameter_layouts} if compiler is not None else {}
         if self.pipeline_runtime is not None:
             clip_kwargs["pp_group"] = self.mesh.pp_mesh.get_group()
+        monitor = getattr(self, "monitor", None)
+        if monitor is not None and monitor.sampled(monitor.config.local_grad_norm):
+            clip_kwargs["gradient_callback"] = monitor.record_gradients
         if max_grad_norm > 0:
             grad_norm = clip_grad_norm_(self.model, max_grad_norm, **clip_kwargs)
 
@@ -1299,16 +1369,20 @@ class BaseTrainer(Stateful, ABC):
             post_clip_norm = grad_norm
 
         self.model_integration.after_clip(post_clip_norm)
+        timers("gradient_prepare_clip").stop()
         return grad_norm
 
     @recovery_optimizer_update
     def step_optimizers_and_schedulers(self) -> None:
         """Step every optimizer and scheduler, then expose the final state."""
+        timers = get_timers()
         optimizers = self.optimizer if isinstance(self.optimizer, list) else [self.optimizer]
         for optimizer in optimizers:
             # Keep zeros_like dispatched so lazily created optimizer states retain DTensor metadata.
             with SkipDTensorDispatch(no_skip={torch.zeros_like}):
+                timers("optimizer").start()
                 optimizer.step()
+                timers("optimizer").stop()
             optimizer.zero_grad()
         moe_monitor = getattr(self, "moe_monitor", None)
         if moe_monitor is not None:
@@ -1320,8 +1394,10 @@ class BaseTrainer(Stateful, ABC):
             if isinstance(self.lr_scheduler, list)
             else ([self.lr_scheduler] if self.lr_scheduler is not None else [])
         )
+        timers("scheduler").start()
         for scheduler in schedulers:
             scheduler.step()
+        timers("scheduler").stop()
 
     def _end_model_integration_step(self, metrics: Dict[str, Any]) -> None:
         """Persist structured step metrics and global input identity."""
@@ -1514,6 +1590,8 @@ class BaseTrainer(Stateful, ABC):
                 logger.exception("Failed to save memory snapshot after training error.")
             finally:
                 self.abort_profilers()
+                if getattr(self, "monitor", None) is not None:
+                    self.monitor.close()
             if isinstance(offload_context, OffloadSession):
                 try:
                     offload_context.close()

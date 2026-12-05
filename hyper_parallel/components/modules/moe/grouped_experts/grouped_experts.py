@@ -34,6 +34,7 @@ from hyper_parallel.components.functional.moe_token_permute import moe_token_per
 from hyper_parallel.components.functional.moe_token_unpermute import moe_token_unpermute
 from hyper_parallel.components.modules.mlp import swiglu_activation
 from hyper_parallel.core.dtensor.dtensor import DTensor
+from hyper_parallel.trainer.runtime.monitor.interface import report_statistics
 
 
 def _normalize_swiglu_limit(limit: Any) -> float | None:
@@ -256,6 +257,8 @@ class GroupedExpertsModule(nn.Module):
             self.down_proj = nn.Parameter(torch.empty(config.num_experts, config.hidden_size,
                                                       config.intermediate_size))
             self.reset_parameters()
+        self.statistics_callback = None
+        self.monitor_expert_count = self.config.num_experts
 
     @property
     def limit(self) -> float:
@@ -484,6 +487,7 @@ class GroupedExpertsModule(nn.Module):
         topk_ids, topk_weights = match_grouped_experts_inputs(topk_ids, topk_weights, kwargs)
         output_shape = tuple(hidden_states.shape)
         hidden_states = self.validate_and_flatten_inputs(hidden_states, topk_ids, topk_weights)
+        report_statistics("expert_routes", self, indices=topk_ids, attempted=topk_ids.numel())
         hidden, ids, counts, weights, unpermute_indices = self.permute(hidden_states, topk_ids, topk_weights)
         hidden, counts, weights, send_splits, recv_splits, recv_inverse = self.dispatch(
             hidden, ids, counts, weights,

@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import torch
 
+from hyper_parallel.trainer.runtime.timers import get_timers
 from hyper_parallel.components.checkpoint import build_checkpointer
 from hyper_parallel.components.checkpoint.dcp_checkpointer import (
     STEP_PREFIX,
@@ -193,6 +194,7 @@ class CheckpointerCallback(Callback):
         Args:
             state: Trainer or external model state.
         """
+        timers = get_timers()
         logger.info(
             "Checkpoint configuration: "
             "checkpoint_dir=%s, save_ckpt=%s, save_hf_weights=%s, "
@@ -217,7 +219,9 @@ class CheckpointerCallback(Callback):
         if self._initial_checkpoint_processed:
             return
         if not is_recovery_reboot():
+            timers("checkpoint_restore").start()
             self._load_checkpoint()
+            timers("checkpoint_restore").stop()
         if self._restore_optimizer:
             compiler = getattr(self.trainer, "graph_compiler", None)
             if compiler is not None and not compiler.is_compiled:
@@ -295,7 +299,10 @@ class CheckpointerCallback(Callback):
 
     def wait_for_pending_save(self) -> None:
         """Block until the checkpointer's in-flight async save is persisted."""
+        timers = get_timers()
+        timers("checkpoint_wait").start()
         self.checkpointer.maybe_wait_for_async_save()
+        timers("checkpoint_wait").stop()
         self._rotate_checkpoints()
 
     # ------------------------------------------------------------------
@@ -355,6 +362,9 @@ class CheckpointerCallback(Callback):
         meter = getattr(self.trainer, "environ_meter_callback", None)
         if meter is not None:
             extra["environ_meter"] = meter.state_dict()
+        monitor = getattr(self.trainer, "monitor", None)
+        if monitor is not None:
+            extra["monitor"] = {"session": monitor.state_dict()}
         return extra
 
     def _resume_position(self) -> Tuple[int, int]:
@@ -399,6 +409,7 @@ class CheckpointerCallback(Callback):
 
     def _save_checkpoint(self, state: TrainerState, force_sync: bool = False) -> None:
         """Assemble the payload for this step and hand it to the checkpointer."""
+        timers = get_timers()
         if (
                 self._save_total_limit is not None
                 and self._save_total_limit > 0
@@ -459,12 +470,15 @@ class CheckpointerCallback(Callback):
                 checkpoint_state,
             )
 
+        phase = "checkpoint_submit" if save_async else "checkpoint_save"
+        timers(phase).start()
         self.checkpointer.save(
             save_dir,
             checkpoint_state,
             global_step=state.global_step,
             save_async=save_async,
         )
+        timers(phase).stop()
 
         # Bookkeeping reflects the dispatched step immediately, including in async
         # mode: otherwise on_epoch_end would queue the same step again while the
@@ -487,6 +501,13 @@ class CheckpointerCallback(Callback):
             self._rotate_checkpoints()
 
     def _save_hf_checkpoint(self, save_dir: str, global_step: int) -> None:
+        """Time materialization, export and asset persistence together."""
+        timers = get_timers()
+        timers("weights_save").start()
+        self._export_hf_checkpoint(save_dir, global_step)
+        timers("weights_save").stop()
+
+    def _export_hf_checkpoint(self, save_dir: str, global_step: int) -> None:
         """Collect and export one Transformers-compatible model checkpoint."""
         if self._hf_checkpoint_manager is None:
             raise RuntimeError("Hugging Face checkpoint manager is not initialized")
@@ -841,7 +862,13 @@ class CheckpointerCallback(Callback):
         """Restore progress, scheduler, dataloader position and RNG state."""
         trainer = self.trainer
         self._restore_dataloader(extra.get("train_dataloader"))
+        monitor_state = extra.get("monitor", {})
+        monitor = getattr(trainer, "monitor", None)
+        if monitor is not None and "session" in monitor_state:
+            monitor.load_state_dict(monitor_state["session"])
         trainer.state.global_step = extra["global_step"]
+        if monitor is not None:
+            monitor.step = trainer.state.global_step
         persisted_epoch = extra.get("epoch", 0)
         trainer.state.epoch = persisted_epoch
 
@@ -869,7 +896,7 @@ class CheckpointerCallback(Callback):
 
         meter = getattr(trainer, "environ_meter_callback", None)
         if meter is not None:
-            meter_state = extra.get("environ_meter")
+            meter_state = extra.get("environ_meter", monitor_state.get("meter"))
             if meter_state is None:
                 logger.warning("Checkpoint has no cumulative data metrics; consumed samples/tokens restart at zero.")
             else:
