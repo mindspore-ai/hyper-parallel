@@ -163,8 +163,6 @@ def _bsnd_lightning_indexer(
     # Rebuild singleton strides; contiguous() alone may retain the full-bank batch stride.
     native_key = key[:, key_start:key_end].contiguous().view(batch, key_end-key_start, 1, dim)
     with torch.autocast(device_type=query.device.type, enabled=False):
-        # Singleton batch strides may survive contiguous(); view canonicalizes the native BSND layout.
-        native_key = key[:, key_start:key_end].contiguous().view(batch, key_end-key_start, 1, dim)
         indices, _ = indexer(
             query[:, start:end].contiguous(), native_key,
             weights[:, start:end].float().contiguous(), topk,
@@ -232,3 +230,142 @@ def lightning_indexer(
     result = torch.full((*query.shape[:2], topk), -1, device=query.device, dtype=torch.int32)
     plan.restore(indices, result)
     return result
+
+
+@lru_cache(maxsize=1)
+def _load_candidate_indexer_ops() -> tuple[Callable, Callable]:
+    """Resolve the official candidate producer overload and sparse consumer."""
+    # Candidate kernels are optional and must not be imported by CPU/eager users.
+    try:
+        from cann_ops_transformer import (  # pylint: disable=import-outside-toplevel
+            lightning_indexer as source, sparse_lightning_indexer as consumer,
+        )
+    except ImportError as err:
+        raise RuntimeError(
+            "Fused candidate selection requires cann_ops_transformer.lightning_indexer with candidate support "
+            "and sparse_lightning_indexer. See hyper_parallel/components/functional/README.md "
+            "for the tested ops-transformer revision and installation instructions."
+        ) from err
+    return source, consumer
+
+
+def _candidate_call(query, key, weights, options, topk, block_size, pool_size, candidates):
+    """Keep candidate source and consumer on the official public extension entries."""
+    source, consumer = _load_candidate_indexer_ops()
+    with torch.autocast(device_type=query.device.type, enabled=False):
+        if candidates is None:
+            indices, _, pool, _ = source(
+                query, key, weights.float().contiguous(), topk, candidate_topk_blocks=pool_size,
+                candidate_block_size=block_size, **options,
+            )
+        else:
+            indices, _ = consumer(
+                query, key, weights.float().contiguous(), topk, candidates.contiguous(),
+                candidate_block_size=block_size, **options,
+            )
+            pool = None
+    return indices.squeeze(-2), None if pool is None else pool.squeeze(-2)
+
+
+def _candidate_global_ids(indices, pool, offsets, block_size, key_length):
+    """Restore document-local native outputs to the existing global bank coordinates."""
+    indices = torch.where(indices >= 0, indices + offsets, key_length)
+    indices = sort_key_indices(indices, key_length)
+    indices = indices.masked_fill(indices == key_length, -1)
+    if pool is not None:
+        pool = torch.where(pool >= 0, pool + offsets // block_size, -1)
+        pool = pool[..., :min(pool.shape[-1], (key_length + block_size - 1) // block_size)]
+    return indices, pool
+
+
+def _candidate_bsnd(query, key, weights, ratio, topk, segment, block_size, pool_size, candidates):
+    """Run one document prefix per batch item, preserving canonical singleton strides."""
+    start, end, left, right, residual = segment
+    batch, _, heads, dim = query.shape
+    residue, metadata = _bsnd_indexer_metadata(
+        query.device, batch, end-start, heads, dim, right-left, topk, ratio, residual,
+    )
+    options = {"cmp_residual_k": residue, "metadata": metadata, "layout_q": "BSND", "layout_k": "BSND",
+               "mask_mode": 3, "cmp_ratio": ratio}
+    local_pool = None
+    if candidates is not None:
+        local_pool = candidates[:, start:end]
+        local_pool = torch.where(local_pool >= 0, local_pool-left//block_size, -1).unsqueeze(2)
+        # Native candidate width is fixed by the configured pool, even for short documents.
+        local_pool = torch.nn.functional.pad(local_pool, (0, pool_size-local_pool.shape[-1]), value=-1)
+    return _candidate_call(
+        query[:, start:end].contiguous(), key[:, left:right].contiguous().view(batch, right-left, 1, dim),
+        weights[:, start:end], options, topk, block_size, pool_size, local_pool,
+    )
+
+
+def _validate_candidate_inputs(query, key, weights, segments, block_size, pool_size):
+    """Keep candidate layout validation separate from BSND/TND dispatch."""
+    validate_indexer_tensors(query, key, weights)
+    if query.device.type != "npu":
+        raise RuntimeError("Fused candidate selection requires NPU inputs")
+    if not 64 <= pool_size <= 2048 or pool_size % 64:
+        raise ValueError("Fused candidate count must be a multiple of 64 in [64, 2048]")
+    if not 2 <= block_size <= 64 or block_size & (block_size - 1):
+        raise ValueError("Fused candidate block_size must be a power of two in [2, 64]")
+    if any(left % block_size for _, _, left, _, _ in segments):
+        raise ValueError("Fused candidate selection requires document key starts aligned to candidate_block_size")
+
+
+@torch.no_grad()
+def lightning_indexer_candidates(
+        query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, *, ratio: int, topk: int,
+        segments: tuple, block_size: int, pool_size: int, candidates: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Produce or consume hierarchical candidate blocks using the official CANN entries.
+
+    Args:
+        query: Local Index Q [batch, queries, heads, dimension].
+        key: Shared compressed key bank [batch, keys, dimension].
+        weights: Per-query head weights including model scaling.
+        ratio: Raw tokens per compressed key.
+        topk: Number of token slots returned, including invalid slots.
+        segments: Local query ranges and corresponding global document key prefixes.
+        block_size: Compressed keys per candidate block, a power of two in [2, 64].
+        pool_size: Configured candidate count, a multiple of 64 in [64, 2048].
+        candidates: Global block IDs from the source; None selects producer mode.
+
+    Returns:
+        Sorted global token IDs and, for producer mode, global candidate block IDs.
+    """
+    _validate_candidate_inputs(query, key, weights, segments, block_size, pool_size)
+    selected = torch.full((*query.shape[:2], topk), -1, device=query.device, dtype=torch.int32)
+    pool = None if candidates is not None else torch.full(
+        (*query.shape[:2], min(pool_size, (key.shape[1]+block_size-1)//block_size)),
+        -1, device=query.device, dtype=torch.int32,
+    )
+    plan = csa_tnd_plan(segments, ratio)
+    if plan is None or topk == 0:
+        return selected, pool
+    if len(segments) == 1:
+        start, end, left, _, _ = segments[0]
+        part, blocks = _candidate_bsnd(query, key, weights, ratio, topk, segments[0],
+                                      block_size, pool_size, candidates)
+        part, blocks = _candidate_global_ids(part, blocks, left, block_size, key.shape[1])
+        selected[:, start:end] = part
+        if pool is not None:
+            pool[:, start:end] = blocks
+        return selected, pool
+    if query.shape[0] != 1:
+        raise ValueError("Packed candidate selection requires batch size one")
+    options, metadata = _tnd_indexer_metadata(plan, query.device, query.shape[2], query.shape[3], topk, ratio)
+    offsets = plan.lengths(query.device)[3]
+    local_pool = None
+    if candidates is not None:
+        packed = plan.query(candidates)
+        local_pool = torch.where(packed >= 0, packed-offsets//block_size, -1).unsqueeze(1)
+        local_pool = torch.nn.functional.pad(local_pool, (0, pool_size-local_pool.shape[-1]), value=-1)
+    part, blocks = _candidate_call(
+        plan.query(query), plan.key(key).unsqueeze(1), plan.query(weights), {**options, "metadata": metadata},
+        topk, block_size, pool_size, local_pool,
+    )
+    part, blocks = _candidate_global_ids(part, blocks, offsets, block_size, key.shape[1])
+    plan.restore(part, selected)
+    if pool is not None:
+        plan.restore(blocks, pool)
+    return selected, pool

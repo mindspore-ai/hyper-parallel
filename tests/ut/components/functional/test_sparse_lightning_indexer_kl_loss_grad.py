@@ -309,6 +309,14 @@ class TestSparseLightningIndexerKL(unittest.TestCase):
                     query, key, indices, sinks, .5, ratio, (offset+length)%ratio, chunk_size,
                 )
                 torch.testing.assert_close(actual, expected)
+                remote_mass = compressed_attention_teacher(
+                    query[:, 1:], key, indices, sinks[1:], .5, normalize=False,
+                )
+                partial = causal_attention_teacher(
+                    query[:, :1], key, indices, sinks[:1], .5, ratio, (offset+length)%ratio,
+                    chunk_size, lambda mass: mass + remote_mass,
+                )
+                torch.testing.assert_close(partial, expected)
 
     def test_indexer_keeps_whole_document_query_segment(self):
         """Long and short documents share one TND call without a Python Q-length cap."""
@@ -360,7 +368,7 @@ class TestSparseLightningIndexerKL(unittest.TestCase):
                                               torch.ones(batch, length, 1, 512))
                     _SparseLightningIndexerKLLoss.apply(
                         query, bank[:, 3:3+prefix], weights, torch.zeros(batch, 2, length, 512),
-                        torch.zeros(batch, prefix, 512), selected, torch.zeros(2), 1., 1., 4, 1, 0,
+                        torch.zeros(batch, prefix, 512), selected, torch.zeros(2), 1., 1., 4, 1, 0, None,
                     )
                     kl_key = kernel[0].call_args.args[1]
                 for native_key in (indexer_key, kl_key):

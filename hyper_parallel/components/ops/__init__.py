@@ -29,6 +29,7 @@ from .impl.attention import (
     GROUPED_QUERY_ATTENTION, MULTI_LATENT_ATTENTION, MULTI_LATENT_ATTENTION_WITH_STATS, VISION_ATTENTION,
     DenseAttentionFn, MultiLatentAttentionStatsFn, VisionAttentionFn,
 )
+from .impl.csa2_compressor import CSA2_COMPRESSOR, CSA2CompressorFn
 from .impl.causal_conv1d import CAUSAL_CONV1D
 from .impl.dsa_indexer import (
     DSA_INDEXER, DSA_PACKED_INDEXER, PackedDsaIndexerFn, indexer_native_only, native_dsa_indexer,
@@ -59,7 +60,8 @@ __all__ = [
     "dsa_indexer_kl_packed", "dsa_indexer_packed",
     "deepseek_sparse_attention_absorbed", "deepseek_sparse_attention_compressed_banks",
     "deepseek_sparse_attention_with_sink",
-    "gdn", "grouped_query_attention", "grouped_matmul", "grouped_swiglu", "kda", "mhc_post", "multi_latent_attention",
+    "csa2_compressor", "gdn", "grouped_query_attention", "grouped_matmul", "grouped_swiglu", "kda", "mhc_post",
+    "multi_latent_attention",
     "multi_latent_attention_with_stats",
     "moe_router", "moe_token_reorder", "moe_token_restore", "mome", "ops", "rms_norm", "rms_norm_fp32_affine",
     "router_scores",
@@ -81,6 +83,7 @@ rms_norm_fp32_affine: RMSNormFn = _dispatch(RMS_NORM_FP32_AFFINE)
 rope: RopeFn = _dispatch(ROPE)
 rope_interleaved: InterleavedRopeFn = _dispatch(ROPE_INTERLEAVED)
 sinkhorn: SinkhornFn = _dispatch(SINKHORN)
+csa2_compressor: CSA2CompressorFn = _dispatch(CSA2_COMPRESSOR)
 swiglu: SwiGLUFn = _dispatch(SWIGLU)
 swiglu_clamped: ClampedSwiGLUFn = _dispatch(SWIGLU_CLAMPED)
 vision_attention: VisionAttentionFn = _dispatch(VISION_ATTENTION)
