@@ -192,6 +192,18 @@ class KimiDeltaAttentionModule(nn.Module):
         owners = ("q_proj", "k_proj", "v_proj", "q_conv1d", "k_conv1d", "v_conv1d", "A_log", "dt_bias",
                   "f_proj", "f_a_proj", "f_b_proj", "b_proj", "g_proj", "g_a_proj", "g_b_proj", "o_norm", "o_proj")
         adopt_source_parameters(self, module, owners)
+        source_norm = module.o_norm
+        if not isinstance(getattr(source_norm, "weight", None), nn.Parameter):
+            raise TypeError("KDA source output norm must own one scale Parameter")
+        if set(dict(source_norm.named_parameters())) != {"weight"}:
+            raise TypeError("KDA source output norm must contain only its scale Parameter")
+        output_norm = KimiRMSNormGated(
+            source_norm.weight.numel(),
+            eps=getattr(source_norm, "eps", getattr(source_norm, "variance_epsilon", 1e-6)),
+        )
+        output_norm.weight = source_norm.weight
+        output_norm.training = source_norm.training
+        self.o_norm = output_norm
         self.num_heads = self.num_k_heads = module.num_heads
         self.num_v_heads = getattr(module, "num_v_heads", self.num_heads)
         self.head_k_dim = module.head_k_dim

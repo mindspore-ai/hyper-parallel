@@ -95,6 +95,14 @@ class ModelAdapterSpec:
         dit: provider returning a DiT-family construction adapter. Diffusers
             model classes remain upstream-owned; the adapter only resolves
             config, checkpoint, and condition-model contracts.
+        source_import: optional pre-construction compatibility hook for an
+            upstream remote-code model source. It runs before model construction
+            so adapters can prepare installed library imports without replacing
+            the upstream model execution path.
+        source_import: optional pre-construction compatibility hook for an
+            upstream remote-code model source. It runs before model construction
+            so adapters can prepare installed library imports without replacing
+            the upstream model execution path.
     """
 
     architecture: str
@@ -120,3 +128,4 @@ class ModelAdapterSpec:
     native_parallel: Optional[Callable[..., Any]] = None
     dit: Optional[Callable[..., Any]] = None
     pipeline_parallel: Optional[Callable[..., Any]] = None
+    source_import: Optional[Callable[..., Any]] = None

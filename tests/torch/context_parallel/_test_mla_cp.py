@@ -31,8 +31,7 @@ from torch.utils.checkpoint import checkpoint
 
 from hyper_parallel import SkipDTensorDispatch, init_device_mesh
 from hyper_parallel.components.functional.npu_fusion_attention import npu_fusion_attention_forward
-from hyper_parallel.components.modules import MultiLatentAttention
-from hyper_parallel.models.kimi_k3.adapter.mla import KimiMultiLatentAttention
+from hyper_parallel.components.modules import MultiLatentAttention, GatedMultiLatentAttention
 from hyper_parallel.distributed._builder.fsdp_adapter import FSDP2Manager
 from hyper_parallel.distributed._builder.planner import ShardingPlanner
 from hyper_parallel.distributed.apply import apply_sharding_plan
@@ -553,7 +552,7 @@ def _overlap_graph_nodes(output: torch.Tensor) -> list[str]:
 
 def _overlap_snapshot(module, mesh, strategy, packed, gated, overlap, degree):
     """Keep two forward states alive before backward, then inspect local accumulated gradients."""
-    module = (KimiMultiLatentAttention if gated else MultiLatentAttention)(
+    module = (GatedMultiLatentAttention if gated else MultiLatentAttention)(
         module=module, mesh=MeshContext(device_mesh=mesh, cp_size=mesh.size()),
         strategy=strategy, overlap=overlap, ulysses_degree=degree,
     )
