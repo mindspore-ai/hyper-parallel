@@ -25,9 +25,11 @@ from hyper_parallel.components.modules.module_family import FamilyShardingContex
 from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import (
     GroupedExpertsConfig,
     GroupedExpertsModule,
+    match_grouped_experts_inputs,
 )
 from hyper_parallel.core.dtensor.placement_types import Shard
 from hyper_parallel.distributed.expert_parallel.ep_context import EPContext
+from hyper_parallel.distributed.expert_parallel.eplb_context import EPLBContext, expert_relocation_options
 from hyper_parallel.distributed.module_binding import ParallelBinding, ParallelModuleSpec
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 
@@ -85,11 +87,35 @@ class EPGroupedExperts(GroupedExpertsModule):
             binding: Job-owned EP resources with matching global expert ownership.
         """
         # MoonEP subclasses EPContext but its dispatch consumes a different plan protocol.
-        if binding.ep_context.__class__ is not EPContext or binding.ep_context.num_experts != self.config.num_experts:
+        context = binding.ep_context
+        if context.__class__ not in (EPContext, EPLBContext) or context.num_experts != self.config.num_experts:
             raise ValueError("binding requires an EP context with the same global expert count")
         if self.ep_context is not None and self.ep_context is not binding.ep_context:
             raise ValueError("EP experts already have a different communication owner")
-        self.ep_context = binding.ep_context
+        if isinstance(context, EPLBContext):
+            context.bind_experts(self, binding)
+        self.ep_context = context
+
+    def forward(
+        self, hidden_states: Tensor, topk_ids: Tensor | None = None, topk_weights: Tensor | None = None,
+        **kwargs: Any,
+    ) -> Tensor:
+        """Optionally map routes around the unchanged expert and transport stages.
+
+        Args:
+            hidden_states: Source token activations.
+            topk_ids: Logical expert IDs.
+            topk_weights: Final model routing coefficients.
+            **kwargs: Supported source routing aliases.
+        """
+        context = self.ep_context
+        if not isinstance(context, EPLBContext):
+            return super().forward(hidden_states, topk_ids, topk_weights, **kwargs)
+        topk_ids, topk_weights = match_grouped_experts_inputs(topk_ids, topk_weights, kwargs)
+        self.validate_and_flatten_inputs(hidden_states, topk_ids, topk_weights)
+        physical_ids, observation = context.prepare_routes(topk_ids)
+        output = super().forward(hidden_states, physical_ids, topk_weights)
+        return context.observe_output(output, observation, training=self.training)
 
     def dispatch(
         self, hidden_states: Tensor, expert_ids: Tensor, tokens_per_expert: Tensor,
@@ -144,5 +170,6 @@ class EPGroupedExperts(GroupedExpertsModule):
                 "combine": ("values", "send_splits", "recv_splits", "recv_inverse"),
             },
             validate=validate_ep_layout,
-            options={"num_experts": self.config.num_experts, "overlap_shared_expert": self.overlap_shared_expert},
+            options={"num_experts": self.config.num_experts, "overlap_shared_expert": self.overlap_shared_expert,
+                     **expert_relocation_options(self)},
         )
