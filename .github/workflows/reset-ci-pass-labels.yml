@@ -56,10 +56,26 @@ jobs:
             fi
           done
 
+  dismiss-stale-approvals:
+    if: github.repository == 'mindspore-ai/hyper-parallel'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    environment: review-dismissal
+    permissions:
+      pull-requests: read
+    steps:
+      - name: Create a review dismissal token
+        id: review-dismissal-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.REVIEW_DISMISSAL_APP_CLIENT_ID }}
+          private-key: ${{ secrets.REVIEW_DISMISSAL_APP_PRIVATE_KEY }}
+          permission-pull-requests: write
+
       - name: Dismiss approvals for previous commits
-        if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ github.token }}
+          REVIEW_DISMISSAL_TOKEN: ${{ steps.review-dismissal-token.outputs.token }}
           GH_REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -94,7 +110,7 @@ jobs:
             if [[ "${current_head}" != "${EVENT_HEAD_SHA}" ]]; then
               exit 0
             fi
-            if ! gh api --method PUT "${pull}/reviews/${id}/dismissals" \
+            if ! GH_TOKEN="${REVIEW_DISMISSAL_TOKEN}" gh api --method PUT "${pull}/reviews/${id}/dismissals" \
                 -f message="New commits were pushed. Please review the updated code." >/dev/null; then
               # Native branch rules may already have dismissed this review.
               state="$(gh api "${pull}/reviews/${id}" --jq '.state')"
