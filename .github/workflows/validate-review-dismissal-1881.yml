@@ -1,40 +1,103 @@
-name: Verify approval reset installation
+name: Validate approval reset on the protected Draft fixture
 on:
   push:
     branches: [codex/validate-review-dismissal-1881]
     paths: [.github/workflows/validate-review-dismissal-1881.yml]
 permissions:
-  contents: read
   pull-requests: write
 jobs:
   fixture:
     if: ${{ github.repository == 'mindspore-ai/hyper-parallel' && github.ref == 'refs/heads/codex/validate-review-dismissal-1881' }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PR_NUMBER: "1882"
+      EVENT_HEAD_SHA: "69e7831b752e93df0dee55614c869e55a69e09ff"
     steps:
-      - name: Inspect installation claim structure
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Confirm the isolated fixture
+        id: fixture
         shell: bash
         run: |
-          python3 - <<'PY'
-          import base64
-          import json
-          import os
+          set -euo pipefail
+          pull="$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}")"
+          jq -e --arg head "${EVENT_HEAD_SHA}" --arg repo "${GH_REPO}" '
+            .draft and .state == "open" and .base.ref == "master" and
+            .head.repo.full_name == $repo and .head.ref == "codex/approval-reset-fixture-1881" and
+            .head.sha == $head and .user.login == "github-actions[bot]"
+          ' <<< "${pull}" >/dev/null
+      - name: Remove CI results from the previous head
+        if: ${{ !cancelled() && steps.fixture.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
 
-          label = "ghs_15368_"
-          parts = os.environ["GH_TOKEN"].split(".")
-          if len(parts) != 3 or not parts[0].startswith(label):
-              print("GitHub Actions JWT metadata unavailable")
-              raise SystemExit(0)
-          encoded = parts[1]
-          payload = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
-          context = payload.get("ctx", {})
-          print("GitHub Actions token context type:", type(context).__name__)
-          if isinstance(context, dict):
-              print("Context field names:", ", ".join(sorted(context)))
-              found = {key: val for key, val in context.items()
-                       if key in ("installation_id", "installationId", "installation", "iid")
-                       and str(val).isdigit()}
-              print("Installation identifiers:", json.dumps(found))
-          PY
+          for label in ci-pipeline-passed ci-pipeline-passed-but-overtime; do
+            pull_json="$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}")"
+            current_head="$(jq -r '.head.sha' <<< "${pull_json}")"
+            current_state="$(jq -r '.state' <<< "${pull_json}")"
+
+            if [[ "${current_state}" != "open" || "${current_head}" != "${EVENT_HEAD_SHA}" ]]; then
+              echo "The PR is closed or has a newer head; skip this outdated event."
+              exit 0
+            fi
+
+            has_label="$(jq -r --arg label_name "${label}" '.labels | any(.name == $label_name)' <<< "${pull_json}")"
+            if [[ "${has_label}" != "true" ]]; then
+              continue
+            fi
+
+            if gh api --method DELETE "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${label}" >/dev/null; then
+              echo "Removed ${label}; the new head needs a fresh CI result."
+            else
+              # Another actor may have removed it already. Re-read instead of
+              # hiding permission or network failures with an unconditional fallback.
+              pull_json="$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}")"
+              has_label="$(jq -r --arg label_name "${label}" '.labels | any(.name == $label_name)' <<< "${pull_json}")"
+              if [[ "${has_label}" == "true" ]]; then
+                echo "::error::Unable to remove ${label}."
+                exit 1
+              fi
+            fi
+          done
+      - name: Dismiss approvals for previous commits
+        if: ${{ !cancelled() && steps.fixture.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          pull="repos/${GH_REPO}/pulls/${PR_NUMBER}"
+          reviews="$(gh api --paginate --slurp "${pull}/reviews?per_page=100")"
+          force_push_at=""
+          if jq -e --arg head "${EVENT_HEAD_SHA}" '
+            any(.[][]; .state == "APPROVED" and .commit_id == $head)
+          ' <<< "${reviews}" >/dev/null; then
+            # GitHub can move old approvals to the new SHA when a rebase preserves the patch.
+            timeline="$(gh api --paginate --slurp "repos/${GH_REPO}/issues/${PR_NUMBER}/timeline?per_page=100")"
+            force_push_at="$(jq -r --arg head "${EVENT_HEAD_SHA}" '
+              [.[][] | select(.event == "head_ref_force_pushed" and .commit_id == $head) | .created_at]
+              | max // ""
+            ' <<< "${timeline}")"
+          fi
+
+          stale_ids="$(jq -r --arg head "${EVENT_HEAD_SHA}" --arg force_push_at "${force_push_at}" '
+            .[][] | select(.state == "APPROVED") |
+            select(
+              (.commit_id != null and .commit_id != $head) or
+              # Equal timestamps do not establish whether the approval preceded the push.
+              ($force_push_at != "" and .submitted_at != null and .submitted_at < $force_push_at)
+            ) | .id
+          ' <<< "${reviews}")"
+
+          for id in ${stale_ids}; do
+            current_head="$(gh api "${pull}" --jq 'select(.state == "open") | .head.sha')"
+            if [[ "${current_head}" != "${EVENT_HEAD_SHA}" ]]; then
+              exit 0
+            fi
+            if ! gh api --method PUT "${pull}/reviews/${id}/dismissals" \
+                -f message="New commits were pushed. Please review the updated code." >/dev/null; then
+              # Native branch rules may already have dismissed this review.
+              state="$(gh api "${pull}/reviews/${id}" --jq '.state')"
+              [[ "${state}" == "DISMISSED" ]] || exit 1
+            fi
+          done
