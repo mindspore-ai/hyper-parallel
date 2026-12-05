@@ -10,7 +10,7 @@ For Python development, use an isolated environment, Git, a supported PyTorch in
 dependencies. The compiler, SDK, and build tools below apply when building native components:
 
 - Python 3.10 / 3.11 / 3.12
-- Development headers for the current Python, plus `setuptools`, `wheel`, and `pybind11`
+- Development headers for the current Python, `pybind11`, and [uv](https://docs.astral.sh/uv/getting-started/installation/)
 - Git
 - GCC/G++ with C++17 support, GNU Make, binutils, coreutils, tar, sed, and awk
 - A complete CANN >= 9.1.0 toolkit/ops development environment for Ascend NPU development
@@ -19,10 +19,11 @@ dependencies. The compiler, SDK, and build tools below apply when building nativ
 
 ## Clone Your GitHub Fork
 
-Fork the upstream repository first and replace `YOUR_GITHUB_USERNAME`. Cloning your fork sets `origin` automatically:
+Fork the upstream repository and copy your fork's HTTPS clone URL. Replace `YOUR_FORK_HTTPS_URL` with that URL.
+Cloning your fork sets `origin` automatically.
 
 ```bash
-git clone https://github.com/YOUR_GITHUB_USERNAME/hyper-parallel.git
+git clone YOUR_FORK_HTTPS_URL
 cd hyper-parallel
 git remote add upstream https://github.com/mindspore-ai/hyper-parallel.git
 git fetch upstream
@@ -50,17 +51,24 @@ source "$(command -v hyper_multicore_set_env.bash)"
 python your_program.py
 ```
 
-Running `python setup.py bdist_wheel` directly produces a core-only wheel. The setup/pip phase does not download or compile native dependencies. See the [Installation Guide](../installation.md) for HyperParallel build instructions, and [HyperMulticore](https://github.com/mindspore-ai/hyper-multicore) for Multicore dependencies and CANN custom OPP activation.
+Running `uv build --wheel` directly produces a core-only wheel. The setup/pip phase does not download or compile native dependencies. See the [Installation Guide](../installation.md) for HyperParallel build instructions, and [HyperMulticore](https://github.com/mindspore-ai/hyper-multicore) for Multicore dependencies and CANN custom OPP activation.
 
 ## Install Development Dependencies
 
+From the repository root, sync the `dev` group to install `pytest` and `pre-commit`. The project's runtime dependencies
+include `PyYAML`. If your environment uses a device extra, include it in the same `uv sync` command, for example
+`--extra torch-npu-2.10`.
+
 ```bash
-python -m pip install pytest pre-commit PyYAML
+export UV_PROJECT_ENVIRONMENT=.venv-uv
+uv sync --locked --dev
+source .venv-uv/bin/activate
 bash scripts/pre-commit/install.sh
 ```
 
-The installer prepares the configured pylint, lizard, and Node-based markdownlint hook environments. Documentation-only
-contributors can omit pytest. See the [pre-commit guide](../../scripts/pre-commit/README.md) for other lint tools.
+For a documentation-only environment, replace `--dev` with `--only-group lint`.
+The installer prepares the configured pylint, lizard, and Node-based markdownlint hook environments.
+See the [pre-commit guide](../../scripts/pre-commit/README.md) for other lint tools.
 
 ## Coding Standards
 

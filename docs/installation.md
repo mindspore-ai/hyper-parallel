@@ -11,51 +11,74 @@ Prefer `pip install` when you only need a published package. Build from source w
 
 ## 1. Install with pip
 
-The extras for `pip install` control Python runtime dependencies only, not native extension compilation.
+Install the published package into an environment with your chosen PyTorch stack:
 
-| Command | Installed dependencies | Use case |
-|---------|------------------------|----------|
-| `pip install hyper-parallel` | Common dependencies only; no deep learning framework | You manage framework versions yourself or only use framework-independent capabilities |
-| `pip install 'hyper-parallel[torch]'` | Common dependencies + `torch==2.9.1` + `torch-npu==2.9.1` | Default PyTorch 2.9 backend |
-| `pip install 'hyper-parallel[torch26]'` | Common dependencies + `torch==2.6.0` + `torch-npu==2.6.0.post3` | PyTorch 2.6 backend |
-| `pip install 'hyper-parallel[torch27]'` | Common dependencies + `torch==2.7.1` + `torch-npu==2.7.1` | PyTorch 2.7 backend |
-| `pip install 'hyper-parallel[torch29]'` | Common dependencies + `torch==2.9.1` + `torch-npu==2.9.1` | Explicit PyTorch 2.9 backend |
-| `pip install 'hyper-parallel[all]'` | Common dependencies + default PyTorch 2.9 | Default PyTorch backend |
+```bash
+pip install hyper-parallel
+```
 
-In shells such as zsh, quote package names containing extras so that `[]` is not interpreted as a wildcard.
+To install a downloaded HyperParallel wheel, run pip from the download directory in the target Python environment.
+This example uses CPython 3.12 on Linux ARM64. The `torch-npu-2.10` extra installs PyTorch 2.10, torchvision,
+TorchNPU, and HyperMulticore. See [Manage development dependencies with uv](#5-manage-development-dependencies-with-uv)
+for other NPU version combinations.
+
+```bash
+pip install --extra-index-url https://download.pytorch.org/whl/cpu \
+    --find-links https://repo.mindspore.cn/pypi/weekly/simple/hyper-multicore/ \
+    './hyper_parallel-1.2.0.dev0-cp312-cp312-linux_aarch64.whl[torch-npu-2.10]'
+```
 
 ## 2. Build a Wheel from Source
 
-The indexed Dataset C++ helper is always compiled.
+Prepare the build environment from the repository root. This example uses CPython 3.12 and PyTorch 2.10 on a Linux
+Ascend host with CANN configured.
 
 ```bash
-./build.sh --help
-./build.sh
-# Install the exact wheel path printed by this build.
-pip install /absolute/path/to/the-built-wheel.whl
+pip install uv==0.13.10
+export UV_PROJECT_ENVIRONMENT=.venv-uv
+uv sync --locked --python 3.12 --extra torch-npu-2.10 --dev
+source .venv-uv/bin/activate
+python -I -c 'import hyper_parallel; print(hyper_parallel.__file__)'
 ```
 
-General build requirements: Python 3.10–3.12, matching development headers, setuptools, wheel, pybind11, and a C++17 host toolchain. Each wheel targets one Python ABI and host architecture. Each native component defines its own SDK, framework, and device requirements. Runtime environments for source and prebuilt wheels must also satisfy the glibc, framework ABI, and SDK constraints recorded in the final ELF binaries.
+The last command should print the path to `hyper_parallel/__init__.py` in this checkout. To build a wheel with the
+Indexed Dataset C++ extension, install the development headers for your Python version and a C++17 toolchain,
+then run the build script in the activated environment.
 
-Each unified build regenerates `build/native/payload/hyper_parallel` and ships only components that succeeded in that build. `python setup.py bdist_wheel` does not trigger native compilation; without an explicit payload, it packages Python sources only.
+```bash
+./build.sh
+```
+
+`./build.sh` regenerates `build/native/payload/hyper_parallel` and packages the native components built in that run.
+To package only the Python sources, run the following command on its own.
+
+```bash
+uv build --wheel --python .venv-uv/bin/python
+```
+
+Both builds write to `dist/`. For the same project version, Python ABI, and architecture, the two wheels have the same
+filename. To keep both, move the first wheel before starting the second build. Follow [Install with pip](#1-install-with-pip)
+in the target environment, using the wheel you built.
+
+The project supports Python 3.10–3.12, and the `dev` group includes `pybind11`. Each native component has its own SDK,
+framework, and device requirements. Its runtime environment must satisfy the glibc, framework ABI, and SDK constraints
+recorded in the ELF binaries. To use Indexed Dataset from a source-only wheel, install `pybind11>=2.12.0` and prepare
+a C++ toolchain before the first import.
 
 ## 3. Optional HyperMulticore Integration
 
 MegaMoE, MegaGate and MegaMHC replacements use the separately installed
-[HyperMulticore](https://github.com/mindspore-ai/hyper-multicore) package. HyperParallel does not
-install or compile it automatically. Install a wheel matching the training environment and activate
-its CANN custom OPP before starting Python:
+[HyperMulticore](https://github.com/mindspore-ai/hyper-multicore) package. The NPU extras install HyperMulticore. In an existing pip-managed environment with a base HyperParallel
+installation, activate your local CANN environment, install a compatible wheel, and activate the custom OPP before starting Python:
 
 ```bash
 pip install /absolute/path/to/hyper_multicore.whl
-source /usr/local/Ascend/cann/set_env.sh
 source "$(command -v hyper_multicore_set_env.bash)"
 python your_program.py
 ```
 
-The CANN activation path follows the local installation. HyperMulticore's build guide describes
-source builds and framework compatibility. Ordinary HyperParallel operations and models without
-these replacements do not require HyperMulticore.
+HyperMulticore's build guide describes source builds and framework compatibility. Ordinary HyperParallel operations
+and models without these replacements do not require HyperMulticore.
 
 ## 4. Verify the Installation
 
@@ -67,3 +90,44 @@ import importlib.metadata as metadata
 
 print(metadata.version("hyper_parallel"))
 ```
+
+## 5. Manage Development Dependencies with uv
+
+On Linux Ascend hosts, choose one NPU extra. Each installs CPU builds of PyTorch and torchvision, the matching
+[TorchNPU archive wheel](https://ascend.devcloud.huaweicloud.com/pypi/torch-npu/), and
+[HyperMulticore `0.1.0.dev0`](https://repo.mindspore.cn/pypi/weekly/simple/hyper-multicore/).
+The supported environment is CPython 3.10–3.12 on `aarch64` or `x86_64` with glibc 2.28 or later.
+
+| uv extra | PyTorch | torchvision | torch-npu |
+| --- | --- | --- | --- |
+| `torch-npu-2-9` | `2.9.0` | `0.24.0` | `2.9.0.post9` |
+| `torch-npu-2-10` | `2.10.0` | `0.25.0` | `2.10.0.post7` |
+| `torch-npu-2-11` | `2.11.0` | `0.26.0` | `2.11.0.post3` |
+| `torch-npu-2-12` | `2.12.0` | `0.27.0` | `2.12.0.post3` |
+| `torch-npu-2-13` | `2.13.0` | `0.28.0` | `2.13.0` |
+| `torch-npu-2-14` | `2.14.0` | `0.29.0` | `2.14.0` |
+
+### Development dependency groups
+
+With `default-groups = []`, `uv sync --locked` installs HyperParallel and its runtime dependencies by default.
+Add a flag from the table to install the tools for your task. On Ascend, combine it with `--extra` to select a PyTorch and TorchNPU version pair.
+See the [group definitions in pyproject.toml](../pyproject.toml).
+
+| Group | `uv sync` flag | When to use it |
+| --- | --- | --- |
+| `dev` | `--dev` or `--group dev` | Day-to-day development. Includes `test`, `lint`, and `build` for running tests, checking code with tools such as `pylint`, and building the Indexed Dataset C++ extension with `pybind11`. |
+| `test` | `--group test` | Run unit and system tests and check coverage. `pytest-xdist` runs pytest cases in parallel, `coverage==7.13.1` collects coverage, and `diff-cover` reports coverage for changed lines. |
+| `smoke-test` | `--group smoke-test` | Reproduce the PR gate environment. Includes everything in `dev` plus the eight packages in `smoke-test-deps`, such as `Flask`, `paramiko`, `scp`, and `pytest-timeout`. |
+
+From the repository root, use the following command for day-to-day development on Ascend with PyTorch 2.10.
+To prepare a test or PR gate environment, replace `--dev` with the corresponding flag from the table.
+
+```bash
+UV_PROJECT_ENVIRONMENT=.venv-uv uv sync --locked --python 3.12 --extra torch-npu-2-10 --dev
+
+# Activate the Python environment in a shell with CANN already active.
+source .venv-uv/bin/activate
+```
+
+`requirements.txt` remains the source of runtime dependency ranges for pip installation.
+After changing dependency declarations, run `uv lock` and commit the updated `uv.lock`.
