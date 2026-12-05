@@ -25,8 +25,11 @@ from rl.rollout.vllm import VLLMGenerationEngine, VLLMHTTPClient
 class AsyncGenerationClient(VLLMHTTPClient):
     """Block local continuations while the inference service owns the publication barrier."""
 
-    def __init__(self, base_url: str, model_name: str, request_timeout: float, operation_timeout: float) -> None:
+    def __init__(self, base_url: str, model_name: str, request_timeout: float, operation_timeout: float,
+                 *, generation_token: str | None = None, control_token: str | None = None) -> None:
         super().__init__(None, base_url, model_name, request_timeout)
+        self.generation_token = generation_token
+        self.control_token = control_token
         self.operation_timeout = operation_timeout
         self.model_name = model_name
         self.admission = threading.Event()
@@ -34,11 +37,19 @@ class AsyncGenerationClient(VLLMHTTPClient):
         self.closed = False
 
     @classmethod
-    def from_config(cls, config: Mapping[str, Any], operation_timeout: float) -> "AsyncGenerationClient":
+    def from_config(cls, config: Mapping[str, Any], operation_timeout: float, *,
+                    generation_token: str | None = None, control_token: str | None = None) -> "AsyncGenerationClient":
         """Build identical producer/control transports without sharing mutable client state."""
         vllm = config["rollout"]["vllm"]
         return cls(f"http://{vllm.get('host', '127.0.0.1')}:{vllm['port']}",
-                   config["model"]["registry_name"], vllm.get("request_timeout", 600), operation_timeout)
+                   config["model"]["registry_name"], vllm.get("request_timeout", 600), operation_timeout,
+                   generation_token=generation_token, control_token=control_token)
+
+    @staticmethod
+    def _authorization(token: str | None) -> dict[str, str]:
+        if not token:
+            raise ValueError("Missing asynchronous rollout credential")
+        return {"Authorization": f"Bearer {token}"}
 
     def generate_segment(self, payload: dict) -> dict:
         """Return original aborted output stamped with the actual server policy."""
@@ -46,19 +57,22 @@ class AsyncGenerationClient(VLLMHTTPClient):
             raise TimeoutError("Async rollout admission remained paused")
         if self.closed:
             raise RuntimeError("Async generation client is closed")
-        return self._request("POST", "hyper_async/generate", payload)
+        return self._request("POST", "hyper_async/generate", payload,
+                             request_headers=self._authorization(self.generation_token))
 
     def pause(self, *, drain: bool = False) -> None:
         """Stop continuations and await the server's engine/output barrier."""
         self.admission.clear()
         options = {"timeout": self.operation_timeout} if drain else {}
-        result = self._request("POST", "hyper_async/pause", {"drain": drain}, **options)
+        result = self._request("POST", "hyper_async/pause", {"drain": drain},
+                               request_headers=self._authorization(self.control_token), **options)
         if result.get("status") != "paused":
             raise RuntimeError("Async generation server did not acknowledge pause")
 
     def resume_sampling(self, version: int) -> None:
         """Release continuations after the server verifies the committed policy."""
-        result = self._request("POST", "hyper_async/resume", {"policy_version": version})
+        result = self._request("POST", "hyper_async/resume", {"policy_version": version},
+                               request_headers=self._authorization(self.control_token))
         if result.get("status") != "resumed":
             raise RuntimeError("Async generation server did not acknowledge resume")
         self.admission.set()

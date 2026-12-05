@@ -29,6 +29,7 @@ from tests.ut.rl.fully_async.support import group
 def trainer_fixture() -> tuple[ColocateAsyncTrainer, list, tuple[bytes, ...]]:
     """Build a trainer without devices, recording externally visible stage boundaries."""
     trainer = ColocateAsyncTrainer.__new__(ColocateAsyncTrainer)
+    trainer._async_credentials = ("test-generate", "test-control")
     trainer.settings = ColocateAsyncConfig(groups_per_dp_rank=1)
     trainer.sampling = trainer.settings.sampling_config(2)
     trainer.rank, trainer.batch_size, trainer.candidates = 0, 2, 2

@@ -299,8 +299,13 @@ class VLLMHTTPClient(VLLMWeightSyncClientMixin):
             headers=headers,
             method=method,
         )
+        open_request = urllib_request.urlopen
+        if request_headers and "Authorization" in request_headers:
+            request.remove_header("Authorization")
+            request.add_unredirected_header("Authorization", request_headers["Authorization"])
+            open_request = urllib_request.build_opener(urllib_request.ProxyHandler({})).open
         try:
-            with urllib_request.urlopen(  # nosec B310 - URL is fixed to the configured local server.
+            with open_request(  # nosec B310 - URL is fixed to the configured local server.
                 request,
                 timeout=self._request_timeout if timeout is None else timeout,
             ) as response:

@@ -265,8 +265,7 @@ class CodexRuntime(HarnessRuntime):
         for name, default in (("max_request_bytes", 8 * 1024 * 1024),
                               ("max_response_bytes", 32 * 1024 * 1024)):
             gateway_options[name] = int(config.get(name, default))
-        if config.get("admin_auth", False):
-            gateway_options["admin_token"] = secrets.token_urlsafe(32)
+        gateway_options["admin_token"] = secrets.token_urlsafe(32)
         super().__init__(
             engine, config, CodexGateway, "Codex", 8200,
             gateway_options=gateway_options,

@@ -16,6 +16,7 @@
 import asyncio
 import math
 import os
+import secrets
 from functools import partial, wraps
 from importlib.metadata import version as package_version
 from typing import Any, Optional
@@ -204,11 +205,15 @@ def install_async_routes() -> None:
     if runtime != ("0.23.0", "0.23.0.post1"):
         raise ValueError(f"Partial rollout requires pinned vLLM 0.23.0 / Ascend 0.23.0.post1, got {runtime}")
     # Optional vLLM/FastAPI dependencies exist only in the inference service.
-    from fastapi import Request  # pylint: disable=C0415
+    from fastapi import HTTPException, Request  # pylint: disable=C0415
     from vllm import SamplingParams  # pylint: disable=C0415
     from vllm.entrypoints import serve  # pylint: disable=C0415
     from vllm.sampling_params import RequestOutputKind  # pylint: disable=C0415
 
+    generation_token = os.environ.get("HYPER_RL_GENERATION_TOKEN")
+    control_token = os.environ.get("HYPER_RL_CONTROL_TOKEN")
+    if not generation_token or not control_token or generation_token == control_token:
+        raise ValueError("Distinct asynchronous rollout credentials are required")
     original = serve.register_vllm_serve_api_routers
     if getattr(original, "hyper_async_routes", False):
         return
@@ -234,9 +239,13 @@ def install_async_routes() -> None:
 
         async def control(request: Request) -> dict:
             """Dispatch explicit control routes through the single admission owner."""
+            operation = request.url.path.rsplit("/", 1)[-1]
+            token = generation_token if operation == "generate" else control_token
+            if not secrets.compare_digest(
+                    request.headers.get("Authorization", "").encode(), f"Bearer {token}".encode()):
+                raise HTTPException(status_code=401, detail="Invalid rollout credential")
             payload = await request.json()
             owner = service(request.app)
-            operation = request.url.path.rsplit("/", 1)[-1]
             if operation == "pause":
                 drain = payload.get("drain", False)
                 if not isinstance(drain, bool):

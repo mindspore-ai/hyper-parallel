@@ -19,6 +19,7 @@ import time
 from contextlib import closing
 from copy import deepcopy
 from dataclasses import asdict, dataclass, fields, replace
+import secrets
 from functools import partial
 from operator import methodcaller
 from typing import Any, Mapping, Optional
@@ -109,12 +110,14 @@ class ColocateAsyncTrainer:
 
     def _pause_initial_service(self) -> None:
         """Close partial admission before any producer exists or any Actor is published."""
-        with closing(AsyncGenerationClient.from_config(self.config, self.settings.operation_timeout)) as client:
+        with closing(AsyncGenerationClient.from_config(self.config, self.settings.operation_timeout,
+                                                     control_token=self._async_credentials[1])) as client:
             client.pause()
 
     def _start_rollouter(self, restored: Optional[dict]) -> None:
         """Start or rebuild the producer from its root-owned source and ready groups."""
-        self.rollouter = ColocateAsyncRollouter(self.config, self.sampling, restored)
+        self.rollouter = ColocateAsyncRollouter(
+            self.config, self.sampling, restored, credentials=self._async_credentials)
         self.rollouter.resume(self.version)
 
     def _restore_and_start(self) -> None:
@@ -130,7 +133,12 @@ class ColocateAsyncTrainer:
         if restored_step is not None and restored_step != self.state.global_step:
             raise ValueError("Model and colocated snapshot update identities differ")
         self.residency.release()
+        self._async_credentials = coordinator_call(
+            "initialize async service credentials", lambda: (secrets.token_urlsafe(32), secrets.token_urlsafe(32)),
+        )
         environment = {"HYPER_RL_ASYNC_TRAINING": "1",
+                       "HYPER_RL_GENERATION_TOKEN": self._async_credentials[0],
+                       "HYPER_RL_CONTROL_TOKEN": self._async_credentials[1],
                        "HYPER_RL_ASYNC_OPERATION_TIMEOUT": str(self.settings.operation_timeout),
                        "HYPER_RL_ASYNC_AUDIT_DIR": self.settings.audit_dir}
         with temporary_environment(environment):

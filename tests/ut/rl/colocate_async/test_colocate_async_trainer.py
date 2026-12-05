@@ -104,8 +104,10 @@ class TestColocateAsyncTrainer(unittest.TestCase):
         with patch("rl.trainer.colocate_async.AsyncCheckpoint.resolve_path", return_value=None), patch(
                 "rl.trainer.colocate_async.AsyncGenerationClient.from_config") as client, patch(
                 "rl.trainer.colocate_async.ColocateAsyncRollouter") as producer:
-            producer.side_effect = lambda *_: (events.append("producer_started") or Mock())
+            producer.side_effect = lambda *_, **kwargs: (events.append("producer_started") or Mock())
             trainer._restore_and_start()
+        self.assertEqual(client.call_args.kwargs["control_token"], trainer._async_credentials[1])
+        self.assertEqual(producer.call_args.kwargs["credentials"], trainer._async_credentials)
         client.return_value.pause.assert_called_once_with()
         client.return_value.close.assert_called_once_with()
         self.assertLess(events.index("publication_end"), events.index("producer_started"))

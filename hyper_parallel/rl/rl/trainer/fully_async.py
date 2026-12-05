@@ -17,6 +17,7 @@ import logging
 import sys
 import time
 from dataclasses import asdict, fields, replace
+import secrets
 from functools import partial
 from operator import methodcaller
 from typing import Any, Mapping, Optional
@@ -199,7 +200,12 @@ class FullyAsyncTrainer:
             # Fresh vLLM workers start at version zero. Recovered Actor weights must always be republished.
             self.source_update = self.state.global_step
             self.version = self.source_update + 1
+            self._async_credentials = coordinator_call(
+                "initialize async service credentials", lambda: (secrets.token_urlsafe(32), secrets.token_urlsafe(32)),
+            )
             service_env = {"HYPER_RL_ASYNC_TRAINING": "1",
+                           "HYPER_RL_GENERATION_TOKEN": self._async_credentials[0],
+                           "HYPER_RL_CONTROL_TOKEN": self._async_credentials[1],
                            "HYPER_RL_ASYNC_OPERATION_TIMEOUT": str(self.settings.operation_timeout),
                            "HYPER_RL_ASYNC_AUDIT_DIR": self.settings.audit_dir}
             with temporary_environment(service_env):
@@ -210,6 +216,7 @@ class FullyAsyncTrainer:
                 """Start the CPU producer after committing inference weights."""
                 self.sampler = AsyncRuntime(
                     self.config, self.buffer, None if restored is None else restored["source"],
+                    credentials=self._async_credentials,
                 )
                 self.sampler.resume(self.version)
             coordinator_call("start async sampler", start_sampler)

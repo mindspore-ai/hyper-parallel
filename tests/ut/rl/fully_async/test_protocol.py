@@ -244,7 +244,7 @@ class TestAsyncCheckpoint(unittest.TestCase):
         self.assertEqual(AsyncCheckpoint.load(selected, self.config)["learner_update"], 10)
         self.config["train"]["checkpoint"]["load_path"] = str(self.root / "step_2")
         self.assertEqual(Path(AsyncCheckpoint.resolve_path(self.config)).name, "step_2")
-        (Path(selected) / "async_state.pkl").write_bytes(b"corrupt")
+        (Path(selected) / "async_state.json").write_bytes(b"corrupt")
         self.config["train"]["checkpoint"].pop("load_path")
         with self.assertRaises(ValueError):
             AsyncCheckpoint.load(AsyncCheckpoint.resolve_path(self.config), self.config)
@@ -255,6 +255,20 @@ class TestAsyncCheckpoint(unittest.TestCase):
         self.assertEqual(AsyncCheckpoint.load(self.directory, self.config), self.state)
         self.config["data"]["train_path"] = "other"
         with self.assertRaises(ValueError):
+            AsyncCheckpoint.load(self.directory, self.config)
+
+    def test_buffered_group_roundtrip_and_legacy_rejection(self):
+        """Restore buffered samples and reject legacy pickle groups."""
+        buffer = ExperienceBuffer(AsyncTrainingConfig(), 2)
+        task = buffer.reserve(1, 0)
+        buffer.accept(group(task).encode(2, 65536))
+        self.state["buffer"] = buffer.state_dict()
+        AsyncCheckpoint.commit(self.root, self.state, self.config)
+        restored = ExperienceBuffer(AsyncTrainingConfig(), 2)
+        restored.load_state_dict(AsyncCheckpoint.load(self.directory, self.config)["buffer"])
+        self.assertEqual(restored.select(1)[0].task, task)
+        (self.root / "async_complete.json").write_text('{"schema": 2}')
+        with self.assertRaisesRegex(ValueError, "Unsupported asynchronous checkpoint schema"):
             AsyncCheckpoint.load(self.directory, self.config)
 
     def test_replaced_dataset_is_rejected_at_the_same_path(self):
@@ -269,7 +283,7 @@ class TestAsyncCheckpoint(unittest.TestCase):
 
     def test_corrupted_payload_is_rejected(self):
         AsyncCheckpoint.commit(self.root, self.state, self.config)
-        with (self.root / "async_state.pkl").open("ab") as handle:
+        with (self.root / "async_state.json").open("ab") as handle:
             handle.write(b"corrupt")
         with self.assertRaises(ValueError):
             AsyncCheckpoint.load(self.directory, self.config)
@@ -278,7 +292,7 @@ class TestAsyncCheckpoint(unittest.TestCase):
         AsyncCheckpoint.commit(self.root, self.state, self.config)
         AsyncCheckpoint.invalidate(self.root)
         self.assertFalse((self.root / "async_complete.json").exists())
-        self.assertTrue((self.root / "async_state.pkl").exists())
+        self.assertTrue((self.root / "async_state.json").exists())
 
 
 def recipe() -> dict:

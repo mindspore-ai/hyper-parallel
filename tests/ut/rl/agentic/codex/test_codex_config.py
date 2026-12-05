@@ -60,7 +60,7 @@ def test_custom_program_and_existing_text_configs_share_the_reward_extension() -
 
 
 @pytest.mark.parametrize("override", [
-    {"admin_auth": "yes"}, {"request_timeout": float("inf")}, {"max_response_bytes": 0},
+    {"admin_auth": "yes"}, {"admin_auth": False}, {"request_timeout": float("inf")}, {"max_response_bytes": 0},
     {"model_instructions": ""}, {"model_instructions": "  \n"}, {"model_instructions": ["fix"]},
 ])
 def test_codex_rejects_invalid_shared_runtime_settings(override: dict) -> None:

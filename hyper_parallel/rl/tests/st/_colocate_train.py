@@ -22,7 +22,7 @@ import torch
 import torch.distributed as dist
 
 from rl.async_runtime.producer import AsyncRuntime
-from rl.trainer.colocate_async import ColocateAsyncTrainer, _ColocateRoleRuntime
+from rl.trainer.colocate_async import ColocateAsyncTrainer
 from hyper_parallel.rl.tests.st._async_train import TinyRuntime, producer
 
 
@@ -39,15 +39,6 @@ class ColocateTinyRuntime(TinyRuntime):
         self.rollout_engine.phase = "rollout"
         self.rollout_engine.prepare_for_training = self.enter_training
         self.rollout_engine.prepare_for_rollout = self.wake
-
-    @property
-    def evaluation_needs_gateway_handoff(self) -> bool:
-        """Exercise the production ownership check with CPU runtime dependencies."""
-        return _ColocateRoleRuntime.evaluation_needs_gateway_handoff.fget(self)
-
-    def evaluate_policy(self, version: int) -> None:
-        """Exercise the production evaluator wrapper without model construction."""
-        _ColocateRoleRuntime.evaluate_policy(self, version)
 
     def enter_training(self) -> None:
         """Require a rollout-to-training transition on every rank."""
@@ -96,23 +87,23 @@ def test_colocate_worker():
     if mode != "off":
         config["colocate_async"]["off_policy"] = {"mode": mode}
 
-    def sampler_factory(*args: Any) -> AsyncRuntime:
+    def sampler_factory(*args: Any, **kwargs: Any) -> AsyncRuntime:
         """Keep real bounded IPC while replacing the expensive model server."""
-        return AsyncRuntime(*args, target=producer, control_client=Mock())
+        return AsyncRuntime(*args, **kwargs, target=producer, control_client=Mock())
 
-    with patch("rl.trainer.colocate_async._ColocateRoleRuntime", ColocateTinyRuntime), patch(
+    with patch("rl.trainer.colocate_async.build_resources", ColocateTinyRuntime), patch(
             "rl.trainer.colocate_async.AsyncGenerationClient.from_config", return_value=Mock()), patch(
             "rl.async_runtime.colocated.AsyncRuntime", sampler_factory):
         trainer = ColocateAsyncTrainer(config)
         trainer.train()
-        first_roles = cast(ColocateTinyRuntime, trainer.roles)
+        first_roles = cast(ColocateTinyRuntime, trainer.checkpoints.runtime)
         first = first_roles.model.module.table.detach().clone()
         if not bool(first.abs().sum() > 0) or first_roles.publications != [1, 2, 3, 4]:
             raise RuntimeError("Colocated Actor did not update/publish once per step")
         config["train"]["max_steps"] = 5
         resumed = ColocateAsyncTrainer(config)
         resumed.train()
-        resumed_roles = cast(ColocateTinyRuntime, resumed.roles)
+        resumed_roles = cast(ColocateTinyRuntime, resumed.checkpoints.runtime)
         final = resumed_roles.model.module.table.detach()
         if resumed_roles.state.global_step != 5 or torch.equal(first, final):
             raise RuntimeError("Colocated checkpoint restore did not continue real updates")

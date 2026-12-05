@@ -19,6 +19,7 @@ from __future__ import annotations
 import http.client
 import json
 import logging
+import secrets
 import threading
 import time
 import urllib.error
@@ -276,9 +277,21 @@ class _Handler(BaseHTTPRequestHandler):
     """Translate HTTP gateway requests into versioned backend completions."""
     server: _GatewayServer
 
+    def _authorize_admin(self, path: str) -> bool:
+        """Require the controller credential before accessing management routes."""
+        if not path.startswith("/internal/"):
+            return True
+        supplied = self.headers.get("Authorization", "").encode()
+        if secrets.compare_digest(supplied, ("Bearer " + self.server.admin_token).encode()):
+            return True
+        self._error(HTTPStatus.UNAUTHORIZED, "Management authentication required")
+        return False
+
     def do_GET(self) -> None:  # pylint: disable=C0103
         """Serve health and captured-session inspection."""
         path = urlparse(self.path).path
+        if not self._authorize_admin(path):
+            return
         if path == "/healthz":
             self._json(HTTPStatus.OK, {"status": "ok"})
             return
@@ -296,12 +309,14 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # pylint: disable=C0103
         """Register a session or proxy one DeepSeek chat request."""
+        path = urlparse(self.path).path
+        if not self._authorize_admin(path):
+            return
         try:
             body = self._request_json()
         except ValueError as error:
             self._error(HTTPStatus.BAD_REQUEST, str(error))
             return
-        path = urlparse(self.path).path
         if path == "/internal/sessions":
             session_id = body.pop("session_id", None)
             try:
@@ -323,6 +338,8 @@ class _Handler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:  # pylint: disable=C0103
         """Release one captured session while retaining its artifacts."""
         path = urlparse(self.path).path
+        if not self._authorize_admin(path):
+            return
         prefix = "/internal/sessions/"
         if not path.startswith(prefix):
             self._error(HTTPStatus.NOT_FOUND, "Unknown DeepSeek gateway route")
@@ -524,8 +541,11 @@ class DeepSeekGateway:
         request_timeout: float,
         max_request_bytes: int = 8 * 1024 * 1024,
         max_response_bytes: int = 32 * 1024 * 1024,
+        admin_token: str | None = None,
     ) -> None:
         """Initialize an unstarted DeepSeek gateway."""
+        if admin_token is not None and (not isinstance(admin_token, str) or not admin_token.strip()):
+            raise ValueError("Gateway admin_token must be a non-empty string")
         if not host:
             raise ValueError("DeepSeek gateway host must be non-empty")
         if not 0 <= port < 65536:
@@ -533,6 +553,8 @@ class DeepSeekGateway:
         self._server = _GatewayServer(
             (host, port), _State(backend_url, model_name, request_timeout), max_request_bytes, max_response_bytes
         )
+        self.admin_token = admin_token or secrets.token_urlsafe(32)
+        self._server.admin_token = self.admin_token
         self._thread: threading.Thread | None = None
 
     @property
