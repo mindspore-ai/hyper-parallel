@@ -55,3 +55,32 @@ jobs:
               fi
             fi
           done
+
+      - name: Dismiss approvals for previous commits
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          pull="repos/${GH_REPO}/pulls/${PR_NUMBER}"
+          reviews="$(gh api --paginate --slurp "${pull}/reviews?per_page=100")"
+          stale_ids="$(jq -r --arg head "${EVENT_HEAD_SHA}" '
+            .[][] | select(.state == "APPROVED" and .commit_id != null and .commit_id != $head) | .id
+          ' <<< "${reviews}")"
+
+          for id in ${stale_ids}; do
+            current_head="$(gh api "${pull}" --jq 'select(.state == "open") | .head.sha')"
+            if [[ "${current_head}" != "${EVENT_HEAD_SHA}" ]]; then
+              exit 0
+            fi
+            if ! gh api --method PUT "${pull}/reviews/${id}/dismissals" \
+                -f message="New commits were pushed. Please review the updated code." >/dev/null; then
+              # Native branch rules may already have dismissed this review.
+              state="$(gh api "${pull}/reviews/${id}" --jq '.state')"
+              [[ "${state}" == "DISMISSED" ]] || exit 1
+            fi
+          done
