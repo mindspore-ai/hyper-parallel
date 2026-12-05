@@ -357,13 +357,12 @@ def _boundary_post_order_key(item):
 
 
 def _family_boundary_state(module, module_fqn, spec, plan):
-    """Identify class-owned execution and boundaries already applied or unnecessary."""
+    """Return ownership, applied-layout status and whether input/output layouts match."""
     family = get_family_build_info(module)
     owned = module_fqn in plan.parallel_modules or (family is not None and family.resolved.sharding is not None)
-    if family is not None and family.layout is not None and family.layout.applied:
-        return owned, True
+    already_applied = family is not None and family.layout is not None and family.layout.applied
     unchanged = spec.in_src == spec.in_dst and (spec.out_dst is None or spec.out_src == spec.out_dst)
-    return owned, owned and unchanged
+    return owned, already_applied, unchanged
 
 
 def _apply_phase_c(model, plan, mesh, validate_mode, expert_mesh=None):
@@ -387,8 +386,12 @@ def _apply_phase_c(model, plan, mesh, validate_mode, expert_mesh=None):
         if not spec.is_boundary:
             continue
         module = _resolve_module(model, module_fqn)
-        owned, skip = _family_boundary_state(module, module_fqn, spec, plan)
-        if skip:
+        owned, already_applied, unchanged = _family_boundary_state(module, module_fqn, spec, plan)
+        if already_applied:
+            continue
+        # Identity boundaries still annotate inputs for DTensor-backed validation.
+        # Without active axes, parameters stay local and need no annotation.
+        if owned and unchanged and (not validate_mode or not mesh_dim_names):
             continue
         boundary = PrecompiledBoundary(
             spec,
