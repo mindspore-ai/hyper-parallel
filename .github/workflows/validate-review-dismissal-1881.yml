@@ -57,13 +57,19 @@ jobs:
           now = int(time.time())
           claims = {"iss": os.environ["APP_CLIENT_ID"], "iat": now - 60, "exp": now + 480}
           data = b".".join((b64(b'{"alg":"RS256","typ":"JWT"}'), b64(json.dumps(claims).encode())))
-          with tempfile.TemporaryFile() as key:
-              key.write(os.environ["APP_PRIVATE_KEY"].encode())
-              key.seek(0)
-              signature = subprocess.run(
-                  ["openssl", "dgst", "-sha256", "-sign", f"/dev/fd/{key.fileno()}"],
-                  input=data, capture_output=True, pass_fds=(key.fileno(),), check=True,
-              ).stdout
+          pem = os.environ["APP_PRIVATE_KEY"].replace("\\n", "\n").strip() + "\n"
+          assert pem.startswith(("-----BEGIN RSA PRIVATE KEY-----", "-----BEGIN PRIVATE KEY-----")), (
+              "The GitHub App Secret must contain the PEM private key."
+          )
+          with tempfile.NamedTemporaryFile(mode="wb", suffix=".pem") as key:
+              key.write(pem.encode())
+              key.flush()
+              result = subprocess.run(
+                  ["openssl", "dgst", "-sha256", "-sign", key.name],
+                  input=data, capture_output=True,
+              )
+          assert result.returncode == 0, "OpenSSL could not sign with the saved GitHub App private key."
+          signature = result.stdout
           jwt = (data + b"." + b64(signature)).decode()
           app = request("/app", jwt)
           assert app["id"] == 6073007 and app["slug"] == "hyperparallel-review-reset"
