@@ -1,0 +1,1 @@
+Synthetic fixture for upstream approval reset validation.
