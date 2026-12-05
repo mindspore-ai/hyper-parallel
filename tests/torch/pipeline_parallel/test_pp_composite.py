@@ -80,7 +80,7 @@ def test_pp_hsdp_checkpoint_concurrent_overlap():
     card_mark="allcards", essential_mark="essential",
 )
 def test_pp_hsdp_gpipe_and_1f1b(monkeypatch):
-    """Validate ordinary schedules on PP=4/HSDP=(1,2)."""
+    """Validate ordinary schedules and rebuilding with final sync on PP=4/HSDP=(1,2)."""
     monkeypatch.setenv("HSDP_VPP_PP_SIZE", "4")
     monkeypatch.setenv("HSDP_VPP_DP_SIZE", "1")
     monkeypatch.setenv("HSDP_VPP_FSDP_SIZE", "2")
@@ -101,5 +101,5 @@ def test_pp_hsdp_nested_units_with_checkpoint():
     card_mark="allcards", essential_mark="essential",
 )
 def test_pp_hsdp_conditional_gradients():
-    """Verify replica reduction for parameters skipped in the last microbatch."""
+    """Verify replica reduction and gradient parity across optimizer steps."""
     torchrun_case(_WORKER, "test_pp_hsdp_conditional_gradients", num_proc=8)

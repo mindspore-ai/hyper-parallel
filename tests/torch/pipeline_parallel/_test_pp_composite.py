@@ -244,11 +244,11 @@ def _assert_hsdp_loss_parity(losses, reference_loss, device, dp_mesh, fsdp_mesh,
     np.testing.assert_allclose(global_loss, reference_loss, rtol=_RTOL, atol=_ATOL, err_msg=context)
 
 
-def _assert_hsdp_weight_parity(stage_params, reference_params, fsdp_rank: int, context: str) -> None:
+def _assert_hsdp_weight_parity(stage_params, reference_params, fsdp_rank: int, fsdp_size: int, context: str) -> None:
     """Compare each optimizer update against the corresponding reference shard."""
     for fqn, param in stage_params.items():
         reference_weight = _to_numpy(reference_params[fqn])
-        shard_rows = (reference_weight.shape[0] + _FSDP_SIZE - 1) // _FSDP_SIZE
+        shard_rows = (reference_weight.shape[0] + fsdp_size - 1) // fsdp_size
         reference_shard = reference_weight[fsdp_rank * shard_rows:(fsdp_rank + 1) * shard_rows]
         np.testing.assert_allclose(
             _to_numpy(param).reshape(-1), reference_shard.reshape(-1), rtol=_RTOL, atol=_ATOL,
@@ -356,7 +356,7 @@ def _assert_pp_hsdp_vpp_matches_reference(
             for optimizer in stage_optimizers:
                 optimizer.step()
             ref_optimizer.step()
-        _assert_hsdp_weight_parity(stage_param_map, ref_param_map, fsdp_rank, context)
+        _assert_hsdp_weight_parity(stage_param_map, ref_param_map, fsdp_rank, _FSDP_SIZE, context)
 
     if rank == 0:
         print(
@@ -412,11 +412,20 @@ def test_pp_hsdp_policies_checkpoint_overlap_matches_reference() -> None:
 
 
 def test_pp_hsdp_gpipe_1f1b_matches_reference() -> None:
-    """Use PP=4/HSDP=(1,2) with each ordinary pipeline schedule on eight ranks."""
+    """Check PP=4/HSDP=(1,2) across ordinary schedules and final-microbatch sync."""
     if (_PP_SIZE, _DP_SIZE, _FSDP_SIZE) != (4, 1, 2):
         raise ValueError("Set HSDP_VPP_PP_SIZE=4, HSDP_VPP_DP_SIZE=1, HSDP_VPP_FSDP_SIZE=2")
     for schedule_factory in (ScheduleGPipe, Schedule1F1B):
         _assert_pp_hsdp_vpp_matches_reference("pp_hsdp_gpipe_1f1b", schedule_factory=schedule_factory)
+    _assert_pp_hsdp_vpp_matches_reference(
+        "pp_hsdp_rebuild_last_sync",
+        schedule_factory=Schedule1F1B,
+        module_settings={
+            "reshard_after_forward": True,
+            "reshard_after_backward": True,
+            "requires_gradient_sync": False,
+        },
+    )
 
 
 def test_pp_hsdp_nested_units_checkpoint_matches_reference() -> None:
@@ -444,30 +453,56 @@ class ConditionalProjection(nn.Module):
         return output
 
 
-def test_pp_hsdp_conditional_gradients() -> None:
-    """Compare all gradient shards when only early microbatches take a branch."""
-    device = initialize_device()
-    mesh = init_device_mesh(device.type, (2, 2, 2), mesh_dim_names=("pp", "replica", "shard"))
+def _assert_conditional_grad_parity(device, replica_size, shard_size, *, reduce_op, reshard) -> None:
+    """Verify early-microbatch gradients across successive updates from equal weights."""
+    mesh = init_device_mesh(device.type, (2, replica_size, shard_size), mesh_dim_names=("pp", "replica", "shard"))
     stage_index = mesh.get_local_rank("pp")
     shard_rank = mesh.get_local_rank("shard")
-    data_rank = mesh.get_local_rank("replica") * 2 + shard_rank
+    data_rank = mesh.get_local_rank("replica") * shard_size + shard_rank
+    data_parallel_size = replica_size * shard_size
     torch.manual_seed(_INIT_SEED)
     reference = nn.Sequential(ConditionalProjection(_D_HID), nn.Linear(_D_HID, _D_HID)).to(device)
     stage_module = copy.deepcopy(reference[stage_index])
     fully_shard(stage_module, mesh=mesh["replica", "shard"])
-    stage_module.set_reduce_op_type("sum")
+    stage_module.set_reshard_after_forward(reshard)
+    stage_module.set_reshard_after_backward(reshard)
+    stage_module.set_reduce_op_type(reduce_op)
     stage = PipelineStage(stage_module, stage_index, 2, device=device, mesh=mesh["pp"])
     schedule = Schedule1F1B(stage, _NUM_MICROBATCHES)
+    optimizer = optim.Adam(stage_module.parameters(), lr=1e-4)
+    reference_optimizer = optim.Adam(reference.parameters(), lr=1e-4)
+    stage_params = dict(stage_module.named_parameters())
+    reference_params = dict(reference[stage_index].named_parameters())
 
-    inputs = _build_global_inputs(device, 4, step=0)
-    # Each replica takes the branch twice, then skips it for the rest of the step.
-    inputs[:, 0] = inputs.new_tensor([1, 1, -1, -1]).repeat(4)
-    if stage_index == 0:
-        schedule.run(inputs.chunk(4)[data_rank])
-    else:
-        schedule.run()
-    _run_reference_step(reference, inputs, inputs.size(0))
-    _assert_grad_parity(
-        "conditional_1f1b", dist.get_rank(), 0, shard_rank, 2,
-        dict(stage_module.named_parameters()), dict(reference[stage_index].named_parameters()),
-    )
+    case_name = f"conditional_1f1b(replica={replica_size}, shard={shard_size}, {reduce_op}, reshard={reshard})"
+    for step in range(_STEPS):
+        optimizer.zero_grad(set_to_none=True)
+        reference_optimizer.zero_grad(set_to_none=True)
+        inputs = _build_global_inputs(device, data_parallel_size, step)
+        # Every data rank skips the branch in the final backward but has earlier contributions.
+        signs = inputs.new_ones(_NUM_MICROBATCHES)
+        signs[_NUM_MICROBATCHES // 2:] = -1
+        inputs[:, 0] = signs.repeat(data_parallel_size)
+        if stage_index == 0:
+            schedule.run(inputs.chunk(data_parallel_size)[data_rank])
+        else:
+            schedule.run()
+
+        _run_reference_step(reference, inputs, inputs.size(0))
+        if reduce_op == "avg":
+            for param in reference.parameters():
+                param.grad.div_(data_parallel_size)
+        _assert_grad_parity(case_name, dist.get_rank(), step, shard_rank, shard_size, stage_params, reference_params)
+        with SkipDTensorDispatch():
+            optimizer.step()
+        reference_optimizer.step()
+        context = f"{case_name}: rank={dist.get_rank()}, step={step}"
+        _assert_hsdp_weight_parity(stage_params, reference_params, shard_rank, shard_size, context)
+
+
+def test_pp_hsdp_conditional_gradients() -> None:
+    """Check sharded SUM and replica-only AVG with the eight-rank worker."""
+    device = initialize_device()
+    _assert_conditional_grad_parity(device, 2, 2, reduce_op="sum", reshard=True)
+    for reshard in (False, True):
+        _assert_conditional_grad_parity(device, 4, 1, reduce_op="avg", reshard=reshard)
