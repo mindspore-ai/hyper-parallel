@@ -97,6 +97,15 @@ class ShadowTensor(torch.Tensor):
         result.set_(storage, self.storage_offset(), self.size(), self.stride())
         return result
 
+    def tolist(self) -> Any:
+        """Return current managed values as nested Python lists or a scalar.
+
+        Returns:
+            Python values read from a temporary device-resident tensor view.
+        """
+        with torch._C._DisableTorchDispatch():  # pylint: disable=protected-access
+            return self.resolve().tolist()
+
     # ------------------------------------------------------------------
     # PyTorch dispatch
     # ------------------------------------------------------------------

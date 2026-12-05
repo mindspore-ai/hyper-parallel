@@ -36,7 +36,6 @@ from hyper_parallel.auto_parallel.hyper_offload.ir.trace import (
     TraceOp,
 )
 from hyper_parallel.auto_parallel.hyper_offload.planning import (
-    GreedyResidencyPlanner,
     PeakResidencyPlanner,
 )
 from hyper_parallel.auto_parallel.hyper_offload.planning._peak_model import (
@@ -250,11 +249,11 @@ class TestPeakResidencyPlanner(unittest.TestCase):
         self.assertEqual(trace.memory_limit_bytes, 250)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="allcards", essential_mark="essential")
-    def test_workspace_slack_does_not_force_non_native_extra_intervals(self):
-        """Feature: Native replay eligibility.
+    def test_workspace_slack_uses_non_native_extra_intervals(self):
+        """Feature: Workspace budget enforcement.
 
         Description: Provide workspace metadata with only one eligible native saved interval.
-        Expectation: Extra offload preserves native replay and the original activation budget.
+        Expectation: Extra safe intervals satisfy the workspace-adjusted activation budget.
         """
         trace = self.forward_backward_trace()
         trace.memory_limit_bytes = 250
@@ -262,8 +261,8 @@ class TestPeakResidencyPlanner(unittest.TestCase):
         trace.preferred_eviction_gaps = [(1, 0, 8)]
         schedule = PeakResidencyPlanner().build(trace)
         self.assertEqual(len(positions(schedule, Action.COPY_D2H, 1)), 1)
-        self.assertEqual(positions(schedule, Action.COPY_D2H, 2), [])
-        self.assertLessEqual(max(simulate(self, trace, schedule)), trace.memory_limit_bytes)
+        self.assertEqual(len(positions(schedule, Action.COPY_D2H, 2)), 1)
+        self.assertLessEqual(max(simulate(self, trace, schedule)), 170)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="allcards", essential_mark="essential")
     def test_invalid_framework_workspace_is_rejected(self):
@@ -517,7 +516,7 @@ class TestPeakResidencyPlanner(unittest.TestCase):
 
     def test_default_session_and_explicit_planner(self):
         """Test default session and explicit planner."""
-        class FalseyPlanner(GreedyResidencyPlanner):
+        class FalseyPlanner(PeakResidencyPlanner):
             def __bool__(self) -> bool:
                 """Exercise explicit planner selection independently of truthiness."""
                 return False
