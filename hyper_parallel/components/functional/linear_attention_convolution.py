@@ -354,7 +354,7 @@ def packed_causal_conv1d(
         ValueError: If metadata, depthwise shape, or the selected kernel contract is invalid.
         ImportError: If an explicitly selected optional kernel package is unavailable.
     """
-    validate_conv_backend(backend)
+    backend = validate_conv_backend(backend)
     if inputs.ndim != 3 or inputs.shape[:2] != (1, info.length):
         raise ValueError("Packed convolution expects [1,T,C] matching its token interval.")
     channels = inputs.shape[-1]
