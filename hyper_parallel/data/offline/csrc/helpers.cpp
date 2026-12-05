@@ -25,14 +25,12 @@ namespace py = pybind11;
 namespace {
 
 void validate_document_ids(const py::array_t<int32_t> &document_index, py::ssize_t sequence_count) {
-  if (document_index.size() == 0) {
-    return;
-  }
-  const int32_t *begin = document_index.data();
-  const int32_t *end = begin + document_index.size();
-  const auto id_extrema = std::minmax_element(begin, end);
-  if (*id_extrema.first < 0 || *id_extrema.second >= sequence_count) {
-    throw py::value_error("Document ID is outside sequence_lengths");
+  const auto ids = document_index.unchecked<1>();
+  for (py::ssize_t i = 0; i < ids.shape(0); ++i) {
+    const int32_t id = ids(i);
+    if (id < 0 || id >= sequence_count) {
+      throw py::value_error("Document ID is outside sequence_lengths");
+    }
   }
 }
 

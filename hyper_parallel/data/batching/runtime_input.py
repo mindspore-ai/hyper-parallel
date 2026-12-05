@@ -355,7 +355,7 @@ class AttentionRuntime(RuntimeInputAdapter):
             (attention_batch_size, seq_length, seq_length),
             dtype=torch.bool,
             device=device,
-        ).tril()
+        ).tril_()
         attention_mask = attention_mask.view(attention_batch_size, 1, seq_length, seq_length)
 
         if self.reset_mask:
@@ -365,9 +365,7 @@ class AttentionRuntime(RuntimeInputAdapter):
 
         sliding_window_mask = None
         if self.sliding_window is not None:
-            positions = torch.arange(seq_length, dtype=torch.int64, device=device)
-            outside_window = positions.unsqueeze(1) - positions.unsqueeze(0) > self.sliding_window
-            sliding_window_mask = attention_mask & ~outside_window.unsqueeze(0).unsqueeze(0)
+            sliding_window_mask = attention_mask.clone().triu_(diagonal=-self.sliding_window)
 
         return attention_mask, sliding_window_mask
 
