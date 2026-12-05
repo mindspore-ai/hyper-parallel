@@ -167,7 +167,7 @@ train:
       kind: module
       source_type: transformers.models.qwen3.modeling_qwen3.Qwen3RMSNorm
       implementation:
-        _target_: hyper_parallel.models.qwen3.adapter.conversion.module_replacement.replace_qwen3_rms_norm
+        _target_: rl.unified_execution.models.qwen3.replace_qwen3_rms_norm
   - match: '*.self_attn'
     replace:
       kind: module
