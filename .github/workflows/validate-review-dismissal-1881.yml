@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - name: Identify the GitHub Actions installation
+      - name: Inspect installation claim structure
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -22,36 +22,19 @@ jobs:
           import json
           import os
 
-          token = os.environ["GH_TOKEN"]
-          parts = token.split(".")
-          if len(parts) != 3 or not parts[0].startswith("ghs_15368_"):
-              print("The installation token has no readable GitHub Actions identity claims.")
+          label = "ghs_15368_"
+          parts = os.environ["GH_TOKEN"].split(".")
+          if len(parts) != 3 or not parts[0].startswith(label):
+              print("GitHub Actions JWT metadata unavailable")
               raise SystemExit(0)
-          payload = parts[1]
-          claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
-          possible = ("installation_id", "installationId", "installation", "iid")
-          captured = {key: claims[key] for key in possible if str(claims.get(key, "")).isdigit()}
-          print("GitHub Actions app ID: 15368")
-          print("Numeric installation claims:", json.dumps(captured))
-          print("Available claim names:", ", ".join(sorted(claims)))
+          encoded = parts[1]
+          payload = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+          context = payload.get("ctx", {})
+          print("GitHub Actions token context type:", type(context).__name__)
+          if isinstance(context, dict):
+              print("Context field names:", ", ".join(sorted(context)))
+              found = {key: val for key, val in context.items()
+                       if key in ("installation_id", "installationId", "installation", "iid")
+                       and str(val).isdigit()}
+              print("Installation identifiers:", json.dumps(found))
           PY
-      - name: Open the Draft test PR
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          head=codex/approval-reset-fixture-1881
-          sha="$(gh api "repos/${GH_REPO}/git/ref/heads/${head}" --jq '.object.sha')"
-          test "${sha}" = 03397a56a704356208c83ea679d15298da506b26
-          existing="$(gh api "repos/${GH_REPO}/pulls?state=open&head=mindspore-ai:codex%2Fapproval-reset-fixture-1881&base=master" --jq '.[0].number // empty')"
-          if [[ -n "${existing}" ]]; then
-            echo "Existing fixture PR #${existing}"
-            exit 0
-          fi
-          gh api --method POST "repos/${GH_REPO}/pulls" \
-            -f base=master -f head="${head}" -F draft=true \
-            -f title="Draft test of approval reset for PR #1881" \
-            -f body="Synthetic fixture for ordinary pushes and same-patch rebases. This PR is for Actions verification and should stay Draft." \
-            --jq '{number, draft, html_url, login: .user.login}'
