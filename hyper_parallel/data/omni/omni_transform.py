@@ -380,6 +380,9 @@ class AutoProcessorTransform(OmniDataTransform):  # pylint: disable=abstract-met
             return_tensors="pt",
             add_generation_prompt=False,
         ))
+        input_ids = encoded_sample["input_ids"].squeeze(0)
+        if len(input_ids) > self.max_seq_len:
+            raise ValueError("Omni sample exceeds max_seq_len; refusing to truncate a possible media span")
         # The generation prompt includes the assistant header: [user, header | reply, EOS].
         prompt_sample = self.processor.apply_chat_template(
             messages[:-1],
@@ -389,10 +392,7 @@ class AutoProcessorTransform(OmniDataTransform):  # pylint: disable=abstract-met
             add_generation_prompt=True,
         )
 
-        input_ids = encoded_sample["input_ids"].squeeze(0)
         prompt_ids = prompt_sample["input_ids"].squeeze(0)
-        if len(input_ids) > self.max_seq_len:
-            raise ValueError("Omni sample exceeds max_seq_len; refusing to truncate a possible media span")
         prompt_length = self._assistant_prompt_length(messages, input_ids, prompt_ids)
 
         media_mask = None
