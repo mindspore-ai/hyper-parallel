@@ -28,7 +28,7 @@ from hyper_multicore.modules.mega_mhc.module import MegaMhc as NativeMegaMhc
 from hyper_multicore.modules.mega_gate import MegaGate as SourceMegaGate
 
 from examples.torch.module_family.config import (
-    MegaMhcConfig, RMSNormConfig, SwiGLUMLPConfig, GateConfig, MegaGateConfig,
+    MegaMhcConfig, SwiGLUMLPConfig, GateConfig, MegaGateConfig,
 )
 from hyper_parallel.components.modules import MegaMhc, RMSNorm, SwiGLUMLP, OffsetRMSNorm, SharedExpert
 from hyper_parallel.components.modules.moe.router import Gate
@@ -40,7 +40,7 @@ def test_local_families_npu() -> None:
     torch.npu.set_device(int(os.environ.get("LOCAL_RANK", "0")))
     device = torch.device("npu", torch.npu.current_device())
     for dtype in (torch.float32, torch.bfloat16):
-        norm = RMSNorm(config=RMSNormConfig(128), use_fused_ops=True).to(device=device, dtype=dtype)
+        norm = RMSNorm(hidden_size=128, eps=1e-5).to(device=device, dtype=dtype)
         x = torch.randn(4, 128, device=device, dtype=dtype, requires_grad=True)
         reference = x.detach().clone().requires_grad_()
         expected = (reference.float() / (reference.float().square().mean(-1, keepdim=True) + 1e-5).sqrt()).to(dtype)
@@ -113,48 +113,51 @@ def test_ordinary_mega_mhc_family_npu() -> None:
 
 
 def test_source_contracts_npu() -> None:
-    """Validate actual HF cast order, low-precision offset and V4.1 FP32 shared activation."""
+    """Validate matched-dtype HF norms, fused mixed precision and V4.1 FP32 shared activation."""
     torch.npu.set_device(int(os.environ.get("LOCAL_RANK", "0")))
     torch.manual_seed(20261117)
     device = torch.device("npu", torch.npu.current_device())
     for source_type, factory in ((Qwen3RMSNorm, RMSNorm), (Qwen3_5RMSNorm, OffsetRMSNorm)):
-        for backend, weight_dtype in product((False, True), (torch.float32, torch.bfloat16)):
+        for weight_dtype in (torch.float32, torch.bfloat16):
             source = source_type(128).to(device=device, dtype=weight_dtype)
             torch.nn.init.uniform_(source.weight, 0.1, 0.9)
-            member = factory(module=deepcopy(source), use_fused_ops=backend)
-            left = torch.randn(4, 128, device=device, dtype=torch.bfloat16).requires_grad_()
+            member = factory(module=deepcopy(source))
+            # HF direct-scale parity uses matching dtypes; mixed precision below
+            # follows the fused contract that restores the activation dtype.
+            input_dtype = weight_dtype if factory is RMSNorm else torch.bfloat16
+            left = torch.randn(4, 128, device=device, dtype=input_dtype).requires_grad_()
             right = left.detach().clone().requires_grad_()
             expected = source(left)
             actual = member(right)
             torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
             if actual.dtype != expected.dtype:
-                raise AssertionError("source output dtype promotion must be preserved")
+                raise AssertionError(f"source output dtype differs: actual={actual.dtype}, expected={expected.dtype}")
             upstream = torch.randn_like(expected)
             expected.backward(upstream)
             actual.backward(upstream)
             torch.testing.assert_close(right.grad, left.grad, rtol=2e-2, atol=2e-2)
             torch.testing.assert_close(member.weight.grad, source.weight.grad, rtol=2e-2, atol=2e-2)
-    for cast_order in ("before_weight", "after_weight"):
-        for weight_dtype in (torch.float32, torch.bfloat16):
-            config = SimpleNamespace(hidden_size=128, eps=1e-6)
-            eager = RMSNorm(config=config, cast_order=cast_order,
-                            fp32_weight=weight_dtype == torch.float32).to(device=device, dtype=weight_dtype)
-            torch.nn.init.uniform_(eager.weight, 0.2, 1.8)
-            npu = RMSNorm(config=config, cast_order=cast_order, fp32_weight=weight_dtype == torch.float32,
-                          use_fused_ops=True).to(device=device, dtype=weight_dtype)
-            npu.load_state_dict(eager.state_dict())
-            left = torch.randn(4, 128, device=device, dtype=torch.bfloat16).requires_grad_()
-            right = left.detach().clone().requires_grad_()
-            expected = eager(left)
-            actual = npu(right)
-            torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
-            if actual.dtype != expected.dtype:
-                raise AssertionError("NPU must preserve the declared scale/cast output dtype")
-            upstream = torch.randn_like(expected)
-            expected.backward(upstream)
-            actual.backward(upstream)
-            torch.testing.assert_close(right.grad, left.grad, rtol=2e-2, atol=2e-2)
-            torch.testing.assert_close(npu.weight.grad, eager.weight.grad, rtol=2e-2, atol=2e-2)
+    # NPU RMSNorm accepts FP32 activations only with an FP32 scale.
+    dtype_pairs = ((torch.float32, torch.float32), (torch.bfloat16, torch.float32),
+                   (torch.bfloat16, torch.bfloat16), (torch.float16, torch.float32),
+                   (torch.float16, torch.float16))
+    for input_dtype, weight_dtype in dtype_pairs:
+        npu = RMSNorm(hidden_size=128, eps=1e-6).to(device=device, dtype=weight_dtype)
+        torch.nn.init.uniform_(npu.weight, 0.2, 1.8)
+        reference_weight = npu.weight.detach().clone().requires_grad_()
+        left = torch.randn(4, 128, device=device, dtype=input_dtype).requires_grad_()
+        right = left.detach().clone().requires_grad_()
+        normalized = right.float() * (right.float().square().mean(-1, keepdim=True) + npu.eps).rsqrt()
+        expected = (normalized * reference_weight.float()).to(input_dtype)
+        actual = npu(left)
+        torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+        if actual.dtype != expected.dtype:
+            raise AssertionError("NPU RMSNorm must restore the activation dtype")
+        upstream = torch.randn_like(expected)
+        expected.backward(upstream)
+        actual.backward(upstream)
+        torch.testing.assert_close(left.grad, right.grad, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(npu.weight.grad, reference_weight.grad, rtol=2e-2, atol=2e-2)
     for limit in (0.0, 0.3):
         config = SimpleNamespace(hidden_size=128, intermediate_size=256,
                                  hidden_act="silu", mlp_bias=False, swiglu_limit=0.3)

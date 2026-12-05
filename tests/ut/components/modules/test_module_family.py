@@ -26,9 +26,13 @@ import torch
 from torch import nn
 
 from hyper_parallel.components.modules import family as registry
+from hyper_parallel.components.modules.common.rms_norm import (
+    OffsetRMSNorm, RMSNorm, RMSNormModule,
+)
 from hyper_parallel.components.modules.module_family import (
     FamilyRequest, ResolvedFamily, build_family, collect_family_modules, get_family_build_info, validate_family_context,
 )
+from hyper_parallel.models.module_build import prepare_model_components
 from hyper_parallel.trainer.config.replacement import ReplacementTarget
 from tests.common.mark_utils import arg_mark
 from tests.common.module_family_fixtures import (
@@ -64,6 +68,72 @@ class TunedParallelLinear(ParallelLinear):
         """Record the tuning option while retaining the shared parameter contract."""
         super().__init__(config=config, module=module, module_fqn=module_fqn, context=context)
         self.workspace_size = workspace_size
+
+
+class ParallelRMSNormModule(RMSNormModule):
+    """Alternate RMSNorm member for testing reconstruction from explicit dimensions."""
+
+
+class TestModuleFamilyArguments(unittest.TestCase):
+    """Build and prepare families whose public contract uses explicit dimensions."""
+
+    def setUp(self) -> None:
+        """Restore family declarations after each test's variant changes."""
+        registry_patch = patch.dict(registry._FAMILIES)
+        registry_patch.start()
+        self.addCleanup(registry_patch.stop)
+
+    def test_explicit_dimensions_construct_public_norm_families(self) -> None:
+        """Both public norm factories retain direct dimensions and their initialization."""
+        for factory, initial in ((RMSNorm, 1.0), (OffsetRMSNorm, 0.0)):
+            with self.subTest(factory=factory.__name__):
+                member = factory(hidden_size=8, eps=1e-4)
+                info = get_family_build_info(member)
+                self.assertEqual(member.hidden_size, 8)
+                self.assertEqual(member.eps, 1e-4)
+                torch.testing.assert_close(member.weight, torch.full((8,), initial))
+                self.assertEqual(info.origin, "direct")
+                self.assertIsNone(info.config_snapshot)
+                self.assertEqual(info.request.kwargs, {"hidden_size": 8, "eps": 1e-4})
+                self.assertTrue(getattr(member, "_hp_reset_after_materialization", False))
+
+    def test_saved_request_and_registered_name_accept_dimensions(self) -> None:
+        """The shared builder supports explicit arguments through every target form."""
+        request = FamilyRequest(RMSNorm, {"hidden_size": 8, "eps": 1e-4})
+        for member in (build_family(request), build_family("rms_norm", hidden_size=8, eps=1e-4)):
+            self.assertEqual(member.hidden_size, 8)
+            self.assertEqual(member.eps, 1e-4)
+            self.assertEqual(get_family_build_info(member).origin, "direct")
+
+    def test_preparation_reconstructs_dimensions_and_preserves_parameters(self) -> None:
+        """A topology change rebuilds a direct member from its saved scalar arguments."""
+        declaration = registry.get_module_family(RMSNorm)
+        del registry._FAMILIES[id(RMSNorm)]
+        registry.register_module_family(replace(
+            declaration,
+            variants={**declaration.variants, "parallel": f"{__name__}.ParallelRMSNormModule"},
+            parallel_axis="ep",
+            variant_rules=(registry.VariantRule({"parallel": True}, "parallel"),),
+        ))
+        for device in ("cpu", "meta"):
+            with self.subTest(device=device), torch.device(device):
+                member = RMSNorm(hidden_size=8, eps=1e-4).eval()
+                member.weight.requires_grad_(False)
+                model = nn.Module()
+                model.norm = member
+                model.alias = member
+            context = {"ep_size": 2}
+            with patch("torch.distributed.new_group") as groups:
+                prepared, _ = prepare_model_components(model, context)
+            self.assertIs(type(prepared.norm), ParallelRMSNormModule)
+            self.assertIs(prepared.norm, prepared.alias)
+            self.assertIs(prepared.norm.weight, member.weight)
+            self.assertEqual(prepared.norm.eps, 1e-4)
+            self.assertFalse(prepared.norm.training)
+            self.assertFalse(prepared.norm.weight.requires_grad)
+            self.assertEqual(get_family_build_info(prepared.norm).origin, "direct")
+            self.assertIs(prepare_model_components(model, context)[0].norm, prepared.norm)
+            groups.assert_not_called()
 
 
 class TestModuleFamilyConstruction(unittest.TestCase):

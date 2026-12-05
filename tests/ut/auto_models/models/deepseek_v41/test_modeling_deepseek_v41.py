@@ -31,8 +31,6 @@ try:
 except ImportError as exc:
     raise unittest.SkipTest(f"DeepSeek-V4 Transformers dependency unavailable: {exc}") from exc
 
-from hyper_multicore import MegaMoeExperts
-
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.document_layout import (
     SharedCompressedPackedSequence,
 )
@@ -48,6 +46,7 @@ from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
     DeepseekV41Model,
     bind_shared_expert_forward,
 )
+from tests.common.rms_norm_reference import rms_norm_reference
 
 
 def _config() -> DeepseekV4Config:
@@ -95,6 +94,13 @@ def _native_shared_oracle(module: torch.nn.Module, states: torch.Tensor) -> torc
 class TestV41SharedExpert(unittest.TestCase):
     """Check activation precision, autograd, state compatibility, and entry points."""
 
+    def setUp(self) -> None:
+        """Exercise model orchestration on CPU with a differentiable norm kernel stand-in."""
+        kernel = patch("hyper_parallel.components.modules.common.rms_norm._rms_norm",
+                       side_effect=rms_norm_reference)
+        kernel.start()
+        self.addCleanup(kernel.stop)
+
     def test_natural_document_compressor_matches_separate_documents(self) -> None:
         """Preserve pooling and RoPE across odd document boundaries.
 
@@ -133,6 +139,9 @@ class TestV41SharedExpert(unittest.TestCase):
         Description: Run text/VLM backbones twice with two configured expert layers.
         Expectation: The first expert call sees shared resources, prepared only once.
         """
+        # Other CPU model tests do not need the optional multicore executor.
+        from hyper_multicore import MegaMoeExperts  # pylint: disable=C0415
+
         for vision_enabled in (False, True):
             with self.subTest(vision_enabled=vision_enabled):
                 config = _config()

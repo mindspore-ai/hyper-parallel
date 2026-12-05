@@ -29,10 +29,10 @@ class TestFamilyImportCompatibility(unittest.TestCase):
     """Keep canonical package and implementation exports consistent."""
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
-    def test_default_member_names_are_local(self) -> None:
+    def test_default_member_names_match_registrations(self) -> None:
         """Feature: Module family member names.
         Description: Inspect migrated canonical registrations.
-        Expectation: Every family retains a local default member.
+        Expectation: Norm families default to base; other families default to local.
         """
         entries = (
             ("common.rms_norm", ("RMSNorm", "OffsetRMSNorm")),
@@ -49,11 +49,12 @@ class TestFamilyImportCompatibility(unittest.TestCase):
         )
         for module_name, factories in entries:
             module = importlib.import_module(f"hyper_parallel.components.modules.{module_name}")
+            expected_variant = "base" if module_name == "common.rms_norm" else "local"
             for name in factories:
                 with self.subTest(family=name):
                     family = get_module_family(getattr(module, name))
-                    self.assertEqual(family.default_variant, "local")
-                    self.assertIn("local", family.variants)
+                    self.assertEqual(family.default_variant, expected_variant)
+                    self.assertIn(expected_variant, family.variants)
 
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")

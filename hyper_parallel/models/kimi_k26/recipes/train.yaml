@@ -86,7 +86,6 @@ plan_overrides:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.RMSNorm
-        use_fused_ops: true
 
   # 文本塔保留原始 router 和共享专家，仅由专家族执行路由专家计算与 EP 运输。
   # 当前配置 first_k_dense_replace=1，只匹配第 1 层开始的 MoE 专家。
