@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     )
     from hyper_parallel.components.modules.attention.deepseek_sparse_attention import (
         CPDeepseekSparseAttentionModule, DeepseekSparseAttention, DeepseekSparseAttentionModule,
+        IndexShareContext,
     )
     from hyper_parallel.components.modules.attention.grouped_query_attention import (
         GroupedQueryAttention,
@@ -100,6 +101,7 @@ _EXPORT_TO_MODULE = {
     "DeepseekSparseAttention": "attention.deepseek_sparse_attention",
     "DeepseekSparseAttentionModule": "attention.deepseek_sparse_attention",
     "CPDeepseekSparseAttentionModule": "attention.deepseek_sparse_attention",
+    "IndexShareContext": "attention.deepseek_sparse_attention",
     "GroupedQueryAttention": "attention.grouped_query_attention.grouped_query_attention_family",
     "GatedGroupedQueryAttention": "attention.gated_grouped_query_attention.gated_grouped_query_attention_family",
     "EngramModule": "engram",

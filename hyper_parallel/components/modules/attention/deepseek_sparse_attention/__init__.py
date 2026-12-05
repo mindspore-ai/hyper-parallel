@@ -18,7 +18,7 @@ from hyper_parallel.components.modules.attention.deepseek_sparse_attention.deeps
     DeepseekSparseAttention,
 )
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention.deepseek_sparse_attention import (
-    DeepseekSparseAttentionModule,
+    DeepseekSparseAttentionModule, IndexShareContext,
 )
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention.cp_deepseek_sparse_attention import (
     CPDeepseekSparseAttentionModule,
@@ -26,4 +26,5 @@ from hyper_parallel.components.modules.attention.deepseek_sparse_attention.cp_de
 
 __all__ = [
     "DeepseekSparseAttention", "DeepseekSparseAttentionModule", "CPDeepseekSparseAttentionModule",
+    "IndexShareContext",
 ]

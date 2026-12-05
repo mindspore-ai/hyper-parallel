@@ -106,7 +106,11 @@ def sparse_attention_parallel_spec(*, module: nn.Module, member: Any) -> Paralle
             ),
             "prepare_attention_inputs": ("hidden_states", "position_embeddings", "metadata", "use_dense"),
             "exchange_attention": ("inputs",),
-            "run_attention": ("index_states", "attention_states", "sequence_lengths", "use_dense"),
+            "run_attention": (
+                "index_states", "attention_states", "sequence_lengths", "use_dense",
+                "index_share_context", "mtp_index_share_context", "mtp_iteration",
+                "mtp_query_positions", "mtp_topk_indices",
+            ),
             "project_output": ("output",),
         },
         validate=validate_sparse_attention_layout,

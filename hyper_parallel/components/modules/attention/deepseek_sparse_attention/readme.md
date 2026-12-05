@@ -23,15 +23,31 @@ plan_overrides:
         kv_cp_size: 2
         kv_cp_strategy: allgather
         cp_comm_overlap: true
+        dense_warmup: null
 ```
 
-CP 的三个配置参数写在 `replace.implementation` 下：
+启用 MTP 跨 step 共享时，在支持 MTP 的模型配方中单独设置模型 config：
+
+```yaml
+model:
+  config_overrides:
+    index_share_for_mtp_iteration: true
+```
+
+该字段属于模型 config，不属于 attention replacement 的 `implementation` 参数。每个 MTP DSA
+attention 的 config 必须将 `layer_idx` 标记为 MTP 层（`layer_idx >= num_hidden_layers`），且每个 MTP
+iteration 固定包含一个 DSA attention；`MultiTokenPrediction` 在 step 0 发布共享状态，后续 step 复用该状态。
+各 iteration 的共享配置必须一致，否则构建失败。通用组件当前不负责把被 DeepSeek-V3.2 adapter 忽略的 MTP checkpoint
+加载回来，也不提供 serving 引擎的 request cache 生命周期。
+
+这些构造选项写在 `replace.implementation` 下：
 
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
 | `kv_cp_size` | `1` | 上下文并行大小，与 `accelerator.cp_size` 保持一致；1 表示不开启 CP。 |
 | `kv_cp_strategy` | `allgather` | KV 通信策略，当前仅支持 `allgather`。 |
 | `cp_comm_overlap` | `false` | 是否启用异步 KV 收集。 |
+| `dense_warmup` | `null` | `null` 跟随模型的 `dsa_dense_warm_up`；`true`/`false` 固定 dense warm-up 或 sparse 阶段。 |
 
 TP 度和总 CP 度仍写在 `accelerator` 中，改 `accelerator.cp_size` 时须同步改 `kv_cp_size`。
 `*.self_attn` 匹配完整的注意力模块，框架自动选择本地或上下文并行实现；
@@ -54,3 +70,17 @@ CP 按序列维切分输入和输出，不切分参数。例如 TP2 × CP2 时�
 一半 query token，Indexer 仍保留完整的头数。TP1 时所有参数都不做 TP 切分。
 
 表中描述的是计算布局；启用 FSDP 后，参数的存储分片仍由 FSDP 管理。
+
+## V3.2 Indexer Share
+
+V3.2 local/CP member 支持 `dsa_indexer_types`、`dsa_index_topk_freq`、
+`dsa_index_skip_topk_offset` 和 `dsa_index_share_loss`；未设置这些覆盖项时，会读取模型配置中的
+`indexer_types`、`index_topk_freq` 和 `index_skip_topk_offset`。未提供角色列表和频率配置时，默认按
+GLM cadence 使用 `[full, shared, shared, shared]`，即频率 4、offset 0；模型显式配置仍优先。
+Shared 层复用前方 Full 层的选择，不含自身 Indexer 参数。MTP decoder 通过 `MultiTokenPrediction` 接入时，训练路径支持
+`index_share_for_mtp_iteration: true`：step 0 发布 Top-K 和经 CP gather 后的 KV bank，后续 step
+按 Query 位置减去 MTP iteration 复用同一预测链的 Top-K 行和同一 KV bank，只计算本步 Query 并跳过 Indexer、KV projection
+和 CP gather；配置写在 `model.config_overrides`。该实现不包含推理引擎的 request cache、speculative
+rollback/compaction 接入。CP MTP consumer 要求 adapter 提供每个 step 的位置和 packed 边界；它直接
+消费 step 0 的 gathered KV，不重复通信，CP packed/TND 通过 key range metadata 保持文档边界。CP 下 Full 收集三路 key bank，Shared
+只收集本层 main KV/RoPE key。
