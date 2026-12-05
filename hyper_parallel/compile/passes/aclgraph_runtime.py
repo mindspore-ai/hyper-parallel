@@ -358,7 +358,8 @@ class ACLGraphWrapper:
 
     def _input_change_reason(self, args):
         """Check current arguments against the captured input contracts."""
-        assert self.args is not None and self.input_specs is not None
+        if self.args is None or self.input_specs is None:
+            raise RuntimeError("ACLGraph inputs have not been captured")
         if len(args) != len(self.args):
             return f"argument count {len(self.args)} -> {len(args)}"
         reason = self._container_change_reason(args)
@@ -370,7 +371,8 @@ class ACLGraphWrapper:
             return self._fast_change_reason(args)
         for i, (arg, saved, spec) in enumerate(zip(args, self.args, self.input_specs, strict=True)):
             if isinstance(saved, torch.Tensor):
-                assert spec is not None
+                if spec is None:
+                    raise RuntimeError(f"ACLGraph captured tensor input[{i}] has no layout metadata")
                 reason = self._tensor_change_reason(arg, spec, static=i in self.static_input_indices)
                 if reason is not None:
                     return f"input[{i}] {reason}"
@@ -529,7 +531,8 @@ class ACLGraphWrapper:
             # captures until their last FX consumer. Replay allocates no tensors
             # in this pool, so non-owning handles suffice on subsequent steps.
             return captured_output if captured_output is not None else self.output
-        assert self._flat_outputs is not None and self._output_spec is not None
+        if self._flat_outputs is None or self._output_spec is None:
+            raise RuntimeError("ACLGraph outputs have not been captured")
         # Downstream recordings must still own the un-cloned intermediates.
         # Replay handles become safe only after every region has been recorded.
         outputs = tree_leaves(captured_output) if captured_output is not None else list(self._flat_outputs)

@@ -24,6 +24,7 @@ import urllib.error
 import urllib.request
 
 
+_DEFAULT_RESPONSE_BYTES = 32 * 1024 * 1024
 _response_byte_limit = ContextVar("gateway_response_byte_limit", default=None)
 
 
@@ -38,13 +39,12 @@ def request_gateway_json(
     payload: Mapping[str, Any] | None,
     timeout: float,
     admin_token: str | None = None,
-    max_response_bytes: int | None = 32 * 1024 * 1024,
+    max_response_bytes: int | None = _DEFAULT_RESPONSE_BYTES,
 ) -> dict[str, Any]:
     """Exchange one JSON object with an external harness gateway."""
     if max_response_bytes is None:
-        max_response_bytes = _response_byte_limit.get() or 32 * 1024 * 1024
-    if max_response_bytes is not None and (
-            isinstance(max_response_bytes, bool) or not isinstance(max_response_bytes, int) or max_response_bytes <= 0):
+        max_response_bytes = _response_byte_limit.get() or _DEFAULT_RESPONSE_BYTES
+    if isinstance(max_response_bytes, bool) or not isinstance(max_response_bytes, int) or max_response_bytes <= 0:
         raise ValueError("max_response_bytes must be a positive integer")
     data = None if payload is None else json.dumps(dict(payload)).encode("utf-8")
     headers = {"Content-Type": "application/json"}
@@ -55,7 +55,7 @@ def request_gateway_json(
                     if admin_token is not None else urllib.request.urlopen)
     try:
         with open_request(request, timeout=timeout) as response:
-            content = response.read() if max_response_bytes is None else response.read(max_response_bytes + 1)
+            content = response.read(max_response_bytes + 1)
     except urllib.error.HTTPError as error:
         detail = error.read(4096).decode("utf-8", errors="replace")
         raise RuntimeError(f"{label} gateway HTTP {error.code}: {detail}") from error
@@ -63,7 +63,7 @@ def request_gateway_json(
         raise GatewayTransportError(f"{label} gateway request failed: {error.reason}") from error
     except (OSError, http.client.HTTPException) as error:
         raise GatewayTransportError(f"{label} gateway connection failed: {error}") from error
-    if max_response_bytes is not None and len(content) > max_response_bytes:
+    if len(content) > max_response_bytes:
         raise RuntimeError(f"{label} gateway response exceeded its byte limit")
     try:
         decoded = json.loads(content)
