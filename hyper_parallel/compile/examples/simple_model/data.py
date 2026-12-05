@@ -28,17 +28,17 @@ into the same ``TrainerConfig`` extension points instead:
 
 from __future__ import annotations
 
-from typing import Any, Callable
-
-import torch
-from torch.utils.data import Dataset, default_collate
-
 __all__ = [
     "SyntheticTextDataset",
     "build_dataset",
     "build_collate_fn",
     "build_get_batch",
 ]
+
+from typing import Any, Callable
+
+import torch
+from torch.utils.data import Dataset, default_collate
 
 
 class SyntheticTextDataset(Dataset):

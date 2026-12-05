@@ -14,6 +14,15 @@
 # ============================================================================
 """Public routed-expert configuration, family factory, and low-precision members."""
 
+__all__ = [
+    "EPLowPrecisionGroupedExperts",
+    "GroupedExperts",
+    "GroupedExpertsConfig",
+    "GroupedExpertsModule",
+    "LowPrecisionGroupedExperts",
+    "MoonEPLowPrecisionGroupedExperts",
+]
+
 import importlib
 from typing import TYPE_CHECKING, Any
 
@@ -41,15 +50,6 @@ _EXPORT_TO_MODULE = {
     "GroupedExpertsModule": "grouped_experts",
     **{name: "low_precision_grouped_experts" for name in _LOW_PRECISION_EXPORTS},
 }
-
-__all__ = [
-    "EPLowPrecisionGroupedExperts",
-    "GroupedExperts",
-    "GroupedExpertsConfig",
-    "GroupedExpertsModule",
-    "LowPrecisionGroupedExperts",
-    "MoonEPLowPrecisionGroupedExperts",
-]
 
 
 def __getattr__(name: str) -> Any:  # pylint: disable=invalid-name

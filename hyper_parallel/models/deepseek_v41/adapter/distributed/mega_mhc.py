@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["DeepseekV41HyperMegaMhc"]
+
 from collections.abc import Callable, Mapping
 import math
 from typing import Any
@@ -156,6 +158,3 @@ class DeepseekV41HyperMegaMhc(DeepseekV41PipelinedHyperConnection):
             num_iters=self.hc_sinkhorn_iters,
             token_tile=self.token_tile,
         )
-
-
-__all__ = ["DeepseekV41HyperMegaMhc"]

@@ -14,6 +14,8 @@
 # ============================================================================
 """HiFloat8 hooks for the shared Dense low-precision autograd flow."""
 
+__all__ = ["HiFloat8LinearStrategy"]
+
 from typing import Optional
 
 import torch
@@ -118,6 +120,3 @@ class HiFloat8LinearStrategy(LinearStrategy):
             layout=layout,
             output_dtype=output_dtype,
         )
-
-
-__all__ = ["HiFloat8LinearStrategy"]

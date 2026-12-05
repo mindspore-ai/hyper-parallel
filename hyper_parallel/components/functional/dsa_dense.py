@@ -16,6 +16,11 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "dsa_dense_indexer_kl_loss",
+    "dsa_dense_indexer_lse",
+]
+
 from typing import Any, Tuple
 
 import torch
@@ -161,9 +166,3 @@ def dsa_dense_indexer_kl_loss(
         indexer_lse, scale, query_rope, key_rope, query_lengths, key_lengths,
         layout, float(loss_coefficient),
     )
-
-
-__all__ = [
-    "dsa_dense_indexer_kl_loss",
-    "dsa_dense_indexer_lse",
-]

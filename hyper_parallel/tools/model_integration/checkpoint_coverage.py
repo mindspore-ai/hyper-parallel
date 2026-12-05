@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["build_checkpoint_coverage"]
+
 import fnmatch
 import re
 from typing import Any, Optional
@@ -221,6 +223,3 @@ def build_checkpoint_coverage(
         "intentional_inference_only": len(inference_only),
         "entries": entries,
     }, findings
-
-
-__all__ = ["build_checkpoint_coverage"]

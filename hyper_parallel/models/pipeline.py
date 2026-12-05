@@ -14,6 +14,8 @@
 # ============================================================================
 """Model-owned pipeline partitioning before parameter sharding and loading."""
 
+__all__ = ["PipelineAdapterSpec", "PipelineConfig", "PipelinePartition", "partition_model"]
+
 from dataclasses import dataclass, field
 from typing import Callable, Literal, Optional
 
@@ -149,6 +151,3 @@ def partition_model(model: nn.Module, mesh: object, config: Optional[PipelineCon
         name for name, _ in model.named_parameters()
     )
     model._hp_pipeline_partition = partition  # pylint: disable=protected-access
-
-
-__all__ = ["PipelineAdapterSpec", "PipelineConfig", "PipelinePartition", "partition_model"]

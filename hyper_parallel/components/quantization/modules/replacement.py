@@ -14,6 +14,8 @@
 # ============================================================================
 """Legacy policy-based replacement factory for Dense Linear modules."""
 
+__all__ = ["replace_linear"]
+
 from collections.abc import Mapping
 from typing import Any
 
@@ -39,6 +41,3 @@ def replace_linear(
         context=context,
         scheme=context.get("low_precision"),
     )
-
-
-__all__ = ["replace_linear"]

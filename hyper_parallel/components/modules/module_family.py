@@ -16,6 +16,14 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "ModuleFamily", "SelectorSpec", "VariantRule", "FamilyRequest", "ResolvedFamily",
+    "FamilyBuildInfo", "FamilyBoundary", "register_module_family", "get_module_family",
+    "get_family_selector_specs", "resolve_module_family_target", "resolve_family", "build_family",
+    "get_family_build_info", "collect_family_modules", "validate_family_context",
+    "FamilyShardingContext",
+]
+
 import inspect
 from collections.abc import Mapping
 from copy import deepcopy
@@ -37,15 +45,6 @@ from hyper_parallel.components.modules.family import (
     register_module_family,
     resolve_module_family_target,
 )
-
-
-__all__ = [
-    "ModuleFamily", "SelectorSpec", "VariantRule", "FamilyRequest", "ResolvedFamily",
-    "FamilyBuildInfo", "FamilyBoundary", "register_module_family", "get_module_family",
-    "get_family_selector_specs", "resolve_module_family_target", "resolve_family", "build_family",
-    "get_family_build_info", "collect_family_modules", "validate_family_context",
-    "FamilyShardingContext",
-]
 
 
 @dataclass(frozen=True)

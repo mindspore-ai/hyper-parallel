@@ -14,6 +14,8 @@
 # ============================================================================
 """Configure DeepSeek-V4.1 model-specific checkpoint replay invariants."""
 
+__all__ = ["configure_deepseek_v41_activation_checkpointing"]
+
 from typing import Any
 
 from hyper_parallel.core.activation_memory.wrapper import (
@@ -60,6 +62,3 @@ def configure_deepseek_v41_activation_checkpointing(model: Any) -> None:
                     # All ranks must replay every Ulysses/FSDP collective.
                     early_stop=False,
                 )
-
-
-__all__ = ["configure_deepseek_v41_activation_checkpointing"]

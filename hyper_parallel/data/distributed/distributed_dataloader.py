@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["DistributedDataLoader"]
+
 import copy
 from collections import deque
 from collections.abc import Iterator, Mapping
@@ -472,6 +474,3 @@ class DistributedDataLoader(Iterator[Any]):
         self._last_ready_event = None
         self._has_delivered = False
         self._delivered_state = self._source.snapshot()
-
-
-__all__ = ["DistributedDataLoader"]

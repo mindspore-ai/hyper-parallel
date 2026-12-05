@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["EvidenceStore", "find_repository_root"]
+
 import csv
 import json
 import os
@@ -78,6 +80,7 @@ class EvidenceStore:
 
     @staticmethod
     def _atomic_write(path: Path, content: str) -> None:
+        """Replace the evidence file after flushing its complete contents to disk."""
         path.parent.mkdir(parents=True, exist_ok=True)
         descriptor, temporary_name = tempfile.mkstemp(
             dir=path.parent,
@@ -284,6 +287,3 @@ class EvidenceStore:
         output_path = self.path(relative_path)
         self._atomic_write(output_path, content)
         return output_path
-
-
-__all__ = ["EvidenceStore", "find_repository_root"]

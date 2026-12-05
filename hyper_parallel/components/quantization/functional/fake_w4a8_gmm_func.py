@@ -14,6 +14,8 @@
 # ============================================================================
 """Fake-QAT W4A8 strategy for the shared grouped-linear lifecycle."""
 
+__all__ = ["FakeW4A8GroupedLinear"]
+
 import torch
 
 from hyper_parallel.components.quantization.config import (
@@ -167,6 +169,3 @@ class FakeW4A8GroupedLinear(GroupedLinear):
             block_size=self.block_size,
             output_dtype=output_dtype,
         )
-
-
-__all__ = ["FakeW4A8GroupedLinear"]

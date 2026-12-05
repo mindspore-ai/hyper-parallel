@@ -16,6 +16,11 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "InputIdentityRecorder",
+    "ParameterProbeRecorder",
+]
+
 import dataclasses
 import fnmatch
 import hashlib
@@ -576,9 +581,3 @@ class ParameterProbeRecorder:
                 f"parameter_probes/rank{self.rank}.jsonl",
                 record,
             )
-
-
-__all__ = [
-    "InputIdentityRecorder",
-    "ParameterProbeRecorder",
-]

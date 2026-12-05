@@ -16,6 +16,12 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "build_auto_processor",
+    "OmniDataTransform",
+    "AutoProcessorTransform",
+]
+
 import copy
 import io
 import os
@@ -485,10 +491,3 @@ class _OmniTransformStrategy:
             return []
 
         return [prepared_sample]
-
-
-__all__ = [
-    "build_auto_processor",
-    "OmniDataTransform",
-    "AutoProcessorTransform",
-]

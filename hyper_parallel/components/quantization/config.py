@@ -14,6 +14,20 @@
 # ============================================================================
 """Typed low-precision policies and their FQN-independent dtype-scheme catalog."""
 
+__all__ = [
+    "MXBlockSizeValue",
+    "LowPrecisionConfig",
+    "LowPrecisionDtypeScheme",
+    "CSA2IndexerQKFormat",
+    "CSA2MainKVFormat",
+    "CSA2SWAKVFormat",
+    "MAIN_KV_GROUP_SIZE",
+    "SWA_KV_GROUP_SIZE",
+    "MX_BLOCK_SIZE_32",
+    "SUPPORTED_MX_BLOCK_SIZES",
+    "validate_mx_block_size",
+]
+
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from typing import Literal, Optional, TypeAlias, Union, cast
@@ -393,18 +407,3 @@ class LowPrecisionConfig:
         if self.default_dtype_scheme is not None:
             result["default_dtype_scheme"] = self.default_dtype_scheme
         return result
-
-
-__all__ = [
-    "MXBlockSizeValue",
-    "LowPrecisionConfig",
-    "LowPrecisionDtypeScheme",
-    "CSA2IndexerQKFormat",
-    "CSA2MainKVFormat",
-    "CSA2SWAKVFormat",
-    "MAIN_KV_GROUP_SIZE",
-    "SWA_KV_GROUP_SIZE",
-    "MX_BLOCK_SIZE_32",
-    "SUPPORTED_MX_BLOCK_SIZES",
-    "validate_mx_block_size",
-]

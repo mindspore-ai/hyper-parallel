@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["ExternalStepSource"]
+
 from collections.abc import Iterator, Sequence
 from typing import Any, Protocol
 
@@ -29,6 +31,3 @@ class ExternalStepSource(Protocol):
 
     def __iter__(self) -> Iterator[Sequence[Sequence[Any]]]:
         """Return an iterator over complete local steps."""
-
-
-__all__ = ["ExternalStepSource"]

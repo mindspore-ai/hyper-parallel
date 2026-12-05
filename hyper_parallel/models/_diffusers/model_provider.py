@@ -16,6 +16,13 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "DiffusersDiTModelProvider",
+    "build_diffusers_model",
+    "normalize_diffusers_config",
+    "resolve_diffusers_component_path",
+]
+
 import inspect
 import json
 from collections.abc import Mapping
@@ -248,11 +255,3 @@ class DiffusersDiTModelProvider:
             config,
             for_pretrained_loading=False,
         )
-
-
-__all__ = [
-    "DiffusersDiTModelProvider",
-    "build_diffusers_model",
-    "normalize_diffusers_config",
-    "resolve_diffusers_component_path",
-]

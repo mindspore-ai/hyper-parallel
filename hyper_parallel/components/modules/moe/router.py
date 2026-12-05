@@ -15,6 +15,11 @@
 """Gate and score-corrected grouped Top-K router module families."""
 from __future__ import annotations
 
+__all__ = [
+    "Gate", "GateModule", "MegaGateModule", "ScoreCorrectedTopKRouter", "ScoreCorrectedTopKRouterModule",
+    "balanced_expert_indices", "routing_scores", "select_topk_scores",
+]
+
 from collections.abc import Mapping
 from functools import lru_cache
 from math import isfinite, prod, sqrt
@@ -794,9 +799,3 @@ register_module_family(
         sharding=corrected_router_sharding,
     )
 )
-
-
-__all__ = [
-    "Gate", "GateModule", "MegaGateModule", "ScoreCorrectedTopKRouter", "ScoreCorrectedTopKRouterModule",
-    "balanced_expert_indices", "routing_scores", "select_topk_scores",
-]

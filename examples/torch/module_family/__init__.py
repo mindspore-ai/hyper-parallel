@@ -16,9 +16,9 @@
 
 from __future__ import annotations
 
+__all__ = ["CausalAttention", "DecoderConfig", "FamilyDecoder", "GroupedExperts"]
+
 from examples.torch.module_family.attention import CausalAttention
 from examples.torch.module_family.config import DecoderConfig
 from examples.torch.module_family.grouped_experts import GroupedExperts
 from examples.torch.module_family.model import FamilyDecoder
-
-__all__ = ["CausalAttention", "DecoderConfig", "FamilyDecoder", "GroupedExperts"]

@@ -26,6 +26,16 @@ half-written bundle can never be imported.
 
 from __future__ import annotations
 
+__all__ = [
+    "ArtifactLayout",
+    "artifact_generation_lock",
+    "clean_temp_artifacts",
+    "ensure_artifact_dir",
+    "resolve_default_artifact_layout",
+    "resolve_model_artifact_layout",
+    "write_bundle_atomic",
+]
+
 from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass
@@ -382,14 +392,3 @@ def _file_identity(path: str) -> tuple[int, int, int] | None:
     except FileNotFoundError:
         return None
     return result.st_ino, result.st_mtime_ns, result.st_size
-
-
-__all__ = [
-    "ArtifactLayout",
-    "artifact_generation_lock",
-    "clean_temp_artifacts",
-    "ensure_artifact_dir",
-    "resolve_default_artifact_layout",
-    "resolve_model_artifact_layout",
-    "write_bundle_atomic",
-]

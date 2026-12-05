@@ -14,6 +14,8 @@
 # ============================================================================
 """FSDP execution policy for Qwen3.5-MoE and Qwen3.6 VLMs."""
 
+__all__ = ["get_fsdp_execution_order"]
+
 from typing import Any
 
 
@@ -32,6 +34,3 @@ def get_fsdp_execution_order(model: Any, module_fqns: tuple[str, ...]) -> tuple[
     if embedding_fqn not in module_fqns:
         return module_fqns
     return (embedding_fqn,) + tuple(fqn for fqn in module_fqns if fqn != embedding_fqn)
-
-
-__all__ = ["get_fsdp_execution_order"]

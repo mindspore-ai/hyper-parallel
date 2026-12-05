@@ -14,6 +14,8 @@
 # ============================================================================
 """Wan attention backend configuration through module replacement rules."""
 
+__all__ = ["replace_wan_attention_backend"]
+
 from collections.abc import Mapping
 from typing import Any
 
@@ -58,6 +60,3 @@ def replace_wan_attention_backend(
         )
     set_backend(backend)
     return module
-
-
-__all__ = ["replace_wan_attention_backend"]

@@ -14,7 +14,7 @@
 # ============================================================================
 """Optional model scoring service; task reward functions live in examples."""
 
+__all__ = ["RewardModelClient", "load_reward_function", "score_model_batch", "scorer_fingerprint"]
+
 from rl.reward_model.client import RewardModelClient
 from rl.reward_model.scoring import load_reward_function, score_model_batch, scorer_fingerprint
-
-__all__ = ["RewardModelClient", "load_reward_function", "score_model_batch", "scorer_fingerprint"]

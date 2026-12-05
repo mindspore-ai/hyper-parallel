@@ -18,11 +18,11 @@ Prepared Arrow datasets share the Indexed split and sampling pipeline.
 Offline indexed I/O tools live in ``hyper_parallel.data.tools.io``.
 """
 
+__all__ = ["SFTFromMRDataset"]
+
 from pathlib import Path
 
 from hyper_parallel.data.offline.dataset import SFTFromMRDataset
-
-__all__ = ["SFTFromMRDataset"]
 
 
 def _extend_native_path(package_file: str, package_path: list[str]) -> None:

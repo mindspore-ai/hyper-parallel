@@ -423,10 +423,6 @@ class BaseTrainer(Stateful, ABC):
             # item 5); the Trainer no longer patches it afterwards.
             model_init_dtype=self.config.model_init_dtype,
         )
-        self._finalize_model_build(build)
-
-    def _finalize_model_build(self, build: Callable) -> None:
-        """Validate parameter dtypes and derive Trainer-owned model runtime state."""
         if self.config.pipeline.schedule == "mpipe" and self.mesh.dp_size != 1:
             raise ValueError("MPipe currently requires DP1 for variable-image visual FSDP execution")
         self.model = build(distributed_setup=self.distributed_setup)
@@ -434,6 +430,10 @@ class BaseTrainer(Stateful, ABC):
             if getattr(self.model, "_hp_pipeline_partition", None) is None:
                 raise ValueError("Eager Trainer PP requires a model factory that installs a pipeline partition")
             self.model = self._combine_pipeline_chunks(build)
+        self._finalize_model_build()
+
+    def _finalize_model_build(self) -> None:
+        """Validate the built model's parameter dtypes and initialize its Trainer state."""
         _validate_optimize_dtype(
             self.model,
             fp32_main_params=self.config.optimizer.fp32_main_params,

@@ -14,7 +14,7 @@
 # ============================================================================
 """Public gated_multi_latent_attention construction and concrete algorithm."""
 
+__all__ = ["GatedMultiLatentAttention", "GatedMultiLatentAttentionModule"]
+
 from .gated_multi_latent_attention import GatedMultiLatentAttentionModule
 from .gated_multi_latent_attention_family import GatedMultiLatentAttention
-
-__all__ = ["GatedMultiLatentAttention", "GatedMultiLatentAttentionModule"]

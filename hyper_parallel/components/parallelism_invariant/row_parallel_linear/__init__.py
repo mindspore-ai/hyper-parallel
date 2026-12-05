@@ -13,7 +13,8 @@
 # limitations under the License.
 # ============================================================================
 """Independent Level 3 PIK; does not patch model or framework modules."""
-from .linear import PikContext, pik_linear, pik_linear_inference, prepare_pik
-from .plan import PikPlan
 
 __all__ = ["PikPlan", "PikContext", "prepare_pik", "pik_linear", "pik_linear_inference"]
+
+from .linear import PikContext, pik_linear, pik_linear_inference, prepare_pik
+from .plan import PikPlan

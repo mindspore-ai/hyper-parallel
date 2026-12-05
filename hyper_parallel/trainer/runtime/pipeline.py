@@ -14,6 +14,8 @@
 # ============================================================================
 """Bridge Trainer microbatches and loss semantics to the HP pipeline scheduler."""
 
+__all__ = ["TrainerPipeline"]
+
 from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import nullcontext
@@ -263,6 +265,3 @@ class TrainerPipeline:
             self.batches = None
             self.router_stats = None
             self.metrics.clear()
-
-
-__all__ = ["TrainerPipeline"]

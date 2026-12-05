@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["DeepseekV41MegaMoeExperts"]
+
 from collections.abc import Mapping
 import math
 from typing import Any, TYPE_CHECKING
@@ -163,6 +165,3 @@ class DeepseekV41MegaMoeExperts(nn.Module):
         if self._executor is not None:
             self._executor.close()
             self._executor = None
-
-
-__all__ = ["DeepseekV41MegaMoeExperts"]

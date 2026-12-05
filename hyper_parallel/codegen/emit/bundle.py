@@ -32,6 +32,13 @@ passing separate copies would create a second source of truth.
 
 from __future__ import annotations
 
+__all__ = [
+    "emit_bundle",
+    "emit_diff",
+    "emit_init_file",
+    "emit_modeling_file",
+]
+
 import logging
 import os
 import re
@@ -340,11 +347,3 @@ def _source_basename(layout: ArtifactLayout) -> str:
     if name.endswith("_gen_npu.py"):
         return name[: -len("_gen_npu.py")] + ".py"
     return name
-
-
-__all__ = [
-    "emit_bundle",
-    "emit_diff",
-    "emit_init_file",
-    "emit_modeling_file",
-]

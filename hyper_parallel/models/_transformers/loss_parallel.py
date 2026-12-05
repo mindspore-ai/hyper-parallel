@@ -14,6 +14,8 @@
 # ============================================================================
 """Transformers-compatible causal language-model loss for sharded logits."""
 
+__all__ = ["causal_lm_loss_parallel"]
+
 from typing import Any, Optional
 
 # Transformers model adapters implement PyTorch-native model contracts.
@@ -89,6 +91,3 @@ def causal_lm_loss_parallel(
         if torch.is_tensor(denominator):
             denominator = denominator.to(loss.device)
     return loss / denominator
-
-
-__all__ = ["causal_lm_loss_parallel"]

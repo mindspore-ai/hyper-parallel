@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["ManifestError", "ValidationManifest", "load_manifest"]
+
 import copy
 import hashlib
 import importlib
@@ -43,6 +45,7 @@ def _mapping(value: Any, path: str, required: bool = True) -> dict[str, Any]:
 
 
 def _local_path(value: Any, base_dir: Path, field_path: str) -> Optional[Path]:
+    """Resolve an optional local path relative to the manifest directory."""
     if value is None:
         return None
     if not isinstance(value, str) or not value:
@@ -161,7 +164,7 @@ class ValidationManifest:
                     candidate = path / relative_name
                     if candidate.is_file():
                         metadata_files.append(candidate)
-                metadata_files.sort(key=lambda candidate: str(candidate.relative_to(path)))
+                metadata_files.sort(key=str)
                 fingerprints[field_path] = {
                     "path": str(path),
                     "exists": True,
@@ -346,6 +349,3 @@ def load_manifest(path: str | Path, output_dir: str | Path | None = None) -> Val
         launcher=launcher,
         output_dir=resolved_output,
     )
-
-
-__all__ = ["ManifestError", "ValidationManifest", "load_manifest"]

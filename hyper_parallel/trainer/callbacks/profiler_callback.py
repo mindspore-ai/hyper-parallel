@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["ProfilerCallback"]
+
 import json
 import logging
 from pathlib import Path
@@ -335,6 +337,3 @@ class ProfilerCallback(Callback):
             self.profiler.stop()
         self.profiler = None
         self._is_profiler_started = False
-
-
-__all__ = ["ProfilerCallback"]

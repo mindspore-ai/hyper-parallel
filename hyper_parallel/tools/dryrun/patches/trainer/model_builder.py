@@ -14,6 +14,12 @@
 # ============================================================================
 """Training-flow patch deferring model weight materialization during dry-run."""
 
+__all__ = [
+    "install_model_build_patches",
+    "is_model_materialization_deferred",
+    "model_build_context",
+]
+
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Iterator
@@ -84,10 +90,3 @@ def install_model_build_patches() -> None:
     model_builder.is_model_materialization_deferred = is_model_materialization_deferred
     auto_model._model_init_context = model_init_context
     model_builder._dryrun_model_build_patched = True
-
-
-__all__ = [
-    "install_model_build_patches",
-    "is_model_materialization_deferred",
-    "model_build_context",
-]

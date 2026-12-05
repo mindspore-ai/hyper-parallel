@@ -14,6 +14,6 @@
 # ============================================================================
 """Qwen3-MoE expert-parallel adapter; attention CP belongs to the GQA family."""
 
-from hyper_parallel.models.qwen3_moe.adapter.distributed.expert_parallel import qwen3moe_ep_compute_fn
-
 __all__ = ["qwen3moe_ep_compute_fn"]
+
+from hyper_parallel.models.qwen3_moe.adapter.distributed.expert_parallel import qwen3moe_ep_compute_fn

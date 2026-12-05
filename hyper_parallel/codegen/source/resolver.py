@@ -21,6 +21,15 @@ Remote-code siblings are copied by the bundle emitter for source inspection.
 """
 from __future__ import annotations
 
+__all__ = [
+    "ResolvedSource",
+    "import_module_file",
+    "resolve_hf_source",
+    "resolve_remote_code_file",
+    "resolve_remote_siblings",
+    "resolve_source_identity",
+]
+
 import importlib.util
 import logging
 import os
@@ -413,13 +422,3 @@ def _build_resolved_source(
         architecture=arch,
         model_type=model_type,
     )
-
-
-__all__ = [
-    "ResolvedSource",
-    "import_module_file",
-    "resolve_hf_source",
-    "resolve_remote_code_file",
-    "resolve_remote_siblings",
-    "resolve_source_identity",
-]

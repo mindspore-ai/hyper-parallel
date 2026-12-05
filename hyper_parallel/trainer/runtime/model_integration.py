@@ -16,6 +16,13 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "DisabledModelIntegrationSession",
+    "ModelIntegrationSession",
+    "TrainerModelIntegrationSession",
+    "build_model_integration_session",
+]
+
 import os
 import time
 from pathlib import Path
@@ -632,11 +639,3 @@ def build_model_integration_session(
         global_rank=global_rank,
         mesh_context=mesh_context,
     )
-
-
-__all__ = [
-    "DisabledModelIntegrationSession",
-    "ModelIntegrationSession",
-    "TrainerModelIntegrationSession",
-    "build_model_integration_session",
-]

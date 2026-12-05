@@ -14,6 +14,11 @@
 # ============================================================================
 """Training-flow distributed and FSDP patches for FakeTensor dry-run."""
 
+__all__ = [
+    "fsdp_device_context",
+    "install_distributed_patches",
+]
+
 from contextlib import contextmanager
 from typing import Any, Iterator
 
@@ -87,9 +92,3 @@ def fsdp_device_context(simulation_device: torch.device) -> Iterator[None]:
     finally:
         fully_shard_api._get_device_from_mesh = original_device_resolver
         DeviceMesh.concatenate = staticmethod(original_concatenate)
-
-
-__all__ = [
-    "fsdp_device_context",
-    "install_distributed_patches",
-]
