@@ -21,6 +21,7 @@ choose devices, topology, data, steps, and acceptance tolerances.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal, Optional
 
@@ -156,7 +157,8 @@ class DataValidationSpec:
 
     The declaration is intentionally about observable fields rather than a
     concrete Dataset or DataLoader implementation. The Trainer combines it
-    with the actual batch/runtime adapters and first-step inputs.
+    with the actual batch/runtime adapters and first-step inputs. The optional
+    input identity projection canonicalizes model and loss inputs for hashing.
     """
 
     required_forward_fields: tuple[str, ...] = ()
@@ -167,6 +169,9 @@ class DataValidationSpec:
     labels_are_shifted: Optional[bool] = None
     deterministic_replay_required: bool = True
     processor_revision_required: bool = False
+    input_identity_projection: Optional[
+        Callable[[Mapping[str, Any], Mapping[str, Any]], tuple[Mapping[str, Any], Mapping[str, Any]]]
+    ] = None
 
 
 @dataclass(frozen=True)

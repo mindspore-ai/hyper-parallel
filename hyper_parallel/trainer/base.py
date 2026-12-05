@@ -824,8 +824,10 @@ class BaseTrainer(Stateful, ABC):
             tp_group=self.device_mesh["tp"].get_group() if self.mesh.sequence_parallel else None,
         )
         self.state = TrainerState()
-        # Raw AUX is not normalized with the backward loss; average its observations.
-        self.environ_meter_callback = EnvironMeterCallback(self, microbatch_mean_metrics=("router_aux_loss",))
+        adapter = resolve_model_adapter(self.model)
+        self.environ_meter_callback = EnvironMeterCallback(
+            self, microbatch_sum_metrics=() if adapter is None else adapter.microbatch_sum_metrics,
+        )
         self.tqdm_callback = TqdmCallback(self)
         self.logging_callback = LoggingCallback(self)
         self.evaluate_callback = EvaluateCallback(self)
@@ -1028,7 +1030,8 @@ class BaseTrainer(Stateful, ABC):
                 model_ref.pending_extra_metrics = None
         if extra_metrics:
             for name, value in extra_metrics.items():
-                loss_dict[name] = value.detach().float()
+                if name not in loss_dict:
+                    loss_dict[name] = value.detach().float()
         # Log-only outputs share the eager/graph path without entering backward loss.
         moe_monitor = getattr(self, "moe_monitor", None)
         if moe_monitor is not None:
