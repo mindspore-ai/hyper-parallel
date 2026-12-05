@@ -59,10 +59,10 @@ The forward algorithm is the CSA2 implementation in this directory. Retaining th
 construction order preserves seeded initialization and checkpoint names; it does not
 select the HF V4 attention algorithm.
 
-The four CSA2 normalization sites use the public `RMSNorm` family on direct construction.
-Its reference member preserves FP32 normalization, the cast before scale multiplication,
-and the existing scale Parameter. The V4.1 initializer restores these scales to one after
-meta materialization. Adopting a source attention preserves its existing child modules.
+The four CSA2 normalization sites use public fused `RMSNorm` modules on direct
+construction. The V4.1 initializer restores their scales to one after meta
+materialization. Adopting a source attention preserves its existing Norm children,
+including their parameters and numerical implementation.
 
 CSA2 `use_fused_ops` controls Indexer, attention and KL, independently of normalization.
 To select fused normalization explicitly, add an RMSNorm replacement, for example:
@@ -74,7 +74,6 @@ plan_overrides:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.RMSNorm
-        use_fused_ops: true
 ```
 
 The same rule can target `kv_norm`, `compressor.norm` or `indexer.k_norm` where present.

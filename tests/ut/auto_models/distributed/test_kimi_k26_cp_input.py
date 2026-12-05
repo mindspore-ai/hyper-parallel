@@ -17,7 +17,7 @@
 The CP contract is "replicated vision, sharded text": every CP rank runs the
 vision tower on the complete sequence, then the text tower receives only this
 rank's ``[cp_rank*L, (cp_rank+1)*L)`` window of ``inputs_embeds`` together with
-globally-offset ``position_ids`` and a 4D offset-aware causal+padding mask.
+globally-offset ``position_ids`` and a compact global padding view for the MLA family.
 """
 # pylint: disable=wrong-import-position
 
@@ -31,22 +31,22 @@ os.environ.setdefault("HYPER_PARALLEL_PLATFORM", "torch")
 import torch
 from torch import nn
 
-from hyper_parallel.models.kimi_k26.adapter.distributed.context_parallel import (
-    bind_context_parallel,
-    build_cp_attention_mask,
-)
+from hyper_parallel.models.kimi_k26.dataset_adapter import KimiVLMParallelBatch
+from hyper_parallel.models.kimi_k26.modeling_kimi_k26 import KimiLanguageModel, bind_context_parallel
 
 
-class _RecordingLanguageModel(nn.Module):
+class _RecordingLanguageModel(KimiLanguageModel):  # pylint: disable=abstract-method
     """Text tower stand-in that records the kwargs it is entered with."""
 
-    def __init__(self) -> None:
+    def __init__(self) -> None:  # pylint: disable=super-init-not-called
         """Initialize an empty call log."""
-        super().__init__()
+        # Initialize registries without allocating the inherited HF architecture a second time.
+        nn.Module.__init__(self)  # pylint: disable=non-parent-init-called
         self.calls = []
 
-    def forward(self, **kwargs: Any) -> Any:
+    def _run_language(self, *args: Any, **kwargs: Any) -> Any:
         """Record one call and return the kwargs unchanged."""
+        del args
         self.calls.append(dict(kwargs))
         return kwargs
 
@@ -88,56 +88,6 @@ def _make_kwargs(seq_len=8, pad_tail=2, batch_size=2):
     }
 
 
-class TestBuildCpAttentionMask(unittest.TestCase):
-    """``build_cp_attention_mask`` matches causal-offset + padding semantics."""
-
-    def test_mask_is_offset_causal_and_padding_aware(self):
-        """Row i of rank r admits j <= r*L + i and un-padded K/V positions."""
-        seq_len, cp_size, pad_tail = 8, 2, 2
-        local_len = seq_len // cp_size
-        attention_mask = torch.ones(2, seq_len, dtype=torch.long)
-        attention_mask[:, seq_len - pad_tail:] = 0
-
-        for cp_rank in range(cp_size):
-            with self.subTest(cp_rank=cp_rank):
-                mask = build_cp_attention_mask(
-                    attention_mask,
-                    q_len=local_len,
-                    kv_len=seq_len,
-                    query_offset=cp_rank * local_len,
-                    device=torch.device("cpu"),
-                )
-                self.assertEqual(tuple(mask.shape), (2, 1, local_len, seq_len))
-                self.assertEqual(mask.dtype, torch.bool)
-                for batch in range(2):
-                    for row in range(local_len):
-                        for col in range(seq_len):
-                            expected = (
-                                col <= cp_rank * local_len + row
-                                and attention_mask[batch, col].item() == 1
-                            )
-                            self.assertEqual(
-                                bool(mask[batch, 0, row, col].item()), expected
-                            )
-
-    def test_mask_requires_the_complete_sequence(self):
-        """The mask must be a 2D [B, S] tensor covering every rank's K/V."""
-        with self.assertRaisesRegex(ValueError, "requires a 2D attention_mask"):
-            build_cp_attention_mask(
-                None, q_len=4, kv_len=8, query_offset=0, device=torch.device("cpu")
-            )
-        with self.assertRaisesRegex(ValueError, "expects a 2D"):
-            build_cp_attention_mask(
-                torch.ones(2, 1, 4, 8), q_len=4, kv_len=8, query_offset=0,
-                device=torch.device("cpu"),
-            )
-        with self.assertRaisesRegex(ValueError, "complete sequence"):
-            build_cp_attention_mask(
-                torch.ones(2, 4), q_len=4, kv_len=8, query_offset=0,
-                device=torch.device("cpu"),
-            )
-
-
 class TestBindContextParallel(unittest.TestCase):
     """``bind_context_parallel`` installs the rank-local text-tower input."""
 
@@ -175,20 +125,56 @@ class TestBindContextParallel(unittest.TestCase):
                     cp_rank * local_len, (cp_rank + 1) * local_len
                 ).unsqueeze(0).expand(kwargs["inputs_embeds"].shape[0], -1)
                 self.assertTrue(torch.equal(call["position_ids"], expected_positions))
-                self.assertEqual(tuple(call["attention_mask"].shape), (2, 1, local_len, seq_len))
+                self.assertEqual(tuple(call["attention_mask"].shape), (2, 1, 1, seq_len))
+                torch.testing.assert_close(call["attention_mask"][:, 0, 0], kwargs["attention_mask"].bool())
                 self.assertNotIn("input_ids", call)
-                self.assertIsNone(call["past_key_values"])
+                self.assertIsNone(call["cache"])
+                self.assertNotIn("past_key_values", call)
                 self.assertFalse(call["use_cache"])
+
+    def test_cp_padding_storage_is_linear(self):
+        """A long sequence uses token validity only, including an omitted no-padding mask."""
+        for supplied in (True, False):
+            with self.subTest(supplied=supplied):
+                model = _FakeModel()
+                bind_context_parallel(model, _FakeMesh(2, 1))
+                kwargs = _make_kwargs(seq_len=32768)
+                kwargs["attention_mask"] = kwargs["attention_mask"].bool() if supplied else None
+                call = model.model.language_model(**kwargs)
+                mask = call["attention_mask"]
+                self.assertEqual(mask.shape[-2:], (1, 32768))
+                self.assertLessEqual(mask.untyped_storage().nbytes(), 2 * 32768)
+                if supplied:
+                    self.assertEqual(mask.data_ptr(), kwargs["attention_mask"].data_ptr())
+                else:
+                    self.assertTrue(mask.all())
+        for mask in (torch.ones(2, 7), torch.ones(3, 8), torch.ones(2, 1, 8)):
+            kwargs["inputs_embeds"] = torch.randn(2, 8, 4)
+            kwargs["position_ids"] = None
+            kwargs["attention_mask"] = mask
+            with self.assertRaisesRegex(ValueError, "global padding mask"):
+                model.model.language_model(**kwargs)
 
     def test_bind_is_idempotent(self):
         """Rebinding a sharded tower keeps the already-installed forward."""
         model = _FakeModel()
         bind_context_parallel(model, _FakeMesh(2, 0))
-        installed = vars(model.model.language_model)["forward"]
+        installed = type(model.model.language_model).forward
 
         bind_context_parallel(model, _FakeMesh(2, 0))
 
-        self.assertIs(vars(model.model.language_model)["forward"], installed)
+        self.assertIs(type(model.model.language_model).forward, installed)
+        self.assertNotIn("forward", vars(model.model.language_model))
+
+    def test_cp_preserves_explicit_global_positions(self):
+        """Caller-owned offsets and packed position resets survive local slicing."""
+        model = _FakeModel()
+        bind_context_parallel(model, _FakeMesh(2, 1))
+        kwargs = _make_kwargs()
+        kwargs["position_ids"] = torch.tensor([[8, 9, 0, 1, 2, 0, 1, 2]]).expand(2, -1)
+        model.model.language_model(**kwargs)
+        torch.testing.assert_close(model.model.language_model.calls[-1]["position_ids"],
+                                   kwargs["position_ids"][:, 4:], rtol=0, atol=0)
 
     def test_forward_requires_inputs_embeds(self):
         """The media scatter must run before the text tower is entered."""
@@ -214,6 +200,40 @@ class TestBindContextParallel(unittest.TestCase):
             bind_context_parallel(
                 _FakeModel(with_language_model=False), _FakeMesh(2, 0)
             )
+
+
+class TestKimiMultimodalDatasetCP(unittest.TestCase):
+    """Check global media fusion inputs and next-token targets crossing CP windows."""
+
+    def test_full_media_inputs_and_globally_shifted_local_targets(self) -> None:
+        """Keep every media placeholder while supervising each global next-token pair exactly once."""
+        ids = torch.tensor([[1, 32, 32, 2, 3, 4, 5, 0]])
+        labels = torch.tensor([[-100, -100, -100, 2, 3, 4, 5, -100]])
+        pixels = torch.randn(4, 3, 2, 2)
+        targets, masks = [], []
+        selection = labels.ne(-100)
+        selection[:, 4] = False
+        for rank in range(2):
+            batcher = KimiVLMParallelBatch.__new__(KimiVLMParallelBatch)
+            batcher.batch_transport = None
+            batcher.parallel_context = SimpleNamespace(cp_world_size=2, cp_rank=rank, build_on_rank=lambda: True)
+            batcher.tp_broadcaster = SimpleNamespace(broadcast=lambda batch, **_: batch)
+            batcher.runtime_input_adapter = None
+            model, loss = batcher(None, external_batch={
+                "input_ids": ids, "labels": labels, "attention_mask": ids.ne(0), "pixel_values": pixels,
+                "loss_mask": selection,
+            })
+            torch.testing.assert_close(model["input_ids"], ids)
+            self.assertIs(model["pixel_values"], pixels)
+            self.assertNotIn("labels", model)
+            self.assertEqual(model["kimi_cp_coordinates"], (2, rank))
+            torch.testing.assert_close(model["chunk_loss_targets"], loss["shift_labels"])
+            targets.append(loss["shift_labels"])
+            torch.testing.assert_close(model["chunk_loss_mask"], loss["loss_mask"])
+            masks.append(loss["loss_mask"])
+        torch.testing.assert_close(torch.cat(masks, dim=1),
+                                   torch.tensor([[False, False, True, False, True, True, False, False]]))
+        torch.testing.assert_close(torch.cat(targets, dim=1), torch.tensor([[-100, -100, 2, 3, 4, 5, -100, -100]]))
 
 
 if __name__ == "__main__":

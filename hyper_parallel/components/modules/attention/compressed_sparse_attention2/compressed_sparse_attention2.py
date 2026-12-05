@@ -325,13 +325,7 @@ class CompressedSparseAttention2Module(nn.Module):
             self.register_parameter(name, parameter)
         for name, buffer in module._buffers.items():  # pylint: disable=protected-access
             self.register_buffer(name, buffer, persistent=name not in module._non_persistent_buffers_set)
-        indexer = getattr(self, "indexer", None)
-        if (
-                replace_indexer
-                and indexer is not None
-                and not isinstance(indexer, CSA2Indexer)
-        ):
-            self.indexer = CSA2Indexer(indexer, apply_rope=_apply_v41_rope)
+        self._adopt_indexer(replace_indexer, use_fused_ops)
         self.config = module.config
         self.layer_idx = module.layer_idx
         self.num_heads = module.num_heads
@@ -352,6 +346,24 @@ class CompressedSparseAttention2Module(nn.Module):
             self.indexer.use_fused = use_fused_ops
         # Children are adopted by identity; preserve their individual training modes.
         self.training = module.training
+
+    def _adopt_indexer(self, replace_indexer: bool, use_fused_ops: bool) -> None:
+        """Adopt the source Indexer while preserving its fusion and parallel-selection policy."""
+        indexer = getattr(self, "indexer", None)
+        if (not replace_indexer and indexer is not None
+                and getattr(indexer, "use_fused", False) != use_fused_ops):
+            raise ValueError("Changing CSA2 Indexer fusion requires replace_indexer=True")
+        if (
+                replace_indexer
+                and indexer is not None
+                and (not isinstance(indexer, CSA2Indexer) or indexer.use_fused != use_fused_ops)
+        ):
+            # Reject parallel Indexer subclasses whose policy is outside this source contract.
+            if isinstance(indexer, CSA2Indexer) and type(indexer) is not CSA2Indexer:  # pylint: disable=unidiomatic-typecheck
+                raise ValueError("CSA2 cannot change the fusion policy of a parallel Indexer source")
+            self.indexer = CSA2Indexer(indexer, apply_rope=_apply_v41_rope)
+            if getattr(indexer, "_selection_region", None) is not None:
+                self.indexer.enable_selection_exclude()
 
     def head_reducer(self) -> Callable | None:
         """Keep local head sums; parallel members provide the complete-head reduction."""

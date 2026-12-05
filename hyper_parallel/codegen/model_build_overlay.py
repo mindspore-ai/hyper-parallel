@@ -180,10 +180,6 @@ def _observe_replacement_installations(specs: Sequence[Any]) -> Iterator[list[di
                     "implementation": record["replacement_type"],
                     "source_fqns": sorted(source_scopes.get(record["source_type"], [])),
                 }
-                if hasattr(candidate, "rms_norm_cast_order"):
-                    record["construction"]["arguments"] = {
-                        "cast_order": candidate.rms_norm_cast_order, "fp32_weight": candidate.fp32_weight,
-                    }
                 applications.append(record)
         return result
 

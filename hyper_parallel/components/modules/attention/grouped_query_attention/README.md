@@ -25,7 +25,7 @@ The public controls follow the CP factorization:
 
 | Option | Default | GQA behavior |
 | --- | --- | --- |
-| `ulysses_cp_size` | `1` | Number of ranks exchanging sequence for heads. Must divide TP-local Q and KV head counts when greater than one. |
+| `ulysses_cp_size` | `1` | Number of ranks exchanging sequence for heads. Must divide TP-local Q heads. KV heads are replicated minimally when needed. |
 | `ulysses_cp_strategy` | `alltoall` | Currently only `alltoall` is supported. |
 | `kv_cp_size` | `1` | Number of ranks in the original KV AllGather domain. |
 | `kv_cp_strategy` | `allgather` | GQA currently supports only `allgather`. |
@@ -78,3 +78,33 @@ the table above.
 
 See [Ring attention](../../../../distributed/context_parallel/ring_attention.py)
 for the Ring kernel, task planner, document pruning and transport details.
+
+## Source math and local attention
+
+`use_fused_ops` defaults to true and selects the shared fused RoPE implementation.
+Source Q/K Norm modules are retained, including their parameters, dtype and rounding.
+New members use the public fused `RMSNorm`; `qk_norm_scale_kind: offset` selects
+`OffsetRMSNorm`, which stores an offset and applies `1 + weight` in FP32.
+CP promotion keeps the same Norm objects. Norm replacement is configured separately
+through the public RMSNorm/OffsetRMSNorm families.
+
+An explicit `attention_interface` takes precedence. Otherwise,
+`_attn_implementation: eager` selects the dense reference, supporting padding,
+causal and sliding-window masks but not packed documents. Other configurations
+retain NPU FA; input device does not trigger an automatic backend fallback.
+Ulysses/KV AllGather support packed cumulative boundaries or non-packed masks;
+Ring retains its restrictions listed above.
+
+## KV heads and Ulysses
+
+For `K` TP-local KV heads and `U=ulysses_cp_size`, each KV head is repeated
+contiguously `U/gcd(K,U)` times before Ulysses communication, giving `lcm(K,U)`
+payload heads. No replication occurs when K is divisible by U. For Q32/KV2,
+TP1/U4 sends KV4, so each rank receives Q8/KV1; it does not expand KV to Q32.
+Backward sums gradients into the original KV heads. Parameters and checkpoints
+are unchanged, and there is no new configuration switch.
+
+Plain/gated, synchronous/overlap, Ulysses+KV AllGather and Ulysses+Ring use the
+same replication rule. TP still requires KV heads divisible by TP degree; this
+does not add TP KV replication. Extra KV traffic and residency should be compared
+with using fewer Ulysses ranks and more KV-AllGather or Ring ranks.

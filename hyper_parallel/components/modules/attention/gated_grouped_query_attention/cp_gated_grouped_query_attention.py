@@ -44,10 +44,14 @@ class RingCPGatedGroupedQueryAttentionModule(
 
 def build_cp_gated_grouped_query_attention(*, module: nn.Module | None = None,
                                             config: Any = None, module_fqn: str = "",
-                                            context: Any = None) -> nn.Module:
+                                            context: Any = None, fuse_qkv: bool = True,
+                                            use_fused_ops: bool = True,
+                                            qk_norm_scale_kind: str | None = None) -> nn.Module:
     """Construct the ordinary or Ring gated GQA CP member from CP factors."""
     attention_config = config if config is not None else getattr(module, "config", None)
     options = _gqa_cp_options(attention_config)
     member = (RingCPGatedGroupedQueryAttentionModule
               if options["ring_cp_size"] > 1 else CPGatedGroupedQueryAttentionModule)
-    return member(config=config, module=module, module_fqn=module_fqn, context=context)
+    return member(config=config, module=module, module_fqn=module_fqn, context=context,
+                  fuse_qkv=fuse_qkv, use_fused_ops=use_fused_ops,
+                  qk_norm_scale_kind=qk_norm_scale_kind)

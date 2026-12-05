@@ -20,8 +20,25 @@ checkpoint reports ``kimi_k25`` / ``KimiK25ForConditionalGeneration``, and
 ``models/registry.py`` maps that spelling onto this registration.
 """
 
+from collections.abc import Mapping
+from typing import Any
+
+from torch import nn
+
+from hyper_parallel.components.modules import MultiLatentAttention
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
-from hyper_parallel.models.registry import register_model_adapter
+from hyper_parallel.models.registry import register_custom_model, register_model_adapter
+from hyper_parallel.models.replacement import ModuleReplacementRequest
+
+
+def get_replacement_rules(*, model: nn.Module, context: Mapping[str, Any]) -> tuple[ModuleReplacementRequest, ...]:
+    """Use the public MLA family for the text tower, with separate source projections."""
+    del model, context
+    return (ModuleReplacementRequest(
+        match=("model.language_model.layers.*.self_attn",), target=MultiLatentAttention,
+        kwargs={"strategy": "expanded_ulysses", "overlap": False, "fuse_latent_qkv": False,
+                "key_expansion_layout": "bnsd"},
+    ),)
 
 
 def _load_sharding_rules():
@@ -68,9 +85,15 @@ def _load_codegen():
 KIMI_K26_ADAPTER_SPEC = ModelAdapterSpec(
     architecture="KimiK25ForConditionalGeneration",
     model_type="kimi_k26",
+    replacements=get_replacement_rules,
     sharding_rules=_load_sharding_rules,
     loss=_load_loss,
     codegen=_load_codegen,
 )
 
 register_model_adapter(KIMI_K26_ADAPTER_SPEC)
+
+for architecture in ("Kimi_K25ForConditionalGeneration", "KimiK25ForConditionalGeneration"):
+    register_custom_model(
+        architecture, "hyper_parallel.models.kimi_k26.modeling_kimi_k26", "KimiK25ForConditionalGeneration",
+    )

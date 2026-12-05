@@ -101,6 +101,8 @@ def validate_gqa_family(*, config: Any, module: nn.Module | None, context: Any, 
         raise ValueError("GQA head counts must be positive integers")
     if not isinstance(member.arguments.get("fuse_qkv", True), bool):
         raise TypeError("GQA fuse_qkv must be boolean")
+    if not isinstance(member.arguments.get("use_fused_ops", True), bool):
+        raise TypeError("GQA use_fused_ops must be boolean")
     options = _gqa_cp_options(config)
     if options["ulysses_cp_size"] * options["kv_cp_size"] * options["ring_cp_size"] != member.axis_sizes["cp"]:
         raise ValueError(
@@ -112,7 +114,7 @@ def validate_gqa_family(*, config: Any, module: nn.Module | None, context: Any, 
 
 
 def _validate_gqa_degrees(config, member, options):
-    """Check TP/CP factors against whole Q and KV groups."""
+    """Keep whole KV groups for TP; Ulysses may minimally replicate KV heads."""
     degree = options["ulysses_cp_size"]
     tp = member.axis_sizes["tp"]
     if config.num_attention_heads % tp:
@@ -123,8 +125,8 @@ def _validate_gqa_degrees(config, member, options):
             "TP KV replication is not implemented"
         )
 
-    if degree > 1 and (config.num_attention_heads // tp % degree or config.num_key_value_heads // tp % degree):
-        raise ValueError("GQA ulysses_cp_size must divide TP-local Q and KV heads")
+    if degree > 1 and config.num_attention_heads // tp % degree:
+        raise ValueError("GQA ulysses_cp_size must divide TP-local Q heads")
 
 
 def gqa_sharding(*, module: nn.Module, module_fqn: str, member: Any, context: Any) -> ModuleShardingSpec:
@@ -178,15 +180,21 @@ def gqa_local_parallel_spec(*, module: nn.Module, member: Any) -> ParallelModule
 
 def _build_local(
     *, config: Any = None, module: nn.Module | None = None, fuse_qkv: bool = True,
+    use_fused_ops: bool = True,
+    qk_norm_scale_kind: str | None = None,
 ) -> nn.Module:
     """Build standalone GQA math without receiving family-owned CP controls."""
-    return GroupedQueryAttentionModule(config=config, module=module, fuse_qkv=fuse_qkv)
+    return GroupedQueryAttentionModule(config=config, module=module, fuse_qkv=fuse_qkv,
+                                       use_fused_ops=use_fused_ops,
+                                       qk_norm_scale_kind=qk_norm_scale_kind)
 
 
 @module_replacement
 def GroupedQueryAttention(  # pylint: disable=invalid-name
     *, config: Any = None, module: nn.Module | None = None, module_fqn: str = "",
     context: Any = None, mesh: Any = None, fuse_qkv: bool = True,
+    use_fused_ops: bool = True,
+    qk_norm_scale_kind: str | None = None,
     ulysses_cp_size: int | None = None, ulysses_cp_strategy: str | None = None,
     kv_cp_size: int | None = None, kv_cp_strategy: str | None = None,
     ring_cp_size: int | None = None, ring_cp_strategy: str | None = None,
@@ -202,6 +210,8 @@ def GroupedQueryAttention(  # pylint: disable=invalid-name
         context: Logical parallel configuration, independent of concrete process groups.
         mesh: Existing job mesh, borrowed by the shared execution binder.
         fuse_qkv: Use grouped linear_qkv (True) or independent Q/K/V Parameters (False); fixed at construction.
+        use_fused_ops: Fuse RoPE; Norm and attention keep their selected implementations.
+        qk_norm_scale_kind: Stored scale or offset representation; None retains source or config policy.
         ulysses_cp_size: Number of ranks exchanging sequence for heads.
         ulysses_cp_strategy: Currently only ``alltoall`` is supported.
         kv_cp_size: Number of ranks in the original KV AllGather domain.
@@ -227,7 +237,8 @@ def GroupedQueryAttention(  # pylint: disable=invalid-name
         "prune_documents": prune_documents,
     })
     return build_family(GroupedQueryAttention, config=config, module=module, module_fqn=module_fqn,
-                        context=context, mesh=mesh, fuse_qkv=fuse_qkv)
+                        context=context, mesh=mesh, fuse_qkv=fuse_qkv, use_fused_ops=use_fused_ops,
+                        qk_norm_scale_kind=qk_norm_scale_kind)
 
 
 register_module_family(ModuleFamily(

@@ -24,6 +24,9 @@ os.environ.setdefault("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
 
 import torch  # pylint: disable=wrong-import-position
 
+from hyper_parallel.components.functional.torch_attention import (  # pylint: disable=wrong-import-position
+    torch_attention,
+)
 from hyper_parallel.components.losses import ChunkedCausalLMLoss  # pylint: disable=wrong-import-position
 from hyper_parallel.data.constants import IGNORE_INDEX  # pylint: disable=wrong-import-position
 from hyper_parallel.models.kimi_k26.adapter.loss import (  # pylint: disable=wrong-import-position
@@ -33,8 +36,37 @@ from hyper_parallel.models.kimi_k26.adapter.chunk_loss import (  # pylint: disab
     bind_chunk_loss,
 )
 
+from hyper_parallel.models.kimi_k26.modeling_kimi_k26 import (  # pylint: disable=wrong-import-position
+    KimiK25ForConditionalGeneration,
+)
+from hyper_parallel.models.kimi_k26.adapter.registration import (  # pylint: disable=wrong-import-position
+    KIMI_K26_ADAPTER_SPEC,
+)
+from hyper_parallel.models.module_build import (  # pylint: disable=wrong-import-position
+    build_module_context, prepare_model_components,
+)
+
 VOCAB_SIZE = 64
 SEQ_LEN = 12
+
+
+def _cpu_attention(module, query, key, value, attention_mask=None, **options):
+    """Supply the explicit dense reference for this CPU loss test.
+
+    Args:
+        module: Attention owner providing the causal default.
+        query: Query heads in BNSD layout.
+        key: Key heads in BNSD layout.
+        value: Value heads in BNSD layout.
+        attention_mask: Optional visibility or additive mask.
+        **options: Attention scale, dropout and window settings.
+    """
+    output = torch_attention(
+        query, key, value, attention_mask,
+        is_causal=options.get("is_causal", module.is_causal), scaling=options["scaling"],
+        dropout=options["dropout"], sliding_window=options.get("sliding_window"),
+    )
+    return output, None
 
 
 def _tiny_model():
@@ -116,8 +148,14 @@ class TestKimiK26ChunkLoss(unittest.TestCase):
         reference_loss.backward()
         reference_head_grad = reference.lm_head.weight.grad.detach().clone()
 
-        model = _tiny_model()
+        model = KimiK25ForConditionalGeneration.from_config(reference.config)
         model.load_state_dict(reference.state_dict())
+        model, _ = prepare_model_components(
+            model, build_module_context(model_spec=KIMI_K26_ADAPTER_SPEC, config=model.config),
+        )
+        self.assertNotIn("forward", vars(model.model.language_model))
+        for layer in model.model.language_model.layers:
+            layer.self_attn.attention_interface = _cpu_attention
         loss_fn = ChunkedCausalLMLoss(chunk_size=5, ignore_index=IGNORE_INDEX)
         loss_fn.bind_model(model, _single_rank_setup())
 

@@ -244,6 +244,15 @@ def _prepare_padding_attention(
 ) -> bool:
     """Gather valid QKV tokens directly into TND, retaining output indices."""
     attention_mask = context.attention_mask
+    if attention_mask is None:
+        return False
+    if (attention_mask.ndim == 4 and attention_mask.dtype == torch.bool
+            and attention_mask.shape[1:3] == (1, 1)):
+        # A singleton Q axis carries token padding through HF's prepared-mask interface.
+        # Full Q/K matrices and additive masks keep the ordinary explicit-mask path.
+        attention_mask = attention_mask[:, 0, 0, :]
+    if attention_mask.ndim != 2:
+        return False
     if attention_mask.shape[-1] != context.query_length:
         raise ValueError("the padding mask length must equal the query/key sequence length")
     attention_mask = attention_mask.to(device=context.query.device, dtype=torch.bool).expand(context.batch_size, -1)
@@ -283,9 +292,8 @@ def _prepare_attention_mask(
     equal_lengths = context.query.shape[2] == context.key.shape[2]
     compressible = not context.is_packed and equal_lengths and is_causal and context.next_tokens == 0
     compressible = compressible and (sliding_window is None or sliding_window > 0)
-    if compressible and context.attention_mask is not None and context.attention_mask.ndim == 2:
-        if _prepare_padding_attention(context, sliding_window):
-            return
+    if compressible and _prepare_padding_attention(context, sliding_window):
+        return
     if not context.is_packed and context.attention_mask is None and is_causal:
         context.sparse_mode = 0
         if compressible:
@@ -366,6 +374,8 @@ def npu_fusion_attention_forward(
         key: Key tensor in BNSD layout.
         value: Value tensor in BNSD layout.
         attention_mask: Attention mask using the Transformers mask convention.
+            Padding may use [B, S] or a Boolean [B, 1, 1, S] view; ordinary
+            Q/K masks retain their query axis.
         dropout: Dropout probability.
         scaling: Attention score scaling factor.
         **kwargs: Additional attention arguments.
@@ -406,7 +416,7 @@ def npu_fusion_attention_forward(
         kwargs,
     )
     if context.indices is not None and context.indices.numel() == 0:
-        output = query.new_zeros((query.shape[0], query.shape[2], query.shape[1], query.shape[3]))
+        output = query.new_zeros((query.shape[0], query.shape[2], query.shape[1], value.shape[3]))
         return output + context.query.sum() + context.key.sum() + context.value.sum(), None
     output = torch_npu.npu_fusion_attention(
         context.query.contiguous(),

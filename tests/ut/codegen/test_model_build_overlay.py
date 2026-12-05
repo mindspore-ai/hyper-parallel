@@ -51,7 +51,6 @@ from hyper_parallel.models import HyperAutoModelForCausalLM, module_build
 from hyper_parallel.models._transformers import auto_model, model_builder
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.module_build import attach_build_context, build_module_context
-from hyper_parallel.models.kimi_k26.adapter.distributed.context_parallel import bind_context_parallel
 from hyper_parallel.models.replacement import (
     MethodReplacementSpec, ModuleReplacementRequest, ModuleReplacementSpec, apply_module_replacements,
     compile_module_replacements, method_replacement, module_replacement,
@@ -77,7 +76,7 @@ class _MethodModel(nn.Module):
         return self.stage(inputs)
 
 
-class _TiedModel(nn.Module):
+class _TiedModel(nn.Module):  # pylint: disable=abstract-method
     """Expose the native tied-weight contract without a Transformers dependency."""
 
     def __init__(self, config, *, context):
@@ -105,14 +104,6 @@ class _ObservedLayer(nn.Module):
     def forward(self, value):
         """Provide an ordinary source method for the patch to preserve."""
         return value * 2
-
-
-class _ObservedTextTower(nn.Module):
-    """Expose the keyword input contract consumed by the native Kimi CP wrapper."""
-
-    def forward(self, **kwargs: Any) -> dict[str, Any]:
-        """Return prepared inputs for exact comparisons with the native wrapper."""
-        return kwargs
 
 
 def _bind_constant_cp_rank(model):
@@ -193,10 +184,6 @@ class TestOfflinePlanObservation(unittest.TestCase):
         code.co_firstlineno = 20
         self.assertIsNone(_source_qualname(ast.parse(source), code))
 
-    def test_kimi_cp_closure_without_code_qualname(self):
-        """The legacy interpreter path keeps rank independence and the complete native input contract."""
-        with patch("hyper_parallel.codegen.inline.recognition.getattr", _legacy_code_getattr, create=True):
-            self.test_kimi_cp_closure_emits_rank_independent_source_and_preserves_inputs()
 
     def test_plan_projection_never_executes_wrapper_or_queries_distributed_state(self):
         """An active CP declaration remains visible with no runtime mesh API available."""
@@ -238,61 +225,6 @@ class TestOfflinePlanObservation(unittest.TestCase):
         runtime_mesh.get_local_rank.assert_not_called()
         runtime_mesh.get_group.assert_not_called()
 
-    def test_kimi_cp_closure_emits_rank_independent_source_and_preserves_inputs(self):
-        """Read the real native closure offline and execute its emitted body for both CP peers."""
-        rendered_sources = []
-        values = torch.arange(32).reshape(1, 8, 4)
-        padding = torch.tensor([[1, 1, 1, 1, 1, 1, 0, 0]])
-        for rank in (0, 1):
-            with self.subTest(cp_rank=rank):
-                model = nn.Module()
-                model.config = SimpleNamespace(model_type="kimi_k25")
-                model.model = nn.Module()
-                model.model.language_model = _ObservedTextTower()
-                target = model.model.language_model
-                original = target.forward
-                bind_context_parallel(model, SimpleNamespace(cp_size=2, cp_rank=rank))
-                session = CodegenBuildSession()
-                session.record_source({"model_type": "kimi_k25"})
-                session.mark_not_required("no_parameter_layout")
-                with patch.object(torch.distributed, "get_rank", side_effect=AssertionError("runtime rank query")), \
-                        patch.object(torch.distributed, "new_group", side_effect=AssertionError("runtime group")):
-                    session.observe_final_forwards(model, {"model.language_model": original})
-                payload = session.finish()._emission_view()["plan"]
-                rules = collect_source_observations(SimpleNamespace(injections=payload["injections"]))
-                patches = build_strategy_patches(rules)
-                source = "class _ObservedTextTower:\n    def forward(self, **kwargs):\n        return kwargs\n"
-                rendered = apply_patch_set(source, patches)
-                rendered_sources.append(rendered)
-                self.assertIn(".get_local_rank()", rendered)
-                self.assertIn(".size()", rendered)
-                self.assertNotIn("cp_rank = 0", rendered)
-                self.assertNotIn("get_group", rendered)
-                with TemporaryDirectory() as directory:
-                    path = Path(directory) / "kimi_cp.py"
-                    path.write_text(rendered, encoding="utf-8")
-                    spec = util.spec_from_file_location("kimi_cp_review", path)
-                    module = util.module_from_spec(spec)
-                    spec.loader.exec_module(module)
-                    generated = module._ObservedTextTower()
-                    cp_mesh = SimpleNamespace(size=lambda: 2, get_local_rank=lambda value=rank: value)
-                    generated._hp_boundary = SimpleNamespace(compiled=SimpleNamespace(
-                        mesh={"cp": cp_mesh}, mesh_dim_names=("cp",)))
-                    inputs = {"inputs_embeds": values, "attention_mask": padding, "use_cache": True,
-                              "extra_option": "preserved"}
-                    expected, actual = target(**inputs), generated.forward(**inputs)
-                    self.assertEqual(set(actual), set(expected))
-                    for name in expected:
-                        if isinstance(expected[name], torch.Tensor):
-                            torch.testing.assert_close(actual[name], expected[name])
-                        else:
-                            self.assertEqual(actual[name], expected[name])
-                    self.assertEqual(tuple(actual["inputs_embeds"].shape), (1, 4, 4))
-                    torch.testing.assert_close(actual["position_ids"], torch.arange(rank * 4, (rank + 1) * 4)[None])
-                    self.assertTrue(inputs["use_cache"])
-                    with self.assertRaisesRegex(TypeError, "by keyword"):
-                        generated.forward(values)
-        self.assertEqual(rendered_sources[0], rendered_sources[1])
 
     def test_cp_like_scalar_without_native_context_provenance_remains_an_error(self):
         """A scalar name alone cannot authorize replacing a captured value with a runtime rank."""

@@ -190,9 +190,9 @@ dataloader:
   collate_fn:
     _target_: hyper_parallel.data.batching.build_omni_collate_fn
   get_batch:
-    # OmniParallelBatch 默认 labels_are_shifted=True：它发布的 shift_labels 就是
-    # ChunkedCausalLMLoss 需要的预移位目标（本配方 loss_fn 用 chunk loss）。
-    _target_: hyper_parallel.data.batching.OmniParallelBatch
+    # 保留完整图文输入，在文本塔前切分 embedding；CP 标签先全局移位再切分，
+    # 发布 shift_labels 给现有 KimiChunkedCausalLMLoss，避免跨卡边界漏监督。
+    _target_: hyper_parallel.models.kimi_k26.dataset_adapter.KimiVLMParallelBatch
   sampler_type: single
 
 optimizer:

@@ -23,7 +23,7 @@ import torch
 
 from hyper_parallel.components.modules import (
     OffsetRMSNormModule, RMSNormModule, RMSNorm, get_family_build_info,
-    OffsetRMSNorm,
+    OffsetRMSNorm, GroupedQueryAttention, GatedGroupedQueryAttention, MultiLatentAttention,
 )
 from hyper_parallel.components.modules.attention.grouped_query_attention.grouped_query_attention import (
     GroupedQueryAttentionModule,
@@ -123,8 +123,8 @@ class TestRMSNormFamily(unittest.TestCase):
         kernel.start()
         self.addCleanup(kernel.stop)
 
-    def test_attention_config_uses_fused_family_norms(self):
-        """Master attention constructors retain fused norms through explicit family arguments."""
+    def test_attention_config_uses_fused_norms(self):
+        """Attention retains fused execution and explicit width/epsilon after Norm construction changes."""
         config = SimpleNamespace(
             hidden_size=16, num_attention_heads=2, num_key_value_heads=1, qk_norm=True,
             q_lora_rank=8, kv_lora_rank=4, qk_nope_head_dim=4, qk_rope_head_dim=4,
@@ -136,12 +136,91 @@ class TestRMSNormFamily(unittest.TestCase):
                 mla = MultiLatentAttentionModule(config=config)
                 for norm, width in ((gqa.q_norm, 8), (gqa.k_norm, 8),
                                     (mla.q_a_layernorm, 8), (mla.kv_a_layernorm, 4)):
-                    self.assertIs(type(norm), RMSNormModule)
+                    self.assertIsInstance(norm, RMSNormModule)
                     self.assertEqual(norm.weight.shape, (width,))
                     self.assertEqual(norm.weight.dtype, torch.bfloat16)
                     self.assertEqual(norm.weight.device.type, device)
                     self.assertEqual(norm.eps, config.rms_norm_eps)
-                    self.assertEqual(get_family_build_info(norm).origin, "direct")
+
+    def test_attention_offset_policy_survives_cp_promotion(self):
+        """Feature: Q/K offset Norm construction and CP promotion.
+        Description: Construct ordinary/gated, fused/split GQA and promote with matching/conflicting policies.
+        Expectation: Offsets reset to zero, Parameters retain identity, and incompatible promotion fails.
+        """
+        config = SimpleNamespace(hidden_size=32, num_attention_heads=4, num_key_value_heads=2,
+                                 qk_norm=True, qk_norm_scale_kind="offset")
+        for factory in (GroupedQueryAttention, GatedGroupedQueryAttention):
+            for fused in (False, True):
+                with self.subTest(factory=factory.__name__, fused=fused):
+                    local = factory(config=SimpleNamespace(**vars(config)), fuse_qkv=fused, use_fused_ops=False)
+                    local.reset_parameters()
+                    self.assertEqual(local.q_norm.weight.count_nonzero().item(), 0)
+                    self.assertEqual(local.k_norm.weight.count_nonzero().item(), 0)
+                    parallel = factory(module=local, fuse_qkv=fused, use_fused_ops=False,
+                                       context={"cp_size": 2}, ulysses_cp_size=2)
+                    self.assertIs(parallel.q_norm, local.q_norm)
+                    self.assertIs(parallel.k_norm.weight, local.k_norm.weight)
+                    self.assertIsInstance(parallel.q_norm, OffsetRMSNormModule)
+                    with self.assertRaisesRegex(ValueError, "conflicts"):
+                        factory(module=local, fuse_qkv=fused, use_fused_ops=False,
+                                context={"cp_size": 2}, qk_norm_scale_kind="scale")
+
+    def test_attention_adopts_public_offset_norm(self):
+        """Feature: Public offset Norm source adoption.
+        Description: Adopt independent GQA projections and compare Norm derivatives with the offset formula.
+        Expectation: Output, input/weight gradients and child state remain correct without replacing Parameters.
+        """
+        config = SimpleNamespace(hidden_size=16, num_attention_heads=2, num_key_value_heads=1, qk_norm=True)
+        local = GroupedQueryAttention(config=config, fuse_qkv=False, use_fused_ops=False)
+        source = torch.nn.Module()
+        source.config = config
+        for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
+            source.add_module(name, getattr(local, name))
+        for name in ("q_norm", "k_norm"):
+            norm = OffsetRMSNorm(hidden_size=8)
+            torch.nn.init.uniform_(norm.weight, -0.2, 0.2)
+            source.add_module(name, norm.eval())
+        member = GroupedQueryAttention(module=source, fuse_qkv=False, use_fused_ops=False)
+        self.assertIs(member.q_norm, source.q_norm)
+        self.assertIs(member.q_norm.weight, source.q_norm.weight)
+        self.assertFalse(member.q_norm.training)
+        hidden = torch.randn(2, 3, 8, requires_grad=True)
+        reference = hidden * torch.rsqrt(hidden.square().mean(-1, keepdim=True) + source.q_norm.eps)
+        reference = reference * (1 + source.q_norm.weight)
+        actual = member.q_norm(hidden)
+        torch.testing.assert_close(actual, reference)
+        inputs = (hidden, source.q_norm.weight)
+        for actual_grad, reference_grad in zip(torch.autograd.grad(actual.square().sum(), inputs),
+                                              torch.autograd.grad(reference.square().sum(), inputs)):
+            torch.testing.assert_close(actual_grad, reference_grad)
+        with self.assertRaisesRegex(ValueError, "conflicts"):
+            GroupedQueryAttention(module=source, fuse_qkv=True, use_fused_ops=False, qk_norm_scale_kind="scale")
+
+    def test_mla_source_norms_survive_cp_promotion(self):
+        """Feature: MLA source Norm preservation.
+        Description: Adopt mixed-precision source Norms into local/CP members without changing child objects.
+        Expectation: Training state, FP32 outputs and Parameters remain unchanged; removed options are rejected.
+        """
+        config = SimpleNamespace(hidden_size=16, num_attention_heads=2, q_lora_rank=8, kv_lora_rank=4,
+                                 qk_nope_head_dim=4, qk_rope_head_dim=4, v_head_dim=8)
+        source = MultiLatentAttention(config=config)
+        source.q_a_layernorm = DirectSource(8, eps=2e-5).eval()
+        source.kv_a_layernorm = DirectSource(4, eps=2e-5).eval()
+        for context in (None, {"cp_size": 2}):
+            with self.subTest(context=context):
+                member = MultiLatentAttention(module=source, context=context)
+                for name, width in (("q_a_layernorm", 8), ("kv_a_layernorm", 4)):
+                    retained = getattr(member, name)
+                    original = getattr(source, name)
+                    self.assertIs(retained, original)
+                    self.assertIs(retained.weight, original.weight)
+                    self.assertFalse(retained.training)
+                    values = torch.randn(2, 3, width, dtype=torch.bfloat16, requires_grad=True)
+                    self.assertEqual(retained(values).dtype, torch.float32)
+                    torch.testing.assert_close(retained(values), original(values), atol=0, rtol=0)
+        for option in ("use_fused_norm", "norm_cast_order"):
+            with self.subTest(removed=option), self.assertRaisesRegex(TypeError, option):
+                MultiLatentAttention(config=config, **{option: False})
 
     def test_direct_and_legacy(self):
         """Tracked construction retains the original concrete type and layout."""

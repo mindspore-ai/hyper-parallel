@@ -39,6 +39,17 @@ plan_overrides:
 例如 CP4 下，省略 U 为 U4，U=1 为 AG4，U=2 为 U2×AG2。
 strategy 选择通信表示，U 选择并行拓扑；虽然默认策略名含 ulysses，也可通过 U 选择 AG/混合。
 
+## 源参数与数学配置
+
+默认保留融合 down 投影、原有 CP 通信和反向调度。已有独立 down 投影可设置
+`fuse_latent_qkv: false`，保留其参数对象和 checkpoint 名称；不能在已构造的 family 上临时切换表示。
+`q_lora_rank: null` 使用直接 Q 投影，目前要求 TP1，CP 时还要求 `overlap: false`。
+
+接入来源模块时保留原 Norm 对象；从 config 新建时使用公共融合 `RMSNorm`。
+`use_fused_rotary_pos_emb` 默认 true，eager 和 fused 均复用公共 RoPE；`use_nope: true` 显式关闭旋转。
+`key_expansion_layout` 默认 bsnd；只有需要保留来源 BNSD 广播反向归约顺序时才选 bnsd。
+布局数学等价不保证 BF16 梯度逐位相同。这些选项不改变 CP 的 token/head 所有权。
+
 ## Latent CP 与前反向掩盖
 
 `expanded_ulysses` 先展开 Q/K/V 再通信；`latent_kv_head` 传输压缩 KV 和共享 K 位置通道，
@@ -85,7 +96,8 @@ expanded 先展开再发送，latent KV 先通信再展开所需头。
 
 - 普通 MLA 的 TP 仅支持纯 Ulysses，头数须能被 `TP×U` 整除；AG/混合目前要求 TP1。
 - packed CP 当前要求 B1，非 packed 支持 B>1；CP 要求 dropout=0，不支持 KV cache 或隐式 sliding window。
-- 纯 Ulysses 支持全局布尔 Q/K 可见性 mask；AG/混合要求 causal 且无显式 mask。
+- 纯 Ulysses 支持全局布尔 Q/K 可见性 mask，以及 `[B|1,1,1,S_global]` 的 padding 视图。
+  因果 padding 视图可直接使用公共 NPU FA 的有效 token TND 路径；AG/混合仍要求 causal 且无显式 mask。
   packed 使用全局累计文档边界，不能与显式 mask 同时提供。默认因果路径不创建全局 S×S mask。
 - RoPE 使用模型提供的本地 token 位置表，TND 文档边界不替代位置编码。MoME、parameter-sink 来源不受支持。
 - all_to_all_v 仅用于存在 query 分区的 AG/混合路径，不能配置在纯 Ulysses 上。
@@ -97,3 +109,8 @@ expanded 先展开再发送，latent KV 先通信再展开所需头。
 | 纯 Ulysses、TP>1 | 已支持的前向重叠，不使用 TP1 专用配对反向 |
 
 这些是实现能力范围；实际收益取决于形状与设备，不保证所有通信完全隐藏。
+
+Norm 的数值实现由实际子模块负责，MLA 不再提供独立的后端或舍入顺序选项。
+local→CP 迁移保留同一个 Norm 及其 Parameter。若需将来源 Norm 换为融合实现，
+通过 `plan_overrides` 对 Norm 子模块显式选择公共 `RMSNorm`，构造接口为
+`hidden_size/eps` 或 `module=source`。

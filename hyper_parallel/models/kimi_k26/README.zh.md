@@ -25,11 +25,13 @@ K2.6 checkpoint 沿用 K2.5 的原生实现与配置命名，因此目录名与�
 ```text
 models/kimi_k26/
 ├── __init__.py                      # get_adapter_spec() 入口
+├── modeling_kimi_k26.py             # 原生模型组合；媒体融合后切分文本
+├── dataset_adapter.py              # 保留完整媒体输入，先移位再切分 CP 标签
 ├── adapter/
 │   ├── __init__.py                  # KIMI_MODEL_TYPES：运行时守卫接受的 model_type 拼写
 │   ├── chunk_loss.py                # 训练用 Chunk Loss 前向替换（绑定到 model.forward）
 │   ├── distributed/
-│   │   └── context_parallel.py      # CP 输入切分：inputs_embeds 切窗 + 全局 position_ids + 偏移 mask
+│   │   └── ep_compute.py            # 现有 EP 计算入口
 │   ├── data/
 │   │   └── transform_fn.py          # Omni 数据变换（原生 image_grid_thw 协议：eager + packing）
 │   ├── validation/
@@ -57,10 +59,19 @@ models/kimi_k26/
   目前要求 `tp_size=1`：词表分片（TP）下的 chunk loss 由核心 `ChunkedCausalLMLoss`
   在 `bind_model` 时直接拒绝；配方对应地只使用预移位目标（Omni batch 的
   `labels_are_shifted` 默认为 `True`，其发布的 `shift_labels` 即 chunk loss 所需目标）。
-- **CP 输入切分**（`adapter/distributed/context_parallel.py`）：dataloader 按 `dp_rank` 切样本，
-  同一 DP 组内 CP 各 rank 拿到同一样本并各自跑视觉塔；文本塔前把 `inputs_embeds` 切成
-  `[cp_rank*L, (cp_rank+1)*L)` 窗口，RoPE `position_ids` 用全局窗口重建，并下发 4D 偏移
-  causal+padding mask。`cp_size <= 1` 时是 no-op，可无条件调用。
+- **CP 接入**：`modeling_kimi_k26.py` 原生组合文本塔，媒体融合后在 `KimiLanguageModel.forward`
+  切分 embedding，并保留调用者给定的全局位置；不再安装模型实例的 CP forward wrapper。
+  `adapter/registration.py` 将文本 Attention 替换为公共 `MultiLatentAttention`，默认
+  `expanded_ulysses`、`overlap: false`，保持 split down 投影和 BNSD K 组装。
+  `dataset_adapter.py::KimiVLMParallelBatch` 保留完整图文输入，只对全局移位后的目标标签切片，
+  避免媒体占位符错位、输入重复切分或跨卡边界漏监督。当前多模态 CP 要求 TP1、关闭 SP，
+  不支持多文档 packed 与 KV cache；CP1 保留现有 loss 协议。
+  纯 Ulysses 使用 `[B,1,1,S]` 的紧凑 padding 视图通过 HF，不在模型入口展开全局 Q/K 矩阵。
+  因果 NPU FA 复用压缩 mask 或去 padding 后的 TND 路径；padding query 的 Attention 输出清零，
+  不作为训练监督位置。这项 padding 支持不代表已接通 packed 多文档会话。
+  当前 Kimi 整模型 CP 仅接通纯 Ulysses。公共 MLA 的 AG/混合路径尚不接受显式 padding mask，
+  多文档 packed 还需要接通模型位置、文档边界及 loss 标签处理；FA 内部去 padding 后使用 TND
+  并不等于已支持多个独立文档拼接训练。
 - **模型构建**（`adapter/validation/cropped_model.py`）：校验 `config.model_type` 属于
   `KIMI_MODEL_TYPES`，截断文本塔层数 / 专家数后经 HyperParallel 模型构建入口并行化，并支持
   `freeze_patterns` 在 plan/FSDP 推导前冻结模块（视觉塔冻结可一并去掉其反向与激活）。
@@ -96,12 +107,10 @@ models/kimi_k26/
 
 ## 依赖与资产前提
 
-- **模型结构由 transformers 原生实现提供，本族不自带建模代码**：构建时用
-  `AutoConfig(trust_remote_code=False)` 读 checkpoint 的 `config.json`，类由**配置类**解析——
-  顶层是 transformers 的 `Kimi_K25ForConditionalGeneration`，嵌套文本塔是 `DeepseekV3ForCausalLM`
-  （`text_config.architectures` 是 checkpoint 自己的声明，本族不改写）。
-  要求 transformers 提供原生 `kimi_k25` / `deepseek_v3`（验证版本 **5.13.0**）；缺失时 builder 会
-  直接给出"需要哪个版本"的报错，而不会退回 checkpoint 目录里的 remote code。
+- **模型组合由本族声明，算法复用 HF 和公共模块族**：`modeling_kimi_k26.py` 保留原生视觉塔、
+  projector 与输出头，文本塔增加媒体融合后的 CP 输入边界，Attention 由公共 MLA 实现。
+  注册同时识别 `Kimi_K25ForConditionalGeneration` 和 `KimiK25ForConditionalGeneration`。
+  仍要求 transformers 提供原生 `kimi_k25` / `deepseek_v3`，不运行 checkpoint 内的 remote code。
 - checkpoint 目录里虽然带 `modeling_kimi_k25.py` / `modeling_deepseek.py` /
   `kimi_k25_processor.py` 等 remote code（官方仓为旧版 transformers 准备，`config.json` 的
   `auto_map` 指向它们），本族**刻意不使用**：那是与原生实现不同的一套代码（类名、processor 协议
