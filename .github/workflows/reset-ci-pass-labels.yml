@@ -68,8 +68,25 @@ jobs:
           set -euo pipefail
           pull="repos/${GH_REPO}/pulls/${PR_NUMBER}"
           reviews="$(gh api --paginate --slurp "${pull}/reviews?per_page=100")"
-          stale_ids="$(jq -r --arg head "${EVENT_HEAD_SHA}" '
-            .[][] | select(.state == "APPROVED" and .commit_id != null and .commit_id != $head) | .id
+          force_push_at=""
+          if jq -e --arg head "${EVENT_HEAD_SHA}" '
+            any(.[][]; .state == "APPROVED" and .commit_id == $head)
+          ' <<< "${reviews}" >/dev/null; then
+            # GitHub can move old approvals to the new SHA when a rebase preserves the patch.
+            timeline="$(gh api --paginate --slurp "repos/${GH_REPO}/issues/${PR_NUMBER}/timeline?per_page=100")"
+            force_push_at="$(jq -r --arg head "${EVENT_HEAD_SHA}" '
+              [.[][] | select(.event == "head_ref_force_pushed" and .commit_id == $head) | .created_at]
+              | max // ""
+            ' <<< "${timeline}")"
+          fi
+
+          stale_ids="$(jq -r --arg head "${EVENT_HEAD_SHA}" --arg force_push_at "${force_push_at}" '
+            .[][] | select(.state == "APPROVED") |
+            select(
+              (.commit_id != null and .commit_id != $head) or
+              # Equal timestamps do not establish whether the approval preceded the push.
+              ($force_push_at != "" and .submitted_at != null and .submitted_at < $force_push_at)
+            ) | .id
           ' <<< "${reviews}")"
 
           for id in ${stale_ids}; do
