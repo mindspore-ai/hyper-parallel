@@ -382,6 +382,11 @@ def build_encoder_parallel_runtime(*, config: EncoderParallelConfig, mesh_contex
                                    execution_options: Mapping[str, Any] | None) -> EncoderParallelRuntime | None:
     """Create the model-neutral runtime only when the feature is enabled."""
     if not config.enabled:
+        if model_adapter_spec is not None and model_adapter_spec.requires_encoder_parallel:
+            raise ValueError(
+                f"{model_adapter_spec.model_type} VLM training requires "
+                "accelerator.encoder_parallel.enabled=true"
+            )
         return None
     if model is None or model_adapter_spec is None or model_adapter_spec.encoder_parallel is None:
         raise ValueError("enabled encoder parallel requires a model adapter provider")

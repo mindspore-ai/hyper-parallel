@@ -101,6 +101,7 @@ MODEL_SPEC = ModelAdapterSpec(
     activation_checkpointing=configure_deepseek_v41_activation_checkpointing,
     validation=_load_validation_spec,
     encoder_parallel=_load_encoder_parallel_spec,
+    requires_encoder_parallel=True,
     loss=_load_loss,
     pipeline_parallel=_load_pipeline,
 )
