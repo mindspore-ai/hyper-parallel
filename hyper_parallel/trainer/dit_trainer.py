@@ -223,6 +223,7 @@ class DiTTrainer:
         )
 
     def preforward(self, micro_batch: dict[str, Any]) -> dict[str, Any]:
+        """Move each nested microbatch value to the trainer's device."""
         return {key: _move_nested_to_device(value, self.base.device) for key, value in micro_batch.items()}
 
     def postforward(

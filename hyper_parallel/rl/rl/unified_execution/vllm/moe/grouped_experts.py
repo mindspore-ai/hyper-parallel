@@ -17,9 +17,16 @@ from typing import Any
 
 import torch
 
+from rl.unified_execution.vllm.moe.fused_experts import AscendFusedExpertsBackend
+
 from hyper_parallel.components.checkpoint.load_groups import local_target_tensor
 from hyper_parallel.components.functional.moe_token_unpermute import moe_token_unpermute
-from hyper_parallel.components.modules.module_family import ModuleFamily, VariantRule, build_family, register_module_family
+from hyper_parallel.components.modules.module_family import (
+    ModuleFamily,
+    VariantRule,
+    build_family,
+    register_module_family,
+)
 from hyper_parallel.components.modules.moe.grouped_experts.ep.ep_grouped_experts import validate_ep_layout
 from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import (
     GroupedExpertsModule, match_grouped_experts_inputs,
@@ -27,7 +34,6 @@ from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts impor
 from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts_family import grouped_experts_sharding
 from hyper_parallel.distributed.module_binding import ParallelBinding, ParallelModuleSpec
 from hyper_parallel.models.replacement import module_replacement
-from rl.unified_execution.vllm.moe.fused_experts import AscendFusedExpertsBackend
 
 
 class RolloutEPGroupedExperts(GroupedExpertsModule):
@@ -86,6 +92,7 @@ def _rollout_experts_fake(states, indices, weights, gate_up, down, backend_key):
 
 @module_replacement
 def build_rollout_experts(*, module, module_fqn, context):
+    """Build the rollout expert family variant selected by the parallel context."""
     return build_family(build_rollout_experts, module=module, module_fqn=module_fqn, context=context)
 
 

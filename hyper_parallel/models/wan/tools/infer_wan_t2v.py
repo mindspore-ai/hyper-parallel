@@ -152,6 +152,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    """Generate a text-conditioned Wan video from the command-line configuration."""
     args = parse_args()
     if (args.num_frames - 1) % 4 != 0:
         raise ValueError("--num_frames must satisfy (num_frames - 1) % 4 == 0, e.g. 81")
