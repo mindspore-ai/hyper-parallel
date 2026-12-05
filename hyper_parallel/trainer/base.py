@@ -1061,7 +1061,19 @@ class BaseTrainer(Stateful, ABC):
             else nullcontext()
         )
         offload_context = getattr(self, "hyper_offload_context", nullcontext())
-        with offload_context, micro_step_context, aux_loss_scale_context():
+        # Without sequence parallelism the token multiplier is independent of TP degree.
+        forward_aux_scale = None
+        if (
+            self.graph_compiler is None
+            and (not self.mesh.sequence_parallel or getattr(self.mesh, "tp_size", 1) == 1)
+            and isinstance(self.loss_fn, ModelOutputLoss)
+        ):
+            tokens = self.current_token_counts.get("foundation_tokens")
+            if tokens is not None:
+                forward_aux_scale = tokens.detach().float() * (self.mesh.dp_size * self.mesh.cp_size)
+        with offload_context, micro_step_context, aux_loss_scale_context(
+            forward_scale=forward_aux_scale, require_hsdp_units=isinstance(self.model, HSDPModule),
+        ):
             micro_batch = self.preforward(micro_batch)
             # TextTrainer passes loss-only fields separately. Keep the legacy
             # BaseTrainer/VLM one-dictionary call contract working as well.

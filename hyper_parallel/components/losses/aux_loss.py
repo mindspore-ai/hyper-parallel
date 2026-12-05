@@ -143,13 +143,18 @@ class _AuxLossScaleState:
     scale: torch.Tensor | float = 1.0
     active: bool = False
     handles: list[Any] = field(default_factory=list)
+    forward_scale: torch.Tensor | None = None
+    require_hsdp_units: bool = False
 
 
 _AUX_LOSS_STATE: ContextVar[_AuxLossScaleState | None] = ContextVar("aux_loss_state", default=None)
 
 
 @contextmanager
-def aux_loss_scale_context(scale: torch.Tensor | float = 1.0) -> Iterator[None]:
+def aux_loss_scale_context(
+    scale: torch.Tensor | float = 1.0, *, forward_scale: torch.Tensor | None = None,
+    require_hsdp_units: bool = False,
+) -> Iterator[None]:
     """Isolate auxiliary gradient scaling for one forward/backward microstep.
 
     Call :func:`bind_aux_loss_scale` on the local scalar task loss before
@@ -158,8 +163,10 @@ def aux_loss_scale_context(scale: torch.Tensor | float = 1.0) -> Iterator[None]:
 
     Args:
         scale: Initial gradient multiplier for stages that do not compute the task loss.
+        forward_scale: Microstep multiplier available before the main loss is backpropagated.
+        require_hsdp_units: Require each early loss to carry its owning HSDP scheduler.
     """
-    state = _AuxLossScaleState(scale=scale)
+    state = _AuxLossScaleState(scale=scale, forward_scale=forward_scale, require_hsdp_units=require_hsdp_units)
     token = _AUX_LOSS_STATE.set(state)
     try:
         yield
@@ -167,6 +174,22 @@ def aux_loss_scale_context(scale: torch.Tensor | float = 1.0) -> Iterator[None]:
         for handle in state.handles:
             handle.remove()
         _AUX_LOSS_STATE.reset(token)
+
+
+def backward_aux_losses(losses: list[torch.Tensor], units: list[Any] | None = None) -> None:
+    """Backpropagate one independent auxiliary group using its microstep scale."""
+    state = _AUX_LOSS_STATE.get()
+    if state is None or state.forward_scale is None:
+        raise RuntimeError("Early Indexer backward requires a supported eager Trainer microstep")
+    if state.require_hsdp_units and len(units or ()) != len(losses):
+        raise RuntimeError("Early Indexer backward requires each loss producer to be an independent HSDP unit")
+    gradients = tuple(torch.ones_like(loss) * state.forward_scale.to(loss) for loss in losses)
+    with torch.profiler.record_function("dsa_indexer_group_backward"):
+        if units:
+            with units[0].early_backward_scope(units):
+                torch.autograd.backward(losses, gradients)
+        else:
+            torch.autograd.backward(losses, gradients)
 
 
 def bind_aux_loss_scale(loss: torch.Tensor) -> None:

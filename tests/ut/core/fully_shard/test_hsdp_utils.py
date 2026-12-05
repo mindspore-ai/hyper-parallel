@@ -20,13 +20,14 @@ from hyper_parallel.core.fully_shard.hsdp_utils. All tests use CPU and simple nn
 import os
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 # Force torch platform before any hyper_parallel imports
 
 # pylint: disable=C0413
 import torch
 from torch import nn
+from hyper_parallel.core.fully_shard.hsdp_scheduler import HSDPSchedulerContext, HSDPSchedulerV2
 
 from hyper_parallel.core.fully_shard.hsdp_utils import (
     FullyShardParamMode,
@@ -42,6 +43,38 @@ from hyper_parallel.core.fully_shard.hsdp_utils import (
     is_dtensor_managed_param,
     unwrap_dtensor_param,
 )
+
+
+class TestEarlyBackwardScope(unittest.TestCase):
+    """Verify that finishing one auxiliary group leaves the trunk untouched."""
+
+    def test_only_selected_units_are_prepared_and_drained(self):
+        """The early scope drains its units, then the regular root drains the trunk."""
+        context = HSDPSchedulerContext()
+        root = object.__new__(HSDPSchedulerV2)
+        root.scheduler_ctx = context
+        root.hsdp_state = Mock()
+        root._finalize_comm_fusion_reductions = Mock()
+        root._finalize_per_param_reductions = Mock()
+        root.apply_reduced_gradients = Mock()
+        indexer = Mock(scheduler_ctx=context, backward_prefetch_cells=[])
+        trunk = Mock()
+        context.all_hsdp_schedulers = [trunk, indexer]
+
+        with root.early_backward_scope([indexer]):
+            self.assertTrue(context.root_bp_state)
+            self.assertEqual(context.early_backward_schedulers, {indexer})
+            indexer._hsdp_backward_pre_hook.assert_called_once_with(indexer.cell, None)
+            trunk._backward_hook.assert_not_called()
+
+        self.assertFalse(context.root_bp_state)
+        self.assertIsNone(context.early_backward_schedulers)
+        root.apply_reduced_gradients.assert_called_once_with([indexer])
+        root._root_backward_hook()
+        indexer._backward_hook.assert_called_once()
+        indexer._finalize_unused_prefetches.assert_called_once()
+        trunk._backward_hook.assert_called_once()
+        self.assertFalse(context.finished_early_backward)
 
 
 class SimpleLinear(nn.Module):

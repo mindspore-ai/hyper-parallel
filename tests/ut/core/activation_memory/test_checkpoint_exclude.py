@@ -567,6 +567,28 @@ class TestCheckpointExcludeIntegration(_CheckpointExcludeTestCase):
         torch.testing.assert_close(tensor.grad, torch.tensor([18.0, 36.0]))
         self.assertFalse(hasattr(tensor, "_hyper_parallel_recompute_input_handle"))
 
+    def test_preserved_input_allows_auxiliary_backward_before_trunk_replay(self):
+        """An independent side loss consumes saved inputs without replaying the trunk."""
+        scale = torch.tensor(2.0, requires_grad=True)
+        calls = []
+        auxiliary = checkpoint_exclude_wrapper(torch.mul, preserve_inputs=True)
+
+        def forward(tensor):
+            calls.append(None)
+            activation = tensor.square()
+            return activation.square().sum(), auxiliary(activation.detach(), scale).sum()
+
+        tensor = torch.tensor([1.0, 2.0], requires_grad=True)
+        main_loss, auxiliary_loss = checkpoint_wrapper(forward)(tensor)
+        auxiliary_loss.backward()
+        self.assertEqual(len(calls), 1)
+        torch.testing.assert_close(scale.grad, torch.tensor(5.0))
+        self.assertIsNone(tensor.grad)
+
+        main_loss.backward()
+        self.assertEqual(len(calls), 2)
+        torch.testing.assert_close(tensor.grad, torch.tensor([4.0, 32.0]))
+
     def test_excluded_region_restores_rng_state_during_replay(self):
         """RNG advanced by a skipped SAVE body must stay aligned downstream."""
         torch.manual_seed(17)

@@ -31,9 +31,20 @@ def _load_replacements():
     return module_replacement
 
 
+def _indexer_wrap_modules(model):
+    """Give each early-backward Indexer an independent sharding lifecycle."""
+    units = []
+    for name, module in model.named_modules():
+        if getattr(module, "dsa_layerwise_indexer_backward", False) and hasattr(module, "indexer"):
+            module.indexer._hp_early_backward_unit = True
+            units.append(f"{name}.indexer")
+    return tuple(units)
+
+
 DEEPSEEK_V32_ADAPTER_SPEC = ModelAdapterSpec(
     architecture="DeepseekV32ForCausalLM",
     model_type="deepseek_v32",
+    fsdp_wrap_modules=_indexer_wrap_modules,
     replacements=_load_replacements,
     materialization=register_rotary_materialization,
     sharding_rules=build_parameter_sharding_rules,
