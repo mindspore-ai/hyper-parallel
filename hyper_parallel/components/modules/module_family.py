@@ -207,7 +207,8 @@ def resolve_family(request: FamilyRequest, *, context: Mapping[str, Any] | None 
     axes = _axis_sizes(context)
     args = deepcopy(dict(request.kwargs))
     parallel = family.parallel_axis is not None and axes[family.parallel_axis] > 1
-    constructor, variant, selectors = _select_variant(family, args, parallel=parallel)
+    # Select on a copy so explicit construction options remain available to shared members.
+    constructor, variant, selectors = _select_variant(family, dict(args), parallel=parallel, axis_sizes=axes)
     if constructor is family.baseline:
         raise ValueError("a concrete family member cannot be its public factory")
     return ResolvedFamily(

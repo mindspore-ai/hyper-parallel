@@ -33,7 +33,7 @@ from hyper_parallel.core.activation_memory.api import checkpoint_exclude_wrapper
 
 if TYPE_CHECKING:
     # Policies are injected; importing the binding layer at runtime would cycle.
-    from .quantize_compressed_sparse_attention2 import IndexerQATPolicy
+    from .quantized_compressed_sparse_attention2 import IndexerQATPolicy
 
 
 @dataclass

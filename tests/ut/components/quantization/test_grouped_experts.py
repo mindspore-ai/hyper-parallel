@@ -22,8 +22,8 @@ import torch
 from torch import nn
 
 from hyper_parallel.components.modules.mlp import swiglu_activation
-from hyper_parallel.components.modules.moe.grouped_experts.low_precision_grouped_experts import (
-    LowPrecisionGroupedExperts,
+from hyper_parallel.components.modules.moe.grouped_experts.quantized_grouped_experts import (
+    QuantizedGroupedExperts,
 )
 from hyper_parallel.components.quantization.functional.fake_w4a8_gmm_func import FakeW4A8GroupedLinear
 from hyper_parallel.components.quantization.functional.hifloat8_gmm_func import HiFloat8GroupedLinear
@@ -32,7 +32,7 @@ from hyper_parallel.components.quantization.functional.w4a8_gmm_func import W4A8
 from tests.common.grouped_experts_family import cpu_token_permute, cpu_token_unpermute
 
 _GE_MOD = "hyper_parallel.components.modules.moe.grouped_experts.grouped_experts."
-_LOW_PRECISION_MODULE = "hyper_parallel.components.modules.moe.grouped_experts.low_precision_grouped_experts."
+_LOW_PRECISION_MODULE = "hyper_parallel.components.modules.moe.grouped_experts.quantized_grouped_experts."
 
 
 def _cpu_projection(
@@ -49,7 +49,7 @@ def _cpu_projection(
 
 
 def _reference_output(
-    module: LowPrecisionGroupedExperts,
+    module: QuantizedGroupedExperts,
     hidden: torch.Tensor,
     indices: torch.Tensor,
     probabilities: torch.Tensor,
@@ -97,7 +97,7 @@ class TestGroupedExpertsRoutingPrecision(unittest.TestCase):
     ):
         """Compare one format and routing configuration with the output-dtype contract."""
         torch.manual_seed(20261020)
-        module = LowPrecisionGroupedExperts(
+        module = QuantizedGroupedExperts(
             module=self._source(dtype, activation_limit),
             module_fqn="experts",
             context={"num_layers": 1},

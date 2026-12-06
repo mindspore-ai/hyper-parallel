@@ -23,32 +23,32 @@ if TYPE_CHECKING:
         GroupedExpertsModule,
     )
     from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts_family import GroupedExperts
-    from hyper_parallel.components.modules.moe.grouped_experts.low_precision_grouped_experts import (
-        EPLowPrecisionGroupedExperts,
-        LowPrecisionGroupedExperts,
-        MoonEPLowPrecisionGroupedExperts,
+    from hyper_parallel.components.modules.moe.grouped_experts.quantized_grouped_experts import (
+        EPQuantizedGroupedExperts,
+        QuantizedGroupedExperts,
+        MoonEPQuantizedGroupedExperts,
     )
 
 _LOW_PRECISION_EXPORTS = frozenset({
-    "EPLowPrecisionGroupedExperts",
-    "LowPrecisionGroupedExperts",
-    "MoonEPLowPrecisionGroupedExperts",
+    "EPQuantizedGroupedExperts",
+    "QuantizedGroupedExperts",
+    "MoonEPQuantizedGroupedExperts",
 })
 
 _EXPORT_TO_MODULE = {
     "GroupedExperts": "grouped_experts_family",
     "GroupedExpertsConfig": "grouped_experts",
     "GroupedExpertsModule": "grouped_experts",
-    **{name: "low_precision_grouped_experts" for name in _LOW_PRECISION_EXPORTS},
+    **{name: "quantized_grouped_experts" for name in _LOW_PRECISION_EXPORTS},
 }
 
 __all__ = [
-    "EPLowPrecisionGroupedExperts",
+    "EPQuantizedGroupedExperts",
     "GroupedExperts",
     "GroupedExpertsConfig",
     "GroupedExpertsModule",
-    "LowPrecisionGroupedExperts",
-    "MoonEPLowPrecisionGroupedExperts",
+    "QuantizedGroupedExperts",
+    "MoonEPQuantizedGroupedExperts",
 ]
 
 

@@ -55,7 +55,7 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.in
     CSA2Indexer,
 )
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2 import (
-    quantize_compressed_sparse_attention2 as csa2_qat,
+    quantized_compressed_sparse_attention2 as csa2_qat,
 )
 from hyper_parallel.distributed.module_binding import MeshBinding, ParallelBinding
 from hyper_parallel.core.activation_memory.api import (
@@ -366,7 +366,7 @@ def test_checkpointed_packed_kv_source_matches_plain_without_cp():
     def _builder(use_cp, state):
         """Bind both physical cache policies to the existing Full fixture."""
         layer, inputs, gather = _kv_source_layer(
-            use_cp, state, local_implementation=csa2_qat.QuantizeCompressedSparseAttention2Module,
+            use_cp, state, local_implementation=csa2_qat.QuantizedCompressedSparseAttention2Module,
         )
         layer.set_main_kv_qat_strategy(csa2_qat.MainKVQATStrategy(config.main_kv))
         layer.set_swa_kv_qat_strategy(csa2_qat.SWAKVQATStrategy(config.swa_kv))

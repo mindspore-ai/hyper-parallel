@@ -99,14 +99,23 @@ class _ExpertExecutor(ABC):
     @abstractmethod
     def execute(
         self,
-        owner: _LowPrecisionExpertsMixin,
+        owner: _QuantizedExpertsMixin,
         hidden_states: Tensor,
         gate_up: Tensor,
         down: Tensor,
         counts: Tensor,
         routing_weights: Tensor | None,
     ) -> Tensor:
-        """Execute quantized expert projections on canonical [C, 2I, H] and [C, H, I] weights."""
+        """Execute quantized expert projections on canonical expert-major weights.
+
+        Args:
+            owner: Expert module owning the compute strategy and activation.
+            hidden_states: Token activations packed by expert.
+            gate_up: Canonical gate and up projection weights.
+            down: Canonical down projection weights.
+            counts: Number of tokens assigned to each expert.
+            routing_weights: Optional routing weights for the second projection.
+        """
 
 
 class _GroupedLinearExecutor(_ExpertExecutor):
@@ -114,7 +123,7 @@ class _GroupedLinearExecutor(_ExpertExecutor):
 
     def __init__(
         self,
-        owner: _LowPrecisionExpertsMixin,
+        owner: _QuantizedExpertsMixin,
         *,
         low_precision_mode: str,
         context: Mapping[str, Any],
@@ -136,13 +145,23 @@ class _GroupedLinearExecutor(_ExpertExecutor):
 
     def execute(
         self,
-        owner: _LowPrecisionExpertsMixin,
+        owner: _QuantizedExpertsMixin,
         hidden_states: Tensor,
         gate_up: Tensor,
         down: Tensor,
         counts: Tensor,
         routing_weights: Tensor | None,
     ) -> Tensor:
+        """Execute quantized expert projections on canonical expert-major weights.
+
+        Args:
+            owner: Expert module owning the compute strategy and activation.
+            hidden_states: Token activations packed by expert.
+            gate_up: Canonical gate and up projection weights.
+            down: Canonical down projection weights.
+            counts: Number of tokens assigned to each expert.
+            routing_weights: Optional routing weights for the second projection.
+        """
         try:
             projected = _GroupedLinearFunction.apply(
                 hidden_states, gate_up, counts, owner.grouped_linear, GROUP_LIST_COUNTS,
@@ -167,7 +186,7 @@ class _FusedSwiGLUExecutor(_ExpertExecutor):
 
     def __init__(
         self,
-        owner: _LowPrecisionExpertsMixin,
+        owner: _QuantizedExpertsMixin,
         *,
         prefix: str,
         tile_shapes: tuple[tuple[int, ...], tuple[int, ...]],
@@ -191,13 +210,23 @@ class _FusedSwiGLUExecutor(_ExpertExecutor):
 
     def execute(
         self,
-        owner: _LowPrecisionExpertsMixin,
+        owner: _QuantizedExpertsMixin,
         hidden_states: Tensor,
         gate_up: Tensor,
         down: Tensor,
         counts: Tensor,
         routing_weights: Tensor | None,
     ) -> Tensor:
+        """Execute quantized expert projections on canonical expert-major weights.
+
+        Args:
+            owner: Expert module owning the compute strategy and activation.
+            hidden_states: Token activations packed by expert.
+            gate_up: Canonical gate and up projection weights.
+            down: Canonical down projection weights.
+            counts: Number of tokens assigned to each expert.
+            routing_weights: Optional routing weights for the second projection.
+        """
         del routing_weights
         return fused_grouped_swiglu(
             hidden_states,
@@ -219,7 +248,7 @@ _EXECUTOR_CLASSES: dict[str, type[_ExpertExecutor]] = {
 }
 
 
-class _LowPrecisionExpertsMixin:
+class _QuantizedExpertsMixin:
     """Override only ``compute_experts`` via a bound executor while reusing staged Local/EP/MoonEP."""
 
     config: GroupedExpertsConfig
@@ -243,6 +272,11 @@ class _LowPrecisionExpertsMixin:
 
     @quantizer.setter
     def quantizer(self, value: Any) -> None:
+        """Replace the quantizer owned by the active compute strategy.
+
+        Args:
+            value: Quantizer used for subsequent expert computations.
+        """
         if "_quantizer" in self.__dict__:
             self._quantizer = value
             return
@@ -338,7 +372,7 @@ class _LowPrecisionExpertsMixin:
         )
 
 
-class LowPrecisionGroupedExperts(_LowPrecisionExpertsMixin, GroupedExpertsModule):
+class QuantizedGroupedExperts(_QuantizedExpertsMixin, GroupedExpertsModule):
     """Local (EP=1) low-precision experts member reusing staged GroupedExpertsModule."""
 
     def __init__(
@@ -355,7 +389,7 @@ class LowPrecisionGroupedExperts(_LowPrecisionExpertsMixin, GroupedExpertsModule
         strategy: GroupedLinear | None = None,
     ) -> None:
         """Construct canonical local parameters and bind the low-precision compute executor."""
-        _validate_custom_gate_source(module, f"{module_fqn or '<root>'}: LowPrecisionGroupedExperts")
+        _validate_custom_gate_source(module, f"{module_fqn or '<root>'}: QuantizedGroupedExperts")
         GroupedExpertsModule.__init__(
             self,
             config=config,
@@ -374,7 +408,7 @@ class LowPrecisionGroupedExperts(_LowPrecisionExpertsMixin, GroupedExpertsModule
         )
 
 
-class EPLowPrecisionGroupedExperts(_LowPrecisionExpertsMixin, EPGroupedExperts):
+class EPQuantizedGroupedExperts(_QuantizedExpertsMixin, EPGroupedExperts):
     """EP>1 low-precision experts member reusing BF16 All-to-All and SharedExpert overlap."""
 
     def __init__(
@@ -391,7 +425,7 @@ class EPLowPrecisionGroupedExperts(_LowPrecisionExpertsMixin, EPGroupedExperts):
         strategy: GroupedLinear | None = None,
     ) -> None:
         """Construct EP-capable parameters and bind the local low-precision compute executor."""
-        _validate_custom_gate_source(module, f"{module_fqn or '<root>'}: EPLowPrecisionGroupedExperts")
+        _validate_custom_gate_source(module, f"{module_fqn or '<root>'}: EPQuantizedGroupedExperts")
         EPGroupedExperts.__init__(
             self,
             config=config,
@@ -410,7 +444,7 @@ class EPLowPrecisionGroupedExperts(_LowPrecisionExpertsMixin, EPGroupedExperts):
         )
 
 
-class MoonEPLowPrecisionGroupedExperts(_LowPrecisionExpertsMixin, MoonEPGroupedExperts):
+class MoonEPQuantizedGroupedExperts(_QuantizedExpertsMixin, MoonEPGroupedExperts):
     """MoonEP low-precision experts member reusing dynamic BF16 expert replicas and overlap."""
 
     def __init__(
@@ -428,7 +462,7 @@ class MoonEPLowPrecisionGroupedExperts(_LowPrecisionExpertsMixin, MoonEPGroupedE
         strategy: GroupedLinear | None = None,
     ) -> None:
         """Construct MoonEP-capable parameters and bind the local low-precision compute executor."""
-        _validate_custom_gate_source(module, f"{module_fqn or '<root>'}: MoonEPLowPrecisionGroupedExperts")
+        _validate_custom_gate_source(module, f"{module_fqn or '<root>'}: MoonEPQuantizedGroupedExperts")
         MoonEPGroupedExperts.__init__(
             self,
             config=config,
@@ -457,6 +491,11 @@ def _make_family_member_builder(
     allowed_params = [param for name, param in init_sig.parameters.items() if name not in excluded]
 
     def builder(**kwargs: Any) -> nn.Module:
+        """Construct an expert member with its selected quantization mode.
+
+        Args:
+            **kwargs: Validated constructor arguments for the expert member.
+        """
         return target_cls(low_precision_mode=low_precision_mode, **kwargs)
 
     builder.__signature__ = inspect.Signature(parameters=allowed_params)  # type: ignore[attr-defined]
@@ -467,16 +506,16 @@ def _make_family_member_builder(
 
 
 for _topology_prefix, _cls in (
-    ("local", LowPrecisionGroupedExperts),
-    ("ep", EPLowPrecisionGroupedExperts),
-    ("moonep", MoonEPLowPrecisionGroupedExperts),
+    ("local", QuantizedGroupedExperts),
+    ("ep", EPQuantizedGroupedExperts),
+    ("moonep", MoonEPQuantizedGroupedExperts),
 ):
     for _mode in _LOW_PRECISION_MODES:
         _fn_name = f"build_{_topology_prefix}_{_mode}_experts"
         globals()[_fn_name] = _make_family_member_builder(_cls, _mode)
 
 __all__ = [
-    "EPLowPrecisionGroupedExperts",
-    "LowPrecisionGroupedExperts",
-    "MoonEPLowPrecisionGroupedExperts",
+    "EPQuantizedGroupedExperts",
+    "QuantizedGroupedExperts",
+    "MoonEPQuantizedGroupedExperts",
 ]

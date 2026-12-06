@@ -56,6 +56,8 @@ class ModuleFamily:
     validate: Callable | None = None
     # Optional declaration for members whose math has no distributed protocol methods.
     parallel_spec: Callable | None = None
+    # Additional topology flags derived from axis sizes, never user-provided selectors.
+    topology_axes: tuple[str, ...] = ()
 
 
 # Keep the baseline in the value so its identity cannot be reused while registered.
@@ -81,15 +83,16 @@ def _validate_selector_specs(family: ModuleFamily) -> dict[str, Any]:
     """Validate scalar declarations and return the baseline selector values."""
     defaults = {}
     names = set(family.selector_specs)
+    reserved = _RESERVED_SELECTORS | set(family.topology_axes)
     for name, spec in family.selector_specs.items():
-        if not isinstance(name, str) or not name.isidentifier() or name in _RESERVED_SELECTORS:
+        if not isinstance(name, str) or not name.isidentifier() or name in reserved:
             raise ValueError(f"ModuleFamily {family.name}: invalid selector name {name!r}")
         if not isinstance(spec, SelectorSpec) or spec.value_type not in _SELECTOR_TYPES:
             raise TypeError(f"ModuleFamily {family.name}: {name!r} requires a scalar SelectorSpec")
         _validate_selector_value(family, name, spec.default)
         for alias in spec.aliases:
             if (not isinstance(alias, str) or not alias.isidentifier()
-                    or alias in names or alias in _RESERVED_SELECTORS):
+                    or alias in names or alias in reserved):
                 raise ValueError(f"ModuleFamily {family.name}: invalid selector alias {alias!r}")
             names.add(alias)
         defaults[name] = spec.default
@@ -107,9 +110,34 @@ def _validate_variant_paths(family: ModuleFamily) -> None:
             raise ValueError(f"ModuleFamily {family.name}: invalid variant import path {path!r}")
 
 
+def _validate_topology_axes(family: ModuleFamily) -> None:
+    """Keep derived axis conditions distinct from public selection options."""
+    if (not isinstance(family.topology_axes, tuple)
+            or len(set(family.topology_axes)) != len(family.topology_axes)
+            or any(axis not in ("tp", "cp", "ep", "pp") for axis in family.topology_axes)):
+        raise ValueError("topology_axes must contain unique parallel axis names")
+    if family.topology_axes and family.default_variant is None:
+        raise ValueError("topology_axes requires a concrete default_variant")
+
+
+def _validate_rule_values(family: ModuleFamily, when: Mapping[str, Any]) -> None:
+    """Require booleans for topology and exact scalar types for public options."""
+    derived = set(family.topology_axes)
+    if family.default_variant is not None:
+        derived.add("parallel")
+    for name, value in when.items():
+        if name in derived:
+            if not isinstance(value, bool):
+                raise TypeError("derived topology conditions must be bool")
+        else:
+            _validate_selector_value(family, name, value)
+
+
 def _validate_family_rules(family: ModuleFamily) -> None:
     """Check complete, unique whitelist entries before registration."""
+    _validate_topology_axes(family)
     defaults = _validate_selector_specs(family)
+    defaults.update({axis: False for axis in family.topology_axes})
     _validate_variant_paths(family)
     if family.parallel_axis not in (None, "cp", "ep"):
         raise ValueError("parallel_axis must be cp, ep or None")
@@ -125,13 +153,7 @@ def _validate_family_rules(family: ModuleFamily) -> None:
             raise TypeError(f"ModuleFamily {family.name}: expected VariantRule with a mapping condition")
         if set(rule.when) != set(defaults):
             raise ValueError(f"ModuleFamily {family.name}: each rule must contain exactly {sorted(defaults)}")
-        for name, value in rule.when.items():
-            if name == "parallel" and family.default_variant is not None:
-                actual_type = type(value)
-                if actual_type is not bool:
-                    raise TypeError("derived parallel conditions must be bool")
-            else:
-                _validate_selector_value(family, name, value)
+        _validate_rule_values(family, rule.when)
         if rule.variant not in family.variants:
             raise ValueError(f"ModuleFamily {family.name}: undeclared variant {rule.variant!r}")
         condition = dict(rule.when)
@@ -223,7 +245,7 @@ def normalize_family_selectors(target: Callable, arguments: Mapping) -> dict:
 
 
 def _select_variant(
-    family: ModuleFamily, args: dict, *, parallel: bool = False,
+    family: ModuleFamily, args: dict, *, parallel: bool = False, axis_sizes: Mapping[str, int] | None = None,
 ) -> tuple[Callable, str | None, dict[str, Any]]:
     """Consume target selectors and resolve one concrete constructor for both entry paths."""
     selectors = {name: args.pop(name, spec.default) for name, spec in family.selector_specs.items()}
@@ -233,6 +255,9 @@ def _select_variant(
     if family.default_variant is not None:
         selectors["parallel"] = parallel
         defaults["parallel"] = False
+    for axis in family.topology_axes:
+        selectors[axis] = (axis_sizes or {}).get(axis, 1) > 1
+        defaults[axis] = False
     if selectors == defaults:
         variant = family.default_variant
     else:

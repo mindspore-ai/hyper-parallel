@@ -162,6 +162,45 @@ class TestModuleFamilyConstruction(unittest.TestCase):
         plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",
         card_mark="onecard", essential_mark="essential",
     )
+    def test_topology_axes_select_classes_without_public_flags(self) -> None:
+        """
+        Feature: Multiple context-derived topology conditions.
+        Description: Select a TP or EP implementation from runtime sizes without adding user-facing selectors.
+        Expectation: Each topology selects the declared class; invalid declarations and public TP flags fail.
+        """
+        declaration = replace(
+            registry.get_module_family(LinearFamily), name="topology_linear", baseline=TunedLinear,
+            selector_specs={}, topology_axes=("tp",),
+            variant_rules=(
+                registry.VariantRule({"parallel": False, "tp": True}, "mega"),
+                registry.VariantRule({"parallel": True, "tp": False}, "parallel"),
+                registry.VariantRule({"parallel": True, "tp": True}, "parallel"),
+            ),
+        )
+        registry.register_module_family(declaration)
+        for tp, ep, expected in ((1, 1, LocalLinear), (2, 1, MegaLinear),
+                                 (1, 2, ParallelLinear), (2, 2, ParallelLinear)):
+            with self.subTest(tp=tp, ep=ep):
+                candidate = TunedLinear(config=LinearConfig(), context={"tp_size": tp, "ep_size": ep})
+                self.assertIs(type(candidate), expected)
+        with self.assertRaisesRegex(TypeError, "unknown replacement arguments"):
+            FamilyRequest(TunedLinear, {"tp": True})
+        registry._FAMILIES.pop(id(TunedLinear))
+        for axes in (("invalid",), ("tp", "tp")):
+            with self.subTest(axes=axes), self.assertRaisesRegex(ValueError, "topology_axes"):
+                registry.register_module_family(replace(declaration, topology_axes=axes))
+        with self.assertRaisesRegex(ValueError, "invalid selector name"):
+            registry.register_module_family(replace(
+                declaration, selector_specs={"tp": registry.SelectorSpec(bool, False)},
+            ))
+        invalid_rule = registry.VariantRule({"parallel": False, "tp": 2}, "mega")
+        with self.assertRaisesRegex(TypeError, "derived topology conditions"):
+            registry.register_module_family(replace(declaration, variant_rules=(invalid_rule,)))
+
+    @arg_mark(
+        plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",
+        card_mark="onecard", essential_mark="essential",
+    )
     def test_direct_and_source_share_math_and_parameter_contract(self):
         """
         Feature: One family for direct and source construction.
@@ -282,7 +321,7 @@ class TestModuleFamilyConstruction(unittest.TestCase):
                 self.assertIs(type(converted), expected)
                 self.assertIs(converted.weight, source.weight)
                 torch.testing.assert_close(direct(torch.ones(2, 4)), converted(torch.ones(2, 4)))
-                self.assertEqual(get_family_build_info(direct).resolved.arguments, {})
+                self.assertEqual(get_family_build_info(direct).resolved.arguments, {"backend": backend})
         with self.assertRaisesRegex(ValueError, "unsupported selector combination"):
             BackendLinear(config=LinearConfig(), backend="missing")
         with self.assertRaisesRegex(ValueError, "unsupported selector combination"):

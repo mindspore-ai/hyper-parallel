@@ -24,10 +24,10 @@ import yaml
 from torch import nn
 
 from hyper_parallel.components.modules.linear import LowPrecisionLinear
-from hyper_parallel.components.modules.moe.grouped_experts.low_precision_grouped_experts import (
-    EPLowPrecisionGroupedExperts,
-    LowPrecisionGroupedExperts,
-    MoonEPLowPrecisionGroupedExperts,
+from hyper_parallel.components.modules.moe.grouped_experts.quantized_grouped_experts import (
+    EPQuantizedGroupedExperts,
+    QuantizedGroupedExperts,
+    MoonEPQuantizedGroupedExperts,
     _FusedSwiGLUExecutor,
 )
 from hyper_parallel.components.quantization.functional.fake_w4a8_gmm_func import FakeW4A8GroupedLinear
@@ -42,7 +42,7 @@ from tests.common.grouped_experts_family import TinyMoE
 from tests.common.mark_utils import arg_mark
 from tests.common.qat_family import deepseek_experts_model, deepseek_qat_config, install_family, qat_config
 
-_LOW_PRECISION = "hyper_parallel.components.modules.moe.grouped_experts.low_precision_grouped_experts."
+_LOW_PRECISION = "hyper_parallel.components.modules.moe.grouped_experts.quantized_grouped_experts."
 _STRATEGY_FACTORY = "hyper_parallel.components.quantization.functional.strategy_factory."
 
 
@@ -80,7 +80,7 @@ class TestQATGroupedExperts(unittest.TestCase):
                 weight.requires_grad_(False)
                 install_family(model, qat_config(fake=fake, weight_format=fmt))
                 expert = model.mlp.experts
-                self.assertIs(type(expert), LowPrecisionGroupedExperts)
+                self.assertIs(type(expert), QuantizedGroupedExperts)
                 self.assertIs(type(expert.grouped_linear), expected_strategy)
                 self.assertIs(expert.gate_up_proj, weight)
                 self.assertFalse(weight.requires_grad)
@@ -106,7 +106,7 @@ class TestQATGroupedExperts(unittest.TestCase):
         apply_module_replacements(
             ep_model, compile_module_replacements(ep_model, rules), weights_mapping=[], context={"ep_size": 2},
         )
-        self.assertIs(type(ep_model.mlp.experts), MoonEPLowPrecisionGroupedExperts)
+        self.assertIs(type(ep_model.mlp.experts), MoonEPQuantizedGroupedExperts)
         self.assertIs(type(ep_model.mlp.experts.grouped_linear), HiFloat8GroupedLinear)
 
         raw_w4 = qat_config(fake=False, weight_format="mxfp4").to_dict()
@@ -119,7 +119,7 @@ class TestQATGroupedExperts(unittest.TestCase):
             ep_w4_model, compile_module_replacements(ep_w4_model, rules_w4),
             weights_mapping=[], context={"ep_size": 2},
         )
-        self.assertIs(type(ep_w4_model.mlp.experts), EPLowPrecisionGroupedExperts)
+        self.assertIs(type(ep_w4_model.mlp.experts), EPQuantizedGroupedExperts)
         self.assertIs(type(ep_w4_model.mlp.experts.grouped_linear), W4A8GroupedLinear)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
@@ -231,7 +231,7 @@ class TestQATGroupedExperts(unittest.TestCase):
                 self.assertTrue(target.to_dict()["fused"])
                 self.assertNotIn("use_fused_mxfp8", target.to_dict())
                 model = install_family(TinyMoE(), config)
-                self.assertIs(type(model.mlp.experts), LowPrecisionGroupedExperts)
+                self.assertIs(type(model.mlp.experts), QuantizedGroupedExperts)
                 self.assertIs(type(model.mlp.experts.executor), _FusedSwiGLUExecutor)
                 for override in ("fused", "use_fused_mxfp8"):
                     config.plan_overrides[0] = replace_override_path(
@@ -329,7 +329,7 @@ class TestQATGroupedExperts(unittest.TestCase):
         gate_up = source.gate_up_proj
         install_family(model, deepseek_qat_config(fused=True))
         expert = model.experts
-        self.assertIs(type(expert), LowPrecisionGroupedExperts)
+        self.assertIs(type(expert), QuantizedGroupedExperts)
         self.assertEqual(expert.clamp_limit, source.limit)
         fusion_probe.assert_called_once_with(clamp_limit=source.limit)
         self.assertIs(expert.gate_up_proj, gate_up)

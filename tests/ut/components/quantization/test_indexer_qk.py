@@ -24,7 +24,7 @@ from unittest.mock import Mock, patch
 import torch
 
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2 import (
-    quantize_compressed_sparse_attention2 as csa2_qat,
+    quantized_compressed_sparse_attention2 as csa2_qat,
 )
 from hyper_parallel.components.quantization.quantizers.csa2 import CSA2CacheQuantizer
 

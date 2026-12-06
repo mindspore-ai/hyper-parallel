@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""CPU contracts for unified ModuleFamily LowPrecisionGroupedExperts."""
+"""CPU contracts for unified ModuleFamily QuantizedGroupedExperts."""
 
 import copy
 import math
@@ -29,8 +29,8 @@ from torch.nn import functional as F
 
 from hyper_parallel.components.modules import GroupedExperts
 from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import GroupedExpertsConfig
-from hyper_parallel.components.modules.moe.grouped_experts.low_precision_grouped_experts import (
-    LowPrecisionGroupedExperts,
+from hyper_parallel.components.modules.moe.grouped_experts.quantized_grouped_experts import (
+    QuantizedGroupedExperts,
     _FusedSwiGLUExecutor,
     _GroupedLinearExecutor,
 )
@@ -43,7 +43,7 @@ from hyper_parallel.trainer.config.resolver import resolve_config
 from tests.common.grouped_experts_family import TinyMoE
 from tests.common.qat_family import install_family, qat_config
 
-_MODULE = "hyper_parallel.components.modules.moe.grouped_experts.low_precision_grouped_experts."
+_MODULE = "hyper_parallel.components.modules.moe.grouped_experts.quantized_grouped_experts."
 _STRATEGIES = "hyper_parallel.components.quantization.functional.strategy_factory."
 
 
@@ -76,7 +76,7 @@ def _unaligned_model() -> TinyMoE:
     return model
 
 
-class TestUnifiedLowPrecisionGroupedExperts(unittest.TestCase):
+class TestUnifiedQuantizedGroupedExperts(unittest.TestCase):
     """Exercise ModuleFamily selection, before_fc2 mode, activation options, and error guards."""
 
     def setUp(self) -> None:
@@ -108,7 +108,7 @@ class TestUnifiedLowPrecisionGroupedExperts(unittest.TestCase):
         family = install_family(model, _hif8_config()).mlp.experts
         torch.testing.assert_close(torch.get_rng_state(), rng, rtol=0, atol=0)
 
-        self.assertIs(type(family), LowPrecisionGroupedExperts)
+        self.assertIs(type(family), QuantizedGroupedExperts)
         self.assertIs(type(family.grouped_linear), HiFloat8GroupedLinear)
         self.assertIs(family.gate_up_proj, orig_gate_up)
         self.assertIs(family.down_proj, orig_down)
@@ -185,7 +185,7 @@ class TestUnifiedLowPrecisionGroupedExperts(unittest.TestCase):
                     context={"num_layers": 1},
                     **kwargs,
                 )
-                self.assertIs(type(expert), LowPrecisionGroupedExperts)
+                self.assertIs(type(expert), QuantizedGroupedExperts)
                 self.assertIs(type(expert.executor), _GroupedLinearExecutor)
                 self.assertIs(type(expert.grouped_linear), expected)
                 self.assertNotIn("_quantizer", vars(expert))
@@ -198,7 +198,7 @@ class TestUnifiedLowPrecisionGroupedExperts(unittest.TestCase):
         self.assertNotIn("grouped_linear", vars(fused_expert))
 
         cfg = GroupedExpertsConfig(2, 4, 6, routing_weight_mode="output", num_layers=1)
-        hif8_expert = LowPrecisionGroupedExperts(
+        hif8_expert = QuantizedGroupedExperts(
             config=cfg, module_fqn="experts", strategy=HiFloat8GroupedLinear(),
         )
         self.assertEqual(tuple(hif8_expert.gate_up_proj.shape), (2, 12, 4))
@@ -206,7 +206,7 @@ class TestUnifiedLowPrecisionGroupedExperts(unittest.TestCase):
         self.assertEqual(hif8_expert.fqn, "experts")
 
         with self.assertRaises(TypeError):
-            LowPrecisionGroupedExperts(
+            QuantizedGroupedExperts(
                 config=cfg, module_fqn="experts", strategy=nn.Linear(4, 4),  # type: ignore[arg-type]
             )
         with self.assertRaisesRegex(ValueError, "counts must contain one count"):
@@ -226,21 +226,21 @@ class TestUnifiedLowPrecisionGroupedExperts(unittest.TestCase):
         """
         Feature: Lazy low-precision submodule loading.
         Description: Import GroupedExperts and construct a BF16 member in a fresh interpreter.
-        Expectation: BF16 construction does not eagerly import low_precision_grouped_experts until requested.
+        Expectation: BF16 construction does not eagerly import quantized_grouped_experts until requested.
         """
         script = textwrap.dedent("""
             import sys
             from hyper_parallel.components.modules import GroupedExperts
             from hyper_parallel.components.modules.moe.grouped_experts import GroupedExpertsConfig
 
-            target_mod = "hyper_parallel.components.modules.moe.grouped_experts.low_precision_grouped_experts"
+            target_mod = "hyper_parallel.components.modules.moe.grouped_experts.quantized_grouped_experts"
             cfg = GroupedExpertsConfig(2, 4, 6, routing_weight_mode="output", num_layers=1)
             bf16_member = GroupedExperts(config=cfg)
             assert bf16_member.gate_up_proj.shape == (2, 12, 4)
             assert target_mod not in sys.modules
 
-            from hyper_parallel.components.modules.moe.grouped_experts import LowPrecisionGroupedExperts
-            assert LowPrecisionGroupedExperts.__name__ == "LowPrecisionGroupedExperts"
+            from hyper_parallel.components.modules.moe.grouped_experts import QuantizedGroupedExperts
+            assert QuantizedGroupedExperts.__name__ == "QuantizedGroupedExperts"
             assert target_mod in sys.modules
         """)
         env = {**os.environ, "TORCH_DEVICE_BACKEND_AUTOLOAD": "0"}
