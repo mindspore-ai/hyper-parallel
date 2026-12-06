@@ -302,7 +302,7 @@ MegaMoE 没有非 EP 成员；融合入口与 runtime holder 均放在 [EP Mega 
 5. 所有 forward/backward 完成后，可显式调用 `close_module_runtimes(model)` 释放 native runtime。
    该方法不放在 optimizer step 中，不改变梯度缩放、裁剪或更新顺序。
 
-公共 [megakernel_utils.py](../../megakernel_utils.py) 只协调模块声明的生命周期：`_runtime_groups()` 按兼容 key 分组并对
+公共 [runtime.py](../../runtime.py) 只协调模块声明的生命周期：`_runtime_groups()` 按兼容 key 分组并对
 透明 wrapper 的真实 owner 去重；`prepare_module_runtimes()` 调用各组的准备接口；
 `close_module_runtimes()` 逐模块关闭 runtime。它不拥有专家参数、不执行 reset，也不负责 FSDP unshard/预取。
 具体 Mega executor 和共享 workspace 的实现仍在 `ep/ep_mega_grouped_experts.py`。
@@ -315,7 +315,7 @@ MegaMoE 没有非 EP 成员；融合入口与 runtime holder 均放在 [EP Mega 
 因为它没有模型构建器的生命周期入口。释放接口供最后一次 backward 后显式使用，不是每步训练的额外操作。
 
 未使用 Hyper Trainer 的用户也可复用此流程：完成布局绑定、设备实例化与 dtype 转换后，调用
-`hyper_parallel.components.modules.megakernel_utils.prepare_module_runtimes(model)`；最终 backward 后调用同模块的
+`hyper_parallel.components.modules.runtime.prepare_module_runtimes(model)`；最终 backward 后调用同模块的
 `close_module_runtimes(model)`。直接对尚未绑定/prepare 的 Mega 成员 forward 会明确报错。
 
 独立组件可直接传入已有 EP>1 的 `MeshContext`，复用模块族的布局与绑定入口。
@@ -324,7 +324,7 @@ MegaMoE 没有非 EP 成员；融合入口与 runtime holder 均放在 [EP Mega 
 ```python
 from hyper_parallel.components.modules import GroupedExperts
 from hyper_parallel.components.modules.moe.grouped_experts import GroupedExpertsConfig
-from hyper_parallel.components.modules.megakernel_utils import close_module_runtimes, prepare_module_runtimes
+from hyper_parallel.components.modules.runtime import close_module_runtimes, prepare_module_runtimes
 
 experts = GroupedExperts(
     config=GroupedExpertsConfig(

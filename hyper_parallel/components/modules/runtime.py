@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Prepare and release module-owned MegaKernel runtimes."""
+"""Prepare and release module-owned execution runtimes."""
 
 from __future__ import annotations
 
