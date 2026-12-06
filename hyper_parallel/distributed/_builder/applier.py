@@ -356,14 +356,16 @@ def _boundary_post_order_key(item):
     return -item[0].count(".")
 
 
-def _family_boundary_state(module, module_fqn, spec, plan):
+def _family_boundary_state(module, module_fqn, spec, plan, validate_mode):
     """Identify class-owned execution and boundaries already applied or unnecessary."""
     family = get_family_build_info(module)
     owned = module_fqn in plan.parallel_modules or (family is not None and family.resolved.sharding is not None)
     if family is not None and family.layout is not None and family.layout.applied:
         return owned, True
     unchanged = spec.in_src == spec.in_dst and (spec.out_dst is None or spec.out_src == spec.out_dst)
-    return owned, owned and unchanged
+    # With active axes, validate must host identity boundaries to give opaque
+    # math local inputs and parameters even without redistribution.
+    return owned, owned and unchanged and not (validate_mode and plan.mesh_dim_names and spec.in_src)
 
 
 def _apply_phase_c(model, plan, mesh, validate_mode, expert_mesh=None):
@@ -387,7 +389,7 @@ def _apply_phase_c(model, plan, mesh, validate_mode, expert_mesh=None):
         if not spec.is_boundary:
             continue
         module = _resolve_module(model, module_fqn)
-        owned, skip = _family_boundary_state(module, module_fqn, spec, plan)
+        owned, skip = _family_boundary_state(module, module_fqn, spec, plan, validate_mode)
         if skip:
             continue
         boundary = PrecompiledBoundary(

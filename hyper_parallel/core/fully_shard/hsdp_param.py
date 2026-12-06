@@ -100,6 +100,7 @@ class ParameterHookMigrator:
     """Preserve parameter backward hooks across HSDP parameter replacement."""
 
     def __init__(self) -> None:
+        """Initialize hook storage shared by sharded and unsharded parameter views."""
         self._orig_param_hooks: List[Callable] = []
         self._saved_hook_ids: set[int] = set()
 
@@ -240,7 +241,8 @@ class HSDPParamV2:
             # Preserve the source distributed layout and prefix the explicit
             # DP/FSDP mesh dimensions on the unified mesh.
             source_mesh, source_placements = self._storage_source_layout
-            self._spmd_mesh = DeviceMesh.concatenate([self.mesh_info.mesh, source_mesh])
+            self._spmd_mesh = (DeviceMesh.concatenate([self.mesh_info.mesh, source_mesh])
+                               if source_mesh is not None else self.mesh_info.mesh)
             dp_prefix_placements = tuple(Replicate() for _ in range(self.mesh_info.mesh.ndim))
             return dp_prefix_placements + source_placements
 
@@ -265,7 +267,7 @@ class HSDPParamV2:
 
         Returns:
             Source mesh and placements to append to the FSDP mesh, or an empty
-            layout when this parameter has no source-layout metadata.
+            layout when no source axis remains outside FSDP ownership.
         """
         if self.source_shard_info is None:
             return None, ()
@@ -290,7 +292,9 @@ class HSDPParamV2:
             ):
                 storage_dim_names.append(dim_name)
         storage_dim_names = tuple(storage_dim_names)
-        if not storage_dim_names or storage_dim_names == source_mesh_dim_names:
+        if not storage_dim_names:
+            return None, ()
+        if storage_dim_names == source_mesh_dim_names:
             return source_mesh, source_placements
 
         placement_by_dim = dict(zip(source_mesh_dim_names, source_placements))
@@ -412,6 +416,7 @@ class HSDPParamV2:
 
     @reduce_partial_output.setter
     def reduce_partial_output(self, value: Optional[torch.Tensor]) -> None:
+        """Replace the pending accumulated reduce-scatter result."""
         self._reduce_partial_output = value
 
     def reduce_comm_dtype(self, grad: Optional[torch.Tensor] = None) -> torch.dtype:
@@ -696,7 +701,7 @@ class HSDPParamV2:
         world_size: int,
         device: torch.device,
         force_recreate: bool = False,
-    ):
+    ) -> None:
         """
         Allocate buffers that hold unsharded parameter data.
 
