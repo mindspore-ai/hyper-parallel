@@ -42,10 +42,12 @@ def _sharding(*, module: nn.Module, module_fqn: str, member: Any, context: Any) 
     """Declare parameter roles and let the framework execute the TP/SP boundary."""
     del module_fqn, member
     axes = {axis: Replicate() for axis in context.mesh_dim_names if axis in context.axis_sizes}
-    columns = ("q_b_proj", "indexer.q_b_proj", "indexer.weights_proj", "o_a_proj")
+    indexer_placement = Replicate() if module.use_fused_ops else Shard(0)
+    columns = {"q_b_proj": Shard(0), "o_a_proj": Shard(0),
+               "indexer.q_b_proj": indexer_placement, "indexer.weights_proj": indexer_placement}
     replicated = ("q_a_proj", "q_a_norm", "kv_proj", "kv_norm", "compressor.wkv", "compressor.wgate",
                   "compressor.norm", "indexer.wk", "indexer.k_norm")
-    roles = {f"{name}.{suffix}": Shard(0) for name in columns for suffix in ("weight", "bias")}
+    roles = {f"{name}.{suffix}": placement for name, placement in columns.items() for suffix in ("weight", "bias")}
     roles.update({f"{name}.{suffix}": Replicate() for name in replicated for suffix in ("weight", "bias")})
     roles.update({"sinks": Shard(0), "o_b_proj.weight": Shard(1), "o_b_proj.bias": Replicate()})
     params = {}
@@ -76,8 +78,8 @@ def _validate_layout(*, module: nn.Module, sharding: Any, context: Any) -> None:
     validate_tp_boundary(sharding, expected, name="CSA2")
     tp_size = context.axis_sizes["tp"]
     if (module.config.o_groups % tp_size or module.num_heads % tp_size
-            or (module.is_index_source and module.indexer.global_num_heads % tp_size)):
-        raise ValueError("CSA2 main heads, Indexer heads and output groups must be divisible by TP")
+            or (module.is_index_source and not module.use_fused_ops and module.indexer.global_num_heads % tp_size)):
+        raise ValueError("CSA2 sharded heads and output groups must be divisible by TP")
 
 
 def _parallel_spec(*, module: nn.Module, member: Any) -> ParallelModuleSpec:
@@ -115,25 +117,31 @@ def _validate(*, config: Any, module: nn.Module | None, context: Any, member: An
     validate_indexer_hybrid_threshold(mode, arguments.get("indexer_zigzag_min_length"))
     if arguments.get("main_kv_comm", "all_gather") not in ("all_gather", "all_to_all_v"):
         raise ValueError("main_kv_comm must be 'all_gather' or 'all_to_all_v'")
-    if member.axis_sizes["tp"] > 1 and (member.selectors["use_fused_ops"] or mode != "none"):
-        raise NotImplementedError("CSA2 fusion and Indexer load balancing currently require TP=1")
+    if member.axis_sizes["tp"] > 1 and mode != "none":
+        raise NotImplementedError("CSA2 Indexer load balancing currently requires TP=1")
 
 
 def _build_local(*, config: Any = None, module: nn.Module | None = None, layer_idx: int = 0,
                  module_fqn: str = "", context: Any = None, use_fused_ops: bool = False,
+                 indexer_kl_backward: bool = False, overlap_main_kv_backward: bool = False,
+                 overlap_index_k_backward: bool = False,
                  indexer_load_balance: str = "none", main_kv_comm: str = "all_gather",
                  indexer_balance_block_size: int | None = None,
                  indexer_zigzag_min_length: int | None = None) -> nn.Module:
     """Retain CP options in family provenance without adding them to local math."""
     del module_fqn, indexer_load_balance, main_kv_comm, indexer_balance_block_size, indexer_zigzag_min_length
+    if overlap_main_kv_backward or overlap_index_k_backward:
+        raise ValueError("KV backward overlap requires CP > 1")
     implementation = (_TPCompressedSparseAttention2 if context is not None and context.get("tp_size", 1) > 1
                       else QuantizeCompressedSparseAttention2Module)
     return implementation(module, config=config, layer_idx=layer_idx, use_fused_ops=use_fused_ops,
-                          low_precision=_active_low_precision_config(context))
+                          indexer_kl_backward=indexer_kl_backward, low_precision=_active_low_precision_config(context))
 
 
 def _build_cp(*, config: Any = None, module: nn.Module | None = None, layer_idx: int = 0,
               module_fqn: str = "", context: Any = None, use_fused_ops: bool = False,
+              indexer_kl_backward: bool = False, overlap_main_kv_backward: bool = False,
+              overlap_index_k_backward: bool = False,
               indexer_load_balance: str = "none", main_kv_comm: str = "all_gather",
               indexer_balance_block_size: int | None = None,
               indexer_zigzag_min_length: int | None = None) -> nn.Module:
@@ -141,6 +149,8 @@ def _build_cp(*, config: Any = None, module: nn.Module | None = None, layer_idx:
     del module_fqn
     return CPCompressedSparseAttention2(
         module, config=config, layer_idx=layer_idx, use_fused_ops=use_fused_ops,
+        indexer_kl_backward=indexer_kl_backward, overlap_main_kv_backward=overlap_main_kv_backward,
+        overlap_index_k_backward=overlap_index_k_backward,
         indexer_load_balance=indexer_load_balance, main_kv_comm=main_kv_comm,
         indexer_balance_block_size=indexer_balance_block_size,
         indexer_zigzag_min_length=indexer_zigzag_min_length,
@@ -165,6 +175,8 @@ def CompressedSparseAttention2(  # pylint: disable=invalid-name
         *, config: Any = None, module: nn.Module | None = None, layer_idx: int = 0,
         module_fqn: str = "", context: Any = None, mesh: Any = None,
         use_fused_ops: bool = False, indexer_load_balance: str = "none",
+        indexer_kl_backward: bool = False, overlap_main_kv_backward: bool = False,
+        overlap_index_k_backward: bool = False,
         main_kv_comm: str = "all_gather", indexer_balance_block_size: int | None = None,
         indexer_zigzag_min_length: int | None = None,
 ) -> nn.Module:
@@ -179,6 +191,9 @@ def CompressedSparseAttention2(  # pylint: disable=invalid-name
         mesh: Optional prebuilt mesh for direct construction and layout binding.
         use_fused_ops: Select all three native entries; unsupported calls raise explicitly.
         indexer_load_balance: none, zigzag, greedy or hybrid; only selection tasks move.
+        indexer_kl_backward: Cache the original teacher and execute native KLGrad once in backward.
+        overlap_main_kv_backward: Launch shared main dKV before source KLGrad/main-Q VJPs; CP A2AV only.
+        overlap_index_k_backward: Submit Index K SUM reduction before its projection-gradient consumer.
         main_kv_comm: all_gather or document-prefix all_to_all_v.
         indexer_balance_block_size: Greedy/hybrid task size, defaulting to 2048.
         indexer_zigzag_min_length: Hybrid-only long-document threshold in raw tokens.
@@ -186,6 +201,8 @@ def CompressedSparseAttention2(  # pylint: disable=invalid-name
     return build_family(
         CompressedSparseAttention2, config=config, module=module, layer_idx=layer_idx,
         module_fqn=module_fqn, context=context, mesh=mesh, use_fused_ops=use_fused_ops,
+        indexer_kl_backward=indexer_kl_backward, overlap_main_kv_backward=overlap_main_kv_backward,
+        overlap_index_k_backward=overlap_index_k_backward,
         indexer_load_balance=indexer_load_balance, main_kv_comm=main_kv_comm,
         indexer_balance_block_size=indexer_balance_block_size,
         indexer_zigzag_min_length=indexer_zigzag_min_length,

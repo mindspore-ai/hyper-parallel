@@ -25,8 +25,10 @@ from tests.common.op_precision_basic import pointwise_cases
 from tests.common.op_precision_experts import aggregate_hidden_cases, expert_cases
 from tests.common.op_precision_sequence import attention_cases, linear_attention_cases
 from tests.common.op_precision_dsa import dsa_cases
+from tests.common.op_precision_compressor import compressor_cases
 
 FAMILY_BUILDERS: dict[str, Callable[..., list[PrecisionCase]]] = {
+    "csa2_compressor": compressor_cases,
     "rms_norm": pointwise_cases,
     "swiglu": pointwise_cases,
     "rope": pointwise_cases,
@@ -53,8 +55,12 @@ def backend_precision_dtypes(family: str, backend: str) -> tuple[torch.dtype, ..
 
     DSA and optional linear-attention/expert kernels retain BF16 acceptance
     fixtures; Sinkhorn's coefficients are FP32 regardless of the builder dtype.
-    The built-in Torch NPU pointwise, attention and grouped kernels cover all
+    The built-in NPU pointwise, attention and grouped kernels cover all
     three training dtypes. CUDA grouped_mm only accepts BF16.
+
+    Args:
+        family: Registered operator family.
+        backend: Explicit implementation selected for the hardware check.
     """
     if backend == "torch_grouped_mm":
         return (torch.bfloat16,)
@@ -63,7 +69,7 @@ def backend_precision_dtypes(family: str, backend: str) -> tuple[torch.dtype, ..
         return (torch.float32, torch.float16, torch.bfloat16)
     if family == "sinkhorn":
         return (torch.float32,)
-    if family == "mhc_post":
+    if family in ("mhc_post", "csa2_compressor"):
         return (torch.float16, torch.bfloat16)
     return (torch.bfloat16,)
 

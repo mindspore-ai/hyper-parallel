@@ -542,8 +542,17 @@ class IndexerInputExchange:
         return tuple(outputs)
 
     @torch.no_grad()
-    def launch_result(self, selected: torch.Tensor) -> _PendingRows:
-        """Return selection IDs while owner-side differentiable projections run."""
+    def launch_result(self, selected: torch.Tensor, scores: torch.Tensor | None = None) -> _PendingRows:
+        """Return IDs and optional FP32 logits in one bit-preserving row exchange.
+
+        Args:
+            selected: Worker TopK IDs [queries, selections], int32 with -1 padding.
+            scores: Optional FP32 logits in exactly the same slot order.
+        """
+        if scores is not None:
+            if selected.dtype != torch.int32 or scores.dtype != torch.float32 or scores.shape != selected.shape:
+                raise ValueError("Paired TopK payload requires matching int32 IDs and FP32 logits")
+            selected = torch.cat((selected, scores.contiguous().view(torch.int32)), dim=-1)
         send_rows, receive_rows, local_sources, local_targets = self.rows
         send = selected.index_select(0, receive_rows).contiguous()
         received = selected.new_empty((sum(self.route.input_splits), selected.shape[-1]))

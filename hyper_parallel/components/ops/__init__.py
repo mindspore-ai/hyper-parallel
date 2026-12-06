@@ -25,6 +25,7 @@ from .impl.attention import (
     multi_latent_attention_with_stats,
 )
 from .impl.causal_conv1d import causal_conv1d
+from .impl.csa2_compressor import csa2_compressor
 from .impl.dsa.sparse_attention import (
     deepseek_sparse_attention_compressed_banks,
     deepseek_sparse_attention_absorbed,
@@ -55,6 +56,7 @@ __all__ = [
     "multi_latent_attention",
     "multi_latent_attention_with_stats",
     "causal_conv1d",
+    "csa2_compressor",
     "deepseek_sparse_attention_compressed_banks",
     "deepseek_sparse_attention_absorbed",
     "deepseek_sparse_attention_with_sink",
