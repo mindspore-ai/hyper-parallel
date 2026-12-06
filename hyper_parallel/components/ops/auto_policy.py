@@ -19,6 +19,7 @@ from .impl.attention import (
     GROUPED_QUERY_ATTENTION, MULTI_LATENT_ATTENTION, MULTI_LATENT_ATTENTION_WITH_STATS, VISION_ATTENTION,
 )
 from .impl.causal_conv1d import CAUSAL_CONV1D
+from .impl.csa2_compressor import CSA2_COMPRESSOR
 from .impl.dsa.indexer import DSA_INDEXER, DSA_PACKED_INDEXER
 from .impl.dsa.indexer_kl import DSA_DENSE_KL, DSA_INDEXER_KL, DSA_PACKED_KL
 from .impl.dsa.sparse_attention import DSA_ABSORBED, DSA_ABSORBED_SINK, DSA_COMPRESSED_BANKS
@@ -39,6 +40,8 @@ from .registry import OpRegistry
 
 def apply_auto_policy(registry: OpRegistry) -> None:
     """Set device-specific priorities independently of implementation registration."""
+    for device in ("npu", "cuda", "cpu"):
+        registry.set_auto_order(CSA2_COMPRESSOR, device=device, candidates=("native",))
     for spec in (RMS_NORM, RMS_NORM_FP32_AFFINE, SWIGLU, SWIGLU_CLAMPED):
         registry.set_auto_order(spec, device="npu", candidates=("torch_npu",))
         registry.set_auto_order(spec, device="cuda", candidates=("native",))

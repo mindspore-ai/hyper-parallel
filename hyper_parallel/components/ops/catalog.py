@@ -18,6 +18,7 @@ from .auto_policy import apply_auto_policy
 from .impl.aggregate_hidden import register_aggregate_hidden
 from .impl.attention import register_attention
 from .impl.causal_conv1d import register_causal_conv1d
+from .impl.csa2_compressor import register_csa2_compressor
 from .impl.dsa.indexer import register_dsa_indexer
 from .impl.dsa.indexer_kl import register_dsa_indexer_kl
 from .impl.dsa.sparse_attention import register_deepseek_sparse_attention
@@ -35,6 +36,7 @@ from .impl.sinkhorn import register_sinkhorn
 from .impl.swiglu import register_swiglu
 from .registry import builtin_registry
 
+register_csa2_compressor(builtin_registry)
 register_rms_norm(builtin_registry)
 register_rope(builtin_registry)
 register_swiglu(builtin_registry)

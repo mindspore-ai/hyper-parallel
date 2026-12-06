@@ -23,7 +23,7 @@ from typing import Any
 import torch
 from torch import nn
 
-from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale
+from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale, capture_aux_loss_metric
 from hyper_parallel.components.functional.sparse_flash_mla import (
     supports_fused_attention_inputs, sparse_flash_mla,
 )
@@ -193,6 +193,7 @@ class CSA2AttentionInputs:
     key_value: torch.Tensor
     indexer_output: Any = None
     raw_key_offset: int = 0
+    backward_schedule: Any = None
 
 
 def build_sliding_window_indices(
@@ -310,12 +311,18 @@ class CompressedSparseAttention2Module(nn.Module):
             layer_idx: int = 0,
             replace_indexer: bool = True,
             use_fused_ops: bool = False,
+            indexer_kl_backward: bool = False,
     ) -> None:
         """Create from config or adopt a source module without replacing its parameters."""
         if (module is None) == (config is None):
             raise ValueError("CSA2 requires exactly one of config or module")
         if not isinstance(use_fused_ops, bool):
             raise ValueError("use_fused_ops must be a bool")
+        if not isinstance(indexer_kl_backward, bool):
+            raise ValueError("indexer_kl_backward must be a bool")
+        if indexer_kl_backward and not use_fused_ops:
+            raise ValueError("indexer_kl_backward requires use_fused_ops=True")
+        self.indexer_kl_backward = indexer_kl_backward
         if module is None:
             module = _build_parameters(config, layer_idx)
         super().__init__()
@@ -356,6 +363,14 @@ class CompressedSparseAttention2Module(nn.Module):
     def head_reducer(self) -> Callable | None:
         """Keep local head sums; parallel members provide the complete-head reduction."""
         return None
+
+    def indexer_head_reducer(self) -> Callable | None:
+        """Reduce partial student scores only when Indexer heads are partitioned."""
+        return self.head_reducer()
+
+    def indexer_gradient_scale(self) -> float:
+        """Return the local contribution to the Indexer parameter-gradient SUM."""
+        return 1.0
 
     def query_partition(self, sequence_length: int, position_ids: torch.Tensor) -> tuple[int, int]:
         """Return the complete local sequence coordinates."""
@@ -590,7 +605,7 @@ class CompressedSparseAttention2Module(nn.Module):
             prepare_attention=prepare_attention,
             index_key=index_key,
             candidate_blocks=candidate_blocks,
-            reduce_sum=self.head_reducer(),
+            reduce_sum=self.indexer_head_reducer(),
             query_offset=document.query_offset,
             minimum_key_indices=document.minimum_key_indices,
             query_segments=document.query_segments,
@@ -598,6 +613,7 @@ class CompressedSparseAttention2Module(nn.Module):
             key_position_embeddings=key_position_embeddings,
             document_lengths=document_lengths,
             causal_upper=document.causal_upper,
+            return_scores=self.indexer_kl_backward and self.training and bool(self.indexer.loss_coeff),
         )
         if self.indexer.owns_key:
             shared_state.publish_index_key(
@@ -641,15 +657,15 @@ class CompressedSparseAttention2Module(nn.Module):
         )
         return combined_key_value, torch.cat((window, compressed_indices), dim=-1)
 
-    def _apply_indexer_loss(
+    def _compute_indexer_loss(
             self,
             indexer_output: Any | None,
             query: torch.Tensor,
             compressed_kv: torch.Tensor | None,
             query_segments: tuple,
             main_key_offset: int = 0,
-    ) -> torch.Tensor:
-        """Auto-scale the query by the indexer KL loss when configured."""
+    ) -> torch.Tensor | None:
+        """Create the owner auxiliary edge before scheduling its true backward."""
         if (
                 indexer_output is not None
                 and self.training
@@ -666,6 +682,7 @@ class CompressedSparseAttention2Module(nn.Module):
                 selected = torch.where(selected >= 0, selected - main_key_offset, -1)
                 query_segments = tuple((s, e, ks-main_key_offset, ke-main_key_offset, residual)
                                        for s, e, ks, ke, residual in query_segments)
+            metric = capture_aux_loss_metric("indexer_kl_loss", query)
             indexer_loss = shared_compressed_indexer_kl_loss(
                 indexer_output.index_query,
                 index_key,
@@ -677,13 +694,30 @@ class CompressedSparseAttention2Module(nn.Module):
                 attention_scale=self.scaling,
                 loss_coeff=self.indexer.loss_coeff,
                 query_chunk_size=self.indexer.query_chunk_size,
-                reduce_sum=self.head_reducer(),
+                reduce_sum=self.indexer_head_reducer(),
                 compress_ratio=self.compress_ratio,
                 query_segments=query_segments,
                 use_fused=self.use_fused_ops,
+                teacher_reduce_sum=self.head_reducer(),
+                backward_only=self.indexer_kl_backward, metric=metric,
+                selected_scores=indexer_output.selected_scores if self.indexer_kl_backward else None,
             )
-            query = aux_loss_auto_scale(query, indexer_loss)
-        return query
+            if not self.indexer_kl_backward and not is_recomputing():
+                metric(indexer_loss)
+            gradient_scale = self.indexer_gradient_scale()
+            if gradient_scale != 1.0:
+                # Each replica computes the complete objective; source-layout
+                # gradient SUM must not count that objective once per TP rank.
+                value = indexer_loss.detach()
+                indexer_loss = value + (indexer_loss - value) * gradient_scale
+            return indexer_loss
+        return None
+
+    def finalize_attention_inputs(self, inputs: CSA2AttentionInputs, compressed: torch.Tensor | None,
+                                  loss: torch.Tensor | None, shared: SharedCompressedAttentionState) -> tuple:
+        """Keep local execution unchanged; CP can expose one shared gradient edge."""
+        del shared
+        return inputs.query, compressed, loss
 
     def _run_sparse_attention(
             self, query: torch.Tensor, key_value: torch.Tensor, compressed_kv: torch.Tensor | None,
@@ -695,8 +729,7 @@ class CompressedSparseAttention2Module(nn.Module):
         if self.use_fused_ops:
             expected_topk = min(512, global_key_length if global_key_length is not None
                                 else global_sequence_length // max(1, self.compress_ratio))
-            if not (self.candidate_source_layer_idx is None
-                    and (topk_indices is None or topk_indices.shape[-1] == expected_topk)
+            if not ((topk_indices is None or topk_indices.shape[-1] == expected_topk)
                     and supports_fused_attention_inputs(
                         query, self.compress_ratio, self.sliding_window,
                         0 if topk_indices is None else topk_indices.shape[-1])):
@@ -771,8 +804,11 @@ class CompressedSparseAttention2Module(nn.Module):
         if self.use_fused_ops and isinstance(compressed, CSA2CacheTensor):
             # Share this layer's decode; the KL teacher detaches its view.
             compressed = CSA2CacheQuantizer.dequantize(compressed)
-        query = self._apply_indexer_loss(inputs.indexer_output, inputs.query, compressed,
-                                        document.query_segments, main_offset)
+        loss = self._compute_indexer_loss(inputs.indexer_output, inputs.query, compressed,
+                                          document.query_segments, main_offset)
+        query, compressed, loss = self.finalize_attention_inputs(inputs, compressed, loss, shared)
+        if loss is not None:
+            query = aux_loss_auto_scale(query, loss)
         output = self._run_sparse_attention(
             query, inputs.key_value, compressed, selected, document.query_offset, document.global_length,
             document.segment_starts, document.query_segments, inputs.raw_key_offset, main_offset,

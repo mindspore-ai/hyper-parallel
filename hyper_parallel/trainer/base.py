@@ -78,7 +78,7 @@ from hyper_parallel.trainer.runtime.distributed import (
 from hyper_parallel.trainer.runtime.logging import setup_logging
 from hyper_parallel.trainer.runtime.loss_aggregation import count_loss_token
 from hyper_parallel.trainer.runtime.metrics import mean_global_loss
-from hyper_parallel.components.losses.aux_loss import aux_loss_scale_context, bind_aux_loss_scale
+from hyper_parallel.components.losses.aux_loss import aux_loss_scale_context, bind_aux_loss_scale, take_aux_loss_metrics
 from hyper_parallel.trainer.callbacks.moe_monitor_callback import MoEMonitorCallback
 from hyper_parallel.components.ops import ops
 from hyper_parallel.trainer.runtime.pipeline import TrainerPipeline
@@ -1132,6 +1132,7 @@ class BaseTrainer(Stateful, ABC):
                 # Backward pass
                 with self.model_bwd_context:
                     loss.backward()
+            self._accumulate_aux_loss_metrics(take_aux_loss_metrics())
             prefetch = getattr(self.train_dataloader, "prefetch", None)
             if callable(prefetch):
                 prefetch()  # pylint: disable=not-callable  # Guarded dynamic hook.
@@ -1203,6 +1204,36 @@ class BaseTrainer(Stateful, ABC):
     def begin_loss_step(self) -> None:
         """Reset scalar counters before reading the next optimizer step."""
         self.step_token_counts = {}
+        self._step_aux_loss_metrics = {}
+
+    def _accumulate_aux_loss_metrics(self, metrics: dict[str, torch.Tensor]) -> None:
+        """Retain local weighted numerators until the optimizer-step reduction."""
+        if not metrics:
+            return
+        family = self.loss_names[0].split("_loss", maxsplit=1)[0]
+        weight = self.current_token_counts[f"{family}_tokens"].detach()
+        for name, value in metrics.items():
+            if name in self.loss_names:
+                raise ValueError(f"Deferred auxiliary metric {name!r} conflicts with a backward loss")
+            numerator = value.detach().float() * weight.to(device=value.device, dtype=torch.float32)
+            previous = self._step_aux_loss_metrics.get(name)
+            self._step_aux_loss_metrics[name] = numerator if previous is None else previous + numerator
+
+    @torch.no_grad()
+    def _finalize_aux_loss_metrics(self, loss_dict: Dict[str, float], denominator: float) -> None:
+        """Reduce detached numerators once per step, independently of gradients."""
+        pending = getattr(self, "_step_aux_loss_metrics", {})
+        if not pending:
+            return
+        names = sorted(pending)
+        values = torch.stack([pending[name] for name in names])
+        mesh = self.mesh.dp_cp_mesh
+        if mesh is not None and mesh.size() > 1:
+            dist.all_reduce(values, op=dist.ReduceOp.SUM, group=mesh.get_group())
+        values.div_(denominator)
+        # Logging is consumed on the host at the optimizer-step boundary.
+        loss_dict.update(zip(names, values.cpu().tolist()))
+        pending.clear()
 
     def _loss_denominator(self) -> float:
         """Return the optimizer-step valid-token count across DP/CP."""
@@ -1260,6 +1291,7 @@ class BaseTrainer(Stateful, ABC):
             self.optimizer.bind_parameter_layouts(self.graph_compiler.optimizer_parameter_layouts)
         denominator = self._loss_denominator()
         loss = self.loss_normalize(loss, loss_dict, denominator=denominator)
+        self._finalize_aux_loss_metrics(loss_dict, denominator)
         return loss, self.clip_grad_norm(gradient_divisor=denominator)
 
     def clip_grad_norm(self, *, gradient_divisor: float = 1.0) -> Any:

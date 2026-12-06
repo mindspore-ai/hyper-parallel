@@ -23,6 +23,7 @@ import torch
 from torch import nn
 
 from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
+from hyper_parallel.components.ops import csa2_compressor, ops
 
 
 class CSA2Compressor(nn.Module):
@@ -76,6 +77,9 @@ class CSA2Compressor(nn.Module):
             rotated = self.apply_rope(latent.unsqueeze(1), cos, sin).squeeze(1)
             return latent, rotated
 
+        if ops.get_backends().get("csa2_compressor", "auto") == "cann":
+            return self._fused_forward(hidden_states, compress_position_embeddings, block_plan)
+
         if block_plan is not None:
             projected = torch.cat((self.wkv(hidden_states), self.wgate(hidden_states)), dim=-1)
             projected = self.exchange_blocks(projected, block_plan)
@@ -96,3 +100,19 @@ class CSA2Compressor(nn.Module):
         sin = sin[:, :usable:self.compress_ratio]
         rotated = self.apply_rope(latent.unsqueeze(1), cos, sin).squeeze(1)
         return latent, rotated
+
+    def _fused_forward(self, hidden_states, embeddings, block_plan):
+        """Fuse projection/pooling and keep the CP boundary exchange differentiable."""
+        cos, sin = embeddings
+        if block_plan is None:
+            usable = hidden_states.shape[1] - hidden_states.shape[1] % self.compress_ratio
+            ordered = hidden_states[:, :usable]
+            cos, sin = cos[:, :usable:self.compress_ratio], sin[:, :usable:self.compress_ratio]
+        else:
+            # The complete fused op consumes hidden rows, so missing boundary rows are exchanged before projection.
+            # This is wider than the reference projected exchange, but preserves remote input gradients.
+            exchanged = self.exchange_blocks(hidden_states, block_plan)
+            ordered = exchanged.index_select(1, block_plan.indices(hidden_states.device)[0])
+        pooled = csa2_compressor(ordered, self.wkv.weight, self.wgate.weight, self.compress_ratio)
+        latent = self.norm(pooled)
+        return latent, self.apply_rope(latent.unsqueeze(1), cos, sin).squeeze(1)

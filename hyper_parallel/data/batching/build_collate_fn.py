@@ -120,6 +120,34 @@ def _collate_packed_boundaries(
     return torch.cat(boundary_parts)
 
 
+def _with_token_validity(packed_samples):
+    """Record padding independently of CE supervision, including ignored SFT prompts."""
+    samples = [dict(sample) for sample in packed_samples]
+    for sample in samples:
+        valid = sample.get("token_valid_mask")
+        if valid is None:
+            valid = torch.ones_like(sample["input_ids"], dtype=torch.bool)
+        if not isinstance(valid, torch.Tensor) or valid.dtype != torch.bool or valid.shape != sample["input_ids"].shape:
+            raise ValueError("token_valid_mask must be a bool tensor matching input_ids")
+        sample["token_valid_mask"] = valid
+    return samples
+
+
+def _collate_packed_fields(packed_samples, fields, sequence_lengths, target_length):
+    """Pad token rows and preserve modality-specific media dimensions."""
+    batch = {}
+    image_fields = {"image_patch_lengths", "image_vit_grid_hw", "image_llm_grid_hw", "image_token_starts"}
+    for name in fields:
+        values = [sample[name] for sample in packed_samples if name in sample]
+        if name in OMNI_CP_TOKEN_FIELDS:
+            batch[name] = _pad_packed_token_field(name, values, packed_samples, sequence_lengths, target_length)
+        elif name in OMNI_CONCAT_FIELDS or name in image_fields:
+            batch[name] = torch.cat(values, dim=0)
+        else:
+            batch[name] = default_collate(values)
+    return batch
+
+
 def _collate_packed_samples(
         packed_samples: Sequence[Mapping[str, Any]],
         alignment_size: int,
@@ -161,21 +189,9 @@ def _collate_packed_samples(
     if max_seq_len is not None and target_length > max_seq_len:
         raise ValueError(f"Batch padding length {target_length} exceeds max_seq_len={max_seq_len}")
 
-    # Token fields become [B, T]; media retain their modality-specific leading dimension.
-    batch = {}
+    packed_samples = _with_token_validity(packed_samples)
     fields = set().union(*(sample.keys() for sample in packed_samples)) - {"cu_seq_lens", "packing_length"}
-    image_fields = {"image_patch_lengths", "image_vit_grid_hw", "image_llm_grid_hw", "image_token_starts"}
-
-    for name in fields:
-        values = [sample[name] for sample in packed_samples if name in sample]
-
-        if name in OMNI_CP_TOKEN_FIELDS:
-            batch[name] = _pad_packed_token_field(name, values, packed_samples, sequence_lengths, target_length)
-
-        elif name in OMNI_CONCAT_FIELDS or name in image_fields:
-            batch[name] = torch.cat(values, dim=0)
-        else:
-            batch[name] = default_collate(values)
+    batch = _collate_packed_fields(packed_samples, fields, sequence_lengths, target_length)
 
     batch["cu_seq_lens"] = _collate_packed_boundaries(packed_samples, sequence_lengths, target_length)
 
@@ -192,8 +208,8 @@ def _collate_packed_samples(
 class TextPackingCollator:
     """Pack unpadded Online text samples and emit ``cu_seq_lens``.
 
-    Only ``input_ids`` and pre-shifted ``labels`` are packed here. Unified
-    ``get_batch`` constructs loss, position, mask, and CP runtime fields.
+    Pack ``input_ids`` and pre-shifted ``labels`` and retain bool token validity.
+    Unified ``get_batch`` constructs loss, position, attention and CP runtime fields.
     """
 
     alignment_size: int = 1

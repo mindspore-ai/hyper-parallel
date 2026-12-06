@@ -33,7 +33,7 @@ from hyper_parallel.data.batching.runtime_input import (
 
 
 class DeepseekV41Runtime(RuntimeInputAdapter):
-    """Build V4.1 packed attention and local image insertion inputs."""
+    """Build V4.1 packed attention, padding validity and local image insertion inputs."""
 
     def __init__(
             self,
@@ -103,7 +103,7 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
 
     def runtime_input_fields(self) -> tuple[str, ...]:
         """Declare the stable set of model inputs produced by this instance."""
-        fields = ["packed_seq_params"]
+        fields = ["packed_seq_params", "router_token_mask"]
         if self.include_position_ids:
             fields.append("position_ids")
         if self.include_image_sequence_start:
@@ -137,6 +137,11 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
                 global_sequence_length=cp_size * local_sequence_length,
             )
         }
+        valid = batch.get("token_valid_mask")
+        if valid is not None:
+            if not isinstance(valid, torch.Tensor) or valid.dtype != torch.bool or valid.shape != local_input_shape:
+                raise ValueError("token_valid_mask must be a bool tensor matching CP-local input_ids")
+            runtime_inputs["router_token_mask"] = valid
         cp_start = runtime_inputs["packed_seq_params"].local_query_start
         if self.include_position_ids:
             input_ids = batch["input_ids"]

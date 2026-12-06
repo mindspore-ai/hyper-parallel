@@ -60,6 +60,7 @@ class _SharedCompressedIndexerKLLoss(torch.autograd.Function):
             loss_coeff: float,
             query_chunk_size: int,
             reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None,
+            teacher_reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None,
     ) -> torch.Tensor:
         """Compute sparse KL and save only the three Indexer gradients."""
         batch_size, sequence_length, _, _ = index_query.shape
@@ -115,8 +116,8 @@ class _SharedCompressedIndexerKLLoss(torch.autograd.Function):
                 )
                 target = torch.cat((attention_scores, sink_logits), dim=-1).softmax(dim=-1)
                 target = target[..., :-1].masked_fill(~valid.unsqueeze(1), 0.0).sum(dim=1)
-                if reduce_sum is not None:
-                    target = reduce_sum(target)
+                if teacher_reduce_sum is not None:
+                    target = teacher_reduce_sum(target)
                 target = target / target.sum(dim=-1, keepdim=True).clamp_min(
                     torch.finfo(torch.float32).tiny
                 )
@@ -168,7 +169,7 @@ class _SharedCompressedIndexerKLLoss(torch.autograd.Function):
             grad_index_query * grad_loss,
             grad_index_key * grad_loss,
             grad_merge_weight * grad_loss,
-            *((None,) * 8),
+            *((None,) * 9),
         )
 
 
@@ -188,6 +189,9 @@ def shared_compressed_indexer_kl_loss(
         compress_ratio: int = 1,
         query_segments: tuple[tuple[int, int, int, int, int], ...] | None = None,
         use_fused: bool = False,
+        teacher_reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        backward_only: bool = False, metric: Callable | None = None,
+        selected_scores: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute the sparse-stage DSA KL objective on V4.1 compressed keys.
 
@@ -195,12 +199,38 @@ def shared_compressed_indexer_kl_loss(
     head, then sums and L1-normalizes across heads. Only Indexer query, key,
     and merge-weight inputs receive gradients; teacher inputs are detached.
 
-    ``use_fused`` is valid only for ordinary causal TopK selections, without
-    candidate-pool holes. ``query_segments`` supplies each document-local K
-    prefix; its ratio and residual encode the CP query offset for the kernel.
+    ``use_fused`` consumes causal TopK token IDs, including candidate-selected
+    IDs with the same causal active count and -1 padding. ``query_segments`` supplies each document-local
+    K prefix; its ratio and residual encode the CP query offset for the kernel.
     ``use_fused=True`` raises for unsupported calls when ``loss_coeff != 0``;
     False explicitly selects the numerical reference. Native errors propagate.
+
+    Args:
+        index_query: Student queries with independent Indexer heads.
+        index_key: Shared student key bank.
+        merge_weight: Per-query student head weights.
+        attention_query: Main attention queries used only for the detached teacher.
+        compressed_key: Main compressed bank used only for the detached teacher.
+        topk_indices: Selected causal compressed token IDs, with -1 padding.
+        sinks: Main attention sink parameters, excluded from the student objective.
+        attention_scale: Main query/key dot-product scale.
+        loss_coeff: Auxiliary-loss coefficient; zero skips kernel execution.
+        query_chunk_size: Query rows per external teacher chunk.
+        reduce_sum: Optional reference-path TP head reduction.
+        compress_ratio: Raw tokens per compressed key.
+        query_segments: Local queries and corresponding document key prefixes.
+        use_fused: Require the official native KL gradient adapter.
+        teacher_reduce_sum: Main-head SUM before teacher normalization. Defaults
+            to reduce_sum for the reference head-sharded student contract.
+        backward_only: Compute the native student VJP in backward, keeping the original teacher.
+        metric: Recorder for the detached real KL when backward_only is enabled.
+
+    Returns:
+        Scalar auxiliary loss connected only to student inputs. In backward-only
+        mode the returned zero is an auxiliary edge; metric receives the true KL.
     """
+    if backward_only and not use_fused:
+        raise NotImplementedError("Deferred CSA2 KL currently requires use_fused_ops=True")
     if query_chunk_size <= 0:
         raise ValueError(f"query_chunk_size must be positive, got {query_chunk_size}")
     if not loss_coeff:
@@ -211,9 +241,13 @@ def shared_compressed_indexer_kl_loss(
                 + merge_weight[..., :0].sum(dtype=torch.float32)) * 0.0
     if topk_indices.shape[:2] != index_query.shape[:2]:
         raise ValueError("topk_indices and index_query must share batch/query dimensions")
+    if teacher_reduce_sum is None:
+        teacher_reduce_sum = reduce_sum
     if use_fused:
         if reduce_sum is not None:
-            raise NotImplementedError("Fused KL does not support TP score/teacher reduction")
+            raise NotImplementedError(
+                "Fused KL requires complete Indexer heads; partial student scores are unsupported"
+            )
         if query_segments is None:
             raise ValueError("Fused KL requires document-local causal query_segments")
         validate_fused_kl_inputs(index_query, index_key, merge_weight, topk_indices)
@@ -225,7 +259,7 @@ def shared_compressed_indexer_kl_loss(
         return sparse_lightning_indexer_kl_loss(
             index_query, index_key, merge_weight, attention_query.detach(), teacher_key.detach(),
             topk_indices, sinks.detach(), attention_scale, loss_coeff, query_chunk_size,
-            compress_ratio, query_segments,
+            compress_ratio, query_segments, teacher_reduce_sum, backward_only, metric, selected_scores,
         )
     return _SharedCompressedIndexerKLLoss.apply(
         index_query,
@@ -239,4 +273,5 @@ def shared_compressed_indexer_kl_loss(
         loss_coeff,
         query_chunk_size,
         reduce_sum,
+        teacher_reduce_sum,
     )
