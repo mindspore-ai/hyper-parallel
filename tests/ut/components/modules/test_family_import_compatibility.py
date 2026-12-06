@@ -94,7 +94,6 @@ class TestFamilyImportCompatibility(unittest.TestCase):
             ("mhc", "pipelined_mhc", "PipelinedMhcModule", "PipelinedMhc"),
             ("engram", "engram", "EngramModule", "Engram"),
             ("mlp", "swiglu_mlp", "SwiGLUMLPModule", "SwiGLUMLP"),
-            ("mlp", "swiglu_mlp", "W1W2SwiGLUMLPModule", "SwiGLUMLP"),
         ):
             with self.subTest(cls=cls):
                 public = importlib.import_module(f"hyper_parallel.components.modules.{package}")

@@ -23,13 +23,6 @@ import torch
 from torch import nn
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
-from hyper_parallel.components.checkpoint.conversion_ops import ConcatenateWithSections, InterleaveQKV
-from hyper_parallel.components.checkpoint.weight_conversion import WeightConverter, WeightRenaming
-from hyper_parallel.components.modules import SwiGLUMLP
-from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
-from hyper_parallel.core.dtensor.dtensor import _LAYOUT_CACHE, distribute_tensor
-from hyper_parallel.core.dtensor.placement_types import Shard
-from hyper_parallel.models.qwen3.adapter.conversion.module_replacement import replace_qwen3_flash_attention
 from rl.unified_execution.vllm.weight_loader import LogicalWeightLoader
 from rl.weight_sync.model_adapter import ModelWeightAdapter
 from rl.weight_sync.packed_weight import (
@@ -38,6 +31,17 @@ from rl.weight_sync.packed_weight import (
     unpack_packed_weights,
 )
 from rl.workers.engine.model import ModelRegistration, resolve_vllm_model
+
+from hyper_parallel.components.checkpoint.conversion_ops import ConcatenateWithSections, InterleaveQKV
+from hyper_parallel.components.checkpoint.weight_conversion import WeightConverter, WeightRenaming
+from hyper_parallel.components.modules import SwiGLUMLP
+from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import (
+    GroupedExpertsConfig, GroupedExpertsModule,
+)
+from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
+from hyper_parallel.core.dtensor.dtensor import _LAYOUT_CACHE, distribute_tensor
+from hyper_parallel.core.dtensor.placement_types import Shard
+from hyper_parallel.models.qwen3.adapter.conversion.module_replacement import replace_qwen3_flash_attention
 
 
 class _GroupedProjection(nn.Module):
@@ -227,26 +231,55 @@ def _publish(source: nn.Module, receiver: nn.Module, implementation: str) -> tup
 class TestUnifiedPublication(unittest.TestCase):
     """The sender must recover HF names from actual HP conversion descriptors."""
 
-    def test_source_conversion_uses_logical_shapes_after_tp_localization(self) -> None:
-        """Source metadata remains global when production TP exposes plain local parameters."""
+    def test_fused_conversion_uses_logical_shapes_after_tp_localization(self) -> None:
+        """Feature: Fused weight publication metadata.
+        Description: Localize packed storage after recording its global parameter shapes.
+        Expectation: Canonical row sections retain their global lengths.
+        """
         source = _source(False)
-        mlp = SwiGLUMLP(module=source.model.layers[0].mlp)
+        mlp = _FusedMLP()
         source.model.layers[0].mlp = mlp
         source._rl_logical_parameter_shapes = {  # pylint: disable=protected-access
             name: tuple(value.shape) for name, value in source.named_parameters()
         }
         mlp._rl_logical_weight_transforms = mlp.make_transforms()  # pylint: disable=protected-access
         full_state = {name: value.clone() for name, value in source.state_dict().items()}
-        mlp.linear_fc1.weight = nn.Parameter(mlp.linear_fc1.weight[:6].clone())
+        mlp.linear_fc1.weight = nn.Parameter(mlp.linear_fc1.weight[:5].clone())
         adapter = ModelWeightAdapter(_registration("unified"))
         adapter.bind_source(source)
         bucket = build_packed_weight_buckets(full_state, 4096)[0]
         metadata = adapter.packed_metadata(bucket.worker_metadata())
         entry = next(item for item in metadata if item["name"].endswith("linear_fc1.weight"))
-        self.assertEqual([row["length"] for row in entry["canonical_rows"]], [6, 6])
+        self.assertEqual([row["length"] for row in entry["canonical_rows"]], [5, 5])
+
+    def test_separate_mlp_publication_retains_logical_names_after_tp_localization(self) -> None:
+        """Feature: Separate MLP weight publication.
+        Description: Localize three separate matrices after recording global weights.
+        Expectation: Publication retains logical names and shapes without packed row conversion.
+        """
+        source = _source(False)
+        mlp = SwiGLUMLP(module=source.model.layers[0].mlp)
+        source.model.layers[0].mlp = mlp
+        source._rl_logical_parameter_shapes = {  # pylint: disable=protected-access
+            name: tuple(value.shape) for name, value in source.named_parameters()
+        }
+        full_state = {name: value.clone() for name, value in source.state_dict().items()}
+        mlp.gate_proj.weight = nn.Parameter(mlp.gate_proj.weight[:3].clone())
+        mlp.up_proj.weight = nn.Parameter(mlp.up_proj.weight[:3].clone())
+        mlp.down_proj.weight = nn.Parameter(mlp.down_proj.weight[:, :3].clone())
+        adapter = ModelWeightAdapter(_registration("unified"))
+        adapter.bind_source(source)
+        bucket = build_packed_weight_buckets(full_state, 4096)[0]
+        metadata = adapter.packed_metadata(bucket.worker_metadata())
+        for entry in metadata:
+            self.assertNotIn("canonical_rows", entry)
+            self.assertEqual(tuple(entry["shape"]), tuple(full_state[entry["name"]].shape))
 
     def test_qkv_bias_and_mlp_survive_source_to_receiver_publication(self) -> None:
-        """Round-trip real Qwen3 grouped QKV weights and biases alongside fused MLP."""
+        """Feature: Qwen3 source-to-receiver publication.
+        Description: Round-trip grouped QKV weights and biases alongside separate MLP weights.
+        Expectation: Received logical and physical weights match their source values exactly.
+        """
         config = Qwen3Config.from_dict({
             "vocab_size": 32, "hidden_size": 16, "intermediate_size": 24, "num_hidden_layers": 1,
             "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 4, "attention_bias": True,
@@ -294,10 +327,6 @@ class TestExpertWeights(unittest.TestCase):
 
     def test_updated_training_experts_publish_to_rollout(self) -> None:
         """Verify repeated publication in logical HF axes, including a square packed gate/up."""
-        from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import (
-            GroupedExpertsConfig, GroupedExpertsModule,
-        )
-
         receiver = _expert_model()
         config = receiver.config
         source = GroupedExpertsModule(config=GroupedExpertsConfig(

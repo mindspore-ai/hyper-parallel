@@ -27,7 +27,7 @@ from torch.nn import functional
 from hyper_parallel.components.modules.common.spatial_merge_projector import SpatialMergeProjectorModule
 from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
 from hyper_parallel.components.functional.npu_fusion_attention import npu_fusion_attention_forward
-from hyper_parallel.components.modules.mlp import W1W2SwiGLUMLPModule
+from hyper_parallel.components.modules.mlp import SwiGLUMLPModule
 
 
 def _vision_cos_sin(
@@ -238,7 +238,7 @@ class DeepseekV41VisionBlock(nn.Module):
         self.norm1 = DeepseekV41VisionRMSNorm(hidden_size=hidden_size, eps=1e-6)
         self.attn = DeepseekV41VisionAttention(hidden_size, num_attention_heads)
         self.norm2 = DeepseekV41VisionRMSNorm(hidden_size=hidden_size, eps=1e-6)
-        self.mlp = W1W2SwiGLUMLPModule(config=SimpleNamespace(
+        self.mlp = SwiGLUMLPModule(config=SimpleNamespace(
             hidden_size=hidden_size, intermediate_size=intermediate_size, bias=False))
 
     def forward(

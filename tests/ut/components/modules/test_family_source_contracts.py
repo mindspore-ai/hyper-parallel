@@ -30,7 +30,7 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4RMSNo
 
 from examples.torch.module_family.config import SharedExpertConfig, SwiGLUMLPConfig
 from hyper_parallel.components.modules import RMSNorm, OffsetRMSNorm, SharedExpert, SwiGLUMLP, get_family_build_info
-from hyper_parallel.components.modules.mlp import swiglu_activation, W1W2SwiGLUMLPModule
+from hyper_parallel.components.modules.mlp import swiglu_activation, SwiGLUMLPModule
 from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
 from hyper_parallel.models.deepseek_v41.vision import (
     DeepseekV41VisionRMSNorm as VisionRMSNormModule,
@@ -61,7 +61,7 @@ def _source_gradients(source, member, values, *, atol=2e-2, rtol=2e-2):
 class TestFamilySourceContracts(unittest.TestCase):
     """Exercise real source behavior rather than synthetic attribute-only wrappers."""
 
-    def setUp(self):
+    def setUp(self) -> None:
         """Keep source precision cases reproducible across environments."""
         torch.manual_seed(20261117)
         kernel = patch("hyper_parallel.components.modules.common.rms_norm._rms_norm",
@@ -128,7 +128,10 @@ class TestFamilySourceContracts(unittest.TestCase):
                           module=nn.RMSNorm(8, eps=1e-6).bfloat16(), fp32_weight=True)
 
     def test_hf_mlp_and_shared_sources(self):
-        """Actual Qwen/DeepSeek projection and activation contracts survive fusion."""
+        """Feature: HF MLP replacement parity.
+        Description: Replace real Qwen and DeepSeek MLPs in FP32 and BF16.
+        Expectation: Outputs, inputs and projection gradients match the source.
+        """
         for source_type in (Qwen2MoeMLP, Qwen3MLP, Qwen3_5MLP, Qwen3_5MoeMLP,
                             DeepseekV3MLP, DeepseekV32MLP, DeepseekV4MLP):
             for factory in (SwiGLUMLP, SharedExpert):
@@ -143,10 +146,17 @@ class TestFamilySourceContracts(unittest.TestCase):
                         _source_gradients(reference, member, torch.randn(2, 3, 8).to(dtype),
                                           atol=2e-2 if dtype == torch.bfloat16 else 2e-6,
                                           rtol=2e-2 if dtype == torch.bfloat16 else 2e-5)
-                        expected_gate = torch.cat((reference.gate_proj.weight.grad, reference.up_proj.weight.grad))
-                        torch.testing.assert_close(member.linear_fc1.weight.grad, expected_gate, atol=2e-2, rtol=2e-2)
-                        torch.testing.assert_close(member.linear_fc2.weight.grad, reference.down_proj.weight.grad,
-                                                   atol=2e-2, rtol=2e-2)
+                        if factory is SwiGLUMLP:
+                            for name in ("gate_proj", "up_proj", "down_proj"):
+                                torch.testing.assert_close(getattr(member, name).weight.grad,
+                                                           getattr(reference, name).weight.grad,
+                                                           atol=2e-2, rtol=2e-2)
+                        else:
+                            expected_gate = torch.cat((reference.gate_proj.weight.grad, reference.up_proj.weight.grad))
+                            torch.testing.assert_close(member.linear_fc1.weight.grad, expected_gate,
+                                                       atol=2e-2, rtol=2e-2)
+                            torch.testing.assert_close(member.linear_fc2.weight.grad, reference.down_proj.weight.grad,
+                                                       atol=2e-2, rtol=2e-2)
 
     def test_v41_shared_separate_state_and_fp32_no_clamp(self):
         """V4.1 override keeps projection names and FP32 activation even with clamp disabled."""
@@ -171,30 +181,38 @@ class TestFamilySourceContracts(unittest.TestCase):
         self.assertEqual(swiglu_activation(gate, up, activation_dtype="float32").dtype, torch.float32)
 
     def test_native_vision_family_calls_and_state(self):
-        """Real vision reuses public members while tracked provenance awaits the external copy fix."""
+        """Feature: Native vision MLP integration.
+        Description: Copy and convert a vision tower containing a separate public MLP.
+        Expectation: Projection state keys survive copying and dtype conversion.
+        """
         config = SimpleNamespace(v41_vision_hidden_size=8, v41_vision_patch_size=2,
                                  v41_vision_num_attention_heads=2, v41_vision_rope_theta=10000.0,
                                  v41_vision_intermediate_size=12, v41_vision_num_hidden_layers=1)
         vision = DeepseekV41VisionTower(config)
         self.assertIsInstance(vision.norm, RMSNormModule)
-        self.assertIsInstance(vision.blocks[0].mlp, W1W2SwiGLUMLPModule)
+        self.assertIsInstance(vision.blocks[0].mlp, SwiGLUMLPModule)
         self.assertIsNone(get_family_build_info(vision.norm))
         self.assertIsNone(get_family_build_info(vision.blocks[0].mlp))
         cloned = deepcopy(vision)
         self.assertIsNot(cloned.norm.weight, vision.norm.weight)
         torch.testing.assert_close(cloned.norm.weight, vision.norm.weight)
-        self.assertIn("blocks.0.mlp.w1.weight", vision.state_dict())
+        for name in ("gate_proj", "up_proj", "down_proj"):
+            self.assertIn(f"blocks.0.mlp.{name}.weight", vision.state_dict())
         self.assertNotIn("blocks.0.mlp.linear_fc1.weight", vision.state_dict())
         vision.bfloat16()
         self.assertEqual(vision.norm.weight.dtype, torch.float32)
-        self.assertEqual(vision.blocks[0].mlp.w1.weight.dtype, torch.bfloat16)
+        self.assertEqual(vision.blocks[0].mlp.gate_proj.weight.dtype, torch.bfloat16)
         validate_model_init_dtype(vision, "bfloat16")
 
     def test_explicit_config_and_invalid_contracts(self):
-        """Incompatible policies fail rather than silently changing activation/state semantics."""
+        """Feature: Explicit module construction contracts.
+        Description: Supply incompatible activation policies and materialize a meta MLP.
+        Expectation: Invalid policies fail and the valid MLP exposes separate state keys.
+        """
         for factory in (SharedExpert, SwiGLUMLP):
             with self.subTest(factory=factory.__name__), self.assertRaises(ValueError):
-                factory(config=SharedExpertConfig(8, 12), activation_dtype="float16")
+                factory(config=SimpleNamespace(hidden_size=8, intermediate_size=12, bias=False,
+                                               return_bias_tuple=False, activation_dtype="float16"))
         for factory in (RMSNorm, OffsetRMSNorm):
             for options in ({"cast_order": "unknown"}, {"fp32_weight": True},
                             {"source_representation": "scale"}, {"use_fused_ops": True}):
@@ -218,7 +236,8 @@ class TestFamilySourceContracts(unittest.TestCase):
         with self.assertRaises(ValueError):
             SharedExpert(config=SharedExpertConfig(8, 12, return_bias_tuple=True), preserve_source_layout=True)
         with torch.device("meta"):
-            packed = SwiGLUMLP(config=SwiGLUMLPConfig(8, 12), state_layout="w1_w2")
-        packed.to_empty(device="cpu")
-        packed.reset_parameters()
-        self.assertEqual(tuple(packed.state_dict()), ("w1.weight", "w2.weight"))
+            separate = SwiGLUMLP(config=SwiGLUMLPConfig(8, 12))
+        separate.to_empty(device="cpu")
+        separate.reset_parameters()
+        self.assertEqual(tuple(separate.state_dict()),
+                         ("gate_proj.weight", "up_proj.weight", "down_proj.weight"))

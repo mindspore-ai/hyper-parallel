@@ -51,7 +51,7 @@ class TestSeparateSwiGLU(unittest.TestCase):
         torch.manual_seed(42)
         source = SourceMLP()
         adopted = copy.deepcopy(source)
-        target = SwiGLUMLP(module=adopted, state_layout="separate")
+        target = SwiGLUMLP(module=adopted)
         self.assertIs(target.gate_proj.weight, adopted.gate_proj.weight)
         self.assertEqual(target.make_transforms(), [])
         optimizers = [Muon(model.parameters()) for model in (source, target)]
