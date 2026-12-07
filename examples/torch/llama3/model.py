@@ -100,8 +100,7 @@ def repeat_kv_bshd(x_bshd: torch.Tensor, n_rep: int) -> torch.Tensor:
 class Llama3BshdSdpaCore(nn.Module):
     """Causal scaled dot-product attention with **BSHD** tensors ``[B, S, H, D]``.
 
-    Exposed as a submodule so :class:`~hyper_parallel.ContextParallel` can register hooks on
-    ``forward(q, k, v)`` (Colossal / Ulysses modes expect this call shape).
+    Exposed as a submodule to keep the attention boundary explicit and easy to inspect.
     """
 
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:

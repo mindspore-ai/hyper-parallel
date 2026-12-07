@@ -17,7 +17,7 @@
 | [HSDP / FSDP 数据并行](./guide/fsdp.zh.md) | fully_shard、HSDPModule、overlap、梯度缩放 |
 | [TP 张量并行](./guide/tensor_parallel.zh.md) | ColwiseParallel、RowwiseParallel、parallelize_module、Loss Parallel |
 | [PP 流水线并行](./guide/pipeline_parallel.zh.md) | PipelineStage、Schedule、overlap_b_f、PP+FSDP、P2P prefetch、 Mpipe |
-| [CP 上下文并行](./guide/context_parallel.zh.md) | ContextParallel、AsyncContextParallel、DSA 系列 |
+| [DeepSeek V4.1 Indexer 负载均衡与 CP 通信](./guide/deepseek_v41_indexer_cp.md) | DeepSeek V4.1 专用 Indexer 均衡策略与上下文并行通信 |
 | [KDA 上下文并行](./guide/kda_context_parallel.zh.md) | KDA P2P、AllGather、Ulysses 及混合方式的配置与显存 |
 | [KDA 递归倍增与 Ulysses 混合 CP](./guide/kda_recursive_doubling.md) | RD 状态扫描、TND reset 剪枝与转移缓存 |
 | [线性注意力 TND 上下文并行](./guide/linear_attention_tnd_cp.md) | KDA / GDN 的文档边界、配置、状态交换与数值语义 |

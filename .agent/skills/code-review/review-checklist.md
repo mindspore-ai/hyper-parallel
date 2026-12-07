@@ -40,15 +40,15 @@ This checklist covers areas that CI cannot check. Focus on distributed system co
 
 ### Collective APIs
 
-- [ ] **No `platform/` references** — The platform abstraction is gone; collectives use `torch.distributed` or the shared wrappers in `core/context_parallel/utils.py` / `core/dtensor/_utils.py`
+- [ ] **No `platform/` references** — The platform abstraction is gone; collectives use `torch.distributed` or the shared wrappers in `core/utils/communication.py` / `core/dtensor/_utils.py`
 - [ ] **`differentiable_*` in autograd paths** — Code in forward/backward computation (e.g., `TensorRedistribution`, op dispatch) must use the `differentiable_*` variants, not the eager ones
-- [ ] **`group` vs `group_info` type correct** — Eager collectives expect `group_info` (object with `.group` attr); `differentiable_*` expect a raw group; `create_group()` returns a raw group — verify callers wrap/unwrap correctly
+- [ ] **Process-group argument type correct** — Eager `torch.distributed` collectives and `differentiable_*` helpers in `core/utils/communication.py` / `core/dtensor/_utils.py` take a raw process group; check other wrappers' signatures before passing group objects
 
 ### Common Collective Pitfalls
 
 - Device string handling differences between backends
 - Mixing `differentiable_*` and non-differentiable collective APIs in autograd paths (breaks gradient flow)
-- Passing raw `ProcessGroup` to APIs that expect `group_info` wrapper, or vice versa (causes `AttributeError` at runtime)
+- Passing a wrapper object where an eager `torch.distributed` collective or `differentiable_*` helper expects a raw `ProcessGroup`
 
 ### List/Collection APIs
 

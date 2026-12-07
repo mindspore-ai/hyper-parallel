@@ -527,43 +527,6 @@ class HookRole(enum.Enum):
 
 ---
 
-## CP 上下文并行
-
-### `ContextParallel`
-
-基础上下文并行。
-
-```python
-class ContextParallel(ParallelStyle)
-```
-
----
-
-### `AsyncContextParallel`
-
-异步上下文并行。
-
-```python
-class AsyncContextParallel(ParallelStyle)
-```
-
----
-
-### DSA 系列
-
-| 类 | 说明 |
-|----|------|
-| `DSAIndexerContextParallel` | DSA 索引器 CP |
-| `AsyncDSAIndexerContextParallel` | 异步 DSA 索引器 CP |
-| `DSAIndexerLossContextParallel` | DSA 索引器 + Loss CP |
-| `AsyncDSAIndexerLossContextParallel` | 异步 DSA 索引器 + Loss CP |
-| `DSASparseAttentionContextParallel` | DSA Sparse Attention CP |
-| `AsyncDSASparseAttentionContextParallel` | 异步 DSA Sparse Attention CP |
-
-所有 DSA 类均继承 `ParallelStyle`，支持 `apply(module, device_mesh)` 接口。
-
----
-
 ## EP 专家并行
 
 使用模型 recipe 选择路由专家计算入口。自定义执行可以从 `hyper_parallel.distributed.expert_parallel.ep_context` 导入 `EPContext`，在一维专家 mesh 上派发已选槽位，计算并加权后使用同一次 dispatch 的 receipt 合并。详见 [EP 指南](../guide/expert_parallel.zh.md)。
@@ -911,10 +874,6 @@ __all__ = ["DFunction", "fully_shard", "hsdp_sync_stream", "HSDPModule", "DTenso
            "ScheduleMPipeTranspose",
            "init_process_group", "destroy_process_group", "get_process_group_ranks", "get_backend", "split_group",
            "get_group_local_rank", "mark_created_groups",
-           "ContextParallel", "AsyncContextParallel",
-           "AsyncDSAIndexerContextParallel", "AsyncDSAIndexerLossContextParallel",
-           "AsyncDSASparseAttentionContextParallel",
-           "DSAIndexerContextParallel", "DSAIndexerLossContextParallel", "DSASparseAttentionContextParallel",
            "ColwiseParallel", "MC2ColwiseParallel", "MC2RowwiseParallel", "MC2Linear",
            "NoParallel", "RowwiseParallel", "SequenceParallel",
            "PrepareModuleInput", "PrepareModuleInputOutput", "PrepareModuleOutput",
