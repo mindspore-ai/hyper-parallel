@@ -217,8 +217,17 @@ class GatedResidualModule(nn.Module):
                 f"Expected {self.hyper_hidden_size} hyper-connection features, got {hyper_input.shape[-1]}"
             )
         weight_gate = self.block_inject_weight.weight if self.use_combine else None
+        compute_input = hyper_input
+        if self.backend == "ascendc" and hyper_input.dtype == torch.float32:
+            # The fused kernel accepts BF16/FP16, but the residual stream may be
+            # FP32. Cast only the mixer branch and retain the original bypass;
+            # this is mixed-precision compute, not FP32-equivalent arithmetic.
+            device_type = hyper_input.device.type
+            compute_dtype = (torch.get_autocast_dtype(device_type) if torch.is_autocast_enabled(device_type)
+                             else self.input_mix_weight_down.weight.dtype)
+            compute_input = hyper_input.to(compute_dtype)
         mixed, injection = gated_residual(
-            hyper_input,
+            compute_input,
             self.input_mix_weight_down.weight,
             self.input_mix_weight_up.weight,
             weight_gate,
@@ -227,11 +236,12 @@ class GatedResidualModule(nn.Module):
             eps=self.hc_norm.eps,
             backend=self.backend,
         )
+        mixed = mixed.to(hyper_input.dtype)
         if not self.use_combine:
             return mixed
         if injection is None:
             raise RuntimeError("GatedResidual combine requires injection weights")
-        return mixed, hyper_input, injection
+        return mixed, hyper_input, injection.to(hyper_input.dtype)
 
 
 def gated_residual_sharding(*, module: nn.Module, module_fqn: str, member: Any, context: Any) -> ModuleShardingSpec:

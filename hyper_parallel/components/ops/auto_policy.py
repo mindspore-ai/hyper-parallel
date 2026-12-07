@@ -23,6 +23,10 @@ from .impl.dsa.indexer import DSA_INDEXER, DSA_PACKED_INDEXER
 from .impl.dsa.indexer_kl import DSA_DENSE_KL, DSA_INDEXER_KL, DSA_PACKED_KL
 from .impl.dsa.sparse_attention import DSA_ABSORBED, DSA_ABSORBED_SINK, DSA_COMPRESSED_BANKS
 from .impl.gdn import GDN
+from .impl.block_sparse_attention import BLOCK_SPARSE_ATTENTION
+from .impl.block_sparse_mla import BLOCK_SPARSE_MLA
+from .impl.pooled_indexer import POOLED_INDEXER
+from .impl.pooled_indexer_kl import POOLED_INDEXER_KL
 from .impl.grouped_matmul import GROUPED_MATMUL
 from .impl.grouped_swiglu import GROUPED_SWIGLU
 from .impl.kda import KDA
@@ -39,6 +43,9 @@ from .registry import OpRegistry
 
 def apply_auto_policy(registry: OpRegistry) -> None:
     """Set device-specific priorities independently of implementation registration."""
+    for spec in (BLOCK_SPARSE_ATTENTION, BLOCK_SPARSE_MLA, POOLED_INDEXER_KL, POOLED_INDEXER):
+        for device in ("cpu", "cuda", "npu"):
+            registry.set_auto_order(spec, device=device, candidates=("native",))
     for spec in (RMS_NORM, RMS_NORM_FP32_AFFINE, SWIGLU, SWIGLU_CLAMPED):
         registry.set_auto_order(spec, device="npu", candidates=("torch_npu",))
         registry.set_auto_order(spec, device="cuda", candidates=("native",))

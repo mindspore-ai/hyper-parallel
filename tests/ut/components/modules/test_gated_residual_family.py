@@ -87,3 +87,7 @@ class TestGatedResidualFamily(unittest.TestCase):
         config.gated_res_backend = "cann"
         module = GatedResidual(config=config)
         self.assertEqual(module.backend, "ascendc")
+
+        replacement = GatedResidual(module=module)
+        self.assertEqual(replacement.backend, "ascendc")
+        self.assertIs(replacement.input_mix_weight_down, module.input_mix_weight_down)

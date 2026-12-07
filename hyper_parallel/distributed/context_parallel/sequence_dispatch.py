@@ -237,3 +237,68 @@ def document_prefix_route(boundaries: tuple[int, ...], local_length: int, size: 
         for peer in range(size)
     )
     return interval_route(owners[rank + 1] - owners[rank], rank, intervals, owner_offsets=owners)
+
+
+@dataclass(frozen=True)
+class QueryPrefixPartition:
+    """Valid local Q rows and document prefixes in a batch-major global bank.
+
+    This plan does not communicate and owns no model tensors or loss policy.
+    Each query interval is right-aligned with its selected original-token KV
+    prefix. Documents absent from a rank do not become fake kernel inputs.
+    """
+
+    q_lengths: tuple[int, ...]
+    k_lengths: tuple[int, ...]
+    query_rows: torch.Tensor
+    key_rows: torch.Tensor
+    document_starts: torch.Tensor
+
+    @property
+    def sequence_lengths(self) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
+        """Lengths consumed by packed operators, or None for an empty local Q shard."""
+        return (self.q_lengths, self.k_lengths) if self.q_lengths else None
+
+    @classmethod
+    def build(cls, documents: list[tuple[int, int, int]], local_length: int, size: int,
+              rank: int, device: torch.device) -> QueryPrefixPartition:
+        """Map validated (batch, start, end) document ranges to one contiguous CP shard."""
+        if local_length < 1 or size < 1 or not 0 <= rank < size:
+            raise ValueError("query prefix partition requires a positive shard length and a valid rank")
+        global_length = local_length * size
+        begin, stop = rank*local_length, (rank+1)*local_length
+        q_rows, k_rows, starts, q_lengths, k_lengths = [], [], [], [], []
+        for b, start, end in documents:
+            left, right = max(start, begin), min(end, stop)
+            if left >= right:
+                continue
+            q_rows.extend(range(b*local_length+left-begin, b*local_length+right-begin))
+            k_rows.extend(range(b*global_length+start, b*global_length+right))
+            starts.extend([start]*(right-left))
+            q_lengths.append(right-left)
+            k_lengths.append(right-start)
+        tensors = [torch.tensor(values, dtype=torch.long, device=device) for values in (q_rows, k_rows, starts)]
+        return cls(tuple(q_lengths), tuple(k_lengths), *tensors)
+
+    def local_input(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Exclude padding values before projection; zero ranks still participate in AG."""
+        if not self.q_lengths:
+            # Empty NPU index_copy is not a reliable zero-initialization operation.
+            # Keep an empty input edge without reading padding or launching that copy.
+            return torch.zeros_like(hidden_states) + hidden_states[..., :0].sum()
+        flat = hidden_states.flatten(0, 1)
+        clean = torch.zeros_like(flat).index_copy(0, self.query_rows, flat.index_select(0, self.query_rows))
+        return clean.reshape_as(hidden_states)
+
+    def query(self, tensor: torch.Tensor) -> torch.Tensor:
+        """Compact only this rank's valid query tokens."""
+        return tensor.flatten(0, 1).index_select(0, self.query_rows).unsqueeze(0)
+
+    def restore(self, compact: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
+        """Restore physical local rows, including zeros for padding."""
+        return torch.zeros_like(reference).flatten(0, 1).index_copy(
+            0, self.query_rows, compact.squeeze(0)).reshape_as(reference)
+
+    def key(self, gathered: torch.Tensor) -> torch.Tensor:
+        """Select this rank's document prefixes from an already gathered [B,S,...] bank."""
+        return gathered.flatten(0, 1).index_select(0, self.key_rows).unsqueeze(0)

@@ -28,9 +28,8 @@ from hyper_parallel.components.quantization.quantizers.csa2 import CSA2CacheQuan
 from hyper_parallel.components.quantization.tensor.csa2_cache_tensor import CSA2CacheTensor
 from hyper_parallel.core.activation_memory.api import checkpoint_exclude_wrapper
 from hyper_parallel.core.activation_memory.recompute_state import is_recomputing
-from hyper_parallel.core.utils.communication import differentiable_all_to_all_single
 from hyper_parallel.distributed.context_parallel.compressed_document import (
-    document_compression_plan, launch_compressed_bank,
+    document_compression_plan, launch_compressed_bank, exchange_compression_boundary,
 )
 from hyper_parallel.distributed.context_parallel.csa2_cache_transport import (
     launch_packed_bank_gather, launch_packed_sequence_dispatch,
@@ -49,20 +48,6 @@ from .compressor import CSA2Compressor
 from .document_layout import SharedCompressedPackedSequence
 from .indexer import CSA2Indexer, CSA2IndexerOutput
 from .quantized_compressed_sparse_attention2 import QuantizedCompressedSparseAttention2Module
-
-
-def _exchange_boundary(tensor: torch.Tensor, route: Any, context: Any) -> torch.Tensor:
-    """Complete projected boundary rows, including reverse participation for empty receives."""
-    if not route.needs_exchange:
-        return tensor
-    local = tensor.movedim(1, 0).contiguous()
-    parts = [local.narrow(0, offset, count)
-             for offset, count in zip(route.send_offsets, route.input_splits) if count]
-    send = torch.cat(parts, dim=0) if parts else local[:0]
-    received = differentiable_all_to_all_single(
-        send, list(route.input_splits), list(route.output_splits), group=context.mesh.get_group(),
-    )
-    return torch.cat((received, local), dim=0).movedim(0, 1).contiguous()
 
 
 class _CPCompressor(CSA2Compressor):
@@ -89,8 +74,12 @@ class _CPCompressor(CSA2Compressor):
         return result
 
     def exchange_blocks(self, projected: torch.Tensor, block_plan: Any) -> torch.Tensor:
-        """Exchange only the missing projected rows for locally owned compression blocks."""
-        return _exchange_boundary(projected, block_plan.route, self.cp_context)
+        """Exchange only missing rows for locally owned compression blocks.
+
+        Args:
+            projected: Locally projected source rows [B,S,D].
+            block_plan: Block ownership and missing-row communication plan."""
+        return exchange_compression_boundary(projected, block_plan.route, self.cp_context)
 
 
 @dataclass
@@ -320,7 +309,12 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
 
     def prepare_compression(self, document: CSA2DocumentInputs, embeddings: dict,
                             device: torch.device) -> tuple:
-        """Plan owner blocks and explicitly complete block-start position metadata."""
+        """Plan owner blocks and complete block-start position metadata.
+
+        Args:
+            document: Global document boundaries and the local query interval.
+            embeddings: RoPE tables, including the compression branch.
+            device: Device on which block indices are consumed."""
         if not self.is_kv_source or self.compress_ratio <= 1:
             return None, None
         size, rank = self.cp_context.size, self.cp_context.rank
@@ -337,7 +331,7 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
         source_positions = embeddings["compress"]
         positions = packed.cached_compressed_positions(plan.ratio, source_positions)
         if positions is None:
-            exchanged = _exchange_boundary(torch.cat(source_positions, dim=-1), plan.route, self.cp_context)
+            exchanged = exchange_compression_boundary(torch.cat(source_positions, dim=-1), plan.route, self.cp_context)
             rows = plan.indices(device)[1]
             positions = exchanged.index_select(1, rows).chunk(2, dim=-1)
             packed.cache_compressed_positions(plan.ratio, source_positions, positions)
