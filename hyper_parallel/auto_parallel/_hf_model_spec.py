@@ -525,9 +525,16 @@ def _kept_census(path: str) -> Optional[Dict[str, Any]]:
     try:
         with open(path, encoding="utf-8") as handle:
             kept = json.load(handle)
-        if all(_source_digest(os.path.join(_PACKAGE_ROOT, source)) == digest
-               for source, digest in kept["sources"].items()):
-            return kept["census"]
+        root = os.path.realpath(_PACKAGE_ROOT)
+        for source, digest in kept["sources"].items():
+            if os.path.isabs(source) or os.pardir in source.split("/"):
+                return None
+            candidate = os.path.realpath(os.path.join(root, source), strict=True)
+            if os.path.commonpath((root, candidate)) != root or not os.path.isfile(candidate):
+                return None
+            if _source_digest(candidate) != digest:
+                return None
+        return kept["census"]
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
     return None

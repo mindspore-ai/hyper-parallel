@@ -115,8 +115,8 @@ class HiFloat8GroupedLinear(GroupedLinear):
 
     @property
     def weight_forward_is_rowwise(self) -> bool:
-        """Use the column-wise weight view in the forward NN GMM."""
-        return False
+        """Use the row-wise ``[E, O, K]`` weight view in the forward NT GMM."""
+        return True
 
     def quantize_input(
         self,

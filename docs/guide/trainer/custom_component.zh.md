@@ -52,7 +52,11 @@ YAML 解析结果为 `list[PlanOverride]`；Trainer 侧先归一化为替换规�
 2. `replace.implementation` 指向训练环境可导入的替换工厂；静态参数可用 `{_target_: 路径, ...}` 映射填写。
 3. 工厂使用 `@module_replacement`，声明 `module`、`module_fqn`、`context` 三个参数，并返回 `torch.nn.Module`。
 
-完整实现可参考 [`RMSNorm`](../../../hyper_parallel/components/modules/common/rms_norm.py#L269)。
+完整实现可参考 [`RMSNorm`](../../../hyper_parallel/components/modules/common/rms_norm.py#L188)。
+
+直接构造 `RMSNorm(hidden_size=128)` 或 `OffsetRMSNorm(hidden_size=128)` 时，默认 `eps=1e-6`。
+通过 `module=source` 替换源模块时，使用源模块的 epsilon，优先于传入的 `eps` 参数：
+`RMSNorm` 读取 `source.eps`，缺失时读取 `source.variance_epsilon`；`OffsetRMSNorm` 读取 `source.eps`。
 
 模型族 adapter 按职责统一划分：模块/权重转换位于 `adapter/conversion/`，数据编码、processor、
 transform 和 runtime-input 位于 `adapter/data/`，模型前向合约位于 `adapter/runtime/`，CP/EP

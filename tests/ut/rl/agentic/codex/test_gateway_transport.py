@@ -37,7 +37,7 @@ def test_legacy_text_gateway_does_not_gain_implicit_payload_limits() -> None:
     try:
         assert gateway._server.max_request_bytes is None
         assert gateway._server.max_response_bytes is None
-        assert not gateway._server.require_admin_auth
+        assert gateway.admin_token
     finally:
         gateway.close()
     handler = _handler()
@@ -49,7 +49,7 @@ def test_legacy_text_gateway_does_not_gain_implicit_payload_limits() -> None:
 
 def test_management_auth_precedes_body_and_cleanup_blocks_late_registration() -> None:
     """A candidate cannot inspect, release, register, or fail sessions using its model token."""
-    gateway = codex.CodexGateway("127.0.0.1", 0, "http://unused", "test", 2, admin_token="test-controller")
+    gateway = codex.CodexGateway("127.0.0.1", 0, "http://unused", "test", 2)
     gateway.start()
     try:
         for method, path in [("GET", "/internal/sessions/s"), ("DELETE", "/internal/sessions/s"),

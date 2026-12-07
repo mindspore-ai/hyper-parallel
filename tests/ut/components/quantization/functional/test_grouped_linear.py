@@ -73,7 +73,7 @@ class _DenseGroupedLinear(GroupedLinear):
 
     FORMAT_NAME = "DenseTest"
 
-    def __init__(self, forward_is_rowwise: bool = False) -> None:
+    def __init__(self, forward_is_rowwise: bool = True) -> None:
         """Create a dense strategy with a selectable forward weight view."""
 
         self._forward_is_rowwise = forward_is_rowwise
@@ -248,10 +248,10 @@ class TestStrategyFactory(unittest.TestCase):
         self.assertEqual(native.block_size, 32)
         self.assertIsInstance(fake, FakeW4A8GroupedLinear)
         self.assertIsInstance(hif8, HiFloat8GroupedLinear)
-        self.assertFalse(w8a8.weight_forward_is_rowwise)
+        self.assertTrue(w8a8.weight_forward_is_rowwise)
         self.assertTrue(native.weight_forward_is_rowwise)
-        self.assertFalse(fake.weight_forward_is_rowwise)
-        self.assertFalse(hif8.weight_forward_is_rowwise)
+        self.assertTrue(fake.weight_forward_is_rowwise)
+        self.assertTrue(hif8.weight_forward_is_rowwise)
         mx_probe.assert_called_once_with()
         native_probe.assert_called_once_with()
         fake_probe.assert_called_once_with(32)

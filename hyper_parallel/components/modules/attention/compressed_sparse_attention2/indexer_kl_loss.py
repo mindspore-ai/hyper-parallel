@@ -22,8 +22,25 @@ from typing import Any
 import torch
 
 from hyper_parallel.components.functional.sparse_lightning_indexer_kl_loss_grad import (
-    gather_selected_keys, sparse_lightning_indexer_kl_loss, validate_fused_kl_inputs,
+    _MAX_FP32_BANK_BYTES, gather_selected_keys, sparse_lightning_indexer_kl_loss, validate_fused_kl_inputs,
 )
+from hyper_parallel.components.quantization.quantizers.csa2 import CSA2CacheQuantizer
+from hyper_parallel.components.quantization.tensor.csa2_cache_tensor import CSA2CacheTensor
+
+
+def _prepare_packed_teacher_bank(cache: torch.Tensor, selected_count: int) -> torch.Tensor | None:
+    """Decode a bounded Main teacher with zero sentinel rows for invalid selections."""
+    if (not isinstance(cache, CSA2CacheTensor) or cache.cache_format != "main_kv"
+            or cache.ndim != 3 or cache.shape[1] == 0 or cache.dtype not in (torch.bfloat16, torch.float16)):
+        return None
+    bank_bytes = cache.shape[0] * (cache.shape[1] + 2) * cache.shape[-1] * 4
+    selected_bytes = selected_count * cache.shape[-1] * cache.element_size()
+    if not 0 < bank_bytes <= _MAX_FP32_BANK_BYTES or bank_bytes >= selected_bytes:
+        return None
+    # Preserve the codec's original low-precision rescale rounding before FP32.
+    # This received bank is local to one no-grad forward, including under CP.
+    # Small sentinel rows avoid masking the much larger gathered teacher tensor.
+    return torch.nn.functional.pad(CSA2CacheQuantizer.dequantize(cache).float(), (0, 0, 1, 1))
 
 
 class _SharedCompressedIndexerKLLoss(torch.autograd.Function):
@@ -53,6 +70,8 @@ class _SharedCompressedIndexerKLLoss(torch.autograd.Function):
         grad_merge_weight = torch.zeros_like(merge_weight, dtype=torch.float32)
 
         with torch.no_grad(), torch.autocast(device_type=index_query.device.type, enabled=False):
+            selected_count = batch_size * min(sequence_length, query_chunk_size) * topk_indices.shape[-1]
+            teacher_bank = _prepare_packed_teacher_bank(compressed_key, selected_count)
             for start in range(0, sequence_length, query_chunk_size):
                 end = min(start + query_chunk_size, sequence_length)
                 selected = topk_indices[:, start:end]
@@ -75,7 +94,16 @@ class _SharedCompressedIndexerKLLoss(torch.autograd.Function):
                     index_scores = reduce_sum(index_scores)
                 index_scores.masked_fill_(~valid, -1.0e9)
 
-                selected_attention_key = gather_selected_keys(compressed_key, safe_indices).float()
+                if isinstance(compressed_key, CSA2CacheTensor):
+                    if teacher_bank is None:
+                        selected_attention_key = CSA2CacheQuantizer.dequantize_selected(
+                            compressed_key, safe_indices
+                        ).float()
+                    else:
+                        teacher_indices = selected.clamp(min=-1, max=compressed_key.shape[1]).long() + 1
+                        selected_attention_key = gather_selected_keys(teacher_bank, teacher_indices)
+                else:
+                    selected_attention_key = gather_selected_keys(compressed_key, safe_indices).float()
                 attention_scores = torch.einsum(
                     "bhcd,bckd->bhck",
                     attention_query[:, :, start:end].float(),
@@ -165,8 +193,8 @@ def shared_compressed_indexer_kl_loss(
     """Compute the sparse-stage DSA KL objective on V4.1 compressed keys.
 
     The target first softmaxes selected main-attention scores per attention
-    head, then averages and L1-normalizes across heads. Indexer inputs are
-    detached by the caller, so this objective updates only Indexer parameters.
+    head, then sums and L1-normalizes across heads. Only Indexer query, key,
+    and merge-weight inputs receive gradients; teacher inputs are detached.
 
     ``use_fused`` is valid only for ordinary causal TopK selections, without
     candidate-pool holes. ``query_segments`` supplies each document-local K
@@ -190,8 +218,13 @@ def shared_compressed_indexer_kl_loss(
         if query_segments is None:
             raise ValueError("Fused KL requires document-local causal query_segments")
         validate_fused_kl_inputs(index_query, index_key, merge_weight, topk_indices, native_topk=native_topk)
+        # The fused kernel consumes the full bank using the codec's original dtype.
+        teacher_key = (
+            CSA2CacheQuantizer.dequantize(compressed_key)
+            if isinstance(compressed_key, CSA2CacheTensor) else compressed_key
+        )
         return sparse_lightning_indexer_kl_loss(
-            index_query, index_key, merge_weight, attention_query.detach(), compressed_key.detach(),
+            index_query, index_key, merge_weight, attention_query.detach(), teacher_key.detach(),
             topk_indices, sinks.detach(), attention_scale, loss_coeff, query_chunk_size,
             compress_ratio, query_segments, native_topk=native_topk,
         )

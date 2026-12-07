@@ -30,6 +30,7 @@
 | [进程级快恢](./guide/high_availability/process_recovery.zh.md) | 基于等价副本的 worker 恢复、Trainer 配置和使用限制 |
 | [自动并行](./guide/auto_parallel.zh.md) | SAPP-ND、SAPP-PPB |
 | [LlamaFactory + HyperParallel SFT 训练](./guide/llama_factory_hyperparallel_sft_guide.zh.md) | 基于 LlamaFactory 和 HyperParallel 的 SFT 配置、启动、精度与性能验证 |
+| [文本预测](./guide/predict.zh.md) | Python Predictor、独立 CLI、静态组批与生成配置 |
 | [模型接入验证使用指南](./guide/trainer/model_integration_validation.zh.md) | Adapter 声明、结构检查、模块对齐、精度矩阵与证据报告 |
 
 ## API 参考
@@ -62,4 +63,5 @@
 | [Release Notes v1.0.0](../hyper_parallel_v1.0.0_release_notes.zh.md) | 版本变更记录 |
 | [PP overlap_b_f 设计文档](./guide/pipeline_parallel_overlap_b_f.zh.md) | 通算掩盖详细设计（原 docs 保留） |
 | [TP Styles 文档](./guide/tensor_parallel_styles.md) | TP Styles 原有特性文档（原 docs 保留） |
+| [Predict 设计方案](./design/predict_design.zh.md) | 文本预测接口、独立 CLI、模块职责与验证结果 |
 | [agent_workflow.md](./agent_workflow.md) | AI Agent 工作流参考 |

@@ -5,6 +5,9 @@ model:
   pretrained_model_name_or_path: /home/chaoran/models/Qwen3.6-35B-A3B
   ignore_mismatched_sizes: true
   torch_dtype: bfloat16
+  config_overrides:
+    text_config:
+      kv_cp_size: 2
   attn_implementation:
     _target_: hyper_parallel.models._transformers.packed_attention.register_npu_packed_attention
   force_hf: true
@@ -13,6 +16,7 @@ training:
   max_steps: 100
   train_samples: null
   global_batch_size: 8
+  # A fixed group is packed into one row. Its total must fit max_seq_len below.
   micro_batch_size: 1
   backend: hccl
   init_device: meta
@@ -75,7 +79,6 @@ plan_overrides:
       exact_type: true
       implementation:
         _target_: hyper_parallel.components.modules.GatedGroupedQueryAttention
-        kv_cp_size: 2
 
 mixed_precision:
   enabled: false
@@ -122,16 +125,15 @@ dataset:
 dataloader:
   _target_: hyper_parallel.data.batching.FixedBatchDataLoader
   collate_fn:
-    # Align each contiguous CP shard to the fused GDN kernel chunk size.
-    _target_: hyper_parallel.models.qwen3_5.cp_batch.GDNCPDataCollator
-    chunk_size: 64
+    _target_: hyper_parallel.data.batching.build_online_text_collate_fn
+    pad_to_length: false
   get_batch:
     _target_: hyper_parallel.data.batching.TextParallelBatch
     source_type: online
     attention_mode: compressed
+    reset_position_ids: true
     runtime_input_adapter:
       _target_: hyper_parallel.models.qwen3_5.adapter.data.runtime.Qwen35PackedRuntime
-    # One conversation still comes from GDNCPDataCollator; lengths avoid an S*S mask.
   sampler_type: cyclic
 
 loss_fn:

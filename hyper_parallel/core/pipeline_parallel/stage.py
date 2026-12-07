@@ -136,9 +136,6 @@ class PipelineStage(PipelineStageBase):
         if self.all_hsdp_schedulers:
             if any(isinstance(module, OptimizedModule) for module in submodule.modules()):
                 raise ValueError("HSDP pipeline stages do not support torch.compile")
-            if any(isinstance(module, SwapWrapper) or "_swap_group_name" in module.__dict__
-                   for module in submodule.modules()):
-                raise ValueError("HSDP pipeline stages do not support activation swap")
             stage_modules = set(submodule.modules())
             for scheduler in self.all_hsdp_schedulers:
                 if not set(scheduler.modules).issubset(stage_modules):
@@ -147,6 +144,14 @@ class PipelineStage(PipelineStageBase):
                     raise ValueError("HSDP pipeline stages do not support comm_fusion=True")
                 if isinstance(scheduler.offload_policy, CPUOffloadPolicy):
                     raise ValueError("HSDP pipeline stages do not support parameter offload")
+
+    @property
+    def has_activation_swap(self) -> bool:
+        """Return whether the stage contains an activation swap wrapper or hook."""
+        return any(
+            isinstance(module, SwapWrapper) or "_swap_group_name" in module.__dict__
+            for module in self.submodule.modules()
+        )
 
     @property
     def has_backward(self) -> bool:

@@ -25,7 +25,7 @@ import torch.distributed as dist
 
 from hyper_parallel.core.dtensor import _utils
 from hyper_parallel.core.dtensor._mesh_layout import IntTuple, _MeshLayout, _contiguous_strides, _is_int
-from hyper_parallel.core.utils.communication import EXISTING_COMM_GROUPS, get_group_cache_key
+from hyper_parallel.core.utils.communication import EXISTING_COMM_GROUPS
 
 Tensor = torch.Tensor
 
@@ -183,7 +183,6 @@ class DeviceMesh:
                  _layout: Optional[_MeshLayout] = None,
                  _rank_map: Optional[Tensor] = None,
                  _root_mesh: Optional['DeviceMesh'] = None,
-                 _isolated_group_dims: frozenset[str] = frozenset(),
                  ):
         self._validate_device_type(device_type)
         self.device_type = device_type
@@ -196,9 +195,6 @@ class DeviceMesh:
         self._root_mesh = _root_mesh
         self._refresh_mesh_view()
         self._set_mesh_dim_names(mesh_dim_names)
-        if not _isolated_group_dims.issubset(self.mesh_dim_names or ()):
-            raise ValueError(f"Isolated group dimensions {_isolated_group_dims} must be in {self.mesh_dim_names}")
-        self._isolated_group_dims = _isolated_group_dims
         self._initialize_runtime_state(_init_backend)
         self._coordinate_on_dim = self._compute_coordinate_on_dim()
 
@@ -305,16 +301,12 @@ class DeviceMesh:
         self._dim_group_backends = (None,) * self._ndim
         self._dim_group_sources = tuple((self, dim) for dim in range(self._ndim))
         self._sub_mesh: List['DeviceMesh'] = []
-        if init_backend:
-            self._initialize_process_groups()
-
-    def _initialize_process_groups(self) -> None:
-        """Create process groups for this mesh using its communication domains."""
+        if not init_backend:
+            return
         self._dim_group_names = self._init_process_groups(
             self._mesh_shape,
             self.mesh_dim_names,
             self._rank_list,
-            isolated_group_dims=self._isolated_group_dims,
         )
 
     @staticmethod
@@ -458,7 +450,6 @@ class DeviceMesh:
     def _build_dim_split_ranks(
             sub_layout: _MeshLayout,
             rank_map: Tensor,
-            group_desc: Optional[str],
     ) -> tuple[list[list[int]], Optional[str]]:
         """Build rank lists and the local cache key for one logical mesh axis."""
         pg_ranks_by_dim = sub_layout.remap_to_numpy(rank_map.cpu().numpy())
@@ -477,25 +468,14 @@ class DeviceMesh:
                     raise RuntimeError(
                         "Each device mesh dimension should get only one process group per rank."
                     )
-                group_key = get_group_cache_key(subgroup_ranks_sorted, group_desc)
+                group_key = str(subgroup_ranks_sorted)
         split_ranks = sorted(split_ranks)
         return split_ranks, group_key
 
     @staticmethod
-    def _init_layout_axis_group(
-            sub_layout: _MeshLayout,
-            rank_map: Tensor,
-            group_desc: Optional[str],
-    ) -> Optional[str]:
-        """Create one axis's process groups and return the local cache key."""
-        split_ranks, group_key = DeviceMesh._build_dim_split_ranks(sub_layout, rank_map, group_desc)
-        if group_desc is None:
-            group = _utils.split_group(split_ranks=split_ranks)
-        else:
-            group = _utils.split_group(split_ranks=split_ranks, group_desc=group_desc)
+    def _cache_group_if_needed(group_key: Optional[str], group: Any) -> None:
         if group_key is not None and group is not None and group_key not in EXISTING_COMM_GROUPS:
             EXISTING_COMM_GROUPS[group_key] = group
-        return group_key
 
     @staticmethod
     def _init_process_groups_for_layout(
@@ -503,7 +483,6 @@ class DeviceMesh:
             rank_map: Tensor,
             mesh_dim_names: Union[tuple[str, ...], None],
             backend_override: Optional[tuple[BackendConfig, ...]] = None,
-            isolated_group_dims: frozenset[str] = frozenset(),
     ) -> list:
         """Initialize process groups for each top-level axis in the given layout."""
         if mesh_dim_names is None:
@@ -517,19 +496,19 @@ class DeviceMesh:
 
         dim_group_names = []
         for dim, sub_layout in enumerate(layout):
+            split_ranks, group_key = DeviceMesh._build_dim_split_ranks(sub_layout, rank_map)
             if _should_defer_group_init(sub_layout, backend_override[dim]):
                 dim_group_names.append(None)
                 continue
-            name = mesh_dim_names[dim]
-            group_desc = name if name in isolated_group_dims else None
-            dim_group_names.append(DeviceMesh._init_layout_axis_group(sub_layout, rank_map, group_desc))
+            group = _utils.split_group(split_ranks=split_ranks)
+            DeviceMesh._cache_group_if_needed(group_key, group)
+            dim_group_names.append(group_key)
         return dim_group_names
 
     @staticmethod
     def _init_process_groups(mesh_shape: tuple[int, ...], mesh_dim_names: Union[tuple[str, ...], None],
                              rank_list: tuple[int, ...],
-                              backend_override: Optional[tuple[BackendConfig, ...]] = None,
-                              isolated_group_dims: frozenset[str] = frozenset()) -> list:
+                             backend_override: Optional[tuple[BackendConfig, ...]] = None) -> list:
         layout = _MeshLayout(mesh_shape, _contiguous_strides(mesh_shape))
         rank_map = DeviceMesh._convert_rank_map_to_tensor(rank_list)
         return DeviceMesh._init_process_groups_for_layout(
@@ -537,7 +516,6 @@ class DeviceMesh:
             rank_map,
             mesh_dim_names,
             backend_override=backend_override,
-            isolated_group_dims=isolated_group_dims,
         )
 
     @property
@@ -698,7 +676,15 @@ class DeviceMesh:
     def _create_and_cache_sub_mesh(self, sub_mesh_dim_names: tuple[str, ...], layout: _MeshLayout) -> 'DeviceMesh':
         """Create a sub-mesh view, copy group metadata, and cache the result."""
         root_mesh = self._get_root_mesh()
-        isolated_group_dims = self._isolated_group_dims.intersection(sub_mesh_dim_names)
+        sub_mesh = DeviceMesh(
+            device_type=self.device_type,
+            mesh_dim_names=sub_mesh_dim_names,
+            _init_backend=False,
+            _layout=layout,
+            _rank_map=root_mesh._rank_map,
+            _root_mesh=root_mesh,
+        )
+
         slice_dim_group_name = []
         slice_dim_group_backends: list[BackendConfig] = []
         slice_dim_group_sources: list[tuple['DeviceMesh', int]] = []
@@ -714,7 +700,6 @@ class DeviceMesh:
                     slice_dim_group_sources.append((self, dim_index))
             elif name in root_mesh.get_flatten_mapping():
                 flatten_mesh = root_mesh.get_flatten_mapping()[name]
-                isolated_group_dims |= flatten_mesh._isolated_group_dims  # pylint: disable=protected-access
                 if hasattr(flatten_mesh, "_dim_group_names"):
                     slice_dim_group_name.append(flatten_mesh._dim_group_names[0])
                 slice_dim_group_backends.append(flatten_mesh._dim_group_backends[0])
@@ -722,15 +707,6 @@ class DeviceMesh:
                     slice_dim_group_sources.append(flatten_mesh._dim_group_sources[0])  # pylint: disable=W0212
                 else:
                     slice_dim_group_sources.append((flatten_mesh, 0))
-        sub_mesh = DeviceMesh(
-            device_type=self.device_type,
-            mesh_dim_names=sub_mesh_dim_names,
-            _init_backend=False,
-            _layout=layout,
-            _rank_map=root_mesh._rank_map,
-            _root_mesh=root_mesh,
-            _isolated_group_dims=isolated_group_dims,
-        )
         if slice_dim_group_name:
             sub_mesh._dim_group_names = slice_dim_group_name  # pylint: disable=W0212
         if slice_dim_group_backends:
@@ -1060,7 +1036,6 @@ class DeviceMesh:
             _layout=concat_layout,
             _rank_map=root_mesh._rank_map,  # pylint: disable=protected-access
             _root_mesh=root_mesh,
-            _isolated_group_dims=frozenset().union(*(m._isolated_group_dims for m in canonical_meshes)),
         )
         DeviceMesh._set_concatenated_group_state(
             res_mesh,
@@ -1108,7 +1083,6 @@ class DeviceMesh:
                 f"before with different layout. Please specify another valid mesh_dim_name."
             )
 
-        isolated_group_dims = frozenset((mesh_dim_name,)) if self._isolated_group_dims else frozenset()
         res_flattened_mesh = DeviceMesh(
             device_type=root_mesh.device_type,
             mesh_dim_names=(mesh_dim_name,),
@@ -1116,7 +1090,6 @@ class DeviceMesh:
             _layout=flattened_mesh_layout,
             _rank_map=root_mesh._rank_map,
             _root_mesh=root_mesh,
-            _isolated_group_dims=isolated_group_dims,
         )
         res_flattened_mesh._dim_group_backends = (backend_override,)  # pylint: disable=W0212
         if hasattr(self, "_dim_group_names"):
@@ -1125,7 +1098,6 @@ class DeviceMesh:
                 root_mesh._rank_map,
                 res_flattened_mesh.mesh_dim_names,
                 backend_override=(backend_override,),
-                isolated_group_dims=isolated_group_dims,
             )
 
         root_mesh.add_flatten_mapping(mesh_dim_name, res_flattened_mesh)
@@ -1155,10 +1127,6 @@ class DeviceMesh:
         unflattened_layout = self._layout.splice(dim, dim + 1, partial_layout)
         unflattened_mesh_dim_names = list(self.mesh_dim_names or ())
         unflattened_mesh_dim_names[dim: dim + 1] = list(mesh_dim_names)
-        replaced_dim = self.mesh_dim_names[dim] if self.mesh_dim_names else None
-        isolated_group_dims = self._isolated_group_dims
-        if replaced_dim in isolated_group_dims:
-            isolated_group_dims = isolated_group_dims.difference((replaced_dim,)).union(mesh_dim_names)
 
         root_mesh = self._get_root_mesh()
         res_mesh = DeviceMesh(
@@ -1168,7 +1136,6 @@ class DeviceMesh:
             _layout=unflattened_layout,
             _rank_map=root_mesh._rank_map,
             _root_mesh=root_mesh,
-            _isolated_group_dims=isolated_group_dims,
         )
 
         dim_group_backends = list(self._dim_group_backends)
@@ -1182,7 +1149,6 @@ class DeviceMesh:
                 root_mesh._rank_map,
                 mesh_dim_names,
                 backend_override=backend_override,
-                isolated_group_dims=isolated_group_dims,
             )
             res_mesh._dim_group_names = dim_group_names  # pylint: disable=W0212
 
@@ -1345,9 +1311,9 @@ class DeviceMesh:
         if group_key is not None and group_key in EXISTING_COMM_GROUPS:
             return group_key
 
-        name = self.mesh_dim_names[mesh_dim] if self.mesh_dim_names else None
-        group_desc = name if name in self._isolated_group_dims else None
-        group_key = DeviceMesh._init_layout_axis_group(self._layout[mesh_dim], self._rank_map, group_desc)
+        split_ranks, group_key = DeviceMesh._build_dim_split_ranks(self._layout[mesh_dim], self._rank_map)
+        group = _utils.split_group(split_ranks=split_ranks)
+        DeviceMesh._cache_group_if_needed(group_key, group)
         self._dim_group_names[mesh_dim] = group_key
         return group_key
 
@@ -1422,9 +1388,10 @@ class DeviceMesh:
 
         return result_ranks
 
-    def to_hash(self) -> tuple:
+    def to_hash(self):
         """Return a hashable tuple that uniquely identifies this device mesh configuration."""
-        return _device_mesh_map_key(self.mesh_shape, self.mesh_dim_names, self.rank_list, self._isolated_group_dims)
+        map_key = (self.mesh_shape, self.mesh_dim_names, self.rank_list)
+        return map_key
 
     def __repr__(self):
         return (
@@ -1460,16 +1427,14 @@ def _device_mesh_map_key(
         mesh_shape: tuple[int, ...],
         mesh_dim_names: Union[tuple[str, ...], list[str], None],
         rank_list: tuple[int, ...],
-        isolated_group_dims: frozenset[str],
-) -> tuple:
+) -> int:
     mesh_dim_names = tuple(mesh_dim_names) if mesh_dim_names else None
-    key = (tuple(mesh_shape), mesh_dim_names, tuple(rank_list))
-    return (*key, tuple(sorted(isolated_group_dims))) if isolated_group_dims else key
+    return hash((tuple(mesh_shape), mesh_dim_names, tuple(rank_list)))
 
 
 def _register_device_mesh(mesh: DeviceMesh) -> DeviceMesh:
     """Register a DeviceMesh in the global cache without dropping root metadata."""
-    map_key = mesh.to_hash()
+    map_key = _device_mesh_map_key(mesh.mesh_shape, mesh.mesh_dim_names, mesh.rank_list)
     existing = _DEVICE_MESH_MAP.get(map_key)
     if existing is None:
         _DEVICE_MESH_MAP[map_key] = mesh
@@ -1489,18 +1454,14 @@ def _create_device_mesh(device_type: str,
                         *,
                         mesh_dim_names: Union[tuple[str, ...], list[str], None] = None,
                         rank_list: tuple[int, ...],
-                        init_backend: bool = True,
-                        isolated_group_dims: frozenset[str] = frozenset()):
+                        init_backend: bool = True, ):
     """Create or reuse a cached DeviceMesh with the requested topology."""
     mesh = np.array(rank_list).reshape(mesh_shape)
     mesh_dim_names = tuple(mesh_dim_names) if mesh_dim_names else None
-    map_key = _device_mesh_map_key(mesh_shape, mesh_dim_names, rank_list, isolated_group_dims)
+    map_key = _device_mesh_map_key(mesh_shape, mesh_dim_names, rank_list)
     if map_key not in _DEVICE_MESH_MAP:
         return _register_device_mesh(
-            DeviceMesh(
-                device_type, mesh, mesh_dim_names=mesh_dim_names,
-                _init_backend=init_backend, _isolated_group_dims=isolated_group_dims,
-            )
+            DeviceMesh(device_type, mesh, mesh_dim_names=mesh_dim_names, _init_backend=init_backend)
         )
     return _DEVICE_MESH_MAP.get(map_key, None)
 
@@ -1512,20 +1473,8 @@ def init_device_mesh(
         mesh_dim_names: Union[tuple[str, ...], list[str], None] = None,
         rank_list: Optional[tuple[int, ...]] = None,
         init_backend: bool = True,
-        isolated_group_dims: tuple[str, ...] = (),
 ) -> DeviceMesh:
-    """Initialize a cached DeviceMesh from the provided shape, names, and ranks.
-
-    Args:
-        device_type: Device backend type.
-        mesh_shape: Size of each mesh axis.
-        mesh_dim_names: Optional names of the mesh axes.
-        rank_list: Optional ordered ranks for the mesh.
-        init_backend: Whether to initialize per-axis process groups.
-        isolated_group_dims: Named axes whose process groups are cached by
-            axis name and ranks, so different communication domains can use
-            the same rank list with separate process groups.
-    """
+    """Initialize a cached DeviceMesh from the provided shape, names, and ranks."""
     total_devices = int(np.prod(np.array(mesh_shape)))
     if rank_list is not None:
         if len(rank_list) != total_devices:
@@ -1577,5 +1526,4 @@ def init_device_mesh(
         mesh_dim_names=mesh_dim_names,
         rank_list=rank_list,
         init_backend=init_backend,
-        isolated_group_dims=frozenset(isolated_group_dims),
     )

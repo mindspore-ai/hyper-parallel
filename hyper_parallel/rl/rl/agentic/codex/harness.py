@@ -29,10 +29,11 @@ import time
 import uuid
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
+from typing import Union, Any, Callable, Iterable, Mapping, Optional, Sequence
 from urllib.parse import urlparse
 
 from rl.agentic.codex.gateway import CodexGateway
+from rl.agentic.core.gateway_transport import _response_byte_limit
 from rl.agentic.core.program_runner import (
     AgentProgram,
     GatewayTransportError,
@@ -50,7 +51,7 @@ from rl.data.contracts import PromptRecord, Trajectory
 
 _LOGGER = logging.getLogger(__name__)
 DEFAULT_CODEX_VERSION = "0.152.1"
-RewardCallable = Callable[[str, PromptRecord], float | RewardResult]
+RewardCallable = Callable[[str, PromptRecord], Union[float, RewardResult]]
 WorkspaceCallable = Callable[[PromptRecord, Path], None]
 ExecutionCallable = Callable[[list[str], Path, Path, dict[str, str]], tuple[list[str], Path, dict[str, str]]]
 _MODEL_METADATA_FALLBACK = re.compile(
@@ -202,6 +203,7 @@ def _classify_codex_events(
             final_answer = str(item.get("text", ""))
         if event.get("type") in {"turn.failed", "error"}:
             failed_events.append(event)
+            del failed_events[256:]
             continue
         if not (
             event.get("type") == "item.completed"
@@ -212,8 +214,10 @@ def _classify_codex_events(
         message = str(item.get("message", ""))
         if _MODEL_METADATA_FALLBACK.search(message) or message == _COMPACTION_WARNING:
             diagnostics.append(event)
+            del diagnostics[:-256]
         else:
             failed_events.append(event)
+            del failed_events[256:]
     return final_answer, diagnostics, failed_events
 
 
@@ -239,7 +243,7 @@ def _http_json(
 ) -> dict[str, Any]:
     """Send a bounded gateway request with optional controller authentication."""
     if admin_token is not None and max_response_bytes is None:
-        max_response_bytes = 32 * 1024 * 1024
+        max_response_bytes = _response_byte_limit.get() or 32 * 1024 * 1024
     return request_gateway_json("Codex", method, url, payload, timeout,
                                 admin_token=admin_token, max_response_bytes=max_response_bytes)
 
@@ -258,11 +262,10 @@ class CodexRuntime(HarnessRuntime):
         capture_spec = getattr(engine, "router_capture_spec", None)
         if capture_spec is not None:
             gateway_options["router_capture_spec"] = asdict(capture_spec)
-        for name in ("max_request_bytes", "max_response_bytes"):
-            if name in config:
-                gateway_options[name] = int(config[name])
-        if config.get("admin_auth", False):
-            gateway_options["admin_token"] = secrets.token_urlsafe(32)
+        for name, default in (("max_request_bytes", 8 * 1024 * 1024),
+                              ("max_response_bytes", 32 * 1024 * 1024)):
+            gateway_options[name] = int(config.get(name, default))
+        gateway_options["admin_token"] = secrets.token_urlsafe(32)
         super().__init__(
             engine, config, CodexGateway, "Codex", 8200,
             gateway_options=gateway_options,
@@ -374,21 +377,20 @@ class CodexAgentProgram:
     async def _admin_request_once(self, method: str, path: str, payload: Mapping | None,
                                   timeout: float) -> dict[str, Any]:
         """Await the result of one HTTP operation before retry or cancellation cleanup."""
-        options = {}
         arguments = (method, self.admin_url + path, payload, timeout)
         if self.admin_token is not None:
             arguments = (*arguments, self.admin_token)
-            options = {
-                "max_response_bytes": int(self.config.get("max_response_bytes", 32 * 1024 * 1024)),
-            }
-        request = asyncio.create_task(asyncio.to_thread(
-            _http_json, *arguments, **options,
-        ))
+        token = _response_byte_limit.set(int(getattr(self, "config", {}).get("max_response_bytes", 32 * 1024 * 1024)))
+        options = ({"max_response_bytes": _response_byte_limit.get()} if self.admin_token is not None else {})
         try:
-            return await asyncio.shield(request)
-        except asyncio.CancelledError:
-            await asyncio.gather(request, return_exceptions=True)
-            raise
+            request = asyncio.create_task(asyncio.to_thread(_http_json, *arguments, **options))
+            try:
+                return await asyncio.shield(request)
+            except asyncio.CancelledError:
+                await asyncio.gather(request, return_exceptions=True)
+                raise
+        finally:
+            _response_byte_limit.reset(token)
 
     def _captured_failure(self, captured: Mapping[str, Any],
                           execution_error: Exception | None) -> RewardResult | None:
@@ -764,6 +766,7 @@ class CodexAgentProgram:
             command, cwd, environment = self.execution_callable(
                 command, workspace_dir, codex_home, environment
             )
+        timeout = float(self.config.get("timeout_seconds", 1800.0))
         _performance_event(artifact_dir, "cli_spawn.started")
         process = await asyncio.create_subprocess_exec(
             *command,
@@ -774,8 +777,6 @@ class CodexAgentProgram:
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
         )
-        _performance_event(artifact_dir, "cli_spawn.finished", pid=process.pid)
-        timeout = float(self.config.get("timeout_seconds", 1800.0))
         stdout_lines, stderr_lines = await _collect_codex_output(process, artifact_dir, timeout)
         _performance_event(artifact_dir, "cli_collect.finished", return_code=process.returncode)
         return_code = int(process.returncode or 0)
@@ -809,6 +810,31 @@ async def _stop_process_group(process: asyncio.subprocess.Process) -> None:
         await process.wait()
 
 
+class _CapturedLines(list):
+    """Keep a diagnostic tail in memory and replay complete evidence from disk."""
+
+    def __init__(self, path: Path):
+        super().__init__()
+        self.path = path
+        self.count = 0
+
+    def append(self, line):
+        """Retain only the last twenty lines while tracking original line numbers."""
+        super().append(line)
+        self.count += 1
+        if super().__len__() > 20:
+            del self[0]
+
+    def __len__(self):
+        return self.count
+
+    def __iter__(self):
+        if self.path.exists():
+            with self.path.open(encoding="utf-8") as stream:
+                for line in stream:
+                    yield line.rstrip("\r\n")
+
+
 async def _drain_codex_stream(
     reader: Any, path: Path, lines: list[str], *, normalize_newlines: bool,
 ) -> None:
@@ -840,8 +866,8 @@ async def _collect_codex_output(
     process: Any, artifact_dir: Path, timeout: float,
 ) -> tuple[list[str], list[str]]:
     """Drain both child pipes and preserve timeout and cancellation cleanup."""
-    stdout_lines: list[str] = []
-    stderr_lines: list[str] = []
+    stdout_lines = _CapturedLines(artifact_dir / "codex-events.jsonl")
+    stderr_lines = _CapturedLines(artifact_dir / "codex-stderr.log")
     stdout_task = asyncio.create_task(
         _drain_codex_stream(process.stdout, artifact_dir / "codex-events.jsonl", stdout_lines,
                             normalize_newlines=True)
@@ -851,9 +877,11 @@ async def _collect_codex_output(
                             normalize_newlines=False)
     )
     try:
-        await asyncio.wait_for(_wait_for_process_exit(process), timeout)
-    except asyncio.TimeoutError as error:
-        raise _CodexExecutionFailure(f"Codex episode timed out after {timeout} seconds") from error
+        _performance_event(artifact_dir, "cli_spawn.finished", pid=process.pid)
+        try:
+            await asyncio.wait_for(_wait_for_process_exit(process), timeout)
+        except asyncio.TimeoutError as error:
+            raise _CodexExecutionFailure(f"Codex episode timed out after {timeout} seconds") from error
     finally:
         # Descendants may keep stdout open after the harness exits.
         await _stop_process_group(process)
@@ -915,7 +943,7 @@ def _interpret_codex_output(
         raise _MissingFinalMessage(
             "Codex JSONL did not contain a final agent message"
             f"{suffix}; {artifact_hint}",
-            turn_completed=_has_completed_codex_turn("\n".join(stdout_lines)),
+            turn_completed=any(_has_completed_codex_turn(line) for line in stdout_lines),
         )
     return final_answer, diagnostic_events
 

@@ -36,6 +36,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from rl.agentic.codex.protocol import CodexResponsesProtocol
 from rl.agentic.codex.cli_contract import prepare_isolated_request, tool_argument_failure
 from rl.tool_protocol.protocol import inspect_tool_response
+from rl.agentic.core.session_history import ReleasedSessions
 
 
 logger = logging.getLogger(__name__)
@@ -163,7 +164,7 @@ class _State:
         self.idle = threading.Condition(self.lock)
         self.backend_slots = threading.BoundedSemaphore(max_inflight_requests)
         self.sessions: dict[str, _Session] = {}
-        self.released_sessions: set[str] = set()
+        self.released_sessions = ReleasedSessions()
         self.closing = False
         self.policy_gate = policy_gate
         self.active_policy_version: int | None = None
@@ -527,8 +528,6 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             session_id = body.pop("session_id", None)
             try:
-                if body.get("isolated_cli") is True and not self.server.require_admin_auth:
-                    raise ValueError("Repository sessions require authenticated management")
                 self.server.state.register(str(session_id or ""), body)
             except (KeyError, TypeError, ValueError) as error:
                 self._error(HTTPStatus.BAD_REQUEST, str(error))
@@ -795,8 +794,6 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _authorize_admin(self) -> bool:
         """Authenticate management requests before reading bodies or touching session state."""
-        if not self.server.require_admin_auth:
-            return True
         supplied = self.headers.get("Authorization", "")
         if secrets.compare_digest(supplied.encode(), ("Bearer " + self.server.admin_token).encode()):
             return True
@@ -911,7 +908,6 @@ class _GatewayServer(ThreadingHTTPServer):
             if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value <= 0):
                 raise ValueError(f"Gateway {name} must be a positive integer")
         self.admin_token = admin_token or secrets.token_urlsafe(32)
-        self.require_admin_auth = admin_token is not None
         self.max_request_bytes = max_request_bytes
         self.max_response_bytes = max_response_bytes
         self.router_capture_spec = None if router_capture_spec is None else dict(router_capture_spec)
@@ -979,6 +975,7 @@ class CodexGateway:
         """Stop request serving and release the listening socket."""
         if self._thread is None:
             self._server.server_close()
+            self._server.state.released_sessions.close()
             return
         self._server.shutdown()
         try:
@@ -989,3 +986,4 @@ class CodexGateway:
         if self._thread.is_alive():
             raise RuntimeError("Codex gateway thread did not stop")
         self._thread = None
+        self._server.state.released_sessions.close()

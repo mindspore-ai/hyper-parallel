@@ -19,6 +19,7 @@ from __future__ import annotations
 import http.client
 import json
 import logging
+import secrets
 import threading
 import time
 import urllib.error
@@ -33,6 +34,8 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 
 from rl.tool_protocol.protocol import inspect_tool_response
+from rl.agentic.core.session_history import ReleasedSessions
+from rl.agentic.core.gateway_transport import read_bounded
 
 logger = logging.getLogger(__name__)
 
@@ -158,6 +161,7 @@ class _State:
         self.protocol = DeepSeekChatProtocol()
         self.lock = threading.RLock()
         self.sessions: dict[str, _Session] = {}
+        self.released_sessions = ReleasedSessions()
 
     def register(self, session_id: str, payload: dict[str, Any]) -> None:
         """Validate and register a new gateway session and its artifact directory."""
@@ -199,6 +203,8 @@ class _State:
             generation=dict(generation),
         )
         with self.lock:
+            if session_id in self.released_sessions:
+                raise ValueError("Session was already released")
             if session_id in self.sessions:
                 raise ValueError(f"DeepSeek session already exists: {session_id}")
             self.sessions[session_id] = session
@@ -214,7 +220,11 @@ class _State:
 
     def remove(self, session_id: str) -> None:
         """Wait for this session's current request before releasing its trace."""
-        session = self.get(session_id)
+        with self.lock:
+            self.released_sessions.add(session_id)
+            session = self.sessions.get(session_id)
+        if session is None:
+            raise ValueError(f"Unknown DeepSeek session: {session_id}")
         with session.request_lock:
             session.closing = True
             self.event(session_id, "session.released", {})
@@ -267,9 +277,21 @@ class _Handler(BaseHTTPRequestHandler):
     """Translate HTTP gateway requests into versioned backend completions."""
     server: _GatewayServer
 
+    def _authorize_admin(self, path: str) -> bool:
+        """Require the controller credential before accessing management routes."""
+        if not path.startswith("/internal/"):
+            return True
+        supplied = self.headers.get("Authorization", "").encode()
+        if secrets.compare_digest(supplied, ("Bearer " + self.server.admin_token).encode()):
+            return True
+        self._error(HTTPStatus.UNAUTHORIZED, "Management authentication required")
+        return False
+
     def do_GET(self) -> None:  # pylint: disable=C0103
         """Serve health and captured-session inspection."""
         path = urlparse(self.path).path
+        if not self._authorize_admin(path):
+            return
         if path == "/healthz":
             self._json(HTTPStatus.OK, {"status": "ok"})
             return
@@ -287,12 +309,14 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # pylint: disable=C0103
         """Register a session or proxy one DeepSeek chat request."""
+        path = urlparse(self.path).path
+        if not self._authorize_admin(path):
+            return
         try:
             body = self._request_json()
         except ValueError as error:
             self._error(HTTPStatus.BAD_REQUEST, str(error))
             return
-        path = urlparse(self.path).path
         if path == "/internal/sessions":
             session_id = body.pop("session_id", None)
             try:
@@ -314,6 +338,8 @@ class _Handler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:  # pylint: disable=C0103
         """Release one captured session while retaining its artifacts."""
         path = urlparse(self.path).path
+        if not self._authorize_admin(path):
+            return
         prefix = "/internal/sessions/"
         if not path.startswith(prefix):
             self._error(HTTPStatus.NOT_FOUND, "Unknown DeepSeek gateway route")
@@ -422,9 +448,9 @@ class _Handler(BaseHTTPRequestHandler):
             with urllib.request.urlopen(
                 request, timeout=self.server.state.request_timeout
             ) as response:
-                body = response.read()
+                body = read_bounded(response, self.server.max_response_bytes)
         except urllib.error.HTTPError as error:
-            detail = error.read().decode("utf-8", errors="replace")
+            detail = read_bounded(error, self.server.max_response_bytes).decode("utf-8", errors="replace")
             raise RuntimeError(
                 f"vLLM chat completion failed with HTTP {error.code}: {detail}"
             ) from error
@@ -452,6 +478,8 @@ class _Handler(BaseHTTPRequestHandler):
             raise ValueError("Invalid Content-Length") from error
         if length <= 0:
             raise ValueError("Request body must be non-empty")
+        if length > self.server.max_request_bytes:
+            raise ValueError("Gateway request exceeds max_request_bytes")
         try:
             body = json.loads(self.rfile.read(length))
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -485,11 +513,18 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class _GatewayServer(ThreadingHTTPServer):
+    """Serve bounded DeepSeek session and inference requests."""
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address: tuple[str, int], state: _State) -> None:
+    def __init__(self, address: tuple[str, int], state: _State,
+                 max_request_bytes: int, max_response_bytes: int) -> None:
         """Bind the request handler to this gateway's protocol and sessions."""
+        for limit in (max_request_bytes, max_response_bytes):
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+                raise ValueError("Gateway byte limits must be positive integers")
+        self.max_request_bytes = max_request_bytes
+        self.max_response_bytes = max_response_bytes
         self.state = state
         super().__init__(address, _Handler)
 
@@ -504,15 +539,22 @@ class DeepSeekGateway:
         backend_url: str,
         model_name: str,
         request_timeout: float,
+        max_request_bytes: int = 8 * 1024 * 1024,
+        max_response_bytes: int = 32 * 1024 * 1024,
+        admin_token: str | None = None,
     ) -> None:
         """Initialize an unstarted DeepSeek gateway."""
+        if admin_token is not None and (not isinstance(admin_token, str) or not admin_token.strip()):
+            raise ValueError("Gateway admin_token must be a non-empty string")
         if not host:
             raise ValueError("DeepSeek gateway host must be non-empty")
         if not 0 <= port < 65536:
             raise ValueError("DeepSeek gateway port must be in [0, 65535]")
         self._server = _GatewayServer(
-            (host, port), _State(backend_url, model_name, request_timeout)
+            (host, port), _State(backend_url, model_name, request_timeout), max_request_bytes, max_response_bytes
         )
+        self.admin_token = admin_token or secrets.token_urlsafe(32)
+        self._server.admin_token = self.admin_token
         self._thread: threading.Thread | None = None
 
     @property
@@ -536,6 +578,7 @@ class DeepSeekGateway:
         """Stop request serving and release the listening socket."""
         if self._thread is None:
             self._server.server_close()
+            self._server.state.released_sessions.close()
             return
         self._server.shutdown()
         self._server.server_close()
@@ -543,3 +586,4 @@ class DeepSeekGateway:
         if self._thread.is_alive():
             raise RuntimeError("DeepSeek gateway thread did not stop")
         self._thread = None
+        self._server.state.released_sessions.close()

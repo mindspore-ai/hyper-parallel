@@ -17,12 +17,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from math import isfinite
 from typing import Any, Protocol
 
 import torch
 from torch.nn import functional as F
 
 from .._dependency import require_package, require_symbol
+from ..factory import _select_for_call
 from ..registry import OpRegistry
 from ..spec import OpSpec
 
@@ -35,6 +37,21 @@ class ClippedSwiGLUFn(Protocol):
 
 
 CLIPPED_SWIGLU = OpSpec[ClippedSwiGLUFn](config_key="clipped_swiglu")
+
+
+def clipped_swiglu(x: torch.Tensor, limit: float) -> torch.Tensor:
+    """Apply FP32-clipped SiLU(gate) times clipped up, returning the packed input dtype.
+
+    Args:
+        x: Input whose last dimension packs equally sized Gate and Up projections.
+        limit: Positive, finite bound used before SiLU and on both sides of Up.
+    """
+    if x.ndim == 0 or x.shape[-1] == 0 or x.shape[-1] % 2:
+        raise ValueError("Clipped SwiGLU requires a positive, even packed Gate/Up dimension")
+    if limit <= 0 or not isfinite(limit):
+        raise ValueError("Clipped SwiGLU requires a positive finite limit")
+    operation = _select_for_call(CLIPPED_SWIGLU, device=x.device)
+    return operation(x, limit)
 
 
 def _native(x: torch.Tensor, limit: float) -> torch.Tensor:
@@ -74,13 +91,11 @@ def _load_npu() -> ClippedSwiGLUFn:
 
     def run(x: torch.Tensor, limit: float) -> torch.Tensor:
         """Use the NPU forward with the explicit gradient."""
+        if x.dtype != torch.bfloat16 or not x.is_contiguous() or not x.numel():
+            raise ValueError("Clipped SwiGLU NPU backend requires packed contiguous, nonempty BF16 activations")
         return _ClippedSwiGLU.apply(x, limit, extension.npu_clipped_swiglu)
 
     return run
-
-
-def _npu_compatibility(x: torch.Tensor) -> str | None:
-    return None if x.dtype == torch.bfloat16 else "requires packed BF16 activations"
 
 
 def register_clipped_swiglu(registry: OpRegistry) -> None:
@@ -89,5 +104,4 @@ def register_clipped_swiglu(registry: OpRegistry) -> None:
     registry.register_impl(CLIPPED_SWIGLU, name="native", devices=("cpu", "cuda", "npu"), load=lambda: _native)
     registry.register_impl(
         CLIPPED_SWIGLU, name="torch_npu", devices=("npu",), load=_load_npu,
-        check_compatibility=_npu_compatibility,
     )

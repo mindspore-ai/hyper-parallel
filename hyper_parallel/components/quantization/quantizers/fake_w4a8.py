@@ -152,7 +152,7 @@ class FakeW4A8Quantizer(Quantizer):
         """Quantize a grouped master weight through the fake W4A8 path."""
         if tensor.ndim != GROUPED_NDIM:
             raise ValueError(
-                "Fake W4A8 GMM weights must be [experts,K,N], "
+                "Fake W4A8 GMM weights must be [experts,O,K], "
                 f"got shape {tuple(tensor.shape)}."
             )
         if any(dimension % MX_BLOCK_SIZE_32 for dimension in tensor.shape[1:]):

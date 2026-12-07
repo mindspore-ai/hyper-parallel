@@ -375,6 +375,7 @@ class TorchNewAdamWAdapter(AdamSwapAdapter):
         """Match hyper-parallel's lazily imported AdamW."""
         return isinstance(optimizer, _new_adamw_cls())
 
+
 def _new_adamw_cls() -> type:
     """Return hyper-parallel's AdamW class without importing it at module load."""
     from hyper_parallel.core.optimizer.adamw import (  # pylint: disable=import-outside-toplevel

@@ -12,11 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Opt-in expert family using the shared module-family mechanism from PR #1523.
-
-Register local/EP/Mega/MoonEP members in one family with shared algorithm semantics.
-The MoE package exports the factory and config; the legacy production entry is unchanged.
-"""
+"""Unified routed-expert family registering local, EP, Mega, MoonEP, and low-precision members."""
 
 from __future__ import annotations
 
@@ -41,6 +37,31 @@ from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts impor
 from hyper_parallel.core.dtensor.placement_types import Shard
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.replacement import module_replacement
+
+_LOW_PRECISION_PACKAGE = "hyper_parallel.components.modules.moe.grouped_experts.quantized_grouped_experts"
+_DEFAULT_LOW_PRECISION_SELECTORS: dict[str, Any] = {
+    "use_mxfp8": False,
+    "fused": False,
+    "weight_format": "",
+    "act_format": "",
+    "is_fake_quantize": False,
+}
+
+
+def _low_precision_rule(**overrides: Any) -> dict[str, Any]:
+    """Build a complete low-precision selector dict by overriding baseline defaults."""
+    return {**_DEFAULT_LOW_PRECISION_SELECTORS, **overrides}
+
+
+_LOW_PRECISION_SELECTOR_MODES: tuple[tuple[dict[str, Any], str], ...] = (
+    (_low_precision_rule(use_mxfp8=True), "w8a8"),
+    (_low_precision_rule(use_mxfp8=True, fused=True), "fused_mxfp8"),
+    (_low_precision_rule(weight_format="mxfp8", act_format="mxfp8"), "w8a8"),
+    (_low_precision_rule(weight_format="mxfp8", act_format="mxfp8", fused=True), "fused_mxfp8"),
+    (_low_precision_rule(weight_format="mxfp4", act_format="mxfp8"), "w4a8"),
+    (_low_precision_rule(weight_format="mxfp4", act_format="mxfp8", is_fake_quantize=True), "fake_w4a8"),
+    (_low_precision_rule(weight_format="hif8", act_format="hif8"), "hif8"),
+)
 
 
 def validate_grouped_experts(
@@ -100,8 +121,10 @@ def GroupedExperts(  # pylint: disable=invalid-name
     activation_dtype: str = "input", swiglu_limit: float | None = None,
     dispatch_mode: str = "push", initial_capacity_factor: float | None = None,
     capacity_growth_factor: float | None = None, moonep_replica_capacity: int | None = None,
+    use_mxfp8: bool = False, fused: bool = False,
+    weight_format: str = "", act_format: str = "", is_fake_quantize: bool = False,
 ) -> nn.Module:
-    """Construct the local/EP member through the existing shared builder.
+    """Construct the local/EP/MoonEP/Mega/low-precision member through the shared builder.
 
     Args:
         config: Global algorithm configuration, mutually exclusive with module.
@@ -112,24 +135,26 @@ def GroupedExperts(  # pylint: disable=invalid-name
         megakernel: Select fused Mega transport/compute for EP>1; EP=1 warns and uses local GMM.
         moonep: Select collective MoonEP with dynamic execution replicas.
         overlap_shared_expert: Let ordinary/Moon EP schedule a bound shared family member.
-        activation_dtype: SwiGLU precision for packed source adoption by the local or ordinary EP member.
-        swiglu_limit: Clamp override for packed source adoption by the local or ordinary EP member.
+        activation_dtype: SwiGLU precision for packed source adoption by non-fused members.
+        swiglu_limit: Clamp override for packed source adoption; None reads the source.
         dispatch_mode: Mega transport policy, push or pull.
         initial_capacity_factor: Mega push receive-capacity factor; None uses the backend default.
         capacity_growth_factor: Mega push growth factor; None uses the backend default.
         moonep_replica_capacity: Maximum remote expert rows per rank; None means E/EP.
-
-    Note:
-        Local NPU grouped-GEMM and ordinary EP slot transport are implemented.
-        Dense TP uses TP-extend-EP with complete expert matrices (ETP=1).
-        Mega uses the optional HyperMulticore executor. MoonEP uses ordinary differentiable collective transport.
+        use_mxfp8: Explicit MXFP8 selector when not using a named dtype scheme.
+        fused: Select fused MXFP8 SwiGLU dual-axis quantization when paired with MXFP8.
+        weight_format: Quantized weight format selector injected from a dtype scheme.
+        act_format: Quantized activation format selector injected from a dtype scheme.
+        is_fake_quantize: Fake-quantization selector injected from a dtype scheme.
     """
     return build_family(GroupedExperts, config=config, module=module, module_fqn=module_fqn,
                         context=context, mesh=mesh, megakernel=megakernel, moonep=moonep,
                         overlap_shared_expert=overlap_shared_expert,
                         activation_dtype=activation_dtype, swiglu_limit=swiglu_limit,
                         dispatch_mode=dispatch_mode, initial_capacity_factor=initial_capacity_factor,
-                        capacity_growth_factor=capacity_growth_factor, moonep_replica_capacity=moonep_replica_capacity)
+                        capacity_growth_factor=capacity_growth_factor, moonep_replica_capacity=moonep_replica_capacity,
+                        use_mxfp8=use_mxfp8, fused=fused, weight_format=weight_format,
+                        act_format=act_format, is_fake_quantize=is_fake_quantize)
 
 
 register_module_family(ModuleFamily(
@@ -141,15 +166,48 @@ register_module_family(ModuleFamily(
                     "ep_mega_grouped_experts.EPMegaGroupedExperts"),
         "ep_moonep": ("hyper_parallel.components.modules.moe.grouped_experts.ep."
                       "moonep_grouped_experts.MoonEPGroupedExperts"),
+        **{
+            f"{prefix}_{mode}": f"{_LOW_PRECISION_PACKAGE}.build_{builder_prefix}_{mode}_experts"
+            for prefix, builder_prefix in (("local", "local"), ("ep", "ep"), ("ep_moonep", "moonep"))
+            for mode in ("w8a8", "fused_mxfp8", "w4a8", "fake_w4a8", "hif8")
+        },
     },
     default_variant="local", parallel_axis="ep",
-    selector_specs={"megakernel": SelectorSpec(bool, False), "moonep": SelectorSpec(bool, False)},
+    selector_specs={
+        "megakernel": SelectorSpec(bool, False),
+        "moonep": SelectorSpec(bool, False),
+        "use_mxfp8": SelectorSpec(bool, False),
+        "fused": SelectorSpec(bool, False, aliases=("use_fused_mxfp8",)),
+        "weight_format": SelectorSpec(str, ""),
+        "act_format": SelectorSpec(str, ""),
+        "is_fake_quantize": SelectorSpec(bool, False),
+    },
     variant_rules=(
-        VariantRule({"megakernel": False, "moonep": False, "parallel": True}, "ep"),
-        VariantRule({"megakernel": True, "moonep": False, "parallel": False}, "local"),
-        VariantRule({"megakernel": True, "moonep": False, "parallel": True}, "ep_mega"),
-        VariantRule({"megakernel": False, "moonep": True, "parallel": False}, "local"),
-        VariantRule({"megakernel": False, "moonep": True, "parallel": True}, "ep_moonep"),
+        VariantRule(
+            {"megakernel": False, "moonep": False, **_DEFAULT_LOW_PRECISION_SELECTORS, "parallel": True}, "ep",
+        ),
+        VariantRule(
+            {"megakernel": True, "moonep": False, **_DEFAULT_LOW_PRECISION_SELECTORS, "parallel": False}, "local",
+        ),
+        VariantRule(
+            {"megakernel": True, "moonep": False, **_DEFAULT_LOW_PRECISION_SELECTORS, "parallel": True}, "ep_mega",
+        ),
+        VariantRule(
+            {"megakernel": False, "moonep": True, **_DEFAULT_LOW_PRECISION_SELECTORS, "parallel": False}, "local",
+        ),
+        VariantRule(
+            {"megakernel": False, "moonep": True, **_DEFAULT_LOW_PRECISION_SELECTORS, "parallel": True}, "ep_moonep",
+        ),
+        *(
+            rule
+            for selectors, mode in _LOW_PRECISION_SELECTOR_MODES
+            for rule in (
+                VariantRule({"megakernel": False, "moonep": False, **selectors, "parallel": False}, f"local_{mode}"),
+                VariantRule({"megakernel": False, "moonep": True, **selectors, "parallel": False}, f"local_{mode}"),
+                VariantRule({"megakernel": False, "moonep": False, **selectors, "parallel": True}, f"ep_{mode}"),
+                VariantRule({"megakernel": False, "moonep": True, **selectors, "parallel": True}, f"ep_moonep_{mode}"),
+            )
+        ),
     ),
     sharding=grouped_experts_sharding, validate=validate_grouped_experts,
 ))

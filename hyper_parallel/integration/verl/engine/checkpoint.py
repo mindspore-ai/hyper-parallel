@@ -27,6 +27,7 @@ from verl.utils.checkpoint.checkpoint_manager import BaseCheckpointManager
 from hyper_parallel.components.checkpoint import build_checkpointer, initialize_optimizer_state
 from hyper_parallel.core.distributed_checkpoint import filesystem_storage
 from hyper_parallel.models.external_state import get_model_external_state
+from hyper_parallel.trainer.callbacks.checkpoint_callback import _cleanup_muon_checkpoint_state
 from hyper_parallel.trainer.runtime.device import synchronize
 
 
@@ -70,23 +71,26 @@ class VeRLCheckpointAdapter(BaseCheckpointManager):
                 self.processing_class.save_pretrained(assets)
         # Optimizer state export may read CPU tensors from a pending offload.
         synchronize()
-        state = {
-            "model": self.model.state_dict(),
-            "optimizer": self.optimizer.state_dict(),
-            "extra_state": {
-                "lr_scheduler": self.lr_scheduler.state_dict() if self.lr_scheduler is not None else None,
-                "rng_state": self.get_rng_state(),
-            },
-        }
-        self.trainer.model_integration.capture_checkpoint_payload("before_save", local_path, state)
-        # Restore the native writer even if the synchronous VeRL save fails.
-        with patch.object(filesystem_storage, "save_checkpoint_file", _save_safetensors):
-            self.checkpointer.save(
-                local_path,
-                state,
-                global_step=global_step,
-                save_async=False,
-            )
+        try:
+            state = {
+                "model": self.model.state_dict(),
+                "optimizer": self.optimizer.state_dict(),
+                "extra_state": {
+                    "lr_scheduler": self.lr_scheduler.state_dict() if self.lr_scheduler is not None else None,
+                    "rng_state": self.get_rng_state(),
+                },
+            }
+            self.trainer.model_integration.capture_checkpoint_payload("before_save", local_path, state)
+            # Restore the native writer even if the synchronous VeRL save fails.
+            with patch.object(filesystem_storage, "save_checkpoint_file", _save_safetensors):
+                self.checkpointer.save(
+                    local_path,
+                    state,
+                    global_step=global_step,
+                    save_async=False,
+                )
+        finally:
+            _cleanup_muon_checkpoint_state(self.optimizer)
         if self.rank == 0:
             self.register_checkpoint(local_path, None)  # pylint: disable=no-member
 

@@ -220,10 +220,16 @@ class TestCallPublication(unittest.IsolatedAsyncioTestCase):
         sampling = ModuleType("vllm.sampling_params")
         sampling.RequestOutputKind = SimpleNamespace(CUMULATIVE="cumulative")
         fastapi = ModuleType("fastapi")
+        class Unauthorized(Exception):
+            def __init__(self, status_code, detail):
+                super().__init__(detail)
+                self.status_code = status_code
+
+        fastapi.HTTPException = Unauthorized
         fastapi.Request = object  # Only the endpoint annotation belongs to the optional framework.
         modules = {"vllm": vllm, "vllm.entrypoints": entrypoints,
                    "vllm.entrypoints.serve": serve, "vllm.sampling_params": sampling, "fastapi": fastapi}
-        with patch.dict("sys.modules", modules), patch(
+        with patch.dict("os.environ", {"HYPER_RL_CONTROL_TOKEN": "control", "HYPER_RL_GENERATION_TOKEN": "generate"}), patch.dict("sys.modules", modules), patch(
                 "rl.async_runtime.vllm_server.package_version",
                 side_effect=lambda name: "0.23.0" if name == "vllm" else "0.23.0.post1"):
             install_async_routes()
@@ -232,6 +238,15 @@ class TestCallPublication(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(routes), {"/v1/chat/completions", "/hyper_async/generate",
                                        "/hyper_async/pause", "/hyper_async/resume"})
         self.assertTrue(all(call.kwargs["methods"] == ["POST"] for call in app.add_api_route.call_args_list))
+
+        for path in ("/hyper_async/pause", "/hyper_async/resume", "/hyper_async/generate"):
+            for credential in ("", "Bearer foreign", "Bearer control" if path.endswith("generate") else "Bearer generate"):
+                request = SimpleNamespace(headers={"Authorization": credential}, url=SimpleNamespace(path=path),
+                                          json=AsyncMock(), app=app)
+                with self.assertRaises(Unauthorized) as rejected:
+                    await routes[path](request)
+                self.assertEqual(rejected.exception.status_code, 401)
+                request.json.assert_not_awaited()
 
         async def native_application(scope: Any, receive: Any, send: Any) -> None:
             """Adapt the registered native endpoint to the ASGI response boundary."""
@@ -247,6 +262,7 @@ class TestCallPublication(unittest.IsolatedAsyncioTestCase):
             """Execute real control endpoints or capture real middleware ASGI messages."""
             if path.startswith("/hyper_async/"):
                 request = SimpleNamespace(app=app, url=SimpleNamespace(path=path),
+                                          headers={"Authorization": "Bearer generate" if path.endswith("generate") else "Bearer control"},
                                           json=AsyncMock(return_value=payload))
                 return await routes[path](request)
             messages = []

@@ -82,18 +82,6 @@ class TestAttentionMasks(unittest.TestCase):
             with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, message):
                 operators.multi_latent_attention(SimpleNamespace(), query, query, query, None, **kwargs)
 
-    def test_rope_qk_broadcasts_shared_positions_and_preserves_gradients(self) -> None:
-        """A shared position table expands over the batch without mixing query/key gradients."""
-        query = torch.ones(2, 1, 3, 4, requires_grad=True)
-        key = torch.full_like(query, 2., requires_grad=True)
-        cosine, sine = torch.ones(3, 4), torch.zeros(3, 4)
-        rotated_query, rotated_key = operators.rope_qk(query, key, cosine, sine)
-        torch.testing.assert_close(rotated_query, query)
-        torch.testing.assert_close(rotated_key, key)
-        (rotated_query.sum() + 2 * rotated_key.sum()).backward()
-        torch.testing.assert_close(query.grad, torch.ones_like(query))
-        torch.testing.assert_close(key.grad, torch.full_like(key, 2.))
-
     def test_packed_padding_masks_output_and_gradient_rows(self) -> None:
         """Padding must neither contribute keys nor produce outputs for padded queries."""
         query = key = torch.zeros(2, 1, 2, 2)

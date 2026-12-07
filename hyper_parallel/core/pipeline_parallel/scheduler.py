@@ -204,8 +204,14 @@ class PipelineScheduleRuntime(ABC):
         self._overlap_p2p = overlap_p2p
         self.exec_order = {}
         self.fsdp_comm_controller = FSDPCommController(self.stages, micro_batch_num)
-        if swap and self.fsdp_comm_controller.stage_contexts:
-            raise ValueError("HSDP pipeline stages do not support activation swap")
+        if self.fsdp_comm_controller.stage_contexts:
+            has_wrapped_stage = any(stage.all_hsdp_schedulers and stage.has_activation_swap for stage in self.stages)
+            supported_schedule = type(self) in (ScheduleGPipe, Schedule1F1B, ScheduleInterleaved1F1B)
+            if (swap or has_wrapped_stage) and not (supported_schedule and swap):
+                raise ValueError(
+                    "HSDP pipeline stages require swap=True with ScheduleGPipe, "
+                    "Schedule1F1B, or ScheduleInterleaved1F1B for activation swap"
+                )
         for stage in self.stages:
             if stage.all_hsdp_schedulers:
                 stage.fsdp_comm_controller = self.fsdp_comm_controller
@@ -550,6 +556,8 @@ class PipelineScheduleRuntime(ABC):
         rkwargs = [{} for _ in range(self.micro_batch_num)]
         losses = []
         try:
+            if self._pp_swap_enabled:
+                self._swap_session = PipelineSwapSession(self._swap_keys)
             self.run_microbatches(rargs, rkwargs, losses)
         finally:
             # An exception unwinds past the end-of-iteration drain, leaving

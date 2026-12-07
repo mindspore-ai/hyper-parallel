@@ -14,17 +14,17 @@
 # ============================================================================
 """RMSNormModule family construction and state tests without NPU execution."""
 
+import sys
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
-from examples.torch.module_family.config import RMSNormConfig
 from hyper_parallel.components.modules import (
     OffsetRMSNormModule, RMSNormModule, RMSNorm, get_family_build_info,
     OffsetRMSNorm,
 )
-from hyper_parallel.components.checkpoint.conversion_ops import AddScalar
 from hyper_parallel.components.modules.attention.grouped_query_attention.grouped_query_attention import (
     GroupedQueryAttentionModule,
 )
@@ -32,9 +32,11 @@ from hyper_parallel.components.modules.attention.multi_latent_attention.multi_la
     MultiLatentAttentionModule,
 )
 from hyper_parallel.components.modules.family import get_module_family
-from hyper_parallel.components.modules.common.rms_norm import NativeRMSNormModule, NativeOffsetRMSNormModule
+from hyper_parallel.components.modules.module_family import build_family
+from hyper_parallel.models.deepseek_v41.vision import DeepseekV41VisionRMSNorm as VisionRMSNormModule
 from hyper_parallel.models.module_build import prepare_model_components
 from hyper_parallel.models.replacement import ModuleReplacementSpec
+from tests.common.rms_norm_reference import rms_norm_reference
 
 
 class DirectSource(torch.nn.RMSNorm):
@@ -42,7 +44,9 @@ class DirectSource(torch.nn.RMSNorm):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Use the source's named hidden-state argument."""
-        return torch.nn.functional.rms_norm(hidden_states, self.normalized_shape, self.weight, self.eps)
+        values = hidden_states.float()
+        normalized = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + self.eps)
+        return normalized.to(hidden_states.dtype) * self.weight
 
 
 class OffsetSource(torch.nn.RMSNorm):
@@ -53,11 +57,74 @@ class OffsetSource(torch.nn.RMSNorm):
         return torch.nn.functional.rms_norm(x, self.normalized_shape, self.weight + 1, self.eps)
 
 
+class TestRMSNormFusedContracts(unittest.TestCase):
+    """Check fused rounding with a CPU stand-in for the NPU kernel."""
+
+    def setUp(self) -> None:
+        """Keep CPU unit tests independent of the optional NPU extension."""
+        kernel = patch("hyper_parallel.components.modules.common.rms_norm._rms_norm",
+                       side_effect=rms_norm_reference)
+        kernel.start()
+        self.addCleanup(kernel.stop)
+
+    def test_cpu_forward_backward_without_torch_npu(self) -> None:
+        """The kernel stand-in checks activation dtype and input/parameter gradients."""
+        generator = torch.Generator().manual_seed(26)
+        with patch.dict(sys.modules, {"torch_npu": None}):
+            for factory in (RMSNorm, OffsetRMSNorm):
+                for dtype in (torch.float32, torch.bfloat16, torch.float16):
+                    weight_dtypes = ((torch.float32, torch.bfloat16)
+                                     if factory is RMSNorm and dtype != torch.float16 else (torch.float32,))
+                    for weight_dtype in weight_dtypes:
+                        with self.subTest(factory=factory.__name__, dtype=dtype, weight_dtype=weight_dtype):
+                            member = factory(hidden_size=8).to(weight_dtype)
+                            torch.nn.init.uniform_(member.weight, -0.3, 0.3)
+                            weight = member.weight.detach().clone().requires_grad_()
+                            inputs = torch.randn(3, 8, generator=generator).to(dtype).requires_grad_()
+                            other = inputs.detach().clone().requires_grad_()
+                            values = other.float()
+                            normalized = values / (values.square().mean(-1, keepdim=True) + member.eps).sqrt()
+                            scale = weight.float() + 1 if factory is OffsetRMSNorm else weight.float()
+                            expected = (normalized * scale).to(dtype)
+                            actual = member(inputs)
+                            self.assertEqual(actual.dtype, dtype)
+                            torch.testing.assert_close(actual, expected)
+                            gradient = torch.randn(actual.shape, generator=generator).to(dtype)
+                            actual.backward(gradient)
+                            expected.backward(gradient)
+                            torch.testing.assert_close(inputs.grad, other.grad)
+                            torch.testing.assert_close(member.weight.grad, weight.grad)
+
+    def test_wrapped_norm_uses_fused_rounding_after_adoption(self) -> None:
+        """Adoption retains the source weight while applying the fused activation-dtype contract."""
+        source = DirectSource(8, eps=1e-6)
+        with torch.no_grad():
+            source.weight.copy_(torch.linspace(0.1, 1.9, 8))
+        wrapped = RMSNorm(module=source)
+        adopted = RMSNorm(module=wrapped)
+        self.assertIs(adopted.weight, source.weight)
+        values = torch.linspace(-1.5, 2.0, 24).reshape(3, 8).bfloat16()
+        with patch.dict(sys.modules, {"torch_npu": None}):
+            normalized = torch.nn.functional.rms_norm(values.float(), (8,), eps=source.eps)
+            expected = (normalized * source.weight.float()).to(values.dtype)
+            actual = adopted(values)
+        self.assertEqual(actual.dtype, values.dtype)
+        self.assertEqual(source(values).dtype, torch.float32)
+        torch.testing.assert_close(actual, expected)
+
+
 class TestRMSNormFamily(unittest.TestCase):
     """Validate production constructors and provenance."""
 
+    def setUp(self) -> None:
+        """Stand in for the NPU kernel while testing public module contracts on CPU."""
+        kernel = patch("hyper_parallel.components.modules.common.rms_norm._rms_norm",
+                       side_effect=rms_norm_reference)
+        kernel.start()
+        self.addCleanup(kernel.stop)
+
     def test_attention_config_uses_fused_family_norms(self):
-        """Master attention constructors retain fused norms through the config-based family API."""
+        """Master attention constructors retain fused norms through explicit family arguments."""
         config = SimpleNamespace(
             hidden_size=16, num_attention_heads=2, num_key_value_heads=1, qk_norm=True,
             q_lora_rank=8, kv_lora_rank=4, qk_nope_head_dim=4, qk_rope_head_dim=4,
@@ -76,48 +143,50 @@ class TestRMSNormFamily(unittest.TestCase):
                     self.assertEqual(norm.eps, config.rms_norm_eps)
                     self.assertEqual(get_family_build_info(norm).origin, "direct")
 
-    def test_model_owned_config(self):
-        """Both normalization contracts accept model-owned configuration attributes."""
-        for factory in (RMSNorm, OffsetRMSNorm):
-            with self.subTest(factory=factory.__name__):
-                member = factory(config=SimpleNamespace(hidden_size=8, eps=1e-6))
-                torch.testing.assert_close(member.weight, torch.ones(8) if factory is RMSNorm else torch.zeros(8))
-                self.assertEqual(member.eps, 1e-6)
-                with self.assertRaises(ValueError):
-                    factory(config=SimpleNamespace(hidden_size=0, eps=1e-6))
-                with self.assertRaises(ValueError):
-                    factory(config=SimpleNamespace(hidden_size=8, eps=float("nan")))
-
     def test_direct_and_legacy(self):
         """Tracked construction retains the original concrete type and layout."""
-        member = RMSNorm(config=RMSNormConfig(8, 1e-6))
+        member = RMSNorm(hidden_size=8, eps=1e-6)
         self.assertIsInstance(member, RMSNormModule)
         self.assertEqual(get_family_build_info(member).origin, "direct")
-        torch.testing.assert_close(member.weight, RMSNormModule(8).weight)
+        torch.testing.assert_close(member.weight, RMSNormModule(hidden_size=8).weight)
         self.assertEqual(member.eps, 1e-6)
 
     def test_source_identity(self):
         """Replacement preserves loaded parameters, freezing and eval state."""
-        source = torch.nn.RMSNorm(8, eps=1e-6)
-        source.weight.requires_grad_(False)
-        source.eval()
-        member = RMSNorm(module=source)
-        self.assertIs(member.weight, source.weight)
-        self.assertFalse(member.training)
-        self.assertFalse(member.weight.requires_grad)
-        self.assertEqual(get_family_build_info(member).origin, "replacement")
+        for factory, source_type in ((RMSNorm, DirectSource), (OffsetRMSNorm, OffsetSource)):
+            for device in ("cpu", "meta"):
+                with self.subTest(factory=factory.__name__, device=device), torch.device(device):
+                    source = source_type(8, eps=2e-4).bfloat16().eval()
+                    source.weight.requires_grad_(False)
+                    source.weight.grad = torch.ones_like(source.weight)
+                    member = factory(module=source)
+                    adopted = factory(module=member)
+                    for target in (member, adopted):
+                        self.assertIs(target.weight, source.weight)
+                        self.assertIs(target.weight.grad, source.weight.grad)
+                        self.assertFalse(target.training)
+                        self.assertFalse(target.weight.requires_grad)
+                        self.assertEqual(target.eps, source.eps)
+                        self.assertEqual(get_family_build_info(target).origin, "replacement")
+                        self.assertEqual(target.make_transforms(), [])
 
     def test_meta_and_checkpoint(self):
-        """Materialization reset and state restoration preserve direct scale."""
-        with torch.device("meta"):
-            member = RMSNorm(config=RMSNormConfig(8))
-        self.assertTrue(member.weight.is_meta)
-        member.to_empty(device="cpu")
-        member.reset_parameters()
-        torch.testing.assert_close(member.weight, torch.ones(8))
-        restored = RMSNorm(config=RMSNormConfig(8))
-        restored.load_state_dict(member.state_dict())
-        torch.testing.assert_close(restored.weight, member.weight)
+        """Both parameter representations retain reset identity and independent checkpoint state."""
+        for factory, initial in ((RMSNorm, 1.0), (OffsetRMSNorm, 0.0)):
+            with self.subTest(factory=factory.__name__):
+                with torch.device("meta"):
+                    member = factory(hidden_size=8, eps=1e-5)
+                self.assertTrue(member.weight.is_meta)
+                self.assertTrue(getattr(member, "_hp_reset_after_materialization", False))
+                member.to_empty(device="cpu")
+                parameter = member.weight
+                member.reset_parameters()
+                self.assertIs(member.weight, parameter)
+                torch.testing.assert_close(member.weight, torch.full((8,), initial), rtol=0, atol=0)
+                restored = factory(hidden_size=8, eps=member.eps)
+                self.assertIsNot(restored.weight, member.weight)
+                restored.load_state_dict(member.state_dict())
+                torch.testing.assert_close(restored.weight, member.weight, rtol=0, atol=0)
 
     def test_production_replacement_and_idempotent_prepare(self):
         """Actual model preparation installs tracked members without double conversion."""
@@ -136,114 +205,94 @@ class TestRMSNormFamily(unittest.TestCase):
                 self.assertIs(model[0].weight, parameter)
                 torch.testing.assert_close(model[0].weight, original)
 
-    def test_offset_config_meta(self):
-        """Direct offset construction initializes offsets to zero on either backend."""
-        with torch.device("meta"):
-            member = OffsetRMSNorm(config=RMSNormConfig(8))
-        member.to_empty(device="cpu")
-        member.reset_parameters()
-        torch.testing.assert_close(member.weight, torch.zeros(8))
-        self.assertEqual(get_family_build_info(member).origin, "direct")
-
-    def test_invalid_configuration(self):
-        """Invalid sizes, epsilons and conflicting sources fail early."""
-        for size in (0, -1, True, 1.5):
-            with self.subTest(size=size), self.assertRaises(ValueError):
-                RMSNormConfig(size)
-        for eps in (0, -1, float("nan"), float("inf")):
-            with self.subTest(eps=eps), self.assertRaises(ValueError):
-                RMSNormConfig(8, eps)
-        with self.assertRaises(ValueError):
-            RMSNorm(config=RMSNormConfig(8), module=torch.nn.RMSNorm(8))
+    def test_invalid_configuration(self) -> None:
+        """Invalid dimensions and removed legacy arguments fail at the public boundary."""
+        for factory in (RMSNorm, OffsetRMSNorm):
+            for size in (None, 0, -1, True, 1.5):
+                with (
+                    self.subTest(factory=factory.__name__, size=size),
+                    self.assertRaisesRegex(ValueError, "positive integer"),
+                ):
+                    factory(hidden_size=size)
+            for eps in (0, -1, float("nan"), float("inf")):
+                with (
+                    self.subTest(factory=factory.__name__, eps=eps),
+                    self.assertRaisesRegex(ValueError, "finite and positive"),
+                ):
+                    factory(hidden_size=8, eps=eps)
+            with self.assertRaisesRegex(TypeError, "unknown replacement arguments"):
+                build_family(factory, hidden_size=8, epsilon=1e-4)
+            for options in ({"config": SimpleNamespace(hidden_size=8, eps=1e-5)},
+                            {"use_fused_ops": True}, {"cast_order": "before_weight"},
+                            {"fp32_weight": True}, {"source_representation": "scale"}):
+                with self.subTest(factory=factory.__name__, options=options), self.assertRaises(TypeError):
+                    factory(hidden_size=8, **options)
 
     def test_offset_loaded_state_and_roundtrip(self):
-        """Ordinary offset sources retain loaded values and parameter identity."""
-        source = torch.nn.RMSNorm(8, eps=1e-6)
+        """Small BF16 offsets round-trip through independent source and target parameters."""
+        source = OffsetSource(8, eps=2e-4).bfloat16()
+        original = torch.tensor([0.001, -0.002, 0.125, -0.25] * 2, dtype=torch.bfloat16)
         with torch.no_grad():
-            source.weight.copy_(torch.linspace(-0.2, 0.3, 8))
-        source.weight.requires_grad_(False)
-        source.eval()
-        member = NativeOffsetRMSNormModule(module=source)
+            source.weight.copy_(original)
+        member = OffsetRMSNorm(module=source)
         self.assertIs(member.weight, source.weight)
-        torch.testing.assert_close(member.weight, source.weight)
-        self.assertFalse(member.training)
-        self.assertFalse(member.weight.requires_grad)
-        converted = AddScalar(1).convert({"weight": source.weight}, ["weight"], ["weight"])
-        exported = AddScalar(1).reverse_op.convert(converted, ["weight"], ["weight"])
-        torch.testing.assert_close(exported["weight"], source.weight)
-        restored = NativeOffsetRMSNormModule(module=source)
+        self.assertEqual(tuple(member.state_dict()), ("weight",))
+        self.assertEqual(member.make_transforms(), [])
+        restored = OffsetRMSNormModule(hidden_size=8, eps=source.eps).bfloat16()
+        source_restored = OffsetSource(8, eps=source.eps).bfloat16()
+        self.assertIsNot(restored.weight, source.weight)
+        self.assertIsNot(source_restored.weight, source.weight)
         restored.load_state_dict(member.state_dict())
-        torch.testing.assert_close(restored.weight, member.weight)
+        source_restored.load_state_dict(member.state_dict())
+        for target in (member, restored, source_restored):
+            torch.testing.assert_close(target.weight, original, rtol=0, atol=0)
+        values = torch.linspace(-1.0, 1.0, 24).reshape(3, 8).bfloat16()
+        torch.testing.assert_close(restored(values), member(values), rtol=0, atol=0)
 
-    def test_native_and_npu_members_preserve_parameter_representation(self):
-        """Two concrete implementations share Parameters and checkpoints without importing OpSelect."""
-        pairs = ((RMSNorm, NativeRMSNormModule, RMSNormModule),
-                 (OffsetRMSNorm, NativeOffsetRMSNormModule, OffsetRMSNormModule))
-        for factory, native_type, npu_type in pairs:
+    def test_family_members_preserve_parameter_representation(self) -> None:
+        """Repeated family adoption retains parameters, checkpoint keys and the base variant."""
+        for factory, member_type in ((RMSNorm, RMSNormModule), (OffsetRMSNorm, OffsetRMSNormModule)):
             with self.subTest(factory=factory.__name__):
-                native = factory(config=RMSNormConfig(8))
-                fused = factory(module=native, use_fused_ops=True)
-                adopted = factory(module=fused, use_fused_ops=False)
-                self.assertIs(type(native), native_type)
-                self.assertIs(type(fused), npu_type)
-                self.assertIs(type(adopted), native_type)
-                self.assertIs(fused.weight, native.weight)
-                self.assertIs(adopted.weight, native.weight)
-                self.assertEqual(get_family_build_info(fused).resolved.variant, "npu")
-                self.assertEqual(get_family_build_info(adopted).resolved.variant, "local")
-                self.assertEqual(set(get_module_family(factory).variants), {"local", "npu"})
-                self.assertEqual(tuple(native.state_dict()), tuple(fused.state_dict()))
-                values = torch.randn(2, 8)
-                torch.testing.assert_close(native(values), adopted(values))
-                with self.assertRaisesRegex(ValueError, "NPU tensors"):
-                    fused(values)
-                for backend in ("auto", "torch_npu", "cann", "unknown"):
-                    with self.subTest(use_fused_ops=backend), self.assertRaises((TypeError, ValueError)):
-                        factory(config=RMSNormConfig(8), use_fused_ops=backend)
+                source = factory(hidden_size=8, eps=1e-5)
+                converted = factory(module=source)
+                adopted = factory(module=converted)
+                self.assertIs(type(source), member_type)
+                self.assertIs(type(converted), member_type)
+                self.assertIs(converted.weight, source.weight)
+                self.assertIs(adopted.weight, source.weight)
+                self.assertEqual(get_family_build_info(converted).resolved.variant, "base")
+                self.assertEqual(set(get_module_family(factory).variants), {"base"})
+                self.assertEqual(tuple(source.state_dict()), tuple(converted.state_dict()))
+                values = torch.randn(2, 8, dtype=torch.bfloat16)
+                torch.testing.assert_close(source(values), adopted(values))
 
-    def test_explicit_legacy_scale_conversion(self):
-        """Legacy direct-scale values are converted only with an explicit representation declaration."""
-        source = torch.nn.RMSNorm(8, eps=1e-6).eval()
-        source.weight.data.copy_(torch.linspace(0.8, 1.2, 8))
-        source.weight.requires_grad_(False)
-        member = OffsetRMSNorm(module=source, source_representation="scale")
-        torch.testing.assert_close(member.weight, source.weight - 1)
-        self.assertFalse(member.training)
-        self.assertFalse(member.weight.requires_grad)
-        conversion = member.make_transforms()[0].operations[0]
-        converted = conversion.convert({"weight": source.weight}, ["weight"], ["weight"])
-        torch.testing.assert_close(converted["weight"], member.weight)
-        exported = conversion.reverse_op.convert(converted, ["weight"], ["weight"])
-        torch.testing.assert_close(exported["weight"], source.weight)
-        values = torch.randn(3, 8)
-        torch.testing.assert_close(member(values), source(values))
-        target = OffsetRMSNorm(config=RMSNormConfig(8, 1e-6))
-        target.load_state_dict(member.state_dict())
-        torch.testing.assert_close(target(values), member(values))
-        self.assertEqual(target.make_transforms(), [])
-        with self.assertRaises(ValueError):
-            OffsetRMSNorm(module=target, source_representation="scale")
+    def test_epsilon_alias_is_read_only_and_tracks_eps(self) -> None:
+        """Both public norm contracts expose the source-compatible epsilon alias."""
+        for factory in (RMSNorm, OffsetRMSNorm):
+            with self.subTest(factory=factory.__name__):
+                member = factory(hidden_size=8, eps=2e-4)
+                self.assertEqual(member.variance_epsilon, member.eps)
+                member.eps = 1e-5
+                self.assertEqual(member.variance_epsilon, 1e-5)
+                with self.assertRaises(AttributeError):
+                    member.variance_epsilon = 1e-3
 
-    def test_functional_cast_policies_and_all_gradients(self):
-        """An independent RMS formula checks both rounding contracts and input/scale gradients."""
-        for order in ("before_weight", "after_weight"):
-            for dtype in (torch.float32, torch.bfloat16):
-                for weight_dtype in (torch.float32, torch.bfloat16):
-                    with self.subTest(order=order, dtype=dtype, weight_dtype=weight_dtype):
-                        x = torch.randn(3, 8, dtype=dtype, requires_grad=True)
-                        scale = torch.randn(8, dtype=weight_dtype, requires_grad=True)
-                        weight = torch.nn.Parameter(scale.detach().clone())
-                        other = x.detach().clone().requires_grad_()
-                        normalized = other.float() / (other.float().square().sum(-1, keepdim=True) / 8 + 1e-6).sqrt()
-                        reference = (scale * normalized.to(dtype) if order == "before_weight"
-                                     else (normalized * scale.float()).to(dtype))
-                        member = NativeRMSNormModule(8, eps=1e-6, cast_order=order)
-                        member.weight = weight
-                        actual = member(x)
-                        tolerance = 3e-6 if dtype == weight_dtype == torch.float32 else 3e-2
-                        torch.testing.assert_close(actual, reference, atol=tolerance, rtol=tolerance)
-                        upstream = torch.randn_like(reference)
-                        actual.backward(upstream)
-                        reference.backward(upstream)
-                        torch.testing.assert_close(x.grad, other.grad, atol=tolerance, rtol=tolerance)
-                        torch.testing.assert_close(weight.grad, scale.grad, atol=tolerance, rtol=tolerance)
+    def test_vision_norm_and_all_gradients(self):
+        """An independent RMS formula checks native vision outputs and gradients."""
+        for dtype in (torch.float32, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                x = torch.randn(3, 8, dtype=dtype, requires_grad=True)
+                scale = torch.randn(8, requires_grad=True)
+                other = x.detach().clone().requires_grad_()
+                normalized = other.float() / (other.float().square().sum(-1, keepdim=True) / 8 + 1e-6).sqrt()
+                reference = (normalized * scale).to(dtype)
+                member = VisionRMSNormModule(hidden_size=8, eps=1e-6)
+                member.weight = torch.nn.Parameter(scale.detach().clone())
+                actual = member(x)
+                tolerance = 3e-6 if dtype == torch.float32 else 3e-2
+                torch.testing.assert_close(actual, reference, atol=tolerance, rtol=tolerance)
+                upstream = torch.randn_like(reference)
+                actual.backward(upstream)
+                reference.backward(upstream)
+                torch.testing.assert_close(x.grad, other.grad, atol=tolerance, rtol=tolerance)
+                torch.testing.assert_close(member.weight.grad, scale.grad, atol=tolerance, rtol=tolerance)

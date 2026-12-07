@@ -48,7 +48,7 @@ from torch import nn
 import hyper_parallel
 from hyper_parallel.distributed.recipe_spec import inner_wrapper
 from hyper_parallel.distributed._builder.forward_rewriter import _ForwardRewriteRequest
-from hyper_parallel.components.modules import GatedDeltaNet, NativeRMSNormModule, RMSNormModule
+from hyper_parallel.components.modules import GatedDeltaNet, RMSNormModule
 
 from hyper_parallel.codegen.emit.modeling import _verify_recorded_patch_materialization
 from hyper_parallel.codegen.emit.patches import emission_patches_from_meta
@@ -2127,11 +2127,13 @@ def test_explicit_replacement_verification_requires_each_observed_layer(missing_
 
 
 @pytest.mark.parametrize("partial", [False, True])
-def test_observed_norm_constructor_preserves_policy_and_instance_scope(partial):
-    """Concrete norm policy is retained and partial selection never rewrites the shared class."""
+def test_observed_norm_constructor_preserves_epsilon_and_instance_scope(partial):
+    """Obsolete options are filtered and partial selection never rewrites the shared class."""
     source = """class OriginalNorm(nn.Module):
     def __init__(self, hidden_size, eps=1e-6):
         super().__init__()
+        self.weight = nn.Parameter(torch.ones(hidden_size))
+        self.variance_epsilon = eps
 class Layer(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -2151,15 +2153,22 @@ class Root(nn.Module):
     patches = replacement_pass.build_replacement_patches((rule,))
     rendered = apply_patch_set(source, patches, root_class_name="Root")
     ast.parse(rendered)
-    assert "cast_order='before_weight'" in rendered
-    assert "fp32_weight=False" in rendered
+    assert "cast_order=" not in rendered, f"Removed argument leaked into generated code: {rendered}"
+    assert "fp32_weight=" not in rendered, f"Removed argument leaked into generated code: {rendered}"
     if partial:
         assert "self.norm = OriginalNorm(" in rendered
         assert "getattr(self.model, '0').norm = RMSNormModule(" in rendered
         assert "getattr(self.model, '1').norm =" not in rendered
     else:
-        assert "self.norm = RMSNormModule(config.hidden_size, eps=config.rms_norm_eps," in rendered
+        assert "self.norm = RMSNormModule(hidden_size=config.hidden_size, eps=config.rms_norm_eps)" in rendered
         assert "getattr(self.model" not in rendered
+    scope = {"nn": nn, "torch": torch}
+    exec(compile(rendered, "generated_scoped_norm.py", "exec"), scope)  # pylint: disable=exec-used
+    model = scope["Root"](SimpleNamespace(hidden_size=4, rms_norm_eps=2e-4))
+    selected = (model.model[0].norm,) if partial else (model.model[0].norm, model.model[1].norm)
+    for norm in selected:
+        assert isinstance(norm, RMSNormModule), f"Unexpected generated norm type: {type(norm)}"
+        assert norm.eps == 2e-4, f"Expected source epsilon 2e-4, got {norm.eps}"
 
 
 class _RequiredSourceWrapper(nn.Module):
@@ -2211,7 +2220,6 @@ def test_observed_constructor_requires_source_despite_norm_like_options(componen
     torch.testing.assert_close(generated(value), original(value), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("component", [RMSNormModule, NativeRMSNormModule])
 @pytest.mark.parametrize("parameters,invocation,expected_eps", [
     ("hidden_size, eps=1e-6", "4", 1e-6),
     ("hidden_size, eps=1e-6", "hidden_size=4", 1e-6),
@@ -2219,8 +2227,11 @@ def test_observed_constructor_requires_source_despite_norm_like_options(componen
     ("hidden_size, eps=1e-6", "4, eps=2e-4", 2e-4),
     ("hidden_size, *, eps=1e-6", "4", 1e-6),
     ("hidden_size, *, eps=1e-6", "4, eps=2e-4", 2e-4),
+    ("hidden_size, eps=1e-5", "4", 1e-5),
+    ("hidden_size, /, eps=1e-6", "4, 2e-4", 2e-4),
+    ("*, hidden_size, eps=1e-6", "hidden_size=4", 1e-6),
 ])
-def test_direct_norm_constructor_preserves_source_defaults(component, parameters, invocation, expected_eps):
+def test_direct_norm_constructor_preserves_source_defaults(parameters, invocation, expected_eps):
     """Omitted source defaults and explicit overrides both survive direct construction."""
     source = f"""class OriginalNorm(nn.Module):
     def __init__(self, {parameters}):
@@ -2234,28 +2245,43 @@ class Root(nn.Module):
 """
     rule = SourceObservation(
         match=("norm",), module_type="demo.OriginalNorm", replace_target="unused.factory",
-        construction={"implementation": f"{component.__module__}:{component.__qualname__}",
+        construction={"implementation": f"{RMSNormModule.__module__}:{RMSNormModule.__qualname__}",
                       "source_fqns": ["norm"],
                       "arguments": {"cast_order": "before_weight", "fp32_weight": False}},
     )
     scope = {"nn": nn, "torch": torch}
     exec(compile(source, "original_norm.py", "exec"), scope)  # pylint: disable=exec-used
     original = scope["Root"]().norm
-    native = component(module=original, cast_order="before_weight", fp32_weight=False)
+    native = RMSNormModule(module=original)
     patches = replacement_pass.build_replacement_patches((rule,))
     assert patches.constructor_replaces[0].mode == "construct"
     rendered = apply_patch_set(source, patches)
     exec(compile(rendered, "generated_norm.py", "exec"), scope)  # pylint: disable=exec-used
     generated = scope["Root"]().norm
     assert generated.eps == native.eps == expected_eps
-    assert generated.rms_norm_cast_order == native.rms_norm_cast_order == "before_weight"
-    assert generated.fp32_weight is False
-    assert native.fp32_weight is False
     assert native.weight is original.weight
     torch.testing.assert_close(generated.weight, native.weight, rtol=0, atol=0)
-    if component is NativeRMSNormModule:
-        value = torch.linspace(-1e-3, 1e-3, steps=8).reshape(2, 4)
-        torch.testing.assert_close(generated(value), native(value), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("invocation", ["4, 1e-6, 8", "4, hidden_size=8"])
+def test_direct_norm_constructor_rejects_unbindable_arguments(invocation):
+    """Invalid source arguments cannot be silently discarded during keyword binding."""
+    source = f"""class OriginalNorm(nn.Module):
+    def __init__(self, hidden_size, eps=1e-6):
+        super().__init__()
+class Root(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.norm = OriginalNorm({invocation})
+"""
+    rule = SourceObservation(
+        match=("norm",), module_type="demo.OriginalNorm", replace_target="unused.factory",
+        construction={"implementation": f"{RMSNormModule.__module__}:{RMSNormModule.__qualname__}",
+                      "source_fqns": ["norm"]},
+    )
+    patches = replacement_pass.build_replacement_patches((rule,))
+    with pytest.raises(ValueError, match="too many positional|multiple values"):
+        apply_patch_set(source, patches)
 
 
 class _UnusedContextConstructor:

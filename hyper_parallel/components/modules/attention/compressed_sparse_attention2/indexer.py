@@ -18,8 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from types import SimpleNamespace
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -27,19 +26,29 @@ from torch import nn
 from hyper_parallel.components.functional.lightning_indexer import (
     lightning_indexer, sort_key_indices, validate_indexer_tensors,
 )
-from hyper_parallel.components.modules.common.rms_norm import NativeRMSNormModule, RMSNorm
+from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
+from hyper_parallel.components.quantization.quantizers.csa2 import CSA2CacheQuantizer
+from hyper_parallel.components.quantization.tensor.csa2_cache_tensor import CSA2CacheTensor
 from hyper_parallel.core.activation_memory.api import checkpoint_exclude_wrapper
+
+if TYPE_CHECKING:
+    # Policies are injected; importing the binding layer at runtime would cycle.
+    from .quantized_compressed_sparse_attention2 import IndexerQATPolicy
 
 
 @dataclass
 class CSA2IndexerOutput:
-    """Tensors produced by one Full or Reindex Indexer invocation."""
+    """Tensors produced by one Full or Reindex Indexer invocation.
+
+    index_key is differentiable; index_key_cache retains shared packed bytes.
+    """
 
     topk_indices: torch.Tensor
     index_key: torch.Tensor
     candidate_blocks: torch.Tensor | None
     index_query: torch.Tensor
     merge_weight: torch.Tensor
+    index_key_cache: torch.Tensor | None = None
 
 
 def _run_lightning_indexer(
@@ -61,6 +70,7 @@ def _run_lightning_indexer(
         raw_end = query_offset + length
         query_segments = ((0, length, 0, raw_end // compress_ratio, raw_end % compress_ratio),)
     return lightning_indexer(query, key, merge_weight, compress_ratio, top_k, query_segments)
+
 
 def _causal_key_bounds(
         query: torch.Tensor, ratio: int, query_offset: int,
@@ -89,6 +99,7 @@ def _causal_key_bounds(
         upper[begin:end] = (positions + 1) // ratio
         lower[begin:end] = key_start
     return upper.unsqueeze(0), lower.unsqueeze(0).expand(batch_size, -1)
+
 
 @torch.no_grad()
 def compressed_causal_topk(
@@ -181,6 +192,7 @@ def compressed_causal_topk(
         selected_chunks.append(indices.to(torch.int32))
     return torch.cat(selected_chunks, dim=1)
 
+
 def select_candidate_blocks(
         logits: torch.Tensor,
         compress_lens: torch.Tensor | int,
@@ -215,6 +227,7 @@ def select_candidate_blocks(
     keep.scatter_(-1, top.indices, top.values > float("-inf"))
     return keep.repeat_interleave(block_size, dim=-1)[..., :width]
 
+
 def select_candidate_block_indices(
         logits: torch.Tensor,
         compress_lens: torch.Tensor | int,
@@ -246,6 +259,7 @@ def select_candidate_block_indices(
     scores = scores.masked_fill(block_positions == last, float("inf"))
     top = scores.topk(min(topk_blocks, num_blocks), dim=-1, sorted=False)
     return top.indices.masked_fill(top.values == float("-inf"), -1).to(torch.int32)
+
 
 def compressed_causal_candidates(
         query: torch.Tensor,
@@ -290,6 +304,7 @@ def compressed_causal_candidates(
             )
         )
     return torch.cat(candidate_chunks, dim=1)
+
 
 def compressed_causal_topk_and_candidates(
         query: torch.Tensor,
@@ -369,6 +384,7 @@ def compressed_causal_topk_and_candidates(
             )
         )
     return torch.cat(selected_chunks, dim=1), torch.cat(candidate_chunks, dim=1)
+
 
 def compressed_candidate_topk(
         query: torch.Tensor,
@@ -460,6 +476,7 @@ def compressed_candidate_topk(
         selected_chunks.append(selected.to(torch.int32))
     return torch.cat(selected_chunks, dim=1)
 
+
 class _IndexerParameters(nn.Module):
     """Construct the released Full or Reindex Lightning Indexer state."""
 
@@ -486,12 +503,8 @@ class _IndexerParameters(nn.Module):
         self.weights_proj = nn.Linear(config.hidden_size, self.num_heads, bias=False)
         if self.owns_key:
             self.wk = nn.Linear(config.head_dim, self.head_dim, bias=False)
-            # Keep this source subtree eligible for enclosing CSA2 replacement.
-            norm = NativeRMSNormModule(
-                config=SimpleNamespace(hidden_size=self.head_dim, eps=config.rms_norm_eps),
-                cast_order="before_weight",
-            )
-            self.k_norm = RMSNorm(module=norm)
+            # The enclosing source attention owns family selection for this normalization.
+            self.k_norm = RMSNormModule(hidden_size=self.head_dim, eps=config.rms_norm_eps)
 
 
 class CSA2Indexer(nn.Module):
@@ -532,8 +545,13 @@ class CSA2Indexer(nn.Module):
         self.candidate_block_size = module.candidate_block_size
         self.loss_coeff = module.loss_coeff
         self.query_chunk_size = int(getattr(module, "query_chunk_size", 256))
+        self._qk_policy: IndexerQATPolicy | None = getattr(module, "_qk_policy", None)
         # Children are adopted by identity; preserve their individual training modes.
         self.training = module.training
+
+    def set_qk_policy(self, policy: IndexerQATPolicy) -> None:
+        """Bind the query QDQ and Full-key packing policy."""
+        self._qk_policy = policy
 
     def _project_index_query(
             self, query_residual: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
@@ -547,8 +565,11 @@ class CSA2Indexer(nn.Module):
             )
         query = query.view(*query_residual.shape[:2], -1, self.head_dim)
         if sequence_major:
-            return self.apply_rope(query, cos, sin, unsqueeze_dim=2)
-        return self.apply_rope(query.transpose(1, 2), cos, sin).transpose(1, 2)
+            query = self.apply_rope(query, cos, sin, unsqueeze_dim=2)
+        else:
+            query = self.apply_rope(query.transpose(1, 2), cos, sin).transpose(1, 2)
+        # Selection and KL must observe the same quantized queries.
+        return self._qk_policy.quantize_query(query) if self._qk_policy is not None else query
 
     @torch.no_grad()
     def _project_worker_index_query(
@@ -591,7 +612,9 @@ class CSA2Indexer(nn.Module):
             query[:, start:end].copy_(projected[:, :end - start])
             del projected, chunk
         query = query.view(batch, length, query.shape[-1] // self.head_dim, self.head_dim)
-        return self.apply_rope(query, cos, sin, unsqueeze_dim=2)
+        # Redispatched worker rows must retain the owner's QDQ tail.
+        query = self.apply_rope(query, cos, sin, unsqueeze_dim=2)
+        return self._qk_policy.quantize_query(query) if self._qk_policy is not None else query
 
     def _project_index_key(
             self,
@@ -650,11 +673,21 @@ class CSA2Indexer(nn.Module):
             raise ValueError("Indexer query and merge weights must have matching head counts")
         weights = weights * (self.head_dim**-0.5 * self.global_num_heads**-0.5)
         key = self.exchange_key(prepared_key)
+        index_key_cache = None
+        if isinstance(key, CSA2CacheTensor):
+            # Preserve producer bytes while decoding the differentiable scoring key.
+            index_key_cache = key
+            key = CSA2CacheQuantizer.dequantize(key)
+        elif self.owns_key and self._qk_policy is not None:
+            # Local owners share one quantization between scoring and publication.
+            key, index_key_cache = self._qk_policy.pack_owned_key(key)
         selected, candidates = self._run_selection(
             query, key, weights, candidate_blocks, query_offset, reduce_sum,
             minimum_key_indices, query_segments, causal_upper,
         )
-        return CSA2IndexerOutput(selected, key, candidates, query, weights)
+        return CSA2IndexerOutput(
+            selected, key, candidates, query, weights, index_key_cache=index_key_cache
+        )
 
     def enable_selection_exclude(self) -> None:
         """Reuse the discrete selection during activation recomputation."""

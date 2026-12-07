@@ -956,9 +956,11 @@ class Muon(BaseDistributedOptimizer):
         Returns:
             (my_updates, param_compute_coord) for this HSDP assignment.
         """
+        # Gradient-free ranks must match their peers' BF16 NS payload and padding,
+        # including when a single pipeline batch falls back to this serial path.
         gathered_inputs, compute_coords = self._gather_shard_inputs(
             valid_params, param_to_ns_input, hsdp_assign, shard_compute_coord, buffer_cache,
-            overlap_work=overlap_work,
+            fallback_dtype=torch.bfloat16, overlap_work=overlap_work,
         )
         shard_size = self._get_shard_info(hsdp_assign)[-1]
         return self._compute_shard_updates(gathered_inputs, group, shard_size), compute_coords

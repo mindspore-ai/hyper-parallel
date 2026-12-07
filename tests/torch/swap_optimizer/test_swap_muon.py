@@ -32,6 +32,7 @@ def test_swap_muon_1():
         TorchCase(SWAP_MUON, "test_swap_muon_packed_swap", None, 1),
         TorchCase(SWAP_MUON, "test_swap_muon_optimizer_step_hooks", None, 1),
         TorchCase(SWAP_MUON, "test_swap_muon_post_hook_exception_semantics", None, 1),
+        TorchCase(SWAP_MUON, "test_swap_muon_packed_overlap_2p", None, 2),
     ])
 
 
@@ -53,6 +54,7 @@ def test_swap_muon_3():
         TorchCase(SWAP_MUON, "test_swap_muon_mixed_precision_reset", None, 1),
         TorchCase(SWAP_MUON, "test_swap_muon_packed_mixed_dtype", None, 1),
         TorchCase(SWAP_MUON, "test_swap_muon_packed_mixed_precision_reset", None, 1),
+        TorchCase(SWAP_MUON, "test_swap_muon_overlap_2p", None, 2),
     ])
 
 
@@ -62,6 +64,32 @@ def test_swap_muon_4():
     parallel_run([
         TorchCase(SWAP_MUON, "test_swap_muon_hsdp_mixed_precision_reset_4p", None, 4),
         TorchCase(SWAP_MUON, "test_swap_muon_hsdp_packed_mixed_precision_reset_4p", None, 4),
+    ])
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+def test_swap_muon_hsdp_overlap_4p():
+    """Run Muon HSDP overlap with both swap transfer modes.
+
+    Feature: Muon HSDP communication overlap under optimizer-state swap.
+    Description: Run per-tensor and packed momentum transfers on a
+        replicate-by-shard four-rank mesh.
+    Expectation: Replica broadcasts, overlap stages, host state and serial
+        numerical parity are preserved in both transfer modes.
+    """
+    parallel_run([
+        TorchCase(SWAP_MUON, "test_swap_muon_hsdp_overlap_4p", None, 4),
+        TorchCase(SWAP_MUON, "test_swap_muon_hsdp_packed_overlap_4p", None, 4),
+    ])
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+def test_swap_muon_zero_transfer_overlap_2p():
+    """Cover rank-asymmetric delayed pipelines, shard edges and checkpoint continuation."""
+    parallel_run([
+        TorchCase(SWAP_MUON, "test_swap_muon_zero_transfer_overlap_2p", None, 2),
+        TorchCase(SWAP_MUON, "test_swap_muon_per_tensor_zero_transfer_overlap_2p", None, 2),
+        TorchCase(SWAP_MUON, "test_swap_muon_min_numel_uneven_empty_overlap_2p", None, 2),
     ])
 
 

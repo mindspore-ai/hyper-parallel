@@ -142,7 +142,7 @@ def test_actor_update_follows_token_and_optimizer_contract(monkeypatch: pytest.M
         "clip_grad_norm_",
         lambda *_args, **_kwargs: events.append("clip") or torch.tensor(2.0),
     )
-    monkeypatch.setattr(optimizer_module, "SkipDTensorDispatch", RecordingContext)
+    monkeypatch.setattr(optimizer_module, "SkipDTensorDispatch", lambda **_kwargs: RecordingContext())
 
     metrics = actor.update(experience)
 
@@ -259,7 +259,7 @@ def test_critic_values_and_update_follow_policy_contract(monkeypatch: pytest.Mon
         returns=torch.ones((2, 3)),
     )
     monkeypatch.setattr(optimizer_module, "hsdp_sync_stream", lambda: None)
-    monkeypatch.setattr(optimizer_module, "SkipDTensorDispatch", nullcontext)
+    monkeypatch.setattr(optimizer_module, "SkipDTensorDispatch", lambda **_kwargs: nullcontext())
     monkeypatch.setattr(optimizer_module, "clip_grad_norm_", lambda *_args, **_kwargs: torch.tensor(1.0))
 
     aligned = critic.sequence_values(sequences, experience.attention_mask)
@@ -313,7 +313,7 @@ def _assert_actor_closed_form_update(monkeypatch, experience, mini_batch_size=4)
     )
     with monkeypatch.context() as cpu:
         cpu.setattr(optimizer_module, "hsdp_sync_stream", lambda: None)
-        cpu.setattr(optimizer_module, "SkipDTensorDispatch", nullcontext)
+        cpu.setattr(optimizer_module, "SkipDTensorDispatch", lambda **_kwargs: nullcontext())
         cpu.setattr(optimizer_module, "clip_grad_norm_", torch.nn.utils.clip_grad_norm_)
         updated = direct_actor.update(batch)
     hook.remove()
@@ -410,7 +410,7 @@ def test_selected_context_trimming_preserves_probabilities_gradients_and_update(
         device=torch.device("cpu"), response_mini_batch_size=4, max_grad_norm=0.0,
     ) for model in models]
     monkeypatch.setattr(optimizer_module, "hsdp_sync_stream", lambda: None)
-    monkeypatch.setattr(optimizer_module, "SkipDTensorDispatch", nullcontext)
+    monkeypatch.setattr(optimizer_module, "SkipDTensorDispatch", lambda **_kwargs: nullcontext())
     monkeypatch.setattr(optimizer_module, "clip_grad_norm_", torch.nn.utils.clip_grad_norm_)
     mask = experience.loss_action_mask
     probabilities = [actor.compute_log_probs(experience) for actor in actors]

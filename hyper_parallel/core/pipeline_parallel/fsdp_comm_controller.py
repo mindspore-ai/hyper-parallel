@@ -13,11 +13,12 @@
 # limitations under the License.
 # ============================================================================
 """Own pipeline synchronization boundaries for deferred HSDP work."""
-from collections import deque
+from collections import defaultdict, deque
 from collections.abc import Sequence
 
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.fully_shard.hsdp_state import HSDPStateV2
+from hyper_parallel.core.fully_shard.param_group import AllReduceParamGroup
 from hyper_parallel.core.pipeline_parallel._stage import PipelineStageBase
 
 
@@ -195,6 +196,25 @@ class FSDPCommController:
         if schedulers:
             schedulers[0].wait_all_reduce()
 
+    def _reduce_remaining_replica_grads(self, stage_index: int) -> None:
+        """Submit early microbatch shards left after the last ReduceScatter drain.
+
+        A parameter skipped in the last backward has no new full gradient to
+        trigger replica reduction. The regular AllReduce group consumes its
+        accumulated shard and publishes the result at the stage's usual wait.
+        """
+        for scheduler in self.stage_schedulers[stage_index]:
+            state = scheduler.hsdp_state
+            params_by_group_dtype = defaultdict(list)
+            for param in state.hsdp_params:
+                if param.reduce_partial_output is not None:
+                    group_key = (param.mesh_info.replicate_process_group, param.reduce_comm_dtype())
+                    params_by_group_dtype[group_key].append(param)
+            for (replica_group, _), params in params_by_group_dtype.items():
+                group = AllReduceParamGroup(replica_group, params, state.reduce_op_type)
+                group.allocate_fused_buffer(state.device)
+                state.issue_prev_fused_all_reduce([group])
+
     def finalize(self) -> None:
         """Finish a successful run, restore user settings, and preserve optimizer gradients.
 
@@ -220,6 +240,7 @@ class FSDPCommController:
                 state.issue_reduce_scatter_for_current_module()
         for stage_index in self.stage_contexts:
             self.flush_reduce_scatter(stage_index)
+            self._reduce_remaining_replica_grads(stage_index)
         for stage_index in self.stage_contexts:
             self.wait_all_reduce(stage_index)
         for stage_index, schedulers in self.stage_schedulers.items():

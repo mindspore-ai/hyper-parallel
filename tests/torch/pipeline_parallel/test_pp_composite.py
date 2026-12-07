@@ -94,3 +94,12 @@ def test_pp_hsdp_gpipe_and_1f1b(monkeypatch):
 def test_pp_hsdp_nested_units_with_checkpoint():
     """Validate an empty HSDP root over multiple parameter-management units."""
     torchrun_case(_WORKER, "test_pp_hsdp_nested_units_checkpoint_matches_reference", num_proc=8)
+
+
+@arg_mark(
+    plat_marks=["platform_ascend910b", "platform_gpu"], level_mark="level1",
+    card_mark="allcards", essential_mark="essential",
+)
+def test_pp_hsdp_conditional_gradients():
+    """Verify replica reduction for parameters skipped in the last microbatch."""
+    torchrun_case(_WORKER, "test_pp_hsdp_conditional_gradients", num_proc=8)

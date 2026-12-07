@@ -17,13 +17,10 @@
 import importlib
 from typing import TYPE_CHECKING, Any
 
-from hyper_parallel.components.quantization.modules.grouped_experts import GroupedExperts
-
 if TYPE_CHECKING:
     from hyper_parallel.components.modules.linear.linear import LowPrecisionLinear
 
 __all__ = [
-    "GroupedExperts",
     "LowPrecisionLinear",
 ]
 

@@ -8,7 +8,7 @@
 Python 开发需要独立环境、Git、支持的 PyTorch 安装及受影响模块的依赖；下列编译器、SDK 和构建工具适用于原生组件构建：
 
 - Python 3.10 / 3.11 / 3.12
-- 当前 Python 的开发头文件，以及 `setuptools`、`wheel`、`pybind11`
+- 当前 Python 的开发头文件，`pybind11` 和 [uv](https://docs.astral.sh/uv/getting-started/installation/)
 - Git
 - GCC/G++（支持 C++17）、GNU Make、binutils、coreutils、tar、sed、awk
 - CANN >= 9.1.0 的完整 toolkit/ops 开发环境（Ascend NPU 开发需要）
@@ -17,10 +17,11 @@ Python 开发需要独立环境、Git、支持的 PyTorch 安装及受影响模�
 
 ## 克隆个人 GitHub Fork
 
-先 Fork 上游仓库并替换 `YOUR_GITHUB_USERNAME`。克隆个人 Fork 时会自动设置 `origin`：
+先 Fork 上游仓库，复制个人 Fork 的 HTTPS 克隆地址，并用它替换 `YOUR_FORK_HTTPS_URL`。
+克隆时会自动设置 `origin`。
 
 ```bash
-git clone https://github.com/YOUR_GITHUB_USERNAME/hyper-parallel.git
+git clone YOUR_FORK_HTTPS_URL
 cd hyper-parallel
 git remote add upstream https://github.com/mindspore-ai/hyper-parallel.git
 git fetch upstream
@@ -48,18 +49,24 @@ source "$(command -v hyper_multicore_set_env.bash)"
 python your_program.py
 ```
 
-直接执行 `python setup.py bdist_wheel` 只生成 core-only wheel，不在 setup/pip 阶段下载或编译 native 依赖。
+直接执行 `uv build --wheel` 只生成 core-only wheel，不在 setup/pip 阶段下载或编译 native 依赖。
 HyperParallel 构建方式见[安装指南](../installation.zh.md)。Multicore 的依赖和 CANN custom OPP 激活方式见
 [HyperMulticore](https://github.com/mindspore-ai/hyper-multicore)。
 
 ## 安装开发依赖
 
+在仓库根目录同步 `dev` 组，即可安装 `pytest` 和 `pre-commit`。`PyYAML` 随项目运行时依赖一起安装。
+如果开发环境使用设备 extra，请在同一条 `uv sync` 命令中带上对应的参数，例如 `--extra torch-npu-2.10`。
+
 ```bash
-python -m pip install pytest pre-commit PyYAML
+export UV_PROJECT_ENVIRONMENT=.venv-uv
+uv sync --locked --dev
+source .venv-uv/bin/activate
 bash scripts/pre-commit/install.sh
 ```
 
-安装脚本会准备已配置的 pylint、lizard 和基于 Node 的 markdownlint 钩子环境。纯文档贡献者可省略 pytest。
+仅为文档贡献配置环境时，可将 `--dev` 换成 `--only-group lint`。
+安装脚本会准备已配置的 pylint、lizard 和基于 Node 的 markdownlint 钩子环境。
 其他检查工具见 [pre-commit 指南](../../scripts/pre-commit/README.md)。
 
 ## 代码规范

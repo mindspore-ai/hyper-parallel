@@ -12,16 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Standalone family execution without an operator-selection framework."""
+"""Family execution contracts with a Torch stand-in for the optional NPU normalization kernel."""
 import unittest
+from unittest.mock import patch
 
 import torch
 
-from examples.torch.module_family.config import RMSNormConfig, SwiGLUMLPConfig, SharedExpertConfig
+from examples.torch.module_family.config import SwiGLUMLPConfig, SharedExpertConfig
 from hyper_parallel.components.modules.common.rms_norm import RMSNorm, OffsetRMSNorm
 from hyper_parallel.components.modules.mlp import SwiGLUMLP
 from hyper_parallel.components.modules.moe.shared_expert import SharedExpert
 from tests.common.mark_utils import arg_mark
+from tests.common.rms_norm_reference import rms_norm_reference
 
 
 class TestModuleFamilyExecution(unittest.TestCase):
@@ -30,12 +32,12 @@ class TestModuleFamilyExecution(unittest.TestCase):
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_native_components_forward_and_backward(self):
         """Feature: Module family execution.
-        Description: Direct construction executes and differentiates without a global operator runtime.
-        Expectation: Native components forward and backward.
+        Description: Exercise direct construction and CPU autograd with a reference normalization kernel.
+        Expectation: Normalization contracts and native MLP/shared components produce finite gradients.
         """
         modules = (
-            RMSNorm(config=RMSNormConfig(8), use_fused_ops=False),
-            OffsetRMSNorm(config=RMSNormConfig(8), use_fused_ops=False),
+            RMSNorm(hidden_size=8, eps=1e-5),
+            OffsetRMSNorm(hidden_size=8, eps=1e-5),
             SwiGLUMLP(config=SwiGLUMLPConfig(8, 12)),
             SharedExpert(config=SharedExpertConfig(8, 12, swiglu_limit=0.3)),
             SharedExpert(config=SharedExpertConfig(8, 12, swiglu_limit=0.3, activation_dtype="input")),
@@ -43,6 +45,8 @@ class TestModuleFamilyExecution(unittest.TestCase):
         for module in modules:
             with self.subTest(module=type(module).__name__):
                 values = torch.randn(3, 8, requires_grad=True)
-                module(values).square().mean().backward()
+                with patch("hyper_parallel.components.modules.common.rms_norm._rms_norm",
+                           side_effect=rms_norm_reference):
+                    module(values).square().mean().backward()
                 self.assertTrue(torch.isfinite(values.grad).all())
                 self.assertTrue(all(parameter.grad is not None for parameter in module.parameters()))

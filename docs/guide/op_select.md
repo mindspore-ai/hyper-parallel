@@ -17,7 +17,7 @@ ops:
 
 | Configuration value | Behavior |
 |------|------|
-| Omit `ops`, set `ops: {}`, or omit a family | Uses `auto` by default. Some call sites retain a default from a legacy recipe. See [backend requirements and limits](#backend-requirements-and-limits). |
+| Omit `ops`, set `ops: {}`, or omit a family | Uses `auto` with the candidate order for the current variant and device. |
 | `auto` | Selects the first available implementation for the target device and the variant being called. |
 | `native` | Pins the family to its reference implementation built from PyTorch operations. |
 | An implementation name such as `torch_npu`, `cann`, or `sdpa` | Pins the family to that implementation. A device, variant, or dependency mismatch raises an error when the variant is first called. |
@@ -28,11 +28,13 @@ Use `--ops.<family>=<implementation>` to add or override a selection, for exampl
 
 ## How backend selection works
 
+Public operators do not accept a `backend` argument. Configure backends through YAML `ops:` or `ops.set_backends()`. Migrate legacy `backend=` calls for `mhc_post`, `grouped_swiglu`, `causal_conv1d`, `gdn` and `kda` to the corresponding family setting. Omitted families always use `auto`.
+
 1. **Configuration load.** The Trainer validates family names, duplicate keys, and value types. An explicit implementation name must be registered for the family.
 2. **Module call.** Each operator family corresponds to one YAML key. A variant defines a call contract, including inputs, outputs, layout, dtype, and gradient behavior. For example, `swiglu(x)` takes a packed gate and up projection, while `swiglu_clamped(gate, up, limit)` takes separate inputs. The function called by the module determines the variant. Both variants read the same `ops.swiglu` value.
-3. **Call-time resolution.** Before model construction, the Trainer sets the process configuration through `ops.set_backends()`. Public operators select implementations using the actual input device, dtype, call conditions, and backend dependencies. Cached choices are specific to the contract and selection conditions. Models and threads in the same process share the configuration. `auto` skips incompatible candidates and missing optional dependencies. Kernel errors propagate once an implementation starts executing.
+3. **Call-time resolution.** The Trainer sets process configuration through `ops.set_backends()`. Public functions explicitly provide the execution device. The selector caches by `(family, variant, selection, device)` without inspecting tensors, dtype, shape or argument positions. `auto` tries registered implementations in device-specific order and can continue when optional dependencies cannot load. Selected implementations validate their inputs; validation and kernel errors propagate without changing backend.
 
-PyTorch device types are `npu`, `cuda`, and `cpu`. OpSelect resolves against the actual input device and dtype. A model can be constructed on `meta` and loaded onto its training device before operators execute. [Operator catalog](../../hyper_parallel/components/ops/catalog.py) · [Trainer model construction](../../hyper_parallel/trainer/base.py)
+PyTorch device types are `npu`, `cuda`, and `cpu`. OpSelect resolves against the explicit execution device. A model can be constructed on `meta` and loaded onto its training device before operators execute. [Operator catalog](../../hyper_parallel/components/ops/catalog.py) · [Trainer model construction](../../hyper_parallel/trainer/base.py)
 
 ### Confirm the selected backend
 
@@ -53,35 +55,55 @@ When comparing numerical results, keep the checkpoint, inputs, random seed, dtyp
 
 Each device column lists its `auto` candidates in priority order from left to right. You can also select each listed backend explicitly. Every variant in the table supports explicit `native` selection on all three device types. On NPU, `torch_npu` is the sole `auto` candidate for RMSNorm, SwiGLU, and single grouped matrix multiplication. Select `native` explicitly to run their reference implementations. [Operator catalog](../../hyper_parallel/components/ops/catalog.py) · [Automatic selection policy](../../hyper_parallel/components/ops/auto_policy.py)
 
-| `ops` key | Variants and usage | Ascend NPU | CUDA GPU | CPU |
-|------|------|------|------|------|
-| `rms_norm` | `standard`, `fp32_affine` for standard and FP32 affine scaling | `torch_npu` | `native` | `native` |
-| `swiglu` | `standard`, `clamped_fp32` for packed inputs and clamping separate inputs | `torch_npu` | `native` | `native` |
-| `rope` | `half`, `interleaved`, both with partial head-dimension rotation | `torch_npu`, `native` | `native` | `native` |
-| `mhc_post` | `standard` mixes the transformed output and residual streams | `cann`, `omni`, `native` | `native` | `native` |
-| `sinkhorn` | `standard` normalizes the mHC mixing matrix | `omni`, `native` | `native` | `native` |
-| `mome` | `standard` applies masked causal convolution and a residual connection on the DSA output | `omni`, `native` | `native` | `native` |
-| `grouped_matmul` | `standard` performs a single bias-free grouped matrix multiplication with expert-major inputs | `torch_npu` | `torch_grouped_mm`, `native` | `native` |
-| `grouped_swiglu` | `standard` runs the gate, up, and down computations for non-quantized experts | `torch_npu`, `native` | `torch_grouped_mm`, `native` | `native` |
-| `moe_router` | `deepseek_v41` performs top-k routing in V4.1 | `megagate`, `native` | `native` | `native` |
-| `moe_token_reorder` | `standard`, `weighted_restore` for expert-major reordering and weighted restoration | `torch_npu`, `native` | `native` | `native` |
-| `attention` | `vision`, `gqa`, `mla`, `mla_with_stats` | `torch_npu`, `native` | `sdpa`, `native` | `sdpa`, `native` |
-| `gdn` | `zero_state` runs local zero-state Gated DeltaNet | `triton_ascend`, `ascendc`, `native` | `native` | `native` |
-| `kda` | `zero_state` runs local zero-state Kimi Delta Attention | `triton_ascend`, `ascendc`, `native` | `native` | `native` |
-| `causal_conv1d` | `standard` applies local short causal convolution and SiLU for GDN and KDA | `triton_ascend`, `ascendc`, `native` | `native` | `native` |
-| `dsa_indexer` | `compressed_causal_topk`, `packed_causal_topk` for V4.1 compressed indexing and V3.2 document-local indexing | `cann`, `native` | `native` | `native` |
-| `deepseek_sparse_attention` | `compressed_banks`, `absorbed_with_stats` for V4.1 compressed KV and V3.2 sparse MLA | `cann`, `native` | `native` | `native` |
-| `deepseek_sparse_attention` | `absorbed_with_parameter_sink` for sparse MLA with a parameter sink | `omni`, `native` | `native` | `native` |
-| `dsa_indexer_kl` | `compressed_teacher`, `packed_sparse_teacher`, `packed_dense_teacher`, including V3.2 dense warm-up | `cann`, `native` | `native` | `native` |
+Configuration remains family-scoped. The public function determines the variant, and `auto` selects candidates for that variant and input device. An explicit backend must also support the variant being called. Each family appears only in its first row; blank family cells inherit the preceding family. Each variant has its own row. The table lists available backends and their priorities; inputs must also satisfy the backend limits below.
 
-Attention entry points use the same full names as the module directories: `grouped_query_attention`, `multi_latent_attention` (including `multi_latent_attention_with_stats`), and `deepseek_sparse_attention_*`. The sparse attention configuration key and family file are named [`deepseek_sparse_attention`](../../hyper_parallel/components/ops/impl/deepseek_sparse_attention.py). Migrate configurations and entry points using `dsa_sparse_attention`, and entry points using `gqa_attention` or `mla_attention*`, to the corresponding new names.
+| `ops` key (family) | Variant | Usage | Ascend NPU `auto` candidates | CUDA GPU `auto` candidates | CPU `auto` candidates |
+|------|------|------|------|------|------|
+| `rms_norm` | `standard` | Standard RMSNorm | `torch_npu` | `native` | `native` |
+|  | `fp32_affine` | FP32 normalization and affine scaling | `torch_npu` | `native` | `native` |
+| `swiglu` | `standard` | SwiGLU with packed gate/up inputs | `torch_npu` | `native` | `native` |
+|  | `clamped_fp32` | Separate gate/up inputs with FP32 clamping | `torch_npu` | `native` | `native` |
+| `rope` | `half` | Split-half rotation with partial head dimensions | `torch_npu`, `native` | `native` | `native` |
+|  | `interleaved` | Adjacent-pair rotation with partial head dimensions | `torch_npu`, `native` | `native` | `native` |
+|  | `interleaved_single` | Single-tensor adjacent-pair rotation without an unused branch | `torch_npu`, `native` | `native` | `native` |
+| `mhc_post` | `standard` | Mix transformed output and residual streams | `cann`, `omni`, `native` | `native` | `native` |
+| `sinkhorn` | `standard` | Normalize mHC mixing matrices | `omni`, `native` | `native` | `native` |
+| `aggregate_hidden` | `standard` | Causal depthwise convolution of `[S,B,H]` states with an output mask, no bias/residual; Omni requires BF16 | `omni`, `native` | `native` | `native` |
+| `grouped_matmul` | `standard` | One bias-free grouped matmul with expert-major inputs | `torch_npu` | `torch_grouped_mm`, `native` | `native` |
+| `grouped_swiglu` | `standard` | Gate, up and down projections for non-quantized experts | `torch_npu`, `native` | `torch_grouped_mm`, `native` | `native` |
+| `moe_router` | `deepseek_v41` | V4.1 top-k routing | `megagate`, `native` | `native` | `native` |
+| `moe_token_permute` | `standard` | Expert-major token reordering | `torch_npu`, `native` | `native` | `native` |
+| `moe_token_unpermute` | `standard` | Route-weighted token restoration | `torch_npu`, `native` | `native` | `native` |
+| `attention` | `vision` | Vision attention | `torch_npu`, `native` | `sdpa`, `native` | `sdpa`, `native` |
+|  | `gqa` | Grouped-query attention | `torch_npu`, `native` | `sdpa`, `native` | `sdpa`, `native` |
+|  | `mla` | Multi-latent attention over projected states | `torch_npu`, `native` | `sdpa`, `native` | `sdpa`, `native` |
+|  | `mla_with_stats` | Packed causal MLA with optional teacher softmax statistics | `torch_npu`, `native` | `sdpa`, `native` | `sdpa`, `native` |
+| `gdn` | `zero_state` | Local zero-state Gated DeltaNet | `triton_ascend`, `ascendc`, `native` | `native` | `native` |
+| `kda` | `zero_state` | Local zero-state Kimi Delta Attention | `triton_ascend`, `ascendc`, `native` | `native` | `native` |
+| `causal_conv1d` | `standard` | Local short causal convolution and SiLU for GDN/KDA | `triton_ascend`, `ascendc`, `native` | `native` | `native` |
+| `dsa_indexer` | `compressed_causal_topk` | V4.1 compressed indexing | `cann`, `native` | `native` | `native` |
+|  | `packed_causal_topk` | V3.2 packed document-local indexing | `cann`, `native` | `native` | `native` |
+| `deepseek_sparse_attention` | `compressed_banks` | V4.1 sparse attention with compressed KV banks | `cann`, `native` | `native` | `native` |
+|  | `absorbed_with_stats` | V3.2 sparse MLA with statistics | `cann`, `native` | `native` | `native` |
+|  | `absorbed_with_parameter_sink` | Sparse MLA with a parameter sink | `omni`, `native` | `native` | `native` |
+| `dsa_indexer_kl` | `compressed_teacher` | Indexer KL with a V4.1 compressed teacher | `cann`, `native` | `native` | `native` |
+|  | `packed_sparse_teacher` | Indexer KL with a V3.2 packed sparse teacher | `cann`, `native` | `native` | `native` |
+|  | `packed_dense_teacher` | Indexer KL with a V3.2 packed dense warm-up teacher | `cann`, `native` | `native` | `native` |
+
+`moe_token_permute` and `moe_token_unpermute` are independent families, each with a `standard` variant and its own backend setting. Split the former `ops.moe_token_reorder` setting into these two keys, and replace the public `moe_token_reorder` / `moe_token_restore` calls with `moe_token_permute` / `moe_token_unpermute`. Their shared slot mapping permits mixing native and torch_npu backends.
+
+Attention entry points use the same full names as the module directories: `grouped_query_attention`, `multi_latent_attention` (including `multi_latent_attention_with_stats`), and `deepseek_sparse_attention_*`. The sparse attention configuration key is `deepseek_sparse_attention`, implemented in [`dsa/sparse_attention.py`](../../hyper_parallel/components/ops/impl/dsa/sparse_attention.py). Migrate configurations and entry points using `dsa_sparse_attention`, and entry points using `gqa_attention` or `mla_attention*`, to the corresponding new names.
 
 ### Backend requirements and limits
 
 - `torch_grouped_mm` requires BF16 inputs, CUDA compute capability 8.0 or later, and PyTorch grouped matmul support. `sdpa` uses PyTorch's `scaled_dot_product_attention`. [Grouped matmul implementation](../../hyper_parallel/components/ops/impl/grouped_matmul.py) · [Attention implementations](../../hyper_parallel/components/ops/impl/attention.py)
-- On NPU, `torch_npu`, `cann`, and `omni` require their corresponding extensions and operator symbols. Depending on the variant, `cann` uses `cann_ops_transformer`, `torch_npu`, or both. CANN mHC post requires FP16 or BF16 sublayer outputs and residuals, with FP32 mixing coefficients. `megagate` requires the standalone HyperMulticore native component, nonempty batched inputs, and `sqrtsoftplus` routing scores. [Installation guide](../installation.md) · [mHC post implementation](../../hyper_parallel/components/functional/mhc_post.py) · [MoE routing implementation](../../hyper_parallel/components/ops/impl/moe_router.py)
+- On NPU, `torch_npu`, `cann`, and `omni` require their corresponding extensions and operator symbols. Depending on the variant, `cann` uses `cann_ops_transformer`, `torch_npu`, or both. CANN/Omni mHC post uses FP16 or BF16 sublayer outputs and residuals, with FP32 mixing coefficients. Configure `mhc_post: native` explicitly for FP32 states: `auto` does not skip fused implementations based on dtype. `megagate` requires the standalone HyperMulticore native component, nonempty batched inputs, and `sqrtsoftplus` routing scores. [Installation guide](../installation.md) · [mHC post implementation](../../hyper_parallel/components/ops/impl/mhc_post.py) · [MoE routing implementation](../../hyper_parallel/components/ops/impl/moe_router.py)
+- Omni requires both the `omni_training_custom_ops` Python extension and a matching training operator library. Source the training vendor environment before starting Python; importing the Python package alone does not verify the ACLNN library. Omni aggregate_hidden requires nonempty BF16 inputs with hidden width at least 384. mHC post requires per-stream hidden width in `[384, 24576]`. [Omni build and installation](../../hyper_parallel/components/modules/README.md#install-custom-operators)
+- `triton_ascend` requires Triton-Ascend. Short convolution also needs FLA's `causal_conv1d`; KDA needs FLA's public and staged KDA APIs; GDN uses the repository's Triton implementation. `ascendc` requires the separate `fla_npu.ops.ascendc` extension, which installing FLA does not provide. [KDA dependencies](../../hyper_parallel/components/functional/_triton/kimi_delta_attention/KDA_README.md)
+- Fused GDN requires chunk size 64, Q/K/V head dimension 128, BF16 Q/K/V/beta, and FP32 gate. Fused KDA requires chunk size 64, head dimension 128, BF16 Q/K/V, and `-5 <= lower_bound < 0`; Triton additionally requires BF16 gate/beta, while AscendC requires equal Q/K/V head counts. Fused short convolution requires nonempty inputs and dilation 1; AscendC additionally requires kernel width 2/3/4, channels divisible by 16, and matching FP16/BF16 input, weight, and optional bias dtypes. [GDN](../../hyper_parallel/components/ops/impl/gdn.py) · [KDA](../../hyper_parallel/components/ops/impl/kda.py) · [Short convolution](../../hyper_parallel/components/ops/impl/causal_conv1d.py)
 - The public GDN, KDA, and short-convolution interfaces provide local zero-state computation. Existing CP wrappers continue to own recurrent state and convolution halos; their OpSelect integration follows in the migration PR. [KDA context parallelism](kda_context_parallel.md) · [TND paths for GDN and KDA](linear_attention_tnd_cp.md)
-- DeepSeek V4.1 CSA2 contracts require supported BF16 inputs, document segmentation, and top-k selection. Existing module options such as `use_fused_ops` and `use_grouped_mm` retain their behavior until those call sites migrate.
+- DeepSeek fused limits differ by variant. `compressed_banks/cann` requires BF16, D512, window 128, and TopK shapes accepted by the backend. A2/A3 requires compression ratio 4 with compressed TopK and does not support ratio 2 in this path. `absorbed_with_stats/cann` prefers torch-npu's `npu_sparse_flash_attention_grad`; older versions require the extension backward API. The two packed teacher KL variants retain fused CANN gradients and compute the scalar loss with chunked FP32 log-softmax to avoid probability clipping, at additional computational cost. [Sparse attention](../../hyper_parallel/components/ops/impl/dsa/sparse_attention.py) · [KL implementation](../../hyper_parallel/components/ops/impl/dsa/indexer_kl.py)
+- `moe_token_unpermute` preserves the caller's route-weight precision. Native weighting and accumulation follow Torch dtype promotion and return the expert-state dtype; NPU receives the original weights. Cast explicitly with `weights.to(states.dtype)` before calling if weight rounding is required.
 
 ## Integrate OpSelect into a module
 
@@ -102,7 +124,7 @@ Set the process configuration before model construction or compilation. Operator
 
 | Interface | Behavior |
 |------|------|
-| `ops.set_backends(selections: Mapping[str, str]) -> None` | Replaces the complete process configuration and clears resolution caches and usage. Omitted families return to their defaults, usually `auto`. An empty mapping restores all defaults. |
+| `ops.set_backends(selections: Mapping[str, str]) -> None` | Replaces the complete process configuration and clears resolution caches and usage. Omitted families use `auto`. An empty mapping restores `auto` for every family. |
 | `ops.get_backends() -> dict[str, str]` | Returns an independent copy of the explicit configuration. Omitted families have no key in the returned dictionary. |
 | `ops.used_backends() -> tuple[tuple[str, str, str], ...]` | Returns deduplicated `(op, variant, backend)` triples successfully selected since the current configuration was set. Querying preserves the accumulated records. |
 
@@ -147,9 +169,9 @@ A third-party step-end callback can query `ops.used_backends()`. Migration of ex
 
 ## Register an operator family or backend
 
-1. **Define the contract from the reference implementation.** Keep the contract and implementations together in `components/ops/impl/<config_key>.py`, with the filename matching the YAML key. Use `Protocol` to describe the arguments, return values, and gradient behavior required by the reference implementation. Use `OpSpec` to name the family and variant. A family can have several variants. Bind kernel-specific arguments inside the implementation, such as the NPU group encoding for grouped matrix multiplication. [Grouped matmul contract and adapters](../../hyper_parallel/components/ops/impl/grouped_matmul.py)
-2. **Register implementations.** Call `register_family` once with all variants, then use `register_impl` for each implementation of a variant. `load` is a zero-argument loader that can return a function, an object implementing `__call__`, or an `nn.Module`. An implementation can define its backward pass with `torch.autograd.Function`. The model owns trainable parameters and passes them to the operator. Use `check_compatibility(x)` to validate the primary input's device and dtype. Return `None` when compatible or a string explaining the rejection. Check shape, layout, and multi-input constraints in the public entry point and include the candidate restrictions in resolution caching. Raise `ImplementationUnavailable` from the loader when an optional package or operator is missing so `auto` can check the next candidate. [Registry API](../../hyper_parallel/components/ops/registry.py) · [Dependency checks](../../hyper_parallel/components/ops/_dependency.py)
-3. **Set the default order and export the call.** Add new families to `catalog.py`. Before the catalog is sealed, use `set_auto_order` in `auto_policy.py` to set the order for each variant and device. Export the new variant's function from the package entry point. Simple contracts can use `_dispatch(SPEC)`. Reuse the existing function when adding a backend for an existing variant. [Package entry point](../../hyper_parallel/components/ops/__init__.py) · [Automatic selection policy](../../hyper_parallel/components/ops/auto_policy.py)
+1. **Define the contract from the reference implementation.** Keep the contract and implementations together in a family module under `components/ops/impl/`. Standalone families use `<config_key>.py`; related families sharing layout and implementation logic may live in a domain package such as `dsa/`. `OpSpec` defines the configuration key independently of internal paths. Keep public parameter types in the domain package and export them through the ops package; functional/module callers must not import internal helpers. Use `Protocol` to describe the arguments, return values, and gradient behavior required by the reference implementation. Use `OpSpec` to name the family and variant. A family can have several variants. Bind kernel-specific arguments inside the implementation, such as the NPU group encoding for grouped matrix multiplication. [Grouped matmul contract and adapters](../../hyper_parallel/components/ops/impl/grouped_matmul.py)
+2. **Register implementations.** Call `register_family` once with all variants, then use `register_impl` for each implementation of a variant. `load` is a zero-argument loader that can return a function, an object implementing `__call__`, or an `nn.Module`. An implementation can define its backward pass with `torch.autograd.Function`. The model owns trainable parameters and passes them to the operator. The registry does not accept tensor compatibility predicates. Public entries validate general contracts and selected implementations validate backend-specific inputs on every call; dtype and shape do not participate in backend selection or caching. Raise `ImplementationUnavailable` from the loader when an optional package or operator is missing so `auto` can check the next candidate. [Registry API](../../hyper_parallel/components/ops/registry.py) · [Dependency checks](../../hyper_parallel/components/ops/_dependency.py)
+3. **Set the default order and export the call.** Add new families to `catalog.py`. Before the catalog is sealed, use `set_auto_order` in `auto_policy.py` to set the order for each variant and device. Define the public function explicitly in the family file, then import it in `ops/__init__.py` and add it to `__all__`. Registration manages backend contracts and implementations; it does not generate public functions. Reuse the existing function when adding a backend for an existing variant. [Package entry point](../../hyper_parallel/components/ops/__init__.py) · [Automatic selection policy](../../hyper_parallel/components/ops/auto_policy.py)
 4. **Verify forward results, gradients, and selection.** Compare the fused and reference implementations with identical inputs across relevant dtypes, layouts, and boundary cases. Call the operator through a model module to verify the configured backend and first-step report.
 
 `impl/swiglu.py` registers two variants for the SwiGLU family. These excerpts show the contract, implementation registration, default order, and package export for `standard`. [Full SwiGLU registration](../../hyper_parallel/components/ops/impl/swiglu.py)
@@ -157,11 +179,26 @@ A third-party step-end callback can query `ops.used_backends()`. Migration of ex
 ```python
 # Contract in impl/swiglu.py
 class SwiGLUFn(Protocol):
-    def __call__(self, x: torch.Tensor, dim: int = -1) -> torch.Tensor:
-        """Split the gate and up inputs evenly along dim and return SiLU(gate) * up."""
+    """Split packed Gate/Up and compute SiLU(Gate) * Up; callers own projections."""
 
+    def __call__(self, x: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        """Split the gate and up inputs evenly along dim and return SiLU(gate) * up.
+
+        Args:
+            x: Packed gate/up projections with an even size along dim.
+            dim: Axis containing the packed projection halves.
+
+        Returns:
+            Activated states with the split dimension halved.
+        """
 
 SWIGLU = OpSpec[SwiGLUFn](config_key="swiglu")
+
+# Public dispatcher in impl/swiglu.py (full docstring omitted here)
+def swiglu(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
+    """Split packed projections and compute SiLU(gate) * up."""
+    operation = _select_for_call(SWIGLU, device=x.device)
+    return operation(x, dim)
 
 # Registration function in impl/swiglu.py
 registry.register_family("swiglu", specs=(SWIGLU, SWIGLU_CLAMPED))
@@ -174,6 +211,17 @@ registry.set_auto_order(SWIGLU, device="npu", candidates=("torch_npu",))
 registry.set_auto_order(SWIGLU, device="cuda", candidates=("native",))
 registry.set_auto_order(SWIGLU, device="cpu", candidates=("native",))
 
-# components/ops/__init__.py
-swiglu: SwiGLUFn = _dispatch(SWIGLU)
+# Explicit export in ops/__init__.py
+from .impl.swiglu import swiglu
+
+# Call sites
+from hyper_parallel.components.ops import swiglu
 ```
+
+Protocols describe backend parameters, return values and implementation semantics. Public functions maintain complete type annotations and Google-style docstrings covering algorithms, public arguments, shapes, layouts, precision and outputs. Their signatures can differ: for example, public attention accepts a module while its backend contract accepts resolved causal and scaling settings.
+
+Protocols express backend type contracts; there is currently no mandatory static type-checking gate. Registry and selector callable checks do not validate full signatures, tensor shapes or gradients. Public argument checks and contract tests validate those requirements.
+
+Public functions call `factory._select_for_call(spec, device=execution_device)`. The operator chooses its execution device explicitly, for example from states or queries, regardless of the first argument's position or type. The cache key contains only family, variant, configured selection and the complete device. No tensor, dtype, shape or blocked-candidate signature is cached. Input validation remains active inside implementations on every invocation, including cache hits. `registry.py` owns the shared registry and `catalog.py` assembles it; the selector does not import the catalog.
+
+IDE completion, parameter hints, navigation and documentation come directly from public function source and explicit imports in `ops/__init__.py`. When adding or removing an interface, update the family file, package imports and `__all__`, then run public API and affected operator tests. The package retains its `py.typed` marker. There is no generated `.pyi` or interface generation step in builds or CI.

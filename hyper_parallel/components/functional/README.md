@@ -41,7 +41,7 @@ output = moe_token_unpermute(expert_outputs, sorted_indices, routing_probs)
 ```
 
 In this example, `experts` is an instance of the legacy
-`hyper_parallel.components.modules.grouped_experts.GroupedExperts`. It contains only local expert weights and computation;
+`hyper_parallel.components.modules.moe.grouped_experts.GroupedExpertsModule`. It contains local expert weights and computation;
 routing, expert-parallel communication, and shared experts remain outside the module.
 The public [GroupedExperts family](../modules/moe/grouped_experts/README.md) accepts token-level top-k routes and owns
 permutation, expert computation and local/EP transport.
@@ -77,7 +77,7 @@ The V4.1 adapters use the optional `cann_ops_transformer` PyTorch extension:
 | Component | Required entry points |
 | --- | --- |
 | Indexer | `lightning_indexer` (LI V2), `lightning_indexer_metadata` when required by the device |
-| Attention | `sparse_flash_mla`, `sparse_flash_mla_grad`, `sparse_flash_mla_metadata` |
+| Attention | `sparse_flash_mla`, `sparse_flash_mla_grad`, `sparse_flash_mla_metadata`; `sparse_flash_mla_grad_metadata` on Ascend 950/A5 |
 | Indexer KL | `sparse_lightning_indexer_kl_loss_grad`, `sparse_lightning_indexer_kl_loss_grad_metadata` |
 
 ### Installation
@@ -182,6 +182,7 @@ Install both the native operators and the matching standalone Python extension:
 | --- | --- | --- |
 | SiTU | `cann_ops_nn`: `situ_glu`, `situ_glu_grad` | `situ_glu,situ_glu_grad` |
 | Block attention residuals | `cann_ops_transformer`: `block_attention_residuals`, `block_attention_residuals_backward` | `block_attention_residuals,block_attention_residuals_grad` |
+| Gated residual | `cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual` | `text_gated_residual,text_gated_residual_grad` |
 
 Follow the installation instructions in [ops-nn](https://gitcode.com/cann/ops-nn)
 and [ops-transformer](https://gitcode.com/cann/ops-transformer), building for the
@@ -200,6 +201,19 @@ loading failures raise an informative `ImportError` with the original cause pres
 - Native input, compilation and execution errors propagate unchanged. The dispatcher
   and upstream entry points validate their device, shape and dtype contracts; the
   wrapper does not duplicate those checks or silently select eager.
+
+### Gated Residual backend
+
+`gated_residual` exposes the Qwen4-Exp grouped RMSNorm, low-rank input mixer and
+optional block-injection gate as one functional call. The `GatedResidual` module
+family owns the parameters and selects the backend from
+`config.gated_residual_backend` (`gated_res_backend` is an alias; `eager` is the
+default and `ascendc` enables fusion). The AscendC
+path uses the differentiable Python wrapper in ops-transformer, which dispatches
+both `TextGatedResidual` and its `TextGatedResidualGrad` kernel. It accepts NPU
+FP16/BF16 inputs; missing packages or native kernels raise instead of falling
+back to eager. `backend="torch"` and `backend="cann"` are aliases for the two
+backend choices.
 
 ### Evaluated versions
 

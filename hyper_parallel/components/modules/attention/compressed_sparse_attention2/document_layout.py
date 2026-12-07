@@ -405,6 +405,7 @@ class SharedCompressedPackedSequence:
         packed._mark_owned()
         return packed
 
+
 class GraphPackedSequence(SharedCompressedPackedSequence):
     """Tensor-only packing inputs created exclusively at the graph boundary.
 

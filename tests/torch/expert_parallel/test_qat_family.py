@@ -24,10 +24,24 @@ from tests.common.mark_utils import arg_mark
 def test_qat_family() -> None:
     """
     Feature: QAT selection through Module Family.
-    Description: Compare Family and direct strategy training for named W8/native W4/fake W4 schemes.
+    Description: Compare Family and direct strategy training for named W8/native W4/fake W4/HiF8 schemes.
     Expectation: Ten steps preserve outputs, gradients and updates exactly.
     """
     torchrun_case(str(Path(__file__).with_name("_test_qat_family.py")), "test_qat_family", num_proc=1)
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+def test_family_meta_init_and_loaded_weights() -> None:
+    """
+    Feature: Unified ModuleFamily meta initialization, loaded weights, and checkpoint resume.
+    Description: Exercise W8A8, W4A8, Fake-W4A8, and HiF8 under meta random init and loaded-weight flows.
+    Expectation: Weights materialize/train cleanly, loaded weights stay intact, and checkpoint reload matches.
+    """
+    torchrun_case(
+        str(Path(__file__).with_name("_test_qat_family.py")),
+        "test_family_meta_init_and_loaded_weights",
+        num_proc=1,
+    )
 
 
 @arg_mark(plat_marks=["platform_ascend910b"], level_mark="level0", card_mark="onecard", essential_mark="essential")

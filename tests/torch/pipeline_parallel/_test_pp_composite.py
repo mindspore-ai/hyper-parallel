@@ -427,3 +427,47 @@ def test_pp_hsdp_nested_units_checkpoint_matches_reference() -> None:
             schedule_factory=partial(ScheduleInterleaved1F1B, overlap_b_f=True, enable_dxdw_split=split),
             checkpointing=True, layers_per_stage=2,
         )
+
+
+class ConditionalProjection(nn.Module):
+    """Apply an optional projection according to the microbatch's first feature."""
+
+    def __init__(self, width: int) -> None:
+        super().__init__()
+        self.base = nn.Linear(width, width)
+        self.branch = nn.Linear(width, width)
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        output = self.base(inputs)
+        if inputs[0, 0].item() > 0:
+            output = output + self.branch(inputs)
+        return output
+
+
+def test_pp_hsdp_conditional_gradients() -> None:
+    """Compare all gradient shards when only early microbatches take a branch."""
+    device = initialize_device()
+    mesh = init_device_mesh(device.type, (2, 2, 2), mesh_dim_names=("pp", "replica", "shard"))
+    stage_index = mesh.get_local_rank("pp")
+    shard_rank = mesh.get_local_rank("shard")
+    data_rank = mesh.get_local_rank("replica") * 2 + shard_rank
+    torch.manual_seed(_INIT_SEED)
+    reference = nn.Sequential(ConditionalProjection(_D_HID), nn.Linear(_D_HID, _D_HID)).to(device)
+    stage_module = copy.deepcopy(reference[stage_index])
+    fully_shard(stage_module, mesh=mesh["replica", "shard"])
+    stage_module.set_reduce_op_type("sum")
+    stage = PipelineStage(stage_module, stage_index, 2, device=device, mesh=mesh["pp"])
+    schedule = Schedule1F1B(stage, _NUM_MICROBATCHES)
+
+    inputs = _build_global_inputs(device, 4, step=0)
+    # Each replica takes the branch twice, then skips it for the rest of the step.
+    inputs[:, 0] = inputs.new_tensor([1, 1, -1, -1]).repeat(4)
+    if stage_index == 0:
+        schedule.run(inputs.chunk(4)[data_rank])
+    else:
+        schedule.run()
+    _run_reference_step(reference, inputs, inputs.size(0))
+    _assert_grad_parity(
+        "conditional_1f1b", dist.get_rank(), 0, shard_rank, 2,
+        dict(stage_module.named_parameters()), dict(reference[stage_index].named_parameters()),
+    )

@@ -36,6 +36,7 @@ def kernel({arguments}, output, size, stride, BLOCK: tl.constexpr):
     tl.store(output + offsets, value0, mask=mask)
 '''
 
+
 def _emit(low: int, high: int, depth: int, packed: bool, lines: list[str]) -> None:
     if high - low == 1:
         pointer = f"partials + {low} * stride.to(tl.int64)" if packed else f"input{low}"

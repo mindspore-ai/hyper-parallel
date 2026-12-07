@@ -17,6 +17,7 @@ import traceback
 from typing import Any, Mapping, Optional
 import torch.distributed as dist
 
+
 def run_synchronized(operation: str, callback: Any) -> Any:
     """Run local work and make its failure visible on every training rank."""
     result = None
@@ -44,6 +45,7 @@ def run_synchronized(operation: str, callback: Any) -> Any:
     if any(error is not None for error in errors):
         raise RuntimeError(f"{operation} failed on at least one rank: {errors}")
     return result
+
 
 def add_step_timing_metrics(diagnostic_metrics: dict[str, float], timings: Mapping[str, float]) -> None:
     """Record per-stage duration and per-device token throughput."""

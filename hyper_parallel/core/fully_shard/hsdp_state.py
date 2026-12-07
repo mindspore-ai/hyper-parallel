@@ -539,7 +539,7 @@ class HSDPStateV2:
             hsdp_param.reduce_partial_output = None
             hsdp_param.unsharded_accumulated_grad = None
             hsdp_param._grad = None
-            if hsdp_param.unsharded_param_buffers:
+            if hasattr(hsdp_param, "_unsharded_param"):
                 hsdp_param.unsharded_param.grad = None
 
     def set_requires_grad_sync(self, requires_grad_sync: bool) -> None:

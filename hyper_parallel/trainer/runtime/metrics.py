@@ -22,6 +22,7 @@ __all__ = ["mean_global_loss"]
 from typing import TYPE_CHECKING, Union
 
 import torch
+import torch.distributed as dist
 
 from hyper_parallel.core.utils.communication import (
     _is_tracing_or_compiling,
@@ -74,15 +75,14 @@ def mean_global_loss(
     loss_dict = {}
     dp_cp_mesh = device_mesh.dp_cp_mesh
     dp_cp_group = dp_cp_mesh.get_group() if dp_cp_mesh is not None else None
+    sequence_parallel = device_mesh.sequence_parallel
     sequence_parallel_group = None
     sequence_parallel_size = 1
-    if device_mesh.sequence_parallel:
-        if device_mesh.device_mesh is None or "tp" not in (device_mesh.device_mesh.mesh_dim_names or ()):
+    if sequence_parallel:
+        if device_mesh.device_mesh is None or "tp" not in device_mesh.device_mesh.mesh_dim_names:
             raise ValueError("Sequence parallelism requires a DeviceMesh with a 'tp' dimension.")
-        tp_mesh = device_mesh.device_mesh["tp"]
-        sequence_parallel_size = tp_mesh.size()
-        if sequence_parallel_size > 1:
-            sequence_parallel_group = tp_mesh.get_group()
+        sequence_parallel_group = device_mesh.device_mesh["tp"].get_group()
+        sequence_parallel_size = dist.get_world_size(group=sequence_parallel_group)
 
     if isinstance(losses, torch.Tensor):  # text loss only
         losses = {"foundation_loss": losses}
@@ -94,7 +94,7 @@ def mean_global_loss(
         loss_name = key.split("_loss", maxsplit=1)[0]  # foundation/image_decoder/**
 
         cur_token_len = current_token_counts[f"{loss_name}_tokens"]
-        if sequence_parallel_size > 1:
+        if sequence_parallel:
             if _is_tracing_or_compiling():
                 # Graph tracing: ``.item()`` is data-dependent and unsupported
                 # by the static-shape tracer; aggregate on tensors instead.
@@ -119,7 +119,7 @@ def mean_global_loss(
                     global_weighted_loss, "sum", dp_cp_group
                 )
             cur_loss = global_weighted_loss + (backward_loss - backward_loss.detach())
-            if sequence_parallel_size > 1:
+            if sequence_parallel:
                 cur_loss = cur_loss / sequence_parallel_size
             loss_dict[key] = cur_loss
             continue
@@ -131,7 +131,7 @@ def mean_global_loss(
             dp_cp_group,
         )
 
-        if sequence_parallel_size > 1:
+        if sequence_parallel:
             cur_loss = cur_loss / sequence_parallel_size
 
         loss_dict[key] = cur_loss

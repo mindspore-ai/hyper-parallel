@@ -50,6 +50,7 @@ from hyper_parallel.models.build_options import FSDP2Config
 from hyper_parallel.models.replacement import apply_module_replacements, compile_module_replacements
 from hyper_parallel.trainer.config import PlanOverride, normalize_distributed_setup_overrides
 from hyper_parallel.trainer.config.resolver import resolve_component
+from tests.common.rms_norm_reference import rms_norm_reference
 from tests.ut.auto_models.distributed.conftest import FakeDeviceMesh
 
 
@@ -76,13 +77,6 @@ def tiny_config() -> Qwen3Config:
 @pytest.fixture(name="cpu_kernels")
 def _cpu_kernels(monkeypatch):
     """Use independent CPU mathematical oracles for only the NPU primitives."""
-    def rms(x: torch.Tensor, weight: torch.Tensor, epsilon: float, cast_order: str) -> torch.Tensor:
-        """Compute a CPU RMS reference with the family-specific rounding order."""
-        normalized = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + epsilon)
-        if cast_order == "before_weight":
-            return normalized.to(x.dtype) * weight
-        return (normalized * weight.float()).to(x.dtype)
-
     def rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, **_kwargs: Any) -> torch.Tensor:
         """Compute the independent CPU rotary reference."""
         first, second = x.chunk(2, dim=-1)
@@ -105,7 +99,7 @@ def _cpu_kernels(monkeypatch):
 
     # CPU oracles replace the family NPU boundary, including its device precondition.
     norm_module = importlib.import_module("hyper_parallel.components.modules.common.rms_norm")
-    monkeypatch.setattr(norm_module, "_npu_rms_norm", rms)
+    monkeypatch.setattr(norm_module, "_rms_norm", rms_norm_reference)
     monkeypatch.setattr(torch_npu, "npu_rotary_mul", rotary)
     monkeypatch.setattr(torch_npu, "npu_fusion_attention", attention)
 

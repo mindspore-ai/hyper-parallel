@@ -45,7 +45,7 @@ from hyper_parallel.core.utils.communication import (
     differentiable_reduce_scatter,
     differentiable_variable_all_gather,
 )
-from hyper_parallel.core.utils.communication import get_device_handle, get_group_cache_key
+from hyper_parallel.core.utils.communication import get_device_handle
 from hyper_parallel.core.shard.utils import get_op_name
 
 
@@ -144,29 +144,20 @@ def split_group(parent_pg: Optional[ProcessGroup] = None,
                 pg_options: Optional[Any] = None,
                 group_desc: Optional[str] = None,
                 ) -> Optional[ProcessGroup]:
-    """Create process groups for each rank list.
+    """Create split groups for every rank list in *split_ranks*.
 
-    Args:
-        parent_pg: Reserved for compatibility.
-        split_ranks: Rank lists for the process groups.
-        timeout: Reserved for compatibility.
-        pg_options: Options to use when creating a process group.
-        group_desc: Communication domain for groups with the same members.
-
-    Returns:
-        The process group containing the current rank, if any.
+    Returns the split process group relative to the current rank id.
     """
-    del parent_pg, timeout
+    del parent_pg, timeout, group_desc
     if split_ranks is None or len(split_ranks) == 0:
         raise ValueError("split_ranks cannot be None or empty")
 
     split_group_pg = None
     for split_rank in split_ranks:
-        key = get_group_cache_key(split_rank, group_desc)
-        dist_group = EXISTING_COMM_GROUPS.get(key)
+        dist_group = get_created_group(split_rank)
         if dist_group is None:
-            dist_group = dist.new_group(ranks=split_rank, pg_options=pg_options, group_desc=group_desc)
-            EXISTING_COMM_GROUPS[key] = dist_group
+            dist_group = dist.new_group(ranks=split_rank, pg_options=pg_options)
+            EXISTING_COMM_GROUPS[str(tuple(sorted(split_rank)))] = dist_group
         if dist.get_rank() in split_rank:
             split_group_pg = dist_group
 

@@ -81,8 +81,8 @@ def _reward_module(monkeypatch: pytest.MonkeyPatch, value: Any = 1.0) -> str:
     """Install one importable reward callback for Harness constructors."""
     module = ModuleType("agentic_ut_reward")
     module.score = lambda _answer, _prompt: value
-    monkeypatch.setitem(sys.modules, module.__name__, module)
-    return f"{module.__name__}:score"
+    monkeypatch.setitem(sys.modules, "agentic_ut_reward", module)
+    return "agentic_ut_reward:score"
 
 
 def _episode(modules: SimpleNamespace, **overrides: Any) -> Any:
@@ -434,7 +434,7 @@ def test_extension_loading_environment_and_mcp(tmp_path: Path, monkeypatch: pyte
 
     factory_module = ModuleType("agentic_ut_factory")
     factory_module.build = lambda settings: registry if settings == {"x": 1} else None
-    monkeypatch.setitem(sys.modules, factory_module.__name__, factory_module)
+    monkeypatch.setitem(sys.modules, "agentic_ut_factory", factory_module)
     assert modules.mcp._load_registry("agentic_ut_factory:build", {"x": 1}) is registry
     for factory in ("invalid", "agentic_ut_factory:missing"):
         with pytest.raises(ValueError):
@@ -492,7 +492,7 @@ def test_mcp_stdio_server_and_entrypoint(monkeypatch: pytest.MonkeyPatch) -> Non
 
     factory = ModuleType("agentic_ut_main_factory")
     factory.build = lambda _settings: registry
-    monkeypatch.setitem(sys.modules, factory.__name__, factory)
+    monkeypatch.setitem(sys.modules, "agentic_ut_main_factory", factory)
     served = []
 
     async def serve(selected: Any) -> None:
@@ -526,8 +526,10 @@ class _HTTPResponse:
     def __exit__(self, *_args: Any) -> None:
         return None
 
-    def read(self) -> bytes:
-        return self.payload
+    def read(self, size: int = -1) -> bytes:
+        data = self.payload if size < 0 else self.payload[:size]
+        self.payload = self.payload[len(data):]
+        return data
 
 
 @pytest.mark.parametrize("harness_name", ["codex_harness", "deepseek_harness"])
@@ -594,6 +596,7 @@ def test_harness_http_helpers_and_runtime(
 
     class Gateway:
         def __init__(self, **kwargs: Any):
+            self.admin_token = kwargs["admin_token"]
             events.append(kwargs)
 
         def start(self) -> None:
@@ -605,6 +608,7 @@ def test_harness_http_helpers_and_runtime(
     monkeypatch.setattr(harness, gateway_class.__name__, Gateway)
     monkeypatch.setattr(shared.dist, "get_rank", lambda: 0)
     monkeypatch.setattr(shared.dist, "barrier", lambda: events.append("barrier"))
+    monkeypatch.setattr(shared.dist, "broadcast_object_list", lambda values, src: None)
     runtime = runtime_class(engine, {})
     runtime.ensure_started()
     assert "start" in events and engine.errors[-1][0] is None
@@ -738,6 +742,8 @@ def test_gateway_http_routes_and_lifecycle(gateway_module: str) -> None:
         headers: dict[str, str] | None = None,
     ) -> tuple[int, dict[str, Any]]:
         data = None if payload is None else json.dumps(payload).encode("utf-8")
+        if path.startswith("/internal/") and headers is None:
+            headers = {"Authorization": f"Bearer {server.admin_token}"}
         http_request = urllib.request.Request(
             base_url + path,
             data=data,
@@ -752,6 +758,7 @@ def test_gateway_http_routes_and_lifecycle(gateway_module: str) -> None:
             return response.status, json.loads(response.read())
 
     try:
+        assert request("POST", "/internal/sessions", headers={})[0] == 401
         assert request("GET", "/healthz")[0] == 200
         assert request("GET", "/unknown")[0] == 404
         assert request("GET", "/internal/sessions/missing")[0] == 404

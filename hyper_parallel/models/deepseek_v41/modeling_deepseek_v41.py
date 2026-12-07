@@ -722,6 +722,11 @@ def _v41_decoder_layer_forward(
 class DeepseekV41Model(DeepseekV4PreTrainedModel):
     """Depth-configurable V4.1 backbone with optional native vision support."""
 
+    @classmethod
+    def _can_set_experts_implementation(cls) -> bool:
+        """Inspect the native module that owns the reused HF expert layers."""
+        return DeepseekV4PreTrainedModel._can_set_experts_implementation()
+
     def __init__(self, config: Any) -> None:
         """Create the configured backbone and attach active V4.1 modules."""
         super().__init__(config)
@@ -1276,6 +1281,11 @@ class DeepseekV41CroppedForCausalLM(DeepseekV4ForCausalLM):
 
 class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
     """Causal-LM facade shared by full and validation-crop configurations."""
+
+    @classmethod
+    def _can_set_experts_implementation(cls) -> bool:
+        """Keep the facade's backend capabilities consistent with its backbone."""
+        return DeepseekV4ForCausalLM._can_set_experts_implementation()
 
     def __init__(self, config: Any) -> None:
         """Create the configured backbone and unchanged causal-LM facade."""

@@ -28,8 +28,10 @@ The tests exercise the shared-state and context-parallel contracts on CPU:
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 import torch
 from torch import nn
@@ -48,8 +50,12 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.co
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.cp_compressed_sparse_attention2 import (
     CPCompressedSparseAttention2, _CPIndexer,
 )
+from hyper_parallel.components.quantization.config import LowPrecisionConfig
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.indexer import (
     CSA2Indexer,
+)
+from hyper_parallel.components.modules.attention.compressed_sparse_attention2 import (
+    quantized_compressed_sparse_attention2 as csa2_qat,
 )
 from hyper_parallel.distributed.module_binding import MeshBinding, ParallelBinding
 from hyper_parallel.core.activation_memory.api import (
@@ -246,10 +252,10 @@ def _run(layer: nn.Module, state: SharedCompressedAttentionState, gather_counter
     return loss.item(), hidden.grad.clone()
 
 
-def _kv_source_layer(use_cp, state):
+def _kv_source_layer(use_cp, state, *, local_implementation=CompressedSparseAttention2Module):
     """Build a KV-source attention layer and the inputs for one run."""
     torch.manual_seed(11)
-    implementation = _GatherCSA2 if use_cp else CompressedSparseAttention2Module
+    implementation = _GatherCSA2 if use_cp else local_implementation
     layer = implementation(
         _Source(), replace_indexer=False, use_fused_ops=False
     )
@@ -350,10 +356,86 @@ def test_checkpointed_kv_source_matches_plain_and_writes_state_once():
         _assert_recompute_matches_plain(_kv_source_layer, use_cp=use_cp)
 
 
+def test_checkpointed_packed_kv_source_matches_plain_without_cp():
+    """Single-card packed Main/SWA reads retain gradients during recompute."""
+    config = LowPrecisionConfig(enabled=True, dtype_schemes={
+        "main_kv": {"act_format": "fp4_e2m1", "scale_format": "e4m3"},
+        "swa_kv": {"act_format": "fp8_e4m3"},
+    })
+
+    def _builder(use_cp, state):
+        """Bind both physical cache policies to the existing Full fixture."""
+        layer, inputs, gather = _kv_source_layer(
+            use_cp, state, local_implementation=csa2_qat.QuantizedCompressedSparseAttention2Module,
+        )
+        layer.set_main_kv_qat_strategy(csa2_qat.MainKVQATStrategy(config.main_kv))
+        layer.set_swa_kv_qat_strategy(csa2_qat.SWAKVQATStrategy(config.swa_kv))
+        return layer, inputs, gather
+
+    def _pack(value, *_args):
+        """Encode a deterministic CPU byte stand-in for checkpoint ownership."""
+        return (value.detach() + 8).round().clamp(0, 255).to(torch.uint8)
+
+    def _unpack(packed, width, dtype, *_args):
+        """Restore the stand-in value at its original logical width."""
+        if packed.shape[-1] != width:
+            raise ValueError("stand-in cache width changed")
+        return packed.to(dtype) - 8
+
+    def _unpack_swa(packed, width, *_args):
+        """SWA's production decoder returns the local bank in its floating dtype."""
+        return _unpack(packed, width, torch.float32)
+
+    cache_module = "hyper_parallel.components.quantization.quantizers.csa2.csa2_cache"
+    with ExitStack() as stack:
+        for name, implementation in (
+            ("quantize_main_kv", _pack), ("dequantize_main_kv", _unpack),
+            ("quantize_swa_kv", _pack), ("dequantize_swa_kv", _unpack_swa),
+        ):
+            stack.enter_context(mock.patch(f"{cache_module}.{name}", side_effect=implementation))
+        _assert_recompute_matches_plain(_builder, use_cp=False)
+
+
 def test_checkpointed_index_source_matches_plain_and_writes_state_once():
     """A protected Reindex source matches eager execution and publishes once."""
     for use_cp in (False, True):
         _assert_recompute_matches_plain(_index_source_layer, use_cp=use_cp)
+
+
+def test_attention_replacement_binds_independent_kv_formats():
+    """Only configured KV strategies are installed by the existing replacement."""
+    config = LowPrecisionConfig(
+        enabled=True,
+        dtype_schemes={"main_kv": {"act_format": "fp4_e2m1", "scale_format": "e4m3"}},
+    )
+    layer = CompressedSparseAttention2(module=CompressedSparseAttention2Module(_Source(), replace_indexer=False),
+                                       context={"low_precision": config})
+    assert layer._main_kv_qat_strategy.format_config is config.main_kv
+    assert layer._swa_kv_qat_strategy is None
+
+    swa_only = LowPrecisionConfig(enabled=True, dtype_schemes={"swa_kv": {"act_format": "fp8_e4m3"}})
+    layer = CompressedSparseAttention2(module=CompressedSparseAttention2Module(_Source(), replace_indexer=False),
+                                       context={"low_precision": swa_only})
+    assert layer._main_kv_qat_strategy is None
+    assert layer._swa_kv_qat_strategy.format_config is swa_only.swa_kv
+
+    qk_only = LowPrecisionConfig(enabled=True, dtype_schemes={"indexer_qk": {"act_format": "mxfp4"}})
+    source = _IndexSource()
+    source.indexer = _IndexerSource()
+    layer = CompressedSparseAttention2(module=CompressedSparseAttention2Module(source),
+                                       context={"low_precision": qk_only})
+    assert isinstance(layer.indexer._qk_policy, csa2_qat.IndexerQATPolicy)
+    assert layer._main_kv_qat_strategy is None
+    assert layer._swa_kv_qat_strategy is None
+
+    disabled = LowPrecisionConfig(enabled=False, dtype_schemes=qk_only.dtype_schemes)
+    source = _IndexSource()
+    source.indexer = _IndexerSource()
+    layer = CompressedSparseAttention2(module=CompressedSparseAttention2Module(source),
+                                       context={"low_precision": disabled})
+    assert layer.indexer._qk_policy is None
+    assert layer._main_kv_qat_strategy is None
+    assert layer._swa_kv_qat_strategy is None
 
 
 class _RecordingIndexer(nn.Module):

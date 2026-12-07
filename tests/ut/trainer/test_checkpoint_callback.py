@@ -18,6 +18,7 @@ import os
 import tempfile
 import unittest
 import weakref
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Optional, Tuple
 from unittest.mock import MagicMock, patch
@@ -115,6 +116,35 @@ class _FakeCheckpointer:
 
 class TestCheckpointerCallbackRestore(unittest.TestCase):
     """Verify what each restore mode reads back into the trainer."""
+
+    def test_peft_restore_requires_every_current_trainable_weight(self) -> None:
+        """Feature: PEFT weights-only resume.
+
+        Description: Save only the trainable bias, then restore before and after unfreezing the weight.
+        Expectation: The matching adapter is restored without touching the frozen weight, and drift fails.
+        """
+        with tempfile.TemporaryDirectory() as root:
+            if not torch.distributed.is_initialized():
+                torch.distributed.init_process_group(
+                    "gloo", init_method=(Path(root) / "gloo").as_uri(), rank=0, world_size=1)
+                self.addCleanup(torch.distributed.destroy_process_group)
+            trainer = self._build_trainer(root, False)
+            trainer.config.checkpoint.is_peft = True
+            trainer.config.checkpoint.restore_optimizer = False
+            trainer.model = torch.nn.Linear(2, 2)
+            trainer.model.weight.requires_grad_(False)
+            callback = CheckpointerCallback(trainer)
+            frozen_weight = trainer.model.weight.detach().clone()
+            saved_bias = torch.full_like(trainer.model.bias, 7.0)
+            callback.checkpointer.save(os.path.join(root, "global_step_1"), {"model": {"bias": saved_bias}},
+                                       global_step=1)
+            callback.on_train_begin(trainer.state)
+            torch.testing.assert_close(trainer.model.bias, saved_bias)
+            torch.testing.assert_close(trainer.model.weight, frozen_weight)
+
+            trainer.model.weight.requires_grad_(True)
+            with self.assertRaisesRegex(RuntimeError, r"missing.*model\.weight"):
+                CheckpointerCallback(trainer).on_train_begin(trainer.state)
 
     def test_surviving_worker_skips_initial_checkpoint_during_reentry(self) -> None:
         """Feature: Checkpoint initialization runs once per callback instance.

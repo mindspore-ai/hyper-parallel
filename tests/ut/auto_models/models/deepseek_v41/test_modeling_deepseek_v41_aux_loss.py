@@ -52,6 +52,7 @@ from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
 from hyper_parallel.trainer.config import PlanOverride, entries_to_plan_overrides
 from hyper_parallel.trainer.config.resolver import resolve_component
 from tests.common.mark_utils import arg_mark
+from tests.common.rms_norm_reference import rms_norm_reference
 from tests.ut.auto_models.distributed.conftest import FakeDeviceMesh
 
 
@@ -258,6 +259,13 @@ class TestV41RouterAuxLoss(unittest.TestCase):
 
 class TestV41NativeAuxLoss(unittest.TestCase):
     """Exercise the real causal-LM and EP adapter paths on CPU."""
+
+    def setUp(self) -> None:
+        """Keep CPU auxiliary-loss tests independent of the NPU norm extension."""
+        kernel = patch("hyper_parallel.components.modules.common.rms_norm._rms_norm",
+                       side_effect=rms_norm_reference)
+        kernel.start()
+        self.addCleanup(kernel.stop)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_cropped_config_preserves_aux_coefficient_and_upstream_structure(self) -> None:

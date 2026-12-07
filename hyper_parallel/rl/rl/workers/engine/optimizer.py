@@ -17,14 +17,17 @@ from typing import Any
 import torch
 from hyper_parallel.components.optim.mixed_precision_optimizer import Float16OptimizerWithFloat16Params
 from hyper_parallel import SkipDTensorDispatch, hsdp_sync_stream
+from hyper_parallel.models._transformers.model_builder import _validate_optimize_dtype
 from hyper_parallel.core.utils import clip_grad_norm_
 from hyper_parallel.components.optim.mixed_precision_optimizer import MixedPrecisionOptimizer
 
 
 def build_role_optimizer(runtime_config: object, model: torch.nn.Module) -> tuple[object, object]:
     """Build an independent optimizer and scheduler for one trainable role."""
+    fp32_main_params = getattr(runtime_config.optimizer, "fp32_main_params", False)
+    _validate_optimize_dtype(model, fp32_main_params)
     optimizer = runtime_config.optimizer.target.build(model=model).get_optimizer()
-    if getattr(runtime_config.optimizer, "fp32_main_params", False):
+    if fp32_main_params:
         optimizer = Float16OptimizerWithFloat16Params(optimizer, model)
     lr_scheduler = None
     if runtime_config.lr_scheduler is not None:
@@ -51,7 +54,7 @@ def optimizer_step(model: torch.nn.Module, optimizer: Any, max_grad_norm: float)
         norm_limit,
         error_if_nonfinite=True,
     )
-    with SkipDTensorDispatch():
+    with SkipDTensorDispatch(no_skip={torch.zeros_like}):
         if main_optimizer:
             optimizer.step_with_ready_grads()
         else:

@@ -185,9 +185,9 @@ def _prefetch_anchors(
         groups.setdefault(match.first_user, []).append(match)
     users = list(groups)
     anchors = {}
-    for index, user in enumerate(users):
+    for index, group in enumerate(groups.values()):
         if index > 0:
-            for match in groups[user]:
+            for match in group:
                 anchors[match.launch] = users[max(0, index - depth)]
 
     _add_attention_interval_anchors(groups, nodes, order, anchors)

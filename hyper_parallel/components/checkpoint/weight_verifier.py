@@ -326,8 +326,9 @@ def _padding_check(name: str, shard: CheckpointTensorShard, limit: int) -> dict[
             slices = tuple(slice(left, left + size) for left, size in zip(offsets, sizes))
             values = shard.tensor.detach()[slices].cpu()
             _accumulate(record, _difference(values, torch.zeros_like(values), values.dtype), offsets)
-    if record.get("first_difference"):
-        record["first_difference"]["local_index"] = record["first_difference"].pop("hf_index")
+    first_difference = record.get("first_difference")
+    if first_difference:
+        first_difference["local_index"] = first_difference.pop("hf_index")
     return record
 
 

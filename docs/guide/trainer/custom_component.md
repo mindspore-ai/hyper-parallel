@@ -52,7 +52,11 @@ YAML parsing produces `list[PlanOverride]`. The Trainer normalizes this into rep
 2. `replace.implementation` points to a replacement factory importable in the training environment. Supply static arguments with a `{_target_: path, ...}` mapping.
 3. Decorate the factory with `@module_replacement`, declare `module`, `module_fqn`, and `context` parameters, and return a `torch.nn.Module`.
 
-See [`RMSNorm`](../../../hyper_parallel/components/modules/common/rms_norm.py#L269) for a complete implementation.
+See [`RMSNorm`](../../../hyper_parallel/components/modules/common/rms_norm.py#L188) for a complete implementation.
+
+Direct construction with `RMSNorm(hidden_size=128)` or `OffsetRMSNorm(hidden_size=128)` defaults to `eps=1e-6`.
+When replacing a source module with `module=source`, the source epsilon takes precedence over the `eps` argument:
+`RMSNorm` reads `source.eps`, falling back to `source.variance_epsilon`; `OffsetRMSNorm` reads `source.eps`.
 
 Model-family adapters are organized by responsibility: module/weight conversion in `adapter/conversion/`; data encoding, processors,
 transforms, and runtime inputs in `adapter/data/`; model forward contracts in `adapter/runtime/`; CP/EP

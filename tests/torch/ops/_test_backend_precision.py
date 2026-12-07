@@ -70,16 +70,12 @@ def _device(device_type: str) -> str:
     return f"{device_type}:{index}"
 
 
-def _require_implementation(family, variant, backend, device_type, sample):
+def _require_implementation(family, variant, backend, device_type):
     # The inventory audit intentionally uses registry metadata; no public
     # introspection or dependency-probe API is needed by application code.
     """Check hardware compatibility and load the explicitly requested backend."""
     spec = builtin_registry._families[family][variant]  # pylint: disable=protected-access
     implementation = builtin_registry._implementations[(spec, backend, device_type)]  # pylint: disable=protected-access
-    if implementation.check_compatibility is not None:
-        reason = implementation.check_compatibility(sample)
-        if reason is not None:
-            pytest.skip(f"{family}.{variant}/{backend}: {reason}")
     try:
         for package in _OPTIONAL_PACKAGES.get(backend, ()):
             require_package(package)
@@ -108,8 +104,7 @@ def _precision_matrix():
 def test_backend_precision(case: PrecisionCase, backend: str, device_type: str) -> None:
     """Require actual selection and compare every output and argument/parameter VJP."""
     device = _device(device_type)
-    first_tensor = next(arg for arg in case.args if isinstance(arg, torch.Tensor))
-    _require_implementation(case.family, case.variant, backend, device_type, first_tensor.to(device))
+    _require_implementation(case.family, case.variant, backend, device_type)
     check_case(case, backend=backend, device=device)
 
 

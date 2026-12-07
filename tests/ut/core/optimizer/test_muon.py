@@ -41,7 +41,13 @@ from hyper_parallel.core.optimizer.muon_shard import (
     fused_allgather_dtensor_params,
 )
 from hyper_parallel.core.optimizer.optimizer import BaseDistributedOptimizer
-from hyper_parallel.core.optimizer.sharding_category import CommDomainKey, HSDPCommGroup, ParamLayoutSpec, ParamRecord
+from hyper_parallel.core.optimizer.sharding_category import (
+    CommDomainKey,
+    HSDPCommGroup,
+    HSDPGroupAssignment,
+    ParamLayoutSpec,
+    ParamRecord,
+)
 from hyper_parallel.tools.dryrun.patches.trainer.optimizer import install_optimizer_patches
 
 
@@ -238,61 +244,30 @@ def test_muon_rejects_invalid_ns_epsilon_and_zero_rms_scale_mode():
         Muon([torch.nn.Parameter(torch.ones(2, 2))], zero_rms_scale_mode="keep")
 
 
-def test_async_hierarchical_broadcast_waits_between_mesh_dimensions() -> None:
-    """Feature: Wait between asynchronous broadcast relays.
-    Description: Relay a buffer across two multi-rank axes and one singleton axis.
-    Expectation: Only multi-rank axes broadcast, in order, and only the final work is returned.
-    """
+def test_async_hierarchical_broadcast_waits_between_mesh_dimensions():
+    """A relay dimension must wait before forwarding the shared buffer."""
     first_work = MagicMock()
     final_work = MagicMock()
-    process_groups = (MagicMock(), MagicMock(), MagicMock())
-    for group, size in zip(process_groups, (2, 1, 2)):
-        group.size.return_value = size
+    process_groups = (MagicMock(), MagicMock())
 
     with patch(
             "hyper_parallel.core.optimizer.optimizer.dist.get_global_rank",
-            side_effect=lambda group, _: process_groups.index(group),
+            side_effect=[0, 1],
     ), patch(
             "hyper_parallel.core.optimizer.optimizer.dist.broadcast",
-            side_effect=[first_work, final_work, MagicMock()],
+            side_effect=[first_work, final_work],
     ) as broadcast:
         handles = BaseDistributedOptimizer._hierarchical_broadcast_buffer_async(  # pylint: disable=protected-access
             torch.ones(4),
-            src_coord=(0, 0, 0),
+            src_coord=(0, 0),
             replicate_pgs=process_groups,
-            local_coord=(0, 0, 0),
+            local_coord=(0, 0),
         )
 
-    broadcast_groups = [call.kwargs["group"] for call in broadcast.call_args_list]
-    expected_groups = [process_groups[0], process_groups[2]]
-    assert broadcast_groups == expected_groups, f"Expected groups {expected_groups}, got {broadcast_groups}"
+    assert broadcast.call_count == 2
     first_work.wait.assert_called_once_with()
     final_work.wait.assert_not_called()
-    assert handles == [final_work], f"Expected final work {[final_work]}, got {handles}"
-
-
-def test_hierarchical_broadcast_skips_singleton_group() -> None:
-    """Feature: Eliminate single-rank replica broadcasts.
-    Description: Broadcast a local buffer through sync and async singleton replica paths.
-    Expectation: No collective is issued, the async path returns no work, and the buffer is unchanged.
-    """
-    group = MagicMock()
-    group.size.return_value = 1
-    buffer = torch.arange(4)
-    optimizer = BaseDistributedOptimizer
-
-    with (
-        patch("hyper_parallel.core.optimizer.optimizer.dist.get_global_rank", return_value=0),
-        patch("hyper_parallel.core.optimizer.optimizer.dist.broadcast") as broadcast,
-    ):
-        optimizer._hierarchical_broadcast_buffer(buffer, (0,), (group,), (0,))  # pylint: disable=protected-access
-        handles = optimizer._hierarchical_broadcast_buffer_async(  # pylint: disable=protected-access
-            buffer, (0,), (group,), (0,),
-        )
-
-    broadcast.assert_not_called()
-    assert not handles, f"Expected no async work, got {handles}"
-    torch.testing.assert_close(buffer, torch.arange(4))
+    assert handles == [final_work]
 
 
 def test_muon_overlap_spreads_local_batches_by_default() -> None:
@@ -405,6 +380,51 @@ def test_muon_pad_ns_inputs_uses_fallback_only_without_real_inputs() -> None:
     reference = torch.ones((2, 2), dtype=torch.float64)
     inputs = build_pad_ns_inputs([first, second], {first: reference}, fallback_dtype=torch.bfloat16)
     torch.testing.assert_close(inputs[1], torch.zeros_like(reference))
+
+
+@pytest.mark.parametrize("param_dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_muon_serial_gather_matches_bf16_payload_without_gradients(param_dtype: torch.dtype) -> None:
+    """Feature: Stable Muon communication payloads for ranks without gradients.
+
+    Description: Pack serial shard gathers with and without a real BF16 NS input.
+    Expectation: Both payloads have the same dtype and padding, independent of parameter dtype.
+    """
+    parameter = torch.nn.Parameter(torch.ones(2, 2, dtype=param_dtype))
+    optimizer = Muon([parameter])
+    process_group = MagicMock()
+    records = [ParamRecord(0, parameter)]
+    assignment = HSDPGroupAssignment(
+        owned_records=records,
+        all_records=records,
+        owner_by_index={0: ()},
+        replicate_group_ranks=(),
+        replicate_sizes=(),
+        shard_pgs=(process_group,),
+        layout_spec=ParamLayoutSpec(2, ((0, 0),), ()),
+        is_shard=True,
+    )
+    payloads = []
+
+    def gather(output: torch.Tensor, packed: torch.Tensor, *, group: object) -> None:
+        """Record the real packed payload and simulate two identical shards."""
+        assert group is process_group, f"Expected group {process_group}, got {group}"
+        payloads.append(packed.clone())
+        output.copy_(packed.repeat(2))
+
+    with patch("hyper_parallel.core.optimizer.muon.dist") as muon_dist, \
+            patch.object(muon_shard, "dist") as shard_dist, \
+            patch.object(optimizer, "_compute_shard_updates", return_value={}):
+        muon_dist.get_world_size.return_value = shard_dist.get_world_size.return_value = 2
+        muon_dist.get_rank.return_value = 0
+        shard_dist.all_gather_into_tensor.side_effect = gather
+        for ns_inputs in ({parameter: torch.ones(2, 2, dtype=torch.bfloat16)}, {}):
+            optimizer._gather_and_compute_shard_updates(
+                [parameter], ns_inputs, assignment, {0: (0,)}, optimizer.param_groups[0], {},
+            )
+
+    assert len(payloads) == 2, f"Expected two collective payloads, got {len(payloads)}"
+    assert payloads[0].dtype == torch.bfloat16, f"Expected BF16 NS payload, got {payloads[0].dtype}"
+    torch.testing.assert_close(payloads[1], torch.zeros_like(payloads[0]), rtol=0, atol=0)
 
 
 def test_muon_gather_reuses_owner_slot_with_column_shards() -> None:

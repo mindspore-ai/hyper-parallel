@@ -16,15 +16,16 @@
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Callable
 from types import SimpleNamespace
+from typing import Any
 
 import torch
 from torch import nn
 from torch.nn import functional
 
 from hyper_parallel.components.modules.common.spatial_merge_projector import SpatialMergeProjectorModule
-from hyper_parallel.components.modules.common.rms_norm import NativeRMSNormModule
+from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
 from hyper_parallel.components.functional.npu_fusion_attention import npu_fusion_attention_forward
 from hyper_parallel.components.modules.mlp import W1W2SwiGLUMLPModule
 
@@ -133,13 +134,46 @@ def _vision_packed_attention(module: nn.Module, query: torch.Tensor, key: torch.
                       zip(query.split(lengths), key.split(lengths), value.split(lengths))], dim=0)
 
 
-class DeepseekV41VisionRMSNorm(NativeRMSNormModule):
-    """Compatibility constructor for the ordinary FP32-weight vision norm."""
+class DeepseekV41VisionRMSNorm(RMSNormModule):
+    """Retain vision scales in FP32 and round after affine multiplication."""
+
+    rms_norm_cast_order = "after_weight"
+    fp32_weight = True
+    fp32_parameter_names = ("weight",)
 
     def __init__(self, hidden_size: int, eps: float = 1.0e-6) -> None:
-        """Declare the vision scale and final cast policy explicitly."""
-        super().__init__(config=SimpleNamespace(hidden_size=hidden_size, eps=eps),
-                         cast_order="after_weight", fp32_weight=True)
+        """Initialize the vision direct scale in FP32."""
+        super().__init__(hidden_size=hidden_size, eps=eps)
+        self.float()
+
+    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True) -> DeepseekV41VisionRMSNorm:
+        """Preserve loaded FP32 scales and gradients during model dtype conversion."""
+        protected = {id(self.weight)}
+        if self.weight.grad is not None:
+            protected.add(id(self.weight.grad))
+
+        def preserve_scale(tensor: torch.Tensor) -> torch.Tensor:
+            """Move protected tensors without rounding their loaded values."""
+            converted = fn(tensor)
+            if id(tensor) not in protected or converted.dtype == torch.float32:
+                return converted
+            return (converted.float() if tensor.is_meta
+                    else tensor.to(device=converted.device, dtype=torch.float32))
+
+        return super()._apply(preserve_scale, recurse=recurse)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Normalize and scale in FP32 before restoring the activation dtype.
+
+        Args:
+            hidden_states: Activations normalized over their final dimension.
+
+        Returns:
+            Scaled normalized activations in the input dtype.
+        """
+        values = hidden_states.float()
+        normalized = values * torch.rsqrt(values.square().mean(dim=-1, keepdim=True) + self.eps)
+        return (normalized * self.weight.float()).to(hidden_states.dtype)
 
 
 class DeepseekV41VisionPatchEmbed(nn.Module):
@@ -201,11 +235,9 @@ class DeepseekV41VisionBlock(nn.Module):
     def __init__(self, hidden_size: int, num_attention_heads: int, intermediate_size: int) -> None:
         """Create a released V4.1 vision block."""
         super().__init__()
-        self.norm1 = NativeRMSNormModule(config=SimpleNamespace(hidden_size=hidden_size, eps=1e-6),
-                                   cast_order="after_weight", fp32_weight=True)
+        self.norm1 = DeepseekV41VisionRMSNorm(hidden_size=hidden_size, eps=1e-6)
         self.attn = DeepseekV41VisionAttention(hidden_size, num_attention_heads)
-        self.norm2 = NativeRMSNormModule(config=SimpleNamespace(hidden_size=hidden_size, eps=1e-6),
-                                   cast_order="after_weight", fp32_weight=True)
+        self.norm2 = DeepseekV41VisionRMSNorm(hidden_size=hidden_size, eps=1e-6)
         self.mlp = W1W2SwiGLUMLPModule(config=SimpleNamespace(
             hidden_size=hidden_size, intermediate_size=intermediate_size, bias=False))
 
@@ -246,8 +278,7 @@ class DeepseekV41VisionTower(nn.Module):
             )
             for _ in range(int(config.v41_vision_num_hidden_layers))
         ])
-        self.norm = NativeRMSNormModule(config=SimpleNamespace(hidden_size=self.hidden_size, eps=1e-6),
-                                  cast_order="after_weight", fp32_weight=True)
+        self.norm = DeepseekV41VisionRMSNorm(hidden_size=self.hidden_size, eps=1e-6)
 
     def forward(self, patches: torch.Tensor, grid_height: int, grid_width: int) -> torch.Tensor:
         """Encode one image's raster-order ViT patches.

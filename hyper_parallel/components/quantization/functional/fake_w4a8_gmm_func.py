@@ -59,13 +59,13 @@ class FakeW4A8GroupedLinear(GroupedLinear):
         return group_list, GROUP_LIST_OFFSETS
 
     def output_features(self, weight: torch.Tensor) -> int:
-        """Return the output width of a GMM-shaped ``[E,K,N]`` weight."""
+        """Return the output width ``O`` from the live ``[E, O, K]`` weight."""
         return weight.shape[-2]
 
     @property
     def weight_forward_is_rowwise(self) -> bool:
-        """Use the column-wise weight view required by fake W4A8 GMM."""
-        return False
+        """Use the row-wise ``[E, O, K]`` weight view in the forward NT GMM."""
+        return True
 
     def quantize_input(
         self,

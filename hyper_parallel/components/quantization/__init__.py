@@ -44,7 +44,6 @@ from hyper_parallel.components.quantization.ops import (
     validate_fake_w4a8_gmm_runtime,
     validate_w4a8_gmm_runtime,
 )
-from hyper_parallel.components.quantization.modules import GroupedExperts
 from hyper_parallel.components.quantization.quantizers import (
     HiFloat8Quantizer,
     MXFP8Quantizer,
@@ -76,7 +75,6 @@ __all__ = [
     "MXBlockSizeValue",
     "LowPrecisionCapabilityError",
     "LinearStrategy",
-    "GroupedExperts",
     "MXFP8NpuOps",
     "MXFP8Quantizer",
     "MXFP8Tensor",
@@ -104,6 +102,7 @@ __all__ = [
     "validate_w4a8_gmm_runtime",
     "validate_fake_w4a8_gmm_runtime",
 ]
+
 
 def __getattr__(name: str) -> Any:  # pylint: disable=invalid-name
     """Defer the Linear compatibility export to avoid a cycle with its canonical package."""

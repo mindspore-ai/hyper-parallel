@@ -18,13 +18,14 @@
 import unittest
 from copy import deepcopy
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 
 from examples.torch.module_family.config import (
-    MegaMhcConfig, SpatialMergeProjectorConfig, RotaryEmbeddingConfig, RMSNormConfig,
+    MegaMhcConfig, SpatialMergeProjectorConfig, RotaryEmbeddingConfig,
     SwiGLUMLPConfig, SharedExpertConfig, GateConfig, EngramConfig,
 )
 from hyper_parallel.components.modules import (
@@ -39,6 +40,7 @@ from hyper_parallel.models.module_build import prepare_model_components
 from hyper_parallel.models.replacement import ModuleReplacementSpec
 from hyper_parallel.models.materialization import MaterializationContext, rebuild_materialized_state
 from tests.common.mark_utils import arg_mark
+from tests.common.rms_norm_reference import rms_norm_reference
 
 
 class TestAdditionalFamilies(unittest.TestCase):
@@ -178,15 +180,17 @@ class TestAdditionalFamilies(unittest.TestCase):
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_eager_norm_and_clamped_mlp_shared(self):
         """Feature: Additional families.
-        Description: Ordinary norm and clamped activation retain dtype and gradient contracts.
-        Expectation: Eager norm and clamped mlp shared.
+        Description: A Torch kernel stand-in verifies norm dtype and gradients alongside native clamped MLPs.
+        Expectation: Normalization contracts and clamped MLP/shared components match independent formulas.
         """
         for factory in (RMSNorm, OffsetRMSNorm):
-            member = factory(config=RMSNormConfig(8))
+            member = factory(hidden_size=8, eps=1e-5)
             x = torch.randn(2, 8, dtype=torch.bfloat16, requires_grad=True)
             expected = (x.float() / (x.float().square().mean(-1, keepdim=True) + 1e-5).sqrt()).to(x.dtype)
-            torch.testing.assert_close(member(x), expected)
-            member(x).sum().backward()
+            with patch("hyper_parallel.components.modules.common.rms_norm._rms_norm",
+                       side_effect=rms_norm_reference):
+                torch.testing.assert_close(member(x), expected)
+                member(x).sum().backward()
             self.assertTrue(torch.isfinite(x.grad).all())
         for factory, config in ((SwiGLUMLP, SwiGLUMLPConfig(4, 6, swiglu_limit=0.2)),
                                 (SharedExpert, SharedExpertConfig(4, 6, swiglu_limit=0.2))):

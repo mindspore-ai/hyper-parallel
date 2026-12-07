@@ -21,6 +21,7 @@ is the how-to.
 ## Hard constraints (short)
 
 - **Runner:** pytest. **Authoring:** prefer `unittest.TestCase` where existing UT does.
+- Do **not** add `@arg_mark` — that decorator is ST-only.
 - UT is hardware-agnostic; mock distributed communication; no real NPU/GPU requirement for logic UT.
 - File naming: `test_<src_file_name>.py` under `tests/ut/...`
 - Arrange–Act–Assert; clear caches in setUp/tearDown when touching mesh/layout globals.

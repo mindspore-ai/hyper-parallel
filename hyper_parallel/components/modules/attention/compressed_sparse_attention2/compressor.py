@@ -17,13 +17,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from types import SimpleNamespace
 from typing import Any
 
 import torch
 from torch import nn
 
-from hyper_parallel.components.modules.common.rms_norm import NativeRMSNormModule, RMSNorm
+from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
 
 
 class CSA2Compressor(nn.Module):
@@ -39,12 +38,8 @@ class CSA2Compressor(nn.Module):
         self.wkv = nn.Linear(config.hidden_size, config.head_dim, bias=False)
         if compress_ratio > 1:
             self.wgate = nn.Linear(config.hidden_size, config.head_dim, bias=False)
-        # This is a source subtree until the enclosing CSA2 family is selected.
-        norm = NativeRMSNormModule(
-            config=SimpleNamespace(hidden_size=config.head_dim, eps=config.rms_norm_eps),
-            cast_order="before_weight",
-        )
-        self.norm = RMSNorm(module=norm)
+        # The enclosing source attention remains eligible for whole-module family replacement.
+        self.norm = RMSNormModule(hidden_size=config.head_dim, eps=config.rms_norm_eps)
 
     @staticmethod
     def pool(projected: torch.Tensor, plan: Any) -> torch.Tensor:

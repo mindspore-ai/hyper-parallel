@@ -37,6 +37,8 @@ class FullyAsyncRollouter:
 
     def __init__(self, config: Mapping[str, Any], connection: Any, results: Any, source: Optional[dict]) -> None:
         """Build the prompt source, collector and versioned sampling client."""
+        config = dict(config)
+        generation_token = config.pop("_generation_token", None)
         self.config = config
         self.settings = AsyncTrainingConfig.from_mapping(config["async_training"])
         self.trace = EventTrace(self.settings.audit_dir, "rollouter")
@@ -46,7 +48,8 @@ class FullyAsyncRollouter:
                                            config["train"]["seed"], source)
         if config["agentic"].get("runner", "internal") == "internal":
             load_agentic_module(config["agentic"]["module_path"])
-        self.client = AsyncGenerationClient.from_config(config, self.settings.operation_timeout)
+        self.client = AsyncGenerationClient.from_config(config, self.settings.operation_timeout,
+                                                      generation_token=generation_token)
         self.groups: dict[int, tuple[SamplingTask, float, list]] = {}
         self.collector = CandidateCollector(config, self.client)
         self.next_probe = 0.0
@@ -163,7 +166,7 @@ class AsyncRuntime:
 
     def __init__(
         self, config: Mapping[str, Any], buffer: ExperienceBuffer, source: Optional[dict] = None,
-        target: Any = run_rollouter, control_client: Any = None,
+        target: Any = run_rollouter, control_client: Any = None, *, credentials: tuple[str, str] | None = None,
     ) -> None:
         """Create the producer process and its bounded IPC channels."""
         self.settings = buffer.settings
@@ -172,10 +175,13 @@ class AsyncRuntime:
         self.client = control_client
         self.codex = config.get("agentic", {}).get("runner") == "codex"
         if self.client is None:
-            self.client = AsyncGenerationClient.from_config(config, self.settings.operation_timeout)
+            self.client = AsyncGenerationClient.from_config(config, self.settings.operation_timeout,
+                                                          control_token=credentials[1] if credentials else None)
         context = mp.get_context("spawn")
         self.connection, child = context.Pipe()
         self.results = context.Queue(maxsize=self.settings.max_buffer_groups)
+        if credentials:
+            config = dict(config, _generation_token=credentials[0])
         self.process = context.Process(target=target, args=(config, child, self.results, source),
                                        name="HyperRL-Rollouter")
         self.messages: dict[str, Any] = {}

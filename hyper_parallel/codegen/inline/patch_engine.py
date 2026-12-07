@@ -218,21 +218,23 @@ def _constructor_replacement(source: str, tree: ast.Module, node: ast.Assign,
 
 
 def _direct_constructor_replacement(tree: ast.Module, call: ast.Call, patch: ConstructorReplacePatch) -> str:
-    """Keep source defaults when a concrete member has different direct-construction defaults."""
+    """Bind source arguments by name and retain defaults for keyword-only target constructors."""
     if any(isinstance(arg, ast.Starred) for arg in call.args) or any(kw.arg is None for kw in call.keywords):
         raise ValueError(f"codegen: {patch.old_ctor} has unpacked arguments that cannot be bound offline")
     positional, defaults = _source_constructor_parameters(tree, patch.old_ctor)
-    supplied = set(positional[:len(call.args)]) | {kw.arg for kw in call.keywords}
-    arguments = list(call.args)
-    keywords = {kw.arg: kw.value for kw in call.keywords}
+    if len(call.args) > len(positional):
+        raise ValueError(f"codegen: {patch.old_ctor} has too many positional arguments to bind offline")
+    keywords = dict(zip(positional, call.args))
+    for kw in call.keywords:
+        if kw.arg in keywords:
+            raise ValueError(f"codegen: {patch.old_ctor} received multiple values for {kw.arg!r}")
+        keywords[kw.arg] = kw.value
+    supplied = set(keywords)
     keywords.update({name: value for name, value in defaults.items() if name not in supplied})
     overrides = ast.parse(f"_constructor({', '.join(patch.keyword_args)})", mode="eval").body
     for kw in overrides.keywords:
-        if kw.arg in positional[:len(arguments)]:
-            arguments[positional.index(kw.arg)] = kw.value
-        else:
-            keywords[kw.arg] = kw.value
-    result = ast.Call(func=ast.Name(id=patch.new_ctor, ctx=ast.Load()), args=arguments,
+        keywords[kw.arg] = kw.value
+    result = ast.Call(func=ast.Name(id=patch.new_ctor, ctx=ast.Load()), args=[],
                       keywords=[ast.keyword(arg=name, value=value) for name, value in keywords.items()])
     return ast.unparse(result)
 

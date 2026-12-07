@@ -29,20 +29,6 @@ from setuptools.command.install import install
 ROOT_DIR = os.path.dirname(__file__)
 logger = logging.getLogger(__name__)
 
-TORCH26_REQUIRES = [
-    "torch==2.6.0",
-    "torch-npu==2.6.0.post3",
-]
-
-TORCH27_REQUIRES = [
-    "torch==2.7.1",
-    "torch-npu==2.7.1",
-]
-
-TORCH29_REQUIRES = [
-    "torch==2.9.1",
-    "torch-npu==2.9.1",
-]
 
 def _read_requirements(requirements_path: str) -> list[str]:
     """Read Python requirement lines from a repository-local file."""
@@ -71,19 +57,6 @@ def get_platform() -> str:
     return f"{platform.system().strip().lower()}_{platform.machine().strip().lower()}"
 
 
-def get_description() -> str:
-    """
-    Get description.
-
-    Returns:
-        str, wheel package description.
-    """
-    os_info = get_platform()
-    cpu_info = platform.machine().strip()
-
-    return f'hyper_parallel platform: {os_info}, cpu: {cpu_info}'
-
-
 def get_install_requires() -> list[str]:
     """
     Get install requirements.
@@ -92,22 +65,6 @@ def get_install_requires() -> list[str]:
         list, list of dependent packages.
     """
     return _read_requirements('requirements.txt')
-
-
-def get_extra_requires() -> dict[str, list[str]]:
-    """
-    Get optional framework requirements.
-
-    Returns:
-        dict, optional dependency groups keyed by extra name.
-    """
-    return {
-        "torch": list(TORCH29_REQUIRES),
-        "torch26": list(TORCH26_REQUIRES),
-        "torch27": list(TORCH27_REQUIRES),
-        "torch29": list(TORCH29_REQUIRES),
-        "all": list(TORCH29_REQUIRES),
-    }
 
 
 def update_permissions(path: str) -> None:
@@ -161,11 +118,9 @@ class EggInfo(egg_info):
 
     def run(self) -> None:
         """Regenerate package metadata and normalize its permissions."""
-        egg_info_dir = os.path.join(os.path.dirname(
-            __file__), 'hyper_parallel.egg-info')
-        shutil.rmtree(egg_info_dir, ignore_errors=True)
+        # Isolated metadata builds can run while pip still reads the checkout's metadata.
         super().run()
-        update_permissions(egg_info_dir)
+        update_permissions(self.egg_info)
 
 
 class BuildPy(build_py):
@@ -173,6 +128,8 @@ class BuildPy(build_py):
 
     def run(self) -> None:
         """Build Python sources and copy the explicitly prepared indexed helper."""
+        if self.editable_mode:
+            return
         shutil.rmtree(self.build_lib, ignore_errors=True)
         super().run()
         target_lib_dir = os.path.join(self.build_lib, 'hyper_parallel')
@@ -231,27 +188,31 @@ if __name__ == '__main__':
         'install': Install,
     }
     setup(
-        name='hyper_parallel',
+        name='hyper-parallel',
         version='1.2.0.dev0',
-        author='The MindSpore Authors',
-        url='https://www.mindspore.cn',
-        download_url='https://gitcode.com/mindspore/hyper-parallel/tags',
+        author=(
+            'The HyperParallel team with the help of all our contributors '
+            '(https://github.com/mindspore-ai/hyper-parallel/graphs/contributors)'
+        ),
+        url='https://github.com/mindspore-ai/hyper-parallel',
+        download_url='https://github.com/mindspore-ai/hyper-parallel/releases',
         project_urls={
-            'Sources': 'https://gitcode.com/mindspore/hyper-parallel',
-            'Issue Tracker': 'https://gitcode.com/mindspore/hyper-parallel/issues',
+            'Sources': 'https://github.com/mindspore-ai/hyper-parallel',
+            'Issue Tracker': 'https://github.com/mindspore-ai/hyper-parallel/issues',
         },
-        description=get_description(),
+        description='A SuperPod-Affinity Training Acceleration Framework.',
         long_description=get_readme_content(),
         long_description_content_type="text/markdown",
         test_suite="tests",
         packages=find_packages(exclude=["*tests*"]) + find_namespace_packages(
             include=["hyper_parallel.rl", "hyper_parallel.rl.rl", "hyper_parallel.rl.rl.*",
                      "hyper_parallel.rl.examples", "hyper_parallel.rl.examples.*",
-                     "examples.torch.module_family", "examples.torch.module_family.*"],
+                     "examples.torch.module_family", "examples.torch.module_family.*", "examples.predict"],
         ),
         platforms=[get_platform()],
         include_package_data=True,
         package_data={
+            'hyper_parallel.components.ops': ['py.typed'],
             'hyper_parallel.core.shard.ops': ['yaml/*.yaml'],
             'hyper_parallel.components.functional._triton.gated_delta_net': ['GDN_LICENSE'],
             'hyper_parallel.components.functional._triton.kimi_delta_attention': ['KDA_README.md'],
@@ -278,7 +239,6 @@ if __name__ == '__main__':
         distclass=BinaryDistribution,
         python_requires='>=3.10,<3.13',
         install_requires=get_install_requires(),
-        extras_require=get_extra_requires(),
         classifiers=[
             'Development Status :: 4 - Beta',
             'Environment :: Console',

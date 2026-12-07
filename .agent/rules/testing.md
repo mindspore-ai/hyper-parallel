@@ -11,11 +11,14 @@ paths:
 
 ## Framework
 
-- **Runner:** pytest with custom markers in `tests/common/mark_utils.py` (`@arg_mark`).
+- **Runner:** pytest. Custom markers in `tests/common/mark_utils.py` (`@arg_mark`) are **ST only**; UT must not use them.
 - **Authoring:** prefer `unittest.TestCase` where existing UT/shard-op UT does. Pytest runs those classes; do not invent a second parallel style without cause.
 - Shard-op UT/ST extras: `.agent/rules/distributed-op-testing.md`. Assertion message style: `.agent/rules/test-assertion-style.md`. How-to for new UT: skill `add-unit-test`.
 
-## Markers
+## Markers (ST Only)
+
+`@arg_mark` marks system tests. **Do not add it to UT** — UT runs under plain pytest without
+platform/level/card markers.
 
 ```python
 @arg_mark(

@@ -15,6 +15,7 @@
 """Training loop progress, independent of publication versions."""
 from dataclasses import dataclass
 
+
 @dataclass
 class RLTrainerState:
     """Mutable state owned by the synchronous RL orchestration loop."""

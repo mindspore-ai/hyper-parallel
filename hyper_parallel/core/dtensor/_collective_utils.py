@@ -29,7 +29,11 @@ def _ensure_mesh_process_groups(mesh: DeviceMesh) -> None:
     """Lazily create per-axis process groups when mesh was built with ``init_backend=False``."""
     if hasattr(mesh, "_dim_group_names") and mesh._dim_group_names is not None:
         return
-    mesh._initialize_process_groups()  # pylint: disable=protected-access
+    mesh._dim_group_names = DeviceMesh._init_process_groups(  # pylint: disable=protected-access
+        mesh._mesh_shape,
+        mesh.mesh_dim_names,
+        mesh._rank_list,
+    )
 
 
 def mesh_scatter(

@@ -53,7 +53,7 @@ models/deepseek_v32/
 
 ## Requirements
 
-- Transformers with `deepseek_v32`: `requirements.txt` requires `transformers>=5.11.0`; the existing native-model
+- Transformers with `deepseek_v32`: `requirements.txt` requires `transformers>=5.11.0,<5.20`; the existing native-model
   validation record is 5.13.1. The new expert-family contract was checked against 5.13.1 source; this migration
   has not repeated hardware numerical or distributed acceptance.
 - Ascend NPU with CANN and `cann_ops_transformer` for the DSA operators; see the

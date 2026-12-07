@@ -5,7 +5,7 @@
 #
 #   source       : transformers.models.qwen3_moe.modeling_qwen3_moe
 #   architecture : Qwen3MoeForCausalLM
-#   parallel_dims: tp=2 cp=2 ep=2 pp=1 sp=True loss_parallel=True
+#   parallel_dims: tp=1 cp=1 ep=1 pp=1 sp=False loss_parallel=False
 #   injections   : 0 rule(s)
 #   runtime      : mesh / FSDP2 / PP / AC / compile still handled by runtime
 #
@@ -20,15 +20,191 @@
 #   model.layers.2.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
 #   model.layers.3.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
 #   model.layers.3.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.4.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.4.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.5.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.5.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.6.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.6.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.7.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.7.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.8.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.8.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.9.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.9.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.10.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.10.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.11.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.11.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.12.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.12.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.13.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.13.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.14.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.14.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.15.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.15.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.16.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.16.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.17.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.17.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.18.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.18.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.19.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.19.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.20.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.20.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.21.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.21.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.22.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.22.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.23.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.23.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.24.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.24.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.25.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.25.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.26.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.26.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.27.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.27.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.28.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.28.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.29.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.29.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.30.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.30.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.31.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.31.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.32.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.32.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.33.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.33.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.34.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.34.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.35.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.35.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.36.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.36.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.37.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.37.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.38.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.38.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.39.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.39.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.40.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.40.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.41.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.41.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.42.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.42.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.43.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.43.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.44.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.44.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.45.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.45.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.46.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.46.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.47.input_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
+#   model.layers.47.post_attention_layernorm: Qwen3MoeRMSNorm -> RMSNormModule
 #   model.norm: Qwen3MoeRMSNorm -> RMSNormModule
-#   model.layers.0.self_attn: Qwen3MoeAttention -> CPGroupedQueryAttentionModule
-#   model.layers.1.self_attn: Qwen3MoeAttention -> CPGroupedQueryAttentionModule
-#   model.layers.2.self_attn: Qwen3MoeAttention -> CPGroupedQueryAttentionModule
-#   model.layers.3.self_attn: Qwen3MoeAttention -> CPGroupedQueryAttentionModule
-#   model.layers.0.mlp.experts: Qwen3MoeExperts -> EPGroupedExperts
-#   model.layers.1.mlp.experts: Qwen3MoeExperts -> EPGroupedExperts
-#   model.layers.2.mlp.experts: Qwen3MoeExperts -> EPGroupedExperts
-#   model.layers.3.mlp.experts: Qwen3MoeExperts -> EPGroupedExperts
+#   model.layers.0.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.1.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.2.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.3.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.4.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.5.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.6.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.7.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.8.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.9.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.10.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.11.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.12.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.13.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.14.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.15.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.16.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.17.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.18.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.19.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.20.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.21.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.22.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.23.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.24.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.25.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.26.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.27.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.28.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.29.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.30.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.31.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.32.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.33.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.34.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.35.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.36.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.37.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.38.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.39.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.40.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.41.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.42.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.43.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.44.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.45.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.46.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.47.self_attn: Qwen3MoeAttention -> GroupedQueryAttentionModule
+#   model.layers.0.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.1.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.2.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.3.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.4.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.5.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.6.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.7.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.8.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.9.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.10.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.11.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.12.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.13.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.14.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.15.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.16.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.17.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.18.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.19.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.20.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.21.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.22.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.23.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.24.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.25.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.26.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.27.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.28.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.29.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.30.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.31.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.32.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.33.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.34.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.35.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.36.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.37.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.38.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.39.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.40.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.41.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.42.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.43.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.44.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.45.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.46.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
+#   model.layers.47.mlp.experts: Qwen3MoeExperts -> GroupedExpertsModule
 #
 #                🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨
 #           This file was automatically generated from src/transformers/models/qwen3_moe/modular_qwen3_moe.py.
@@ -85,38 +261,9 @@ from transformers.utils.output_capturing import OutputRecorder, capture_outputs
 from transformers.models.qwen3_moe.configuration_qwen3_moe import Qwen3MoeConfig
 
 
-import hyper_parallel.components.modules.attention.grouped_query_attention.cp_grouped_query_attention
-from hyper_parallel.components.modules.moe.grouped_experts.ep.ep_grouped_experts import EPGroupedExperts
+from hyper_parallel.components.modules.attention.grouped_query_attention.grouped_query_attention import GroupedQueryAttentionModule
 from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
-
-
-
-
-class CPGroupedQueryAttentionModule(hyper_parallel.components.modules.attention.grouped_query_attention.cp_grouped_query_attention.CPGroupedQueryAttentionModule):
-
-    _hp_boundary_form = "tp_collective"
-
-    def _forward_impl(self, hidden_states, position_embeddings=None, attention_mask=None, past_key_values=None, actual_seq_len=None, **kwargs):
-        return (*super().forward(hidden_states, position_embeddings, attention_mask, past_key_values, actual_seq_len, **kwargs),)
-    def forward(self, hidden_states, position_embeddings=None, attention_mask=None, past_key_values=None, actual_seq_len=None, **kwargs):
-        # [HYPER TP-COLLECTIVE] statically lowered boundary — the runtime
-        # re-validates this form at install time and replaces the forward
-        # with the generic engine on any mismatch.
-        # hidden_states: tp S(1) -> R ==> all_gather(dim=1)
-        hidden_states = self._hp_tp.all_gather(hidden_states, dim=1)
-        # [HYPER TP-COLLECTIVE] original forward body (now ``_forward_impl``)
-        outputs = self._forward_impl(
-            hidden_states,
-            position_embeddings,
-            attention_mask,
-            past_key_values,
-            actual_seq_len,
-            **kwargs,
-        )
-        # output: tp P(sum) -> S(1) ==> reduce_scatter(dim=1)
-        _hp_output_0 = self._hp_tp.reduce_scatter(outputs[0], dim=1)
-        outputs = (_hp_output_0, *outputs[1:])
-        return outputs
+from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import GroupedExpertsModule
 
 
 
@@ -342,7 +489,7 @@ class Qwen3MoeTopKRouter(nn.Module):
 class Qwen3MoeSparseMoeBlock(nn.Module):
     def __init__(self, config: Qwen3MoeConfig):
         super().__init__()
-        self.experts = EPGroupedExperts(module=Qwen3MoeExperts(config), context={'tp_size': 2, 'cp_size': 2, 'ep_size': 2, 'pp_size': 1, 'num_layers': 4})
+        self.experts = GroupedExpertsModule(module=Qwen3MoeExperts(config), activation_dtype='input', context={'tp_size': 1, 'cp_size': 1, 'ep_size': 1, 'pp_size': 1, 'num_layers': 48})
         self.gate = Qwen3MoeTopKRouter(config)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -377,7 +524,7 @@ class Qwen3MoeRMSNorm(nn.Module):
 class Qwen3MoeDecoderLayer(GradientCheckpointingLayer):
     def __init__(self, config: Qwen3MoeConfig, layer_idx: int):
         super().__init__()
-        self.self_attn = CPGroupedQueryAttentionModule(module=Qwen3MoeAttention(config, layer_idx), fuse_qkv=True, overlap=False, ulysses_degree=1)
+        self.self_attn = GroupedQueryAttentionModule(module=Qwen3MoeAttention(config, layer_idx), fuse_qkv=True)
         if (layer_idx not in config.mlp_only_layers) and (
             config.num_experts > 0 and (layer_idx + 1) % config.decoder_sparse_step == 0
         ):

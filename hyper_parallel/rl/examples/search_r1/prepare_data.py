@@ -31,6 +31,15 @@ DEFAULT_SOURCE = (
 )
 
 
+def _sha256(path: Path) -> str:
+    """Hash files with bounded temporary memory."""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def _builtin(value: Any) -> Any:
     if hasattr(value, "tolist"):
         return _builtin(value.tolist())
@@ -155,17 +164,17 @@ def main() -> None:
     manifest = {
         "split_protocol": "independent_sources" if args.validation_input else "single_source_holdout",
         "additional_sources": [{"path": str(path.resolve()),
-                                "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+                                "sha256": _sha256(path)}
                                for path in args.additional_input],
         "validation_source": ({"path": str(args.validation_input.resolve()),
-                               "sha256": hashlib.sha256(args.validation_input.read_bytes()).hexdigest()}
+                               "sha256": _sha256(args.validation_input)}
                               if args.validation_input else None),
         "source": str(source.resolve()), "source_url": args.source_url if args.input is None else None,
-        "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(), "source_rows": len(frame),
+        "source_sha256": _sha256(source), "source_rows": len(frame),
         "seed": args.seed, "train_samples": len(train), "test_samples": len(test),
         "preserved_test": str(args.preserve_test) if args.preserve_test else None,
         "split_overlap": len(set(train.question_id) & set(test.question_id)),
-        "sha256": {name: hashlib.sha256((args.output_dir / f"{name}.parquet").read_bytes()).hexdigest()
+        "sha256": {name: _sha256(args.output_dir / f"{name}.parquet")
                    for name in ("train", "test")},
     }
     (args.output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -187,6 +196,7 @@ def independent_splits(train_source: pd.DataFrame, validation_source: pd.DataFra
     """Select fixed holdouts from dev and reject cross-source ID/question leakage."""
     for frame in (train_source, validation_source):
         _validate_source(frame)
+
     def normalize(values):
         """Normalize question text before checking split overlap."""
         return set(values.str.casefold().str.split().str.join(" "))

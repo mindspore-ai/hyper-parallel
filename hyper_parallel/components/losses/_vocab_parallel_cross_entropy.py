@@ -466,6 +466,7 @@ def vocab_parallel_cross_entropy_local(
         mesh_dim,
     )
 
+
 def entropy_from_logits(logits: Tensor, *, mesh: DeviceMesh, chunk_size: Optional[int] = None) -> Tensor:
     """Return FP32 per-token entropy; optionally process ``chunk_size`` tokens at a time.
 

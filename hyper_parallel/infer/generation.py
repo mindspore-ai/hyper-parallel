@@ -13,8 +13,10 @@
 # limitations under the License.
 # ============================================================================
 """Prefill + decode generation loop."""
+
+from __future__ import annotations
 import inspect
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 import torch.distributed as dist
@@ -27,6 +29,7 @@ from hyper_parallel.infer.kv_cache import (
 from hyper_parallel.infer.sampler import sample_next_token
 from hyper_parallel.infer.utils import (
     GenerationConfig,
+    GenerationResult,
     append_attention_mask,
     apply_logits_processors,
     build_causal_mask,
@@ -373,10 +376,15 @@ def _validate_generate_inputs(
     input_ids: torch.Tensor,
     attention_mask: Optional[torch.Tensor],
 ) -> None:
-    if input_ids.ndim != 2:
+    """Validate nonempty token batches and contiguous left-padding masks."""
+    if input_ids.ndim != 2 or input_ids.numel() == 0:
         raise ValueError("input_ids must have shape (batch, seq)")
     if attention_mask is not None and attention_mask.shape != input_ids.shape:
         raise ValueError("attention_mask must match input_ids shape")
+    if attention_mask is not None and (
+            torch.any((attention_mask != 0) & (attention_mask != 1))
+            or torch.any(attention_mask[:, 1:] < attention_mask[:, :-1])):
+        raise ValueError("attention_mask must describe contiguous left padding")
     if attention_mask is not None and torch.any(attention_mask.long().sum(dim=-1) == 0):
         raise ValueError("attention_mask rows must contain at least one valid token")
 
@@ -440,6 +448,7 @@ def _prepare_generation_context(
         "generated_counts": torch.zeros(
             input_ids.size(0), device=input_ids.device, dtype=torch.long,
         ),
+        "finish_codes": torch.zeros(input_ids.size(0), device=input_ids.device, dtype=torch.long),
         "unfinished": torch.ones(
             input_ids.size(0), device=input_ids.device, dtype=torch.bool,
         ),
@@ -519,9 +528,10 @@ def _append_next_token(context: dict, next_tokens: torch.Tensor, config: Generat
         next_tokens,
     )
     if config.eos_token_id is not None:
-        context["unfinished"] = (
-            context["unfinished"] & (next_tokens.squeeze(-1) != config.eos_token_id)
-        )
+        eos_ids = torch.as_tensor(config.eos_token_id, device=next_tokens.device).reshape(-1)
+        finished = (next_tokens == eos_ids).any(dim=-1) & context["unfinished"]
+        context["finish_codes"].masked_fill_(finished, 1)
+        context["unfinished"] = context["unfinished"] & ~finished
     return next_tokens
 
 
@@ -535,6 +545,7 @@ def _should_finish_generation(
     if config.eos_token_id is not None and not context["unfinished"].any():
         return True
     if should_stop_generation(context["sequences"], logits, config):
+        context["finish_codes"].masked_fill_(context["unfinished"], 2)
         return True
     return step == config.max_new_tokens - 1
 
@@ -595,19 +606,42 @@ def _decode(
 
 @torch.no_grad()
 def generate(
-    model,
+    model: Any,
     input_ids: torch.Tensor,
     generation_config: Optional[GenerationConfig] = None,
     attention_mask: Optional[torch.Tensor] = None,
-    **kwargs,
-) -> torch.Tensor:
-    """Generate token ids from a causal language model."""
+    *,
+    return_dict: bool = False,
+    **kwargs: Any,
+) -> torch.Tensor | GenerationResult:
+    """Generate tokens using the shared prefill/decode loop.
+
+    Args:
+        model: Causal language model returning logits and optional cache.
+        input_ids: Left-padded prompt token ids.
+        generation_config: Engine configuration; defaults to EOS=2 and PAD=0.
+            Set ``eos_token_id=None`` to disable EOS-based stopping. Model generation
+            metadata is not applied automatically.
+        attention_mask: Binary prompt mask, required for padded input.
+        return_dict: Return lengths and finish reasons in addition to sequences.
+        **kwargs: Unknown arguments are rejected.
+
+    Returns:
+        A Tensor by default, or GenerationResult when return_dict is true.
+    """
     if kwargs:
         raise TypeError(f"Unexpected generate kwargs: {sorted(kwargs)}")
     config = generation_config or GenerationConfig()
     _validate_generate_inputs(input_ids, attention_mask)
     if config.max_new_tokens == 0:
-        return _finalize_zero_new_tokens(input_ids, attention_mask, config)
+        sequences = _finalize_zero_new_tokens(input_ids, attention_mask, config)
+        if not return_dict:
+            return sequences
+        return GenerationResult(
+            sequences, _prompt_lengths(input_ids, attention_mask),
+            torch.zeros(input_ids.size(0), device=input_ids.device, dtype=torch.long),
+            ["length"] * input_ids.size(0),
+        )
 
     was_training = getattr(model, "training", False)
     model.eval()
@@ -627,7 +661,11 @@ def generate(
                 next_logits,
                 config,
             )
-            next_tokens = sample_next_token(next_logits, context["sequences"], config)
+            # Padding is not part of a request's history, even when pad equals EOS.
+            history = context["sequences"]
+            if context["current_attention_mask"] is not None:
+                history = history.masked_fill(context["current_attention_mask"] == 0, -1)
+            next_tokens = sample_next_token(next_logits, history, config)
             next_tokens = _append_next_token(context, next_tokens, config)
             if _should_finish_generation(context, next_logits, config, step):
                 break
@@ -637,12 +675,19 @@ def generate(
                 _update_cache(context["cache"], outputs)
             logits = _required_logits(outputs)
 
-        return _finalize_sequences(
+        sequences = _finalize_sequences(
             context["sequences"],
             initial_attention_mask=context["initial_attention_mask"],
             prompt_lengths=context["prompt_lengths"],
             generated_counts=context["generated_counts"],
             pad_token_id=config.pad_token_id,
+        )
+        if not return_dict:
+            return sequences
+        reasons = ("length", "eos", "stop")
+        return GenerationResult(
+            sequences, context["prompt_lengths"], context["generated_counts"],
+            [reasons[code] for code in context["finish_codes"].tolist()],
         )
     finally:
         if was_training:

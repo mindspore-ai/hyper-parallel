@@ -24,11 +24,16 @@ from typing import Any
 import torch
 import torch.distributed._functional_collectives as funcol
 
+from hyper_parallel.components.quantization.quantizers.csa2 import CSA2CacheQuantizer
+from hyper_parallel.components.quantization.tensor.csa2_cache_tensor import CSA2CacheTensor
 from hyper_parallel.core.activation_memory.api import checkpoint_exclude_wrapper
 from hyper_parallel.core.activation_memory.recompute_state import is_recomputing
 from hyper_parallel.core.utils.communication import differentiable_all_to_all_single
 from hyper_parallel.distributed.context_parallel.compressed_document import (
     document_compression_plan, launch_compressed_bank,
+)
+from hyper_parallel.distributed.context_parallel.csa2_cache_transport import (
+    launch_packed_bank_gather, launch_packed_sequence_dispatch,
 )
 from hyper_parallel.distributed.context_parallel.indexer_balance import (
     launch_indexer_inputs, resolve_indexer_balance_block_size, validate_indexer_hybrid_threshold,
@@ -37,22 +42,13 @@ from hyper_parallel.distributed.context_parallel.sequence_dispatch import (
     async_sequence_dispatch, document_prefix_route, sliding_window_route,
 )
 from .compressed_sparse_attention2 import (
-    CSA2AttentionInputs, CSA2DocumentInputs, CompressedSparseAttention2Module,
+    CSA2AttentionInputs, CSA2DocumentInputs,
     SharedCompressedAttentionState, _apply_v41_rope,
 )
 from .compressor import CSA2Compressor
 from .document_layout import SharedCompressedPackedSequence
 from .indexer import CSA2Indexer, CSA2IndexerOutput
-
-
-def _reduce_scores(tensor: torch.Tensor, *, group: Any) -> torch.Tensor:
-    """Sum detached Indexer/teacher head contributions over TP."""
-    return funcol.all_reduce(tensor.contiguous(), "sum", group)
-
-
-def _launch_bank(tensor: torch.Tensor, dim: int, context: Any) -> Any:
-    """Borrow the framework's differentiable asynchronous sequence gather."""
-    return context.launch_gather_sequence(tensor, dim=dim).collective
+from .quantized_compressed_sparse_attention2 import QuantizedCompressedSparseAttention2Module
 
 
 def _exchange_boundary(tensor: torch.Tensor, route: Any, context: Any) -> torch.Tensor:
@@ -138,8 +134,18 @@ class _CPIndexer(CSA2Indexer):
         key = self._project_index_key(latent, cos, sin, index_key, key_position_embeddings)
         if not self.owns_key:
             return key
-        launch = partial(_launch_bank, context=self.cp_context)
+        if self._qk_policy is not None:
+            key = CSA2CacheQuantizer("indexer_k").quantize(key)
+        if isinstance(key, CSA2CacheTensor):
+            group = self.cp_context.mesh.get_group()
+            counts = None if block_plan is None else block_plan.counts
+            return launch_packed_bank_gather(key, counts, group, self.cp_context.size)
+        launch = self._launch_bank
         return launch(key, 1) if block_plan is None else launch_compressed_bank(key, block_plan.counts, launch)
+
+    def _launch_bank(self, tensor: torch.Tensor, dim: int) -> Any:
+        """Borrow the framework's differentiable asynchronous sequence gather."""
+        return self.cp_context.launch_gather_sequence(tensor, dim=dim).collective
 
     def exchange_key(self, prepared: Any) -> torch.Tensor:
         """Wait only when the local/worker selection consumes Index K."""
@@ -177,6 +183,11 @@ class _CPIndexer(CSA2Indexer):
             prepare_attention()
         prepared = self._prepare_dispatched(wave)
         key = self.exchange_key(prepared_key)
+        # Recompute must preserve the first-pass cache for later consumers.
+        index_key_cache = None
+        if isinstance(key, CSA2CacheTensor):
+            index_key_cache = key
+            key = CSA2CacheQuantizer.dequantize(key)
         select = self._select_dispatched if self._result_region is None else self._result_region
         result = select(prepared, key)
         del prepared
@@ -184,7 +195,7 @@ class _CPIndexer(CSA2Indexer):
         if weights.shape[-1] != query.shape[2]:
             raise ValueError("Indexer query and merge weights must have matching head counts")
         finish = self._finish_selection if self._wait_region is None else self._wait_region
-        return CSA2IndexerOutput(finish(result), key, None, query, weights)
+        return CSA2IndexerOutput(finish(result), key, None, query, weights, index_key_cache=index_key_cache)
 
     def enable_selection_exclude(self) -> None:
         """Reuse input/selection/result transfers instead of waiting on consumed handles."""
@@ -224,7 +235,12 @@ class _CPIndexer(CSA2Indexer):
         return result.wait().unsqueeze(0)
 
 
-class _TPCompressedSparseAttention2(CompressedSparseAttention2Module):
+def sum_head_scores(tensor: torch.Tensor, *, group: Any) -> torch.Tensor:
+    """Sum TP head contributions before Top-K selection and KL normalization."""
+    return funcol.all_reduce(tensor.contiguous(), "sum", group)
+
+
+class _TPCompressedSparseAttention2(QuantizedCompressedSparseAttention2Module):
     """Only internal head SUM; framework boundaries own input/output TP and SP."""
 
     _parallel_bound = False
@@ -236,7 +252,7 @@ class _TPCompressedSparseAttention2(CompressedSparseAttention2Module):
             raise ValueError("CSA2 parallel resources are already bound")
         if getattr(binding.mesh_binding.mesh_context, "tp_size", 1) > 1:
             mesh = binding.mesh_binding.axis_mesh("tp")
-            self._head_sum = partial(_reduce_scores, group=mesh.get_group())
+            self._head_sum = partial(sum_head_scores, group=mesh.get_group())
         self._parallel_bound = True
 
     def head_reducer(self) -> Callable | None:
@@ -259,6 +275,7 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
                  replace_indexer: bool = True, use_fused_ops: bool = False,
                  indexer_load_balance: str = "none", main_kv_comm: str = "all_gather",
                  indexer_balance_block_size: int | None = None, indexer_zigzag_min_length: int | None = None,
+                 low_precision: Any = None, context: Any = None,
                  native_indexer_kl_top1024: bool = False) -> None:
         """Adopt mathematical children and choose CP stages without creating parameters."""
         indexer_balance_block_size = resolve_indexer_balance_block_size(
@@ -269,6 +286,7 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
             raise ValueError("main_kv_comm must be 'all_gather' or 'all_to_all_v'")
         super().__init__(module, config=config, layer_idx=layer_idx,
                          replace_indexer=replace_indexer, use_fused_ops=use_fused_ops,
+                         low_precision=low_precision, context=context,
                          native_indexer_kl_top1024=native_indexer_kl_top1024)
         self.indexer_load_balance = indexer_load_balance
         self.main_kv_comm = main_kv_comm
@@ -329,18 +347,30 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
 
     def launch_bank(self, tensor: torch.Tensor, sequence_dim: int) -> Any:
         """Launch a differentiable rank-ordered gather through CPContext."""
-        return _launch_bank(tensor, sequence_dim, self.cp_context)
+        return self.cp_context.launch_gather_sequence(tensor, dim=sequence_dim).collective
 
     def exchange_raw(self, tensor: torch.Tensor, sequence_dim: int, route: Any) -> Any:
         """Launch the same-document raw SWA halo."""
+        if isinstance(tensor, CSA2CacheTensor):
+            return launch_packed_sequence_dispatch(tensor, sequence_dim, route,
+                                                   self.cp_context.mesh.get_group())
         return async_sequence_dispatch(tensor, sequence_dim, route, self.cp_context.mesh.get_group())
 
     def exchange_main(self, tensor: torch.Tensor, sequence_dim: int, route: Any) -> Any:
         """Launch the main compressed document prefix."""
+        if isinstance(tensor, CSA2CacheTensor):
+            return launch_packed_sequence_dispatch(tensor, sequence_dim, route,
+                                                   self.cp_context.mesh.get_group())
         return async_sequence_dispatch(tensor, sequence_dim, route, self.cp_context.mesh.get_group())
 
     def _launch_compressed_bank(self, compressed: torch.Tensor, route: Any, plan: Any) -> Any:
         """Respect the compressed bank's actual owner counts and physical layout."""
+        if isinstance(compressed, CSA2CacheTensor):
+            group = self.cp_context.mesh.get_group()
+            if route is not None:
+                return self.exchange_main(compressed, 1, route)
+            counts = None if plan is None else plan.counts
+            return launch_packed_bank_gather(compressed, counts, group, self.cp_context.size)
         if route is not None:
             return self.exchange_main(compressed, 1, route)
         if plan is not None:
@@ -376,6 +406,8 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
         else:
             qr, query = self._project_query(hidden_states, cos, sin)
         latent, compressed = self.compress_key_value(hidden_states, embeddings, plan, key_positions)
+        if compressed is not None:
+            compressed = self._apply_main_kv_qat(compressed)
         launch_main = (None if compressed is None
                        else partial(self._launch_compressed_bank, compressed, main_route, plan))
         work = _MainAttentionWork(qr, cos, sin, launch_main) if self.is_index_source else None
@@ -396,5 +428,5 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
         raw = prepared.raw_handle.wait()
         if prepared.compressed_handle is not None:
             compressed = prepared.compressed_handle.wait()
-            shared_state.publish_compressed_kv(self.layer_idx, compressed, prepared.main_offset)
+            self._publish_compressed_kv(shared_state, compressed, prepared.main_offset)
         return CSA2AttentionInputs(prepared.query, raw, prepared.indexer_output, prepared.raw_offset)

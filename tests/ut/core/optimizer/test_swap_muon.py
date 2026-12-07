@@ -28,9 +28,11 @@ from hyper_parallel.core.optimizer.swap_muon import (
     MUON_STATE_KEYS,
     MuonSwapAdapter,
     MuonSwapUnit,
+    _MuonCrossPartitionPipeline,
     build_muon_swap_adapter,
     swap_muon,
 )
+from hyper_parallel.core.optimizer.muon import _ShardBatch
 from hyper_parallel.core.optimizer.swap_optimizer_base import (
     PipelineSwapRuntime,
     SwapOptimizer as CoreSwapOptimizer,
@@ -44,6 +46,7 @@ from hyper_parallel.core.optimizer.sharding_category import (
     build_owner_by_size,
     select_owned_records,
 )
+from tests.common.mark_utils import arg_mark
 
 
 def _muon(params, **kwargs):
@@ -867,6 +870,249 @@ class TestMuonLogicalSchedule(unittest.TestCase):
             wrapped.adapter.step_batch(context["units"], context)
         torch.testing.assert_close(seen[0], torch.full_like(param, 7))
 
+    def test_overlap_routes_consecutive_shards_through_muon_pipeline(self):
+        """Route eligible resident shard units through Muon's communication pipeline.
+
+        Feature: Muon shard communication overlap under swap.
+        Description: Build two resident sharded assignments with one pipeline key.
+        Expectation: The native pipeline consumes both batches and the serial adapter path is unused.
+        """
+        params = [torch.nn.Parameter(torch.ones(4, 4)) for _ in range(2)]
+        optimizer = _muon(params, overlap_shard_comm=True)
+        assignments = [_make_assignment([param], True) for param in params]
+        _install_schedule(optimizer, assignments=assignments)
+        for param in params:
+            param.grad = torch.ones_like(param)
+        wrapped = swap_muon(optimizer, _swap_config(swap_times=16))
+        context = wrapped.adapter.prepare_step()
+        pipeline_key = (torch.device("cpu"), (mock.sentinel.shard_group,), ())
+        shard_batches = [mock.sentinel.first_batch, mock.sentinel.second_batch]
+        consumed = []
+
+        def _run_pipeline(batches, *_args):
+            """Consume the planned batches like the real Muon pipeline."""
+            consumed.extend(batches)
+
+        with mock.patch.object(optimizer, "_shard_pipeline_key", return_value=pipeline_key), \
+                mock.patch.object(wrapped.adapter, "_iter_shard_batches", return_value=iter(shard_batches)), \
+                mock.patch.object(optimizer, "_process_shard_pipeline", side_effect=_run_pipeline) as pipeline, \
+                mock.patch.object(wrapped.adapter, "_run_unit") as serial:
+            batches = wrapped.adapter.partition_update_units(context["units"], context)
+            self.assertEqual(len(batches), 1)
+            wrapped.adapter.step_batch(batches[0], context)
+
+        pipeline.assert_called_once()
+        serial.assert_not_called()
+        self.assertEqual(consumed, shard_batches)
+
+    def test_overlap_queues_resident_local_units_into_shard_windows(self):
+        """Supply resident no-comm work to Muon's gather/broadcast windows.
+
+        Feature: Local Muon work overlap under swap.
+        Description: Place one no-comm unit beside one eligible shard assignment.
+        Expectation: The native pipeline receives the local queue and the serial adapter path is unused.
+        """
+        local = torch.nn.Parameter(torch.ones(4, 4))
+        sharded = [torch.nn.Parameter(torch.ones(4, 4))]
+        optimizer = _muon([local, *sharded], overlap_shard_comm=True)
+        assignments = [_make_assignment([param], True) for param in sharded]
+        _install_schedule(optimizer, assignments=assignments, no_comm=[local])
+        for param in [local, *sharded]:
+            param.grad = torch.ones_like(param)
+        wrapped = swap_muon(optimizer, _swap_config(swap_times=16))
+        context = wrapped.adapter.prepare_step()
+        pipeline_key = (torch.device("cpu"), (mock.sentinel.shard_group,), ())
+        observed_local_batches = []
+
+        def _iter_shard_batches(entries):
+            """Return one logical shard batch per assignment for window planning."""
+            return iter(SimpleNamespace(group_idx=unit.group_index) for unit in entries)
+
+        def _run_pipeline(batches, device, broadcaster, local_batches, quotas):
+            """Record and consume local work as the native pipeline would."""
+            del batches, device, broadcaster, quotas
+            queue = local_batches[(0, torch.device("cpu"))]
+            observed_local_batches.extend(list(queue))
+            queue.clear()
+
+        with mock.patch.object(optimizer, "_shard_pipeline_key", return_value=pipeline_key), \
+                mock.patch.object(wrapped.adapter, "_iter_shard_batches", side_effect=_iter_shard_batches), \
+                mock.patch.object(optimizer, "_process_shard_pipeline", side_effect=_run_pipeline) as pipeline, \
+                mock.patch.object(wrapped.adapter, "_run_unit") as serial:
+            batches = wrapped.adapter.partition_update_units(context["units"], context)
+            self.assertEqual(len(batches), 1)
+            wrapped.adapter.step_batch(batches[0], context)
+
+        pipeline.assert_called_once()
+        serial.assert_not_called()
+        self.assertEqual(observed_local_batches, [[local]])
+
+    def test_overlap_shard_batches_preserve_assignment_membership(self):
+        """Keep collective membership independent from resident momentum state.
+
+        Feature: Gradient-filtered Muon shard overlap under optimizer swap.
+        Description: Build an assignment containing one active and one inactive parameter.
+        Expectation: Both parameters stay in the native batch, but only the active one owns state.
+        """
+        active = torch.nn.Parameter(torch.ones(4, 4))
+        inactive = torch.nn.Parameter(torch.ones(4, 4))
+        optimizer = _muon([active, inactive], overlap_shard_comm=True)
+        assignment = _make_assignment([active, inactive], True)
+        assignment.shard_pgs = (mock.sentinel.shard_group,)
+        _install_schedule(optimizer, assignments=[assignment])
+        active.grad = torch.ones_like(active)
+        wrapped = swap_muon(optimizer, _swap_config(swap_times=16))
+        context = wrapped.adapter.prepare_step()
+        unit = context["units"][0]
+
+        with mock.patch("hyper_parallel.core.optimizer.swap_muon.dist.get_world_size", return_value=2):
+            batches = list(wrapped.adapter._iter_shard_batches([unit]))
+
+        self.assertEqual(len(batches), 1)
+        self.assertEqual(batches[0].params, [active, inactive])
+        self.assertEqual(unit.params, [active])
+        self.assertEqual(len(unit.slots), 1)
+        self.assertNotIn(inactive, wrapped.state)
+
+    def test_overlap_shard_key_does_not_depend_on_active_momentum_state(self):
+        """Keep an inactive local owner in the assignment-defined shard run."""
+        param = torch.nn.Parameter(torch.ones(4, 4))
+        optimizer = _muon([param], overlap_shard_comm=True)
+        assignment = _make_assignment([param], True)
+        _install_schedule(optimizer, assignments=[assignment])
+        wrapped = swap_muon(optimizer, _swap_config(swap_times=16))
+        unit = wrapped.adapter.prepare_step()["units"][0]
+        pipeline_key = (torch.device("cpu"), (mock.sentinel.shard_group,), ())
+
+        self.assertEqual(unit.params, [])
+        self.assertEqual(unit.slots, [])
+        with mock.patch.object(optimizer, "_shard_pipeline_key", return_value=pipeline_key) as key:
+            self.assertEqual(wrapped.adapter._shard_pipeline_key(unit), pipeline_key)
+
+        key.assert_called_once_with((unit.group_index, assignment))
+
+    def test_overlap_pipeline_stays_continuous_across_swap_batches(self):
+        """The next partition's gather drives the previous partition's NS."""
+        trace = []
+        assignment = SimpleNamespace(shard_pgs=(mock.sentinel.shard_group,), is_replicated=False)
+        optimizer = SimpleNamespace(param_groups=[{}])
+
+        def _prepare(batch, buffers, while_gathering):
+            del buffers
+            name = batch.params[0]
+            trace.append(f"gather:{name}")
+            while_gathering()
+            return name, f"coords:{name}"
+
+        def _compute(inputs, group, world_size):
+            del group, world_size
+            trace.append(f"ns:{inputs}")
+            return f"updates:{inputs}"
+
+        def _pack(params, updates, coords, ranks, *, device, buffer_cache):
+            del updates, coords, ranks
+            self.assertEqual(device, torch.device("cpu"))
+            self.assertIsInstance(buffer_cache, dict)
+            trace.append(f"broadcast:{params[0]}")
+            return params[0]
+
+        def _apply(pending, broadcaster):
+            del broadcaster
+            trace.append(f"apply:{pending.batch.params[0]}")
+
+        optimizer._prepare_shard_batch = _prepare
+        optimizer._compute_shard_updates = _compute
+        optimizer._pack_shard_updates = _pack
+        optimizer._launch_shard_axis_broadcasts = lambda *_args: []
+        optimizer._apply_pipeline_batch = _apply
+
+        adapter = SimpleNamespace(optimizer=optimizer)
+        key = (torch.device("cpu"), (mock.sentinel.shard_group,), ())
+        adapter._shard_pipeline_key = mock.Mock(return_value=key)
+        adapter._run_unit = mock.Mock()
+
+        def _iter_shards(units):
+            unit = next(iter(units))
+            name = unit.schedule_key[-1]
+            return iter([_ShardBatch(0, assignment, [name], True)])
+
+        adapter._iter_shard_batches = _iter_shards
+        pipeline = _MuonCrossPartitionPipeline(adapter, mock.Mock())
+        units = [
+            MuonSwapUnit([], [], (0, "hsdp", 0, name), 1)
+            for name in ("first", "second")
+        ]
+        completed = []
+
+        def _complete(owner):
+            completed.append(owner)
+            trace.append(f"release:{owner}")
+
+        with mock.patch("hyper_parallel.core.optimizer.swap_muon.dist.get_world_size", return_value=2), \
+                mock.patch("hyper_parallel.core.optimizer.swap_muon.dist.get_rank", return_value=0):
+            pipeline.consume_batch(0, [units[0]], object(), _complete)
+            self.assertEqual(completed, [])
+            pipeline.consume_batch(1, [units[1]], object(), _complete)
+            self.assertEqual(completed, [0, 1])
+            pipeline.finish(object(), _complete)
+            self.assertEqual(completed, [0, 1])
+
+        self.assertEqual(trace, [
+            "gather:first",
+            "release:0",
+            "gather:second",
+            "ns:first",
+            "broadcast:first",
+            "release:1",
+            "ns:second",
+            "apply:first",
+            "broadcast:second",
+            "apply:second",
+        ])
+        adapter._run_unit.assert_not_called()
+
+    def test_cross_partition_pipeline_requires_a_delayed_hsdp_boundary(self):
+        """Disabled delayed execution and local-work schedules keep the fallback path."""
+        param = torch.nn.Parameter(torch.ones(2, 2))
+        adapter, runtime = _adapter(_muon([param], overlap_shard_comm=True), packed_swap=True)
+        runtime.supports_delayed_pipeline = mock.Mock(return_value=True)
+        unit = MuonSwapUnit([], [], (0, "hsdp", 0, 0), 1)
+        adapter._shard_pipeline_key = mock.Mock(return_value=mock.sentinel.key)
+
+        self.assertTrue(adapter._supports_cross_partition_pipeline([[unit], [unit]]))
+        adapter.optimizer.overlap_shard_comm = False
+        self.assertFalse(adapter._supports_cross_partition_pipeline([[unit], [unit]]))
+        adapter.optimizer.overlap_shard_comm = True
+        local = MuonSwapUnit([], [], (0, "no_comm", -1, 0), 1)
+        self.assertFalse(adapter._supports_cross_partition_pipeline([[unit], [local]]))
+        runtime.supports_delayed_pipeline.return_value = False
+        self.assertFalse(adapter._supports_cross_partition_pipeline([[unit], [unit]]))
+
+    def test_cross_partition_pipeline_accepts_zero_transfer_rank(self):
+        """Missing local swap state does not select a different collective schedule."""
+        param = torch.nn.Parameter(torch.ones(2, 2))
+        adapter, runtime = _adapter(_muon([param], overlap_shard_comm=True), packed_swap=True)
+        units = [MuonSwapUnit([], [], (0, "hsdp", index, 0), 1) for index in range(2)]
+        adapter._shard_pipeline_key = mock.Mock(return_value=mock.sentinel.key)
+
+        self.assertFalse(runtime.supports_packed_pipeline([[units[0]], [units[1]]]))
+        self.assertTrue(runtime.supports_delayed_pipeline([[units[0]], [units[1]]]))
+        self.assertTrue(adapter._supports_cross_partition_pipeline([[units[0]], [units[1]]]))
+
+    def test_cross_partition_pipeline_accepts_per_tensor_state(self):
+        """Per-tensor transfers use the same delayed Muon completion protocol."""
+        param = torch.nn.Parameter(torch.ones(2, 2))
+        adapter, runtime = _adapter(_muon([param], overlap_shard_comm=True), packed_swap=False)
+        slots = [
+            SwapSlot(name="momentum_buffer", tensor=object(), cpu_tensor=object(), packed=False, state="host")
+            for _ in range(2)
+        ]
+        units = [MuonSwapUnit([], [slots[index]], (0, "hsdp", index, 0), 1) for index in range(2)]
+        adapter._shard_pipeline_key = mock.Mock(return_value=mock.sentinel.key)
+
+        self.assertTrue(runtime.supports_delayed_pipeline([[units[0]], [units[1]]]))
+        self.assertTrue(adapter._supports_cross_partition_pipeline([[units[0]], [units[1]]]))
+
     def test_unshard_steps_and_checkpoint_resume_match_bare_muon(self):
         """Planning changes retain numerical behavior across multiple steps and reload."""
         for swap_times in (1, 2, 16):
@@ -1234,6 +1480,50 @@ class TestMuonSwapHSDPIntegration(unittest.TestCase):
         self.assertEqual({param_id for param_id, _ in wrapped.adapter._slots}, {id(owner)})
         owner_slot = wrapped.adapter._slots[(id(owner), "momentum_buffer")]
         self.assertTrue(torch.equal(owner_slot.cpu_tensor, checkpoint["state"][0]["momentum_buffer"]))
+
+    @arg_mark(
+        plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",
+        card_mark="onecard", essential_mark="essential",
+    )
+    def test_load_checkpoint_keeps_ownerless_frozen_state(self):
+        """Keep frozen checkpoint state that has no HSDP owner.
+
+        Feature: HSDP swap Muon checkpoint restoration.
+        Description: Load owner, frozen ownerless and remote-owner momentum together.
+        Expectation: Owner and frozen state survive while the remote replica is discarded.
+        """
+        owner = torch.nn.Parameter(torch.ones(8, 8))
+        frozen = torch.nn.Parameter(torch.ones(4, 4), requires_grad=False)
+        non_owner = torch.nn.Parameter(torch.ones(8, 8))
+        optimizer = _muon([owner, frozen, non_owner])
+        records = [ParamRecord(index, param) for index, param in enumerate((owner, frozen, non_owner))]
+        owner_by_index = build_owner_by_size(records, (2,))
+        assignment = HSDPGroupAssignment(
+            owned_records=select_owned_records(records, owner_by_index, (0,)),
+            all_records=records,
+            owner_by_index=owner_by_index,
+            replicate_group_ranks=(0,),
+            replicate_sizes=(2,),
+            is_shard=False,
+        )
+        _install_schedule(optimizer, assignments=[assignment], no_comm=[])
+        wrapped = swap_muon(optimizer, _swap_config(min_numel=1))
+        wrapped.runtime.is_swappable_tensor = mock.Mock(return_value=True)
+        checkpoint = {
+            "state": {
+                0: {"momentum_buffer": torch.full_like(owner, 1.0)},
+                1: {"momentum_buffer": torch.full_like(frozen, 2.0)},
+                2: {"momentum_buffer": torch.full_like(non_owner, 3.0)},
+            },
+            "param_groups": optimizer.state_dict()["param_groups"],
+        }
+
+        wrapped.load_state_dict(checkpoint)
+
+        self.assertEqual(set(wrapped.state), {owner, frozen})
+        self.assertEqual({param_id for param_id, _ in wrapped.adapter._slots}, {id(owner), id(frozen)})
+        frozen_slot = wrapped.adapter._slots[(id(frozen), "momentum_buffer")]
+        self.assertTrue(torch.equal(frozen_slot.cpu_tensor, checkpoint["state"][1]["momentum_buffer"]))
 
     def test_units_follow_assignment_order_with_one_flush_each(self):
         """Every assignment keeps its schedule slot and broadcasts exactly once."""

@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 import hashlib
 import logging
+import os
 import time
 from typing import Any
 
@@ -60,6 +61,9 @@ from hyper_parallel.components.modules.engram.host_optimizer import (
 )
 
 logger = logging.getLogger(__name__)
+
+_BYTES_PER_GIB = 1 << 30
+_HOST_WEIGHT_WARNING_GIB = 500
 
 
 class HostEngramState:
@@ -113,9 +117,21 @@ class HostEngramState:
     def materialize(self, context: ExternalLoadContext) -> ExternalMaterializationResult:
         """Install owner-local CPU rows, optionally slicing safetensors by row.
 
+        The weight-size warning estimates node usage assuming equally sized shards across local workers.
+
         Args:
             context: Build or load lifecycle context.
         """
+        if os.environ.get("LOCAL_RANK", "0") == "0":
+            local_workers = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
+            shard_bytes = sum(weight.numel() * weight.element_size() for weight in self.parameters.values())
+            estimated_bytes = shard_bytes * local_workers
+            if estimated_bytes >= _HOST_WEIGHT_WARNING_GIB * _BYTES_PER_GIB:
+                logger.warning(
+                    "Host Engram weights are estimated at %d bytes across %d local workers "
+                    "(warning threshold %d GiB). These large tables may cause a host OOM and crash the node.",
+                    estimated_bytes, local_workers, _HOST_WEIGHT_WARNING_GIB,
+                )
         source_keys = materialize_owner_rows(self.model, self.tables, context)
         self.check_identities()
         return ExternalMaterializationResult(frozenset(self.parameters), source_keys)
@@ -286,7 +302,12 @@ class HostEngramState:
             global_sq.div_(mesh.dp_size * mesh.cp_size * mesh.tp_size)
         if not bool(torch.isfinite(global_sq)):
             raise RuntimeError("Non-finite combined Engram gradient norm")
-        return global_sq.sqrt(), dense_refs
+        global_norm = global_sq.sqrt()
+        if mesh is not None and dist.is_initialized() and dist.get_world_size() > 1:
+            # Replica owners need bitwise-identical clipping even if floating-point
+            # reductions on different mesh groups round differently.
+            dist.broadcast(global_norm, src=0)
+        return global_norm, dense_refs
 
     def prepare_optimizer_step(self, *, max_norm: float, gradient_divisor: float = 1.0) -> GradientPreparation:
         """Normalize owned sparse gradients, then clip jointly with dense gradients.

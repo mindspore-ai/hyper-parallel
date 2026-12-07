@@ -23,6 +23,7 @@ from rl.workers.engine.model import iter_hsdp_roots
 
 logger = logging.getLogger(__name__)
 
+
 def _iter_state_tensors(value: Any):
     """Yield tensors recursively from one optimizer state value."""
     if torch.is_tensor(value):
