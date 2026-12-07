@@ -78,13 +78,23 @@ _CONFIG_ONLY_KWARGS = {
     "use_auth_token",
 }
 
+_REMOVED_ACTIVATION_OPTIONS = {
+    "activation_checkpoint_selection",
+    "activation_swap",
+    "allow_cache_entry_mutation",
+    "swap_inputs",
+}
 
-def _reject_removed_activation_swap(kwargs: dict[str, Any]) -> None:
-    """Reject the removed standalone activation-swap build option."""
-    if "activation_swap" in kwargs:
+
+def _reject_removed_activation_options(kwargs: dict[str, Any]) -> None:
+    """Reject legacy activation options before they reach model constructors."""
+    removed_options = sorted(set(kwargs) & _REMOVED_ACTIVATION_OPTIONS)
+    if removed_options:
+        option_names = ", ".join(removed_options)
+        auxiliary_verb = "has" if len(removed_options) == 1 else "have"
         raise ValueError(
-            "activation_swap has been removed; configure swap through "
-            "activation_checkpoint.full.exclude_region.swap or activation_checkpoint.selective.swap"
+            f"{option_names} {auxiliary_verb} been removed; "
+            "use the structured activation_checkpoint configuration"
         )
 
 
@@ -276,7 +286,7 @@ class _BaseHyperAutoModelClass:
         ④ get_is_hf_model → custom/HF path
         ⑤ _build_model → meta + shard + load
         """
-        _reject_removed_activation_swap(kwargs)
+        _reject_removed_activation_options(kwargs)
         _validate_weight_check_options(verify_hf_weights, load_base_model)
         if distributed_setup is None:
             distributed_setup = DistributedSetup()
@@ -360,16 +370,13 @@ class _BaseHyperAutoModelClass:
             compile_config: Optional compilation settings.
             freeze_config: Optional parameter-freezing rules.
             activation_checkpoint: Activation checkpointing policy.
-            swap_inputs: Enable input swapping.
-            allow_cache_entry_mutation: Permit cache-entry mutation during replay.
-            activation_swap: Activation swapping policy.
             model_init_dtype: Random initialization dtype before mixed precision.
             **kwargs: Additional model or infrastructure construction arguments.
 
         Returns:
             Materialized model with the requested infrastructure applied.
         """
-        _reject_removed_activation_swap(kwargs)
+        _reject_removed_activation_options(kwargs)
         if distributed_setup is None:
             distributed_setup = DistributedSetup()
         mesh = distributed_setup.mesh_context
@@ -436,7 +443,7 @@ class _BaseHyperAutoModelClass:
         Step 3-12: apply_model_infrastructure (PEFT, QAT, ShardingPlan,
         activation checkpoint, FSDP2, load, layer compile)
         """
-        _reject_removed_activation_swap(kwargs)
+        _reject_removed_activation_options(kwargs)
         # Step 1: Determine meta device (inline world-size probe: auto_models
         # must not import the trainer runtime).
         world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1

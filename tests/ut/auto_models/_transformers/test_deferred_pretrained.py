@@ -70,15 +70,43 @@ class TestDeferredPretrained(unittest.TestCase):
         self.assertIs(result, model)
         parent.assert_called_once_with(config, trust_remote_code=True)
 
-    def test_removed_activation_swap_option_is_rejected(self):
-        """The standalone activation-swap option must not pass through generic kwargs."""
-        with self.assertRaisesRegex(ValueError, "activation_swap has been removed"):
-            HyperAutoModelForImageTextToText._build_model(
-                None, is_hf_model=False, hf_config=None, mesh=None, sharding_planner=None,
-                fsdp2_manager=None, peft_config=None, torch_dtype=torch.float32,
-                attn_implementation="eager", validate_placement=False, load_base_model=False,
-                activation_swap="attention",
-            )
+    def test_removed_activation_options_are_rejected_by_public_entry_points(self):
+        """Legacy activation options must fail before public model construction begins."""
+        entry_points = (
+            (HyperAutoModelForImageTextToText.from_config, (object(),)),
+            (HyperAutoModelForImageTextToText.from_pretrained, ("/weights",)),
+        )
+        legacy_options = {
+            "activation_checkpoint_selection": object(),
+            "activation_swap": "attention",
+            "allow_cache_entry_mutation": True,
+            "swap_inputs": True,
+        }
+
+        for entry_point, args in entry_points:
+            for option, value in legacy_options.items():
+                with self.subTest(entry_point=entry_point.__name__, option=option):
+                    with self.assertRaisesRegex(ValueError, option):
+                        entry_point(*args, **{option: value})
+
+    def test_removed_activation_options_are_rejected_by_build_model(self):
+        """The internal build boundary must not pass legacy options to custom models."""
+        legacy_options = {
+            "activation_checkpoint_selection": object(),
+            "activation_swap": "attention",
+            "allow_cache_entry_mutation": True,
+            "swap_inputs": True,
+        }
+
+        for option, value in legacy_options.items():
+            with self.subTest(option=option):
+                with self.assertRaisesRegex(ValueError, option):
+                    HyperAutoModelForImageTextToText._build_model(
+                        None, is_hf_model=False, hf_config=None, mesh=None, sharding_planner=None,
+                        fsdp2_manager=None, peft_config=None, torch_dtype=torch.float32,
+                        attn_implementation="eager", validate_placement=False, load_base_model=False,
+                        **{option: value},
+                    )
 
     def test_loader_selects_initial_construction_and_preserves_final_load(self):
         """Feature: automatic deferred HF loading.
