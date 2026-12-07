@@ -32,7 +32,7 @@ from dataclasses import dataclass
 import errno
 import logging
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import shutil
 import tempfile
 import time
@@ -88,10 +88,16 @@ class ArtifactLayout:
         model without a family directory still gets its own bundle home
         instead of silently falling back to another location.
         """
+        if not model_type or model_type == ".." or PureWindowsPath(model_type).name != model_type:
+            raise ValueError(f"model_type must be a single directory name, got {model_type!r}")
         # ``artifact.py`` lives in ``hyper_parallel/codegen/``; the models
         # tree is its sibling — package-relative, never cwd-dependent.
         models_root = Path(__file__).resolve().parents[1] / "models"
         family_root = models_root / model_type
+        bundle_dir = family_root / _GENERATED_DIR
+        resolved_family = family_root.resolve()
+        if resolved_family.parent != models_root.resolve() or bundle_dir.resolve().parent != resolved_family:
+            raise ValueError(f"model_type {model_type!r} must keep its generated bundle inside its model directory")
         if not family_root.is_dir():
             _LOGGER.warning(
                 "codegen: model type %r has no directory under "
@@ -99,9 +105,9 @@ class ArtifactLayout:
                 "%s (add an adapter package there to colocate it with the "
                 "model's conversion code)",
                 model_type,
-                os.path.join(str(family_root), _GENERATED_DIR),
+                bundle_dir,
             )
-        artifact_dir = os.path.join(str(family_root), _GENERATED_DIR)
+        artifact_dir = str(bundle_dir)
         modeling_name = _default_modeling_name(model_name)
         return cls(
             artifact_dir=artifact_dir,

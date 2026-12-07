@@ -23,6 +23,7 @@ import sys
 import tempfile
 import types
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -468,6 +469,21 @@ class TestKeptCensus(unittest.TestCase):
         self.assertEqual(measured, 1)
         self.assertEqual(census["activations"]["decoder"]["saved"], 2.0)
         self.assertEqual(self._run(saved=3.0), (census, 0))
+
+    def test_kept_sources_must_be_regular_package_files(self) -> None:
+        """An invalid manifest entry is a cache miss and never reaches the file digester."""
+        package = Path(self.folder, "package")
+        package.mkdir()
+        sibling = package.with_name("package-extra.py")
+        sibling.touch()
+        (package / "link.py").symlink_to(sibling)
+        manifest = Path(self.folder, "cache.json")
+        with patch.object(spec_mod, "_PACKAGE_ROOT", str(package)), patch.object(spec_mod, "_source_digest") as digest:
+            for source in (str(sibling), os.path.relpath(sibling, package), "link.py", "."):
+                with self.subTest(source=source):
+                    manifest.write_text(json.dumps({"sources": {source: "unused"}, "census": {}}), encoding="utf-8")
+                    self.assertIsNone(spec_mod._kept_census(str(manifest)))
+            digest.assert_not_called()
 
     def test_the_kept_census_names_the_code_it_ran_on(self) -> None:
         """
