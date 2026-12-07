@@ -31,7 +31,7 @@ plan_overrides:
 | `use_mxfp8` | `fused`（兼容别名 `use_fused_mxfp8`） | 构建结果（随 `ep_size` / `moonep` 自动切换拓扑） |
 | --- | --- | --- |
 | `false` | `false` | `GroupedExpertsModule` / `EPGroupedExperts` / `MoonEPGroupedExperts` |
-| `true` | `false` | 非融合 MXFP8（`LowPrecisionGroupedExperts` / `EPLowPrecisionGroupedExperts` / `MoonEPLowPrecisionGroupedExperts`） |
+| `true` | `false` | 非融合 MXFP8（`QuantizedGroupedExperts` / `EPQuantizedGroupedExperts` / `MoonEPQuantizedGroupedExperts`） |
 | `true` | `true` | 双轴融合 MXFP8 SwiGLU（同上对应拓扑的低精成员） |
 | `false` | `true` | 配置错误 |
 
@@ -199,7 +199,7 @@ plan_overrides:
 | --- | --- |
 | [family.py](family.py) | 注册、白名单匹配与构造参数检查 |
 | [grouped_experts_family.py](moe/grouped_experts/grouped_experts_family.py) | 路由与低精专家 Family 登记、切分与校验 |
-| [low_precision_grouped_experts.py](moe/grouped_experts/low_precision_grouped_experts.py) | 低精专家本地计算与策略绑定（复用 local/EP/MoonEP） |
+| [quantized_grouped_experts.py](moe/grouped_experts/quantized_grouped_experts.py) | 低精专家本地计算与策略绑定（复用 local/EP/MoonEP） |
 | [trainer/config/replacement.py](../../trainer/config/replacement.py) | 选型配置、复制与序列化 |
 | [trainer/config/resolver.py](../../trainer/config/resolver.py) | replacement 专用解析入口 |
 | [trainer/config/parallelism.py](../../trainer/config/parallelism.py) | 配置到替换规格的接线 |

@@ -36,7 +36,7 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.in
     CSA2Indexer,
 )
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2 import (
-    quantize_compressed_sparse_attention2 as csa2_qat,
+    quantized_compressed_sparse_attention2 as csa2_qat,
 )
 from hyper_parallel.components.quantization.config import LowPrecisionConfig
 from hyper_parallel.components.quantization.tensor.csa2_cache_tensor import CSA2CacheTensor
@@ -116,8 +116,8 @@ def _full_source() -> CompressedSparseAttention2Module:
 def test_every_variant_binds_kv_strategies_and_qk_policy():
     """All four family members carry the bound policies on the right class."""
     cases = (
-        (False, {}, csa2_qat.QuantizeCompressedSparseAttention2Module),
-        (True, {}, csa2_qat.QuantizeCompressedSparseAttention2Module),
+        (False, {}, csa2_qat.QuantizedCompressedSparseAttention2Module),
+        (True, {}, csa2_qat.QuantizedCompressedSparseAttention2Module),
         (False, {"cp_size": CP_SIZE}, CPCompressedSparseAttention2),
         (True, {"cp_size": CP_SIZE}, CPCompressedSparseAttention2),
     )
@@ -323,7 +323,7 @@ def _assert_packed_recompute_matches_plain(*, use_cp: bool) -> None:
     def _build(state):
         """Build a fresh layer, compressor and shared state for one run."""
         torch.manual_seed(11)
-        implementation = _GatherCSA2 if use_cp else csa2_qat.QuantizeCompressedSparseAttention2Module
+        implementation = _GatherCSA2 if use_cp else csa2_qat.QuantizedCompressedSparseAttention2Module
         layer = implementation(_Source(index_source=False), replace_indexer=False,
                                use_fused_ops=False)
         layer.compressor = _Compressor()

@@ -21,9 +21,10 @@ the base hooks unchanged. Main KV is packed once and shared by consumers.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
-from torch import Tensor
+from torch import Tensor, nn
 
 from hyper_parallel.components.quantization.config import (
     CSA2MainKVFormat,
@@ -93,13 +94,30 @@ class IndexerQATPolicy:
         return CSA2CacheQuantizer.dequantize(cache), cache
 
 
-class QuantizeCompressedSparseAttention2Module(CompressedSparseAttention2Module):
+class QuantizedCompressedSparseAttention2Module(CompressedSparseAttention2Module):
     """Bind producer-side CSA2 policies for local and parallel variants."""
 
-    def __init__(self, *args: Any, low_precision: LowPrecisionConfig | None = None,
-                 **kwargs: Any) -> None:
-        """Construct the attention module and bind the configured quantization policies."""
-        super().__init__(*args, **kwargs)
+    def __init__(self, module: nn.Module | None = None, *, config: Any = None, layer_idx: int = 0,
+                 replace_indexer: bool = True, use_fused_ops: bool = False,
+                 low_precision: LowPrecisionConfig | None = None,
+                 context: Mapping[str, Any] | None = None) -> None:
+        """Construct attention and bind explicit or enabled context cache policies.
+
+        Args:
+            module: Source module whose parameters and buffers are adopted.
+            config: Architecture config used when no source module is supplied.
+            layer_idx: Layer index used for construction from config.
+            replace_indexer: Whether to adapt the source Indexer.
+            use_fused_ops: Whether to use fused attention and Indexer operations.
+            low_precision: Explicit cache policy, taking precedence over context.
+            context: Runtime context containing the enabled cache policy.
+        """
+        super().__init__(module, config=config, layer_idx=layer_idx,
+                         replace_indexer=replace_indexer, use_fused_ops=use_fused_ops)
+        if low_precision is None:
+            policy = context.get("low_precision") if isinstance(context, Mapping) else None
+            if isinstance(policy, LowPrecisionConfig) and policy.enabled:
+                low_precision = policy
         self._main_kv_qat_strategy = None
         self._swa_kv_qat_strategy = None
         if low_precision is not None:
@@ -133,5 +151,5 @@ __all__ = [
     "MainKVQATStrategy",
     "SWAKVQATStrategy",
     "IndexerQATPolicy",
-    "QuantizeCompressedSparseAttention2Module",
+    "QuantizedCompressedSparseAttention2Module",
 ]

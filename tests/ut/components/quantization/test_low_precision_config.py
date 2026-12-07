@@ -38,6 +38,7 @@ from hyper_parallel.trainer.config.parallelism import (
 )
 from hyper_parallel.trainer.config.resolver import normalize_value
 from hyper_parallel.trainer.config.target import Target
+from tests.common.mark_utils import arg_mark
 
 
 class _SourceModule(nn.Module):
@@ -127,6 +128,17 @@ class TestLowPrecisionConfig(unittest.TestCase):
         self.assertIs(config.resolve_dtype_scheme(), config.dtype_schemes["native"])
         self.assertIs(config.resolve_dtype_scheme("fake"), config.dtype_schemes["fake"])
         self.assertEqual(config.to_dict()["dtype_schemes"]["fake"]["block_size"], 32)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
+              card_mark="onecard", essential_mark="essential")
+    def test_dtype_scheme_rejects_module_projection_selection(self) -> None:
+        """
+        Feature: CSA2 MXFP8 projection replacement.
+        Description: Module-specific projection selection must not enter the reusable dtype scheme.
+        Expectation: Selected projections, retained parameters and validation follow the configured contract.
+        """
+        with self.assertRaisesRegex(ValueError, "projections"):
+            LowPrecisionConfig(dtype_schemes={"attention": {"projections": ["q_a_proj"]}})
 
     def test_catalog_selection_errors_are_explicit(self):
         """A catalog cannot silently fall back when no valid name was selected."""

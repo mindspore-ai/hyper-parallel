@@ -38,7 +38,7 @@ from hyper_parallel.core.dtensor.placement_types import Shard
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.replacement import module_replacement
 
-_LOW_PRECISION_PACKAGE = "hyper_parallel.components.modules.moe.grouped_experts.low_precision_grouped_experts"
+_LOW_PRECISION_PACKAGE = "hyper_parallel.components.modules.moe.grouped_experts.quantized_grouped_experts"
 _DEFAULT_LOW_PRECISION_SELECTORS: dict[str, Any] = {
     "use_mxfp8": False,
     "fused": False,

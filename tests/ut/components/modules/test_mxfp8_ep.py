@@ -22,9 +22,9 @@ from torch.nn import functional as F
 
 from hyper_parallel.components.modules import GroupedExperts, get_family_build_info
 from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import GroupedExpertsConfig
-from hyper_parallel.components.modules.moe.grouped_experts.low_precision_grouped_experts import (
-    EPLowPrecisionGroupedExperts,
-    MoonEPLowPrecisionGroupedExperts,
+from hyper_parallel.components.modules.moe.grouped_experts.quantized_grouped_experts import (
+    EPQuantizedGroupedExperts,
+    MoonEPQuantizedGroupedExperts,
 )
 from hyper_parallel.core.dtensor.placement_types import Shard
 from hyper_parallel.distributed.expert_parallel.ep_context import EPContext
@@ -39,7 +39,7 @@ from tests.common.grouped_experts_family import (
 )
 from tests.common.qat_family import qat_config
 
-_LOW_PRECISION_MODULE = "hyper_parallel.components.modules.moe.grouped_experts.low_precision_grouped_experts."
+_LOW_PRECISION_MODULE = "hyper_parallel.components.modules.moe.grouped_experts.quantized_grouped_experts."
 _GE_MODULE = "hyper_parallel.components.modules.moe.grouped_experts.grouped_experts."
 _STRATEGY_FACTORY = "hyper_parallel.components.quantization.functional.strategy_factory."
 
@@ -109,7 +109,7 @@ class TestNativeModuleFamilyLowPrecisionEP(unittest.TestCase):
                     orig_weight = model.mlp.experts.gate_up_proj
                     replace_experts(model, resolve_config(raw), context={"ep_size": 2})
                     expert = model.mlp.experts
-                    expected_cls = MoonEPLowPrecisionGroupedExperts if moonep else EPLowPrecisionGroupedExperts
+                    expected_cls = MoonEPQuantizedGroupedExperts if moonep else EPQuantizedGroupedExperts
                     self.assertIs(type(expert), expected_cls)
                     self.assertIs(expert.gate_up_proj, orig_weight)
 
@@ -208,7 +208,7 @@ class TestNativeModuleFamilyLowPrecisionEP(unittest.TestCase):
         expert = GroupedExperts(
             config=cfg, moonep=True, weight_format="hif8", act_format="hif8", context={"ep_size": 2},
         ).to(torch.float64)
-        self.assertIs(type(expert), MoonEPLowPrecisionGroupedExperts)
+        self.assertIs(type(expert), MoonEPQuantizedGroupedExperts)
 
         moon_ctx = MagicMock(spec=MoonEPContext)
         moon_ctx.num_experts = 4

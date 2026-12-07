@@ -26,17 +26,17 @@ from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts impor
     GroupedExpertsConfig,
     GroupedExpertsModule,
 )
-from hyper_parallel.components.modules.moe.grouped_experts.low_precision_grouped_experts import (
-    EPLowPrecisionGroupedExperts,
-    LowPrecisionGroupedExperts,
-    MoonEPLowPrecisionGroupedExperts,
+from hyper_parallel.components.modules.moe.grouped_experts.quantized_grouped_experts import (
+    EPQuantizedGroupedExperts,
+    QuantizedGroupedExperts,
+    MoonEPQuantizedGroupedExperts,
     _FusedSwiGLUExecutor,
     _GroupedLinearExecutor,
 )
 from hyper_parallel.trainer.config.resolver import ConfigResolutionError
 from tests.common.grouped_experts_family import TinyMoE, family_config, replace_experts
 
-_LOW_PRECISION_MODULE = "hyper_parallel.components.modules.moe.grouped_experts.low_precision_grouped_experts."
+_LOW_PRECISION_MODULE = "hyper_parallel.components.modules.moe.grouped_experts.quantized_grouped_experts."
 
 
 class TestGroupedExpertsFamily(unittest.TestCase):
@@ -62,17 +62,17 @@ class TestGroupedExpertsFamily(unittest.TestCase):
         source = TinyMoE()
         cases = (
             ({}, None, GroupedExpertsModule, None),
-            ({"use_mxfp8": True}, None, LowPrecisionGroupedExperts, _GroupedLinearExecutor),
-            ({"use_mxfp8": True, "use_fused_mxfp8": True}, None, LowPrecisionGroupedExperts, _FusedSwiGLUExecutor),
-            ({"use_mxfp8": True, "fused": True}, None, LowPrecisionGroupedExperts, _FusedSwiGLUExecutor),
+            ({"use_mxfp8": True}, None, QuantizedGroupedExperts, _GroupedLinearExecutor),
+            ({"use_mxfp8": True, "use_fused_mxfp8": True}, None, QuantizedGroupedExperts, _FusedSwiGLUExecutor),
+            ({"use_mxfp8": True, "fused": True}, None, QuantizedGroupedExperts, _FusedSwiGLUExecutor),
             ({}, {"ep_size": 2}, EPGroupedExperts, None),
-            ({"use_mxfp8": True}, {"ep_size": 2}, EPLowPrecisionGroupedExperts, _GroupedLinearExecutor),
-            ({"use_mxfp8": True, "fused": True}, {"ep_size": 2}, EPLowPrecisionGroupedExperts,
+            ({"use_mxfp8": True}, {"ep_size": 2}, EPQuantizedGroupedExperts, _GroupedLinearExecutor),
+            ({"use_mxfp8": True, "fused": True}, {"ep_size": 2}, EPQuantizedGroupedExperts,
              _FusedSwiGLUExecutor),
             (
                 {"use_mxfp8": True, "fused": True, "moonep": True},
                 {"ep_size": 2},
-                MoonEPLowPrecisionGroupedExperts,
+                MoonEPQuantizedGroupedExperts,
                 _FusedSwiGLUExecutor,
             ),
         )
@@ -130,7 +130,7 @@ class TestGroupedExpertsFamily(unittest.TestCase):
             ep_low_precision = GroupedExperts(
                 config=cfg, use_mxfp8=True, fused=True, context={"ep_size": 2},
             )
-        self.assertIs(type(ep_low_precision), EPLowPrecisionGroupedExperts)
+        self.assertIs(type(ep_low_precision), EPQuantizedGroupedExperts)
         self.assertEqual(get_family_build_info(ep_low_precision).origin, "direct")
         self.assertTrue(ep_low_precision.gate_up_proj.is_meta)
         ep_low_precision.to_empty(device="cpu")

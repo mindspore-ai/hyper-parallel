@@ -16,6 +16,7 @@
 
 import copy
 import json
+from typing import Optional
 
 import pytest
 import torch
@@ -24,9 +25,9 @@ from torch.nn import functional as F
 
 from hyper_parallel.components.functional.moe_token_permute import moe_token_permute
 from hyper_parallel.components.functional.moe_token_unpermute import moe_token_unpermute
-from hyper_parallel.components.modules.moe.grouped_experts.low_precision_grouped_experts import (
-    EPLowPrecisionGroupedExperts,
-    MoonEPLowPrecisionGroupedExperts,
+from hyper_parallel.components.modules.moe.grouped_experts.quantized_grouped_experts import (
+    EPQuantizedGroupedExperts,
+    MoonEPQuantizedGroupedExperts,
 )
 from hyper_parallel.components.quantization.functional.base_gmm_func import _GroupedLinearFunction
 from hyper_parallel.components.quantization.functional.mxfp8_fused_grouped_swiglu import fused_grouped_swiglu
@@ -145,7 +146,7 @@ def _exact(actual, expected):
 
 def _check_partition(experts, reference, rank):
     """Inspect physical Shard(0) parameters and compare their initial contents."""
-    assert isinstance(experts, EPLowPrecisionGroupedExperts)
+    assert isinstance(experts, EPQuantizedGroupedExperts)
     gate_local = _local_tensor(experts.gate_up_proj)
     down_local = _local_tensor(experts.down_proj)
     assert gate_local.shape == (2, 512, 128)
@@ -156,7 +157,11 @@ def _check_partition(experts, reference, rank):
 
 @pytest.mark.parametrize("fused", [False, True])
 def test_family_mxfp8_ep(fused: bool) -> None:
-    """Train both MXFP8 implementations through native ModuleFamily EP=2 without method overrides."""
+    """Train both MXFP8 implementations through native ModuleFamily EP=2.
+
+    Args:
+        fused: Whether to use the fused MXFP8 expert computation.
+    """
     device, backend = _device()
     if not dist.is_initialized():
         dist.init_process_group("hccl")
@@ -178,7 +183,18 @@ def test_family_mxfp8_ep(fused: bool) -> None:
     local_tokens: list[int] = []
     orig_compute = expert.compute_experts
 
-    def tracked_compute(hidden_states, tokens_per_expert, gate_up_proj, down_proj, routing_weights=None):
+    def tracked_compute(hidden_states: torch.Tensor, tokens_per_expert: torch.Tensor,
+                        gate_up_proj: torch.Tensor, down_proj: torch.Tensor,
+                        routing_weights: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """Record dispatched token counts while preserving the expert computation.
+
+        Args:
+            hidden_states: Expert-major token activations.
+            tokens_per_expert: Token counts for the local experts.
+            gate_up_proj: Gate and up projection weights.
+            down_proj: Down projection weights.
+            routing_weights: Optional router weights for the dispatched tokens.
+        """
         local_tokens.append(int(hidden_states.shape[0]))
         return orig_compute(hidden_states, tokens_per_expert, gate_up_proj, down_proj, routing_weights)
 
@@ -254,7 +270,14 @@ def test_family_mxfp8_ep(fused: bool) -> None:
 def test_all_schemes_native_ep_and_moonep_a5(
     scheme_name: str, scheme_cfg: dict, moonep: bool, fused: bool,
 ) -> None:
-    """Verify MXFP8, Fused MXFP8, W4A8, Fake-W4A8, and HiF8 under native EP=2 and MoonEP on Ascend A5."""
+    """Verify each quantization recipe under native EP=2 and MoonEP on Ascend A5.
+
+    Args:
+        scheme_name: Label used to identify the tested recipe.
+        scheme_cfg: Family configuration for the quantization recipe.
+        moonep: Whether to exercise the MoonEP transport.
+        fused: Whether to exercise fused MXFP8 computation.
+    """
     device, _ = _device()
     if not dist.is_initialized():
         dist.init_process_group("hccl")
@@ -281,7 +304,7 @@ def test_all_schemes_native_ep_and_moonep_a5(
         raw["training"]["low_precision"] = {"dtype_schemes": {"experts": scheme_cfg}}
     model = _build_ep_model(source, raw, device)
     expert = model.mlp.experts
-    expected_cls = MoonEPLowPrecisionGroupedExperts if moonep else EPLowPrecisionGroupedExperts
+    expected_cls = MoonEPQuantizedGroupedExperts if moonep else EPQuantizedGroupedExperts
     assert isinstance(expert, expected_cls)
 
     max_rel_l2 = 0.25 if scheme_cfg.get("weight_format") == "mxfp4" else 0.10

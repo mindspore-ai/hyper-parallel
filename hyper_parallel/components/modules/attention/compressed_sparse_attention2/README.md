@@ -51,6 +51,105 @@ plan_overrides:
 
 For a family target, remove the old `*.self_attn.forward` replacement and `tp_divide_attrs: [num_groups]` rules. The family layout and CP stage binding own these responsibilities; the former model-owned attention wrapper is no longer an importable entry.
 
+## Quantized Linear modules
+
+CSA2 Linear quantization is disabled by default. Select `linear_format: mxfp8`
+or `linear_format: hif8` and explicitly list a non-empty `quantized_linears`
+collection of relative Linear module paths. No targets are selected automatically.
+The format controls both weights and activations in the native quantized
+Linear implementation. It is independent of `use_fused_ops` and supports both
+local and CP members through the same quantized construction entry.
+
+```yaml
+plan_overrides:
+  - match: "model.layers.*.self_attn"
+    replace:
+      kind: module
+      implementation:
+        _target_: hyper_parallel.components.modules.CompressedSparseAttention2
+        use_fused_ops: true
+        linear_format: mxfp8
+        quantized_linears:
+          - q_a_proj
+          - q_b_proj
+          - o_b_proj
+```
+
+Set `linear_format: hif8` to select native HiF8. CSA2 does not use a named
+`low_precision_dtype_scheme` for Linear replacement and does not accept
+`weight_format`, `act_format`, `is_fake_quantize`, or `block_size` as CSA2
+implementation arguments. Unknown formats raise errors. Mixed weight/activation
+formats and fake quantization are not exposed by this interface.
+
+Selections may name any native `torch.nn.Linear` under CSA2, including
+`compressor.wkv`, `compressor.wgate`, `indexer.weights_proj`, or `indexer.wk`.
+Paths are exact and relative to CSA2, not glob patterns. Missing paths,
+non-Linear targets, duplicate names, and empty lists raise errors.
+`o_a_proj` explicitly raises an unsupported-operation error because CSA2 reads
+its weight directly for grouped BMM and never calls its Linear forward.
+`indexer.q_b_proj` is skipped on layers without an owned Indexer; other
+selected paths must exist on every matched layer. A target list without
+`linear_format`, or a format without a target list, raises an error.
+
+Only selected modules need to satisfy the format's shape constraints. Both
+backends require Ascend 950PR/950DT (A5) and their corresponding `torch_npu`
+quantization/matmul operators. MXFP8 dimensions, including TP-local dimensions,
+must be multiples of 32. HiF8 does not use this MX block-alignment restriction.
+The Linear factory rejects PP. CSA2 fusion and Indexer load balancing require
+TP=1 independently of the Linear format.
+
+The CSA2 factory converts the selected Linear modules internally after local/CP
+child adaptation, so no child replacement rules are needed. Parameters,
+checkpoint names, and individual module training modes are retained.
+Floating weights are quantized during each forward, and the existing autograd
+strategies compute input and weight gradients. Optimizers and checkpoints own
+ordinary floating parameters. FSDP gathers floating parameters before Linear
+computation; this option does not quantize FSDP communication or add persistent
+FP8 weight preparation. Unsupported inputs raise errors without a BF16 fallback.
+
+Linear quantization and cache QAT have separate configuration sources. The
+Linear strategy is built only from `linear_format`. The existing global
+`training.low_precision` policy continues to bind Indexer Q/K, Main KV, and
+SWA KV cache strategies through the build context. The combined example below
+keeps the same MXFP8 format and Linear targets as the Linear-only example; only
+the cache-QAT policy is added. In either example, change `linear_format` to
+`hif8` to select HiF8:
+
+```yaml
+training:
+  low_precision:
+    enabled: true
+    dtype_schemes:
+      indexer_qk:
+        act_format: mxfp4
+      main_kv:
+        act_format: fp4_e2m1
+        scale_format: e4m3
+      swa_kv:
+        act_format: fp8_e4m3
+
+plan_overrides:
+  - match: "model.layers.*.self_attn"
+    replace:
+      kind: module
+      implementation:
+        _target_: hyper_parallel.components.modules.CompressedSparseAttention2
+        use_fused_ops: true
+        linear_format: mxfp8
+        quantized_linears:
+          - q_a_proj
+          - q_b_proj
+          - o_b_proj
+```
+
+Without a global cache policy, this configuration selects only Linear
+quantization. A cache policy does not enable Linear replacement without an explicit
+`linear_format` and target list. With cache QAT enabled, the unified entry still
+validates parallel axes against the cache policy; it does not enable EP.
+Construction and CPU flow tests do not establish multi-rank device numerical
+acceptance or long-term training convergence. Quantized operands can change
+Indexer TopK selection.
+
 ## Parameter construction and normalization
 
 Direct construction currently uses the Transformers `deepseek_v4` parameter skeleton,

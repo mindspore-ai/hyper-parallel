@@ -48,7 +48,7 @@ from .compressed_sparse_attention2 import (
 from .compressor import CSA2Compressor
 from .document_layout import SharedCompressedPackedSequence
 from .indexer import CSA2Indexer, CSA2IndexerOutput
-from .quantize_compressed_sparse_attention2 import QuantizeCompressedSparseAttention2Module
+from .quantized_compressed_sparse_attention2 import QuantizedCompressedSparseAttention2Module
 
 
 def _exchange_boundary(tensor: torch.Tensor, route: Any, context: Any) -> torch.Tensor:
@@ -240,7 +240,7 @@ def sum_head_scores(tensor: torch.Tensor, *, group: Any) -> torch.Tensor:
     return funcol.all_reduce(tensor.contiguous(), "sum", group)
 
 
-class _TPCompressedSparseAttention2(QuantizeCompressedSparseAttention2Module):
+class _TPCompressedSparseAttention2(QuantizedCompressedSparseAttention2Module):
     """Only internal head SUM; framework boundaries own input/output TP and SP."""
 
     _parallel_bound = False
@@ -275,7 +275,7 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
                  replace_indexer: bool = True, use_fused_ops: bool = False,
                  indexer_load_balance: str = "none", main_kv_comm: str = "all_gather",
                  indexer_balance_block_size: int | None = None, indexer_zigzag_min_length: int | None = None,
-                 low_precision: Any = None) -> None:
+                 low_precision: Any = None, context: Any = None) -> None:
         """Adopt mathematical children and choose CP stages without creating parameters."""
         indexer_balance_block_size = resolve_indexer_balance_block_size(
             indexer_load_balance, indexer_balance_block_size,
@@ -285,7 +285,7 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
             raise ValueError("main_kv_comm must be 'all_gather' or 'all_to_all_v'")
         super().__init__(module, config=config, layer_idx=layer_idx,
                          replace_indexer=replace_indexer, use_fused_ops=use_fused_ops,
-                         low_precision=low_precision)
+                         low_precision=low_precision, context=context)
         self.indexer_load_balance = indexer_load_balance
         self.main_kv_comm = main_kv_comm
         self.indexer_balance_block_size = indexer_balance_block_size
