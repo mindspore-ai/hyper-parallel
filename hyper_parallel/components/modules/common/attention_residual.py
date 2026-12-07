@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["AttentionResidual", "AttentionResidualModule"]
+
 from collections.abc import Mapping
 from math import isfinite
 from typing import Any
@@ -258,6 +260,3 @@ register_module_family(ModuleFamily(
     sharding=attention_residual_sharding,
     parallel_spec=attention_residual_parallel_spec,
 ))
-
-
-__all__ = ["AttentionResidual", "AttentionResidualModule"]

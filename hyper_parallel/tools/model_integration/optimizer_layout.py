@@ -16,6 +16,15 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "flatten_tensor_layouts",
+    "optimizer_leaves",
+    "optimizer_state_for_parameter",
+    "snapshot_training_layout",
+    "tensor_layout",
+    "validate_optimizer_layout",
+]
+
 import math
 from collections.abc import Mapping
 from typing import Any
@@ -213,13 +222,3 @@ def flatten_tensor_layouts(value: Any, prefix: str = "") -> dict[str, dict[str, 
             child_prefix = f"{prefix}.{index}" if prefix else str(index)
             records.update(flatten_tensor_layouts(child, child_prefix))
     return records
-
-
-__all__ = [
-    "flatten_tensor_layouts",
-    "optimizer_leaves",
-    "optimizer_state_for_parameter",
-    "snapshot_training_layout",
-    "tensor_layout",
-    "validate_optimizer_layout",
-]

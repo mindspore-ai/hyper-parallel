@@ -14,6 +14,13 @@
 # ============================================================================
 """Model-agnostic activation checkpoint and swap installation."""
 
+__all__ = [
+    "_apply_activation_checkpointing",
+    "_find_transformer_block_modules",
+    "_find_transformer_layer_container_infos",
+    "_flatten_layer_container_infos",
+]
+
 import logging
 import weakref
 from dataclasses import dataclass
@@ -1038,11 +1045,3 @@ def _apply_activation_checkpointing(
     if callable(disable_native_checkpointing):
         disable_native_checkpointing()
     return _apply_activation_plan(model, plan)
-
-
-__all__ = [
-    "_apply_activation_checkpointing",
-    "_find_transformer_block_modules",
-    "_find_transformer_layer_container_infos",
-    "_flatten_layer_container_infos",
-]

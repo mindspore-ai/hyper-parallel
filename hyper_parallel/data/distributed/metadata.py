@@ -17,6 +17,8 @@
 
 from __future__ import annotations
 
+__all__ = ["PlannedSampleLoader"]
+
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -160,6 +162,3 @@ class PlannedSampleLoader:
             raise ValueError(f"epoch must be a non-negative integer, but got {epoch!r}.")
         self._epoch = epoch
         self._worker_generator.manual_seed(self._seed + epoch)
-
-
-__all__ = ["PlannedSampleLoader"]

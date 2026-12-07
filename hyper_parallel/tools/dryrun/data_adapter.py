@@ -14,6 +14,17 @@
 # ============================================================================
 """Batch probing, value erasure (mocking), and dataloader adaptation for dry-run."""
 
+__all__ = [
+    "DryRunBatchMocker",
+    "DryRunDataAdapter",
+    "DryRunTrainingBatch",
+    "PreparedDryRunBatch",
+    "collect_tensor_leaves",
+    "derive_tp_target_counts",
+    "mock_training_batch",
+    "serialize_batch_shapes",
+]
+
 import copy
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass, replace
@@ -348,15 +359,3 @@ class DryRunDataAdapter:
         if self.scalar_shim is not None:
             self.scalar_shim.clear()
         return batch.model_inputs, batch.loss_inputs
-
-
-__all__ = [
-    "DryRunBatchMocker",
-    "DryRunDataAdapter",
-    "DryRunTrainingBatch",
-    "PreparedDryRunBatch",
-    "collect_tensor_leaves",
-    "derive_tp_target_counts",
-    "mock_training_batch",
-    "serialize_batch_shapes",
-]

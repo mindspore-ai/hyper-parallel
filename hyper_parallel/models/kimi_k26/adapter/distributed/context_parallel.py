@@ -37,6 +37,8 @@ model-level input contract; it performs no communication.
 
 from __future__ import annotations
 
+__all__ = ["bind_context_parallel", "build_cp_attention_mask"]
+
 import functools
 from typing import Any
 
@@ -189,6 +191,3 @@ def bind_context_parallel(model: nn.Module, mesh_context: Any) -> None:
             companion_attrs={_CP_SHARDED_FLAG: True},
         )
     )
-
-
-__all__ = ["bind_context_parallel", "build_cp_attention_mask"]

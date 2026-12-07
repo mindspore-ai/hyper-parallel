@@ -45,6 +45,13 @@ may rely on object identity across calls).
 
 from __future__ import annotations
 
+__all__ = [
+    "CP_ATTENTION_KIND",
+    "cp_dispatch_shell_body",
+    "replacement_spec_for",
+    "strategy_spec_for",
+]
+
 import ast
 import importlib
 from dataclasses import replace
@@ -499,14 +506,6 @@ def _cp_strategy_spec(target: str, *, construction_kwargs: tuple[str, ...] = ())
         subclass_shell=cp_dispatch_shell_body(resolved.helper_name),
         imports=imports,
     )
-
-
-__all__ = [
-    "CP_ATTENTION_KIND",
-    "cp_dispatch_shell_body",
-    "replacement_spec_for",
-    "strategy_spec_for",
-]
 
 
 def replacement_spec_for_observation(

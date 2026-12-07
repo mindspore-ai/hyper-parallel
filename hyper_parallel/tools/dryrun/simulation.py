@@ -24,9 +24,6 @@ allocated, copied, resized, and released; only device-side overlap disappears,
 which is exactly the part a logical memory tracker does not account anyway.
 """
 
-import contextlib
-from typing import Any, Optional
-
 __all__ = [
     "SimulatedEvent",
     "SimulatedStream",
@@ -37,6 +34,9 @@ __all__ = [
     "simulated_accelerator",
     "simulated_device_handle",
 ]
+
+import contextlib
+from typing import Any, Optional
 
 _SIMULATION_STATE: dict[str, Any] = {
     "enabled": False,

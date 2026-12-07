@@ -18,6 +18,26 @@ Every kernel below derives output shapes and dtypes only; gradients mirror the
 differentiated forward inputs without copying values or launching device work.
 """
 
+__all__ = [
+    "CANN_FAKE_KERNELS",
+    "CUSTOM_FAKE_KERNELS",
+    "HOST_FAKE_KERNELS",
+    "aggregate_hidden_grad_fake",
+    "cann_lightning_indexer_fake",
+    "cann_lightning_indexer_metadata_fake",
+    "cann_sparse_mla_backward_fake",
+    "cann_sparse_mla_forward_fake",
+    "cann_sparse_mla_metadata_fake",
+    "flash_attention_score_enhance_fake",
+    "flash_attention_score_grad_enhance_fake",
+    "indexer_kl_loss_grad_fake",
+    "mhc_pre_grad_fake",
+    "pin_memory_fake",
+    "register_builtin_fake_ops",
+    "register_cann_fake_ops",
+    "sparse_attention_grad_fake",
+]
+
 from typing import Any, Optional
 
 import torch
@@ -399,24 +419,3 @@ def register_builtin_fake_ops() -> None:
     register_fake_ops(HOST_FAKE_KERNELS, allow_missing=False, allow_existing=True)
     register_fake_ops(CUSTOM_FAKE_KERNELS, allow_missing=True, allow_existing=True)
     register_cann_fake_ops()
-
-
-__all__ = [
-    "CANN_FAKE_KERNELS",
-    "CUSTOM_FAKE_KERNELS",
-    "HOST_FAKE_KERNELS",
-    "aggregate_hidden_grad_fake",
-    "cann_lightning_indexer_fake",
-    "cann_lightning_indexer_metadata_fake",
-    "cann_sparse_mla_backward_fake",
-    "cann_sparse_mla_forward_fake",
-    "cann_sparse_mla_metadata_fake",
-    "flash_attention_score_enhance_fake",
-    "flash_attention_score_grad_enhance_fake",
-    "indexer_kl_loss_grad_fake",
-    "mhc_pre_grad_fake",
-    "pin_memory_fake",
-    "register_builtin_fake_ops",
-    "register_cann_fake_ops",
-    "sparse_attention_grad_fake",
-]

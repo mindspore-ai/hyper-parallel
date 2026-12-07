@@ -14,6 +14,12 @@
 # ============================================================================
 """Training-flow optimizer patches for FakeTensor dry-run."""
 
+__all__ = [
+    "install_fake_subgroup_patch",
+    "install_muon_metadata_patch",
+    "install_optimizer_patches",
+]
+
 from contextvars import ContextVar
 from itertools import product
 from typing import Any
@@ -178,10 +184,3 @@ def install_optimizer_patches() -> None:
     """Install all optimizer-related training-flow patches for dry-run."""
     install_fake_subgroup_patch()
     install_muon_metadata_patch()
-
-
-__all__ = [
-    "install_fake_subgroup_patch",
-    "install_muon_metadata_patch",
-    "install_optimizer_patches",
-]

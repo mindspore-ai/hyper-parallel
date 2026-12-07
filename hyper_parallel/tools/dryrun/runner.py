@@ -14,6 +14,8 @@
 # ============================================================================
 """Standalone FakeTensor dry-run orchestrator for the HyperModels LLM Trainer."""
 
+__all__ = ["HyperModelsDryRunRunner"]
+
 import logging
 import re
 from pathlib import Path
@@ -516,6 +518,3 @@ class HyperModelsDryRunRunner:
         fake_mode = FakeTensorMode(allow_non_fake_inputs=True)
         with simulation_runtime_context(self._simulation_device):
             return self._run_simulation(runtime, fake_mode, snapshot_path)
-
-
-__all__ = ["HyperModelsDryRunRunner"]

@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["ParityContext", "ParityExecution", "run_module_parity"]
+
 import fnmatch
 import traceback
 from dataclasses import dataclass
@@ -73,6 +75,7 @@ def _clone_value(value: Any) -> Any:
 
 
 def _clone_call_inputs(inputs: Any) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    """Normalize call arguments and clone their tensors for an independent forward pass."""
     if isinstance(inputs, Mapping) and ("args" in inputs or "kwargs" in inputs):
         args = tuple(inputs.get("args", ()))
         kwargs = dict(inputs.get("kwargs", {}))
@@ -112,6 +115,7 @@ def _metric(
     rtol: float,
     relative_l2_limit: float | None = None,
 ) -> ComparisonMetric:
+    """Evaluate tensor parity and report maximum absolute and relative L2 errors."""
     reference_cpu = reference.detach().float().cpu()
     candidate_cpu = candidate.detach().float().cpu()
     same_shape = tuple(reference_cpu.shape) == tuple(candidate_cpu.shape)
@@ -160,6 +164,7 @@ def _compare_tree(
     rtol: float,
     relative_l2_limit: float | None = None,
 ) -> list[ComparisonMetric]:
+    """Check that output trees have the same structure and compare matching leaves."""
     reference_values, reference_spec = tree_flatten(reference)
     candidate_values, candidate_spec = tree_flatten(candidate)
     if reference_spec != candidate_spec:
@@ -218,6 +223,7 @@ def _parameter_mapping(
     candidate: Any,
     context: ParityContext,
 ) -> dict[str, str]:
+    """Apply the weight adapter and validate coverage of trainable candidate parameters."""
     if case.weight_adapter is None:
         raise TypeError("in-process parity case requires weight_adapter")
     mapping_result = case.weight_adapter(reference, candidate, context)
@@ -401,6 +407,7 @@ def _parameter_gradient_metrics(
 
 
 def _run_in_process_case(case: ModuleParityCase, context: ParityContext) -> dict[str, Any]:
+    """Compare the outputs, observations and gradients of both modules on the same inputs."""
     candidate, reference = _build_parity_modules(case, context)
     mapping = _parameter_mapping(case, reference, candidate, context)
     inputs = case.input_builder(context)
@@ -519,6 +526,3 @@ def run_module_parity(
         )
     context.evidence_store.write_json("module_parity/comparison.json", aggregate)
     return aggregate
-
-
-__all__ = ["ParityContext", "ParityExecution", "run_module_parity"]

@@ -14,7 +14,7 @@
 # ============================================================================
 """Visual Encoder-DP and Encoder-CP planning and runtime APIs."""
 
+__all__ = ["EncoderParallelConfig", "build_encoder_parallel_runtime"]
+
 from hyper_parallel.distributed.encoder_parallel.config import EncoderParallelConfig
 from hyper_parallel.distributed.encoder_parallel.runtime import build_encoder_parallel_runtime
-
-__all__ = ["EncoderParallelConfig", "build_encoder_parallel_runtime"]

@@ -13,9 +13,10 @@
 # limitations under the License.
 # ============================================================================
 """Public Engram family, module and hash contracts."""
+
+__all__ = ["Engram", "EngramModule", "NgramHashMapping", "local_token_mask"]
+
 from .engram_family import Engram
 from .engram import EngramModule
 from .ngram_hash_mapping import NgramHashMapping
 from .parallel_engram import local_token_mask
-
-__all__ = ["Engram", "EngramModule", "NgramHashMapping", "local_token_mask"]

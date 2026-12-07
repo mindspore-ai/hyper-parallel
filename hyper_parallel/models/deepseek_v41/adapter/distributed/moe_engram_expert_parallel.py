@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["deepseek_v41_ep_compute_fn", "deepseek_v41_megamoe_compute_fn"]
+
 from collections.abc import Mapping
 from functools import partial
 import inspect
@@ -487,6 +489,3 @@ def deepseek_v41_megamoe_compute_fn(
         return compute_fn(module, hidden_states, input_ids)
 
     return text_compute_fn
-
-
-__all__ = ["deepseek_v41_ep_compute_fn", "deepseek_v41_megamoe_compute_fn"]

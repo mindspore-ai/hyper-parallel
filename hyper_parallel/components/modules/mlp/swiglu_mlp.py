@@ -16,6 +16,14 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "SwiGLUMLPModule",
+    "W1W2SwiGLUMLPModule",
+    "SeparateSwiGLUMLPModule",
+    "local_swiglu",
+    "swiglu_activation",
+]
+
 from collections.abc import Mapping
 from math import isfinite
 from typing import Any
@@ -444,10 +452,3 @@ def parameter_sharding_rules() -> list[tuple[str, Any]]:
     # The planner imports family discovery; resolve its role type after discovery completes.
     from hyper_parallel.distributed.tensor_parallel.param_role import ParamRole  # pylint: disable=C0415
     return [("linear_fc1.weight", ParamRole.FUSED_GATE_UP), ("linear_fc2.weight", ParamRole.ROWWISE)]
-__all__ = [
-    "SwiGLUMLPModule",
-    "W1W2SwiGLUMLPModule",
-    "SeparateSwiGLUMLPModule",
-    "local_swiglu",
-    "swiglu_activation",
-]

@@ -16,6 +16,6 @@
 
 from __future__ import annotations
 
-from examples.torch.module_family.grouped_experts.family import GroupedExperts
-
 __all__ = ["GroupedExperts"]
+
+from examples.torch.module_family.grouped_experts.family import GroupedExperts

@@ -14,6 +14,8 @@
 # ============================================================================
 """Register the DeepSeek-V4.1 model and adapter providers."""
 
+__all__ = ["MODEL_SPEC"]
+
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2 import CompressedSparseAttention2
 from hyper_parallel.models.replacement import ModuleReplacementRequest
@@ -111,5 +113,3 @@ register_custom_model(
     "DeepseekV41ForCausalLM",
 )
 register_deepseek_v41_checkpoint_mapping()
-
-__all__ = ["MODEL_SPEC"]

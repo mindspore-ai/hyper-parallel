@@ -14,6 +14,8 @@
 # ============================================================================
 """Expert-parallel compute factory for Qwen3.5-MoE and Qwen3.6."""
 
+__all__ = ["qwen3_5_moe_ep_compute_fn"]
+
 from typing import Any, Callable
 
 from hyper_parallel.distributed.expert_parallel.experts import (
@@ -80,6 +82,3 @@ def qwen3_5_moe_ep_compute_fn(
         return output.reshape(batch_size, sequence_length, hidden_dim)
 
     return compute_fn
-
-
-__all__ = ["qwen3_5_moe_ep_compute_fn"]

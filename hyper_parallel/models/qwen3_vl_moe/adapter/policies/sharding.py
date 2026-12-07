@@ -14,6 +14,8 @@
 # ============================================================================
 """Qwen3-VL-MoE parameter sharding roles."""
 
+__all__ = ["build_parameter_sharding_rules"]
+
 from typing import Any
 
 from hyper_parallel.distributed.tensor_parallel.param_role import ParamRole
@@ -22,6 +24,3 @@ from hyper_parallel.distributed.tensor_parallel.param_role import ParamRole
 def build_parameter_sharding_rules() -> list[tuple[Any, Any]]:
     """Replicate the separately owned vision tower across the TP domain."""
     return [("model.visual.", ParamRole.REPLICATED)]
-
-
-__all__ = ["build_parameter_sharding_rules"]

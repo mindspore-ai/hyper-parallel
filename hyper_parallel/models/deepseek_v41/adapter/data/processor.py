@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["DeepseekV41Processor", "build_deepseek_v41_processor"]
+
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -97,6 +99,3 @@ def build_deepseek_v41_processor(
         image_token_id=int(inference_config["image_token_id"]),
     )
     return processor
-
-
-__all__ = ["DeepseekV41Processor", "build_deepseek_v41_processor"]

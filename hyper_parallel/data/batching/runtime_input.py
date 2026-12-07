@@ -16,6 +16,15 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "AttentionRuntime",
+    "IndexedBoundaryResolver",
+    "OnlineBoundaryResolver",
+    "PackedAttentionRuntime",
+    "RuntimeInputAdapter",
+    "RuntimeInputContext",
+]
+
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -370,13 +379,3 @@ class AttentionRuntime(RuntimeInputAdapter):
             sliding_window_mask = attention_mask & ~outside_window.unsqueeze(0).unsqueeze(0)
 
         return attention_mask, sliding_window_mask
-
-
-__all__ = [
-    "AttentionRuntime",
-    "IndexedBoundaryResolver",
-    "OnlineBoundaryResolver",
-    "PackedAttentionRuntime",
-    "RuntimeInputAdapter",
-    "RuntimeInputContext",
-]

@@ -16,6 +16,16 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "ParameterOwnership",
+    "collect_activation_checkpoint_wrappers",
+    "collect_parameter_ownership",
+    "inventory_final_model",
+    "resolve_model_validation_spec",
+    "validate_final_model",
+    "validate_state_invariants",
+]
+
 import fnmatch
 from collections import defaultdict
 from dataclasses import dataclass, replace
@@ -479,14 +489,3 @@ def collect_activation_checkpoint_wrappers(model: Any) -> dict[str, Any]:
             }
         )
     return {"count": len(wrappers), "wrappers": wrappers}
-
-
-__all__ = [
-    "ParameterOwnership",
-    "collect_activation_checkpoint_wrappers",
-    "collect_parameter_ownership",
-    "inventory_final_model",
-    "resolve_model_validation_spec",
-    "validate_final_model",
-    "validate_state_invariants",
-]

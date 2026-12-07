@@ -22,6 +22,10 @@ in the current process.
 
 from __future__ import annotations
 
+__all__ = [
+    "ensure_codegen_artifact_from_snapshot",
+]
+
 import logging
 from typing import Optional
 
@@ -131,8 +135,3 @@ def _model_type_to_modeling_token(model_type: str) -> str:
     if not parts:
         return "model"
     return "_".join(part[:1].upper() + part[1:] for part in parts)
-
-
-__all__ = [
-    "ensure_codegen_artifact_from_snapshot",
-]

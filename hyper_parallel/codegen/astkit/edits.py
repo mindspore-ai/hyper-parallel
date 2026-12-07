@@ -25,6 +25,13 @@ Only the edits are positional; every helper that builds an edit from a
 """
 from __future__ import annotations
 
+__all__ = [
+    "TextEdit",
+    "apply_edits",
+    "insert_after_imports",
+    "replace_function_body",
+]
+
 from dataclasses import dataclass
 from typing import Optional, Sequence
 
@@ -135,11 +142,3 @@ def insert_after_imports(
     # Keep the inserted text on its own lines, bracketed by newlines, so it
     # never glues onto a trailing comment or the first statement.
     return TextEdit(anchor, anchor, "\n" + insert_text + "\n")
-
-
-__all__ = [
-    "TextEdit",
-    "apply_edits",
-    "insert_after_imports",
-    "replace_function_body",
-]

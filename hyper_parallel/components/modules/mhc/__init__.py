@@ -13,10 +13,11 @@
 # limitations under the License.
 # ============================================================================
 """Public mHC contracts and legacy class exports."""
+
+__all__ = ["MHCPre", "MHCPost", "MegaMhc",
+           "PipelinedMhc", "MhcPreModule", "MhcPostModule", "PipelinedMhcModule", "pipelined_mhc_post"]
+
 from .mhc_family import MHCPre, MHCPost, PipelinedMhc, MegaMhc
 from .mhc_pre import MhcPreModule
 from .mhc_post import MhcPostModule
 from .pipelined_mhc import PipelinedMhcModule, pipelined_mhc_post
-
-__all__ = ["MHCPre", "MHCPost", "MegaMhc",
-           "PipelinedMhc", "MhcPreModule", "MhcPostModule", "PipelinedMhcModule", "pipelined_mhc_post"]

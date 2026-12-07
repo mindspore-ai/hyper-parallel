@@ -22,6 +22,12 @@ grouped W4A8 implementation while keeping the native Packed-MXFP4 storage
 and WeightNz adapter isolated in ``npu_w4a8.py``.
 """
 
+__all__ = [
+    "FakeW4A8CapabilityError",
+    "FakeW4A8NpuOps",
+    "validate_fake_w4a8_gmm_runtime",
+]
+
 from functools import lru_cache
 from types import ModuleType
 from typing import Callable, Optional
@@ -213,10 +219,3 @@ def validate_fake_w4a8_gmm_runtime(block_size: int) -> None:
     if block_size != MX_BLOCK_SIZE_32:
         raise ValueError("Fake W4A8 supports only block_size=32.")
     _get_cann_mx_to_block_mx_quant_op()
-
-
-__all__ = [
-    "FakeW4A8CapabilityError",
-    "FakeW4A8NpuOps",
-    "validate_fake_w4a8_gmm_runtime",
-]

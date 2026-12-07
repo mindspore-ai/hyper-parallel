@@ -14,6 +14,10 @@
 # ============================================================================
 """Native W4A8 quantizer for grouped expert training."""
 
+__all__ = [
+    "W4A8Quantizer",
+]
+
 from typing import Optional
 
 import torch
@@ -260,8 +264,3 @@ class W4A8Quantizer(Quantizer):
             colwise=colwise,
             role="weight",
         )
-
-
-__all__ = [
-    "W4A8Quantizer",
-]

@@ -14,6 +14,6 @@
 # ============================================================================
 """Class-owned attention math and parallel family members."""
 
-from .gated_grouped_query_attention_family import GatedGroupedQueryAttention
-
 __all__ = ['GatedGroupedQueryAttention']
+
+from .gated_grouped_query_attention_family import GatedGroupedQueryAttention

@@ -14,6 +14,8 @@
 # ============================================================================
 """Build concrete grouped-linear strategies from resolved policy data."""
 
+__all__ = ["build_low_precision_strategy"]
+
 from typing import Optional
 
 from hyper_parallel.components.quantization.config import (
@@ -154,6 +156,3 @@ def _validate_tile_alignment(
                 "dimension divisible by 64 for CANN's packed-MXFP4 "
                 f"to block-MXFP8 conversion; unsupported shapes: {unsupported}."
             )
-
-
-__all__ = ["build_low_precision_strategy"]

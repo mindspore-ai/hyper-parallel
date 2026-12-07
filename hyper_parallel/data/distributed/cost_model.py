@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["BackboneFlopsConfig", "CostModel", "DefaultCostModel"]
+
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -287,6 +289,3 @@ def resolve_cost_model(cost_model: CostModel | None, model_config: Any = None) -
     if not callable(cost_model):
         raise ValueError("cost_model must be callable: SampleMetadata -> WorkloadCost.")
     return cost_model
-
-
-__all__ = ["BackboneFlopsConfig", "CostModel", "DefaultCostModel"]

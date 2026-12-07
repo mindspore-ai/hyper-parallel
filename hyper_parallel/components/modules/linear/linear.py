@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+__all__ = ["Linear", "LowPrecisionLinear"]
+
 from collections.abc import Mapping
 from typing import Any
 
@@ -116,6 +118,3 @@ class LowPrecisionLinear(nn.Linear):
         if self.bias is not None:
             output = output + self.bias
         return output
-
-
-__all__ = ["Linear", "LowPrecisionLinear"]

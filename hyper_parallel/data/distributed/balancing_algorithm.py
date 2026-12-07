@@ -16,6 +16,10 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "BalancingAlgorithm", "FeasibleLPTBalancingAlgorithm", "LPTBalancingAlgorithm", "resolve_balancing_algorithm",
+]
+
 import math
 import sys
 from collections.abc import Callable, Iterator, Sequence
@@ -501,8 +505,3 @@ def resolve_balancing_algorithm(algorithm: BalancingAlgorithm | None = None) -> 
     if not callable(getattr(resolved, "assign", None)) or not callable(getattr(resolved, "objective", None)):
         raise ValueError("balancing_algorithm must provide callable assign() and objective() methods.")
     return resolved
-
-
-__all__ = [
-    "BalancingAlgorithm", "FeasibleLPTBalancingAlgorithm", "LPTBalancingAlgorithm", "resolve_balancing_algorithm",
-]

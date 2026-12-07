@@ -30,6 +30,12 @@ Only :meth:`HuggingFaceCheckpointer.load` is implemented; writing a Transformers
 back out is ``models/_transformers/checkpoint_loader.py::CheckpointManager.save_pretrained``.
 """
 
+__all__ = [
+    "HF_LOADER_ENV",
+    "HuggingFaceCheckpointer",
+    "resolve_hf_loader",
+]
+
 import logging
 import os
 from functools import partial
@@ -426,10 +432,3 @@ class HuggingFaceCheckpointer(CheckpointerBase):
     ) -> None:
         """Validate missing keys and report ignored checkpoint tensors."""
         validate_load_result(missing_keys, unexpected_keys, strict)
-
-
-__all__ = [
-    "HF_LOADER_ENV",
-    "HuggingFaceCheckpointer",
-    "resolve_hf_loader",
-]

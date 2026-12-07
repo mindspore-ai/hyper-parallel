@@ -14,6 +14,12 @@
 # ============================================================================
 """Pangu-compatible HiFloat8 current-scaling quantizer."""
 
+__all__ = [
+    "GRADIENT_FORMAT_MAX",
+    "HiFloat8Quantizer",
+    "INPUT_WEIGHT_FORMAT_MAX",
+]
+
 from typing import Any, Optional
 
 import torch
@@ -179,10 +185,3 @@ class HiFloat8Quantizer(Quantizer):
             col_scale=scale if colwise else None,
             device=tensor.device,
         )
-
-
-__all__ = [
-    "GRADIENT_FORMAT_MAX",
-    "HiFloat8Quantizer",
-    "INPUT_WEIGHT_FORMAT_MAX",
-]

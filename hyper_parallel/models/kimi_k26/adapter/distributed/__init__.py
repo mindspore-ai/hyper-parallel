@@ -27,11 +27,11 @@ It also owns the family's expert-parallel archetype factory
 benchmark-only balanced router behind its ``fix_router`` switch.
 """
 
+__all__ = ["bind_context_parallel", "kimi_k26_ep_compute_fn"]
+
 from hyper_parallel.models.kimi_k26.adapter.distributed.context_parallel import (
     bind_context_parallel,
 )
 from hyper_parallel.models.kimi_k26.adapter.distributed.ep_compute import (
     kimi_k26_ep_compute_fn,
 )
-
-__all__ = ["bind_context_parallel", "kimi_k26_ep_compute_fn"]

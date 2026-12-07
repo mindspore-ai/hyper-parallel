@@ -14,6 +14,8 @@
 # ============================================================================
 """HiFloat8 format hooks for the shared grouped-linear lifecycle."""
 
+__all__ = ["HiFloat8GroupedLinear"]
+
 from typing import Optional
 
 import torch
@@ -203,6 +205,3 @@ class HiFloat8GroupedLinear(GroupedLinear):
         """Preserve HiFloat8's first-order-only backward contract."""
 
         return super().backward(ctx, grad_output)
-
-
-__all__ = ["HiFloat8GroupedLinear"]
