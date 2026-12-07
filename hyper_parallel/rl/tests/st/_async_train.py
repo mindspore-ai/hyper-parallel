@@ -191,6 +191,14 @@ class TinyRuntime:
         self.rollout_manager = SimpleNamespace(agent_runner=SimpleNamespace(
             settings=GenerationSettings(2, 1., 1., 0, True, 0, 4, collect_log_probs=True)))
         self.publications = []
+        self._dp_group_info = group_info
+        self.targets = SimpleNamespace(prepare=lambda batch, *_: (self.prepare_experience(batch), {}))
+        self.residency = SimpleNamespace(release=lambda: None)
+        self.publication = SimpleNamespace(publish=self.publish_policy)
+        self.lifecycle = SimpleNamespace(close=self.close)
+        self._tracker = self.tracker
+        self.device_handle = torch.cpu
+        self.codex_runtime = None
 
     @staticmethod
     def run_synchronized(operation: str, callback: Callable[[], Any]) -> Any:
@@ -240,32 +248,33 @@ def run(output: str) -> None:
     if os.environ.get("HYPER_RL_ASYNC_ST_MULTITURN") == "1":
         config["agentic"] = {"runner": "codex", "max_turns": 3, "codex": {}}
 
-    def sampler_factory(*args: Any) -> AsyncRuntime:
+    def sampler_factory(*args: Any, **kwargs: Any) -> AsyncRuntime:
         """Keep production IPC while substituting a deterministic producer."""
-        return AsyncRuntime(*args, target=producer, control_client=Mock())
+        return AsyncRuntime(*args, **kwargs, target=producer, control_client=Mock())
 
-    with patch("rl.trainer.fully_async.RLRoleRuntime", TinyRuntime), patch(
+    with patch("rl.trainer.fully_async.build_resources", TinyRuntime), patch(
         "rl.trainer.fully_async.AsyncRuntime", sampler_factory,
     ):
         trainer = FullyAsyncTrainer(config)
         trainer.train()
-        first = trainer.roles.model.module.table.detach().clone()
-        if not any(item.get("async/rollout_update_overlap_seconds", 0) > 0 for item in trainer.roles.metrics):
+        first = trainer.checkpoints.runtime.model.module.table.detach().clone()
+        if not any(item.get("async/rollout_update_overlap_seconds", 0) > 0
+                   for item in trainer.checkpoints.runtime.metrics):
             raise RuntimeError("No producer/update overlap was observed")
         if not bool(first.abs().sum() > 0):
             raise RuntimeError("Actor did not update parameters")
-        if trainer.roles.publications != [1, 3, 4]:
-            raise RuntimeError(f"Unexpected publication schedule: {trainer.roles.publications}")
+        if trainer.checkpoints.runtime.publications != [1, 3, 4]:
+            raise RuntimeError(f"Unexpected publication schedule: {trainer.checkpoints.runtime.publications}")
         config["train"]["checkpoint"]["load_path"] = None
         config["train"]["max_steps"] = 5
         resumed = FullyAsyncTrainer(config)
         resumed.train()
-        if resumed.roles.state.global_step != 5:
+        if resumed.checkpoints.runtime.state.global_step != 5:
             raise RuntimeError("Resume did not advance the real trainer")
-        if torch.equal(first, resumed.roles.model.module.table):
+        if torch.equal(first, resumed.checkpoints.runtime.model.module.table):
             raise RuntimeError("Resumed Actor did not update")
         replicas = [torch.empty_like(first) for _ in range(dist.get_world_size())]
-        dist.all_gather(replicas, resumed.roles.model.module.table.detach())
+        dist.all_gather(replicas, resumed.checkpoints.runtime.model.module.table.detach())
         if not all(torch.equal(replicas[0], item) for item in replicas):
             raise RuntimeError("DP replicas diverged")
         for step in range(1, 6):

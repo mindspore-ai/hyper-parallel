@@ -13,17 +13,20 @@
 # limitations under the License.
 # ============================================================================
 """Versioned CPU wire data, configuration and durable asynchronous snapshots."""
+import base64
 import hashlib
 import json
 import logging
 import math
 import os
-import pickle
 from collections import deque
 from copy import deepcopy
 from dataclasses import dataclass, fields, is_dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional
+
+import torch
+from safetensors.torch import load as load_tensors, save as save_tensors
 
 from rl.config.schema import AsyncTrainingConfig, _require_async as _require, _async_integer as _integer
 from rl.config.validate import validate_async_config
@@ -114,7 +117,7 @@ class SampleGroup:
     def encode(self, candidates: int, max_bytes: int) -> bytes:
         """Own serialized CPU storage independently of multiprocessing tensor handles."""
         self.validate(candidates)
-        payload = pickle.dumps({"schema": 2, "group": _encode_fields(self)}, protocol=pickle.HIGHEST_PROTOCOL)
+        payload = json.dumps({"schema": 3, "group": _encode_fields(self)}, separators=(",", ":")).encode()
         _require(len(payload) <= max_bytes, "Sample group exceeds max_group_bytes")
         return payload
 
@@ -133,11 +136,17 @@ def _encode_fields(value: Any) -> Any:
         return {"__rl_record__": name,
                 "fields": {field.name: _encode_fields(getattr(value, field.name)) for field in fields(value)}}
     if isinstance(value, dict):
-        return {key: _encode_fields(item) for key, item in value.items()}
+        return {"map": [[_encode_fields(key), _encode_fields(item)] for key, item in value.items()]}
     if isinstance(value, tuple):
-        return tuple(_encode_fields(item) for item in value)
+        return {"tuple": [_encode_fields(item) for item in value]}
     if isinstance(value, list):
         return [_encode_fields(item) for item in value]
+    if isinstance(value, torch.Tensor):
+        raw = save_tensors({"value": value.detach().cpu().contiguous()})
+        return {"tensor": base64.b64encode(raw).decode("ascii")}
+    if isinstance(value, bytes):
+        return {"bytes": base64.b64encode(value).decode("ascii")}
+    _require(value is None or isinstance(value, (str, bool, int, float)), "Unsupported wire value")
     return value
 
 
@@ -150,9 +159,17 @@ def _decode_fields(value: Any) -> Any:
             _require(isinstance(value["fields"], dict)
                      and set(value["fields"]) == {field.name for field in fields(kind)}, "Invalid wire record fields")
             return kind(**{key: _decode_fields(item) for key, item in value["fields"].items()})
-        return {key: _decode_fields(item) for key, item in value.items()}
-    if isinstance(value, tuple):
-        return tuple(_decode_fields(item) for item in value)
+        if set(value) == {"map"}:
+            return {_decode_fields(key): _decode_fields(item) for key, item in value["map"]}
+        if set(value) == {"tuple"}:
+            return tuple(_decode_fields(item) for item in value["tuple"])
+        if set(value) == {"bytes"}:
+            return base64.b64decode(value["bytes"], validate=True)
+        if set(value) == {"tensor"}:
+            tensors = load_tensors(base64.b64decode(value["tensor"], validate=True))
+            _require(set(tensors) == {"value"}, "Invalid wire tensor")
+            return tensors["value"]
+        raise ValueError("Unknown wire field")
     if isinstance(value, list):
         return [_decode_fields(item) for item in value]
     return value
@@ -161,8 +178,11 @@ def _decode_fields(value: Any) -> Any:
 def decode_group(payload: bytes, candidates: int, max_bytes: int) -> SampleGroup:
     """Revalidate trusted local-process data at the receiving boundary."""
     _require(isinstance(payload, bytes) and len(payload) <= max_bytes, "Invalid or oversized group payload")
-    envelope = pickle.loads(payload)
-    _require(isinstance(envelope, dict) and envelope.get("schema") == 2,
+    try:
+        envelope = json.loads(payload)
+    except (UnicodeError, ValueError) as error:
+        raise ValueError("Unsupported sample wire schema") from error
+    _require(isinstance(envelope, dict) and envelope.get("schema") == 3,
              "Unsupported sample wire schema")
     group = _decode_fields(envelope["group"])
     _require(isinstance(group, SampleGroup), "Unexpected group payload")
@@ -194,7 +214,7 @@ def configuration_fingerprint(config: Mapping[str, Any]) -> str:
 
 class AsyncCheckpoint:
     """Checksum-linked RL state committed after existing model/optimizer persistence."""
-    schema = 2
+    schema = 3
 
     @staticmethod
     def resolve_path(config: Mapping[str, Any]) -> Optional[str]:
@@ -204,8 +224,8 @@ class AsyncCheckpoint:
             return str(checkpoint["load_path"])
         paths = (p for p in Path(checkpoint["output_dir"]).glob("step_*") if p.is_dir() and p.name[5:].isdigit())
         for path in sorted(paths, key=lambda p: int(p.name[5:]), reverse=True):
-            if all((path / name).is_file() for name in
-                   ("checkpoint_complete.json", "async_complete.json", "async_state.pkl")):
+            complete = all((path / name).is_file() for name in ("checkpoint_complete.json", "async_complete.json"))
+            if complete and ((path / "async_state.json").is_file() or (path / "async_state.pkl").is_file()):
                 logger.info("Automatically resuming asynchronous training from %s", path)
                 return str(path)
             logger.warning("Skipping incomplete asynchronous checkpoint: %s", path)
@@ -218,12 +238,15 @@ class AsyncCheckpoint:
         if directory is None:
             return None
         root = Path(directory)
-        manifest, data = json.loads((root / "async_complete.json").read_text()), (root / "async_state.pkl").read_bytes()
-        _require(manifest.get("schema") == cls.schema and manifest.get("sha256") == hashlib.sha256(data).hexdigest(),
+        manifest = json.loads((root / "async_complete.json").read_text())
+        _require(manifest.get("schema") == cls.schema,
+                 "Unsupported asynchronous checkpoint schema; trusted migration required")
+        data = (root / "async_state.json").read_bytes()
+        _require(manifest.get("sha256") == hashlib.sha256(data).hexdigest(),
                  "Incomplete or corrupted asynchronous checkpoint")
         _require(manifest.get("configuration") == configuration_fingerprint(config),
                  "Asynchronous checkpoint learning/data configuration differs")
-        state = _decode_fields(pickle.loads(data))
+        state = _decode_fields(json.loads(data))
         _require(state["learner_update"] == manifest["learner_update"], "Checkpoint step identity differs")
         _require(config["train"].get("max_steps", state["learner_update"]) >= state["learner_update"],
                  "Resume max_steps is below the checkpoint update")
@@ -240,10 +263,10 @@ class AsyncCheckpoint:
         """Publish durable state, then its final manifest; incomplete model state cannot commit."""
         if not (directory / "checkpoint_complete.json").is_file():
             raise RuntimeError("Cannot commit async state before the model checkpoint")
-        data = pickle.dumps(_encode_fields(state), protocol=pickle.HIGHEST_PROTOCOL)
+        data = json.dumps(_encode_fields(state), separators=(",", ":")).encode()
         manifest = {"schema": cls.schema, "sha256": hashlib.sha256(data).hexdigest(),
                     "learner_update": state["learner_update"], "configuration": configuration_fingerprint(config)}
-        payloads = (("async_state.pkl", data), ("async_complete.json", json.dumps(manifest, sort_keys=True).encode()))
+        payloads = (("async_state.json", data), ("async_complete.json", json.dumps(manifest, sort_keys=True).encode()))
         for name, payload in payloads:
             path = directory / name
             pending = path.with_suffix(path.suffix + ".tmp")

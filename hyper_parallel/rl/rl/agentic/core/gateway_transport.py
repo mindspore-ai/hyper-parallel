@@ -48,9 +48,9 @@ def request_gateway_json(
         raise ValueError("max_response_bytes must be a positive integer")
     data = None if payload is None else json.dumps(dict(payload)).encode("utf-8")
     headers = {"Content-Type": "application/json"}
-    if admin_token:
-        headers["Authorization"] = f"Bearer {admin_token}"
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    if admin_token:
+        request.add_unredirected_header("Authorization", f"Bearer {admin_token}")
     open_request = (urllib.request.build_opener(urllib.request.ProxyHandler({})).open
                     if admin_token is not None else urllib.request.urlopen)
     try:

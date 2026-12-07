@@ -31,7 +31,7 @@ class ColocateAsyncRollouter:
     """
 
     def __init__(self, config: Mapping[str, Any], settings: AsyncTrainingConfig,
-                 restored: Optional[dict] = None) -> None:
+                 restored: Optional[dict] = None, *, credentials: tuple[str, str] | None = None) -> None:
         """Restore bounded credits and start the existing CPU sampling transport."""
         self.settings = settings
         self.candidates = config["rollout"]["num_return_sequences"]
@@ -41,7 +41,8 @@ class ColocateAsyncRollouter:
             self.buffer.load_state_dict(restored["buffer"])
         producer_config = {key: value for key, value in config.items() if key != "colocate_async"}
         producer_config["async_training"] = asdict(settings)
-        self.runtime = AsyncRuntime(producer_config, self.buffer, None if restored is None else restored["source"])
+        self.runtime = AsyncRuntime(producer_config, self.buffer, None if restored is None else restored["source"],
+                                    credentials=credentials)
 
     def sample_batch(self, version: int, update: int, count: int) -> tuple[bytes, ...]:
         """Fill the bounded window and lease complete groups without releasing credits."""

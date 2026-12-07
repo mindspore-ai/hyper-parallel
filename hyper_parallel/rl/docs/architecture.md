@@ -114,7 +114,7 @@ Failure at any stage prevents committing a new version or resuming sampling; tra
 The new format uses `schema=2` and is incompatible with historical checkpoints. Missing or mismatched versions fail before model loading.
 HP DCP saves the model and rank-local optimizer, scheduler, dataloader, and RNG; the completion marker is committed last.
 Recovery preserves FP32 master-parameter precision, parallel topology, Critic ownership, and Teacher/RM identity checks; RNG is restored after other state.
-Asynchronous completion markers bind sample-state checksums and configuration fingerprints. Samples use versioned fields without storing Python import paths for RL classes.
+Asynchronous snapshots use a separate schema 3. `async_state.json` stores typed fields and safetensors-encoded tensor values. Automatic and explicit resume reject legacy pickle snapshots. Completion markers check the state checksum and configuration fingerprint. Restrict write access to trusted checkpoint producers to protect the training data itself.
 Recovery requires a drained producer, with no in-flight or selected uncommitted groups; corrupt or incompatible snapshots must not be silently accepted.
 
 ## Extension Points

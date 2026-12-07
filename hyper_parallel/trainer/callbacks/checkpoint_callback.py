@@ -732,6 +732,12 @@ class CheckpointerCallback(Callback):
         load_result = self.trainer.model.load_state_dict(
             checkpoint_state["model"], strict=not self._is_peft and external is None
         )
+        if self._is_peft:
+            trainable = {name for name, param in self.trainer.model.named_parameters() if param.requires_grad}
+            missing = sorted(trainable.intersection(load_result.missing_keys))
+            if missing or load_result.unexpected_keys:
+                raise RuntimeError(f"PEFT restore has missing trainable keys {missing} "
+                                   f"or unexpected keys {load_result.unexpected_keys}")
         if external is not None and load_result is not None and (
                 set(load_result.missing_keys) != set(external.parameters)
                 or load_result.unexpected_keys):
@@ -796,7 +802,8 @@ class CheckpointerCallback(Callback):
         self.checkpointer.load(
             restore_path,
             checkpoint_state,
-            strict_model=not self._is_peft,
+            # The PEFT skeleton already excludes frozen weights. Every requested model key is required.
+            strict_model=True,
             extra_state_skeleton=extra_state_skeleton,
         )
         if load_plan is not None and self._restore_optimizer:

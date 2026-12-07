@@ -173,7 +173,7 @@ Codex公共导出按需加载，以便宿主执行器导入容器能力时不加
 ### 仓库型 Codex Code Agent
 
 `agentic.codex.program_callable=examples.swe_smith.agent:SWESmithProgram` 选择仓库任务，
-复用 Search-R1 的程序扩展方式。`admin_auth=true` 显式启用管理鉴权，任务编排和评分由示例持有。
+复用 Search-R1 的程序扩展方式。Codex 和 DeepSeek 网关强制管理鉴权。Codex 的 `admin_auth` 可省略或设为 `true`。任务编排和评分由示例持有。
 候选与 grader 各使用固定镜像的离线 Docker 工作区，不挂载 NPU 或 Docker socket。
 控制侧管理接口鉴权，候选仅持有会话 token，通过 relay 调用共享模型；原始请求与转发后的
 容器上下文分别保留，固定 CLI 的工具 schema 和压缩请求均校验。
