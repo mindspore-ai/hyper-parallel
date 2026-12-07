@@ -217,3 +217,19 @@ bash examples/training_demo/run_vlm.sh --training.epochs=1 --training.max_steps=
 `Omni batch must contain labels`，再检查是否实际输出 step/loss；前者只证明标签接入，不能证明视觉
 模型的反向计算已跑通。当前提供的 tiny Qwen2-VL 示例在本地 Ascend 环境中已通过标签与 batch 检查，
 但单卡、8 卡试跑均在 backward 阶段发生原生 `SIGSEGV`，其原因尚未确认。
+
+## 修改 DP 后恢复 Online 组批
+
+使用完整 DCP 训练断点，设置 `checkpoint.save_extra_state_per_rank: true`，
+并保留 `restore_optimizer`、`restore_train_state` 和 `restore_dataloader_state`。
+包含逻辑 Online 数据流元信息的新断点支持按索引访问的数据集切换到其他合法 DP。
+变换须具有确定性，数据集、变换、packing 配置、micro batch size、global batch size 和学习率计划保持不变。
+
+恢复时保留原逻辑分片的读取位置、循环次数和待组批缓冲区，再按新 DP 调度原来的
+全局 micro-batch 顺序。该方式保留全局 packed 输入，支持二次保存恢复和非倍数 DP 切换。
+扩容可能在本地重放分配给其他 rank 的批次；这些重放批次不会送入模型训练。
+缺少逻辑数据流元信息的旧断点仍走原来的同拓扑恢复路径；任意 iterable 数据源不在本次支持范围。
+
+模型和优化器状态需要另外满足重新分片要求。Host Engram 从 Host sidecar 恢复相交的
+权重行及优化器状态，不进行 Host 与 device 存储格式之间的转换。DP/TP 改变可能改变
+浮点归约顺序，因此应基于相同续训输入检查 loss 和梯度误差，而非要求训练曲线逐位相同。

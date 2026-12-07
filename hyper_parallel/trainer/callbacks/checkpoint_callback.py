@@ -872,6 +872,7 @@ class CheckpointerCallback(Callback):
             strict_model=True,
             extra_state_skeleton=extra_state_skeleton,
         )
+        self._restore_rank_data_state(restore_path, checkpoint_state)
         if not defer_optimizer:
             self._validate_optimizer_payload(checkpoint_state, load_plan)
         model_integration = getattr(self.trainer, "model_integration", None)
@@ -915,6 +916,16 @@ class CheckpointerCallback(Callback):
             start_epoch,
             start_step,
         )
+
+    def _restore_rank_data_state(self, restore_path: str, checkpoint_state: Dict[str, Any]) -> None:
+        """Resolve logical loader ownership independently of current model-parallel ranks."""
+        if self._restore_train_state and self._restore_dataloader_state:
+            extra = checkpoint_state["extra_state"]
+            needs_rank_states = getattr(self.trainer.train_dataloader, "needs_rank_states", None)
+            if needs_rank_states is not None and needs_rank_states(extra["train_dataloader"]):
+                extra["train_dataloader"] = {"rank_states": self.checkpointer.load_rank_dataloader_states(
+                    restore_path, extra["global_step"],
+                )}
 
     def _apply_extra_state(self, extra: Dict[str, Any]) -> None:
         """Restore progress, scheduler, dataloader position and RNG state."""

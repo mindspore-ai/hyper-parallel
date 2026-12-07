@@ -15,6 +15,7 @@
 """Unit tests for when the DCP checkpointer publishes its latest-checkpoint pointer."""
 
 import os
+from pathlib import Path
 import tempfile
 import unittest
 from concurrent.futures import Future
@@ -183,6 +184,31 @@ class TestCheckpointRestorePath(unittest.TestCase):
 
 class TestOptionalExtraState(unittest.TestCase):
     """Do not mistake fresh loading templates for persisted data or metrics."""
+
+    def test_new_rank_loads_progress_and_all_saved_data_streams(self) -> None:
+        """Feature: Full-state training continuation.
+        Description: Expanded ranks restore committed progress without discarding old data streams.
+        Expectation: Preserve state and inputs, or reject an incomplete checkpoint explicitly.
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "extra_state"
+            root.mkdir()
+            for rank in range(2):
+                torch.save({"global_step": 7, "train_dataloader": {"dp_rank": rank}},
+                           root / f"extra_state_rank_{rank}.pt")
+            checkpointer = DistributedCheckpointer()
+            target = {"model": {}}
+            with patch(f"{_CHECKPOINTER_MODULE}._get_rank", return_value=3), \
+                    patch(f"{_CHECKPOINTER_MODULE}.dcp_load"), patch(f"{_CHECKPOINTER_MODULE}._barrier"):
+                checkpointer.load(directory, target, extra_state_skeleton={"global_step": 0})
+            self.assertEqual(target["extra_state"]["global_step"], 7)
+            self.assertEqual(checkpointer.load_rank_dataloader_states(directory, 7),
+                             [{"dp_rank": 0}, {"dp_rank": 1}])
+            with self.assertRaisesRegex(ValueError, "different optimizer steps"):
+                checkpointer.load_rank_dataloader_states(directory, 8)
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(ValueError, "save_extra_state_per_rank"):
+                checkpointer.load_rank_dataloader_states(directory, 7)
 
     def test_legacy_and_current_optional_fields_roundtrip(self) -> None:
         """Feature: Extra-state migration.
