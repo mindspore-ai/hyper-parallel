@@ -105,7 +105,7 @@ torchrun --standalone --nproc_per_node=8 \
 
 字段定义与解析规则见 [训练配置与组件](hyper_parallel/models/README.zh.md)。
 
-KDA/GDN 的 Ascend C 后端使用官方 fla-npu `26.10.0+feature` release。
+KDA/GDN 的 Triton 后端使用官方 FLA `v0.6.0` release；Ascend C 后端使用官方 fla-npu `26.10.0+feature` release。
 安装与运行时要求见 [后端说明](hyper_parallel/components/functional/README.md#linear-attention-backends)，
 并行组合与重计算配置见 [线性注意力 CP 指南](docs/guide/linear_attention_tnd_cp.md)。
 

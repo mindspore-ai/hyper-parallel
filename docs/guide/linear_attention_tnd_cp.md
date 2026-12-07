@@ -12,7 +12,9 @@ TND 将多个独立文档的 token 连续拼接。文档边界必须同时约束
 | KDA Ulysses + P2P / AllGather / 分组 AllGather + P2P / RD | 支持；保持原有并行配置入口 |
 | GDN 本地层、纯 Ulysses | 支持 eager 参考与 Triton-Ascend；状态 P2P 使用 Triton-Ascend |
 | KDA / GDN 本地算子、纯 Ulysses | 可选 Ascend C；各后端的算子能力与限制见下文及 KDA 指南 |
-| GDN 状态 P2P、AllGather 及其 Ulysses 混合 | 支持 Ascend C，保留紧凑 GVA 和真实文档 reset |
+| GDN 状态 P2P、AllGather 及其 Ulysses 混合 | 支持 Triton-Ascend 与 Ascend C，保留紧凑 GVA 和真实文档 reset |
+| GDN RD、分组 AG＋P2P 及其 Ulysses 混合 | 支持 FLA Triton |
+| GDN 稀疏 AllToAllV 及其 Ulysses 组合 | 支持 FLA Triton/Ascend C；使用真实文档依赖，dense 输入使用 AG |
 | KDA P2P、AllGather、分组 AllGather + P2P 及其 Ulysses 混合 | 另支持 Ascend C；原生摘要和独立反向接口要求见 [KDA 指南](kda_context_parallel.md#ascend-c-state-p2p-allgather-rd-and-hybrids) |
 
 层入口接受 `[T, hidden_size]` 或 `[1, T, hidden_size]`，输出保持输入维数。
@@ -157,12 +159,14 @@ Dense 卷积保留 `[B,S,C]` 的 batch 隔离；packed 由同一公共适配传�
 
 - Triton P2P：真实文档边界恰好落在 rank 切口时，两侧成对跳过状态收发；内部 reset 允许先发送独立的 S/G，
   再在本地实际需要入口状态的消费者处等待。仍使用初始化时创建的 CP 通信组。
-- Triton AllGather / 分组 AllGather：用显式零转移表示 reset，保留原有正向、逆向有序扫描。每个在途调用仅保存
+- KDA Triton AllGather / 分组 AllGather：用显式零转移表示 reset，保留原有正向、逆向有序扫描。每个在途调用仅保存
   本地 M；收集的 S/M 不跨前反向保留。反向重新收集本地 G/M。
-- Recursive Doubling：根据真实文档边界构造不可变的逐调用计划，只执行有消费者的倍增收发与合成，
+- KDA Triton Recursive Doubling：根据真实文档边界构造不可变的逐调用计划，只执行有消费者的倍增收发与合成，
   backward 沿同一计划的反向边消费必要转移缓存。Ulysses 后先重建文档区间，再沿 state 子域规划。
   尾文档不延续到下一状态 rank 时不生产 S；只有入口会影响该出口时才生产 M。头文档延续时仍需 G，
   所以 rank 内部 reset 不等于整张卡都无需通信。没有活跃倍增轮的 rank 跳过 S/M 打包；计划不创建新通信组。
+- GDN Triton：默认复用符合条件的同一文档本地 M，反向产生 G 并使用 Mᵀ，
+  不跨 reset 复用末片段转移。详见 [本地 M 与入口缓存](linear_attention_module_families.md#gdn-triton-的本地-m-复用)。
 - Ascend C KDA/GDN：前向生成 S/M、反向重新生成 G/N，不跨前反向缓存 M。普通 P2P 跳过真实文档边界，
   分组路径用零转移隔离 reset；具体接口精度、布局和生命周期见 KDA 指南。
 - ShortConv：保留既有 halo 交换，按全局文档边界屏蔽越界 tap；该 mask 同时阻断越界的反向梯度。
@@ -243,14 +247,21 @@ Ulysses 组包含相邻的序列 rank，外层状态组包含持有相同 head �
 卷积先在原始 token 分片上处理 halo，再交换 Q/K/V 和 gate/beta；状态计算后逆向 AllToAll 恢复 token 布局。
 交换后的真实文档区间重新推导，不将原 rank 切口当成 reset。GVA 比例不变且不复制 Q/K；
 TP×U 必须分别整除 Q/K 和 V heads。通信组在绑定阶段创建，逐 batch 不重建。
-GDN 当前不开放 RD 或分组 AG；混合 U＋state 当前限于 Ascend C。
+Ascend C GDN 可选择 P2P/AG/`alltoallv`。使用 `backend: triton` 时，GDN 还可选择
+`recursive_doubling`、`grouped_allgather_p2p`，同样可组合 Ulysses。
+分组方案通过 `allgather_group_size` 指定组宽；`alltoallv` 在 TND 中只交换相关文档的摘要，
+dense 输入按普通 AllGather 执行。上述 Triton GDN 协议均支持普通外层 checkpoint，
+也可启用 `reuse_cp_state_on_recompute`，跳过重放时的前向摘要和状态通信；正常反向不变。
 状态 CP 的 dense 输入支持 `[B,T,H,128]`，packed TND 的物理 B 仍为1；Q/K/V 为 BF16，
 gate/beta 为有效标量，Hv 必须是 Hq 的正整数倍。dense batch 在 Prepare 前按 token 打包，
 通过局部 `cu_seqlens` 分隔样本；通信状态保留样本轴，输出和 token 梯度恢复原 batch 形状。
-状态及摘要 apply 保持 FP32，仅原生 Dhu 的 dHT 输入按公开 ABI 转为 BF16。
+状态及摘要 apply 保持 FP32；Ascend C Dhu 的 dHT 输入按其公开 ABI 转为 BF16，
+Triton 则保持 FLA 的状态梯度输入合同。
 
-状态 CP 保存本地 h/v_new 供反向使用，释放无后续消费者的 U。
-不同调用独立持有元数据和发送缓冲区。外层 checkpoint 仍可能重放前向状态通信。
+Ascend C 状态 CP 保存本地 h/v_new 供反向使用，释放无后续消费者的 U。
+FLA Triton 从保存的输入、A 与真实入口状态在正常反向中重建 W/U、h/v_new；这一步不重放状态通信。
+不同调用独立持有元数据和发送缓冲区。外层 checkpoint 默认重放前向状态协议，
+显式开启入口缓存后省去该重放；halo、Ulysses 和 TP 通信仍按原调度执行。
 
 当前不对外提供任意初态/最终态梯度 API，也不支持 double backward。
 显式后端不做静默回退。融合卷积要求宽度 2/3/4、通道数被 16 整除，输入、权重和 bias 同为 BF16

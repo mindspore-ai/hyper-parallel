@@ -21,10 +21,14 @@ from dataclasses import dataclass
 from functools import lru_cache
 import importlib
 from typing import Any
+from weakref import WeakSet
 
 import torch
 import torch.distributed as dist
 from hyper_parallel.components.modules.attention.linear_attention_utils.sequence_layout import PackedDocumentInfo
+
+
+_INITIALIZED_RD_GROUPS: WeakSet = WeakSet()
 
 
 class _RoundExchange:
@@ -415,6 +419,19 @@ class KDAStateRecursiveDoubling:
         self.device = self.exchange.device
         self.distances = tuple(1 << level for level in range((self.size - 1).bit_length()))
         self.rounds = build_scan_rounds(self.rank, self.size, self.distances)
+
+    def initialize_group(self) -> None:
+        """Collectively initialize each shared HCCL group once during setup.
+
+        All members must call this in the same serial setup order. Later layer
+        bindings reuse the group; document changes never reinitialize it.
+        Weak references do not extend the process group's lifetime.
+        """
+        group = self.exchange.group
+        if group in _INITIALIZED_RD_GROUPS:
+            return
+        dist.all_reduce(torch.zeros(1, dtype=torch.float32, device=self.device), group=group)
+        _INITIALIZED_RD_GROUPS.add(group)
 
     def bind_sequence(
         self, sequence_info: Any, state_shape: tuple[int, ...] | None = None,

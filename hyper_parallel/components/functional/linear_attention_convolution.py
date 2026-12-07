@@ -160,7 +160,7 @@ def _triton_convolution(
     # OpSelect imports this adapter during registration; defer its dependency loader.
     from hyper_parallel.components.ops._dependency import import_fla_module  # pylint: disable=import-outside-toplevel
     # FLA is optional and must not be imported for the default eager backend.
-    causal_conv1d = import_fla_module("fla.modules.conv").causal_conv1d
+    causal_conv1d = import_fla_module("fla.modules.causal_conv1d").causal_conv1d
 
     if info is None:
         cu_seqlens, cu_seqlens_cpu, chunk_indices = None, None, None
