@@ -53,7 +53,7 @@ class TestBaseTrainerCallbacks(unittest.TestCase):
                 )
                 with ExitStack() as stack:
                     for name in (
-                        "MoEMonitorCallback", "EnvironMeterCallback", "TqdmCallback", "LoggingCallback",
+                        "MoEMonitorCallback", "EnvironMeterCallback", "LoggingCallback",
                         "EvaluateCallback", "GarbageCollectionCallback", "ProfilerCallback",
                     ):
                         stack.enter_context(patch.object(base_module, name))
