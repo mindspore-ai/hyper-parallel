@@ -34,7 +34,7 @@ from rl.workers.engine.model import ModelRegistration, resolve_vllm_model
 
 from hyper_parallel.components.checkpoint.conversion_ops import ConcatenateWithSections, InterleaveQKV
 from hyper_parallel.components.checkpoint.weight_conversion import WeightConverter, WeightRenaming
-from hyper_parallel.components.modules import SwiGLUMLP
+from hyper_parallel.components.modules import MLP
 from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import (
     GroupedExpertsConfig, GroupedExpertsModule,
 )
@@ -258,7 +258,7 @@ class TestUnifiedPublication(unittest.TestCase):
         Expectation: Publication retains logical names and shapes without packed row conversion.
         """
         source = _source(False)
-        mlp = SwiGLUMLP(module=source.model.layers[0].mlp)
+        mlp = MLP(module=source.model.layers[0].mlp)
         source.model.layers[0].mlp = mlp
         source._rl_logical_parameter_shapes = {  # pylint: disable=protected-access
             name: tuple(value.shape) for name, value in source.named_parameters()
@@ -293,7 +293,7 @@ class TestUnifiedPublication(unittest.TestCase):
             layer.self_attn = replace_qwen3_flash_attention(
                 module=layer.self_attn, module_fqn="model.layers.0.self_attn", context={},
             )
-            layer.mlp = SwiGLUMLP(module=layer.mlp)
+            layer.mlp = MLP(module=layer.mlp)
         physical_reference = {name: value.clone() for name, value in source.state_dict().items()}
         receiver, logical_received = _publish(source, receiver, "unified")
         self.assertEqual(logical_received.keys(), logical_reference.keys())

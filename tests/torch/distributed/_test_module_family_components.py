@@ -30,7 +30,7 @@ from hyper_multicore.modules.mega_gate import MegaGate as SourceMegaGate
 from examples.torch.module_family.config import (
     MegaMhcConfig, SwiGLUMLPConfig, GateConfig, MegaGateConfig,
 )
-from hyper_parallel.components.modules import MegaMhc, RMSNorm, SwiGLUMLP, OffsetRMSNorm, SharedExpert
+from hyper_parallel.components.modules import MegaMhc, RMSNorm, MLP, OffsetRMSNorm, SharedExpert
 from hyper_parallel.components.modules.moe.router import Gate
 from tests.common.mhc_reference import torch_mega_mhc
 
@@ -49,7 +49,9 @@ def test_local_families_npu() -> None:
         actual.sum().backward()
         expected.sum().backward()
         torch.testing.assert_close(x.grad, reference.grad, rtol=2e-2, atol=2e-2)
-        mlp = SwiGLUMLP(config=SwiGLUMLPConfig(128, 256, swiglu_limit=0.3)).to(device=device, dtype=dtype)
+        mlp = MLP(config=SwiGLUMLPConfig(128, 256, swiglu_limit=0.3)).to(
+            device=device, dtype=dtype,
+        )
         value = torch.randn(4, 128, device=device, dtype=dtype, requires_grad=True)
         gate, up = mlp.gate_proj(value).float(), mlp.up_proj(value).float()
         expected_mlp = mlp.down_proj((torch.nn.functional.silu(gate.clamp(max=0.3))

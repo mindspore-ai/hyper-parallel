@@ -29,7 +29,7 @@ from transformers.models.deepseek_v32.modeling_deepseek_v32 import DeepseekV32RM
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4RMSNorm, DeepseekV4MLP
 
 from examples.torch.module_family.config import SharedExpertConfig, SwiGLUMLPConfig
-from hyper_parallel.components.modules import RMSNorm, OffsetRMSNorm, SharedExpert, SwiGLUMLP, get_family_build_info
+from hyper_parallel.components.modules import RMSNorm, OffsetRMSNorm, SharedExpert, MLP, get_family_build_info
 from hyper_parallel.components.modules.mlp import swiglu_activation, SwiGLUMLPModule
 from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
 from hyper_parallel.models.deepseek_v41.vision import (
@@ -134,7 +134,7 @@ class TestFamilySourceContracts(unittest.TestCase):
         """
         for source_type in (Qwen2MoeMLP, Qwen3MLP, Qwen3_5MLP, Qwen3_5MoeMLP,
                             DeepseekV3MLP, DeepseekV32MLP, DeepseekV4MLP):
-            for factory in (SwiGLUMLP, SharedExpert):
+            for factory in (MLP, SharedExpert):
                 for dtype in (torch.float32, torch.bfloat16):
                     with self.subTest(source=source_type.__name__, factory=factory.__name__, dtype=dtype):
                         config = _mlp_config()
@@ -146,7 +146,7 @@ class TestFamilySourceContracts(unittest.TestCase):
                         _source_gradients(reference, member, torch.randn(2, 3, 8).to(dtype),
                                           atol=2e-2 if dtype == torch.bfloat16 else 2e-6,
                                           rtol=2e-2 if dtype == torch.bfloat16 else 2e-5)
-                        if factory is SwiGLUMLP:
+                        if factory is MLP:
                             for name in ("gate_proj", "up_proj", "down_proj"):
                                 torch.testing.assert_close(getattr(member, name).weight.grad,
                                                            getattr(reference, name).weight.grad,
@@ -209,7 +209,7 @@ class TestFamilySourceContracts(unittest.TestCase):
         Description: Supply incompatible activation policies and materialize a meta MLP.
         Expectation: Invalid policies fail and the valid MLP exposes separate state keys.
         """
-        for factory in (SharedExpert, SwiGLUMLP):
+        for factory in (SharedExpert, MLP):
             with self.subTest(factory=factory.__name__), self.assertRaises(ValueError):
                 factory(config=SimpleNamespace(hidden_size=8, intermediate_size=12, bias=False,
                                                return_bias_tuple=False, activation_dtype="float16"))
@@ -232,11 +232,11 @@ class TestFamilySourceContracts(unittest.TestCase):
         source = DeepseekV4MLP(_mlp_config())
         source.limit = 0
         with self.assertRaises(ValueError):
-            SwiGLUMLP(module=source)
+            MLP(module=source)
         with self.assertRaises(ValueError):
             SharedExpert(config=SharedExpertConfig(8, 12, return_bias_tuple=True), preserve_source_layout=True)
         with torch.device("meta"):
-            separate = SwiGLUMLP(config=SwiGLUMLPConfig(8, 12))
+            separate = MLP(config=SwiGLUMLPConfig(8, 12))
         separate.to_empty(device="cpu")
         separate.reset_parameters()
         self.assertEqual(tuple(separate.state_dict()),

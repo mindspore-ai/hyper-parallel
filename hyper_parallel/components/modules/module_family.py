@@ -192,12 +192,17 @@ def _context_from_mesh(mesh: Any, context: Mapping[str, Any] | None) -> Mapping[
     return result
 
 
-def resolve_family(request: FamilyRequest, *, context: Mapping[str, Any] | None = None) -> ResolvedFamily:
+def resolve_family(
+    request: FamilyRequest, *, context: Mapping[str, Any] | None = None,
+    config: Any = None, module: nn.Module | None = None,
+) -> ResolvedFamily:
     """Resolve exactly one allowlisted member using the current job context.
 
     Args:
         request: Original family and explicit arguments.
         context: Read-only job topology used for automatic CP/EP selection.
+        config: Model-owned configuration used to derive semantic selectors.
+        module: Source module supplying configuration during replacement.
 
     Returns:
         Concrete construction information without allocating model resources.
@@ -206,6 +211,13 @@ def resolve_family(request: FamilyRequest, *, context: Mapping[str, Any] | None 
     context = context or {}
     axes = _axis_sizes(context)
     args = deepcopy(dict(request.kwargs))
+    if family.derive_selectors is not None:
+        derived = family.derive_selectors(config=config if config is not None else args.get("config"), module=module)
+        if not isinstance(derived, Mapping) or set(derived) - set(family.selector_specs):
+            raise ValueError("derived family selectors must name declared selectors")
+        if set(derived) & set(args):
+            raise ValueError("derived family selectors must come from model configuration")
+        args.update(derived)
     parallel = family.parallel_axis is not None and axes[family.parallel_axis] > 1
     constructor, variant, selectors = _select_variant(family, args, parallel=parallel)
     if constructor is family.baseline:
@@ -339,7 +351,7 @@ def build_family(
     if (config is not None and module is not None) or (config is None and module is None and config_based):
         raise ValueError("provide exactly one of config or module")
     context = _context_from_mesh(mesh, context)
-    member = resolve_family(request, context=context)
+    member = resolve_family(request, context=context, config=config, module=module)
     result = _build_family_member(request, member, config=config, module=module,
                                  module_fqn=module_fqn, context=context)
     if mesh is not None:

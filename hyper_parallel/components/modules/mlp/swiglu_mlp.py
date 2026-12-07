@@ -125,6 +125,9 @@ class SwiGLUMLPModule(nn.Module):
     checkpoint keys and independently frozen projection parameters.
     """
 
+    projection_names = ("gate_proj", "up_proj", "down_proj")
+    activation_name = "swiglu"
+
     @staticmethod
     def _source_projections(module: nn.Module) -> tuple[nn.Linear, nn.Linear, nn.Linear]:
         """Validate and return the source Gate, Up, and Down projections."""

@@ -9,7 +9,7 @@ Python or declaratively replace existing model modules through Trainer YAML.
 | --- | --- |
 | Attention | `GroupedQueryAttention`, `GatedGroupedQueryAttention`, `MultiLatentAttention`, `GatedMultiLatentAttention`, `DeepseekSparseAttention` |
 | Linear attention | `KimiDeltaAttention`, `GatedDeltaNet` |
-| MoE and MLP | `GroupedExperts`, `SharedExpert`, `SwiGLUMLP` |
+| MoE and MLP | `GroupedExperts`, `SharedExpert`, `MLP` |
 | Normalization | `RMSNorm`, `OffsetRMSNorm` |
 | Residual | `AttentionResidual` |
 | MHC | `MhcPreModule`, `MhcPostModule` |

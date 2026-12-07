@@ -24,6 +24,8 @@ from torch import nn
 
 from hyper_parallel.components.modules.module_family import (
     ModuleFamily,
+    SelectorSpec,
+    VariantRule,
     build_family,
     register_module_family,
 )
@@ -64,11 +66,12 @@ def mlp_sharding(*, module: nn.Module, module_fqn: str, member: Any, context: An
         The framework reduces the partial output and adds down bias once.
     """
     del module_fqn, member
-    placements = {axis: Replicate() for axis in context.mesh_dim_names if axis in context.axis_sizes}
-    roles = {f"{name}.{suffix}": Shard(0) for name in ("gate_proj", "up_proj") for suffix in ("weight", "bias")}
-    roles.update({"down_proj.weight": Shard(1), "down_proj.bias": Replicate()})
     tp = context.axis_sizes["tp"]
-    if module.gate_proj.out_features % tp:
+    gate, up, down = module.projection_names
+    placements = {axis: Replicate() for axis in context.mesh_dim_names if axis in context.axis_sizes}
+    roles = {f"{name}.{suffix}": Shard(0) for name in (gate, up) for suffix in ("weight", "bias")}
+    roles.update({f"{down}.weight": Shard(1), f"{down}.bias": Replicate()})
+    if module.get_submodule(gate).out_features % tp:
         raise ValueError("MLP intermediate size must be divisible by TP degree")
     params = {}
     for name, _ in module.named_parameters():
@@ -109,31 +112,67 @@ def validate_mlp_layout(*, module: nn.Module, sharding: Any, context: Any) -> No
                 raise ValueError("MLP input aliases must use the same layout")
             inputs[field] = {"hidden_states": placements}
         normalized.append(replace(layout, **inputs))
-    validate_tp_boundary(normalized[0], normalized[1], name="SwiGLU MLP")
+    validate_tp_boundary(normalized[0], normalized[1], name="Gated MLP")
 
 
 def mlp_parallel_spec(*, module: nn.Module, member: Any) -> ParallelModuleSpec:
     """Validate declarative boundaries without binding communication into the math classes."""
-    del module, member
-    return ParallelModuleSpec("mlp.swiglu.local", validate=validate_mlp_layout)
+    del member
+    return ParallelModuleSpec(f"mlp.{module.activation_name}.local", validate=validate_mlp_layout)
+
+
+def _validate_mlp(*, config: Any, module: nn.Module | None, context: Any, member: Any) -> None:
+    """Validate the selected member's supported state naming before allocation."""
+    del context
+    config = config if module is None else getattr(module, "config", None)
+    activation = member.selectors["activation"]
+    if activation == "swiglu" and getattr(config, "mlp_state_layout", "gate_up_down") != "gate_up_down":
+        raise ValueError("SwiGLU MLP uses gate_up_down state_layout")
+
+
+def _mlp_selectors(*, config: Any, module: nn.Module | None) -> dict[str, str]:
+    """Resolve activation semantics from model metadata before choosing a math class."""
+    config = config if module is None else getattr(module, "config", None)
+    activation = getattr(config, "hidden_act", getattr(config, "hidden_activation", None))
+    if activation not in ("silu", "swiglu", "situ"):
+        raise ValueError(f"MLP requires hidden_act to be silu, swiglu or situ, got {activation!r}")
+    return {"activation": "situ" if activation == "situ" else "swiglu"}
 
 
 @module_replacement
-def SwiGLUMLP(  # pylint: disable=invalid-name
+def MLP(  # pylint: disable=invalid-name
     *, config: Any = None, module: nn.Module | None = None,
     module_fqn: str = "", context: Mapping[str, Any] | None = None, mesh: Any = None,
 ) -> nn.Module:
-    """Construct a tracked MLP; activation settings come from config or source metadata."""
-    return build_family(SwiGLUMLP, config=config, module=module, module_fqn=module_fqn,
+    """Construct a gated MLP selected by the model's activation configuration.
+
+    Args:
+        config: Model-owned dimensions, hidden_act and optional mlp_state_layout for direct construction.
+        module: Compatible source module, exclusive with config.
+        module_fqn: Fully qualified source name supplied by replacement.
+        context: Logical job topology and replacement context.
+        mesh: Optional prebuilt job mesh for immediate layout application.
+
+    Returns:
+        The selected member with canonical MLP family provenance.
+    """
+    return build_family(MLP, config=config, module=module, module_fqn=module_fqn,
                         context=context, mesh=mesh)
 
 
 register_module_family(ModuleFamily(
-    name="swiglu_mlp",
-    baseline=SwiGLUMLP,
-    variants={"local": "hyper_parallel.components.modules.mlp.swiglu_mlp.SwiGLUMLPModule"},
-    default_variant="local",
+    name="mlp",
+    baseline=MLP,
+    variants={
+        "swiglu": "hyper_parallel.components.modules.mlp.swiglu_mlp.SwiGLUMLPModule",
+        "situ": "hyper_parallel.components.modules.mlp.situ_mlp.SiTUMLPModule",
+    },
+    selector_specs={"activation": SelectorSpec(str, "swiglu")},
+    variant_rules=(VariantRule({"activation": "situ", "parallel": False}, "situ"),),
+    default_variant="swiglu",
+    validate=_validate_mlp,
+    derive_selectors=_mlp_selectors,
     sharding=mlp_sharding, parallel_spec=mlp_parallel_spec,
 ))
 
-__all__ = ["SwiGLUMLP"]
+__all__ = ["MLP"]

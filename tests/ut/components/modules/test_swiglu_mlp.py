@@ -21,7 +21,7 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
-from hyper_parallel.components.modules.mlp import SwiGLUMLP
+from hyper_parallel.components.modules.mlp import MLP
 from hyper_parallel.core.optimizer.muon import Muon
 
 
@@ -51,7 +51,7 @@ class TestSeparateSwiGLU(unittest.TestCase):
         torch.manual_seed(42)
         source = SourceMLP()
         adopted = copy.deepcopy(source)
-        target = SwiGLUMLP(module=adopted)
+        target = MLP(module=adopted)
         self.assertIs(target.gate_proj.weight, adopted.gate_proj.weight)
         self.assertEqual(target.make_transforms(), [])
         optimizers = [Muon(model.parameters()) for model in (source, target)]

@@ -181,7 +181,8 @@ def _prepare_family_member(
         validate_family_context(source, context)
         return source, info
     context = _context_from_mesh(None, context)
-    member = resolve_family(info.request, context=context)
+    member = resolve_family(info.request, context=context, config=info.config_snapshot,
+                            module=None if info.origin == "direct" else source)
     previous = info.resolved
     axis = member.family.parallel_axis
     same_topology = axis is None or member.axis_sizes[axis] == previous.axis_sizes[axis]

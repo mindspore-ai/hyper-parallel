@@ -56,6 +56,8 @@ class ModuleFamily:
     validate: Callable | None = None
     # Optional declaration for members whose math has no distributed protocol methods.
     parallel_spec: Callable | None = None
+    # Model semantics may derive selectors without exposing extra factory arguments.
+    derive_selectors: Callable | None = None
 
 
 # Keep the baseline in the value so its identity cannot be reused while registered.
@@ -155,6 +157,8 @@ def register_module_family(family: ModuleFamily) -> None:
     _validate_family_rules(family)
     if family.parallel_spec is not None and not callable(family.parallel_spec):
         raise TypeError("ModuleFamily parallel_spec must be callable")
+    if family.derive_selectors is not None and not callable(family.derive_selectors):
+        raise TypeError("ModuleFamily derive_selectors must be callable")
     snapshot = replace(
         family,
         variants=MappingProxyType(dict(family.variants)),

@@ -25,7 +25,7 @@ from examples.torch.module_family.config import SwiGLUMLPConfig, SharedExpertCon
 from hyper_parallel.components.checkpoint import ConcatenateWithSections
 
 from hyper_parallel.components.modules import (
-    SwiGLUMLP, SharedExpert, get_family_build_info,
+    MLP, SharedExpert, get_family_build_info,
 )
 from hyper_parallel.components.modules.mlp.mlp_family import mlp_sharding, validate_mlp_layout
 from hyper_parallel.components.modules.module_family import FamilyShardingContext
@@ -73,7 +73,7 @@ def check_parity(factory: Callable, source_type: type[nn.Module], device: str = 
     model = nn.Sequential(source)
     context = {"module_replacements": (ModuleReplacementSpec(("0",), factory),)}
     model, _ = prepare_model_components(model, context)
-    if factory is SwiGLUMLP:
+    if factory is MLP:
         for name in ("gate_proj", "up_proj", "down_proj"):
             assert getattr(model[0], name) is getattr(source, name), (
                 f"Projection identity changed: name={name}, actual={getattr(model[0], name)}, "
@@ -98,7 +98,7 @@ def check_parity(factory: Callable, source_type: type[nn.Module], device: str = 
     for name in ("weight", "bias"):
         if name == "bias" and not bias:
             continue
-        if factory is SwiGLUMLP:
+        if factory is MLP:
             for projection in ("gate_proj", "up_proj", "down_proj"):
                 torch.testing.assert_close(getattr(getattr(model[0], projection), name).grad,
                                            getattr(getattr(reference, projection), name).grad, **tolerance)
@@ -140,10 +140,10 @@ class TestMLPFamily(unittest.TestCase):
         Description: Validate dimensions and explicit global depth without example config dependencies.
         Expectation: Both families execute valid projections and reject invalid dimensions.
         """
-        for factory in (SwiGLUMLP, SharedExpert):
+        for factory in (MLP, SharedExpert):
             with self.subTest(factory=factory.__name__):
                 config = SimpleNamespace(hidden_size=8, intermediate_size=16, bias=False,
-                                         return_bias_tuple=False, num_layers=1)
+                                         return_bias_tuple=False, num_layers=1, hidden_act="silu")
                 member = factory(config=config)
                 self.assertEqual(member(torch.randn(2, 8)).shape, (2, 8))
                 config.intermediate_size = 0
@@ -158,7 +158,7 @@ class TestMLPFamily(unittest.TestCase):
         Description: Preserve loaded projections through actual model preparation.
         Expectation: Loaded projections, outputs, gradients and one optimizer update match the source.
         """
-        for factory, source in ((SwiGLUMLP, SourceMLP), (SharedExpert, SourceShared)):
+        for factory, source in ((MLP, SourceMLP), (SharedExpert, SourceShared)):
             for bias in (False, True):
                 with self.subTest(factory=factory.__name__, bias=bias):
                     check_parity(factory, source, bias=bias)
@@ -188,14 +188,14 @@ class TestMLPFamily(unittest.TestCase):
         Description: Separate MLP and packed shared projections keep freezing and recompute the same gradients.
         Expectation: Frozen projections remain frozen and checkpoint replay produces the same input gradients.
         """
-        for factory, source_type in ((SwiGLUMLP, SourceMLP), (SharedExpert, SourceShared)):
+        for factory, source_type in ((MLP, SourceMLP), (SharedExpert, SourceShared)):
             source = source_type()
             source.eval()
             source.gate_proj.requires_grad_(False)
             source.up_proj.requires_grad_(False)
             candidate = factory(module=source)
             self.assertFalse(candidate.training)
-            projection = candidate.gate_proj if factory is SwiGLUMLP else candidate.linear_fc1
+            projection = candidate.gate_proj if factory is MLP else candidate.linear_fc1
             self.assertFalse(projection.weight.requires_grad)
             x = torch.randn(2, 16, requires_grad=True)
             y = x.detach().clone().requires_grad_()
@@ -223,7 +223,7 @@ class TestMLPFamily(unittest.TestCase):
         Expectation: Materialized direct members execute and preserve the configured output protocol.
         """
         for factory, config in (
-            (SwiGLUMLP, SwiGLUMLPConfig(16, 32)),
+            (MLP, SwiGLUMLPConfig(16, 32)),
             (SharedExpert, SharedExpertConfig(16, 32)),
             (SharedExpert, SharedExpertConfig(16, 32, True, True)),
         ):
@@ -249,7 +249,7 @@ class TestMLPFamily(unittest.TestCase):
             with self.subTest(size=size), self.assertRaises(ValueError):
                 SwiGLUMLPConfig(size, 32)
         with self.assertRaises(ValueError):
-            SwiGLUMLP(config=SwiGLUMLPConfig(16, 32), module=SourceMLP())
+            MLP(config=SwiGLUMLPConfig(16, 32), module=SourceMLP())
 
     def test_shared_x_source_keyword(self) -> None:
         """Feature: MLP and shared expert module family.
@@ -271,7 +271,7 @@ class TestMLPSharding(unittest.TestCase):
     @staticmethod
     def _member(bias: bool = True) -> nn.Module:
         with torch.device("meta"):
-            return SwiGLUMLP(config=SwiGLUMLPConfig(16, 32, bias))
+            return MLP(config=SwiGLUMLPConfig(16, 32, bias))
 
     @staticmethod
     def _context(module: nn.Module) -> FamilyShardingContext:
@@ -351,7 +351,7 @@ class TestMLPSharding(unittest.TestCase):
         source.up_proj.bias.requires_grad_(False)
         parameters = dict(source.named_parameters())
         expected = source(torch.ones(2, 3, 16))
-        member = SwiGLUMLP(module=source)
+        member = MLP(module=source)
         for name, parameter in member.named_parameters():
             self.assertIs(parameter, parameters[name])
         self.assertIs(member.up_proj.weight, member.gate_proj.weight)
@@ -366,6 +366,6 @@ class TestMLPSharding(unittest.TestCase):
         Description: Plan an intermediate width that cannot divide evenly across TP ranks.
         Expectation: Planning rejects the unsupported width before materialization.
         """
-        module = SwiGLUMLP(config=SwiGLUMLPConfig(16, 31))
+        module = MLP(config=SwiGLUMLPConfig(16, 31))
         with self.assertRaisesRegex(ValueError, "intermediate size must be divisible"):
             ShardingPlanner().plan(module, LogicalDeviceMesh(("tp",), (2,)), tp_size=2)
