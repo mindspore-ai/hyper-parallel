@@ -155,7 +155,13 @@ def _index_sharded_checkpoint(directory: Path, index_path: Path) -> CheckpointIn
 
     files_by_key = {}
     for key, relative_path in weight_map.items():
-        file_path = directory / relative_path
+        # weight_map comes from the checkpoint itself, so its shard names are untrusted: keep every
+        # shard inside the checkpoint directory. The paths stay lexical on purpose, because Hub
+        # snapshots legitimately link shard files into the shared blob cache outside the snapshot.
+        shard = Path(relative_path)
+        if shard.is_absolute() or ".." in shard.parts or shard.suffix != ".safetensors":
+            raise ValueError(f"Safetensors shard path for {key} escapes the checkpoint directory: {relative_path}")
+        file_path = directory / shard
         if not file_path.is_file():
             raise ValueError(f"Safetensors shard for {key} does not exist: {file_path}")
         files_by_key[key] = file_path
