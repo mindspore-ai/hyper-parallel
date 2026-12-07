@@ -392,7 +392,11 @@ class _OnlineBlendedMappingDataset:
         source_random = RandomState(random_seed)
         source_shuffle_indices = []
         for source_length, requested_samples in zip(source_lengths, source_sample_counts):
-            repeated_epochs = int(np.ceil(int(requested_samples) / source_length))
+            if requested_samples == 0 or (not shuffle and requested_samples <= source_length):
+                source_shuffle_indices.append(np.arange(requested_samples, dtype=np.int64))
+                continue
+
+            repeated_epochs = (int(requested_samples) + source_length - 1) // source_length
             source_sample_index = np.tile(
                 np.arange(source_length, dtype=np.int64),
                 repeated_epochs,
@@ -401,7 +405,9 @@ class _OnlineBlendedMappingDataset:
             if shuffle:
                 source_random.shuffle(source_sample_index)
 
-            source_shuffle_indices.append(source_sample_index[:requested_samples])
+            if requested_samples < source_sample_index.size:
+                source_sample_index = source_sample_index[:requested_samples].copy()
+            source_shuffle_indices.append(source_sample_index)
         return tuple(source_shuffle_indices)
 
 
