@@ -48,7 +48,9 @@ from hyper_parallel.models.build_options import CompileConfig
 from hyper_parallel.models.pipeline import partition_model
 from hyper_parallel.models.materialization import (
     MaterializationContext,
+    fp32_rebuildable_buffer_ids,
     rebuild_materialized_state,
+    restore_fp32_rebuildable_buffers,
 )
 from hyper_parallel.distributed.activation_checkpoint import (
     _apply_activation_checkpointing,
@@ -977,6 +979,7 @@ def _validate_model_state_dtype(
     external_ids = {id(parameter) for parameter in external.parameters.values()} if external is not None else set()
     fp32_ids = _model_fp32_parameter_ids(model)
     preserved_buffers = _nonpersistent_buffer_names(model)
+    fp32_buffer_ids = fp32_rebuildable_buffer_ids(model)
     mismatched = [
         name
         for name, tensor in (
@@ -988,6 +991,7 @@ def _validate_model_state_dtype(
         and getattr(tensor, "_model_init_dtype", tensor.dtype) != (
             torch.float32 if id(tensor) in fp32_ids else target_dtype
         )
+        and id(tensor) not in fp32_buffer_ids
         and name not in preserved_buffers
     ]
     if mismatched:
@@ -1095,6 +1099,18 @@ def apply_model_init_dtype(
             raise RuntimeError(
                 "Model initialization dtype conversion changed a DTensor layout"
             )
+
+    # Family-declared float32 derived buffers (rebuildable with an fp32
+    # source) keep their declared precision across the cast: stock modeling
+    # computes them in fp32 and the forward implicitly re-widens from the
+    # stored value, so bf16 storage pre-rounds every position-dependent
+    # logit. Fail loudly rather than silently degrade precision.
+    restored = restore_fp32_rebuildable_buffers(model)
+    if restored:
+        logger.info(
+            "Kept %d family-declared derived buffers in float32: %s",
+            len(set(restored)), sorted(set(restored)),
+        )
 
     _refresh_hsdp_precision_state(model)
     _validate_model_state_dtype(model, target_dtype)
