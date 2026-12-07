@@ -22,7 +22,6 @@ from typing import Any
 
 import torch
 from torch import nn
-from torch.utils.checkpoint import checkpoint
 
 from hyper_parallel.components.functional.attention_residuals import block_attention_residuals
 from hyper_parallel.components.modules.family import ModuleFamily
@@ -74,9 +73,9 @@ class AttentionResidualModule(nn.Module):
 
         Args:
             config: Config with ``hidden_size`` and ``rms_norm_eps`` (or ``eps``), and optional
-                ``attention_residual_backend`` (``eager`` or ``ascendc``) and
-                ``attention_residual_recompute`` settings. The shorter ``attn_res_backend`` and
-                ``attn_res_recompute`` names are accepted as aliases.
+                ``attention_residual_backend`` (``eager`` or ``ascendc``, alias
+                ``attn_res_backend``). Activation checkpointing is configured externally
+                through Trainer's ``activation_checkpoint`` policy.
             module: Source module exposing ``projection`` and ``norm_weight`` Parameters.
             module_fqn: Replacement path supplied by the module replacement executor.
             context: Logical construction context supplied by the family builder.
@@ -105,13 +104,6 @@ class AttentionResidualModule(nn.Module):
         if configured_backend is None:
             configured_backend = _config_value(module, "backend", "eager")
         self.backend = _resolve_backend(configured_backend)
-        self.recompute = _config_value(
-            source_config,
-            "attention_residual_recompute",
-            _config_value(source_config, "attn_res_recompute", _config_value(module, "recompute", False)),
-        )
-        if not isinstance(self.recompute, bool):
-            raise TypeError("AttentionResidual recompute must be bool")
 
         if module is not None:
             projection = getattr(module, "projection", None)
@@ -150,13 +142,15 @@ class AttentionResidualModule(nn.Module):
         return []
 
     def forward(self, prefix: torch.Tensor, history: torch.Tensor) -> torch.Tensor:
-        """Mix ``[B,S,H]`` prefix states with ``[B,S,N,H]`` completed blocks."""
-        if self.recompute and self.training and torch.is_grad_enabled():
-            return checkpoint(self._mix, prefix, history, use_reentrant=False)
-        return self._mix(prefix, history)
+        """Mix ``[B,S,H]`` prefix states with ``[B,S,N,H]`` completed blocks.
 
-    def _mix(self, prefix: torch.Tensor, history: torch.Tensor) -> torch.Tensor:
-        """Flatten token rows for the shared functional implementation, then restore shape."""
+        Args:
+            prefix: Current block's accumulated residual tensor of shape ``[B, S, H]``.
+            history: Completed block representations of shape ``[B, S, N, H]``.
+
+        Returns:
+            Mixed residual tensor of shape ``[B, S, H]``.
+        """
         shape = prefix.shape
         result = block_attention_residuals(
             prefix.reshape(-1, shape[-1]),
@@ -243,8 +237,8 @@ def AttentionResidual(  # pylint: disable=invalid-name
 ) -> nn.Module:
     """Construct Attention Residual from config or a source module.
 
-    Backend and recompute choices are configured through the model config rather than
-    constructor overrides.
+    Backend selection is configured through the model config rather than constructor
+    overrides. Activation checkpointing is managed externally by Trainer.
     """
     return build_family(
         AttentionResidual,
