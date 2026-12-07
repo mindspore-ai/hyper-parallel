@@ -39,10 +39,10 @@ fsdp_config:
     - Qwen3_5MoeDecoderLayer
     - Embedding
   dp_shard_size: 8
+  # Preserve the FP32 loss returned by the model before token-weighted reduction.
   mix_precision:
     param_dtype: bfloat16
     reduce_dtype: float32
-    output_dtype: bfloat16
   # The eight-rank expert domain becomes EDP=4 x EP=2. Shard each EP
   # partition across all four EDP ranks, leaving no replicated EDP axis.
   edp_shard_size: 4

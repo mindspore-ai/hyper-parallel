@@ -36,10 +36,10 @@ fsdp_config:
     - Embedding
     - Qwen3_5MoeVisionBlock
   dp_shard_size: 8
+  # Preserve the FP32 loss returned by the model before token-weighted reduction.
   mix_precision:
     param_dtype: bfloat16
     reduce_dtype: float32
-    output_dtype: bfloat16
   edp_shard_size: 4
   replicate_params: []
   reshard_after_forward: true
