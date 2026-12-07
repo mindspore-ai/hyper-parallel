@@ -1,10 +1,23 @@
 # Copyright 2025-2026 Huawei Technologies Co., Ltd
-# Licensed under the Apache License, Version 2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 # ============================================================================
 
 """test_s1_plan_arch.py: merged core suite file (feature-combined, 15 cases).
 
-Sources: test_s1_arch_override.py, test_s1_head_count.py, test_s1_role_mapping.py, test_s1_semantic_infer.py, test_s1_mla_deepseek.py, test_s1_special_handlers.py, test_s1_compat.py, test_s1_sp_loss_matrix.py
+Sources: test_s1_arch_override.py, test_s1_head_count.py, test_s1_role_mapping.py,
+test_s1_semantic_infer.py, test_s1_mla_deepseek.py, test_s1_special_handlers.py,
+test_s1_compat.py, test_s1_sp_loss_matrix.py
 """
 
 import logging
@@ -463,7 +476,7 @@ class _TinyDeepseek(nn.Module):
 
 
 def test_mla_arch_override():
-    """MLA rules live in the deepseek_v3 family registration (all spellings resolve) + classification hits + no-override regression guard."""
+    """Check deepseek_v3 family spellings, classification and default MLA rules."""
 
     # case: family_rules_registered_all_spellings -- v2/v3 are isomorphic; every
     # spelling (arch / model_type / canonical) resolves to the family's rules
@@ -770,8 +783,13 @@ def _rowwise_spec(weight_path, extra_params=None, out_src=None):
     )
 
 
-def test_deferred_bias_detection(make_mesh, caplog):
-    """D-22 marker detection (template-derived + user-inserted): all branches with fail-fast/WARNING."""
+def test_deferred_bias_detection(make_mesh):
+    """Check template-derived and custom rowwise bias handling.
+
+    Feature: TP bias ownership.
+    Description: Plan replicated, deferred and unsupported custom bias cases.
+    Expectation: Defer supported bias and reject unsafe Partial reductions.
+    """
 
     # case: rowwise_bias_deferred -- o_proj.bias deferred; q/k/v bias COLWISE with weights
     mesh = make_mesh((1,), ("tp",))
@@ -830,17 +848,11 @@ def test_deferred_bias_detection(make_mesh, caplog):
     with pytest.raises(ValueError, match="template mismatch"):
         ShardingPlanner().plan(_LmHeadBiasModel(), mesh, tp_size=2)
 
-    # case: non_linear_owner_warns_and_skips -- owner not nn.Linear -> WARNING + skip
-    overrides = {"block": _rowwise_spec("weight",
-                                        extra_params={"bias": {TP: Replicate()}})}
-    with caplog.at_level(logging.WARNING):
-        plan = ShardingPlanner(plan_overrides=overrides, derive=False).plan(
+    # Custom owners need an explicit reduction/bias contract before they can be deferred.
+    overrides = {"block": _rowwise_spec("weight", extra_params={"bias": {TP: Replicate()}})}
+    with pytest.raises(ValueError, match="not nn.Linear"):
+        ShardingPlanner(plan_overrides=overrides, derive=False).plan(
             _CustomLinearModel(), mesh, tp_size=2)
-    assert plan.modules["block"]._deferred_bias_params == (), \
-        "case: non_linear_owner_warns_and_skips"
-    assert any("not nn.Linear" in r.message for r in caplog.records), \
-        "case: non_linear_owner_warns_and_skips"
-    caplog.clear()
 
     # case: multi_output_partial_fails -- multiple outputs + Partial: cannot attribute a unique output
     spec = _rowwise_spec(
@@ -885,7 +897,7 @@ class _TinyQwen2Moe(nn.Module):
 
 
 def test_qwen2moe_arch_override():
-    """Qwen2-MoE rules live in the qwen2_moe family registration (all spellings resolve) + shared_expert_gate REPLICATED."""
+    """Check Qwen2-MoE family spellings and replicated shared_expert_gate."""
 
     # case: family_rules_registered_all_spellings
     for key in ("qwen2moe", "qwen2_moe"):

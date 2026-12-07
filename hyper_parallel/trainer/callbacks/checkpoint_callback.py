@@ -797,28 +797,39 @@ class CheckpointerCallback(Callback):
         if missing_optimizer_keys:
             raise RuntimeError(f"Dense optimizer skeleton lost persisted keys: {sorted(missing_optimizer_keys)}")
 
-    def _apply_restored_payload(self, checkpoint_state: Dict[str, Any], optimizers: List[Any],
-                                external: Any, runtime: Any, restore_path: str,
-                                load_plan: Any) -> None:
-        """Install the loaded dense and external model, optimizer, and train state."""
+    def _restore_model_payload(self, model_state: Dict[str, Any], external: Any) -> None:
+        """Restore precisely the supported model subset and inspect omitted keys."""
         if external is not None:
             full_model_keys = set(self.trainer.model.state_dict())
-            dense_model_keys = set(checkpoint_state["model"])
+            dense_model_keys = set(model_state)
             if full_model_keys - dense_model_keys != set(external.parameters):
                 raise RuntimeError("Dense checkpoint model keys differ from exact external exclusions")
-        load_result = self.trainer.model.load_state_dict(
-            checkpoint_state["model"], strict=not self._is_peft and external is None
-        )
+        allowed_missing = None
         if self._is_peft:
-            trainable = {name for name, param in self.trainer.model.named_parameters() if param.requires_grad}
-            missing = sorted(trainable.intersection(load_result.missing_keys))
-            if missing or load_result.unexpected_keys:
-                raise RuntimeError(f"PEFT restore has missing trainable keys {missing} "
-                                   f"or unexpected keys {load_result.unexpected_keys}")
+            expected = set(self._model_state_dict())
+            actual = set(model_state)
+            if actual != expected:
+                raise RuntimeError(
+                    f"PEFT restore payload differs from trainable keys: "
+                    f"missing={sorted(expected - actual)}, unexpected={sorted(actual - expected)}"
+                )
+            allowed_missing = set(self.trainer.model.state_dict()) - expected
+        load_result = self.trainer.model.load_state_dict(
+            model_state, strict=not self._is_peft and external is None
+        )
+        if allowed_missing is not None and load_result is not None and (
+                set(load_result.missing_keys) != allowed_missing or load_result.unexpected_keys):
+            raise RuntimeError("PEFT restore omitted keys beyond the frozen state and saved parameter aliases")
         if external is not None and load_result is not None and (
                 set(load_result.missing_keys) != set(external.parameters)
                 or load_result.unexpected_keys):
             raise RuntimeError("Dense checkpoint model keys differ from exact external exclusions")
+
+    def _apply_restored_payload(self, checkpoint_state: Dict[str, Any], optimizers: List[Any],
+                                external: Any, runtime: Any, restore_path: str,
+                                load_plan: Any) -> None:
+        """Install the loaded dense and external model, optimizer, and train state."""
+        self._restore_model_payload(checkpoint_state["model"], external)
         validate_model_init_dtype(
             self.trainer.model,
             self.trainer.config.model_init_dtype,
@@ -842,6 +853,30 @@ class CheckpointerCallback(Callback):
                 if isinstance(dense, MixedPrecisionOptimizer):
                     dense.reload_model_params()
                 external.after_weights_only_load()
+
+    def _validate_peft_checkpoint(self, restore_path: str, model_state: Dict[str, Any]) -> None:
+        """Require complete trainable keys, permitting known extras only for weights-only loads."""
+        expected_keys = set(model_state)
+        allowed_extra_keys = None
+        if not self._restore_optimizer and not self._restore_train_state:
+            # Weights-only initialization may reuse a full checkpoint while retaining the frozen base.
+            allowed_extra_keys = set(self.trainer.model.state_dict()) - expected_keys
+        self.checkpointer.validate_model_keys(restore_path, expected_keys, allowed_extra_keys=allowed_extra_keys)
+
+    def _build_extra_state_skeleton(self) -> Optional[Dict[str, Any]]:
+        """Prepare training-state load targets, including the dataloader cursor template."""
+        # The skeleton gives an embedded extra_state bundle keys to be read into;
+        # the checkpointer decides whether it is actually needed for this layout.
+        extra_state_skeleton = (
+            self._collect_extra_state(self.trainer.state)
+            if self._restore_train_state
+            else None
+        )
+        if extra_state_skeleton is not None and self._restore_dataloader_state:
+            loader_template = getattr(self.trainer.train_dataloader, "state_dict_for_load", None)
+            if callable(loader_template):
+                extra_state_skeleton["train_dataloader"] = loader_template()
+        return extra_state_skeleton
 
     def _load_checkpoint(self) -> None:
         """Restore a checkpoint into the trainer's live objects."""
@@ -870,18 +905,10 @@ class CheckpointerCallback(Callback):
             restore_path, external, defer_optimizer=defer_optimizer,
         )
 
-        # The skeleton gives an embedded extra_state bundle keys to be read into;
-        # the checkpointer decides whether it is actually needed for this layout.
-        extra_state_skeleton = (
-            self._collect_extra_state(self.trainer.state)
-            if self._restore_train_state
-            else None
-        )
-        if extra_state_skeleton is not None and self._restore_dataloader_state:
-            loader_template = getattr(self.trainer.train_dataloader, "state_dict_for_load", None)
-            if callable(loader_template):
-                extra_state_skeleton["train_dataloader"] = loader_template()
+        extra_state_skeleton = self._build_extra_state_skeleton()
 
+        if self._is_peft:
+            self._validate_peft_checkpoint(restore_path, checkpoint_state["model"])
         self.checkpointer.load(
             restore_path,
             checkpoint_state,

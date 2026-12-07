@@ -820,6 +820,28 @@ class TestSharedCompressedCPPlans(unittest.TestCase):
 class TestCSA2Family(unittest.TestCase):
     """Check selection, identity, layouts and single communication ownership on CPU."""
 
+    def test_rejects_obsolete_or_incomplete_source_without_mutation(self) -> None:
+        """Regression case.
+
+        Feature: V4.1 adoption.
+        Description: Reject invalid sources.
+        Expectation: Source state is preserved.
+        """
+        for obsolete in (True, False):
+            with self.subTest(obsolete=obsolete):
+                source = _source()
+                parameter = source.sinks
+                if obsolete:
+                    source.q_b_norm = nn.Identity()
+                    message = "q_b_norm"
+                else:
+                    del source.compress_ratio
+                    message = "compress_ratio"
+                with self.assertRaisesRegex(ValueError, message):
+                    CompressedSparseAttention2(module=source)
+                self.assertIs(source.sinks, parameter)
+                self.assertEqual(hasattr(source, "q_b_norm"), obsolete)
+
     def test_source_identity_and_local_tp_cp_class_entries(self) -> None:
         """Source state survives local, TP and CP class selection."""
         for cp_size, tp_size, fused in product((1, 2), (1, 2), (False, True)):

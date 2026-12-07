@@ -48,6 +48,7 @@ from hyper_parallel.core.distributed_checkpoint import (
     load as dcp_load,
     save as dcp_save,
 )
+from hyper_parallel.core.distributed_checkpoint.filesystem_storage import FileSystemReader
 from hyper_parallel.core.distributed_checkpoint.utils import flatten_state_dict
 from hyper_parallel.core.optimizer.adamw import AdamW as HyperAdamW
 from hyper_parallel.core.optimizer.muon import Muon as HyperMuon
@@ -737,6 +738,46 @@ class DistributedCheckpointer(CheckpointerBase):
         # rank starts training against a checkpoint others are still loading.
         _barrier()
         return state
+
+    def validate_model_keys(self, path: str, expected_keys: set[str], *,
+                            allowed_extra_keys: Optional[set[str]] = None) -> None:
+        """Check the global trainable namespace before a PEFT restore mutates live tensors.
+
+        Args:
+            path: Checkpoint directory containing shared or rank-local DCP metadata.
+            expected_keys: Required model state keys requested by this rank, without a model prefix.
+            allowed_extra_keys: Known local state allowed in the checkpoint but not loaded.
+                None requires an exact match of the global trainable namespace.
+        """
+        available, error = set(), None
+        try:
+            reader = FileSystemReader(path)
+            shared = os.path.isfile(os.path.join(path, _DCP_METADATA_FILE))
+            metadata = reader.load_metadata(**({} if shared else {"rank": _get_rank()}))
+            available = {key.removeprefix("model.") for key in metadata.state_dict_metadata
+                         if key.startswith("model.")}
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            # Every rank must reach the same preflight exchange even if its storage read fails.
+            error = f"{type(exc).__name__}: {exc}"
+        local = (set(expected_keys), set(allowed_extra_keys or ()), available, error)
+        inventories = [local]
+        if dist.is_available() and dist.is_initialized():
+            inventories = [None] * dist.get_world_size()
+            dist.all_gather_object(inventories, local)
+        required_sets, optional_sets, persisted_sets, read_errors = zip(*inventories)
+        errors = [message for message in read_errors if message is not None]
+        if errors:
+            raise RuntimeError(f"Cannot validate PEFT checkpoint model keys: {errors}")
+        expected = set().union(*required_sets)
+        allowed = set().union(*optional_sets)
+        persisted = set().union(*persisted_sets)
+        missing = sorted(f"model.{key}" for key in expected - persisted)
+        unexpected = sorted(f"model.{key}" for key in persisted - expected - allowed)
+        if missing or unexpected:
+            raise RuntimeError(
+                "PEFT checkpoint trainable keys differ from the current model: "
+                f"missing={missing[:10]}, unexpected={unexpected[:10]}"
+            )
 
     def _read_extra_state(
         self,

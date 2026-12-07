@@ -35,6 +35,30 @@ The public controls follow the CP factorization:
 | `cp_comm_overlap` | `false` | Enables supported asynchronous Ulysses, KV AllGather and Ring communication. |
 | `prune_documents` | `true` | Preserves the packed-document pruning option; it applies to TND Ring execution. |
 
+## Attention masks
+
+Local GQA and the Ulysses/KV AllGather members accept query-key visibility masks
+with shape `[Q, K]`, `[B, Q, K]` or `[B, 1, Q, K]`. Use
+`attention_mask_kind="qk"` to interpret a two-dimensional mask as visibility
+explicitly; it must match the query and key lengths and is expanded to
+`[1, 1, Q, K]`. For local cached attention, these lengths are checked after the
+cache update. Boolean visibility and additive masks retain their existing values.
+
+The default `attention_mask_kind="auto"` preserves each member's existing
+interpretation when shape alone is ambiguous:
+
+- Local GQA treats `[B, K]` and broadcast `[1, K]` masks as padding, including
+  `B == Q` and single-token decode. Other two-dimensional `[Q, K]` masks are
+  recognized as visibility. Use `"qk"` or a four-dimensional mask to request
+  visibility in the ambiguous cases; existing padding callers need no changes.
+- Ulysses/KV AllGather CP retains its global `[S, S]` visibility priority.
+  Use `attention_mask_kind="padding"` for a square `[B, S]` padding mask when
+  `B == S`; this also preserves the local query validity during output restoration.
+
+`attention_mask_kind="padding"` explicitly retains a two-dimensional mask.
+The shared attention interface still treats two-dimensional masks as padding;
+GQA normalizes visibility masks at its own boundary.
+
 ## Supported layouts
 
 The CP mesh rank order is `[ring, kv, ulysses]`, with Ulysses ranks adjacent.
