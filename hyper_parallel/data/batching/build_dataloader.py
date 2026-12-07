@@ -35,7 +35,7 @@ from hyper_parallel.data.batching.dynamic_batch import (
     _TokenBatchPipeline,
 )
 from hyper_parallel.data.batching.build_collate_fn import TextPackingCollator
-from hyper_parallel.data.batching.elastic_online import ElasticOnlineStreams, online_state
+from hyper_parallel.data.batching.elastic_online import ElasticOnlineStreams, online_state, reshard_online_state
 from hyper_parallel.data.dataset_logging import get_dataset_logger
 from hyper_parallel.data.parallel import build_dataset_batch_sampler
 from hyper_parallel.data.parallel.batch_sampler import (
@@ -837,15 +837,15 @@ class _DynamicBatchLoader(ABC):
             self.candidate_buffer.buffer_token_count = 0
             self._source_batches_since_restart = 0
 
-        self._batch_iterator = self._batch_data_generator()
+        self._batch_iterator = map(self.encode_selected_batch, self.iter_selected_batches())
         self.resume_pending = False
         return self._batch_iterator
 
-    def _batch_data_generator(self) -> Iterator[Mapping[str, Any]]:
-        """Lazily yield micro-batches as source samples fill the candidate buffer."""
+    def iter_selected_batches(self) -> Iterator[list[list[Mapping[str, Any]]]]:
+        """Advance the packing buffer independently of sample encoding and collation."""
         # Use ready checkpointed candidates before advancing the source.
         while self.candidate_buffer.is_ready_for_micro_batch(self.batch_size):
-            yield self._build_micro_batch()
+            yield self._select_micro_batch()
 
         while True:
             for source_samples in self.source_dataloader:
@@ -858,7 +858,7 @@ class _DynamicBatchLoader(ABC):
                     self._source_batches_since_restart += 1
 
                 while self.candidate_buffer.is_ready_for_micro_batch(self.batch_size):
-                    yield self._build_micro_batch()
+                    yield self._select_micro_batch()
 
             if not self.repeat:
                 break
@@ -883,10 +883,9 @@ class _DynamicBatchLoader(ABC):
         )
 
         while not self.candidate_buffer.empty():
-            batch = self._build_micro_batch()
-
-            if not self.drop_last or batch["input_ids"].shape[0] == self.batch_size:
-                yield batch
+            rows = self._select_micro_batch()
+            if not self.drop_last or len(rows) == self.batch_size:
+                yield rows
 
         logger.debug("Dynamic loader tail drained; no candidates remain", enabled=True)
 
@@ -895,16 +894,25 @@ class _DynamicBatchLoader(ABC):
         """Build the batching pipeline selected by the concrete Loader."""
         raise NotImplementedError
 
-    def _build_micro_batch(self) -> Mapping[str, Any]:
-        """Pack up to B independent rows, pad together, and encode one batch."""
-        packed_rows = []
-
-        # Pack rows independently, retaining candidates that do not fit for later rows.
+    def _select_micro_batch(self) -> list[list[Mapping[str, Any]]]:
+        """Select independent rows, retaining candidates that do not fit."""
+        rows = []
         for _ in range(self.batch_size):
             if self.candidate_buffer.empty():
                 break
+            rows.append(self.candidate_buffer.get_micro_batch())
+        if not self.drop_last or len(rows) == self.batch_size:
+            self._batches_yielded += 1
+        return rows
 
-            selected_samples = self.candidate_buffer.get_micro_batch()
+    def encode_selected_batch(self, rows: list[list[Mapping[str, Any]]]) -> Mapping[str, Any]:
+        """Encode the selected samples, then pad and collate all rows together.
+
+        Args:
+            rows: Groups of samples chosen for each packed row.
+        """
+        packed_rows = []
+        for selected_samples in rows:
             packed_rows.extend(self._batch_pipeline.finalize_selected_samples(selected_samples))
         logger.debug(
             "Dynamic loader selected: samples=%d token_budget=%d remaining_samples=%d remaining_tokens=%d",
@@ -918,9 +926,7 @@ class _DynamicBatchLoader(ABC):
 
         # Choose one padding length only after the packed rows are complete.
         batch = self.batch_collate_fn(packed_rows)
-        encoded_batch = self._batch_pipeline.encode_batch(batch)
-        self._batches_yielded += 1
-        return encoded_batch
+        return self._batch_pipeline.encode_batch(batch)
 
     def state_dict(self) -> dict[str, Any]:
         """Capture the future source cursor and unconsumed dynamic buffer."""
@@ -963,16 +969,20 @@ class _DynamicBatchLoader(ABC):
         if not state:
             return True
         source = online_state(state)
-        sampler = self.source_dataloader.batch_sampler
-        return ("elastic_online" in source or source.get("dp_world_size") != self.dp_world_size
-                or source.get("dp_rank", getattr(sampler, "dp_rank", 0)) != getattr(sampler, "dp_rank", 0))
+        dp_rank = getattr(self.source_dataloader.batch_sampler, "dp_rank", 0)
+        return (("elastic_online" in source and "next_slot" not in source["elastic_online"])
+                or source.get("dp_world_size") != self.dp_world_size
+                or source.get("dp_rank", dp_rank) != dp_rank)
 
     def _restore_stream(self, rank: int, size: int, state: Mapping[str, Any]) -> Any:
         """Build an independent reader with the original logical sampler topology."""
         stream = copy.copy(self)
         stream._elastic_streams = None
         stream.dp_world_size = size
-        stream.candidate_buffer = copy.deepcopy(self.candidate_buffer)
+        stream.candidate_buffer = self._batch_pipeline.build_candidate_buffer(
+            token_budget=self.candidate_buffer.token_budget,
+            min_buffered_samples=self.candidate_buffer.min_buffered_samples,
+        )
         options = dict(self._source_options)
         sampler = copy.copy(options["batch_sampler"])
         sampler.dp_rank = rank
@@ -989,15 +999,25 @@ class _DynamicBatchLoader(ABC):
         Args:
             state_dict: Saved source progress and unconsumed candidate buffer.
         """
+        source = online_state(state_dict)
+        elastic_state = source.get("elastic_online")
         if "rank_states" in state_dict:
             sampler = self.source_dataloader.batch_sampler
             if sampler is None or _is_iterable_dataset(self._buffer_checkpoint.source_dataset):
                 raise ValueError("Elastic Online resume requires an indexed mapping dataset")
-            self._elastic_streams = ElasticOnlineStreams(
+            elastic_state = reshard_online_state(
                 state_dict["rank_states"], dp_rank=sampler.dp_rank, dp_size=self.dp_world_size,
                 batch_size=self.batch_size, global_batch_size=sampler.global_batch_size,
-                factory=self._restore_stream,
             )
+        elif elastic_state is not None:
+            sampler = self.source_dataloader.batch_sampler
+            if self.needs_rank_states(state_dict):
+                raise ValueError("Repartitioning an Online checkpoint requires saved rank states")
+            if source["batch_size"] != self.batch_size or source["global_batch_size"] != sampler.global_batch_size:
+                raise ValueError("Elastic Online resume requires unchanged micro and global batch sizes")
+        if elastic_state is not None:
+            self._elastic_streams = ElasticOnlineStreams(elastic_state, dp_size=self.dp_world_size,
+                                                        factory=self._restore_stream)
             return
         self._elastic_streams = None
         checkpoint_state = copy.deepcopy(dict(state_dict))

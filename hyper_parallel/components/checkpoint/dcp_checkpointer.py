@@ -714,12 +714,10 @@ class DistributedCheckpointer(CheckpointerBase):
         # configured ``extra_state_per_rank`` may differ from the producing run.
         extra_state_file = self._extra_state_path(path, _get_rank())
         from_file = os.path.isfile(extra_state_file)
-        if not from_file:
-            # New ranks have no old RNG file. Common progress comes from rank zero;
-            # stateful loaders separately restore the complete logical data streams.
-            fallback = self._extra_state_path(path, 0)
-            if os.path.isfile(fallback):
-                extra_state_file, from_file = fallback, True
+        rank_file_missing = not from_file
+        if rank_file_missing and extra_state_skeleton is not None:
+            extra_state_file = self._extra_state_path(path, 0)
+            from_file = os.path.isfile(extra_state_file)
 
         if extra_state_skeleton is not None and not from_file:
             skeleton = dict(extra_state_skeleton)
@@ -740,6 +738,9 @@ class DistributedCheckpointer(CheckpointerBase):
             state["extra_state"] = self._read_extra_state(
                 path, state, extra_state_file, from_file
             )
+            if rank_file_missing and from_file:
+                # Rank zero supplies common progress, but cannot supply another rank's RNG.
+                state["extra_state"].pop("rng_state", None)
 
         # Hold every rank here until all of them have finished reading, so no
         # rank starts training against a checkpoint others are still loading.
@@ -786,19 +787,24 @@ class DistributedCheckpointer(CheckpointerBase):
                 f"missing={missing[:10]}, unexpected={unexpected[:10]}"
             )
 
-    def load_rank_dataloader_states(self, path: str, global_step: int) -> list[dict[str, Any]]:
+    def load_rank_dataloader_states(self, path: str, global_step: int,
+                                    reader_ranks: Optional[range] = None) -> list[dict[str, Any]]:
         """Read saved data streams, including ranks absent from the current mesh.
 
         Args:
             path: Complete checkpoint step directory.
             global_step: Expected committed optimizer step.
+            reader_ranks: One producing rank per saved DP lane, when known.
         """
-        files = sorted((Path(path) / _EXTRA_STATE_DIR).glob("extra_state_rank_*.pt"))
-        if not files:
-            raise ValueError("Elastic Online resume requires checkpoint.save_extra_state_per_rank=true")
+        if reader_ranks is None:
+            files = sorted((Path(path) / _EXTRA_STATE_DIR).glob("extra_state_rank_*.pt"))
+            if not files:
+                raise ValueError("Elastic Online resume requires checkpoint.save_extra_state_per_rank=true")
+        else:
+            files = [Path(self._extra_state_path(path, rank)) for rank in reader_ranks]
         states = []
         for file in files:
-            extra = torch.load(file, map_location="cpu", weights_only=False)
+            extra = torch.load(file, map_location="cpu", weights_only=False, mmap=True)
             if extra["global_step"] != global_step:
                 raise ValueError("Checkpoint rank states belong to different optimizer steps")
             if extra.get("train_dataloader"):

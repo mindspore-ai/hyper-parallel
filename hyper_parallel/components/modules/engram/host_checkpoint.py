@@ -45,6 +45,7 @@ class HostSidecarLoadPlan:
     step_dir: str
     persisted_optimizer_keys: frozenset[str]
     schema: dict[str, Any]
+    optimizer_keys_are_global: bool = False
 
 
 def _sha_file(path: Path) -> str:
@@ -275,7 +276,10 @@ def _validate_load_schema(state: Any, runtime: CheckpointRuntime,
     _validate_sparse_optimizer_hparams(state, schema)
     files = _validate_files(schema["files"])
     _validate_dense_metadata(runtime.step_dir, schema["dense_optimizer_keys"])
-    for entry in files:
+    # The schema is shared. Each file needs one checksum before any rank loads it.
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    world_size = dist.get_world_size() if dist.is_initialized() else 1
+    for entry in files[rank::world_size]:
         path = root / entry["file"]
         if _sha_file(path) != entry["sha256"]:
             raise ValueError(f"Host sidecar checksum mismatch: {path}")
@@ -318,17 +322,18 @@ def before_checkpoint_load(state: Any, runtime: CheckpointRuntime) -> HostSideca
         _validate_load_schema(state, runtime, root, schema)
         rank = dist.get_rank() if dist.is_initialized() else 0
         world_size = dist.get_world_size() if dist.is_initialized() else 1
-        if schema["topology"] == _topology(runtime.mesh_context):
+        reshard = schema["topology"] != _topology(runtime.mesh_context)
+        if not reshard:
             local_keys = _local_optimizer_keys(schema, rank, world_size)
         else:
-            # DP/TP/EP redistribute tensor leaves, not their model-owned FQNs.
+            # The saved per-rank manifests refer to the old PP stages and expert owners.
             local_keys = frozenset(schema["dense_optimizer_keys"])
     except (OSError, KeyError, IndexError, TypeError, ValueError) as exc:
         error = str(exc)
     errors = [message for message in _all_rank_objects(error) if message]
     if errors:
         raise RuntimeError(f"Host sidecar load failed: {errors[0]}")
-    return HostSidecarLoadPlan(runtime.step_dir, local_keys, schema)
+    return HostSidecarLoadPlan(runtime.step_dir, local_keys, schema, optimizer_keys_are_global=reshard)
 
 
 def _copy_owner_slice(payload: dict[str, Any], destinations: dict[str, torch.Tensor],
@@ -354,16 +359,17 @@ def _restore_owner_payload(state: Any, runtime: CheckpointRuntime, root: Path,
     if runtime.include_optimizer:
         moments = _initialize_sparse_moments(state, table)
         destinations.update({name: moments[name] for name in ("exp_avg", "exp_avg_sq")})
+    covered_rows = max(0, end - start)
     copied = 0
     step = None
     with torch.no_grad():
         for tensor in destinations.values():
-            tensor.zero_()
+            tensor[covered_rows:].zero_()
         for entry in entries:
             left, right = max(start, entry["start"]), min(end, entry["start"] + entry["rows"])
             if left >= right:
                 continue
-            payload = torch.load(root / entry["file"], map_location="cpu", weights_only=True)
+            payload = torch.load(root / entry["file"], map_location="cpu", weights_only=True, mmap=True)
             _copy_owner_slice(payload, destinations, entry, table, left, right)
             if moments is not None:
                 restored_step = int(payload["step"])
@@ -371,7 +377,7 @@ def _restore_owner_payload(state: Any, runtime: CheckpointRuntime, root: Path,
                     raise ValueError(f"Host sidecar optimizer steps differ across owners: {fqn}")
                 step = restored_step
             copied += right - left
-        if copied != max(0, end - start):
+        if copied != covered_rows:
             raise ValueError(f"Host sidecar row coverage incomplete: {fqn}")
         if moments is not None:
             moments["step"] = step if step is not None else schema["global_step"]
