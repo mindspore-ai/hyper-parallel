@@ -38,7 +38,7 @@ from hyper_parallel.components.quantization.ops.npu_fake_w4a8 import (
     _get_fake_w4a8_npu_ops,
     FakeW4A8NpuOps,
 )
-from hyper_parallel.components.quantization.quantizers.base import Quantizer
+from hyper_parallel.components.quantization.quantizers.base import Quantizer, WeightQuantizationContext, empty_parameter
 from hyper_parallel.components.quantization.tensor import MXFP8Tensor, QuantizedTensor
 
 
@@ -303,11 +303,29 @@ class FakeW4A8Quantizer(Quantizer):
         """Quantize a two-dimensional activation for fake-W4A8 GMM."""
         return self.quantize(tensor, role="activation", **kwargs)
 
-    def quantize_weight(
-        self, tensor: torch.Tensor, **kwargs: Any
+    def validate_parameter_layout(self, context: WeightQuantizationContext) -> None:
+        """Require complete expert matrices and a converter-compatible axis.
+
+        Args:
+            context: FSDP weight shape, shard geometry and process group.
+        """
+        super().validate_parameter_layout(context)
+        if len(context.shape) != GROUPED_NDIM or all(size % MX_SCALE_TILE for size in context.shape[-2:]):
+            raise ValueError("Fake W4A8 requires 3D expert weights with at least one matrix axis divisible by 64")
+
+    def quantize_parameter(
+        self, tensor: torch.Tensor, *, context: Optional[WeightQuantizationContext] = None,
     ) -> MXFP8Tensor:
-        """Quantize grouped weights through the fake-MXFP4 path."""
-        return self.quantize(tensor, role="weight", **kwargs)
+        """Prepare fake-W4A8 compute buffers after updating floating weights.
+
+        Args:
+            tensor: BF16 optimizer shard in model [E,O,K] orientation.
+            context: Validated FSDP geometry.
+        """
+        del context
+        if tensor.numel() == 0:
+            return empty_parameter(MXFP8Tensor, tensor, self)
+        return self.quantize(tensor, role="weight", rowwise=True, colwise=True)
 
 
 __all__ = ["FakeW4A8Quantizer"]

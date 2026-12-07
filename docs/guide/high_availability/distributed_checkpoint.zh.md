@@ -27,7 +27,7 @@ DCP 模块位于 `hyper_parallel/core/distributed_checkpoint/`：
 | `filesystem_storage.py` | 文件系统实现 `FileSystemWriter` / `FileSystemReader`（safetensors） |
 | `metadata.py` | `Metadata` / `ChunkStorageMetadata` / `ChunkInfo` / `BroadcastInfo` 等元数据结构 |
 | `async_persist.py` | 异步保存：staging（`DataCopier`）与子进程持久化 |
-| `ragged.py` | `RaggedShard`（非均匀切分）的几何适配 |
+| `ragged.py` | `_RaggedShard`（非均匀切分）的几何适配 |
 | `offline_transform.py` | Hugging Face safetensors ⇄ DCP 离线互转 |
 | `utils.py` | 去冗余、同分片组推导、区间求交、分阶段计时等公共能力 |
 | `broadcast.py` | 副本分片的广播：通信组的建立与销毁、发送与批量合并 |

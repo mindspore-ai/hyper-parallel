@@ -41,7 +41,7 @@ from hyper_parallel.core.distributed_checkpoint.planner import SavePlan
 from hyper_parallel.core.dtensor.device_mesh import _DEVICE_MESH_MAP
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.layout import Layout
-from hyper_parallel.core.dtensor.placement_types import RaggedShard
+from hyper_parallel.core.dtensor.placement_types import _RaggedShard
 from hyper_parallel.core.utils.communication import EXISTING_COMM_GROUPS
 
 
@@ -137,7 +137,7 @@ class TestAsyncStaging(unittest.TestCase):
             tensor = DTensor.from_local(
                 torch.arange(48),
                 mesh,
-                (RaggedShard(dims=(0, 1), local_units=(1, 3)),),
+                (_RaggedShard(dims=(0, 1), local_units=(1, 3)),),
                 shape=(6, 4, 8),
             )
             staged = build_staged_state_dict({"weight": tensor})["weight"]

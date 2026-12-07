@@ -85,8 +85,14 @@ class MXFP8GroupedLinear(GroupedLinear):
         rowwise: bool,
         colwise: bool,
     ) -> QuantizedTensor:
-        """Quantize expert weights for the MXFP8 weight role."""
-        return self.quantizer.quantize(
+        """Reuse persistent MXFP8 expert weights prepared by the optimizer.
+
+        Args:
+            weight: Persistent MXFP8 expert weight.
+            rowwise: Require row-wise data and scales.
+            colwise: Require column-wise data and scales.
+        """
+        return self.quantizer.quantize_weight(
             weight,
             rowwise=rowwise,
             colwise=colwise,

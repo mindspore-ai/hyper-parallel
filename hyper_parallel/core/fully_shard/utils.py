@@ -33,6 +33,7 @@ from torch.nn.utils.rnn import PackedSequence
 from torch.utils._pytree import tree_flatten, tree_unflatten
 
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
+from hyper_parallel.core.fully_shard.extension import is_fsdp_local_tensor_extension
 from hyper_parallel.core.dtensor.placement_types import Placement
 from hyper_parallel.core.utils.communication import get_device_handle
 from hyper_parallel.core.utils.communication import get_group_local_rank
@@ -87,12 +88,16 @@ def buffers_dict(cell: nn.Module):
 def load_into_param(param: Tensor, data: Tensor) -> None:
     """Write ``data`` into ``param``, materialising a meta local tensor first.
 
+    Quantized model parameters load into their floating update weights.
+
     Args:
         param: The destination parameter, possibly a DTensor.
         data: The data to write into it.
     """
     from hyper_parallel.core.dtensor.dtensor import DTensor  # pylint: disable=C0415
 
+    if is_fsdp_local_tensor_extension(param.to_local() if isinstance(param, DTensor) else param):
+        param = getattr(param, "main_param", param)
     if isinstance(param, DTensor):
         local = param._local_tensor  # pylint: disable=protected-access
         if local.is_meta:

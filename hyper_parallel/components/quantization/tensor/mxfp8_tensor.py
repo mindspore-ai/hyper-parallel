@@ -14,10 +14,11 @@
 # ============================================================================
 """MXFP8 directional storage and logical Tensor wrapper."""
 
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional, Sequence
 
 import torch
 
+from hyper_parallel.components.quantization.config import MX_SCALE_SLOTS, MX_SCALE_TILE
 from hyper_parallel.components.quantization.tensor.base import (
     QuantizedTensorStorage,
 )
@@ -110,6 +111,38 @@ class MXFP8TensorStorage(QuantizedTensorStorage):
 class MXFP8Tensor(MXFP8TensorStorage, QuantizedTensor):
     """Expose MXFP8 storage as a logical Tensor with the original dtype."""
 
+
+    @staticmethod
+    def physical_shapes(shape: Sequence[int]) -> tuple[tuple[int, ...], ...]:
+        """Return native dual-axis data and paired-scale shapes.
+
+        Args:
+            shape: Logical two- or three-dimensional weight shape.
+        """
+        prefix, rows, cols = tuple(shape[:-2]), shape[-2], shape[-1]
+        return (
+            tuple(shape), (*prefix, rows, (cols + MX_SCALE_TILE - 1) // MX_SCALE_TILE, MX_SCALE_SLOTS),
+            tuple(shape), (*prefix, (rows + MX_SCALE_TILE - 1) // MX_SCALE_TILE, cols, MX_SCALE_SLOTS),
+        )
+
+    @classmethod
+    def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        tensor = args[0]
+        if func in (torch.ops.aten.transpose.int, torch.ops.aten.t.default):
+            dim0, dim1 = args[1:] if len(args) > 1 else (-2, -1)
+            if {dim0 % tensor.ndim, dim1 % tensor.ndim} != {tensor.ndim - 2, tensor.ndim - 1}:
+                raise ValueError("MXFP8 transpose only supports its matrix dimensions")
+            return tensor._transpose_weight_view(type(tensor)(  # pylint: disable=protected-access
+                (*tensor.shape[:-2], tensor.shape[-1], tensor.shape[-2]), tensor.dtype,
+                quantizer=tensor.quantizer,
+                row_data=None if tensor.col_data is None else tensor.col_data.transpose(-2, -1),
+                row_scale=None if tensor.col_scale is None else tensor.col_scale.transpose(-3, -2),
+                col_data=None if tensor.row_data is None else tensor.row_data.transpose(-2, -1),
+                col_scale=None if tensor.row_scale is None else tensor.row_scale.transpose(-3, -2),
+            ))
+        return super().__torch_dispatch__(func, types, args, kwargs)
+
     def __new__(
         cls,
         shape: Iterable[int],
@@ -154,6 +187,7 @@ class MXFP8Tensor(MXFP8TensorStorage, QuantizedTensor):
         """Initialize directional storage after wrapper allocation."""
 
         del device, requires_grad
+        QuantizedTensor.__init__(self)
         MXFP8TensorStorage.__init__(
             self,
             shape,

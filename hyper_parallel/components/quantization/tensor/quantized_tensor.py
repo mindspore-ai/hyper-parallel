@@ -14,9 +14,13 @@
 # ============================================================================
 """Logical PyTorch wrapper for low-precision physical storage."""
 
-from typing import Any, Callable, Iterable, Optional
+from math import prod
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional, Sequence
 
 import torch
+
+if TYPE_CHECKING:
+    from hyper_parallel.core.fully_shard.extension import FSDPGatherContext
 
 
 def _contiguous_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
@@ -33,6 +37,146 @@ def _contiguous_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
 class QuantizedTensor(torch.Tensor):
     """Expose quantized storage through a logical PyTorch Tensor wrapper."""
 
+    _hp_fsdp_extension = True
+    weight_quantization_context = None
+    fsdp_forward_direction = "row"
+    fsdp_payload_names = ("row_data", "row_scale", "col_data", "col_scale")
+
+    def directional_view(self, *, rowwise: bool, colwise: bool) -> "QuantizedTensor":
+        """Select compute directions without mutating persistent weight buffers.
+
+        Args:
+            rowwise: Require row-wise data and scale.
+            colwise: Require column-wise data and scale.
+        """
+        view = self._new_with_transformed_data(lambda value: value, requires_grad=False)
+        view.update_usage(rowwise=rowwise, colwise=colwise)
+        return view
+
+    def current_weight(self) -> "QuantizedTensor":
+        """Resolve this weight view against the FSDP-refreshed source object."""
+        source = getattr(self, "_weight_source", self)
+        return source.transpose(-2, -1) if getattr(self, "_weight_transposed", False) else source
+
+    def _transpose_weight_view(self, view: "QuantizedTensor") -> "QuantizedTensor":
+        """Retain the source identity while exchanging row and column views."""
+        # Both wrappers belong to this class; these links are internal view metadata.
+        # pylint: disable=protected-access
+        view._weight_source = getattr(self, "_weight_source", self)
+        view._weight_transposed = not getattr(self, "_weight_transposed", False)
+        return view
+
+    def fsdp_gather_names(self, context: "FSDPGatherContext") -> tuple[str, ...]:
+        """Select all physical payloads needed until the next reshard.
+
+        Args:
+            context: Target phase, storage lifetime and recomputation policy.
+        """
+        if (len(self.fsdp_payload_names) == 2
+                or not context.reshard_after_forward
+                or (context.phase == "backward" and getattr(self, "fsdp_full_recompute", None) is not False)):
+            return self.fsdp_payload_names
+        direction = self.fsdp_forward_direction
+        if context.phase == "backward":
+            direction = "col" if direction == "row" else "row"
+        return tuple(name for name in self.fsdp_payload_names if name.startswith(direction))
+
+    @staticmethod
+    def physical_shapes(shape: Sequence[int]) -> tuple[tuple[int, ...], ...]:
+        """Return format-specific payload shapes for a logical weight shape.
+
+        Args:
+            shape: Logical model weight shape.
+        """
+        raise NotImplementedError("This quantized format does not implement FSDP payload geometry")
+
+    def fsdp_pre_all_gather(
+        self, context: "FSDPGatherContext",
+    ) -> tuple[torch.Tensor, tuple]:
+        """Pad and pack the requested physical payloads into one byte buffer.
+
+        Args:
+            context: Logical full and padded shard geometry.
+        """
+        padded_shapes = self.physical_shapes(context.padded_shard_shape)
+        full_shapes = self.physical_shapes(context.shape)
+        names, inputs, dtypes = [], [], []
+        required = self.fsdp_gather_names(context)
+        payload_shapes = []
+        for name, padded_shape, full_shape in zip(self.fsdp_payload_names, padded_shapes, full_shapes):
+            if name not in required:
+                continue
+            names.append(name)
+            payload_shapes.append((padded_shape, full_shape))
+            value = getattr(self, name)
+            dtypes.append(value.dtype)
+            if tuple(value.shape) != padded_shape:
+                padded = value.new_zeros(padded_shape)
+                padded[:value.shape[0]].copy_(value)
+                value = padded
+            # Byte collectives also support packed FP4 and vendor-specific HiF8 dtypes.
+            inputs.append(value.contiguous().view(torch.uint8).view(-1))
+        metadata = (tuple(names), tuple(payload_shapes), context.shape, tuple(dtypes), context.world_size)
+        return torch.cat(inputs), metadata
+
+    def _gathered_payloads(self, payloads: dict, out: Optional["QuantizedTensor"]) -> dict:
+        """Map gathered payloads to constructor fields."""
+        del out
+        return payloads
+
+    def fsdp_post_all_gather(
+        self, gathered: torch.Tensor, metadata: tuple, *, out: Optional["QuantizedTensor"] = None,
+    ) -> "QuantizedTensor":
+        """Unpack rank-major bytes and rebuild or refresh the stable full weight.
+
+        Args:
+            gathered: Completed flat byte communication buffer.
+            metadata: Payload geometry and dtypes returned by fsdp_pre_all_gather.
+            out: Existing full weight whose identity must be preserved.
+        """
+        names, payload_shapes, logical_shape, dtypes, world_size = metadata
+        rank_buffers = gathered.view(world_size, -1)
+        buffers = out._fsdp_gather_buffers if out is not None else []  # pylint: disable=protected-access
+        payloads = {}
+        offset = 0
+        for name, (padded_shape, full_shape), dtype in zip(names, payload_shapes, dtypes):
+            local_numel = prod(padded_shape)
+            numel = local_numel * world_size
+            buffer = next((value for value in buffers if value.dtype == dtype and value.numel() == numel
+                           and value.untyped_storage().nbytes() == 0), None)
+            if buffer is None:
+                buffer = torch.empty(numel, dtype=dtype, device=gathered.device)
+                buffers.append(buffer)
+            else:
+                buffer.untyped_storage().resize_(numel * buffer.element_size())
+            byte_count = local_numel * buffer.element_size()
+            # Refill saved backward storage without reporting an in-place weight update.
+            with torch.autograd._unsafe_preserve_version_counter(buffer):  # pylint: disable=protected-access
+                buffer.view(torch.uint8).view(world_size, byte_count).copy_(
+                    rank_buffers[:, offset:offset + byte_count])
+            offset += byte_count
+            payload = buffer.view(-1, *padded_shape[1:])
+            # FSDP padding is confined to the tail of the first dimension.
+            payloads[name] = payload[:full_shape[0]].view(full_shape)
+        payloads = self._gathered_payloads(payloads, out)
+        if out is None:
+            # Concrete format constructors accept quantizer/payloads and infer their device.
+            # pylint: disable-next=unexpected-keyword-arg,missing-kwoa
+            out = type(self)(logical_shape, self.dtype, quantizer=self.quantizer, **payloads)
+        else:
+            for name, value in payloads.items():
+                setattr(out, name, value)
+        out._fsdp_gather_buffers = buffers  # pylint: disable=protected-access
+        # All physical payloads now own storage independent of the packed transport.
+        gathered.untyped_storage().resize_(0)
+        return out
+
+    def fsdp_free_unsharded(self) -> None:
+        """Release reconstructed payload storage while retaining reusable buffers."""
+        for buffer in self._fsdp_gather_buffers:
+            buffer.untyped_storage().resize_(0)
+        self.update_usage(rowwise=False, colwise=False)
+
     @staticmethod
     def __new__(
         cls,
@@ -45,7 +189,7 @@ class QuantizedTensor(torch.Tensor):
         """Create a wrapper subclass without high-precision physical storage."""
 
         logical_shape = tuple(shape)
-        return torch.Tensor._make_wrapper_subclass(
+        tensor = torch.Tensor._make_wrapper_subclass(
             cls,
             logical_shape,
             strides=_contiguous_strides(logical_shape),
@@ -55,6 +199,8 @@ class QuantizedTensor(torch.Tensor):
             device=device,
             requires_grad=requires_grad,
         )
+        tensor._fsdp_gather_buffers = []
+        return tensor
 
     def _new_with_transformed_data(
         self,
@@ -81,18 +227,25 @@ class QuantizedTensor(torch.Tensor):
         del types
         kwargs = kwargs or {}
         tensor = args[0]
+        if func == torch.ops.aten.copy_.default:
+            source = args[1].to(device=tensor.device, dtype=torch.bfloat16)
+            tensor.quantizer.quantize_and_update(tensor, source)
+            return tensor
         if func == torch.ops.aten.detach.default:
-            return tensor._new_with_transformed_data(  # pylint: disable=protected-access
+            detached = tensor._new_with_transformed_data(  # pylint: disable=protected-access
                 lambda value: value.detach(),
                 requires_grad=False,
             )
+            # nn.Parameter detaches the wrapper; its payload storage remains shared.
+            detached._fsdp_gather_buffers = tensor._fsdp_gather_buffers  # pylint: disable=protected-access
+            return detached
         if func == torch.ops.aten.clone.default:
             memory_format = kwargs.get("memory_format", torch.preserve_format)
             return tensor._new_with_transformed_data(  # pylint: disable=protected-access
                 lambda value: value.clone(memory_format=memory_format),
                 requires_grad=tensor.requires_grad,
             )
-        if func == torch.ops.aten._to_copy.default:
+        if func == torch.ops.aten._to_copy.default:  # pylint: disable=protected-access
             requested_dtype = kwargs.get("dtype")
             if requested_dtype is not None and requested_dtype != tensor.dtype:
                 raise ValueError(

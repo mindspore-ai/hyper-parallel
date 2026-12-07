@@ -21,12 +21,13 @@ import torch
 from hyper_parallel.components.quantization.config import (
     GROUP_LIST_COUNTS,
     GROUP_LIST_OFFSETS,
+    MX_SCALE_TILE,
 )
 from hyper_parallel.components.quantization.ops.npu_mxfp8 import (
     MXFP8NpuOps,
     _get_npu_ops,
 )
-from hyper_parallel.components.quantization.quantizers.base import Quantizer
+from hyper_parallel.components.quantization.quantizers.base import Quantizer, WeightQuantizationContext, empty_parameter
 from hyper_parallel.components.quantization.tensor import (
     MXFP8Tensor,
     QuantizedTensor,
@@ -35,6 +36,8 @@ from hyper_parallel.components.quantization.tensor import (
 
 class MXFP8Quantizer(Quantizer):
     """Build E4M3 data and E8M0 scales for MX block computation."""
+
+    parameter_shard_block_size = MX_SCALE_TILE
 
     def __init__(
         self,
@@ -151,3 +154,17 @@ class MXFP8Quantizer(Quantizer):
             col_scale=col_scale,
             device=tensor.device,
         )
+
+    def quantize_parameter(
+        self, tensor: torch.Tensor, *, context: Optional[WeightQuantizationContext] = None,
+    ) -> MXFP8Tensor:
+        """Quantize a valid optimizer shard in model orientation.
+
+        Args:
+            tensor: BF16 optimizer update shard.
+            context: FSDP shard geometry validated before installation.
+        """
+        del context
+        if tensor.numel() == 0:
+            return empty_parameter(MXFP8Tensor, tensor, self, data_dtype=self.quant_dtype)
+        return self.quantize(tensor, rowwise=True, colwise=True)

@@ -189,7 +189,7 @@ def _copy_tensor(obj):
 def _copy_dtensor(obj):
     """Stage a DTensor by copying its local shard to host memory, keeping mesh and placements."""
     staged_local = _copy_tensor_to_cpu(obj.to_local())
-    # ``shape`` is required for RaggedShard: an unevenly-sharded DTensor cannot
+    # ``shape`` is required for _RaggedShard: an unevenly-sharded DTensor cannot
     # recover its logical global shape from the local shard alone.
     result = DTensor.from_local(
         staged_local,

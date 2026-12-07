@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Flat-storage geometry and distribution helpers for RaggedShard."""
+"""Flat-storage geometry and distribution helpers for _RaggedShard."""
 from math import prod
 from typing import NamedTuple, Optional, Sequence
 
@@ -26,12 +26,12 @@ Tensor = torch.Tensor
 
 
 def _layout_has_ragged_shard(layout: object) -> bool:
-    """Return whether a concrete Layout carries RaggedShard metadata."""
+    """Return whether a concrete Layout carries _RaggedShard metadata."""
     return isinstance(getattr(layout, "ragged_shard", None), RaggedShardInfo)
 
 
 class _RaggedSlice(NamedTuple):
-    """Flat interval owned by one rank in a RaggedShard layout."""
+    """Flat interval owned by one rank in a _RaggedShard layout."""
 
     flat_start: int
     flat_end: int
@@ -60,21 +60,21 @@ def _compute_ragged_slice(
     layout: Layout,
     local_rank: Optional[int] = None,
 ) -> _RaggedSlice:
-    """Compute one rank's flat RaggedShard interval.
+    """Compute one rank's flat _RaggedShard interval.
 
-    Phase one supports exactly one RaggedShard and Replicate placements on all
+    Phase one supports exactly one _RaggedShard and Replicate placements on all
     other mesh dimensions.
     """
     info = layout.ragged_shard
     if info is None:
-        raise ValueError("RaggedShard slice computation requires a ragged layout")
+        raise ValueError("_RaggedShard slice computation requires a ragged layout")
 
     for mesh_dim, placement in enumerate(layout.placements):
         if mesh_dim == info.mesh_dim:
             continue
         if not placement.is_replicate():
             raise NotImplementedError(
-                "RaggedShard phase one only supports Replicate on other mesh dimensions, "
+                "_RaggedShard phase one only supports Replicate on other mesh dimensions, "
                 f"got mesh_dim={mesh_dim}, placement={placement!r}"
             )
 
@@ -83,13 +83,13 @@ def _compute_ragged_slice(
     prefix_ndim = len(ragged.dims)
     if prefix_ndim > len(shape):
         raise ValueError(
-            f"RaggedShard dims {ragged.dims!r} exceed global shape rank {len(shape)}"
+            f"_RaggedShard dims {ragged.dims!r} exceed global shape rank {len(shape)}"
         )
 
     mesh_dim_size = layout.mesh.size(info.mesh_dim)
     if len(ragged.local_units) != mesh_dim_size:
         raise ValueError(
-            "RaggedShard len(local_units) must equal mesh.size(mesh_dim), "
+            "_RaggedShard len(local_units) must equal mesh.size(mesh_dim), "
             f"got len(local_units)={len(ragged.local_units)}, mesh_dim_size={mesh_dim_size}"
         )
 
@@ -97,7 +97,7 @@ def _compute_ragged_slice(
     total_units = sum(ragged.local_units)
     if prefix_cells % total_units != 0:
         raise ValueError(
-            "RaggedShard prefix cell count must be divisible by sum(local_units), "
+            "_RaggedShard prefix cell count must be divisible by sum(local_units), "
             f"got prefix_cells={prefix_cells}, local_units={ragged.local_units!r}"
         )
 
@@ -105,7 +105,7 @@ def _compute_ragged_slice(
         local_rank = layout.mesh.get_local_rank(info.mesh_dim)
     if local_rank < 0 or local_rank >= mesh_dim_size:
         raise ValueError(
-            f"RaggedShard local rank must be in [0, {mesh_dim_size}), got {local_rank}"
+            f"_RaggedShard local rank must be in [0, {mesh_dim_size}), got {local_rank}"
         )
     cells_per_unit = prefix_cells // total_units
     prefix_start = sum(ragged.local_units[:local_rank]) * cells_per_unit
@@ -123,7 +123,7 @@ def _compute_ragged_splits(
     """Return flat element counts contributed by all ranks on the ragged axis."""
     info = layout.ragged_shard
     if info is None:
-        raise ValueError("RaggedShard split computation requires a ragged layout")
+        raise ValueError("_RaggedShard split computation requires a ragged layout")
     return tuple(
         _compute_ragged_slice(global_shape, layout, local_rank=rank).local_numel
         for rank in range(layout.mesh.size(info.mesh_dim))
@@ -144,15 +144,15 @@ def _compute_ragged_all_to_all_splits(
     source_info = from_layout.ragged_shard
     target_info = to_layout.ragged_shard
     if source_info is None or target_info is None:
-        raise ValueError("RaggedShard all-to-all split computation requires ragged source and target layouts")
+        raise ValueError("_RaggedShard all-to-all split computation requires ragged source and target layouts")
     if source_info.mesh_dim != target_info.mesh_dim:
         raise ValueError(
-            "RaggedShard all-to-all requires the same ragged mesh dimension, "
+            "_RaggedShard all-to-all requires the same ragged mesh dimension, "
             f"got source={source_info.mesh_dim}, target={target_info.mesh_dim}"
         )
     if source_info.placement.dims != target_info.placement.dims:
         raise ValueError(
-            "RaggedShard all-to-all only supports local_units changes; dims must stay unchanged, "
+            "_RaggedShard all-to-all only supports local_units changes; dims must stay unchanged, "
             f"got source={source_info.placement.dims!r}, target={target_info.placement.dims!r}"
         )
 
@@ -181,7 +181,7 @@ def _compute_ragged_all_to_all_splits(
 def _slice_ragged_tensor(tensor: Tensor, layout: Layout) -> Tensor:
     """Return an independent flat local shard from a complete global tensor."""
     if hasattr(tensor, "is_contiguous") and not tensor.is_contiguous():
-        raise ValueError("distribute_tensor with RaggedShard requires a contiguous tensor")
+        raise ValueError("distribute_tensor with _RaggedShard requires a contiguous tensor")
     ragged_slice = _compute_ragged_slice(tuple(tensor.shape), layout)
     flat_tensor = tensor.reshape((-1,))
     return flat_tensor[ragged_slice.flat_start:ragged_slice.flat_end].clone()
@@ -194,7 +194,7 @@ def _scatter_ragged_tensor(
 ) -> Tensor:
     """Distribute variable flat shards from one group-relative source rank."""
     if hasattr(tensor, "is_contiguous") and not tensor.is_contiguous():
-        raise ValueError("distribute_tensor with RaggedShard requires a contiguous tensor")
+        raise ValueError("distribute_tensor with _RaggedShard requires a contiguous tensor")
     info = layout.ragged_shard
     ragged_slice = _compute_ragged_slice(tuple(tensor.shape), layout)
     flat_tensor = tensor.reshape((-1,))

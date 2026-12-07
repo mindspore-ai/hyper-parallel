@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional
 
 import torch
 
+from hyper_parallel.components.quantization.config import MXFP4_VALUES_PER_BYTE, MX_SCALE_SLOTS, MX_SCALE_TILE
 from hyper_parallel.components.quantization.tensor.base import (
     QuantizedTensorStorage,
 )
@@ -105,6 +106,45 @@ class W4A8TensorStorage(QuantizedTensorStorage):
 
 class W4A8Tensor(W4A8TensorStorage, QuantizedTensor):
     """Expose native W4A8 storage with the source tensor's logical dtype."""
+
+
+    @staticmethod
+    def physical_shapes(shape: Iterable[int]) -> tuple[tuple[int, ...], ...]:
+        """Describe packed forward/backward payloads for a model [E,O,K] weight.
+
+        Args:
+            shape: Logical model weight shape.
+        """
+        experts, rows, cols = shape
+        return (
+            (experts, cols // MXFP4_VALUES_PER_BYTE, rows),
+            (experts, (cols + MX_SCALE_TILE - 1) // MX_SCALE_TILE, rows, MX_SCALE_SLOTS),
+            (experts, rows // MXFP4_VALUES_PER_BYTE, cols),
+            (experts, (rows + MX_SCALE_TILE - 1) // MX_SCALE_TILE, cols, MX_SCALE_SLOTS),
+        )
+
+    def _gathered_payloads(self, payloads: dict, out: Optional["W4A8Tensor"]) -> dict:
+        """Restore the device layout after gathering ordinary packed bytes."""
+        for name in ("row_data", "col_data"):
+            if name not in payloads:
+                continue
+            converted = self.quantizer.npu_ops.weight_to_nz(payloads[name])
+            if out is not None and getattr(out, name) is not None:
+                existing = getattr(out, name)
+                existing.untyped_storage().resize_(converted.untyped_storage().nbytes())
+                # Saved backward operands retain these exact NZ storage objects.
+                with torch.autograd._unsafe_preserve_version_counter(existing):  # pylint: disable=protected-access
+                    existing.copy_(converted)
+                converted = existing
+            payloads[name] = converted
+        return payloads
+
+    def fsdp_free_unsharded(self) -> None:
+        """Release format-conversion storage alongside the FSDP communication buffers."""
+        for data in (self.row_data, self.col_data):
+            if data is not None:
+                data.untyped_storage().resize_(0)
+        super().fsdp_free_unsharded()
 
     def __new__(
         cls,

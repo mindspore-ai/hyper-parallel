@@ -34,6 +34,12 @@ from hyper_parallel.trainer.config.target import Target, _build_nested_targets
 class ReplacementTarget(Target):
     """Resolve the implementation without discarding the requested baseline."""
 
+    @property
+    def uses_quantization(self) -> bool:
+        """Return whether this declaration explicitly selects a quantization recipe."""
+        return bool(self.low_precision_dtype_scheme or self.selectors.get("weight_format")
+                    or self.selectors.get("use_mxfp8"))
+
     def __init__(self, _target_: Callable, *, target_path: str,
                  low_precision_dtype_scheme: str | None = None, **kwargs: Any) -> None:
         """Select a final callable and strictly validate constructor keywords.

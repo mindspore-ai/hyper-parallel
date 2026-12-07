@@ -49,6 +49,7 @@ from hyper_parallel.trainer.config import (
     OptimizerConfig,
     Target,
     TrainerConfig,
+    TrainingConfig,
 )
 from hyper_parallel.trainer.runtime.model_integration import DisabledModelIntegrationSession
 
@@ -129,6 +130,7 @@ class TestGraphModeIntegration(unittest.TestCase):
         base.model = torch.nn.Linear(2, 2)
         base.config = SimpleNamespace(
             compile=CompileConfig(enabled=True, use_joint_graph=True),
+            training=TrainingConfig(),
             optimizer=SimpleNamespace(
                 target=target, fp32_main_params=False, swap=SimpleNamespace(enabled=False),
             ),
@@ -158,6 +160,7 @@ class TestGraphModeIntegration(unittest.TestCase):
                     base.model = torch.nn.Linear(2, 2)
                     base.config = SimpleNamespace(
                         compile=CompileConfig(enabled=True, use_joint_graph=True),
+                        training=TrainingConfig(),
                         optimizer=SimpleNamespace(
                             target=target, fp32_main_params=fp32_main, swap=SimpleNamespace(enabled=swap),
                         ),

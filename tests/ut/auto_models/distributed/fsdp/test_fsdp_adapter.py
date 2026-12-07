@@ -14,23 +14,77 @@
 # ============================================================================
 """Trainer YAML to source-ID-keyed FSDP precision policies, without distributed setup."""
 
+import gc
 import tempfile
 import unittest
 import weakref
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 from torch import nn
 from torch.multiprocessing.reductions import StorageWeakRef
 
+from hyper_parallel.components.optim.quantized_parameters import build_quantized_shard_placement
+from hyper_parallel.components.quantization.quantizers.mxfp8 import MXFP8Quantizer
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh, clear_device_mesh_cache, init_device_mesh
-from hyper_parallel.core.dtensor.placement_types import Replicate
+from hyper_parallel.core.dtensor.placement_types import RaggedShard, Replicate
 from hyper_parallel.distributed._builder.fsdp_adapter import FSDP2Manager
 from hyper_parallel.distributed.mesh import MeshContext
 from hyper_parallel.models._transformers.model_builder import _refresh_hsdp_precision_state
 from hyper_parallel.models.build_options import FSDP2Config, FSDP2MixedPrecisionConfig
 from hyper_parallel.trainer.config.parser import parse_training_args
+
+
+class TestQuantizedShardPlacement(unittest.TestCase):
+    """Translate scale alignment without retaining floating parameter storage."""
+
+    @staticmethod
+    def _model(rows: int) -> nn.Module:
+        """Declare a matrix recipe without invoking the NPU quantizer."""
+        model = nn.Linear(128, rows)
+        quantizer = MXFP8Quantizer()
+        model.quantized_parameter_specs = lambda: (("weight", quantizer, "row"),)
+        return model
+
+    def test_aligned_partitions_and_default_parameters(self) -> None:
+        """Keep scale tiles intact and leave ordinary parameters on the default path."""
+        for rows, sizes in ((1600, (448, 448, 448, 256)), (640, (128, 128, 128, 128, 128, 0)),
+                            (64, (64, 0, 0, 0))):
+            with self.subTest(rows=rows):
+                model = self._model(rows)
+                placement_fn = build_quantized_shard_placement(model, len(sizes))
+                placement = placement_fn(model.weight)
+                self.assertEqual(placement, RaggedShard((rows, 128), len(sizes), block_size=64))
+                self.assertEqual(tuple(placement.local_shape(rank)[0] for rank in range(len(sizes))), sizes)
+                self.assertIsNone(placement_fn(model.bias))
+
+    def test_matrix_alignment_is_checked_before_sharding(self) -> None:
+        """Reject incomplete tiles only when FSDP splits the matrix axis."""
+        model = self._model(1630)
+        with self.assertRaisesRegex(ValueError, "1630 must be divisible by 64"):
+            build_quantized_shard_placement(model, 4)
+        self.assertIsNone(build_quantized_shard_placement(model, 1)(model.weight))
+        model.weight = nn.Parameter(model.weight.new_empty(3, 96, 128))
+        self.assertIsNone(build_quantized_shard_placement(model, 4)(model.weight))
+
+    def test_callback_does_not_retain_full_weights(self) -> None:
+        """Keep recompute metadata across replacement without retaining full weights."""
+        for world_size in (1, 2):
+            for recompute in (False, True, None):
+                with self.subTest(world_size=world_size, recompute=recompute):
+                    model = self._model(320)
+                    if recompute is not None:
+                        model.weight.fsdp_full_recompute = recompute
+                    weight_ref = weakref.ref(model.weight)
+                    placement_fn = build_quantized_shard_placement(model, world_size)
+                    if world_size == 2:
+                        self.assertEqual(placement_fn(model.weight).local_shape(1), (128, 128))
+                    model.weight = nn.Parameter(torch.empty(128, 128))
+                    build_quantized_shard_placement(model, world_size)
+                    self.assertIs(model.__dict__["_quantized_recompute_flags"]["weight"], recompute)
+                    gc.collect()
+                    self.assertIsNone(weight_ref())
 
 
 class _DecoderModel(nn.Module):
@@ -186,6 +240,35 @@ fsdp_config:
         self.assertTrue(all(parameter_ref() is None for parameter_ref in parameter_refs))
         self.assertTrue(all(storage_ref.expired() for storage_ref in storage_refs))
         self.assertEqual(len(root_state.mp_policy.custom_params), 2)
+
+    def test_quantized_partition_callback_reaches_child_and_root(self) -> None:
+        """Use quantizer-selected lengths without retaining the original full parameters."""
+        model = _DecoderModel()
+        model.layers = nn.ModuleList([nn.Linear(128, 320)])
+        model.head = nn.Linear(128, 320)
+        quantizer = MXFP8Quantizer()
+        for module in (model.layers[0], model.head):
+            module.quantized_parameter_specs = lambda: (("weight", quantizer, "row"),)
+        parameter_refs = [weakref.ref(model.layers[0].weight), weakref.ref(model.head.weight)]
+        with patch("hyper_parallel.core.dtensor.device_mesh.dist.get_rank", return_value=0), \
+                patch.object(DeviceMesh, "get_group", return_value=None), \
+                patch("hyper_parallel.core.fully_shard.api._get_device_from_mesh", return_value=torch.device("cpu")):
+            mesh = DeviceMesh("cpu", [0, 1], mesh_dim_names=("fsdp_shard",), _init_backend=False)
+            manager = FSDP2Manager(FSDP2Config(), MeshContext(fsdp_non_moe_mesh=mesh))
+            manager.parallelize(model, placement_factory=build_quantized_shard_placement)
+            ordinary = _DecoderModel()
+            ordinary.quantized_parameter_specs = Mock(side_effect=AssertionError("No factory configured"))
+            manager.parallelize(ordinary)
+            ordinary.quantized_parameter_specs.assert_not_called()
+            for module in (ordinary.layers[0], ordinary.layers[1], ordinary):
+                state = module.hsdp_scheduler.hsdp_state
+                self.assertTrue(all(not isinstance(param.hsdp_placement, RaggedShard) for param in state.hsdp_params))
+        for module in (model.layers[0], model):
+            state = module.hsdp_scheduler.hsdp_state
+            weight = next(param for param in state.hsdp_params if param._orig_size == (320, 128))
+            self.assertEqual(weight.hsdp_placement.local_shape(1), (128, 128))
+            self.assertEqual(weight.sharded_size, (192, 128))
+        self.assertTrue(all(reference() is None for reference in parameter_refs))
 
     def test_reusing_manager_rebuilds_policy_for_each_model(self) -> None:
         """Feature: Shared precision policy lifetime.

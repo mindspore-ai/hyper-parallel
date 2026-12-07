@@ -39,12 +39,14 @@ def _make_scheduler_stub() -> HSDPSchedulerV2:
     """Create a minimal HSDPSchedulerV2 stub that can call _register_post_backward_hook."""
     scheduler = object.__new__(HSDPSchedulerV2)
     scheduler.scheduler_ctx = HSDPSchedulerContext()
+    scheduler.reshard_after_forward = True
     return scheduler
 
 
 def _make_prefetch_param(fqn: str, handle=None) -> HSDPParamV2:
     """Create a named parameter wrapper without initializing distributed state."""
     param = object.__new__(HSDPParamV2)
+    param.uses_fsdp_extension = False
     param._param_fqn = fqn
     param.allgather_comm_ctx = AllGatherCommCtx(allgather_handle=handle)
     param.shard_world_size = 2

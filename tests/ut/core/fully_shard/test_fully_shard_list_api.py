@@ -559,6 +559,7 @@ class TestModuleControlScope(unittest.TestCase):
             scheduler.cell = module
             scheduler.scheduler_ctx = HSDPSchedulerContext()
             scheduler.scheduler_state = None
+            scheduler.reshard_after_forward = True
             scheduler.comm_fusion_policy = SimpleNamespace(enable_comm_fusion=False)
             scheduler.hsdp_state = MagicMock(param_group=None)
             scheduler.mp_policy = _default_mp_policy()

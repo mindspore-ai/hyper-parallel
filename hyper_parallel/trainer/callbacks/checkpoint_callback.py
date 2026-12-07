@@ -33,9 +33,13 @@ from hyper_parallel.components.checkpoint.dcp_checkpointer import (
     STEP_PREFIX,
     initialize_optimizer_state,
 )
+from hyper_parallel.components.optim.quantized_parameters import refresh_quantized_parameters
+from hyper_parallel.core.fully_shard.extension import is_fsdp_local_tensor_extension
 from hyper_parallel.components.optim.mixed_precision_optimizer import (
+    MIXED_PRECISION_OPTIMIZER_STATE_KEY,
     MixedPrecisionOptimizer,
 )
+from hyper_parallel.core.distributed_checkpoint.async_persist import build_staged_state_dict
 from hyper_parallel.core.distributed_checkpoint.utils import flatten_state_dict
 from hyper_parallel.core.optimizer.muon import Muon
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
@@ -732,6 +736,14 @@ class CheckpointerCallback(Callback):
         checkpoint_state: Dict[str, Any] = {"model": self._model_state_dict()}
         if optimizers:
             checkpoint_state["optimizer"] = self._optimizer_state_dict(optimizers)
+            if any(is_fsdp_local_tensor_extension(getattr(param, "_local_tensor", param))
+                   for param in self.trainer.model.parameters()):
+                for state in _as_list(checkpoint_state["optimizer"]):
+                    if MIXED_PRECISION_OPTIMIZER_STATE_KEY in state:
+                        # Model loading writes into main weights; loaded masters must not alias them.
+                        state[MIXED_PRECISION_OPTIMIZER_STATE_KEY] = build_staged_state_dict(
+                            state[MIXED_PRECISION_OPTIMIZER_STATE_KEY],
+                        )
         return checkpoint_state, optimizers
 
     def _uses_graph_parameter_views(self) -> bool:
@@ -836,6 +848,7 @@ class CheckpointerCallback(Callback):
         )
         persisted_keys = load_plan.persisted_optimizer_keys if load_plan is not None else None
         self._load_optimizer_payload(checkpoint_state, optimizers, persisted_keys)
+        refresh_quantized_parameters(self.trainer.model)
 
         if self._restore_train_state:
             self._apply_extra_state(checkpoint_state["extra_state"])

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Unit tests for RaggedShard geometry and its DTensor integration."""
+"""Unit tests for _RaggedShard geometry and its DTensor integration."""
 import os
 import unittest
 from unittest.mock import patch
@@ -31,7 +31,7 @@ from hyper_parallel.core.dtensor.dtensor import (
     distribute_tensor,
 )
 from hyper_parallel.core.dtensor.layout import Layout
-from hyper_parallel.core.dtensor.placement_types import RaggedShard, Replicate, Shard
+from hyper_parallel.core.dtensor.placement_types import _RaggedShard, Replicate, Shard
 from hyper_parallel.core.shard._op_dispatch import _debug_mode_observer  # pylint: disable=C0413
 from hyper_parallel.core.utils.communication import EXISTING_COMM_GROUPS
 
@@ -56,7 +56,7 @@ class _DispatchObserver:
 
 
 class TestRaggedDTensor(unittest.TestCase):
-    """Verify phase-one RaggedShard construction without distributed hardware."""
+    """Verify phase-one _RaggedShard construction without distributed hardware."""
 
     def setUp(self):
         """Use mesh rank zero and isolate global mesh caches."""
@@ -81,7 +81,7 @@ class TestRaggedDTensor(unittest.TestCase):
     def test_distribute_tensor_matches_vescale_flat_storage(self):
         """Split ``(6, 4, 8)`` into rank-zero's 64-element flat shard."""
         mesh = self._mesh()
-        ragged = RaggedShard(dims=(0, 1), local_units=(1, 2))
+        ragged = _RaggedShard(dims=(0, 1), local_units=(1, 2))
         global_tensor = torch.arange(6 * 4 * 8).reshape(6, 4, 8)
 
         result = distribute_tensor(
@@ -100,7 +100,7 @@ class TestRaggedDTensor(unittest.TestCase):
     def test_ragged_slice_geometry_covers_global_storage(self):
         """Produce the same two flat intervals observed in the veScale smoke test."""
         mesh = self._mesh()
-        ragged = RaggedShard(dims=(0, 1), local_units=(1, 2))
+        ragged = _RaggedShard(dims=(0, 1), local_units=(1, 2))
         layout = _build_layout(mesh, (ragged,), tensor_dim=3)
 
         rank_zero = _compute_ragged_slice((6, 4, 8), layout, local_rank=0)
@@ -112,7 +112,7 @@ class TestRaggedDTensor(unittest.TestCase):
     def test_from_local_requires_and_preserves_global_shape(self):
         """Require explicit shape and preserve it through detach and dtype conversion."""
         mesh = self._mesh()
-        ragged = RaggedShard(dims=(0, 1), local_units=(1, 2))
+        ragged = _RaggedShard(dims=(0, 1), local_units=(1, 2))
         local = torch.arange(64)
 
         with self.assertRaisesRegex(ValueError, "requires an explicit global shape"):
@@ -142,7 +142,7 @@ class TestRaggedDTensor(unittest.TestCase):
     def test_from_local_flattens_natural_shape_and_rejects_invalid_storage(self):
         """Accept a natural local shape while preserving the flat internal contract."""
         mesh = self._mesh()
-        ragged = RaggedShard(dims=(0, 1), local_units=(1, 2))
+        ragged = _RaggedShard(dims=(0, 1), local_units=(1, 2))
 
         local = torch.arange(64).view(8, 8)
         result = DTensor.from_local(local, mesh, (ragged,), shape=(6, 4, 8))
@@ -161,7 +161,7 @@ class TestRaggedDTensor(unittest.TestCase):
         """Reject ordinary Shard composition until its ordering semantics are implemented."""
         mesh = self._mesh((2, 2), ("ragged", "tp"))
         placements = (
-            RaggedShard(dims=(0,), local_units=(1, 1)),
+            _RaggedShard(dims=(0,), local_units=(1, 1)),
             Shard(1),
         )
 
@@ -174,10 +174,10 @@ class TestRaggedDTensor(unittest.TestCase):
             )
 
     def test_replicate_can_coexist_on_other_mesh_dimensions(self):
-        """Allow Replicate alongside the single RaggedShard placement."""
+        """Allow Replicate alongside the single _RaggedShard placement."""
         mesh = self._mesh((2, 2), ("ragged", "replicate"))
         placements = (
-            RaggedShard(dims=(0,), local_units=(1, 1)),
+            _RaggedShard(dims=(0,), local_units=(1, 1)),
             Replicate(),
         )
 
@@ -194,7 +194,7 @@ class TestRaggedDTensor(unittest.TestCase):
     def test_ragged_to_normal_gathers_flat_storage(self):
         """Gather weighted flat shards and restore the logical global shape."""
         mesh = self._mesh()
-        ragged = RaggedShard(dims=(0, 1), local_units=(1, 2))
+        ragged = _RaggedShard(dims=(0, 1), local_units=(1, 2))
         source = DTensor.from_local(
             torch.arange(64),
             mesh,
@@ -223,7 +223,7 @@ class TestRaggedDTensor(unittest.TestCase):
         source = DTensor.from_local(
             torch.arange(64),
             mesh,
-            (RaggedShard(dims=(0, 1), local_units=(1, 2)),),
+            (_RaggedShard(dims=(0, 1), local_units=(1, 2)),),
             shape=(6, 4, 8),
         )
         gathered = torch.arange(6 * 4 * 8)
@@ -248,7 +248,7 @@ class TestRaggedDTensor(unittest.TestCase):
         source = DTensor.from_local(
             local,
             mesh,
-            (RaggedShard(dims=(0, 1), local_units=(1, 2)),),
+            (_RaggedShard(dims=(0, 1), local_units=(1, 2)),),
             shape=(6, 4, 8),
         )
 
@@ -263,18 +263,18 @@ class TestRaggedDTensor(unittest.TestCase):
         self.assertIsNotNone(local.grad)
 
     def test_torch_public_interfaces_dispatch_whitelisted_names(self):
-        """Resolve RaggedShard whitelist names from real Torch public APIs."""
+        """Resolve _RaggedShard whitelist names from real Torch public APIs."""
         mesh = self._mesh()
         first = DTensor.from_local(
             torch.arange(1, 65, dtype=torch.float32),
             mesh,
-            (RaggedShard(dims=(0, 1), local_units=(1, 2)),),
+            (_RaggedShard(dims=(0, 1), local_units=(1, 2)),),
             shape=(6, 4, 8),
         )
         second = DTensor.from_local(
             torch.arange(2, 66, dtype=torch.float32),
             mesh,
-            (RaggedShard(dims=(0, 1), local_units=(1, 2)),),
+            (_RaggedShard(dims=(0, 1), local_units=(1, 2)),),
             shape=(6, 4, 8),
         )
         # Lambdas normalize unary, binary, and reverse APIs to one test signature.
@@ -329,7 +329,7 @@ class TestRaggedDTensor(unittest.TestCase):
         source = DTensor.from_local(
             torch.arange(64, dtype=torch.float32),
             mesh,
-            (RaggedShard(dims=(0, 1), local_units=(1, 2)),),
+            (_RaggedShard(dims=(0, 1), local_units=(1, 2)),),
             shape=(6, 4, 8),
         )
 
@@ -347,7 +347,7 @@ class TestRaggedDTensor(unittest.TestCase):
         source = DTensor.from_local(
             torch.empty(64, device="meta"),
             mesh,
-            (RaggedShard(dims=(0, 1), local_units=(1, 2)),),
+            (_RaggedShard(dims=(0, 1), local_units=(1, 2)),),
             shape=(6, 4, 8),
         )
 
@@ -370,7 +370,7 @@ class TestRaggedDTensor(unittest.TestCase):
         source = DTensor.from_local(
             torch.arange(64, dtype=torch.float32).view(8, 8),
             mesh,
-            (RaggedShard(dims=(0, 1), local_units=(1, 2)),),
+            (_RaggedShard(dims=(0, 1), local_units=(1, 2)),),
             shape=(6, 4, 8),
         )
         parameter = torch.nn.Parameter(source)
@@ -396,13 +396,13 @@ class TestRaggedDTensor(unittest.TestCase):
         first = DTensor.from_local(
             torch.arange(32),
             mesh,
-            (RaggedShard(dims=(0, 1), local_units=(1, 2, 3)),),
+            (_RaggedShard(dims=(0, 1), local_units=(1, 2, 3)),),
             shape=(6, 4, 8),
         )
         second = DTensor.from_local(
             torch.arange(32),
             mesh,
-            (RaggedShard(dims=(0, 1), local_units=(1, 3, 2)),),
+            (_RaggedShard(dims=(0, 1), local_units=(1, 3, 2)),),
             shape=(6, 4, 8),
         )
 
@@ -416,17 +416,17 @@ class TestRaggedDTensor(unittest.TestCase):
         source = DTensor.from_local(
             torch.arange(64, dtype=torch.float32),
             mesh,
-            (RaggedShard(dims=(0, 1), local_units=(1, 2)),),
+            (_RaggedShard(dims=(0, 1), local_units=(1, 2)),),
             shape=(6, 4, 8),
         )
 
-        with self.assertRaisesRegex(RuntimeError, "does not support RaggedShard"):
+        with self.assertRaisesRegex(RuntimeError, "does not support _RaggedShard"):
             source.mean(dim=-1)
 
     def test_ragged_to_normal_continues_with_normal_redistribution(self):
         """Run the legacy normal path when the requested target is not the normal view."""
         mesh = self._mesh()
-        ragged = RaggedShard(dims=(0, 1), local_units=(1, 2))
+        ragged = _RaggedShard(dims=(0, 1), local_units=(1, 2))
         source = DTensor.from_local(
             torch.arange(64),
             mesh,
@@ -462,7 +462,7 @@ class TestRaggedDTensor(unittest.TestCase):
             (Replicate(),),
             shape=(6, 4, 8),
         )
-        ragged = RaggedShard(dims=(0, 1), local_units=(1, 2))
+        ragged = _RaggedShard(dims=(0, 1), local_units=(1, 2))
 
         result = source.redistribute(mesh, (ragged,))
 
@@ -485,7 +485,7 @@ class TestRaggedDTensor(unittest.TestCase):
             (Replicate(),),
             shape=(6, 4, 8),
         )
-        ragged = RaggedShard(dims=(0, 1), local_units=(1, 2))
+        ragged = _RaggedShard(dims=(0, 1), local_units=(1, 2))
 
         with patch(
             "hyper_parallel.core.dtensor.tensor_redistribution."
@@ -504,12 +504,12 @@ class TestRaggedDTensor(unittest.TestCase):
         mesh = self._mesh()
         source_layout = _build_layout(
             mesh,
-            (RaggedShard(dims=(0, 1), local_units=(1, 2)),),
+            (_RaggedShard(dims=(0, 1), local_units=(1, 2)),),
             tensor_dim=3,
         )
         target_layout = _build_layout(
             mesh,
-            (RaggedShard(dims=(0, 1), local_units=(2, 1)),),
+            (_RaggedShard(dims=(0, 1), local_units=(2, 1)),),
             tensor_dim=3,
         )
 
@@ -542,10 +542,10 @@ class TestRaggedDTensor(unittest.TestCase):
         source = DTensor.from_local(
             torch.arange(64),
             mesh,
-            (RaggedShard(dims=(0, 1), local_units=(1, 2)),),
+            (_RaggedShard(dims=(0, 1), local_units=(1, 2)),),
             shape=(6, 4, 8),
         )
-        target_placement = RaggedShard(dims=(0, 1), local_units=(2, 1))
+        target_placement = _RaggedShard(dims=(0, 1), local_units=(2, 1))
         expected = torch.arange(128)
 
         with patch.object(source.layout.mesh, "get_group", return_value="ragged_group"), patch(
@@ -570,7 +570,7 @@ class TestRaggedDTensor(unittest.TestCase):
         source = DTensor.from_local(
             torch.arange(64),
             mesh,
-            (RaggedShard(dims=(0,), local_units=(1, 2)),),
+            (_RaggedShard(dims=(0,), local_units=(1, 2)),),
             shape=(6, 4, 8),
         )
         gathered = torch.arange(6 * 4 * 8)
@@ -585,7 +585,7 @@ class TestRaggedDTensor(unittest.TestCase):
         ) as mock_all_to_all:
             result = source.redistribute(
                 mesh,
-                (RaggedShard(dims=(0, 1), local_units=(2, 1)),),
+                (_RaggedShard(dims=(0, 1), local_units=(2, 1)),),
             )
 
         self.assertEqual(tuple(result.shape), (6, 4, 8))

@@ -23,7 +23,7 @@ from hyper_parallel.core.dtensor.layout import Layout
 from hyper_parallel.core.dtensor.placement_types import (
     Partial,
     Placement,
-    RaggedShard,
+    _RaggedShard,
     Replicate,
     Shard,
     StridedShard,
@@ -198,10 +198,10 @@ class TestPlacementConversion(unittest.TestCase):
         self.assertTrue(layout.has_uneven_shard)
 
     def test_ragged_shard(self):
-        """Test RaggedShard value semantics and phase-one constructor validation."""
-        placement = RaggedShard(dims=(0, 1), local_units=(1, 2, 0))
-        same = RaggedShard(dims=(0, 1), local_units=(1, 2, 0))
-        different = RaggedShard(dims=(0,), local_units=(1, 2, 0))
+        """Test _RaggedShard value semantics and phase-one constructor validation."""
+        placement = _RaggedShard(dims=(0, 1), local_units=(1, 2, 0))
+        same = _RaggedShard(dims=(0, 1), local_units=(1, 2, 0))
+        different = _RaggedShard(dims=(0,), local_units=(1, 2, 0))
 
         self.assertEqual(placement.dims, (0, 1))
         self.assertEqual(placement.local_units, (1, 2, 0))
@@ -212,7 +212,7 @@ class TestPlacementConversion(unittest.TestCase):
         self.assertNotEqual(placement, different)
         self.assertEqual(
             repr(placement),
-            "RaggedShard(dims=(0, 1), local_units=(1, 2, 0))",
+            "_RaggedShard(dims=(0, 1), local_units=(1, 2, 0))",
         )
         self.assertEqual(str(placement), "RS((0, 1), (1, 2, 0))")
         with self.assertRaises(AttributeError):
@@ -235,11 +235,11 @@ class TestPlacementConversion(unittest.TestCase):
         for dims, local_units, message in invalid_cases:
             with self.subTest(dims=dims, local_units=local_units):
                 with self.assertRaisesRegex(ValueError, message):
-                    RaggedShard(dims=dims, local_units=local_units)
+                    _RaggedShard(dims=dims, local_units=local_units)
 
     def test_ragged_shard_layout_round_trip(self):
-        """Test Layout preserves RaggedShard while tensor_map treats it as Replicate."""
-        ragged = RaggedShard(dims=(0,), local_units=(1, 2))
+        """Test Layout preserves _RaggedShard while tensor_map treats it as Replicate."""
+        ragged = _RaggedShard(dims=(0,), local_units=(1, 2))
         original_placements = [ragged, Shard(1)]
         layout = Layout((2, 2), ("dp", "tp"), init_backend=False)
 

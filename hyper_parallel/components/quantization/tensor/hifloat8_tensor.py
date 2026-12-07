@@ -122,6 +122,43 @@ class HiFloat8TensorStorage(QuantizedTensorStorage):
 class HiFloat8Tensor(HiFloat8TensorStorage, QuantizedTensor):
     """Expose Pangu-compatible HiFloat8 storage with a logical source dtype."""
 
+    fsdp_payload_names = ("row_data", "row_scale")
+
+    @staticmethod
+    def physical_shapes(shape: Iterable[int]) -> tuple[tuple[int, ...], ...]:
+        """Return one shared data payload and tensorwise/per-expert scales.
+
+        Args:
+            shape: Logical model weight shape.
+        """
+        shape = tuple(shape)
+        return shape, (shape[0],) if len(shape) == 3 else (1,)
+
+    def _gathered_payloads(self, payloads: dict, out: Optional["HiFloat8Tensor"]) -> dict:
+        """Share gathered data and scales between both compute directions."""
+        del out
+        return {
+            "row_data": payloads["row_data"], "col_data": payloads["row_data"],
+            "row_scale": payloads["row_scale"], "col_scale": payloads["row_scale"], "scale": payloads["row_scale"],
+        }
+
+    @classmethod
+    def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+        if func in (torch.ops.aten.transpose.int, torch.ops.aten.t.default):
+            tensor = args[0]
+            dim0, dim1 = args[1:] if len(args) > 1 else (-2, -1)
+            if {dim0 % tensor.ndim, dim1 % tensor.ndim} != {tensor.ndim - 2, tensor.ndim - 1}:
+                raise ValueError("HiFloat8 transpose only supports matrix dimensions")
+            data = tensor.row_data if tensor.row_data is not None else tensor.col_data
+            transposed = data.transpose(-2, -1)
+            return tensor._transpose_weight_view(type(tensor)(  # pylint: disable=protected-access
+                (*tensor.shape[:-2], tensor.shape[-1], tensor.shape[-2]), tensor.dtype,
+                quantizer=tensor.quantizer,
+                row_data=transposed if tensor.col_data is not None else None, row_scale=tensor.col_scale,
+                col_data=transposed if tensor.row_data is not None else None, col_scale=tensor.row_scale,
+            ))
+        return super().__torch_dispatch__(func, types, args, kwargs)
+
     def __new__(
         cls,
         shape: Iterable[int],

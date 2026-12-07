@@ -27,6 +27,9 @@ import torch
 
 from hyper_parallel.models.deepseek_v41.adapter.engram.host_state import DeepseekV41HostState
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
+from hyper_parallel.components.modules.linear import Linear
+from hyper_parallel.trainer.config.replacement import ReplacementTarget
+from tests.common.mark_utils import arg_mark
 
 base_module = importlib.import_module("hyper_parallel.trainer.base")
 
@@ -66,6 +69,35 @@ class TestBaseTrainerCallbacks(unittest.TestCase):
                 else:
                     checkpoint.assert_not_called()
                     self.assertFalse(hasattr(trainer, "checkpoint_callback"))
+
+
+class TestQuantizedOptimizerConfig(unittest.TestCase):
+    """Resolve persistent weights from configuration without building a model."""
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_quantization_selection(self) -> None:
+        """Feature: Configuration-owned quantization selection.
+
+        Description: Cover global, explicit replacement and conditional declarations.
+        Expectation: Only active quantization declarations enable persistent weights.
+        """
+        target_path = "hyper_parallel.components.modules.Linear"
+        ordinary = ReplacementTarget(Linear, target_path=target_path)
+        named = ReplacementTarget(Linear, target_path=target_path, low_precision_dtype_scheme="dense")
+        inline = ReplacementTarget(Linear, target_path=target_path, weight_format="hif8", act_format="hif8")
+        for enabled, target, condition, expected in (
+            (False, ordinary, None, False), (True, ordinary, None, True),
+            (False, named, None, True), (False, inline, None, True),
+            (False, named, "low_precision", False),
+        ):
+            with self.subTest(enabled=enabled, target=target, condition=condition):
+                config = SimpleNamespace(
+                    training=SimpleNamespace(low_precision=SimpleNamespace(enabled=enabled)),
+                    plan_overrides=[SimpleNamespace(
+                        when=condition, replace=SimpleNamespace(kind="module", implementation=target),
+                    )],
+                )
+                self.assertEqual(base_module._uses_quantized_weights(config), expected)
 
 
 class TestBaseTrainerCleanup(unittest.TestCase):
@@ -230,6 +262,7 @@ class TestBaseTrainerExternalState(unittest.TestCase):
         """Build the minimal trainer surface for the external optimizer path."""
         trainer = MagicMock()
         trainer.config = SimpleNamespace(
+            training=SimpleNamespace(low_precision=SimpleNamespace(enabled=False)),
             optimizer=SimpleNamespace(
                 fp32_main_params=fp32_main_params,
                 swap=SimpleNamespace(enabled=swap_enabled),

@@ -41,6 +41,7 @@ def _layout(mesh_size: int = 4, ndim: int = 2) -> SimpleNamespace:
         tensor_map=(0, *(tuple(-1 for _ in range(ndim - 1)))),
         rank_list=tuple(range(mesh_size)),
         uneven_shard_mesh_dims=(),
+        shard_block_sizes=(),
         placements=(Shard(0),),
     )
 
@@ -53,6 +54,7 @@ def _single_rank_layout(tensor_shape) -> SimpleNamespace:
         tensor_shape=tensor_shape,
         rank_list=(0,),
         uneven_shard_mesh_dims=(),
+        shard_block_sizes=(),
         placements=(Shard(0),),
     )
 
@@ -256,6 +258,7 @@ class TestPaddedRankResume(unittest.TestCase):
             tensor_shape=(8, 3),
             rank_list=(0, 1, 2, 3),
             uneven_shard_mesh_dims=(),
+            shard_block_sizes=(),
             placements=(Shard(0),),
         )
         compiler = _AttachCompiler(model, {parameter: layout})

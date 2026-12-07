@@ -56,9 +56,15 @@ class MXFP8LinearStrategy(LinearStrategy):
         rowwise: bool,
         colwise: bool,
     ) -> QuantizedTensorStorage:
-        """Quantize the weight with the shared MXFP8 quantizer."""
+        """Reuse the persistent MXFP8 weight prepared by the optimizer.
 
-        return self.quantizer.quantize(
+        Args:
+            weight: Persistent MXFP8 computation weight.
+            rowwise: Require the row-wise representation.
+            colwise: Require the column-wise representation.
+        """
+
+        return self.quantizer.quantize_weight(
             weight,
             rowwise=rowwise,
             colwise=colwise,
