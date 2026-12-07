@@ -205,10 +205,12 @@ class FSDP2Manager:
         units = self._find_wrap_modules(model, metadata)
         units = [unit.module for unit in sorted(units, key=lambda unit: unit.fqn.count("."), reverse=True)]
         claimed = set(ignored_params or ())
+        root_params = self._resolve_explicit_root_params(model, metadata, claimed)
         bindings = {}
         for owner in [*units, model]:
-            parameters = get_managed_modules_parameters((owner,), claimed)
-            source = _build_managed_source_shard_info(self, owner, metadata, claimed)
+            excluded = claimed | root_params if owner is not model and root_params else claimed
+            parameters = get_managed_modules_parameters((owner,), excluded)
+            source = _build_managed_source_shard_info(self, owner, metadata, excluded)
             expert = self._uses_expert_mesh(source)
             if owner is model and expert:
                 raise ValueError("Routed expert parameters must belong to a nested experts FSDP unit")
@@ -526,12 +528,85 @@ class FSDP2Manager:
             raise ValueError(f"wrapper_class matched no child module for: {sorted(requested - matched)}")
         return selected
 
+    def _find_explicit_wrap_modules(
+        self, model: ModuleClass, metadata: SourceShardInfoByParam | None,
+    ) -> list[_WrapModuleInfo]:
+        """Select disjoint child FQNs with one sharding domain per unit."""
+        requested = self.config.wrapper_fqns
+        modules = dict(model.named_modules())
+        missing = set(requested) - modules.keys()
+        if missing:
+            raise ValueError(f"wrapper_fqns matched no child module for: {sorted(missing)}")
+        parameters_by_fqn = dict(model.named_parameters(remove_duplicate=False))
+        aliases = defaultdict(list)
+        for name, parameter in parameters_by_fqn.items():
+            aliases[parameter].append(name)
+        expert_params = {
+            parameter for parameter, source in (metadata or {}).items()
+            if self.mesh_context.fsdp_moe_mesh is not None and _is_expert_source_mesh(source.mesh)
+        }
+        nominated_root = {parameters_by_fqn.get(fqn) for fqn in self.config.root_param_fqns}
+        requested_set = set(requested)
+        selected = []
+        covered_experts = set()
+        for fqn in requested:
+            parts = fqn.split(".")
+            if any(".".join(parts[:depth]) in requested_set for depth in range(1, len(parts))):
+                raise ValueError(f"wrapper_fqns selected a nested module: {fqn}")
+            module = modules[fqn]
+            parameters = set(module.parameters()) - nominated_root
+            if not parameters:
+                raise ValueError(f"wrapper_fqns selected a unit with no child-owned parameters: {fqn}")
+            if any(not name.startswith(f"{fqn}.") for param in parameters for name in aliases[param]):
+                raise ValueError(f"wrapper_fqns module shares parameters outside its subtree: {fqn}")
+            unit_experts = parameters & expert_params
+            if unit_experts and parameters - expert_params:
+                raise ValueError(f"wrapper_fqns cannot mix dense and routed expert parameters in one unit: {fqn}")
+            covered_experts.update(unit_experts)
+            selected.append(_WrapModuleInfo(fqn, module))
+        if expert_params - covered_experts:
+            raise ValueError("wrapper_fqns must assign all routed expert parameters to child units")
+        return selected
+
+    def _resolve_explicit_root_params(
+        self, model: ModuleClass, metadata: SourceShardInfoByParam | None,
+        ignored_params: set[ParameterClass] | None,
+    ) -> set[ParameterClass]:
+        """Resolve dense parameter identities to leave for the root wrapper."""
+        if not self.config.root_param_fqns:
+            return set()
+        parameters = dict(model.named_parameters(remove_duplicate=False))
+        selected = set()
+        for fqn in self.config.root_param_fqns:
+            if fqn not in parameters:
+                raise ValueError(f"root_param_fqns matched no parameter: {fqn}")
+            parameter = parameters[fqn]
+            if parameter in (ignored_params or ()):
+                raise ValueError(f"root_param_fqns cannot select a parameter managed outside FSDP: {fqn}")
+            if metadata and parameter in metadata and _is_expert_source_mesh(metadata[parameter].mesh):
+                raise ValueError(f"root_param_fqns cannot select a routed expert parameter: {fqn}")
+            selected.add(parameter)
+        return selected
+
+    def _resolve_root_backward_prefetch(
+        self, wrap_modules: list[_WrapModuleInfo],
+    ) -> list[ModuleClass]:
+        """Resolve root backward targets before installing FSDP hooks."""
+        requested = self.config.root_backward_prefetch_fqns
+        by_fqn = {item.fqn: item.module for item in wrap_modules}
+        missing = set(requested) - by_fqn.keys()
+        if missing:
+            raise ValueError(f"Unknown root backward prefetch FSDP unit FQNs: {sorted(missing)}")
+        return [by_fqn[fqn] for fqn in requested]
+
     def _find_wrap_modules(
         self,
         model: ModuleClass,
         metadata_by_parameter: SourceShardInfoByParam | None = None,
     ) -> list[_WrapModuleInfo]:
-        """Find automatic decoder/expert units and adapter-declared units."""
+        """Find explicit, automatic decoder/expert, or adapter-declared units."""
+        if self.config.wrapper_fqns:
+            return self._find_explicit_wrap_modules(model, metadata_by_parameter)
         if self.config.wrapper_class:
             wrap_modules = self._find_class_wrap_modules(model)
             wrapped_module_ids = {id(unit.module) for unit in wrap_modules}
@@ -682,7 +757,9 @@ class FSDP2Manager:
         model: ModuleClass,
         wrap_modules: list[_WrapModuleInfo],
     ) -> list[_WrapModuleInfo]:
-        """Order FSDP units by adapter execution order or module traversal."""
+        """Order FSDP units by explicit order, adapter order, or module traversal."""
+        if self.config.wrapper_fqns:
+            return wrap_modules
         module_order = {
             id(module): module_index
             for module_index, (_, module) in enumerate(model.named_modules())
@@ -846,7 +923,13 @@ class FSDP2Manager:
         self._resolve_model_precision_policy(model)
 
         wrap_modules = self._find_wrap_modules(model, metadata_by_parameter)
+        root_prefetch = self._resolve_root_backward_prefetch(wrap_modules)
         owner_by_parameter = self._resolve_parameter_owners(model, wrap_modules)
+        root_params = self._resolve_explicit_root_params(model, metadata_by_parameter, ignored_params)
+        child_ignored_params = ignored_params
+        if root_params:
+            owner_by_parameter.update(dict.fromkeys(root_params, model))
+            child_ignored_params = set(ignored_params or ()) | root_params
         dense_fsdp_kwargs, dense_root_kwargs = self._build_fully_shard_kwargs(
             self._build_fsdp_actual_mesh()
         )
@@ -857,7 +940,7 @@ class FSDP2Manager:
             metadata_by_parameter,
             replicate_params,
             dense_fsdp_kwargs,
-            ignored_params,
+            child_ignored_params,
         )
         gradient_scaled_units += self._parallelize_root(
             model,
@@ -872,6 +955,8 @@ class FSDP2Manager:
         self._configure_prefetch(
             [wrap_module.module for wrap_module in ordered_wrap_modules]
         )
+        if root_prefetch:
+            model.set_modules_to_backward_prefetch(root_prefetch)
         logger.info(
             "Applied FSDP2 to %d child units and the root module",
             len(wrap_modules),

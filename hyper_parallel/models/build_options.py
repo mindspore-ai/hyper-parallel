@@ -318,7 +318,10 @@ class FSDP2Config:
 
     ``wrapper_class`` selects child units by exact runtime class name. An empty
     list retains automatic decoder discovery; expert units are discovered in
-    either mode.
+    either mode. Explicit wrapper FQNs select disjoint child units in
+    forward execution order. Root parameter FQNs assign selected dense
+    parameters to the root. Root backward prefetch targets are eager FSDP
+    child-unit FQNs listed in the order in which to start their prefetches.
 
     ``reshard_after_forward`` also controls the remaining root parameters.
     """
@@ -338,6 +341,9 @@ class FSDP2Config:
     comm_fusion_zero_copy: Optional[bool] = None
     # Exact runtime class names; empty preserves automatic decoder discovery.
     wrapper_class: list[str] = field(default_factory=list)
+    wrapper_fqns: list[str] = field(default_factory=list)
+    root_param_fqns: list[str] = field(default_factory=list)
+    root_backward_prefetch_fqns: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         """Validate topology sizes and prefetch depths."""
@@ -345,6 +351,16 @@ class FSDP2Config:
             not isinstance(name, str) or not name.isidentifier() for name in self.wrapper_class
         ):
             raise ValueError("wrapper_class must be a list of module class names")
+        for field_name in ("wrapper_fqns", "root_param_fqns", "root_backward_prefetch_fqns"):
+            fqns = getattr(self, field_name)
+            if not isinstance(fqns, list) or any(
+                not isinstance(fqn, str) or not all(part.strip() for part in fqn.split(".")) for fqn in fqns
+            ) or len(set(fqns)) != len(fqns):
+                raise ValueError(f"{field_name} must be a list of unique nonempty FQNs")
+        if self.wrapper_fqns and self.wrapper_class:
+            raise ValueError("wrapper_fqns and wrapper_class are mutually exclusive")
+        if self.root_param_fqns and not self.wrapper_fqns:
+            raise ValueError("root_param_fqns requires wrapper_fqns")
         if self.dp_shard_size < 1:
             raise ValueError("dp_shard_size must be greater than or equal to 1")
         if self.edp_shard_size < 1:
