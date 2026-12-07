@@ -15,13 +15,16 @@
 """Separate SwiGLU source ownership and Muon update parity."""
 
 import copy
+import sys
 import unittest
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import torch
 from torch import nn
 
 from hyper_parallel.components.modules.mlp import SwiGLUMLP
+from hyper_parallel.components.modules.mlp.swiglu_mlp import local_swiglu
 from hyper_parallel.core.optimizer.muon import Muon
 
 
@@ -42,6 +45,21 @@ class SourceMLP(nn.Module):
 
 class TestSeparateSwiGLU(unittest.TestCase):
     """Test optimizer semantics and source ownership of the public member."""
+
+    def test_npu_swiglu_import_survives_submodule_loaded_first(self) -> None:
+        """Feature: Full-state training continuation.
+        Description: Resolve the callable even when Python has bound the same-named package module.
+        Expectation: Preserve state and inputs, or reject an incomplete checkpoint explicitly.
+        """
+        module = ModuleType("hyper_parallel.components.functional.swiglu")
+        expected = torch.ones(1)
+        function = MagicMock(return_value=expected)
+        setattr(module, "swiglu", function)
+        value = SimpleNamespace(device=SimpleNamespace(type="npu"))
+        with patch.dict(sys.modules, {"hyper_parallel.components.functional.swiglu": module}), patch(
+                "hyper_parallel.components.functional.swiglu", module, create=True):
+            self.assertIs(local_swiglu(value), expected)
+        function.assert_called_once_with(value)
 
     def test_muon_updates_match_source(self) -> None:
         """Feature: Separate SwiGLU Muon parity.

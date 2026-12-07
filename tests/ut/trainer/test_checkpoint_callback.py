@@ -212,7 +212,7 @@ class TestCheckpointerCallbackRestore(unittest.TestCase):
             )
             scheduler = MagicMock()
             trainer.lr_scheduler = scheduler
-            loader = MagicMock()
+            loader = MagicMock(spec=["state_dict", "load_state_dict"])
             trainer.train_dataloader = loader
             stages = []
 
@@ -469,6 +469,24 @@ class TestCheckpointerCallbackRestore(unittest.TestCase):
                 return call.args[2], call.args[3], call.args[4]
         emitted = [str(call.args[0])[:40] for call in log.info.call_args_list if call.args]
         raise AssertionError(f"no {_SUCCESS_LOG!r} log was emitted, got={emitted}")
+
+    def test_online_restore_loads_all_old_rank_states(self) -> None:
+        """Feature: Elastic Online continuation.
+        Description: Restore weights and progress when the loader requires old rank snapshots.
+        Expectation: Apply the complete data state instead of the current rank's old cursor.
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            trainer = self._build_trainer(directory, restore_train_state=True)
+            trainer.train_dataloader.needs_rank_states = lambda state: state["dp_world_size"] != 2
+            checkpointer = _FakeCheckpointer({"global_step": 2, "epoch": 0,
+                                              "train_dataloader": {"dp_world_size": 4}})
+            states = [{"dp_rank": rank} for rank in range(4)]
+            checkpointer.load_rank_dataloader_states = MagicMock(return_value=states)
+            self._restore(trainer, checkpointer)
+            checkpointer.load_rank_dataloader_states.assert_called_once_with(directory, 2)
+            self.assertEqual(trainer.train_dataloader.loaded, {"rank_states": states})
+            self.assertEqual(trainer.model.loaded, {"weight": 1})
+            self.assertEqual(trainer.state.global_step, 2)
 
     def test_weights_only_restore_reports_a_fresh_position(self) -> None:
         """Load weights without the extra_state bundle and still report a position.

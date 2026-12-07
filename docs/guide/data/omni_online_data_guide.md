@@ -220,3 +220,25 @@ Logs are written to `output/training_demo/vlm/run_vlm_smoke.log`. First check th
 `Omni batch must contain labels`, then verify actual step/loss output. The first check proves only label integration, not successful backward computation
 for the vision model. The supplied tiny Qwen2-VL example passed label and batch checks in the local Ascend environment,
 but both single-device and eight-device trials encountered a native `SIGSEGV` during backward; the cause remains unconfirmed.
+
+## Resuming Online packing with a different DP size
+
+Use a full DCP training checkpoint with `checkpoint.save_extra_state_per_rank: true`
+and retain `restore_optimizer`, `restore_train_state`, and `restore_dataloader_state`.
+Checkpoints written with logical Online stream metadata can resume indexed mapping
+sources on another valid DP size. Use deterministic transforms and keep the dataset, transform, packing settings,
+micro batch size, global batch size, and training schedule unchanged.
+
+Each original logical stream retains its source cursor, repeat count, and pending
+packing buffer. New DP ranks consume those streams in the original global
+micro-batch order. This preserves the global packed inputs, including across a
+second save/restore and non-divisor DP transitions. Expansion can require local
+replay of batches assigned to another rank; replayed batches are never trained.
+Checkpoints without logical stream metadata retain their same-topology restore
+path. Arbitrary iterable sources are not covered by this elastic mapping path.
+
+Model and optimizer redistribution remain separate requirements. Host Engram
+restores overlapping row intervals and their optimizer moments from Host sidecars;
+this does not convert between Host and device Engram checkpoints. Changing DP/TP
+can change floating-point reduction order, so verify loss and gradient agreement
+using the same resumed global inputs rather than requiring bitwise training curves.

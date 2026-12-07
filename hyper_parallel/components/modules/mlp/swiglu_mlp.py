@@ -89,7 +89,7 @@ def local_swiglu(x: torch.Tensor, *, limit: float = 0.0, activation_dtype: str |
     activation_dtype = _resolve_activation_dtype(activation_dtype, limit)
     if x.device.type == "npu" and limit <= 0 and activation_dtype == "input":
         # Optional NPU operators are required only by NPU execution.
-        from hyper_parallel.components.functional import swiglu  # pylint: disable=C0415
+        from hyper_parallel.components.functional.swiglu import swiglu  # pylint: disable=C0415
         return swiglu(x)
     gate, up = x.chunk(2, dim=-1)
     return swiglu_activation(gate, up, limit=limit, activation_dtype=activation_dtype).to(x.dtype)
