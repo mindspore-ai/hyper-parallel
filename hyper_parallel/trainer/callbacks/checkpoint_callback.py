@@ -22,6 +22,7 @@ import random
 import shutil
 import time
 from collections.abc import Mapping
+from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import torch
@@ -174,6 +175,9 @@ class CheckpointerCallback(Callback):
         self._last_saved_step: int = -1
         self._last_hf_saved_step: int = -1
         self._initial_checkpoint_processed = False
+        self._pending_optimizer_restore: Optional[str] = None
+        self._pending_optimizer_load_plan: Any = None
+        self._pending_scheduler_state: Any = None
         self.checkpointer = build_checkpointer(
             extra_state_per_rank=self._save_extra_state_per_rank,
         )
@@ -218,7 +222,7 @@ class CheckpointerCallback(Callback):
             return
         if not is_recovery_reboot():
             self._load_checkpoint()
-        if self._restore_optimizer:
+        if self._restore_optimizer and not self._uses_graph_parameter_views():
             compiler = getattr(self.trainer, "graph_compiler", None)
             if compiler is not None and not compiler.is_compiled:
                 optimizers = _as_list(self.trainer.optimizer)
@@ -291,6 +295,9 @@ class CheckpointerCallback(Callback):
     def cleanup_state(self) -> None:
         """Reset save bookkeeping and abort local persistence before device restart."""
         self._last_saved_step = -1
+        self._pending_optimizer_restore = None
+        self._pending_optimizer_load_plan = None
+        self._pending_scheduler_state = None
         self.checkpointer.abort_async_save()
 
     def wait_for_pending_save(self) -> None:
@@ -304,12 +311,14 @@ class CheckpointerCallback(Callback):
 
     def _model_state_dict(self) -> Dict[str, Any]:
         """Return the model state to persist, trainable-only under PEFT."""
-        from hyper_parallel.compile.checkpoint_metadata import (  # pylint: disable=C0415
-            annotate_model_state_dict
-        )
         model = self.trainer.model
         state_dict = model.state_dict()
-        annotate_model_state_dict(self.trainer, state_dict)
+        if getattr(self.trainer, "graph_compiler", None) is not None:
+            # Graph tracing dependencies are optional for eager checkpointing.
+            from hyper_parallel.compile.checkpoint_metadata import (  # pylint: disable=C0415
+                annotate_model_state_dict,
+            )
+            annotate_model_state_dict(self.trainer, state_dict)
         external = get_model_external_state(model)
         if external is not None:
             missing = set(external.parameters) - set(state_dict)
@@ -324,6 +333,17 @@ class CheckpointerCallback(Callback):
             name for name, param in model.named_parameters() if param.requires_grad
         }
         return {name: value for name, value in state_dict.items() if name in trainable}
+
+    def _optimizer_state_dict(self, optimizers: List[Any]) -> Any:
+        """Collect optimizer state, attaching graph metadata only in graph mode."""
+        state_dict = _unwrap_single([optimizer.state_dict() for optimizer in optimizers])
+        if getattr(self.trainer, "graph_compiler", None) is None:
+            return state_dict
+        # Graph tracing dependencies are optional for eager checkpointing.
+        from hyper_parallel.compile.checkpoint_metadata import (  # pylint: disable=C0415
+            annotate_optimizer_state_dict,
+        )
+        return annotate_optimizer_state_dict(self.trainer, state_dict)
 
     def _collect_extra_state(self, state: TrainerState) -> Dict[str, Any]:
         """Build the extra_state bundle (progress / scheduler / dataloader / RNG)."""
@@ -399,6 +419,8 @@ class CheckpointerCallback(Callback):
 
     def _save_checkpoint(self, state: TrainerState, force_sync: bool = False) -> None:
         """Assemble the payload for this step and hand it to the checkpointer."""
+        if self._pending_optimizer_restore is not None:
+            raise RuntimeError("Cannot save before deferred graph optimizer restore completes")
         if (
                 self._save_total_limit is not None
                 and self._save_total_limit > 0
@@ -427,15 +449,9 @@ class CheckpointerCallback(Callback):
         )
 
         checkpoint_state: Dict[str, Any] = {"model": self._model_state_dict()}
-        from hyper_parallel.compile.checkpoint_metadata import (  # pylint: disable=C0415
-            annotate_optimizer_state_dict
-        )
         optimizers = _as_list(self.trainer.optimizer) if self._save_optimizer else []
         if self._save_optimizer:
-            checkpoint_state["optimizer"] = annotate_optimizer_state_dict(
-                self.trainer,
-                _unwrap_single([optimizer.state_dict() for optimizer in optimizers]),
-            )
+            checkpoint_state["optimizer"] = self._optimizer_state_dict(optimizers)
         if self._save_train_state:
             checkpoint_state["extra_state"] = self._collect_extra_state(state)
 
@@ -683,9 +699,10 @@ class CheckpointerCallback(Callback):
             raise FileNotFoundError(f"No complete checkpoint found in: {restore_path}")
         return resolved
 
-    def _build_restore_skeleton(self, restore_path: str, external: Any) -> tuple[Dict[str, Any], List[Any]]:
+    def _build_restore_skeleton(self, restore_path: str, external: Any,
+                                *, defer_optimizer: bool = False) -> tuple[Dict[str, Any], List[Any]]:
         """Initialize lazy dense moments and create the DCP load skeleton."""
-        optimizers = _as_list(self.trainer.optimizer) if self._restore_optimizer else []
+        optimizers = _as_list(self.trainer.optimizer) if self._restore_optimizer and not defer_optimizer else []
         for optimizer in optimizers:
             target = external.optimizer_for_dcp() if external is not None else optimizer
             if not initialize_optimizer_state(target):
@@ -696,15 +713,48 @@ class CheckpointerCallback(Callback):
                 )
 
         checkpoint_state: Dict[str, Any] = {"model": self._model_state_dict()}
-        from hyper_parallel.compile.checkpoint_metadata import (  # pylint: disable=C0415
-            annotate_optimizer_state_dict
-        )
         if optimizers:
-            checkpoint_state["optimizer"] = annotate_optimizer_state_dict(
-                self.trainer,
-                _unwrap_single([optimizer.state_dict() for optimizer in optimizers]),
-            )
+            checkpoint_state["optimizer"] = self._optimizer_state_dict(optimizers)
         return checkpoint_state, optimizers
+
+    def _uses_graph_parameter_views(self) -> bool:
+        """Distinguish graph-bound optimizers from pre-compile dense-state restore."""
+        if getattr(self.trainer, "graph_compiler", None) is None:
+            return False
+        return any(
+            isinstance(optimizer, ChainedOptimizer) and optimizer.parameter_views is not None
+            for optimizer in _as_list(self.trainer.optimizer)
+        )
+
+    def _restore_bound_graph_optimizer(self) -> None:
+        """Apply deferred optimizer restore using the checkpointer's loading policy."""
+        restore_path = self._pending_optimizer_restore
+        if restore_path is None:
+            return
+        compiler = self.trainer.graph_compiler
+        optimizers = _as_list(self.trainer.optimizer)
+        for optimizer in optimizers:
+            optimizer.bind_parameter_layouts(compiler.optimizer_parameter_layouts)
+            if not initialize_optimizer_state(optimizer):
+                raise RuntimeError("Could not initialize bound graph optimizer state for checkpoint restore")
+        payload = {"optimizer": self._optimizer_state_dict(optimizers)}
+        self.checkpointer.load(restore_path, payload, strict_model=False)
+        load_plan = self._pending_optimizer_load_plan
+        self._validate_optimizer_payload(payload, load_plan)
+        persisted_keys = load_plan.persisted_optimizer_keys if load_plan is not None else None
+        self._load_optimizer_payload(payload, optimizers, persisted_keys)
+        # Loading parameter groups can overwrite the LR restored before compilation.
+        # Reapply only scheduler state; the current batch has already consumed data/RNG.
+        self._apply_scheduler_state(self._pending_scheduler_state)
+        for optimizer in optimizers:
+            _cleanup_muon_checkpoint_state(optimizer)
+        self._pending_optimizer_restore = None
+        self._pending_optimizer_load_plan = None
+        self._pending_scheduler_state = None
+        logger.info(
+            "Deferred optimizer restore hook finished: path=%s, global_step=%s, configured restore_optimizer=%s",
+            restore_path, self.trainer.state.global_step, self._restore_optimizer,
+        )
 
     def _load_optimizer_payload(self, checkpoint_state: Dict[str, Any], optimizers: List[Any],
                                 persisted_keys: Optional[frozenset[str]]) -> None:
@@ -719,6 +769,16 @@ class CheckpointerCallback(Callback):
             for optimizer in _as_list(self.trainer.optimizer):
                 if isinstance(optimizer, MixedPrecisionOptimizer):
                     optimizer.reload_model_params()
+
+    def _validate_optimizer_payload(self, checkpoint_state: Dict[str, Any], load_plan: Any) -> None:
+        """Reject a dense restore skeleton that drops externally recorded optimizer keys."""
+        if load_plan is None or not self._restore_optimizer:
+            return
+        missing_optimizer_keys = load_plan.persisted_optimizer_keys - _state_leaf_keys(
+            checkpoint_state.get("optimizer", {})
+        )
+        if missing_optimizer_keys:
+            raise RuntimeError(f"Dense optimizer skeleton lost persisted keys: {sorted(missing_optimizer_keys)}")
 
     def _apply_restored_payload(self, checkpoint_state: Dict[str, Any], optimizers: List[Any],
                                 external: Any, runtime: Any, restore_path: str,
@@ -772,7 +832,10 @@ class CheckpointerCallback(Callback):
         if restore_path is None:
             return
 
-        logger.info("Loading checkpoint from %s", restore_path)
+        logger.info(
+            "Loading checkpoint from %s: configured restore_optimizer=%s",
+            restore_path, self._restore_optimizer,
+        )
         external = get_model_external_state(self.trainer.model)
         runtime = None
         load_plan = None
@@ -785,7 +848,10 @@ class CheckpointerCallback(Callback):
             )
             load_plan = external.before_checkpoint_load(runtime)
 
-        checkpoint_state, optimizers = self._build_restore_skeleton(restore_path, external)
+        defer_optimizer = self._restore_optimizer and self._uses_graph_parameter_views()
+        checkpoint_state, optimizers = self._build_restore_skeleton(
+            restore_path, external, defer_optimizer=defer_optimizer,
+        )
 
         # The skeleton gives an embedded extra_state bundle keys to be read into;
         # the checkpointer decides whether it is actually needed for this layout.
@@ -806,11 +872,8 @@ class CheckpointerCallback(Callback):
             strict_model=True,
             extra_state_skeleton=extra_state_skeleton,
         )
-        if load_plan is not None and self._restore_optimizer:
-            missing_optimizer_keys = (load_plan.persisted_optimizer_keys
-                                      - _state_leaf_keys(checkpoint_state["optimizer"]))
-            if missing_optimizer_keys:
-                raise RuntimeError(f"Dense optimizer skeleton lost persisted keys: {sorted(missing_optimizer_keys)}")
+        if not defer_optimizer:
+            self._validate_optimizer_payload(checkpoint_state, load_plan)
         model_integration = getattr(self.trainer, "model_integration", None)
         if model_integration is not None:
             model_integration.capture_checkpoint_payload(
@@ -824,6 +887,13 @@ class CheckpointerCallback(Callback):
             load_plan,
         )
 
+        if defer_optimizer:
+            self._pending_optimizer_restore = restore_path
+            self._pending_optimizer_load_plan = load_plan
+            if self._restore_train_state:
+                self._pending_scheduler_state = deepcopy(checkpoint_state["extra_state"].get("lr_scheduler"))
+            self.trainer.graph_compiler.add_post_compile_hook(self._restore_bound_graph_optimizer)
+
         del checkpoint_state
         cleanup_targets = (
             [external.optimizer_for_dcp()] if external is not None and optimizers else optimizers
@@ -835,9 +905,11 @@ class CheckpointerCallback(Callback):
         # derive their own starting position from ``state`` instead, so carrying it
         # on the trainer would be state nobody reads.
         start_epoch, start_step = self._resume_position()
+        message = ("Model and training state loaded; optimizer restore pending graph compilation"
+                   if self._pending_optimizer_restore else "Checkpoint loaded successfully")
+        message += ": path=%s, global_step=%s, start_epoch=%s, start_step=%s"
         logger.info(
-            "Checkpoint loaded successfully: path=%s, global_step=%s, "
-            "start_epoch=%s, start_step=%s",
+            message,
             restore_path,
             self.trainer.state.global_step,
             start_epoch,
@@ -857,22 +929,7 @@ class CheckpointerCallback(Callback):
         # checkpoint it just loaded.
         self._last_saved_step = trainer.state.global_step
 
-        lr_scheduler_sd = extra.get("lr_scheduler")
-        schedulers = _as_list(trainer.lr_scheduler)
-        if lr_scheduler_sd and schedulers:
-            scheduler_sds = _as_list(lr_scheduler_sd)
-            if len(scheduler_sds) != len(schedulers):
-                logger.warning(
-                    "Checkpoint carries %s LR scheduler state dict(s) but this "
-                    "run has %s scheduler(s); only the first %s pair(s) are "
-                    "restored and any extra scheduler(s) keep their freshly "
-                    "initialized state.",
-                    len(scheduler_sds),
-                    len(schedulers),
-                    min(len(scheduler_sds), len(schedulers)),
-                )
-            for scheduler, scheduler_sd in zip(schedulers, scheduler_sds):
-                scheduler.load_state_dict(scheduler_sd)
+        self._apply_scheduler_state(extra.get("lr_scheduler"))
 
         meter = getattr(trainer, "environ_meter_callback", None)
         if meter is not None:
@@ -909,3 +966,20 @@ class CheckpointerCallback(Callback):
         if not callable(load):
             raise ValueError(f"restore_dataloader_state=True but {type(loader).__name__} cannot restore data state")
         load(dataloader_state)
+    def _apply_scheduler_state(self, lr_scheduler_sd: Any) -> None:
+        """Restore scheduler counters and group learning rates without advancing them."""
+        schedulers = _as_list(self.trainer.lr_scheduler)
+        if lr_scheduler_sd and schedulers:
+            scheduler_sds = _as_list(lr_scheduler_sd)
+            if len(scheduler_sds) != len(schedulers):
+                logger.warning(
+                    "Checkpoint carries %s LR scheduler state dict(s) but this "
+                    "run has %s scheduler(s); only the first %s pair(s) are "
+                    "restored and any extra scheduler(s) keep their freshly "
+                    "initialized state.",
+                    len(scheduler_sds),
+                    len(schedulers),
+                    min(len(scheduler_sds), len(schedulers)),
+                )
+            for scheduler, scheduler_sd in zip(schedulers, scheduler_sds):
+                scheduler.load_state_dict(scheduler_sd)
