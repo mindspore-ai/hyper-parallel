@@ -266,6 +266,7 @@ class _CPGroupedQueryAttentionBase(GroupedQueryAttentionModule):
         self.ring_cp_size = options["ring_cp_size"]
         self.ring_cp_strategy = options["ring_cp_strategy"]
         self.cp_comm_overlap = options["cp_comm_overlap"]
+        self.kv_head_repeats = 1
 
     def parallel_module_spec(self) -> ParallelModuleSpec:
         """Request borrowed CP resources in addition to the shared TP boundary."""
@@ -276,7 +277,7 @@ class _CPGroupedQueryAttentionBase(GroupedQueryAttentionModule):
                                   validate=validate_gqa_layout)
 
     def bind_parallel(self, binding: Any) -> None:
-        """Bind the configured CP axes once and validate TP-local head divisibility.
+        """Bind CP axes and derive the minimum uniform KV replication after TP.
 
         Args:
             binding: Final module layout and the existing job's TP/CP resources.
@@ -302,8 +303,17 @@ class _CPGroupedQueryAttentionBase(GroupedQueryAttentionModule):
         self.ring_context, self.kv_context, self.ulysses_context = (
             CPContext(mesh[name]) for name in names
         )
-        if self.num_heads % self.ulysses_cp_size or self.num_key_value_heads % self.ulysses_cp_size:
-            raise ValueError("GQA ulysses_cp_size must divide TP-local Q and KV heads")
+        if self.num_heads % self.ulysses_cp_size:
+            raise ValueError("GQA ulysses_cp_size must divide TP-local Q heads")
+        self.kv_head_repeats = self.ulysses_cp_size // math.gcd(self.ulysses_cp_size, self.num_key_value_heads)
+
+    def _repeat_kv_heads(self, tensor: torch.Tensor) -> torch.Tensor:
+        """Preserve contiguous query groups while expanding only to lcm(KV heads, U)."""
+        # Expand activations before Ulysses, including its KV AllGather and Ring hybrids.
+        # Autograd sums replica gradients into the original KV head and parameters.
+        if self.kv_head_repeats > 1:
+            return tensor.repeat_interleave(self.kv_head_repeats, dim=2)
+        return tensor
 
     def prepare_positions(self, query_shape: tuple[int, int], positions: Any) -> Any:
         """Map global position tables into this rank's original local token interval."""
@@ -344,6 +354,8 @@ class CPGroupedQueryAttentionModule(_CPGroupedQueryAttentionBase):
     def _transfer_input(self, tensor: torch.Tensor, *, is_query: bool) -> tuple[torch.Tensor, Any]:
         """Keep Q local for KV AllGather; exchange operands for Ulysses."""
         if self.ulysses_cp_size > 1:
+            if not is_query:
+                tensor = self._repeat_kv_heads(tensor)
             if self.cp_comm_overlap:
                 return tensor, self.ulysses_context.launch_sequence_to_head(tensor)
             return self.ulysses_context.sequence_to_head(tensor), None
@@ -503,6 +515,7 @@ class RingCPGroupedQueryAttentionModule(_CPGroupedQueryAttentionBase):
         lengths = _ring_document_lengths(cumulative_lengths, options)
         query, key, value, projection_state = self.project_qkv(hidden_states, positions)
         if self.ulysses_cp_size > 1:
+            key, value = (self._repeat_kv_heads(tensor) for tensor in (key, value))
             if self.cp_comm_overlap:
                 pending = tuple(self.ulysses_context.launch_sequence_to_head(tensor)
                                 for tensor in (query, key, value))

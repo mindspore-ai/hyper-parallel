@@ -64,20 +64,13 @@ _MESH_FAMILY = frozenset({"mesh", "tp_mesh", "cp_mesh", "ep_mesh"})
 class TestKimiK3AdapterRegistration(unittest.TestCase):
     """Pin model-family discovery and KDA-specific parameter roles."""
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
-              card_mark="onecard", essential_mark="essential")
-    def test_top_level_and_text_specs_share_kda_providers(self):
-        """Feature: Kimi model family registration.
-
-        Description: Inspect text and full-model adapter providers.
-        Expectation: Both variants expose the same canonical KDA replacement and sharding policies.
-        """
+    def test_k3_aliases_keep_kda_without_retired_linear_adapter(self):
+        """K3 keeps its KDA provider after the standalone KimiLinear adapter is removed."""
         top_spec = get_model_adapter("KimiK3ForConditionalGeneration")
-        text_spec = get_model_adapter("KimiLinearForCausalLM")
         self.assertIsNotNone(top_spec)
-        self.assertIsNotNone(text_spec)
+        self.assertIs(get_model_adapter("kimi_k3"), top_spec)
+        self.assertIsNone(get_model_adapter("KimiLinearForCausalLM"))
         self.assertIsNone(top_spec.context_parallel)
-        self.assertIsNone(text_spec.context_parallel)
         self.assertIs(top_spec.replacements().KimiDeltaAttention, KimiDeltaAttention)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",

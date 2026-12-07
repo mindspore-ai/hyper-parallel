@@ -54,7 +54,8 @@ gate 来自融合投影，不使用 gated MLA 的独立 gate 投影调度。
 
 ## 支持范围
 
-- 当前要求 Q/K 与 V 的 head width 相等；Q/KV 头数均须能被 `TP×U` 整除。
+- 当前要求 Q/K 与 V 的 head width 相等；Q/KV 头数均须能被 TP 整除，TP-local Q 头数须能被 U 整除。
+- KV 头数不足以均分给 Ulysses 时，复用 GQA 的最小均匀复制；gate 不复制，参数和 checkpoint 布局不变。
 - packed、padding mask、位置表和 CP cache 限制沿用 [GQA 支持范围](../grouped_query_attention/README.md#supported-layouts)。
 - Ring 路径限制沿用 GQA：不支持显式 attention mask、训练 dropout、sliding window、KV cache、自定义 scaling 和 attention weights。
 - 此模块处理 Qwen3.5 full attention；完整混合模型中的 GDN 和其他层需要各自的配方支持。
