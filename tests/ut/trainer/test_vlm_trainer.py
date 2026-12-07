@@ -25,6 +25,7 @@ import torch
 from hyper_parallel.trainer.base import BaseTrainer
 from hyper_parallel.trainer.callbacks.environ_meter_callback import EnvironMeterCallback
 from hyper_parallel.trainer.callbacks.logging_callback import LoggingCallback
+from hyper_parallel.trainer.callbacks.expert_migrate_callback import ExpertMigrateCallback
 from hyper_parallel.trainer.state import TrainerState
 from hyper_parallel.trainer.vlm_trainer import VLMTrainer
 from tests.common.mark_utils import arg_mark
@@ -95,6 +96,33 @@ class TestVLMTrainer(unittest.TestCase):
         log.assert_called_once()
         message = log.call_args.args[1]
         self.assertIn("training/router_aux_loss=2", message.split(), f"expected terminal AUX=2, got={message}")
+
+    def test_optimizer_callbacks_advance_relocation_progress_on_start_and_resume(self) -> None:
+        """Feature: One-based VLM optimizer callback progress.
+        Description: Execute real VLM steps with the relocation callback on fresh and resumed state.
+        Expectation: The callback accepts each completed update exactly once without a step-zero failure.
+        """
+        for initial_step in (0, 19, 69):
+            with self.subTest(initial_step=initial_step):
+                trainer = self._make_trainer(1)
+                trainer.base.state.global_step = initial_step
+                callback = ExpertMigrateCallback(trainer.base.model, trainer.base.optimizer)
+                callback.last_step = initial_step
+                trainer.base.get_batch = Mock(return_value=(
+                    {"input_ids": torch.ones((1, 4), dtype=torch.long)},
+                    {"labels": torch.ones((1, 4), dtype=torch.long)},
+                ))
+                trainer.base.forward_backward_step = Mock(return_value=(
+                    torch.tensor(0.5), {"foundation_loss": torch.tensor(0.5)},
+                ))
+                trainer.base.step_optimizers_and_schedulers.side_effect = (
+                    lambda callback=callback, trainer=trainer: callback.on_step_end(trainer.base.state.global_step)
+                )
+
+                for offset in (1, 2):
+                    trainer.train_step(iter(range(2)))
+                    self.assertEqual(callback.last_step, initial_step + offset)
+                    self.assertEqual(trainer.base.state.global_step, callback.last_step)
 
     def test_micro_steps_release_images_before_fetching_next_batch(self) -> None:
         """Bound image residency without changing accumulation or step metrics.
@@ -192,12 +220,16 @@ class TestVLMTrainer(unittest.TestCase):
         trainer.base.forward_backward_step = Mock()
         seen = []
 
-        def get_batch(iterator):
+        def get_batch(iterator: Iterator[int]) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+            """Build one lazy batch while recording its fetch order."""
             index = next(iterator)
             seen.append(index)
             return {"input_ids": torch.tensor([[index]])}, {"labels": torch.tensor([[index]])}
 
-        def pipeline(batches, count):
+        def pipeline(
+            batches: Iterator[tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]], count: int,
+        ) -> tuple[float, dict[str, float]]:
+            """Consume staged microbatches and return their aggregate loss."""
             self.assertEqual(seen, [])
             self.assertEqual(count, 3)
             for inputs, labels in batches:

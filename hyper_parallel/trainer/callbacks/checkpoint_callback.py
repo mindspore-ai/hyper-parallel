@@ -308,6 +308,9 @@ class CheckpointerCallback(Callback):
             annotate_model_state_dict
         )
         model = self.trainer.model
+        expert_migrate = getattr(self.trainer, "expert_migrate", None)
+        if expert_migrate is not None:
+            expert_migrate.restore_expert_placement()
         state_dict = model.state_dict()
         annotate_model_state_dict(self.trainer, state_dict)
         external = get_model_external_state(model)
@@ -355,6 +358,9 @@ class CheckpointerCallback(Callback):
         meter = getattr(self.trainer, "environ_meter_callback", None)
         if meter is not None:
             extra["environ_meter"] = meter.state_dict()
+        expert_migrate = getattr(self.trainer, "expert_migrate", None)
+        if expert_migrate is not None:
+            extra["expert_relocation"] = expert_migrate.state_dict()
         return extra
 
     def _resume_position(self) -> Tuple[int, int]:
@@ -488,6 +494,9 @@ class CheckpointerCallback(Callback):
 
     def _save_hf_checkpoint(self, save_dir: str, global_step: int) -> None:
         """Collect and export one Transformers-compatible model checkpoint."""
+        expert_migrate = getattr(self.trainer, "expert_migrate", None)
+        if expert_migrate is not None:
+            expert_migrate.restore_expert_placement()
         if self._hf_checkpoint_manager is None:
             raise RuntimeError("Hugging Face checkpoint manager is not initialized")
 
@@ -849,6 +858,9 @@ class CheckpointerCallback(Callback):
         trainer = self.trainer
         self._restore_dataloader(extra.get("train_dataloader"))
         trainer.state.global_step = extra["global_step"]
+        expert_migrate = getattr(trainer, "expert_migrate", None)
+        if expert_migrate is not None and "expert_relocation" in extra:
+            expert_migrate.load_state_dict(extra["expert_relocation"])
         persisted_epoch = extra.get("epoch", 0)
         trainer.state.epoch = persisted_epoch
 

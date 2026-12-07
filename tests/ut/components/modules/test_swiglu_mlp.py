@@ -15,13 +15,17 @@
 """Separate SwiGLU source ownership and Muon update parity."""
 
 import copy
+import sys
 import unittest
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 from torch import nn
 
+from hyper_parallel.components import functional
 from hyper_parallel.components.modules.mlp import SwiGLUMLP
+from hyper_parallel.components.modules.mlp.swiglu_mlp import local_swiglu
 from hyper_parallel.core.optimizer.muon import Muon
 
 
@@ -42,6 +46,22 @@ class SourceMLP(nn.Module):
 
 class TestSeparateSwiGLU(unittest.TestCase):
     """Test optimizer semantics and source ownership of the public member."""
+
+    def test_npu_activation_resolves_function_after_submodule_import(self) -> None:
+        """Feature: Lazy accelerator SwiGLU import.
+        Description: Reproduce a package attribute containing the already imported same-name module.
+        Expectation: The NPU branch calls the submodule function without requiring an accelerator.
+        """
+        backend_name = "hyper_parallel.components.functional.swiglu"
+        backend = ModuleType(backend_name)
+        expected = object()
+        activation = Mock(return_value=expected)
+        backend.__dict__["swiglu"] = activation
+        value = SimpleNamespace(device=SimpleNamespace(type="npu"))
+        with patch.dict(sys.modules, {backend_name: backend}), patch.dict(functional.__dict__, {"swiglu": backend}):
+            actual = local_swiglu(value)
+        self.assertIs(actual, expected)
+        activation.assert_called_once_with(value)
 
     def test_muon_updates_match_source(self) -> None:
         """Feature: Separate SwiGLU Muon parity.

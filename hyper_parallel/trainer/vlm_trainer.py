@@ -331,10 +331,11 @@ class VLMTrainer:
                     total_loss_dict[loss_name] += loss_value.item()
 
         total_loss, grad_norm = self.base.prepare_optimizer_step(total_loss, total_loss_dict)
+        # Optimizer callbacks use the same one-based step as the base Trainer.
+        self.base.state.global_step += 1
         self.base.step_optimizers_and_schedulers()
 
         # Checkpoint and logging callbacks observe completed optimizer updates.
-        self.base.state.global_step += 1
         grad_norm_value = float(grad_norm)
         # The base trainer owns this integration hook and the VLM subclass only
         # mirrors the base step order, so reaching the private method is intended.
