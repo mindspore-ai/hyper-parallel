@@ -510,22 +510,34 @@ class TestGraphModeIntegration(unittest.TestCase):
             f"overlap flag mismatch: expected=True, got={pass_config.enable_overlap}",
         )
 
-    def test_build_pass_config_projects_offload_tuning(self):
-        """Graph-only offload budget/prefetch are reachable from trainer config."""
+    def test_build_pass_config_projects_ac_swap(self):
+        """Graph swap is projected from ``activation_checkpoint.*.swap``."""
+        activation_checkpoint = SimpleNamespace(
+            mode="selective",
+            full=None,
+            selective=SimpleNamespace(
+                recompute_regions=[
+                    SimpleNamespace(module_path="self_attn", layers=[0])
+                ],
+                recompute_modules=[],
+                swap_regions=[SimpleNamespace(module_path="mlp", layers=[1])],
+                group_swap=False,
+                cpu_pool_mb=None,
+            ),
+        )
         config = SimpleNamespace(
             fsdp_config=SimpleNamespace(dp_shard_size=1, edp_shard_size=1),
-            activation_swap="attention",
-            compile=SimpleNamespace(
-                offload_budget_gb=8.0,
-                offload_prefetch_n_layers=2,
-            ),
+            activation_checkpoint=activation_checkpoint,
         )
 
         pass_config = build_pass_config_from_trainer_config(config)
 
-        self.assertEqual(pass_config.activation_swap, "attention")
-        self.assertEqual(pass_config.offload_budget_gb, 8.0)
-        self.assertEqual(pass_config.offload_prefetch_n_layers, 2)
+        self.assertEqual(pass_config.ac_mode, "selective")
+        self.assertEqual(
+            pass_config.ac_selective_recompute_regions, [("self_attn", [0])]
+        )
+        self.assertEqual(pass_config.ac_selective_swap_regions, [("mlp", [1])])
+        self.assertIs(pass_config.ac_config, activation_checkpoint)
 
 
 class TestGraphParameterLayout(unittest.TestCase):

@@ -59,6 +59,7 @@ __all__ = [
 import contextlib
 import copy
 import inspect
+import re
 import warnings
 from collections.abc import Callable, Generator
 from collections import deque
@@ -93,6 +94,53 @@ _MAKE_FX_KWARGS: Dict[str, Any] = {
     for kw, val in (("record_stack_traces", True), ("record_module_stack", True))
     if kw in _MAKE_FX_PARAMS
 }
+
+
+def _install_module_stack_compat() -> None:
+    """Keep ``nn_module_stack`` on torch builds whose preserve path drops it.
+
+    torch 2.6/2.7 ``TracerBase.create_node`` copies ``current_meta`` onto every
+    node while ``preserve_node_meta()`` is active. That stale copy already has
+    an ``nn_module_stack`` key, so ``_ModuleStackTracer.create_node`` skips
+    filling in the real stack (``if "nn_module_stack" not in node.meta``) and
+    every node loses its module attribution. Without it the module-FQN graph
+    passes (activation checkpoint/swap, pipeline) become no-ops. Newer torch
+    keeps ``current_meta`` in sync, so forcing the live tracer stack there is
+    harmless; installing only below 2.9 avoids the extra work.
+    """
+    match = re.match(r"(\d+)\.(\d+)", getattr(torch, "__version__", ""))
+    if match is None or (int(match.group(1)), int(match.group(2))) >= (2, 9):
+        return
+    try:
+        from torch.fx.experimental.proxy_tensor import (  # pylint: disable=C0415
+            _ModuleStackTracer,
+        )
+    except ImportError:
+        return
+    if getattr(_ModuleStackTracer, "_hp_module_stack_compat", False):
+        return
+    original_create_node = _ModuleStackTracer.create_node
+
+    def create_node(self, *args, **kwargs):
+        node = original_create_node(self, *args, **kwargs)
+        stack = getattr(self, "module_stack", None)
+        if stack and node.op not in ("placeholder", "output"):
+            node.meta["nn_module_stack"] = {
+                key: (
+                    fqn,
+                    mod_cls.__module__ + "." + mod_cls.__qualname__
+                    if isinstance(mod_cls, type)
+                    else mod_cls,
+                )
+                for key, (fqn, mod_cls) in stack.items()
+            }
+        return node
+
+    _ModuleStackTracer.create_node = create_node
+    _ModuleStackTracer._hp_module_stack_compat = True
+
+
+_install_module_stack_compat()
 
 # Tensors and make_fx-safe primitives are allowed as graph leaves.
 # Everything else (callables, custom objects) must be captured in the
@@ -366,6 +414,30 @@ def _copy_fwd_metadata_to_bw_nodes(fx_g: torch.fx.GraphModule) -> None:
         _copy_fwd_meta(fwd_node, node)
 
 
+def _propagate_module_stack_to_bw_nodes(fx_g: torch.fx.GraphModule) -> None:
+    """Fill missing backward ``nn_module_stack`` from dataflow inputs.
+
+    On torch builds without the patched autograd engine (no per-node
+    ``seq_nr``), ``_copy_fwd_metadata_to_bw_nodes`` cannot map a backward node
+    to its forward producer, so backward nodes keep an empty module stack and
+    every module-FQN pass that inspects the backward half (swap prefetch
+    boundaries, pipeline stage attribution) silently finds nothing. A backward
+    op still consumes the saved forward activations of its own layer, so
+    inherit the stack from the first input that already carries one. Nodes are
+    visited in graph order, so backward chains propagate transitively.
+    """
+    for node in fx_g.graph.nodes:
+        if node.op != "call_function" or not node.meta.get("autograd_backward"):
+            continue
+        if node.meta.get("nn_module_stack"):
+            continue
+        for arg in _iter_node_args(node):
+            stack = arg.meta.get("nn_module_stack")
+            if stack:
+                node.meta["nn_module_stack"] = copy.copy(stack)
+                break
+
+
 def _iter_seq_nr_nodes(fx_g: torch.fx.GraphModule, backward: bool):
     """Yield ``seq_nr``-bearing call/get_attr nodes across all subgraphs.
 
@@ -636,6 +708,7 @@ def trace_model_graph(  # pylint: disable=too-many-locals
     # already tagged backward nodes); on stock torch it is a no-op because
     # backward nodes carry no ``seq_nr`` that collides with a forward one.
     _copy_fwd_metadata_to_bw_nodes(traced_graph)
+    _propagate_module_stack_to_bw_nodes(traced_graph)
 
     # Expose the state layout on the GraphModule so downstream passes can
     # identify which leading placeholders are parameters/buffers, and the

@@ -184,7 +184,7 @@ def _find_transformer_block_modules(
     return block_infos, discovered_block_ids
 
 
-def _find_transformer_layer_container_infos(model: nn.Module) -> list[_LayerContainerInfo]:
+def find_transformer_layer_container_infos(model: nn.Module) -> list[_LayerContainerInfo]:
     """Group discovered blocks by repeated-block container."""
     block_infos, _ = _find_transformer_block_modules(model)
     blocks_by_container: dict[int, list[_TransformerBlockInfo]] = {}
@@ -208,7 +208,7 @@ def _find_transformer_layer_container_infos(model: nn.Module) -> list[_LayerCont
     return containers
 
 
-def _flatten_layer_container_infos(
+def flatten_layer_container_infos(
     containers: list[_LayerContainerInfo],
 ) -> list[_TransformerBlockInfo]:
     """Flatten container metadata into stable global layer numbering."""
@@ -221,7 +221,7 @@ def _resolve_activation_checkpoint_containers(
     required: bool = True,
 ) -> list[_LayerContainerInfo]:
     """Discover repeated transformer containers and optionally require one."""
-    containers = _find_transformer_layer_container_infos(model)
+    containers = find_transformer_layer_container_infos(model)
     if required and not containers:
         raise ValueError(
             f"{type(model).__name__} has no module with a 'gradient_checkpointing' "
@@ -394,7 +394,7 @@ def _validate_layer_index(layer_index: int, layer_count: int, *, config_path: st
         )
 
 
-def _resolve_regions(
+def resolve_regions(
     blocks: list[_TransformerBlockInfo],
     regions: tuple[Any, ...],
     *,
@@ -591,14 +591,14 @@ def _resolve_optional_regions(
     """Resolve one region collection from an optional active config."""
     if config is None:
         return ()
-    return _resolve_regions(
+    return resolve_regions(
         blocks,
         getattr(config, attribute),
         config_path=config_path,
     )
 
 
-def _resolve_activation_plan(model: nn.Module, config: Any) -> _ActivationPlan:
+def resolve_activation_plan(model: nn.Module, config: Any) -> _ActivationPlan:
     """Resolve and validate all active targets before installing any wrapper."""
     mode = _require_active_mode(config)
     full_config, selective_config = _resolve_mode_configs(config, mode)
@@ -607,7 +607,7 @@ def _resolve_activation_plan(model: nn.Module, config: Any) -> _ActivationPlan:
         model,
         required=_requires_layer_targets(mode, full_config, selective_config),
     )
-    blocks = _flatten_layer_container_infos(containers)
+    blocks = flatten_layer_container_infos(containers)
     for layer_index, block in enumerate(blocks):
         logger.info("Activation checkpoint layer index=%d fqn=%s", layer_index, block.fqn)
 
@@ -1033,7 +1033,7 @@ def _apply_activation_checkpointing(
         raise ValueError(
             "activation_checkpoint modes full, selective, and hybrid are not supported with torch.compile"
         )
-    plan = _resolve_activation_plan(model, activation_checkpoint)
+    plan = resolve_activation_plan(model, activation_checkpoint)
     disable_native_checkpointing = getattr(model, "gradient_checkpointing_disable", None)
     if callable(disable_native_checkpointing):
         disable_native_checkpointing()
@@ -1043,6 +1043,8 @@ def _apply_activation_checkpointing(
 __all__ = [
     "_apply_activation_checkpointing",
     "_find_transformer_block_modules",
-    "_find_transformer_layer_container_infos",
-    "_flatten_layer_container_infos",
+    "find_transformer_layer_container_infos",
+    "flatten_layer_container_infos",
+    "resolve_activation_plan",
+    "resolve_regions",
 ]

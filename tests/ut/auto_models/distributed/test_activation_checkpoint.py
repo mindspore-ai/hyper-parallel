@@ -31,7 +31,7 @@ from hyper_parallel.core.activation_memory import checkpoint_wrapper as real_che
 from hyper_parallel.distributed.activation_checkpoint import (
     _apply_activation_checkpointing,
     _find_transformer_block_modules,
-    _find_transformer_layer_container_infos,
+    find_transformer_layer_container_infos,
 )
 from hyper_parallel.trainer.config.parallelism import (
     ActivationCheckpointConfig,
@@ -180,7 +180,7 @@ class ActivationCheckpointRuntimeTest(unittest.TestCase):
         """Arbitrary container names and keys should retain stable numbering."""
         model = _Model()
         blocks, _ = _find_transformer_block_modules(model)
-        containers = _find_transformer_layer_container_infos(model)
+        containers = find_transformer_layer_container_infos(model)
 
         self.assertEqual(
             [block.fqn for block in blocks],
@@ -198,7 +198,7 @@ class ActivationCheckpointRuntimeTest(unittest.TestCase):
         model = _StemHeadOwner()
 
         blocks, _ = _find_transformer_block_modules(model)
-        containers = _find_transformer_layer_container_infos(model)
+        containers = find_transformer_layer_container_infos(model)
 
         self.assertEqual([block.fqn for block in blocks], ["layers.0", "layers.1"])
         self.assertEqual([container.path for container in containers], ["layers"])
@@ -208,7 +208,7 @@ class ActivationCheckpointRuntimeTest(unittest.TestCase):
         model = _VlmOwner()
 
         blocks, _ = _find_transformer_block_modules(model)
-        containers = _find_transformer_layer_container_infos(model)
+        containers = find_transformer_layer_container_infos(model)
 
         self.assertEqual(
             [block.fqn for block in blocks],
