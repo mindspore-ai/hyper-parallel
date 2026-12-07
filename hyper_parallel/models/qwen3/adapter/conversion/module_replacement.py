@@ -25,6 +25,7 @@ from typing import Any
 
 from torch import nn, no_grad
 
+from hyper_parallel.components.modules import MLP
 from hyper_parallel.models.replacement import module_replacement
 
 
@@ -79,8 +80,5 @@ def replace_qwen3_swiglu_mlp(
     module_fqn: str,
     context: Mapping[str, Any],
 ) -> nn.Module:
-    """Replace ``Qwen3MLP`` with the generic fused SwiGLU MLP module."""
-    # Lazy: importing the implementation requires the optional NPU runtime.
-    from hyper_parallel.components.modules import SwiGLUMLP  # pylint: disable=C0415
-
-    return SwiGLUMLP(module=module, module_fqn=module_fqn, context=context)
+    """Replace ``Qwen3MLP`` with the generic MLP family selected from its source config."""
+    return MLP(module=module, module_fqn=module_fqn, context=context)

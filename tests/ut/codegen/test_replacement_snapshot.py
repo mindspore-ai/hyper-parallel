@@ -45,12 +45,14 @@ from hyper_parallel.codegen.model_build_overlay import (
 from hyper_parallel.codegen.session import CodegenBuildSession
 from hyper_parallel.components.modules import (
     Engram, EngramModule, RMSNormModule, PipelinedMhc, PipelinedMhcModule,
-    RMSNorm, SwiGLUMLP, SwiGLUMLPModule,
+    MLP, RMSNorm, SiTUMLPModule, SwiGLUMLPModule,
 )
+from hyper_parallel.components.modules.module_family import get_module_family
 from hyper_parallel.distributed.mesh import DistributedSetup, LogicalDeviceMesh, MeshContext
 from hyper_parallel.models.module_build import build_module_context
 from hyper_parallel.models import replacement as replacement_api
 from hyper_parallel.models.replacement import (
+    ModuleReplacementRequest,
     ModuleReplacementSpec,
     apply_module_replacements,
     compile_module_replacements,
@@ -73,7 +75,8 @@ class _SourceBlock(nn.Module):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(1))
 
-    def forward(self, inputs):
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        """Apply the source scale."""
         return inputs * self.weight
 
 
@@ -85,7 +88,8 @@ class _ReplacementBlock(nn.Module):
         self.register_parameter("weight", source.weight)
         self.training = source.training
 
-    def forward(self, inputs):
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        """Apply the retained source scale."""
         return inputs * self.weight
 
 
@@ -109,7 +113,8 @@ def test_native_replacement_records_declaration_and_application_once():
     calls = []
 
     @module_replacement
-    def replace_block(*, module, module_fqn, context):
+    def replace_block(*, module: nn.Module, module_fqn: str, context: dict) -> nn.Module:
+        """Record the native replacement arguments and retain the source parameter."""
         calls.append((module_fqn, dict(context)))
         return _ReplacementBlock(module)
 
@@ -181,7 +186,8 @@ def test_python_replacement_rule_gets_stable_order_fallback():
     """Python replacement declarations receive deterministic fallback order."""
 
     @module_replacement
-    def replace_block(*, module, module_fqn, context):
+    def replace_block(*, module: nn.Module, module_fqn: str, context: dict) -> nn.Module:
+        """Replace the source while accepting unused executor arguments."""
         del module_fqn, context
         return _ReplacementBlock(module)
 
@@ -326,7 +332,7 @@ def test_observed_replacement_class_needs_no_codegen_declaration(separator):
 class TestNativeStageSource(unittest.TestCase):
     """Generated family classes expose native stages without constructing resources."""
 
-    def setUp(self):
+    def setUp(self) -> None:
         """Resolve optional-backed components after the CPU stub fixture starts."""
         self.cp_type = import_module(
             "hyper_parallel.components.modules.attention.grouped_query_attention.cp_grouped_query_attention"
@@ -533,10 +539,17 @@ class TestPublicFamilySnapshot(unittest.TestCase):
     """Recorded module factories rebuild through their current canonical paths."""
 
     def test_owned_module_factories_round_trip_without_target_aliases(self) -> None:
-        """Preserve family selection and parameter ownership in emitted construction records."""
+        """Feature: Canonical family snapshot reconstruction.
+        Description: Record native factories and MLP members selected from source configurations.
+        Expectation: Snapshots rebuild through the canonical family with parameter identities intact.
+        """
         for factory, source_type, arguments in (
             (RMSNorm, RMSNormModule, {"hidden_size": 4, "eps": 1e-5}),
-            (SwiGLUMLP, SwiGLUMLPModule, {"config": SwiGLUMLPConfig(4, 8)}),
+            (MLP, SwiGLUMLPModule, {"config": SwiGLUMLPConfig(4, 8)}),
+            (MLP, SiTUMLPModule, {"config": SimpleNamespace(
+                hidden_size=4, intermediate_size=8, hidden_act="situ", mlp_bias=False,
+                mlp_state_layout="w1_w3_w2",
+            )}),
             (PipelinedMhc, PipelinedMhcModule, {"config": PipelinedMhcConfig(2, 4)}),
             (Engram, EngramModule, {"config": small_config()}),
         ):
@@ -544,8 +557,9 @@ class TestPublicFamilySnapshot(unittest.TestCase):
                 source = source_type(**arguments)
                 model = nn.Module()
                 model.layer = source
-                spec = ModuleReplacementSpec(match=("layer",), factory=factory, module_type=type(source))
-                plan = compile_module_replacements(model, (spec,))
+                spec = ModuleReplacementRequest(match=("layer",), target=factory,
+                                                module_type=type(source))
+                plan = compile_module_replacements(model, defaults=(spec,))
                 with _observe_replacement_installations(plan.specs) as applications:
                     apply_module_replacements(model, plan, context={"tp_size": 1, "cp_size": 1, "ep_size": 1})
                 session = CodegenBuildSession()
@@ -560,7 +574,10 @@ class TestPublicFamilySnapshot(unittest.TestCase):
                 record = records[0]
                 module_name, _, name = record["factory"].rpartition(".")
                 resolved = getattr(import_module(module_name), name)
-                self.assertIs(resolved, factory)
+                self.assertIs(resolved, get_module_family(factory).baseline)
+                if resolved is MLP:
+                    self.assertNotIn("activation", record["target_config"])
+                    self.assertNotIn("state_layout", record["target_config"])
                 rebuilt = resolved(module=source, **record["target_config"])
                 self.assertIs(type(rebuilt), type(model.layer))
                 self.assertEqual(set(dict(rebuilt.named_parameters())), set(dict(source.named_parameters())))

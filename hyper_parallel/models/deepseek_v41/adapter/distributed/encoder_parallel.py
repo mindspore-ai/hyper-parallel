@@ -238,7 +238,7 @@ class DeepseekV41VisionBridge:
             Costs including attention, QKV/output projection, and SwiGLU.
         """
         width = self.vision.hidden_size
-        linear = sum(8 * width * width + 6 * width * block.mlp.w2.in_features
+        linear = sum(8 * width * width + 6 * width * block.mlp.intermediate_size
                      for block in self.vision.blocks)
         quadratic = 4 * len(self.vision.blocks) * width
         return {item.item_id: (quadratic * item.sequence_length ** 2 + linear * item.sequence_length)

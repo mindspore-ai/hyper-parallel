@@ -19,7 +19,7 @@ from __future__ import annotations
 from typing import Any
 
 
-# Keep decoder renames scoped to text layers: vision and Engram retain native names.
+# Keep decoder renames scoped to text layers; vision MLP packing is converted separately.
 _V41_RENAMES = (
     ('^embed\\.weight$', 'embed_tokens.weight'),
     ('^head\\.weight$', 'lm_head.weight'),
@@ -64,13 +64,20 @@ def build_deepseek_v41_checkpoint_mapping() -> list[Any]:
     try:
         # Family registration is lazy and remains usable without Transformers installed.
         from transformers.core_model_loading import (  # pylint: disable=import-outside-toplevel
-            Concatenate, MergeModulelist, WeightConverter, WeightRenaming,
+            Chunk, Concatenate, MergeModulelist, WeightConverter, WeightRenaming,
         )
     except ImportError:
         return []
 
     mapping = [WeightRenaming(source, target) for source, target in _V41_RENAMES]
     mapping.extend([
+        # Suffix matching retains each vision block's prefix during one-to-many conversion.
+        WeightConverter(
+            source_patterns=r"mlp\.w1\.weight$",
+            target_patterns=["mlp.gate_proj.weight", "mlp.up_proj.weight"],
+            operations=[Chunk(dim=0)],
+        ),
+        WeightRenaming(r"mlp\.w2\.weight$", "mlp.down_proj.weight"),
         WeightConverter(
             source_patterns=["mlp.experts.*.w1.weight", "mlp.experts.*.w3.weight"],
             target_patterns="mlp.experts.gate_up_proj",

@@ -29,7 +29,7 @@ from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts impor
     GroupedExpertsConfig, GroupedExpertsModule,
 )
 from hyper_parallel.components.modules.moe.grouped_experts.ep.ep_mega_grouped_experts import EPMegaGroupedExperts
-from hyper_parallel.components.modules.megakernel_utils import close_module_runtimes, prepare_module_runtimes
+from hyper_parallel.components.modules.runtime import close_module_runtimes, prepare_module_runtimes
 from hyper_parallel.distributed.module_binding import MeshBinding, ParallelBinding, validate_parallel_module
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.core.dtensor.placement_types import Shard
