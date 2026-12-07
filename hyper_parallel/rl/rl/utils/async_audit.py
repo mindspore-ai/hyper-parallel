@@ -192,7 +192,9 @@ def capture_runtime_state(roles: Any) -> dict[str, Any]:
         result = {
             "model": state_digest(roles.actor.actor_model.state_dict()),
             "optimizer": state_digest(roles.actor.optimizer.state_dict()),
-            "scheduler": state_digest(None if roles.actor.lr_scheduler is None else roles.actor.lr_scheduler.state_dict()),
+            "scheduler": state_digest(
+                None if roles.actor.lr_scheduler is None else roles.actor.lr_scheduler.state_dict()
+            ),
             "cpu_rng": state_digest(torch.get_rng_state()),
             "device_rng": state_digest(roles.device_handle.get_rng_state(roles.device)),
         }

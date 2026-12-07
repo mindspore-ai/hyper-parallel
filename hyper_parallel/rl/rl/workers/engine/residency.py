@@ -16,10 +16,13 @@
 import logging
 import time
 from typing import Any, Callable, Mapping, Optional
+
 import torch
 import torch.distributed as dist
-from hyper_parallel import hsdp_sync_stream
+
 from rl.workers.engine.model import iter_hsdp_roots
+
+from hyper_parallel import hsdp_sync_stream
 
 logger = logging.getLogger(__name__)
 

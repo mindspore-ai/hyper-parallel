@@ -23,19 +23,22 @@ from typing import Any
 
 from torch import nn
 
+from rl.unified_execution.models import get_model_family, resolve_runtime_symbol
+from rl.unified_execution.modules.row_parallel_linear import build_pik_linear
+
 from hyper_parallel.components.modules.attention.grouped_query_attention.cp_grouped_query_attention import (
     CPGroupedQueryAttentionModule,
 )
 from hyper_parallel.components.modules.attention.grouped_query_attention.grouped_query_attention import (
     GroupedQueryAttentionModule,
 )
-from hyper_parallel.components.modules.attention.grouped_query_attention.grouped_query_attention_family import gqa_sharding
+from hyper_parallel.components.modules.attention.grouped_query_attention.grouped_query_attention_family import (
+    gqa_sharding,
+)
 from hyper_parallel.distributed._builder.family_layout import validate_tp_boundary
 from hyper_parallel.distributed.module_binding import NativeParallelBindingRequest, ParallelModuleSpec
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.replacement import module_replacement
-from rl.unified_execution.models import get_model_family, resolve_runtime_symbol
-from rl.unified_execution.modules.row_parallel_linear import build_pik_linear
 
 
 @module_replacement

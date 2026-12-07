@@ -78,6 +78,7 @@ def convert_tom_and_jerry(
 
 
 def parse_args() -> argparse.Namespace:
+    """Parse the source dataset, destination and shard conversion options."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--dataset_path", type=Path, required=True)
     parser.add_argument("--output_dir", type=Path, required=True)
@@ -87,6 +88,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    """Convert the requested video dataset into Parquet shards."""
     args = parse_args()
     convert_tom_and_jerry(
         dataset_path=args.dataset_path,

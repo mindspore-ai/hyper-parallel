@@ -23,6 +23,7 @@ import pandas as pd
 
 
 def main():
+    """Sample and write the frozen training and evaluation splits from the source Parquets."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="Directory containing the full train.parquet and test.parquet")
     parser.add_argument("destination", type=Path, help="Directory for the 6,400/500 split")

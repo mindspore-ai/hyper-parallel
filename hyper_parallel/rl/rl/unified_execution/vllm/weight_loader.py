@@ -23,6 +23,8 @@ from typing import Any
 import torch
 from torch import nn
 
+from rl.weight_sync.model_adapter import expert_weight_slices
+
 from hyper_parallel.components.checkpoint.conversion_ops import ConcatenateWithSections, InterleaveQKV
 from hyper_parallel.components.checkpoint.load_groups import (
     local_target_tensor,
@@ -33,7 +35,6 @@ from hyper_parallel.components.checkpoint.load_groups import (
 from hyper_parallel.core.dtensor.dtensor import distribute_tensor
 from hyper_parallel.core.dtensor.layout import infer_slice_area_by_layout
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
-from rl.weight_sync.model_adapter import expert_weight_slices
 
 
 @dataclass(frozen=True)
