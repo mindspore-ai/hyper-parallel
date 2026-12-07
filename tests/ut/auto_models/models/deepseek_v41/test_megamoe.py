@@ -210,6 +210,15 @@ class TestDeepseekV41MegaMoe(unittest.TestCase):
                 self.assertFalse(mega.fsdp_config.mix_precision.cast_forward_inputs)
                 self.assertTrue(mega.optimizer.fp32_main_params)
 
+    def test_routing_probability_placement_is_opt_in(self) -> None:
+        """Pass explicit probability placement to MegaMoE and retain the default."""
+        for options, expected in (({}, False), ({"apply_probs_before_fc2": True}, True)):
+            with self.subTest(options=options):
+                experts = DeepseekV41MegaMoeExperts(module=_source(), **options)
+                self.addCleanup(experts.close_runtime)
+                experts.configure(None, 2)
+                self.assertEqual(experts._executor.apply_probs_before_fc2, expected)
+
     def test_external_weights_preserve_gradients_and_state(self) -> None:
         """Feature: DSV4.1 automatic-token integration.
         Description: Use current tensors across calls and never register placeholder weights.

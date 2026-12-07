@@ -28,6 +28,7 @@ from hyper_parallel.components.functional.sparse_flash_mla import (
     supports_fused_attention_inputs, sparse_flash_mla,
 )
 from hyper_parallel.components.modules.common.rms_norm import RMSNorm
+from hyper_parallel.components.ops import rope_trailing_interleaved
 from hyper_parallel.components.quantization.quantizers.csa2 import CSA2CacheQuantizer
 from hyper_parallel.components.quantization.tensor.csa2_cache_tensor import CSA2CacheTensor
 from hyper_parallel.core.activation_memory.recompute_state import is_recomputing
@@ -37,12 +38,6 @@ from .indexer import CSA2Indexer
 from .indexer_kl_loss import shared_compressed_indexer_kl_loss
 
 
-def _rotate_half(tensor: torch.Tensor) -> torch.Tensor:
-    """Rotate adjacent real/imaginary pairs for V4 interleaved RoPE."""
-    first, second = tensor.unflatten(-1, (-1, 2)).unbind(-1)
-    return torch.stack((-second, first), dim=-1).flatten(-2)
-
-
 def _apply_v41_rope(
         tensor: torch.Tensor,
         cos: torch.Tensor,
@@ -50,12 +45,7 @@ def _apply_v41_rope(
         unsqueeze_dim: int = 1,
 ) -> torch.Tensor:
     """Apply V4 interleaved RoPE to the trailing rotary channels."""
-    cos = cos.repeat_interleave(2, dim=-1).unsqueeze(unsqueeze_dim)
-    sin = sin.repeat_interleave(2, dim=-1).unsqueeze(unsqueeze_dim)
-    rope_dim = cos.shape[-1]
-    pass_through, rotary = tensor.split((tensor.shape[-1] - rope_dim, rope_dim), dim=-1)
-    rotary = ((rotary.float() * cos) + (_rotate_half(rotary).float() * sin)).to(tensor.dtype)
-    return torch.cat((pass_through, rotary), dim=-1) if pass_through.shape[-1] else rotary
+    return rope_trailing_interleaved(tensor, cos, sin, unsqueeze_dim=unsqueeze_dim)
 
 
 @dataclass
@@ -310,6 +300,7 @@ class CompressedSparseAttention2Module(nn.Module):
             layer_idx: int = 0,
             replace_indexer: bool = True,
             use_fused_ops: bool = False,
+            native_indexer_kl_top1024: bool = False,
     ) -> None:
         """Create from config or adopt a source module without replacing its parameters."""
         if (module is None) == (config is None):
@@ -348,6 +339,7 @@ class CompressedSparseAttention2Module(nn.Module):
         self.sliding_window = module.sliding_window
         self.scaling = module.scaling
         self.use_fused_ops = use_fused_ops
+        self.native_indexer_kl_top1024 = native_indexer_kl_top1024
         if self.is_index_source:
             self.indexer.use_fused = use_fused_ops
         # Children are adopted by identity; preserve their individual training modes.
@@ -666,6 +658,12 @@ class CompressedSparseAttention2Module(nn.Module):
                 selected = torch.where(selected >= 0, selected - main_key_offset, -1)
                 query_segments = tuple((s, e, ks-main_key_offset, ke-main_key_offset, residual)
                                        for s, e, ks, ke, residual in query_segments)
+            top1024 = (
+                self.native_indexer_kl_top1024 and self.indexer.index_topk == 1024
+                and self.compress_ratio in (1, 4) and len(query_segments) == 1
+                and not self.indexer.uses_candidates
+            )
+            native_topk = 1024 if top1024 else 512
             indexer_loss = shared_compressed_indexer_kl_loss(
                 indexer_output.index_query,
                 index_key,
@@ -680,7 +678,8 @@ class CompressedSparseAttention2Module(nn.Module):
                 reduce_sum=self.head_reducer(),
                 compress_ratio=self.compress_ratio,
                 query_segments=query_segments,
-                use_fused=self.use_fused_ops,
+                use_fused=self.use_fused_ops and self.indexer.index_topk == native_topk,
+                native_topk=native_topk,
             )
             query = aux_loss_auto_scale(query, indexer_loss)
         return query
@@ -693,8 +692,10 @@ class CompressedSparseAttention2Module(nn.Module):
     ) -> torch.Tensor:
         """Run the chosen implementation; unsupported explicit fusion always raises."""
         if self.use_fused_ops:
-            expected_topk = min(512, global_key_length if global_key_length is not None
-                                else global_sequence_length // max(1, self.compress_ratio))
+            key_length = (global_key_length if global_key_length is not None
+                          else global_sequence_length // max(1, self.compress_ratio))
+            configured_topk = getattr(self.config, "index_topk", 512)
+            expected_topk = min(configured_topk, key_length) if topk_indices is not None else 0
             if not (self.candidate_source_layer_idx is None
                     and (topk_indices is None or topk_indices.shape[-1] == expected_topk)
                     and supports_fused_attention_inputs(

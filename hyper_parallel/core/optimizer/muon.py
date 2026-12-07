@@ -272,6 +272,7 @@ class Muon(BaseDistributedOptimizer):
             ns_variant: str = "asym5",
             hsdp_replica_count: Optional[Union[int, Tuple[int, ...]]] = None,
             momentum_mode: str = "legacy",
+            hsdp_batch_max_numel: Optional[int] = None,
             **advanced_options: Any,
     ) -> None:
         """Initialize Muon and build parameter-identity runtime caches.
@@ -306,9 +307,19 @@ class Muon(BaseDistributedOptimizer):
             zero_rms_scale_mode: Scaling behavior when matched AdamW RMS is zero.
             apply_lr_in_update: Whether the update callback applies the learning rate.
             hsdp_replica_count: Optional optimizer-state replica group size.
+            hsdp_batch_max_numel: Logical element limit per HSDP batch.
+                Zero assigns owners over each entire communication group.
+                None preserves the automatic limit.
             momentum_mode: Momentum formula, either "legacy" or "vanilla".
                 Both modes support distinct update and buffer coefficients.
         """
+        if hsdp_batch_max_numel is not None and (
+                isinstance(hsdp_batch_max_numel, bool)
+                or not isinstance(hsdp_batch_max_numel, int)
+                or hsdp_batch_max_numel < 0
+        ):
+            raise ValueError("hsdp_batch_max_numel must be a non-negative integer or None")
+        self.hsdp_batch_max_numel = hsdp_batch_max_numel
         advanced = _resolve_muon_advanced_options(advanced_options)
         if not isinstance(advanced.overlap_shard_comm, bool):
             raise TypeError("overlap_shard_comm must be a bool")
@@ -371,7 +382,7 @@ class Muon(BaseDistributedOptimizer):
         # Retain the original cache if graph binding has to roll back.
         self._split_sub_pg_cache = self._split_sub_pg_cache.copy()
         self._split_replicate_groups()
-        self._build_hsdp_batch()
+        self._build_hsdp_batch(max_batch_numel=self.hsdp_batch_max_numel)
         self._build_param_broadcast_info()
         self._classify_parameters_for_step()
 

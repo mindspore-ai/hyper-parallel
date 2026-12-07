@@ -35,6 +35,7 @@ from hyper_parallel.components.modules.mlp.swiglu_mlp import (
     SwiGLUMLPModule, _validate_mlp_config, local_swiglu, _activation_settings,
 )
 from hyper_parallel.components.modules.module_family import ModuleFamily, build_family, register_module_family
+from hyper_parallel.components.ops import clipped_swiglu
 
 
 class LinearWithMatmul(nn.Linear):
@@ -377,6 +378,8 @@ class SharedExpertModule(nn.Module):
             if self.swiglu_limit <= 0 and self.activation_dtype == "input" and hasattr(self, "act_fn"):
                 return self.act_fn(self.gate_proj(hidden_states)) * self.up_proj(hidden_states)
             intermediate = torch.cat((self.gate_proj(hidden_states), self.up_proj(hidden_states)), dim=-1)
+            if self.swiglu_limit > 0 and self.activation_dtype == "float32":
+                return clipped_swiglu(intermediate, self.swiglu_limit).to(hidden_states.dtype)
             return self.activation_func(intermediate).to(hidden_states.dtype)
         intermediate, bias = self.linear_fc1(hidden_states)
         if bias is not None:

@@ -22,7 +22,7 @@ from typing import Protocol
 import torch
 
 from .._dependency import require_package, require_symbol
-from ..factory import _select_for_call
+from ..factory import _select_for_call, ops
 from ..registry import OpRegistry
 from ..spec import OpSpec
 
@@ -99,6 +99,16 @@ class SingleInterleavedRopeFn(Protocol):
         """
 
 
+class TrailingInterleavedRopeFn(Protocol):
+    """Rotate adjacent pairs in the trailing channels of one tensor."""
+
+    def __call__(
+        self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, *, unsqueeze_dim: int = 1,
+    ) -> torch.Tensor:
+        """Apply one angle per pair and return the original interleaved layout."""
+
+
+ROPE_TRAILING_INTERLEAVED = OpSpec[TrailingInterleavedRopeFn](config_key="rope", variant="trailing_interleaved")
 ROPE = OpSpec[RopeFn](config_key='rope', variant='half')
 ROPE_INTERLEAVED = OpSpec[InterleavedRopeFn](config_key='rope', variant='interleaved')
 ROPE_INTERLEAVED_SINGLE = OpSpec[SingleInterleavedRopeFn](config_key='rope', variant='interleaved_single')
@@ -340,9 +350,98 @@ def _load_npu_interleaved() -> InterleavedRopeFn:
     return run
 
 
+def rope_trailing_interleaved(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, *, unsqueeze_dim: int = 1,
+) -> torch.Tensor:
+    """Rotate trailing channels with one position angle per adjacent pair.
+
+    Args:
+        x: Head states with a trailing rotary suffix.
+        cos: Cosines, with half the rotary width in the last dimension.
+        sin: Sines with the same layout as cos.
+        unsqueeze_dim: Head axis used to broadcast position tables.
+
+    Returns:
+        States with the same layout and dtype as x.
+    """
+    if x.device.type == "npu":
+        reason = _trailing_interleaved_native_only(x, cos, sin, unsqueeze_dim)
+        if reason is not None:
+            if ops.get_backends().get("rope") == "torch_npu":
+                raise ValueError(f"Trailing interleaved RoPE NPU backend {reason}")
+            return _native_trailing_interleaved(x, cos, sin, unsqueeze_dim=unsqueeze_dim)
+    operation = _select_for_call(ROPE_TRAILING_INTERLEAVED, device=x.device)
+    return operation(x, cos, sin, unsqueeze_dim=unsqueeze_dim)
+
+
+def _trailing_interleaved_native_only(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, unsqueeze_dim: int,
+) -> str | None:
+    """Return the reason a trailing rotation cannot use the qualified NPU kernel."""
+    if x.ndim != 4 or x.shape[0] != 1 or x.numel() == 0 or unsqueeze_dim not in (1, 2):
+        return "requires nonempty batch-one rank-4 inputs in head-first or sequence-first layout"
+    if cos.shape != sin.shape or cos.shape != (1, x.shape[3 - unsqueeze_dim], 32) or x.shape[-1] < 64:
+        return "requires 32 angles per token and at least 64 head channels"
+    if x.dtype != torch.bfloat16:
+        return "requires BF16 head states"
+    if cos.dtype != torch.float32 or sin.dtype != torch.float32 or cos.requires_grad or sin.requires_grad:
+        return "requires fixed FP32 position tables"
+    return None
+
+
+def _rotate_trailing(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, unsqueeze_dim: int,
+    rotation: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
+) -> torch.Tensor:
+    """Expand pair tables and apply the selected implementation to the suffix."""
+    cos = cos.repeat_interleave(2, dim=-1).unsqueeze(unsqueeze_dim)
+    sin = sin.repeat_interleave(2, dim=-1).unsqueeze(unsqueeze_dim)
+    rotary_dim = cos.shape[-1]
+    prefix, rotary = x.split((x.shape[-1] - rotary_dim, rotary_dim), dim=-1)
+    rotated = rotation(rotary.float(), cos, sin).to(x.dtype)
+    return torch.cat((prefix, rotated), dim=-1) if prefix.shape[-1] else rotated
+
+
+def _native_trailing_interleaved(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, *, unsqueeze_dim: int = 1,
+) -> torch.Tensor:
+    def rotate(rotary: torch.Tensor, cosine: torch.Tensor, sine: torch.Tensor) -> torch.Tensor:
+        """Apply the reference rotation in the original adjacent-pair ordering."""
+        first, second = rotary.unflatten(-1, (-1, 2)).unbind(-1)
+        swapped = torch.stack((-second, first), dim=-1).flatten(-2)
+        return rotary * cosine + swapped * sine
+
+    return _rotate_trailing(x, cos, sin, unsqueeze_dim, rotate)
+
+
+def _load_npu_trailing_interleaved() -> TrailingInterleavedRopeFn:
+    extension = require_package("torch_npu")
+    require_symbol(extension, "npu_rotary_mul")
+
+    def rotate(rotary: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        """Apply the device kernel to the contiguous FP32 suffix."""
+        return extension.npu_rotary_mul(rotary.contiguous(), cos, sin, rotary_mode="interleave")
+
+    def run(
+        x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, *, unsqueeze_dim: int = 1,
+    ) -> torch.Tensor:
+        """Expand frequency tables and preserve the unrotated head channels."""
+        return _rotate_trailing(x, cos, sin, unsqueeze_dim, rotate)
+
+    return run
+
+
 def register_rope(registry: OpRegistry) -> None:
     """Register half, interleaved and partial rotation on compatible devices."""
-    registry.register_family("rope", specs=(ROPE, ROPE_INTERLEAVED, ROPE_INTERLEAVED_SINGLE))
+    registry.register_family("rope", specs=(ROPE, ROPE_INTERLEAVED, ROPE_INTERLEAVED_SINGLE,
+                                            ROPE_TRAILING_INTERLEAVED))
+    registry.register_impl(
+        ROPE_TRAILING_INTERLEAVED, name="native", devices=("cpu", "cuda", "npu"),
+        load=lambda: _native_trailing_interleaved,
+    )
+    registry.register_impl(
+        ROPE_TRAILING_INTERLEAVED, name="torch_npu", devices=("npu",), load=_load_npu_trailing_interleaved,
+    )
     registry.register_impl(ROPE, name="native", devices=("cpu", "cuda", "npu"), load=lambda: _native)
     registry.register_impl(
         ROPE_INTERLEAVED, name="native", devices=("cpu", "cuda", "npu"), load=lambda: _native_interleaved,

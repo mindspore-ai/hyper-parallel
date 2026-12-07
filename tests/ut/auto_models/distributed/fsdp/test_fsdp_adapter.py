@@ -52,6 +52,54 @@ class TestFSDPCustomPrecisionConfig(unittest.TestCase):
         clear_device_mesh_cache()
         self.addCleanup(clear_device_mesh_cache)
 
+    def test_explicit_units_preserve_order_and_leave_dense_parameters_with_root(self) -> None:
+        """Use flat execution order for prefetch and keep nominated parameters out of child units."""
+        model = _DecoderModel()
+        config = FSDP2Config(
+            wrapper_fqns=["layers.1", "layers.0", "head"],
+            root_param_fqns=["layers.0.bias"],
+            root_backward_prefetch_fqns=["head", "layers.0"],
+        )
+        mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("fsdp_shard",),
+                                rank_list=(0, 1), init_backend=False)
+        manager = FSDP2Manager(config, MeshContext(fsdp_non_moe_mesh=mesh))
+        for module in (model, *model.layers, model.head):
+            module.set_modules_to_forward_prefetch = unittest.mock.Mock()
+            module.set_modules_to_backward_prefetch = unittest.mock.Mock()
+
+        with patch("hyper_parallel.distributed._builder.fsdp_adapter.fully_shard") as wrap:
+            manager.parallelize(model)
+
+        self.assertEqual([call.args[0] for call in wrap.call_args_list],
+                         [model.layers[1], model.layers[0], model.head, model])
+        for call in wrap.call_args_list[:-1]:
+            self.assertEqual(call.kwargs["ignored_params"], {model.layers[0].bias})
+        self.assertIsNone(wrap.call_args_list[-1].kwargs["ignored_params"])
+        model.layers[1].set_modules_to_forward_prefetch.assert_called_once_with([model.layers[0]])
+        model.head.set_modules_to_backward_prefetch.assert_called_once_with([model.layers[0]])
+        model.set_modules_to_backward_prefetch.assert_called_once_with([model.head, model.layers[0]])
+
+    def test_invalid_explicit_units_fail_before_mutating_model(self) -> None:
+        """Reject nested, tied and missing units and invalid root prefetch targets."""
+        model = _DecoderModel()
+        model.head.register_parameter("shared", model.layers[0].weight)
+
+        for config, reason in (
+            (FSDP2Config(wrapper_fqns=["layers.1", "layers"]), "nested module"),
+            (FSDP2Config(wrapper_fqns=["layers.0"]), "shares parameters"),
+            (FSDP2Config(wrapper_fqns=["missing"]), "matched no child module"),
+            (FSDP2Config(wrapper_fqns=["layers.1"], root_backward_prefetch_fqns=["head"]),
+             "Unknown root backward prefetch"),
+        ):
+            with self.subTest(config=config):
+                manager = FSDP2Manager(config, MeshContext())
+                with (
+                    patch("hyper_parallel.distributed._builder.fsdp_adapter.fully_shard") as wrap,
+                    self.assertRaisesRegex(ValueError, reason),
+                ):
+                    manager.parallelize(model)
+                wrap.assert_not_called()
+
     def test_graph_unit_bindings_follow_actual_inner_parameter_claims(self):
         """Dry unit binding excludes inner/ignored identities without installing hooks."""
         model = _DecoderModel()

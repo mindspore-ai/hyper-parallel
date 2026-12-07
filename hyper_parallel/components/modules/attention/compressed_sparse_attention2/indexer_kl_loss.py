@@ -188,6 +188,7 @@ def shared_compressed_indexer_kl_loss(
         compress_ratio: int = 1,
         query_segments: tuple[tuple[int, int, int, int, int], ...] | None = None,
         use_fused: bool = False,
+        native_topk: int = 512,
 ) -> torch.Tensor:
     """Compute the sparse-stage DSA KL objective on V4.1 compressed keys.
 
@@ -216,7 +217,7 @@ def shared_compressed_indexer_kl_loss(
             raise NotImplementedError("Fused KL does not support TP score/teacher reduction")
         if query_segments is None:
             raise ValueError("Fused KL requires document-local causal query_segments")
-        validate_fused_kl_inputs(index_query, index_key, merge_weight, topk_indices)
+        validate_fused_kl_inputs(index_query, index_key, merge_weight, topk_indices, native_topk=native_topk)
         # The fused kernel consumes the full bank using the codec's original dtype.
         teacher_key = (
             CSA2CacheQuantizer.dequantize(compressed_key)
@@ -225,7 +226,7 @@ def shared_compressed_indexer_kl_loss(
         return sparse_lightning_indexer_kl_loss(
             index_query, index_key, merge_weight, attention_query.detach(), teacher_key.detach(),
             topk_indices, sinks.detach(), attention_scale, loss_coeff, query_chunk_size,
-            compress_ratio, query_segments,
+            compress_ratio, query_segments, native_topk=native_topk,
         )
     return _SharedCompressedIndexerKLLoss.apply(
         index_query,

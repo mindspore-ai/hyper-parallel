@@ -46,7 +46,8 @@ class DeepseekV41MegaMoeExperts(nn.Module):
     def __init__(self, *, module: nn.Module, module_fqn: str = "",
                  context: Mapping[str, Any] | None = None,
                  dispatch_mode: str = "push", initial_capacity_factor: float | None = None,
-                 capacity_growth_factor: float | None = None, initializer_range: float = 0.02) -> None:
+                 capacity_growth_factor: float | None = None, initializer_range: float = 0.02,
+                 apply_probs_before_fc2: bool = False) -> None:
         """Convert a full HF holder before EP partitioning and FSDP construction.
 
         Args:
@@ -57,6 +58,8 @@ class DeepseekV41MegaMoeExperts(nn.Module):
             initial_capacity_factor: Push initial receive capacity; None uses the executor default.
             capacity_growth_factor: Push capacity growth multiplier; omit for pull.
             initializer_range: Standard deviation used for meta-model random initialization.
+            apply_probs_before_fc2: Apply routing probabilities before the bias-free down projection.
+                This may change BF16 rounding compared with weighting expert outputs.
         """
         super().__init__()
         del module_fqn
@@ -71,6 +74,9 @@ class DeepseekV41MegaMoeExperts(nn.Module):
         self.dispatch_mode = dispatch_mode
         self.initial_capacity_factor = initial_capacity_factor
         self.capacity_growth_factor = capacity_growth_factor
+        if not isinstance(apply_probs_before_fc2, bool):
+            raise TypeError("apply_probs_before_fc2 must be a bool")
+        self.apply_probs_before_fc2 = apply_probs_before_fc2
         source_limit = _swiglu_limit(module.limit)
         if not isinstance(module.act_fn, (nn.SiLU, type(ACT2FN["silu"]))):
             raise ValueError("MegaMoe Trainer replacement requires SiLU")
@@ -111,6 +117,14 @@ class DeepseekV41MegaMoeExperts(nn.Module):
         from hyper_multicore import MegaMoeExperts, SwiGLUParameters  # pylint: disable=C0415
         from hyper_multicore.experimental import MegaMoeTuningOptions  # pylint: disable=C0415
 
+        numerics_kwargs = {}
+        if self.apply_probs_before_fc2:
+            try:
+                from hyper_multicore import MegaMoeNumericsOptions  # pylint: disable=C0415
+            except ImportError as exc:
+                raise RuntimeError("apply_probs_before_fc2 requires HyperMulticore with MegaMoeNumericsOptions") from exc
+            numerics_kwargs["numerics_options"] = MegaMoeNumericsOptions(apply_probs_before_fc2=True)
+
         self._executor = MegaMoeExperts(
             hidden_size=self.hidden_size,
             intermediate_size=self.intermediate_size, num_experts=self.global_experts,
@@ -120,6 +134,7 @@ class DeepseekV41MegaMoeExperts(nn.Module):
                 dispatch_mode=self.dispatch_mode, initial_capacity_factor=self.initial_capacity_factor,
                 capacity_growth_factor=self.capacity_growth_factor,
             ),
+            **numerics_kwargs,
         )
 
     def forward(self, hidden_states: torch.Tensor, top_k_index: torch.Tensor,

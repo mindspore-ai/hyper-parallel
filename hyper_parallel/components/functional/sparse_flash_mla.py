@@ -201,9 +201,9 @@ def supports_fused_attention_inputs(query: torch.Tensor, ratio: int, window: int
         return False
     if query.shape[-1] != 512 or window != 128 or ratio not in (0, 1, 2, 4):
         return False
-    if query.shape[1] not in (1, 2, 4, 8, 16, 32, 64, 128) or query.shape[2] == 0:
+    if query.shape[1] not in (1, 2, 4, 8, 16, 32, 64, 96, 128) or query.shape[2] == 0:
         return False
-    if ratio and not 0 <= topk <= 512:
+    if ratio and not 0 <= topk <= 1024:
         return False
     return True
 
@@ -429,6 +429,14 @@ def sparse_flash_mla(
         ordinary physical batch uses BSND. Empty compressed prefixes form a
         separate SWA-only TND group without inventing compressed keys.
     """
+    if query.shape[1] == 96:
+        # Each head has an independent softmax and sink. Autograd sums the shared KV gradients.
+        outputs = [
+            sparse_flash_mla(part, raw_key, main_key, indices, bias, scale, ratio, window, query_offset,
+                             segments, raw_key_offset, main_key_offset, raw_document_starts)
+            for part, bias in zip(query.split((64, 32), dim=1), sinks.split((64, 32)))
+        ]
+        return torch.cat(outputs, dim=2)
     if len(segments) == 1:
         return _bsnd_sparse_flash_mla(
             query, raw_key, main_key, indices, sinks, scale, ratio, window, query_offset, segments[0],
