@@ -260,23 +260,16 @@ def _uses_attention_grad_metadata(device: torch.device) -> bool:
 
 
 def supports_fused_attention_inputs(query: torch.Tensor, ratio: int, window: int, topk: int = 512) -> bool:
-    """Check the validated attention input contract without importing operators.
+    """Check adapter structure; let native operators validate device and capabilities.
 
     Args:
         query: Main Q [batch, heads, queries, dimension].
-        ratio: Model ratio, zero for a pure SWA layer.
-        window: Raw attention window, including the current token.
-        topk: Logical compressed selection width, before padding; zero means no complete compressed key.
+        ratio: Model compression ratio, zero for a pure SWA layer.
+        window: Positive raw attention window, including the current token.
+        topk: Nonnegative logical compressed selection width before padding.
     """
-    if query.device.type != "npu" or query.dtype != torch.bfloat16:
-        return False
-    if query.shape[-1] != 512 or window != 128 or ratio not in (0, 1, 2, 4):
-        return False
-    if query.shape[1] not in (1, 2, 4, 8, 16, 32, 64, 128) or query.shape[2] == 0:
-        return False
-    if ratio and not 0 <= topk <= 512:
-        return False
-    return True
+    return query.ndim == 4 and ratio >= 0 and window > 0 and topk >= 0
+
 
 
 @lru_cache(maxsize=128)
@@ -379,8 +372,6 @@ def _bsnd_sparse_flash_mla(
     Returns:
         Attention output in [B, Q, H, D].
     """
-    if query.dtype != torch.bfloat16 or query.shape[-1] != 512 or window != 128:
-        raise ValueError("V4 attention requires BF16, head_dim=512, and window=128")
     start, end, key_start, key_end, residual = segment
     document_start = dict(raw_document_starts).get(start, key_start * max(ratio, 1))
     raw_left = max(document_start, query_offset + start - window + 1)
@@ -507,8 +498,6 @@ def sparse_flash_mla(
         )
     if query.shape[0] != 1:
         raise ValueError("Packed Sparse Flash MLA requires batch size one")
-    if query.dtype != torch.bfloat16 or query.shape[-1] != 512 or window != 128:
-        raise ValueError("V4 attention requires BF16, head_dim=512, and window=128")
     document_starts = dict(raw_document_starts)
     output = None
     for has_keys in (True, False):

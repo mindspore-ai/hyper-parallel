@@ -77,6 +77,7 @@ The V4.1 adapters use the optional `cann_ops_transformer` PyTorch extension:
 | Component | Required entry points |
 | --- | --- |
 | Indexer | `lightning_indexer` (LI V2), `lightning_indexer_metadata` when required by the device |
+| Candidate Indexer | `lightning_indexer` candidate overload (producer), `sparse_lightning_indexer` (consumer) |
 | Attention | `sparse_flash_mla`, `sparse_flash_mla_grad`, `sparse_flash_mla_metadata`; `sparse_flash_mla_grad_metadata` on Ascend 950/A5 |
 | Indexer KL | `sparse_lightning_indexer_kl_loss_grad`, `sparse_lightning_indexer_kl_loss_grad_metadata` |
 
@@ -97,13 +98,23 @@ standard wheel build (`bash build.sh --torch_extension`), without `--ops` or
 
 | Dependency | Tested configuration |
 | --- | --- |
-| CANN Toolkit | 9.0.0 |
+| CANN Toolkit / device | 9.2.0 / Ascend 910B3 |
 | Python / PyTorch / torch-npu | 3.11 / 2.10.0 / 2.10.0 |
-| ops-transformer source | `0b08075141913daeaf1e856faf7480ed393c8949` |
+| ops-transformer source | `00a7022ac01167b75d887729d61f3fe788887657` |
 | Python extension | `cann_ops_transformer` 1.0.0, built from the source revision above |
 
 The source revision identifies the tested operator interfaces; the wheel version
-alone does not identify them.
+alone does not identify them. Build the host library, device kernels and Python
+extension from the same revision. When changing the native operator selection,
+use a clean build: stale `ops-info` or `binary_info_config` registration can cause
+a new host tiling library to execute an older device kernel. Load the generated
+vendor environment before starting Python, including on every distributed worker.
+
+The native package must include LI V2, Sparse Lightning Indexer, SMLA and its
+backward, and Sparse Lightning Indexer KL Loss Grad, together with their metadata
+entries. Importing the package alone does not verify that those kernels are installed.
+Candidate support is documented for A2/A3 at this revision; ordinary attention or
+quantized Linear support on another device does not establish candidate support.
 
 ### Configuration
 
@@ -124,8 +135,19 @@ plan_overrides:
 `false` (default) uses the Torch reference implementation without this extension.
 `true` requires the fused entry points used by the model's execution path and
 raises on missing entries or unsupported inputs, without automatic fallback.
-The fused path supports ordinary causal CSA with compression ratio 1 or 2;
-candidate-pool selection is not supported.
+Head count, dtype, device and native shape capabilities are checked by the selected
+operator, without a framework head-count allowlist. The adapters still validate
+logical Q/K/weight relationships, document coordinates and selection semantics.
+
+Candidate producers return token TopK and candidate blocks; consumers restrict
+selection to those blocks. Sorted token IDs and optional FP32 selected scores
+keep identical slot order, including invalid `-1` slots. Packed candidate banks
+require block-aligned document starts. The CSA2 module also checks that candidate
+capacity and compression ratios satisfy the causal valid-count contract used by
+SMLA and KL; a larger pool alone does not make r2-to-r1 consumers valid.
+
+See the [CSA2 module guide](../modules/attention/compressed_sparse_attention2/README.md)
+for fused TP layouts, supported combinations and `indexer_kl_backward`.
 
 ## SiTU and block attention residuals
 

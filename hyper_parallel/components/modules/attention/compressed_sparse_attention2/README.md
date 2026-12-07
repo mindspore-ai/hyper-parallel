@@ -27,7 +27,7 @@ To retain loaded weights, pass `module=source_attention` instead of `config`. Pa
 | >1 | false | CP reference CSA2 |
 | >1 | true | CP fused CSA2 |
 
-The boolean selects the existing Lightning Indexer V2, Sparse Flash MLA and sparse Indexer KL adapters together. Unsupported fused inputs raise errors; they do not fall back to reference operations. Fusion and Indexer load balancing currently require TP=1. Reference TP and TP sequence parallel use the family's declared projection layouts and framework-owned TP/SP input/output boundaries.
+The boolean selects the existing Lightning Indexer V2, Sparse Flash MLA and sparse Indexer KL adapters together. Unsupported fused inputs raise errors; they do not fall back to reference operations. Fused TP replicates the complete Indexer heads and sums teacher head mass across TP before normalization. Indexer load balancing still requires TP=1. Both execution modes use the family's declared projection layouts and framework-owned TP/SP input/output boundaries. Native hardware capabilities, including head counts, are checked by the operator; the family validates the sharding and document contracts.
 
 ## Model configuration
 
@@ -50,6 +50,59 @@ plan_overrides:
 `main_kv_comm` accepts `all_gather` (default) and document-prefix `all_to_all_v`. SWA raw KV uses the existing document-aware halo A2AV path. Index K uses the existing gather path. `indexer_load_balance` accepts `none`, `zigzag`, `greedy` and `hybrid`. Greedy/hybrid accept `indexer_balance_block_size`; hybrid also requires `indexer_zigzag_min_length`. These options preserve the current task planning, low-rank `qr` transport and owner-side KL semantics.
 
 For a family target, remove the old `*.self_attn.forward` replacement and `tp_divide_attrs: [num_groups]` rules. The family layout and CP stage binding own these responsibilities; the former model-owned attention wrapper is no longer an importable entry.
+
+## Candidate selection and KL execution
+
+Candidate configuration comes from the model: `v41_candidate_source_layer_id`,
+`v41_candidate_topk_blocks` and `v41_candidate_block_size`. Validation builders
+keep candidates disabled by default. The producer uses the official LI V2
+candidate overload; subsequent Indexer layers use Sparse Lightning Indexer.
+Reuse layers consume the existing TopK and do not add another KL objective.
+
+The reference implementation retains the same candidate IDs, per-document causal
+mask and sorted token selection. Fused candidate selection currently requires:
+
+- Block-aligned compressed-bank document starts, in addition to compression-aligned
+  packed document lengths. Natural document compression without candidates keeps
+  its existing support.
+- Enough candidate keys to fill SMLA/KL's causal TopK count. For a pruned pool,
+  `(candidate_topk_blocks - 1) * candidate_block_size + 1 >= index_topk` accounts for
+  the partially visible last block.
+- A consumer compression ratio no smaller than the producer's. Keeping r2 block
+  IDs unchanged in an r1 bank leaves early rows short of the inferred causal key
+  count; even a large configured pool does not supply the missing keys. This
+  composition raises before execution, rather than silently changing block IDs.
+- No Indexer load balancing with candidates. Fused TP itself may use candidates.
+
+`indexer_kl_backward: false` is the default. It computes native KL gradients in
+forward and saves them for backward. Set `indexer_kl_backward: true` alongside
+`use_fused_ops: true` to keep the original teacher target and execute KLGrad once
+in the actual first-order backward. This option does not change the teacher:
+selected main KV plus sink, per-head softmax, then head-mass SUM and normalization;
+raw SWA keys are excluded. Both modes reuse the detached teacher during framework
+checkpoint replay.
+
+The deferred path requests FP32 selected logits from LI and transfers them with
+TopK through the existing owner-return path. Stable masked log-softmax produces
+the detached `indexer_kl_loss` metric without a host-side underflow check. It logs
+the coefficient-weighted sum of Full/Reindex KL objectives. Trainer aggregates
+local means with the same task-token weights used for auxiliary-gradient scaling,
+across GAS and DP/CP; the metric is independent of the upstream backward seed.
+This does not redefine which padding queries contribute to Indexer KL.
+
+The zero scalar returned by deferred KL carries gradients, not the metric.
+Outside Trainer, callers of the functional API can supply a metric recorder.
+Student Q/K/weights and the teacher target are saved through autograd/checkpoint;
+there is no cross-step activation cache. At local Q=8192 and TopK=512, each FP32
+teacher target or selected-score tensor is 16 MiB. Deferred execution avoids
+retaining forward-computed dIndexK but does not make these inputs free.
+No backward communication overlap is added by this option.
+
+Padding validity is separate from labels: a real prompt token with label `-100`
+remains a valid router token. The text packer propagates `token_valid_mask` through
+CP slicing and TP broadcast; the V4.1 runtime supplies it to routed MoE. Router
+metadata follows the routed hidden-state TP/SP layout. This avoids treating
+physical padding as data or inferring padding from CE labels.
 
 ## Quantized Linear modules
 
@@ -95,8 +148,9 @@ Only selected modules need to satisfy the format's shape constraints. Both
 backends require Ascend 950PR/950DT (A5) and their corresponding `torch_npu`
 quantization/matmul operators. MXFP8 dimensions, including TP-local dimensions,
 must be multiples of 32. HiF8 does not use this MX block-alignment restriction.
-The Linear factory rejects PP. CSA2 fusion and Indexer load balancing require
-TP=1 independently of the Linear format.
+The Linear factory rejects PP. Indexer load balancing requires TP=1.
+The fused TP layout below is independent of the Linear format; BF16 validation
+does not establish numerical acceptance of a quantized combination.
 
 The CSA2 factory converts the selected Linear modules internally after local/CP
 child adaptation, so no child replacement rules are needed. Parameters,
@@ -211,8 +265,8 @@ All parameter names below are relative to `model.layers.<layer>.self_attn`.
 | `compressor.wkv.weight` | `[d, D]` | `Replicate` | `[d, D]` |
 | `compressor.wgate.weight` | `[d, D]` | `Replicate` | `[d, D]` |
 | `compressor.norm.weight` | `[d]` | `Replicate` | `[d]` |
-| `indexer.q_b_proj.weight` | `[I*di, Rq]` | `Shard(0)`, complete Indexer heads | `[(I/P)*di, Rq]` |
-| `indexer.weights_proj.weight` | `[I, D]` | `Shard(0)`, same Indexer heads | `[I/P, D]` |
+| `indexer.q_b_proj.weight` | `[I*di, Rq]` | Reference: `Shard(0)`; fused: `Replicate` | Reference: `[(I/P)*di, Rq]`; fused: full shape |
+| `indexer.weights_proj.weight` | `[I, D]` | Reference: `Shard(0)`; fused: `Replicate` | Reference: `[I/P, D]`; fused: full shape |
 | `indexer.wk.weight` | `[di, d]` | `Replicate` | `[di, d]` |
 | `indexer.k_norm.weight` | `[di]` | `Replicate` | `[di]` |
 
@@ -222,7 +276,9 @@ the source layer's main KV and Index K; Reuse layers own neither. `wgate` exists
 only for compression ratios greater than one. Current V4.1 projections are
 bias-free. No checkpoint parameter names or global tensor shapes are changed.
 
-`H`, `G`, and, where present, `I` must be divisible by `P`. In particular,
+`H` and `G` must be divisible by `P`; reference Indexer heads also require
+`I % P == 0`. Fused Indexer heads are replicated and have no TP divisibility
+requirement. In particular,
 `o_a_proj` keeps each group's full input width `H*d/G`: TP selects whole groups,
 then `o_b_proj` produces a partial hidden output from those local groups. It does
 not split the head dimension or independently split the two output projections.
@@ -252,19 +308,23 @@ normalization. The CP/TP member binds that reduction to the existing TP group;
 an output-only reduction would not provide the same selection or teacher.
 
 Raw KV, compressed main KV and Index K each have one head shared by the query
-heads within a TP rank,
-while Q and sinks have local heads. `main_kv_comm` selects how CP distributes the
-main activation bank and does not change any parameter placement. Fusion and
-Indexer task balancing still require TP=1; this table does not extend their
-supported topology.
+heads within a TP rank, while main Q and sinks have local heads. Fused LI selects
+TopK after its internal sum over all Indexer heads; independent local-head TopK
+results cannot recover that selection. Fused TP therefore duplicates Index Q and
+merge-weight projection/selection instead of attempting to merge local TopK.
+The teacher sums unnormalized main-head mass across TP once before normalization.
+With loss-parallel output gradients, the replicated Indexer contribution is divided
+by TP size before the framework's gradient SUM, avoiding duplicate objectives.
+`main_kv_comm` changes CP activation distribution, not parameter placement.
+Indexer task balancing remains limited to TP=1.
 
 ## Responsibilities and execution
 
 - [Algorithm](compressed_sparse_attention2.py): complete local CSA2 forward, interleaved partial RoPE and per-forward shared bank state. It does not own process groups or communication scheduling.
-- [CP member](cp_compressed_sparse_attention2.py): raw halo, compressed boundary/bank exchange, Indexer input/TopK dispatch and launch/wait ordering. It also binds the reference path's TP head SUM before TopK and teacher normalization; TP/SP ports use the common boundary executor.
+- [CP member](cp_compressed_sparse_attention2.py): raw halo, compressed boundary/bank exchange, Indexer input/TopK dispatch and launch/wait ordering. It also binds reference student-score TP SUM and both paths' teacher-mass TP SUM; TP/SP ports use the common boundary executor.
 - [Compressor](compressor.py): learned non-overlapping pooling and normalization. The CP subclass completes projected boundary rows inside the managed compressor call.
 - [Indexer](indexer.py): owner/worker projections and reference/fused selection. The CP subclass schedules key exchange and selection dispatch inside the managed Indexer call, retaining FSDP/checkpoint boundaries.
-- [Indexer KL](indexer_kl_loss.py): the owner-side KL objective, precomputed reference gradients and strict native dispatch.
+- [Indexer KL](indexer_kl_loss.py): the owner-side KL objective, precomputed reference gradients and strict native dispatch, including optional deferred native gradients.
 - [Document layout](document_layout.py): immutable document boundaries, local complete-block plans, prepared indices and graph-packing representations. Communication is explicit in the CP member, not hidden in metadata preparation.
 - [Family](compressed_sparse_attention2_family.py): allowlisted selection, parameter/port sharding and validation of the runtime stage protocol.
 
