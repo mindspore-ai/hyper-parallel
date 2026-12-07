@@ -26,7 +26,7 @@ from unittest.mock import patch
 import torch
 from torch import nn
 
-from hyper_parallel.components.modules import family as registry
+from hyper_parallel.components.modules import module_family as registry
 from hyper_parallel.components.modules.module_family import (
     FamilyShardingContext, ModuleFamily, _record_family_layouts, build_family, register_module_family,
 )
