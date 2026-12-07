@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any
 
 from torch import nn
@@ -53,10 +54,12 @@ def _normalize_load_balance(value: bool | str, name: str) -> str:
     raise ValueError(f"{name} must be false or 'zigzag'")
 
 
-def _gqa_cp_options(config: Any) -> dict[str, Any]:
-    """Read and validate the GQA CP options stored on attention config."""
+def _gqa_cp_options(config: Any, overrides: Any = None) -> dict[str, Any]:
+    """Validate config defaults combined with explicit family-request overrides."""
     options = {name: getattr(config, name, default)
                for name, default in _DEFAULT_GQA_CP_OPTIONS.items()}
+    options.update({name: value for name, value in (overrides or {}).items()
+                    if name in _DEFAULT_GQA_CP_OPTIONS and value is not None})
     for name in ("ulysses_cp_size", "kv_cp_size", "ring_cp_size"):
         value = options[name]
         if not isinstance(value, int) or isinstance(value, bool) or value < 1:
@@ -80,14 +83,14 @@ def _gqa_cp_options(config: Any) -> dict[str, Any]:
     return options
 
 
-def _store_gqa_cp_options(config: Any, module: nn.Module | None, options: dict[str, Any]) -> None:
-    """Store module-level CP overrides on the config consumed by the CP member."""
-    attention_config = config if config is not None else getattr(module, "config", None)
-    if attention_config is None:
-        raise ValueError("GQA CP options require an attention config")
-    for name, value in options.items():
+def _gqa_member_config(config: Any, module: nn.Module | None, **overrides: Any) -> Any:
+    """Copy only the attention config, preserving the original source module and weights."""
+    source = config if module is None else module.config
+    result = deepcopy(source)
+    for name, value in overrides.items():
         if value is not None:
-            setattr(attention_config, name, value)
+            setattr(result, name, value)
+    return result
 
 
 def validate_gqa_family(*, config: Any, module: nn.Module | None, context: Any, member: Any) -> None:
@@ -101,7 +104,8 @@ def validate_gqa_family(*, config: Any, module: nn.Module | None, context: Any, 
         raise ValueError("GQA head counts must be positive integers")
     if not isinstance(member.arguments.get("fuse_qkv", True), bool):
         raise TypeError("GQA fuse_qkv must be boolean")
-    options = _gqa_cp_options(config)
+    # Both Python and YAML supply overrides through the family request.
+    options = _gqa_cp_options(config, member.arguments)
     if options["ulysses_cp_size"] * options["kv_cp_size"] * options["ring_cp_size"] != member.axis_sizes["cp"]:
         raise ValueError(
             "GQA CP factors must multiply to accelerator.cp_size: "
@@ -178,8 +182,20 @@ def gqa_local_parallel_spec(*, module: nn.Module, member: Any) -> ParallelModule
 
 def _build_local(
     *, config: Any = None, module: nn.Module | None = None, fuse_qkv: bool = True,
+    ulysses_cp_size: int | None = None, ulysses_cp_strategy: str | None = None,
+    kv_cp_size: int | None = None, kv_cp_strategy: str | None = None,
+    ring_cp_size: int | None = None, ring_cp_strategy: str | None = None,
+    ring_cp_load_balance: bool | str | None = None,
+    cp_comm_overlap: bool | None = None, prune_documents: bool | None = None,
 ) -> nn.Module:
-    """Build standalone GQA math without receiving family-owned CP controls."""
+    """Construct standalone GQA from the family request without changing source config."""
+    config = _gqa_member_config(
+        config, module, ulysses_cp_size=ulysses_cp_size, ulysses_cp_strategy=ulysses_cp_strategy,
+        kv_cp_size=kv_cp_size, kv_cp_strategy=kv_cp_strategy,
+        ring_cp_size=ring_cp_size, ring_cp_strategy=ring_cp_strategy,
+        ring_cp_load_balance=ring_cp_load_balance, cp_comm_overlap=cp_comm_overlap,
+        prune_documents=prune_documents,
+    )
     return GroupedQueryAttentionModule(config=config, module=module, fuse_qkv=fuse_qkv)
 
 
@@ -215,7 +231,8 @@ def GroupedQueryAttention(  # pylint: disable=invalid-name
     Returns:
         The local or CP member with fixed parameter names and family provenance.
     """
-    _store_gqa_cp_options(config, module, {
+    # YAML reaches build_family directly, so the public factory only forwards options.
+    options = {
         "ulysses_cp_size": ulysses_cp_size,
         "ulysses_cp_strategy": ulysses_cp_strategy,
         "kv_cp_size": kv_cp_size,
@@ -225,9 +242,9 @@ def GroupedQueryAttention(  # pylint: disable=invalid-name
         "ring_cp_load_balance": ring_cp_load_balance,
         "cp_comm_overlap": cp_comm_overlap,
         "prune_documents": prune_documents,
-    })
+    }
     return build_family(GroupedQueryAttention, config=config, module=module, module_fqn=module_fqn,
-                        context=context, mesh=mesh, fuse_qkv=fuse_qkv)
+                        context=context, mesh=mesh, fuse_qkv=fuse_qkv, **options)
 
 
 register_module_family(ModuleFamily(
