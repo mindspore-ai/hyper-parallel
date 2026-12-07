@@ -1256,9 +1256,17 @@ class HSDPParamV2:
         if self.unsharded_accumulated_grad is not None:
             self._grad = self.unsharded_accumulated_grad_data
             self.unsharded_accumulated_grad = None
-        else:
+        elif self.unsharded_param.grad is not None:
             self._grad = self.unsharded_grad_data
             self.unsharded_param.grad = None
+        else:
+            # The true gradient of a param with no grad is exactly zero
+            # (e.g. sparse-MoE experts unused on this rank); reduce exact
+            # zeros so the collective shapes stay rank-invariant.
+            param = self.unsharded_param
+            self._grad = torch.zeros(
+                param.shape, dtype=param.dtype, device=param.device
+            )
         self._grad = self._grad.to(self.reduce_comm_dtype(self._grad))
         shard_dim = self.hsdp_placement.dim
         if self.shard_world_size <= 1:
