@@ -192,6 +192,22 @@ def _attach_optimizer_swap(optimizer: Any, config: OptimizerSwapConfig) -> Any:
     return optimizer
 
 
+def _add_model_extra_metrics(
+    trainer: BaseTrainer, outputs: ModelOutput, loss_dict: dict[str, torch.Tensor],
+) -> None:
+    """Append model diagnostics without replacing the aggregated losses."""
+    extra_metrics = getattr(outputs, "extra_metrics", None)
+    if extra_metrics is None:
+        model = getattr(trainer, "model", None)
+        extra_metrics = getattr(model, "pending_extra_metrics", None)
+        if extra_metrics is not None:
+            model.pending_extra_metrics = None
+    if extra_metrics:
+        for name, value in extra_metrics.items():
+            if name not in loss_dict:
+                loss_dict[name] = value.detach().float()
+
+
 class BaseTrainer(Stateful, ABC):
     """
     Base trainer class for distributed model training.
@@ -848,8 +864,10 @@ class BaseTrainer(Stateful, ABC):
             tp_group=self.device_mesh["tp"].get_group() if self.mesh.sequence_parallel else None,
         )
         self.state = TrainerState()
-        # Raw AUX is not normalized with the backward loss; average its observations.
-        self.environ_meter_callback = EnvironMeterCallback(self, microbatch_mean_metrics=("router_aux_loss",))
+        adapter = resolve_model_adapter(self.model)
+        self.environ_meter_callback = EnvironMeterCallback(
+            self, microbatch_sum_metrics=() if adapter is None else adapter.microbatch_sum_metrics,
+        )
         self.logging_callback = LoggingCallback(self)
         self.evaluate_callback = EvaluateCallback(self)
         self.garbage_collection_callback = GarbageCollectionCallback(self)
@@ -1061,17 +1079,8 @@ class BaseTrainer(Stateful, ABC):
             device_mesh=self.mesh,
         )
         loss = torch.stack(list(loss_dict.values())).sum()
-        # Model-declared extra metrics join the logged mapping only after
-        # the backward loss is fixed: log-only, never part of the loss.
-        extra_metrics = getattr(outputs, "extra_metrics", None)
-        if extra_metrics is None:
-            model_ref = getattr(self, "model", None)
-            extra_metrics = getattr(model_ref, "pending_extra_metrics", None)
-            if extra_metrics is not None:
-                model_ref.pending_extra_metrics = None
-        if extra_metrics:
-            for name, value in extra_metrics.items():
-                loss_dict[name] = value.detach().float()
+        # Finalize the backward loss before appending log-only diagnostics.
+        _add_model_extra_metrics(self, outputs, loss_dict)
         # Log-only outputs share the eager/graph path without entering backward loss.
         moe_monitor = getattr(self, "moe_monitor", None)
         if moe_monitor is not None:

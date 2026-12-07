@@ -41,14 +41,22 @@ class EnvironMeterCallback(Callback):
     consume those dictionaries without recalculating or reducing metrics.
     """
 
-    def __init__(self, trainer: Any, *, microbatch_mean_metrics: Sequence[str] = ()) -> None:
+    def __init__(
+        self,
+        trainer: Any,
+        *,
+        microbatch_mean_metrics: Sequence[str] = (),
+        microbatch_sum_metrics: Sequence[str] = (),
+    ) -> None:
         """Initialize per-step and cumulative counters.
 
         Args:
             trainer: Trainer that owns the callback lifecycle.
-            microbatch_mean_metrics: Raw metric names to average over observed
-                micro-batches before the existing DP+CP mean reduction. Other
-                metrics retain the step values supplied by the Trainer.
+            microbatch_mean_metrics: Explicit names to average over observed
+                micro-batches. With Trainer-provided objective names, all
+                non-objective metrics are averaged as well.
+            microbatch_sum_metrics: Diagnostic names that keep the Trainer's
+                accumulated sum.
         """
         super().__init__(trainer)
         self._step_start_time = 0.0
@@ -57,6 +65,7 @@ class EnvironMeterCallback(Callback):
         self._local_step_seq_len_sq: Any = None
         self._local_step_samples = 0
         self._microbatch_mean_metrics = tuple(microbatch_mean_metrics)
+        self._microbatch_sum_metrics = tuple(microbatch_sum_metrics)
         self._local_mean_metrics: dict[str, tuple[Any, int]] = {}
         self._consumed_tokens = 0
         self._consumed_samples = 0
@@ -394,9 +403,14 @@ class EnvironMeterCallback(Callback):
         self._accumulate_batches(micro_batch)
 
     def on_micro_step_end(self, state: TrainerState, loss_dict: dict[str, Any], **kwargs: Any) -> None:
-        """Accumulate explicitly registered micro-batch means without host reads."""
+        """Accumulate diagnostic means over observed micro-batches without host reads."""
         del state, kwargs
-        for name in self._microbatch_mean_metrics:
+        metric_names = set(self._microbatch_mean_metrics)
+        loss_names = getattr(self.trainer, "loss_names", None)
+        if loss_names is not None:
+            metric_names.update(loss_dict.keys() - loss_names)
+        metric_names.difference_update(self._microbatch_sum_metrics)
+        for name in metric_names:
             value = loss_dict.get(name)
             if value is not None:
                 total, count = self._local_mean_metrics.get(name, (None, 0))

@@ -103,6 +103,7 @@ MODEL_SPEC = ModelAdapterSpec(
     encoder_parallel=_load_encoder_parallel_spec,
     loss=_load_loss,
     pipeline_parallel=_load_pipeline,
+    microbatch_sum_metrics=("dspark_supervised_tokens",),
 )
 
 register_custom_model(
