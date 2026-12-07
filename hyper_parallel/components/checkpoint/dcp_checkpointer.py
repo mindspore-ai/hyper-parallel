@@ -25,6 +25,7 @@ import gc
 import logging
 import os
 from functools import partial
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import torch
@@ -713,6 +714,12 @@ class DistributedCheckpointer(CheckpointerBase):
         # configured ``extra_state_per_rank`` may differ from the producing run.
         extra_state_file = self._extra_state_path(path, _get_rank())
         from_file = os.path.isfile(extra_state_file)
+        if not from_file:
+            # New ranks have no old RNG file. Common progress comes from rank zero;
+            # stateful loaders separately restore the complete logical data streams.
+            fallback = self._extra_state_path(path, 0)
+            if os.path.isfile(fallback):
+                extra_state_file, from_file = fallback, True
 
         if extra_state_skeleton is not None and not from_file:
             skeleton = dict(extra_state_skeleton)
@@ -778,6 +785,25 @@ class DistributedCheckpointer(CheckpointerBase):
                 "PEFT checkpoint trainable keys differ from the current model: "
                 f"missing={missing[:10]}, unexpected={unexpected[:10]}"
             )
+
+    def load_rank_dataloader_states(self, path: str, global_step: int) -> list[dict[str, Any]]:
+        """Read saved data streams, including ranks absent from the current mesh.
+
+        Args:
+            path: Complete checkpoint step directory.
+            global_step: Expected committed optimizer step.
+        """
+        files = sorted((Path(path) / _EXTRA_STATE_DIR).glob("extra_state_rank_*.pt"))
+        if not files:
+            raise ValueError("Elastic Online resume requires checkpoint.save_extra_state_per_rank=true")
+        states = []
+        for file in files:
+            extra = torch.load(file, map_location="cpu", weights_only=False)
+            if extra["global_step"] != global_step:
+                raise ValueError("Checkpoint rank states belong to different optimizer steps")
+            if extra.get("train_dataloader"):
+                states.append(extra["train_dataloader"])
+        return states
 
     def _read_extra_state(
         self,

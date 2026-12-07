@@ -35,6 +35,7 @@ from hyper_parallel.data.batching.dynamic_batch import (
     _TokenBatchPipeline,
 )
 from hyper_parallel.data.batching.build_collate_fn import TextPackingCollator
+from hyper_parallel.data.batching.elastic_online import ElasticOnlineStreams, online_state
 from hyper_parallel.data.dataset_logging import get_dataset_logger
 from hyper_parallel.data.parallel import build_dataset_batch_sampler
 from hyper_parallel.data.parallel.batch_sampler import (
@@ -774,19 +775,22 @@ class _DynamicBatchLoader(ABC):
         # Resuming training from a checkpoint
         self._buffer_checkpoint = self._build_buffer_checkpoint(dataset, save_by_idx)
 
-        self.source_dataloader = FixedBatchDataLoader(
-            dataset=self._buffer_checkpoint.source_dataset,
-            batch_sampler=batch_sampler,
+        self._elastic_streams = None
+        self._batches_yielded = 0
+        self._source_options = {
+            "dataset": self._buffer_checkpoint.source_dataset,
+            "batch_sampler": batch_sampler,
             # Keep source samples separate until the candidate buffer selects them.
-            collate_fn=list,
-            batch_size=1 if batch_sampler is None else batch_size,
-            drop_last=False,
-            sampler_type=sampler_type,
-            num_workers=num_workers,
-            seed=seed,
-            pin_memory=pin_memory,
-            prefetch_factor=prefetch_factor,
-        )
+            "collate_fn": list,
+            "batch_size": 1 if batch_sampler is None else batch_size,
+            "drop_last": False,
+            "sampler_type": sampler_type,
+            "num_workers": num_workers,
+            "seed": seed,
+            "pin_memory": pin_memory,
+            "prefetch_factor": prefetch_factor,
+        }
+        self.source_dataloader = FixedBatchDataLoader(**self._source_options)
         self.resume_pending = False
 
     @staticmethod
@@ -820,6 +824,9 @@ class _DynamicBatchLoader(ABC):
 
     def __iter__(self) -> Iterator[Mapping[str, Any]]:
         """Start source iteration while retaining restored buffer state."""
+
+        if self._elastic_streams is not None:
+            return iter(self._elastic_streams)
 
         if self.repeat and self._batch_iterator is not None:
             return self._batch_iterator
@@ -912,12 +919,23 @@ class _DynamicBatchLoader(ABC):
         # Choose one padding length only after the packed rows are complete.
         batch = self.batch_collate_fn(packed_rows)
         encoded_batch = self._batch_pipeline.encode_batch(batch)
+        self._batches_yielded += 1
         return encoded_batch
 
     def state_dict(self) -> dict[str, Any]:
         """Capture the future source cursor and unconsumed dynamic buffer."""
-        state = {
+        sampler = self.source_dataloader.batch_sampler
+        topology = {
             "dp_world_size": self.dp_world_size,
+            "dp_rank": getattr(sampler, "dp_rank", 0),
+            "batch_size": self.batch_size,
+            "global_batch_size": getattr(sampler, "global_batch_size", None),
+        }
+        if self._elastic_streams is not None:
+            return {**topology, "elastic_online": self._elastic_streams.state_dict()}
+        state = {
+            **topology,
+            "batches_yielded": self._batches_yielded,
             "source_dataloader": self.source_dataloader.state_dict(),
             "save_by_idx": self._buffer_checkpoint.save_by_idx,
             "buffer": self._buffer_checkpoint.get_buffer_state(self.candidate_buffer),
@@ -936,16 +954,57 @@ class _DynamicBatchLoader(ABC):
 
         return checkpoint_state
 
+    def needs_rank_states(self, state: Mapping[str, Any] | None) -> bool:
+        """Whether restoration needs saved logical streams from other ranks.
+
+        Args:
+            state: Rank-local checkpoint state read by the checkpointer.
+        """
+        if not state:
+            return True
+        source = online_state(state)
+        sampler = self.source_dataloader.batch_sampler
+        return ("elastic_online" in source or source.get("dp_world_size") != self.dp_world_size
+                or source.get("dp_rank", getattr(sampler, "dp_rank", 0)) != getattr(sampler, "dp_rank", 0))
+
+    def _restore_stream(self, rank: int, size: int, state: Mapping[str, Any]) -> Any:
+        """Build an independent reader with the original logical sampler topology."""
+        stream = copy.copy(self)
+        stream._elastic_streams = None
+        stream.dp_world_size = size
+        stream.candidate_buffer = copy.deepcopy(self.candidate_buffer)
+        options = dict(self._source_options)
+        sampler = copy.copy(options["batch_sampler"])
+        sampler.dp_rank = rank
+        sampler.dp_world_size = size
+        sampler.global_micro_batch_size = sampler.micro_batch_size * size
+        options["batch_sampler"] = sampler
+        stream.source_dataloader = FixedBatchDataLoader(**options)
+        stream.load_state_dict(state)
+        return stream
+
     def load_state_dict(self, state_dict: Mapping[str, Any]) -> None:
         """Restore the future source cursor and unconsumed dynamic buffer.
 
         Args:
             state_dict: Saved source progress and unconsumed candidate buffer.
         """
+        if "rank_states" in state_dict:
+            sampler = self.source_dataloader.batch_sampler
+            if sampler is None or _is_iterable_dataset(self._buffer_checkpoint.source_dataset):
+                raise ValueError("Elastic Online resume requires an indexed mapping dataset")
+            self._elastic_streams = ElasticOnlineStreams(
+                state_dict["rank_states"], dp_rank=sampler.dp_rank, dp_size=self.dp_world_size,
+                batch_size=self.batch_size, global_batch_size=sampler.global_batch_size,
+                factory=self._restore_stream,
+            )
+            return
+        self._elastic_streams = None
         checkpoint_state = copy.deepcopy(dict(state_dict))
         self.source_repeat_num = checkpoint_state.get("source_epoch", 0)
         self._source_batches_since_restart = checkpoint_state.get("batches_in_pass", 0)
         checkpoint_state = checkpoint_state.get("dataloader", checkpoint_state)
+        self._batches_yielded = checkpoint_state.get("batches_yielded", 0)
         saved_dp_world_size = checkpoint_state.get("dp_world_size", self.dp_world_size)
 
         if saved_dp_world_size != self.dp_world_size:
