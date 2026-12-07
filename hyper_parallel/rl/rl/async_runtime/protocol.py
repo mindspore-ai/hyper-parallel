@@ -11,7 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-# ====================================================================="""Versioned CPU wire data, configuration and durable asynchronous snapshots."""
+# ============================================================================
+"""Versioned CPU wire data, configuration and durable asynchronous snapshots."""
 
 __all__ = ["AsyncTrainingConfig", "validate_async_config", "SamplingTask", "SampleGroup", "ExperienceBuffer",
            "AsyncCheckpoint", "behavior_segments", "validate_behavior", "decode_group", "configuration_fingerprint"]
