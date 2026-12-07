@@ -33,6 +33,7 @@ from torch import nn
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.compressed_sparse_attention2 import (
     SharedCompressedAttentionState,
 )
+from hyper_parallel.data.parallel import DataLoaderParallelContext
 from hyper_parallel.models.deepseek_v41.adapter.validation import (
     shared_state_trace as shared_state_trace_module,
 )
@@ -40,6 +41,8 @@ from hyper_parallel.models.deepseek_v41.adapter.validation.shared_state_trace im
     begin_shared_state_trace,
     finish_shared_state_trace,
 )
+from hyper_parallel.models.qwen3_5_moe.adapter.registration import QWEN3_5_MOE_ADAPTER_SPEC
+from hyper_parallel.models.qwen3_5_moe.vlm_cp import QwenVLMParallelBatch
 from hyper_parallel.tools.model_integration.checkpoint_coverage import build_checkpoint_coverage
 from hyper_parallel.tools.model_integration.data_contract import (
     modality_gradient_parameters,
@@ -719,6 +722,51 @@ class TestModelIntegrationContracts(unittest.TestCase):
             InputIdentityRecorder._canonical_global_hash(baseline),  # pylint: disable=protected-access
             InputIdentityRecorder._canonical_global_hash(sharded),  # pylint: disable=protected-access
         )
+
+    def test_qwen_moe_vlm_input_identity_is_invariant_to_cp(self) -> None:
+        """Hash replicated Qwen images once and rebuild the logical sequence."""
+        validation_spec = QWEN3_5_MOE_ADAPTER_SPEC.validation()
+        batch = {
+            "input_ids": torch.arange(128).view(1, -1),
+            "labels": torch.arange(128).view(1, -1),
+            "mm_token_type_ids": torch.zeros(1, 128, dtype=torch.long),
+            "pixel_values": torch.arange(16, dtype=torch.float32).view(4, 4),
+            "image_grid_thw": torch.tensor([[1, 2, 2]]),
+        }
+
+        def global_hash(cp_size: int) -> str:
+            payloads = []
+            for cp_rank in range(cp_size):
+                mesh = SimpleNamespace(cp_size=cp_size, cp_rank=cp_rank, tp_size=1, sequence_parallel=False)
+                batcher = QwenVLMParallelBatch(
+                    mesh_context=mesh,
+                    device="cpu",
+                    dataloader_context=DataLoaderParallelContext(
+                        distributed_enabled=True, cp_rank=cp_rank, cp_world_size=cp_size,
+                    ),
+                )
+                session = TrainerModelIntegrationSession.__new__(TrainerModelIntegrationSession)
+                session.mode = "runtime"
+                session.global_rank = 1
+                session.validation_spec = validation_spec
+                session._observed_forward_fields = False  # pylint: disable=protected-access
+                session.input_identity = InputIdentityRecorder(
+                    mesh, session.validation_spec.data.cp_replicated_forward_fields,
+                )
+                model_inputs, loss_inputs = batcher(None, external_batch=batch)
+                session.record_batch(model_inputs, loss_inputs)
+                self.assertIn("labels", loss_inputs)
+                self.assertTrue(session._modality_fields_observed)  # pylint: disable=protected-access
+                payloads.append({
+                    "coordinates": {"dp": 0, "cp": cp_rank, "tp": 0, "pp": 0},
+                    "entries": session.input_identity._entries,  # pylint: disable=protected-access
+                })
+            return InputIdentityRecorder._canonical_global_hash(payloads)  # pylint: disable=protected-access
+
+        baseline = global_hash(1)
+        self.assertEqual(baseline, global_hash(2))
+        batch["pixel_values"][0, 0] += 1
+        self.assertNotEqual(baseline, global_hash(2))
 
     def test_parameter_summary_does_not_rebuild_uneven_dtensor(self) -> None:
         """Inspect an empty FSDP shard without requesting unsupported redistribution."""
