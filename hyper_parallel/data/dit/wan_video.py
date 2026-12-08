@@ -17,10 +17,13 @@
 from __future__ import annotations
 
 import io
+import ipaddress
 import math
+import socket
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import numpy as np
 import torch
@@ -38,6 +41,11 @@ from hyper_parallel.data.text.build_dataset import (
 )
 
 logger = get_dataset_logger(__name__)
+
+# Record-supplied media is only ever fetched from the network on explicit request, and the body is
+# buffered whole for the decoder, so the download is bounded by both a timeout and a size budget.
+_REMOTE_MEDIA_TIMEOUT_SECONDS = 120
+_MAX_REMOTE_MEDIA_BYTES = 512 * 1024 * 1024
 
 
 def _align_to_factor_remainder_floor(value: float, factor: int, remainder: int) -> int:
@@ -253,8 +261,109 @@ def _load_video_with_imageio(video_input: Any) -> tuple[torch.Tensor, float]:
     return _normalize_video_tensor(frames), 24.0
 
 
-def _load_video(video_input: Any, *, data_dir: str | None = None, **kwargs: Any) -> torch.Tensor:
-    """Load one video input into a normalized frame tensor via torchcodec or imageio."""
+def _resolve_remote_host(host: str, port: int) -> tuple[str, ...]:
+    """Resolve a remote media host into every address a connection could land on."""
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"Cannot resolve remote media host {host!r}: {exc}") from exc
+    addresses = []
+    for info in infos:
+        raw = str(info[4][0]).split("%", 1)[0]
+        try:
+            addresses.append(str(ipaddress.ip_address(raw)))
+        except ValueError as exc:
+            raise ValueError(f"Remote media host {host!r} resolved to an invalid address {raw!r}") from exc
+    if not addresses:
+        raise ValueError(f"Remote media host {host!r} has no usable address")
+    return tuple(addresses)
+
+
+def _check_public_addresses(host: str, addresses: tuple[str, ...]) -> None:
+    """Refuse a host when any address it resolves to is not public unicast."""
+    for raw in addresses:
+        address = ipaddress.ip_address(raw)
+        if (address.is_private or address.is_loopback or address.is_link_local
+                or address.is_reserved or address.is_multicast or address.is_unspecified):
+            raise ValueError(f"Remote media host {host!r} resolves to non-public address {address}")
+
+
+def _fetch_remote_media(
+    url: str,
+    *,
+    allow_remote_media: bool,
+    remote_media_hosts: Sequence[str] | None,
+) -> bytes:
+    """Download one record-supplied media URL after validating the target.
+
+    Dataset records are untrusted input, so fetching is opt-in and the chosen host is checked before
+    the request: an optional allowlist scopes it, a resolved address outside the public unicast
+    space is refused, redirects are not followed, and the body is capped.
+    """
+    if not allow_remote_media:
+        raise ValueError("Remote media loading is disabled; set allow_remote_media to fetch dataset URLs")
+    parsed = urlsplit(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported remote media URL scheme {parsed.scheme!r}: {url!r}")
+    host = parsed.hostname
+    if not host:
+        raise ValueError(f"Remote media URL has no host: {url!r}")
+    if remote_media_hosts is not None:
+        allowed = tuple(item.lower().rstrip(".") for item in remote_media_hosts)
+        lowered = host.lower().rstrip(".")
+        if not any(lowered == item or lowered.endswith("." + item) for item in allowed):
+            raise ValueError(f"Remote media host {host!r} is not allowed by remote_media_hosts")
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError as exc:
+        raise ValueError(f"Remote media URL has an invalid port: {url!r}") from exc
+    _check_public_addresses(host, _resolve_remote_host(host, port))
+
+    import requests  # pylint: disable=import-outside-toplevel
+
+    response = requests.get(
+        url,
+        timeout=_REMOTE_MEDIA_TIMEOUT_SECONDS,
+        stream=True,
+        allow_redirects=False,
+    )
+    status = getattr(response, "status_code", 200)
+    if status >= 300:
+        raise ValueError(f"Remote media URL answered with status {status}, redirects are not followed: {url!r}")
+    chunks = []
+    total = 0
+    for chunk in response.iter_content(chunk_size=1 << 20):
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > _MAX_REMOTE_MEDIA_BYTES:
+            raise ValueError(f"Remote media body exceeds {_MAX_REMOTE_MEDIA_BYTES} bytes: {url!r}")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _resolve_local_media_path(source: str, data_dir: str | None) -> str:
+    """Resolve one record-supplied media path inside data_dir, refusing absolute paths and escapes."""
+    if data_dir is None:
+        raise ValueError(
+            "Local media paths need data_dir to bound the read; set data_dir or store the media as bytes"
+        )
+    if Path(source).is_absolute():
+        raise ValueError(f"Media path is absolute and refused: {source!r}")
+    base = Path(data_dir).resolve()
+    path = (base / source).resolve()
+    if not path.is_relative_to(base):
+        raise ValueError(f"Media path escapes data_dir {str(base)!r}: {source!r}")
+    return str(path)
+
+
+def _load_video(video_input: Any, *, data_dir: str | None = None, allow_remote_media: bool = False,
+                remote_media_hosts: Sequence[str] | None = None, **kwargs: Any) -> torch.Tensor:
+    """Load one video input into a normalized frame tensor via torchcodec or imageio.
+
+    String inputs are treated as dataset-controlled values: local paths must resolve inside
+    ``data_dir`` and http(s) URLs are fetched only when ``allow_remote_media`` is set.
+    """
     if torch.is_tensor(video_input) or isinstance(video_input, np.ndarray):
         video = _normalize_video_tensor(video_input)
         video_fps = float(kwargs.get("source_fps", kwargs.get("fps", 24.0)))
@@ -303,12 +412,14 @@ def _load_video(video_input: Any, *, data_dir: str | None = None, **kwargs: Any)
     else:
         source = video_input
         if isinstance(source, str):
-            if data_dir and not source.startswith(("http://", "https://")):
-                source = str(Path(data_dir) / source)
             if source.startswith(("http://", "https://")):
-                import requests  # pylint: disable=import-outside-toplevel
-
-                source = requests.get(source, timeout=120).content
+                source = _fetch_remote_media(
+                    source,
+                    allow_remote_media=allow_remote_media,
+                    remote_media_hosts=remote_media_hosts,
+                )
+            else:
+                source = _resolve_local_media_path(source, data_dir)
         decoded = _load_video_with_torchcodec(source, **kwargs)
         if decoded is not None:
             return decoded[0]
@@ -336,8 +447,13 @@ def _load_video(video_input: Any, *, data_dir: str | None = None, **kwargs: Any)
     )
 
 
-def _load_image(image_input: Any, *, data_dir: str | None = None) -> Image.Image:
-    """Load one image input into a PIL image, resolving relative paths against data_dir."""
+def _load_image(image_input: Any, *, data_dir: str | None = None, allow_remote_media: bool = False,
+                remote_media_hosts: Sequence[str] | None = None) -> Image.Image:
+    """Load one image input into a PIL image, resolving local paths against data_dir.
+
+    String inputs are treated as dataset-controlled values: local paths must resolve inside
+    ``data_dir`` and http(s) URLs are fetched only when ``allow_remote_media`` is set.
+    """
     if isinstance(image_input, Image.Image):
         return image_input.convert("RGB")
     if torch.is_tensor(image_input):
@@ -352,14 +468,14 @@ def _load_image(image_input: Any, *, data_dir: str | None = None) -> Image.Image
     if isinstance(image_input, (bytes, bytearray)):
         return Image.open(io.BytesIO(image_input)).convert("RGB")
     if isinstance(image_input, str):
-        source = image_input
-        if data_dir and not source.startswith(("http://", "https://")):
-            source = str(Path(data_dir) / source)
-        if source.startswith(("http://", "https://")):
-            import requests  # pylint: disable=import-outside-toplevel
-
-            return Image.open(io.BytesIO(requests.get(source, timeout=120).content)).convert("RGB")
-        return Image.open(source).convert("RGB")
+        if image_input.startswith(("http://", "https://")):
+            payload = _fetch_remote_media(
+                image_input,
+                allow_remote_media=allow_remote_media,
+                remote_media_hosts=remote_media_hosts,
+            )
+            return Image.open(io.BytesIO(payload)).convert("RGB")
+        return Image.open(_resolve_local_media_path(image_input, data_dir)).convert("RGB")
     raise TypeError(f"Unsupported image input type {type(image_input).__name__}")
 
 
@@ -392,6 +508,8 @@ class WanVideoTransform:
         task: str = "t2v",
         source_name: str | None = None,
         data_dir: str | None = None,
+        allow_remote_media: bool = False,
+        remote_media_hosts: Sequence[str] | None = None,
         fps: float = 24.0,
         min_frames: int | None = None,
         max_frames: int | None = 81,
@@ -410,6 +528,8 @@ class WanVideoTransform:
         self.task = task
         self.source_name = source_name
         self.data_dir = data_dir
+        self.allow_remote_media = allow_remote_media
+        self.remote_media_hosts = None if remote_media_hosts is None else tuple(remote_media_hosts)
         self.kwargs = {
             **kwargs,
             "fps": fps,
@@ -454,11 +574,22 @@ class WanVideoTransform:
     def __call__(self, example: Mapping[str, Any]) -> list[dict[str, Any]]:
         prompt, images, videos = self._preprocess(example)
         processed_videos = [
-            _load_video(video, data_dir=self.data_dir, **self.kwargs)
+            _load_video(
+                video,
+                data_dir=self.data_dir,
+                allow_remote_media=self.allow_remote_media,
+                remote_media_hosts=self.remote_media_hosts,
+                **self.kwargs,
+            )
             for video in videos
         ]
         processed_images = [
-            _load_image(image, data_dir=self.data_dir)
+            _load_image(
+                image,
+                data_dir=self.data_dir,
+                allow_remote_media=self.allow_remote_media,
+                remote_media_hosts=self.remote_media_hosts,
+            )
             for image in images
         ]
         if self.task == "i2v" and not processed_images and self.use_first_video_frame_as_image:

@@ -19,6 +19,7 @@ faked ``torchcodec``/``imageio``/``requests`` modules, so no real media files
 or network access are needed.
 """
 import sys
+import socket
 import tempfile
 import unittest
 from io import BytesIO
@@ -37,6 +38,7 @@ from hyper_parallel.data.dit.wan_video import (
     WanVideoTransform,
     _apply_dynamic_video_max_pixels,
     _calculate_frame_indices,
+    _fetch_remote_media,
     _first_available,
     _load_image,
     _load_video,
@@ -45,6 +47,7 @@ from hyper_parallel.data.dit.wan_video import (
     _normalize_model_sample,
     _normalize_video_tensor,
     _pil_frames_to_tensor,
+    _resolve_remote_host,
     _smart_resize,
     build_dit_collate_fn,
     build_wan_video_dataset,
@@ -104,14 +107,64 @@ class FakeIio:
         return np.zeros((4, 8, 8, 3), dtype=np.uint8)
 
 
+class FakeResponse:
+    """Minimal stand-in for a ``requests`` response."""
+
+    def __init__(self, content: bytes = b"", status_code: int = 200) -> None:
+        """Store the body and status the loader will observe."""
+        self.content = content
+        self.status_code = status_code
+
+    def iter_content(self, chunk_size: int = 1):
+        """Yield the stored body in chunks, the way ``requests`` streams it."""
+        for start in range(0, len(self.content), chunk_size):
+            yield self.content[start:start + chunk_size]
+
+
 class FakeRequests:
     """Stand-in for ``requests`` returning fixed PNG bytes."""
 
     @staticmethod
-    def get(url, timeout=None):
-        """Return a response object holding PNG bytes."""
-        del url, timeout
-        return SimpleNamespace(content=_png_bytes())
+    def get(url, timeout=None, stream=False, allow_redirects=True):
+        """Return a streamed response object holding PNG bytes."""
+        del url, timeout, stream, allow_redirects
+        return FakeResponse(_png_bytes())
+
+
+class FakeRedirectRequests:
+    """Stand-in for ``requests`` answering every fetch with a redirect."""
+
+    @staticmethod
+    def get(url, timeout=None, stream=False, allow_redirects=True):
+        """Return an unfollowed 302 response."""
+        del url, timeout, stream, allow_redirects
+        return FakeResponse(b"", status_code=302)
+
+
+class FakeEmptyChunkRequests:
+    """Stand-in for ``requests`` whose stream starts with an empty chunk."""
+
+    @staticmethod
+    def get(url, timeout=None, stream=False, allow_redirects=True):
+        """Return a streamed response holding an empty chunk plus PNG bytes."""
+        del url, timeout, stream, allow_redirects
+
+        class _Response:
+            """Stream ``b""`` first, then the PNG body, to exercise the skip."""
+
+            status_code = 200
+
+            @staticmethod
+            def iter_content(chunk_size: int = 1):
+                """Yield one empty chunk followed by the body in chunks."""
+                yield b""
+                for start in range(0, len(_png_bytes()), chunk_size):
+                    yield _png_bytes()[start:start + chunk_size]
+
+        return _Response()
+
+
+PUBLIC_IP = "93.184.216.34"
 
 
 class TestFrameMath(unittest.TestCase):
@@ -308,6 +361,72 @@ class TestImageioLoader(unittest.TestCase):
             self.assertEqual(video.shape[0], 4)
 
 
+class TestResolveRemoteHost(unittest.TestCase):
+    """DNS resolution feeding the public-address check."""
+
+    def test_numeric_host_resolves_locally(self):
+        """A literal IP resolves without DNS and round-trips as itself."""
+        addresses = _resolve_remote_host(PUBLIC_IP, 443)
+        self.assertIn(PUBLIC_IP, addresses)
+
+    def test_zone_suffix_is_stripped(self):
+        """A link-local address with a zone index keeps only the address part."""
+        infos = [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fe80::1%eth0", 443))]
+        with patch.object(wan_video.socket, "getaddrinfo", return_value=infos):
+            addresses = _resolve_remote_host("linklocal.example", 443)
+        self.assertEqual(addresses, ("fe80::1",))
+
+    def test_unresolvable_host_raises(self):
+        """A DNS failure becomes a ValueError instead of leaking an OSError."""
+        with patch.object(wan_video.socket, "getaddrinfo", side_effect=socket.gaierror("boom")):
+            with self.assertRaises(ValueError):
+                _resolve_remote_host("no-such-host.example", 443)
+
+    def test_invalid_resolved_address_raises(self):
+        """A resolver answer that is not an IP address is refused."""
+        infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("not-an-address", 443))]
+        with patch.object(wan_video.socket, "getaddrinfo", return_value=infos):
+            with self.assertRaises(ValueError):
+                _resolve_remote_host("broken.example", 443)
+
+    def test_empty_resolution_raises(self):
+        """A resolver answer with no addresses is refused."""
+        with patch.object(wan_video.socket, "getaddrinfo", return_value=[]):
+            with self.assertRaises(ValueError):
+                _resolve_remote_host("empty.example", 443)
+
+
+class TestFetchRemoteMedia(unittest.TestCase):
+    """Target validation of the record-supplied URL fetcher."""
+
+    def test_rejects_non_http_scheme(self):
+        """Non-http(s) schemes are refused before any request."""
+        with self.assertRaises(ValueError):
+            _fetch_remote_media("ftp://example.com/clip.mp4", allow_remote_media=True,
+                                remote_media_hosts=None)
+
+    def test_rejects_missing_host(self):
+        """A URL without a host is refused before any request."""
+        with self.assertRaises(ValueError):
+            _fetch_remote_media("http:///clip.mp4", allow_remote_media=True,
+                                remote_media_hosts=None)
+
+    def test_rejects_invalid_port(self):
+        """A non-numeric port is refused before any request."""
+        with self.assertRaises(ValueError):
+            _fetch_remote_media("https://example.com:notaport/clip.mp4", allow_remote_media=True,
+                                remote_media_hosts=None)
+
+    @patch.object(wan_video, "_resolve_remote_host", return_value=(PUBLIC_IP,))
+    def test_stream_skips_empty_chunks(self, mock_resolve):  # pylint: disable=unused-argument
+        """Empty stream chunks are skipped and the body is buffered whole."""
+        with patch.dict(sys.modules, {"requests": FakeEmptyChunkRequests}):
+            payload = _fetch_remote_media(
+                "https://example.com/img.png", allow_remote_media=True, remote_media_hosts=None,
+            )
+        self.assertEqual(payload, _png_bytes())
+
+
 class TestLoadVideo(unittest.TestCase):
     """Input dispatch of the video loader."""
 
@@ -364,8 +483,9 @@ class TestLoadVideo(unittest.TestCase):
             result = _load_video("clip.mp4", data_dir="/data", fps=16)
         self.assertEqual(result.shape[0], 2)  # 4 frames @24fps resampled to 16fps
 
-    def test_url_source_downloads_then_decodes(self):
-        """An HTTP source downloads through requests and decodes the bytes."""
+    @patch.object(wan_video, "_resolve_remote_host", return_value=(PUBLIC_IP,))
+    def test_url_source_downloads_then_decodes(self, mock_resolve):  # pylint: disable=unused-argument
+        """An opted-in HTTP source downloads through requests and decodes the bytes."""
         fake_imageio = MagicMock()
         fake_imageio.v3.imread = FakeIio.imread
         with patch.dict(sys.modules, {
@@ -373,8 +493,100 @@ class TestLoadVideo(unittest.TestCase):
             "torchcodec": None, "torchcodec.decoders": None,
             "requests": FakeRequests,
         }):
-            result = _load_video("https://example.com/clip.mp4", fps=16)
+            result = _load_video("https://example.com/clip.mp4", fps=16, allow_remote_media=True)
         self.assertEqual(result.shape[0], 2)  # 4 frames @24fps resampled to 16fps
+
+    def test_url_source_requires_opt_in(self):
+        """Without allow_remote_media, a record URL is refused before any request."""
+        with patch.dict(sys.modules, {"requests": FakeRequests}):
+            with self.assertRaises(ValueError):
+                _load_video("https://example.com/clip.mp4", fps=16)
+
+    @patch.object(wan_video, "_resolve_remote_host", return_value=("127.0.0.1",))
+    def test_url_source_rejects_loopback(self, mock_resolve):  # pylint: disable=unused-argument
+        """A host resolving to loopback is refused even when remote media is enabled."""
+        with patch.dict(sys.modules, {"requests": FakeRequests}):
+            with self.assertRaises(ValueError):
+                _load_video("http://localhost/clip.mp4", fps=16, allow_remote_media=True)
+
+    @patch.object(wan_video, "_resolve_remote_host", return_value=("10.1.2.3",))
+    def test_url_source_rejects_private_address(self, mock_resolve):  # pylint: disable=unused-argument
+        """A host resolving into a private range is refused."""
+        with patch.dict(sys.modules, {"requests": FakeRequests}):
+            with self.assertRaises(ValueError):
+                _load_video("http://internal.example/clip.mp4", fps=16, allow_remote_media=True)
+
+    @patch.object(wan_video, "_resolve_remote_host", return_value=(PUBLIC_IP,))
+    def test_url_source_rejects_host_outside_allowlist(self, mock_resolve):  # pylint: disable=unused-argument
+        """A host outside remote_media_hosts is refused even when it resolves publicly."""
+        with patch.dict(sys.modules, {"requests": FakeRequests}):
+            with self.assertRaises(ValueError):
+                _load_video(
+                    "https://evil.example/clip.mp4", fps=16,
+                    allow_remote_media=True, remote_media_hosts=("example.com",),
+                )
+
+    @patch.object(wan_video, "_resolve_remote_host", return_value=(PUBLIC_IP,))
+    def test_url_source_accepts_allowlisted_subdomain(self, mock_resolve):  # pylint: disable=unused-argument
+        """An allowlist entry also covers its subdomains."""
+        fake_imageio = MagicMock()
+        fake_imageio.v3.imread = FakeIio.imread
+        with patch.dict(sys.modules, {
+            "imageio": fake_imageio, "imageio.v3": fake_imageio.v3,
+            "torchcodec": None, "torchcodec.decoders": None,
+            "requests": FakeRequests,
+        }):
+            result = _load_video(
+                "https://cdn.example.com/clip.mp4", fps=16,
+                allow_remote_media=True, remote_media_hosts=("example.com",),
+            )
+        self.assertEqual(result.shape[0], 2)
+
+    @patch.object(wan_video, "_resolve_remote_host", return_value=(PUBLIC_IP,))
+    def test_url_source_rejects_redirect(self, mock_resolve):  # pylint: disable=unused-argument
+        """Redirects are not followed, so a validated host cannot bounce to another target."""
+        with patch.dict(sys.modules, {"requests": FakeRedirectRequests}):
+            with self.assertRaises(ValueError):
+                _load_video("https://example.com/clip.mp4", fps=16, allow_remote_media=True)
+
+    @patch.object(wan_video, "_resolve_remote_host", return_value=(PUBLIC_IP,))
+    def test_url_source_rejects_oversized_body(self, mock_resolve):  # pylint: disable=unused-argument
+        """A response larger than the budget is refused instead of buffered."""
+        with patch.dict(sys.modules, {"requests": FakeRequests}), \
+                patch.object(wan_video, "_MAX_REMOTE_MEDIA_BYTES", 4):
+            with self.assertRaises(ValueError):
+                _load_video("https://example.com/clip.mp4", fps=16, allow_remote_media=True)
+
+    def test_str_path_without_data_dir_raises(self):
+        """A record-supplied path needs data_dir to bound the read."""
+        with self.assertRaises(ValueError):
+            _load_video("clip.mp4", fps=16)
+        with self.assertRaises(ValueError):
+            _load_image("img.png")
+
+    def test_absolute_path_rejected(self):
+        """An absolute record path is refused even when it exists."""
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                _load_image("/etc/hostname.png", data_dir=tmp)
+
+    def test_parent_traversal_rejected(self):
+        """A record path escaping data_dir with ``..`` is refused."""
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                _load_image("../outside.png", data_dir=tmp)
+
+    def test_symlink_escape_rejected(self):
+        """A symlink inside data_dir pointing outside it is refused."""
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
+            target = Path(outside) / "secret.png"
+            target.write_bytes(_png_bytes())
+            try:
+                (Path(tmp) / "link.png").symlink_to(target)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks are not available in this environment")
+            with self.assertRaises(ValueError):
+                _load_image("link.png", data_dir=tmp)
 
 
 class TestLoadImage(unittest.TestCase):
@@ -414,11 +626,18 @@ class TestLoadImage(unittest.TestCase):
             image = _load_image("img.png", data_dir=tmp)
         self.assertEqual(image.size, (4, 4))
 
-    def test_url_source_downloads(self):
-        """An HTTP source downloads through a faked requests."""
+    @patch.object(wan_video, "_resolve_remote_host", return_value=(PUBLIC_IP,))
+    def test_url_source_downloads(self, mock_resolve):  # pylint: disable=unused-argument
+        """An opted-in HTTP source downloads through a faked requests."""
         with patch.dict(sys.modules, {"requests": FakeRequests}):
-            image = _load_image("https://example.com/img.png")
+            image = _load_image("https://example.com/img.png", allow_remote_media=True)
         self.assertEqual(image.size, (4, 4))
+
+    def test_url_source_requires_opt_in(self):
+        """Without allow_remote_media, a record URL is refused before any request."""
+        with patch.dict(sys.modules, {"requests": FakeRequests}):
+            with self.assertRaises(ValueError):
+                _load_image("https://example.com/img.png")
 
     def test_unsupported_input_raises(self):
         """Unsupported input types are rejected."""
@@ -455,6 +674,17 @@ class TestWanVideoTransformCall(unittest.TestCase):
         transform = build_wan_video_transform(task="t2v", fps=16)
         self.assertEqual(transform.task, "t2v")
         self.assertEqual(transform.kwargs["fps"], 16)
+
+    def test_remote_media_is_opt_in(self):
+        """Remote media stays disabled by default and carries its allowlist when enabled."""
+        transform = build_wan_video_transform(task="t2v")
+        self.assertFalse(transform.allow_remote_media)
+        self.assertIsNone(transform.remote_media_hosts)
+        opted_in = build_wan_video_transform(
+            task="t2v", allow_remote_media=True, remote_media_hosts=["cdn.example.com"],
+        )
+        self.assertTrue(opted_in.allow_remote_media)
+        self.assertEqual(opted_in.remote_media_hosts, ("cdn.example.com",))
 
     def test_t2v_call_builds_sample(self):
         """A t2v record becomes one sample with prompt and video list."""
