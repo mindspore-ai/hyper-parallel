@@ -191,6 +191,26 @@ We thank the following partners and projects for their work and support:
 
 ---
 
+## Citation
+
+If you use HyperParallel in your research, please cite the [HyperParallel-FSDP paper](https://arxiv.org/pdf/2609.21594).
+
+```bibtex
+@misc{sun2026hyperparallelfsdptopologyawarefullysharded,
+  title = {{HyperParallel-FSDP}: Topology-Aware Fully Sharded Training with Layout-Driven {Muon} on {Ascend SuperPods}},
+  author = {Mo Sun and Yifan Yao and Yanwei Liu and Luobin Liu and Zhenzhang Yang and
+            Kaisheng Wang and Xiangyu Meng and Chen Li and Xizheng Pang and Huilan Li and
+            Xinglei Xu and Yushi Cui and Xinyao Lin and Kaiqi Chen and Jie Zhang and Zeke Wang and Teng Su},
+  year = {2026},
+  eprint = {2609.21594},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.DC},
+  url = {https://arxiv.org/abs/2609.21594}
+}
+```
+
+---
+
 ## ⚖️ License
 
 [Apache 2.0 License](LICENSE)

@@ -189,6 +189,26 @@ HyperParallel 采用语义化版本，计划每月发布一个 Beta 版、每季
 
 ---
 
+## 引用
+
+如果您在研究中使用了 HyperParallel，请引用 [HyperParallel-FSDP 论文](https://arxiv.org/pdf/2609.21594)。
+
+```bibtex
+@misc{sun2026hyperparallelfsdptopologyawarefullysharded,
+  title = {{HyperParallel-FSDP}: Topology-Aware Fully Sharded Training with Layout-Driven {Muon} on {Ascend SuperPods}},
+  author = {Mo Sun and Yifan Yao and Yanwei Liu and Luobin Liu and Zhenzhang Yang and
+            Kaisheng Wang and Xiangyu Meng and Chen Li and Xizheng Pang and Huilan Li and
+            Xinglei Xu and Yushi Cui and Xinyao Lin and Kaiqi Chen and Jie Zhang and Zeke Wang and Teng Su},
+  year = {2026},
+  eprint = {2609.21594},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.DC},
+  url = {https://arxiv.org/abs/2609.21594}
+}
+```
+
+---
+
 ## ⚖️ 许可证
 
 [Apache 2.0许可证](LICENSE)
