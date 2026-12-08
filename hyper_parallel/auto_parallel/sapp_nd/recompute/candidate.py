@@ -371,7 +371,7 @@ def _body_layers(
         for stage in range(ccfg.p):
             position = _overhead_position(partition[stage][last], ccfg.n_mtp > 0)
             if position is not None:
-                ends[stage].append(at[stage, last, position])
+                ends[stage].append(at.get((stage, last, position)))
     return layers, ends
 
 
@@ -519,7 +519,7 @@ def _assign(layers: Sequence[_Layer], choices: Sequence[StageChoice]) -> Dict[in
     chosen = {}
     for choice in choices:
         for assignment in choice.assignments:
-            waiting = by_group[assignment.layers.kind, assignment.layers.in_flight]
+            waiting = by_group.get((assignment.layers.kind, assignment.layers.in_flight), [])
             for _ in range(assignment.count):
                 chosen[waiting.pop(0)] = assignment.option
     return chosen

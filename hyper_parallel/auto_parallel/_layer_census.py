@@ -417,7 +417,7 @@ def _measure(params: Sequence[torch.Tensor], inputs: Iterable[torch.Tensor],
             held = {key: size for key, size in saved.items() if key in live.sizes}
             for tensor in grad_inputs:
                 live.track(tensor)
-            backward(out)
+            _ = backward(out)
     finally:
         for handle in handles:
             handle.remove()
@@ -1094,7 +1094,7 @@ def census_flops(config: Any, layer_index: int, seq_length: int) -> Dict[str, in
         positions = _positions(rotary, hidden, seq_length)
         counter = _PartFlops(layer)
         with counter:
-            _run(layer, hidden, positions)
+            _ = _run(layer, hidden, positions)
     return counter.flops
 
 
@@ -1129,7 +1129,7 @@ def census_traffic(config: Any, layer_index: int, seq_length: int,
         recurrent = any(delta_rule_module(module) for module in layer.modules())
         counter = _PartTraffic(layer, recurrent=recurrent)
         with counter:
-            _run(layer, hidden, positions)
+            _ = _run(layer, hidden, positions)
     return LayerTraffic(counter.moved, counter.parameter, counter.launches)
 
 
@@ -1175,7 +1175,7 @@ def census_layer(config: Any, layer_index: int, seq_length: int, selective: bool
             # forward allocates them before the layer's own bytes are
             # counted, so they count toward no layer.
             with torch.no_grad():
-                _run(layer, hidden, _positions(rotary, hidden, seq_length))
+                _ = _run(layer, hidden, _positions(rotary, hidden, seq_length))
         saved_ops = None if ops is None else _SavedOps(layer)
         measured = _measure(list(layer.parameters()), (hidden,),
                             lambda: _run(layer, hidden, _positions(rotary, hidden, seq_length)),
@@ -1201,7 +1201,7 @@ def census_saved_ops(config: Any, layer_index: int, seq_length: int,
         (:class:`_SavedOps`), which sum to what the layer keeps.
     """
     ops: Dict[str, int] = {}
-    census_layer(config, layer_index, seq_length, ops=ops, replacements=replacements)
+    _ = census_layer(config, layer_index, seq_length, ops=ops, replacements=replacements)
     return {op: size / seq_length for op, size in ops.items()}
 
 

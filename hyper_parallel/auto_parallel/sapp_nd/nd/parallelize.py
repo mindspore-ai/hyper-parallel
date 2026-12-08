@@ -121,6 +121,7 @@ class ParallelizeLayer:
     ) -> None:
         """Build the search driver for one evaluator and machine."""
         self.enable_debug = logger.level < logging.CRITICAL
+        self.refused = Counter()
         self.machine = machine
         if "mppb" in extra_config:
             manual_ppb = extra_config.pop("mppb")
