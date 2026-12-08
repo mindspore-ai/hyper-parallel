@@ -1309,11 +1309,17 @@ class TestMuonSwapCheckpointHooks(unittest.TestCase):
         adapter._slots.pop((id(receiver), "momentum_buffer"))
         optimizer.state.pop(receiver)
 
-        adapter.prepare_checkpoint()
+        # Poison the allocation: a lazy owner must broadcast zeros, not garbage.
+        with mock.patch(
+            "hyper_parallel.core.optimizer.swap_optimizer_base.torch.empty_like",
+            return_value=torch.full_like(receiver, 7.0),
+        ):
+            adapter.prepare_checkpoint()
 
         receiver_state = optimizer.state[receiver]["momentum_buffer"]
         self.assertEqual(receiver_state.device.type, "cpu")
         self.assertEqual(tuple(receiver_state.shape), tuple(receiver.shape))
+        self.assertEqual(torch.count_nonzero(receiver_state).item(), 0)
 
         adapter.finish_checkpoint()
 
