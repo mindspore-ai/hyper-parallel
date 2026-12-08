@@ -89,6 +89,9 @@ print(metadata.version("hyper_parallel"))
 
 ## 5. 用 uv 管理开发依赖
 
+`torch-npu-2.10` 中的 FLA、社区 Triton 和 SciPy，以及 setuptools、wheel 使用华为云 PyPI 镜像。
+其他依赖保留原有包源；Triton-Ascend 使用独立的 Ascend 软件源。
+
 在 Linux 昇腾主机上，选择下表中的一个 NPU extra。每个选项都会安装 CPU 版 PyTorch 和 torchvision、
 对应的 [TorchNPU 归档 wheel](https://ascend.devcloud.huaweicloud.com/pypi/torch-npu/)，以及
 [HyperMulticore `0.1.0.dev0`](https://repo.mindspore.cn/pypi/weekly/simple/hyper-multicore/)。
@@ -102,6 +105,42 @@ print(metadata.version("hyper_parallel"))
 | `torch-npu-2.12` | `2.12.0` | `0.27.0` | `2.12.0.post3` |
 | `torch-npu-2.13` | `2.13.0` | `0.28.0` | `2.13.0` |
 | `torch-npu-2.14` | `2.14.0` | `0.29.0` | `2.14.0` |
+
+### Linear attention Triton 后端
+
+`torch-npu-2.10` 同时安装 FLA `0.6.0` 和 Triton-Ascend `3.6.0`，与该版本的
+Torch `2.10.0` / TorchNPU `2.10.0.post7` 配套。KDA/GDN 使用这个已有的设备 extra，
+门禁继续按 Torch-NPU 版本选择依赖。其他设备版本组保持各自的依赖组合。
+
+```bash
+# 保证 Triton-Ascend 在社区 Triton 之后安装。
+UV_PROJECT_ENVIRONMENT=.venv-linear-attention uv sync --locked --extra torch-npu-2.10 --dev --no-install-package triton-ascend
+UV_PROJECT_ENVIRONMENT=.venv-linear-attention uv sync --locked --extra torch-npu-2.10 --dev --reinstall-package triton-ascend
+```
+
+Triton-Ascend 3.6 依赖社区 Triton，但会覆盖其共享的 Python 文件和本地库。
+两次锁定同步保证 Ascend wheel 最后安装，也能修复已有环境中的覆盖顺序。
+CI 环境初始化阶段应使用选定的 Python 检查 Ascend backend 能否加载；只检查包版本号，
+不能发现 `libtriton.so` 被错误覆盖的问题。
+CANN、驱动和固件需要由 CI 镜像或宿主机单独提供，不属于 `uv.lock` 的安装范围。
+[TorchNPU 配套表](https://github.com/Ascend/pytorch/blob/master/COMPATIBILITY.md)
+为当前锁定的 `torch-npu==2.10.0.post7` 列出 CANN 9.2.0；驱动和固件也需按硬件选择配套版本。
+本地已有的 CANN beta 不能代替这套正式 CI 配套组合。
+参见 [Triton-Ascend 安装 FAQ](https://github.com/triton-lang/triton-ascend/blob/main/docs/en/FAQ.md)。
+`smoke-test` 组只选择测试工具；FLA 和 Triton-Ascend 随 `torch-npu-2.10` 安装。
+应始终显式选择设备 extra；不带 extra 的同步不会保留已有环境的 Torch 版本。
+CI 安装时，将上述同步命令中的 `--dev` 换成 `--group smoke-test`。激活 CANN 后，
+使用该环境的 Python 直接运行已有的 pytest 入口：
+
+```bash
+.venv-linear-attention/bin/python -m pytest -v \
+    tests/torch/context_parallel/test_gdn_p2p_kv_allgather.py::test_gdn_p2p_kv_allgather \
+    tests/torch/context_parallel/test_kda_rd.py::test_kda_rd_boundary_cp8 \
+    tests/torch/context_parallel/test_kda_rd.py::test_kda_rd_layer_cp8 \
+    tests/torch/context_parallel/test_linear_tnd.py::test_linear_tnd_npu
+```
+
+这些入口会用同一个 Python 启动分布式 worker。测试前的软件栈选择由 CI 环境初始化流程负责。
 
 ### 开发依赖组
 

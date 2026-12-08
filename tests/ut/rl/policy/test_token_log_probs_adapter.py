@@ -35,6 +35,7 @@ with patch("transformers.utils.is_torch_npu_available", return_value=False), pat
     "transformers.utils.import_utils.is_torch_npu_available", return_value=False
 ):
     from transformers import Qwen3ForCausalLM, Qwen3Config, Qwen3_5ForCausalLM, Qwen3_5TextConfig
+    from transformers.models.qwen3_5 import modeling_qwen3_5
 
 
 def _model() -> Qwen3_5ForCausalLM:
@@ -77,6 +78,11 @@ class TestSelectedLogProbs(unittest.TestCase):
         contexts = ExitStack()
         contexts.enter_context(torch.random.fork_rng(devices=[]))
         self.addCleanup(contexts.close)
+        # FLA installation must not replace the CPU reference with an accelerator kernel.
+        contexts.enter_context(patch.object(
+            modeling_qwen3_5, "torch_chunk_gated_delta_rule",
+            inspect.unwrap(modeling_qwen3_5.torch_chunk_gated_delta_rule),
+        ))
         torch.manual_seed(7)
         self.ids = torch.tensor([[1, 4, 7, 3, 9, 5, 11, 6, 2], [2, 3, 8, 12, 5, 6, 4, 0, 0]])
         self.mask = self.ids.ne(0)

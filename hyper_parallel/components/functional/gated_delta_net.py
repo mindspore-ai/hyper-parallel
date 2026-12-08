@@ -29,10 +29,10 @@ from .gated_delta_net_ascendc import chunk_gated_delta_rule_ascendc
 
 def _l2norm(x: torch.Tensor, dim: int = -1, eps: float = 1e-6) -> torch.Tensor:
     """L2-normalize along ``dim``."""
-    # ``(x * x).sum`` (MulBackward) instead of ``x.pow(2).sum`` (PowBackward):
-    # equal math, NPU yields ULP-different gradients across the two ops.
-    # NPU autocast promotes the reduction; the native core still consumes x.dtype.
-    return (x * torch.rsqrt((x * x).sum(dim=dim, keepdim=True) + eps)).to(x.dtype)
+    # Match fused Q/K normalization even when autocast is disabled: accumulate
+    # in FP32 and round only the normalized output back to the input dtype.
+    values = x.float()
+    return (values * torch.rsqrt((values * values).sum(dim=dim, keepdim=True) + eps)).to(x.dtype)
 
 
 def torch_chunk_gated_delta_rule(

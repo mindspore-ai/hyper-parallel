@@ -35,5 +35,5 @@ def test_kda_rd_layer_cp8():
     """Feature: KDA RD full-layer compatibility and cache lifetime.
 
     Description: Use pure RD and U2/RD with identical K3-shaped weights, inputs and output gradients.
-    Expectation: Reverse live calls and checkpoint pass; P2P differences stay within 0.003."""
+    Expectation: Reverse live calls and checkpoint pass; P2P differences meet the 2% plus absolute RMS budget."""
     torchrun_case(str(Path(__file__).with_name("_test_kda_rd_layer.py")), "test_kda_rd_layer", num_proc=8)

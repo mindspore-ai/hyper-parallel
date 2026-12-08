@@ -226,13 +226,22 @@ PyTorch/torch-npu `2.10.0` at these source revisions:
 
 ### Triton / FLA
 
+For uv-managed environments, select the `torch-npu-2.10` extra described in the
+[installation guide](../../../docs/installation.md#linear-attention-triton-backend).
+It locks the released packages and keeps them selected during `uv sync --locked`.
+The manual installation commands below are intended for pip-managed environments.
+
 KDA and GDN use the unmodified official
 [FLA v0.6.0 release](https://github.com/fla-org/flash-linear-attention/releases/tag/v0.6.0),
 source `413ad2c655ece57b94bc9ddc51fdbd43cf09d984`. Some development commits report
 `0.6.0` as well; install the release tag rather than identifying it only by `__version__`.
-The evaluated NPU runtime is Torch `2.10.0`, torch-npu `2.10.0.post7`,
-Triton-Ascend `3.6.0`, and CANN `9.1.0-beta.3`. Follow Triton-Ascend's installation
-instructions for the platform plugin and its matching Triton package.
+The locked NPU dependencies are Torch `2.10.0`, torch-npu `2.10.0.post7`,
+and Triton-Ascend `3.6.0`. TorchNPU pairs this version with CANN `9.2.0`;
+install its device-specific operator package as well as the Toolkit, and select
+matching driver/firmware versions using the
+[official compatibility matrix](https://github.com/Ascend/pytorch/blob/master/COMPATIBILITY.md).
+Follow Triton-Ascend's installation instructions for the platform plugin and its
+matching Triton package.
 
 ```bash
 git clone --depth 1 --branch v0.6.0 https://github.com/fla-org/flash-linear-attention.git

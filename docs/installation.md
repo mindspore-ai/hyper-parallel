@@ -93,6 +93,9 @@ print(metadata.version("hyper_parallel"))
 
 ## 5. Manage Development Dependencies with uv
 
+FLA, community Triton, and SciPy in `torch-npu-2.10`, plus setuptools and wheel, use the Huawei Cloud PyPI mirror.
+Other dependencies retain their configured sources; Triton-Ascend uses the separate Ascend package repository.
+
 On Linux Ascend hosts, choose one NPU extra. Each installs CPU builds of PyTorch and torchvision, the matching
 [TorchNPU archive wheel](https://ascend.devcloud.huaweicloud.com/pypi/torch-npu/), and
 [HyperMulticore `0.1.0.dev0`](https://repo.mindspore.cn/pypi/weekly/simple/hyper-multicore/).
@@ -106,6 +109,43 @@ The supported environment is CPython 3.10–3.12 on `aarch64` or `x86_64` with g
 | `torch-npu-2.12` | `2.12.0` | `0.27.0` | `2.12.0.post3` |
 | `torch-npu-2.13` | `2.13.0` | `0.28.0` | `2.13.0` |
 | `torch-npu-2.14` | `2.14.0` | `0.29.0` | `2.14.0` |
+
+### Linear-attention Triton backend
+
+The `torch-npu-2.10` extra also installs FLA `0.6.0` and Triton-Ascend `3.6.0`, matching
+Torch `2.10.0` / TorchNPU `2.10.0.post7`. KDA/GDN use this existing device extra, so CI keeps
+selecting dependencies by Torch-NPU version. Other device stacks retain their own dependencies.
+
+```bash
+# Install Triton-Ascend after community Triton.
+UV_PROJECT_ENVIRONMENT=.venv-linear-attention uv sync --locked --extra torch-npu-2.10 --dev --no-install-package triton-ascend
+UV_PROJECT_ENVIRONMENT=.venv-linear-attention uv sync --locked --extra torch-npu-2.10 --dev --reinstall-package triton-ascend
+```
+
+Triton-Ascend 3.6 depends on community Triton but overlays shared Python/native files.
+The two locked sync steps ensure that its wheel is installed last, including on an existing environment.
+CI environment setup should check that the selected Python can load the Ascend backend; package versions alone
+cannot detect an incorrectly overlaid `libtriton.so`.
+CANN and the driver/firmware must be provisioned by the CI image or host, separately from `uv.lock`.
+The [TorchNPU version table](https://github.com/Ascend/pytorch/blob/master/COMPATIBILITY.en.md)
+lists CANN 9.2.0 for the locked `torch-npu==2.10.0.post7`; select a matching driver and firmware for the device.
+A locally installed CANN beta is not a substitute for that supported CI combination.
+See the [Triton-Ascend installation FAQ](https://github.com/triton-lang/triton-ascend/blob/main/docs/en/FAQ.md).
+The `smoke-test` group selects test tools; FLA and Triton-Ascend come from `torch-npu-2.10`.
+Always select a device extra: a bare sync does not preserve the Torch version of an existing environment.
+For CI, replace `--dev` with `--group smoke-test` in the sync commands above. Activate CANN and
+use the existing pytest launchers with the Python from that environment:
+
+```bash
+.venv-linear-attention/bin/python -m pytest -v \
+    tests/torch/context_parallel/test_gdn_p2p_kv_allgather.py::test_gdn_p2p_kv_allgather \
+    tests/torch/context_parallel/test_kda_rd.py::test_kda_rd_boundary_cp8 \
+    tests/torch/context_parallel/test_kda_rd.py::test_kda_rd_layer_cp8 \
+    tests/torch/context_parallel/test_linear_tnd.py::test_linear_tnd_npu
+```
+
+The launchers use the same Python to start their distributed workers. CI remains responsible for
+selecting the matching environment before running these tests.
 
 ### Development dependency groups
 

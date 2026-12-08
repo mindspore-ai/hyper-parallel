@@ -73,6 +73,12 @@ _BACKEND_LIMITS = {
     ) for variant in ("gqa", "mla", "mla_with_stats")
 }
 
+# FLA GDN rounds chunk intermediates to BF16 while native accumulates in FP32.
+# Allow a 1% whole-tensor budget for this backend, retaining pointwise checks.
+_BACKEND_LIMITS[("gdn", "zero_state", "triton_ascend", torch.bfloat16)] = (
+    Tolerance(2e-3, 1e-2, 1e-2), _LIMITS[torch.bfloat16][1],
+)
+
 # These BF16 kernel reductions differ from the FP32 native accumulation before
 # the final BF16 cast. Keep forward, other VJPs and relative/L2 limits unchanged.
 _BACKEND_GRADIENT_LIMITS = {
