@@ -24,6 +24,8 @@ from typing import Any
 
 import torch
 
+from hyper_parallel.components.functional.npu_fusion_attention import prepare_packed_token_selection
+
 
 class OnlineBoundaryResolver:
     """Read global cumulative sequence boundaries emitted by Online packing."""
@@ -246,6 +248,26 @@ class RuntimeInputAdapter(ABC):
         raise NotImplementedError
 
 
+def _packed_global_boundaries(raw_boundaries: Any, tokens: int) -> tuple[int, ...]:
+    """Validate physical document boundaries in global batch-major coordinates."""
+    boundaries = raw_boundaries
+    if isinstance(boundaries, torch.Tensor):
+        if boundaries.ndim != 1:
+            raise ValueError("Packed attention requires one-dimensional global cu_seq_lens")
+        boundaries = boundaries.tolist()
+    if boundaries is None or any(isinstance(value, bool) or not isinstance(value, Integral)
+                                 for value in boundaries):
+        raise ValueError("Packed attention requires integer global cu_seq_lens")
+    boundaries = tuple(int(value) for value in boundaries)
+    if len(boundaries) < 2 or boundaries[0] != 0:
+        raise ValueError("Packed attention cu_seq_lens must start with zero and contain a document")
+    if any(end <= start for start, end in zip(boundaries, boundaries[1:])):
+        raise ValueError("Packed attention cu_seq_lens must be strictly increasing")
+    if boundaries[-1] != tokens:
+        raise ValueError("Packed attention cu_seq_lens must cover the global batch token count")
+    return boundaries
+
+
 class PackedAttentionRuntime(RuntimeInputAdapter):
     """Share global document boundaries across attention layers without a dense mask.
 
@@ -255,8 +277,8 @@ class PackedAttentionRuntime(RuntimeInputAdapter):
     """
 
     def runtime_input_fields(self) -> tuple[str, ...]:
-        """Declare the two leading-zero FA length arguments."""
-        return ("cu_seq_lens_q", "cu_seq_lens_k")
+        """Declare physical FA boundaries and the reusable token selection."""
+        return ("cu_seq_lens_q", "cu_seq_lens_k", "packed_token_selection")
 
     def build_runtime_inputs(self, *, batch: Mapping[str, Any], context: RuntimeInputContext) -> Mapping[str, Any]:
         """Read boundaries once per batch and preserve their global batch-major coordinates."""
@@ -265,23 +287,14 @@ class PackedAttentionRuntime(RuntimeInputAdapter):
         shape = context.local_input_shape
         if len(shape) != 2:
             raise ValueError("Packed attention requires input_ids with shape [batch, local_sequence]")
-        boundaries = batch.get("cu_seq_lens")
-        if isinstance(boundaries, torch.Tensor):
-            if boundaries.ndim != 1:
-                raise ValueError("Packed attention requires one-dimensional global cu_seq_lens")
-            boundaries = boundaries.tolist()
-        if boundaries is None or any(isinstance(value, bool) or not isinstance(value, Integral)
-                                     for value in boundaries):
-            raise ValueError("Packed attention requires integer global cu_seq_lens")
-        boundaries = tuple(int(value) for value in boundaries)
-        if len(boundaries) < 2 or boundaries[0] != 0:
-            raise ValueError("Packed attention cu_seq_lens must start with zero and contain a document")
-        if any(end <= start for start, end in zip(boundaries, boundaries[1:])):
-            raise ValueError("Packed attention cu_seq_lens must be strictly increasing")
         tokens = shape[0] * shape[1] * context.parallel_sizes["cp"]
-        if boundaries[-1] != tokens:
-            raise ValueError("Packed attention cu_seq_lens must cover the global batch token count")
-        return {"cu_seq_lens_q": boundaries, "cu_seq_lens_k": boundaries}
+        boundaries = _packed_global_boundaries(batch.get("cu_seq_lens"), tokens)
+        inputs = {"cu_seq_lens_q": boundaries, "cu_seq_lens_k": boundaries}
+        # CP exchanges change Q/K ownership. Keep their physical layout until
+        # a CP-aware selection plan exists; never apply local indices to global KV.
+        if context.parallel_sizes["cp"] == 1 and "token_mask" in batch:
+            inputs["packed_token_selection"] = prepare_packed_token_selection(batch["token_mask"], boundaries)
+        return inputs
 
 
 class AttentionRuntime(RuntimeInputAdapter):

@@ -33,6 +33,7 @@ from hyper_parallel.data.constants import (
 )
 from hyper_parallel.data.dataset_logging import get_dataset_logger
 from hyper_parallel.data.batching.packing import SamplePacker
+from hyper_parallel.data.batching.token_mask import sample_token_mask
 
 logger = get_dataset_logger(__name__)
 
@@ -120,6 +121,32 @@ def _collate_packed_boundaries(
     return torch.cat(boundary_parts)
 
 
+def _prepare_packed_rows(
+    packed_samples: Sequence[Mapping[str, Any]], alignment_size: int,
+    pad_to_length: int | None, max_seq_len: int | None,
+) -> tuple[list[dict[str, Any]], list[int], int]:
+    """Validate physical rows, retain real-token masks, and resolve the padding extent."""
+    if any(sample["input_ids"].ndim != 1 or sample["input_ids"].shape[-1] == 0
+           for sample in packed_samples):
+        raise ValueError("Packed samples must contain nonempty one-dimensional input_ids")
+
+    packed_samples = [{**sample, "token_mask": sample_token_mask(sample)} for sample in packed_samples]
+    sequence_lengths = [sample["input_ids"].shape[-1] for sample in packed_samples]
+    longest_length = max(sequence_lengths)
+    target_length = pad_to_length
+
+    if target_length is None:
+        target_length = longest_length + (-longest_length) % alignment_size
+
+    if longest_length > target_length:
+        raise ValueError(f"Packed sequence length {longest_length} exceeds pad_to_length={target_length}")
+
+    if max_seq_len is not None and target_length > max_seq_len:
+        raise ValueError(f"Batch padding length {target_length} exceeds max_seq_len={max_seq_len}")
+
+    return packed_samples, sequence_lengths, target_length
+
+
 def _collate_packed_samples(
         packed_samples: Sequence[Mapping[str, Any]],
         alignment_size: int,
@@ -144,22 +171,9 @@ def _collate_packed_samples(
         cu_seq_lens = [0, 1800, 3800, 4096, 4596, 7596, 8192].
     """
 
-    if any(sample["input_ids"].ndim != 1 or sample["input_ids"].shape[-1] == 0
-           for sample in packed_samples):
-        raise ValueError("Packed samples must contain nonempty one-dimensional input_ids")
-
-    sequence_lengths = [sample["input_ids"].shape[-1] for sample in packed_samples]
-    longest_length = max(sequence_lengths)
-    target_length = pad_to_length
-
-    if target_length is None:
-        target_length = longest_length + (-longest_length) % alignment_size
-
-    if longest_length > target_length:
-        raise ValueError(f"Packed sequence length {longest_length} exceeds pad_to_length={target_length}")
-
-    if max_seq_len is not None and target_length > max_seq_len:
-        raise ValueError(f"Batch padding length {target_length} exceeds max_seq_len={max_seq_len}")
+    packed_samples, sequence_lengths, target_length = _prepare_packed_rows(
+        packed_samples, alignment_size, pad_to_length, max_seq_len,
+    )
 
     # Token fields become [B, T]; media retain their modality-specific leading dimension.
     batch = {}
@@ -195,6 +209,8 @@ class TextPackingCollator:
     Only ``input_ids`` and pre-shifted ``labels`` are packed here. Unified
     ``get_batch`` constructs loss, position, mask, and CP runtime fields.
     """
+
+    emits_token_mask = True
 
     alignment_size: int = 1
     pad_to_length: int | None = None
@@ -235,6 +251,8 @@ class TextPackingCollator:
 class OmniCollator:
     """Collate Omni samples, then pad token fields to a fixed length or TP × CP."""
 
+    emits_token_mask = True
+
     alignment_size: int = 1
     pad_to_length: int | None = None
     max_seq_len: int | None = None
@@ -260,7 +278,7 @@ class OmniCollator:
         )
 
         if logger.isEnabledFor(logging.DEBUG) and aligned_batch["input_ids"].device.type == "cpu":
-            self._log_batch(aligned_batch, sum(sample["input_ids"].numel() for sample in model_samples))
+            self._log_batch(aligned_batch, int(aligned_batch["token_mask"].sum()))
 
         return aligned_batch
 
@@ -315,6 +333,24 @@ def _sft_row_boundaries(boundaries: Any, sequence_length: int) -> list[int]:
     return row.tolist()
 
 
+def _sft_sample_rows(
+    sample: Mapping[str, Any],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[list[int]]]:
+    """Normalize one prepared SFT sample into rows and validated document boundaries."""
+    tokens, labels = torch.as_tensor(sample["input_ids"]), torch.as_tensor(sample["labels"])
+    if tokens.ndim not in (1, 2) or tokens.shape != labels.shape or not tokens.numel():
+        raise ValueError("SFT tokens and labels must have matching nonempty [S] or [rows, S] shapes")
+    boundaries = sample["cu_seq_lens"]
+    mask = sample_token_mask(sample)
+    if tokens.ndim == 1:
+        tokens, labels, boundaries = tokens.unsqueeze(0), labels.unsqueeze(0), [boundaries]
+        mask = mask.unsqueeze(0)
+    if len(boundaries) != len(tokens):
+        raise ValueError("cu_seq_lens must have one boundary array per token row")
+    boundaries = [_sft_row_boundaries(row, tokens.shape[-1]) for row in boundaries]
+    return tokens, labels, mask, boundaries
+
+
 def _collate_sft_samples(batch: list[Any], *, alignment_size: int) -> Any:
     """Stack SFT rows and retain per-row boundaries without sentinel padding.
 
@@ -323,37 +359,28 @@ def _collate_sft_samples(batch: list[Any], *, alignment_size: int) -> Any:
     """
 
     if not isinstance(batch[0], Mapping) or "cu_seq_lens" not in batch[0]:
+        if isinstance(batch[0], Mapping) and "input_ids" in batch[0]:
+            batch = [{**sample, "token_mask": sample_token_mask(sample)} for sample in batch]
         return default_collate(batch)
 
-    token_rows, label_rows, boundary_rows = [], [], []
+    token_rows, label_rows, mask_rows, boundary_rows = [], [], [], []
 
     for sample in batch:
-        tokens, labels = torch.as_tensor(sample["input_ids"]), torch.as_tensor(sample["labels"])
-
-        if tokens.ndim not in (1, 2) or tokens.shape != labels.shape or not tokens.numel():
-            raise ValueError("SFT tokens and labels must have matching nonempty [S] or [rows, S] shapes")
-
-        boundaries = sample["cu_seq_lens"]
-
-        if tokens.ndim == 1:
-            tokens, labels, boundaries = tokens.unsqueeze(0), labels.unsqueeze(0), [boundaries]
-
-        if len(boundaries) != len(tokens):
-            raise ValueError("cu_seq_lens must have one boundary array per token row")
-
-        for row in boundaries:
-            boundary_rows.append(_sft_row_boundaries(row, tokens.shape[-1]))
+        tokens, labels, mask, boundaries = _sft_sample_rows(sample)
+        boundary_rows.extend(boundaries)
         token_rows.extend(tokens.unbind(0))
         label_rows.extend(labels.unbind(0))
+        mask_rows.extend(mask.unbind(0))
 
     sequence_length = max(row.numel() for row in token_rows)
     sequence_length += (-sequence_length) % alignment_size
-    packed_keys = {"input_ids", "labels", "cu_seq_lens"}
+    packed_keys = {"input_ids", "labels", "cu_seq_lens", "token_mask"}
     result = default_collate([
         {key: value for key, value in sample.items() if key not in packed_keys} for sample in batch
     ])
 
-    for key, rows, value in (("input_ids", token_rows, 0), ("labels", label_rows, IGNORE_INDEX)):
+    for key, rows, value in (("input_ids", token_rows, 0), ("labels", label_rows, IGNORE_INDEX),
+                             ("token_mask", mask_rows, False)):
         result[key] = torch.stack([
             torch.nn.functional.pad(row, (0, sequence_length - row.numel()), value=value) for row in rows
         ])
@@ -377,7 +404,9 @@ def build_sft_collate_fn(mesh_context: Any | None = None) -> Callable[[list[Any]
         A CPU collator accepting 1D records or already grouped 2D records.
         Ordinary records without cu_seq_lens use default collation.
     """
-    return partial(_collate_sft_samples, alignment_size=_get_token_alignment_size(mesh_context))
+    collator = partial(_collate_sft_samples, alignment_size=_get_token_alignment_size(mesh_context))
+    collator.emits_token_mask = True
+    return collator
 
 
 def _get_pad_length(

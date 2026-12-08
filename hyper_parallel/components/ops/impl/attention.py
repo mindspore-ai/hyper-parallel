@@ -23,6 +23,7 @@ import torch
 from torch.nn import functional as F
 
 from hyper_parallel.components.functional.npu_fusion_attention import (
+    PackedTokenSelection,
     npu_fusion_attention_forward,
     resolve_packed_sequence_lengths,
 )
@@ -112,6 +113,26 @@ def _dense_window(
     return window
 
 
+def _select_dense_attention_tokens(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
+    selection: PackedTokenSelection, lengths: AttentionLengths | None,
+    attention_mask: torch.Tensor | None, window: int | None, query_offset: int | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Validate and gather one reusable packed selection in BNSD layout."""
+    if (not isinstance(selection, PackedTokenSelection) or lengths is None
+            or selection.input_shape != query.shape[:1] + query.shape[2:3]
+            or tuple(lengths[0]) != selection.physical_ends or lengths[0] != lengths[1]
+            or query.shape[2] != key.shape[2] or selection.indices.device != query.device
+            or attention_mask is not None or query_offset is not None):
+        raise ValueError("packed token selection must match unmasked self-attention's physical layout")
+    if window is not None and selection.has_interior_holes:
+        raise ValueError("windowed attention cannot compact interior padding holes")
+    return tuple(
+        tensor.transpose(1, 2).flatten(0, 1).index_select(0, selection.indices).transpose(0, 1).unsqueeze(0)
+        for tensor in (query, key, value)
+    )
+
+
 def _dense_attention(
     spec: OpSpec[DenseAttentionFn],
     module: torch.nn.Module,
@@ -140,21 +161,23 @@ def _dense_attention(
     query_offset = kwargs.get("query_offset")
     operation = _select_for_call(spec, device=query.device)
     scale = query.shape[-1] ** -0.5 if scaling is None else scaling
-    return (
-        operation(
-            query,
-            key,
-            value,
-            attention_mask,
-            causal=causal,
-            scale=scale,
-            dropout=dropout,
-            window=window,
-            lengths=lengths,
-            query_offset=query_offset,
-        ),
-        None,
+    selection = kwargs.get("packed_token_selection")
+    output_shape = (query.shape[0], q_len, query.shape[1], value.shape[-1])
+    if selection is not None:
+        query, key, value = _select_dense_attention_tokens(
+            query, key, value, selection, lengths, attention_mask, window, query_offset,
+        )
+        if not selection.indices.numel():
+            return query.new_zeros(output_shape) + query.sum() + key.sum() + value.sum(), None
+        lengths = (list(selection.selected_ends), list(selection.selected_ends))
+    output = operation(
+        query, key, value, attention_mask, causal=causal, scale=scale, dropout=dropout,
+        window=window, lengths=lengths, query_offset=query_offset,
     )
+    if selection is not None:
+        restored = output.new_zeros(output_shape[0] * output_shape[1], *output_shape[2:])
+        output = restored.index_copy(0, selection.indices, output.flatten(0, 1)).view(output_shape)
+    return output, None
 
 
 def grouped_query_attention(

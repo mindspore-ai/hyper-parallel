@@ -103,7 +103,7 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
 
     def runtime_input_fields(self) -> tuple[str, ...]:
         """Declare the stable set of model inputs produced by this instance."""
-        fields = ["packed_seq_params"]
+        fields = ["packed_seq_params", "router_token_mask"]
         if self.include_position_ids:
             fields.append("position_ids")
         if self.include_image_sequence_start:
@@ -137,6 +137,8 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
                 global_sequence_length=cp_size * local_sequence_length,
             )
         }
+        if "token_mask" in batch:
+            runtime_inputs["router_token_mask"] = batch["token_mask"].to(torch.bool)
         cp_start = runtime_inputs["packed_seq_params"].local_query_start
         if self.include_position_ids:
             input_ids = batch["input_ids"]

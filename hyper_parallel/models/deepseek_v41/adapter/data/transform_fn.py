@@ -93,6 +93,8 @@ class _DeepseekV41OmniTransformBase(OmniDataTransform):
         if pad_token_id is None:
             raise ValueError("Sample alignment requires a tokenizer pad_token_id or eos_token_id")
 
+        valid = sample.get("token_mask", torch.ones_like(sample["input_ids"], dtype=torch.bool))
+        sample["token_mask"] = torch.nn.functional.pad(valid, (0, pad_length), value=False)
         for field, pad_value in (("input_ids", pad_token_id), ("labels", IGNORE_INDEX), ("token_types", TEXT)):
             sample[field] = torch.nn.functional.pad(sample[field], (0, pad_length), value=pad_value)
         return sample

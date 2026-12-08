@@ -560,6 +560,8 @@ class TextParallelBatch:
             "labels": parallel_batch["labels"],
             "loss_mask": parallel_batch["loss_mask"],
         }
+        if "token_mask" in parallel_batch:
+            loss_inputs["token_mask"] = parallel_batch["token_mask"]
         if self.labels_are_shifted:
             loss_inputs["shift_labels"] = parallel_batch["labels"]
 

@@ -22,6 +22,7 @@ from typing import Any
 
 import torch
 
+from hyper_parallel.data.batching.token_mask import sample_token_mask
 from hyper_parallel.data.constants import DEFAULT_FIELD_PACK_DIMS, PACKING_METADATA_FIELDS
 from hyper_parallel.data.dataset_logging import get_dataset_logger
 
@@ -127,10 +128,18 @@ class SamplePacker:
             self,
             samples: Sequence[Mapping[str, Any]],
     ) -> Mapping[str, Any]:
-        """Concatenate one selected group and emit its sequence boundaries."""
+        """Concatenate one selected group and emit its sequence boundaries.
+
+        Args:
+            samples: Encoded model samples selected for one packed sequence.
+
+        Returns:
+            Packed model fields with document boundaries and real-token validity.
+        """
         if not samples:
             raise ValueError("samples must contain at least one encoded model sample")
 
+        samples = [{**sample, "token_mask": sample_token_mask(sample)} for sample in samples]
         packed_sample = {}
         sample_fields = set()
         for sample in samples:

@@ -21,6 +21,7 @@ from types import SimpleNamespace
 import torch
 
 from hyper_parallel.components import ops as operators
+from hyper_parallel.components.functional.npu_fusion_attention import prepare_packed_token_selection
 from tests.common.op_precision import check_case
 from tests.common.op_precision_suite import precision_cases
 
@@ -95,6 +96,37 @@ class TestAttentionMasks(unittest.TestCase):
         actual.sum().backward()
         expected_grad = torch.tensor([[[[1., 1.], [0., 0.]]], [[[1.5, 1.5], [0.5, 0.5]]]])
         torch.testing.assert_close(value.grad, expected_grad)
+
+    def test_packed_selection_matches_masked_attention_and_empty_gradients(self) -> None:
+        """Feature: Shared packed selection across native and SDPA attention.
+
+        Description: Remove interior and whole-document padding with unequal Q/V widths.
+        Expectation: Preserve masked attention outputs and Q/K/V gradients, including empty batches.
+        """
+        torch.manual_seed(65)
+        bounds = (0, 4, 6, 10)
+        valid = torch.tensor([[1, 0, 1, 1, 0, 0, 1, 1, 0, 0]], dtype=torch.bool)
+        for backend in ("native", "sdpa"):
+            operators.ops.set_backends({"attention": backend})
+            for token_mask in (valid, torch.zeros_like(valid)):
+                with self.subTest(backend=backend, valid=int(token_mask.sum())):
+                    shapes = ((1, 2, 10, 4), (1, 1, 10, 4), (1, 1, 10, 3))
+                    tensors = [torch.randn(shape, requires_grad=True) for shape in shapes]
+                    reference = [tensor.detach().clone().requires_grad_() for tensor in tensors]
+                    selection = prepare_packed_token_selection(token_mask, bounds)
+                    actual, _ = operators.grouped_query_attention(
+                        SimpleNamespace(), *tensors, None, cu_seq_lens=bounds, packed_token_selection=selection,
+                    )
+                    expected, _ = operators.grouped_query_attention(
+                        SimpleNamespace(), *reference, token_mask, cu_seq_lens=bounds,
+                    )
+                    torch.testing.assert_close(actual, expected)
+                    actual.square().sum().backward()
+                    expected.square().sum().backward()
+                    for tensor, original in zip(tensors, reference):
+                        torch.testing.assert_close(tensor.grad, original.grad)
+        with self.assertRaisesRegex(ValueError, "integer physical document boundaries"):
+            prepare_packed_token_selection(valid, (0, 4.5, 10))
 
     def test_packed_pair_masks_support_global_and_batch_local_coordinates(self) -> None:
         """Global masks permit documents crossing batches; local masks select their own batch."""

@@ -53,7 +53,7 @@ class MoE(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, *, correction_bias: torch.Tensor | None = None,
         token_mask: torch.Tensor | None = None, sequence_ids: torch.Tensor | None = None,
-        num_sequences: int | None = None,
+        num_sequences: int | None = None, valid_token_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Route the tokens and add the optional shared expert contribution.
 
@@ -63,20 +63,49 @@ class MoE(nn.Module):
             token_mask: Boolean mask selecting tokens for balancing statistics.
             sequence_ids: Logical sample IDs for packed sequences.
             num_sequences: Number of logical samples when sequence_ids is provided.
+            valid_token_mask: Optional boolean real-token mask matching token dimensions.
+                False rows skip routed/shared experts and return zeros. Independent
+                from supervision and from the statistics-only ``token_mask``.
 
         Returns:
             Expert output in the original token shape and order.
         """
+        if valid_token_mask is not None:
+            if valid_token_mask.shape != hidden_states.shape[:-1] or valid_token_mask.dtype != torch.bool:
+                raise ValueError("valid_token_mask must be boolean and match the hidden token dimensions")
+            if valid_token_mask.device != hidden_states.device:
+                raise ValueError("valid_token_mask must be on the hidden_states device")
+            token_mask = valid_token_mask if token_mask is None else token_mask & valid_token_mask
         _, weights, indices = self.gate(
             hidden_states, correction_bias=correction_bias, token_mask=token_mask,
             sequence_ids=sequence_ids, num_sequences=num_sequences,
         )
+        output_shape = hidden_states.shape
+        selected = None
+        if valid_token_mask is not None:
+            selected = valid_token_mask.reshape(-1).nonzero(as_tuple=True)[0]
+            if selected.numel() == valid_token_mask.numel():
+                selected = None
+            else:
+                hidden_states = hidden_states.reshape(-1, output_shape[-1]).index_select(0, selected)
+                indices = indices.index_select(0, selected)
+                weights = weights.index_select(0, selected)
+        # Empty source ranks still execute the expert forward: EP collectives
+        # and parameter gradients must participate even when this rank sends no tokens.
         routed = self.experts(hidden_states, indices, weights)
-        if self.shared_experts is None:
-            return routed
-        shared = self.shared_experts(hidden_states)
-        if isinstance(shared, tuple):
-            shared, bias = shared
-            if bias is not None:
-                shared = shared + bias
-        return routed + shared
+        if self.shared_experts is not None:
+            shared = self.shared_experts(hidden_states)
+            if isinstance(shared, tuple):
+                shared, bias = shared
+                if bias is not None:
+                    shared = shared + bias
+            routed = routed + shared
+        if selected is not None:
+            restored = routed.new_zeros(valid_token_mask.numel(), output_shape[-1])
+            if selected.numel():
+                restored = restored.index_copy(0, selected, routed.reshape(-1, output_shape[-1]))
+            else:
+                # Retain the empty expert graph without launching an empty scatter.
+                restored = restored + routed.sum()
+            routed = restored.view(output_shape)
+        return routed

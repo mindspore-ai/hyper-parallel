@@ -49,3 +49,15 @@ def test_ep_routed_grouped_experts() -> None:
     Expectation: Both modes match in forward and backward with source and receive permutations.
     """
     torchrun_case(_WORKER, "test_ep_grouped_experts_forward_backward", num_proc=4)
+
+
+@arg_mark(
+    plat_marks=["platform_ascend910b"], level_mark="level0",
+    card_mark="allcards", essential_mark="essential",
+)
+def test_padding_aware_moe_ep() -> None:
+    """Feature: Padding-aware EP and shared expert overlap.
+    Description: Run two ranks with an empty source rank and a globally empty batch.
+    Expectation: Keep collectives and gradients while dispatching only real tokens.
+    """
+    torchrun_case(_WORKER, "test_padding_aware_moe_ep", num_proc=2)

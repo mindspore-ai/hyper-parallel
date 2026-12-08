@@ -47,14 +47,18 @@ class DatasetStatsRecorder:
             self.failures.append(name)
 
     def record(self, batch: dict) -> None:
-        """Consume CPU input geometry, leaving device tensors untouched."""
+        """Consume CPU input geometry, leaving device tensors untouched.
+
+        Args:
+            batch: CPU batch fields with optional token validity and document boundaries.
+        """
         ids = batch.get("input_ids")
         if not isinstance(ids, torch.Tensor) or ids.device.type != "cpu":
             return
         if ids.ndim == 0:
             return
         ids = ids.unsqueeze(0) if ids.ndim == 1 else ids.flatten(0, -2)
-        mask = batch.get("attention_mask")
+        mask = batch.get("token_mask", batch.get("attention_mask"))
         if isinstance(mask, torch.Tensor) and mask.device.type == "cpu" and mask.shape == ids.shape:
             valid = mask.bool()
         else:

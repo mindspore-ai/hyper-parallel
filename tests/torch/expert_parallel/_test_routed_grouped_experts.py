@@ -14,6 +14,7 @@
 # ============================================================================
 """Ascend forward/backward parity for staged local and EP grouped experts."""
 
+import copy
 import os
 from unittest.mock import patch
 
@@ -22,6 +23,7 @@ import torch.distributed as dist
 from torch import nn
 from torch.nn import functional as F
 
+from examples.torch.module_family.config import GateConfig, SharedExpertConfig
 from hyper_parallel import init_device_mesh
 from hyper_parallel.components.functional.moe_token_permute import moe_token_permute
 from hyper_parallel.components.modules.moe.grouped_experts.ep.ep_grouped_experts import EPGroupedExperts
@@ -29,6 +31,7 @@ from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts impor
     GroupedExpertsConfig,
     GroupedExpertsModule,
 )
+from hyper_parallel.components.modules.moe.moe import MoE
 from hyper_parallel.core.dtensor.device_mesh import clear_device_mesh_cache
 from hyper_parallel.distributed.expert_parallel.ep_context import EPContext
 
@@ -218,6 +221,60 @@ def test_ep_grouped_experts_forward_backward() -> None:
         for mode in ("output", "before_fc2"):
             _ep_case(device, rank, world_size, mode)
             dist.barrier()
+    finally:
+        clear_device_mesh_cache()
+        dist.destroy_process_group()
+
+
+def test_padding_aware_moe_ep() -> None:
+    """Verify selected-token EP and shared overlap with empty source ranks.
+
+    Feature: Real padding is removed before expert transport.
+    Description: Compare two ranks with asymmetric/all-empty tokens against full masked execution.
+    Expectation: Outputs and all gradients agree; empty ranks still complete every collective.
+    """
+    device, rank, world_size = _initialize_distributed()
+    try:
+        if world_size != 2:
+            raise ValueError("padding-aware MoE regression requires two workers")
+        torch.manual_seed(52)
+        mesh = init_device_mesh("npu", (world_size,), mesh_dim_names=("ep",))
+        config = GroupedExpertsConfig(4, 128, 256, num_layers=1)
+        model = MoE(router_config=GateConfig(128, 4, 2, scoring_func="softmax", normalize_topk=False),
+                    experts_config=config, shared_expert_config=SharedExpertConfig(128, 256))
+        model = model.to(device=device, dtype=torch.bfloat16)
+        reference = copy.deepcopy(model)
+        experts = EPGroupedExperts(config=config).to(device=device, dtype=torch.bfloat16)
+        experts.gate_up_proj = nn.Parameter(model.experts.gate_up_proj.detach().chunk(2, dim=0)[rank].clone())
+        experts.down_proj = nn.Parameter(model.experts.down_proj.detach().chunk(2, dim=0)[rank].clone())
+        experts.ep_context = EPContext(mesh, num_experts=4)
+        model.experts = experts
+        experts.ep_context.bind_shared_expert(model, model.shared_experts, experts)
+        source_rows = []
+        experts.register_forward_pre_hook(lambda owner, args: source_rows.append(args[0].reshape(-1, 128).shape[0]))
+        for all_empty in (False, True):
+            model.zero_grad(set_to_none=True)
+            reference.zero_grad(set_to_none=True)
+            hidden = torch.randn(1, 8, 128, device=device, dtype=torch.bfloat16, requires_grad=True)
+            reference_hidden = hidden.detach().clone().requires_grad_()
+            valid = torch.zeros(1, 8, device=device, dtype=torch.bool)
+            if rank == 0 and not all_empty:
+                valid[0, [0, 2, 4]] = True
+            actual = model(hidden, valid_token_mask=valid)
+            expected = reference(reference_hidden, token_mask=valid).masked_fill(~valid[..., None], 0)
+            _assert_close(actual, expected, f"padding MoE output rank={rank} empty={all_empty}")
+            actual.float().square().sum().backward()
+            expected.float().square().sum().backward()
+            _assert_close(hidden.grad, reference_hidden.grad, f"padding hidden grad rank={rank}")
+            for (name, parameter), (_, reference_parameter) in zip(
+                    model.named_parameters(), reference.named_parameters()):
+                expected_grad = reference_parameter.grad
+                if name.startswith("experts."):
+                    dist.all_reduce(expected_grad)
+                    expected_grad = expected_grad.chunk(2, dim=0)[rank]
+                _assert_close(parameter.grad, expected_grad, f"padding {name} grad rank={rank}")
+        expected_rows = [3, 0] if rank == 0 else [0, 0]
+        assert source_rows == expected_rows, f"padding reached dispatch: rank={rank}, rows={source_rows}"
     finally:
         clear_device_mesh_cache()
         dist.destroy_process_group()
