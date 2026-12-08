@@ -1164,7 +1164,8 @@ class Muon(BaseDistributedOptimizer):
         groups = defaultdict(list)
 
         for p in params:
-            core_shape = self._shape_to_core_shape(tuple(p.shape))
+            shape = getattr(p, "logical_expert_shape", tuple(p.shape))
+            core_shape = self._shape_to_core_shape(shape)
             groups[core_shape].append(p)
 
         return groups
@@ -1179,6 +1180,12 @@ class Muon(BaseDistributedOptimizer):
             return (shape[-2], shape[-1])
         raise ValueError('1D parameters are not supported in Muon')
 
+    @staticmethod
+    def _logical_ns_input(param: torch.nn.Parameter, ns_input: torch.Tensor) -> torch.Tensor:
+        """Return complete expert matrices from this EP lane's flat Muon input."""
+        expert_shape = getattr(param, "logical_expert_shape", None)
+        return ns_input if expert_shape is None else ns_input.view(-1, *expert_shape[-2:])
+
     def _reshape_ns_input(
             self,
             param: torch.nn.Parameter,
@@ -1186,22 +1193,23 @@ class Muon(BaseDistributedOptimizer):
     ) -> Tuple[torch.Tensor, List[torch.Tensor]]:
         """Return the contiguous NS input and any reshape views used for NS."""
         working_input = ns_input if ns_input.is_contiguous() else ns_input.contiguous()
+        logical_input = self._logical_ns_input(param, working_input)
         if self.reshape_fn is None:
-            return working_input, [working_input]
+            return working_input, [logical_input]
 
         param_fqn = param.model_name
         if param_fqn is None:
-            return working_input, [working_input]
+            return working_input, [logical_input]
 
-        reshaped_inputs = list(self.reshape_fn(param_fqn, working_input))
+        reshaped_inputs = list(self.reshape_fn(param_fqn, logical_input))
         if not reshaped_inputs:
-            return working_input, [working_input]
+            return working_input, [logical_input]
 
-        if reshaped_inputs[0].shape != working_input.shape:
+        if reshaped_inputs[0].shape != logical_input.shape:
             logger.info_rank0(
                 "Reshape %s from %s to %s",
                 param_fqn,
-                working_input.shape,
+                logical_input.shape,
                 reshaped_inputs[0].shape,
             )
 
@@ -1220,10 +1228,11 @@ class Muon(BaseDistributedOptimizer):
         working_input = ns_input if ns_input.is_contiguous() else ns_input.contiguous()
         param_fqn = getattr(param, "model_name", None)
         if self.ns_transform_fn is not None and param_fqn is not None:
-            transform = self.ns_transform_fn(param_fqn, working_input)
+            logical_input = self._logical_ns_input(param, working_input)
+            transform = self.ns_transform_fn(param_fqn, logical_input)
             if transform is not None:
-                self._validate_ns_transform(transform, working_input)
-                return working_input, transform
+                self._validate_ns_transform(transform, logical_input)
+                return logical_input, transform
 
         _, reshaped_inputs = self._reshape_ns_input(param, working_input)
 
@@ -1385,6 +1394,18 @@ class Muon(BaseDistributedOptimizer):
             return self._compute_batched_ns_updates_fast(p_list, ns_inputs, group, no_shard)
         return self._compute_batched_ns_updates_with_transform(p_list, ns_inputs, group, no_shard)
 
+    @staticmethod
+    def _ns_storage_shape(
+            param: torch.nn.Parameter, no_shard: bool, local_shape: Optional[Tuple[int, ...]] = None,
+    ) -> Tuple[int, ...]:
+        """Select the physical shape for restoring the Newton-Schulz output."""
+        expert_shape = getattr(param, "logical_expert_shape", None)
+        if expert_shape is not None:
+            return (-1, expert_shape[-1])
+        if no_shard:
+            return tuple(to_local_if_dtensor(param.data).shape if local_shape is None else local_shape)
+        return tuple(param.shape)
+
     def _compute_batched_ns_updates_fast(
             self,
             p_list: List[torch.nn.Parameter],
@@ -1397,10 +1418,9 @@ class Muon(BaseDistributedOptimizer):
             return {}
         state = {"reshape_groups": defaultdict(list), "origin_shapes": {}, "working_inputs": {}, "restored": {}}
         for param in p_list:
-            local_shape = getattr(param, "local_shape", None)
-            if local_shape is None:
-                local_shape = to_local_if_dtensor(param.data).shape
-            state["origin_shapes"][param] = tuple(local_shape) if no_shard else tuple(param.shape)
+            state["origin_shapes"][param] = self._ns_storage_shape(
+                param, no_shard, getattr(param, "local_shape", None)
+            )
             working_input, reshaped_inputs = self._reshape_ns_input(
                 param, ns_inputs[param].view(state["origin_shapes"][param])
             )
@@ -1457,9 +1477,7 @@ class Muon(BaseDistributedOptimizer):
         }
 
         for p in p_list:
-            state["origin_shapes"][p] = (
-                tuple(to_local_if_dtensor(p.data).shape) if no_shard else tuple(p.shape)
-            )
+            state["origin_shapes"][p] = self._ns_storage_shape(p, no_shard)
             prepared = self._prepare_ns_transform(p, ns_inputs[p].view(state["origin_shapes"][p]))
             state["working_inputs"][p] = prepared[0]
             state["transforms"][p] = prepared[1]
@@ -1501,7 +1519,7 @@ class Muon(BaseDistributedOptimizer):
         for p in p_list:
             reshaped_update = ns_inputs[p].view(state["origin_shapes"][p])
             if state["working_inputs"][p].untyped_storage() is not reshaped_update.untyped_storage():
-                reshaped_update.copy_(state["working_inputs"][p])
+                reshaped_update.copy_(state["working_inputs"][p].view_as(reshaped_update))
             state["restored"][p] = reshaped_update
 
         return state["restored"]
@@ -1525,8 +1543,8 @@ class Muon(BaseDistributedOptimizer):
             self._batched_relay_broadcast(packed, shard_pgs, shard_sizes, local_coords, overlap_work)
         self._apply_shard_updates(packed, group, hsdp_assign)
 
-    @staticmethod
     def _pack_shard_updates(
+            self,
             params: List[torch.nn.Parameter],
             my_updates: Dict[torch.nn.Parameter, torch.Tensor],
             param_compute_coord: Dict[torch.nn.Parameter, Tuple[int, ...]],
@@ -1546,7 +1564,8 @@ class Muon(BaseDistributedOptimizer):
             param_offsets = []
             total_padded_numel = 0
             for p in coord_params:
-                actual_numel = p.numel()
+                metadata = self._param_shard_metadata.get(p)
+                actual_numel = p.numel() if metadata is None else metadata.global_numel
                 padded_numel = ((actual_numel + alignment_elements - 1) // alignment_elements) * alignment_elements
                 param_offsets.append((p, total_padded_numel, actual_numel, padded_numel))
                 total_padded_numel += padded_numel
@@ -1580,13 +1599,10 @@ class Muon(BaseDistributedOptimizer):
         all_update_shards: List[torch.Tensor] = []
         for pack_buffer, param_offsets in packed.values():
             for p, offset, actual_numel in param_offsets:
-                full_update = pack_buffer[offset:offset + actual_numel].view(tuple(p.shape))
-                update_to_apply = chunk_update_by_layout(
-                    full_update,
-                    p,
-                    hsdp_assign.layout_spec,
-                    self._param_shard_metadata.get(p),
-                )
+                metadata = self._param_shard_metadata.get(p)
+                gather_shape = tuple(p.shape) if metadata is None else metadata.global_shape
+                full_update = pack_buffer[offset:offset + actual_numel].view(gather_shape)
+                update_to_apply = chunk_update_by_layout(full_update, p, hsdp_assign.layout_spec, metadata)
 
                 local_param = to_local_if_dtensor(p.data)
                 all_local_params.append(local_param)

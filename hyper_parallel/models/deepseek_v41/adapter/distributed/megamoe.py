@@ -21,10 +21,11 @@ import math
 from typing import Any, TYPE_CHECKING
 
 import torch
+import torch.distributed as dist
 from torch import nn
 from transformers.activations import ACT2FN
 
-from hyper_parallel.components.checkpoint.weight_conversion import Transpose, WeightConverter
+from hyper_parallel.components.checkpoint.weight_conversion import Reshape, Transpose, WeightConverter
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.models.replacement import module_replacement
 
@@ -47,7 +48,8 @@ class DeepseekV41MegaMoeExperts(nn.Module):
                  context: Mapping[str, Any] | None = None,
                  dispatch_mode: str = "push", initial_capacity_factor: float | None = None,
                  capacity_growth_factor: float | None = None, initializer_range: float = 0.02,
-                 apply_probs_before_fc2: bool = False) -> None:
+                 apply_probs_before_fc2: bool = False,
+                 expert_2d: bool = False) -> None:
         """Convert a full HF holder before EP partitioning and FSDP construction.
 
         Args:
@@ -58,6 +60,7 @@ class DeepseekV41MegaMoeExperts(nn.Module):
             initial_capacity_factor: Push initial receive capacity; None uses the executor default.
             capacity_growth_factor: Push capacity growth multiplier; omit for pull.
             initializer_range: Standard deviation used for meta-model random initialization.
+            expert_2d: Flatten expert and matrix-row axes in registered weights before EP and FSDP.
             apply_probs_before_fc2: Apply routing probabilities before the bias-free down projection.
                 This may change BF16 rounding compared with weighting expert outputs.
         """
@@ -86,10 +89,19 @@ class DeepseekV41MegaMoeExperts(nn.Module):
         self.is_transposed = True
         self.initializer_range = initializer_range
         self.swiglu_limit = source_limit
-        self.gate_up_proj = nn.Parameter(module.gate_up_proj.detach().transpose(1, 2).contiguous(),
-                                         requires_grad=module.gate_up_proj.requires_grad)
-        self.down_proj = nn.Parameter(module.down_proj.detach().transpose(1, 2).contiguous(),
-                                      requires_grad=module.down_proj.requires_grad)
+        if not isinstance(expert_2d, bool):
+            raise TypeError("expert_2d must be a bool")
+        self.expert_2d = expert_2d
+        self._native_weight_shapes = {
+            "gate_up_proj": (self.global_experts, self.hidden_size, 2 * self.intermediate_size),
+            "down_proj": (self.global_experts, self.intermediate_size, self.hidden_size),
+        }
+        for name in self._native_weight_shapes:
+            parameter = getattr(module, name)
+            weight = parameter.detach().transpose(-2, -1).contiguous()
+            if self.expert_2d:
+                weight = weight.flatten(0, 1)
+            self.register_parameter(name, nn.Parameter(weight, requires_grad=parameter.requires_grad))
         self._executor: MegaMoeExperts | None = None
         self.train(module.training)
 
@@ -100,9 +112,17 @@ class DeepseekV41MegaMoeExperts(nn.Module):
 
     def make_transforms(self) -> list[WeightConverter]:
         """Describe the reversible HF-to-native checkpoint layout conversion."""
-        return [WeightConverter(source_patterns=name, target_patterns=name,
-                                operations=[Transpose(dim0=-2, dim1=-1)])
-                for name in ("gate_up_proj", "down_proj")]
+        converters = []
+        for name, (experts, rows, cols) in self._native_weight_shapes.items():
+            operations = [Transpose(dim0=-2, dim1=-1)]
+            if self.expert_2d:
+                operations.append(Reshape((experts, rows, cols), (experts * rows, cols)))
+            converters.append(WeightConverter(source_patterns=name, target_patterns=name, operations=operations))
+        return converters
+
+    def logical_parameter_shapes(self) -> dict[str, tuple[int, int, int]]:
+        """Describe the independent matrices for optimizers using flat storage."""
+        return self._native_weight_shapes.copy() if self.expert_2d else {}
 
     def configure(self, ep_group: Any, top_k: int) -> None:
         """Bind the EP mesh and routing width after model replacement.
@@ -113,6 +133,8 @@ class DeepseekV41MegaMoeExperts(nn.Module):
         """
         if self._executor is not None:
             raise RuntimeError("Cannot reconfigure an active MegaMoe expert executor")
+        if self.expert_2d and self.global_experts % dist.get_world_size(ep_group):
+            raise ValueError("Flat MegaMoe weights require an equal number of complete experts per EP rank")
         # Multicore is optional for the default native-EP replacement provider.
         from hyper_multicore import MegaMoeExperts, SwiGLUParameters  # pylint: disable=C0415
         from hyper_multicore.experimental import MegaMoeTuningOptions  # pylint: disable=C0415
@@ -151,9 +173,14 @@ class DeepseekV41MegaMoeExperts(nn.Module):
         """
         if self._executor is None:
             raise RuntimeError("Configure MegaMoe EP execution before forward")
-        weights = tuple(parameter.to_local() if isinstance(parameter, DTensor) else parameter
-                        for parameter in (self.gate_up_proj, self.down_proj))
-        return self._executor(hidden_states, top_k_index, top_k_weights, expert_weights=weights)
+        weights = []
+        for name, (_, rows, cols) in self._native_weight_shapes.items():
+            parameter = getattr(self, name)
+            weight = parameter.to_local() if isinstance(parameter, DTensor) else parameter
+            # FSDP has restored the complete EP-local experts. Keeping this as a view
+            # lets autograd accumulate gradients directly in the registered flat layout.
+            weights.append(weight.view(-1, rows, cols) if self.expert_2d else weight)
+        return self._executor(hidden_states, top_k_index, top_k_weights, expert_weights=tuple(weights))
 
     @staticmethod
     def prepare_runtime_group(experts: list[DeepseekV41MegaMoeExperts]) -> None:

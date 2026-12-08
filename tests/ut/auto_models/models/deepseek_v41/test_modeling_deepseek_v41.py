@@ -73,6 +73,28 @@ def _config() -> DeepseekV4Config:
     return config
 
 
+def test_flat_megamoe_checkpoint_layout_roundtrip() -> None:
+    """HF weights recover their original expert order and orientation."""
+    source = torch.nn.Module()
+    source.num_experts, source.hidden_dim, source.intermediate_dim = 3, 8, 6
+    source.limit, source.act_fn = 1.5, torch.nn.SiLU()
+    generator = torch.Generator().manual_seed(42)
+    source.gate_up_proj = torch.nn.Parameter(torch.randn(3, 12, 8, generator=generator))
+    source.down_proj = torch.nn.Parameter(torch.randn(3, 8, 6, generator=generator))
+    experts = DeepseekV41MegaMoeExperts(module=source, expert_2d=True)
+
+    for converter in experts.make_transforms():
+        name, = converter.target_patterns
+        original = source.get_parameter(name).detach()
+        weights = {name: [original]}
+        for operation in converter.operations:
+            weights = operation.convert(weights, [name], [name])
+        torch.testing.assert_close(weights[name], experts.get_parameter(name))
+        for operation in reversed(converter.operations):
+            weights = operation.reverse_op.convert(weights, [name], [name])
+        torch.testing.assert_close(weights[name], original)
+
+
 def _native_shared_oracle(module: torch.nn.Module, states: torch.Tensor) -> torch.Tensor:
     """Express released Expert.forward without using the bound candidate forward."""
     # Keep the oracle independent of the HF activation and candidate binder.
