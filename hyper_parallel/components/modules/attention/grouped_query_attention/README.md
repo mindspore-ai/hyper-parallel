@@ -25,7 +25,7 @@ The public controls follow the CP factorization:
 
 | Option | Default | GQA behavior |
 | --- | --- | --- |
-| `ulysses_cp_size` | `1` | Number of ranks exchanging sequence for heads. Must divide TP-local Q and KV head counts when greater than one. |
+| `ulysses_cp_size` | `1` | Number of ranks exchanging sequence for heads. Must divide TP-local Q heads. KV heads are minimally replicated when needed. |
 | `ulysses_cp_strategy` | `alltoall` | Currently only `alltoall` is supported. |
 | `kv_cp_size` | `1` | Number of ranks in the original KV AllGather domain. |
 | `kv_cp_strategy` | `allgather` | GQA currently supports only `allgather`. |
@@ -34,6 +34,19 @@ The public controls follow the CP factorization:
 | `ring_cp_load_balance` | `false` | `zigzag` balances query work in the Ring domain. |
 | `cp_comm_overlap` | `false` | Enables supported asynchronous Ulysses, KV AllGather and Ring communication. |
 | `prune_documents` | `true` | Preserves the packed-document pruning option; it applies to TND Ring execution. |
+
+When `U = ulysses_cp_size` does not divide the TP-local KV head count `Hkv`,
+CP repeats each K/V head `U / gcd(U, Hkv)` times before sequence-to-head AllToAll.
+The transmitted head count is `lcm(U, Hkv)`, preserving contiguous Q-to-KV groups
+without expanding KV to every Q head. For Q=32, KV=2 and U=8, K/V each send 8
+heads rather than 32. If U already divides Hkv, no replication or copy is added.
+
+This activation-only expansion is shared by GQA and gated GQA, synchronous and
+overlap execution, pure Ulysses, Ulysses+KV AllGather and Ulysses+Ring. Replica
+gradients sum back into the original K/V heads. Parameters and checkpoints do
+not change. Pure KV AllGather and pure Ring (`U=1`) do not replicate heads.
+TP still requires both Q and KV heads to divide evenly; this does not add TP KV
+replication. No extra configuration is required.
 
 ## Attention masks
 
