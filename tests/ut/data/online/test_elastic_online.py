@@ -19,11 +19,12 @@ from __future__ import annotations
 import unittest
 from collections.abc import Iterator
 from itertools import islice
+from multiprocessing import active_children
 
 import torch
 
-from hyper_parallel.data.batching.build_dataloader import TokenBatchLoader
-from hyper_parallel.data.batching.elastic_online import online_state
+from hyper_parallel.data.batching.build_dataloader import FixedBatchDataLoader, TokenBatchLoader
+from hyper_parallel.data.batching.elastic_online import online_state, reshard_online_state
 from hyper_parallel.data.parallel import build_dataset_batch_sampler
 
 
@@ -128,6 +129,78 @@ class TestElasticOnline(unittest.TestCase):
         final = _readers(1, 2, 4, num_workers=1)
         _restore(final, [reader.state_dict() for reader in middle])
         self.assertEqual(list(islice(_rows(final), 16)), list(islice(expected, 16)))
+
+    def test_worker_budget_across_logical_readers(self) -> None:
+        """Scale down three producer streams, including when the worker budget is below three."""
+        for workers in (2, 4):
+            with self.subTest(workers=workers):
+                parents = _readers(3, 1, 6, num_workers=1)
+                expected = _rows(parents)
+                list(islice(expected, 6))
+                saved = [reader.state_dict() for reader in parents]
+                next_rows = list(islice(expected, 40))
+                for reader in parents:
+                    reader.close()
+                target = _readers(1, 2, 4, num_workers=workers)
+                self.addCleanup(target[0].close)
+                existing = {p.pid for p in active_children()}
+                target[0].state_dict()  # Trainer builds a load template before it restores.
+                _restore(target, saved)
+                running = _rows(target)
+                self.assertEqual(list(islice(running, 32)), next_rows[:32])
+                rollback = target[0].state_dict()
+                self.assertEqual(list(islice(running, 8)), next_rows[32:])
+                target[0].load_state_dict(rollback)  # The old training frame still holds running.
+                self.assertEqual(list(islice(_rows(target), 8)), next_rows[32:])
+                active = {p.pid for p in active_children()} - existing
+                self.assertLessEqual(len(active), workers, f"active worker PIDs={active}, configured={workers}")
+                target[0].close()
+                self.assertFalse({p.pid for p in active_children()} - existing)
+
+    def test_fixed_loader_rebatch_with_prefetched_workers(self) -> None:
+        """Replay the delivered cursor when the worker snapshot trails it by old-size batches."""
+        dataset = list(range(80))
+
+        def loader(width: int) -> FixedBatchDataLoader:
+            sampler = build_dataset_batch_sampler(total_samples=len(dataset), micro_batch_size=width,
+                                                  global_batch_size=8, dp_world_size=1, dp_rank=0)
+            result = FixedBatchDataLoader(dataset, sampler, collate_fn=list, num_workers=1)
+            result.snapshot_every_n_steps = 3
+            return result
+
+        for before, after in ((1, 2), (2, 1)):
+            initial = loader(before)
+            list(islice(iter(initial), 8 // before))
+            saved = initial.state_dict()
+            for legacy in (False, True):
+                with self.subTest(before=before, after=after, legacy=legacy):
+                    checkpoint = dict(saved)
+                    if legacy:
+                        checkpoint.pop("_micro_batch_size", None)
+                    resumed = loader(after)
+                    resumed.load_state_dict(checkpoint)
+                    actual = [row for batch in islice(iter(resumed), 8 // after) for row in batch]
+                    self.assertEqual(actual, dataset[8:16])
+
+    def test_prefetched_partial_source_tail(self) -> None:
+        """A delivered short final batch counts only the raw samples that exist."""
+        dataset = list(range(11))
+        sampler = build_dataset_batch_sampler(total_samples=len(dataset), micro_batch_size=2, global_batch_size=4,
+                                              dp_rank=0, dp_world_size=1, drop_last=False)
+        source = FixedBatchDataLoader(dataset, sampler, collate_fn=list, num_workers=1)
+        self.addCleanup(source.close)
+        source.snapshot_every_n_steps = 5
+        delivered = list(islice(iter(source), 6))
+        self.assertEqual(delivered[-1], dataset[-1:])
+        state = source.state_dict()
+        self.assertEqual(state["_index_sampler_state"]["consumed_samples"], len(dataset))
+
+    def test_invalid_target_layout(self) -> None:
+        """Reject invalid target dimensions before reading any checkpoint streams."""
+        for rank, dp, mbs, gbs in ((0, 0, 1, 4), (2, 2, 1, 4), (0, 1, 0, 4),
+                                   (0, 1, 1, 0), (0, 2, 2, 6), (0, 1, 1.5, 3)):
+            with self.subTest(rank=rank, dp=dp, mbs=mbs, gbs=gbs), self.assertRaisesRegex(ValueError, "Online"):
+                reshard_online_state([], dp_rank=rank, dp_size=dp, batch_size=mbs, global_batch_size=gbs)
 
     def test_finite_tail_and_rank_local_rollback(self) -> None:
         """Split the last packing groups and restore at every delivered row through EOF."""

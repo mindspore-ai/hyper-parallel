@@ -128,6 +128,13 @@ def reshard_online_state(states: Iterable[Mapping[str, Any]], *, dp_rank: int, d
         batch_size: Packed rows per target micro-batch.
         global_batch_size: Packed rows per target optimizer step.
     """
+    if any(isinstance(value, bool) or not isinstance(value, int)
+           for value in (dp_rank, dp_size, batch_size, global_batch_size)):
+        raise ValueError("Online reader rank and batch dimensions must be integers")
+    if not 0 <= dp_rank < dp_size:
+        raise ValueError("Online reader dp_rank must be in [0, dp_size)")
+    if batch_size <= 0 or global_batch_size <= 0 or global_batch_size % (dp_size * batch_size):
+        raise ValueError("Online global_batch_size must be positive and divisible by dp_size * batch_size")
     latest, width, consumed = _merge_readers(states)
     size = len(latest)
     first = consumed + dp_rank * batch_size
@@ -222,3 +229,9 @@ class ElasticOnlineStreams:
         """Save each reader at its original packing boundary plus its exact row position."""
         return {"size": self.size, "next_row": self.next_row, "step_offset": self.step_offset,
                 "streams": [reader.state_dict() for reader in self.readers.values()]}
+
+    def close(self) -> None:
+        """Stop the producers of opened logical streams before replacing this iterator."""
+        for reader in self.readers.values():
+            if reader.source is not None:
+                reader.source.close()

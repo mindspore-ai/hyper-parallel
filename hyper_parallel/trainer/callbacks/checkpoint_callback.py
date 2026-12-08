@@ -152,6 +152,9 @@ class CheckpointerCallback(Callback):
         self._save_train_state = ckpt_cfg.save_train_state
         self._save_hf_weights = ckpt_cfg.save_hf_weights
         self._save_extra_state_per_rank = ckpt_cfg.save_extra_state_per_rank
+        if (self._save_ckpt and self._save_train_state and not self._save_extra_state_per_rank
+                and hasattr(trainer.train_dataloader, "needs_rank_states")):
+            raise ValueError("Online dynamic dataloader checkpoints require checkpoint.save_extra_state_per_rank=true")
 
         if self._save_hf_weights and self._is_peft:
             raise ValueError(
