@@ -201,15 +201,11 @@ torchrun --standalone --nproc_per_node=8 \
 
 ## 5. A3 训练镜像
 
-[`docker/Dockerfile.models-npu-a3`](../../docker/Dockerfile.models-npu-a3) 以 CANN 9.1.0 A3、Python 3.11
-为基础，固定了上述 FSDP+CP 实验的 PyTorch、torch-npu、高性能算子及数据处理依赖，并安装当前仓库源码。
-镜像构建时还会编译 offline Indexed Dataset 使用的 C++ 索引模块。
-在 ARM64 构建机的仓库根目录执行：
+在 ARM64 构建机的仓库根目录生成 A3 基础镜像。镜像使用 CANN 9.2.0，包含 HyperParallel 和 Indexed Dataset 的 C++ 索引模块。
 
 ```bash
-docker build -f docker/Dockerfile.models-npu-a3 -t hyper-parallel-a3 .
+bash docker/build.sh -t a3 -o ubuntu22.04
 ```
 
-镜像不包含模型权重、Indexed Dataset 或输出目录；在 A3 训练节点启动容器时挂载这些目录，
-再执行第 3 节的 FSDP+CP `torchrun` 命令。构建机上不需要 A3 NPU，但算子执行和训练性能仍需在
-A3 机器上验证。
+启动容器和挂载模型、数据的方法见[镜像概述](../../docker/OVERVIEW.zh.md)。第 3 节的融合算子与依赖针对 CANN 9.1.0 的实验环境。
+在新镜像中训练前，需选择与镜像配套的算子并在 A3 上验证。复现第 4 节的历史结果请使用第 1 节列出的软件版本。
