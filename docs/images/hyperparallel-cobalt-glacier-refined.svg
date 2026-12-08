@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1012" height="788" viewBox="120 240 1012 788" role="img" aria-labelledby="title">
+  <title id="title">HyperParallel · 钴蓝冰川</title>
+  <defs>
+    <linearGradient id="stem" x1="-3%" y1="8%" x2="64%" y2="100%">
+      <stop offset="0%" stop-color="#295BC2"/>
+      <stop offset="46%" stop-color="#204FB3"/>
+      <stop offset="100%" stop-color="#1540A1"/>
+    </linearGradient>
+    <linearGradient id="ribbon" gradientUnits="userSpaceOnUse" x1="154" y1="650" x2="506" y2="679">
+      <stop offset="0%" stop-color="#6C9CFA"/>
+      <stop offset="30%" stop-color="#6496FA"/>
+      <stop offset="72%" stop-color="#568CFA"/>
+      <stop offset="100%" stop-color="#477FF9"/>
+    </linearGradient>
+    <radialGradient id="foldTop" gradientUnits="userSpaceOnUse" cx="830" cy="407" r="303">
+      <stop offset="0%" stop-color="#7DDFF9"/>
+      <stop offset="42%" stop-color="#76D9F6"/>
+      <stop offset="76%" stop-color="#63C7E9"/>
+      <stop offset="100%" stop-color="#49B1D7"/>
+    </radialGradient>
+    <linearGradient id="foldBottom" gradientUnits="userSpaceOnUse" x1="715" y1="741" x2="1102" y2="626">
+      <stop offset="0%" stop-color="#408FBE"/>
+      <stop offset="48%" stop-color="#3989B7"/>
+      <stop offset="100%" stop-color="#246E9E"/>
+    </linearGradient>
+    <linearGradient id="glacier-edge" gradientUnits="userSpaceOnUse" x1="920" y1="364" x2="896" y2="412">
+      <stop offset="0%" stop-color="#287EA8" stop-opacity=".20"/>
+      <stop offset="60%" stop-color="#287EA8" stop-opacity=".04"/>
+      <stop offset="100%" stop-color="#287EA8" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <path id="left-upright" fill="url(#stem)"
+        d="M154 402 Q154 392.1 162.1 386.1 L343.5 277.8
+           C355.8 270.5 366.8 273.1 366.8 287.8 V841.8
+           Q366.8 849 361 852.3 L154 964.1 Z"/>
+  <path id="crossbar" fill="url(#ribbon)"
+        d="M154 706 C154 685.7 164.3 671.5 184.7 661.6
+           L505 506.3 V653.2 L154 822.1 Z"/>
+  <path id="upper-upright" fill="url(#stem)"
+        d="M502.5 654.4 V413.4 Q502.5 401.1 511.8 395.2
+           L691.2 287.5 Q700.3 282 711 279.6 V546.7
+           Q711 555.7 703.1 559.5 Z"/>
+  <path id="lower-upright" fill="url(#stem)"
+        d="M497.4 995 V745 Q497.4 733.8 506.8 729.1
+           L710.8 643.7 V879.2 Q710.8 887.1 703.1 891.1 Z"/>
+  <defs>
+    <clipPath id="p-return-profile" clipPathUnits="userSpaceOnUse">
+      <path d="M707.6 280.6 C727 276 747.1 277.4 765.3 286.5
+               L1061.4 434.4 C1085 446.2 1100 466.2 1100 497.1
+               V639.9 C1100 661.5 1086.9 679.9 1066 688.6
+               L709.8 836.9 V644.1 L895.58 572.41
+               A14.5 14.5 0 0 0 896.89 545.93 L742.4 468.07
+               C727.7 460.65 711 461.8 711 478.9 Z"/>
+    </clipPath>
+  </defs>
+  <g id="p-return" clip-path="url(#p-return-profile)">
+    <rect x="707" y="272" width="397" height="569" fill="url(#foldBottom)"/>
+    <defs>
+      <path id="top-face" d="M701 270 H1105 V646.8 L1099.5 650.8
+             Q1098.2 642.2 1086.1 636.4 L910.2 551.2
+             L882 545.5 L741 476.9 Q722 468 701 489 Z"/>
+    </defs>
+    <use href="#top-face" xlink:href="#top-face" fill="url(#foldTop)"/>
+    <use href="#top-face" xlink:href="#top-face" fill="url(#glacier-edge)"/>
+  </g>
+</svg>
