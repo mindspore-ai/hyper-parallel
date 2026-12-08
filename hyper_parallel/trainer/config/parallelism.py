@@ -310,10 +310,11 @@ class FullExcludeRegionConfig:
 
 @dataclass
 class FullCheckpointConfig:
-    """Full-layer recomputation and optional exclusion regions."""
+    """Full-layer recomputation with optional exclusion regions and input offload."""
 
     recompute_layer: List[Union[int, str]]
     exclude_region: Optional[FullExcludeRegionConfig] = None
+    swap_inputs: bool = False
     recompute_layers: tuple[int, ...] = field(init=False)
     save_regions: tuple[ModuleRegionSpec, ...] = field(init=False)
     swap_regions: tuple[ModuleRegionSpec, ...] = field(init=False)
@@ -322,6 +323,8 @@ class FullCheckpointConfig:
 
     def __post_init__(self) -> None:
         """Normalize full-layer coverage and exclusion settings."""
+        if not isinstance(self.swap_inputs, bool):
+            raise TypeError("activation_checkpoint.full.swap_inputs must be a bool")
         self.recompute_layers = _normalize_layer_set(
             self.recompute_layer,
             path="activation_checkpoint.full.recompute_layer",
@@ -361,7 +364,9 @@ class FullCheckpointConfig:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the normalized full configuration."""
-        result = {"recompute_layer": list(self.recompute_layers)}
+        result: dict[str, Any] = {"recompute_layer": list(self.recompute_layers)}
+        if self.swap_inputs:
+            result["swap_inputs"] = True
         if self.exclude_region is not None:
             result["exclude_region"] = self.exclude_region.to_dict()
         return result

@@ -33,6 +33,7 @@ from hyper_parallel.distributed.activation_checkpoint import (
     _find_transformer_block_modules,
     _find_transformer_layer_container_infos,
 )
+from hyper_parallel.tools.dryrun.simulation import simulated_device_handle
 from hyper_parallel.trainer.config.parallelism import (
     ActivationCheckpointConfig,
     FullCheckpointConfig,
@@ -355,6 +356,54 @@ class ActivationCheckpointRuntimeTest(unittest.TestCase):
             [item.args[1:] for item in set_prefetch.call_args_list],
             [(layer0, layer1), (layer1, layer3.module_b)],
         )
+
+    def test_full_input_swap_uses_prefetch_chain_and_preserves_gradients(self) -> None:
+        """Reload earlier inputs before backward and keep the terminal layer on device."""
+        baseline = _Model()
+        swapped = copy.deepcopy(baseline)
+        config = ActivationCheckpointConfig(
+            mode="full",
+            full=FullCheckpointConfig(recompute_layer=["0-3"], swap_inputs=True),
+        )
+        _apply_activation_checkpointing(swapped, config)
+        layers = list(swapped.tower.decoder.values())
+        manager = SwapManager()
+        self.assertEqual(manager.active_group_count(), len(layers))
+        groups = [layer._swap_group_name for layer in layers]  # pylint: disable=protected-access
+        self.assertTrue(manager.is_last_group(groups[-1]))
+        self.assertTrue(all(layer.checkpoint_kwargs["swap_inputs"] for layer in layers))
+
+        inputs = torch.randn(2, 2, requires_grad=True)
+        inputs_reference = inputs.detach().clone().requires_grad_()
+        with (
+            patch("hyper_parallel.core.activation_memory._backend._stream_owner",
+                  return_value=simulated_device_handle()),
+            patch.object(manager, "launch_offload", wraps=manager.launch_offload) as offload,
+            patch.object(manager, "launch_load", wraps=manager.launch_load) as load,
+        ):
+            actual = swapped(inputs)
+            actual.square().sum().backward()
+        expected = baseline(inputs_reference)
+        expected.square().sum().backward()
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(inputs.grad, inputs_reference.grad)
+        for parameter, reference in zip(swapped.parameters(), baseline.parameters()):
+            torch.testing.assert_close(parameter.grad, reference.grad)
+        self.assertEqual([call.args[0] for call in offload.call_args_list], groups[:-1])
+        self.assertEqual([call.args[0] for call in load.call_args_list], list(reversed(groups[:-1])))
+
+    def test_full_input_swap_single_layer_without_successor_stays_on_device(self) -> None:
+        """Do not enter offload hooks without a swap group to load the input."""
+        model = _Model()
+        config = ActivationCheckpointConfig(
+            mode="full",
+            full=FullCheckpointConfig(recompute_layer=[2], swap_inputs=True),
+        )
+        _apply_activation_checkpointing(model, config)
+        layer = list(model.tower.decoder.values())[2]
+        self.assertIsInstance(layer, CheckpointWrapper)
+        self.assertFalse(layer.checkpoint_kwargs.get("swap_inputs", False))
+        self.assertEqual(SwapManager().active_group_count(), 0)
 
     def test_null_pool_is_forwarded_as_none(self) -> None:
         """Missing pool settings should not allocate a pinned-memory pool."""

@@ -96,6 +96,7 @@ class _ActivationPlan:
     selective_recompute_model_targets: tuple[_ResolvedModelTarget, ...]
     selective_swap_targets: tuple[_ResolvedTarget, ...]
     full_group_swap: bool
+    full_swap_inputs: bool
     full_cpu_pool_mb: Optional[int]
     selective_group_swap: bool
     selective_cpu_pool_mb: Optional[int]
@@ -648,6 +649,7 @@ def _resolve_activation_plan(model: nn.Module, config: Any) -> _ActivationPlan:
             config_path="activation_checkpoint.selective.swap",
         ),
         full_group_swap=bool(getattr(full_config, "group_swap", False)),
+        full_swap_inputs=getattr(full_config, "swap_inputs", False),
         full_cpu_pool_mb=getattr(full_config, "cpu_pool_mb", None),
         selective_group_swap=bool(getattr(selective_config, "group_swap", False)),
         selective_cpu_pool_mb=getattr(selective_config, "cpu_pool_mb", None),
@@ -855,12 +857,15 @@ def _install_full_swap_wrappers(
 def _install_full_layer_wrappers(
     full_layers: Sequence[tuple[int, _TransformerBlockInfo]],
     replacements: list[_ReplacementRecord],
+    *,
+    swap_inputs: bool,
 ) -> dict[int, nn.Module]:
     """Wrap full-mode transformer blocks, returning wrappers keyed by layer index."""
     full_wrappers: dict[int, nn.Module] = {}
+    checkpoint_kwargs = {"swap_inputs": True} if swap_inputs else {}
     for layer_index, block_info in full_layers:
         current_layer = _current_block(block_info)
-        wrapped = checkpoint_wrapper(current_layer)
+        wrapped = checkpoint_wrapper(current_layer, **checkpoint_kwargs)
         _replace_layer(block_info, wrapped, replacements)
         full_wrappers[layer_index] = wrapped
         logger.info(
@@ -942,7 +947,7 @@ def _collect_prefetch_nodes(
     prefetch_nodes = [
         (layer_index, -1, full_wrappers[layer_index], block_info.fqn)
         for layer_index, block_info in plan.full_layers
-        if layer_index in full_swap_layers
+        if plan.full_swap_inputs or layer_index in full_swap_layers
     ]
     prefetch_nodes.extend(
         (target.layer_index, target.module_order, wrapper, target.module_fqn)
@@ -973,7 +978,9 @@ def _apply_activation_plan(model: nn.Module, plan: _ActivationPlan) -> nn.Module
             full_pool,
             replacements,
         )
-        full_wrappers = _install_full_layer_wrappers(plan.full_layers, replacements)
+        # A single node has no successor to schedule its backward reload.
+        swap_inputs = plan.full_swap_inputs and len(plan.full_layers) + len(plan.selective_swap_targets) > 1
+        full_wrappers = _install_full_layer_wrappers(plan.full_layers, replacements, swap_inputs=swap_inputs)
         _install_selective_recompute_wrappers(plan.selective_recompute_targets, replacements)
         _install_selective_model_wrappers(plan.selective_recompute_model_targets, replacements)
         selective_swap_wrappers = _install_selective_swap_wrappers(
@@ -994,12 +1001,13 @@ def _apply_activation_plan(model: nn.Module, plan: _ActivationPlan) -> nn.Module
 
     logger.info(
         "Activation checkpoint mode=%s: full_layers=%s, full_save_regions=%d, "
-        "full_swap_regions=%d, full_pool=%s; selective_recompute_regions=%d, "
+        "full_swap_regions=%d, full_swap_inputs=%s, full_pool=%s; selective_recompute_regions=%d, "
         "selective_recompute_modules=%d, selective_swap_regions=%d, selective_pool=%s",
         plan.mode,
         [layer_index for layer_index, _ in plan.full_layers],
         len(plan.full_save_targets),
         len(plan.full_swap_targets),
+        swap_inputs,
         _pool_description(plan.full_cpu_pool_mb, full_pool),
         len(plan.selective_recompute_targets),
         len(plan.selective_recompute_model_targets),

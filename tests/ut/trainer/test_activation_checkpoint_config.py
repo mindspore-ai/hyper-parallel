@@ -65,6 +65,20 @@ class ActivationCheckpointConfigTest(unittest.TestCase):
         self.assertTrue(config.selective.group_swap)
         self.assertEqual(config.selective.cpu_pool_mb, 256)
 
+    def test_full_swap_inputs_round_trips_through_resolver(self) -> None:
+        """Preserve the explicit opt-in and keep existing YAML defaults."""
+        annotation = ActivationCheckpointConfig
+        config = resolve_component(
+            {"mode": "full", "full": {"recompute_layer": [0, 1], "swap_inputs": True}},
+            annotation=annotation,
+            path="$.activation_checkpoint",
+        )
+        self.assertTrue(config.full.swap_inputs)
+        self.assertTrue(config.to_dict()["full"]["swap_inputs"])
+        self.assertFalse(FullCheckpointConfig(recompute_layer=[0, 1]).swap_inputs)
+        with self.assertRaisesRegex(TypeError, "full.swap_inputs must be a bool"):
+            FullCheckpointConfig(recompute_layer=[0, 1], swap_inputs="false")
+
     def test_swap_defaults_group_swap_to_true(self) -> None:
         """Both trainer YAML swap sections should enable grouped swapping by default."""
         config = resolve_component(

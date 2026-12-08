@@ -721,8 +721,8 @@ def _project_activation_checkpoint(
     ac_layer_indices = None
     ac_regions = None
     ac_modules = None
+    full_config = getattr(ac_config, "full", None) if ac_mode == "full" else None
     if ac_mode == "full":
-        full_config = getattr(ac_config, "full", None)
         ac_layer_indices = _full_recompute_layer_indices(full_config)
         if _has_full_exclusions(full_config):
             _LOG.warning(
@@ -743,9 +743,9 @@ def _project_activation_checkpoint(
                 "recompute target in graph mode; selective.swap-only "
                 "configs are not supported yet"
             )
-    if getattr(ac_config, "swap_inputs", False):
+    if getattr(full_config, "swap_inputs", False) or getattr(ac_config, "swap_inputs", False):
         _LOG.warning(
-            "activation_checkpoint.swap_inputs is not supported in graph "
+            "activation_checkpoint.full.swap_inputs is not supported in graph "
             "mode; input swapping will be disabled."
         )
     if getattr(ac_config, "allow_cache_entry_mutation", False):
@@ -793,7 +793,7 @@ def build_pass_config_from_trainer_config(
     ``full.exclude_region`` save/swap regions are likewise not projected, so
     graph full mode recomputes those modules too and warns when the config
     declared exclusions.
-    ``swap_inputs`` and ``allow_cache_entry_mutation`` have no
+    ``full.swap_inputs`` and ``allow_cache_entry_mutation`` have no
     static-graph counterpart (no eager checkpoint cache) and are ignored
     with a warning when set, mirroring the dynamic compile path. The
     top-level dynamic ``activation_swap`` field is projected onto
