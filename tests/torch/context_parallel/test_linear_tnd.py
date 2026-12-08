@@ -34,9 +34,9 @@ def test_linear_tnd_cpu():
 @arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="allcards", essential_mark="essential")
 @pytest.mark.parametrize("workers", [4, 8])
 def test_linear_tnd_npu(workers, monkeypatch):
-    """Feature: TND CP.
-    Description: Kernels, protocols and replay.
-    Expectation: Finite, isolated, identical replay.
+    """Feature: Packed Triton KDA and GDN on four and eight ranks.
+    Description: Replay two calls with different document boundaries, including documents split across ranks.
+    Expectation: Outputs and gradients are finite, replay is exact and no gradient crosses a document reset.
     """
     monkeypatch.setenv("HCCL_DETERMINISTIC", "true")
     torchrun_case(str(Path(__file__).with_name("_test_linear_tnd.py")), "test_linear_tnd_npu", num_proc=workers)

@@ -23,7 +23,10 @@ from tests.common.mark_utils import arg_mark
 @arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1",
           card_mark="allcards", essential_mark="essential")
 def test_gdn_p2p_kv_allgather():
-    """Check mixed-CP Triton numerics on eight NPU ranks, including recompute."""
+    """Feature: Triton GDN P2P followed by attention with KV AllGather.
+    Description: Run on eight ranks with and without activation checkpointing.
+    Expectation: Outputs, input gradients and reduced parameter gradients match the full-sequence reference.
+    """
     torchrun_case(
         file_name=str(Path(__file__).with_name("_test_gdn_p2p_kv_allgather.py")),
         case_name="test_mixed_cp_triton",

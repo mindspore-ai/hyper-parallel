@@ -19,11 +19,12 @@ pip install hyper-parallel
 
 To install a downloaded HyperParallel wheel, run pip from the download directory in the target Python environment.
 This example uses CPython 3.12 on Linux ARM64. The `torch-npu-2.10` extra installs PyTorch 2.10, torchvision,
-TorchNPU, and HyperMulticore. See [Manage development dependencies with uv](#5-manage-development-dependencies-with-uv)
+TorchNPU, HyperMulticore, FLA, and Triton-Ascend. See [Manage development dependencies with uv](#5-manage-development-dependencies-with-uv)
 for other NPU version combinations.
 
 ```bash
 pip install --extra-index-url https://download.pytorch.org/whl/cpu \
+    --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi \
     --find-links https://repo.mindspore.cn/pypi/weekly/simple/hyper-multicore/ \
     './hyper_parallel-1.2.0-cp312-cp312-manylinux_2_34_aarch64.whl[torch-npu-2.10]'
 ```
@@ -94,6 +95,9 @@ print(metadata.version("hyper_parallel"))
 
 ## 5. Manage Development Dependencies with uv
 
+FLA, community Triton, and SciPy in `torch-npu-2.10`, plus setuptools and wheel, use the Huawei Cloud PyPI mirror.
+Triton-Ascend comes from the Ascend package repository.
+
 On Linux Ascend hosts, choose one NPU extra. Each installs CPU builds of PyTorch and torchvision, the matching
 [TorchNPU archive wheel](https://ascend.devcloud.huaweicloud.com/pypi/torch-npu/), and
 [HyperMulticore `0.1.0.dev0`](https://repo.mindspore.cn/pypi/weekly/simple/hyper-multicore/).
@@ -107,6 +111,32 @@ The supported environment is CPython 3.10–3.12 on `aarch64` or `x86_64` with g
 | `torch-npu-2.12` | `2.12.0` | `0.27.0` | `2.12.0.post3` |
 | `torch-npu-2.13` | `2.13.0` | `0.28.0` | `2.13.0` |
 | `torch-npu-2.14` | `2.14.0` | `0.29.0` | `2.14.0` |
+
+### Linear-attention Triton backend
+
+On Linux, `torch-npu-2.10` selects FLA `0.6.0` and Triton-Ascend `3.6.0`.
+Use the [CANN 9.2.0 stack for TorchNPU 2.10.0.post7](https://github.com/Ascend/pytorch/blob/master/COMPATIBILITY.en.md).
+The host or CI image provides CANN, the device operator package, the driver and firmware.
+
+[Triton-Ascend shares files with Triton](https://github.com/triton-lang/triton-ascend/blob/main/docs/en/FAQ.md),
+including `triton/_C/libtriton.so`. An environment can have both locked versions and still load the wrong library.
+For a clean CI environment, install Triton first and overlay Triton-Ascend last. Keep the interpreter, extra,
+dependency groups and any other exclusions identical in both commands. Set `UV_PROJECT_ENVIRONMENT` to the
+environment used by the test runner. Activate CANN before checking imports.
+
+```bash
+set -e
+export UV_PROJECT_ENVIRONMENT=.venv-smoke
+args=(--python 3.11 --extra torch-npu-2.10 --group smoke-test)
+uv sync --locked "${args[@]}" --no-install-package triton-ascend
+uv sync --frozen "${args[@]}" --reinstall-package triton-ascend
+"$UV_PROJECT_ENVIRONMENT/bin/python" -c 'from triton._C.libtriton.ascend import ir; import fla'
+```
+
+The first command verifies the lockfile. The second uses that same lockfile and targets Triton-Ascend.
+For a previously verified environment, run `uv sync --locked "${args[@]}"` and check the import again.
+If Triton changed or the Ascend extension is missing, repeat the second command and recheck before testing.
+For development, replace `--group smoke-test` with `--dev` in both commands.
 
 ### Development dependency groups
 

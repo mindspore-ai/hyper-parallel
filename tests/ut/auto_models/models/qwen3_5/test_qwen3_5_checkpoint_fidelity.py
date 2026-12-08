@@ -27,6 +27,7 @@ depend on the head ratio rather than on the parameter count.
 import os
 import tempfile
 import unittest
+from inspect import unwrap
 from pathlib import Path
 from types import MappingProxyType
 from unittest.mock import patch
@@ -36,6 +37,7 @@ os.environ.setdefault("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
 import torch
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
+from transformers.models.qwen3_5 import modeling_qwen3_5 as hf
 from transformers.models.qwen3_5.configuration_qwen3_5 import (
     Qwen3_5Config,
     Qwen3_5TextConfig,
@@ -270,6 +272,8 @@ def expected_state(config: Qwen3_5TextConfig, reference: dict, prefix: str = "mo
     return converted
 
 
+# Installing FLA must not route the HF CPU reference through a Triton kernel.
+@patch.object(hf, "torch_chunk_gated_delta_rule", unwrap(hf.torch_chunk_gated_delta_rule))
 class TestQwen35CheckpointFidelity(unittest.TestCase):
     """Pin the upstream-compatible checkpoint contract of the native models."""
 

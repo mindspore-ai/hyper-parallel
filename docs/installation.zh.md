@@ -18,11 +18,12 @@ pip install hyper-parallel
 ```
 
 安装从网上下载的 HyperParallel wheel 时，进入下载目录，在目标 Python 环境中执行安装命令。
-下面以 CPython 3.12、Linux ARM64 为例。`torch-npu-2.10` 会一并安装 PyTorch 2.10、torchvision、TorchNPU 和 HyperMulticore。
+下面以 CPython 3.12、Linux ARM64 为例。`torch-npu-2.10` 会一并安装 PyTorch 2.10、torchvision、TorchNPU、HyperMulticore、FLA 和 Triton-Ascend。
 其他 NPU 版本组合见[用 uv 管理开发依赖](#5-用-uv-管理开发依赖)。
 
 ```bash
 pip install --extra-index-url https://download.pytorch.org/whl/cpu \
+    --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi \
     --find-links https://repo.mindspore.cn/pypi/weekly/simple/hyper-multicore/ \
     './hyper_parallel-1.2.0-cp312-cp312-manylinux_2_34_aarch64.whl[torch-npu-2.10]'
 ```
@@ -89,6 +90,9 @@ print(metadata.version("hyper_parallel"))
 
 ## 5. 用 uv 管理开发依赖
 
+`torch-npu-2.10` 中的 FLA、社区 Triton 和 SciPy，以及 setuptools、wheel 使用华为云 PyPI 镜像。
+Triton-Ascend 使用独立的 Ascend 软件源。
+
 在 Linux 昇腾主机上，选择下表中的一个 NPU extra。每个选项都会安装 CPU 版 PyTorch 和 torchvision、
 对应的 [TorchNPU 归档 wheel](https://ascend.devcloud.huaweicloud.com/pypi/torch-npu/)，以及
 [HyperMulticore `0.1.0.dev0`](https://repo.mindspore.cn/pypi/weekly/simple/hyper-multicore/)。
@@ -102,6 +106,30 @@ print(metadata.version("hyper_parallel"))
 | `torch-npu-2.12` | `2.12.0` | `0.27.0` | `2.12.0.post3` |
 | `torch-npu-2.13` | `2.13.0` | `0.28.0` | `2.13.0` |
 | `torch-npu-2.14` | `2.14.0` | `0.29.0` | `2.14.0` |
+
+### Linear attention Triton 后端
+
+在 Linux 上，`torch-npu-2.10` 会安装 FLA `0.6.0` 和 Triton-Ascend `3.6.0`。
+按 [TorchNPU 2.10.0.post7 配套表](https://github.com/Ascend/pytorch/blob/master/COMPATIBILITY.md) 选择 CANN 9.2.0。
+由宿主机或 CI 镜像提供 CANN、设备算子包、驱动和固件。
+
+[Triton-Ascend 与社区 Triton 共用部分文件](https://github.com/triton-lang/triton-ascend/blob/main/docs/en/FAQ.md)，
+包括 `triton/_C/libtriton.so`。即使两个包的版本都正确，加载的动态库也可能缺少 Ascend 扩展。
+新建门禁环境时，先安装社区 Triton，最后安装 Triton-Ascend。两次调用使用相同的 Python、设备版本组、
+测试依赖组及其他排除项。`UV_PROJECT_ENVIRONMENT` 应指向运行测试的环境。检查导入前应先激活 CANN。
+
+```bash
+set -e
+export UV_PROJECT_ENVIRONMENT=.venv-smoke
+args=(--python 3.11 --extra torch-npu-2.10 --group smoke-test)
+uv sync --locked "${args[@]}" --no-install-package triton-ascend
+uv sync --frozen "${args[@]}" --reinstall-package triton-ascend
+"$UV_PROJECT_ENVIRONMENT/bin/python" -c 'from triton._C.libtriton.ascend import ir; import fla'
+```
+
+首次同步会检查锁文件，第二次直接使用刚检查过的锁文件，指定重装 Triton-Ascend。
+复用已验证的环境时，执行一次 `uv sync --locked "${args[@]}"` 并检查导入即可。
+若社区 Triton 发生变更或缺少 Ascend 扩展，在测试前单独重跑第二步并复查。开发环境将两步中的 `--group smoke-test` 统一换成 `--dev`。
 
 ### 开发依赖组
 

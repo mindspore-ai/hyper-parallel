@@ -87,6 +87,8 @@ class TestGlmFlash(unittest.TestCase):
         """Exercise the documented crop without executing any shell commands."""
         stack = ExitStack()
         cls.addClassCleanup(stack.close)
+        # Keep the HF CPU reference on Torch even when the NPU extra installs FLA.
+        stack.enter_context(patch.object(hf, "chunk_kimi_delta_attention", unwrap(hf.chunk_kimi_delta_attention)))
         root = Path(stack.enter_context(TemporaryDirectory()))
         readme = (_MODEL / "README.md").read_text(encoding="utf-8")
         crop = readme.split("<<'JSON'\n", 1)[1].split("\nJSON\n", 1)[0]

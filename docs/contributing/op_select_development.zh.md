@@ -229,6 +229,8 @@ AscendC 的专项容差仅适用于以下情况，其余检查沿用默认门槛
 - [SiTU](../../tests/common/op_precision.py) 的 FP32 `small` 用例仅调整前向输出和 up 梯度的容差。拼接布局按整个输入梯度检查。
 - [GDN 和 KDA](../../tests/common/op_module_precision.py) 的 BF16 `zero_state` 模块在短卷积为 `native` 或 `ascendc` 时，对部分输出和梯度使用专项容差。KDA 与短卷积均使用 AscendC 时，另覆盖 Q、V 投影和 V 卷积的权重梯度。
 
+`gdn.zero_state` 的 `triton_ascend` BF16 路径在 chunk 内会将中间结果舍入到 BF16，前向 relative L2 上限为 `1e-2`。逐点检查、反向门槛、非有限值和结构性零检查保持不变。native 与独立参考继续使用上表门槛。
+
 `precision_dtype` 按计算路径显式选择，不能仅按返回张量的 dtype 推断。例如 BF16 计算链路中的 FP32 系数梯度仍需考虑中间舍入；内部全 FP32 计算的变体则需据其契约判断使用的门槛。
 
 BF16 前反向的绝对容差分别用于逐点比较的近零区域。迁移用例应覆盖代表性量级和有意义的小输出或小梯度。容易被整张量误差稀释的结果，应按契约切片单独验收，例如逐专家梯度、逐 head 输出或逐 packed 文档。必要时按该子路径的参考量级给出更严格的上限，并明确检查被屏蔽行、未使用专家和其他结构性零值。
