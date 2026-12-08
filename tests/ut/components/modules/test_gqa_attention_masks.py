@@ -181,3 +181,22 @@ class TestGQAAttentionMasks(unittest.TestCase):
         visibility = module._attention_operands(query, key, value, mask, None, {}, None)
         self.assertEqual(visibility.attention_mask.shape, (1, 1, 2, 4))
         self.assertIsNone(visibility.output_state.valid_queries)
+
+    def test_cp_broadcast_mask_respects_explicit_padding(self) -> None:
+        """Keep 4D visibility masks and restore query validity for explicit padding."""
+        module = CPGroupedQueryAttentionModule(config=_config())
+        for batch in (1, 4):
+            with self.subTest(batch=batch):
+                query = torch.randn(batch, 4, 2, 4)
+                key = torch.randn(batch, 4, 1, 4)
+                padding = torch.ones(batch, 4, dtype=torch.bool).tril()
+                mask = padding[:, None, None, :]
+                for kind in ("auto", "qk"):
+                    operands = module._attention_operands(
+                        query, key, key, mask, None, {"attention_mask_kind": kind}, None)
+                    torch.testing.assert_close(operands.attention_mask, mask)
+                    self.assertIsNone(operands.output_state.valid_queries)
+                operands = module._attention_operands(
+                    query, key, key, mask, None, {"attention_mask_kind": "padding"}, None)
+                torch.testing.assert_close(operands.attention_mask, padding)
+                torch.testing.assert_close(operands.output_state.valid_queries, padding)

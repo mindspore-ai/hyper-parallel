@@ -40,6 +40,8 @@ from hyper_parallel.components.checkpoint.huggingface_load_planner import (
     load_hf_checkpoint,
 )
 
+from hyper_parallel.components.checkpoint.load_groups import select_unique_converter
+
 _QKV_SOURCES = ["q_proj.weight", "k_proj.weight", "v_proj.weight"]
 
 
@@ -125,6 +127,38 @@ def _replacement_mapping() -> list[Any]:
 
 class TestHFLoadPlanner(unittest.TestCase):
     """The DCP loader has to load what the legacy loader loads."""
+
+    def test_scoped_converter_honors_base_model_prefix(self):
+        """A composite model target includes the base prefix omitted from its module-local scope."""
+        converter = WeightConverter(
+            source_patterns="ngram_embedding.shard_*.weight",
+            target_patterns="ngram_embedding.weight",
+            operations=[AddScalar(0.0)],
+        )
+        converter.scope_prefix = "language_model"
+        converter.base_model_prefix = "model"
+
+        selected = select_unique_converter(
+            "ngram_embedding.shard_*.weight",
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight",
+            [converter],
+        )
+
+        self.assertIs(selected, converter)
+        exact = WeightConverter(
+            source_patterns="ngram_embedding.shard_*.weight",
+            target_patterns="ngram_embedding.weight",
+            operations=[AddScalar(0.0)],
+        )
+        exact.scope_prefix = "model.language_model"
+        self.assertIs(
+            select_unique_converter(
+                "ngram_embedding.shard_*.weight",
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight",
+                [converter, exact],
+            ),
+            exact,
+        )
 
     def _checkpoint_dir(self, tensors: dict[str, torch.Tensor], file_name: str = "model.safetensors") -> Path:
         """A checkpoint directory holding ``tensors`` in one file, removed once the test is done."""

@@ -307,15 +307,21 @@ def make_tensor_loader(index: CheckpointIndex, source_key: str) -> Callable[[], 
 
 def _scoped_candidates(candidates: Sequence[WeightConverter], target_name: str) -> list[WeightConverter]:
     """The candidates scoped to a module that holds ``target_name``."""
-    return [
-        converter
-        for converter in candidates
-        if converter.scope_prefix is not None
-        and (
-            target_name == converter.scope_prefix
-            or target_name.startswith(f"{converter.scope_prefix}.")
-        )
-    ]
+    exact = []
+    prefixed = []
+    for converter in candidates:
+        scope = converter.scope_prefix
+        if scope is None:
+            continue
+        if target_name == scope or target_name.startswith(f"{scope}."):
+            exact.append(converter)
+            continue
+        base = getattr(converter, "base_model_prefix", None)
+        if base and scope and scope != base and not scope.startswith(f"{base}."):
+            full_scope = f"{base}.{scope}"
+            if target_name == full_scope or target_name.startswith(f"{full_scope}."):
+                prefixed.append(converter)
+    return exact or prefixed
 
 
 def select_unique_converter(
