@@ -1014,10 +1014,13 @@ class TestCSA2Family(unittest.TestCase):
     def test_binding_keeps_class_forward_and_rejects_duplicate_owner(self):
         """Binding must not monkeypatch forward or permit a second communication owner."""
         module = CompressedSparseAttention2(module=_source(), context={"cp_size": 2})
+        cp_group = object()
         binding = ParallelBinding(MeshBinding(SimpleNamespace(tp_size=1)),
-                                  cp_context=SimpleNamespace(size=2, rank=1))
+                                  cp_context=SimpleNamespace(size=2, rank=1,
+                                                             mesh=SimpleNamespace(get_group=lambda: cp_group)))
         before = module.forward.__func__
         module.bind_parallel(binding)
+        self.assertIs(module._indexer_query_group, cp_group)  # pylint: disable=protected-access
         self.assertIs(module.forward.__func__, before)
         self.assertNotIn("forward", module.__dict__)
         # Document-local RoPE positions do not change the physical CP row offset.

@@ -294,6 +294,7 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
             raise ValueError("CP CSA2 requires an existing CP context with size > 1 and 0 <= rank < size")
         super().bind_parallel(binding)
         self.cp_context = binding.cp_context
+        self._indexer_query_group = self.cp_context.mesh.get_group()
         if self.is_index_source:
             self.indexer.cp_context = self.cp_context
         if isinstance(getattr(self, "compressor", None), _CPCompressor):

@@ -228,7 +228,7 @@ class _GatherCSA2(CPCompressedSparseAttention2):
 def _bind_gather(layer):
     """Bind the same explicit CP stages used by the family runtime."""
     counter = _GatherCounter()
-    context = SimpleNamespace(size=CP_SIZE, rank=0,
+    context = SimpleNamespace(size=CP_SIZE, rank=0, mesh=SimpleNamespace(get_group=object),
                               launch_gather_sequence=lambda tensor, dim: SimpleNamespace(
                                   collective=counter.launch(tensor, dim)))
     layer.bind_parallel(ParallelBinding(MeshBinding(SimpleNamespace(tp_size=1)), cp_context=context))
