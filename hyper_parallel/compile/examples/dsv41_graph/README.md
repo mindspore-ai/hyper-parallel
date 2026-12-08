@@ -2,6 +2,9 @@
 
 ## One-command training on eight Ascend NPUs
 
+See the [A3 single-node validation report](../../../../docs/benchmarks/dsv41_a3_8npu_validation.zh.md)
+for the four-layer, 64-expert, 4K eager and GraphCompiler comparison.
+
 Inside the training container, run this from the repository root:
 
 ```bash
