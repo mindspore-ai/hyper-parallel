@@ -114,6 +114,8 @@ class HSDPStateV2:
         # Requires AllReduce for grad When HSDP
         self.requires_all_reduce = True
         self.set_reduce_op_type("avg")
+        # The gradient consumer applies the shard divisor when clipping.
+        self.defer_reduce_scatter_average = False
         self._reset_sharded_params = False
         self._init_param_group()
 
@@ -275,6 +277,16 @@ class HSDPStateV2:
                 "call module.reset_parameters() on each module to initialize values."
             )
 
+    def _reduce_scatter_op(self, param: HSDPParamV2) -> torch.distributed.ReduceOp:
+        """Select the shard reduction independently of the replica reduction."""
+        op = self.reduce_op_type
+        if self.defer_reduce_scatter_average and op == torch.distributed.ReduceOp.AVG and param.shard_world_size > 1:
+            op = torch.distributed.ReduceOp.SUM
+        receipt = getattr(param, "_deferred_rs_receipt", None)
+        if receipt is not None and "issued" not in receipt and param.shard_world_size > 1:
+            receipt["issued"] = str(op)
+        return op
+
     def post_backward_for_comm_fusion(self):
         """post_backward_for_comm_fusion."""
         logger.debug("post_backward module=%s mode=comm_fusion enter", self)
@@ -296,6 +308,7 @@ class HSDPStateV2:
             logger.debug("post_backward module=%s launch=comm_fusion_reduce_scatter", self)
             self.param_group.foreach_reducescatter(
                 reduce_scatter_reduce_op=self.reduce_op_type,
+                defer_average=self.defer_reduce_scatter_average,
             )
 
     def post_backward(self, *unused):  # pylint: disable=unused-argument
@@ -396,7 +409,7 @@ class HSDPStateV2:
                     hsdp_param,
                 )
                 hsdp_param.reduce_scatter_grad(
-                    reduce_op=self.reduce_op_type,
+                    reduce_op=self._reduce_scatter_op(hsdp_param),
                 )
                 params_without_all_reduce.append(hsdp_param)
 
@@ -423,7 +436,7 @@ class HSDPStateV2:
             for idx, hsdp_param in enumerate(hsdp_params):
                 buffer_view = group.get_param_buffer_view(idx)
                 hsdp_param.reduce_scatter_grad(
-                    reduce_op=self.reduce_op_type,
+                    reduce_op=self._reduce_scatter_op(hsdp_param),
                     output_buffer=buffer_view,
                 )
 
