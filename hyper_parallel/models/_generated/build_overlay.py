@@ -32,9 +32,11 @@ def _skip_materialized_replacements(
     distributed_setup: Any,
     low_precision_config: Any,
     load_base_model: bool,
+    *,
+    graph_compiler: bool = False,
 ) -> tuple[Any, Any]:
     """Keep generated constructor replacements and their conversion mapping."""
-    del distributed_setup, low_precision_config, load_base_model
+    del distributed_setup, low_precision_config, load_base_model, graph_compiler
     return model, model_weight_mapping(model)
 
 
