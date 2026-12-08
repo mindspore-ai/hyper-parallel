@@ -343,6 +343,8 @@ class FSDP2Config:
     wrapper_class: list[str] = field(default_factory=list)
     wrapper_fqns: list[str] = field(default_factory=list)
     root_param_fqns: list[str] = field(default_factory=list)
+    root_replicate: bool = False
+    root_comm_fusion: Optional[bool] = None
     root_backward_prefetch_fqns: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -359,6 +361,10 @@ class FSDP2Config:
                 raise ValueError(f"{field_name} must be a list of unique nonempty FQNs")
         if self.wrapper_fqns and self.wrapper_class:
             raise ValueError("wrapper_fqns and wrapper_class are mutually exclusive")
+        if not isinstance(self.root_replicate, bool):
+            raise TypeError("root_replicate must be a bool")
+        if self.root_comm_fusion is not None and not isinstance(self.root_comm_fusion, bool):
+            raise TypeError("root_comm_fusion must be a bool or None")
         if self.root_param_fqns and not self.wrapper_fqns:
             raise ValueError("root_param_fqns requires wrapper_fqns")
         if self.dp_shard_size < 1:

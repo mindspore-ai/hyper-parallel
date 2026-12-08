@@ -307,6 +307,8 @@ class FSDP2Manager:
             "comm_fusion_zero_copy": self.config.comm_fusion_zero_copy,
         }
         fsdp_root_kwargs = fsdp_sublayer_kwargs.copy()
+        if self.config.root_comm_fusion is not None:
+            fsdp_root_kwargs["comm_fusion"] = self.config.root_comm_fusion
         return fsdp_sublayer_kwargs, fsdp_root_kwargs
 
     @staticmethod
@@ -861,6 +863,14 @@ class FSDP2Manager:
         )
         if self._uses_expert_mesh(root_source_info):
             raise ValueError("Routed expert parameters must belong to a nested experts FSDP unit")
+        if self.config.root_replicate:
+            ignored = ignored_params or ()
+            replicate_params = {
+                param for param, owner in owner_by_parameter.items() if owner is model and param not in ignored
+            }
+            logger.info("Replicated FSDP root parameters: count=%d elements=%d",
+                        len(replicate_params), sum(param.numel() for param in replicate_params))
+        logger.info("FSDP root communication fusion: %s", dense_root_kwargs["comm_fusion"])
         fully_shard(  # pylint: disable=unexpected-keyword-arg
             model,
             source_shard_infos=_source_infos_for_fully_shard(root_source_info),
