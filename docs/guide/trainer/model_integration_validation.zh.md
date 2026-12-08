@@ -592,10 +592,9 @@ dataloader cursor 也能跨 DP world size 重分片。标准 launcher 已区分�
 起点重新请求 replay；真正 K→K+N resume 则仍恢复 K 步后的 cursor。重新从起点不自动等于相同输入：若
 Online loader 的 rank 分片、随机化或 packing 依赖 DP world size，TP/CP 改变 DP degree 后 global input hash
 仍可能不同，此时该 case 只能证明拓扑可执行，不能比较数值。正式跨拓扑精度应使用 DP-invariant 的固定
-Offline replay。对于真正的 Online 续训，`TokenBatchLoader` 和 `OmniPackingLoader` 支持从完整优化器步恢复已保存的
-打包行顺序。数据集须可按索引确定性重放，打包配置保持一致，保存时开启 `checkpoint.save_extra_state_per_rank=true`。
-续训时可以同时修改 DP、MBS 和 GBS，新的 GBS 须能被 DP × MBS 整除。修改 GBS 后，逐步精度对照应取相同的后续打包行，
-按新 GBS 组成每个优化器步。按步调度的学习率从已保存的优化器步数继续。
+Offline replay；当前 Online dataloader 在真正 resume 场景遇到 DP world size 改变也会显式失败，需要能按
+全局样本位置重建 cursor 的 loader，否则将能力记录为 `BLOCKED`/带证据排除。不能删除 cursor 后仍宣称
+输入连续，也不能把输入不一致或训练前失败记成 TP/CP 模型精度失败。
 
 CP 的实现 A/B 必须在相同 CP/TP degree、全局序列、mask 和 attention kernel 下比较同步/参考
 与优化通信；CP1 对 CPn 只能称扩展性实验。EP 同理，需要在相同 EP degree、learned router、

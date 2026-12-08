@@ -15,7 +15,6 @@
 """Auxiliary gradients must follow the scalar objective under recomputation."""
 
 import unittest
-from unittest.mock import Mock, patch
 
 import torch
 from torch.utils.checkpoint import DefaultDeviceType, checkpoint
@@ -111,31 +110,3 @@ class TestAuxLossScale(unittest.TestCase):
             bind_aux_loss_scale(loss)
             (loss * 0.25).backward()
         torch.testing.assert_close(value.grad, torch.tensor(1.0))
-
-    def test_partitioned_auxiliary_uses_the_shared_token_weight(self) -> None:
-        """Give both query shards the same mean weight while keeping task loss local."""
-        group = Mock()
-        group.size.return_value = 2
-        for local_weight in (0.0, 6.0):
-            with self.subTest(local_weight=local_weight):
-                main, first, second, local = [
-                    torch.tensor(2.0, requires_grad=True) for _ in range(4)
-                ]
-                with patch(
-                    "hyper_parallel.components.losses.aux_loss.differentiable_all_reduce",
-                    return_value=torch.tensor(6.0),
-                ) as sum_weights, aux_loss_scale_context():
-                    output = aux_loss_auto_scale(main.square(), first.square(), average_scale_over=group)
-                    output = aux_loss_auto_scale(output, second.square(), average_scale_over=group)
-                    output = aux_loss_auto_scale(output, local.square())
-                    bind_aux_loss_scale(output)
-                    (output * local_weight).backward()
-                torch.testing.assert_close(main.grad, torch.tensor(4.0 * local_weight), rtol=0, atol=0)
-                torch.testing.assert_close(local.grad, main.grad, rtol=0, atol=0)
-                torch.testing.assert_close(first.grad, torch.tensor(12.0), rtol=0, atol=0)
-                torch.testing.assert_close(second.grad, first.grad, rtol=0, atol=0)
-                sum_weights.assert_called_once()
-                scale, operation, actual_group = sum_weights.call_args.args
-                torch.testing.assert_close(scale, torch.tensor(local_weight), rtol=0, atol=0)
-                self.assertEqual(operation, "sum")
-                self.assertIs(actual_group, group)

@@ -54,12 +54,18 @@ class _TPOutputProjection(Linear):
     """Produce a wide partial sum while sharing the original Linear parameters."""
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:  # pylint: disable=redefined-builtin
-        """Keep low-precision dot products wide when they will be summed across TP."""
+        """Keep local dot products wide until the TP reduction.
+
+        Args:
+            input: Activations owned by this tensor-parallel shard.
+        """
         if not _uses_wide_output(input):
             return super().forward(input)
         if input.device.type not in ("cuda", "npu"):
             bias = self.bias
-            return F.linear(input.float(), self.weight.float(), None if bias is None else bias.float())
+            return F.linear(  # pylint: disable=not-callable
+                input.float(), self.weight.float(), None if bias is None else bias.float(),
+            )
         output = _LinearAccumulator.apply(input.reshape(-1, input.shape[-1]), self.weight)
         output = output.reshape(*input.shape[:-1], self.weight.shape[0])
         return output if self.bias is None else output + self.bias

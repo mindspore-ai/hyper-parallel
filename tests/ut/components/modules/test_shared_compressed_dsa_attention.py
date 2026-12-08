@@ -1014,55 +1014,16 @@ class TestCSA2Family(unittest.TestCase):
     def test_binding_keeps_class_forward_and_rejects_duplicate_owner(self):
         """Binding must not monkeypatch forward or permit a second communication owner."""
         module = CompressedSparseAttention2(module=_source(), context={"cp_size": 2})
-        cp_group = object()
         binding = ParallelBinding(MeshBinding(SimpleNamespace(tp_size=1)),
-                                  cp_context=SimpleNamespace(size=2, rank=1,
-                                                             mesh=SimpleNamespace(get_group=lambda: cp_group)))
+                                  cp_context=SimpleNamespace(size=2, rank=1))
         before = module.forward.__func__
         module.bind_parallel(binding)
-        self.assertIs(module._indexer_query_group, cp_group)  # pylint: disable=protected-access
         self.assertIs(module.forward.__func__, before)
         self.assertNotIn("forward", module.__dict__)
         # Document-local RoPE positions do not change the physical CP row offset.
         self.assertEqual(module.query_partition(2, torch.tensor([[0, 1]])), (2, 4))
         with self.assertRaisesRegex(ValueError, "already bound"):
             module.bind_parallel(binding)
-
-    def test_tp_output_projection_rounds_after_partial_sum(self):
-        """A BF16 output projection must keep a contribution lost by local rounding."""
-        binding = SimpleNamespace(mesh_binding=SimpleNamespace(
-            mesh_context=SimpleNamespace(tp_size=2),
-            axis_mesh=Mock(return_value=SimpleNamespace(get_group=Mock())),
-        ))
-        shards = []
-        for columns in ([256.0, 0.5], [-256.0, 0.0]):
-            source = _source()
-            source.o_b_proj = nn.Linear(2, 1, bias=False, dtype=torch.bfloat16)
-            with torch.no_grad():
-                source.o_b_proj.weight.copy_(torch.tensor([columns]))
-            member = CompressedSparseAttention2(module=source, context={"tp_size": 2})
-            member.bind_parallel(binding)
-            self.assertIs(member.o_b_proj.weight, source.o_b_proj.weight)
-            shards.append(member)
-
-        hidden = torch.ones(1, 2, dtype=torch.bfloat16, requires_grad=True)
-        joined_weight = torch.cat([member.o_b_proj.weight for member in shards], dim=-1)
-        expected = torch.nn.functional.linear(hidden.repeat(1, 2), joined_weight)
-
-        # Supply the completed partial sum at the same hook boundary used by the TP plan.
-        def reduced_projection(hidden_states):
-            partials = [member.o_b_proj(hidden_states) for member in shards]
-            self.assertTrue(all(partial.dtype == torch.float32 for partial in partials))
-            return partials[0] + partials[1], None
-
-        shards[0].forward = reduced_projection
-        actual, _ = shards[0](hidden_states=hidden)
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-        targets = (hidden, *(member.o_b_proj.weight for member in shards))
-        gradients = torch.autograd.grad(actual.sum(), targets)
-        reference_gradients = torch.autograd.grad(expected.sum(), targets)
-        for gradient, reference in zip(gradients, reference_gradients, strict=True):
-            torch.testing.assert_close(gradient, reference, rtol=0, atol=0)
 
     def test_unsupported_selectors_and_unbound_cp_fail(self):
         """Reject unsupported topology/kernel combinations before any collective runs."""

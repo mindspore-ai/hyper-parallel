@@ -315,6 +315,8 @@ def _validate_source(module: nn.Module) -> None:
 class CompressedSparseAttention2Module(nn.Module):
     """Complete CSA2 algorithm with local preparation and identity exchange stages."""
 
+    _indexer_query_group: ProcessGroup | None = None
+
     def __init__(
             self,
             module: nn.Module | None = None,
@@ -363,7 +365,6 @@ class CompressedSparseAttention2Module(nn.Module):
         self.sliding_window = module.sliding_window
         self.scaling = module.scaling
         self.use_fused_ops = use_fused_ops
-        self._indexer_query_group: ProcessGroup | None = None
         if self.is_index_source:
             self.indexer.use_fused = use_fused_ops
         # Children are adopted by identity; preserve their individual training modes.

@@ -32,25 +32,44 @@ def online_state(state: Mapping[str, Any]) -> Mapping[str, Any]:
     return state.get("dataloader", state)
 
 
-def _row_streams(source: Mapping[str, Any]) -> Iterator[dict[str, Any]]:
+def _row_streams(source: Mapping[str, Any], drop_last: bool) -> Iterator[dict[str, Any]]:
     """Read logical cursors in packed rows, including earlier micro-batch cursors."""
     for entry in source["streams"]:
         if "rows_read" in entry:
             yield entry
         else:
             width = online_state(entry["state"])["batch_size"]
-            yield {"rank": entry["rank"], "rows_read": entry["position"] * width, "state": entry["state"]}
+            if saved_packed_rows(entry["state"], drop_last, width) is None:
+                yield entry
+            else:
+                yield {"rank": entry["rank"], "rows_read": entry["position"] * width, "state": entry["state"]}
 
 
-def _checkpoint_streams(state: Mapping[str, Any]) -> tuple[int, Iterable[dict[str, Any]]]:
-    """Expose original packing streams from a native or previously repartitioned snapshot."""
+def finite_source_draining(source: Mapping[str, Any]) -> bool:
+    """Read EOF from the packing checkpoint or its saved source iterator.
+
+    Args:
+        source: Native packing state after unwrapping a finite source pass.
+    """
+    return bool(source.get("draining") or source["source_dataloader"].get("_iterator_finished"))
+
+
+def saved_packed_rows(state: Mapping[str, Any], drop_last: bool, width: int) -> int | None:
+    """Return the delivered row count, or None for an unmeasured legacy finite tail.
+
+    Args:
+        state: Native finite or repeating Online checkpoint with a delivered group count.
+        drop_last: Whether the loader discarded incomplete groups.
+        width: Packed rows per full group in this checkpoint.
+    """
     source = online_state(state)
-    if "elastic_online" in source:
-        elastic = source["elastic_online"]
-        return elastic["size"], _row_streams(elastic)
-    return source["dp_world_size"], ({
-        "rank": source["dp_rank"], "rows_read": source["batches_yielded"] * source["batch_size"], "state": state,
-    },)
+    if "rows_yielded" in source:
+        return source["rows_yielded"]
+    batches = source["batches_yielded"]
+    if (not drop_last and width > 1 and batches and "dataloader" not in state and not source["buffer"]
+            and finite_source_draining(source)):
+        return None
+    return batches * width
 
 
 def _next_row(elastic: Mapping[str, Any], batch_size: int) -> int:
@@ -60,19 +79,24 @@ def _next_row(elastic: Mapping[str, Any], batch_size: int) -> int:
     return elastic["next_slot"] * batch_size
 
 
-def _physical_cursor(source: Mapping[str, Any]) -> int | None:
-    """Return the global start of this reader round, before adding its DP rank offset."""
-    batch_size = source["batch_size"]
+def _checkpoint_streams(state: Mapping[str, Any], drop_last: bool) -> tuple[int, int | None, Iterable[dict]]:
+    """Read original stream positions and the physical round that produced them."""
+    source = online_state(state)
+    width, rank = source["batch_size"], source["dp_rank"]
     elastic = source.get("elastic_online")
     if elastic is None:
-        return source["batches_yielded"] * batch_size * source["dp_world_size"]
+        size = source["dp_world_size"]
+        rows = saved_packed_rows(state, drop_last, width)
+        if rows is None:
+            return size, None, ({"rank": rank, "position": source["batches_yielded"], "state": state},)
+        return size, rows * size, ({"rank": rank, "rows_read": rows, "state": state},)
+    cursor = None
     if "next_row" in elastic or "next_slot" in elastic:
-        return _next_row(elastic, batch_size) - source["dp_rank"] * batch_size
-    # The earliest elastic format saved only logical stream positions.
-    return None
+        cursor = _next_row(elastic, width) - rank * width
+    return elastic["size"], cursor, _row_streams(elastic, drop_last)
 
 
-def _merge_readers(states: Iterable[Mapping[str, Any]]) -> tuple[dict[int, Any], int, int]:
+def _merge_readers(states: Iterable[Mapping[str, Any]], drop_last: bool) -> tuple[dict[int, Any], int, int]:
     """Collect the furthest copy of each original stream and verify the saved step boundary."""
     latest = {}
     layouts = set()
@@ -81,16 +105,19 @@ def _merge_readers(states: Iterable[Mapping[str, Any]]) -> tuple[dict[int, Any],
         source = online_state(state)
         if "batch_size" not in source or source.get("global_batch_size") is None:
             raise ValueError("Elastic Online resume requires saved per-reader batch sizes")
-        size, entries = _checkpoint_streams(state)
+        size, cursor, entries = _checkpoint_streams(state, drop_last)
         elastic = source.get("elastic_online", {})
         saved_batch = source["batch_size"]
         layouts.add((size, source["dp_world_size"], saved_batch, source["global_batch_size"],
                      elastic.get("step_offset", 0)))
         rank = source["dp_rank"]
-        cursor = _physical_cursor(source)
         if cursor is not None:
             reader_cursors[rank] = max(cursor, reader_cursors.get(rank, cursor))
         for entry in entries:
+            if "rows_read" not in entry:
+                raise ValueError(
+                    "Cannot repartition an older finite Online checkpoint without its last packed batch size"
+                )
             rank = entry["rank"]
             if rank not in latest or entry["rows_read"] > latest[rank]["rows_read"]:
                 latest[rank] = entry
@@ -104,6 +131,8 @@ def _merge_readers(states: Iterable[Mapping[str, Any]]) -> tuple[dict[int, Any],
         raise ValueError("Online checkpoint contains inconsistent logical packing widths")
     width = widths.pop()
     consumed = sum(entry["rows_read"] for entry in latest.values())
+    if (consumed - step_offset) % saved_global_batch:
+        raise ValueError("Elastic Online resume requires a complete global optimizer-step boundary")
     cycles, tail = divmod(consumed, width * size)
     for rank, entry in latest.items():
         expected = cycles * width + min(width, max(0, tail - rank * width))
@@ -111,14 +140,12 @@ def _merge_readers(states: Iterable[Mapping[str, Any]]) -> tuple[dict[int, Any],
             raise ValueError("Online checkpoint reader positions do not form a contiguous packed-row prefix")
     if reader_cursors and (len(reader_cursors) != saved_dp or set(reader_cursors.values()) != {consumed}):
         raise ValueError("Online checkpoint readers disagree on the committed global row cursor")
-    if (consumed - step_offset) % saved_global_batch:
-        raise ValueError("Elastic Online resume requires a complete global optimizer-step boundary")
 
     return latest, width, consumed
 
 
 def reshard_online_state(states: Iterable[Mapping[str, Any]], *, dp_rank: int, dp_size: int,
-                         batch_size: int, global_batch_size: int) -> dict[str, Any]:
+                         batch_size: int, global_batch_size: int, drop_last: bool = False) -> dict[str, Any]:
     """Repartition the committed global packed-row prefix at a saved optimizer boundary.
 
     Args:
@@ -127,6 +154,7 @@ def reshard_online_state(states: Iterable[Mapping[str, Any]], *, dp_rank: int, d
         dp_size: Current data-parallel size.
         batch_size: Packed rows per target micro-batch.
         global_batch_size: Packed rows per target optimizer step.
+        drop_last: The packing policy used for the saved and resumed finite source.
     """
     if any(isinstance(value, bool) or not isinstance(value, int)
            for value in (dp_rank, dp_size, batch_size, global_batch_size)):
@@ -135,7 +163,7 @@ def reshard_online_state(states: Iterable[Mapping[str, Any]], *, dp_rank: int, d
         raise ValueError("Online reader dp_rank must be in [0, dp_size)")
     if batch_size <= 0 or global_batch_size <= 0 or global_batch_size % (dp_size * batch_size):
         raise ValueError("Online global_batch_size must be positive and divisible by dp_size * batch_size")
-    latest, width, consumed = _merge_readers(states)
+    latest, width, consumed = _merge_readers(states, drop_last)
     size = len(latest)
     first = consumed + dp_rank * batch_size
     # A logical lane and this rank both repeat modulo the gcd of their row strides.
@@ -155,16 +183,17 @@ class _LogicalReader:
     def __init__(self, entry: Mapping[str, Any], factory: Callable[[Mapping[str, Any]], Any],
                  split_groups: bool) -> None:
         self.rank = entry["rank"]
-        self.position = entry["rows_read"]
-        self.saved = entry["state"]
+        self.position = entry.get("rows_read", 0)
+        self.saved = entry
         self.source = None
         self.factory = factory
         self.split_groups = split_groups
-        self.rows: Iterator[Any] | None = None
+        # An unmeasured legacy tail is exhausted. Preserve its original cursor on local rollback.
+        self.rows: Iterator[Any] | None = None if "rows_read" in entry else iter(())
 
     def _open(self) -> Iterator[Any]:
         """Materialize a source only when this physical rank first visits it."""
-        self.source = self.factory(self.saved)
+        self.source = self.factory(self.saved["state"])
         self.saved = None
         if self.split_groups:
             return self.source.iter_selected_rows(self.position % self.source.batch_size)
@@ -182,8 +211,9 @@ class _LogicalReader:
 
     def state_dict(self) -> dict[str, Any]:
         """Record an unopened or live source and the row offset into its packing group."""
-        state = copy.deepcopy(self.saved) if self.source is None else self.source.state_dict()
-        return {"rank": self.rank, "rows_read": self.position, "state": state}
+        if self.source is None:
+            return copy.deepcopy(self.saved)
+        return {"rank": self.rank, "rows_read": self.position, "state": self.source.state_dict()}
 
 
 class ElasticOnlineStreams:
@@ -199,7 +229,7 @@ class ElasticOnlineStreams:
         self.stride = dp_size * batch_size
         self.drop_last = drop_last
         self.encode = encode
-        entries = list(_row_streams(state))
+        entries = list(_row_streams(state, drop_last))
         self.width = online_state(entries[0]["state"])["batch_size"]
         split_groups = bool(self.batch_size % self.width or self.next_row % self.width)
         self.readers = {entry["rank"]: _LogicalReader(entry, factory, split_groups) for entry in entries}
@@ -222,6 +252,8 @@ class ElasticOnlineStreams:
         if not rows or (self.drop_last and len(rows) != self.batch_size):
             raise StopIteration
         batch = self.encode(rows)
+        # Keep DP ownership of scheduled slots even when a finite source has fewer rows.
+        # The logical readers record the actual number delivered for the optimizer boundary.
         self.next_row += self.stride
         return batch
 

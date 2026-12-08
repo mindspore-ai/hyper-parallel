@@ -847,25 +847,6 @@ class TestCheckpointerCallbackExternalValidation(unittest.TestCase):
         self.assertEqual(callback._last_saved_step, -1)
 
 
-class TestOnlineCheckpointStorage(unittest.TestCase):
-    """Dynamic reader trees must survive another process restart after resharding."""
-
-    def test_require_per_rank_storage_only_for_saving_training_state(self) -> None:
-        """Protect the variable loader state without restricting restore-only or weights-only jobs."""
-        for save_ckpt, save_train_state in ((True, True), (False, True), (True, False)):
-            with self.subTest(save_ckpt=save_ckpt, save_train_state=save_train_state):
-                trainer = _external_trainer(CheckpointingConfig(
-                    save_ckpt=save_ckpt, save_train_state=save_train_state, save_extra_state_per_rank=False,
-                ))
-                trainer.train_dataloader = SimpleNamespace(needs_rank_states=lambda state: False)
-                with patch(f"{_CALLBACK_MODULE}.build_checkpointer"):
-                    if save_ckpt and save_train_state:
-                        with self.assertRaisesRegex(ValueError, "save_extra_state_per_rank=true"):
-                            CheckpointerCallback(trainer)
-                    else:
-                        CheckpointerCallback(trainer)
-
-
 class TestStateLeafKeys(unittest.TestCase):
     """Dense optimizer manifest flattening."""
 

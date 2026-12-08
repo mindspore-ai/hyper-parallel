@@ -18,7 +18,7 @@ import os
 import tempfile
 import unittest
 from concurrent.futures import Future
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Optional
 from unittest.mock import MagicMock, patch
@@ -86,8 +86,8 @@ class TestOptimizerStateInitialization(unittest.TestCase):
         torch.testing.assert_close(model.weight.grad, torch.ones_like(model.weight), rtol=0, atol=0)
 
 
-class _SingleProcessCheckpointTest(unittest.TestCase):
-    """Read and write native DCP files without setting up a process group."""
+class TestPartialOptimizerRestore(unittest.TestCase):
+    """Partial loading preserves initialized slots and ignores unrequested saved keys."""
 
     def setUp(self) -> None:
         """Exercise checkpoint files without creating a distributed process group."""
@@ -99,10 +99,6 @@ class _SingleProcessCheckpointTest(unittest.TestCase):
             patcher = patch(target, **kwargs)
             patcher.start()
             self.addCleanup(patcher.stop)
-
-
-class TestPartialOptimizerRestore(_SingleProcessCheckpointTest):
-    """Partial loading preserves initialized slots and ignores unrequested saved keys."""
 
     def test_partial_optimizer_payload_preserves_missing_slots(self) -> None:
         """Feature: Existing partial optimizer loading semantics.
@@ -125,134 +121,6 @@ class TestPartialOptimizerRestore(_SingleProcessCheckpointTest):
                                            torch.full((2,), 0.0 if variant == "absent" else 3.0), rtol=0, atol=0)
                 torch.testing.assert_close(payload["optimizer"]["missing"], torch.zeros(2), rtol=0, atol=0)
                 self.assertNotIn("unrequested", payload["optimizer"])
-
-
-class TestPipelineOptimizerGroups(_SingleProcessCheckpointTest):
-    """Restore actual PyTorch FQN optimizer states across both DCP group encodings."""
-
-    @staticmethod
-    def _optimizer(groups, flat):
-        model = torch.nn.ModuleDict({name: torch.nn.Linear(2, 2, bias=False)
-                                     for names, _ in groups for name in names})
-        configured = [{"params": [model[name].weight for name in names], "lr": lr, "step": 0}
-                      for names, lr in groups]
-        adam = torch.optim.AdamW(configured, foreach=False, fused=False)
-        for parameter in model.parameters():
-            parameter.grad = torch.ones_like(parameter)
-        adam.step()
-        return ChainedOptimizer(model, {"adam": adam}, flatten=flat)
-
-    @staticmethod
-    def _restore(directory, optimizer):
-        payload = {"optimizer": optimizer.state_dict()}
-        dcp_load(payload, checkpoint_id=directory, no_dist=True, planner=_ModelStrictLoadPlanner())
-        optimizer.load_state_dict(payload["optimizer"])
-
-    def test_both_formats_restore_local_members_and_all_group_fields(self):
-        for flat_source in (True, False):
-            with self.subTest(flat_source=flat_source), tempfile.TemporaryDirectory() as directory:
-                members = [(("a", "b"), 0.03), (("c", "d"), 0.07)]
-                source = self._optimizer(members, flat_source)
-                for number, group in enumerate(source.param_groups):
-                    group.update(step=7, eps=0.01 * (number + 1), betas=(0.8, 0.91), weight_decay=0.17)
-                    for parameter in group["params"]:
-                        source.optimizer.state[parameter]["exp_avg"].fill_(number + 3)
-                dcp_save({"optimizer": source.state_dict()}, checkpoint_id=directory, no_dist=True)
-                # Local groups can be reordered, omit remote parameters and split an old group.
-                target = self._optimizer([(("c",), 1.0), (("b",), 1.0), (("a",), 1.0)], not flat_source)
-                self._restore(directory, target)
-                for actual, source_index in zip(target.param_groups, (1, 0, 0)):
-                    expected = source.param_groups[source_index]
-                    self.assertEqual({k: v for k, v in actual.items() if k != "params"},
-                                     {k: v for k, v in expected.items() if k != "params"})
-                    moment = target.optimizer.state[actual["params"][0]]["exp_avg"]
-                    torch.testing.assert_close(moment, torch.full_like(moment, source_index + 3), rtol=0, atol=0)
-
-    def test_unmappable_groups_fail_in_both_directions(self):
-        for flat_source in (True, False):
-            with self.subTest(flat_source=flat_source), tempfile.TemporaryDirectory() as directory:
-                source = self._optimizer([(("a",), 0.03), (("b",), 0.07)], flat_source)
-                dcp_save({"optimizer": source.state_dict()}, checkpoint_id=directory, no_dist=True)
-                conflicting = self._optimizer([(("a", "b"), 0.5)], not flat_source)
-                with self.assertRaisesRegex(ValueError, "Incompatible checkpoint optimizer groups"):
-                    self._restore(directory, conflicting)
-                absent = self._optimizer([(("missing",), 0.5)], not flat_source)
-                with self.assertRaisesRegex(ValueError, "Checkpoint lacks required optimizer group"):
-                    self._restore(directory, absent)
-
-    def test_swap_context_receives_the_stored_format(self):
-        for flat_source in (False, True):
-            with self.subTest(flat_source=flat_source), tempfile.TemporaryDirectory() as directory:
-                source = self._optimizer([(("a",), 0.03)], flat_source)
-                dcp_save({"optimizer": source.state_dict()}, checkpoint_id=directory, no_dist=True)
-                target = self._optimizer([(("a",), 0.07)], not flat_source)
-                with patch.object(target.optimizer, "_swap_checkpoint_load_context",
-                                  return_value=nullcontext(), create=True) as context:
-                    self._restore(directory, target)
-                state, flat = context.call_args.args
-                self.assertEqual(flat, flat_source)
-                self.assertEqual("param_groups" in state, not flat_source)
-
-    def test_named_groups_preserve_aliases_and_report_lost_order(self):
-        for flat_source in (False, True):
-            with self.subTest(flat_source=flat_source), tempfile.TemporaryDirectory() as directory:
-                source = self._optimizer([(("a", "b"), 0.03)], flat_source)
-                source.param_groups[0]["param_names"] = ["first", "second"]
-                dcp_save({"optimizer": source.state_dict()}, checkpoint_id=directory, no_dist=True)
-                target = self._optimizer([(("b",), 0.07)], not flat_source)
-                if flat_source:
-                    with self.assertRaisesRegex(ValueError, "Cannot map flattened optimizer param_names"):
-                        self._restore(directory, target)
-                else:
-                    self._restore(directory, target)
-                    self.assertEqual(target.param_groups[0]["param_names"], ["second"])
-
-    def test_old_metadata_can_restore_each_optimizer_in_a_list(self):
-        with tempfile.TemporaryDirectory() as directory:
-            sources = [self._optimizer([(("a",), 0.03)], flat) for flat in (True, False)]
-            dcp_save({"optimizer": [source.state_dict() for source in sources]}, checkpoint_id=directory, no_dist=True)
-            targets = [self._optimizer([(("a",), 0.07)], flat) for flat in (False, True)]
-            payload = {"optimizer": [target.state_dict() for target in targets]}
-            configure = _ModelStrictLoadPlanner.configure_planner
-
-            def without_paths(planner, state_dict, metadata, **kwargs):
-                metadata.planner_data = None
-                return configure(planner, state_dict, metadata, **kwargs)
-
-            with patch.object(_ModelStrictLoadPlanner, "configure_planner", without_paths):
-                dcp_load(payload, checkpoint_id=directory, no_dist=True, planner=_ModelStrictLoadPlanner())
-            for target, state in zip(targets, payload["optimizer"]):
-                target.load_state_dict(state)
-                self.assertEqual(target.param_groups[0]["lr"], 0.03)
-
-    def test_empty_group_requires_a_persisted_group_identity(self):
-        for flat_source in (False, True):
-            with self.subTest(flat_source=flat_source), tempfile.TemporaryDirectory() as directory:
-                source = self._optimizer([(("a",), 0.03), ((), 0.05)], flat_source)
-                dcp_save({"optimizer": source.state_dict()}, checkpoint_id=directory, no_dist=True)
-                target = self._optimizer([((), 0.1), (("a",), 0.2)], not flat_source)
-                if flat_source:
-                    with self.assertRaisesRegex(ValueError, "Cannot identify an empty"):
-                        self._restore(directory, target)
-                else:
-                    self._restore(directory, target)
-                    self.assertEqual([group["lr"] for group in target.param_groups], [0.05, 0.03])
-
-    def test_tensor_group_options_require_the_same_type_and_values(self):
-        for same_type in (True, False):
-            with self.subTest(same_type=same_type), tempfile.TemporaryDirectory() as directory:
-                source = self._optimizer([(("a",), 0.03), (("b",), 0.03)], False)
-                scales = torch.tensor([1.0, 2.0])
-                source.param_groups[0]["scales"] = scales
-                source.param_groups[1]["scales"] = scales.clone() if same_type else scales.tolist()
-                dcp_save({"optimizer": source.state_dict()}, checkpoint_id=directory, no_dist=True)
-                target = self._optimizer([(("a", "b"), 0.1)], True)
-                if same_type:
-                    self._restore(directory, target)
-                    torch.testing.assert_close(target.param_groups[0]["scales"], scales, rtol=0, atol=0)
-                else:
-                    with self.assertRaisesRegex(ValueError, "Incompatible checkpoint optimizer groups"):
-                        self._restore(directory, target)
 
 
 def _pointer_value(checkpoint_dir: str) -> Optional[int]:

@@ -310,11 +310,15 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
             raise ValueError("CP CSA2 requires an existing CP context with size > 1 and 0 <= rank < size")
         super().bind_parallel(binding)
         self.cp_context = binding.cp_context
-        self._indexer_query_group = self.cp_context.mesh.get_group()
         if self.is_index_source:
             self.indexer.cp_context = self.cp_context
         if isinstance(getattr(self, "compressor", None), _CPCompressor):
             self.compressor.cp_context = self.cp_context
+
+    @property
+    def _indexer_query_group(self) -> torch.distributed.ProcessGroup:
+        """Resolve the query group when the indexer loss needs its CP weight."""
+        return self.cp_context.mesh.get_group()
 
     def query_partition(self, sequence_length: int, position_ids: torch.Tensor) -> tuple[int, int]:
         """Derive packed row addresses independently of RoPE position IDs."""

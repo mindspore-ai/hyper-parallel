@@ -591,12 +591,9 @@ model/optimizer/scheduler/RNG but explicitly does not restore the cursor after t
 start. Actual K→K+N resume still restores the cursor after step K. Restarting from the beginning does not automatically mean identical inputs: if
 Online-loader rank sharding, randomization, or packing depends on DP world size, changing TP/CP and thus DP degree may still change the global input hash.
 Such a case establishes only topology executability and cannot support numerical comparisons. Formal cross-topology numerical validation should use fixed, DP-invariant
-Offline replay. For actual Online continuation, `TokenBatchLoader` and `OmniPackingLoader` can replay the saved
-packed-row sequence from a complete optimizer step. Use the same deterministic indexed dataset and packing settings,
-and save the reader state with `checkpoint.save_extra_state_per_rank=true`. The target DP, micro-batch size and
-global batch size can change together. The target global batch size must be divisible by DP × micro-batch size.
-When global batch size changes, compare against a reference that groups the same subsequent rows into the new
-optimizer steps. A step-indexed learning-rate scheduler resumes at the saved optimizer step.
+Offline replay. The current Online dataloader also fails explicitly when actual resume changes DP world size. A loader capable of reconstructing the cursor from
+global sample positions is required; otherwise mark the capability `BLOCKED` or exclude it with evidence. Do not drop the cursor and still claim
+input continuity, or classify mismatched inputs or pre-training failures as TP/CP model numerical failures.
 
 Implementation A/B for CP must compare synchronous/reference and optimized communication at the same CP/TP degree, global sequence, mask, and
 attention kernel. CP1 versus CPn is only a scalability experiment. EP similarly requires comparing dispatch/compute/combine with the same EP degree, learned router,
