@@ -130,6 +130,7 @@ _MUON_ADVANCED_DEFAULTS: Dict[str, Any] = {
     "zero_rms_scale_mode": "zero",
     "apply_lr_in_update": False,
     "overlap_shard_comm": False,
+    "use_mega_muon": False,
 }
 
 
@@ -147,6 +148,7 @@ class _MuonAdvancedOptions:
     zero_rms_scale_mode: str
     apply_lr_in_update: bool
     overlap_shard_comm: bool
+    use_mega_muon: bool
 
 
 def _resolve_muon_advanced_options(options: Dict[str, Any]) -> _MuonAdvancedOptions:
@@ -366,6 +368,11 @@ class Muon(BaseDistributedOptimizer):
         self.ns_transform_fn = advanced.ns_transform_fn
         self.post_update_fn = advanced.post_update_fn
         self.overlap_shard_comm = advanced.overlap_shard_comm
+        self.use_mega_muon = advanced.use_mega_muon
+        if not isinstance(self.use_mega_muon, bool):
+            raise TypeError("use_mega_muon must be a bool")
+        if self.use_mega_muon and not self.overlap_shard_comm:
+            raise ValueError("MegaMuon transport requires overlap_shard_comm")
         self.reset_optimizer_parameters()
 
     def reset_optimizer_parameters(self) -> None:
@@ -646,12 +653,81 @@ class Muon(BaseDistributedOptimizer):
                 owner_buffer_cache=buffers.owner, overlap_work=while_gathering,
             )
 
+    def _make_mega_muon_plan(self, batch: _ShardBatch):
+        """Create a group-consistent owner plan for one equal-shard batch."""
+        group, = batch.assignment.shard_pgs
+        if not batch.params:
+            return None
+        shapes, axes = [], []
+        for param in batch.params:
+            meta = self._param_shard_metadata[param]
+            if len(meta.stage_metas) != 1:
+                return None
+            stage, = meta.stage_metas
+            if (len(set(stage.rank_shapes)) != 1 or any(size <= 0 for size in meta.local_shape)
+                    or len(meta.global_shape) < 2
+                    or meta.global_shape != tuple(
+                        size * stage.shard_size if axis == stage.tensor_dim else size
+                        for axis, size in enumerate(meta.local_shape)
+                    )):
+                return None
+            shapes.append(meta.global_shape)
+            axes.append(stage.tensor_dim)
+        coordinates = self._shard_compute_coord[batch.group_idx]
+        owner_by_param = {record.param: coordinates[record.index][0] for record in batch.assignment.owned_records}
+        from hyper_multicore.experimental import MuonShardPlan  # pylint: disable=import-outside-toplevel
+        return MuonShardPlan(group, shapes, [owner_by_param[p] for p in batch.params], axes,
+                             contiguous_shards=all(axis == 0 for axis in axes))
+
+    def _submit_mega_muon(self, pipeline, plan, batch: _ShardBatch, broadcaster, during_first_gather=None):
+        """Use the existing Muon math and optimizer state with PR82's owner transport."""
+        group = self.param_groups[batch.group_idx]
+        inputs = self._update_muon_momentum(group, batch.params)
+        device = to_local_if_dtensor(batch.params[0]).device
+        shards = [
+            inputs[p] if p in inputs else torch.zeros(shape, device=device, dtype=torch.bfloat16)
+            for p, shape in zip(batch.params, plan.local_shapes)
+        ]
+        owner_params = [batch.params[index] for index in plan.owned]
+
+        def compute(matrices):
+            updates = self._compute_shard_updates(dict(zip(owner_params, matrices)), group, plan.size)
+            return [updates[p] for p in owner_params]
+
+        def apply(updates):
+            self._apply_local_shard_updates(
+                [to_local_if_dtensor(p.data) for p in batch.params], list(updates), group
+            )
+            if batch.last_in_assignment and batch.assignment.is_replicated:
+                broadcaster.flush_group(batch.assignment)
+
+        with torch.profiler.record_function("B77::megamuon_submit"):
+            pipeline.submit(plan, shards, compute=compute, apply=apply,
+                            during_first_gather=during_first_gather)
+
     def _process_shard_pipeline(
             self, batches: Iterator[_ShardBatch], device: torch.device, broadcaster: AsyncReplicateBroadcaster,
             local_batches: Dict[_LocalQueueKey, _LocalBatches],
             quotas: _LocalWindowQuotas,
     ) -> None:
         """Overlap each batch's NS with its neighbors' collectives using two in-flight batches."""
+        if self.use_mega_muon:
+            prepared = [(batch, self._make_mega_muon_plan(batch)) for batch in batches]
+            if prepared and all(plan is not None for _, plan in prepared):
+                from hyper_multicore.experimental import DistributedMegaMuon  # pylint: disable=import-outside-toplevel
+                pipeline = DistributedMegaMuon(prepared[0][1].group, paired_exchange=True)
+                try:
+                    for batch, plan in prepared:
+                        key = batch.group_idx, device
+                        callback = partial(self._run_local_window, batch.group_idx,
+                                           local_batches.get(key), quotas.get(key))
+                        self._submit_mega_muon(pipeline, plan, batch, broadcaster, callback)
+                    pipeline.finish()
+                except Exception:
+                    pipeline.abort()
+                    raise
+                return
+            batches = iter(batch for batch, _ in prepared)
         first = next(batches)
         second = next(batches, None)
         if second is None:
@@ -1500,8 +1576,6 @@ class Muon(BaseDistributedOptimizer):
             self, packed: _PackedShardUpdates, group: Dict[str, Any], hsdp_assign: HSDPGroupAssignment,
     ) -> None:
         """Apply the local shard of each update after its broadcast completes."""
-        lr = group["lr"]
-        weight_decay = group["weight_decay"]
         all_local_params: List[torch.Tensor] = []
         all_update_shards: List[torch.Tensor] = []
         for pack_buffer, param_offsets in packed.values():
@@ -1522,18 +1596,24 @@ class Muon(BaseDistributedOptimizer):
                     update_to_apply = update_to_apply.to(local_param.device)
                 all_update_shards.append(update_to_apply.view(local_param.shape))
 
-        if not all_local_params:
-            return
+        self._apply_local_shard_updates(all_local_params, all_update_shards, group)
 
+    @staticmethod
+    def _apply_local_shard_updates(local_params, update_shards, group) -> None:
+        """Apply the local updates from either shard transport."""
+        if not local_params:
+            return
+        lr = group["lr"]
+        weight_decay = group["weight_decay"]
         if weight_decay != 0.0:
             coeff = 1.0 - lr * weight_decay
             # pylint: disable=protected-access
-            torch._foreach_mul_(all_local_params, coeff)
+            torch._foreach_mul_(local_params, coeff)
 
         # Slice-wise Muon scaling has already been applied during NS postprocess.
         # pylint: disable=protected-access
         apply_alpha = 1.0 if group["apply_lr_in_update"] else -lr
-        torch._foreach_add_(all_local_params, all_update_shards, alpha=apply_alpha)
+        torch._foreach_add_(local_params, update_shards, alpha=apply_alpha)
 
     def _build_param_shard_metadata(self) -> None:
         """Build shard metadata once during optimizer init."""
