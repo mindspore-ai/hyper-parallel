@@ -315,7 +315,7 @@ class AsyncSaveResponse:
                 self.process.join(timeout)
             if self.process.is_alive():
                 raise RuntimeError("async checkpoint process did not stop")
-        if self.join_thread is not None:
+        if self.join_thread is not None and self.join_thread.is_alive():
             self.join_thread.join(timeout)
             if self.join_thread.is_alive():
                 raise RuntimeError("async checkpoint result thread did not stop")

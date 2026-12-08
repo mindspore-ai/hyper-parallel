@@ -96,7 +96,7 @@ class MonitorWandbConfig:
 class MonitorConfig:
     """Sampling and output controls for training diagnostics."""
 
-    enabled: bool = True
+    enabled: bool = False
     report_to: list[str] = field(default_factory=lambda: ["console"])
     report_rank: int | None = None
     output_dir: str = "./outputs/metrics"

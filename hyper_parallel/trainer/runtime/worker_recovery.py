@@ -19,6 +19,11 @@ from dataclasses import asdict
 from functools import wraps
 from typing import Any, Callable
 
+from hyper_parallel.high_availability.dataloader_recovery import (
+    get_recovery_source,
+    install_dataloader_recovery,
+    unwrap_recovery_loader,
+)
 from hyper_parallel.high_availability.recovery_session import RecoverySession
 from hyper_parallel.high_availability.recovery_state import TrainState
 from hyper_parallel.high_availability.validation import validate_recovery_config
@@ -187,6 +192,10 @@ class _TrainerProgress:
 
 def _build_train_state(base: Any, device: Any) -> TrainState:
     """Build the recovery state from the Trainer's loader and state providers."""
+    base.train_dataloader = unwrap_recovery_loader(base.train_dataloader)
+    dataloader_context = getattr(base, "dataloader_context", None)
+    if base.train_dataloader is None and dataloader_context is not None and dataloader_context.build_on_rank():
+        raise ValueError("worker recovery requires a stateful loader on ranks that own data input")
     replica_providers = {"progress": _TrainerProgress(base)}
     schedulers = base.lr_scheduler if isinstance(base.lr_scheduler, list) else [base.lr_scheduler]
     replica_providers.update({f"scheduler_{index}": scheduler for index, scheduler in enumerate(schedulers)
@@ -197,10 +206,12 @@ def _build_train_state(base: Any, device: Any) -> TrainState:
     memory_config = getattr(getattr(base, "config", None), "memory", None)
     if memory_config is not None and (memory_config.enable or memory_config.mem_info):
         replica_providers["memory_profiler"] = memory_profiler
-    source_loader = getattr(base.train_dataloader, "source_dataloader", base.train_dataloader)
+    source_loader = get_recovery_source(base.train_dataloader)
     data_generator = getattr(source_loader, "generator", None)
     generators = {"data_loader": data_generator} if data_generator is not None else {}
-    return TrainState(base.train_dataloader, replica_providers, device, generators)
+    state = TrainState(base.train_dataloader, replica_providers, device, generators)
+    base.train_dataloader = install_dataloader_recovery(base.train_dataloader, state)
+    return state
 
 
 def _train_recoverable(trainer: Any, base: Any, session: RecoverySession, train: Callable) -> Any:

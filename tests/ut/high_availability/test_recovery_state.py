@@ -346,6 +346,62 @@ class TestMuonReplicaOwnership(unittest.TestCase):
 class TestTrainState(unittest.TestCase):
     """RNG and cursor restore must use the logical rank's exact state."""
 
+    def test_receiver_without_loader_restores_rank_rng_and_providers(self):
+        """Feature: Recovery on an input receiver without a local loader.
+
+        Description: Restore provider state and finalize all rank-owned random streams.
+        Expectation: Progress and RNG resume at the commit without a data cursor.
+        """
+        scheduler = StatefulValue(8)
+        generator = torch.Generator().manual_seed(42)
+        device_generator = torch.Generator().manual_seed(43)
+        device = SimpleNamespace(get_rng_state=device_generator.get_state,
+                                 set_rng_state=device_generator.set_state)
+        state = TrainState(None, {"scheduler": scheduler}, device, {"custom": generator})
+        saved = state.capture()
+        self.assertIsNone(saved["rank_state"]["loader"])
+        expected = (random.random(), np.random.rand(), torch.rand(3),
+                    torch.rand(3, generator=generator), torch.rand(3, generator=device_generator))
+        scheduler.value = 9
+        state.restore(saved["rank_state"], saved["replica_state"])
+        self.assertEqual(scheduler.value, 8)
+        self.assertEqual(state.restore_generation, 1)
+        self.assertTrue(state.restore_pending_rng())
+        self.assertFalse(state.restore_pending_rng())
+        self.assertEqual(random.random(), expected[0])
+        self.assertEqual(np.random.rand(), expected[1])
+        for actual, wanted in zip((torch.rand(3), torch.rand(3, generator=generator),
+                                   torch.rand(3, generator=device_generator)), expected[2:]):
+            torch.testing.assert_close(actual, wanted, rtol=0, atol=0)
+
+    def test_loader_ownership_mismatch_rejects_restore_before_provider_changes(self):
+        """Feature: Stable data ownership across process replacement.
+
+        Description: Load reader state on a receiver and receiver state on a reader.
+        Expectation: Both role changes fail before providers or RNG are restored.
+        """
+        for saved_loader, local_loader in ((None, StatefulValue()), (StatefulValue(), None)):
+            with self.subTest(saved_reader=saved_loader is not None):
+                saved = TrainState(saved_loader, {"progress": StatefulValue(8)}).capture()
+                progress = StatefulValue(9)
+                state = TrainState(local_loader, {"progress": progress})
+                with self.assertRaisesRegex(RuntimeError, "loader ownership mismatch"):
+                    state.restore(saved["rank_state"], saved["replica_state"])
+                self.assertEqual(progress.value, 9)
+                self.assertEqual(state.restore_generation, 0)
+                self.assertFalse(state.restore_pending_rng())
+
+    def test_absent_loader_does_not_relax_replica_provider_validation(self):
+        """Feature: Strict state provider validation with optional local loaders.
+
+        Description: Bind an invalid replica provider or a loader without state methods.
+        Expectation: Neither invalid object is accepted as a stateless input receiver.
+        """
+        with self.assertRaisesRegex(ValueError, "state_dict/load_state_dict"):
+            TrainState(None, {"scheduler": None})
+        with self.assertRaisesRegex(ValueError, "state_dict/load_state_dict"):
+            TrainState(object(), {})
+
     def test_grouped_snapshot_restores_rng_after_loader_and_replica_state(self):
         """Feature: Separate rank-owned and replica-equivalent snapshot groups.
 
