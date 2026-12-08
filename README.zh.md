@@ -2,7 +2,7 @@
 <!-- The branded README header and QR images use HTML for layout and sizing. -->
 
 <div align="center">
-  <img src="docs/images/hyperparallel-logo.png" alt="HyperParallel Logo" title="HyperParallel logo" width="50%">
+  <h1><img src="docs/images/hyperparallel-berry-coral-refined.svg" alt="" width="56" align="absmiddle">&nbsp;HyperParallel</h1>
 
 [![WeChat 微信交流群](https://img.shields.io/badge/WeChat-64A519?style=flat&logo=wechat&logoColor=07C160)](#parallel-training-system-sig)
 [![小红书 HyperParallel（小红书号：hyperparallel）](https://img.shields.io/badge/%E5%B0%8F%E7%BA%A2%E4%B9%A6-FF2442?style=flat&logo=xiaohongshu&logoColor=white)](#xiaohongshu-qrcode)
