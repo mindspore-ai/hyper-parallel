@@ -17,6 +17,7 @@ import tempfile
 import unittest
 from importlib import import_module
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -24,13 +25,14 @@ from safetensors.torch import save_file
 from transformers.core_model_loading import WeightRenaming
 
 from hyper_parallel.components.checkpoint.huggingface_checkpointer import HuggingFaceCheckpointer
+from hyper_parallel.components.modules.mlp import SwiGLUMLPModule
 from hyper_parallel.models.deepseek_v41.adapter.conversion.checkpoint_mapping import (
     build_deepseek_v41_checkpoint_mapping,
 )
 
 
-def _native_model():
-    """Build exactly the ten native targets affected by generalized V4 rules."""
+def _native_model(*, vision_mlp: bool = False) -> torch.nn.Module:
+    """Build native vision/router targets with optional separate vision MLPs."""
     model = torch.nn.Module()
     model.base_model_prefix = "model"
     model.model = torch.nn.Module()
@@ -45,12 +47,42 @@ def _native_model():
         block.attn = torch.nn.Module()
         block.attn.wo = torch.nn.Linear(4, 4)
         block.attn.wqkv = torch.nn.Linear(4, 12)
+        if vision_mlp:
+            block.mlp = SwiGLUMLPModule(config=SimpleNamespace(hidden_size=4, intermediate_size=6, bias=False))
     vision.norm = torch.nn.RMSNorm(4)
     return model
 
 
 class TestCheckpointMappingCompatibility(unittest.TestCase):
     """Changes to the V4 family mapping cannot rename V4.1-owned parameters."""
+
+    def test_packed_vision_mlp_loads_into_separate_projections(self) -> None:
+        """Feature: Packed vision checkpoint compatibility.
+        Description: Load two released vision MLP blocks through legacy and DCP loaders.
+        Expectation: Gate/up rows split exactly and each block retains its down matrix.
+        """
+        template = _native_model(vision_mlp=True)
+        expected = {name: torch.arange(value.numel()).reshape(value.shape).float() + 100 * index
+                    for index, (name, value) in enumerate(template.named_parameters())}
+        source = {name.removeprefix("model.").replace("layers.0.mlp.", "layers.0.ffn."): value
+                  for name, value in expected.items()}
+        for index in range(len(template.model.vision.blocks)):
+            prefix = f"vision.blocks.{index}.mlp."
+            source[prefix + "w1.weight"] = torch.cat((source.pop(prefix + "gate_proj.weight"),
+                                                     source.pop(prefix + "up_proj.weight")))
+            source[prefix + "w2.weight"] = source.pop(prefix + "down_proj.weight")
+        with tempfile.TemporaryDirectory() as directory:
+            save_file(source, str(Path(directory) / "model.safetensors"))
+            for loader in ("legacy", "dcp"):
+                with self.subTest(loader=loader):
+                    model = _native_model(vision_mlp=True)
+                    report = HuggingFaceCheckpointer(
+                        loader=loader, weights_mapping=build_deepseek_v41_checkpoint_mapping(),
+                    ).load(directory, {"model": model}, strict_model=True)["load_report"]
+                    self.assertEqual(report.missing_keys, ())
+                    self.assertEqual(report.unexpected_keys, ())
+                    for name, value in model.named_parameters():
+                        torch.testing.assert_close(value, expected[name], rtol=0, atol=0)
 
     def test_ten_native_parameters_load_despite_generalized_v4_rules(self):
         """Feature: V4.1 conversion compatibility across Transformers versions.

@@ -5,6 +5,44 @@ Module Family 在构建阶段为同一种模块选择具体实现。用户通过
 公共 `hyper_parallel.components.modules.GroupedExperts` 使用统一的[路由专家族](moe/grouped_experts/README.md)，
 根据作业拓扑与低精配置自动选择 local / EP / MoonEP 及 MXFP8 / W4A8 / HiF8 成员。更多模块可通过注册自己的 Family 接入。
 
+## 使用 MLP Family
+
+公共 `hyper_parallel.components.modules.MLP` 使用一个中性 `mlp` Family，根据模型配置中的
+`hidden_act` 选择两个独立的数值实现：`silu/swiglu` 选择 SwiGLU，`situ` 选择 SiTU。
+替换时读取源模块的 `config`；也支持已有模型使用的 `hidden_activation` 字段。缺失或不支持的激活声明会报错。
+
+```python
+from hyper_parallel.components.modules import MLP
+
+swiglu = MLP(config=swiglu_config)  # hidden_act="silu"
+situ = MLP(config=situ_config)  # hidden_act="situ"
+```
+
+两者都保留独立的 Gate、Up、Down 参数。SwiGLU 使用 `gate_proj/up_proj/down_proj`；SiTU 默认使用同样的名称，
+也支持在配置中声明 `mlp_state_layout="w1_w3_w2"`。替换已有模块时，SiTU 按源模块识别投影名称，
+保留注册顺序、参数身份和独立冻结状态，源名称优先于配置中的直接构造偏好。
+SwiGLU 的 clamp 和计算精度由配置或源模块 metadata 提供；SiTU 保留自己的 beta、linear_beta 和 FP32 中间计算契约。
+
+共享布局函数按 `projection_names` 解释投影角色，并检查输入别名、参数声明及最终布局。两种激活均支持 TP、SP
+和 CP 序列分片：Gate/Up 按输出维切分，Down 按输入维切分，Down bias 在输出归约后添加。中间宽度必须能被 TP
+度数整除，启用 SP 时本地序列长度也须能被 TP 度数整除。SiTU 的两套参数名称使用相同的分片规则。
+
+[MLP 分布式测试](../../../tests/torch/distributed/test_mlp_tp.py) 在 Ascend/HCCL 上覆盖 TP2、SP 开关、两套 SiTU 参数名称、
+bias 开关、FP32/BF16 和 production/validate 模式，并与未分片模型比较输出、输入梯度及同步后的参数梯度。
+
+调用统一使用 `MLP`，字符串 Family 名称使用 `mlp`：
+
+```python
+from hyper_parallel.components.modules.module_family import build_family
+
+situ = build_family("mlp", config=situ_config)
+```
+
+Family 通过 `derive_selectors(config=..., module=...)` 在统一解析阶段派生内部选择值，直接构造、替换和模型准备
+使用相同规则。公开入口不接受 `activation` 或 `state_layout`；codegen 重建时从配置和源模块重新选择成员。
+MLP 工厂、模块和 SiTU 激活接口统一从 `mlp` 包导出，
+SiTU 数值实现位于 [mlp/situ_mlp.py](mlp/situ_mlp.py)。
+
 ## 使用 GroupedExperts Family
 
 将以下片段加入完整训练配置。`match` 使用模型中实际的模块路径。需要限定源类型时，在 `replace.source_type` 中填写可导入的模块类。

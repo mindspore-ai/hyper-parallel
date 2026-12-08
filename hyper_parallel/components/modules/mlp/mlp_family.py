@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
 from torch import nn
@@ -28,34 +29,150 @@ from hyper_parallel.components.modules.module_family import (
     build_family,
     register_module_family,
 )
+from hyper_parallel.core.dtensor.placement_types import Partial, Replicate, Shard
+from hyper_parallel.distributed._builder.family_layout import validate_tp_boundary
+from hyper_parallel.distributed.module_binding import ParallelModuleSpec
+from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.replacement import module_replacement
 
 
+def mlp_sharding(*, module: nn.Module, module_fqn: str, member: Any, context: Any) -> ModuleShardingSpec:
+    """Own all separate MLP parameters and token redistribution at one boundary.
+
+    Example:
+        With TP=2, CP=2, sequence parallel and bias enabled, the resulting spec is::
+
+            ModuleShardingSpec(
+                params={
+                    "gate_proj.weight": {"tp": Shard(0), "cp": Replicate()},
+                    "gate_proj.bias": {"tp": Shard(0), "cp": Replicate()},
+                    "up_proj.weight": {"tp": Shard(0), "cp": Replicate()},
+                    "up_proj.bias": {"tp": Shard(0), "cp": Replicate()},
+                    "down_proj.weight": {"tp": Shard(1), "cp": Replicate()},
+                    "down_proj.bias": {"tp": Replicate(), "cp": Replicate()},
+                },
+                in_src={name: {"tp": Shard(1), "cp": Shard(1)}
+                        for name in ("hidden_states", "x")},
+                in_dst={name: {"tp": Replicate(), "cp": Shard(1)}
+                        for name in ("hidden_states", "x")},
+                out_src={"output": {"tp": Partial(), "cp": Shard(1)}},
+                out_dst={"output": {"tp": Shard(1), "cp": Shard(1)}},
+                out_names=("output",), is_boundary=True,
+            )
+
+        Bias entries are omitted when absent. Without sequence parallel, the
+        external TP token layout is Replicate. TP=1 replicates parameters and
+        output; inactive CP replicates tokens. Other mesh axes remain replicated.
+        The framework reduces the partial output and adds down bias once.
+    """
+    del module_fqn, member
+    tp = context.axis_sizes["tp"]
+    gate, up, down = module.projection_names
+    placements = {axis: Replicate() for axis in context.mesh_dim_names if axis in context.axis_sizes}
+    roles = {f"{name}.{suffix}": Shard(0) for name in (gate, up) for suffix in ("weight", "bias")}
+    roles.update({f"{down}.weight": Shard(1), f"{down}.bias": Replicate()})
+    if module.get_submodule(gate).out_features % tp:
+        raise ValueError("MLP intermediate size must be divisible by TP degree")
+    params = {}
+    for name, _ in module.named_parameters():
+        if name not in roles:
+            raise ValueError(f"MLP parameter {name!r} has no declared sharding role")
+        params[name] = dict(placements)
+        if tp > 1:
+            params[name]["tp"] = roles[name]
+    tokens = dict(placements)
+    if context.axis_sizes["cp"] > 1:
+        tokens["cp"] = Shard(1)
+    if tp > 1 and context.sequence_parallel:
+        tokens["tp"] = Shard(1)
+    compute_input, compute_output = dict(tokens), dict(tokens)
+    if tp > 1:
+        compute_input["tp"], compute_output["tp"] = Replicate(), Partial()
+    return ModuleShardingSpec(
+        params=params,
+        in_src={name: dict(tokens) for name in ("hidden_states", "x")},
+        in_dst={name: dict(compute_input) for name in ("hidden_states", "x")},
+        out_src={"output": compute_output}, out_dst={"output": dict(tokens)},
+        out_names=("output",), is_boundary=True,
+    )
+
+
+def validate_mlp_layout(*, module: nn.Module, sharding: Any, context: Any) -> None:
+    """Reject incomplete parameter layouts and inconsistent aliases before binding."""
+    expected = mlp_sharding(module=module, module_fqn="", member=None, context=context)
+    normalized = []
+    for layout in (sharding, expected):
+        inputs = {}
+        for field in ("in_src", "in_dst"):
+            ports = getattr(layout, field)
+            if ports is None or set(ports) != set(expected.in_src):
+                raise ValueError("MLP must declare every supported input alias")
+            placements = next(iter(ports.values()))
+            if any(value != placements for value in ports.values()):
+                raise ValueError("MLP input aliases must use the same layout")
+            inputs[field] = {"hidden_states": placements}
+        normalized.append(replace(layout, **inputs))
+    validate_tp_boundary(normalized[0], normalized[1], name="Gated MLP")
+
+
+def mlp_parallel_spec(*, module: nn.Module, member: Any) -> ParallelModuleSpec:
+    """Validate declarative boundaries without binding communication into the math classes."""
+    del member
+    return ParallelModuleSpec(f"mlp.{module.activation_name}.local", validate=validate_mlp_layout)
+
+
+def _validate_mlp(*, config: Any, module: nn.Module | None, context: Any, member: Any) -> None:
+    """Validate the selected member's supported state naming before allocation."""
+    del context
+    config = config if module is None else getattr(module, "config", None)
+    activation = member.selectors["activation"]
+    if activation == "swiglu" and getattr(config, "mlp_state_layout", "gate_up_down") != "gate_up_down":
+        raise ValueError("SwiGLU MLP uses gate_up_down state_layout")
+
+
+def _mlp_selectors(*, config: Any, module: nn.Module | None) -> dict[str, str]:
+    """Resolve activation semantics from model metadata before choosing a math class."""
+    config = config if module is None else getattr(module, "config", None)
+    activation = getattr(config, "hidden_act", getattr(config, "hidden_activation", None))
+    if activation not in ("silu", "swiglu", "situ"):
+        raise ValueError(f"MLP requires hidden_act to be silu, swiglu or situ, got {activation!r}")
+    return {"activation": "situ" if activation == "situ" else "swiglu"}
+
+
 @module_replacement
-def SwiGLUMLP(  # pylint: disable=invalid-name
+def MLP(  # pylint: disable=invalid-name
     *, config: Any = None, module: nn.Module | None = None,
     module_fqn: str = "", context: Mapping[str, Any] | None = None, mesh: Any = None,
-    activation_dtype: str | None = None, swiglu_limit: float | None = None,
-    state_layout: str = "linear_fc",
 ) -> nn.Module:
-    """Construct a tracked MLP from complete config or separate source projections."""
-    return build_family(SwiGLUMLP, config=config, module=module, module_fqn=module_fqn,
-                        context=context, mesh=mesh, activation_dtype=activation_dtype,
-                        swiglu_limit=swiglu_limit, state_layout=state_layout)
+    """Construct a gated MLP selected by the model's activation configuration.
+
+    Args:
+        config: Model-owned dimensions, hidden_act and optional mlp_state_layout for direct construction.
+        module: Compatible source module, exclusive with config.
+        module_fqn: Fully qualified source name supplied by replacement.
+        context: Logical job topology and replacement context.
+        mesh: Optional prebuilt job mesh for immediate layout application.
+
+    Returns:
+        The selected member with canonical MLP family provenance.
+    """
+    return build_family(MLP, config=config, module=module, module_fqn=module_fqn,
+                        context=context, mesh=mesh)
 
 
 register_module_family(ModuleFamily(
-    name="swiglu_mlp",
-    baseline=SwiGLUMLP,
+    name="mlp",
+    baseline=MLP,
     variants={
-        "local": "hyper_parallel.components.modules.mlp.swiglu_mlp.SwiGLUMLPModule",
-        "w1_w2": "hyper_parallel.components.modules.mlp.swiglu_mlp.W1W2SwiGLUMLPModule",
-        "separate": "hyper_parallel.components.modules.mlp.swiglu_mlp.SeparateSwiGLUMLPModule",
+        "swiglu": "hyper_parallel.components.modules.mlp.swiglu_mlp.SwiGLUMLPModule",
+        "situ": "hyper_parallel.components.modules.mlp.situ_mlp.SiTUMLPModule",
     },
-    selector_specs={"state_layout": SelectorSpec(str, "linear_fc")},
-    variant_rules=(VariantRule({"state_layout": "w1_w2", "parallel": False}, "w1_w2"),
-                   VariantRule({"state_layout": "separate", "parallel": False}, "separate")),
-    default_variant="local",
+    selector_specs={"activation": SelectorSpec(str, "swiglu")},
+    variant_rules=(VariantRule({"activation": "situ", "parallel": False}, "situ"),),
+    default_variant="swiglu",
+    validate=_validate_mlp,
+    derive_selectors=_mlp_selectors,
+    sharding=mlp_sharding, parallel_spec=mlp_parallel_spec,
 ))
 
-__all__ = ["SwiGLUMLP"]
+__all__ = ["MLP"]

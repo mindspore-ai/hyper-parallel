@@ -24,7 +24,7 @@ names, addresses, or credentials in this repository.
    modeling source against the generic components the repository offers
    (for example: partial *and* interleaved rotary combined; sandwich
    normalization where branch output is normalized before the residual
-   add; fused `gate_up_proj` when `modules.SwiGLUMLP` adapts separate
+   add; fused `gate_up_proj` when `modules.MLP(config=...)` adapts separate
    projections). Each uncovered semantic is a reason to start HF-native
    (§5), not a reason to extend the fused module under time pressure.
 4. **Profile the cluster hardware read-only** (one command set, no cards

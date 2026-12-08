@@ -60,8 +60,7 @@ if TYPE_CHECKING:
     from hyper_parallel.components.modules.common.rms_norm import OffsetRMSNorm, RMSNorm
     from hyper_parallel.components.modules.moe.shared_expert import SharedExpert
     from hyper_parallel.components.modules.common.causal_lm_head import CausalLMHead, CausalLMHeadModule
-    from hyper_parallel.components.modules.common.situ_mlp import SiTUMLP, SiTUMLPModule
-    from hyper_parallel.components.modules.mlp import SwiGLUMLP, SwiGLUMLPModule
+    from hyper_parallel.components.modules.mlp import MLP, SiTUMLPModule, SwiGLUMLPModule
 
 _EXPORT_TO_MODULE = {
     "AttentionResidual": "common.attention_residual",
@@ -70,8 +69,8 @@ _EXPORT_TO_MODULE = {
     "GatedResidualModule": "common.gated_residual",
     "CausalLMHead": "common.causal_lm_head",
     "CausalLMHeadModule": "common.causal_lm_head",
-    "SiTUMLP": "common.situ_mlp",
-    "SiTUMLPModule": "common.situ_mlp",
+    "MLP": "mlp",
+    "SiTUMLPModule": "mlp",
     "KPoolIndexer": "attention.kpool_sparse_attention.kpool_indexer",
     "KPoolSparseAttention": "attention.kpool_sparse_attention",
     "QSAIndexer": "attention.qwen_sparse_attention.qsa_indexer",
@@ -92,7 +91,6 @@ _EXPORT_TO_MODULE = {
     "MHCPost": "mhc",
     "PipelinedMhc": "mhc",
     "SwiGLUMLPModule": "mlp",
-    "SwiGLUMLP": "mlp",
     "SharedExpertModule": "moe.shared_expert",
     "SharedExpert": "moe.shared_expert",
     "RMSNormModule": "common.rms_norm",

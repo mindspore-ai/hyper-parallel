@@ -17,13 +17,14 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from functools import partial
 from typing import Any
 
 from torch import nn
 from hyper_parallel.components.modules.module_family import ModuleFamily, build_family, register_module_family
 from hyper_parallel.components.modules.family import SelectorSpec, VariantRule
 from hyper_parallel.models.replacement import module_replacement
-from ._utils import _validate_pipelined, pipelined_mhc_sharding
+from ._utils import _mhc_parallel_spec, _validate_pipelined, mhc_sharding
 
 
 @module_replacement
@@ -39,6 +40,9 @@ def MHCPre(  # pylint: disable=invalid-name
 register_module_family(ModuleFamily(
     name="mhc_pre", baseline=MHCPre,
     variants={"local": "hyper_parallel.components.modules.mhc.mhc_pre.MhcPreModule"}, default_variant="local",
+    sharding=partial(mhc_sharding, inputs=("x",), outputs=("h_in", "h_post", "h_res", "residual"),
+                     parameters=("phi.weight", "branch_alpha", "branch_beta", "norm_gamma")),
+    parallel_spec=_mhc_parallel_spec,
 ))
 
 
@@ -55,6 +59,8 @@ def MHCPost(  # pylint: disable=invalid-name
 register_module_family(ModuleFamily(
     name="mhc_post", baseline=MHCPost,
     variants={"local": "hyper_parallel.components.modules.mhc.mhc_post.MhcPostModule"}, default_variant="local",
+    sharding=partial(mhc_sharding, inputs=("x", "residual", "h_post", "h_res"), outputs=("output",)),
+    parallel_spec=_mhc_parallel_spec,
 ))
 
 
@@ -73,12 +79,15 @@ register_module_family(ModuleFamily(
     name="pipelined_mhc", baseline=PipelinedMhc,
     variants={"local": "hyper_parallel.components.modules.mhc.pipelined_mhc.PipelinedMhcModule",
               "shifted": "hyper_parallel.components.modules.mhc.pipelined_mhc.ShiftedPipelinedMhcModule",
-              "shifted_npu": "hyper_parallel.components.modules.mhc.pipelined_mhc.NativeShiftedPipelinedMhcModule"},
+              "shifted_npu": "hyper_parallel.components.modules.mhc.pipelined_mhc.MegaShiftedPipelinedMhcModule"},
     default_variant="local", selector_specs={"shifted": SelectorSpec(bool, False),
                                              "megakernel": SelectorSpec(bool, False)},
     variant_rules=(VariantRule({"shifted": True, "megakernel": False, "parallel": False}, "shifted"),
                    VariantRule({"shifted": True, "megakernel": True, "parallel": False}, "shifted_npu")),
-    validate=_validate_pipelined, sharding=pipelined_mhc_sharding,
+    validate=_validate_pipelined,
+    sharding=partial(mhc_sharding, inputs=("hidden_streams",), outputs=("pre", "post", "residual"),
+                     parameters=("fn", "base", "scale"), parameter_modules=("input_norm",)),
+    parallel_spec=_mhc_parallel_spec,
 ))
 
 
@@ -99,4 +108,11 @@ register_module_family(ModuleFamily(
     selector_specs={"backend": SelectorSpec(str, "torch")},
     default_variant="local",
     variant_rules=(VariantRule({"backend": "fused", "parallel": False}, "fused"),),
+    sharding=partial(
+        mhc_sharding,
+        inputs=("previous_output", "residual", "previous_pre_mix", "previous_post_mix", "previous_residual_mix"),
+        outputs=("updated", "pre", "post", "mixing", "block_input"),
+        parameters=("phi", "alpha", "bias", "norm_weight"),
+    ),
+    parallel_spec=_mhc_parallel_spec,
 ))

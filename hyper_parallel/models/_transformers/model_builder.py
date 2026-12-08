@@ -34,7 +34,7 @@ from hyper_parallel.core.activation_memory import ActivationWrapper
 from hyper_parallel.trainer.runtime.timers import get_timers
 from hyper_parallel.core.fully_shard.hsdp_utils import get_hsdp_state
 from hyper_parallel.high_availability.group_registry import is_recovery_bootstrapping
-from hyper_parallel.components.modules.megakernel_utils import prepare_module_runtimes
+from hyper_parallel.components.modules.runtime import prepare_module_runtimes
 from hyper_parallel.components.checkpoint.huggingface_checkpointer import (
     HuggingFaceCheckpointer,
 )

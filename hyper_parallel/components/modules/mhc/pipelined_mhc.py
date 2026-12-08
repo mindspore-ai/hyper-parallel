@@ -235,6 +235,23 @@ class ShiftedPipelinedMhcModule(PipelinedMhcModule):
     def advance(self, previous_output: torch.Tensor, residual: torch.Tensor,
                 previous_pre_mix: torch.Tensor, previous_post_mix: torch.Tensor,
                 previous_residual_mix: torch.Tensor, norm_weight: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """Advance token-local rows outside Module.__call__ and retain their ownership."""
+        inputs = (previous_output, residual, previous_pre_mix, previous_post_mix, previous_residual_mix)
+        reference = next((value for value in inputs if isinstance(value, DTensor)), None)
+        if reference is not None and any(
+                isinstance(value, DTensor)
+                and (value.device_mesh != reference.device_mesh or value.placements != reference.placements)
+                for value in inputs):
+            raise ValueError("Shifted mHC requires matching token placements")
+        local = tuple(value.to_local() if isinstance(value, DTensor) else value for value in (*inputs, norm_weight))
+        outputs = self._advance_local(*local)
+        if reference is None:
+            return outputs
+        return tuple(DTensor.from_local(value, reference.device_mesh, reference.placements) for value in outputs)
+
+    def _advance_local(self, previous_output: torch.Tensor, residual: torch.Tensor,
+                       previous_pre_mix: torch.Tensor, previous_post_mix: torch.Tensor,
+                       previous_residual_mix: torch.Tensor, norm_weight: torch.Tensor) -> tuple[torch.Tensor, ...]:
         """Evaluate the source shifted boundary with ordinary differentiable Torch operations."""
         updated = pipelined_mhc_post(previous_output, residual, previous_post_mix, previous_residual_mix)
         pre, post, mixing = self(updated)
@@ -244,12 +261,12 @@ class ShiftedPipelinedMhcModule(PipelinedMhcModule):
         return updated, pre, post, mixing, block_input
 
 
-class NativeShiftedPipelinedMhcModule(ShiftedPipelinedMhcModule):
-    """Use the native multicore kernel with the same coefficient and external-normalization ownership."""
+class MegaShiftedPipelinedMhcModule(ShiftedPipelinedMhcModule):
+    """Use the Mega multicore kernel with the same coefficient and external-normalization ownership."""
 
-    def advance(self, previous_output: torch.Tensor, residual: torch.Tensor,
-                previous_pre_mix: torch.Tensor, previous_post_mix: torch.Tensor,
-                previous_residual_mix: torch.Tensor, norm_weight: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    def _advance_local(self, previous_output: torch.Tensor, residual: torch.Tensor,
+                       previous_pre_mix: torch.Tensor, previous_post_mix: torch.Tensor,
+                       previous_residual_mix: torch.Tensor, norm_weight: torch.Tensor) -> tuple[torch.Tensor, ...]:
         """Execute the selected NPU kernel on local token rows.
 
         Args:
@@ -264,19 +281,12 @@ class NativeShiftedPipelinedMhcModule(ShiftedPipelinedMhcModule):
             Updated residual, next mixing coefficients and normalized block input.
         """
         if residual.device.type != "npu":
-            raise ValueError("Native shifted pipelined mHC requires NPU tensors")
+            raise ValueError("Mega shifted pipelined mHC requires NPU tensors")
         # The multicore dependency is optional until its execution member is called.
         from hyper_multicore.modules.mega_mhc.function import hyper_mega_mhc  # pylint: disable=import-outside-toplevel
 
-        inputs = (previous_output, residual, previous_pre_mix, previous_post_mix, previous_residual_mix)
-        reference = next((value for value in inputs if isinstance(value, DTensor)), None)
-        # advance bypasses Module.__call__; keep the native autograd function on
-        # local CP rows while retaining differentiable parameter views.
-        local = tuple(value.to_local() if isinstance(value, DTensor) else value
-                      for value in (*inputs, self.fn, self.scale, self.base, norm_weight))
-        output = hyper_mega_mhc(*local[:5], *(value.float() for value in local[5:8]), local[8],
-                               hc_eps=self.hc_eps, norm_eps=self.norm_eps,
-                               num_iters=self.hc_sinkhorn_iters, token_tile=self.token_tile)
-        if reference is None:
-            return output
-        return tuple(DTensor.from_local(value, reference.device_mesh, reference.placements) for value in output)
+        fn, base, scale = (value.to_local() if isinstance(value, DTensor) else value
+                           for value in (self.fn, self.base, self.scale))
+        return hyper_mega_mhc(previous_output, residual, previous_pre_mix, previous_post_mix, previous_residual_mix,
+                              fn.float(), scale.float(), base.float(), norm_weight, hc_eps=self.hc_eps,
+                              norm_eps=self.norm_eps, num_iters=self.hc_sinkhorn_iters, token_tile=self.token_tile)

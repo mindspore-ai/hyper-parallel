@@ -25,17 +25,22 @@ from examples.torch.module_family.config import SwiGLUMLPConfig, SharedExpertCon
 from hyper_parallel.components.checkpoint import ConcatenateWithSections
 
 from hyper_parallel.components.modules import (
-    SwiGLUMLP, SharedExpert, get_family_build_info,
+    MLP, SharedExpert, get_family_build_info,
 )
+from hyper_parallel.components.modules.mlp.mlp_family import mlp_sharding, validate_mlp_layout
+from hyper_parallel.components.modules.module_family import FamilyShardingContext
+from hyper_parallel.core.dtensor.placement_types import Partial, Replicate, Shard
+from hyper_parallel.distributed._builder.planner import ShardingPlanner
+from hyper_parallel.distributed.mesh import LogicalDeviceMesh
 from hyper_parallel.models.module_build import prepare_model_components
 from hyper_parallel.models.replacement import ModuleReplacementSpec
-from tests.common.mark_utils import arg_mark
 
 
 class SourceMLP(nn.Module):
     """Independent separate-projection SwiGLU reference."""
 
-    def __init__(self, bias=True, device="cpu", dtype=torch.float32):
+    def __init__(self, bias: bool = True, device: str = "cpu", dtype: torch.dtype = torch.float32) -> None:
+        """Create source projections with a shared dtype and device."""
         super().__init__()
         self.config = SimpleNamespace(hidden_act="silu")
         self.gate_proj = nn.Linear(16, 32, bias=bias, device=device, dtype=dtype)
@@ -68,9 +73,19 @@ def check_parity(factory: Callable, source_type: type[nn.Module], device: str = 
     model = nn.Sequential(source)
     context = {"module_replacements": (ModuleReplacementSpec(("0",), factory),)}
     model, _ = prepare_model_components(model, context)
-    torch.testing.assert_close(model[0].linear_fc1.weight,
-                               torch.cat((reference.gate_proj.weight, reference.up_proj.weight)))
-    assert model[0].linear_fc2.weight is source.down_proj.weight
+    if factory is MLP:
+        for name in ("gate_proj", "up_proj", "down_proj"):
+            assert getattr(model[0], name) is getattr(source, name), (
+                f"Projection identity changed: name={name}, actual={getattr(model[0], name)}, "
+                f"expected={getattr(source, name)}"
+            )
+    else:
+        torch.testing.assert_close(model[0].linear_fc1.weight,
+                                   torch.cat((reference.gate_proj.weight, reference.up_proj.weight)))
+        assert model[0].linear_fc2.weight is source.down_proj.weight, (
+            f"Down weight identity changed: actual={model[0].linear_fc2.weight}, "
+            f"expected={source.down_proj.weight}"
+        )
     x = torch.randn(4, 16, device=device, dtype=dtype, requires_grad=True)
     rx = x.detach().clone().requires_grad_()
     upstream = torch.randn_like(x)
@@ -83,11 +98,16 @@ def check_parity(factory: Callable, source_type: type[nn.Module], device: str = 
     for name in ("weight", "bias"):
         if name == "bias" and not bias:
             continue
-        torch.testing.assert_close(getattr(model[0].linear_fc1, name).grad,
-                                   torch.cat((getattr(reference.gate_proj, name).grad,
-                                              getattr(reference.up_proj, name).grad)), **tolerance)
-        torch.testing.assert_close(getattr(model[0].linear_fc2, name).grad,
-                                   getattr(reference.down_proj, name).grad, **tolerance)
+        if factory is MLP:
+            for projection in ("gate_proj", "up_proj", "down_proj"):
+                torch.testing.assert_close(getattr(getattr(model[0], projection), name).grad,
+                                           getattr(getattr(reference, projection), name).grad, **tolerance)
+        else:
+            torch.testing.assert_close(getattr(model[0].linear_fc1, name).grad,
+                                       torch.cat((getattr(reference.gate_proj, name).grad,
+                                                  getattr(reference.up_proj, name).grad)), **tolerance)
+            torch.testing.assert_close(getattr(model[0].linear_fc2, name).grad,
+                                       getattr(reference.down_proj, name).grad, **tolerance)
     for module in (model, reference):
         torch.optim.SGD(module.parameters(), lr=0.01, foreach=False).step()
     torch.testing.assert_close(model(x.detach()), reference(rx.detach()), **tolerance)
@@ -105,16 +125,25 @@ class TestMLPFamily(unittest.TestCase):
         self.addCleanup(DefaultDeviceType.set_device_type, DefaultDeviceType.get_device_type())
         DefaultDeviceType.set_device_type("cpu")
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_shared_rejects_mismatched_projection_dtypes(self) -> None:
+        """Feature: Shared-expert source validation.
+        Description: Replace a source whose up projection has a different dtype.
+        Expectation: Construction rejects mixed dtypes before packing parameters.
+        """
+        source = SourceShared()
+        source.up_proj.bfloat16()
+        with self.assertRaisesRegex(ValueError, "projections must share device and dtype"):
+            SharedExpert(module=source)
+
     def test_model_owned_config(self) -> None:
         """Feature: Model-owned module family configuration.
         Description: Validate dimensions and explicit global depth without example config dependencies.
         Expectation: Both families execute valid projections and reject invalid dimensions.
         """
-        for factory in (SwiGLUMLP, SharedExpert):
+        for factory in (MLP, SharedExpert):
             with self.subTest(factory=factory.__name__):
                 config = SimpleNamespace(hidden_size=8, intermediate_size=16, bias=False,
-                                         return_bias_tuple=False, num_layers=1)
+                                         return_bias_tuple=False, num_layers=1, hidden_act="silu")
                 member = factory(config=config)
                 self.assertEqual(member(torch.randn(2, 8)).shape, (2, 8))
                 config.intermediate_size = 0
@@ -124,18 +153,16 @@ class TestMLPFamily(unittest.TestCase):
             SharedExpert(config=SimpleNamespace(hidden_size=8, intermediate_size=16,
                                                       bias=False, return_bias_tuple=1))
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_replacement_parity(self) -> None:
         """Feature: MLP and shared expert module family.
         Description: Preserve loaded projections through actual model preparation.
         Expectation: Loaded projections, outputs, gradients and one optimizer update match the source.
         """
-        for factory, source in ((SwiGLUMLP, SourceMLP), (SharedExpert, SourceShared)):
+        for factory, source in ((MLP, SourceMLP), (SharedExpert, SourceShared)):
             for bias in (False, True):
                 with self.subTest(factory=factory.__name__, bias=bias):
                     check_parity(factory, source, bias=bias)
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_fused_shared_identity_and_bias(self) -> None:
         """Feature: MLP and shared expert module family.
         Description: Already fused shared sources retain projections and output-bias tuples.
@@ -156,27 +183,26 @@ class TestMLPFamily(unittest.TestCase):
         self.assertIsInstance(tensor_candidate(x), torch.Tensor)
         torch.testing.assert_close(tensor_candidate(x), tensor_source(x))
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_freezing_and_recomputation(self) -> None:
         """Feature: MLP and shared expert module family.
-        Description: Packed projections keep freezing and recompute the same gradients.
+        Description: Separate MLP and packed shared projections keep freezing and recompute the same gradients.
         Expectation: Frozen projections remain frozen and checkpoint replay produces the same input gradients.
         """
-        for factory, source_type in ((SwiGLUMLP, SourceMLP), (SharedExpert, SourceShared)):
+        for factory, source_type in ((MLP, SourceMLP), (SharedExpert, SourceShared)):
             source = source_type()
             source.eval()
             source.gate_proj.requires_grad_(False)
             source.up_proj.requires_grad_(False)
             candidate = factory(module=source)
             self.assertFalse(candidate.training)
-            self.assertFalse(candidate.linear_fc1.weight.requires_grad)
+            projection = candidate.gate_proj if factory is MLP else candidate.linear_fc1
+            self.assertFalse(projection.weight.requires_grad)
             x = torch.randn(2, 16, requires_grad=True)
             y = x.detach().clone().requires_grad_()
             candidate(x).sum().backward()
             checkpoint(candidate, y, use_reentrant=False).sum().backward()
             torch.testing.assert_close(x.grad, y.grad)
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_packed_checkpoint_sections(self) -> None:
         """Feature: MLP and shared expert module family.
         Description: The declared packing operation reverses both weight and bias sections.
@@ -191,14 +217,13 @@ class TestMLPFamily(unittest.TestCase):
             for key, value in values.items():
                 torch.testing.assert_close(restored[key], value)
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_direct_meta_and_tuple(self) -> None:
         """Feature: MLP and shared expert module family.
         Description: Direct and meta construction preserve explicit return protocols.
         Expectation: Materialized direct members execute and preserve the configured output protocol.
         """
         for factory, config in (
-            (SwiGLUMLP, SwiGLUMLPConfig(16, 32)),
+            (MLP, SwiGLUMLPConfig(16, 32)),
             (SharedExpert, SharedExpertConfig(16, 32)),
             (SharedExpert, SharedExpertConfig(16, 32, True, True)),
         ):
@@ -215,7 +240,6 @@ class TestMLPFamily(unittest.TestCase):
                     self.assertEqual(output.shape, (2, 16))
                 self.assertEqual(get_family_build_info(member).origin, "direct")
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_invalid_config(self) -> None:
         """Feature: MLP and shared expert module family.
         Description: Reject ambiguous dimensions and conflicting construction sources.
@@ -225,9 +249,8 @@ class TestMLPFamily(unittest.TestCase):
             with self.subTest(size=size), self.assertRaises(ValueError):
                 SwiGLUMLPConfig(size, 32)
         with self.assertRaises(ValueError):
-            SwiGLUMLP(config=SwiGLUMLPConfig(16, 32), module=SourceMLP())
+            MLP(config=SwiGLUMLPConfig(16, 32), module=SourceMLP())
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_shared_x_source_keyword(self) -> None:
         """Feature: MLP and shared expert module family.
         Description: The equivalent x input spelling is accepted without weakening matching.
@@ -240,3 +263,109 @@ class TestMLPFamily(unittest.TestCase):
         torch.testing.assert_close(model[0](x=x), model[0](hidden_states=x))
         with self.assertRaises(ValueError):
             model[0](x=x, hidden_states=x)
+
+
+class TestMLPSharding(unittest.TestCase):
+    """Check the whole MLP family owns parameters without child family metadata."""
+
+    @staticmethod
+    def _member(bias: bool = True) -> nn.Module:
+        with torch.device("meta"):
+            return MLP(config=SwiGLUMLPConfig(16, 32, bias))
+
+    @staticmethod
+    def _context(module: nn.Module) -> FamilyShardingContext:
+        return FamilyShardingContext(
+            mesh_dim_names=("tp", "cp"), axis_sizes={"tp": 2, "cp": 2}, sequence_parallel=True,
+            parameter_shapes={name: tuple(parameter.shape) for name, parameter in module.named_parameters()},
+        )
+
+    def test_family_owns_parameters_biases_and_token_ports(self) -> None:
+        """Feature: Whole-MLP sharding ownership.
+        Description: Build a TP/CP sequence-parallel layout with and without biases.
+        Expectation: Gate/up rows and down columns share one partial output boundary.
+        """
+        for bias in (False, True):
+            module = self._member(bias)
+            context = self._context(module)
+            layout = mlp_sharding(module=module, module_fqn="", member=None, context=context)
+            self.assertEqual(set(layout.params), set(dict(module.named_parameters())))
+            for name in ("gate_proj", "up_proj", "down_proj"):
+                self.assertIsNone(get_family_build_info(module.get_submodule(name)))
+                self.assertEqual(layout.params[f"{name}.weight"],
+                                 {"tp": Shard(1 if name == "down_proj" else 0), "cp": Replicate()})
+                if bias:
+                    self.assertEqual(layout.params[f"{name}.bias"],
+                                     {"tp": Replicate() if name == "down_proj" else Shard(0), "cp": Replicate()})
+            self.assertEqual(layout.in_src, {name: {"tp": Shard(1), "cp": Shard(1)}
+                                            for name in ("hidden_states", "x")})
+            self.assertEqual(layout.in_dst, {name: {"tp": Replicate(), "cp": Shard(1)}
+                                            for name in ("hidden_states", "x")})
+            self.assertEqual(layout.out_src, {"output": {"tp": Partial(), "cp": Shard(1)}})
+            self.assertEqual(layout.out_dst, {"output": {"tp": Shard(1), "cp": Shard(1)}})
+            validate_mlp_layout(module=module, sharding=layout, context=context)
+
+    def test_planner_defers_down_bias_once_at_mlp_boundary(self) -> None:
+        """Feature: MLP output bias reduction.
+        Description: Plan a biased MLP with tensor parallelism.
+        Expectation: The planner defers only down bias until after the output reduction.
+        """
+        module = self._member()
+        plan = ShardingPlanner().plan(module, LogicalDeviceMesh(("tp",), (2,)), tp_size=2)
+        self.assertEqual(set(plan.modules), {""})
+        self.assertEqual(getattr(plan.modules[""], "_deferred_bias_params"), ("down_proj.bias",))
+
+    def test_unknown_parameters_fail_instead_of_inheriting_a_layout(self) -> None:
+        """Feature: Complete MLP parameter ownership.
+        Description: Add a parameter without a declared projection role.
+        Expectation: Layout construction rejects the unknown parameter.
+        """
+        module = self._member()
+        module.register_parameter("extra_scale", nn.Parameter(torch.ones(1, device="meta")))
+        with self.assertRaisesRegex(ValueError, "extra_scale.*no declared sharding role"):
+            mlp_sharding(module=module, module_fqn="", member=None, context=self._context(module))
+
+    def test_invalid_parameter_overrides_and_alias_layouts_are_rejected(self) -> None:
+        """Feature: MLP layout validation.
+        Description: Override down weight placement or one input alias independently.
+        Expectation: Validation rejects incompatible parameters and inconsistent aliases.
+        """
+        module = self._member()
+        context = self._context(module)
+        layout = mlp_sharding(module=module, module_fqn="", member=None, context=context)
+        layout.params["down_proj.weight"]["tp"] = Replicate()
+        with self.assertRaises(ValueError):
+            validate_mlp_layout(module=module, sharding=layout, context=context)
+        layout = mlp_sharding(module=module, module_fqn="", member=None, context=context)
+        layout.in_src["x"]["tp"] = Replicate()
+        with self.assertRaisesRegex(ValueError, "aliases must use the same layout"):
+            validate_mlp_layout(module=module, sharding=layout, context=context)
+
+    def test_source_identity_freezing_ties_and_math_are_preserved(self) -> None:
+        """Feature: Separate MLP source ownership.
+        Description: Replace a source with tied weights and an independently frozen bias.
+        Expectation: Parameter identities, freezing, state names and outputs remain intact.
+        """
+        source = SourceMLP()
+        source.up_proj.weight = source.gate_proj.weight
+        source.up_proj.bias.requires_grad_(False)
+        parameters = dict(source.named_parameters())
+        expected = source(torch.ones(2, 3, 16))
+        member = MLP(module=source)
+        for name, parameter in member.named_parameters():
+            self.assertIs(parameter, parameters[name])
+        self.assertIs(member.up_proj.weight, member.gate_proj.weight)
+        self.assertFalse(member.up_proj.bias.requires_grad)
+        self.assertFalse(hasattr(member, "bind_parallel"))
+        self.assertFalse(hasattr(member, "_tp_mesh"))
+        torch.testing.assert_close(member(torch.ones(2, 3, 16)), expected)
+        self.assertEqual(member.make_transforms(), [])
+
+    def test_tp_rejects_nondivisible_intermediate_size(self) -> None:
+        """Feature: Balanced MLP tensor parallelism.
+        Description: Plan an intermediate width that cannot divide evenly across TP ranks.
+        Expectation: Planning rejects the unsupported width before materialization.
+        """
+        module = MLP(config=SwiGLUMLPConfig(16, 31))
+        with self.assertRaisesRegex(ValueError, "intermediate size must be divisible"):
+            ShardingPlanner().plan(module, LogicalDeviceMesh(("tp",), (2,)), tp_size=2)

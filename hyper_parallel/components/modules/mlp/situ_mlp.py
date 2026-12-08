@@ -21,10 +21,6 @@ import torch
 from torch import nn
 
 from hyper_parallel.components.functional.activation_situ import situ
-from hyper_parallel.components.modules.module_family import ModuleFamily, build_family, register_module_family
-from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
-from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
-from hyper_parallel.models.replacement import module_replacement
 
 
 class SiTUActivation(nn.Module):
@@ -46,6 +42,8 @@ class SiTUActivation(nn.Module):
 class SiTUMLPModule(nn.Module):
     """Own three independent matrices with gate/up/down or w1/w3/w2 source keys."""
 
+    activation_name = "situ"
+
     def __init__(
         self,
         *,
@@ -53,7 +51,6 @@ class SiTUMLPModule(nn.Module):
         module: nn.Module | None = None,
         module_fqn: str = "",
         context: Any = None,
-        state_layout: str = "gate_up_down",
     ) -> None:
         """Construct directly or adopt the exact source parameter identities without packing weights."""
         super().__init__()
@@ -63,6 +60,8 @@ class SiTUMLPModule(nn.Module):
         if module is not None:
             config = module.config
             state_layout = "w1_w3_w2" if all(hasattr(module, name) for name in ("w1", "w3", "w2")) else "gate_up_down"
+        else:
+            state_layout = getattr(config, "mlp_state_layout", "gate_up_down")
         self.config = config
         if state_layout not in ("gate_up_down", "w1_w3_w2"):
             raise ValueError("SiTU MLP supports gate_up_down or w1_w3_w2 source state")
@@ -72,8 +71,8 @@ class SiTUMLPModule(nn.Module):
         )
         beta = getattr(config, "activation_situ_beta", None) or 1.0
         linear_beta = getattr(config, "activation_situ_linear_beta", None)
-        if getattr(config, "hidden_act", None) != "situ":
-            raise ValueError("SiTUMLP requires a SiTU source activation contract")
+        if getattr(config, "hidden_act", "situ") != "situ":
+            raise ValueError("SiTU MLP requires a SiTU source activation contract")
         if module is not None:
             self._adopt_source(module, beta, linear_beta)
         else:
@@ -113,6 +112,11 @@ class SiTUMLPModule(nn.Module):
         """Keep every independent source matrix and state key unchanged."""
         return []
 
+    def reset_parameters(self) -> None:
+        """Initialize the three independent projections after meta materialization."""
+        for name in self.projection_names:
+            self.get_submodule(name).reset_parameters()
+
     def forward(self, hidden_states: torch.Tensor | None = None, *, x: torch.Tensor | None = None) -> torch.Tensor:
         """Project gate/up separately, evaluate public SiTU and project back to hidden width."""
         if hidden_states is not None and x is not None:
@@ -124,59 +128,4 @@ class SiTUMLPModule(nn.Module):
         return down(self.act_fn(torch.cat((gate(hidden_states), up(hidden_states)), dim=-1)))
 
 
-def situ_sharding(*, module: nn.Module, module_fqn: str, member: Any, context: Any) -> ModuleShardingSpec:
-    """Own every source matrix while keeping the currently local computation explicit."""
-    del module_fqn, member
-    placements = {axis: Replicate() for axis in context.mesh_dim_names if axis in context.axis_sizes}
-    tokens = dict(placements)
-    if context.axis_sizes["cp"] > 1:
-        tokens["cp"] = Shard(1)
-    return ModuleShardingSpec(
-        params={name: dict(placements) for name, _ in module.named_parameters()},
-        in_src={"hidden_states": dict(tokens)},
-        in_dst={"hidden_states": dict(tokens)},
-        out_src={"output": dict(tokens)},
-        out_dst={"output": dict(tokens)},
-        is_boundary=True,
-    )
-
-
-def validate_situ(*, config: Any, module: nn.Module | None, context: Any, member: Any) -> None:
-    """Reject TP until the separate-matrix SiTU layout has an accepted parallel member."""
-    del config, module, context
-    if member.axis_sizes["tp"] > 1:
-        raise NotImplementedError("Separate-matrix SiTU currently requires TP1")
-
-
-@module_replacement
-def SiTUMLP(  # pylint: disable=invalid-name
-    *,
-    config: Any = None,
-    module: nn.Module | None = None,
-    module_fqn: str = "",
-    context: Any = None,
-    mesh: Any = None,
-    state_layout: str = "gate_up_down",
-) -> nn.Module:
-    """Build a separate-matrix SiTU MLP without changing logical optimizer matrices."""
-    return build_family(
-        SiTUMLP,
-        config=config,
-        module=module,
-        module_fqn=module_fqn,
-        context=context,
-        mesh=mesh,
-        state_layout=state_layout,
-    )
-
-
-register_module_family(
-    ModuleFamily(
-        name="situ_mlp",
-        baseline=SiTUMLP,
-        variants={"local": "hyper_parallel.components.modules.common.situ_mlp.SiTUMLPModule"},
-        default_variant="local",
-        sharding=situ_sharding,
-        validate=validate_situ,
-    )
-)
+__all__ = ["SiTUActivation", "SiTUMLPModule"]

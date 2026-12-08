@@ -14,8 +14,10 @@
 # ============================================================================
 """Module-owned layouts, precedence and explicit native-stage integration."""
 
+from copy import deepcopy
 from dataclasses import replace
 import importlib
+from math import prod
 from types import SimpleNamespace
 from typing import Any
 import unittest
@@ -25,16 +27,39 @@ import torch
 from torch import nn
 
 from hyper_parallel.components.modules import family as registry
-from hyper_parallel.components.modules.module_family import FamilyShardingContext, build_family
+from hyper_parallel.components.modules.module_family import (
+    FamilyShardingContext, ModuleFamily, _record_family_layouts, build_family, register_module_family,
+)
 from hyper_parallel.core.dtensor.device_mesh import clear_device_mesh_cache, init_device_mesh
+from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
+from hyper_parallel.distributed._builder.applier import _apply_phase_c
 from hyper_parallel.distributed._builder.planner import ShardingPlanner
 from hyper_parallel.distributed.apply import apply_sharding_plan
 from hyper_parallel.distributed.module_binding import NativeParallelBindingRequest, ParallelModuleSpec
+from hyper_parallel.distributed.plan import ShardingPlan
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from tests.common.module_family_fixtures import LinearConfig, LinearFamily, register_linear_family
 from tests.common.mark_utils import arg_mark
+
+
+def _linear_family(*, module):
+    """Build the test family through a factory separate from its concrete member."""
+    return build_family(_linear_family, module=module)
+
+
+def _linear_sharding(*, module, module_fqn, member, context):
+    """Declare an owned Linear with identity token ports for the generic applier."""
+    del module_fqn, member
+    replicated = {axis: Replicate() for axis in context.mesh_dim_names}
+    tokens = {axis: Shard(1) if axis == "cp" or axis == "tp" and context.sequence_parallel else Replicate()
+              for axis in context.mesh_dim_names}
+    return ModuleShardingSpec(
+        params={name: dict(replicated) for name, _ in module.named_parameters()},
+        in_src={"input": dict(tokens)}, in_dst={"input": dict(tokens)},
+        out_src={"output": dict(tokens)}, out_dst={"output": dict(tokens)},
+    )
 
 
 def _linear_layout(*, module, module_fqn, member, context):
@@ -313,3 +338,105 @@ class TestFamilyLayouts(unittest.TestCase):
         model._hp_model_adapter_spec = ModelAdapterSpec("NativeModel", "native_test", native_parallel=_native_requests)
         with self.assertRaisesRegex(ValueError, "family-owned"):
             ShardingPlanner(derive=False).plan(model, self._mesh(), tp_size=2)
+
+
+class TestFamilyBoundaryExecution(unittest.TestCase):
+    """Exercise actual input annotation, layout propagation and local autograd."""
+
+    def setUp(self) -> None:
+        """Keep fake mesh metadata isolated without creating distributed groups."""
+        clear_device_mesh_cache()
+        self.addCleanup(clear_device_mesh_cache)
+        handle = patch.dict(registry._FAMILIES, clear=True)
+        handle.start()
+        self.addCleanup(handle.stop)
+        register_module_family(ModuleFamily(
+            name="test_applier_linear", baseline=_linear_family,
+            variants={"local": "hyper_parallel.components.modules.linear.linear.Linear"},
+            default_variant="local", sharding=_linear_sharding,
+        ))
+
+    @staticmethod
+    def _component(shape=(2,), axes=("tp",), sp=False):
+        """Build a Linear family, its reference and a plan for the requested mesh."""
+        mesh = init_device_mesh("cpu", shape, mesh_dim_names=axes,
+                                rank_list=tuple(range(prod(shape))), init_backend=False)
+        source = nn.Linear(8, 4, bias=False)
+        reference = deepcopy(source)
+        model = nn.Sequential(_linear_family(module=source))
+        sizes = dict(zip(axes, shape))
+        plan = ShardingPlanner(derive=False).plan(
+            model, mesh, tp_size=sizes.get("tp", 1), cp_size=sizes.get("cp", 1), sequence_parallel=sp,
+        )
+        return model, reference, plan, mesh
+
+    @staticmethod
+    def _dtensor_parameters(model, mesh):
+        # Phase A normally creates these DTensors. Replicated local construction
+        # isolates Phase C from process-group setup and parameter broadcasts.
+        placements = tuple(Replicate() for _ in mesh.mesh_dim_names)
+        model[0].weight = nn.Parameter(DTensor.from_local(model[0].weight.detach(), mesh, placements))
+
+    def _check_forward_and_gradients(self, model: nn.Module, reference: nn.Module) -> None:
+        """Compare local results and gradients with the original ordinary Linear."""
+        actual_input = torch.randn(2, 3, 8, requires_grad=True)
+        expected_input = actual_input.detach().clone().requires_grad_()
+        actual, expected = model(actual_input), reference(expected_input)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        actual.sum().backward()
+        expected.sum().backward()
+        torch.testing.assert_close(actual_input.grad, expected_input.grad, rtol=0, atol=0)
+        gradient = model[0].weight.grad
+        gradient = gradient.to_local() if isinstance(gradient, DTensor) else gradient
+        torch.testing.assert_close(gradient, reference.weight.grad, rtol=0, atol=0)
+
+    def test_validate_identity_family_preserves_forward_and_gradients(self) -> None:
+        """TP, CP and CP/SP identity ports still annotate local inputs for DTensor weights."""
+        cases = (((2,), ("tp",), False), ((2,), ("tp",), True),
+                 ((2,), ("cp",), False), ((2, 2), ("cp", "tp"), True))
+        for shape, axes, sp in cases:
+            with self.subTest(axes=axes, sp=sp):
+                model, reference, plan, mesh = self._component(shape, axes, sp)
+                self._dtensor_parameters(model, mesh)
+                _apply_phase_c(model, plan, mesh, validate_mode=True)
+                self.assertIn("forward", model[0].__dict__)
+                self._check_forward_and_gradients(model, reference)
+
+    def test_production_identity_family_keeps_original_forward(self) -> None:
+        """Production leaves local identity computation unwrapped."""
+        model, reference, plan, mesh = self._component()
+        with patch("hyper_parallel.distributed._builder.applier.create_tp_collective_lowerer", return_value=None):
+            _apply_phase_c(model, plan, mesh, validate_mode=False)
+        self.assertNotIn("forward", model[0].__dict__)
+        self._check_forward_and_gradients(model, reference)
+
+    def test_validate_without_active_axes_keeps_local_compute(self) -> None:
+        """Size-one jobs keep both parameters and operands local when there are no layout axes."""
+        model, reference, plan, mesh = self._component((1,))
+        apply_sharding_plan(model, plan, mesh, validate_mode=True)
+        self.assertEqual(plan.mesh_dim_names, ())
+        self.assertNotIn("forward", model[0].__dict__)
+        self._check_forward_and_gradients(model, reference)
+
+    def test_applied_validate_family_is_not_wrapped_again(self) -> None:
+        """Recording a completed layout prevents a second wrapper and preserves its gradients."""
+        model, reference, plan, mesh = self._component()
+        shapes = {name: tuple(parameter.shape) for name, parameter in model.named_parameters()}
+        self._dtensor_parameters(model, mesh)
+        _apply_phase_c(model, plan, mesh, validate_mode=True)
+        self.assertIn("forward", model[0].__dict__)
+        original_forward = model[0].forward
+        _record_family_layouts(model, plan, mesh, shapes, None)
+        _apply_phase_c(model, plan, mesh, validate_mode=True)
+        self.assertIs(model[0].forward, original_forward)
+        self._check_forward_and_gradients(model, reference)
+
+    def test_non_owned_identity_boundary_is_still_wrapped(self) -> None:
+        """A plain module's identity ports do not trigger the family-only production shortcut."""
+        _, reference, family_plan, mesh = self._component()
+        model = nn.Sequential(deepcopy(reference))
+        plan = ShardingPlan(modules={"0": family_plan.modules["0"]}, mesh_dim_names=("tp",))
+        with patch("hyper_parallel.distributed._builder.applier.create_tp_collective_lowerer", return_value=None):
+            _apply_phase_c(model, plan, mesh, validate_mode=False)
+        self.assertIn("forward", model[0].__dict__)
+        self._check_forward_and_gradients(model, reference)

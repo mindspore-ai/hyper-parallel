@@ -70,7 +70,7 @@ Tensor = torch.Tensor
 class TestHSDPParamV2(unittest.TestCase):
     """Test core functions of HSDPParamV2 (init, unshard, to_sharded, grad ops)."""
 
-    def setUp(self):
+    def setUp(self) -> None:
         """Set up the test environment with common test objects.
 
         Creates mock objects, parameters, module info, mesh info, sharding policy,
@@ -608,6 +608,28 @@ class TestHSDPParamV2(unittest.TestCase):
         self.assertIs(source_shard_info.mesh, source_mesh)
         self.assertEqual(source_shard_info.placements, source_placements)
         mock_get_rank.assert_called()
+
+    def test_storage_source_layout_can_be_completely_owned_by_fsdp(self):
+        """A CP-only native parameter must neither duplicate its FSDP mesh nor reduce CP twice."""
+        with patch("hyper_parallel.core.dtensor.device_mesh.dist.is_initialized", return_value=True), patch(
+                "hyper_parallel.core.dtensor.device_mesh.dist.get_rank", return_value=0):
+            source_mesh = DeviceMesh("cpu", [0, 1, 2, 3], mesh_dim_names=("cp",), _init_backend=False)
+            fsdp_mesh = DeviceMesh("cpu", [[0, 1], [2, 3]],
+                                   mesh_dim_names=("fsdp_replicate", "fsdp_shard"), _init_backend=False)
+            param_v2 = object.__new__(HSDPParamV2)
+            param_v2.source_shard_info = SourceShardMetaInfo(source_mesh, (Replicate(),), origin_is_dtensor=True)
+            param_v2.mesh_info = SimpleNamespace(mesh=fsdp_mesh)
+            param_v2._storage_source_layout = param_v2._build_storage_source_layout()
+        self.assertEqual(param_v2._storage_source_layout, (None, ()))
+        with patch.object(DeviceMesh, "concatenate") as concatenate:
+            self.assertEqual(param_v2._get_base_spmd_placements(), (Replicate(), Replicate()))
+        concatenate.assert_not_called()
+        self.assertIs(param_v2._spmd_mesh, fsdp_mesh)
+        self.assertIs(param_v2.source_shard_info.mesh, source_mesh)
+        self.assertEqual(param_v2.source_shard_info.placements, (Replicate(),))
+        with patch("hyper_parallel.core.fully_shard.hsdp_param.dist.all_reduce") as all_reduce:
+            param_v2.all_reduce_source_replicate_grad_inplace(torch.ones(2), torch.distributed.ReduceOp.SUM)
+        all_reduce.assert_not_called()
 
     def test_storage_source_layout_keeps_full_layout_without_rank_topology(self):
         """Topology-only meshes cannot prove redundancy, so no axis is filtered."""
@@ -1328,7 +1350,8 @@ class TestFullyShardMeshUtils(unittest.TestCase):
         keep_param = nn.Parameter(torch.randn(4, 4))
         module.register_parameter("weight", keep_param)
 
-        def shard_placement_fn(param):
+        def shard_placement_fn(param: nn.Parameter) -> Shard:
+            """Select column storage sharding for the forwarding-contract test."""
             del param
             return Shard(1)
 
