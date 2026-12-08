@@ -977,7 +977,6 @@ class _DynamicBatchLoader(ABC):
     def _restore_stream(self, rank: int, size: int, state: Mapping[str, Any]) -> Any:
         """Build an independent reader with the original logical sampler topology."""
         stream = copy.copy(self)
-        stream._elastic_streams = None
         stream.dp_world_size = size
         stream.candidate_buffer = self._batch_pipeline.build_candidate_buffer(
             token_budget=self.candidate_buffer.token_budget,
