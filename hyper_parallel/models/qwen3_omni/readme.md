@@ -87,8 +87,6 @@ python -m hyper_parallel.codegen --verbose generate \
 
 ### 精度
 
-精度判据与 #1813 相同：每个标量按 `MAE ≤ 0.02 或 MRE ≤ 2%` 独立判定。
-
 | 指标（100 步） | 平均绝对误差 MAE | 平均相对误差 MRE | 本次判定 |
 | --- | --- | --- | --- |
 | Loss | 0.00381031 | 0.56817% | 通过 |
