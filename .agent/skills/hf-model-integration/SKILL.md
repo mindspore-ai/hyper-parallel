@@ -18,6 +18,18 @@ without its architecture being representable by the installed HF model class.
 ## Load
 
 1. Read `AGENTS.md` and `.agent/rules/code-style.md` before editing.
+   Before starting or resuming an experiment, read the
+   [workflow, logging, and summary standard](references/agent-workflow-and-logging.md).
+   Apply its execution protocol at every stage: create a new task for every execution (including repairs and reruns),
+   register and validate the task before launch, then collect, judge, close
+   and refresh tracking before advancing dependent work. Reconcile live execution
+   state on resume. Apply its stage-exit/delivery consistency gate alongside the
+   technical gates below; preserve the three-level records and nine-field summary.
+   Distinguish manually followed checks from implemented, tested automation.
+   Before every launch, apply §0 of that reference: distinguish stage admission
+   from step windows and baseline roles. S4 requires accepted applicable S2/S3
+   evidence; capability discovery, repairs, profiles and three-step screens do
+   not waive those gates. State the current stage and next unresolved gate.
 2. Read [references/model-analysis-and-adapter.md](references/model-analysis-and-adapter.md)
    before deciding the adapter surface.
 3. Read
@@ -49,8 +61,9 @@ run's post-run review amends it here, and any rendered diagram follows it.
 
 A model bring-up runs these stages in order. Each stage names the skills it
 uses, the artifact it must persist (the only interface to the next stage),
-and its exit gate. Resume by reading the run directory: the first missing
-artifact is the current stage. The run directory is designated at intake
+and its exit gate. Resume from phase/task records and verify their evidence
+against the exit gates; file existence alone does not prove completion.
+The run directory is designated at intake
 (default: a `run/` directory beside the model directory). A resume card
 found anywhere else is input evidence, not authoritative state — re-validate
 it against the current assets before acting, because the assets may have
