@@ -50,8 +50,10 @@ from hyper_parallel.core.distributed_checkpoint import (
     save as dcp_save,
 )
 from hyper_parallel.core.distributed_checkpoint.filesystem_storage import FileSystemReader
-from hyper_parallel.core.distributed_checkpoint.utils import flatten_state_dict
+from hyper_parallel.core.distributed_checkpoint.metadata import TensorStorageMetadata
+from hyper_parallel.core.distributed_checkpoint.utils import flatten_state_dict, set_element, str_to_dtype
 from hyper_parallel.core.optimizer.adamw import AdamW as HyperAdamW
+from hyper_parallel.core.optimizer.checkpoint_groups import nested_moments, parameter_field
 from hyper_parallel.core.optimizer.muon import Muon as HyperMuon
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
 
@@ -172,6 +174,62 @@ def _prune_missing_extra_state(state: Dict[str, Any], available: set[str], prefi
             _prune_missing_extra_state(state[key], available, name)
 
 
+def _match_optimizer_group_format(optimizer: dict, metadata: Any, path: tuple) -> None:
+    """Request groups in their saved PyTorch format while retaining rank-local moment buffers."""
+    prefix = ".".join(map(str, path)) + ".param_groups."
+    entries = metadata.state_dict_metadata
+    first = next((key for key in entries if key.startswith(prefix)), None)
+    if first is None:
+        return
+    paths = metadata.planner_data or {}
+
+    def optimizer_path(key):
+        saved_path = paths.get(key, ())
+        return saved_path[len(path):] if saved_path[:len(path)] == path else ()
+
+    first_path = optimizer_path(first)
+    if first_path:
+        grouped = first_path[0] == "param_groups"
+    else:
+        grouped = any(key.startswith(prefix) and key.endswith(".params")
+                      and key.removeprefix(prefix).removesuffix(".params").isdigit() for key in entries)
+    if grouped == ("param_groups" in optimizer):
+        return
+
+    if grouped:
+        local_names = {key.removeprefix("param_groups.").rpartition(".")[0]
+                       for key in optimizer if key.startswith("param_groups.")}
+        if not local_names:
+            return
+        moments = nested_moments(optimizer, local_names)
+        for key in list(optimizer):
+            if key.startswith(("state.", "param_groups.")):
+                del optimizer[key]
+        optimizer["state"] = moments
+        optimizer["param_groups"] = []
+    else:
+        local_names = {fqn for group in optimizer.pop("param_groups") for fqn in group["params"]}
+        flattened, _ = flatten_state_dict({"state": optimizer.pop("state")})
+        optimizer.update(flattened)
+
+    for key, entry in entries.items():
+        if not key.startswith(prefix):
+            continue
+        suffix = key[len(prefix):]
+        if grouped:
+            index, _, field = suffix.partition(".")
+            group_path = ("param_groups", int(index), field)
+        else:
+            fqn, _ = parameter_field(suffix, local_names)
+            if not fqn:
+                continue
+            group_path = ("param_groups." + suffix,)
+        value = None
+        if isinstance(entry, TensorStorageMetadata):
+            value = torch.empty(entry.size, dtype=str_to_dtype(entry.properties.dtype))
+        set_element(optimizer, optimizer_path(key) or group_path, value)
+
+
 class _ModelStrictLoadPlanner(StandardLoadPlanner):
     """Allow partial optimizer state while still requiring a complete model.
 
@@ -211,6 +269,12 @@ class _ModelStrictLoadPlanner(StandardLoadPlanner):
             state_dict,
             set(metadata.state_dict_metadata),
         )
+        optimizer = state_dict.get("optimizer")
+        if isinstance(optimizer, dict):
+            _match_optimizer_group_format(optimizer, metadata, ("optimizer",))
+        elif isinstance(optimizer, list):
+            for index, item in enumerate(optimizer):
+                _match_optimizer_group_format(item, metadata, ("optimizer", index))
         extra = state_dict.get("extra_state")
         if isinstance(extra, dict):
             extra_keys = {key for key in metadata.state_dict_metadata if key.startswith("extra_state.")}

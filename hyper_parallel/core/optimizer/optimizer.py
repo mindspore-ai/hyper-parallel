@@ -29,6 +29,7 @@ from torch.distributed.checkpoint.state_dict import (
 )
 
 from hyper_parallel.high_availability.group_registry import recovery_optimizer_subgroup
+from hyper_parallel.core.optimizer.checkpoint_groups import project_optimizer_groups
 from hyper_parallel.core.optimizer.dtensor_compat import to_local_if_dtensor
 from hyper_parallel.core.optimizer.parameter_views import OptimizerParameterViews
 from hyper_parallel.core.optimizer.sharding_category import (
@@ -343,14 +344,20 @@ class ChainedOptimizer:
         """
         if self.parameter_views is not None:
             self.parameter_views.require_bound()
+        stored_flat = "param_groups" not in state_dict
         for optimizer in self.chained_optimizers:
             load_context = getattr(optimizer, "_swap_checkpoint_load_context", None)
-            context = load_context(state_dict, self.flatten) if callable(load_context) else nullcontext()
+            context = load_context(state_dict, stored_flat) if callable(load_context) else nullcontext()
             with self._optimizer_parameter_view(), context:
+                local_state = state_dict
+                if state_dict and stored_flat != self.flatten:
+                    local_groups = [{**group, "params": [param.model_name for param in group["params"]]}
+                                    for group in optimizer.param_groups]
+                    local_state = project_optimizer_groups(state_dict, local_groups)
                 set_optimizer_state_dict(
                     self.model,
                     optimizer,
-                    optim_state_dict=state_dict,
+                    optim_state_dict=local_state,
                     options=StateDictOptions(flatten_optimizer_state_dict=self.flatten),
                 )
 
