@@ -257,7 +257,8 @@ class GroupedQueryAttentionModule(nn.Module):
         """Build fixed QKV parameters from configuration or a supported source.
 
         Args:
-            config: Native dimensions and math options; exclusive with module.
+            config: Native dimensions and math options, or the family-resolved
+                attention config when converting a source module.
             module: Source attention providing weights and checkpoint conversion metadata.
             fuse_qkv: Use grouped linear_qkv rows or independent Q/K/V children.
         """
@@ -265,11 +266,11 @@ class GroupedQueryAttentionModule(nn.Module):
         if not isinstance(fuse_qkv, bool):
             raise TypeError("GQA fuse_qkv must be boolean")
         self.fuse_qkv = fuse_qkv
-        if (config is None) == (module is None):
-            raise ValueError("GroupedQueryAttention requires exactly one of config or module")
+        if config is None and module is None:
+            raise ValueError("GroupedQueryAttention requires config or module")
         self._config_initialization = module is None or getattr(module, "_config_initialization", False)
         self.attention_interface = npu_fusion_attention_forward
-        self.config = config if module is None else module.config
+        self.config = config if config is not None else module.config
         source = config if module is None else module
         self.layer_idx = getattr(source, "layer_idx", getattr(source, "layer_number", None))
         self._initialize_dimensions(module)

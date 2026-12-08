@@ -31,7 +31,7 @@ from hyper_parallel.distributed.context_parallel.cp_context import CPContext
 from hyper_parallel.distributed.context_parallel.ring_attention import ring_attention
 from hyper_parallel.distributed.module_binding import ParallelModuleSpec
 from .grouped_query_attention import GQAInputs, GroupedQueryAttentionModule, _prepare_attention_mask
-from .grouped_query_attention_family import _gqa_cp_options, validate_gqa_layout
+from .grouped_query_attention_family import _gqa_cp_options, _gqa_member_config, validate_gqa_layout
 
 
 # Ordinary CP document and mask helpers.
@@ -218,8 +218,9 @@ def _validate_ring_options(module: torch.nn.Module, attention_mask: torch.Tensor
         raise ValueError("Ring GQA does not support a KV cache")
     if options.get("output_attentions", False):
         raise ValueError("Ring GQA does not return attention weights")
-    # These are model dispatch metadata; the attention already receives RoPE embeddings.
-    ignored = {"position_ids", "output_router_logits"}
+    # HF forwards model/loss metadata through decoder kwargs. Attention does not
+    # consume it; leave shift_labels intact for the outer model's causal LM loss.
+    ignored = {"position_ids", "output_router_logits", "shift_labels"}
     supported = {"is_causal", "use_cache", "output_attentions", "document_lengths"}
     unknown = sorted(name for name, value in options.items()
                      if name not in supported and name not in ignored and value is not None)
@@ -540,10 +541,22 @@ class RingCPGroupedQueryAttentionModule(_CPGroupedQueryAttentionBase):
 
 def build_cp_grouped_query_attention(*, module: torch.nn.Module | None = None,
                                      config: Any = None, module_fqn: str = "",
-                                     context: Any = None, fuse_qkv: bool = True) -> torch.nn.Module:
+                                     context: Any = None, fuse_qkv: bool = True,
+                                     ulysses_cp_size: int | None = None, ulysses_cp_strategy: str | None = None,
+                                     kv_cp_size: int | None = None, kv_cp_strategy: str | None = None,
+                                     ring_cp_size: int | None = None, ring_cp_strategy: str | None = None,
+                                     ring_cp_load_balance: bool | str | None = None,
+                                     cp_comm_overlap: bool | None = None,
+                                     prune_documents: bool | None = None) -> torch.nn.Module:
     """Construct the ordinary or Ring GQA CP member from configured CP factors."""
-    attention_config = config if config is not None else getattr(module, "config", None)
-    options = _gqa_cp_options(attention_config)
+    config = _gqa_member_config(
+        config, module, ulysses_cp_size=ulysses_cp_size, ulysses_cp_strategy=ulysses_cp_strategy,
+        kv_cp_size=kv_cp_size, kv_cp_strategy=kv_cp_strategy,
+        ring_cp_size=ring_cp_size, ring_cp_strategy=ring_cp_strategy,
+        ring_cp_load_balance=ring_cp_load_balance, cp_comm_overlap=cp_comm_overlap,
+        prune_documents=prune_documents,
+    )
+    options = _gqa_cp_options(config)
     member = (RingCPGroupedQueryAttentionModule
               if options["ring_cp_size"] > 1 else CPGroupedQueryAttentionModule)
     return member(config=config, module=module, module_fqn=module_fqn,
