@@ -68,6 +68,27 @@ class TestVLMTrainer(unittest.TestCase):
         base._callbacks = [meter]  # pylint: disable=protected-access  # Install callbacks in the lightweight fixture.
         return trainer
 
+    def test_flattened_micro_batches_keep_logical_sample_count(self) -> None:
+        """Count original rows through real callbacks without changing model inputs."""
+        trainer = self._make_trainer(2)
+        inputs = {"input_ids": torch.ones((1, 12), dtype=torch.long)}
+        targets = {"labels": torch.ones((1, 12), dtype=torch.long), "logical_batch_size": 3}
+        trainer.base.get_batch = Mock(return_value=(inputs, targets))
+        trainer.base.forward_backward_step = Mock(return_value=(
+            torch.tensor(0.5), {"foundation_loss": torch.tensor(0.5)},
+        ))
+
+        trainer.train_step(iter(range(2)))
+
+        metrics = getattr(trainer.base, "step_env_metrics")
+        self.assertEqual(metrics["data/step_samples"], 6)
+        self.assertEqual(metrics["data/consumed_samples"], 6)
+        self.assertEqual(metrics["data/step_tokens"], 24)
+        self.assertNotIn("logical_batch_size", inputs)
+        for call in trainer.base.forward_backward_step.call_args_list:
+            self.assertIs(call.args[0], inputs)
+            self.assertIs(call.args[1], targets)
+
     def test_diagnostic_means_reach_shared_metrics_and_logger(self) -> None:
         """Publish diagnostic means through VLM callbacks while preserving step losses."""
         trainer = self._make_trainer(3, microbatch_sum_metrics=("supervised_tokens",))
