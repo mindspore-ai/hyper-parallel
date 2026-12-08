@@ -60,7 +60,7 @@ bash hyper_parallel/compile/examples/dsv41_graph/run_deepseek_v41_graph.sh
 
 `CONFIG=/path/to/job.yaml` selects another AutoModel-style YAML; `OUTPUT_LOG` changes the default
 `output/dsv41_graph/train.log`. Append CLI overrides such as
-`--training.train_iters=10`. For eager mode, append
+`--training.max_steps=10`. For eager mode, append
 `--compile.enabled=false --compile.use_joint_graph=false`.
 
 The script requires the model, tokenizer, and WikiText environment variables and
@@ -128,6 +128,45 @@ keys and Indexer metadata.
      --module examples.training_demo.train_text \
      hyper_parallel/compile/examples/dsv41_graph/train_demo_graph_muon.yaml
    ```
+
+## Experimental MegaMoe Training
+
+Install and activate a HyperMulticore wheel compatible with the active CANN,
+Torch and torch_npu builds. Copy the training-demo YAML and use two NPU ranks
+with dense FSDP2, EP2, EDP1, TP1, CP1 and PP1. Set the global batch size to 2,
+disable sequence parallelism, and use BF16 for the model and expert weights.
+Start with activation checkpointing and FSDP overlap disabled.
+
+In `plan_overrides`, replace the ordinary EP method rule and add the expert
+module rule below. Keep the other model, data and layout rules from the demo.
+
+```yaml
+- match: model.layers.*.mlp.forward
+  when: ep
+  replace:
+    kind: method
+    implementation:
+      _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.deepseek_v41_megamoe_compute_fn
+- match: model.layers.*.mlp.experts
+  replace:
+    kind: module
+    implementation:
+      _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.megamoe.DeepseekV41MegaMoeExperts
+      dispatch_mode: push
+      recompute_in_backward: true
+```
+
+The `recompute_in_backward` option gives FX one native MegaMoe node per layer
+in each phase. Backward replays the native expert forward with the current
+weights and then runs native autograd. Each step therefore repeats expert
+dispatch and computation once, and the FX graph can pass weights re-gathered
+for backward explicitly. The same expert entry can also run under the eager
+trainer. The first-order BF16 push path was validated with a four-layer,
+16-expert crop and 512-token packed rows using the default FX backend. The
+eight-rank check kept the demo's FSDP4, TP2, EP2, EDP4 and sequence parallelism
+with a global batch size of 8. Set `dataset.data_config.max_seq_len: 512`
+to use the same packed row length and keep activation checkpointing and FSDP
+overlap disabled for this configuration.
 
 ## Muon with Graph Training
 
