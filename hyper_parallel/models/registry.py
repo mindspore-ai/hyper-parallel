@@ -126,6 +126,11 @@ _FAMILY_DIR_ALIASES = {
     "qwen4exp": "qwen3_8_flash_next",
     "qwen4exptext": "qwen3_8_flash_next",
     "glm5next": "glm5_3_flash",
+    # Wan 2.1: checkpoints keep the upstream ``wan`` model_type while the
+    # family lives under ``models/wan2_1/``. The architecture spelling does
+    # not strip to the model_type, so it needs its own discovery alias.
+    "wan": "wan2_1",
+    "wantransformer3dmodel": "wan2_1",
     # Kimi-K2.6: the K2.6 checkpoint keeps the native Transformers
     # ``model_type``/architecture spelling (kimi_k25) while the family is
     # registered from ``models/kimi_k26/``.

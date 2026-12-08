@@ -20,13 +20,13 @@ from hyper_parallel.models.registry import register_model_adapter
 
 def _load_replacements():
     """Return Wan module-replacement declarations lazily."""
-    from hyper_parallel.models.wan.adapter import replacements  # pylint: disable=C0415
+    from hyper_parallel.models.wan2_1.adapter import replacements  # pylint: disable=C0415
     return replacements
 
 
 def _load_dit_provider():
     """Return the Wan DiT construction provider lazily."""
-    from hyper_parallel.models.wan.dit_adapter import WanDiTModelProvider  # pylint: disable=C0415
+    from hyper_parallel.models.wan2_1.dit_adapter import WanDiTModelProvider  # pylint: disable=C0415
     return WanDiTModelProvider
 
 
