@@ -736,7 +736,9 @@ class FSDP2Manager:
         )
         if source_gradient_domain_size <= 1:
             return False
-        hsdp_module.set_gradient_scaling_factor(1.0 / source_gradient_domain_size)
+        hsdp_module.set_gradient_scaling_factor(
+            1.0 / source_gradient_domain_size, after_reduce=self.config.gradient_scaling_after_reduce
+        )
         return True
 
     def _configure_prefetch(self, hsdp_modules: list[HSDPModule]) -> None:

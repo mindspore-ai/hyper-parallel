@@ -234,6 +234,7 @@ class HSDPParamV2:
         # micro-step performs the optional replicate all-reduce.
         self._reduce_partial_output = None
         self.gradient_scaling_factor = None
+        self.reduced_gradient_scaling_factor = None
 
     def _get_base_spmd_placements(self) -> tuple:
         if self.source_shard_info is not None:
@@ -507,6 +508,7 @@ class HSDPParamV2:
             .narrow(0, 0, self.sharded_size.numel())
             .view(self.sharded_size)
         )
+        apply_gradient_scaling_factor(reduced_grad, self.reduced_gradient_scaling_factor)
         if (
             not self.apply_grad_on_fp32_main_grad
             and reduced_grad.dtype != self.orig_dtype

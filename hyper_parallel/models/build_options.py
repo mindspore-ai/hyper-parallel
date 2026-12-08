@@ -344,6 +344,7 @@ class FSDP2Config:
     wrapper_fqns: list[str] = field(default_factory=list)
     root_param_fqns: list[str] = field(default_factory=list)
     root_replicate: bool = False
+    gradient_scaling_after_reduce: bool = False
     root_comm_fusion: Optional[bool] = None
     root_backward_prefetch_fqns: list[str] = field(default_factory=list)
 
@@ -361,6 +362,8 @@ class FSDP2Config:
                 raise ValueError(f"{field_name} must be a list of unique nonempty FQNs")
         if self.wrapper_fqns and self.wrapper_class:
             raise ValueError("wrapper_fqns and wrapper_class are mutually exclusive")
+        if not isinstance(self.gradient_scaling_after_reduce, bool):
+            raise TypeError("gradient_scaling_after_reduce must be a bool")
         if not isinstance(self.root_replicate, bool):
             raise TypeError("root_replicate must be a bool")
         if self.root_comm_fusion is not None and not isinstance(self.root_comm_fusion, bool):

@@ -429,11 +429,9 @@ class HSDPModule:
                 if hsdp_state:
                     hsdp_state.set_reduce_op_type(reduce_op_type)
 
-    def set_gradient_scaling_factor(self, factor=None):
+    def set_gradient_scaling_factor(self, factor=None, *, after_reduce: bool = False):
         """
-        Set a multiplicative scaling factor applied to gradients after
-        reduce-scatter / all-reduce and before they are written into
-        ``sharded_param.grad``.
+        Set the gradient scale before communication or after all reductions.
 
         ``factor`` may be ``None`` (disable scaling), a Python ``float``/``int``,
         or a 0-dim/1-element tensor. Setting ``factor`` to ``None`` (the default
@@ -442,7 +440,8 @@ class HSDPModule:
 
         Args:
             factor (None | float | int | torch.Tensor): Scaling coefficient.
-                Use ``None`` to disable scaling.
+                Use None to disable scaling.
+            after_reduce: Apply the scale to the valid reduced gradient before accumulation.
 
         Raises:
             ValueError: If ``factor`` is not one of the supported types or is a
@@ -467,7 +466,7 @@ class HSDPModule:
                 )
         hsdp_state = self.hsdp_scheduler.hsdp_state
         if hsdp_state:
-            hsdp_state.set_gradient_scaling_factor(factor)
+            hsdp_state.set_gradient_scaling_factor(factor, after_reduce=after_reduce)
 
 
 def _extend_module_with_hsdp_interface(module):

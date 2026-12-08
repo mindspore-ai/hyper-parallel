@@ -78,6 +78,7 @@ def _new_param():
     hsdp_param.orig_dtype = torch.float32
     hsdp_param.reduce_dtype = None
     hsdp_param.gradient_scaling_factor = None
+    hsdp_param.reduced_gradient_scaling_factor = None
     hsdp_param.offload_to_cpu = False
     hsdp_param.pin_memory = False
     hsdp_param.prefetch_handle = None
@@ -664,9 +665,10 @@ class TestTorchHSDPParamHelpers(unittest.TestCase):
             side_effect=lambda tensor: SimpleNamespace(_local_tensor=tensor.clone())
         )
 
-        hsdp_param.apply_reduced_grad(torch.tensor([2.0, 3.0]))
+        hsdp_param.reduced_gradient_scaling_factor = 0.5
+        hsdp_param.apply_reduced_grad(torch.tensor([2.0, 3.0, 99.0]))
 
-        torch.testing.assert_close(hsdp_param.sharded_param.main_grad._local_tensor, torch.tensor([3.0, 4.0]))
+        torch.testing.assert_close(hsdp_param.sharded_param.main_grad._local_tensor, torch.tensor([2.0, 2.5]))
         self.assertIsNone(hsdp_param.sharded_param.grad)
 
     def test_offload_application_preserves_current_full_gradient_slots(self):

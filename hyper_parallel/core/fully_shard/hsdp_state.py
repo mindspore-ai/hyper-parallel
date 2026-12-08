@@ -619,18 +619,14 @@ class HSDPStateV2:
                 param.wait_for_unshard()
         self.is_shard = False
 
-    def set_gradient_scaling_factor(self, factor):
-        """Propagate the gradient scaling factor to the layer that applies it.
-
-        The factor is consumed on the reduce input: ``param_group.foreach_reduce``
-        for the fused (comm_fusion) path, or per-parameter ``reduce_scatter_grad``
-        / ``all_reduce_grad`` otherwise. The state does not hold a copy.
-        """
+    def set_gradient_scaling_factor(self, factor, *, after_reduce: bool = False):
+        """Scale the communication input or the final gradient, exactly once."""
+        input_factor = None if after_reduce else factor
         if self.param_group is not None:
-            self.param_group.gradient_scaling_factor = factor
-        else:
-            for hsdp_param in self.hsdp_params:
-                hsdp_param.gradient_scaling_factor = factor
+            self.param_group.gradient_scaling_factor = input_factor
+        for hsdp_param in self.hsdp_params:
+            hsdp_param.gradient_scaling_factor = input_factor if self.param_group is None else None
+            hsdp_param.reduced_gradient_scaling_factor = factor if after_reduce else None
 
     def set_requires_all_reduce(self, requires_all_reduce: bool) -> None:
         """Propagate the HSDP all-reduce switch to the active communication path."""
