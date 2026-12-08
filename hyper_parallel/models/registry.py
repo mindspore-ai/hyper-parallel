@@ -131,6 +131,7 @@ _FAMILY_DIR_ALIASES = {
     # registered from ``models/kimi_k26/``.
     "kimik25": "kimi_k26",
     "qwen35moetext": "qwen3_5_moe",
+    "qwen4moetext": "qwen4_moe",
 }
 
 # A provider directory normally does not rename the copied upstream modeling
