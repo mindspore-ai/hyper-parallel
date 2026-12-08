@@ -13,18 +13,9 @@ model:
 
 model_init_dtype: bfloat16
 
-# High-performance sparse-MoE path (default ON): every thinker routed-expert
-# ModuleList is swapped for the shared GroupedExperts grouped-GEMM module;
-# checkpoint weights are packed at load time and the router stays stock.
-plan_overrides:
-  - match: "*thinker.model.layers.*.mlp.experts"
-    replace:
-      kind: module
-      implementation:
-        _target_: hyper_parallel.components.modules.GroupedExperts
-
 training:
-  train_iters: 16
+  epochs: 1
+  max_steps: 16
   eval_iters: 0
   global_batch_size: 8
   micro_batch_size: 1
@@ -68,12 +59,13 @@ dataset:
   training_mode: sft
   _target_: hyper_parallel.data.omni.build_dataset.build_online_omni_mapping_dataset
   data_path: /path/to/scienceqa/train.json
+  data_config:
+    max_seq_len: 1024
   model_assets:
     _target_: hyper_parallel.data.omni.build_auto_processor
     pretrained_model_name_or_path: /path/to/Qwen3-Omni-30B-A3B-Instruct
   data_transform:
     _target_: hyper_parallel.models.qwen3_omni.data.transform_fn.build_qwen3_omni_transform
-    max_seq_len: 1024
 
 dataloader:
   _target_: hyper_parallel.data.batching.build_dataloader.FixedBatchDataLoader
@@ -82,9 +74,6 @@ dataloader:
   get_batch:
     _target_: hyper_parallel.data.batching.OmniParallelBatch
   sampler_type: single
-  drop_last: true
-  num_workers: 0
-  pin_memory: false
 
 optimizer:
   _target_: hyper_parallel.components.optim.builders.AdamW

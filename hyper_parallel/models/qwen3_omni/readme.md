@@ -45,10 +45,6 @@ Linear（保证分片友好）、HF vision merger 在 FSDP2 CPU-offload 下的 b
 | `sharding_rules` | `sharding.py` | planner 参数命名规则覆盖，保证 omni 外围模块命名能被 planner 识别 |
 | `encoder_parallel` | `sharding.py` | 声明模态外围子树（audio/vision tower、talker codec、waveform decoder）的整树 Replicate 布局 |
 
-`recipe/qwen3_omni_single.yaml` 通过 `plan_overrides` 默认把 thinker 各层的 `mlp.experts`（routed-expert
-ModuleList）替换为 HP 共享的高性能 grouped-GEMM 模块 `hyper_parallel.components.modules.GroupedExperts`；
-checkpoint 权重在加载时自动打包，router 保持 stock。删除该 override 即回落到 stock experts 路径。
-
 ## 单机训练
 
 先准备本地 HF checkpoint（模型配置、processor 和权重）以及 ScienceQA JSON 训练数据。将
