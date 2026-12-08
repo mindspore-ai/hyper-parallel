@@ -83,20 +83,26 @@ class Qwen3OmniCollator:
 
 
 def build_qwen3_omni_collate_fn(
-    mesh_context: Any | None = None, pad_to_length: int | None = None
+    mesh_context: Any | None = None,
+    pad_to_length: bool = True,
+    max_seq_len: int | None = None,
 ) -> Qwen3OmniCollator:
     """Build the Qwen3-Omni collator over the shared OmniCollator.
 
     Args:
         mesh_context: Runtime TP/CP topology injected by the Trainer; the
             shared collator derives its token alignment from it.
-        pad_to_length: Exact global token length; ``None`` pads for alignment
-            only (over-long samples run at full length).
+        pad_to_length: True pads every packed row to ``max_seq_len``; False
+            pads to the aligned maximum actual row length. Defaults to True.
+        max_seq_len: Maximum packed row length supplied by the Trainer;
+            required when ``pad_to_length`` is True.
 
     Returns:
         The configured :class:`Qwen3OmniCollator`.
     """
-    omni_collator = build_omni_collate_fn(mesh_context=mesh_context, pad_to_length=pad_to_length)
+    omni_collator = build_omni_collate_fn(
+        mesh_context=mesh_context, pad_to_length=pad_to_length, max_seq_len=max_seq_len
+    )
     return Qwen3OmniCollator(omni_collator)
 
 
