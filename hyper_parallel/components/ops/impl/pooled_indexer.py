@@ -156,10 +156,10 @@ def _cann_packed_indexer(kernel, query, key, weights, pool_size, budget, layout)
         cu_q, cu_k = suffix.cumulative(query.device, pool_size=pool_size)
         tail = torch.tensor([k % pool_size for k in k_lengths], device=query.device, dtype=torch.int64)
         head_weights = query.new_ones(query.shape[:2]) if weights is None else weights.to(query.dtype)
+        # The legacy index layout is implicit in CANN 9.2 and is the default in newer releases.
         selected, _ = kernel(query[rows].contiguous(), key[keys, None].contiguous(),
                              head_weights[rows].contiguous(), tail, actual_seq_q=cu_q[1:], actual_seq_k=cu_k[1:],
-                             topk=budget, pool_size=pool_size, layout_q="TND", layout_k="TND",
-                             mask_mode=3, sparse_indices_mode=0)
+                             topk=budget, pool_size=pool_size, layout_q="TND", layout_k="TND", mask_mode=3)
         result[rows, :budget] = selected[:, :budget]
     if pool_size > 1:
         tail = complete[:, None]*pool_size + torch.arange(pool_size-1, device=query.device)
@@ -201,7 +201,7 @@ def _load_cann():
             selected, _ = package.pool_key_indexer(
                 query[prefix:][None].contiguous(), pooled_key[None, :, None].contiguous(),
                 head_weights[None].contiguous(), tail_count, topk=topk, pool_size=pool_size,
-                layout_q="BSND", layout_k="BSND", mask_mode=3, sparse_indices_mode=0)
+                layout_q="BSND", layout_k="BSND", mask_mode=3)
             result[prefix:, :topk] = selected[0, :, :topk]
         if pool_size > 1:
             # The kernel appends the DOCUMENT's final residual block. Training
