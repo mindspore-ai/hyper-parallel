@@ -26,7 +26,11 @@ from torch._subclasses.fake_tensor import FakeTensorMode, unset_fake_temporarily
 from hyper_parallel.distributed.mesh import DistributedSetup, MeshContext
 from hyper_parallel.tools.dryrun.config import DryRunConfig, resolve_dryrun_config
 from hyper_parallel.tools.dryrun.data_adapter import DryRunDataAdapter, collect_tensor_leaves
-from hyper_parallel.tools.dryrun.memory_tracker import LogicalMemoryTracker, write_memory_snapshot
+from hyper_parallel.tools.dryrun.memory_tracker import (
+    LogicalMemoryTracker,
+    format_memory_summary,
+    write_memory_snapshot,
+)
 from hyper_parallel.tools.dryrun.ops import register_builtin_fake_ops, unsupported_operator_hint
 from hyper_parallel.tools.dryrun.patches import (
     FakeHostScalarShim,
@@ -487,8 +491,12 @@ class HyperModelsDryRunRunner:
                     self._stage = "fake_step"
                     snapshot = self._execute_step(base)
 
+            self._stage = "snapshot_generation"
+            logger.info(
+                "HyperModels Dry-run memory usage: %s",
+                format_memory_summary(snapshot["summary"]),
+            )
             if snapshot_path is not None:
-                self._stage = "snapshot_generation"
                 write_memory_snapshot(snapshot, snapshot_path)
                 logger.info("HyperModels Dry-run memory snapshot: %s", snapshot_path)
             return snapshot
