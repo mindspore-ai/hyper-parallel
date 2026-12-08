@@ -104,6 +104,9 @@ last 20 completed optimizer steps. Shorter runs emit a warning.
 
 ## Two nodes with eight Ascend NPUs each
 
+See the [A5 two-node validation report](../../../../docs/benchmarks/dsv41_a5_2node_validation.zh.md)
+for the 40-layer, 4K, 100-step eager and GraphCompiler comparison.
+
 Check out the same revision and activate your training environment on both
 machines. Run the same script on both machines with node 0's reachable IP
 address and the same TCP port. Set the rank to `0` on the first machine
