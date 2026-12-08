@@ -48,7 +48,7 @@
 
 ### 逐步耗时
 
-上图覆盖第 1–100 步，下图放大第 2–100 步。首步总耗时为 eager **183.949 秒**、GraphCompiler **189.651 秒**。GraphCompiler 的首步总耗时包含首次图捕获和编译。
+上图覆盖第 1–100 步，下图放大第 2–100 步。首步总耗时为 eager **183.949 秒**、GraphCompiler **189.651 秒**。GraphCompiler 的首步总耗时包含首次图捕获和编译。 第 20 步采集了 profiling 数据，因此该步耗时上升。
 
 ![A5 双机逐步耗时对比。上图保留首步，下图放大第 2–100 步。](assets/dsv41_a5_2node/step_time_comparison.svg)
 
