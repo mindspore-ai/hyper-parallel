@@ -247,13 +247,7 @@ class GraphCompiler:
 
     @property
     def source_parameter_layouts(self) -> Optional[dict]:
-        """Pre-FSDP layouts for source-local parameters, available before compile.
-
-        A restored checkpoint is loaded before the lazy compile, when TP/EP
-        parameters are source-local plain tensors rather than sharded storage.
-        Describing that state lets DCP map a global checkpoint onto the correct
-        local slice instead of treating every rank as the first shard.
-        """
+        """Layouts of live parameter storage before compile, including pre-initialized FSDP shards."""
         if self._joint_graph is not None:
             return None
         parameters = dict(self.model.named_parameters())
@@ -395,7 +389,11 @@ class GraphCompiler:
             ac_scope = prepare_activation_checkpoint(self.model, self.pass_config)
 
         self._bind_parameter_meshes()
-        self._parameter_shapes = {name: tuple(param.shape) for name, param in self.model.named_parameters()}
+        init_shards = getattr(self.model, "_graph_init_shards", {})
+        self._parameter_shapes = {
+            name: init_shards[name].shape if name in init_shards else tuple(param.shape)
+            for name, param in self.model.named_parameters()
+        }
         self._layout_signature = None
 
         self._mixed_precision = self._build_mixed_precision()
@@ -482,7 +480,7 @@ class GraphCompiler:
         checkpoint_metadata.attach_shard_metadata(self, strict_strided=strict_strided)
 
     def attach_source_shard_metadata(self) -> None:
-        """Annotate source-local parameters for pre-compile checkpoint load/save."""
+        """Annotate live parameter shards for checkpointing before compile."""
         checkpoint_metadata.attach_source_shard_metadata(self)
 
     def forward_backward(self, **inputs: Any) -> Any:

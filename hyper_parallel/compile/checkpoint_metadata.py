@@ -19,7 +19,7 @@ checkpoint and HF-export consumers need the final layout copied onto the
 tensors they read. This module owns both halves of that bridge:
 
 - ``attach_*_shard_metadata`` describe the live parameters (final FSDP storage,
-  or source TP/EP storage before the lazy compile) as one rectangular chunk.
+  or source TP/EP and pre-initialized FSDP storage before the lazy compile) as one rectangular chunk.
 - ``annotate_*_state_dict`` copy that metadata onto the tensors a checkpoint or
   HF export actually reads.
 
@@ -46,10 +46,8 @@ def _compiler_layouts(
 ) -> Optional[Dict[Any, Any]]:
     """Attach the applicable metadata and return the live parameter layouts.
 
-    A compiled compiler owns the final FSDP layouts. Before compilation the
-    model is still source-local (for example TP/EP), so annotate it with the
-    source layouts instead; checkpoint consumers then see the true global shape
-    even when the checkpoint is written or read before the first forward.
+    Use the final layouts after compilation and the live storage layouts
+    (including any pre-initialized FSDP shards) before the first forward.
 
     Args:
         trainer: Trainer owning the graph compiler (if any).
@@ -350,14 +348,20 @@ def attach_shard_metadata(compiler: Any, *, strict_strided: bool = True) -> None
     rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
     names = canonical_parameter_names(compiler.model)
     padded = getattr(compiler.joint_graph.graph_module, "fsdp_padded_params", {})
+    init_shards = getattr(compiler.model, "_graph_init_shards", {})
     for parameter, layout in layouts.items():
+        name = names.get(parameter)
+        initialized = init_shards.get(name)
+        if initialized is not None:
+            # The pass validated this exact physical shard and kept it in place.
+            layout = initialized.init_layout
         global_shape = tuple(layout.tensor_shape or ())
         if not global_shape:
             continue
-        if has_strided_placement(layout):
+        if initialized is None and has_strided_placement(layout):
             if strict_strided:
                 raise RuntimeError(
-                    f"Cannot describe checkpoint metadata for {names.get(parameter)!r}: "
+                    f"Cannot describe checkpoint metadata for {name!r}: "
                     "its FSDP shard is strided (for example TP and FSDP shard the same "
                     "axis), so the local shard is not a single rectangular chunk. "
                     "Checkpoint export and optimizer-state resharding of strided "
@@ -371,19 +375,13 @@ def attach_shard_metadata(compiler: Any, *, strict_strided: bool = True) -> None
             layout,
             rank_list.index(rank),
             global_shape,
-            padded.get(names.get(parameter)),
+            padded.get(name) if initialized is None else None,
         )
         _set_shard_metadata(parameter, layout, chunk, global_shape)
 
 
 def attach_source_shard_metadata(compiler: Any) -> None:
-    """Annotate source-local parameters for pre-compile checkpoint load/save.
-
-    Restore happens before lazy compilation, when TP/EP parameters are still
-    plain local tensors. Without this, DCP would treat every rank as the first
-    source shard and reject a global checkpoint whose size differs from the
-    local shape.
-    """
+    """Describe live TP/EP and pre-initialized FSDP shards before compile."""
     if compiler.joint_graph is not None:
         return
     layouts = compiler.source_parameter_layouts
@@ -392,7 +390,7 @@ def attach_source_shard_metadata(compiler: Any) -> None:
     rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
     for parameter, layout in layouts.items():
         global_shape = tuple(layout.tensor_shape or ())
-        if not global_shape or has_strided_placement(layout):
+        if not global_shape:
             continue
         rank_list = tuple(layout.rank_list)
         if rank not in rank_list:
@@ -402,12 +400,15 @@ def attach_source_shard_metadata(compiler: Any) -> None:
 
 
 def build_source_parameter_layouts(compiler: Any, parameters: dict) -> Optional[dict]:
-    """Describe source TP/EP storage before FSDP shards the live model."""
+    """Describe the live model's TP/EP and FSDP storage before compile."""
+    init_shards = getattr(compiler.model, "_graph_init_shards", {})
+    layouts = {parameters[name]: shard.init_layout for name, shard in init_shards.items() if name in parameters}
     if compiler.source_shard_info is None and compiler.mesh_context is None:
-        return None
+        return layouts or None
     compiler.ensure_expert_param_names()
-    layouts = {}
     for name, parameter in parameters.items():
+        if parameter in layouts:
+            continue
         layout = compiler.source_global_layout(name, len(parameter.shape))
         if layout is None:
             continue

@@ -47,7 +47,8 @@ from hyper_parallel.components.checkpoint.load_groups import (
     local_target_tensor,
 )
 from hyper_parallel.components.checkpoint.weight_conversion import revert_weight_conversion
-from hyper_parallel.core.distributed_checkpoint.metadata import CHUNK_INFO
+from hyper_parallel.core.distributed_checkpoint.metadata import CHUNK_INFO, ChunkInfo
+from hyper_parallel.core.dtensor.layout import Layout
 from hyper_parallel.models.registry import resolve_model_adapter
 
 # PEP 604 unions (``str | Path``, ``int | None``) are valid on this interpreter, but the checker
@@ -175,7 +176,7 @@ class CheckpointManager:
             elif isinstance(value, torch.Tensor):
                 layout = getattr(value, "_sharding_spec", None)
                 if layout is not None:
-                    value = DTensor.from_local_with_layout(value.detach(), layout).full_tensor()
+                    value = self._gather_graph_shard(value, layout, chunk_info)
                 else:
                     value = value.detach()
             if (
@@ -187,6 +188,18 @@ class CheckpointManager:
             if keep_state_dict:
                 gathered[name] = value.cpu() if isinstance(value, torch.Tensor) else value
         return gathered
+
+    @staticmethod
+    def _gather_graph_shard(value: torch.Tensor, layout: Layout, chunk_info: ChunkInfo | None) -> torch.Tensor:
+        """Gather a graph parameter, using only valid rows of uneven shards."""
+        local = value.detach()
+        shape = None
+        if layout.has_uneven_shard and chunk_info is not None:
+            # Uneven redistribution expects the logical slice, while graph
+            # parameters keep padding in their physical storage.
+            local = local.narrow(0, 0, chunk_info.chunk.sizes[0])
+            shape = chunk_info.global_shape
+        return DTensor.from_local_with_layout(local, layout, shape=shape).full_tensor()
 
     @staticmethod
     def _is_main_process() -> bool:
