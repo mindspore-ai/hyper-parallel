@@ -16,7 +16,7 @@ ascend910b:
   llama3_examples: 960
   process_group: 720
   swap_optimizer: 3000
-  optimizer: 2400
+  optimizer: 3400
   multicore: 960
   auto_models: 1200
   ops: 1200
