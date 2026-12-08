@@ -23,11 +23,37 @@ same YAML and only ranks listed in `dry_run.ranks` (default `[0]`) execute:
 torchrun --standalone --nproc_per_node=8 -m hyper_parallel.tools.dryrun path/to/training.yaml
 ```
 
+### Large-scale dry-run without a full cluster (`hyperdryrun`)
+
+`torchrun --nnodes=1024 --nproc_per_node=8` waits for every node to rendezvous
+and starts all 8192 processes even when only `dry_run.ranks: [0]` is collected.
+The `hyperdryrun` console script (issue #1843) is a `torchrun`-compatible
+launcher that starts **only** the target ranks on the current host:
+
+```bash
+# Simulate an 8192-rank topology but run only dry_run.ranks (e.g. [0, 7]).
+hyperdryrun --nnodes=1024 --nproc_per_node=8 path/to/training.yaml
+
+# Or set the virtual world size directly (CLI > YAML dry_run.world_size > env).
+hyperdryrun --world_size=8192 path/to/training.yaml --dry_run.ranks='[0, 7]'
+```
+
+It accepts `--nnodes`, `--nproc_per_node`/`--nproc-per-node`, `--node_rank`,
+`--world_size`, `--standalone` and safely ignores rendezvous-only options
+(`--rdzv_backend`, `--rdzv_endpoint`, `--rdzv_id`, `--module`, ...), so existing
+training launch scripts can swap `torchrun` for `hyperdryrun`. Each worker gets
+`RANK`/`WORLD_SIZE`/`LOCAL_RANK` injected exactly as under `torchrun`; a single
+target rank runs in-process, multiple ranks spawn one subprocess each. With
+`--node_rank`, only ranks in that node's slice run, avoiding duplicate
+`rank_{rank}/memory.pickle` writes across nodes. `python -m
+hyper_parallel.tools.dryrun` under real `torchrun` remains unchanged.
+
 The YAML uses the normal trainer sections plus optional dry-run settings:
 
 ```yaml
 dry_run:
   ranks: [0, 7]
+  world_size: 8192  # optional virtual cluster size for hyperdryrun
   snapshot:
     path: "outputs/dry_run"
     stack_depth: 64

@@ -75,6 +75,36 @@ class DryRunRuntime:
             raise ValueError(f"LOCAL_RANK must be >= 0, got {local_rank}")
         return cls(rank=rank, world_size=world_size, local_rank=local_rank)
 
+    @classmethod
+    def from_explicit(cls, rank: int, world_size: int, local_rank: int) -> "DryRunRuntime":
+        """Build a worker identity from explicit launcher values (issue #1843).
+
+        Injects ``RANK``/``WORLD_SIZE``/``LOCAL_RANK`` into ``os.environ`` so
+        downstream code reading the environment behaves exactly as under
+        ``torchrun``, then validates and returns the identity.
+
+        Args:
+            rank: Global rank of this worker.
+            world_size: Virtual cluster size.
+            local_rank: Rank-local device index.
+
+        Returns:
+            Validated :class:`DryRunRuntime` identity with env vars injected.
+
+        Raises:
+            ValueError: If any launcher value is outside its valid range.
+        """
+        if isinstance(world_size, bool) or not isinstance(world_size, int) or world_size < 1:
+            raise ValueError(f"WORLD_SIZE must be >= 1, got {world_size}")
+        if isinstance(rank, bool) or not isinstance(rank, int) or rank < 0 or rank >= world_size:
+            raise ValueError(f"RANK must be in [0, {world_size}), got {rank}")
+        if isinstance(local_rank, bool) or not isinstance(local_rank, int) or local_rank < 0:
+            raise ValueError(f"LOCAL_RANK must be >= 0, got {local_rank}")
+        os.environ["RANK"] = str(rank)
+        os.environ["WORLD_SIZE"] = str(world_size)
+        os.environ["LOCAL_RANK"] = str(local_rank)
+        return cls(rank=rank, world_size=world_size, local_rank=local_rank)
+
     def torch_device(self, simulation_device: str) -> torch.device:
         """Return the rank-local logical device used by FakeTensor execution.
 
