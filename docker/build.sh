@@ -107,7 +107,7 @@ prepare_framework() (
         minor=$("$python" -I -c 'import sys; print("%d.%d" % sys.version_info[:2])')
         cat > "$project/pyproject.toml" <<EOF
 [project]
-name = "ascend-framework"
+name = "atlas-framework"
 version = "0"
 requires-python = "==$minor.*"
 dependencies = ["torch==$expected_torch+cpu", "torch-npu==$expected_pta", "pyyaml", "numpy",
@@ -193,11 +193,11 @@ Usage: bash docker/build.sh --npu-type PRODUCT [options]
   -t, --npu-type, -c, --chip  a2 (910b), a3 or a5 (950); required for builds
   -o, --os OS                 ubuntu22.04 or openeuler24.03 (default: both)
   -a, --arch ARCH             arm64/aarch64 or amd64/x86_64 (default: host)
-      --python-version X.Y    Select Python 3.10, 3.11 or 3.12 for CANN 9.2.0
+      --python-version X.Y    Select Python 3.10, 3.11 or 3.12
       --hyper-parallel-branch NAME  Build from an official HyperParallel branch (default: master)
       --hyper-parallel-commit SHA  Build from a full 40-character commit instead of a branch
       --hyper-parallel-version V   Expected wheel version (custom source: read setup.py by default)
-      --cann-version V        Select a CANN release, e.g. 9.2.0 or 9.0.0
+      --cann-version V        Select CANN 9.2.0 (default) or 9.1.0
       --torch-version V       Select a PyTorch release in that CANN matrix
       --torch-npu-version V   Exact TorchNPU package version (alias: --pta-version)
       --network MODE          Docker build network, e.g. host (default: Docker's build network)
@@ -205,20 +205,20 @@ Usage: bash docker/build.sh --npu-type PRODUCT [options]
       --no-cache              Build without Docker's layer cache
       --tags                  Print matching image names
       --push                  Publish both OS images built from the pinned release source
-      --docs | --check        Update or verify the two overviews in docker/
-      --export DIR            Export the recipe and bilingual pages to a new or empty directory
+      --docs | --check        Update or verify the overviews and supported tags in docker/
+      --export DIR            Export the recipe, tag catalog and bilingual overviews
   -h, --help                  Show this help
 HELP
 }
 
-# One record per Linux architecture. Product aliases stay independent of AscendHub's tag spelling.
+# One record per Linux architecture. Product aliases stay independent of the registry's tag spelling.
 add_target() {
     local chip=$1 os=$2 python=$3 cann=$4 pta=$5 base=$6 product arch tag
     case $chip in
         910b) product=a2 ;;
         a3) product=a3 ;;
         950) product=a5 ;;
-        *) die "Unknown Ascend chip $chip" ;;
+        *) die "Unknown Atlas chip $chip" ;;
     esac
     tag="v${package_version//+/_}-cann$cann-torch_npu$pta-$chip-$os-py$python"
     for arch in arm64 amd64; do
@@ -248,8 +248,6 @@ read_base_targets() {
         for pta in "${ptas[@]}"; do
             base_python[$pta]=$pta_python
             pta_tag="$pta-cann$cann"
-            # The published 9.0.0 PTA tags predate the CANN-version field.
-            [[ $cann != 9.0.0 ]] || pta_tag=$pta
             for chip in "${chips[@]}"; do
                 for os in ubuntu22.04 openeuler24.03; do
                     for python in "${pythons[@]}"; do
@@ -267,7 +265,7 @@ read_base_targets() {
         done
     done <<'STACKS'
 9.2.0 3.12 910b,a3,950 2.9.0.post9,2.7.1.post11,2.10.0.post7,2.11.0.post3,2.12.0.post3,2.13.0,2.14.0 3.10,3.11
-9.0.0 3.11 910b,a3 2.9.0.post2
+9.1.0 3.12 910b,a3,950 2.9.0.post8,2.7.1.post10,2.10.0.post6,2.11.0.post2,2.12.0.post2 3.10,3.11
 STACKS
     [[ $default_available ]] || die "DEFAULT_PTA_TAG is outside the supported matrix: $default_tag"
     preferred_pta[$default_cann]=$default_pta
@@ -310,14 +308,14 @@ read_recipe() {
 }
 
 render_overview() {
-    local template=$1 link_prefix=$2 zh=0 docs_ref=$default_branch
+    local template=$1 per_image=$2 zh=0 docs_ref=$default_branch
     shift 2
-    if [[ $link_prefix ]]; then docs_ref=$source_revision; fi
+    if ((per_image)); then docs_ref=$source_revision; fi
     [[ $template != *.zh.md ]] || zh=1
-    awk -v zh="$zh" \
+    awk -v zh="$zh" -v per_image="$per_image" -v default_cann="$default_cann" \
         -v default_py="$default_python" -v default_pta="$default_pta" -v repo="$source_repo" \
         -v default_base="$default_base" \
-        -v registry="$registry" -v url="$link_prefix" -v rev="$docs_ref" '
+        -v registry="$registry" -v rev="$docs_ref" '
         function add(values, field, key, item) {
             if (!indexed[key, item, field]++) values[key] = values[key] (values[key] ? ", " : "") item
         }
@@ -333,6 +331,10 @@ render_overview() {
             if (minor+0 > max_minor) max_minor=minor+0
             add(systems, "os", key, $3)
             add(chips, "chip", key, $2)
+            if (per_image || ($6 == default_cann && $7 == default_pta && $4 == default_py)) {
+                tags[++tag_count] = $9
+                published_pta[tag_count] = ($8 ~ /\/torch-npu:/)
+            }
             if (FNR == 1 || ($8 == default_base && $5 == "arm64")) {
                 chip=$2; os=$3; python=$4; arch=$5; cann=$6; pta=$7; tag=$9
             }
@@ -355,15 +357,32 @@ render_overview() {
                     print stacks[key] versions " | " systems[key] " | " chips[key] " |"
                 }
                 print ""
-                printf (zh ? "脚本默认使用 Python %s 和 PTA %s。" : "The script defaults to Python %s and PTA %s."), default_py, default_pta
-                printf " [%s](%s/blob/%s/requirements.txt)\n", (zh ? "HyperParallel 运行依赖" : "HyperParallel runtime requirements"), repo, rev
-                print ""
-                printf "[hyper-parallel-setup]: %s/blob/%s/setup.py\n", repo, rev
+                if (!per_image) {
+                    printf (zh ? "脚本默认使用 CANN %s、Python %s 和 PTA %s。" : "The script defaults to CANN %s, Python %s and PTA %s."), default_cann, default_py, default_pta
+                    printf " [%s](%s/blob/%s/uv.lock)\n\n", (zh ? "HyperParallel 依赖锁文件" : "HyperParallel dependency lockfile"), repo, rev
+                }
                 printf "[hyper-parallel-training]: %s/blob/%s/examples/training_demo/%s\n", repo, rev, \
                     (zh ? "deepseek_v41/deepseek_v41_quick_start.md" : "README.md")
+            } else if (section == "image tags") {
+                if (per_image) {
+                    print zh ? "### 此镜像的 Tag" : "### This Image Tag"
+                } else {
+                    printf (zh ? "### CANN %s 默认软件栈的 Tags\n" : "### Default Stack Tags for CANN %s\n"), default_cann
+                }
+                print ""
+                print zh ? "| Tag | Dockerfile | 镜像内容 |" : "| Tag | Dockerfile | Image contents |"
+                print "| --- | --- | --- |"
+                for (i=1; i<=tag_count; i++) {
+                    if (published_pta[i]) {
+                        contents = zh ? "官方 PTA 基座与 HyperParallel" : "Official PTA base and HyperParallel"
+                    } else {
+                        contents = zh ? "CANN 基座、框架 wheel 与 HyperParallel" : "CANN base, framework wheels and HyperParallel"
+                    }
+                    printf "| `%s` | [Dockerfile][dockerfile] | %s |\n", tags[i], contents
+                }
             } else if (section == "build example") {
                 print "```bash"
-                if (url) {
+                if (per_image) {
                     printf "bash docker/build.sh -t %s -o %s -a %s --cann-version %s --python-version %s --pta-version %s --hyper-parallel-commit %s\n", chip, os, arch, cann, python, pta, rev
                     print "IMAGE=" registry ":" tag
                 } else {
@@ -377,13 +396,41 @@ render_overview() {
             if ($0 != "<!-- END generated " section " -->") exit 1
             print ""; print; section=""; next
         }
-        !section { if (url) gsub(/\]\(\.\//, "](" url "/"); print }
-        END { if (section || length(seen_section) != 2) exit 1 }
+        !section { print }
+        END { if (section || length(seen_section) != 3) exit 1 }
     ' <(printf '%s\n' "$@") "$template"
+}
+
+render_supported_tags() {
+    local image cann base tag contents current_cann=''
+    printf '# Supported Tags\n\n'
+    printf '<!-- Generated by docker/build.sh --docs. -->\n\n'
+    printf 'This catalog lists all %s local build tags for HyperParallel %s at source commit `%s`.\n' \
+        "${#images[@]}" "$package_version" "$source_revision"
+    printf 'Use `%s:<tag>` to run an image. Each tag identifies a single CPU architecture.\n' "$registry"
+    printf 'Pass the commit above through `--hyper-parallel-commit` to reproduce these tags.\n'
+    printf 'To resolve the tag for your selected options and the current `%s`, run the build script with `--tags`.\n' "$default_branch"
+    printf '[Build and run instructions][overview]\n'
+    for image in "${images[@]}"; do
+        read -r _ _ _ _ _ cann _ base tag <<< "$image"
+        if [[ $cann != "$current_cann" ]]; then
+            printf '\n## CANN %s\n\n' "$cann"
+            printf '| Tag | Dockerfile | Image contents |\n| --- | --- | --- |\n'
+            current_cann=$cann
+        fi
+        contents='Official PTA base and HyperParallel'
+        if [[ $base != */torch-npu:* ]]; then
+            contents='CANN base, framework wheels and HyperParallel'
+        fi
+        printf '| `%s` | [Dockerfile][dockerfile] | %s |\n' "$tag" "$contents"
+    done
+    printf '\n[dockerfile]: %s/blob/master/docker/Dockerfile\n' "$source_repo"
+    printf '[overview]: %s/blob/master/docker/OVERVIEW.md\n' "$source_repo"
 }
 
 generate_pages() (
     local action=$1 directory=${2:-} name image tag tmp parent
+    local -a overviews=(OVERVIEW.md OVERVIEW.zh.md)
     if [[ $action == export ]]; then
         directory=$(realpath -m -- "$directory")
         parent=$(dirname -- "$directory")
@@ -397,18 +444,20 @@ generate_pages() (
     if [[ $action == export ]]; then
         cp -- "$docker_dir/Dockerfile" "$docker_dir/build.sh" "$tmp/"
     fi
-    for name in OVERVIEW.md OVERVIEW.zh.md; do
-        render_overview "$docker_dir/$name" '' "${images[@]}" > "$tmp/$name" || die "Invalid generated sections in $name"
+    for name in "${overviews[@]}"; do
+        render_overview "$docker_dir/$name" 0 "${images[@]}" > "$tmp/$name" || die "Invalid generated sections in $name"
     done
-    for name in OVERVIEW.md OVERVIEW.zh.md; do
+    render_supported_tags > "$tmp/supported_tags.md"
+    for name in "${overviews[@]}" supported_tags.md; do
         case $action in
             check) diff -u --strip-trailing-cr "$docker_dir/$name" "$tmp/$name" || die "Refresh $name with --docs" ;;
             docs) cmp -s "$tmp/$name" "$docker_dir/$name" || cp -- "$tmp/$name" "$docker_dir/$name" ;;
             export)
+                [[ $name != supported_tags.md ]] || continue
                 for image in "${images[@]}"; do
                     tag=${image##* }
                     mkdir -p -- "$tmp/$tag"
-                    render_overview "$docker_dir/$name" .. "$image" > "$tmp/$tag/$name" || die "Could not render $tag"
+                    render_overview "$docker_dir/$name" 1 "$image" > "$tmp/$tag/$name" || die "Could not render $tag"
                 done ;;
         esac
     done
@@ -472,7 +521,7 @@ case $mode in
 esac
 read_recipe
 case $mode in docs|check|export) generate_pages "$mode" "$export_dir"; exit ;; esac
-[[ $mode == tags || $npu ]] || die 'Select an Ascend product with --npu-type'
+[[ $mode == tags || $npu ]] || die 'Select an Atlas product with --npu-type'
 [[ $mode != push || -z $target_os ]] || die '--push publishes both operating systems; omit --os'
 case $target_arch in
     aarch64|arm64) target_arch=arm64 ;;

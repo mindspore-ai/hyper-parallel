@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Huawei Technologies Co., Ltd.
 
-# The build script selects AscendHub tags from the supported software stacks.
+# The build script selects base image tags from the supported software stacks.
 ARG ASCENDHUB=swr.cn-south-1.myhuaweicloud.com/ascendhub
 ARG DEFAULT_PTA_TAG=2.9.0.post9-cann9.2.0-910b-ubuntu22.04-py3.12
 ARG BASE_IMAGE=${ASCENDHUB}/torch-npu:${DEFAULT_PTA_TAG}
@@ -60,13 +60,13 @@ ENV VIRTUAL_ENV=/opt/hyper-parallel
 ENV PATH=${VIRTUAL_ENV}/bin:${PATH}
 
 LABEL org.opencontainers.image.title="HyperParallel" \
-      org.opencontainers.image.description="Distributed PyTorch workloads on Ascend" \
+      org.opencontainers.image.description="Distributed PyTorch workloads on Atlas" \
       org.opencontainers.image.version="${HYPER_PARALLEL_VERSION}" \
       org.opencontainers.image.revision="${HYPER_PARALLEL_COMMIT}" \
       org.opencontainers.image.source="https://github.com/mindspore-ai/hyper-parallel" \
       org.opencontainers.image.documentation="https://github.com/mindspore-ai/hyper-parallel/tree/master/docker"
 
-# Print the notice once and let the inherited AscendHub entrypoint initialize the selected product.
+# Print the notice once and let the base image entrypoint initialize the selected product.
 RUN printf '%s\n' "HyperParallel $(python3 -I -c 'from importlib.metadata import version; print(version("hyper-parallel"))')" \
         'Container image Copyright (c) 2026, Huawei Technologies Co., Ltd. All rights reserved.' \
         'This container image and its contents are governed by the Huawei Container License Agreement ("License").' \
