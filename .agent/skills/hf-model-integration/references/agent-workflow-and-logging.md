@@ -104,26 +104,73 @@ experiment/
 ├── baseline.json
 ├── goal.json
 ├── tracking.json
+├── artifacts/                              # whole-run products
+│   ├── run-report.md                       # workflow, gates, decisions and links
+│   ├── run-ledger.jsonl                    # one row per lesson / operational episode
+│   ├── run-metrics.md                      # filled native run-metrics template
+│   └── artifact-index.json
 └── phases/
-    ├── 00_survey_and_planning/                # S0
+    ├── 00_survey_and_planning/              # S0; same structure for S1–S5
     │   ├── goal.json
     │   ├── tracking.json
+    │   ├── artifacts/                      # stage products and handoffs
+    │   │   ├── stage-report.md
+    │   │   ├── acceptance.json
+    │   │   └── artifact-index.json
     │   └── tasks/
-    │       ├── 001_environment_and_model_survey/
-    │       │   ├── proposal.json
-    │       │   ├── task.json
-    │       │   ├── learnings.json
-    │       │   └── ... task-owned configurations, scripts, logs, and reports
-    │       └── 002_capability_discovery_and_parallel_plan/
-    ├── 01_adapter_implementation/             # S1
-    ├── 02_single_node_correctness/            # S2
-    ├── 03_distributed_equivalence/            # S3
-    ├── 04_profile_and_optimize/               # S4
-    ├── 05_acceptance_and_integration/         # S5
-    └── 06_formal_verification/                # S6, optional
+    │       └── 001_environment_and_model_survey/
+    │           ├── proposal.json
+    │           ├── task.json
+    │           ├── learnings.json
+    │           └── artifacts/                  # configs, raw logs, metrics, profiles
+│               └── ...
+    └── ...                                 # S6 only when in scope
 ```
 
-Keep only the four JSON files and `phases/` at the experiment root. Each phase contains only `goal.json`, `tracking.json`, and `tasks/`. Execution logs, configurations, profiles, patches, handoffs, and reports belong to their owning task. Do not add `plan.json`, `goal_status.json`, `progress.json`, or an independent iteration layer.
+Keep the four experiment record JSON files, `artifacts/`, and `phases/` at the
+experiment root. Each phase contains `goal.json`, `tracking.json`, `artifacts/`,
+and `tasks/`. Each task contains `proposal.json`, `task.json`, `learnings.json`,
+and `artifacts/`; execution payloads belong under that task's `artifacts/`.
+`artifacts/` is an output location at its existing scope, not a
+fourth execution level or another source of task status. Do not add an
+independent iteration layer or duplicate status files.
+
+Assign an artifact by what it describes, not by which task wrote it:
+
+| Scope | Authoritative location | Typical native products |
+|---|---|---|
+| Whole run / experiment | `experiment/artifacts/` | Workflow report, lesson ledger, filled `templates/run-metrics.md`, overall migration report and cross-stage delivery index |
+| Stage / phase | `experiment/phases/<phase>/artifacts/` | Stage analysis, acceptance summary, supported/excluded case matrix, handoff and stage-wide optimization results |
+| Single execution / task | `experiment/phases/<phase>/tasks/<task>/artifacts/` | Frozen config, command, stdout/stderr, per-step `cases/<case>/metrics.jsonl`, comparison, raw profile, patch and checkpoint |
+
+A task generating a stage handoff or whole-run report records that scoped output
+in its own `task.json.artifacts`, with `scope`, `owner`, `producer_task`, and
+`source_evidence`. It writes the output to the appropriate stage/run `artifacts/`
+directory. A raw task metric remains task-owned even when a stage summarizes it. Its path
+is `<task>/artifacts/<tool-native-subtree>` (for example,
+`<task>/artifacts/evidence/cases/runtime/metrics.jsonl`); the three task record
+JSON files remain at `<task>/`. Never create a nested `artifacts/artifacts/`.
+Preserve tool-native subtree and filename contracts inside the declared output
+directory; changing ownership must not silently change a tool's schema or claim
+that a manually authored summary is a CLI-generated artifact.
+
+The scope index lists each artifact's authoritative path, owner, producer and
+source evidence. Parent reports link to child evidence instead of copying it as
+a second authoritative result. Record product availability and missing required
+native products explicitly. `proposal.json`, `task.json`, `learnings.json`, and
+the nine-field retrospective supplement native skill outputs; they do not
+replace a run ledger, filled run-metrics table, stage handoff or native report.
+
+For an existing experiment, preserve raw logs and historical links. When moving
+legacy payloads into a task's `artifacts/`, preserve bytes, verify the move, and
+record old-to-canonical path mappings. Temporary relative symlinks may preserve
+old references; label them compatibility aliases, not additional authoritative
+artifacts. New tasks use only the canonical layout. Do not move or rewrite the
+three task record JSON files merely to reorganize payloads. An authorized
+reorganization may add scoped summaries/indexes and reference legacy locations;
+record the mapping and report snapshot date/task count. Do not fabricate missing
+native handoffs, PASS reports, timestamps or metrics. A read-only retrospective
+only identifies required changes unless the user authorizes rectification.
 
 The example follows the S0–S6 stage machine in
 [hf-model-integration](../SKILL.md).
@@ -152,7 +199,7 @@ experiments, record the phase-to-stage mapping in tracking and keep existing IDs
 | `goal.json` | Phase purpose, constraints, acceptance criteria, known hypotheses, and expected benefits |
 | `tracking.json` | Progress and achievement; task IDs, actual order, start/end times, status, decisions, and record paths |
 
-Both tracking levels contain summaries and indexes only. Maintain detailed execution facts in task records to avoid competing status sources. Derive phase-level changes, benefits, and lessons from task evidence.
+Both tracking levels contain summaries and indexes only. Scoped reports and native products live in the corresponding `artifacts/` directory and are referenced from tracking. Maintain detailed execution facts in task records to avoid competing status sources. Derive phase-level changes, benefits, and lessons from task evidence.
 
 ### Task records
 
@@ -189,6 +236,44 @@ per-condition verdicts in `task.json`, referencing the planned step IDs. Every
 new execution, including a repair or rerun, belongs to a new linked task. Record deviations and their reasons. Preserve revisions to the plan;
 do not rewrite the original proposal to match what happened.
 
+### 1.1 Artifact lifecycle: when to write, not only where
+
+Use the following lifecycle alongside the scope table above. Generate each
+product from available evidence; an empty directory or placeholder is not an
+updated product. Do not create a PASS, numerical result or final report early
+merely to populate a directory.
+
+| Trigger | Required update before advancing |
+|---|---|
+| Experiment initialization, before the first execution | Create the four experiment records and a run-wide `artifacts/artifact-index.json`. List required run/stage products, canonical paths, owners and producing tasks where known, and availability (`planned`, `available`, or `missing`) with reasons. Initialize `artifacts/run-report.md` with the constraints, current stage and first unresolved gate; label it in progress. |
+| Phase initialization, before its first execution | Create phase goal/tracking and `artifacts/artifact-index.json`; declare the phase's native outputs and exit evidence. Register the phase in experiment tracking. |
+| Every task completion or failure | Close task evidence and update both indexes, phase `artifacts/stage-report.md`, and experiment `artifacts/run-report.md` with the outcome, evidence links and next unresolved gate. Append operational incidents or reusable lessons to `artifacts/run-ledger.jsonl` when they occur; do not defer an observed repair until final delivery. |
+| Stage exit, before a dependent stage starts | Persist the stage's native products and handoff; inspect their contents and dependencies. Write phase `artifacts/acceptance.json` from those checks. A status change in tracking cannot precede its required evidence. |
+| Post-run review and delivery | Fill the native run-metrics template from records (unknown values stay labelled unknown), produce the required final reports and verify all indexes and links. Final conclusions are not required during initialization. |
+
+Keep reports concise and incremental: link raw task evidence instead of copying
+logs. A report can state a failed gate or missing product; its existence alone
+never establishes acceptance. An index must distinguish a future product from an
+overdue missing product. Mark each required product's due trigger, current
+availability, latest check time and source evidence. Do not require every
+`artifacts/` directory to be nonempty before its products are due.
+
+### 1.2 Late records and provenance
+
+If an update was missed, preserve the original execution evidence and disclose
+the gap. Record `recorded_at` (actual write time), `event_time` (when supported by
+evidence, otherwise `null` with a reason), `backfilled: true`, source evidence,
+and the affected scope in the added record or a linked provenance entry. Keep
+original proposals and historical acceptance decisions; append a correction
+rather than silently rewriting them to match later findings.
+
+A late summary may report facts supported by existing evidence. It cannot prove
+that a plan, threshold, hypothesis, admission check or approval existed before
+execution. Mark those facts `not recorded before execution` when unsupported.
+A newly written plan governs subsequent tasks only. Recheck stage admission
+using the actual evidence and record any invalidated claim before dependent work
+continues; filling the missing file does not retrospectively pass the gate.
+
 ## 2. Execution Protocol: One Execution, One Task
 
 Use only experiment → phase → task. Do not add an attempt entity, retry array,
@@ -199,7 +284,8 @@ tasks through `related_tasks`, with the relationship and reason. A task may be
 read-only or produce no process; record its observable checks instead.
 
 An execution can invoke a declared multi-command workflow, such as preflight,
-training, profile analysis and comparison. Its outputs belong to that task.
+training, profile analysis and comparison. Its raw outputs belong to that task;
+products describing an entire phase or run follow the ownership table in §1.
 Repeating training or changing its inputs/configuration after a failure starts a
 new task; do not append another run to the old task. Parallel cases and repeated
 measurements that are separately launched also receive separate tasks.
@@ -226,7 +312,7 @@ User scope and explicit isolation instructions take precedence.
    handle. Record process start identity as well as PID when available.
 
 Each task owns immutable run configuration, launch scripts, stdout/stderr, exit
-result, metrics, comparisons and profiles. Do not reuse a task ID or overwrite a
+result, metrics, comparisons and profiles under `<task>/artifacts/`. Do not reuse a task ID or overwrite a
 previous task's files. Reference shared inputs read-only. Repository source edits
 may remain in the repository, but their version and patch evidence belong to the
 owning task.
@@ -241,7 +327,7 @@ Do not start until all applicable conditions pass:
   and acceptance criteria are resolved before execution.
 - Shape, topology, precision and measurement windows satisfy current user
   constraints and the stage's technical prerequisites.
-- Output paths belong to the new task and will not overwrite earlier evidence.
+- Raw output paths belong to the new task; stage/run products have a declared scoped owner and producer. No output overwrites historical evidence.
 - The stage-admission check in §0 passes from inspected technical evidence;
   task registration and screening acceptance do not grant stage admission.
 - Required predecessor results are accepted for the stated scope. Screening
@@ -265,8 +351,16 @@ close that task and create a linked replacement task before launching again.
    not substitute for numerical or performance acceptance.
 4. Complete `actual_changes`, `results`, `metrics`, `acceptance`, `artifacts` and
    learning/decision records, preserving failures and rejection reasons.
-5. Refresh phase and experiment tracking and validate consistency before starting
-   the next dependent task.
+5. Apply §1.1's task-completion updates at phase and experiment scope. Inspect
+   every product whose due trigger has occurred: the file must exist, contain
+   the expected evidence (not a placeholder), be indexed at the correct scope,
+   and identify its producing task and sources. Record missing products and
+   their acceptance consequence. Task JSON and stdout alone do not pass this
+   product check.
+6. Refresh phase and experiment tracking and validate consistency before starting
+   the next dependent task. If a required product is overdue, hold advancement
+   until it is produced and inspected or an explicit scope decision changes the
+   requirement. Record late repairs under §1.2; do not backdate them.
 
 Use execution `status`: `planned`, `queued`, `running`, `completed`, `failed`,
 `cancelled`. Use separate `decision`: `pending`, `accepted`, `rejected`, with
@@ -320,6 +414,8 @@ In addition to technical exit gates, verify:
   produced-file inventory and condition-by-condition acceptance judgments.
 - Claimed acceptance has comparison evidence, required outputs and correct scope.
 - Output ownership and configuration/input digests match the actual run.
+- Required native run/stage products exist at their scoped locations, or are explicitly missing with their acceptance consequence; task JSON and retrospective reports are not substitutes.
+- Scope indexes resolve to the authoritative files and their producing tasks; raw evidence and archived report snapshots retain valid links.
 - Tracking and summaries include failed, cancelled, repaired and rejected tasks.
 
 Accept an automated runner/checker only after a valid end-to-end case and these
@@ -351,18 +447,19 @@ After execution, put reusable conclusions, evidence, and applicability limits in
 
 Recording a conclusion, implementing code, passing tests, updating a skill, and reuse by a later task are separate facts. A report or ledger entry alone does not prove consolidation. At closeout, verify each destination exists, contains the claimed change, and has an accurate state. Reconcile records with the final commit so stale `uncommitted` or review labels do not mislead later experiments.
 
-Keep an existing skill's lesson-ledger semantics: one entry per lesson, including the experience, generality judgment, deposit destination, and audit trail. Represent entries in task-level `learnings.json` or link to a ledger artifact under its owning task. An aggregate view may live under the summary task. A ledger is evidence, not another task-status source; do not add an iteration layer or experiment-root status file. Preserve existing cross-run metric definitions and templates.
+Keep an existing skill's lesson-ledger semantics: one entry per lesson, including the experience, generality judgment, deposit destination, and audit trail. Keep execution-local observations in task-level `learnings.json`; consolidate cross-run lessons and operational episodes into `experiment/artifacts/run-ledger.jsonl`, linking each row to its task evidence and deposit destination. A phase may keep its own scoped lesson view. A ledger is evidence, not another task-status source. Fill `experiment/artifacts/run-metrics.md` from the native template without changing its definitions; mark unknown values rather than inventing counts. Preserve native report/ledger separation: the run report describes workflow and cites the operational ledger.
 
 The nine-field summary may be included in the same report or linked as a separate report when useful; multiple reports are not mandatory. Cover every task, including failures and rework, with detailed operational evidence linked rather than repeated.
 
 ## 4. Produced Files
 
-Each task directory is an independent workspace for that task's configurations,
-scripts, logs, metrics, profiles, patches, and reports. Do not write new outputs
-into another task's directory or overwrite its evidence. Reuse shared inputs and
-earlier results by explicit references rather than treating them as newly
-produced files. Repository source changes may remain in the repository; record
-their paths and version/patch evidence in the owning task.
+A task owns its execution-local configurations, scripts, raw logs, metrics,
+profiles, patches and checkpoints under `<task>/artifacts/`. Keep only its three
+record JSON files and `artifacts/` at the task root for new tasks. Run-wide and stage-wide products follow §1's
+scope table, even when a task produces them. Do not write raw outputs into another
+task's directory or overwrite its evidence. Reuse shared inputs and earlier
+results by explicit references. Repository source edits remain in the repository;
+record their version/patch evidence in the producing task.
 
 Maintain an explicit `artifacts` list in `task.json`, not only a narrative in
 `learnings.json` or a report. List produced or modified files, including:
@@ -371,6 +468,8 @@ Maintain an explicit `artifacts` list in `task.json`, not only a narrative in
 |---|---|
 | `path` | Absolute path or path relative to the task directory; identify any other base explicitly |
 | `purpose` | What the file is used for |
+| `scope`, `owner`, `producer_task` | Run, phase or task ownership and the task that generated the product |
+| `source_evidence` | Links to underlying execution evidence; a summary does not replace its sources |
 | `change` | Actual disposition, such as `created`, `modified`, or `planned_not_generated` |
 | `exists`, `checked_at` | Availability at the latest check and its timestamp; `null` when unchecked |
 | `role` | Intermediate artifact, final deliverable, or invalidated historical evidence |
@@ -397,7 +496,7 @@ Cross-check proposals, logs, configurations, patches, results, and learning reco
 
 Aggregate phase summaries from tasks. Distinguish plans from facts, screening from final acceptance, and historical from valid results. Include operational failures and rework under their owning tasks; an older report's narrative scope must not cause tasks to disappear.
 
-End with the workflow and dependencies, valid gains, rejected approaches, rework causes, experience reuse chains, unfinished consolidation, and delivery gaps. Save reports to the designated output directory; inside an experiment they belong to its summary/delivery task. Default to readable HTML and UTF-8 plain text unless the user requests another format.
+End the nine-field retrospective with the workflow and dependencies, valid gains, rejected approaches, rework causes, experience reuse chains, unfinished consolidation, and delivery gaps. Keep this retrospective distinct from the native workflow report: detailed operational episodes stay in the ledger. Save a whole-run retrospective under `experiment/artifacts/`, a phase retrospective under that phase's `artifacts/`, and a task report under its task's `artifacts/`. Record the producing summary/delivery task in the scope index. Preserve an existing report as an explicitly dated historical snapshot rather than silently replacing it. Default to readable HTML and UTF-8 plain text unless the user requests another format.
 
 Before delivery, verify phase/task counts, all nine fields, key numbers, references, and artifact availability. A read-only retrospective must not modify the original experiment or launch training to fill gaps; list required reruns as recommendations.
 

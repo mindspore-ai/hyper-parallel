@@ -22,9 +22,18 @@ without its architecture being representable by the installed HF model class.
    [workflow, logging, and summary standard](references/agent-workflow-and-logging.md).
    Apply its execution protocol at every stage: create a new task for every execution (including repairs and reruns),
    register and validate the task before launch, then collect, judge, close
-   and refresh tracking before advancing dependent work. Reconcile live execution
+   and refresh tracking before advancing dependent work. Keep whole-run products
+   in `experiment/artifacts/`, stage products in `phases/<phase>/artifacts/`, and
+   raw execution evidence in `tasks/<task>/artifacts/`. Keep the task's three
+   record JSON files at its root. Preserve this skill's native
+   run ledger, filled run-metrics template and stage handoffs; task records and
+   nine-field summaries supplement them rather than replace them. Reconcile live execution
    state on resume. Apply its stage-exit/delivery consistency gate alongside the
    technical gates below; preserve the three-level records and nine-field summary.
+   Apply the reference's artifact lifecycle (§1.1) and task-close product check
+   (§2.3): task logs and record JSON alone do not complete a task. Update due
+   phase/run products and their indexes before advancing dependent work. Mark
+   late records explicitly under §1.2; never treat them as pre-execution evidence.
    Distinguish manually followed checks from implemented, tested automation.
    Before every launch, apply §0 of that reference: distinguish stage admission
    from step windows and baseline roles. S4 requires accepted applicable S2/S3
