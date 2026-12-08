@@ -65,6 +65,15 @@ _LIMITS = {
 }
 
 
+# Fused NPU GQA uses different reduction paths from dense FP32 matmuls.
+# Bound both cancellation near zero and whole-tensor drift without changing native/oracle checks.
+_BACKEND_LIMITS = {
+    ("attention", "gqa", "torch_npu", torch.float32): (
+        Tolerance(1e-4, 1e-4, 2e-4), Tolerance(1e-3, 1e-3, 3e-4),
+    ),
+}
+
+
 def assert_precision(
     actual: torch.Tensor, expected: torch.Tensor, *, dtype: torch.dtype,
     backward: bool = False, label: str = "tensor", tolerance: Tolerance | None = None,
@@ -182,6 +191,9 @@ def check_case(case: PrecisionCase, *, backend: str = "native", device: str = "c
     the caller's configuration even on failure and assert the actual selection.
     """
     failures = []
+    limits = _BACKEND_LIMITS.get(
+        (case.family, case.variant, backend, case.precision_dtype), _LIMITS[case.precision_dtype],
+    )
 
     def compare(
         value: torch.Tensor, target: torch.Tensor, label: str, backward: bool = False,
@@ -190,7 +202,7 @@ def check_case(case: PrecisionCase, *, backend: str = "native", device: str = "c
         """Collect a tensor comparison failure without hiding later VJP diagnostics."""
         try:
             assert_precision(value, target, dtype=case.precision_dtype, backward=backward, label=label,
-                             tolerance=tolerance)
+                             tolerance=tolerance or limits[int(backward)])
         except AssertionError as error:
             # Report every VJP even when an earlier output fails its budget.
             failures.append(str(error))
