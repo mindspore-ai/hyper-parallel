@@ -143,7 +143,7 @@ def _build_local(*, config: Any = None, module: nn.Module | None = None, layer_i
     implementation = (_TPCompressedSparseAttention2 if context is not None and context.get("tp_size", 1) > 1
                       else QuantizedCompressedSparseAttention2Module)
     return implementation(module, config=config, layer_idx=layer_idx, use_fused_ops=use_fused_ops,
-                          low_precision=_active_quantization_config(context))
+                          low_precision=_active_quantization_config(context), context=context)
 
 
 def _build_cp(*, config: Any = None, module: nn.Module | None = None, layer_idx: int = 0,
@@ -158,7 +158,7 @@ def _build_cp(*, config: Any = None, module: nn.Module | None = None, layer_idx:
         indexer_load_balance=indexer_load_balance, main_kv_comm=main_kv_comm,
         indexer_balance_block_size=indexer_balance_block_size,
         indexer_zigzag_min_length=indexer_zigzag_min_length,
-        low_precision=_active_quantization_config(context),
+        low_precision=_active_quantization_config(context), context=context,
     )
 
 
