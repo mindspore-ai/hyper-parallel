@@ -78,7 +78,8 @@ class TestPackedCacheTransportForward(unittest.TestCase):
                                                   else (32, "swa_kv", "e8m0"))
                     packed = torch.arange(6 * shape[-1], dtype=torch.uint8).reshape(shape)
                     cache = transport.CSA2CacheTensor(packed, (*shape[:-1], width), torch.bfloat16, cache_format, scale)
-                    route = SimpleNamespace(local_length=3, needs_exchange=True, local_output_start=receive_rows,
+                    route = SimpleNamespace(accumulate_fp32=False, needs_exchange=True, local_length=3,
+                                            local_output_start=receive_rows,
                                             input_splits=(0, 1), output_splits=(0, receive_rows),
                                             owner_ranges=lambda: ((0, 0), (2, 1)))
                     work = Mock()
@@ -113,7 +114,8 @@ class TestPackedCacheTransportForward(unittest.TestCase):
         """Skipping the forward concatenation retains reverse collective participation."""
         packed = torch.ones(2, 3, 9, dtype=torch.uint8)
         cache = transport.CSA2CacheTensor(packed, (2, 3, 16), torch.float32, "main_kv", "e4m3")
-        route = SimpleNamespace(local_output_start=0, local_length=3, input_splits=(0, 1), output_splits=(0, 0),
+        route = SimpleNamespace(accumulate_fp32=False, needs_exchange=True, local_output_start=0, local_length=3,
+                                input_splits=(0, 1), output_splits=(0, 0),
                                 owner_ranges=lambda: ((0, 0), (2, 1)))
         context = SimpleNamespace()
         forward_work, backward_work = Mock(), Mock()
@@ -144,7 +146,7 @@ class TestPackedSequenceDispatchBackward(unittest.TestCase):
     def test_exchange_waits_sums_remote_rows_and_restores_batch_sequence_axes(self) -> None:
         """Reuse the existing float reverse collective and return its first gradient."""
         gradient = torch.arange(96, dtype=torch.float32).reshape(8, 1, 3, 4)
-        route = SimpleNamespace(
+        route = SimpleNamespace(accumulate_fp32=False, needs_exchange=True,
             local_output_start=1, local_length=2, input_splits=(1, 0), output_splits=(1, 0),
             owner_ranges=lambda: ((0, 1), (0, 0)),
         )
@@ -184,7 +186,7 @@ class TestPackedSequenceDispatchBackward(unittest.TestCase):
     def test_empty_owner_still_waits_and_returns_zero_rows(self) -> None:
         """Ranks without owned rows retain collective ordering during reverse dispatch."""
         gradient = torch.ones(8, 1, 1, 4)
-        route = SimpleNamespace(
+        route = SimpleNamespace(accumulate_fp32=False, needs_exchange=True,
             local_output_start=1, local_length=0, input_splits=(0, 0), output_splits=(1, 0),
             owner_ranges=lambda: ((0, 0), (0, 0)),
         )

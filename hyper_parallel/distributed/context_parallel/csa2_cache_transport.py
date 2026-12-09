@@ -22,7 +22,6 @@ floating-point gradients on the ranks that own the original rows.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from types import SimpleNamespace
 from typing import Any
 
 import torch
@@ -31,7 +30,7 @@ from torch import Tensor
 
 from hyper_parallel.components.quantization.tensor.csa2_cache_tensor import CSA2CacheTensor
 from hyper_parallel.distributed.context_parallel.compressed_document import _bank_slots
-from hyper_parallel.distributed.context_parallel.sequence_dispatch import _SequenceDispatchWait
+from hyper_parallel.distributed.context_parallel.sequence_dispatch import _dispatch_gradient
 
 
 def packed_rewrap(packed: Tensor, template: CSA2CacheTensor) -> CSA2CacheTensor:
@@ -69,9 +68,7 @@ class _PackedSequenceDispatch(torch.autograd.Function):
         route, group, sequence_dim = ctx.route, ctx.group, ctx.sequence_dim
         grad_seq = grad.movedim(sequence_dim, 0)
         if ctx.exchanged:
-            local_seq = _SequenceDispatchWait.backward(
-                SimpleNamespace(route=route, group=group), grad_seq,
-            )[0]
+            local_seq = _dispatch_gradient(grad_seq, route, group)
         else:
             local_seq = grad_seq
         return local_seq.movedim(0, sequence_dim), None, None, None, None, None, None
