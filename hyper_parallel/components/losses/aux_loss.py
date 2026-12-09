@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -26,6 +26,7 @@ import torch
 import torch.distributed as dist
 from torch.nn import functional as F
 
+from hyper_parallel.core.activation_memory.recompute_state import is_recomputing
 from hyper_parallel.core.dtensor.dtensor import DTensor, SkipDTensorDispatch
 from hyper_parallel.core.utils.communication import differentiable_all_reduce
 
@@ -143,6 +144,9 @@ class _AuxLossScaleState:
     scale: torch.Tensor | float = 1.0
     active: bool = False
     handles: list[Any] = field(default_factory=list)
+    metrics: dict[str, torch.Tensor] = field(default_factory=dict)
+    metric_contributions: dict[str, list[torch.Tensor | None]] = field(default_factory=dict)
+    pending_metric: Callable[[], None] | None = None
 
 
 _AUX_LOSS_STATE: ContextVar[_AuxLossScaleState | None] = ContextVar("aux_loss_state", default=None)
@@ -164,6 +168,10 @@ def aux_loss_scale_context(scale: torch.Tensor | float = 1.0) -> Iterator[None]:
     try:
         yield
     finally:
+        # Exceptions and callers that do not consume metrics must release inputs too.
+        state.pending_metric = None
+        state.metric_contributions.clear()
+        state.metrics.clear()
         for handle in state.handles:
             handle.remove()
         _AUX_LOSS_STATE.reset(token)
@@ -254,6 +262,108 @@ def aux_loss_auto_scale(output: torch.Tensor, aux_loss: torch.Tensor) -> torch.T
     if state is not None:
         state.active = True
     return _AuxLossAutoScaler.apply(output, aux_loss)
+
+
+class AuxLossMetric:
+    """Record a scalar and bound deferred recovery to one task per microstep.
+
+    The state is captured during forward, before autograd may switch threads.
+    A deferred calculation must contain detached logging inputs only; it cannot
+    own gradients, collectives, or another backward graph.
+    """
+
+    def __init__(self, state: _AuxLossScaleState | None, name: str, slot: int) -> None:
+        """Bind one forward-ordered scalar slot to its microstep state."""
+        self.state, self.name, self.slot = state, name, slot
+
+    def __call__(self, value: torch.Tensor) -> None:
+        """Accumulate a detached coefficient-weighted scalar in its original slot."""
+        if self.state is None:
+            return
+        if value.numel() != 1:
+            raise ValueError("Auxiliary metric contributions must be scalar")
+        contributions = self.state.metric_contributions[self.name]
+        contribution = value.detach().float().reshape(())
+        previous = contributions[self.slot]
+        contributions[self.slot] = contribution if previous is None else previous + contribution
+
+    def flush(self) -> None:
+        """Finish the previous task before another VJP materializes saved tensors."""
+        if self.state is None:
+            return
+        calculation, self.state.pending_metric = self.state.pending_metric, None
+        if calculation is not None:
+            calculation()
+
+    def defer(self, calculation: Callable[[], None]) -> None:
+        """Queue one exact scalar calculation, without an unbounded input backlog.
+
+        Without a microstep context there is no later consumption boundary, so
+        standalone calls retain immediate execution. The caller must flush the
+        previous task before submitting another one.
+        """
+        if self.state is None:
+            calculation()
+        elif self.state.pending_metric is not None:
+            raise RuntimeError("Previous auxiliary metric must be consumed before deferring another")
+        else:
+            self.state.pending_metric = calculation
+
+
+def capture_aux_loss_metric(name: str, reference: torch.Tensor) -> AuxLossMetric:
+    """Bind a detached backward metric to the current forward's microstep.
+
+    Args:
+        name: Stable metric name, shared by all DP/CP query owners.
+        reference: Tensor supplying the device for a scalar FP32 accumulator.
+
+    Returns:
+        A recorder for contributions to an already coefficient-weighted local
+        auxiliary mean. It captures the state before autograd executes, rather
+        than depending on context variables in an autograd worker thread.
+        Outside a Trainer auxiliary context scalar recording is a no-op.
+
+    Note:
+        Registration supplies a zero even on owners with no contributing
+        queries. Recording never injects gradients or applies task-loss scaling.
+        The Trainer aggregates the local mean with the same valid-task-token
+        weights used by its auxiliary gradient policy.
+    """
+    if not name:
+        raise ValueError("Auxiliary metric name must not be empty")
+    state = None if is_recomputing() else _AUX_LOSS_STATE.get()
+    if state is not None and name not in state.metrics:
+        state.metrics[name] = reference.new_zeros((), dtype=torch.float32)
+    contributions = None if state is None else state.metric_contributions.setdefault(name, [])
+    slot = 0 if contributions is None else len(contributions)
+    if contributions is not None:
+        contributions.append(None)
+    return AuxLossMetric(state, name, slot)
+
+
+def take_aux_loss_metrics() -> dict[str, torch.Tensor]:
+    """Consume this microstep's detached auxiliary metrics after backward.
+
+    The returned values are coefficient-weighted local means, without the
+    upstream backward multiplier. The caller owns step aggregation and DP/CP
+    reduction. A second call returns no entries.
+    """
+    state = _AUX_LOSS_STATE.get()
+    if state is None:
+        return {}
+    calculation, state.pending_metric = state.pending_metric, None
+    if calculation is not None:
+        calculation()
+    result = dict(state.metrics)
+    # Forward registration order keeps FP32 accumulation independent of
+    # autograd scheduling, including a reverse order of layer completion.
+    for name, contributions in state.metric_contributions.items():
+        for contribution in contributions:
+            if contribution is not None:
+                result[name] = result[name] + contribution
+    state.metric_contributions.clear()
+    state.metrics.clear()
+    return result
 
 
 def set_aux_loss_scale(scale: torch.Tensor) -> None:

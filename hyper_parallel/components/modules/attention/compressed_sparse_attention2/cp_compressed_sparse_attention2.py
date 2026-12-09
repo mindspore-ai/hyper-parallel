@@ -148,7 +148,7 @@ class _CPIndexer(CSA2Indexer):
             minimum_key_indices: torch.Tensor | None = None, query_segments: tuple | None = None,
             document_lengths: tuple[int, ...] = (), prepare_attention: Callable | None = None,
             block_plan: Any = None, key_position_embeddings: tuple | None = None,
-            causal_upper: torch.Tensor | None = None,
+            causal_upper: torch.Tensor | None = None, return_scores: bool = False,
     ) -> CSA2IndexerOutput:
         """Reuse local math or dispatch only the discrete selection workload."""
         if self.balance_mode == "none":
@@ -159,6 +159,7 @@ class _CPIndexer(CSA2Indexer):
                 query_segments=query_segments, document_lengths=document_lengths,
                 prepare_attention=prepare_attention, block_plan=block_plan,
                 key_position_embeddings=key_position_embeddings, causal_upper=causal_upper,
+                return_scores=return_scores,
             )
         if reduce_sum is not None or self.is_candidate_source or self.uses_candidates:
             raise NotImplementedError("Indexer overlap requires ordinary causal selection and TP=1")
@@ -178,13 +179,17 @@ class _CPIndexer(CSA2Indexer):
             index_key_cache = key
             key = CSA2CacheQuantizer.dequantize(key)
         select = self._select_dispatched if self._result_region is None else self._result_region
-        result = select(prepared, key)
+        result = select(prepared, key, return_scores)
         del prepared
         query = self._project_index_query(query_residual, cos, sin)
         if weights.shape[-1] != query.shape[2]:
             raise ValueError("Indexer query and merge weights must have matching head counts")
         finish = self._finish_selection if self._wait_region is None else self._wait_region
-        return CSA2IndexerOutput(finish(result), key, None, query, weights, index_key_cache=index_key_cache)
+        selection = finish(result, return_scores)
+        return CSA2IndexerOutput(
+            selection[0] if return_scores else selection, key, None, query, weights,
+            index_key_cache=index_key_cache, selected_scores=selection[1] if return_scores else None,
+        )
 
     def enable_selection_exclude(self) -> None:
         """Reuse input/selection/result transfers instead of waiting on consumed handles."""
@@ -211,17 +216,22 @@ class _CPIndexer(CSA2Indexer):
         return query, weights, wave
 
     @torch.no_grad()
-    def _select_dispatched(self, prepared: tuple, key: torch.Tensor) -> Any:
+    def _select_dispatched(self, prepared: tuple, key: torch.Tensor, return_scores: bool = False) -> Any:
         """Consume worker Q once and launch the inverse ID transfer."""
         query, weights, wave = prepared
-        selected = self._select_indices(query, key, weights, None, 0, None, None, wave.route.segments)[0]
-        return wave.launch_result(selected[0])
+        selection = self._select_indices(query, key, weights, None, 0, None, None, wave.route.segments,
+                                         return_scores=return_scores)
+        return wave.launch_result(selection[0][0], selection[2][0] if return_scores else None)
 
     @staticmethod
     @torch.no_grad()
-    def _finish_selection(result: Any) -> torch.Tensor:
+    def _finish_selection(result: Any, return_scores: bool = False) -> torch.Tensor | tuple:
         """Cache completed IDs; replay never consumes an already finished handle."""
-        return result.wait().unsqueeze(0)
+        output = result.wait().unsqueeze(0)
+        if not return_scores:
+            return output
+        indices, score_bits = output.chunk(2, dim=-1)
+        return indices.contiguous(), score_bits.contiguous().view(torch.float32)
 
 
 def sum_head_scores(tensor: torch.Tensor, *, group: Any) -> torch.Tensor:
@@ -234,6 +244,7 @@ class _TPCompressedSparseAttention2(QuantizedCompressedSparseAttention2Module):
 
     _parallel_bound = False
     _head_sum = None
+    _indexer_gradient_divisor = 1
 
     def bind_parallel(self, binding: Any) -> None:
         """Borrow the existing TP group without installing another TP executor."""
@@ -242,11 +253,21 @@ class _TPCompressedSparseAttention2(QuantizedCompressedSparseAttention2Module):
         if getattr(binding.mesh_binding.mesh_context, "tp_size", 1) > 1:
             mesh = binding.mesh_binding.axis_mesh("tp")
             self._head_sum = partial(sum_head_scores, group=mesh.get_group())
+            context = binding.mesh_binding.mesh_context
+            self._indexer_gradient_divisor = context.tp_size if getattr(context, "loss_parallel", True) else 1
         self._parallel_bound = True
 
     def head_reducer(self) -> Callable | None:
         """Provide head SUM before TopK and KL normalization."""
         return self._head_sum
+
+    def indexer_head_reducer(self) -> Callable | None:
+        """Native LI receives complete Indexer heads; reference heads retain SUM."""
+        return None if self.use_fused_ops else self._head_sum
+
+    def indexer_gradient_scale(self) -> float:
+        """Match source-layout SUM, which averages TP replicas when loss_parallel is off."""
+        return 1.0 / self._indexer_gradient_divisor if self.use_fused_ops else 1.0
 
     def query_partition(self, sequence_length: int, position_ids: torch.Tensor) -> tuple[int, int]:
         """Require binding for a selected parallel member before any model computation."""
@@ -262,6 +283,7 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
 
     def __init__(self, module: torch.nn.Module | None = None, *, config: Any = None, layer_idx: int = 0,
                  replace_indexer: bool = True, use_fused_ops: bool = False,
+                 indexer_kl_backward: bool = False,
                  indexer_load_balance: str = "none", main_kv_comm: str = "all_gather",
                  indexer_balance_block_size: int | None = None, indexer_zigzag_min_length: int | None = None,
                  low_precision: Any = None, context: Any = None) -> None:
@@ -274,7 +296,7 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
             raise ValueError("main_kv_comm must be 'all_gather' or 'all_to_all_v'")
         super().__init__(module, config=config, layer_idx=layer_idx,
                          replace_indexer=replace_indexer, use_fused_ops=use_fused_ops,
-                         low_precision=low_precision, context=context)
+                         low_precision=low_precision, context=context, indexer_kl_backward=indexer_kl_backward)
         self.indexer_load_balance = indexer_load_balance
         self.main_kv_comm = main_kv_comm
         self.indexer_balance_block_size = indexer_balance_block_size

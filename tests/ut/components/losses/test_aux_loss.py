@@ -15,6 +15,7 @@
 """Auxiliary gradients must follow the scalar objective under recomputation."""
 
 import unittest
+from unittest.mock import patch
 
 import torch
 from torch.utils.checkpoint import DefaultDeviceType, checkpoint
@@ -24,6 +25,8 @@ from hyper_parallel.components.losses.aux_loss import (
     aux_loss_auto_scale,
     aux_loss_scale_context,
     bind_aux_loss_scale,
+    capture_aux_loss_metric,
+    take_aux_loss_metrics,
     set_aux_loss_scale,
 )
 
@@ -110,3 +113,27 @@ class TestAuxLossScale(unittest.TestCase):
             bind_aux_loss_scale(loss)
             (loss * 0.25).backward()
         torch.testing.assert_close(value.grad, torch.tensor(1.0))
+
+    def test_metric_order_replay_and_microstep_lifetime(self) -> None:
+        """Backward order, replay and later microsteps do not duplicate or retain metrics."""
+        value = torch.tensor(1.0, requires_grad=True)
+        with aux_loss_scale_context():
+            recorders = [capture_aux_loss_metric("kl", value) for _ in range(3)]
+            recorders[2](value * -(2**24))
+            recorders[1](value)
+            recorders[0](value * (2**24))
+            with patch("hyper_parallel.components.losses.aux_loss.is_recomputing", return_value=True):
+                capture_aux_loss_metric("kl", value)(value * 100)
+            metrics = take_aux_loss_metrics()
+            self.assertFalse(metrics["kl"].requires_grad)
+            self.assertEqual(metrics["kl"].item(), 0)
+            self.assertEqual(take_aux_loss_metrics(), {})
+        with aux_loss_scale_context():
+            recorder = capture_aux_loss_metric("kl", value)
+            recorder.defer(lambda: recorder(value * 3))
+            self.assertEqual(take_aux_loss_metrics()["kl"].item(), 3)
+        with aux_loss_scale_context():
+            recorder = capture_aux_loss_metric("kl", value)
+            recorder.defer(lambda: self.fail("An unconsumed metric escaped its microstep"))
+        with aux_loss_scale_context():
+            self.assertEqual(take_aux_loss_metrics(), {})

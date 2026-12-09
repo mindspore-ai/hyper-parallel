@@ -148,6 +148,8 @@ class SamplePacker:
             for sample in samples:
                 if field in sample:
                     field_values.append(sample[field])
+                elif field == "token_valid_mask":
+                    field_values.append(torch.ones_like(torch.as_tensor(sample["input_ids"]), dtype=torch.bool))
 
             packed_value = self._pack_field(field, field_values)
             packed_sample[field] = packed_value

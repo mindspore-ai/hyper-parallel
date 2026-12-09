@@ -30,6 +30,7 @@ from hyper_parallel.trainer.config.resolver import resolve_config
 from hyper_parallel.core.dtensor.placement_types import Shard
 
 from hyper_parallel.components.functional import sparse_flash_mla as attention_ops
+from hyper_parallel.components.functional import lightning_indexer as indexer_ops
 from hyper_parallel.distributed.context_parallel.compressed_document import document_compression_plan
 from hyper_parallel.components.modules import CompressedSparseAttention2
 from hyper_parallel.components.modules.module_family import FamilyShardingContext, get_family_build_info
@@ -55,6 +56,7 @@ from hyper_parallel.distributed.context_parallel.sequence_dispatch import docume
 from hyper_parallel.trainer.config import PlanOverride, ReplaceAction, Target, entries_to_module_replacements
 from hyper_parallel.models.replacement import _apply_module_replacement_actions
 from tests.ut.components.quantization.csa2_cpu_reference import install_cache_standins
+from tests.common.mark_utils import arg_mark
 
 
 def _source(index_source=False):
@@ -117,12 +119,13 @@ class TestSharedCompressedFusionPolicy(unittest.TestCase):
         self.indices = torch.tensor([[[0, -1], [0, 1]]], dtype=torch.int32)
 
     def test_indexer_requires_native_when_explicitly_selected(self):
-        """Unsupported CPU inputs cannot silently satisfy native mode."""
+        """Native capability errors propagate without selecting the reference path."""
         kwargs = {"compress_ratio": 1, "sparse_count": 2}
         reference = attention.compressed_causal_topk(self.query, self.key, self.weights, **kwargs)
         torch.testing.assert_close(reference, self.indices)
-        with self.assertRaisesRegex(RuntimeError, "Fused LightningIndexer requires NPU inputs; got device=cpu"):
-            attention.compressed_causal_topk(self.query, self.key, self.weights, use_fused=True, **kwargs)
+        with patch.object(attention, "lightning_indexer", side_effect=RuntimeError("native capability error")):
+            with self.assertRaisesRegex(RuntimeError, "native capability error"):
+                attention.compressed_causal_topk(self.query, self.key, self.weights, use_fused=True, **kwargs)
         cases = (({"reduce_sum": lambda value: value}, NotImplementedError, "TP score reduction"),
                  ({"minimum_key_indices": torch.zeros(1, 2, dtype=torch.int32)}, ValueError, "query_segments"))
         for options, error, message in cases:
@@ -132,8 +135,9 @@ class TestSharedCompressedFusionPolicy(unittest.TestCase):
 
     def test_kl_required_mode_never_invokes_reference(self):
         """Reject unsupported active KL before entering the reference function."""
-        with patch.object(loss_impl._SharedCompressedIndexerKLLoss, "apply") as reference:
-            with self.assertRaisesRegex(RuntimeError, "Fused KL requires NPU inputs; got device=cpu"):
+        with patch.object(loss_impl._SharedCompressedIndexerKLLoss, "apply") as reference, patch.object(
+                loss_impl, "sparse_lightning_indexer_kl_loss", side_effect=RuntimeError("native capability error")):
+            with self.assertRaisesRegex(RuntimeError, "native capability error"):
                 loss_impl.shared_compressed_indexer_kl_loss(
                     self.query, self.key, self.weights, torch.ones(1, 1, 2, 128), self.key,
                     self.indices, torch.zeros(1), attention_scale=1., loss_coeff=1.,
@@ -145,8 +149,9 @@ class TestSharedCompressedFusionPolicy(unittest.TestCase):
         """Unsupported explicit fusion must leave the reference path untouched."""
         module = CompressedSparseAttention2(module=_source(), use_fused_ops=True)
         query = torch.ones(1, 1, 2, 512)
-        with patch.object(attention_impl, "reference_sparse_attention") as reference:
-            with self.assertRaisesRegex(RuntimeError, "fused attention is required.*layer=0"):
+        with patch.object(attention_impl, "reference_sparse_attention") as reference, patch.object(
+                attention_impl, "sparse_flash_mla", side_effect=RuntimeError("native capability error")):
+            with self.assertRaisesRegex(RuntimeError, "native capability error"):
                 module._run_sparse_attention(query, query, None, None, 0, 2, None, ((0, 2, 0, 2, 0),))
             reference.assert_not_called()
 
@@ -230,16 +235,77 @@ class TestSharedCompressedFusionPolicy(unittest.TestCase):
             with self.subTest(invalid=value), self.assertRaisesRegex(TypeError, "use_fused_ops"):
                 CompressedSparseAttention2(module=_source(), use_fused_ops=value)
 
-    def test_candidate_execution_is_rejected_without_reference_fallback(self):
-        """A candidate producer or consumer cannot enter its reference branch."""
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level1", card_mark="onecard", essential_mark="essential")
+    def test_candidate_execution_uses_the_native_entry(self):
+        """
+        Feature: CSA2 fused candidate selection.
+        Description: Exercise candidate source and consumer through the official entry.
+        Expectation: Selected IDs and candidate-pool ownership are preserved.
+        """
+        pool = torch.zeros(1, 2, 1, dtype=torch.int32)
         for produces, consumes in ((True, False), (False, True)):
             with self.subTest(produces=produces, consumes=consumes):
                 source = _source(True)
                 source.indexer.is_candidate_source = produces
                 source.indexer.uses_candidates = consumes
+                source.indexer.candidate_topk_blocks = 128
+                source.indexer.candidate_block_size = 8
                 module = CompressedSparseAttention2(module=source, use_fused_ops=True)
-                with self.assertRaisesRegex(NotImplementedError, "candidate-pool"):
-                    module.indexer._select_indices(self.query, self.key, self.weights, None, 0, None, None, None)
+                incoming = pool if consumes else None
+                returned = pool if produces else None
+                with patch.object(attention, "lightning_indexer_candidates",
+                                  return_value=(self.indices, returned)) as native:
+                    selected, saved = module.indexer._select_indices(
+                        self.query, self.key, self.weights, incoming, 0, None, None, None,
+                    )
+                native.assert_called_once()
+                self.assertIs(native.call_args.kwargs["candidates"], incoming)
+                self.assertIs(selected, self.indices)
+                self.assertIs(saved, pool)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level1", card_mark="onecard", essential_mark="essential")
+    def test_candidate_invalid_slots_follow_sorting(self):
+        """
+        Feature: CSA2 candidate coordinate restoration.
+        Description: Sort IDs containing an interior invalid slot and restore document coordinates.
+        Expectation: Valid IDs are sorted and invalid slots remain at the end.
+        """
+        restored = indexer_ops._candidate_global_ids(
+            torch.tensor([[3, -1, 1]], dtype=torch.int32), None, 8, 8, 64,
+        )
+        self.assertEqual(len(restored), 2)
+        selected, pool = restored[:2]
+        torch.testing.assert_close(selected, torch.tensor([[9, 11, -1]], dtype=torch.int32), rtol=0, atol=0)
+        self.assertIsNone(pool)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level1", card_mark="onecard", essential_mark="essential")
+    def test_candidate_pool_cannot_create_extra_smla_padding(self):
+        """
+        Feature: CSA2 candidate capacity validation.
+        Description: Select a pruned pool too small to fill the causal SMLA TopK count.
+        Expectation: The adapter raises a clear error before invoking SMLA.
+        """
+        source = _source(True)
+        source.indexer.uses_candidates = True
+        source.indexer.candidate_topk_blocks = 64
+        source.indexer.candidate_block_size = 8
+        module = CompressedSparseAttention2(module=source, use_fused_ops=True)
+        with self.assertRaisesRegex(ValueError, "too narrow for SMLA/KL"):
+            module.indexer._select_indices(self.query, torch.ones(1, 1024, 128), self.weights,
+                                          torch.zeros(1, 2, 64, dtype=torch.int32), 0, None, None, None)
+
+    def test_fused_candidate_rejects_incomplete_cross_ratio_prefix(self):
+        """Capacity does not fill the missing early keys of an r2-to-r1 candidate pool."""
+        source = _source(True)
+        source.config.v41_compress_ratios = [2, 1]
+        source.candidate_source_layer_idx = 0
+        source.layer_idx = 1
+        source.indexer.uses_candidates = True
+        source.indexer.candidate_topk_blocks = 2048
+        with self.assertRaisesRegex(ValueError, "source r2, consumer r1"):
+            CompressedSparseAttention2(module=source, use_fused_ops=True)
+        reference = CompressedSparseAttention2(module=source, use_fused_ops=False)
+        self.assertFalse(reference.use_fused_ops)
 
     def test_zero_loss_does_not_require_an_unused_kernel(self):
         """A zero objective is not an attempted fused calculation."""
@@ -343,7 +409,7 @@ class TestNaturalDocumentCompression(unittest.TestCase):
 
     def test_fused_empty_bank_retains_the_collective_gradient(self):
         """An all-empty prefix uses native SWA and returns an explicit zero bank gradient."""
-        contract = SimpleNamespace(device=SimpleNamespace(type="npu"), dtype=torch.bfloat16, shape=(1, 8, 1, 512))
+        contract = torch.empty(1, 96, 1, 512)
         self.assertTrue(attention_ops.supports_fused_attention_inputs(contract, 2, 128, 0))
         source = _source(True)
         source.compress_ratio = 2
@@ -482,7 +548,8 @@ class TestPackedCacheAttentionRouting(unittest.TestCase):
         main = torch.ones(1, 2, 32, dtype=torch.bfloat16, requires_grad=True)
         topk = torch.zeros(1, 2, 2, dtype=torch.int32)
 
-        def fused_stub(q, raw_bank, main_bank, indices, sinks, *args):
+        def fused_stub(q: torch.Tensor, raw_bank: torch.Tensor, main_bank: torch.Tensor,
+                       indices: torch.Tensor, sinks: torch.Tensor, *args: object) -> torch.Tensor:
             """Use a differentiable stand-in for SMLA's Q/KV/sink outputs."""
             del indices, args
             return (q.transpose(1, 2) + raw_bank.mean(dim=2).unsqueeze(1)
@@ -520,11 +587,15 @@ class TestPackedCacheAttentionRouting(unittest.TestCase):
         state.publish_compressed_kv(0, cache)
         state.publish_topk_indices(0, indices)
 
-        def attention_stub(q, raw_bank, bank, *_args):
+        def attention_stub(q: torch.Tensor, raw_bank: torch.Tensor, bank: torch.Tensor,
+                           *_args: object) -> torch.Tensor:
+            """Preserve main-bank autograd ownership in the attention stand-in."""
             del raw_bank
             return q.transpose(1, 2) + bank.mean(dim=1).view(1, 1, 1, 32)
 
-        def teacher_stub(index_q, index_key, merge_weight, teacher_query, bank, *_args):
+        def teacher_stub(index_q: torch.Tensor, index_key: torch.Tensor, merge_weight: torch.Tensor,
+                         teacher_query: torch.Tensor, bank: torch.Tensor, *_args: object) -> torch.Tensor:
+            """Expose whether the teacher incorrectly retains a main-bank gradient."""
             del index_key, merge_weight, teacher_query
             return index_q.sum() * bank.float().sum()
 
@@ -1031,7 +1102,41 @@ class TestCSA2Family(unittest.TestCase):
         with self.assertRaises((ValueError, TypeError)):
             CompressedSparseAttention2(module=source, use_fused_ops="true")
         with self.assertRaisesRegex(NotImplementedError, "TP=1"):
-            CompressedSparseAttention2(module=source, context={"tp_size": 2}, use_fused_ops=True)
+            CompressedSparseAttention2(
+                module=source, context={"tp_size": 2}, use_fused_ops=True, indexer_load_balance="zigzag",
+            )
         cp = CompressedSparseAttention2(module=source, context={"cp_size": 2})
         with self.assertRaisesRegex(RuntimeError, "must be bound"):
             cp.query_partition(2, torch.arange(2).unsqueeze(0))
+
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level1", card_mark="onecard", essential_mark="essential")
+    def test_fused_tp_keeps_complete_indexer_heads(self):
+        """Native LI receives replicated heads; only main heads contribute to teacher SUM.
+
+        Feature: Fused CSA2 tensor parallel.
+        Description: Verify explicit layouts and separate student/teacher reducers.
+        Expectation: Complete Indexer heads, sharded main sinks and a single logical KL gradient.
+        """
+        source = _source(True)
+        source.num_heads = 2
+        source.config.o_groups = 2
+        source.sinks = nn.Parameter(torch.zeros(2))
+        source.indexer.global_num_heads = 1
+        context = FamilyShardingContext(("tp", "cp"), {"tp": 2, "cp": 1}, {})
+        fused = CompressedSparseAttention2(module=source, context={"tp_size": 2}, use_fused_ops=True)
+        layout = family._sharding(module=fused, module_fqn="", member=None, context=context)
+        family._validate_layout(module=fused, sharding=layout, context=context)
+        self.assertTrue(layout.params["indexer.q_b_proj.weight"]["tp"].is_replicate())
+        self.assertTrue(layout.params["indexer.weights_proj.weight"]["tp"].is_replicate())
+        self.assertEqual(layout.params["sinks"]["tp"], Shard(0))
+        for loss_parallel, expected_scale in ((True, .5), (False, 1.)):
+            module = CompressedSparseAttention2(module=source, context={"tp_size": 2}, use_fused_ops=True)
+            binding = SimpleNamespace(mesh_binding=SimpleNamespace(
+                mesh_context=SimpleNamespace(tp_size=2, loss_parallel=loss_parallel),
+                axis_mesh=lambda _axis: SimpleNamespace(get_group=lambda: None),
+            ))
+            module.bind_parallel(binding)
+            self.assertIsNone(module.indexer_head_reducer())
+            self.assertIsNotNone(module.head_reducer())
+            self.assertEqual(module.indexer_gradient_scale(), expected_scale)
