@@ -28,7 +28,6 @@ import torch.distributed as dist
 
 from hyper_parallel.core.distributed_checkpoint.metadata import CHUNK_INFO
 from hyper_parallel.core.dtensor.layout import infer_slice_area_by_layout
-from hyper_parallel.core.dtensor.placement_types import StridedShard
 
 from .checkpoint_metadata import canonical_parameter_names, has_strided_placement
 
@@ -167,10 +166,10 @@ def _optimizer_reshard_plans(
         if tuple(parameter.shape) == tuple(full_shape):
             continue
         entry = (name, tuple(full_shape))
-        if has_strided_placement(layout):
+        if has_strided_placement(layout) and not getattr(layout, "tensor_map", None):
             strided[parameter] = entry
             continue
-        if not _is_plain_dim0_shard(layout):
+        if not any(placement.is_shard(0) for placement in (layout.placements or ())):
             off_axis[parameter] = entry
             continue
         plan = _optimizer_reshard_plan(parameter, name, full_shape, padded, layout)
@@ -208,7 +207,9 @@ def _optimizer_reshard_plan(
     area = infer_slice_area_by_layout(
         layout, rank_list.index(rank), tuple(layout.tensor_shape)
     )
-    offset = int(area[0][0])
+    # Restored moments are source-local: TP/EP has already sliced them before
+    # compilation. Remove the source block offset before applying FSDP.
+    offset = int(area[0][0]) % n_pad
     if offset % local_size:
         return None
     return (tuple(full_shape), offset // local_size, degree, n, n_pad)
@@ -308,7 +309,7 @@ def _reject_strided_resume(
     entry: Tuple[str, Tuple[int, ...]],
     slots: Any,
 ) -> None:
-    """Fail loudly when dense state cannot map onto a strided dim-0 shard."""
+    """Fail loudly when strided state has no resolved tensor-map geometry."""
     name, full_shape = entry
     if not isinstance(slots, dict):
         return
@@ -316,9 +317,8 @@ def _reject_strided_resume(
         return
     raise RuntimeError(
         f"Cannot reshard restored optimizer state for {name!r}: its dim-0 "
-        "FSDP shard is strided (for example TP and FSDP shard the same axis), "
-        "so the dense state has no single contiguous slice to map onto. "
-        "Resume with a layout that does not combine strided dim-0 shards."
+        "FSDP shard is strided but has no resolved tensor map. "
+        "The source-local checkpoint slice cannot be determined safely."
     )
 
 
@@ -334,10 +334,8 @@ def _reject_offaxis_resume(
         return
     raise RuntimeError(
         f"Cannot reshard restored optimizer state for {name!r}: its FSDP "
-        "shard is not a single contiguous dim-0 block (it shards another "
-        "axis or spans several mesh dims), so the dense state has no single "
-        "contiguous slice to map onto. Resume with a layout whose FSDP shard "
-        "uses one non-strided dim-0 placement."
+        "shard has no dim-0 placement. Source-local optimizer resharding "
+        "requires FSDP to slice dimension zero."
     )
 
 
@@ -366,15 +364,4 @@ def _has_dense_slot(slots: Dict[Any, Any], full_shape: Tuple[int, ...]) -> bool:
     return any(
         isinstance(value, torch.Tensor) and tuple(value.shape) == full_shape
         for value in slots.values()
-    )
-
-
-def _is_plain_dim0_shard(layout: Any) -> bool:
-    """Whether dim 0 is sharded by exactly one non-strided placement."""
-    placements = tuple(layout.placements or ())
-    shard_axes = [
-        index for index, placement in enumerate(placements) if placement.is_shard(0)
-    ]
-    return len(shard_axes) == 1 and not isinstance(
-        placements[shard_axes[0]], StridedShard
     )

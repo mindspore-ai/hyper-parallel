@@ -34,6 +34,8 @@ __all__ = ["GraphCompiler"]
 
 import logging
 import math
+import random
+from contextlib import contextmanager
 from copy import copy
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -68,6 +70,20 @@ from .tracer.dynamic_shapes import normalize_dynamic_arg_dims
 from .tracer.graph_tracer import run_traced_graph, trace_model_graph
 
 _LOG = logging.getLogger(__name__)
+
+
+@contextmanager
+def _preserve_python_rng():
+    """Keep tracing and graph passes from advancing the training RNG.
+
+    Lazy compilation happens again after checkpoint restore. Compiler-only
+    random draws must not change the restored Python random stream.
+    """
+    state = random.getstate()
+    try:
+        yield
+    finally:
+        random.setstate(state)
 
 
 class GraphCompiler:
@@ -347,6 +363,7 @@ class GraphCompiler:
             )
         return mixed_precision
 
+    @_preserve_python_rng()
     def compile(self, **inputs: Any) -> None:
         """
         Compile model into parallel graph

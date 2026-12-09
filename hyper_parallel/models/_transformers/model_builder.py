@@ -30,6 +30,7 @@ import torch
 from torch import nn
 
 from hyper_parallel import DTensor
+from hyper_parallel.core.dtensor.layout import Layout
 from hyper_parallel.core.activation_memory import ActivationWrapper
 from hyper_parallel.trainer.runtime.timers import get_timers
 from hyper_parallel.core.fully_shard.hsdp_utils import get_hsdp_state
@@ -566,6 +567,7 @@ def _materialize_and_load_model(
         if external_result.target_fqns != frozenset(external.parameters):
             raise RuntimeError("External materialization did not cover exactly its parameters")
     if load_base_model:
+        _attach_source_checkpoint_layouts(model)
         state = {"model": model}
         timers("pretrained_weights_load").start()
         HuggingFaceCheckpointer(weights_mapping=weights_mapping).load(
@@ -614,6 +616,25 @@ def _materialize_and_load_model(
     if external is not None:
         external.check_identities()
     return model
+
+
+def _attach_source_checkpoint_layouts(model: nn.Module) -> None:
+    """Describe graph TP/EP local storage before the compiler exists.
+
+    Materialization replaces meta parameters, so attach layouts to the live
+    tensors immediately before pretrained loading. Eager FSDP already owns
+    its parameter layouts and does not expose ``_source_shard_info``.
+    """
+    for name, (placements, mesh) in (getattr(model, "_source_shard_info", None) or {}).items():
+        if mesh is None or not any(placement.is_shard() for placement in placements):
+            continue
+        parameter = model.get_parameter(name)
+        if isinstance(parameter, DTensor):
+            continue
+        layout = Layout.from_device_mesh(mesh)
+        layout.set_placements(tuple(placements))
+        layout.placement_to_tensor_map(parameter.ndim)
+        parameter._sharding_spec = layout  # pylint: disable=protected-access
 
 
 def _validate_external_state_build(external: Any, compile_for_execution: bool,
@@ -742,6 +763,9 @@ def _finalize_materialized_model(model: nn.Module, model_init_dtype: Optional[st
     # Final dtype conversion belongs to the atomic build (05 stage-5 item
     # 5): the Trainer never patches model dtype after construction.
     apply_model_init_dtype(model, model_init_dtype)
+    # Parameter swapping during dtype conversion drops Python tensor attributes.
+    # Restore graph source layouts for verification and pre-compile export.
+    _attach_source_checkpoint_layouts(model)
     validate_materialized_modules(model)
     prepare_module_runtimes(model)
     if external is not None:

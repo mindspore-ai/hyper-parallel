@@ -15,6 +15,7 @@
 """Unit tests for graph-mode shard metadata in checkpoint payloads."""
 
 import unittest
+from unittest.mock import patch
 from types import SimpleNamespace
 
 import torch
@@ -148,6 +149,29 @@ class TestCheckpointGraphMetadata(unittest.TestCase):
         self.assertIs(payload["state.weight.exp_avg_sq"]._sharding_spec, layout)
         self.assertFalse(hasattr(payload["state.weight.step"], "_sharding_spec"))
 
+    def test_fp32_master_weights_carry_global_chunk_metadata(self) -> None:
+        """Feature: FP32 master weights retain graph checkpoint geometry.
+
+        Description: Serialize nested FQN tensors for a nonzero shard with trailing padding.
+        Expectation: DCP sees the global extent and valid rows, not a replicated local master.
+        """
+        model = nn.Linear(3, 2, bias=False).to(torch.bfloat16)
+        parameter = model.weight
+        layout = SimpleNamespace(placements=(StridedShard(0, 2),), tensor_shape=(16, 3))
+        parameter._sharding_spec = layout
+        chunk = ChunkInfo(ChunkStorageMetadata(offsets=(9, 0), sizes=(1, 3)), (10, 3), dim0_padding=(5, 8))
+        setattr(parameter, CHUNK_INFO, chunk)
+        main = nn.Parameter(parameter.detach().float())
+        payload = {"_mixed_precision_optimizer": {"fp32_from_fp16_params": {"weight": main}}}
+        callback = self._callback(model, {parameter: layout})
+
+        annotate_optimizer_state_dict(callback.trainer, payload)
+
+        self.assertIs(getattr(main, CHUNK_INFO), chunk)
+        self.assertIs(main._sharding_spec, layout)
+        self.assertEqual(main.dtype, torch.float32)
+        self.assertEqual(tuple(main.shape), (2, 3))
+
     def test_strided_optimizer_state_is_rejected(self) -> None:
         """A strided param with dense state cannot be exported and raises."""
         model = nn.Linear(2, 2, bias=False)
@@ -179,6 +203,27 @@ class TestCheckpointGraphMetadata(unittest.TestCase):
 
 class TestCheckpointManagerGraphExport(unittest.TestCase):
     """The manager attaches graph metadata before gathering weights."""
+
+    def test_hybrid_export_removes_padding_inside_each_source_block(self) -> None:
+        """Feature: Unpadded mixed-parallel HF export.
+
+        Description: Gather two source blocks, each with internal FSDP padding.
+        Expectation: Export contains only their logical rows in global order.
+        """
+        model = nn.Linear(3, 2, bias=False)
+        model.weight._sharding_spec = SimpleNamespace(has_uneven_shard=False)
+        model.weight.chunk_info = ChunkInfo(
+            chunk=ChunkStorageMetadata(offsets=(0, 0), sizes=(2, 3)),
+            global_shape=(10, 3), dim0_padding=(5, 8),
+        )
+        full = torch.arange(48).reshape(16, 3)
+        gathered = SimpleNamespace(full_tensor=lambda: full)
+        with patch(
+            "hyper_parallel.models._transformers.checkpoint_loader.DTensor.from_local_with_layout",
+            return_value=gathered,
+        ):
+            result = CheckpointManager(model)._gather_full_state_dict(keep_state_dict=True)
+        self.assertTrue(torch.equal(result["weight"], torch.cat((full[:5], full[8:13]))))
 
     def test_compiled_compiler_attaches_before_gather(self) -> None:
         """A compiled compiler annotates live parameters for the gather."""

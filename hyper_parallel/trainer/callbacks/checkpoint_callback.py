@@ -773,10 +773,12 @@ class CheckpointerCallback(Callback):
         """Distinguish graph-bound optimizers from pre-compile dense-state restore."""
         if getattr(self.trainer, "graph_compiler", None) is None:
             return False
-        return any(
-            isinstance(optimizer, ChainedOptimizer) and optimizer.parameter_views is not None
-            for optimizer in _as_list(self.trainer.optimizer)
-        )
+        for optimizer in _as_list(self.trainer.optimizer):
+            if isinstance(optimizer, MixedPrecisionOptimizer):
+                optimizer = optimizer.optimizer
+            if isinstance(optimizer, ChainedOptimizer) and optimizer.parameter_views is not None:
+                return True
+        return False
 
     def _restore_bound_graph_optimizer(self) -> None:
         """Apply deferred optimizer restore using the checkpointer's loading policy."""
