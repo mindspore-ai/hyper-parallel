@@ -481,9 +481,7 @@ class TestTagging(unittest.TestCase):
         producer = graph.call_function(torch.ops.aten.neg.default, args=(placeholder,))
         view = graph.call_function(torch.ops.aten.view.default, args=(producer, [-1]))
         before = graph.call_function(torch.ops.aten.relu.default, args=(view,))
-        sibling = graph.call_function(
-            torch.ops.aten.transpose.int, args=(view, 0, 1)
-        )
+        sibling = graph.call_function(torch.ops.aten.transpose.int, args=(view, 0, 1))
         mul_ = graph.call_function(
             torch.ops.aten.mul_.Tensor, args=(sibling, placeholder)
         )
@@ -522,9 +520,7 @@ class TestTagging(unittest.TestCase):
         producer = graph.call_function(torch.ops.aten.neg.default, args=(placeholder,))
         view = graph.call_function(torch.ops.aten.view.default, args=(producer, [-1]))
         before = graph.call_function(torch.ops.aten.relu.default, args=(view,))
-        mutation = graph.call_function(
-            torch.ops.aten.add_.Tensor, args=(producer, 1.0)
-        )
+        mutation = graph.call_function(torch.ops.aten.add_.Tensor, args=(producer, 1.0))
         graph.output((before, mutation))
         stack = {
             "": ("root", type(nn.Module)),
@@ -622,9 +618,7 @@ class TestRemat(unittest.TestCase):
                 model = _AliasModel()
                 ref_loss, ref_grads = _eager_reference(model, x, y)
                 joint = _trace(model, x, y)
-                ActivationCheckpointPass().run(
-                    joint.graph_module, config, model=model
-                )
+                ActivationCheckpointPass().run(joint.graph_module, config, model=model)
                 loss, grads, _ = run_traced_graph(joint, model, {"x": x, "y": y})
 
                 self.assertTrue(torch.allclose(loss, ref_loss, atol=1e-10))
@@ -1226,8 +1220,8 @@ class TestTrainerConfigProjection(unittest.TestCase):
         self.assertEqual(config.ac_selective_recompute_regions, None)
         self.assertEqual(config.ac_selective_recompute_modules, ["head"])
 
-    def test_selective_swap_warns_when_ignored(self):
-        """Selective swap targets are not supported in graph mode yet."""
+    def test_selective_swap_projects(self):
+        """Selective swap targets project onto graph-mode offload fields."""
         selective = SelectiveCheckpointConfig(
             recompute={"fc1": [0]},
             swap={"fc2": [0]},
@@ -1235,18 +1229,59 @@ class TestTrainerConfigProjection(unittest.TestCase):
         trainer_config = self._trainer_config(
             self._ac_config(mode="selective", selective=selective)
         )
-        with self.assertLogs("hyper_parallel.compile.pass_config", level="WARNING"):
-            config = build_pass_config_from_trainer_config(trainer_config)
+        config = build_pass_config_from_trainer_config(trainer_config)
         self.assertEqual(config.ac_selective_recompute_regions, [("fc1", [0])])
+        self.assertEqual(config.ac_selective_swap_regions, [("fc2", [0])])
+        self.assertIs(config.ac_config, trainer_config.activation_checkpoint)
 
-    def test_selective_swap_only_is_rejected(self):
-        """Graph mode cannot express a swap-only selective config yet."""
+    def test_selective_swap_only_projects(self):
+        """A swap-only selective config is expressible in graph mode."""
         selective = SelectiveCheckpointConfig(swap={"fc2": [0]})
         trainer_config = self._trainer_config(
             self._ac_config(mode="selective", selective=selective)
         )
-        with self.assertRaisesRegex(ValueError, "requires at least one recompute"):
-            build_pass_config_from_trainer_config(trainer_config)
+        config = build_pass_config_from_trainer_config(trainer_config)
+        self.assertEqual(config.ac_mode, "selective")
+        self.assertIsNone(config.ac_selective_recompute_regions)
+        self.assertIsNone(config.ac_selective_recompute_modules)
+        self.assertEqual(config.ac_selective_swap_regions, [("fc2", [0])])
+
+    def test_default_group_swap_only_carried_with_swap_targets(self):
+        """The eager ``group_swap`` default must not leak without swap regions.
+
+        ``FullExcludeRegionConfig`` / ``SelectiveCheckpointConfig`` default
+        ``group_swap`` to True; projecting that bare option would reject plain
+        recompute under pipeline parallelism. It is only carried when a swap
+        region actually exists (and then downgraded with a warning at runtime).
+        """
+        config = build_pass_config_from_trainer_config(
+            self._trainer_config(self._ac_config(mode="full", recompute_layer=[0, 1]))
+        )
+        self.assertIsNone(config.ac_swap_regions)
+        self.assertFalse(config.ac_full_group_swap)
+
+        config = build_pass_config_from_trainer_config(
+            self._trainer_config(
+                self._ac_config(
+                    mode="selective",
+                    selective=SelectiveCheckpointConfig(recompute={"fc1": [0]}),
+                )
+            )
+        )
+        self.assertIsNone(config.ac_selective_swap_regions)
+        self.assertFalse(config.ac_selective_group_swap)
+
+        config = build_pass_config_from_trainer_config(
+            self._trainer_config(
+                self._ac_config(
+                    mode="full",
+                    recompute_layer=[0, 1],
+                    exclude_region=FullExcludeRegionConfig(swap={"fc2": [0]}),
+                )
+            )
+        )
+        self.assertEqual(config.ac_swap_regions, [("fc2", [0])])
+        self.assertTrue(config.ac_full_group_swap)
 
     def test_full_save_regions_project(self):
         """``full.exclude_region.save`` projects to graph save exclusions."""
@@ -1264,13 +1299,12 @@ class TestTrainerConfigProjection(unittest.TestCase):
         self.assertEqual((config.ac_mode, config.ac_layer_indices), ("full", [0, 1]))
         self.assertEqual(config.ac_save_regions, [("fc1", [0])])
 
-    def test_swap_inputs_is_ignored_with_warning(self):
-        """``swap_inputs`` has no graph-mode counterpart and warns."""
+    def test_swap_inputs_is_ignored(self):
+        """``swap_inputs`` is not consumed by the eager AC plan or graph mode."""
         trainer_config = self._trainer_config(
             self._ac_config(mode="full", swap_inputs=True)
         )
-        with self.assertLogs("hyper_parallel.compile.pass_config", level="WARNING"):
-            config = build_pass_config_from_trainer_config(trainer_config)
+        config = build_pass_config_from_trainer_config(trainer_config)
         self.assertEqual(config.ac_mode, "full")
 
 

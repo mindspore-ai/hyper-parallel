@@ -12,11 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Unit tests for graph-mode CPU offload (attention activation swap).
+"""Unit tests for graph-mode activation swap.
 
-Covers config reuse (``activation_swap`` projection / validation), pipeline
-placement, attention-scope selection, budget ordering, view redirection, and
-numerical parity using CPU-safe stand-ins for the upstream ``ao::`` ops.
+Graph offload follows the eager ``activation_checkpoint.*.swap`` contract:
+recompute, save, and swap targets are resolved together, swap regions stay
+saved, the async chain mirrors eager's forward group offload / backward
+prefetch, and the final swap group is skipped like ``SwapManager`` does.
 """
 
 import copy
@@ -27,26 +28,35 @@ from unittest.mock import patch
 import torch
 from torch import fx, nn
 
+from hyper_parallel.compile import GraphCompiler
 from hyper_parallel.compile.pass_config import (
     PassConfig,
     build_pass_config_from_trainer_config,
 )
-from hyper_parallel.compile import GraphCompiler
-from hyper_parallel.compile.passes.cpu_offload import CpuOffloadPass
 from hyper_parallel.compile.passes import cpu_offload as offload_module
+from hyper_parallel.compile.passes.activation_checkpoint import (
+    ActivationCheckpointPass,
+    _CheckpointScope,
+    _ResolvedSwapTarget,
+    prepare_activation_checkpoint,
+)
+from hyper_parallel.compile.passes.cpu_offload import (
+    _group_backward_boundaries,
+    apply_swap_offload,
+)
 from hyper_parallel.compile.passes.pipeline import PassPipeline
 from hyper_parallel.compile.tracer.graph_tracer import (
     run_traced_graph,
     trace_model_graph,
 )
-from hyper_parallel.models._transformers.model_builder import (
-    _apply_activation_features,
+from hyper_parallel.trainer.config.parallelism import (
+    FullCheckpointConfig,
+    FullExcludeRegionConfig,
 )
-from hyper_parallel.models.build_options import CompileConfig
 
 
 class _Attention(nn.Module):
-    """Small multi-head-free attention with saved q/k/v and softmax values."""
+    """Small attention with saved q/k/v and softmax values."""
 
     def __init__(self, dim: int) -> None:
         """Create the three projections."""
@@ -60,16 +70,12 @@ class _Attention(nn.Module):
         query = self.q(x)
         key = self.k(x)
         value = self.v(x)
-        # ``@`` lowers through the composite ``aten.matmul`` kernel on older
-        # torch releases, which specializes symbolic sizes while broadcasting
-        # and defeats the dynamic-shape trace. Use the explicit ``bmm`` here so
-        # this test exercises CPU offload, not that kernel's shape handling.
         scores = torch.softmax(torch.bmm(query, key.transpose(-1, -2)), dim=-1)
         return torch.bmm(scores, value)
 
 
 class _Block(nn.Module):
-    """Transformer-like block with an offload scope and an out-of-scope MLP."""
+    """Transformer-like block with attention and an out-of-scope MLP."""
 
     def __init__(self, dim: int) -> None:
         """Create attention and the MLP."""
@@ -85,11 +91,12 @@ class _Block(nn.Module):
 
 
 class _Model(nn.Module):
-    """Two-block model with the attention module named ``self_attn``."""
+    """Repeated blocks exposing the ``self_attn`` swap marker."""
 
-    def __init__(self, dim: int = 64, num_blocks: int = 2) -> None:
+    def __init__(self, dim: int = 512, num_blocks: int = 2) -> None:
         """Register the repeated blocks."""
         super().__init__()
+        self.gradient_checkpointing = False
         self.layers = nn.ModuleList(_Block(dim) for _ in range(num_blocks))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -99,16 +106,45 @@ class _Model(nn.Module):
         return x
 
 
-class _NoAttentionModel(nn.Module):
-    """Model without the eager attention-swap discovery marker."""
+class _ChannelsLastAttention(nn.Module):
+    """Attention stand-in producing non-contiguous ``channels_last`` values."""
 
-    def __init__(self, dim: int = 64) -> None:
-        """Create a plain MLP stack."""
+    def __init__(self) -> None:
+        """Create the scalar parameter that keeps the graph differentiable."""
         super().__init__()
-        self.layers = nn.ModuleList(nn.Linear(dim, dim) for _ in range(2))
+        self.scale = nn.Parameter(torch.ones(1))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Run the linear stack."""
+        """Square a ``channels_last`` activation so backward saves it directly."""
+        y = x.permute(0, 2, 3, 1).contiguous(memory_format=torch.channels_last)
+        z = y * y * self.scale
+        return z.permute(0, 3, 1, 2)
+
+
+class _ChannelsLastBlock(nn.Module):
+    """Residual block using the channels-last attention."""
+
+    def __init__(self) -> None:
+        """Register the attention module."""
+        super().__init__()
+        self.self_attn = _ChannelsLastAttention()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Run the residual attention."""
+        return self.self_attn(x) + x
+
+
+class _ChannelsLastModel(nn.Module):
+    """Repeated channels-last blocks exposing the swap marker."""
+
+    def __init__(self, num_blocks: int = 2) -> None:
+        """Register the repeated blocks."""
+        super().__init__()
+        self.gradient_checkpointing = False
+        self.layers = nn.ModuleList(_ChannelsLastBlock() for _ in range(num_blocks))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Run every block."""
         for layer in self.layers:
             x = layer(x)
         return x
@@ -122,6 +158,45 @@ def _train_fn(model: nn.Module, x: torch.Tensor) -> torch.Tensor:
 def _trace(model: nn.Module, x: torch.Tensor):
     """Trace the joint forward/backward graph."""
     return trace_model_graph(model, _train_fn, {"x": x})
+
+
+def _fake_offload(tensor: torch.Tensor) -> torch.Tensor:
+    """CPU-safe ``ao::offload`` stand-in."""
+    return tensor.detach().to(device="cpu").clone()
+
+
+def _fake_reload(tensor, device, original_size=None, original_stride=None):
+    """CPU-safe ``ao::reload`` stand-in."""
+    size = original_size if original_size is not None else list(tensor.shape)
+    stride = original_stride if original_stride is not None else list(tensor.stride())
+    return torch.empty_strided(
+        tuple(size), tuple(stride), dtype=tensor.dtype, device=device
+    ).copy_(tensor)
+
+
+def _fake_wait(tensor, keepalive=None, last_use_of_storage=None):  # pylint: disable=unused-argument
+    """CPU-safe ``ao::wait_tensor`` stand-in."""
+    return tensor
+
+
+def _fake_wait_free(tensor, keepalive=None, last_use_of_storage=None):  # pylint: disable=unused-argument
+    """``ao::wait_tensor`` stand-in that frees the kept-alive storage."""
+    if keepalive is not None:
+        keepalive.untyped_storage().resize_(0)
+    return tensor
+
+
+def _patch_fake_ao(free_waits: bool = False):
+    """Patch the helper onto CPU-safe stand-ins, independent of the torch build."""
+    wait = _fake_wait_free if free_waits else _fake_wait
+    return patch.multiple(
+        offload_module,
+        _AO_OFFLOAD=_fake_offload,
+        _AO_RELOAD=_fake_reload,
+        _AO_WAIT=wait,
+        _AO_OPS=frozenset((_fake_offload, _fake_reload, wait)),
+        _AO_AVAILABLE=True,
+    )
 
 
 def _ao_name(target):
@@ -148,7 +223,7 @@ def _ao_nodes(graph_module):
 
 
 def _offload_sources(graph_module):
-    """Return the producer nodes wrapped by ``ao.offload``."""
+    """Return producer nodes wrapped by ``ao.offload``."""
     return [
         node.args[0]
         for node in _ao_nodes(graph_module)
@@ -156,288 +231,488 @@ def _offload_sources(graph_module):
     ]
 
 
-def _fake_offload(tensor: torch.Tensor) -> torch.Tensor:
-    """CPU-safe ``ao::offload`` stand-in."""
-    return tensor.detach().to(device="cpu").clone()
+def _module_fqns(node):
+    """Return every ``nn_module_stack`` FQN on ``node``."""
+    return [fqn for fqn, _ in (node.meta.get("nn_module_stack") or {}).values()]
 
 
-def _fake_reload(tensor, device, original_size=None, original_stride=None):
-    """CPU-safe ``ao::reload`` stand-in."""
-    size = original_size if original_size is not None else list(tensor.shape)
-    stride = original_stride if original_stride is not None else list(tensor.stride())
-    return torch.empty_strided(
-        tuple(size), tuple(stride), dtype=tensor.dtype, device=device
-    ).copy_(tensor)
-
-
-def _fake_wait(tensor, keepalive=None, last_use_of_storage=None):  # pylint: disable=unused-argument
-    """CPU-safe ``ao::wait_tensor`` stand-in."""
-    return tensor
-
-
-def _fake_wait_free(tensor, keepalive=None, last_use_of_storage=None):  # pylint: disable=unused-argument
-    """``ao::wait_tensor`` stand-in that frees ``keepalive`` storage like the real op.
-
-    The real op calls ``keepalive.untyped_storage().resize_(0)`` after the async
-    transfer. Emulating that here makes a premature wait observable instead of
-    being hidden by a no-op clone.
-    """
-    if keepalive is not None:
-        keepalive.untyped_storage().resize_(0)
-    return tensor
-
-
-def _patch_fake_ao(free_waits: bool = False):
-    """Patch the pass onto CPU-safe stand-ins, independent of the torch build."""
-    wait = _fake_wait_free if free_waits else _fake_wait
-    return patch.multiple(
-        offload_module,
-        _AO_OFFLOAD=_fake_offload,
-        _AO_RELOAD=_fake_reload,
-        _AO_WAIT=wait,
-        _AO_OPS=frozenset((_fake_offload, _fake_reload, wait)),
-        _AO_AVAILABLE=True,
+def _under(node, fqn: str) -> bool:
+    """Whether ``node`` originated at or below ``fqn``."""
+    return any(
+        value == fqn or value.startswith(f"{fqn}.") for value in _module_fqns(node)
     )
 
 
-class TestCpuOffloadConfig(unittest.TestCase):
-    """The dynamic ``activation_swap`` field drives graph-mode offload."""
-
-    def test_defaults_are_off(self):
-        """Default config keeps offload disabled and uses finite budgets."""
-        cfg = PassConfig()
-        self.assertEqual(cfg.activation_swap, "none")
-        self.assertEqual(cfg.offload_budget_gb, 64.0)
-        self.assertEqual(cfg.offload_prefetch_n_layers, 1)
-
-    def test_mode_acceptance_and_combination_bans(self):
-        """Accept ``attention`` and reject unknown modes / forbidden combos."""
-        cfg = PassConfig(activation_swap="attention")
-        self.assertEqual(cfg.activation_swap, "attention")
-        with self.assertRaisesRegex(ValueError, "activation_swap"):
-            PassConfig(activation_swap="all")
-        with self.assertRaisesRegex(ValueError, "activation checkpointing"):
-            PassConfig(activation_swap="attention", ac_mode="full")
-        with self.assertRaisesRegex(ValueError, "pipeline"):
-            PassConfig(activation_swap="attention", pp_enabled=True)
-
-    def test_budget_and_prefetch_validation(self):
-        """Graph-only knobs still reject nonsense values."""
-        for invalid in (-1, True, "100", float("nan")):
-            with self.subTest(invalid=invalid):
-                with self.assertRaisesRegex(ValueError, "offload_budget_gb"):
-                    PassConfig(activation_swap="attention", offload_budget_gb=invalid)
-        for invalid in (-1, True, 1.5):
-            with self.subTest(invalid=invalid):
-                with self.assertRaisesRegex(ValueError, "offload_prefetch_n_layers"):
-                    PassConfig(
-                        activation_swap="attention",
-                        offload_prefetch_n_layers=invalid,
-                    )
-
-    def test_trainer_projection_reuses_activation_swap(self):
-        """``TrainerConfig.activation_swap`` lands on ``PassConfig``."""
-        config = SimpleNamespace(
-            activation_swap="attention",
-            fsdp_config=SimpleNamespace(dp_shard_size=1, edp_shard_size=1),
-            compile=CompileConfig(),
-        )
-        result = build_pass_config_from_trainer_config(config)
-        self.assertEqual(result.activation_swap, "attention")
+def _run_pass(joint, model, config: PassConfig):
+    """Run the combined activation-checkpoint + swap pass."""
+    ActivationCheckpointPass().run(joint.graph_module, config, model=model)
+    return joint.graph_module
 
 
-class TestGraphModeSwapWiring(unittest.TestCase):
-    """The unified off configuration leaves the live model unwrapped."""
-
-    def test_off_mode_leaves_model_unwrapped(self):
-        """An inactive unified configuration is a no-op before graph capture."""
-        model = nn.Linear(4, 4)
-        result = _apply_activation_features(
-            model,
-            SimpleNamespace(mode="off"),
-            False,
-        )
-        self.assertIs(result, model)
+def _selective_swap_config(layers=(0, 1), **kwargs) -> PassConfig:
+    """Build a selective swap-only config for ``self_attn`` regions."""
+    return PassConfig(
+        fsdp_enabled=False,
+        enable_overlap=False,
+        ac_mode="selective",
+        ac_selective_swap_regions=[("self_attn", list(layers))],
+        **kwargs,
+    )
 
 
-class TestCpuOffloadPipeline(unittest.TestCase):
-    """Pipeline placement follows AC and precedes FSDP."""
+class TestSwapConfig(unittest.TestCase):
+    """PassConfig projects and validates the AC swap surface."""
 
-    def test_pass_is_added_only_for_attention_swap(self):
-        """``attention`` adds exactly one pass; the default adds none."""
-        enabled = PassPipeline(
+    def test_defaults_disable_swap(self):
+        """No swap targets means no graph offload."""
+        config = PassConfig(ac_mode="off")
+        self.assertIsNone(config.ac_swap_regions)
+        self.assertIsNone(config.ac_selective_swap_regions)
+        self.assertFalse(config.ac_full_group_swap)
+
+    def test_swap_requires_active_ac_mode(self):
+        """Swap targets are only valid with full/selective/hybrid AC."""
+        with self.assertRaisesRegex(ValueError, "ac_mode"):
+            PassConfig(ac_mode="off", ac_swap_regions=[("self_attn", [0])])
+
+    def test_swap_conflicts_are_rejected(self):
+        """Save/swap and recompute/swap target conflicts fail fast."""
+        with self.assertRaisesRegex(ValueError, "conflict"):
             PassConfig(
-                fsdp_enabled=False,
-                enable_overlap=False,
-                activation_swap="attention",
+                ac_mode="full",
+                ac_swap_regions=[("self_attn", [0])],
+                ac_save_regions=[("self_attn", [0])],
             )
-        ).build()
-        enabled_names = [type(p).__name__ for p in enabled.passes]
-        self.assertEqual(enabled_names.count("CpuOffloadPass"), 1)
+        with self.assertRaisesRegex(ValueError, "conflict"):
+            PassConfig(
+                ac_mode="selective",
+                ac_selective_recompute_regions=[("self_attn", [0])],
+                ac_selective_swap_regions=[("self_attn", [0])],
+            )
 
-        disabled = PassPipeline(
-            PassConfig(fsdp_enabled=False, enable_overlap=False)
-        ).build()
-        disabled_names = [type(p).__name__ for p in disabled.passes]
-        self.assertNotIn("CpuOffloadPass", disabled_names)
+    def test_hybrid_cross_domain_overlap_is_rejected(self):
+        """A hybrid module cannot be both full-swap and selective-recompute."""
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            PassConfig(
+                ac_mode="hybrid",
+                ac_layer_indices=[0, 1],
+                ac_swap_regions=[("self_attn", [0])],
+                ac_selective_recompute_regions=[("self_attn", [0])],
+            )
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            PassConfig(
+                ac_mode="hybrid",
+                ac_layer_indices=[0, 1],
+                ac_swap_regions=[("self_attn", [0])],
+                ac_selective_recompute_regions=[("self_attn.q_proj", [0])],
+            )
 
+    def test_hybrid_disjoint_full_swap_and_selective_recompute_is_allowed(self):
+        """Non-overlapping full-swap and selective-recompute targets are valid."""
+        config = PassConfig(
+            ac_mode="hybrid",
+            ac_layer_indices=[0, 1],
+            ac_swap_regions=[("self_attn", [0])],
+            ac_selective_recompute_regions=[("fc1", [0])],
+        )
+        self.assertEqual(config.ac_swap_regions, [("self_attn", [0])])
 
-class TestCpuOffloadPass(unittest.TestCase):
-    """The pass selects attention activations and rewrites the joint graph."""
-
-    def setUp(self) -> None:
-        """Trace a representative two-block attention model."""
-        torch.manual_seed(0)
-        fake_ao = _patch_fake_ao()
-        fake_ao.start()
-        self.addCleanup(fake_ao.stop)
-        self.model = _Model(dim=512, num_blocks=2)
-        self.x = torch.randn(16, 32, 512)
-        self.joint = _trace(self.model, self.x)
-
-    def _run(self, **kwargs):
-        """Run the pass with the requested graph-only knobs."""
+    def test_hybrid_dual_domain_swap_projection(self):
+        """Hybrid projects both full and selective swap into ordered groups."""
+        model = _Model(dim=32, num_blocks=3)
         config = PassConfig(
             fsdp_enabled=False,
             enable_overlap=False,
-            activation_swap="attention",
-            **kwargs,
+            ac_mode="hybrid",
+            ac_layer_indices=[0],
+            ac_swap_regions=[("self_attn", [0])],
+            ac_selective_swap_regions=[("self_attn", [2])],
         )
-        return CpuOffloadPass().run(self.joint.graph_module, config, model=self.model)
+        scope = prepare_activation_checkpoint(model, config)
+        self.assertEqual(scope.swap_group_order, ("full:0", "selective:2:self_attn"))
+        self.assertEqual(set(scope.swap_domain_options), {"full", "selective"})
+        self.assertEqual(
+            scope.swap_fqns,
+            frozenset({"layers.0.self_attn", "layers.2.self_attn"}),
+        )
 
-    def test_rewrites_attention_activations(self):
-        """Offload/reload/wait are paired, attention-scoped, and waited."""
-        graph_module = self._run()
+    def test_full_swap_outside_full_scope_raises(self):
+        """A full swap region on a non-selected layer is rejected."""
+        with self.assertRaisesRegex(ValueError, "outside the full recompute"):
+            PassConfig(
+                ac_mode="full",
+                ac_layer_indices=[0],
+                ac_swap_regions=[("self_attn", [1])],
+            )
+
+    def test_removed_legacy_swap_kwargs_are_rejected(self):
+        """Removed attention-swap knobs no longer construct a PassConfig."""
+        for kwargs in (
+            {"activation_swap": "attention"},
+            {"offload_budget_gb": 8.0},
+            {"offload_prefetch_n_layers": 2},
+        ):
+            with self.assertRaises(TypeError):
+                PassConfig(**kwargs)
+
+    def test_pipeline_parallel_swap_is_rejected(self):
+        """Graph swap does not support pipeline parallel yet."""
+        with self.assertRaisesRegex(ValueError, "pipeline"):
+            _selective_swap_config(pp_enabled=True)
+
+    def test_group_swap_and_cpu_pool_options_are_accepted(self):
+        """The config surface accepts eager options; the runtime downgrades them."""
+        config = _selective_swap_config(ac_selective_group_swap=True)
+        self.assertTrue(config.ac_selective_group_swap)
+        config = _selective_swap_config(ac_selective_cpu_pool_mb=8)
+        self.assertEqual(config.ac_selective_cpu_pool_mb, 8)
+
+    def test_inert_swap_options_allow_pipeline_parallel(self):
+        """Options without swap regions must not trip the swap+PP gate.
+
+        The eager config defaults ``group_swap`` to True, so plain full/selective
+        recompute would otherwise be rejected as graph swap under PP.
+        """
+        PassConfig(
+            ac_mode="full",
+            ac_layer_indices=[0, 1],
+            ac_full_group_swap=True,
+            pp_enabled=True,
+        )
+        PassConfig(
+            ac_mode="selective",
+            ac_selective_recompute_regions=[("self_attn", [0])],
+            ac_selective_group_swap=True,
+            pp_enabled=True,
+        )
+
+
+class TestPipelinePlacement(unittest.TestCase):
+    """Swap is emitted by the AC pass, not by a separate pass."""
+
+    def test_swap_only_selective_runs_ac_pass(self):
+        """A swap-only selective config still schedules the AC pass."""
+        names = [
+            type(pass_obj).__name__
+            for pass_obj in PassPipeline(_selective_swap_config()).build().passes
+        ]
+        self.assertIn("ActivationCheckpointPass", names)
+        self.assertNotIn("CpuOffloadPass", names)
+
+
+class TestSwapOffload(unittest.TestCase):
+    """The combined pass offloads exactly the configured swap regions."""
+
+    def setUp(self) -> None:
+        """Patch CPU-safe ao stand-ins and trace a two-block model."""
+        patcher = _patch_fake_ao()
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        torch.manual_seed(0)
+        self.model = _Model(dim=128, num_blocks=2)
+        self.x = torch.randn(8, 16, 128)
+        self.joint = _trace(self.model, self.x)
+
+    def test_offloads_configured_region_and_skips_last_group(self):
+        """Only the non-final swap group is offloaded, matching eager."""
+        gm = _run_pass(self.joint, self.model, _selective_swap_config())
+        sources = _offload_sources(gm)
+        self.assertTrue(sources, "expected layer 0 attention activations to offload")
+        self.assertTrue(
+            all(_under(node, "layers.0.self_attn") for node in sources),
+            "offloaded a tensor outside the configured layer-0 swap region",
+        )
+        self.assertFalse(
+            any(_under(node, "layers.1.self_attn") for node in sources),
+            "eager skips the final swap group; the graph pass must match",
+        )
+
         counts = {}
-        for node in _ao_nodes(graph_module):
+        for node in _ao_nodes(gm):
             name = _ao_name(node.target)
             counts[name] = counts.get(name, 0) + 1
-        self.assertGreater(counts.get("ao.offload", 0), 0)
         self.assertEqual(counts.get("ao.offload"), counts.get("ao.reload"))
         self.assertEqual(counts.get("ao.offload") * 2, counts.get("ao.wait"))
 
-        sources = _offload_sources(graph_module)
-        self.assertTrue(sources, "expected attention activations to be offloaded")
-        for source in sources:
-            stack = source.meta.get("nn_module_stack") or {}
-            fqns = [fqn for fqn, _ in stack.values()]
-            self.assertTrue(
-                any(fqn.rsplit(".", 1)[-1] == "self_attn" for fqn in fqns),
-                f"offloaded a non-attention activation: {source.name} {fqns}",
-            )
-
-        reloads = [
-            node
-            for node in _ao_nodes(graph_module)
-            if _ao_name(node.target) == "ao.reload"
-        ]
-        self.assertTrue(reloads)
-        for reload in reloads:
-            self.assertTrue(reload.users)
-            self.assertTrue(
-                all(_ao_name(user.target) == "ao.wait" for user in reload.users),
-                f"reload {reload.name} is not waited before use",
-            )
-
-        # Every forward wait must pin the storage free to the last forward read
-        # through ``last_use_of_storage`` so a reorder pass cannot hoist it.
+    def test_reload_is_waited_before_use(self):
+        """Each reload has a wait and each forward wait pins its last-use edge."""
+        gm = _run_pass(self.joint, self.model, _selective_swap_config())
+        for node in _ao_nodes(gm):
+            if _ao_name(node.target) == "ao.reload":
+                self.assertTrue(node.users)
+                self.assertTrue(
+                    all(_ao_name(user.target) == "ao.wait" for user in node.users),
+                    f"reload {node.name} is not waited before use",
+                )
         forward_waits = [
             node
-            for node in _ao_nodes(graph_module)
+            for node in _ao_nodes(gm)
             if _ao_name(node.target) == "ao.wait" and len(node.args) == 3
         ]
         self.assertTrue(forward_waits)
         for wait in forward_waits:
-            self.assertIsNotNone(
-                wait.args[2],
-                f"forward wait {wait.name} has no last-use storage edge",
+            self.assertIsNotNone(wait.args[2])
+
+    def test_backward_boundaries_cover_groups_without_candidates(self):
+        """Prefetch anchors exist even for a group with no offload candidate.
+
+        The final eager swap group is skipped for offload but still has backward
+        compute; the preceding group prefetches its reload at that boundary.
+        """
+        joint = _trace(self.model, self.x)
+        gm = joint.graph_module
+        targets = (
+            _ResolvedSwapTarget("full", 0, "layers.0", -1, "", "layers.0", "full:0"),
+            _ResolvedSwapTarget("full", 1, "layers.1", -1, "", "layers.1", "full:1"),
+        )
+        scope = _CheckpointScope(
+            swap_targets=targets,
+            swap_fqns=frozenset(target.module_fqn for target in targets),
+            swap_group_order=("full:0", "full:1"),
+        )
+        order = {node: index for index, node in enumerate(gm.graph.nodes)}
+        boundaries = _group_backward_boundaries(gm, scope, order)
+        self.assertEqual(set(boundaries), {"full:0", "full:1"})
+        for node in boundaries.values():
+            self.assertTrue(node.meta.get("autograd_backward"))
+
+    def test_reload_is_prefetched_before_next_group_backward(self):
+        """A non-final group's reload lands at the next group's backward boundary.
+
+        With two selective swap layers the final group is skipped, so layer 0's
+        reloads must be prefetched before layer 1's backward compute rather than
+        waited at layer 0's own first backward consumer.
+        """
+        gm = _run_pass(self.joint, self.model, _selective_swap_config())
+        nodes = list(gm.graph.nodes)
+        positions = {node: index for index, node in enumerate(nodes)}
+        ao_nodes = set(_ao_nodes(gm))
+
+        reloads = [node for node in ao_nodes if _ao_name(node.target) == "ao.reload"]
+        self.assertTrue(reloads, "expected layer 0 activations to reload")
+
+        first_layer0_bwd = min(
+            positions[node]
+            for node in nodes
+            if node.op == "call_function"
+            and node.meta.get("autograd_backward")
+            and node not in ao_nodes
+            and _under(node, "layers.0")
+        )
+        for reload in reloads:
+            self.assertLess(
+                positions[reload],
+                first_layer0_bwd,
+                "reload must be prefetched before the consuming group's backward",
             )
 
-    def test_budget_selects_largest_first(self):
-        """A small budget selects fewer activations than the default."""
-        self.joint = _trace(self.model, self.x)
-        unlimited = self._run(offload_budget_gb=0.0)
-        self.joint = _trace(self.model, self.x)
-        limited = self._run(offload_budget_gb=0.003)
-        self.assertGreater(len(_offload_sources(limited)), 0)
-        self.assertLess(
-            len(_offload_sources(limited)), len(_offload_sources(unlimited))
+        # The reload block is contiguous and immediately precedes a layer-1
+        # backward node, i.e. the next swap group's backward boundary.
+        anchor = nodes[max(positions[reload] for reload in reloads) + 1]
+        self.assertTrue(
+            _under(anchor, "layers.1"),
+            f"reloads should be prefetched at the next group's boundary, got "
+            f"{anchor.name} ({_module_fqns(anchor)})",
         )
 
-    def test_missing_attention_raises_like_eager(self):
-        """The eager contract requires ``self_attn``; graph mode matches it."""
-        model = _NoAttentionModel(dim=512)
-        joint = _trace(model, torch.randn(16, 32, 512))
-        with self.assertRaisesRegex(ValueError, "self_attn"):
-            CpuOffloadPass().run(
-                joint.graph_module,
-                PassConfig(
-                    fsdp_enabled=False,
-                    enable_overlap=False,
-                    activation_swap="attention",
-                ),
-                model=model,
+    def test_backward_wait_keeps_cpu_tensor_as_keepalive(self):
+        """The backward wait passes the host tensor as keepalive so it frees.
+
+        Upstream ``ao.wait_tensor`` frees its ``keepalive`` storage after the
+        H2D copy; the reload wait must therefore keep the forward host tensor
+        (the ``ao.wait`` result), not re-use it as ``last_use_of_storage``.
+        """
+        gm = _run_pass(self.joint, self.model, _selective_swap_config())
+        backward_waits = [
+            node
+            for node in _ao_nodes(gm)
+            if _ao_name(node.target) == "ao.wait" and len(node.args) == 2
+        ]
+        self.assertTrue(backward_waits, "expected reload waits")
+        for wait in backward_waits:
+            self.assertEqual(_ao_name(wait.args[0].target), "ao.reload")
+            self.assertEqual(_ao_name(wait.args[1].target), "ao.wait")
+
+    def test_non_contiguous_activation_restores_stride(self):
+        """A channels-last activation offloads and reloads with its stride."""
+        model = _ChannelsLastModel(num_blocks=2)
+        x = torch.randn(2, 4, 3, 3)
+        config = _selective_swap_config()
+
+        reference = copy.deepcopy(model)
+        reference_loss = _train_fn(reference, x)
+        reference_loss.backward()
+        expected_grads = {
+            name: param.grad.clone() for name, param in reference.named_parameters()
+        }
+
+        joint = _trace(model, x)
+        with _patch_fake_ao(free_waits=True):
+            gm = _run_pass(joint, model, config)
+            sources = _offload_sources(gm)
+            self.assertTrue(
+                any(not node.meta["val"].is_contiguous() for node in sources),
+                "expected a non-contiguous channels_last activation to offload",
+            )
+            reload_strides = [
+                node.args[3]
+                for node in _ao_nodes(gm)
+                if _ao_name(node.target) == "ao.reload"
+            ]
+            self.assertTrue(
+                any(stride is not None for stride in reload_strides),
+                "non-contiguous reload must replay the original stride",
+            )
+            loss, grads, _ = run_traced_graph(joint, model, {"x": x})
+
+        self.assertLess((loss - reference_loss).abs().item(), 1e-6)
+        actual_grads = dict(zip(dict(model.named_parameters()), grads))
+        for name, expected in expected_grads.items():
+            torch.testing.assert_close(
+                actual_grads[name], expected, rtol=1e-5, atol=1e-6
             )
 
-    def test_unavailable_ao_ops_raise(self):
-        """Requesting offload without the ``ao::`` ops fails loudly."""
-        with patch.object(offload_module, "_AO_AVAILABLE", False):
-            with self.assertRaisesRegex(RuntimeError, "offload_ops"):
-                self._run()
+    def test_selective_swap_does_not_recompute(self):
+        """swap-only selective leaves recompute inactive."""
+        gm = _run_pass(self.joint, self.model, _selective_swap_config())
+        self.assertFalse(any(node.meta.get("ac_recomputed") for node in gm.graph.nodes))
 
-    def test_prefetch_moves_reloads_earlier(self):
-        """Prefetch pulls at least one reload toward an earlier region."""
-        self.joint = _trace(self.model, self.x)
+    def test_full_swap_region_is_saved_and_not_recomputed(self):
+        """Full mode keeps the swap region saved while it recomputes the block."""
         config = PassConfig(
             fsdp_enabled=False,
             enable_overlap=False,
-            activation_swap="attention",
-            offload_prefetch_n_layers=0,
+            ac_mode="full",
+            ac_layer_indices=[0, 1],
+            ac_swap_regions=[("self_attn", [0, 1])],
         )
-        graph_module = CpuOffloadPass().run(
-            self.joint.graph_module, config, model=self.model
+        gm = _run_pass(self.joint, self.model, config)
+        self.assertTrue(
+            any(
+                node.meta.get("ac_recomputed") and _under(node, "layers.0.mlp")
+                for node in gm.graph.nodes
+            ),
+            "full mode must still recompute the non-swap MLP",
         )
-        roots = offload_module._attention_roots(graph_module, self.model)
-        moved = offload_module._prefetch_reloads(graph_module, 1, roots)
-        self.assertGreater(moved, 0, f"expected prefetched reloads, moved={moved}")
+        self.assertFalse(
+            any(
+                node.meta.get("ac_recomputed") and _under(node, "layers.0.self_attn")
+                for node in gm.graph.nodes
+            ),
+            "swap regions must not be duplicated for recompute",
+        )
+        self.assertTrue(_offload_sources(gm))
+
+    def test_full_swap_with_recompute_is_numerically_exact(self):
+        """Recompute duplicates downstream of a swap region read the reload."""
+        config = PassConfig(
+            fsdp_enabled=False,
+            enable_overlap=False,
+            ac_mode="full",
+            ac_layer_indices=[0, 1],
+            ac_swap_regions=[("self_attn", [0, 1])],
+        )
+        reference = copy.deepcopy(self.model)
+        reference_loss = _train_fn(reference, self.x)
+        reference_loss.backward()
+        expected_grads = {
+            name: param.grad.clone() for name, param in reference.named_parameters()
+        }
+
+        with _patch_fake_ao(free_waits=True):
+            _run_pass(self.joint, self.model, config)
+            loss, grads, _ = run_traced_graph(self.joint, self.model, {"x": self.x})
+
+        self.assertLess((loss - reference_loss).abs().item(), 1e-6)
+        actual_grads = dict(zip(dict(self.model.named_parameters()), grads))
+        for name, expected in expected_grads.items():
+            torch.testing.assert_close(
+                actual_grads[name], expected, rtol=1e-5, atol=1e-6
+            )
+
+    def test_group_swap_and_cpu_pool_downgrade_with_warning(self):
+        """Eager-only options downgrade to per-tensor transfers, not a failure."""
+        for kwargs, needle in (
+            ({"ac_selective_group_swap": True}, "group_swap"),
+            ({"ac_selective_cpu_pool_mb": 8}, "cpu_pool"),
+        ):
+            with self.subTest(kwargs=kwargs):
+                joint = _trace(self.model, self.x)
+                with self.assertLogs(
+                    "hyper_parallel.compile.passes.cpu_offload", level="WARNING"
+                ) as logs:
+                    gm = _run_pass(joint, self.model, _selective_swap_config(**kwargs))
+                self.assertTrue(
+                    any(needle in message for message in logs.output),
+                    f"expected a {needle} downgrade warning, got {logs.output}",
+                )
+                self.assertTrue(_offload_sources(gm))
+
+    def test_trainer_default_group_swap_downgrades(self):
+        """The trainer path carries eager's default ``group_swap=True`` as a warning."""
+        activation_checkpoint = SimpleNamespace(
+            mode="full",
+            full=FullCheckpointConfig(
+                recompute_layer=[0, 1],
+                exclude_region=FullExcludeRegionConfig(swap={"self_attn": [0, 1]}),
+            ),
+            selective=None,
+            swap_inputs=False,
+            allow_cache_entry_mutation=False,
+        )
+        trainer_config = SimpleNamespace(
+            fsdp_config=SimpleNamespace(dp_shard_size=1, edp_shard_size=1),
+            activation_checkpoint=activation_checkpoint,
+        )
+        config = build_pass_config_from_trainer_config(trainer_config)
+        self.assertTrue(config.ac_full_group_swap)
+        joint = _trace(self.model, self.x)
+        with self.assertLogs(
+            "hyper_parallel.compile.passes.cpu_offload", level="WARNING"
+        ) as logs:
+            gm = _run_pass(joint, self.model, config)
+        self.assertTrue(any("group_swap" in message for message in logs.output))
+        self.assertTrue(_offload_sources(gm))
+
+    def test_unavailable_ao_ops_raise(self):
+        """Requesting swap without the ``ao::`` ops fails loudly."""
+        with patch.object(offload_module, "_AO_AVAILABLE", False):
+            with self.assertRaisesRegex(RuntimeError, "offload_ops"):
+                apply_swap_offload(
+                    self.joint.graph_module,
+                    _selective_swap_config(),
+                    SimpleNamespace(
+                        swap_targets=(object(),),
+                        swap_group_order=("g0", "g1"),
+                        swap_domain_options={},
+                    ),
+                )
 
     def test_dynamic_shapes_are_supported(self):
-        """Batch/sequence-dynamic trace: offload runs at another size, adds no guard."""
+        """Dynamic trace keeps symbolic sizes out of the reload args."""
         dynamic_joint = trace_model_graph(
             self.model, _train_fn, {"x": self.x}, dynamic_arg_dims={"x": [0, 1]}
         )
-        config = PassConfig(
-            fsdp_enabled=False,
-            enable_overlap=False,
-            activation_swap="attention",
-            offload_prefetch_n_layers=1,
-        )
         guards_before = len(dynamic_joint.input_guards.shape_env.guards)
-        graph_module = CpuOffloadPass().run(
-            dynamic_joint.graph_module, config, model=self.model
-        )
-        self.assertGreater(len(_offload_sources(graph_module)), 0)
+        gm = _run_pass(dynamic_joint, self.model, _selective_swap_config())
+        self.assertGreater(len(_offload_sources(gm)), 0)
         self.assertEqual(
             len(dynamic_joint.input_guards.shape_env.guards),
             guards_before,
-            "CPU offload must not specialize the dynamic graph with a shape guard",
+            "activation swap must not specialize the dynamic graph with a guard",
         )
-        # Symbolic sizes must never be baked into the graph: the reload derives
-        # its runtime shape/stride from the offloaded host tensor.
-        for node in _ao_nodes(graph_module):
+        for node in _ao_nodes(gm):
             if _ao_name(node.target) == "ao.reload":
                 self.assertIsNone(node.args[2])
                 self.assertIsNone(node.args[3])
 
-        x_smaller = torch.randn(8, 32, 512)
+        x_smaller = torch.randn(4, 16, 128)
         reference = copy.deepcopy(self.model)
         reference_loss = _train_fn(reference, x_smaller)
         reference_loss.backward()
         expected_grads = {
             name: param.grad.clone() for name, param in reference.named_parameters()
         }
-
-        # ``refresh`` picks up any guard a pass added; the new shape must pass.
         dynamic_joint.input_guards.refresh()
         dynamic_joint.input_guards.validate([x_smaller])
         loss, grads, _ = run_traced_graph(dynamic_joint, self.model, {"x": x_smaller})
@@ -448,8 +723,8 @@ class TestCpuOffloadPass(unittest.TestCase):
                 actual_grads[name], expected, rtol=1e-5, atol=1e-6
             )
 
-    def test_numerical_parity_with_fake_ao_ops(self):
-        """Offload/reload preserves loss and gradients (CPU-safe stand-ins)."""
+    def test_numerical_parity_and_storage_free(self):
+        """Reload + freeing waits preserve loss and gradients."""
         reference = copy.deepcopy(self.model)
         reference_loss = _train_fn(reference, self.x)
         reference_loss.backward()
@@ -457,8 +732,8 @@ class TestCpuOffloadPass(unittest.TestCase):
             name: param.grad.clone() for name, param in reference.named_parameters()
         }
 
-        with _patch_fake_ao():
-            self._run(offload_prefetch_n_layers=1)
+        with _patch_fake_ao(free_waits=True):
+            _run_pass(self.joint, self.model, _selective_swap_config())
             loss, grads, _ = run_traced_graph(self.joint, self.model, {"x": self.x})
 
         self.assertLess((loss - reference_loss).abs().item(), 1e-6)
@@ -469,7 +744,7 @@ class TestCpuOffloadPass(unittest.TestCase):
             )
 
     def test_graph_compiler_integration(self):
-        """``GraphCompiler`` forwards the live model to the offload pass."""
+        """``GraphCompiler`` routes the model through the AC swap pass."""
         reference = copy.deepcopy(self.model)
         reference_loss = _train_fn(reference, self.x)
 
@@ -477,11 +752,7 @@ class TestCpuOffloadPass(unittest.TestCase):
             compiler = GraphCompiler(
                 self.model,
                 _train_fn,
-                pass_config=PassConfig(
-                    fsdp_enabled=False,
-                    enable_overlap=False,
-                    activation_swap="attention",
-                ),
+                pass_config=_selective_swap_config(),
                 device=torch.device("cpu"),
             )
             loss, _ = compiler.forward_backward(x=self.x)
@@ -498,14 +769,14 @@ class TestInPlaceWriteSafety(unittest.TestCase):
     """In-place writes with no tensor return must still poison their storage."""
 
     @staticmethod
-    def _mutating_model(dim: int = 512) -> nn.Module:
-        """Build a model whose attention mutates a saved activation in place."""
+    def _mutating_model(dim: int = 128) -> nn.Module:
+        """Build a two-block model whose attention mutates a saved activation."""
 
         class _MutatingAttention(nn.Module):
             """Mutate a large activation through ``_foreach_add_`` (returns ``()``)."""
 
             def __init__(self) -> None:
-                """Create the elementwise scale used to form the activation."""
+                """Create the elementwise scale."""
                 super().__init__()
                 self.weight = nn.Parameter(torch.full((dim,), 0.7))
 
@@ -514,10 +785,10 @@ class TestInPlaceWriteSafety(unittest.TestCase):
                 hidden = x * self.weight
                 view = hidden.view_as(hidden)
                 torch._foreach_add_([hidden], 0.5)
-                return view.sin().square().mean(dim=-1)
+                return view.sin().square()
 
-        class _MutatingModel(nn.Module):
-            """Single attention block exposing the ``self_attn`` marker."""
+        class _MutatingBlock(nn.Module):
+            """Block exposing the ``self_attn`` marker."""
 
             def __init__(self) -> None:
                 """Register the mutating attention."""
@@ -528,13 +799,28 @@ class TestInPlaceWriteSafety(unittest.TestCase):
                 """Run the mutating attention."""
                 return self.self_attn(x)
 
+        class _MutatingModel(nn.Module):
+            """Two blocks so the first swap group is actually offloaded."""
+
+            def __init__(self) -> None:
+                """Register the repeated blocks."""
+                super().__init__()
+                self.gradient_checkpointing = False
+                self.layers = nn.ModuleList(_MutatingBlock() for _ in range(2))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                """Run every block."""
+                for layer in self.layers:
+                    x = layer(x)
+                return x
+
         return _MutatingModel()
 
     def test_foreach_write_without_return_is_not_offloaded(self):
         """Schema write args skip offload even when the op returns no tensor."""
         torch.manual_seed(0)
         model = self._mutating_model()
-        x = torch.randn(16, 32, 512)
+        x = torch.randn(8, 16, 128)
         joint = _trace(model, x)
         graph = joint.graph_module.graph
         order = {node: index for index, node in enumerate(graph.nodes)}
@@ -550,13 +836,14 @@ class TestInPlaceWriteSafety(unittest.TestCase):
         )
         if write is None:
             self.skipTest("this torch build decomposes the foreach in-place add")
-        self.assertIsNone(write.meta.get("val"), "foreach write must return no tensor")
+        self.assertIsNone(write.meta.get("val"))
         producer = next(
             node
             for node in graph.nodes
             if node.op == "call_function"
             and node.target is torch.ops.aten.mul.Tensor
             and not node.meta.get("autograd_backward", False)
+            and _under(node, "layers.0.self_attn")
         )
 
         with _patch_fake_ao():
@@ -566,21 +853,10 @@ class TestInPlaceWriteSafety(unittest.TestCase):
                 storage.unsafe,
                 "storage written by the no-return foreach op must be unsafe",
             )
-
-            graph_module = CpuOffloadPass().run(
-                joint.graph_module,
-                PassConfig(
-                    fsdp_enabled=False,
-                    enable_overlap=False,
-                    activation_swap="attention",
-                ),
-                model=model,
-            )
-            sources = _offload_sources(graph_module)
-            self.assertTrue(sources, "expected other attention activations to offload")
-            self.assertNotIn(
-                producer, sources, "written activation must stay on device"
-            )
+            gm = _run_pass(joint, model, _selective_swap_config())
+            sources = _offload_sources(gm)
+            self.assertTrue(sources)
+            self.assertNotIn(producer, sources)
 
             reference = copy.deepcopy(model)
             reference_loss = _train_fn(reference, x)
@@ -617,7 +893,7 @@ class TestWriteDetectionFallbacks(unittest.TestCase):
         class _ValueWithoutCData:
             """Tensor stand-in returning the unstable storage."""
 
-            def untyped_storage(self):
+            def untyped_storage(self) -> object:
                 """Return a storage object without ``_cdata``."""
                 return _StorageWithoutCData()
 
@@ -628,7 +904,7 @@ class TestWriteDetectionFallbacks(unittest.TestCase):
         graph = fx.Graph()
         x = self._placeholder(graph, "x")
 
-        def unknown(*args):  # pylint: disable=unused-argument
+        def unknown(*args: object) -> None:  # pylint: disable=unused-argument
             """Schema-less callable stand-in with unknown in-place effects."""
 
         node = graph.call_function(unknown, args=(x,))
@@ -642,7 +918,7 @@ class TestWriteDetectionFallbacks(unittest.TestCase):
         graph = fx.Graph()
         read = self._placeholder(graph, "read")
 
-        def mutating(*args):  # pylint: disable=unused-argument
+        def mutating(*args: object) -> None:  # pylint: disable=unused-argument
             """Callable carrying a schema whose write position cannot resolve."""
 
         mutating._schema = SimpleNamespace(
@@ -656,7 +932,6 @@ class TestWriteDetectionFallbacks(unittest.TestCase):
                 ),
             ],
         )
-        # Only the read argument is supplied, so the write index cannot resolve.
         node = graph.call_function(mutating, args=(read,))
         self.assertEqual(
             offload_module._written_storage_keys(node),
@@ -689,25 +964,23 @@ class TestOffloadOrderingSafety(unittest.TestCase):
 class _AliasAttention(nn.Module):
     """Attention-like module with a full-size ``_unsafe_view`` alias of a base."""
 
-    def __init__(self, dim: int = 512) -> None:
+    def __init__(self, dim: int = 128) -> None:
         """Create the two branch weights."""
         super().__init__()
         self.w1 = nn.Parameter(torch.randn(dim, dim))
-        self.w2 = nn.Parameter(torch.randn(dim // 2, dim * 2))
+        self.w2 = nn.Parameter(torch.randn(dim, dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Use the base and its alias in separate, independently-live branches."""
         base = torch.relu(x)
-        alias = torch.ops.aten._unsafe_view.default(
-            base, [x.shape[0] // 2, x.shape[1] * 2]
-        )
-        return (base * self.w1).sum() + (alias * self.w2).sum()
+        alias = torch.ops.aten._unsafe_view.default(base, [x.shape[0], x.shape[1]])
+        return (base * self.w1) + (alias * self.w2)
 
 
-class _AliasModel(nn.Module):
-    """Alias model whose offload scope is named ``self_attn``."""
+class _AliasBlock(nn.Module):
+    """Block exposing the alias attention as ``self_attn``."""
 
-    def __init__(self, dim: int = 512) -> None:
+    def __init__(self, dim: int = 128) -> None:
         """Register the attention module."""
         super().__init__()
         self.self_attn = _AliasAttention(dim)
@@ -717,45 +990,41 @@ class _AliasModel(nn.Module):
         return self.self_attn(x)
 
 
-class TestStorageAliasing(unittest.TestCase):
-    """A full-size ``_unsafe_view`` must share one offload and one lifetime.
+class _AliasModel(nn.Module):
+    """Two alias blocks so the first swap group is offloaded."""
 
-    ``aten::_unsafe_view`` has no schema ``alias_info`` but its output aliases
-    the input's storage, so schema-based view detection alone would offload the
-    base and the alias separately and release shared storage too early.
-    """
+    def __init__(self, dim: int = 128) -> None:
+        """Register the repeated alias blocks."""
+        super().__init__()
+        self.gradient_checkpointing = False
+        self.layers = nn.ModuleList(_AliasBlock(dim) for _ in range(2))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Run every block."""
+        for layer in self.layers:
+            x = layer(x)
+        return x
+
+
+class TestStorageAliasing(unittest.TestCase):
+    """A full-size ``_unsafe_view`` must share one offload and one lifetime."""
 
     def setUp(self) -> None:
         """Patch CPU-safe ao stand-ins and trace an aliasing graph."""
-        self.patch = _patch_fake_ao()
-        self.patch.start()
+        patcher = _patch_fake_ao()
+        patcher.start()
+        self.addCleanup(patcher.stop)
         torch.manual_seed(0)
         self.model = _AliasModel()
-        self.x = torch.randn(512, 512)
+        self.x = torch.randn(128, 128)
         self.joint = _trace(self.model, self.x)
-
-    def tearDown(self) -> None:
-        """Restore the real ao ops."""
-        self.patch.stop()
-
-    @staticmethod
-    def _config() -> PassConfig:
-        """Offload config without prefetch, so positions are easy to assert."""
-        return PassConfig(
-            fsdp_enabled=False,
-            enable_overlap=False,
-            activation_swap="attention",
-            offload_prefetch_n_layers=0,
-        )
 
     def test_alias_is_not_a_second_offload(self):
         """Only the storage owner is offloaded, not its ``_unsafe_view`` alias."""
-        graph_module = CpuOffloadPass().run(
-            self.joint.graph_module, self._config(), model=self.model
-        )
+        gm = _run_pass(self.joint, self.model, _selective_swap_config())
         sources = [
             node.args[0]
-            for node in _ao_nodes(graph_module)
+            for node in _ao_nodes(gm)
             if _ao_name(node.target) == "ao.offload"
         ]
         targets = [str(node.target) for node in sources]
@@ -764,22 +1033,21 @@ class TestStorageAliasing(unittest.TestCase):
 
     def test_wait_after_every_alias_forward_read(self):
         """The shared-storage free must come after both forward branches."""
-        graph_module = CpuOffloadPass().run(
-            self.joint.graph_module, self._config(), model=self.model
-        )
-        order = {node: index for index, node in enumerate(graph_module.graph.nodes)}
+        gm = _run_pass(self.joint, self.model, _selective_swap_config())
+        order = {node: index for index, node in enumerate(gm.graph.nodes)}
         forward_muls = [
             node
-            for node in graph_module.graph.nodes
+            for node in gm.graph.nodes
             if node.op == "call_function"
             and str(node.target) == "aten.mul.Tensor"
             and not node.meta.get("autograd_backward")
+            and _under(node, "layers.0.self_attn")
         ]
         self.assertEqual(len(forward_muls), 2)
         last_read = max(order[node] for node in forward_muls)
         waits = [
             node
-            for node in _ao_nodes(graph_module)
+            for node in _ao_nodes(gm)
             if _ao_name(node.target) == "ao.wait" and len(node.args) == 3
         ]
         self.assertTrue(waits)
@@ -798,9 +1066,7 @@ class TestStorageAliasing(unittest.TestCase):
         }
 
         with _patch_fake_ao(free_waits=True):
-            CpuOffloadPass().run(
-                self.joint.graph_module, self._config(), model=self.model
-            )
+            _run_pass(self.joint, self.model, _selective_swap_config())
             loss, grads, _ = run_traced_graph(self.joint, self.model, {"x": self.x})
 
         self.assertLess((loss - reference_loss).abs().item(), 1e-6)
