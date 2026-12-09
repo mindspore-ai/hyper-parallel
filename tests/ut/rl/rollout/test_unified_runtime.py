@@ -40,7 +40,7 @@ def _configuration():
         "train": {"accelerator": {"tp": 1}, "plan_overrides": [{
             "match": "*.input_layernorm",
             "replace": {"kind": "module", "implementation": {"_target_":
-                "hyper_parallel.models.qwen3.adapter.conversion.module_replacement.replace_qwen3_rms_norm"}},
+                "rl.unified_execution.models.qwen3.replace_qwen3_rms_norm"}},
         }]},
         "rollout": {"engine": "vllm", "vllm": {
             "enforce_eager": True, "tensor_parallel_size": 1, "data_parallel_size": 1,

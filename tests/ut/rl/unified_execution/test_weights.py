@@ -23,6 +23,7 @@ import torch
 from torch import nn
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
+from rl.unified_execution.models.qwen3 import replace_qwen3_flash_attention
 from rl.unified_execution.vllm.weight_loader import LogicalWeightLoader
 from rl.weight_sync.model_adapter import ModelWeightAdapter
 from rl.weight_sync.packed_weight import (
@@ -41,7 +42,6 @@ from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts impor
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 from hyper_parallel.core.dtensor.dtensor import _LAYOUT_CACHE, distribute_tensor
 from hyper_parallel.core.dtensor.placement_types import Shard
-from hyper_parallel.models.qwen3.adapter.conversion.module_replacement import replace_qwen3_flash_attention
 
 
 class _GroupedProjection(nn.Module):

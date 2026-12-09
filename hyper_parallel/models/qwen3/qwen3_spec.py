@@ -12,4 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Qwen3 dense model-forward and attention adapters."""
+"""Qwen3 Dense model identity."""
+
+from hyper_parallel.models.adapter_spec import ModelAdapterSpec
+from hyper_parallel.models.registry import register_model_adapter
+
+
+MODEL_SPEC = ModelAdapterSpec(
+    architecture="Qwen3ForCausalLM",
+    model_type="qwen3",
+)
+
+register_model_adapter(MODEL_SPEC)
+
+
+__all__ = ["MODEL_SPEC"]
