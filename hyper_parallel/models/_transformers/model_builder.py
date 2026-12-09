@@ -575,7 +575,14 @@ def _materialize_and_load_model(
         fingerprint = getattr(external, "weight_digests", None)
         before_init = fingerprint() if fingerprint is not None else None
         timers("weights_initialize").start()
-        _initialize_model_weights(model)
+        if getattr(model, "_graph_init_shards", None):
+            # Keep the optional graph package out of non-graph model builds.
+            from hyper_parallel.compile.graph_shard_init import shard_initialization_context  # pylint: disable=C0415
+
+            with shard_initialization_context(model):
+                _initialize_model_weights(model)
+        else:
+            _initialize_model_weights(model)
         timers("weights_initialize").stop()
         if fingerprint is not None and fingerprint() != before_init:
             raise RuntimeError("External model parameters changed during ordinary weight initialization")
@@ -728,6 +735,23 @@ def _apply_pipeline_partition(model: nn.Module, distributed_setup: Any, compile_
         partition_model(model, mesh, pipeline_config, distributed_setup.pipeline_chunk_index)
 
 
+def _validate_legacy_activation_options(options: dict[str, Any]) -> None:
+    """Reject legacy activation options before building the model."""
+    unsupported_activation_options = sorted(
+        set(options) & {
+            "activation_swap",
+            "activation_checkpoint_selection",
+            "allow_cache_entry_mutation",
+            "swap_inputs",
+        }
+    )
+    if unsupported_activation_options:
+        raise ValueError(
+            "unsupported legacy activation options: "
+            f"{unsupported_activation_options}"
+        )
+
+
 def apply_model_infrastructure(
     model: nn.Module,
     mesh: Optional[MeshContext] = None,
@@ -778,19 +802,7 @@ def apply_model_infrastructure(
 
     """
 
-    unsupported_activation_options = sorted(
-        set(kwargs) & {
-            "activation_swap",
-            "activation_checkpoint_selection",
-            "allow_cache_entry_mutation",
-            "swap_inputs",
-        }
-    )
-    if unsupported_activation_options:
-        raise ValueError(
-            "unsupported legacy activation options: "
-            f"{unsupported_activation_options}"
-        )
+    _validate_legacy_activation_options(kwargs)
 
     distributed_setup = kwargs.get("distributed_setup")
     compile_config, compile_for_execution = _resolve_compile_config(
@@ -818,8 +830,9 @@ def apply_model_infrastructure(
         model, mesh, sharding_planner, is_hf_model, validate_placement,
     )
 
+    graph_mode_requested = compile_config is not None and compile_config.selects_graph_compiler()
     # The joint graph applies activation recomputation after tracing.
-    if compile_config is None or not compile_config.selects_graph_compiler():
+    if not graph_mode_requested:
         model = _apply_activation_features(
             model,
             activation_checkpoint,
@@ -829,6 +842,14 @@ def apply_model_infrastructure(
         model, mesh, source_shard_info, device, is_meta_device, model_init_dtype,
         validate_placement, compile_for_execution, distributed_setup, fsdp2_manager,
     )
+    if graph_mode_requested and fsdp2_manager is None:
+        # Keep the graph package out of eager and per-layer torch.compile builds.
+        from hyper_parallel.compile.graph_shard_init import maybe_shard_meta_parameters  # pylint: disable=C0415
+
+        maybe_shard_meta_parameters(
+            model, mesh, distributed_setup, source_shard_info, is_meta_device=is_meta_device,
+            load_base_model=load_base_model, validate_placement=validate_placement, external=external,
+        )
     model = _apply_fsdp2_with_external(model, fsdp2_manager, source_shard_info, external)
 
     model = _materialize_and_load_model(

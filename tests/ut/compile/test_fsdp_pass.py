@@ -53,6 +53,7 @@ import torch
 from torch import fx, nn
 
 from hyper_parallel.compile.compiler import GraphCompiler
+from hyper_parallel.compile.graph_shard_init import GraphInitShard
 from hyper_parallel.compile.mixed_precision import GraphMixedPrecision
 from hyper_parallel.compile.pass_config import GradientReduction, PassConfig
 from hyper_parallel.compile.passes.parallel.fsdp_pass import (
@@ -624,6 +625,27 @@ class TestFSDPPassRunSharding(unittest.TestCase):
             actual = {node.meta["param_name"]: node.args[first_arg:] for node in gm.graph.nodes
                       if node.meta.get("comm_type") == comm_type}
             self.assertEqual(actual, expected)
+
+    def test_rejects_preinitialized_shard_excluded_by_policy(self):
+        """An excluded pre-sharded weight must fail before graph or live sharding."""
+        partial = GraphParallelPlan()
+        partial.fsdp_mark("bias")
+        cases = (
+            {"parallel_plan": partial},
+            {"fsdp_plan": FsdpPlan({"weight": FsdpParamSpec("fsdp", 2, pad_policy="replicate")})},
+            {"fsdp_plan": FsdpPlan({"weight": FsdpParamSpec("fsdp", 2, mode="skip")})},
+        )
+        for options in cases:
+            with self.subTest(options=options), _patch_dist(world_size=2):
+                model = nn.Linear(4, 2)
+                model._graph_init_shards = {"weight": GraphInitShard((4, 4), (4, 1), 2, 0, (0, 1), None)}
+                gm = _linear_joint_graph()
+                gm.graph.find_nodes(op="placeholder")[0].meta["val"] = torch.empty(4, 4, device="meta")
+
+                with self.assertRaisesRegex(ValueError, "does not shard pre-initialized parameters.*weight"):
+                    FSDPPass().run(gm, PassConfig(fsdp_degree=2), model=model, **options)
+                self.assertEqual(tuple(model.bias.shape), (2,))
+                self.assertEqual(_count_targets(gm, "all_gather_into_tensor"), 0)
 
     def test_ddp_metadata_does_not_claim_physical_shards(self):
         """Clipping must see replication when the pass only reduces DDP gradients."""

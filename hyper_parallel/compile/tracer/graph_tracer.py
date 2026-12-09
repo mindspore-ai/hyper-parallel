@@ -65,13 +65,13 @@ from collections.abc import Callable, Generator
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Dict, List
+from typing import TYPE_CHECKING, Any, Dict, List
 
 import torch
 from torch import nn
 from torch._decomp import get_decompositions
 from torch._guards import tracing, TracingContext
-from torch._subclasses import FakeTensorMode
+from torch._subclasses import FakeTensor, FakeTensorMode
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.fx.passes.runtime_assert import insert_deferred_runtime_asserts
@@ -80,6 +80,9 @@ from torch.nn.utils import stateless
 
 from ..mixed_precision import GraphMixedPrecision
 from .dynamic_shapes import InputGuards, build_symbolic_inputs
+
+if TYPE_CHECKING:
+    from hyper_parallel.compile.graph_shard_init import GraphInitShard
 
 # Older torch's make_fx predates record_stack_traces / record_module_stack
 # and rejects unknown kwargs; forward only the kwargs this torch supports.
@@ -599,6 +602,29 @@ def _annotate_fsdp_compute_dtypes(
             node.meta["fsdp_compute_dtype"] = dtype
 
 
+def _restore_logical_fake_parameters(
+    fake_mode: FakeTensorMode,
+    fake_args: tuple[Any, ...],
+    model_state: dict[str, torch.Tensor],
+    shards: dict[str, GraphInitShard],
+) -> tuple[Any, ...]:
+    """Give FX the pre-FSDP parameter shapes without allocating real tensors."""
+    if not shards:
+        return fake_args
+
+    logical_args = list(fake_args)
+    for index, (name, parameter) in enumerate(model_state.items()):
+        shard = shards.get(name)
+        if shard is None:
+            continue
+        value = torch.empty_strided(
+            shard.shape, shard.stride, device="meta",
+            dtype=parameter.dtype, requires_grad=parameter.requires_grad,
+        )
+        logical_args[index] = FakeTensor(fake_mode, value, parameter.device)
+    return tuple(logical_args)
+
+
 def trace_model_graph(  # pylint: disable=too-many-locals
     model: torch.nn.Module,
     train_fn: Callable,
@@ -642,14 +668,11 @@ def trace_model_graph(  # pylint: disable=too-many-locals
     state_is_param = [fqn in param_fqns for fqn in state_fqns]
     state_flat, state_spec = torch.utils._pytree.tree_flatten({"model": model_state})
 
-    # user_inputs is a plain dict so the traced closure unpacks it back into
+    # inputs is a plain dict so the traced closure unpacks it back into
     # train_fn's keyword arguments.
-    user_inputs = inputs
-    user_inputs_flat, user_inputs_spec = torch.utils._pytree.tree_flatten(user_inputs)
+    user_inputs_flat, user_inputs_spec = torch.utils._pytree.tree_flatten(inputs)
 
     _validate_trace_leaves([*state_flat, *user_inputs_flat])
-
-    full_args = list(state_flat) + list(user_inputs_flat)
 
     if not isinstance(dynamic, bool):
         raise ValueError("dynamic must be a bool")
@@ -658,7 +681,9 @@ def trace_model_graph(  # pylint: disable=too-many-locals
         fake_mode, fake_args = build_symbolic_inputs(state_flat, inputs, dynamic_arg_dims)
     else:
         fake_mode = FakeTensorMode(allow_non_fake_inputs=True, shape_env=ShapeEnv(), static_shapes=True)
-        fake_args = tuple(_fakeify_input(fake_mode, value) for value in full_args)
+        fake_args = tuple(_fakeify_input(fake_mode, value) for value in (*state_flat, *user_inputs_flat))
+    shards = getattr(model, "_graph_init_shards", {})
+    fake_args = _restore_logical_fake_parameters(fake_mode, fake_args, model_state, shards)
     num_state_inputs = len(state_flat)
 
     _fwd_bwd_fn, loss_dict_keys_box = _make_fwd_bwd_fn(  # pylint: disable=C0103
@@ -729,7 +754,8 @@ def trace_model_graph(  # pylint: disable=too-many-locals
 
     param_names = [name for name, _ in model.named_parameters() if _.requires_grad]
     param_shapes = {
-        name: tuple(param.shape) for name, param in model.named_parameters()
+        name: shards[name].shape if name in shards else tuple(param.shape)
+        for name, param in model.named_parameters()
     }
 
     num_layers = 0
