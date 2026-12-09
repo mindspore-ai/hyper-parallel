@@ -29,10 +29,12 @@ contracts (Gate-1: no process group):
 import os
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from torch import nn
 
+from hyper_parallel import Replicate, Shard, init_device_mesh
 from hyper_parallel.distributed.apply import (
     apply_sharding_plan,
 )
@@ -40,6 +42,8 @@ from hyper_parallel.distributed._builder.parameter_sharding import (
     _replicate_tied_weights,
     detect_tied_weights,
 )
+from hyper_parallel.distributed._builder.planner import ShardingPlanner
+from hyper_parallel.distributed._builder.source_shard import _build_source_shard_info_by_param
 from hyper_parallel.distributed.plan import ShardingPlan
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from tests.ut.auto_models.distributed.conftest import FakeDeviceMesh
@@ -187,6 +191,79 @@ class TestTiedWeights(unittest.TestCase):
         """No tied pairs when the config does not tie word embeddings."""
         model = _TiedModel(tie_word_embeddings=False, share=True)
         self.assertEqual(detect_tied_weights(model), [])
+
+    def test_tp_plan_preserves_shared_embedding_and_head(self) -> None:
+        """Both tied execution boundaries retain one parameter and complete FSDP source metadata."""
+        mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("tp",), rank_list=(0, 1), init_backend=False)
+        for validate_mode in (False, True):
+            with self.subTest(validate_mode=validate_mode), torch.device("meta"):
+                model = _TiedModel()
+                plan = ShardingPlanner().plan(model, mesh, tp_size=2, sequence_parallel=False, loss_parallel=False)
+                self.assertIn(("embed_tokens.weight", "lm_head.weight"), plan.parameter_aliases)
+                self.assertEqual(plan.modules["lm_head"].params["weight"]["tp"], Shard(0))
+                self.assertEqual(plan.modules["lm_head"].out_src["output"]["tp"], Shard(-1))
+                self.assertEqual(plan.modules["lm_head"].out_dst["output"]["tp"], Replicate())
+                # This test covers parameter ownership; forward collectives require a process group.
+                with patch("hyper_parallel.distributed.apply._apply_phase_c"):
+                    model, source_info = apply_sharding_plan(model, plan, mesh, validate_mode=validate_mode)
+                self.assertIs(model.embed_tokens.weight, model.lm_head.weight)
+                if not validate_mode:
+                    self.assertEqual(tuple(model.lm_head.weight.shape), (4, 4))
+                    self.assertEqual(source_info["embed_tokens.weight"], source_info["lm_head.weight"])
+                    manager = SimpleNamespace(mesh_context=SimpleNamespace(tp_size=2))
+                    metadata = _build_source_shard_info_by_param(manager, model, source_info)
+                    self.assertEqual(len(metadata), 1)
+                    self.assertEqual(metadata[model.lm_head.weight].placements, (Shard(0),))
+
+    def test_tp_plan_uses_one_boundary_for_a_shared_mlp_module(self) -> None:
+        """Two paths to the same layer MLP must produce one execution boundary."""
+        mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("tp",), rank_list=(0, 1), init_backend=False)
+        with torch.device("meta"):
+            mlp = nn.ModuleDict({
+                "gate_proj": nn.Linear(4, 8, bias=False),
+                "up_proj": nn.Linear(4, 8, bias=False),
+                "down_proj": nn.Linear(8, 4, bias=False),
+            })
+            model = nn.ModuleDict({"layers": nn.ModuleList([nn.ModuleDict({"mlp": mlp}) for _ in range(2)])})
+
+        plan = ShardingPlanner().plan(model, mesh, tp_size=2, sequence_parallel=False)
+
+        expected = {"layers.0.mlp"}
+        actual = {name for name in plan.modules if name.endswith(".mlp")}
+        self.assertEqual(actual, expected, f"Shared MLP boundaries: expected {expected}, got {actual}")
+
+    def test_shared_parameter_rejects_conflicting_execution_layouts(self) -> None:
+        """Distinct boundary layouts cannot silently assign different shards to one weight."""
+        model = _TiedModel()
+        plan = ShardingPlan(
+            modules={
+                "embed_tokens": ModuleShardingSpec(params={"weight": {"tp": Shard(0)}}),
+                "lm_head": ModuleShardingSpec(params={"weight": {"tp": Replicate()}}),
+            },
+            mesh_dim_names=("tp",),
+        )
+        with self.assertRaisesRegex(ValueError, "conflicting placements"):
+            ShardingPlanner._retain_parameter_aliases(plan, model)
+
+    def test_owned_alias_keeps_its_declared_canonical_parameter(self) -> None:
+        """An owned layout's canonical name wins over ordinary module traversal order."""
+        model = _TiedModel()
+        plan = ShardingPlan(parameter_aliases=[("lm_head.weight", "embed_tokens.weight")])
+        ShardingPlanner._retain_parameter_aliases(plan, model)
+        self.assertEqual(plan.parameter_aliases, [("lm_head.weight", "embed_tokens.weight")])
+
+    def test_planned_alias_owns_an_undeclared_earlier_name(self) -> None:
+        """An unplanned alias cannot overwrite the canonical parameter's local shard."""
+        model = nn.Module()
+        model.register_parameter("weight", nn.Parameter(torch.ones(8, 4)))
+        model.lm_head = nn.Linear(4, 8, bias=False)
+        model.lm_head.weight = model.weight
+        plan = ShardingPlan(
+            modules={"lm_head": ModuleShardingSpec(params={"weight": {"tp": Shard(0)}})},
+            mesh_dim_names=("tp",),
+        )
+        ShardingPlanner._retain_parameter_aliases(plan, model)
+        self.assertEqual(plan.parameter_aliases, [("lm_head.weight", "weight")])
 
     def test_replicate_tied_weights_shares_storage(self):
         """End B's data is rebound to end A's storage; parameter objects stay."""
