@@ -413,7 +413,7 @@ def build_source_parameter_layouts(compiler: Any, parameters: dict) -> Optional[
         if layout is None:
             continue
         placements = tuple(layout.placements or ())
-        if not placements or not any(placement.is_shard() for placement in placements):
+        if not any(placement.is_shard() for placement in placements):
             continue
         if any(isinstance(placement, StridedShard) for placement in placements):
             raise RuntimeError(

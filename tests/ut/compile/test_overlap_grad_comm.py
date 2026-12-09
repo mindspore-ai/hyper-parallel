@@ -20,7 +20,7 @@ from types import SimpleNamespace
 
 import torch
 from torch import fx
-from torch.ops import _c10d_functional
+from torch.ops import _c10d_functional, aten
 
 from hyper_parallel.compile.pass_config import PassConfig, build_pass_config_from_trainer_config
 from hyper_parallel.compile.passes.overlap.overlap_grad_comm import overlap_grad_comm
@@ -144,6 +144,28 @@ class TestGradientOverlap(unittest.TestCase):
                 self.assertEqual(module.code, before, f"expected stable code {before}, got {module.code}")
                 module.graph.lint()
 
+    def test_private_scale_and_padding_move_with_reduce_scatter(self):
+        """A gradient's FSDP-owned preparations follow its readiness."""
+        variants = (
+            (False, torch.mul, torch.constant_pad_nd),
+            (True, aten.mul.Tensor, aten.constant_pad_nd.default),
+        )
+        for normalized, scale_op, pad_op in variants:
+            with self.subTest(normalized=normalized):
+                module, (grad0, grad1), ((launch, wait), _) = _graph()
+                graph = module.graph
+                preparation = _contiguous_input(graph, launch, owned_aten=normalized)
+                with graph.inserting_before(preparation):
+                    scale = graph.call_function(scale_op, (grad0, 0.125))
+                    pad = graph.call_function(pad_op, (scale, (0, 1)))
+                for node in (scale, pad):
+                    node.meta.update(autograd_backward=True, fsdp_reduce_scatter_prepare=launch.name)
+                preparation.replace_input_with(grad0, pad)
+                overlap_grad_comm(module, PassConfig())
+                self.assert_order(module, grad0, scale, pad, preparation, launch, grad1, wait)
+                self.assertEqual(launch.args[0], preparation)
+                self.assertEqual(scale.args[1], 0.125)
+
     def test_unsupported_layout_preparation_stays_in_place(self):
         """Shared, foreign, forward and non-default methods retain their barriers."""
         for case in ("shared", "foreign", "forward", "kwargs", "extra_arg", "other_method", "unowned_aten"):
@@ -224,6 +246,53 @@ class TestGradientOverlap(unittest.TestCase):
         grad0.meta["autograd_backward"] = False
         overlap_grad_comm(module, PassConfig())
         self.assert_order(module, grad0, launch, grad1)
+
+    def test_independent_backward_effects_allow_early_launch(self):
+        """Only isolated counter state, local mask writes and shape arithmetic may be crossed."""
+        for boundary in ("none", "counter_alias", "counter_read", "shared_mask", "runtime_guard"):
+            with self.subTest(boundary=boundary):
+                module, (grad0, grad1), ((launch, _), _) = _graph()
+                graph = module.graph
+                value, weight = grad0.args
+                with graph.inserting_before(grad0):
+                    counter = graph.placeholder("counter")
+                    counter.meta["val"] = torch.zeros(2, 4, dtype=torch.int64)
+                    if boundary == "counter_alias":
+                        alias = graph.placeholder("counter_alias")
+                        alias.meta["val"] = counter.meta["val"].view(-1)
+                module.state_fqns = ["value", "weight", "router.tokens_per_expert"]
+                module.state_is_param = [True, True, False]
+
+                with graph.inserting_before(grad1):
+                    count_view = _call(graph, aten.view.default, (counter, [-1]))
+                    zeros = _call(graph, aten.zeros_like.default, (count_view,))
+                    update = _call(graph, aten.scatter_add.default, (zeros, 0, value, weight))
+                    counter_write = _call(graph, aten.add_.Tensor, (count_view, update))
+                    if boundary == "counter_read":
+                        _call(graph, aten.sum.default, (count_view,))
+                    lower = _call(graph, aten.ge.Scalar, (grad0, -1))
+                    upper = _call(graph, aten.le.Scalar, (grad0, 1))
+                    if boundary == "shared_mask":
+                        _call(graph, aten.clone.default, (lower,))
+                    mask_write = _call(graph, aten.logical_and_.default, (lower, upper))
+                    size = _call(graph, torch.sym_sum, ([4, 4],))
+                    size.meta["val"] = 8
+                    guard = size
+                    if boundary == "runtime_guard":
+                        valid = _call(graph, operator.eq, (size, 8))
+                        valid.meta["val"] = True
+                        guard = _call(graph, aten._assert_scalar.default, (valid, "shape guard"))
+
+                overlap_grad_comm(module, PassConfig())
+
+                if boundary == "none":
+                    self.assert_order(module, grad0, launch, counter_write, mask_write, size, grad1)
+                elif boundary in ("counter_alias", "counter_read"):
+                    self.assert_order(module, counter_write, launch, grad1)
+                elif boundary == "shared_mask":
+                    self.assert_order(module, mask_write, launch, grad1)
+                else:
+                    self.assert_order(module, guard, launch, grad1)
 
     def test_unrelated_parameter_release_does_not_pin_reduction_at_tail(self):
         """Freeing parameter storage does not prevent independent gradient overlap."""

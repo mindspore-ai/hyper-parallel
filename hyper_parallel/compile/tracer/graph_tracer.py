@@ -625,6 +625,15 @@ def _restore_logical_fake_parameters(
     return tuple(logical_args)
 
 
+def logical_parameter_shapes(model: nn.Module) -> dict[str, tuple[int, ...]]:
+    """Return source shapes for parameters already materialized as FSDP shards."""
+    shards = getattr(model, "_graph_init_shards", {})
+    return {
+        name: shards[name].shape if name in shards else tuple(parameter.shape)
+        for name, parameter in model.named_parameters()
+    }
+
+
 def trace_model_graph(  # pylint: disable=too-many-locals
     model: torch.nn.Module,
     train_fn: Callable,
@@ -753,10 +762,7 @@ def trace_model_graph(  # pylint: disable=too-many-locals
     traced_graph.loss_dict_keys = list(loss_dict_keys_box)
 
     param_names = [name for name, _ in model.named_parameters() if _.requires_grad]
-    param_shapes = {
-        name: shards[name].shape if name in shards else tuple(param.shape)
-        for name, param in model.named_parameters()
-    }
+    param_shapes = logical_parameter_shapes(model)
 
     num_layers = 0
     if hasattr(model, "layers"):
