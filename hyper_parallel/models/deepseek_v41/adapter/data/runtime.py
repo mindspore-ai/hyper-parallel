@@ -35,6 +35,8 @@ from hyper_parallel.data.batching.runtime_input import (
 class DeepseekV41Runtime(RuntimeInputAdapter):
     """Build V4.1 packed attention and local image insertion inputs."""
 
+    requires_flattened_packed_batch = True
+
     def __init__(
             self,
             *,
@@ -63,6 +65,32 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
             if ratio < 0:
                 raise ValueError(f"compress_ratios entries must be nonnegative, got {ratio}")
         self.compress_ratios = tuple(int(ratio) for ratio in compress_ratios or ())
+
+    def prepare_packed_batch(self, batch: Mapping[str, Any]) -> dict[str, Any]:
+        """Translate row-local image coordinates into one global token stream."""
+        prepared = dict(batch)
+        indices = batch.get("image_batch_indices")
+        starts = batch.get("image_token_starts")
+        if indices is None and starts is None:
+            return prepared
+        if (not isinstance(indices, torch.Tensor) or not isinstance(starts, torch.Tensor)
+                or indices.ndim != 1 or starts.shape != indices.shape
+                or indices.dtype not in (torch.int32, torch.int64)
+                or starts.dtype not in (torch.int32, torch.int64)):
+            raise ValueError("image_batch_indices and image_token_starts must be matching 1D integer tensors")
+        batch_size, sequence_length = batch["input_ids"].shape
+        if torch.any((indices < 0) | (indices >= batch_size) | (starts < 0) | (starts >= sequence_length)):
+            raise ValueError("Image coordinates must lie inside their original packed row")
+        grid = batch.get("image_llm_grid_hw")
+        if grid is not None:
+            if grid.shape != (indices.numel(), 2):
+                raise ValueError("image_llm_grid_hw must have one height/width pair per image")
+            ends = starts + grid[:, 0] * (grid[:, 1] + 1) + 2
+            if torch.any(ends > sequence_length):
+                raise ValueError("An image token interval cannot cross its original packed row")
+        prepared["image_token_starts"] = starts + indices * sequence_length
+        prepared["image_batch_indices"] = torch.zeros_like(indices)
+        return prepared
 
     def prepare_graph_inputs(self, model_inputs: Mapping[str, Any]) -> dict[str, Any]:
         """Build an isolated packing representation with compressed-key metadata.
@@ -146,6 +174,12 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
                 device=input_ids.device,
                 dtype=torch.long,
             ).unsqueeze(0)
+            logical_batch_size = batch.get("logical_batch_size", 1)
+            if logical_batch_size > 1:
+                global_length = cp_size * local_sequence_length
+                if global_length % logical_batch_size:
+                    raise ValueError("Flattened input must retain equal original row lengths")
+                position_ids = position_ids.remainder(global_length // logical_batch_size)
             runtime_inputs["position_ids"] = position_ids
         if self.include_image_sequence_start:
             tp_size = context.parallel_sizes.get("tp", 1)

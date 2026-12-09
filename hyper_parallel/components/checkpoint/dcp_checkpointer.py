@@ -23,8 +23,10 @@ __all__ = [
 
 import gc
 import logging
+import math
 import os
 from functools import partial
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import torch
@@ -49,8 +51,10 @@ from hyper_parallel.core.distributed_checkpoint import (
     save as dcp_save,
 )
 from hyper_parallel.core.distributed_checkpoint.filesystem_storage import FileSystemReader
-from hyper_parallel.core.distributed_checkpoint.utils import flatten_state_dict
+from hyper_parallel.core.distributed_checkpoint.metadata import TensorStorageMetadata
+from hyper_parallel.core.distributed_checkpoint.utils import flatten_state_dict, set_element, str_to_dtype
 from hyper_parallel.core.optimizer.adamw import AdamW as HyperAdamW
+from hyper_parallel.core.optimizer.checkpoint_groups import nested_moments, parameter_field
 from hyper_parallel.core.optimizer.muon import Muon as HyperMuon
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
 
@@ -82,6 +86,7 @@ STEP_PREFIX = "global_step_"
 LATEST_CHECKPOINT_FILE = "latest_checkpoint_iteration.txt"
 _EXTRA_STATE_DIR = "extra_state"
 _EXTRA_STATE_FILE = "extra_state_rank_{rank}.pt"
+_SAVED_WORLD_SIZE = "_hp_extra_state_world_size"
 _DCP_METADATA_FILE = ".metadata"
 
 # ``extra_state`` must carry this key; the checkpointer stamps a sentinel over
@@ -171,6 +176,62 @@ def _prune_missing_extra_state(state: Dict[str, Any], available: set[str], prefi
             _prune_missing_extra_state(state[key], available, name)
 
 
+def _match_optimizer_group_format(optimizer: dict, metadata: Any, path: tuple) -> None:
+    """Request groups in their saved PyTorch format while retaining rank-local moment buffers."""
+    prefix = ".".join(map(str, path)) + ".param_groups."
+    entries = metadata.state_dict_metadata
+    first = next((key for key in entries if key.startswith(prefix)), None)
+    if first is None:
+        return
+    paths = metadata.planner_data or {}
+
+    def optimizer_path(key):
+        saved_path = paths.get(key, ())
+        return saved_path[len(path):] if saved_path[:len(path)] == path else ()
+
+    first_path = optimizer_path(first)
+    if first_path:
+        grouped = first_path[0] == "param_groups"
+    else:
+        grouped = any(key.startswith(prefix) and key.endswith(".params")
+                      and key.removeprefix(prefix).removesuffix(".params").isdigit() for key in entries)
+    if grouped == ("param_groups" in optimizer):
+        return
+
+    if grouped:
+        local_names = {key.removeprefix("param_groups.").rpartition(".")[0]
+                       for key in optimizer if key.startswith("param_groups.")}
+        if not local_names:
+            return
+        moments = nested_moments(optimizer, local_names)
+        for key in list(optimizer):
+            if key.startswith(("state.", "param_groups.")):
+                del optimizer[key]
+        optimizer["state"] = moments
+        optimizer["param_groups"] = []
+    else:
+        local_names = {fqn for group in optimizer.pop("param_groups") for fqn in group["params"]}
+        flattened, _ = flatten_state_dict({"state": optimizer.pop("state")})
+        optimizer.update(flattened)
+
+    for key, entry in entries.items():
+        if not key.startswith(prefix):
+            continue
+        suffix = key[len(prefix):]
+        if grouped:
+            index, _, field = suffix.partition(".")
+            group_path = ("param_groups", int(index), field)
+        else:
+            fqn, _ = parameter_field(suffix, local_names)
+            if not fqn:
+                continue
+            group_path = ("param_groups." + suffix,)
+        value = None
+        if isinstance(entry, TensorStorageMetadata):
+            value = torch.empty(entry.size, dtype=str_to_dtype(entry.properties.dtype))
+        set_element(optimizer, optimizer_path(key) or group_path, value)
+
+
 class _ModelStrictLoadPlanner(StandardLoadPlanner):
     """Allow partial optimizer state while still requiring a complete model.
 
@@ -210,6 +271,12 @@ class _ModelStrictLoadPlanner(StandardLoadPlanner):
             state_dict,
             set(metadata.state_dict_metadata),
         )
+        optimizer = state_dict.get("optimizer")
+        if isinstance(optimizer, dict):
+            _match_optimizer_group_format(optimizer, metadata, ("optimizer",))
+        elif isinstance(optimizer, list):
+            for index, item in enumerate(optimizer):
+                _match_optimizer_group_format(item, metadata, ("optimizer", index))
         extra = state_dict.get("extra_state")
         if isinstance(extra, dict):
             extra_keys = {key for key in metadata.state_dict_metadata if key.startswith("extra_state.")}
@@ -639,7 +706,14 @@ class DistributedCheckpointer(CheckpointerBase):
         global_step: int,
         save_async: bool = False,
     ) -> None:
-        """Write ``state`` into ``path``; see :meth:`CheckpointerBase.save`."""
+        """Persist a completed training step.
+
+        Args:
+            path: Destination checkpoint directory.
+            state: Sharded state and optional training state for this rank.
+            global_step: Step to publish after the write completes.
+            save_async: Allow the checkpoint writer to finish in the background.
+        """
         # Never let two saves overlap: they would compete for host memory and,
         # in async mode, race on the checkpoint directory.
         self.maybe_wait_for_async_save()
@@ -652,7 +726,11 @@ class DistributedCheckpointer(CheckpointerBase):
             _barrier()
             # Written before the shards so that every persisted model/optimizer
             # payload is already backed by the progress state to resume from it.
-            torch.save(extra_state, self._extra_state_path(path, _get_rank()))
+            rank = _get_rank()
+            if rank == 0:
+                world_size = dist.get_world_size() if dist.is_initialized() else 1
+                extra_state = {**extra_state, _SAVED_WORLD_SIZE: world_size}
+            torch.save(extra_state, self._extra_state_path(path, rank))
         else:
             os.makedirs(path, exist_ok=True)
             _barrier()
@@ -711,10 +789,8 @@ class DistributedCheckpointer(CheckpointerBase):
 
         # Auto-detect the layout the checkpoint was written with, so the
         # configured ``extra_state_per_rank`` may differ from the producing run.
-        extra_state_file = self._extra_state_path(path, _get_rank())
-        from_file = os.path.isfile(extra_state_file)
-
-        if extra_state_skeleton is not None and not from_file:
+        per_rank = os.path.isdir(os.path.join(path, _EXTRA_STATE_DIR))
+        if extra_state_skeleton is not None and not per_rank:
             skeleton = dict(extra_state_skeleton)
             skeleton[_STEP_KEY] = _UNRESTORED_STEP
             state["extra_state"] = skeleton
@@ -730,9 +806,7 @@ class DistributedCheckpointer(CheckpointerBase):
             raise
 
         if extra_state_skeleton is not None:
-            state["extra_state"] = self._read_extra_state(
-                path, state, extra_state_file, from_file
-            )
+            state["extra_state"] = self._read_extra_state(path, state, per_rank)
 
         # Hold every rank here until all of them have finished reading, so no
         # rank starts training against a checkpoint others are still loading.
@@ -779,23 +853,59 @@ class DistributedCheckpointer(CheckpointerBase):
                 f"missing={missing[:10]}, unexpected={unexpected[:10]}"
             )
 
+    def load_rank_dataloader_states(self, path: str, global_step: int,
+                                    reader_ranks: Optional[range] = None) -> list[dict[str, Any]]:
+        """Read saved data streams, including ranks absent from the current mesh.
+
+        Args:
+            path: Complete checkpoint step directory.
+            global_step: Expected committed optimizer step.
+            reader_ranks: One producing rank per saved DP lane, when known.
+        """
+        if reader_ranks is None:
+            files = sorted((Path(path) / _EXTRA_STATE_DIR).glob("extra_state_rank_*.pt"))
+            if not files:
+                raise ValueError("Elastic Online resume requires checkpoint.save_extra_state_per_rank=true")
+        else:
+            files = [Path(self._extra_state_path(path, rank)) for rank in reader_ranks]
+        states = []
+        for file in files:
+            extra = torch.load(file, map_location="cpu", weights_only=False, mmap=True)
+            if extra["global_step"] != global_step:
+                raise ValueError("Checkpoint rank states belong to different optimizer steps")
+            if extra.get("train_dataloader"):
+                states.append(extra["train_dataloader"])
+        return states
+
     def _read_extra_state(
         self,
         path: str,
         state: Dict[str, Any],
-        extra_state_file: str,
-        from_file: bool,
+        per_rank: bool,
     ) -> Dict[str, Any]:
         """Return the extra_state bundle from wherever the checkpoint kept it."""
-        if from_file:
+        rank = _get_rank()
+        rank_file = self._extra_state_path(path, rank)
+        if per_rank:
+            extra_state_file = rank_file if os.path.isfile(rank_file) else self._extra_state_path(path, 0)
             logger.info("Reading extra_state from %s", extra_state_file)
-            return torch.load(extra_state_file, weights_only=False)
+            extra = torch.load(extra_state_file, weights_only=False)
+            world_size = extra.pop(_SAVED_WORLD_SIZE, None)
+            if extra_state_file != rank_file:
+                layout = extra.get("online_reader_layout")
+                if world_size is None and layout is not None:
+                    world_size = math.prod(layout[axis] for axis in ("pp", "dp", "cp", "tp"))
+                if world_size is not None and rank < world_size:
+                    raise FileNotFoundError(f"Missing checkpoint state for saved rank {rank}: {rank_file}")
+                # A new rank inherits common progress and starts with its own RNG.
+                extra.pop("rng_state", None)
+            return extra
 
         extra = state.get("extra_state") or {}
         if extra.get(_STEP_KEY, _UNRESTORED_STEP) == _UNRESTORED_STEP:
             raise FileNotFoundError(
                 f"Checkpoint {path} carries no training state for rank "
-                f"{_get_rank()}: neither a per-rank file ({extra_state_file}) nor "
+                f"{rank}: neither a per-rank file ({rank_file}) nor "
                 "an extra_state entry inside the DCP. Resume needs the progress "
                 "state saved beside the model shards; set "
                 "checkpoint.restore_train_state=false to load the weights only."

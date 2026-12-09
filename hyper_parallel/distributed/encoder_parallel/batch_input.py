@@ -33,6 +33,11 @@ class EncoderParallelInputAdapter(RuntimeInputAdapter):
             raise ValueError("encoder_parallel_plan has two owners")
         self.runtime = runtime
         self.inner = inner
+        self.requires_flattened_packed_batch = inner is not None and inner.requires_flattened_packed_batch
+
+    def prepare_packed_batch(self, batch: Mapping[str, Any]) -> dict[str, Any]:
+        """Preserve the model's media-coordinate conversion before visual planning."""
+        return dict(batch) if self.inner is None else self.inner.prepare_packed_batch(batch)
 
     def runtime_input_fields(self) -> tuple[str, ...]:
         """Declare the existing fields and the plan field as one input contract."""

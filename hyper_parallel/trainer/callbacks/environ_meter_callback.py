@@ -186,7 +186,9 @@ class EnvironMeterCallback(Callback):
 
     @staticmethod
     def _batch_samples(batch: Mapping[str, Any]) -> int:
-        """Count logical samples in one micro-batch."""
+        """Count logical samples even when packed rows share one physical token axis."""
+        if "logical_batch_size" in batch:
+            return int(batch["logical_batch_size"])
         value = batch.get("input_ids")
         if value is None:
             value = batch.get("labels")

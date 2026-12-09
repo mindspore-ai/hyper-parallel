@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
@@ -24,6 +24,8 @@ from typing import Any
 import torch
 import torch.distributed._functional_collectives as funcol
 
+from hyper_parallel.components.modules.linear.linear import Linear
+from hyper_parallel.components.quantization.config import LowPrecisionConfig
 from hyper_parallel.components.quantization.quantizers.csa2 import CSA2CacheQuantizer
 from hyper_parallel.components.quantization.tensor.csa2_cache_tensor import CSA2CacheTensor
 from hyper_parallel.core.activation_memory.api import checkpoint_exclude_wrapper
@@ -48,6 +50,7 @@ from .compressor import CSA2Compressor
 from .document_layout import SharedCompressedPackedSequence
 from .indexer import CSA2Indexer, CSA2IndexerOutput
 from .quantized_compressed_sparse_attention2 import QuantizedCompressedSparseAttention2Module
+from .tp_output_projection import _restore_attention_output_dtype, _TPOutputProjection
 
 
 class _CPCompressor(CSA2Compressor):
@@ -235,6 +238,17 @@ class _TPCompressedSparseAttention2(QuantizedCompressedSparseAttention2Module):
     _parallel_bound = False
     _head_sum = None
 
+    def __init__(self, module: torch.nn.Module | None = None, *, config: Any = None, layer_idx: int = 0,
+                 replace_indexer: bool = True, use_fused_ops: bool = False,
+                 low_precision: LowPrecisionConfig | None = None, context: Mapping[str, Any] | None = None) -> None:
+        """Select a wide dense projection before sharding and bias handling."""
+        super().__init__(module, config=config, layer_idx=layer_idx, replace_indexer=replace_indexer,
+                         use_fused_ops=use_fused_ops, low_precision=low_precision, context=context)
+        if context is not None and context.get("tp_size", 1) > 1:
+            output = getattr(self, "o_b_proj", None)
+            if type(output) in (torch.nn.Linear, Linear):
+                self.o_b_proj = _TPOutputProjection(module=output)
+
     def bind_parallel(self, binding: Any) -> None:
         """Borrow the existing TP group without installing another TP executor."""
         if self._parallel_bound:
@@ -242,6 +256,8 @@ class _TPCompressedSparseAttention2(QuantizedCompressedSparseAttention2Module):
         if getattr(binding.mesh_binding.mesh_context, "tp_size", 1) > 1:
             mesh = binding.mesh_binding.axis_mesh("tp")
             self._head_sum = partial(sum_head_scores, group=mesh.get_group())
+            if isinstance(getattr(self, "o_b_proj", None), _TPOutputProjection):
+                self.register_forward_hook(_restore_attention_output_dtype, with_kwargs=True)
         self._parallel_bound = True
 
     def head_reducer(self) -> Callable | None:
@@ -298,6 +314,11 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
             self.indexer.cp_context = self.cp_context
         if isinstance(getattr(self, "compressor", None), _CPCompressor):
             self.compressor.cp_context = self.cp_context
+
+    @property
+    def _indexer_query_group(self) -> torch.distributed.ProcessGroup:
+        """Resolve the query group when the indexer loss needs its CP weight."""
+        return self.cp_context.mesh.get_group()
 
     def query_partition(self, sequence_length: int, position_ids: torch.Tensor) -> tuple[int, int]:
         """Derive packed row addresses independently of RoPE position IDs."""

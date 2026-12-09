@@ -113,7 +113,8 @@ class HostEngramTable(ParallelHostTable, nn.Module):
         """Expose only the prepared sparse gradient to SparseAdam."""
         if self.pending is None:
             raise RuntimeError("Host Engram sparse gradient has not been prepared")
-        self.weight.grad = self.pending if self.pending._nnz() else None  # pylint: disable=protected-access
+        # An empty sparse gradient advances the shared bias-correction step without touching any row.
+        self.weight.grad = self.pending
 
     def clear_step(self) -> None:
         """Release sparse gradients after the optimizer step."""

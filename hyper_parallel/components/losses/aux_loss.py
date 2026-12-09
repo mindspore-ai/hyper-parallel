@@ -143,6 +143,17 @@ class _AuxLossScaleState:
     scale: torch.Tensor | float = 1.0
     active: bool = False
     handles: list[Any] = field(default_factory=list)
+    group_scales: dict[dist.ProcessGroup, torch.Tensor] = field(default_factory=dict)
+
+    def scale_for(self, loss: torch.Tensor, group: dist.ProcessGroup | None) -> torch.Tensor | float:
+        """Share one averaged backward weight for all local objectives on a query partition."""
+        if group is None:
+            return self.scale
+        if group not in self.group_scales:
+            dtype = torch.promote_types(torch.float32, loss.dtype)
+            local = torch.as_tensor(self.scale, device=loss.device, dtype=dtype)
+            self.group_scales[group] = differentiable_all_reduce(local, "sum", group) / group.size()
+        return self.group_scales[group]
 
 
 _AUX_LOSS_STATE: ContextVar[_AuxLossScaleState | None] = ContextVar("aux_loss_state", default=None)
@@ -194,6 +205,7 @@ def bind_aux_loss_scale(loss: torch.Tensor) -> None:
         with SkipDTensorDispatch():
             local_gradient = gradient.to_local() if isinstance(gradient, DTensor) else gradient
             state.scale = local_gradient.detach()
+            state.group_scales.clear()
 
     state.handles.append(loss.register_hook(save_scale))
 
@@ -204,20 +216,23 @@ class _AuxLossAutoScaler(torch.autograd.Function):
     main_loss_backward_scale = torch.tensor(1.0)
 
     @staticmethod
-    def forward(ctx: Any, output: torch.Tensor, aux_loss: torch.Tensor) -> torch.Tensor:
+    def forward(ctx: Any, output: torch.Tensor, aux_loss: torch.Tensor,
+                average_scale_over: dist.ProcessGroup | None) -> torch.Tensor:
         """Save the auxiliary loss and return the output unchanged.
 
         Args:
             ctx: Autograd context for the auxiliary loss and scale state.
             output: Forward tensor carrying the injected gradient.
             aux_loss: Scalar objective whose gradient is injected in backward.
+            average_scale_over: Group of equally sized query shards from one microbatch.
         """
         ctx.save_for_backward(aux_loss)
         ctx.scale_state = _AUX_LOSS_STATE.get()
+        ctx.scale_group = average_scale_over
         return output
 
     @staticmethod
-    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, None]:
         """Pass through the output gradient and inject the auxiliary-loss gradient.
 
         Args:
@@ -226,13 +241,13 @@ class _AuxLossAutoScaler(torch.autograd.Function):
         """
         (aux_loss,) = ctx.saved_tensors
         scale = (
-            ctx.scale_state.scale if ctx.scale_state is not None
+            ctx.scale_state.scale_for(aux_loss, ctx.scale_group) if ctx.scale_state is not None
             else _AuxLossAutoScaler.main_loss_backward_scale
         )
         if isinstance(scale, torch.Tensor):
             scale = scale.to(device=aux_loss.device, dtype=aux_loss.dtype)
         aux_loss_grad = torch.ones_like(aux_loss) * scale
-        return grad_output, aux_loss_grad
+        return grad_output, aux_loss_grad, None
 
     @staticmethod
     def set_loss_scale(scale: torch.Tensor) -> None:
@@ -240,12 +255,19 @@ class _AuxLossAutoScaler(torch.autograd.Function):
         _AuxLossAutoScaler.main_loss_backward_scale = scale
 
 
-def aux_loss_auto_scale(output: torch.Tensor, aux_loss: torch.Tensor) -> torch.Tensor:
+def aux_loss_auto_scale(
+        output: torch.Tensor,
+        aux_loss: torch.Tensor,
+        *,
+        average_scale_over: dist.ProcessGroup | None = None,
+) -> torch.Tensor:
     """Attach an auxiliary-loss gradient to an unchanged forward tensor.
 
     Args:
         output: Main forward output.
         aux_loss: Scalar auxiliary loss whose gradient should be injected.
+        average_scale_over: Average the Trainer's task weight across these
+            ranks when the auxiliary is a mean over equal-sized local queries.
 
     Returns:
         ``output`` unchanged in value, with an autograd edge to ``aux_loss``.
@@ -253,7 +275,7 @@ def aux_loss_auto_scale(output: torch.Tensor, aux_loss: torch.Tensor) -> torch.T
     state = _AUX_LOSS_STATE.get()
     if state is not None:
         state.active = True
-    return _AuxLossAutoScaler.apply(output, aux_loss)
+    return _AuxLossAutoScaler.apply(output, aux_loss, average_scale_over)
 
 
 def set_aux_loss_scale(scale: torch.Tensor) -> None:

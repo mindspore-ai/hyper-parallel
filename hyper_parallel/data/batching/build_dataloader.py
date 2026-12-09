@@ -20,6 +20,7 @@ import copy
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
+from functools import partial
 from typing import Any
 
 import torch
@@ -27,6 +28,7 @@ from torch.utils.data import IterableDataset, default_collate
 from torchdata.stateful_dataloader import StatefulDataLoader
 
 from hyper_parallel.data.batching.dynamic_batch import (
+    BaseCandidateBuffer,
     FullSampleCheckpoint,
     IndexReplayCheckpoint,
     MappingReplayDataset,
@@ -35,6 +37,9 @@ from hyper_parallel.data.batching.dynamic_batch import (
     _TokenBatchPipeline,
 )
 from hyper_parallel.data.batching.build_collate_fn import TextPackingCollator
+from hyper_parallel.data.batching.elastic_online import (
+    ElasticOnlineStreams, finite_source_draining, online_state, reshard_online_state, saved_packed_rows,
+)
 from hyper_parallel.data.dataset_logging import get_dataset_logger
 from hyper_parallel.data.parallel import build_dataset_batch_sampler
 from hyper_parallel.data.parallel.batch_sampler import (
@@ -609,6 +614,9 @@ class FixedBatchDataLoader(StatefulDataLoader):
         """Save the native delivered cursor alongside torchdata's worker state."""
         state = super().state_dict()
 
+        if hasattr(self.batch_sampler, "enable_source_batch_resume"):
+            state["_micro_batch_size"] = self.batch_sampler.micro_batch_size
+
         if "_snapshot" not in state:
             return state
 
@@ -617,9 +625,13 @@ class FixedBatchDataLoader(StatefulDataLoader):
 
         if isinstance(sampler, dict) and "consumed_samples" in sampler:
             sampler = dict(sampler)
-            sampler["consumed_samples"] += (
-                state.get("_steps_since_snapshot", 0) * self.batch_sampler.global_micro_batch_size
+            delivered = (
+                sampler["consumed_samples"] + state.get("_steps_since_snapshot", 0)
+                * self.batch_sampler.global_micro_batch_size
             )
+            if "_micro_batch_size" in state:
+                delivered = min(self.batch_sampler.total_samples, delivered)
+            sampler["consumed_samples"] = delivered
             state["_index_sampler_state"] = sampler
 
         return state
@@ -628,27 +640,45 @@ class FixedBatchDataLoader(StatefulDataLoader):
         """Request native worker state and shared or legacy sampler cursors."""
         return sampler_state_for_load(self.state_dict())
 
+    def close(self) -> None:
+        """Release the worker pool even when a training frame still owns the iterator."""
+        iterator = self._iterator
+        if self.num_workers > 0 and iterator is not None:
+            # torchdata exposes worker shutdown only through its iterator's private API.
+            iterator._shutdown_workers()  # pylint: disable=protected-access
+        super().load_state_dict({})
+        self.next_iter_state = None
+
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         """Restore torchdata state, or a balanced loader's complete native cursor.
 
         Args:
             state_dict: State saved by the ordinary or balanced native loader.
         """
-        # The training frame may still retain the old iterator during rollback.
-        # Stop its producers before torchdata drops the loader's iterator reference.
-        iterator = self._iterator
-        if self.num_workers > 0 and iterator is not None:
-            # torchdata exposes worker shutdown only through its iterator's private API.
-            iterator._shutdown_workers()  # pylint: disable=protected-access
+        self.close()
         sampler = get_sampler_checkpoint_state(state_dict)
         snapshot = state_dict.get("_snapshot", {}).get("_main_snapshot", {})
         native_sampler = sampler if sampler is not None else snapshot.get("_index_sampler_state")
+        saved_width = state_dict.get("_micro_batch_size")
         repartition = isinstance(native_sampler, Mapping) and any(
             native_sampler.get(name) != getattr(self.batch_sampler, name, native_sampler.get(name))
             for name in ("global_batch_size", "dp_world_size")
         )
+        native_cursor = sampler is not None and hasattr(self.batch_sampler, "enable_source_batch_resume")
+        if native_cursor:
+            if saved_width is not None:
+                repartition |= saved_width != self.batch_sampler.micro_batch_size
+            elif state_dict.get("_steps_since_snapshot"):
+                # Older snapshots have no width. Compare the old delivered cursor with
+                # the cursor replaying the same number of target micro-batches would reach.
+                replayed = snapshot["_index_sampler_state"]["consumed_samples"] + (
+                    state_dict["_steps_since_snapshot"] * self.batch_sampler.global_micro_batch_size
+                )
+                repartition |= min(self.batch_sampler.total_samples, replayed) != sampler["consumed_samples"]
 
-        if state_dict.get("global_rank") is None and has_torchdata_state(state_dict) and not repartition:
+        native = state_dict.get("global_rank") is None and has_torchdata_state(state_dict)
+        workers_changed = native and native_cursor and (snapshot.get("_num_workers") or 0) != self.num_workers
+        if native and not repartition and not workers_changed:
             if isinstance(native_sampler, Mapping) and native_sampler.get("epoch") is not None:
                 self.set_epoch(native_sampler["epoch"])
 
@@ -658,13 +688,11 @@ class FixedBatchDataLoader(StatefulDataLoader):
         if sampler is None:
             raise ValueError("Balanced checkpoint has no native sampler cursor on this rank")
 
-        if sampler["epoch"] < 0 or sampler_optimizer_step_progress(sampler):
+        if sampler["epoch"] < 0 or ((not native or repartition) and sampler_optimizer_step_progress(sampler)):
             raise ValueError("Switching loaders requires a complete optimizer-step cursor")
 
         self.batch_sampler.load_state_dict(sampler)
         self.set_epoch(sampler["epoch"])
-        super().load_state_dict({})
-        self.next_iter_state = None
 
     def set_epoch(self, epoch: int) -> None:
         """Forward epoch state to the Dataset and configured batch sampler.
@@ -774,19 +802,24 @@ class _DynamicBatchLoader(ABC):
         # Resuming training from a checkpoint
         self._buffer_checkpoint = self._build_buffer_checkpoint(dataset, save_by_idx)
 
-        self.source_dataloader = FixedBatchDataLoader(
-            dataset=self._buffer_checkpoint.source_dataset,
-            batch_sampler=batch_sampler,
+        self._elastic_streams = None
+        self._rows_yielded = 0
+        self._unknown_legacy_tail = False
+        self._draining = False
+        self._source_options = {
+            "dataset": self._buffer_checkpoint.source_dataset,
+            "batch_sampler": batch_sampler,
             # Keep source samples separate until the candidate buffer selects them.
-            collate_fn=list,
-            batch_size=1 if batch_sampler is None else batch_size,
-            drop_last=False,
-            sampler_type=sampler_type,
-            num_workers=num_workers,
-            seed=seed,
-            pin_memory=pin_memory,
-            prefetch_factor=prefetch_factor,
-        )
+            "collate_fn": list,
+            "batch_size": 1 if batch_sampler is None else batch_size,
+            "drop_last": False,
+            "sampler_type": sampler_type,
+            "num_workers": num_workers,
+            "seed": seed,
+            "pin_memory": pin_memory,
+            "prefetch_factor": prefetch_factor,
+        }
+        self.source_dataloader = FixedBatchDataLoader(**self._source_options)
         self.resume_pending = False
 
     @staticmethod
@@ -821,26 +854,65 @@ class _DynamicBatchLoader(ABC):
     def __iter__(self) -> Iterator[Mapping[str, Any]]:
         """Start source iteration while retaining restored buffer state."""
 
+        if self._elastic_streams is not None:
+            return iter(self._elastic_streams)
+
         if self.repeat and self._batch_iterator is not None:
             return self._batch_iterator
 
         if not self.resume_pending:
-            self.candidate_buffer.buffer.clear()
-            self.candidate_buffer.buffer_output_indices.clear()
-            self.candidate_buffer.buffer_token_count = 0
-            self._source_batches_since_restart = 0
+            self._reset_buffer()
 
-        self._batch_iterator = self._batch_data_generator()
+        self._batch_iterator = map(self.encode_selected_batch, self.iter_selected_batches())
         self.resume_pending = False
         return self._batch_iterator
 
-    def _batch_data_generator(self) -> Iterator[Mapping[str, Any]]:
-        """Lazily yield micro-batches as source samples fill the candidate buffer."""
+    def _reset_buffer(self) -> None:
+        """Discard candidates from the previous finite pass before reading the new one."""
+        self.candidate_buffer.buffer.clear()
+        self.candidate_buffer.buffer_output_indices.clear()
+        self.candidate_buffer.buffer_token_count = 0
+        self._source_batches_since_restart = 0
+        self._draining = False
+
+    def iter_selected_batches(self) -> Iterator[list[list[Mapping[str, Any]]]]:
+        """Advance the packing buffer independently of sample encoding and collation."""
+        for buffer in self._ready_buffers():
+            rows = self._select_rows(buffer)
+            row_count = len(rows)
+            if not self.drop_last or row_count == self.batch_size:
+                self._rows_yielded += row_count
+                yield rows
+
+    def iter_selected_rows(self, offset: int) -> Iterator[list[Mapping[str, Any]]]:
+        """Yield individual packed rows while retaining a replayable group snapshot.
+
+        Args:
+            offset: Number of rows already delivered from the first restored group.
+        """
+        for buffer in self._ready_buffers():
+            # Selection replaces the buffer and index lists. Keep their original references
+            # until the last row is delivered, so a snapshot can replay just this group.
+            remainder = copy.copy(buffer)
+            rows = self._select_rows(remainder)
+            row_count = len(rows)
+            if not self.drop_last or row_count == self.batch_size:
+                for index in range(offset, row_count - 1):
+                    yield rows[index]
+                self.candidate_buffer = remainder
+                self._rows_yielded += row_count
+                yield rows[-1]
+                offset = 0
+            else:
+                self.candidate_buffer = remainder
+
+    def _ready_buffers(self) -> Iterator[BaseCandidateBuffer]:
+        """Refill at the original micro-batch boundaries, including the finite source tail."""
         # Use ready checkpointed candidates before advancing the source.
         while self.candidate_buffer.is_ready_for_micro_batch(self.batch_size):
-            yield self._build_micro_batch()
+            yield self.candidate_buffer
 
-        while True:
+        while not self._draining:
             for source_samples in self.source_dataloader:
                 buffered_samples = len(self.candidate_buffer.buffer)
 
@@ -851,7 +923,7 @@ class _DynamicBatchLoader(ABC):
                     self._source_batches_since_restart += 1
 
                 while self.candidate_buffer.is_ready_for_micro_batch(self.batch_size):
-                    yield self._build_micro_batch()
+                    yield self.candidate_buffer
 
             if not self.repeat:
                 break
@@ -867,6 +939,7 @@ class _DynamicBatchLoader(ABC):
                 self.source_repeat_num,
             )
 
+        self._draining = True
         # Finite sources emit remaining candidates even below readiness thresholds.
         logger.debug(
             "Dynamic loader source exhausted: buffered_samples=%d buffered_tokens=%d "
@@ -876,10 +949,7 @@ class _DynamicBatchLoader(ABC):
         )
 
         while not self.candidate_buffer.empty():
-            batch = self._build_micro_batch()
-
-            if not self.drop_last or batch["input_ids"].shape[0] == self.batch_size:
-                yield batch
+            yield self.candidate_buffer
 
         logger.debug("Dynamic loader tail drained; no candidates remain", enabled=True)
 
@@ -888,16 +958,23 @@ class _DynamicBatchLoader(ABC):
         """Build the batching pipeline selected by the concrete Loader."""
         raise NotImplementedError
 
-    def _build_micro_batch(self) -> Mapping[str, Any]:
-        """Pack up to B independent rows, pad together, and encode one batch."""
-        packed_rows = []
-
-        # Pack rows independently, retaining candidates that do not fit for later rows.
+    def _select_rows(self, buffer: BaseCandidateBuffer) -> list[list[Mapping[str, Any]]]:
+        """Select independent rows, retaining candidates that do not fit."""
+        rows = []
         for _ in range(self.batch_size):
-            if self.candidate_buffer.empty():
+            if buffer.empty():
                 break
+            rows.append(buffer.get_micro_batch())
+        return rows
 
-            selected_samples = self.candidate_buffer.get_micro_batch()
+    def encode_selected_batch(self, rows: list[list[Mapping[str, Any]]]) -> Mapping[str, Any]:
+        """Encode the selected samples, then pad and collate all rows together.
+
+        Args:
+            rows: Groups of samples chosen for each packed row.
+        """
+        packed_rows = []
+        for selected_samples in rows:
             packed_rows.extend(self._batch_pipeline.finalize_selected_samples(selected_samples))
         logger.debug(
             "Dynamic loader selected: samples=%d token_budget=%d remaining_samples=%d remaining_tokens=%d",
@@ -911,18 +988,34 @@ class _DynamicBatchLoader(ABC):
 
         # Choose one padding length only after the packed rows are complete.
         batch = self.batch_collate_fn(packed_rows)
-        encoded_batch = self._batch_pipeline.encode_batch(batch)
-        return encoded_batch
+        return self._batch_pipeline.encode_batch(batch)
 
     def state_dict(self) -> dict[str, Any]:
         """Capture the future source cursor and unconsumed dynamic buffer."""
-        state = {
+        sampler = self.source_dataloader.batch_sampler
+        topology = {
             "dp_world_size": self.dp_world_size,
+            "dp_rank": getattr(sampler, "dp_rank", 0),
+            "batch_size": self.batch_size,
+            "global_batch_size": getattr(sampler, "global_batch_size", None),
+        }
+        if self._elastic_streams is not None:
+            return {**topology, "elastic_online": self._elastic_streams.state_dict()}
+        state = {
+            **topology,
+            "batches_yielded": (self._rows_yielded + self.batch_size - 1) // self.batch_size,
             "source_dataloader": self.source_dataloader.state_dict(),
             "save_by_idx": self._buffer_checkpoint.save_by_idx,
             "buffer": self._buffer_checkpoint.get_buffer_state(self.candidate_buffer),
             "buffer_token_count": self.candidate_buffer.buffer_token_count,
         }
+
+        if getattr(sampler, "micro_batch_size", self.batch_size) != self.batch_size:
+            state["source_micro_batch_size"] = sampler.micro_batch_size
+        if self._draining:
+            state["draining"] = True
+            if not self.drop_last and not self._unknown_legacy_tail:
+                state["rows_yielded"] = self._rows_yielded
 
         if self.repeat:
             # Retain the checkpoint layout previously saved by RepeatingDataLoader.
@@ -936,16 +1029,99 @@ class _DynamicBatchLoader(ABC):
 
         return checkpoint_state
 
+    def needs_rank_states(self, state: Mapping[str, Any] | None) -> bool:
+        """Whether restoration needs saved logical streams from other ranks.
+
+        Args:
+            state: Rank-local checkpoint state read by the checkpointer.
+        """
+        if not state:
+            return True
+        source = online_state(state)
+        return source.get("dp_world_size") != 1 and self._needs_repartition(source)
+
+    def _needs_repartition(self, source: Mapping[str, Any]) -> bool:
+        """Check whether the saved physical reader and the target can share a local cursor."""
+        sampler = self.source_dataloader.batch_sampler
+        dp_rank = getattr(sampler, "dp_rank", 0)
+        elastic = source.get("elastic_online", {})
+        current_global_batch = getattr(sampler, "global_batch_size", None)
+        if elastic and "next_row" not in elastic and "next_slot" not in elastic:
+            return True
+        return (source.get("dp_world_size") != self.dp_world_size
+                or source.get("dp_rank", dp_rank) != dp_rank
+                or source.get("batch_size", self.batch_size) != self.batch_size
+                or source.get("global_batch_size", current_global_batch) != current_global_batch)
+
+    def _restore_stream(self, state: Mapping[str, Any], *, num_workers: int) -> Any:
+        """Build an independent reader with the original logical sampler topology."""
+        stream = copy.copy(self)
+        stream._elastic_streams = None
+        stream._batch_iterator = None
+        original = online_state(state)
+        stream.batch_size = original["batch_size"]
+        stream.dp_world_size = original["dp_world_size"]
+        stream.candidate_buffer = self._batch_pipeline.build_candidate_buffer(
+            token_budget=self.candidate_buffer.token_budget,
+            min_buffered_samples=self.candidate_buffer.min_buffered_samples,
+        )
+        options = dict(self._source_options)
+        options["num_workers"] = num_workers
+        sampler = copy.copy(options["batch_sampler"])
+        sampler.dp_rank = original["dp_rank"]
+        sampler.dp_world_size = stream.dp_world_size
+        sampler.micro_batch_size = original.get("source_micro_batch_size", stream.batch_size)
+        sampler.global_micro_batch_size = sampler.micro_batch_size * sampler.dp_world_size
+        sampler.global_batch_size = original["global_batch_size"]
+        options["batch_sampler"] = sampler
+        stream.source_dataloader = FixedBatchDataLoader(**options)
+        stream.load_state_dict(state)
+        return stream
+
     def load_state_dict(self, state_dict: Mapping[str, Any]) -> None:
         """Restore the future source cursor and unconsumed dynamic buffer.
 
         Args:
             state_dict: Saved source progress and unconsumed candidate buffer.
         """
+        source = online_state(state_dict)
+        elastic_state = source.get("elastic_online")
+        rank_states = state_dict.get("rank_states")
+        if rank_states is None and "batch_size" in source and self._needs_repartition(source):
+            if source["dp_world_size"] != 1:
+                raise ValueError("Repartitioning an Online checkpoint requires saved rank states")
+            # One producing rank already owns the whole saved input sequence.
+            rank_states = (state_dict,)
+        if rank_states is not None:
+            sampler = self.source_dataloader.batch_sampler
+            if not hasattr(sampler, "dp_rank") or _is_iterable_dataset(self._buffer_checkpoint.source_dataset):
+                raise ValueError("Elastic Online resume requires an indexed mapping dataset")
+            elastic_state = reshard_online_state(
+                rank_states, dp_rank=sampler.dp_rank, dp_size=self.dp_world_size,
+                batch_size=self.batch_size, global_batch_size=sampler.global_batch_size, drop_last=self.drop_last,
+            )
+        self.close()
+        if elastic_state is not None:
+            if not self.repeat:
+                native_state = online_state(elastic_state["streams"][0]["state"])["source_dataloader"]
+                self.source_dataloader.set_epoch(get_sampler_checkpoint_state(native_state)["epoch"])
+            workers_per_stream = self.source_dataloader.num_workers // len(elastic_state["streams"])
+            self._elastic_streams = ElasticOnlineStreams(
+                elastic_state, dp_size=self.dp_world_size, batch_size=self.batch_size,
+                drop_last=self.drop_last, factory=partial(self._restore_stream, num_workers=workers_per_stream),
+                encode=self.encode_selected_batch,
+            )
+            return
+        self._elastic_streams = None
         checkpoint_state = copy.deepcopy(dict(state_dict))
         self.source_repeat_num = checkpoint_state.get("source_epoch", 0)
         self._source_batches_since_restart = checkpoint_state.get("batches_in_pass", 0)
         checkpoint_state = checkpoint_state.get("dataloader", checkpoint_state)
+        rows = (saved_packed_rows(state_dict, self.drop_last, self.batch_size)
+                if "batches_yielded" in checkpoint_state else 0)
+        self._unknown_legacy_tail = rows is None
+        self._rows_yielded = checkpoint_state["batches_yielded"] * self.batch_size if rows is None else rows
+        self._draining = not self.repeat and finite_source_draining(checkpoint_state)
         saved_dp_world_size = checkpoint_state.get("dp_world_size", self.dp_world_size)
 
         if saved_dp_world_size != self.dp_world_size:
@@ -974,6 +1150,13 @@ class _DynamicBatchLoader(ABC):
         self.resume_pending = True
         self._batch_iterator = None
 
+    def close(self) -> None:
+        """Release this reader and any producers from its previous elastic layout."""
+        self._batch_iterator = None
+        self.source_dataloader.close()
+        if self._elastic_streams is not None:
+            self._elastic_streams.close()
+
     def set_epoch(self, epoch: int) -> None:
         """Forward training epochs only for finite iteration.
 
@@ -984,7 +1167,16 @@ class _DynamicBatchLoader(ABC):
         """
 
         if not self.repeat:
+            previous = getattr(self.source_dataloader.batch_sampler, "epoch", epoch)
             self.source_dataloader.set_epoch(epoch)
+            if epoch != previous:
+                # A new finite pass can start in the target layout; only the resumed pass owns old lanes.
+                self.close()
+                self._elastic_streams = None
+                self._rows_yielded = 0
+                self._unknown_legacy_tail = False
+                self._reset_buffer()
+                self.resume_pending = False
 
 
 class TokenBatchLoader(_DynamicBatchLoader):
