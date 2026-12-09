@@ -193,7 +193,7 @@ class TestLoggingCallback(unittest.TestCase):
                 with self.subTest(configured=configured, rank=rank):
                     trainer = self._trainer(rank=rank, logging_steps=1)
                     trainer.world_size = 8
-                    trainer.config.monitor = MonitorConfig(report_rank=configured)
+                    trainer.config.monitor = MonitorConfig(enabled=True, report_rank=configured)
                     trainer.monitor = MonitorSession(trainer)
                     trainer.monitor.rank = rank
                     trainer.monitor.log_step = Mock()

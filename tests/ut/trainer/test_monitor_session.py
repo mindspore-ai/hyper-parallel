@@ -44,6 +44,26 @@ from hyper_parallel.trainer.runtime.monitor.session import MonitorSession
 from hyper_parallel.trainer.state import TrainerState
 
 
+class TestMonitorDefaults(unittest.TestCase):
+    """Default training must not initialize distributed monitoring or SDK outputs."""
+
+    def test_default_monitor_skips_identity_broadcast_and_output(self) -> None:
+        """Feature: Opt-in monitoring. Description: Default distributed session. Expectation: No broadcast or writer."""
+        trainer = SimpleNamespace(
+            config=SimpleNamespace(monitor=MonitorConfig()), global_rank=1, world_size=2,
+        )
+        with patch("hyper_parallel.trainer.runtime.monitor.session.dist") as distributed, \
+                patch("hyper_parallel.trainer.runtime.monitor.session.OutputWriter") as writer:
+            distributed.is_available.return_value = True
+            distributed.is_initialized.return_value = True
+            session = MonitorSession(trainer)
+            session.initialize()
+            session.start_output()
+            self.assertFalse(session.enabled)
+            distributed.broadcast_object_list.assert_not_called()
+            writer.assert_not_called()
+
+
 class TestMonitorSession(unittest.TestCase):
     """Exercise sampling without modifying the numerical training path."""
 
@@ -55,7 +75,7 @@ class TestMonitorSession(unittest.TestCase):
         self.addCleanup(stack.close)
         stack.enter_context(patch("hyper_parallel.trainer.runtime.timers._TIMERS", Timers(enabled=True)))
         directory = stack.enter_context(tempfile.TemporaryDirectory())
-        self.config = MonitorConfig(report_to=[], output_dir=directory)
+        self.config = MonitorConfig(enabled=True, report_to=[], output_dir=directory)
         self.model = torch.nn.Sequential(torch.nn.Linear(3, 2, bias=False))
         self.trainer = SimpleNamespace(
             config=SimpleNamespace(monitor=self.config, training=SimpleNamespace()),

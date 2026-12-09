@@ -117,7 +117,7 @@ packing 只检查 `cu_seq_lens` 的整数类型、顺序、覆盖范围和跨行
 
 ### Loss、梯度和优化器异常
 
-设置 `monitor.local_loss: true`、`monitor.local_grad_norm: true` 即可启用，采集跟随 `training.logging_steps`；
+先设置 `monitor.enabled: true`，再按需设置 `monitor.local_loss: true`、`monitor.local_grad_norm: true`，采集跟随 `training.logging_steps`；
 后者按权重名输出每个参数的 micro norm `mean/max`；也可以设置权重名正则或正则列表缩小范围。
 按日志的 `step/rank/参数名` 对齐，micro loss 还需对齐 `micro_N`。这些 norm 在规约前采集，
 包含训练原有 loss 权重/缩放；不是累计梯度的 norm，不应与全局 norm 直接比较数值。

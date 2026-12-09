@@ -125,6 +125,18 @@ class TestConfigOverrides(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "HF export"):
             self._parse(*options, "--checkpoint.save_hf_weights=true")
 
+    def test_monitor_is_disabled_unless_explicitly_enabled(self) -> None:
+        """Feature: Monitor defaults.
+
+        Description: Parse an omitted or explicit monitoring switch.
+        Expectation: Monitoring is opt-in.
+        """
+        config = self._parse()
+        self.assertFalse(config.monitor.enabled)
+        self.assertFalse(config.to_dict()["monitor"]["enabled"])
+        self.assertTrue(self._parse("--monitor.enabled=true").monitor.enabled)
+        self.assertFalse(self._parse("--monitor.enabled=false").monitor.enabled)
+
     def test_monitor_configuration_has_one_sampling_vocabulary(self) -> None:
         """Feature: Monitor YAML. Description: Typed overrides. Expectation: No duplicate cadence keys."""
         config = self._parse(

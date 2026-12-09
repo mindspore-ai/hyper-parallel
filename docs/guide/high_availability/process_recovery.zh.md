@@ -19,7 +19,7 @@ HyperParallel 进程级快恢用于在分布式训练的部分 worker 退出后�
 
 ### 运行环境
 
-使用 Ascend NPU、HCCL 和 eager 训练。环境需要 MindIO TTP、提供设备停止与重启和通信组重建接口的 `torch_npu`，以及能以原 rank 和固定 `WORLD_SIZE` 重拉 worker 的部署环境。数据加载器须支持保存和恢复游标。框架的 FixedBatchDataLoader 和动态 batching 的底层 loader 复用 torchdata 的多进程快照，允许 `num_workers>0`。替代 worker 需要能访问原始数据和必要索引，并独立完成数据管线初始化。
+使用 Ascend NPU、HCCL 和 eager 训练。环境需要 MindIO TTP、提供设备停止与重启和通信组重建接口的 `torch_npu`，以及能以原 rank 和固定 `WORLD_SIZE` 重拉 worker 的部署环境。本地数据加载器须支持保存和恢复游标。框架的 FixedBatchDataLoader 和动态 batching 的底层 loader 复用 torchdata 的多进程快照，允许 `num_workers>0`。承担数据读取的替代 worker 需要能访问原始数据和必要索引，并独立完成数据管线初始化。
 
 两种托管方式都由启动器提供 `RANK`、`WORLD_SIZE` 和 `LOCAL_RANK`。替代 worker 的通信初始化要求 `TORCH_DIST_INIT_BARRIER=0`，初始化默认 HCCL 组时应省略 `device_id`。部署时只选择一个 Controller 启动方，并确保 Controller 和 rendezvous store 在恢复期间可用。
 
@@ -29,6 +29,7 @@ HyperParallel 进程级快恢用于在分布式训练的部分 worker 退出后�
 
 - 优化器使用 HyperParallel AdamW 或 Muon。DeepSeek V4.1 Host Engram 额外支持通过现有优化器协调器管理的 CPU SparseAdam。PP、UCE、AMSGrad 和 `torch.compile` 暂未接入。Trainer 的评估数据状态、PEFT 和其他外部模型状态也在当前恢复范围之外。
 - 开启快恢时，`dataloader.use_background_prefetcher` 必须为 `false`。TextTrainer 和 VLMTrainer 使用各自的训练循环直接迭代 DataLoader。
+- 原生 TP 广播的纯接收端可使用 `train_dataloader=None`，无需创建 Dataset 或数据游标，仍保存和恢复自身 RNG 与训练状态。读取端必须提供有状态 loader，替代进程须保持原 rank 的数据归属。有本地 loader 的接收端仍须保存其状态；此约定不代表带 worker 或预取的 DistributedDataLoader 已支持运行中的回滚。
 - 多进程取数回滚时，FixedBatchDataLoader 先关闭旧迭代器的 worker，再加载已提交快照；原训练循环重建迭代器。worker 数和数据配置须与原训练一致。随机数据增强和自定义 Dataset 的可变状态须由 Dataset 的 state_dict/load_state_dict 保存和恢复，训练主进程的 RNG 快照不能替代子进程的随机状态。
 - 快恢通过 `TrainState` 保存显式 Generator；固定 batching 取 DataLoader 的 generator，动态 batching 取内层 `source_dataloader.generator`。rollback 先恢复数据游标和公共 provider，仅暂存 RNG。主线程执行开始/epoch 回调并构造原生 iterator 后，`@recovery_epoch_initialized` 在原生初始化方法返回时调用 `TrainState.restore_pending_rng()`，一次性应用 Python、NumPy、Torch CPU/NPU 和显式 Generator 状态。没有待恢复状态时不改随机源；DataLoader 不增加专用快照字段，也不覆盖其原生 `_get_iterator()`。
 - `model_integration` 用于模型接入和精度调试。开启快恢时，`model_integration.mode` 必须为 `off`。

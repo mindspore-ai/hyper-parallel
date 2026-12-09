@@ -56,7 +56,7 @@ monitor:
 
 - `training.logging_steps` 控制日志频次，local loss/norm 跟随它；其他 recorder 使用各自的 `sampler_steps`。
   需要逐步核对时，两者都设为 1；未命中的步没有对应采集记录。
-- `monitor.enabled: false` 关闭额外采集、SDK 输出和分段计时，保留基础训练日志。
+- `monitor.enabled` 默认 `false`；显式设为 `true` 后才启用额外采集、SDK 输出和分段计时，基础训练日志不受影响。
   开启 monitor 后默认打印启动/持久化耗时，没有独立的 timing 开关。
   数据准备统一输出 `data_build`：从 tokenizer/processor 加载到数据管线初始化完成，包含转换、dataset、collator 和 dataloader 构建。
 - `report_to` 仅支持 console、tensorboard、wandb；没有 JSONL 输出。W&B 只有被选中才初始化。

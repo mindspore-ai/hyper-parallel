@@ -224,8 +224,41 @@ class TestAsyncSaveStoragePreparation(unittest.TestCase):
                     checkpoint_id=None if use_writer else directory,
                     storage_writer=Mock(checkpoint_dir=directory) if use_writer else None,
                 )
-                self.assertEqual(sync.call_count, 2)
+                self.assertEqual(sync.call_count, 1)
                 proc.start.assert_called_once_with()
+
+    def test_startup_failure_cleans_up_before_returning_response(self) -> None:
+        """Feature: Startup recovery. Description: Process or result thread startup fails.
+        Expectation: Clean up the task and propagate the original startup error.
+        """
+        for stage in ("process", "thread"):
+            with self.subTest(stage=stage), ExitStack() as stack:
+                proc = self._mock_persistence(stack)
+                thread = Mock()
+                thread.is_alive.return_value = False
+                result_queue = Mock()
+                stack.enter_context(patch.object(api_mod.threading, "Thread", return_value=thread))
+                stack.enter_context(patch.object(api_mod.mp, "Queue", return_value=result_queue))
+                failure = RuntimeError("startup failed")
+                if stage == "process":
+                    proc.start.side_effect = failure
+                    proc.is_alive.return_value = False
+                else:
+                    thread.start.side_effect = failure
+                    proc.is_alive.side_effect = [True, False, False]
+                with self.assertRaises(RuntimeError) as ctx:
+                    api_mod.async_save({}, checkpoint_id="unused", no_dist=True)
+                self.assertIs(ctx.exception, failure)
+                proc.start.assert_called_once_with()
+                thread.join.assert_not_called()
+                result_queue.close.assert_called_once_with()
+                if stage == "thread":
+                    proc.terminate.assert_called_once_with()
+                    proc.join.assert_called_once_with(5.0)
+                else:
+                    thread.start.assert_not_called()
+                    proc.terminate.assert_not_called()
+                    proc.join.assert_not_called()
 
     def test_other_persist_modes_do_not_cleanup_stale_communication_files(self) -> None:
         """Feature: Coordination mode. Description: Use Gloo, rank-local or single-rank
