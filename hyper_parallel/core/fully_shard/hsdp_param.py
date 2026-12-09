@@ -34,6 +34,7 @@ from hyper_parallel.core.fully_shard.hsdp_utils import (
     ShardedState,
     apply_gradient_scaling_factor,
 )
+from hyper_parallel.core.fully_shard.paris_allgather import ParisAllGatherWork, all_gather_into_tensor
 from hyper_parallel.core.fully_shard.utils import (
     CPUOffloadPolicy,
     DataParallelMeshInfo,
@@ -93,7 +94,7 @@ class AllGatherCommCtx:
     """Per-parameter all-gather output and asynchronous work."""
 
     allgather_output: Optional[torch.Tensor] = None
-    allgather_handle: Optional[dist.Work] = None
+    allgather_handle: Optional[dist.Work | ParisAllGatherWork] = None
 
 
 class ParameterHookMigrator:
@@ -1102,7 +1103,7 @@ class HSDPParamV2:
         with torch.autograd._unsafe_preserve_version_counter(
             self.allgather_comm_ctx.allgather_output
         ):
-            self.allgather_comm_ctx.allgather_handle = dist.all_gather_into_tensor(
+            self.allgather_comm_ctx.allgather_handle = all_gather_into_tensor(
                 self.allgather_comm_ctx.allgather_output,
                 all_gather_input,
                 group=self.mesh_info.shard_process_group,
