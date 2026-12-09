@@ -123,7 +123,7 @@ serialized = fused.to_dict()
 
 ## Family 声明与规则
 
-[family.py](family.py) 提供以下声明：
+[module_family.py](module_family.py) 提供以下声明：
 
 | 类型／字段 | 含义 |
 | --- | --- |
@@ -154,7 +154,7 @@ from typing import Any
 import torch
 from torch import nn
 
-from hyper_parallel.components.modules.family import (
+from hyper_parallel.components.modules.module_family import (
     ModuleFamily,
     SelectorSpec,
     VariantRule,
@@ -235,7 +235,7 @@ plan_overrides:
 
 | 位置 | 职责 |
 | --- | --- |
-| [family.py](family.py) | 注册、白名单匹配与构造参数检查 |
+| [module_family.py](module_family.py) | 注册、白名单匹配与构造参数检查 |
 | [grouped_experts_family.py](moe/grouped_experts/grouped_experts_family.py) | 路由与低精专家 Family 登记、切分与校验 |
 | [quantized_grouped_experts.py](moe/grouped_experts/quantized_grouped_experts.py) | 低精专家本地计算与策略绑定（复用 local/EP/MoonEP） |
 | [trainer/config/replacement.py](../../trainer/config/replacement.py) | 选型配置、复制与序列化 |

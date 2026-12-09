@@ -24,8 +24,7 @@ import torch
 from torch import nn
 
 from hyper_parallel.components.functional.attention_residuals import block_attention_residuals
-from hyper_parallel.components.modules.family import ModuleFamily
-from hyper_parallel.components.modules.module_family import build_family, register_module_family
+from hyper_parallel.components.modules.module_family import ModuleFamily, build_family, register_module_family
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.distributed.module_binding import ParallelModuleSpec
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
