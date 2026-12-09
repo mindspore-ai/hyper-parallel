@@ -154,6 +154,13 @@ def main() -> None:
             "Dry-run rank %s exits: this launch simulates rank %s only.",
             runtime.rank, dry_run.rank_id,
         )
+        if runtime.rank == 0:
+            logger.warning(
+                "This launch simulates dry-run rank %s only; every other worker, including this "
+                "rank 0, exits without writing a snapshot. The exit code says nothing about "
+                "whether one was written.",
+                dry_run.rank_id,
+            )
         return
     HyperModelsDryRunRunner(config, runtime).run()
 

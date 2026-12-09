@@ -43,13 +43,15 @@ rank instead of one launch covering all of them.
 Cluster size is taken from the launcher, so it is not configured here:
 `world_size` is what `torchrun` derives from `nnodes * nproc_per_node`. To cover
 another rank, launch the same command with a different `rank_id`; every run
-writes its own `snapshot.path/rank_{rank_id}/memory.pickle`.
+writes its own `snapshot.path/rank_{rank}/memory.pickle`, where `rank` is the
+rank this process plays — the runner asserts it equals `rank_id`, so the
+directory name and the configured rank cannot disagree.
 
 `target_device` defaults to `npu` and can be omitted unless simulating GPU
 (`target_device: cuda`). Step count comes from the normal `training.train_iters`
 or `training.train_samples` settings.
 
-`snapshot.path` is the output root (`rank_{rank_id}/memory.pickle` is created
+`snapshot.path` is the output root (`rank_{rank}/memory.pickle` is created
 under it automatically); setting `snapshot.path: null` keeps the snapshot in
 memory without writing a pickle. `snapshot.stack_depth` controls Python
 allocation stack depth (`0` disables stack capture to reduce overhead for very

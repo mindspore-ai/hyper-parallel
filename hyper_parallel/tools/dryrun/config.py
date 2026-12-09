@@ -24,8 +24,10 @@ class DryRunSnapshotConfig:
     """Logical memory snapshot output settings.
 
     Args:
-        path: Output root directory where ``rank_{rank_id}/memory.pickle`` is
-            written, or ``None`` to keep the snapshot in memory only.
+        path: Output root directory where ``rank_{rank}/memory.pickle`` is
+            written, ``rank`` being the rank this process plays (the runner
+            asserts it equals ``rank_id``), or ``None`` to keep the snapshot in
+            memory only.
         stack_depth: Maximum Python call-stack depth recorded per allocation.
             Set to ``0`` to disable stack capture.
     """
