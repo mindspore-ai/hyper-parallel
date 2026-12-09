@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from inspect import Parameter, signature
 from typing import Any, Tuple
 
 import torch
@@ -31,13 +32,22 @@ def _load_sparse_attention_grad():
     """Defer the optional NPU dependency until sparse-attention backward."""
     import torch_npu  # pylint: disable=import-outside-toplevel
 
-    if hasattr(torch_npu, "npu_sparse_flash_attention_grad"):
-        return torch_npu.npu_sparse_flash_attention_grad
+    native = getattr(torch_npu, "npu_sparse_flash_attention_grad", None)
+    schema = getattr(getattr(native, "default", None), "_schema", None)
+    if schema is not None and any(
+            argument.name == "value" and isinstance(argument.type, torch.OptionalType)
+            for argument in schema.arguments):
+        return native
 
+    # Older TorchNPU exposes the name but still requires a separate value Tensor.
     from cann_ops_transformer.ops import sparse_flash_attention_grad  # pylint: disable=import-outside-toplevel
 
-    def legacy_grad(*args, **kwargs):
-        """Translate the older extension's positional pse argument."""
+    sink = signature(sparse_flash_attention_grad).parameters.get("sinks")
+    if sink is None or sink.kind == Parameter.KEYWORD_ONLY:
+        return sparse_flash_attention_grad
+
+    def legacy_grad(*args: Any, **kwargs: Any) -> tuple:
+        """Translate the older extension's positional sinks argument."""
         return sparse_flash_attention_grad(*args[:8], None, *args[8:], **kwargs)
 
     return legacy_grad
@@ -88,10 +98,9 @@ def _sparse_attention_backward(
     layout: str,
     grad_op: Any,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    """Pass shared K/V explicitly and merge their gradients for the shared input."""
-    key = key.contiguous()
+    """Use native shared-KV accumulation with a single output cast."""
     result = grad_op(
-        query.contiguous(), key, key,
+        query.contiguous(), key.contiguous(), None,
         indices.contiguous(), grad_output.contiguous(),
         output.contiguous(), maximum.contiguous(), total.contiguous(), scale, 1,
         query_rope=None if query_rope is None else query_rope.contiguous(),
@@ -103,10 +112,11 @@ def _sparse_attention_backward(
         attention_mode=2,
     )
     grad_query, grad_key, grad_value, grad_query_rope, grad_key_rope = result[:5]
-    shared_key_gradient = grad_key + grad_value
+    if grad_value is not None and grad_value.numel() != 0:
+        raise RuntimeError("SparseFlashAttentionGrad with value=None must return merged dKey and an empty dValue")
     return (
         grad_query,
-        shared_key_gradient,
+        grad_key,
         None if query_rope is None else grad_query_rope,
         None if key_rope is None else grad_key_rope,
     )
@@ -185,6 +195,32 @@ def _cann_sparse_attention(
     )
 
 
+class _ContiguousOutputGradient(torch.autograd.Function):
+    """Release projection-layout gradients before allocating native attention workspace."""
+
+    @staticmethod
+    def forward(ctx: Any, output: torch.Tensor) -> torch.Tensor:
+        """Preserve the output storage and numerical value.
+
+        Args:
+            ctx: Autograd context retaining the explicit gradient bridge.
+            output: Packed output to restore to original query order.
+        """
+        del ctx
+        return output
+
+    @staticmethod
+    def backward(ctx: Any, gradient: torch.Tensor) -> tuple[torch.Tensor]:
+        """Normalize the gradient in its own node so its source can be released early.
+
+        Args:
+            ctx: Autograd context retaining the explicit gradient bridge.
+            gradient: Incoming gradient in the consumer's layout.
+        """
+        del ctx
+        return (gradient.contiguous(),)
+
+
 def dsa_sparse_attention(
     query_nope: torch.Tensor,
     compressed_kv: torch.Tensor,
@@ -196,6 +232,7 @@ def dsa_sparse_attention(
     actual_seq_kvlen: torch.Tensor,
     *,
     backend: str = "cann",
+    pad_output: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute NPU DSA sparse flash attention without parameter-sink rescaling.
 
@@ -209,12 +246,15 @@ def dsa_sparse_attention(
         actual_seq_qlen: Cumulative query lengths as an int32 NPU tensor.
         actual_seq_kvlen: Cumulative key lengths as an int32 NPU tensor.
         backend: ``"cann"`` (default) or the legacy ``"omni"`` backend.
+        pad_output: Retain the historical zero RoPE-width tail; disable when
+            the consumer uses only the compressed-KV value channels.
 
     Returns:
         Attention output in BSND layout, followed by the softmax maximum and
         sum required by :func:`dsa_kl_loss`. The output head dimension contains
         the compressed-KV dimension followed by zero padding for the RoPE
-        dimension required by the sparse-attention backward operator.
+        dimension when ``pad_output=True``. Native backward consumes the
+        unpadded output internally and does not require this public tail.
     """
     if backend not in ("cann", "omni"):
         raise ValueError(f"backend must be 'cann' or 'omni', got {backend!r}")
@@ -266,7 +306,9 @@ def dsa_sparse_attention(
             return_softmax_lse=True,
         )
     # pylint: enable=import-outside-toplevel
-    if query_rope.size(-1) > 0:
+    if pad_output and query_rope.size(-1) > 0:
         output = F.pad(output, [0, query_rope.size(-1)])
+    if backend == "cann" and not pad_output:
+        output = _ContiguousOutputGradient.apply(output)
     output = rearrange(output, "(b s) n d -> b s n d", b=query_nope.shape[0])
     return output, softmax_max, softmax_sum

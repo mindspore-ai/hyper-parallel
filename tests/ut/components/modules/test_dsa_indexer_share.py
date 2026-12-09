@@ -302,3 +302,30 @@ class TestIndexerShare(unittest.TestCase):
                     (attention[1].sum() + attention[3].sum()).backward()
                     self.assertIsNotNone(tensors[4].grad)
                     self.assertIsNotNone(tensors[6].grad)
+
+    def test_planned_cp_shared_skips_indexer_exchange(self) -> None:
+        """Prepared CP routes still exchange only main banks for a Shared layer."""
+        module = CPDeepseekSparseAttentionModule(
+            config=config(), layer_idx=1, kv_cp_size=2, cp_comm_overlap=True,
+            main_kv_comm="all_to_all_v", index_k_comm="all_to_all_v",
+            indexer_load_balance="greedy", indexer_balance_block_size=4,
+        )
+        metadata = CPSparseAttentionSequenceMetadata(
+            4, torch.tensor([4]), torch.tensor([4]), batch_plan=object(),
+        )
+        hidden = torch.randn(1, 4, 16, requires_grad=True)
+        inputs = module.prepare_attention_inputs(hidden, None, metadata, use_dense=False)
+        self.assertEqual(inputs.index_states, ())
+        main = (inputs.attention_states[1], inputs.attention_states[3])
+        pending = SimpleNamespace(wait=lambda: main)
+        with patch.object(module, "_launch_main_banks", return_value=pending) as launch_main, \
+                patch.object(module, "_launch_worker_inputs") as launch_worker, \
+                patch.object(module, "_launch_index_bank") as launch_index:
+            ready = module.exchange_attention(inputs)
+        launch_main.assert_called_once()
+        launch_worker.assert_not_called()
+        launch_index.assert_not_called()
+        self.assertEqual(ready.index_states, ())
+        (ready.attention_states[1].sum() + ready.attention_states[3].sum()).backward()
+        self.assertIsNotNone(module.linear_qkv.weight.grad)
+        self.assertIsNone(module.indexer)
