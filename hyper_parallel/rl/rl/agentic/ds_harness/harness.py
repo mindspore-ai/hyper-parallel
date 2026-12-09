@@ -26,7 +26,8 @@ import os
 import shutil
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import asdict, is_dataclass
 from functools import partial
 from pathlib import Path
@@ -161,8 +162,10 @@ class DeepSeekRuntime(HarnessRuntime):
 
     def __init__(self, engine: Any, config: Mapping[str, Any]) -> None:
         """Bind the independent runtime to the existing shared rollout engine."""
-        options = {name: int(config.get(name, default)) for name, default in
-                   (("max_request_bytes", 8 * 1024 * 1024), ("max_response_bytes", 32 * 1024 * 1024))}
+        options = {}
+        for name, default in (("max_request_bytes", 8 * 1024 * 1024),
+                              ("max_response_bytes", 32 * 1024 * 1024)):
+            options[name] = int(config.get(name, default))
         options["admin_token"] = secrets.token_urlsafe(32)
         super().__init__(engine, config, DeepSeekGateway, "DeepSeek", 8300, "/v1", gateway_options=options)
 
@@ -195,27 +198,9 @@ class DeepSeekAgentProgram:
     async def run(self) -> tuple[Trajectory, ...]:
         """Run the SDK, fetch exact network evidence, score, and convert it."""
         session_id = uuid.uuid4().hex
-        artifact_dir, workspace_dir, session_root = self._prepare_directories(
-            session_id
-        )
+        artifact_dir, workspace_dir, session_root = self._prepare_directories(session_id)
         timeout = float(self.config.get("request_timeout", 600.0))
-        failure = None
-        request_json = partial(_http_json, admin_token=self.admin_token) if self.admin_token else _http_json
-        token = _response_byte_limit.set(int(self.config.get("max_response_bytes", 32 * 1024 * 1024)))
-        try:
-            await _settled_request(
-                request_json,
-                "POST",
-                f"{self.admin_url}/internal/sessions",
-                {
-                    "session_id": session_id,
-                    "policy_version": self.policy_version,
-                    "artifact_dir": str(artifact_dir),
-                    "max_completions": int(self.config["max_turns"]),
-                    "generation": self._generation_settings(),
-                },
-                timeout,
-            )
+        async with self._gateway_session(session_id, artifact_dir, timeout) as request_json:
             started = time.perf_counter()
             final_answer, finish_reason, events = await asyncio.to_thread(
                 self._run_harness,
@@ -263,6 +248,30 @@ class DeepSeekAgentProgram:
                     **dict(reward_result.metadata),
                 },
             )
+
+    @asynccontextmanager
+    async def _gateway_session(
+        self, session_id: str, artifact_dir: Path, timeout: float,
+    ) -> AsyncIterator[Callable[..., dict[str, Any]]]:
+        """Own the gateway registration, byte limit and cleanup for one episode."""
+        failure = None
+        request_json = partial(_http_json, admin_token=self.admin_token) if self.admin_token else _http_json
+        token = _response_byte_limit.set(int(self.config.get("max_response_bytes", 32 * 1024 * 1024)))
+        try:
+            await _settled_request(
+                request_json,
+                "POST",
+                f"{self.admin_url}/internal/sessions",
+                {
+                    "session_id": session_id,
+                    "policy_version": self.policy_version,
+                    "artifact_dir": str(artifact_dir),
+                    "max_completions": int(self.config["max_turns"]),
+                    "generation": self._generation_settings(),
+                },
+                timeout,
+            )
+            yield request_json
         except BaseException as error:
             failure = error
             raise

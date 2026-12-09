@@ -296,7 +296,7 @@ class ModelOptimizerState:
             local_tensor(buffer).copy_(buffers[name])
         for name, module in self.extra_modules.items():
             module.set_extra_state(copy.deepcopy(extra[name]))
-        for name, parameter in self.parameters.items():
+        for parameter in self.parameters.values():
             main = getattr(parameter, "main_param", None)
             if main is not None and main is not parameter:
                 local_tensor(parameter).copy_(local_tensor(main))

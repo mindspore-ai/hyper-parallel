@@ -327,7 +327,7 @@ def _group_boundaries_by_class(
             )
             continue
         groups.setdefault(class_name, []).append((fqn, entry))
-    for class_name, items in groups.items():
+    for items in groups.values():
         items.sort(key=lambda item: item[0])
     return groups
 
