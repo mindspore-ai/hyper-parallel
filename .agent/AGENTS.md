@@ -69,6 +69,9 @@ For shell and Python usage, follow each skill's own instructions.
 
 ### Rules and local validation
 
+Training performance and MFU work starts at the [performance RSI rule](rules/perf-rsi.md):
+which skill runs each kind of experiment, and which receipts prove it ran.
+
 Refer to the [scope-specific rules](rules/) when editing agent tooling.
 Run the existing catalog and Markdown link checks from the repository root.
 Both checks use the Python standard library.

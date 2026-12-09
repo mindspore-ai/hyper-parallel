@@ -29,6 +29,9 @@ load on demand.
 
 1. **Rules and skills** (`.agent/rules/**`, `.agent/skills/**`) — the
    project's own constraints and procedures; these override general habit.
+   For a symptom (an error, NaN, a slow step, OOM), first run
+   `python .agent/scripts/rsi_learning.py lookup --query "<symptom>"`: it ranks the
+   experience registry's validated lessons and the skill pages that own the procedure.
 2. **Feature / design docs** (`docs/**`) — behaviour, interfaces, limits.
 3. **Code** (`hyper_parallel/**`) — the ground truth when docs and code
    disagree; say so when they do.

@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Check AGENTS.md Skills/Agents tables against files under .agent/.
+"""Check the repository and .agent AGENTS.md Skills/Agents tables against files under .agent/.
 
 Exit 0 if catalogs match; non-zero with a short report otherwise.
 """
@@ -30,18 +30,33 @@ def _table_names(section: str) -> set[str]:
     return set(re.findall(r"\|\s*\*\*([a-z0-9-]+)\*\*", section, flags=re.I))
 
 
-def main() -> int:
-    """Compare AGENTS.md catalogs to on-disk skills and agents."""
-    root = Path(__file__).resolve().parents[2]
-    catalog = root / ".agent" / "AGENTS.md"
-    if not catalog.is_file():
-        catalog = root / "AGENTS.md"
-    agents_md = catalog.read_text(encoding="utf-8")
-    skills_sec = agents_md.split("### Skills")[1].split("### Commands")[0]
-    agents_sec = agents_md.split("### Agents")[1].split("### Rules")[0]
-    listed_skills = _table_names(skills_sec)
-    listed_agents = _table_names(agents_sec)
+def _catalog_errors(catalog: Path, disk_skills: set[str], disk_agents: set[str]) -> list[str]:
+    """Compare one catalog's Skills and Agents tables to the files on disk."""
+    text = catalog.read_text(encoding="utf-8")
+    listed_skills = _table_names(text.split("### Skills")[1].split("### Commands")[0])
+    listed_agents = _table_names(text.split("### Agents")[1].split("### Rules")[0])
+    errors: list[str] = []
+    if listed_skills != disk_skills:
+        errors.append(
+            f"{catalog.name} skills mismatch: only_in_catalog={sorted(listed_skills - disk_skills)} "
+            f"only_on_disk={sorted(disk_skills - listed_skills)}"
+        )
+    if listed_agents != disk_agents:
+        errors.append(
+            f"{catalog.name} agents mismatch: only_in_catalog={sorted(listed_agents - disk_agents)} "
+            f"only_on_disk={sorted(disk_agents - listed_agents)}"
+        )
+    return errors
 
+
+def main() -> int:
+    """Compare the repository and .agent catalogs to on-disk skills and agents.
+
+    The repository AGENTS.md is the file agents load on their own; a skill missing
+    from it is invisible to them even when the .agent catalog lists it.
+    """
+    root = Path(__file__).resolve().parents[2]
+    catalogs = [path for path in (root / "AGENTS.md", root / ".agent" / "AGENTS.md") if path.is_file()]
     disk_skills = {p.parent.name for p in (root / ".agent/skills").glob("*/SKILL.md")}
     disk_agents = {
         p.stem
@@ -49,25 +64,15 @@ def main() -> int:
         if not p.stem.endswith("-guide")
     }
 
-    errors: list[str] = []
-    if listed_skills != disk_skills:
-        errors.append(
-            f"skills mismatch: only_in_AGENTS={sorted(listed_skills - disk_skills)} "
-            f"only_on_disk={sorted(disk_skills - listed_skills)}"
-        )
-    if listed_agents != disk_agents:
-        errors.append(
-            f"agents mismatch: only_in_AGENTS={sorted(listed_agents - disk_agents)} "
-            f"only_on_disk={sorted(disk_agents - listed_agents)}"
-        )
-
+    errors = [line for catalog in catalogs for line in _catalog_errors(catalog, disk_skills, disk_agents)]
     if errors:
         print("AGENTS catalog check FAILED:")
         for line in errors:
             print(" ", line)
         return 1
     print(
-        f"AGENTS catalog OK ({len(disk_skills)} skills, {len(disk_agents)} agents)"
+        f"AGENTS catalog OK ({len(disk_skills)} skills, {len(disk_agents)} agents, "
+        f"{len(catalogs)} catalogs)"
     )
     return 0
 
