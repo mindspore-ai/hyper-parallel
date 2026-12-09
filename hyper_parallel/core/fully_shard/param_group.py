@@ -51,6 +51,7 @@ from hyper_parallel.core.fully_shard.hsdp_utils import apply_gradient_scaling_fa
 from hyper_parallel.core.fully_shard.hsdp_scheduler import ParamGroupCommCtx
 from hyper_parallel.core.fully_shard.utils import DDPMeshInfo, FSDPMeshInfo
 from hyper_parallel.core.fully_shard.hsdp_param import HSDPParamV2
+from hyper_parallel.core.fully_shard.paris_allgather import ParisAllGatherWork, all_gather_into_tensor
 
 
 @dataclass
@@ -70,7 +71,7 @@ class AllGatherResult:
 
     all_gather_input: Optional[torch.Tensor]
     all_gather_output: Optional[torch.Tensor]
-    handle: Optional[dist.Work]
+    handle: Optional[dist.Work | ParisAllGatherWork]
 
 
 @dataclass
@@ -493,6 +494,7 @@ class HSDPParamGroup:
         enable_zero_copy: bool = True,
         comm_ctx: Optional[ParamGroupCommCtx] = None,
     ) -> None:
+        """Set up communication state for a collection of sharded parameters."""
         self.device = device
         self.hsdp_params = hsdp_params
         self.comm_ctx = comm_ctx or ParamGroupCommCtx()
@@ -595,7 +597,7 @@ class HSDPParamGroup:
                     all_gather_bucket.shard_rank,
                 )
 
-            handle = dist.all_gather_into_tensor(
+            handle = all_gather_into_tensor(
                 all_gather_output,
                 all_gather_input,
                 group=all_gather_bucket.shard_group,
@@ -1015,6 +1017,7 @@ class AllReduceParamGroup:
         hsdp_params: List[HSDPParamV2],
         reduce_op: dist.ReduceOp,
     ) -> None:
+        """Set up a fused gradient bucket for replicated parameters."""
         self.replicate_group = replicate_group
         self.hsdp_params = hsdp_params
         self.reduce_dtype = hsdp_params[0].reduce_comm_dtype()
