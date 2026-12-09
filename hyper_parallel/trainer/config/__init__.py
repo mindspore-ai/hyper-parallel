@@ -36,6 +36,7 @@ __all__ = [
     "DatasetConfig",
     "DebugConfig",
     "FSDP2Config",
+    "MfuConfig",
     "MemoryConfig",
     "MonitorConfig",
     "MixedPrecisionConfig",
@@ -95,6 +96,7 @@ from hyper_parallel.trainer.config.stress_detect import (
 from hyper_parallel.trainer.config.trainer import TrainerConfig, save_configs
 from hyper_parallel.trainer.config.training import (
     DebugConfig,
+    MfuConfig,
     MemoryConfig,
     ModelIntegrationConfig,
     ProfilingAnalysisConfig,
