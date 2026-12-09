@@ -100,7 +100,7 @@ def _model_check(device: torch.device, replace_gqa: bool) -> dict[str, Any]:
         plan = [{"match": "*.self_attn", "replace": {
             "kind": "module", "source_type": "transformers.models.qwen3.modeling_qwen3.Qwen3Attention",
             "implementation": {
-                "_target_": "hyper_parallel.models.qwen3.adapter.conversion.module_replacement."
+                "_target_": "rl.unified_execution.models.qwen3."
                             "replace_qwen3_flash_attention",
             },
         }}]
