@@ -21,7 +21,10 @@ from typing import Any, Callable
 
 import torch
 
-from hyper_parallel.components.functional.sparse_flash_mla import csa_tnd_plan
+from hyper_parallel.components.functional.sparse_flash_mla import CSATNDPlan, csa_tnd_plan
+from hyper_parallel.distributed.context_parallel.sequence_dispatch import (
+    RowIndexCache, RowIndexPlan, merge_row_ranges,
+)
 
 
 # Float32 represents every integer up to this inclusive bound exactly.
@@ -114,7 +117,7 @@ def _uses_indexer_metadata(device: torch.device) -> bool:
     metadata. Keep the standard metadata call on other devices rather than
     assuming they share the verified 910B behavior. TND still needs cu_seqlens.
     """
-    return "910B" not in torch.npu.get_device_name(device)
+    return device.type != "npu" or "910B" not in torch.npu.get_device_name(device)
 
 
 @lru_cache(maxsize=128)
@@ -135,7 +138,7 @@ def _bsnd_indexer_metadata(device, batch, length, heads, dim, key_length, topk, 
 @torch.no_grad()
 def _bsnd_lightning_indexer(
         query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, ratio: int, topk: int,
-        segment: tuple[int, int, int, int, int],
+        segment: tuple[int, int, int, int, int], output_start: int, output_length: int,
 ) -> torch.Tensor:
     """Select one document segment per batch item in one BSND call.
 
@@ -148,20 +151,19 @@ def _bsnd_lightning_indexer(
         weights: Local per-head merge weights, including model scaling.
         ratio: Model compression ratio.
         topk: Output selection width, including invalid tail slots.
-        segment: Local Q start/end, global compressed K start/end, and raw
+        segment: Local Q start/end, physical compressed K start/end, and raw
             prefix length modulo ratio, shared by all physical batch items.
+        output_start: Document origin in the output bank.
+        output_length: Number of keys in the output bank.
     """
     batch, length, heads, dim = query.shape
-    result = torch.full((batch, length, topk), -1, device=query.device, dtype=torch.int32)
     start, end, key_start, key_end, residual = segment
     if key_end <= key_start or start == end:
-        return result
+        return torch.full((batch, length, topk), -1, device=query.device, dtype=torch.int32)
     indexer = _load_indexer_op()
     residue, metadata = _bsnd_indexer_metadata(
         query.device, batch, end-start, heads, dim, key_end-key_start, topk, ratio, residual,
     )
-    # Rebuild singleton strides; contiguous() alone may retain the full-bank batch stride.
-    native_key = key[:, key_start:key_end].contiguous().view(batch, key_end-key_start, 1, dim)
     with torch.autocast(device_type=query.device.type, enabled=False):
         # Singleton batch strides may survive contiguous(); view canonicalizes the native BSND layout.
         native_key = key[:, key_start:key_end].contiguous().view(batch, key_end-key_start, 1, dim)
@@ -172,16 +174,21 @@ def _bsnd_lightning_indexer(
             layout_q="BSND", layout_k="BSND", mask_mode=3, cmp_ratio=ratio,
         )
     indices = indices[:, :, 0]
-    indices = torch.where(indices >= 0, indices + key_start, key.shape[1])
-    indices = sort_key_indices(indices, key.shape[1])
-    result[:, start:end] = indices.masked_fill(indices == key.shape[1], -1)
+    indices = torch.where(indices >= 0, indices + output_start, output_length)
+    indices = sort_key_indices(indices, output_length)
+    indices = indices.masked_fill(indices == output_length, -1)
+    if start == 0 and end == length:
+        return indices
+    result = torch.full((batch, length, topk), -1, device=query.device, dtype=torch.int32)
+    result[:, start:end] = indices
     return result
 
 
 @lru_cache(maxsize=128)
 @torch.inference_mode(False)
-def _tnd_indexer_metadata(plan, device, heads, dim, topk, ratio):
+def _tnd_indexer_metadata(plan, device, heads, dim, topk, ratio, stream):
     """Cache native selection metadata for the complete packed document partition."""
+    del stream
     options = plan.indexer_options(device, ratio)
     metadata = None
     if _uses_indexer_metadata(device):
@@ -192,11 +199,72 @@ def _tnd_indexer_metadata(plan, device, heads, dim, topk, ratio):
     return options, metadata
 
 
+# Bound selection addresses separately from CP send buffers.
+_TND_KEY_ROWS = RowIndexCache(64 * 1024 * 1024)
+
+
+@lru_cache(maxsize=128)
+def _tnd_key_plan(ranges: tuple[tuple[int, int], ...]) -> RowIndexPlan:
+    """Merge only physical reads. Each logical prefix keeps its own TND boundary."""
+    return RowIndexPlan(merge_row_ranges((start, end - start) for start, end in ranges))
+
+
+def _pack_tnd_key(plan: CSATNDPlan, key: torch.Tensor) -> torch.Tensor:
+    """Read the current bank once, keeping a view for consecutive TND prefixes."""
+    packing = _tnd_key_plan(plan.k_ranges)
+    bank = key.squeeze(0)
+    if len(packing.ranges) == 1:
+        start, count = packing.ranges[0]
+        if start == 0 and count == bank.shape[0]:
+            return bank.contiguous()
+        return bank[start:start + count].contiguous()
+    return bank.index_select(0, _TND_KEY_ROWS.get(packing, key.device))
+
+
+def _run_packed_indexer(query, key, weights, ratio, topk, plan, *, key_plan=None):
+    """Use native TND inputs while callers retain their own ID conventions."""
+    stream = (None if query.device.type == "cpu" else
+              torch.get_device_module(query.device).current_stream(query.device))
+    options, metadata = _tnd_indexer_metadata(
+        plan, query.device, query.shape[2], query.shape[3], topk, ratio, stream,
+    )
+    native_key = _pack_tnd_key(plan if key_plan is None else key_plan, key).unsqueeze(1)
+    with torch.autocast(device_type=query.device.type, enabled=False):
+        indices, _ = _load_indexer_op()(
+            plan.query(query), native_key, plan.query(weights).float(), topk,
+            metadata=metadata, **options,
+        )
+    return indices
+
+
+@torch.no_grad()
+def packed_lightning_indexer(
+        query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, segments: tuple,
+        topk: int, *, ratio: int = 1,
+) -> torch.Tensor:
+    """Return native document-local IDs without sorting or adding bank offsets.
+
+    Args:
+        query: Packed queries [1,Q,H,D], in task order.
+        key: Logical key bank [1,K,D], before prefix packing.
+        weights: Matching head weights [1,Q,H].
+        segments: Query ranges, document key prefix ranges and compression residuals.
+        topk: Number of returned slots, including -1 padding.
+        ratio: Key compression ratio; ordinary DSA uses one.
+    """
+    validate_indexer_tensors(query, key, weights)
+    plan = csa_tnd_plan(segments, ratio)
+    if query.shape[0] != 1 or plan is None or not plan.covers_queries(query.shape[1]):
+        raise ValueError("Packed Indexer requires batch one and a positive key prefix for every query")
+    return _run_packed_indexer(query, key, weights, ratio, topk, plan)
+
+
 @torch.no_grad()
 def lightning_indexer(
         query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, ratio: int, topk: int, segments: tuple,
+        *, output_layout: tuple[tuple, int] | None = None,
 ) -> torch.Tensor:
-    """Select packed document prefixes in one TND call; single documents use BSND.
+    """Select document prefixes using BSND or packed TND inputs.
 
     Args:
         query: Local Indexer queries [batch, queries, heads, 128].
@@ -204,29 +272,32 @@ def lightning_indexer(
         weights: Per-query head weights including model scaling.
         ratio: Model compression ratio.
         topk: Selection width, including invalid tail slots.
-        segments: Local Q start/end, global document K start/prefix end and
+        segments: Local Q start/end, physical document K start/prefix end and
             raw-prefix residual. Packed documents require batch size one.
+        output_layout: Original segments and total key count before CP compaction.
+            Only the key origins change. Native IDs are already document-local.
 
     Returns:
-        Sorted global key IDs [batch, queries, topk], with invalid slots -1.
+        Sorted output bank IDs [batch, queries, topk], with invalid slots -1.
     """
+    output_segments, upper = (segments, key.shape[1]) if output_layout is None else output_layout
     if len(segments) == 1:
-        return _bsnd_lightning_indexer(query, key, weights, ratio, topk, segments[0])
+        return _bsnd_lightning_indexer(query, key, weights, ratio, topk, segments[0], output_segments[0][2], upper)
     if query.shape[0] != 1:
         raise ValueError("Packed Lightning Indexer requires batch size one")
     plan = csa_tnd_plan(segments, ratio)
     if plan is None:
         return torch.full((*query.shape[:2], topk), -1, device=query.device, dtype=torch.int32)
-    options, metadata = _tnd_indexer_metadata(plan, query.device, query.shape[2], query.shape[3], topk, ratio)
-    with torch.autocast(device_type=query.device.type, enabled=False):
-        indices, _ = _load_indexer_op()(
-            plan.query(query), plan.key(key).unsqueeze(1), plan.query(weights).float(), topk,
-            metadata=metadata, **options,
-        )
-    offsets = plan.lengths(query.device)[3]
-    indices = torch.where(indices[:, 0] >= 0, indices[:, 0] + offsets, key.shape[1])
-    indices = sort_key_indices(indices, key.shape[1])
-    indices = indices.masked_fill(indices == key.shape[1], -1)
+    # Compaction changes only the physical reads. Share one logical plan for
+    # the native lengths and the output offsets, including empty-prefix rows.
+    output_plan = plan if output_layout is None else csa_tnd_plan(output_segments, ratio)
+    if output_plan is None or output_plan.q_ranges != plan.q_ranges or output_plan.k_lengths != plan.k_lengths:
+        raise ValueError("Indexer output layout must preserve query ranges and key prefix lengths")
+    indices = _run_packed_indexer(query, key, weights, ratio, topk, output_plan, key_plan=plan)
+    offsets = output_plan.lengths(query.device)[3]
+    indices = torch.where(indices[:, 0] >= 0, indices[:, 0] + offsets, upper)
+    indices = sort_key_indices(indices, upper)
+    indices = indices.masked_fill(indices == upper, -1)
     if plan.covers_queries(query.shape[1]):
         return indices.unsqueeze(0)
     result = torch.full((*query.shape[:2], topk), -1, device=query.device, dtype=torch.int32)
