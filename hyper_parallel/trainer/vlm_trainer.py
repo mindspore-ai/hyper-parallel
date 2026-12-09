@@ -282,7 +282,9 @@ class VLMTrainer:
         """
         model_inputs, loss_inputs = self.base.get_batch(data_iterator)
         self.base.current_token_counts = count_loss_token(loss_inputs)
-        self.on_micro_step_begin(model_inputs)
+        metric_inputs = {**model_inputs, **loss_inputs}
+        self.on_micro_step_begin(metric_inputs)
+        del metric_inputs
         loss, loss_dict = self.base.forward_backward_step(model_inputs, loss_inputs)
         self.on_micro_step_end(loss_dict)
 

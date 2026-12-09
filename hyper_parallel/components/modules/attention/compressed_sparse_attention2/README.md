@@ -51,6 +51,26 @@ plan_overrides:
 
 For a family target, remove the old `*.self_attn.forward` replacement and `tp_divide_attrs: [num_groups]` rules. The family layout and CP stage binding own these responsibilities; the former model-owned attention wrapper is no longer an importable entry.
 
+## Packed micro-batches and context parallelism
+
+The standard text and Omni data pipelines support logical `micro_batch_size > 1`
+with `DeepseekV41Runtime`. The runtime requests the common packed-batch conversion;
+no additional YAML switch is needed. On each data source, token fields are flattened
+before CP slicing, then the CP-local batch is broadcast within its TP group.
+
+For example, `[2, 4096]` becomes `[1, 8192]` before CP2 and `[1, 4096]` on each CP
+rank. The logical micro-batch remains two samples. Global document boundaries,
+explicit positions and per-row target alignment are preserved. Original row ends
+remain document boundaries, and existing padding is retained. Logical sample
+counts remain available to Trainer metrics and checkpoint continuation.
+
+For VLM inputs, image coordinates `(batch_index, token_start)` become
+`(0, batch_index * row_length + token_start)` before encoder planning. Image payload
+order stays unchanged, and Encoder DP/CP routes features using those global token
+coordinates. The conversion preserves the existing attention TP/fusion constraints.
+Model callers bypassing the data pipeline must provide the same flattened inputs
+and global packed metadata themselves.
+
 ## Quantized Linear modules
 
 CSA2 Linear quantization is disabled by default. Select `linear_format: mxfp8`

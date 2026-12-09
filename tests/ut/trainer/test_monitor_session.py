@@ -598,7 +598,9 @@ class TestMonitorDataAndOutput(unittest.TestCase):
                 self.assertNotIn("packing_metadata", batch)
                 if alignment == 2:
                     sharder = CPBatchSharder(SimpleNamespace(cp_world_size=2, cp_rank=0))
-                    self.assertEqual(set(sharder.shard(batch)), {"input_ids", "labels"})
+                    local = sharder.shard(batch)
+                    self.assertEqual(set(local), {"input_ids", "labels", "shift_labels"})
+                    torch.testing.assert_close(local["shift_labels"], batch["shift_labels"].chunk(2, dim=1)[0])
 
     def test_packed_rows_only_check_boundaries(self) -> None:
         """Position IDs and padding targets do not participate in packing boundary checks."""

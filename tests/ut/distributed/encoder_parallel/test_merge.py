@@ -176,3 +176,37 @@ class TestEncoderMerge(unittest.TestCase):
                 actual_grad = torch.autograd.grad(actual.square().sum(), (hidden, *features, *markers))
                 for result, reference in zip(actual_grad, expected_grad):
                     torch.testing.assert_close(result, reference, rtol=0, atol=0)
+
+    def test_flattened_rows_keep_cross_cp_image_values_and_gradients(self):
+        """Compare original B3 image insertion with four contiguous flat CP intervals."""
+        model = SimpleNamespace(image_start=torch.ones(4, requires_grad=True),
+                                image_end=torch.full((4,), 2.0, requires_grad=True),
+                                image_newline=torch.full((4,), 3.0, requires_grad=True))
+        features = (torch.arange(16, dtype=torch.float).reshape(4, 4).requires_grad_(),
+                    torch.arange(16, 32, dtype=torch.float).reshape(4, 4).requires_grad_())
+        markers = (model.image_start, model.image_end, model.image_newline)
+        hidden = torch.arange(3 * 16 * 4, dtype=torch.float).reshape(3, 16, 4).requires_grad_()
+        types = torch.full((3, 16), -1, dtype=torch.long)
+        image_types = torch.tensor([IMAGE_START, IMAGE, IMAGE, IMAGE_NEW_LINE,
+                                    IMAGE, IMAGE, IMAGE_NEW_LINE, IMAGE_END])
+        types[0, 8:] = image_types
+        types[2, :8] = image_types
+        original = [(0, 8, 2, 2, features[0]), (2, 0, 2, 2, features[1])]
+        expected = DeepseekV41Model._merge_image_embeddings(  # pylint: disable=protected-access
+            model, hidden, types, original, 0)
+        batch = {"input_ids": torch.zeros(3, 16), "image_batch_indices": torch.tensor([0, 2]),
+                 "image_token_starts": torch.tensor([8, 0]), "image_llm_grid_hw": torch.tensor([[2, 2], [2, 2]])}
+        prepared = DeepseekV41Runtime().prepare_packed_batch(batch)
+        records = [(0, int(start), 2, 2, feature)
+                   for start, feature in zip(prepared["image_token_starts"], features)]
+        pieces = []
+        for start in range(0, 48, 12):
+            pieces.append(DeepseekV41Model._merge_image_embeddings(  # pylint: disable=protected-access
+                model, hidden.reshape(1, 48, 4)[:, start:start + 12],
+                types.reshape(1, 48)[:, start:start + 12], records, start))
+        actual = torch.cat(pieces, dim=1)
+        torch.testing.assert_close(actual, expected.reshape(1, 48, 4), rtol=0, atol=0)
+        expected_grad = torch.autograd.grad(expected.square().sum(), (hidden, *features, *markers), retain_graph=True)
+        actual_grad = torch.autograd.grad(actual.square().sum(), (hidden, *features, *markers))
+        for result, reference in zip(actual_grad, expected_grad):
+            torch.testing.assert_close(result, reference, rtol=0, atol=0)
