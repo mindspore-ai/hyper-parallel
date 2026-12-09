@@ -421,5 +421,140 @@ class TestBaseTrainerExternalState(unittest.TestCase):
         torch.testing.assert_close(table.pending.values(), torch.tensor([[16. * scale]]))
 
 
+class TestGraphPipelineRouting(unittest.TestCase):
+    """Route the pipeline step through the graph compiler's whole-step entry."""
+
+    def test_graph_pipeline_enabled_tracks_compiler_pp(self) -> None:
+        """The flag is true only while a graph compiler drives PP."""
+        trainer = SimpleNamespace(
+            graph_compiler=SimpleNamespace(pass_config=SimpleNamespace(pp_enabled=True))
+        )
+        self.assertTrue(base_module.BaseTrainer.graph_pipeline_enabled.fget(trainer))
+        trainer.graph_compiler.pass_config.pp_enabled = False
+        self.assertFalse(base_module.BaseTrainer.graph_pipeline_enabled.fget(trainer))
+        del trainer.graph_compiler
+        self.assertFalse(base_module.BaseTrainer.graph_pipeline_enabled.fget(trainer))
+
+    def test_graph_pipeline_step_feeds_whole_step_entry_once(self) -> None:
+        """Every microbatch is prepared once; one graph call runs the whole step."""
+        loss = torch.tensor(12.0)
+        loss_dict = {"foundation_loss": torch.tensor(12.0)}
+        rows = [
+            {"foundation_loss": torch.tensor(5.0)},
+            {"foundation_loss": torch.tensor(7.0)},
+        ]
+        compiler = SimpleNamespace(
+            pass_config=SimpleNamespace(pp_enabled=True),
+            forward_backward_micro_batches=MagicMock(
+                return_value=(loss, loss_dict, rows)
+            ),
+        )
+        trainer = SimpleNamespace(
+            graph_compiler=compiler,
+            state=SimpleNamespace(),
+            step_token_counts={},
+            train_dataloader=SimpleNamespace(prefetch=MagicMock()),
+            on_micro_step_begin=MagicMock(),
+            on_micro_step_end=MagicMock(),
+            preforward=MagicMock(side_effect=lambda batch: batch),
+            _prepare_micro_batch=MagicMock(
+                side_effect=lambda micro_batch, loss_inputs, graph_inputs, preforwarded: (
+                    {"x": micro_batch["x"]},
+                    loss_inputs["labels"],
+                )
+            ),
+        )
+        batches = iter([
+            ({"x": torch.zeros(2)}, {"labels": torch.ones(2)}),
+            ({"x": torch.ones(2)}, {"labels": torch.zeros(2)}),
+        ])
+        with patch.object(
+            base_module,
+            "count_loss_token",
+            return_value={"foundation_tokens": torch.tensor(4)},
+        ):
+            loss_value, totals = base_module.BaseTrainer._graph_pipeline_forward_backward(
+                trainer, batches, 2
+            )
+
+        self.assertEqual(loss_value, 12.0)
+        self.assertEqual(totals, {"foundation_loss": 12.0})
+        prepared = compiler.forward_backward_micro_batches.call_args.args[0]
+        self.assertEqual(len(prepared), 2)
+        for prepare_call in trainer._prepare_micro_batch.call_args_list:
+            self.assertTrue(prepare_call.kwargs["graph_inputs"])
+            self.assertTrue(
+                prepare_call.kwargs["preforwarded"],
+                "the whole-step path preforwards once and must not move twice",
+            )
+        self.assertEqual(trainer.on_micro_step_begin.call_count, 2)
+        self.assertEqual(trainer.on_micro_step_end.call_count, 2)
+        trainer.train_dataloader.prefetch.assert_called_once_with()
+
+    def test_graph_pipeline_rejects_channel_loss_callback(self) -> None:
+        """A per-microbatch channel context cannot wrap one whole-step graph call."""
+        trainer = SimpleNamespace(
+            channel_loss_callback=SimpleNamespace(),
+            state=SimpleNamespace(),
+        )
+        with self.assertRaisesRegex(ValueError, "channel loss"):
+            base_module.BaseTrainer._graph_pipeline_forward_backward(
+                trainer, iter(()), 1
+            )
+
+    def test_graph_pp_registers_optimizer_prune_hook(self) -> None:
+        """Feature: Graph PP optimizer checkpoint save.
+
+        Description: Build a graph compiler for a pipeline-parallel trainer.
+        Expectation: A post-compile hook aligns optimizer groups with the pruned model.
+        """
+        model = torch.nn.Linear(2, 2)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=0.1)
+        trainer = SimpleNamespace(
+            config=SimpleNamespace(
+                compile=SimpleNamespace(selects_graph_compiler=lambda: True)
+            ),
+            model=model,
+            _graph_train_fn=MagicMock(),
+            device=torch.device("cpu"),
+            mesh=MagicMock(),
+            optimizer=optimizer,
+        )
+        compiler = MagicMock()
+        compiler.pass_config.pp_enabled = True
+
+        with patch("hyper_parallel.compile.compiler.GraphCompiler", return_value=compiler):
+            base_module.BaseTrainer._build_graph_compiler(trainer)
+
+        compiler.add_post_compile_hook.assert_called_once()
+        compiler.add_post_compile_hook.call_args.args[0]()
+        compiler.prune_optimizer_parameters.assert_called_once_with([optimizer])
+
+    def test_graph_non_pp_does_not_register_optimizer_prune_hook(self) -> None:
+        """Feature: Graph PP optimizer checkpoint save.
+
+        Description: Build a graph compiler without pipeline parallelism.
+        Expectation: No optimizer prune hook is registered when nothing is pruned.
+        """
+        model = torch.nn.Linear(2, 2)
+        trainer = SimpleNamespace(
+            config=SimpleNamespace(
+                compile=SimpleNamespace(selects_graph_compiler=lambda: True)
+            ),
+            model=model,
+            _graph_train_fn=MagicMock(),
+            device=torch.device("cpu"),
+            mesh=MagicMock(),
+            optimizer=torch.optim.AdamW(model.parameters(), lr=0.1),
+        )
+        compiler = MagicMock()
+        compiler.pass_config.pp_enabled = False
+
+        with patch("hyper_parallel.compile.compiler.GraphCompiler", return_value=compiler):
+            base_module.BaseTrainer._build_graph_compiler(trainer)
+
+        compiler.add_post_compile_hook.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

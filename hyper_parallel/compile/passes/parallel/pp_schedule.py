@@ -41,9 +41,17 @@ microbatches and share the same P2P / loss / gradient contract:
   share the key — until their ``Work`` handles are waited (1F1B: one turn
   after the backward posts, so a forward send rides along; GPipe: at the end
   of the step).
-- Microbatch gradients are un-normalized sums while sweeping, then divided by
-  ``num_microbatches`` at the end, so the step gradient matches the non-PP
-  semantics of a full-batch mean loss.
+- Microbatch gradients are un-normalized sums while sweeping, then combined
+  at the end of the step according to ``grad_reduction``: ``"mean"`` divides
+  by ``num_microbatches`` (a traced loss that is already normalized per
+  microbatch), ``"sum"`` keeps the plain sum (the Trainer contract, where
+  every microbatch's traced loss is a token-weighted numerator and
+  ``prepare_optimizer_step`` normalizes by the optimizer-step token count).
+  The loss and the traced ``loss_dict`` metrics follow the same reduction.
+- A user input traced as a 0-dim tensor is a per-microbatch scalar (the
+  Trainer's token counts): it arrives with one leading microbatch dim and the
+  schedule indexes it per microbatch, so every microbatch keeps its own
+  weight. Scalars traced as 0-dim and passed as 0-dim stay untouched.
 
 The schedules differ in their action order — and in the activation lifetime
 that order allows:
@@ -82,6 +90,7 @@ __all__ = [
 
 import bisect
 import itertools
+import operator
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Type
@@ -102,13 +111,14 @@ class PipelineScheduleBase(nn.Module):
 
     Args:
         fwd_gm: Stage forward subgraph. Signature per stage:
-            stage 0    -> ``(*state, *owned_inputs)`` returning
+            stage 0    -> ``(*state, *owned_mb)`` returning
                           ``(*act_out, *saved)``;
-            other      -> ``(*state, *act_in, *owned_inputs)`` returning
+            other      -> ``(*state, *act_in, *owned_mb)`` returning
                           ``(*act_out, *saved)`` for non-last stages and
-                          ``(loss, *saved)`` for the last one, where
-                          ``owned_inputs`` are the user inputs routed to
-                          this stage (may be empty).
+                          ``(loss, *saved, *metrics)`` for the last one, where
+                          ``owned_mb`` are this microbatch's user inputs routed
+                          to this stage (may be empty) and ``metrics`` are the
+                          trailing exported ``loss_dict`` values.
         bwd_gm: Stage backward subgraph. Signature:
             ``(*state, *grad_in, *fwd_outs)`` where ``grad_in`` are the
             received boundary gradients (``ones_like(loss)`` on the last
@@ -138,6 +148,14 @@ class PipelineScheduleBase(nn.Module):
         user_input_stage_sets: Optional per-input owner sets; when omitted,
             each input is owned by its single ``user_input_stages`` entry.
             This stage slices and feeds the inputs mapped to itself.
+        grad_reduction: ``"mean"`` divides the summed gradients, loss and
+            metrics by ``num_microbatches``; ``"sum"`` keeps the plain sum.
+        num_metric_outputs: Number of trailing ``loss_dict`` values the last
+            stage's forward subgraph exports. They are reduced like the loss
+            and returned after the parameter gradients.
+        user_input_ndims: Per flattened user input, the rank it was traced
+            with (``None`` for non-tensors / unknown). A 0-dim entry marks a
+            per-microbatch scalar.
     """
 
     def __init__(
@@ -156,9 +174,25 @@ class PipelineScheduleBase(nn.Module):
         grad_recv_spec: Sequence[Tuple[Any, ...]] = (),
         user_input_stages: Sequence[int] = (),
         user_input_stage_sets: Optional[Sequence[Sequence[int]]] = None,
+        grad_reduction: str = "mean",
+        num_metric_outputs: int = 0,
+        user_input_ndims: Optional[Sequence[Optional[int]]] = None,
+        num_microbatches: Optional[int] = None,
     ) -> None:
-        """Store the stage subgraphs, P2P group, and boundary specs."""
+        """Store the stage subgraphs, P2P group, and boundary specs.
+
+        ``num_microbatches`` selects how user inputs arrive. When ``None``
+        (legacy single-call entry), sample-batched tensors are concatenated
+        along dim 0 and sliced by ``microbatch_size``. When set (the
+        Trainer whole-step entry), every user input arrives as one value per
+        microbatch, in field-major / microbatch-minor order, and is indexed
+        directly — no concatenation or slicing copies the step batch.
+        """
         super().__init__()
+        if grad_reduction not in ("mean", "sum"):
+            raise ValueError(
+                f"PP grad_reduction must be 'mean' or 'sum', got {grad_reduction!r}"
+            )
         self.fwd_gm = fwd_gm
         self.bwd_gm = bwd_gm
         self.stage_idx = stage_idx
@@ -177,8 +211,26 @@ class PipelineScheduleBase(nn.Module):
             if user_input_stage_sets is not None
             else [[stage] for stage in self.user_input_stages]
         )
+        self.grad_reduction = grad_reduction
+        self.num_metric_outputs = int(num_metric_outputs)
+        self.user_input_ndims = (
+            list(user_input_ndims) if user_input_ndims is not None else None
+        )
+        if num_microbatches is not None and num_microbatches < 1:
+            raise ValueError(
+                f"PP num_microbatches must be positive when set, got {num_microbatches}"
+            )
+        self.num_microbatches = num_microbatches
         self.is_first = stage_idx == 0
         self.is_last = stage_idx == pp_degree - 1
+        # Per-microbatch step outputs captured on the loss-owning stage: the
+        # loss scalar plus the traced ``loss_dict`` values (trailing forward
+        # outputs). ``last_microbatch_rows`` is the reduced-and-published
+        # ``(num_microbatches, 1 + num_metric_outputs)`` matrix when the
+        # schedule broadcasts them.
+        self._step_losses: List[Optional[torch.Tensor]] = []
+        self._step_metrics: List[Optional[List[torch.Tensor]]] = []
+        self.last_microbatch_rows: Optional[torch.Tensor] = None
         # In-flight isend Work handles keyed by microbatch index — forward and
         # backward boundaries of one microbatch share the key; the sent
         # tensors stay referenced so their buffers outlive the send. Schedules
@@ -219,31 +271,83 @@ class PipelineScheduleBase(nn.Module):
     def _split_inputs(
         self, flat_inputs: Sequence[Any]
     ) -> Tuple[Sequence[Any], List[Any]]:
-        """Split ``(*state, *user_inputs)`` and validate the input arity."""
+        """Split ``(*state, *user_inputs)`` and validate the input arity.
+
+        In micro-list mode (``num_microbatches`` set) the flattened user
+        inputs hold one leaf per (field, microbatch), field-major and
+        microbatch-minor, mirroring ``tree_flatten`` of ``{field: [mb...]}``.
+        They are regrouped into one list per field so ``_owned_microbatch_inputs``
+        can index a microbatch without touching the step batch layout.
+        """
         state = flat_inputs[: self.num_state]
         user_inputs = list(flat_inputs[self.num_state :])
-        if len(user_inputs) != len(self.user_input_stages):
+        num_fields = len(self.user_input_stages)
+        if self.num_microbatches is None:
+            if len(user_inputs) != num_fields:
+                raise RuntimeError(
+                    f"PP schedule expects {num_fields} user inputs (per its "
+                    f"routing) but received {len(user_inputs)}"
+                )
+            return state, user_inputs
+        expected = num_fields * self.num_microbatches
+        if len(user_inputs) != expected:
             raise RuntimeError(
-                f"PP schedule expects {len(self.user_input_stages)} user "
-                f"inputs (per its routing) but received {len(user_inputs)}"
+                f"PP micro-list schedule expects {expected} user inputs "
+                f"({num_fields} fields x {self.num_microbatches} microbatches) "
+                f"but received {len(user_inputs)}"
             )
-        return state, user_inputs
+        grouped = [
+            user_inputs[i * self.num_microbatches : (i + 1) * self.num_microbatches]
+            for i in range(num_fields)
+        ]
+        return state, grouped
+
+    def _traced_ndim(self, index: int) -> Optional[int]:
+        """Rank the user input at ``index`` was traced with, if known."""
+        if self.user_input_ndims is None or index >= len(self.user_input_ndims):
+            return None
+        return self.user_input_ndims[index]
+
+    def _is_batched(self, index: int, value: Any) -> bool:
+        """Whether ``value`` carries the leading microbatch batch dim."""
+        if not isinstance(value, torch.Tensor):
+            return False
+        traced_ndim = self._traced_ndim(index)
+        return value.ndim >= 1 if traced_ndim is None else traced_ndim >= 1
 
     def _resolve_microbatches(
         self, user_inputs: Sequence[Any]
-    ) -> Tuple[int, List[Any]]:
-        """Derive the microbatch count and this stage's owned user inputs.
+    ) -> Tuple[int, List[int]]:
+        """Derive the microbatch count and this stage's owned input positions.
 
         Every rank receives every user input, so the batch size is derived
-        identically on all stages from the first tensor input.
+        identically on all stages from the first BATCHED tensor input.
+        Per-microbatch scalars (traced 0-dim, supplied with one leading
+        microbatch dim) never define the batch size.
+
+        In micro-list mode the count is fixed at build time, so no batched
+        leading dim is required (non-batch-aligned and per-microbatch inputs
+        are both supported).
         """
+        owned_positions = [
+            index
+            for index, stages in enumerate(self.user_input_stage_sets)
+            if self.stage_idx in stages
+        ]
+        if self.num_microbatches is not None:
+            return self.num_microbatches, owned_positions
         batch_size = next(
-            (v.shape[0] for v in user_inputs if isinstance(v, torch.Tensor)), None
+            (
+                value.shape[0]
+                for index, value in enumerate(user_inputs)
+                if self._is_batched(index, value)
+            ),
+            None,
         )
         if batch_size is None:
             raise ValueError(
-                "PP requires at least one tensor model input to derive the "
-                "microbatch split"
+                "PP requires at least one batched tensor model input to derive "
+                "the microbatch split"
             )
         if batch_size % self.microbatch_size != 0:
             raise ValueError(
@@ -251,22 +355,59 @@ class PipelineScheduleBase(nn.Module):
                 f"divisible by pp_microbatch_size {self.microbatch_size}"
             )
         num_microbatches = batch_size // self.microbatch_size
-        owned_inputs = [
-            v
-            for v, stages in zip(user_inputs, self.user_input_stage_sets)
-            if self.stage_idx in stages
-        ]
-        return num_microbatches, owned_inputs
+        return num_microbatches, owned_positions
 
-    def _slice_inputs(self, owned_inputs: Sequence[Any], mb_index: int) -> List[Any]:
+    def _owned_microbatch_inputs(
+        self,
+        user_inputs: Sequence[Any],
+        owned_positions: Sequence[int],
+        mb_index: int,
+        num_microbatches: int,
+    ) -> List[Any]:
         """Slice this stage's owned inputs for microbatch ``mb_index``.
 
-        Tensors are sliced along the leading batch dim; non-tensors pass
-        through unchanged.
+        Batched tensors are sliced along the leading batch dim. A tensor traced
+        as 0-dim is a per-microbatch scalar: it arrives with one leading
+        microbatch dim and is indexed, so every microbatch keeps its own value.
+        Non-tensors and plain 0-dim tensors pass through unchanged.
+
+        In micro-list mode ``user_inputs[index]`` is already this field's list
+        of per-microbatch values, so the microbatch value is indexed directly
+        (no step-batch concatenation or slicing).
         """
-        lo = mb_index * self.microbatch_size
-        hi = lo + self.microbatch_size
-        return [v[lo:hi] if isinstance(v, torch.Tensor) else v for v in owned_inputs]
+        if self.num_microbatches is not None:
+            return [user_inputs[index][mb_index] for index in owned_positions]
+        sliced: List[Any] = []
+        step_batch = num_microbatches * self.microbatch_size
+        for index in owned_positions:
+            value = user_inputs[index]
+            if not isinstance(value, torch.Tensor):
+                sliced.append(value)
+                continue
+            traced_ndim = self._traced_ndim(index)
+            ndim = value.ndim if traced_ndim is None else traced_ndim
+            if ndim == 0:
+                if value.ndim == 1:
+                    if value.shape[0] != num_microbatches:
+                        raise ValueError(
+                            f"PP per-microbatch scalar input {index} carries "
+                            f"{value.shape[0]} value(s) but the step runs "
+                            f"{num_microbatches} microbatch(es)"
+                        )
+                    sliced.append(value[mb_index])
+                else:
+                    sliced.append(value)
+                continue
+            if value.shape[0] != step_batch:
+                raise ValueError(
+                    f"PP batched input {index} has leading dim {value.shape[0]} "
+                    f"but the step batch is {step_batch} "
+                    f"({num_microbatches} microbatches x {self.microbatch_size}); "
+                    f"only sample-batched tensors may be stacked along dim 0"
+                )
+            lo = mb_index * self.microbatch_size
+            sliced.append(value[lo : lo + self.microbatch_size])
+        return sliced
 
     # ------------------------------------------------------------------
     # Per-microbatch building blocks
@@ -287,17 +428,14 @@ class PipelineScheduleBase(nn.Module):
         self,
         state: Sequence[Any],
         act_in: Sequence[Any],
-        owned_inputs: Sequence[Any],
-        mb_index: int,
+        owned_mb: Sequence[Any],
     ) -> Tuple[Any, ...]:
         """Run one microbatch's forward subgraph against ``act_in``.
 
-        ``owned_inputs`` are this stage's user inputs (see
-        ``user_input_stages``): tensors are sliced per microbatch along the
-        leading batch dim, non-tensors pass through. They are appended after
+        ``owned_mb`` are this stage's user inputs already sliced for the
+        microbatch (see ``_owned_microbatch_inputs``); they are appended after
         the received activations in the fwd subgraph's arg order.
         """
-        owned_mb = self._slice_inputs(owned_inputs, mb_index)
         if self.is_first:
             out = self.fwd_gm(*state, *owned_mb)
         else:
@@ -305,11 +443,21 @@ class PipelineScheduleBase(nn.Module):
         return tuple(out)
 
     def _forward_microbatch(
-        self, state: Sequence[Any], owned_inputs: Sequence[Any], mb_index: int
+        self,
+        state: Sequence[Any],
+        user_inputs: Sequence[Any],
+        owned_positions: Sequence[int],
+        num_microbatches: int,
+        mb_index: int,
     ) -> Tuple[Any, ...]:
         """Receive activations then run one microbatch's forward subgraph."""
         act_in = self._recv_activation()
-        return self._apply_forward(state, act_in, owned_inputs, mb_index)
+        owned_mb = self._owned_microbatch_inputs(
+            user_inputs, owned_positions, mb_index, num_microbatches
+        )
+        out = self._apply_forward(state, act_in, owned_mb)
+        self._capture_step_outputs(out, mb_index)
+        return out
 
     def _send_forward(self, out: Sequence[Any], mb_index: int) -> None:
         """Ship microbatch ``mb_index``'s boundary activations downstream."""
@@ -366,22 +514,90 @@ class PipelineScheduleBase(nn.Module):
             return list(param_grads)
         return [acc + grad for acc, grad in zip(accumulated, param_grads)]
 
-    def _finalize_loss(
-        self, fwd_outs_per_mb: Sequence[Sequence[Any]], user_inputs: Sequence[Any]
-    ) -> torch.Tensor:
-        """Return the step loss (last stage) or a zero placeholder."""
-        if self.is_last:
-            # On the last stage each forward output tuple starts with the
-            # per-microbatch loss.
-            losses = [outs[0] for outs in fwd_outs_per_mb]
-            return torch.stack(losses).mean()
-        return torch.zeros((), device=self._anchor_device(user_inputs))
+    # ------------------------------------------------------------------
+    # Step outputs (loss + traced loss_dict metrics)
+    # ------------------------------------------------------------------
 
-    @staticmethod
-    def _average_grads(
-        grads: Sequence[torch.Tensor], num_microbatches: int
+    def _begin_step(self, num_microbatches: int) -> None:
+        """Reset the per-microbatch step-output buffers."""
+        self._step_losses = [None] * num_microbatches
+        self._step_metrics = [None] * num_microbatches
+        self.last_microbatch_rows = None
+
+    def _owns_loss_stage(self) -> bool:
+        """Whether this rank owns the stage that produces the loss."""
+        return self.is_last
+
+    def _loss_stage_rank(self) -> int:
+        """Global rank of the loss-owning stage, for output publication."""
+        return self._global_rank(self.pp_degree - 1)
+
+    def _capture_step_outputs(self, out: Sequence[Any], mb_index: int) -> None:
+        """Record one microbatch's loss and metrics on the loss-owning stage.
+
+        The loss is the forward output at index 0 and the traced
+        ``loss_dict`` values are the trailing ``num_metric_outputs`` outputs.
+        Capturing at forward time keeps them available after the schedules
+        free a microbatch's activations in their backward turn.
+        """
+        if not self._owns_loss_stage():
+            return
+        while len(self._step_losses) <= mb_index:
+            self._step_losses.append(None)
+            self._step_metrics.append(None)
+        self._step_losses[mb_index] = out[0]
+        if self.num_metric_outputs:
+            self._step_metrics[mb_index] = list(out[-self.num_metric_outputs :])
+
+    def _finalize_step_outputs(
+        self, num_microbatches: int, user_inputs: Sequence[Any]
+    ) -> Tuple[torch.Tensor, List[torch.Tensor]]:
+        """Reduce the captured loss/metrics and return this rank's view.
+
+        With ``grad_reduction="sum"`` the loss-owning stage publishes its
+        per-microbatch rows to every pipeline rank (mirroring the eager
+        ``TrainerPipeline._finish_step`` broadcast) and each rank returns the
+        summed columns. With ``"mean"`` nothing is published: the loss stage
+        returns the mean and every other rank a zero placeholder.
+        """
+        device = self._anchor_device(user_inputs)
+        owns_loss = self._owns_loss_stage()
+        if self.grad_reduction == "sum":
+            rows = torch.zeros(
+                (num_microbatches, 1 + self.num_metric_outputs),
+                device=device,
+                dtype=torch.float32,
+            )
+            if owns_loss:
+                rows[:, 0] = torch.stack(self._step_losses).detach().float()
+                if self.num_metric_outputs:
+                    for mb_index, metrics in enumerate(self._step_metrics):
+                        for column, value in enumerate(metrics, start=1):
+                            rows[mb_index, column] = value.detach().float()
+            if self.pp_group is not None:
+                dist.broadcast(rows, src=self._loss_stage_rank(), group=self.pp_group)
+            self.last_microbatch_rows = rows
+            loss = rows[:, 0].sum()
+            metrics = [rows[:, 1 + i].sum() for i in range(self.num_metric_outputs)]
+            return loss, metrics
+        if not owns_loss:
+            return (
+                torch.zeros((), device=device),
+                [torch.zeros((), device=device) for _ in range(self.num_metric_outputs)],
+            )
+        loss = torch.stack(self._step_losses).mean()
+        metrics = [
+            torch.stack([row[i] for row in self._step_metrics]).mean()
+            for i in range(self.num_metric_outputs)
+        ]
+        return loss, metrics
+
+    def _reduce_grads(
+        self, grads: Sequence[torch.Tensor], num_microbatches: int
     ) -> List[torch.Tensor]:
-        """Turn un-normalized sums over microbatches into the mean."""
+        """Combine the per-microbatch gradient sums per ``grad_reduction``."""
+        if self.grad_reduction == "sum":
+            return list(grads)
         return [grad / num_microbatches for grad in grads]
 
     # ------------------------------------------------------------------
@@ -410,6 +626,10 @@ class PipelineScheduleBase(nn.Module):
         for value in user_inputs:
             if isinstance(value, torch.Tensor):
                 return value.device
+            if isinstance(value, (list, tuple)):
+                for item in value:
+                    if isinstance(item, torch.Tensor):
+                        return item.device
         return torch.device("cpu")
 
     def _send_values(self, values: Sequence[Any], dst: int, mb_index: int) -> None:
@@ -433,7 +653,17 @@ class PipelineScheduleBase(nn.Module):
             if isinstance(value, torch.Tensor):
                 tensor = value.contiguous()
             else:
-                tensor = torch.tensor(value, dtype=torch.int64, device=anchor_device)
+                # ``torch.tensor(value, dtype=int64)`` silently truncates a
+                # float scalar; only integer shape/size scalars are supported.
+                try:
+                    scalar = operator.index(value)
+                except TypeError as exc:
+                    raise TypeError(
+                        f"PP boundary scalar {value!r} ({type(value).__name__}) "
+                        "is not an integer; graph PP only ships integer "
+                        "shape/size scalars across a cut"
+                    ) from exc
+                tensor = torch.tensor(scalar, dtype=torch.int64, device=anchor_device)
             work = dist.isend(tensor, dst=dst_rank, group=self.pp_group)
             self._pending_sends.setdefault(mb_index, []).append((work, tensor))
 
@@ -488,25 +718,29 @@ class ScheduleGPipe(PipelineScheduleBase):
                 ``user_inputs`` the flattened model inputs in trace order.
 
         Returns:
-            ``(loss, *param_grads)``. On non-last stages the loss is a zero
-            scalar placeholder (the real loss lives on the last stage);
-            parameter gradients are the microbatch-averaged accumulation.
+            ``(loss, *param_grads, *metrics)``. On non-last stages the loss
+            and metrics are zero placeholders (the real values live on the
+            last stage); parameter gradients are the reduced accumulation.
         """
         state, user_inputs = self._split_inputs(flat_inputs)
-        num_microbatches, owned_inputs = self._resolve_microbatches(user_inputs)
+        num_microbatches, owned_positions = self._resolve_microbatches(user_inputs)
+        self._begin_step(num_microbatches)
 
-        fwd_outs_per_mb = self._forward_sweep(state, owned_inputs, num_microbatches)
+        fwd_outs_per_mb = self._forward_sweep(
+            state, user_inputs, owned_positions, num_microbatches
+        )
         grads = self._backward_sweep(state, fwd_outs_per_mb, num_microbatches)
 
         self._flush_pending_sends()
 
-        loss = self._finalize_loss(fwd_outs_per_mb, user_inputs)
-        return (loss, *grads)
+        loss, metrics = self._finalize_step_outputs(num_microbatches, user_inputs)
+        return (loss, *grads, *metrics)
 
     def _forward_sweep(
         self,
         state: Sequence[Any],
-        owned_inputs: Sequence[Any],
+        user_inputs: Sequence[Any],
+        owned_positions: Sequence[int],
         num_microbatches: int,
     ) -> List[Tuple[Any, ...]]:
         """Run forward microbatch 0..N-1, shipping boundary values downstream.
@@ -516,7 +750,9 @@ class ScheduleGPipe(PipelineScheduleBase):
         """
         fwd_outs_per_mb: List[Tuple[Any, ...]] = []
         for mb_index in range(num_microbatches):
-            out = self._forward_microbatch(state, owned_inputs, mb_index)
+            out = self._forward_microbatch(
+                state, user_inputs, owned_positions, num_microbatches, mb_index
+            )
             fwd_outs_per_mb.append(out)
             self._send_forward(out, mb_index)
         return fwd_outs_per_mb
@@ -531,10 +767,8 @@ class ScheduleGPipe(PipelineScheduleBase):
 
         The traced backward graph seeds its own loss gradient internally
         (an ``ones_like`` over the saved loss), so the grads that come back
-        are un-normalized sums over the microbatches. Dividing the
-        accumulation by ``num_microbatches`` turns that into the mean, which
-        is exactly the full-batch mean-loss gradient the non-PP path
-        produces.
+        are un-normalized sums over the microbatches; ``_reduce_grads`` turns
+        them into the step gradient per ``grad_reduction``.
         """
         grads: List[torch.Tensor] = []
         for mb_index in reversed(range(num_microbatches)):
@@ -542,7 +776,7 @@ class ScheduleGPipe(PipelineScheduleBase):
                 grads,
                 self._backward_microbatch(state, fwd_outs_per_mb[mb_index], mb_index),
             )
-        return self._average_grads(grads, num_microbatches)
+        return self._reduce_grads(grads, num_microbatches)
 
 
 class Schedule1F1B(PipelineScheduleBase):
@@ -579,16 +813,16 @@ class Schedule1F1B(PipelineScheduleBase):
                 ``user_inputs`` the flattened model inputs in trace order.
 
         Returns:
-            ``(loss, *param_grads)``. On non-last stages the loss is a zero
-            scalar placeholder (the real loss lives on the last stage);
-            parameter gradients are the microbatch-averaged accumulation.
+            ``(loss, *param_grads, *metrics)``. On non-last stages the loss
+            and metrics are zero placeholders (the real values live on the
+            last stage); parameter gradients are the reduced accumulation.
 
         Raises:
             ValueError: When ``num_microbatches < pp_degree`` (the schedule
                 cannot fill the pipeline).
         """
         state, user_inputs = self._split_inputs(flat_inputs)
-        num_microbatches, owned_inputs = self._resolve_microbatches(user_inputs)
+        num_microbatches, owned_positions = self._resolve_microbatches(user_inputs)
         if num_microbatches < self.pp_degree:
             raise ValueError(
                 f"1F1B requires at least pp_degree={self.pp_degree} "
@@ -597,39 +831,14 @@ class Schedule1F1B(PipelineScheduleBase):
                 f"pp_microbatch_size={self.microbatch_size}); lower "
                 f"pp_microbatch_size or use the gpipe schedule"
             )
+        self._begin_step(num_microbatches)
 
-        fwd_outs_per_mb: List[Any] = [None] * num_microbatches
-        grads: List[torch.Tensor] = []
-        fwd_index = 0
-        bwd_index = 0
-        # Forward output whose boundary activation has not shipped yet, with
-        # its microbatch index; the send is deferred one slot to keep the
-        # pair's FIFO complementary.
-        pending_index = -1
-        pending_out: Any = None
-        even = self.stage_idx % 2 == 0
-
-        # Warmup: fill the pipeline with ``pp_degree - stage_idx`` in-flight
-        # microbatches (one on the last stage) before the first backward.
-        # Even stages ship each activation right after its forward, except
-        # the last; odd stages ship the previous one just before the next
-        # forward. The parity stagger keeps neighbours complementary.
+        fwd_outs_per_mb, fwd_index, pending_index, pending_out = self._run_warmup(
+            state, user_inputs, owned_positions, num_microbatches
+        )
         warmup = min(num_microbatches, self.pp_degree - self.stage_idx)
-        for k in range(warmup):
-            act_in = self._recv_activation()
-            if not even and k > 0:
-                self._send_forward(pending_out, pending_index)
-                pending_out = None
-            out = self._apply_forward(state, act_in, owned_inputs, fwd_index)
-            fwd_outs_per_mb[fwd_index] = out
-            fwd_index += 1
-            if even:
-                if k != warmup - 1:
-                    self._send_forward(out, fwd_index - 1)
-                else:
-                    pending_index, pending_out = fwd_index - 1, out
-            else:
-                pending_index, pending_out = fwd_index - 1, out
+        grads: List[torch.Tensor] = []
+        bwd_index = 0
 
         # Steady turn: recv_grad (+ release the previous turn's boundary
         # buffers), send_activation, backward, send_grad, recv_activation,
@@ -650,14 +859,19 @@ class Schedule1F1B(PipelineScheduleBase):
                     state, grad_in, fwd_outs_per_mb[bwd_index], bwd_index
                 ),
             )
-            # Backward was the last consumer of these outputs; keep only the
-            # last stage's loss scalar for _finalize_loss.
-            fwd_outs_per_mb[bwd_index] = (
-                fwd_outs_per_mb[bwd_index][:1] if self.is_last else None
-            )
+            # Backward was the last consumer of these outputs; the step
+            # loss/metrics were already captured at forward time.
+            fwd_outs_per_mb[bwd_index] = None
             bwd_index += 1
             act_in = self._recv_activation()
-            out = self._apply_forward(state, act_in, owned_inputs, fwd_index)
+            out = self._apply_forward(
+                state,
+                act_in,
+                self._owned_microbatch_inputs(
+                    user_inputs, owned_positions, fwd_index, num_microbatches
+                ),
+            )
+            self._capture_step_outputs(out, fwd_index)
             fwd_outs_per_mb[fwd_index] = out
             fwd_index += 1
             pending_index, pending_out = fwd_index - 1, out
@@ -682,17 +896,60 @@ class Schedule1F1B(PipelineScheduleBase):
                     state, grad_in, fwd_outs_per_mb[bwd_index], bwd_index
                 ),
             )
-            # Backward was the last consumer of these outputs; keep only the
-            # last stage's loss scalar for _finalize_loss.
-            fwd_outs_per_mb[bwd_index] = (
-                fwd_outs_per_mb[bwd_index][:1] if self.is_last else None
-            )
+            fwd_outs_per_mb[bwd_index] = None
             bwd_index += 1
 
         self._flush_pending_sends()
 
-        loss = self._finalize_loss(fwd_outs_per_mb, user_inputs)
-        return (loss, *self._average_grads(grads, num_microbatches))
+        loss, metrics = self._finalize_step_outputs(num_microbatches, user_inputs)
+        return (loss, *self._reduce_grads(grads, num_microbatches), *metrics)
+
+    def _run_warmup(
+        self,
+        state: Sequence[Any],
+        user_inputs: Sequence[Any],
+        owned_positions: Sequence[int],
+        num_microbatches: int,
+    ) -> Tuple[List[Any], int, int, Any]:
+        """Fill the pipeline, returning forward outputs and the deferred send."""
+        fwd_outs_per_mb: List[Any] = [None] * num_microbatches
+        fwd_index = 0
+        # Forward output whose boundary activation has not shipped yet, with
+        # its microbatch index; the send is deferred one slot to keep the
+        # pair's FIFO complementary.
+        pending_index = -1
+        pending_out: Any = None
+        even = self.stage_idx % 2 == 0
+
+        # Warmup: fill the pipeline with ``pp_degree - stage_idx`` in-flight
+        # microbatches (one on the last stage) before the first backward.
+        # Even stages ship each activation right after its forward, except
+        # the last; odd stages ship the previous one just before the next
+        # forward. The parity stagger keeps neighbours complementary.
+        warmup = min(num_microbatches, self.pp_degree - self.stage_idx)
+        for k in range(warmup):
+            act_in = self._recv_activation()
+            if not even and k > 0:
+                self._send_forward(pending_out, pending_index)
+                pending_out = None
+            out = self._apply_forward(
+                state,
+                act_in,
+                self._owned_microbatch_inputs(
+                    user_inputs, owned_positions, fwd_index, num_microbatches
+                ),
+            )
+            self._capture_step_outputs(out, fwd_index)
+            fwd_outs_per_mb[fwd_index] = out
+            fwd_index += 1
+            if even:
+                if k != warmup - 1:
+                    self._send_forward(out, fwd_index - 1)
+                else:
+                    pending_index, pending_out = fwd_index - 1, out
+            else:
+                pending_index, pending_out = fwd_index - 1, out
+        return fwd_outs_per_mb, fwd_index, pending_index, pending_out
 
 
 @dataclass(frozen=True)
@@ -710,12 +967,12 @@ class _InterleavedStep:
 
     state: Sequence[Any]
     user_inputs: Sequence[Any]
+    num_microbatches: int
     act_cache: Dict[Tuple[int, int], List[Any]]
     grad_cache: Dict[Tuple[int, int], List[Any]]
     fwd_outs: Dict[Tuple[int, int], Tuple[Any, ...]]
     bwd_outs: Dict[Tuple[int, int], Tuple[Any, ...]]
     grads: List[List[torch.Tensor]]
-    losses: List[Optional[torch.Tensor]]
 
 
 _FWD = "fwd"
@@ -1059,6 +1316,11 @@ class ScheduleInterleaved1F1B(PipelineScheduleBase):
         user_input_stages: Per user input, its consuming virtual stage.
         grad_owner: For each emitted gradient in flat state order, the index
             in ``stage_indices`` that owns it.
+        grad_reduction: ``"mean"`` / ``"sum"`` microbatch combination.
+        num_metric_outputs: Trailing ``loss_dict`` values the last virtual
+            stage's forward subgraph exports.
+        user_input_ndims: Per flattened user input, the rank it was traced
+            with (``None`` for non-tensors / unknown).
     """
 
     def __init__(
@@ -1080,6 +1342,10 @@ class ScheduleInterleaved1F1B(PipelineScheduleBase):
         user_input_stages: Sequence[int] = (),
         grad_owner: Sequence[int] = (),
         user_input_stage_sets: Optional[Sequence[Sequence[int]]] = None,
+        grad_reduction: str = "mean",
+        num_metric_outputs: int = 0,
+        user_input_ndims: Optional[Sequence[Optional[int]]] = None,
+        num_microbatches: Optional[int] = None,
     ) -> None:
         """Store the per-chunk subgraphs and boundary contracts."""
         super().__init__(
@@ -1097,6 +1363,10 @@ class ScheduleInterleaved1F1B(PipelineScheduleBase):
             grad_recv_spec=grad_recv_specs[0] if grad_recv_specs else (),
             user_input_stages=user_input_stages,
             user_input_stage_sets=user_input_stage_sets,
+            grad_reduction=grad_reduction,
+            num_metric_outputs=num_metric_outputs,
+            user_input_ndims=user_input_ndims,
+            num_microbatches=num_microbatches,
         )
         self.fwd_gm = None
         self.bwd_gm = None
@@ -1132,14 +1402,21 @@ class ScheduleInterleaved1F1B(PipelineScheduleBase):
         self.bwd_gms = nn.ModuleList([fn(gm) for gm in self.bwd_gms])
 
     def _resolve_num_microbatches(self, user_inputs: Sequence[Any]) -> int:
-        """Derive the microbatch count from the first tensor model input."""
+        """Derive the microbatch count from the first batched tensor input."""
+        if self.num_microbatches is not None:
+            return self.num_microbatches
         batch_size = next(
-            (v.shape[0] for v in user_inputs if isinstance(v, torch.Tensor)), None
+            (
+                value.shape[0]
+                for index, value in enumerate(user_inputs)
+                if self._is_batched(index, value)
+            ),
+            None,
         )
         if batch_size is None:
             raise ValueError(
-                "PP requires at least one tensor model input to derive the "
-                "microbatch split"
+                "PP requires at least one batched tensor model input to derive "
+                "the microbatch split"
             )
         if batch_size % self.microbatch_size != 0:
             raise ValueError(
@@ -1148,17 +1425,19 @@ class ScheduleInterleaved1F1B(PipelineScheduleBase):
             )
         return batch_size // self.microbatch_size
 
+    def _owns_loss_stage(self) -> bool:
+        """Whether this rank owns the last virtual stage (loss producer)."""
+        return self.num_stages - 1 in self._owned_pos
+
     def _apply_stage_forward(
         self,
         index: int,
         stage_idx: int,
         state: Sequence[Any],
         act_in: Sequence[Any],
-        owned_inputs: Sequence[Any],
-        mb_index: int,
+        owned_mb: Sequence[Any],
     ) -> Tuple[Any, ...]:
         """Run one virtual stage's forward subgraph for one microbatch."""
-        owned_mb = self._slice_inputs(owned_inputs, mb_index)
         if stage_idx == 0:
             out = self.fwd_gms[index](*state, *owned_mb)
         else:
@@ -1169,18 +1448,19 @@ class ScheduleInterleaved1F1B(PipelineScheduleBase):
         """Run one full interleaved-1F1B step across this rank's chunks."""
         state, user_inputs = self._split_inputs(flat_inputs)
         num_microbatches = self._resolve_num_microbatches(user_inputs)
+        self._begin_step(num_microbatches)
         order = _interleaved_action_order(
             self.num_stages, self.pp_degree, num_microbatches
         )[self.rank]
         step = _InterleavedStep(
             state=state,
             user_inputs=user_inputs,
+            num_microbatches=num_microbatches,
             act_cache={},
             grad_cache={},
             fwd_outs={},
             bwd_outs={},
             grads=[[] for _ in self.stage_indices],
-            losses=[None] * num_microbatches,
         )
 
         for action in order:
@@ -1188,8 +1468,12 @@ class ScheduleInterleaved1F1B(PipelineScheduleBase):
                 self._run_action(action, step)
 
         self._flush_pending_sends()
-        loss = self._finalize_interleaved_loss(step.losses, user_inputs)
-        return (loss, *self._ordered_grads(step.grads, num_microbatches))
+        loss, metrics = self._finalize_step_outputs(num_microbatches, user_inputs)
+        return (
+            loss,
+            *self._ordered_grads(step.grads, num_microbatches),
+            *metrics,
+        )
 
     def _run_action(self, action: _Action, step: _InterleavedStep) -> None:
         """Apply one forward or backward action to the step buffers."""
@@ -1203,19 +1487,23 @@ class ScheduleInterleaved1F1B(PipelineScheduleBase):
             )
         elif action.kind == _FWD:
             state_v = [step.state[pos] for pos in self.state_positions[index]]
-            owned_inputs = [
-                value
-                for value, owners in zip(step.user_inputs, self.user_input_stage_sets)
+            owned_positions = [
+                position
+                for position, owners in enumerate(self.user_input_stage_sets)
                 if stage_idx in owners
             ]
+            owned_mb = self._owned_microbatch_inputs(
+                step.user_inputs, owned_positions, mb_index, step.num_microbatches
+            )
             step.fwd_outs[key] = self._apply_stage_forward(
                 index,
                 stage_idx,
                 state_v,
                 step.act_cache.pop(key, []),
-                owned_inputs,
-                mb_index,
+                owned_mb,
             )
+            if stage_idx == self.num_stages - 1:
+                self._capture_step_outputs(step.fwd_outs[key], mb_index)
         elif action.kind == _FWD_SEND:
             self._send_values(
                 step.fwd_outs[key][: self.num_sends[index]],
@@ -1240,8 +1528,6 @@ class ScheduleInterleaved1F1B(PipelineScheduleBase):
             )
             if self.grad_send_counts[index]:
                 step.bwd_outs[key] = tuple(out[trainable:])
-            if stage_idx == self.num_stages - 1:
-                step.losses[mb_index] = step.fwd_outs[key][0]
             step.fwd_outs.pop(key, None)
         elif action.kind == _BWD_SEND:
             self._send_values(
@@ -1250,29 +1536,19 @@ class ScheduleInterleaved1F1B(PipelineScheduleBase):
                 mb_index=(_BWD_SEND, stage_idx, mb_index),
             )
 
-    def _finalize_interleaved_loss(
-        self,
-        losses: Sequence[Optional[torch.Tensor]],
-        user_inputs: Sequence[Any],
-    ) -> torch.Tensor:
-        """Return the mean last-stage loss or this rank's zero placeholder."""
-        if self.num_stages - 1 in self._owned_pos:
-            return torch.stack(losses).mean()
-        return torch.zeros((), device=self._anchor_device(user_inputs))
-
     def _ordered_grads(
         self,
         grads: Sequence[Sequence[torch.Tensor]],
         num_microbatches: int,
     ) -> List[torch.Tensor]:
-        """Average per-stage grads and flatten them into state-FQN order."""
-        averaged = [
-            self._average_grads(stage_grads, num_microbatches) for stage_grads in grads
+        """Reduce per-stage grads and flatten them into state-FQN order."""
+        reduced = [
+            self._reduce_grads(stage_grads, num_microbatches) for stage_grads in grads
         ]
-        pointers = [0] * len(averaged)
+        pointers = [0] * len(reduced)
         ordered: List[torch.Tensor] = []
         for owner in self.grad_owner:
-            ordered.append(averaged[owner][pointers[owner]])
+            ordered.append(reduced[owner][pointers[owner]])
             pointers[owner] += 1
         return ordered
 

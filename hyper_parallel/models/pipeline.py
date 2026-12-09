@@ -108,6 +108,22 @@ def _resolve_pipeline_spec(model: nn.Module) -> PipelineAdapterSpec:
     return spec
 
 
+def resolve_pipeline_layers_fqn(model: nn.Module) -> str:
+    """Return the model adapter's decoder layer container FQN.
+
+    Graph-mode ``PpPass`` uses this to interpret ``PipelineConfig``-style
+    split points against the same container eager ``partition_model`` splits,
+    including nested layouts such as ``model.layers``.
+
+    Args:
+        model: Constructed model before any pipeline pruning.
+
+    Returns:
+        The FQN of the decoder ``ModuleList``/``ModuleDict`` container.
+    """
+    return _resolve_pipeline_spec(model).layers_fqn
+
+
 def partition_model(model: nn.Module, mesh: object, config: Optional[PipelineConfig] = None,
                     chunk_index: int = 0) -> None:
     """Keep local layers with global FQNs before any weights are materialized.
@@ -141,8 +157,13 @@ def partition_model(model: nn.Module, mesh: object, config: Optional[PipelineCon
     original_parameters = frozenset(name for name, _ in model.named_parameters())
     # Install while the complete tree is available for cross-layer dependency analysis.
     spec.install(model, partition)
-    parent_fqn, name = spec.layers_fqn.rsplit(".", 1)
-    parent = model.get_submodule(parent_fqn)
+    if "." in spec.layers_fqn:
+        parent_fqn, name = spec.layers_fqn.rsplit(".", 1)
+        parent = model.get_submodule(parent_fqn)
+    else:
+        # A top-level container (e.g. ``layers``) replaces the child of the
+        # model root itself; ``get_submodule("")`` would return the root anyway.
+        parent, name = model, spec.layers_fqn
     local_layers = nn.ModuleDict({str(index): layers[index] for index in range(partition.start, partition.stop)})
     setattr(parent, name, local_layers)
     model._hp_pipeline_removed_parameters = original_parameters.difference(  # pylint: disable=protected-access
@@ -151,4 +172,10 @@ def partition_model(model: nn.Module, mesh: object, config: Optional[PipelineCon
     model._hp_pipeline_partition = partition  # pylint: disable=protected-access
 
 
-__all__ = ["PipelineAdapterSpec", "PipelineConfig", "PipelinePartition", "partition_model"]
+__all__ = [
+    "PipelineAdapterSpec",
+    "PipelineConfig",
+    "PipelinePartition",
+    "partition_model",
+    "resolve_pipeline_layers_fqn",
+]

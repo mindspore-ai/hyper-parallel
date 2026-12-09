@@ -224,6 +224,16 @@ class PassConfig:
             stages ``r, r + pp_degree, ...``, and the ``"interleaved_1f1b"``
             schedule pipelines the virtual stages. Requires
             ``pp_schedule`` to be an interleaved schedule.
+        pp_split_points: Global decoder-layer indices where stages after
+            stage zero start, matching eager ``PipelineConfig.split_points``.
+            The indices are relative to the model adapter's ``layers_fqn``
+            (e.g. ``model.layers``), so the graph split matches eager
+            ``partition_model`` for nested HF layouts. The list must contain
+            exactly ``pp_degree * pp_chunks - 1`` strictly increasing cuts in
+            ``(0, layer_count)``. ``None`` (default) keeps the generic
+            first-``ModuleList`` auto split; an explicit
+            ``GraphParallelPlan`` stage plan takes precedence and is mutually
+            exclusive with this field.
         pp_microbatch_size: Number of samples per microbatch for the
             pipeline schedule. The per-step batch size (the leading dim of
             the trainer's input tensor) must be divisible by this. ``1`` means
@@ -353,6 +363,7 @@ class PassConfig:
     pp_enabled: bool = False
     pp_degree: Optional[int] = None
     pp_chunks: int = 1
+    pp_split_points: Optional[List[int]] = None
     pp_microbatch_size: int = 1
     pp_schedule: str = "gpipe"
     fsdp_bucketing: bool = False
@@ -809,6 +820,7 @@ class PassConfig:
             )
         if self.pp_chunks < 1:
             raise ValueError(f"pp_chunks must be >= 1, got {self.pp_chunks}")
+        self._validate_pp_split_points()
         if self.pp_microbatch_size < 1:
             raise ValueError(
                 f"pp_microbatch_size must be >= 1, got {self.pp_microbatch_size}"
@@ -826,6 +838,40 @@ class PassConfig:
             raise ValueError(
                 f"pp_chunks={self.pp_chunks} requires an interleaved schedule "
                 f"(one of {_INTERLEAVED_SCHEDULES}), got {self.pp_schedule!r}"
+            )
+
+    def _validate_pp_split_points(self) -> None:
+        """Validate eager decoder split points when explicitly configured."""
+        split_points = self.pp_split_points
+        if split_points is None:
+            return
+        if not isinstance(split_points, (list, tuple)) or not split_points:
+            raise ValueError(
+                "pp_split_points must be None or a non-empty list of "
+                f"decoder-layer cut indices, got {split_points!r}"
+            )
+        if any(
+            isinstance(point, bool) or not isinstance(point, int) or point < 1
+            for point in split_points
+        ):
+            raise ValueError(
+                "pp_split_points must contain positive integer layer "
+                f"indices, got {split_points!r}"
+            )
+        if any(
+            left >= right for left, right in zip(split_points, split_points[1:])
+        ):
+            raise ValueError(
+                "pp_split_points must be strictly increasing, "
+                f"got {split_points!r}"
+            )
+        if self.pp_degree is None:
+            return
+        expected = self.pp_degree * self.pp_chunks - 1
+        if len(split_points) != expected:
+            raise ValueError(
+                "pp_split_points must contain pp_degree * pp_chunks - 1 "
+                f"cuts ({expected}), got {len(split_points)}"
             )
 
 
@@ -1066,6 +1112,235 @@ def _resolve_dvm_backend(compile_config: Any) -> bool:
     return dvm_enabled
 
 
+def _resolve_pp_size(config: Any) -> int:
+    """Return the validated ``accelerator.pp_size``."""
+    accelerator = getattr(config, "accelerator", None)
+    pp_size = getattr(accelerator, "pp_size", 1) if accelerator is not None else 1
+    if isinstance(pp_size, bool) or not isinstance(pp_size, int) or pp_size < 1:
+        raise ValueError(
+            f"accelerator.pp_size must be a positive integer, got {pp_size!r}"
+        )
+    return pp_size
+
+
+def _resolve_pp_schedule(
+    pipeline: Any, pp_size: int, microbatch_count: Optional[int]
+) -> str:
+    """Return the validated graph-mode PP schedule name.
+
+    Args:
+        pipeline: Trainer ``pipeline`` section (may be ``None``).
+        pp_size: Physical pipeline ranks.
+        microbatch_count: Upper bound on the microbatches one optimizer step
+            feeds the schedule (see ``_resolve_pp_microbatch_count``), or
+            ``None`` when ``training.global_batch_size`` is unset so the bound
+            is unknown. The authoritative ``1f1b`` check stays in
+            ``Schedule1F1B``; this only rejects a configuration that can never
+            fill the pipeline.
+
+    Returns:
+        The schedule name accepted by ``PassConfig.pp_schedule``.
+    """
+    schedule = (
+        getattr(pipeline, "schedule", "gpipe") if pipeline is not None else "gpipe"
+    )
+    if schedule == "mpipe":
+        raise ValueError(
+            "pipeline.schedule='mpipe' is eager-only and is not supported by "
+            "graph-mode PP"
+        )
+    if schedule not in PP_SCHEDULES:
+        raise ValueError(
+            f"pipeline.schedule={schedule!r} is not supported by graph-mode PP; "
+            f"expected one of {PP_SCHEDULES}"
+        )
+    if (
+        schedule == "1f1b"
+        and pp_size > 1
+        and microbatch_count is not None
+        and microbatch_count < pp_size
+    ):
+        raise ValueError(
+            f"pipeline.schedule='1f1b' needs at least pp_size={pp_size} "
+            f"microbatches per optimizer step, but this configuration yields at "
+            f"most {microbatch_count} (training.global_batch_size / "
+            f"training.micro_batch_size before the data-parallel split); "
+            f"raise the global batch size, lower training.micro_batch_size or "
+            f"use 'gpipe' / 'interleaved_1f1b'"
+        )
+    return schedule
+
+
+def _resolve_pp_chunks(pipeline: Any, schedule: str) -> int:
+    """Return the validated virtual stages per rank.
+
+    Reuses ``PipelineConfig.local_stage_count`` for the schedule default so the
+    eager and graph projections cannot drift. ``pass_config`` stays torch-free
+    at import time, so the config module is imported lazily only for the
+    generic (no ``pipeline`` section) fallback.
+    """
+    if pipeline is not None:
+        chunks = pipeline.local_stage_count
+    else:
+        from hyper_parallel.models.pipeline import PipelineConfig  # pylint: disable=C0415
+
+        # ``vpp`` is a graph-only alias; PipelineConfig spells it
+        # ``interleaved_1f1b`` and derives the same two-chunk default.
+        config_schedule = (
+            "interleaved_1f1b" if schedule in _INTERLEAVED_SCHEDULES else schedule
+        )
+        chunks = PipelineConfig(schedule=config_schedule).local_stage_count
+    if isinstance(chunks, bool) or not isinstance(chunks, int) or chunks < 1:
+        raise ValueError(
+            "pipeline.virtual_stages_per_rank must resolve to a positive "
+            f"integer, got {chunks!r}"
+        )
+    return chunks
+
+
+def _resolve_pp_split_points(pipeline: Any, pp_size: int) -> Optional[List[int]]:
+    """Return eager decoder cuts to project, or ``None`` for the auto split."""
+    if pipeline is None or pp_size <= 1:
+        return None
+    split_points = list(getattr(pipeline, "split_points", None) or ())
+    return split_points or None
+
+
+def _resolve_pp_microbatch_size(config: Any) -> int:
+    """Return the validated trainer micro-batch size used by the schedule."""
+    training = getattr(config, "training", None)
+    microbatch_size = (
+        getattr(training, "micro_batch_size", 1) if training is not None else 1
+    )
+    if (
+        isinstance(microbatch_size, bool)
+        or not isinstance(microbatch_size, int)
+        or microbatch_size < 1
+    ):
+        raise ValueError(
+            "training.micro_batch_size must be a positive integer, "
+            f"got {microbatch_size!r}"
+        )
+    return microbatch_size
+
+
+def _resolve_pp_microbatch_count(
+    config: Any, microbatch_size: int
+) -> Optional[int]:
+    """Return an upper bound on the microbatches one optimizer step feeds PP.
+
+    The Trainer splits ``training.global_batch_size`` over the data-parallel
+    world, so the exact per-rank count is only known once the mesh exists.
+    Dividing by ``micro_batch_size`` alone is therefore an upper bound, which
+    is enough to reject a ``1f1b`` configuration that can never fill the
+    pipeline while leaving every still-possible configuration to the
+    schedule's own runtime check.
+
+    Args:
+        config: Trainer topology exposing an optional ``training`` section.
+        microbatch_size: Validated ``training.micro_batch_size``.
+
+    Returns:
+        The upper bound, or ``None`` when ``training.global_batch_size`` is
+        unset (the fit check is then left to the schedule).
+
+    Raises:
+        ValueError: When ``training.global_batch_size`` is present but not a
+            positive integer.
+    """
+    training = getattr(config, "training", None)
+    global_batch_size = (
+        getattr(training, "global_batch_size", None) if training is not None else None
+    )
+    if global_batch_size is None:
+        return None
+    if (
+        isinstance(global_batch_size, bool)
+        or not isinstance(global_batch_size, int)
+        or global_batch_size < 1
+    ):
+        raise ValueError(
+            "training.global_batch_size must be a positive integer, "
+            f"got {global_batch_size!r}"
+        )
+    return max(1, global_batch_size // microbatch_size)
+
+
+def _project_pipeline_parallel(
+    config: Any,
+) -> Tuple[bool, Optional[int], int, Optional[List[int]], int, str]:
+    """Project the trainer pipeline topology onto graph-mode PP fields.
+
+    ``pipeline.split_points`` is projected verbatim. Graph-mode ``PpPass``
+    resolves them against the model adapter's ``layers_fqn`` (the same
+    container eager ``partition_model`` splits), so nested HF layouts keep
+    identical stage boundaries. An empty list means "no explicit cuts": the
+    graph split then also resolves the adapter container and partitions it
+    evenly, mirroring eager ``partition_model``'s empty-list behaviour.
+
+    ``pp_microbatch_size`` is the Trainer micro-batch size, i.e. the samples
+    one pipeline microbatch carries. The Trainer hands graph PP one optimizer
+    step's micro-batches per graph call (mirroring eager
+    ``pipeline_forward_backward``), so the schedule pipelines them exactly like
+    the eager schedules do and ``"1f1b"`` is available whenever an optimizer
+    step yields at least ``pp_size`` microbatches.
+
+    Args:
+        config: Trainer topology exposing ``accelerator``, ``pipeline`` and
+            ``training`` sections (all optional).
+
+    Returns:
+        ``(pp_enabled, pp_degree, pp_chunks, pp_split_points,
+        pp_microbatch_size, pp_schedule)``.
+    """
+    pp_size = _resolve_pp_size(config)
+    pipeline = getattr(config, "pipeline", None)
+    microbatch_size = _resolve_pp_microbatch_size(config)
+    schedule = _resolve_pp_schedule(
+        pipeline, pp_size, _resolve_pp_microbatch_count(config, microbatch_size)
+    )
+    chunks = _resolve_pp_chunks(pipeline, schedule)
+    split_points = _resolve_pp_split_points(pipeline, pp_size)
+    return (
+        pp_size > 1,
+        pp_size if pp_size > 1 else None,
+        chunks,
+        split_points,
+        microbatch_size,
+        schedule,
+    )
+
+
+def _graph_mode_kwargs(
+    activation_checkpoint: Any,
+    projected: _ProjectedActivationCheckpoint,
+    compile_config: Any,
+) -> Dict[str, Any]:
+    """Project AC and aclgraph sections onto ``PassConfig`` keyword fields."""
+    return {
+        "ac_mode": projected.mode,
+        "ac_layer_count": None,
+        "ac_layer_indices": projected.layer_indices,
+        "ac_selective_recompute_regions": projected.selective_recompute_regions,
+        "ac_selective_recompute_modules": projected.selective_recompute_modules,
+        "ac_save_regions": projected.save_regions,
+        "ac_config": activation_checkpoint,
+        "ac_swap_regions": projected.swap_regions,
+        "ac_selective_swap_regions": projected.selective_swap_regions,
+        "ac_full_group_swap": projected.full_group_swap,
+        "ac_full_cpu_pool_mb": projected.full_cpu_pool_mb,
+        "ac_selective_group_swap": projected.selective_group_swap,
+        "ac_selective_cpu_pool_mb": projected.selective_cpu_pool_mb,
+        "aclgraph_mode": getattr(compile_config, "aclgraph_mode", "off"),
+        "aclgraph_max_capture_regions": getattr(
+            compile_config, "aclgraph_max_capture_regions", 0
+        ),
+        "aclgraph_min_capture_nodes": getattr(
+            compile_config, "aclgraph_min_capture_nodes", 0
+        ),
+    }
+
+
 def build_pass_config_from_trainer_config(
     config: Any,
     *,
@@ -1102,10 +1377,20 @@ def build_pass_config_from_trainer_config(
     ``compile.dvm`` selects the DVM Inductor backend and upgrades the terminal
     pass to ``regional`` mode; see ``PassConfig.inductor_backend``.
 
+    The ``accelerator.pp_size`` / ``pipeline`` / ``training`` sections are
+    projected onto the graph-mode PP fields: ``pp_size`` selects
+    ``pp_enabled`` / ``pp_degree``, ``pipeline.local_stage_count`` becomes
+    ``pp_chunks``, ``pipeline.split_points`` becomes ``pp_split_points``,
+    ``pipeline.schedule`` maps to ``pp_schedule`` (``mpipe`` is rejected as
+    eager-only), and ``training.micro_batch_size`` becomes
+    ``pp_microbatch_size``. Explicit split points are resolved against the
+    model adapter's ``layers_fqn`` inside ``PpPass``; an empty list keeps the
+    generic graph auto split.
+
     Args:
         config: Trainer topology (e.g. a ``TrainerConfig``); only the
-            ``fsdp_config``, ``compile`` and ``activation_checkpoint``
-            surfaces are read.
+            ``fsdp_config``, ``compile``, ``activation_checkpoint``,
+            ``accelerator``, ``pipeline`` and ``training`` surfaces are read.
         fsdp_enabled: Overrides the sharded-DP intent derived from
             ``config.fsdp_config`` when provided.
         enable_overlap: Value for the legacy ``AutoOverlapPass`` switch.
@@ -1119,11 +1404,26 @@ def build_pass_config_from_trainer_config(
     activation_checkpoint = getattr(config, "activation_checkpoint", None)
     projected = _project_activation_checkpoint(activation_checkpoint)
 
+    (
+        pp_enabled,
+        pp_degree,
+        pp_chunks,
+        pp_split_points,
+        pp_microbatch_size,
+        pp_schedule,
+    ) = _project_pipeline_parallel(config)
+
     dvm_enabled = _resolve_dvm_backend(compile_config)
     return PassConfig(
         enable_overlap=enable_overlap,
         fsdp_enabled=fsdp_enabled,
         fsdp_degree=fsdp_degree,
+        pp_enabled=pp_enabled,
+        pp_degree=pp_degree,
+        pp_chunks=pp_chunks,
+        pp_split_points=pp_split_points,
+        pp_microbatch_size=pp_microbatch_size,
+        pp_schedule=pp_schedule,
         fsdp_reshard_after_forward=getattr(
             config.fsdp_config, "reshard_after_forward", True
         ),
@@ -1136,24 +1436,5 @@ def build_pass_config_from_trainer_config(
         max_in_flight_gb=getattr(compile_config, "max_in_flight_gb", 0.25),
         inductor_mode="regional" if dvm_enabled else "off",
         inductor_backend="dvm" if dvm_enabled else "default",
-        ac_mode=projected.mode,
-        ac_layer_count=None,
-        ac_layer_indices=projected.layer_indices,
-        ac_selective_recompute_regions=projected.selective_recompute_regions,
-        ac_selective_recompute_modules=projected.selective_recompute_modules,
-        ac_save_regions=projected.save_regions,
-        ac_config=activation_checkpoint,
-        ac_swap_regions=projected.swap_regions,
-        ac_selective_swap_regions=projected.selective_swap_regions,
-        ac_full_group_swap=projected.full_group_swap,
-        ac_full_cpu_pool_mb=projected.full_cpu_pool_mb,
-        ac_selective_group_swap=projected.selective_group_swap,
-        ac_selective_cpu_pool_mb=projected.selective_cpu_pool_mb,
-        aclgraph_mode=getattr(compile_config, "aclgraph_mode", "off"),
-        aclgraph_max_capture_regions=getattr(
-            compile_config, "aclgraph_max_capture_regions", 0
-        ),
-        aclgraph_min_capture_nodes=getattr(
-            compile_config, "aclgraph_min_capture_nodes", 0
-        ),
+        **_graph_mode_kwargs(activation_checkpoint, projected, compile_config),
     )

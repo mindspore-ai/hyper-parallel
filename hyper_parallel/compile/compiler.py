@@ -37,12 +37,13 @@ import math
 import random
 from contextlib import contextmanager
 from copy import copy
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.distributed as dist
 from torch._prims_common import make_contiguous_strides_for
 from torch.distributed.distributed_c10d import _register_process_group
+from torch.utils._pytree import tree_flatten
 
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh, init_device_mesh
 from hyper_parallel.core.dtensor.layout import Layout
@@ -144,6 +145,11 @@ class GraphCompiler:
         self.dynamic_arg_dims = normalize_dynamic_arg_dims(dynamic_arg_dims)
         self.model = model
         self.train_fn = train_fn
+        # Snapshot the pre-partition parameter identities: graph PP prunes
+        # foreign-stage modules in place, and later optimizer cleanup must only
+        # drop parameters that were actually removed, never unrelated
+        # optimizer-owned tensors such as FP32 masters or host parameters.
+        self._pre_compile_parameter_ids = {id(parameter) for parameter in model.parameters()}
         self.parallel_plan = parallel_plan
         self._explicit_pass_config = pass_config is not None
         self.pass_config = self._resolve_pass_config(
@@ -158,6 +164,37 @@ class GraphCompiler:
         self._expert_replicate_group_name: Optional[str] = None
         self._expert_replicate_degree: int = 1
         self._fsdp_config = getattr(trainer_config, 'fsdp_config', None)
+        # Set by ``forward_backward_micro_batches`` before the lazy compile:
+        # that whole-step entry follows the Trainer loss contract (every
+        # microbatch loss is a token-weighted numerator, normalized later by
+        # ``prepare_optimizer_step``), so a PP schedule must SUM its
+        # microbatches. The single-call ``forward_backward`` entry keeps the
+        # legacy self-normalized mean.
+        self._whole_step_call = False
+        # Whole-step graph PP microbatch count; read by ``_build_pass_kwargs``
+        # so PpPass installs per-(field, microbatch) stub placeholders.
+        self._pp_num_microbatches: Optional[int] = None
+        # Canonical user-input layout captured on the first whole-step compile.
+        # The PP stub binds inputs positionally to the traced ``user_inputs_spec``
+        # order, so every later step is re-flattened against this spec rather
+        # than its own dict insertion order (which may change between steps).
+        self._pp_input_spec: Any = None
+        # Per flattened user input: (shape, dtype, device) for tensors, else
+        # ``None``. ``validate_inputs=False`` skips the traced guards for the
+        # whole-step call, so dtype/device parity is enforced here too.
+        self._pp_input_leaf_meta: Optional[
+            List[Optional[Tuple[Tuple[int, ...], torch.dtype, torch.device]]]
+        ] = None
+        # Exact leaf type per flattened user input, so a leaf that was a
+        # constant (``None``/int/bool) at trace time cannot silently become a
+        # tensor later and be ignored by the tensor-only metadata check.
+        self._pp_input_leaf_types: Optional[List[type]] = None
+        # Non-tensor leaf value per flattened input (``None`` for tensors). The
+        # tracer bakes Python constants into the graph -- a value used in
+        # ``if``/loops selects one branch at trace time -- so a later change of
+        # the same type (``False`` -> ``True``) must fail instead of silently
+        # replaying the first branch.
+        self._pp_input_leaf_values: Optional[List[Any]] = None
         self._fp32_main_params = getattr(getattr(trainer_config, "optimizer", None), "fp32_main_params", False)
         self._mixed_precision: Optional[GraphMixedPrecision] = None
         self._parameter_meshes = {}
@@ -363,6 +400,24 @@ class GraphCompiler:
             )
         return mixed_precision
 
+    def _prepare_ac_scope(self) -> Any:
+        """Resolve activation-checkpoint scope before the joint trace."""
+        if self.pass_config.ac_mode == "off":
+            return None
+        return prepare_activation_checkpoint(self.model, self.pass_config)
+
+    def _trace_kwargs(self) -> dict[str, Any]:
+        """Return the optional ``trace_model_graph`` keyword arguments."""
+        trace_kwargs: dict[str, Any] = {}
+        if self._mixed_precision is not None:
+            trace_kwargs["mixed_precision"] = self._mixed_precision
+        if self.dynamic or self.dynamic_arg_dims is not None:
+            trace_kwargs.update({
+                "dynamic": self.dynamic,
+                "dynamic_arg_dims": self.dynamic_arg_dims,
+            })
+        return trace_kwargs
+
     @_preserve_python_rng()
     def compile(self, **inputs: Any) -> None:
         """
@@ -387,12 +442,7 @@ class GraphCompiler:
             self._pytree_pre_hook()
 
         self._validate_ep_topology()
-        if (
-            isinstance(getattr(self._mesh_context, "tp_size", None), int)
-            and self._mesh_context.tp_size > 1
-            and not self.source_shard_info
-        ):
-            raise ValueError("Graph TP requires source_shard_info from the sharding plan")
+        self._validate_tp_topology()
 
         if self.pass_config.fsdp_enabled and dist.is_initialized() and dist.get_world_size() > 1:
             self._init_device_mesh(self._mesh_context)
@@ -401,25 +451,15 @@ class GraphCompiler:
         # block discovery happens once. The pass receives the same scope; a
         # directly injected scope's optional runtime hook also runs here, before
         # the model's forward reads the state it configures.
-        ac_scope = None
-        if self.pass_config.ac_mode != "off":
-            ac_scope = prepare_activation_checkpoint(self.model, self.pass_config)
+        ac_scope = self._prepare_ac_scope()
 
         self._bind_parameter_meshes()
         self._parameter_shapes = logical_parameter_shapes(self.model)
         self._layout_signature = None
 
         self._mixed_precision = self._build_mixed_precision()
-        trace_kwargs = {}
-        if self._mixed_precision is not None:
-            trace_kwargs["mixed_precision"] = self._mixed_precision
-        if self.dynamic or self.dynamic_arg_dims is not None:
-            trace_kwargs.update({
-                "dynamic": self.dynamic,
-                "dynamic_arg_dims": self.dynamic_arg_dims,
-            })
         joint_graph = trace_model_graph(
-            self.model, self.train_fn, inputs, **trace_kwargs
+            self.model, self.train_fn, inputs, **self._trace_kwargs()
         )
 
         pipeline = PassPipeline.from_config(self.pass_config, self.parallel_plan)
@@ -481,6 +521,25 @@ class GraphCompiler:
         """
         optimizer_state.reshard_optimizer_state(self, optimizers)
 
+    def prune_optimizer_parameters(self, optimizers: Any) -> int:
+        """Drop model parameters removed by graph partitioning from optimizers.
+
+        Pipeline partitioning prunes foreign-stage modules from the live model,
+        leaving the pre-compile optimizer's parameter groups pointing at
+        parameters the model no longer owns. Saving such an optimizer makes the
+        distributed checkpoint optimizer state-dict builder fail to map their
+        IDs onto model FQNs. Call this from a post-compile hook so the optimizer
+        matches the live model before the first update or checkpoint save.
+
+        Args:
+            optimizers: One optimizer or a list of optimizers whose leaf
+                parameter groups and state should be pruned in place.
+
+        Returns:
+            The number of stale parameter slots removed.
+        """
+        return optimizer_state.prune_optimizer_parameters(self, optimizers)
+
     def attach_shard_metadata(self, *, strict_strided: bool = True) -> None:
         """Annotate graph-sharded parameters for HF export and DCP consumers.
 
@@ -520,12 +579,409 @@ class GraphCompiler:
             ) from self._post_compile_error
         if self._joint_graph is None:
             self.compile(**inputs)
+        else:
+            schedule = getattr(
+                getattr(self._joint_graph, "graph_module", None),
+                "pp_schedule",
+                None,
+            )
+            if schedule is not None and getattr(schedule, "grad_reduction", "mean") == "sum":
+                raise ValueError(
+                    "GraphCompiler was compiled for a whole optimizer step "
+                    "(forward_backward_micro_batches); this single-call "
+                    "forward_backward() entry feeds one value per field into a "
+                    "micro-list schedule. Build a fresh compiler for the "
+                    "single-call path, or keep using "
+                    "forward_backward_micro_batches()."
+                )
 
         loss, grads, loss_dict = self._run_graph(**inputs)
 
         self._accumulate_grads(grads)
 
         return loss, loss_dict
+
+    def forward_backward_micro_batches(
+        self, micro_batches: Sequence[dict]
+    ) -> Tuple[Any, Dict[str, Any], List[Dict[str, Any]]]:
+        """Run one optimizer step's micro-batches in a single graph call.
+
+        Pipeline parallelism needs the whole step inside one schedule
+        invocation: ``PpPass`` installs a schedule that pipelines every
+        microbatch, so the caller must hand them over together (mirroring the
+        eager ``pipeline_forward_backward(batches, count)`` contract). The
+        joint graph is traced with the FIRST micro-batch — its baked shapes
+        describe one microbatch.
+
+        Under graph PP each per-microbatch value is passed through untouched:
+        no concatenation or slicing copies the step batch. The schedule
+        indexes each microbatch directly, so non-batch-aligned, per-microbatch
+        and custom-pytree inputs work exactly as in eager.
+
+        Args:
+            micro_batches: One ``train_fn`` keyword mapping per micro-batch.
+                Each leaf is forwarded once per microbatch (referenced, not
+                copied); every micro-batch must share the first (traced)
+                spec's key set and nesting. Key insertion order may differ:
+                leaves are realigned to the order pinned by the first
+                (traced) step.
+
+        Returns:
+            ``(loss, loss_dict, per_microbatch_metrics)`` — the step loss and
+            named metrics reduced by the installed schedule (empty
+            ``per_microbatch_metrics`` when the schedule publishes none).
+        """
+        if not micro_batches:
+            raise ValueError("forward_backward_micro_batches needs at least one micro-batch")
+        if not self.pass_config.pp_enabled:
+            raise ValueError(
+                "forward_backward_micro_batches() requires graph pipeline "
+                "parallelism; use forward_backward() for the single-call entry"
+            )
+        if self._post_compile_error is not None:
+            raise RuntimeError(
+                "Graph post-compile initialization failed; rebuild the trainer"
+            ) from self._post_compile_error
+        # Validate the step layout before the lazy compile bakes the first
+        # microbatch's shapes into the graph: structure and (static) shapes.
+        # The canonical spec is pinned by the first compile and reused on every
+        # later step, so a different dict key order cannot silently reorder the
+        # positional PP stub bindings.
+        if self._pp_input_spec is None:
+            first_flat, self._pp_input_spec = tree_flatten(micro_batches[0])
+            self._pp_input_leaf_meta = [
+                self._tensor_meta(value) for value in first_flat
+            ]
+            self._pp_input_leaf_types = [value.__class__ for value in first_flat]
+            self._pp_input_leaf_values = [
+                None if isinstance(value, torch.Tensor) else value
+                for value in first_flat
+            ]
+        run_inputs = self._micro_batch_list_inputs(micro_batches, self._pp_input_spec)
+        self._validate_micro_batch_inputs(micro_batches)
+        if self._joint_graph is None:
+            # This whole-step entry owns the Trainer loss contract, so record
+            # the reduction/microbatch-count only once validation succeeds and
+            # immediately before the lazy compile consumes them; a failed
+            # whole-step call must not leave ``mean`` -> ``sum`` state behind
+            # for a later single-call compile.
+            self._whole_step_call = True
+            self._pp_num_microbatches = len(micro_batches)
+            self.compile(**micro_batches[0])
+        # Validate after the (possibly first) lazy compile too: if PpPass was
+        # skipped during that compile the graph has no schedule, and running it
+        # with the field-major micro-list would otherwise fail deep inside
+        # ``run_traced_graph`` with a misleading pytree-structure error.
+        self._validate_compiled_schedule(len(micro_batches))
+
+        loss, grads, loss_dict = self._run_graph(validate_inputs=False, **run_inputs)
+        self._accumulate_grads(grads)
+        return loss, loss_dict, self._published_microbatch_metrics(loss_dict)
+
+    def _validate_compiled_schedule(self, num_microbatches: int) -> None:
+        """Require a whole-step-compatible PP schedule on the compiled graph.
+
+        The whole-step entry is only valid when ``PpPass`` actually installed a
+        schedule and compiled it with the ``sum`` reduction for this
+        microbatch count. ``PpPass`` can skip (e.g. distributed is not
+        initialized or ``world_size == 1``) even though the trainer requested
+        pipeline parallelism; checking here turns that into a clear error
+        instead of the opaque pytree-structure failure that running a non-PP
+        graph on micro-list inputs would raise.
+
+        Args:
+            num_microbatches: Microbatches this step supplies.
+
+        Raises:
+            ValueError: When the compiled graph has no PP schedule, was
+                compiled with ``mean`` reduction, or baked a different
+                microbatch count.
+        """
+        schedule = getattr(
+            getattr(self._joint_graph, "graph_module", None),
+            "pp_schedule",
+            None,
+        )
+        if schedule is None:
+            raise ValueError(
+                "GraphCompiler was compiled without a PP schedule even though "
+                "graph pipeline parallelism is enabled (the PpPass may have "
+                "been skipped); rebuild the trainer with the distributed "
+                "process group initialized"
+            )
+        if getattr(schedule, "grad_reduction", "sum") != "sum":
+            raise ValueError(
+                "GraphCompiler was compiled through forward_backward() with "
+                "mean microbatch reduction; build a fresh compiler and call "
+                "forward_backward_micro_batches() first so graph PP compiles "
+                "with the whole-step contract"
+            )
+        compiled_count = getattr(schedule, "num_microbatches", None)
+        if compiled_count is not None and compiled_count != num_microbatches:
+            raise ValueError(
+                "Graph PP stub was compiled for a different microbatch "
+                f"count ({compiled_count}) than this step supplies "
+                f"({num_microbatches}). Graph PP bakes one microbatch "
+                "count into the schedule at the first compile, so a step "
+                "whose microbatch count changes needs a fresh compiler: "
+                "dynamic per-step microbatch counts are not supported yet. "
+                "Keep the global batch / microbatch size fixed and rebuild "
+                "the trainer if the count must change."
+            )
+
+    @staticmethod
+    def _micro_batch_list_inputs(
+        micro_batches: Sequence[dict], spec: Any = None
+    ) -> dict:
+        """Turn the step into one input list per leaf, without copying.
+
+        Built from the traced pytree spec so each micro-batch's value is
+        forwarded verbatim (tensors are referenced, not concatenated). The
+        result flattens field-major / microbatch-minor, matching
+        ``PpPass``'s per-(field, microbatch) stub placeholders.
+
+        ``spec`` is the canonical (first-compile) structure. Flattening each
+        micro-batch against it rather than against its own key order keeps the
+        positional stub bindings stable even when a later step inserts the
+        same keys in a different order.
+        """
+        if spec is None:
+            _, spec = tree_flatten(micro_batches[0])
+        flat_per_microbatch = []
+        for batch_index, batch in enumerate(micro_batches):
+            try:
+                flat = spec.flatten_up_to(batch)
+            except ValueError as exc:
+                raise ValueError(
+                    "Micro-batches carry different pytree structures; graph PP "
+                    "passes each micro-batch verbatim and cannot reconcile them "
+                    f"(micro-batch {batch_index}: {exc})"
+                ) from exc
+            flat_per_microbatch.append(flat)
+        grouped = [
+            [flat[i] for flat in flat_per_microbatch]
+            for i in range(spec.num_leaves)
+        ]
+        return GraphCompiler._rebuild_grouped_inputs(spec, grouped)
+
+    @staticmethod
+    def _rebuild_grouped_inputs(spec: Any, grouped: Sequence[list]) -> Any:
+        """Rebuild grouped leaves without invoking custom pytree unflatten.
+
+        A custom node's registered unflatten may require real tensor leaves --
+        for example to read ``shape`` while rebuilding packed-attention
+        geometry. Calling it with one list of micro-batch tensors per leaf
+        fails before the PP schedule can index them. Rebuild only the built-in
+        mapping/sequence containers so sibling order is preserved; represent
+        every custom node as a plain list of its rebuilt children. Flattening
+        that list yields the same leaf order for the micro-list PP stub, which
+        receives flat per-(field, microbatch) inputs and never needs the
+        custom node itself.
+
+        Args:
+            spec: Canonical pytree spec captured from the first micro-batch.
+            grouped: One list of micro-batch values per flattened leaf.
+
+        Returns:
+            A structure whose ``tree_flatten`` preserves the original leaf
+            order while keeping custom unflatten out of the grouped rebuild.
+        """
+        offset = 0
+
+        def rebuild(node: Any) -> Any:
+            """Rebuild one spec node, advancing the flat leaf offset.
+
+            Args:
+                node: Pytree spec node to rebuild.
+            """
+            nonlocal offset
+            if node.is_leaf():
+                value = grouped[offset]
+                offset += 1
+                return value
+            children = [rebuild(child) for child in node.children()]
+            node_type = node.type
+            # Only the builtin containers have a key-list ``context`` that
+            # ``dict(zip(...))`` can consume. A registered dict subclass (e.g.
+            # ``defaultdict``) may carry a different context layout, so fall
+            # through to a plain list of children, which preserves leaf order.
+            if node_type is dict:
+                return dict(zip(node.context, children))
+            if node_type is list:
+                return children
+            if node_type is tuple:
+                return tuple(children)
+            if isinstance(node.context, type) and hasattr(node.context, "_fields"):
+                return node.context(*children)
+            return children
+
+        return rebuild(spec)
+
+    @staticmethod
+    def _tensor_meta(value: Any) -> Optional[Tuple[Tuple[int, ...], torch.dtype, torch.device]]:
+        """Return ``(shape, dtype, device)`` for a tensor leaf, else ``None``."""
+        if not isinstance(value, torch.Tensor):
+            return None
+        return (tuple(value.shape), value.dtype, value.device)
+
+    def _validate_micro_batch_inputs(self, micro_batches: Sequence[dict]) -> None:
+        """Require every micro-batch to match the traced first one's leaves.
+
+        The joint graph is traced once on the first micro-batch and the
+        whole-step entry disables the traced input guards, so a later
+        micro-batch (or a later step) with a different shape, dtype or device
+        would silently run against the baked graph. The reference metadata is
+        pinned by the first whole-step compile, not by the current step's first
+        micro-batch. Skip the check when the graph is traced with dynamic
+        shapes; dtype/device are still checked because dynamic tracing does not
+        relax them.
+        """
+        traced_meta, traced_types, traced_values = self._traced_leaf_signatures(micro_batches[0])
+        spec = self._pp_input_spec
+        check_shapes = not self.dynamic and self.dynamic_arg_dims is None
+        for batch_index, batch in enumerate(micro_batches):
+            flat = spec.flatten_up_to(batch) if spec is not None else tree_flatten(batch)[0]
+            for leaf_index, (traced, value) in enumerate(zip(traced_meta, flat)):
+                self._require_leaf_kind(traced_types, value, batch_index, leaf_index)
+                self._require_leaf_value(traced_types, traced_values, value, batch_index, leaf_index)
+                self._require_tensor_leaf(traced, value, batch_index, leaf_index, check_shapes)
+
+    def _traced_leaf_signatures(
+        self, first_batch: dict
+    ) -> Tuple[
+        Optional[List[Optional[Tuple[Tuple[int, ...], torch.dtype, torch.device]]]],
+        Optional[List[type]],
+        Optional[List[Any]],
+    ]:
+        """Return the pinned ``(tensor-meta, leaf-type, leaf-value)`` signatures."""
+        if self._pp_input_leaf_meta is not None:
+            return (
+                self._pp_input_leaf_meta,
+                self._pp_input_leaf_types,
+                self._pp_input_leaf_values,
+            )
+        first_flat, _ = tree_flatten(first_batch)
+        return (
+            [self._tensor_meta(value) for value in first_flat],
+            [value.__class__ for value in first_flat],
+            [None if isinstance(value, torch.Tensor) else value for value in first_flat],
+        )
+
+    @staticmethod
+    def _require_leaf_kind(
+        traced_types: Optional[List[type]],
+        value: Any,
+        batch_index: int,
+        leaf_index: int,
+    ) -> None:
+        """Reject a leaf whose tensor/constant kind changed after the trace."""
+        if traced_types is None:
+            return
+        traced_type = traced_types[leaf_index]
+        value_is_tensor = isinstance(value, torch.Tensor)
+        traced_is_tensor = issubclass(traced_type, torch.Tensor)
+        kind_matches = value_is_tensor == traced_is_tensor and (
+            traced_is_tensor or value.__class__ is traced_type
+        )
+        if kind_matches:
+            return
+        raise ValueError(
+            f"Micro-batch {batch_index} input leaf {leaf_index} has "
+            f"type {type(value).__name__} but the traced first "
+            f"micro-batch has {traced_type.__name__}; graph PP "
+            "requires every micro-batch in every step to share "
+            "its input leaf kinds (a constant must not become a "
+            "tensor or vice versa)"
+        )
+
+    @staticmethod
+    def _leaf_values_equal(traced: Any, value: Any) -> bool:
+        """Compare non-tensor leaf values without assuming a boolean ``==``."""
+        if traced is value:
+            return True
+        try:
+            return bool(traced == value)
+        except Exception:  # pylint: disable=broad-except
+            return False
+
+    @classmethod
+    def _require_leaf_value(
+        cls,
+        traced_types: Optional[List[type]],
+        traced_values: Optional[List[Any]],
+        value: Any,
+        batch_index: int,
+        leaf_index: int,
+    ) -> None:
+        """Reject a non-tensor leaf whose value changed after the trace.
+
+        The tracer bakes Python constants into the graph, so a same-type change
+        such as ``shift_tokens=False`` -> ``True`` would otherwise replay the
+        first step's control-flow branch and silently train the wrong path.
+        """
+        if traced_types is None or traced_values is None:
+            return
+        if issubclass(traced_types[leaf_index], torch.Tensor):
+            return
+        traced_value = traced_values[leaf_index]
+        if cls._leaf_values_equal(traced_value, value):
+            return
+        raise ValueError(
+            f"Micro-batch {batch_index} input leaf {leaf_index} changed from "
+            f"{traced_value!r} to {value!r}; graph PP bakes non-tensor inputs "
+            "as Python constants (a value used in control flow selects one "
+            "branch at trace time), so it must stay constant across "
+            "micro-batches and steps. Rebuild the compiler for a new value."
+        )
+
+    @staticmethod
+    def _require_tensor_leaf(
+        traced: Optional[Tuple[Tuple[int, ...], torch.dtype, torch.device]],
+        value: Any,
+        batch_index: int,
+        leaf_index: int,
+        check_shapes: bool,
+    ) -> None:
+        """Reject a tensor leaf whose shape/dtype/device diverges from the trace."""
+        if traced is None or not isinstance(value, torch.Tensor):
+            return
+        traced_shape, traced_dtype, traced_device = traced
+        if value.dtype != traced_dtype or value.device != traced_device:
+            raise ValueError(
+                f"Micro-batch {batch_index} input leaf {leaf_index} has "
+                f"dtype/device {value.dtype}/{value.device} but the traced "
+                f"first micro-batch has {traced_dtype}/{traced_device}; "
+                "graph PP requires every micro-batch in every step to "
+                "share input dtype and device"
+            )
+        if check_shapes and tuple(value.shape) != traced_shape:
+            raise ValueError(
+                f"Micro-batch {batch_index} input leaf {leaf_index} has "
+                f"shape {tuple(value.shape)} but the traced first "
+                f"micro-batch has {traced_shape}; static graph PP "
+                "requires every micro-batch in every step to share "
+                "shapes (graph PP does not support dynamic tracing)"
+            )
+
+    def _published_microbatch_metrics(
+        self, loss_dict: Dict[str, Any]
+    ) -> List[Dict[str, Any]]:
+        """Split the schedule's published per-microbatch rows into mappings.
+
+        Column 0 of every row is the microbatch loss (already folded into the
+        returned step loss); the remaining columns are the traced
+        ``loss_dict`` values, keyed exactly like the eager pipeline runtime's
+        per-microbatch metrics.
+        """
+        schedule = getattr(self._joint_graph.graph_module, "pp_schedule", None)
+        rows = getattr(schedule, "last_microbatch_rows", None)
+        if rows is None:
+            return []
+        keys = list(loss_dict)
+        return [
+            {name: rows[index, column + 1] for column, name in enumerate(keys)}
+            for index in range(rows.shape[0])
+        ]
 
     def set_pytree_pre_hook(self, hook: Callable[[], None]) -> "GraphCompiler":
         """Register a no-arg hook run immediately before first compilation.
@@ -678,7 +1134,11 @@ class GraphCompiler:
         """Reuse eager unit discovery and managed identities without eager hooks."""
         self._parameter_meshes = {}
         self._parameter_groups = {}
-        if not isinstance(self._fsdp_config, FSDP2Config) or self._mesh_context is None:
+        if (
+            not self.pass_config.fsdp_enabled
+            or not isinstance(self._fsdp_config, FSDP2Config)
+            or self._mesh_context is None
+        ):
             return
         manager = FSDP2Manager(self._fsdp_config, self._mesh_context)
         bindings = manager.parameter_mesh_bindings(self.model, self.source_shard_info)
@@ -793,6 +1253,14 @@ class GraphCompiler:
             )
         if getattr(context, "pp_size", 1) != 1:
             raise ValueError("Graph EP currently requires PP=1")
+
+    def _validate_tp_topology(self) -> None:
+        """Require a source sharding plan before tracing a TP-sharded model."""
+        tp_size = getattr(self._mesh_context, "tp_size", None)
+        if isinstance(tp_size, int) and tp_size > 1 and not self.source_shard_info:
+            raise ValueError(
+                "Graph TP requires source_shard_info from the sharding plan"
+            )
 
     def _init_expert_dp(self, context: Any) -> None:
         """Bind expert parameters to their EDP shard and replicate groups."""
@@ -1135,6 +1603,22 @@ class GraphCompiler:
         if self.pass_config.pp_enabled and self._pp_group_name is not None:
             kwargs["pp_group_name"] = self._pp_group_name
 
+        # The whole-step entry pipelines an optimizer step per graph call and
+        # accumulates token-weighted numerators, so the schedule must sum its
+        # microbatches; the single-call entry keeps the legacy mean.
+        kwargs["pp_grad_reduction"] = (
+            "sum" if self._whole_step_call else "mean"
+        )
+        # The whole-step entry hands each microbatch over separately; PpPass
+        # uses the count to install per-(field, microbatch) stub placeholders.
+        if self._whole_step_call and self.pass_config.pp_enabled:
+            num_microbatches = self._pp_num_microbatches
+            if num_microbatches is None:
+                raise ValueError(
+                    "graph PP whole-step compile requires the microbatch count"
+                )
+            kwargs["pp_num_microbatches"] = num_microbatches
+
         return kwargs
 
     def _source_reduction_kwargs(self) -> dict:
@@ -1175,8 +1659,18 @@ class GraphCompiler:
         result["source_gradient_groups"] = groups
         return result
 
-    def _run_graph(self, **inputs):
-        """Execute compiled graph"""
+    def _run_graph(self, *, validate_inputs: bool = True, **inputs):
+        """Execute compiled graph.
+
+        Args:
+            validate_inputs: Forwarded to ``run_traced_graph``. The pipeline
+                whole-step entry disables the traced ``InputGuards`` because it
+                feeds one value list per (field, microbatch) — the step batch
+                is neither concatenated nor sliced — so the flattened input
+                count and the per-leaf shapes differ from the single traced
+                microbatch by design; the schedule indexes the microbatches.
+            **inputs: Model inputs forwarded to the compiled graph.
+        """
         if self._joint_graph is None:
             raise RuntimeError(
                 "Graph not compiled. Call compiler.compile() or "
@@ -1189,6 +1683,7 @@ class GraphCompiler:
             self._joint_graph,
             self.model,
             inputs,
+            validate_inputs=validate_inputs,
         )
 
     def _accumulate_grads(self, grads: List[torch.Tensor]) -> None:

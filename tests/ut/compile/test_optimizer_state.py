@@ -76,7 +76,9 @@ class _StubCompiler(GraphCompiler):
     """GraphCompiler with a pre-built layout map and no live graph passes."""
 
     def __init__(self, model, layouts, parameter_shapes) -> None:
-        super().__init__(model, lambda **_kwargs: None)
+        # Keep these pure-CPU unit tests off any accelerator: the default
+        # device probe can initialize an NPU on Ascend executors.
+        super().__init__(model, lambda **_kwargs: None, device=torch.device("cpu"))
         self._stub_layouts = layouts
         self._parameter_shapes = parameter_shapes
         self._joint_graph = SimpleNamespace(
@@ -97,7 +99,7 @@ class _AttachCompiler(GraphCompiler):
     """GraphCompiler whose real ``attach_shard_metadata`` guard runs."""
 
     def __init__(self, model, layouts) -> None:
-        super().__init__(model, lambda **_kwargs: None)
+        super().__init__(model, lambda **_kwargs: None, device=torch.device("cpu"))
         self._stub_layouts = layouts
         self._joint_graph = SimpleNamespace(
             graph_module=SimpleNamespace(fsdp_padded_params={}),
@@ -192,6 +194,152 @@ class TestOptimizerStateReshard(unittest.TestCase):
         chained = type("Chained", (), {"chained_optimizers": [first, second]})()
 
         self.assertEqual(list(iter_optimizer_leaves(chained)), [first, second])
+
+
+class TestPruneStaleOptimizerParameters(unittest.TestCase):
+    """Graph PP pruning removes foreign-stage parameters from the optimizer."""
+
+    @staticmethod
+    def _model() -> nn.Module:
+        """Build four independent parameters so half can be pruned."""
+
+        class _FourLayers(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.a = nn.Linear(2, 2, bias=False)
+                self.b = nn.Linear(2, 2, bias=False)
+                self.c = nn.Linear(2, 2, bias=False)
+                self.d = nn.Linear(2, 2, bias=False)
+
+        return _FourLayers()
+
+    def test_pruned_parameters_are_dropped_from_groups_and_state(self) -> None:
+        """Feature: Graph PP optimizer checkpoint save.
+
+        Description: Prune two model parameters after the optimizer has state.
+        Expectation: Their group entries and state are gone, and every
+        remaining optimizer parameter maps to a live model FQN -- the
+        precondition the distributed-checkpoint state-dict builder needs to
+        avoid a ``KeyError``.
+        """
+        model = self._model()
+        compiler = _StubCompiler(model, {}, {})
+        optimizer = torch.optim.AdamW(model.parameters(), lr=0.1)
+        # Seed optimizer state directly instead of calling ``step()``: the
+        # compile UTs must not touch the accelerator runtime (an NPU executor
+        # can fail ``aclInit`` when the device is busy).
+        for parameter in (model.a.weight, model.c.weight):
+            optimizer.state[parameter] = {
+                "step": torch.tensor(0.0),
+                "exp_avg": torch.zeros_like(parameter),
+                "exp_avg_sq": torch.zeros_like(parameter),
+            }
+
+        model.b = None
+        model.d = None
+
+        removed = compiler.prune_optimizer_parameters(optimizer)
+
+        self.assertEqual(removed, 2)
+        live_fqns = {id(parameter): name for name, parameter in model.named_parameters()}
+        grouped = optimizer.param_groups[0]["params"]
+        self.assertEqual([live_fqns[id(parameter)] for parameter in grouped],
+                         ["a.weight", "c.weight"])
+        self.assertEqual({live_fqns[id(parameter)] for parameter in optimizer.state},
+                         {"a.weight", "c.weight"})
+
+    def test_stale_state_without_group_entry_is_removed(self) -> None:
+        """Feature: Graph PP optimizer checkpoint save.
+
+        Description: A stale parameter owns state but no longer appears in a group.
+        Expectation: The orphaned state entry is removed before serialization.
+        """
+        model = self._model()
+        compiler = _StubCompiler(model, {}, {})
+        stale = model.b.weight
+        optimizer = torch.optim.AdamW(model.parameters(), lr=0.1)
+        optimizer.state[stale] = {"exp_avg": torch.zeros_like(stale)}
+        model.b = None
+
+        compiler.prune_optimizer_parameters(optimizer)
+
+        self.assertNotIn(stale, optimizer.state)
+        self.assertEqual(
+            {name for name, _ in model.named_parameters()},
+            {"a.weight", "c.weight", "d.weight"},
+        )
+
+    def test_chained_optimizer_leaves_are_pruned(self) -> None:
+        """Feature: Graph PP optimizer checkpoint save.
+
+        Description: Pruned parameters live in separate leaf optimizers.
+        Expectation: Every leaf group is aligned with the live model.
+        """
+        model = self._model()
+        compiler = _StubCompiler(model, {}, {})
+        first = torch.optim.AdamW([model.a.weight, model.b.weight], lr=0.1)
+        second = torch.optim.AdamW([model.c.weight, model.d.weight], lr=0.1)
+        chained = type("Chained", (), {"chained_optimizers": [first, second]})()
+        model.b = None
+        model.d = None
+
+        removed = compiler.prune_optimizer_parameters(chained)
+
+        self.assertEqual(removed, 2)
+        self.assertEqual([len(group["params"]) for group in first.param_groups], [1])
+        self.assertEqual([len(group["params"]) for group in second.param_groups], [1])
+
+    def test_unrelated_optimizer_owned_parameters_survive(self) -> None:
+        """Feature: Graph PP optimizer checkpoint save.
+
+        Description: An FP32 master was never a model parameter of this rank.
+        Expectation: Only the actually pruned model parameter is removed.
+        """
+        model = self._model()
+        compiler = _StubCompiler(model, {}, {})
+        main_param = torch.nn.Parameter(model.b.weight.detach().clone())
+        optimizer = torch.optim.AdamW(
+            [model.a.weight, model.b.weight, main_param], lr=0.1
+        )
+        model.b = None
+
+        removed = compiler.prune_optimizer_parameters(optimizer)
+
+        self.assertEqual(removed, 1)
+        params = optimizer.param_groups[0]["params"]
+        self.assertEqual(len(params), 2)
+        self.assertTrue(any(parameter is main_param for parameter in params))
+
+    def test_mapped_main_parameters_of_pruned_model_params_are_removed(self) -> None:
+        """Feature: Graph PP optimizer checkpoint save.
+
+        Description: A precision wrapper maps an FP32 main param to a model
+        param that PP then prunes.
+        Expectation: The mapped main param and its state are removed too, so no
+        group entry lacks a model FQN.
+        """
+        model = self._model()
+        compiler = _StubCompiler(model, {}, {})
+        main_b = torch.nn.Parameter(model.b.weight.detach().clone())
+        optimizer = torch.optim.AdamW([model.a.weight, main_b], lr=0.1)
+        optimizer.state[main_b] = {"exp_avg": torch.zeros_like(main_b)}
+        wrapper = type(
+            "Wrapper",
+            (),
+            {
+                "model_param_by_optimizer_param": {main_b: model.b.weight},
+                "chained_optimizers": [optimizer],
+            },
+        )()
+        model.b = None
+
+        removed = compiler.prune_optimizer_parameters(wrapper)
+
+        self.assertEqual(removed, 1)
+        self.assertFalse(
+            any(parameter is main_b for parameter in optimizer.param_groups[0]["params"])
+        )
+        self.assertNotIn(main_b, optimizer.state)
 
 
 class TestPaddedChunkMetadata(unittest.TestCase):

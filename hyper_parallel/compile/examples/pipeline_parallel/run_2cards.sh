@@ -32,11 +32,17 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$SCRIPT_DIR"
+HYPER_PARALLEL_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+REPO_ROOT="$(cd "${HYPER_PARALLEL_ROOT}/.." && pwd)"
+
+CONFIG="${SCRIPT_DIR}/config.yaml"
+TRAIN_ENTRY="${REPO_ROOT}/scripts/train_lm.py"
 
 echo "=========================================="
 echo "Starting VPP training"
-echo "Configuration: ranks=2, virtual stages=4, schedule=vpp, FSDP=off"
+echo "Configuration: ranks=2, virtual stages=4, schedule=interleaved_1f1b, FSDP=off"
+echo "Entry: ${TRAIN_ENTRY}"
+echo "Config: ${CONFIG}"
 echo "=========================================="
 
 torchrun \
@@ -45,8 +51,8 @@ torchrun \
     --node_rank=0 \
     --master_addr="127.0.0.1" \
     --master_port=29511 \
-    train.py \
-    --config config.yaml
+    "${TRAIN_ENTRY}" \
+    "${CONFIG}"
 
 echo "=========================================="
 echo "Training completed!"

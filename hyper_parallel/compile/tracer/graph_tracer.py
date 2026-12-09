@@ -788,6 +788,8 @@ def run_traced_graph(
     joint_graph: JointGraph,
     model: torch.nn.Module,
     inputs: Dict[str, Any],
+    *,
+    validate_inputs: bool = True,
 ) -> tuple:
     """
     Execute a traced joint graph against the live model state.
@@ -802,6 +804,15 @@ def run_traced_graph(
     FSDP is invisible here: FSDPPass shards ``model``'s parameters in place,
     so ``model.parameters()`` yields the shards the graph expects as its
     leading static inputs (the graph re-gathers them via AllGather each step).
+
+    Args:
+        joint_graph: The traced joint graph to execute.
+        model: Live model whose state is fed to the graph.
+        inputs: Model inputs with the traced pytree structure.
+        validate_inputs: Whether to run the traced ``InputGuards`` (rank,
+            dtype, device, aliasing and shape guards). Disable it when the
+            caller intentionally feeds a different shape than the one traced,
+            as the pipeline whole-step entry does.
 
     Returns:
         tuple: (loss, grads, loss_dict) where ``grads`` aligns with the
@@ -829,7 +840,7 @@ def run_traced_graph(
 
     state_flat, _ = torch.utils._pytree.tree_flatten({"model": model_state})
 
-    if joint_graph.input_guards is not None:
+    if validate_inputs and joint_graph.input_guards is not None:
         joint_graph.input_guards.validate(user_flat)
 
     flat_inputs = list(state_flat) + list(user_flat)

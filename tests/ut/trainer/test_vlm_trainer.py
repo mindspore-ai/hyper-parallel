@@ -129,6 +129,37 @@ class TestVLMTrainer(unittest.TestCase):
         self.assertIn("training/router_aux_loss=2", message.split(), f"expected terminal AUX=2, got={message}")
         self.assertIn("training/draft_quality=2.5", message.split())
 
+    def test_graph_pipeline_step_routes_to_pipeline_entry(self) -> None:
+        """Graph PP VLM steps must use the graph pipeline entry, not eager.
+
+        Regression: ``VLMTrainer.train_step`` only branched on the eager
+        ``_hp_pipeline_partition`` marker, so a graph-compiled VLM run silently
+        fell into the eager full-model loop on every PP rank.
+        """
+        trainer = self._make_trainer(2)
+        base = trainer.base
+        base.loss_names = ("foundation_loss",)
+        base.config = SimpleNamespace(
+            pipeline=SimpleNamespace(schedule="interleaved_1f1b"),
+            training=SimpleNamespace(logging_steps=1),
+        )
+        base.graph_compiler = SimpleNamespace(
+            pass_config=SimpleNamespace(pp_enabled=True)
+        )
+        base.get_batch = Mock(return_value=(
+            {"input_ids": torch.ones((1, 4), dtype=torch.long)},
+            {"labels": torch.ones((1, 4), dtype=torch.long)},
+        ))
+        base.pipeline_forward_backward = Mock(return_value=(1.25, {"foundation_loss": 1.25}))
+        trainer.forward_backward_step = Mock()
+
+        result = trainer.train_step(iter(range(2)))
+
+        base.pipeline_forward_backward.assert_called_once()
+        self.assertEqual(base.pipeline_forward_backward.call_args.args[1], 2)
+        trainer.forward_backward_step.assert_not_called()
+        self.assertEqual(result["loss"], 1.25)
+
     def test_diagnostic_cannot_replace_named_objective(self) -> None:
         """Keep the token-weighted objective when diagnostics use the same key."""
         base = self._make_trainer(1).base

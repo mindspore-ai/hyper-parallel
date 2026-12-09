@@ -839,6 +839,15 @@ class BaseTrainer(Stateful, ABC):
             mesh_context=self.mesh,
             source_shard_info=getattr(self.model, "_source_shard_info", None),
         )
+        # PpPass removes foreign-stage modules from the live model. Align the
+        # pre-compile optimizer before any update or checkpoint save so its
+        # parameter groups only name parameters the pruned model still owns.
+        optimizer = getattr(self, "optimizer", None)
+        if self.graph_compiler.pass_config.pp_enabled and optimizer is not None:
+            optimizers = optimizer if isinstance(optimizer, (list, tuple)) else [optimizer]
+            self.graph_compiler.add_post_compile_hook(
+                lambda: self.graph_compiler.prune_optimizer_parameters(optimizers)
+            )
 
     def _graph_train_fn(
             self,
@@ -1097,6 +1106,62 @@ class BaseTrainer(Stateful, ABC):
                 loss_dict["router_aux_loss"] = aux_loss
         return loss, loss_dict
 
+    def _prepare_micro_batch(
+            self,
+            micro_batch: dict[str, torch.Tensor],
+            loss_inputs: Optional[dict[str, torch.Tensor]] = None,
+            *,
+            graph_inputs: bool = False,
+            preforwarded: bool = False,
+    ) -> tuple[dict[str, Any], Any]:
+        """Move one micro-batch to the device and resolve its model inputs.
+
+        Args:
+            micro_batch: Inputs forwarded to the model.
+            loss_inputs: Loss-only labels and masks from the get-batch runtime.
+            graph_inputs: Whether the batch feeds the graph compiler (which
+                additionally runs the runtime input adapter).
+            preforwarded: Whether ``micro_batch``/``loss_inputs`` already live
+                on the device. The pipeline whole-step path preforwards once to
+                count tokens and fire the micro-step callback, then reuses the
+                result here instead of moving the same tensors twice.
+
+        Returns:
+            The prepared model inputs and the labels for the loss.
+        """
+        if not preforwarded:
+            micro_batch = self.preforward(micro_batch)
+        # TextTrainer passes loss-only fields separately. Keep the legacy
+        # BaseTrainer/VLM one-dictionary call contract working as well.
+        if loss_inputs is None:
+            loss_inputs = {
+                name: micro_batch[name]
+                for name in ("labels", "shift_labels", "loss_mask")
+                if name in micro_batch
+            }
+        elif not preforwarded:
+            loss_inputs = self.preforward(loss_inputs)
+        labels = loss_inputs.get("labels", micro_batch.get("labels"))
+
+        # A model-integrated loss can translate the public batch fields into
+        # model-family protocol arguments before the model forward starts.
+        prepare_model_inputs = getattr(
+            self.loss_fn,
+            "prepare_model_inputs",
+            None,
+        )
+        if callable(prepare_model_inputs):
+            micro_batch = prepare_model_inputs(micro_batch, loss_inputs)
+        channel_loss_callback = getattr(self, "channel_loss_callback", None)
+        if channel_loss_callback is not None:
+            channel_loss_callback.strip_model_inputs(micro_batch)
+        self.model_integration.record_batch(micro_batch, loss_inputs)
+        if graph_inputs:
+            runtime_adapter = getattr(getattr(self, "get_batch", None), "runtime_input_adapter", None)
+            if runtime_adapter is not None:
+                micro_batch = runtime_adapter.prepare_graph_inputs(micro_batch)
+        return micro_batch, labels
+
     def forward_backward_step(
             self,
             micro_batch: dict[str, torch.Tensor],
@@ -1122,36 +1187,11 @@ class BaseTrainer(Stateful, ABC):
         )
         offload_context = getattr(self, "hyper_offload_context", nullcontext())
         with offload_context, micro_step_context, aux_loss_scale_context():
-            micro_batch = self.preforward(micro_batch)
-            # TextTrainer passes loss-only fields separately. Keep the legacy
-            # BaseTrainer/VLM one-dictionary call contract working as well.
-            if loss_inputs is None:
-                loss_inputs = {
-                    name: micro_batch[name]
-                    for name in ("labels", "shift_labels", "loss_mask")
-                    if name in micro_batch
-                }
-            else:
-                loss_inputs = self.preforward(loss_inputs)
-            labels = loss_inputs.get("labels", micro_batch.get("labels"))
-
-            # A model-integrated loss can translate the public batch fields into
-            # model-family protocol arguments before the model forward starts.
-            prepare_model_inputs = getattr(
-                self.loss_fn,
-                "prepare_model_inputs",
-                None,
+            micro_batch, labels = self._prepare_micro_batch(
+                micro_batch, loss_inputs, graph_inputs=self.graph_compiler is not None
             )
-            if callable(prepare_model_inputs):
-                micro_batch = prepare_model_inputs(micro_batch, loss_inputs)
-            if channel_loss_callback is not None:
-                channel_loss_callback.strip_model_inputs(micro_batch)
-            self.model_integration.record_batch(micro_batch, loss_inputs)
 
             if self.graph_compiler is not None:
-                runtime_adapter = getattr(getattr(self, "get_batch", None), "runtime_input_adapter", None)
-                if runtime_adapter is not None:
-                    micro_batch = runtime_adapter.prepare_graph_inputs(micro_batch)
                 if self.config.training.empty_cache_before_backward:
                     logger.warning(
                         "training.empty_cache_before_backward is ignored in graph compiler mode "
@@ -1199,18 +1239,102 @@ class BaseTrainer(Stateful, ABC):
             del micro_batch
             return loss, loss_dict
 
+    @property
+    def graph_pipeline_enabled(self) -> bool:
+        """Whether the graph compiler drives pipeline parallelism this run."""
+        compiler = getattr(self, "graph_compiler", None)
+        return compiler is not None and compiler.pass_config.pp_enabled
+
     def pipeline_forward_backward(
             self, batches: Iterator[tuple[dict, dict]], count: int,
     ) -> tuple[float, dict[str, float]]:
-        """Run one optimizer step through the model-owned pipeline partition.
+        """Run one optimizer step through the pipeline partition.
+
+        The eager path hands the micro-batches to the model-owned
+        ``TrainerPipeline``; the graph path runs them through one compiled
+        graph call, where the installed PP schedule pipelines them. Both keep
+        the per-micro-batch bookkeeping (token counts, micro-step callbacks)
+        on the Trainer.
 
         Args:
             batches: Model and loss inputs for the local data-parallel replica.
             count: Number of microbatches to schedule.
+
+        Returns:
+            The summed step objective and the summed named loss metrics.
         """
+        if self.graph_pipeline_enabled:
+            return self._graph_pipeline_forward_backward(batches, count)
         if self.pipeline_runtime is None:
             self.pipeline_runtime = TrainerPipeline(self)
         return self.pipeline_runtime.run(batches, count)
+
+    def _graph_pipeline_forward_backward(
+            self, batches: Iterator[tuple[dict, dict]], count: int,
+    ) -> tuple[float, dict[str, float]]:
+        """Run one optimizer step's micro-batches through one graph PP call.
+
+        The installed schedule pipelines every micro-batch of the step, so the
+        whole step goes into a single graph call. Per-micro-batch bookkeeping
+        (token counts, micro-step callbacks) stays on the Trainer, exactly like
+        the eager runtime.
+
+        Args:
+            batches: Model and loss inputs for the local data-parallel replica.
+            count: Number of microbatches to schedule.
+
+        Returns:
+            The summed step objective and the summed named loss metrics.
+        """
+        if getattr(self, "channel_loss_callback", None) is not None:
+            # A channel-scoped loss context must wrap each microbatch's forward.
+            # Graph PP runs the whole optimizer step inside one graph call, so
+            # there is no per-microbatch forward to enter the context around;
+            # fail clearly instead of passing a ``None`` batch to the callback.
+            raise ValueError(
+                "graph pipeline parallelism cannot drive per-microbatch channel "
+                "loss contexts (the whole optimizer step runs inside one graph "
+                "call); disable channel loss or run eager pipeline parallelism"
+            )
+        offload_context = getattr(self, "hyper_offload_context", nullcontext())
+        prepared: list[dict[str, Any]] = []
+        with offload_context, aux_loss_scale_context():
+            for _ in range(count):
+                micro_batch, loss_inputs = next(batches)
+                # Eager pipeline preforwards before counting tokens and
+                # invoking the micro-step callback; mirror that here so token
+                # counts and callbacks see device tensors. The prepared batch is
+                # reused below (``preforwarded=True``) so tensors move once.
+                micro_batch = self.preforward(micro_batch)
+                loss_inputs = self.preforward(loss_inputs)
+                self.current_token_counts = count_loss_token(loss_inputs)
+                for name, value in self.current_token_counts.items():
+                    self.step_token_counts[name] = (
+                        self.step_token_counts.get(name, 0) + value.detach()
+                    )
+                self.on_micro_step_begin({
+                    **micro_batch,
+                    **loss_inputs,
+                    "token_count": self.current_token_counts["foundation_tokens"],
+                })
+                model_inputs, labels = self._prepare_micro_batch(
+                    micro_batch, loss_inputs, graph_inputs=True, preforwarded=True
+                )
+                prepared.append({
+                    "model_inputs": model_inputs,
+                    "labels": labels,
+                    "current_token_counts": self.current_token_counts,
+                })
+            loss, loss_dict, rows = self.graph_compiler.forward_backward_micro_batches(
+                prepared
+            )
+            for row in rows:
+                self.on_micro_step_end(row)
+        prefetch = getattr(self.train_dataloader, "prefetch", None)
+        if callable(prefetch):
+            prefetch()
+        totals = {name: float(value.item()) for name, value in loss_dict.items()}
+        return float(loss.item()), totals
 
     def model_reshard(self, micro_step: int, num_micro_steps: int) -> None:
         """Reshard model after backward pass; policy lives in ``runtime/fsdp.py``.
@@ -1303,6 +1427,11 @@ class BaseTrainer(Stateful, ABC):
                         grad = grad.to_local()
                     grad.div_(denominator)
         for name in self.loss_names:
+            if name not in loss_dict and self.graph_pipeline_enabled:
+                # Graph PP can drop loss_dict metrics it cannot export; the
+                # loss scalar and gradient normalization still apply. The eager
+                # path keeps surfacing a genuinely missing metric as KeyError.
+                continue
             loss_dict[name] /= denominator
         return loss / denominator
 
@@ -1338,7 +1467,7 @@ class BaseTrainer(Stateful, ABC):
         post_clip_norm = None
         compiler = getattr(self, "graph_compiler", None)
         clip_kwargs = {"parameter_layouts": compiler.parameter_layouts} if compiler is not None else {}
-        if self.pipeline_runtime is not None:
+        if self.pipeline_runtime is not None or self.graph_pipeline_enabled:
             clip_kwargs["pp_group"] = self.mesh.pp_mesh.get_group()
         if max_grad_norm > 0:
             grad_norm = clip_grad_norm_(self.model, max_grad_norm, **clip_kwargs)
@@ -1445,7 +1574,7 @@ class BaseTrainer(Stateful, ABC):
         # token num for fixed_ce_loss in postforward
         self.begin_loss_step()
         num_micro_steps = len(micro_batches)
-        if getattr(self.model, "_hp_pipeline_partition", None) is not None:
+        if getattr(self.model, "_hp_pipeline_partition", None) is not None or self.graph_pipeline_enabled:
             batches = ((batch, {name: batch[name] for name in ("labels", "shift_labels", "loss_mask")
                                 if name in batch}) for batch in micro_batches)
             total_loss, total_loss_dict = self.pipeline_forward_backward(batches, num_micro_steps)

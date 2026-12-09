@@ -45,6 +45,7 @@ from torch import nn
 
 from hyper_parallel.compile.compiler import GraphCompiler
 from hyper_parallel.compile.pass_config import PassConfig
+from hyper_parallel.compile.tracer.graph_tracer import run_traced_graph
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.compressed_sparse_attention2 import (
     SharedCompressedAttentionState,
 )
@@ -1336,6 +1337,456 @@ class TestParameterLayoutMeshFallback(unittest.TestCase):
                 compiler._joint_graph = SimpleNamespace(graph_module=SimpleNamespace())
                 layout_names = expected if world_only else (*expected, "tp")
                 self.assertEqual(compiler.parameter_layouts[model.weight].mesh.mesh_dim_names, layout_names)
+
+
+class TestGraphCompilerMicroBatches(unittest.TestCase):
+    """Whole-step entry point used by Trainer-driven graph PP."""
+
+    def test_whole_step_rejects_invalid_entry(self) -> None:
+        """Reject non-PP, empty, and post-compile-failed entries before running."""
+        with self.subTest(case="no pp"):
+            compiler = GraphCompiler(_make_model(), _mse_train_fn, device=torch.device("cpu"))
+            with self.assertRaisesRegex(ValueError, "requires graph pipeline"):
+                compiler.forward_backward_micro_batches([{"x": torch.zeros(2, 4)}])
+        with self.subTest(case="empty"):
+            compiler = GraphCompiler(_make_model(), _mse_train_fn, device=torch.device("cpu"))
+            with self.assertRaisesRegex(ValueError, "at least one micro-batch"):
+                compiler.forward_backward_micro_batches([])
+        with self.subTest(case="post-compile failed"):
+            compiler = GraphCompiler(
+                _make_model(), _mse_train_fn,
+                PassConfig(pp_enabled=True, pp_degree=2, pp_microbatch_size=2),
+                device=torch.device("cpu"),
+            )
+            compiler._post_compile_error = RuntimeError("boom")
+            with self.assertRaisesRegex(RuntimeError, "rebuild the trainer"):
+                compiler.forward_backward_micro_batches([{"x": torch.zeros(2, 4)}])
+
+    def test_whole_step_pp_passes_per_microbatch_lists_without_copy(self) -> None:
+        """Graph PP forwards each microbatch value verbatim, field-major."""
+        model = _make_model()
+        compiler = GraphCompiler(
+            model, _mse_train_fn, PassConfig(pp_enabled=True, pp_degree=2, pp_microbatch_size=2),
+            device=torch.device("cpu"),
+        )
+        batches = [
+            {"model_inputs": {"x": torch.zeros(2, 4)}, "labels": torch.zeros(1), "count": torch.tensor(4)},
+            {"model_inputs": {"x": torch.ones(2, 4)}, "labels": torch.ones(1), "count": torch.tensor(6)},
+        ]
+
+        schedule = SimpleNamespace(grad_reduction="sum", num_microbatches=2)
+        with patch.object(compiler, "compile", side_effect=lambda **inputs: setattr(
+            compiler,
+            "_joint_graph",
+            SimpleNamespace(graph_module=SimpleNamespace(pp_schedule=schedule)),
+        )) as compile_mock:
+            with patch.object(
+                compiler, "_run_graph", return_value=(torch.zeros(()), [], {})
+            ) as run_mock:
+                with patch.object(compiler, "_accumulate_grads"):
+                    compiler.forward_backward_micro_batches(batches)
+
+        self.assertEqual(compile_mock.call_args.kwargs["model_inputs"]["x"].shape[0], 2)
+        self.assertEqual(compiler._pp_num_microbatches, 2)
+        run_inputs = run_mock.call_args.kwargs
+        # Each leaf is a list over microbatches holding the original tensors.
+        self.assertIs(run_inputs["model_inputs"]["x"][0], batches[0]["model_inputs"]["x"])
+        self.assertIs(run_inputs["model_inputs"]["x"][1], batches[1]["model_inputs"]["x"])
+        self.assertEqual(run_inputs["count"][1].item(), 6)
+        self.assertIs(run_inputs["validate_inputs"], False)
+
+    def test_micro_batch_list_inputs_field_major_and_structure(self) -> None:
+        """Re-flattening yields (field, microbatch) order; structure must match."""
+        batches = [
+            {"model_inputs": {"x": torch.zeros(2, 3)}, "count": torch.tensor(4)},
+            {"model_inputs": {"x": torch.ones(2, 3)}, "count": torch.tensor(6)},
+        ]
+        inputs = GraphCompiler._micro_batch_list_inputs(batches)
+        flat, _ = torch.utils._pytree.tree_flatten(inputs)
+        self.assertEqual(len(flat), 4)
+        self.assertIs(flat[0], batches[0]["model_inputs"]["x"])
+        self.assertIs(flat[1], batches[1]["model_inputs"]["x"])
+        self.assertEqual([leaf.item() for leaf in flat[2:]], [4, 6])
+        with self.assertRaisesRegex(ValueError, "different pytree structures"):
+            GraphCompiler._micro_batch_list_inputs([
+                {"x": torch.zeros(2, 3)},
+                {"y": torch.zeros(2, 3)},
+            ])
+
+    def test_micro_batch_list_inputs_does_not_run_custom_unflatten(self) -> None:
+        """Feature: Graph PP packed-sequence inputs.
+
+        Description: Group two micro-batches whose leaves live inside a custom
+            pytree node whose unflatten reads tensor shapes.
+        Expectation: Grouping emits the same field-major flat leaf order without
+            invoking the node's tensor-only unflatten.
+        """
+        device = torch.device("cpu")
+
+        def packed(ends: list[int]) -> GraphPackedSequence:
+            """Build one prepared graph packing input."""
+            value = GraphPackedSequence(
+                torch.tensor(ends, dtype=torch.int32), 0, 8, 8,
+            ).prepare(device, (2,))
+            value.prepare_packing_geometry(device)
+            return value
+
+        batches = [
+            {"packed": packed([0, 4, 8]), "x": torch.zeros(2, 3), "count": torch.tensor(4)},
+            {"packed": packed([0, 2, 8]), "x": torch.ones(2, 3), "count": torch.tensor(6)},
+        ]
+        per_microbatch = [torch.utils._pytree.tree_flatten(batch)[0] for batch in batches]
+        expected = [
+            value
+            for leaf_index in range(len(per_microbatch[0]))
+            for value in (per_microbatch[0][leaf_index], per_microbatch[1][leaf_index])
+        ]
+
+        inputs = GraphCompiler._micro_batch_list_inputs(batches)
+        flat, _ = torch.utils._pytree.tree_flatten(inputs)
+
+        # The custom node stays opaque: grouping must not call its tensor-only
+        # unflatten or rebuild a GraphPackedSequence from list-valued leaves.
+        self.assertIsInstance(inputs["packed"], list)
+        self.assertEqual(len(flat), len(expected))
+        for got, want in zip(flat, expected):
+            self.assertIs(got, want)
+
+    def test_whole_step_rejects_stale_compiled_graph(self) -> None:
+        """Reject a compiled graph built for a different contract or count."""
+        cases = {
+            "mean": (
+                SimpleNamespace(grad_reduction="mean"),
+                [{"x": torch.zeros(2, 4)}],
+                "mean microbatch reduction",
+            ),
+            "count": (
+                SimpleNamespace(grad_reduction="sum", num_microbatches=2),
+                [{"x": torch.zeros(2, 4)}] * 3,
+                "different microbatch",
+            ),
+            "no schedule": (None, [{"x": torch.zeros(2, 4)}], "without a PP schedule"),
+        }
+        for name, (schedule, batches, message) in cases.items():
+            with self.subTest(case=name):
+                compiler = GraphCompiler(
+                    _make_model(), _mse_train_fn,
+                    PassConfig(pp_enabled=True, pp_degree=2, pp_microbatch_size=2),
+                    device=torch.device("cpu"),
+                )
+                compiler._joint_graph = SimpleNamespace(
+                    graph_module=SimpleNamespace(pp_schedule=schedule)
+                )
+                with patch.object(compiler, "_run_graph") as run_mock:
+                    with self.assertRaisesRegex(ValueError, message):
+                        compiler.forward_backward_micro_batches(batches)
+                run_mock.assert_not_called()
+
+    def test_whole_step_first_compile_requires_pp_schedule(self) -> None:
+        """A first compile that skipped PpPass fails clearly, not on pytree shape."""
+        compiler = GraphCompiler(
+            _make_model(), _mse_train_fn,
+            PassConfig(pp_enabled=True, pp_degree=2, pp_microbatch_size=2),
+            device=torch.device("cpu"),
+        )
+
+        def _skip_pp_compile(**inputs):
+            del inputs
+            compiler._joint_graph = SimpleNamespace(
+                graph_module=SimpleNamespace()
+            )
+
+        with patch.object(compiler, "compile", side_effect=_skip_pp_compile):
+            with patch.object(compiler, "_run_graph") as run_mock:
+                with self.assertRaisesRegex(ValueError, "without a PP schedule"):
+                    compiler.forward_backward_micro_batches(
+                        [{"x": torch.zeros(2, 4)}]
+                    )
+        run_mock.assert_not_called()
+
+    def test_whole_step_shape_contract(self) -> None:
+        """Static traces reject shape changes; dynamic traces allow them."""
+        config = PassConfig(pp_enabled=True, pp_degree=2, pp_microbatch_size=2)
+        batches = [{"x": torch.zeros(2, 4)}, {"x": torch.zeros(3, 4)}]
+        with self.subTest(case="static"):
+            compiler = GraphCompiler(
+                _make_model(), _mse_train_fn, config, device=torch.device("cpu")
+            )
+            with patch.object(compiler, "_run_graph") as run_mock:
+                with self.assertRaisesRegex(ValueError, "share shapes"):
+                    compiler.forward_backward_micro_batches(batches)
+            run_mock.assert_not_called()
+        with self.subTest(case="dynamic"):
+            compiler = GraphCompiler(
+                _make_model(), _mse_train_fn, config,
+                device=torch.device("cpu"), dynamic=True,
+            )
+            compiler._joint_graph = SimpleNamespace(
+                graph_module=SimpleNamespace(
+                    pp_schedule=SimpleNamespace(grad_reduction="sum", num_microbatches=2)
+                )
+            )
+            with patch.object(compiler, "_run_graph", return_value=(torch.zeros(()), [], {})) as run_mock:
+                with patch.object(compiler, "_accumulate_grads"):
+                    compiler.forward_backward_micro_batches(batches)
+            run_mock.assert_called_once()
+            # Dynamic traces accept the varying shapes and forward them verbatim.
+            self.assertEqual(tuple(run_mock.call_args.kwargs["x"][1].shape), (3, 4))
+
+    def test_whole_step_realigns_reordered_keys_to_traced_spec(self) -> None:
+        """A later step's dict key order must not reorder positional stub inputs."""
+        compiler = GraphCompiler(
+            _make_model(), _mse_train_fn,
+            PassConfig(pp_enabled=True, pp_degree=2, pp_microbatch_size=2),
+            device=torch.device("cpu"),
+        )
+        compiler._joint_graph = SimpleNamespace(
+            graph_module=SimpleNamespace(
+                pp_schedule=SimpleNamespace(grad_reduction="sum", num_microbatches=2)
+            )
+        )
+        first = [
+            {"input_ids": torch.zeros(1, 2), "labels": torch.ones(1, 2)},
+            {"input_ids": torch.full((1, 2), 2.0), "labels": torch.full((1, 2), 3.0)},
+        ]
+        with patch.object(
+            compiler, "_run_graph", return_value=(torch.zeros(()), [], {})
+        ):
+            with patch.object(compiler, "_accumulate_grads"):
+                compiler.forward_backward_micro_batches(first)
+
+        reordered = [
+            {"labels": first[0]["labels"], "input_ids": first[0]["input_ids"]},
+            {"labels": first[1]["labels"], "input_ids": first[1]["input_ids"]},
+        ]
+        with patch.object(
+            compiler, "_run_graph", return_value=(torch.zeros(()), [], {})
+        ) as run_mock:
+            with patch.object(compiler, "_accumulate_grads"):
+                compiler.forward_backward_micro_batches(reordered)
+
+        run_inputs = run_mock.call_args.kwargs
+        # Canonical traced order is pinned by the first compile, regardless of
+        # the reordered dict this step supplied.
+        self.assertEqual(
+            [key for key in run_inputs if key != "validate_inputs"],
+            ["input_ids", "labels"],
+        )
+        self.assertIs(run_inputs["input_ids"][0], first[0]["input_ids"])
+        self.assertIs(run_inputs["labels"][1], first[1]["labels"])
+
+    def test_whole_step_rejects_shape_change_across_steps(self) -> None:
+        """A later step must keep the shapes baked into the first compile."""
+        compiler = GraphCompiler(
+            _make_model(), _mse_train_fn,
+            PassConfig(pp_enabled=True, pp_degree=2, pp_microbatch_size=2),
+            device=torch.device("cpu"),
+        )
+        compiler._joint_graph = SimpleNamespace(
+            graph_module=SimpleNamespace(
+                pp_schedule=SimpleNamespace(grad_reduction="sum", num_microbatches=2)
+            )
+        )
+        first = [{"x": torch.zeros(2, 4)}, {"x": torch.zeros(2, 4)}]
+        with patch.object(
+            compiler, "_run_graph", return_value=(torch.zeros(()), [], {})
+        ):
+            with patch.object(compiler, "_accumulate_grads"):
+                compiler.forward_backward_micro_batches(first)
+
+        changed = [{"x": torch.zeros(2, 3)}, {"x": torch.zeros(2, 3)}]
+        with patch.object(compiler, "_run_graph") as run_mock:
+            with self.assertRaisesRegex(ValueError, "share shapes"):
+                compiler.forward_backward_micro_batches(changed)
+        run_mock.assert_not_called()
+
+    def test_whole_step_rejects_dtype_change_across_steps(self) -> None:
+        """Whole-step guards disabled for shape still reject dtype/device drift."""
+        compiler = GraphCompiler(
+            _make_model(), _mse_train_fn,
+            PassConfig(pp_enabled=True, pp_degree=2, pp_microbatch_size=2),
+            device=torch.device("cpu"),
+        )
+        compiler._joint_graph = SimpleNamespace(
+            graph_module=SimpleNamespace(
+                pp_schedule=SimpleNamespace(grad_reduction="sum", num_microbatches=2)
+            )
+        )
+        first = [{"x": torch.zeros(2, 4)}, {"x": torch.zeros(2, 4)}]
+        with patch.object(
+            compiler, "_run_graph", return_value=(torch.zeros(()), [], {})
+        ):
+            with patch.object(compiler, "_accumulate_grads"):
+                compiler.forward_backward_micro_batches(first)
+
+        changed = [
+            {"x": torch.zeros(2, 4, dtype=torch.float64)},
+            {"x": torch.zeros(2, 4, dtype=torch.float64)},
+        ]
+        with patch.object(compiler, "_run_graph") as run_mock:
+            with self.assertRaisesRegex(ValueError, "dtype/device"):
+                compiler.forward_backward_micro_batches(changed)
+        run_mock.assert_not_called()
+
+    def test_whole_step_rejects_control_value_change_across_steps(self) -> None:
+        """A same-type Python control value change must fail, not replay.
+
+        The traced graph bakes ``if shift_tokens:`` from the first step, so a
+        later ``False`` -> ``True`` change of the same bool type would silently
+        keep training the first branch. Whole-step validation must reject it.
+        """
+        compiler = GraphCompiler(
+            _make_model(), _mse_train_fn,
+            PassConfig(pp_enabled=True, pp_degree=2, pp_microbatch_size=2),
+            device=torch.device("cpu"),
+        )
+        compiler._joint_graph = SimpleNamespace(
+            graph_module=SimpleNamespace(
+                pp_schedule=SimpleNamespace(grad_reduction="sum", num_microbatches=2)
+            )
+        )
+        first = [
+            {"x": torch.zeros(2, 4), "shift_tokens": False},
+            {"x": torch.zeros(2, 4), "shift_tokens": False},
+        ]
+        with patch.object(
+            compiler, "_run_graph", return_value=(torch.zeros(()), [], {})
+        ):
+            with patch.object(compiler, "_accumulate_grads"):
+                compiler.forward_backward_micro_batches(first)
+
+        changed = [
+            {"x": torch.zeros(2, 4), "shift_tokens": True},
+            {"x": torch.zeros(2, 4), "shift_tokens": True},
+        ]
+        with patch.object(compiler, "_run_graph") as run_mock:
+            with self.assertRaisesRegex(ValueError, "changed from"):
+                compiler.forward_backward_micro_batches(changed)
+        run_mock.assert_not_called()
+
+        # A change inside the same step's micro-batches is just as unsafe.
+        mixed = [
+            {"x": torch.zeros(2, 4), "shift_tokens": False},
+            {"x": torch.zeros(2, 4), "shift_tokens": True},
+        ]
+        with patch.object(compiler, "_run_graph") as run_mock:
+            with self.assertRaisesRegex(ValueError, "changed from"):
+                compiler.forward_backward_micro_batches(mixed)
+        run_mock.assert_not_called()
+
+    def test_whole_step_rejects_non_tensor_value_drift(self) -> None:
+        """A same-type int/tuple leaf change must fail, matching runtime scalars.
+
+        Regression for the ``loss * 1`` vs ``loss * 2`` case: an ``int`` weight
+        (or a Python-int ``cu_seq_lens`` tuple of equal length/total) changes
+        its baked constant between micro-batches and must be rejected. Equal
+        values supplied as new objects must still pass.
+        """
+
+        def _run(first: list[dict], second: list[dict], *, expect_error: bool) -> None:
+            """Pin ``first`` then feed ``second`` through whole-step validation."""
+            compiler = GraphCompiler(
+                _make_model(), _mse_train_fn,
+                PassConfig(pp_enabled=True, pp_degree=2, pp_microbatch_size=2),
+                device=torch.device("cpu"),
+            )
+            compiler._joint_graph = SimpleNamespace(
+                graph_module=SimpleNamespace(
+                    pp_schedule=SimpleNamespace(grad_reduction="sum", num_microbatches=2)
+                )
+            )
+            with patch.object(
+                compiler, "_run_graph", return_value=(torch.zeros(()), [], {})
+            ):
+                with patch.object(compiler, "_accumulate_grads"):
+                    compiler.forward_backward_micro_batches(first)
+            with patch.object(
+                compiler, "_run_graph", return_value=(torch.zeros(()), [], {})
+            ) as run_mock:
+                if expect_error:
+                    with self.assertRaisesRegex(ValueError, "changed from"):
+                        compiler.forward_backward_micro_batches(second)
+                    run_mock.assert_not_called()
+                else:
+                    with patch.object(compiler, "_accumulate_grads"):
+                        compiler.forward_backward_micro_batches(second)
+                    run_mock.assert_called_once()
+
+        with self.subTest(case="int weight"):
+            _run(
+                [{"x": torch.zeros(2, 4), "loss_scale": 1}, {"x": torch.zeros(2, 4), "loss_scale": 1}],
+                [{"x": torch.zeros(2, 4), "loss_scale": 2}, {"x": torch.zeros(2, 4), "loss_scale": 2}],
+                expect_error=True,
+            )
+        with self.subTest(case="tuple boundaries"):
+            _run(
+                [{"x": torch.zeros(2, 4), "cu_seq_lens_q": (0, 2, 4)}] * 2,
+                [{"x": torch.zeros(2, 4), "cu_seq_lens_q": (0, 1, 4)}] * 2,
+                expect_error=True,
+            )
+        with self.subTest(case="equal new-object values"):
+            # Fresh equal values (not the cached small-int singletons) must pass.
+            _run(
+                [{"x": torch.zeros(2, 4), "loss_scale": 1000}] * 2,
+                [{"x": torch.zeros(2, 4), "loss_scale": int("1000")}] * 2,
+                expect_error=False,
+            )
+
+    def test_whole_step_selects_sum_reduction_pass_kwargs(self) -> None:
+        """The whole-step compile asks PpPass for sum reduction and the count.
+
+        The single-call entry keeps the legacy mean and must not pass a
+        microbatch count. This pins the ``_whole_step_call`` wiring into
+        ``_build_pass_kwargs`` (otherwise graph PP would silently use mean).
+        """
+        compiler = GraphCompiler(
+            _make_model(), _mse_train_fn,
+            PassConfig(pp_enabled=True, pp_degree=2, pp_microbatch_size=2),
+            device=torch.device("cpu"),
+        )
+        single = compiler._build_pass_kwargs()
+        self.assertEqual(single["pp_grad_reduction"], "mean")
+        self.assertNotIn("pp_num_microbatches", single)
+
+        compiler._whole_step_call = True
+        compiler._pp_num_microbatches = 3
+        whole = compiler._build_pass_kwargs()
+        self.assertEqual(whole["pp_grad_reduction"], "sum")
+        self.assertEqual(whole["pp_num_microbatches"], 3)
+
+    def test_published_metrics_mapping(self) -> None:
+        """Rows map to per-microbatch keyed metrics; no rows means no metrics."""
+        compiler = GraphCompiler(_make_model(), _mse_train_fn, device=torch.device("cpu"))
+        rows = torch.tensor([[1.0, 10.0, 100.0], [2.0, 20.0, 200.0]])
+        compiler._joint_graph = SimpleNamespace(
+            graph_module=SimpleNamespace(
+                pp_schedule=SimpleNamespace(last_microbatch_rows=rows)
+            )
+        )
+        mappings = compiler._published_microbatch_metrics({"a": None, "b": None})
+        self.assertEqual(len(mappings), 2)
+        self.assertEqual(mappings[0]["a"].item(), 10.0)
+        self.assertEqual(mappings[0]["b"].item(), 100.0)
+        self.assertEqual(mappings[1]["a"].item(), 20.0)
+        self.assertEqual(mappings[1]["b"].item(), 200.0)
+        compiler._joint_graph = SimpleNamespace(
+            graph_module=SimpleNamespace(
+                pp_schedule=SimpleNamespace(last_microbatch_rows=None)
+            )
+        )
+        self.assertEqual(compiler._published_microbatch_metrics({"a": None}), [])
+
+    def test_run_traced_graph_skips_input_guards_when_disabled(self) -> None:
+        """The whole-step entry opts out of the traced input guards."""
+        joint = SimpleNamespace(
+            state_fqns=[],
+            input_guards=MagicMock(),
+            graph_module=lambda *args: torch.zeros(()),
+        )
+        run_traced_graph(joint, nn.Module(), {"x": torch.zeros(2)}, validate_inputs=False)
+        joint.input_guards.validate.assert_not_called()
+        run_traced_graph(joint, nn.Module(), {"x": torch.zeros(2)})
+        joint.input_guards.validate.assert_called_once()
 
 
 if __name__ == "__main__":
