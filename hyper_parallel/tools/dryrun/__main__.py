@@ -85,7 +85,7 @@ def configured_rank_id(argv: list[str]) -> Optional[int]:
     try:
         with open(positional[0], "r", encoding="utf-8") as handle:
             document = yaml.safe_load(handle) or {}
-    except (OSError, yaml.YAMLError):
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
         return None
     if not isinstance(document, dict):
         return None
@@ -109,7 +109,9 @@ def main() -> None:
     accelerator, regardless of how many devices this host actually owns.
     """
     identity = launcher_identity()
-    rank_id = configured_rank_id(sys.argv[1:])
+    # The rank is only meaningful under the launcher; without one the full path
+    # reports that, and there is no worker to skip.
+    rank_id = configured_rank_id(sys.argv[1:]) if identity is not None else None
     if identity is not None and rank_id is not None:
         rank, world_size = identity
         if rank_id < 0:

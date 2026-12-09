@@ -17,6 +17,7 @@
 
 import importlib.util
 import os
+import sys
 import tempfile
 import unittest
 from dataclasses import dataclass
@@ -247,8 +248,9 @@ class TestDryRunConfiguration(unittest.TestCase):
         default_cfg = DryRunConfig()
         self.assertEqual(default_cfg.target_device, "npu")
 
-        with patch.object(dryrun_main, "parse_training_args", return_value=_config()), \
-                patch.dict(os.environ, {}, clear=True):
+        with patch(
+            "hyper_parallel.trainer.config.parser.parse_training_args", return_value=_config()
+        ), patch.dict(os.environ, {}, clear=True):
             with self.assertRaisesRegex(RuntimeError, "torchrun"):
                 dryrun_main.main()
 
@@ -265,14 +267,42 @@ class TestDryRunConfiguration(unittest.TestCase):
             def run(self):
                 runs.append((self.runtime.rank, self.runtime.world_size, self.runtime.local_rank))
 
-        with patch.object(dryrun_main, "parse_training_args", return_value=cfg), \
-                patch.object(dryrun_main, "HyperModelsDryRunRunner", _FakeRunner):
+        with patch("hyper_parallel.trainer.config.parser.parse_training_args", return_value=cfg), \
+                patch("hyper_parallel.tools.dryrun.HyperModelsDryRunRunner", _FakeRunner), \
+                patch.object(sys, "argv", ["dryrun"]):
             with patch.dict(os.environ, {"RANK": "1", "WORLD_SIZE": "8", "LOCAL_RANK": "1"}, clear=True):
                 dryrun_main.main()
             self.assertEqual(runs, [])
             with patch.dict(os.environ, {"RANK": "3", "WORLD_SIZE": "8", "LOCAL_RANK": "3"}, clear=True):
                 dryrun_main.main()
         self.assertEqual(runs, [(3, 8, 3)])
+
+    def test_cli_skips_an_unselected_rank_before_the_full_parser(self):
+        """A rank read from the recipe exits without the parser or the training stack."""
+        with tempfile.TemporaryDirectory() as tmp:
+            recipe = Path(tmp) / "recipe.yaml"
+            recipe.write_text("dry_run:\n  rank_id: 3\n", encoding="utf-8")
+            with patch(
+                "hyper_parallel.trainer.config.parser.parse_training_args",
+                side_effect=AssertionError("the full parser must not run for a skipped rank"),
+            ), patch.object(sys, "argv", ["dryrun", str(recipe)]), patch.dict(
+                os.environ, {"RANK": "1", "WORLD_SIZE": "8", "LOCAL_RANK": "1"}, clear=True
+            ):
+                dryrun_main.main()
+
+    def test_cli_rejects_a_rank_outside_the_launched_world_size(self):
+        """The pre-import bound check fails instead of exiting 0 on every worker."""
+        with tempfile.TemporaryDirectory() as tmp:
+            recipe = Path(tmp) / "recipe.yaml"
+            recipe.write_text("dry_run:\n  rank_id: 2\n", encoding="utf-8")
+            with patch(
+                "hyper_parallel.trainer.config.parser.parse_training_args",
+                side_effect=AssertionError("the bound check must decide before the parser runs"),
+            ), patch.object(sys, "argv", ["dryrun", str(recipe)]), patch.dict(
+                os.environ, {"RANK": "0", "WORLD_SIZE": "2", "LOCAL_RANK": "0"}, clear=True
+            ):
+                with self.assertRaisesRegex(ValueError, "smaller than launcher world size"):
+                    dryrun_main.main()
 
     def test_builtin_deepseek_v41_and_st_recipes_parse_cleanly(self):
         """Ensure shipped dry-run YAML recipes stay aligned with TrainerConfig schema."""

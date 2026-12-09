@@ -164,9 +164,10 @@ class TestDryRunRuntimeHelpers(unittest.TestCase):
             rt = DryRunRuntime.from_torchrun_env()
         self.assertEqual(rt, DryRunRuntime(rank=2, world_size=8, local_rank=2))
         self.assertEqual(rt.torch_device("cpu"), torch.device("cpu"))
-        with patch.object(torch.cuda, "current_device", return_value=0):
-            # The ordinal is the backend's answer, not this worker's local rank (2).
-            self.assertEqual(rt.torch_device("cuda"), torch.device("cuda", 0))
+        with patch.object(torch.cuda, "current_device", return_value=3):
+            # The ordinal is the backend's answer (3), not this worker's local rank (2);
+            # a hardcoded 0 would fail here.
+            self.assertEqual(rt.torch_device("cuda"), torch.device("cuda", 3))
 
         with patch.dict(os.environ, {"RANK": "11", "WORLD_SIZE": "16", "LOCAL_RANK": "3"}, clear=True):
             second_node = DryRunRuntime.from_torchrun_env()

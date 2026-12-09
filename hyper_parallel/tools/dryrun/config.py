@@ -49,10 +49,12 @@ class DryRunSnapshotConfig:
 class DryRunConfig:
     """Configuration for logical LLM memory analysis.
 
-    One execution simulates exactly one rank. The cluster size and the local
-    device index come from the launcher exactly as they do for a real run, so
-    only the rank to simulate has to be named here; covering several ranks
-    means launching once per rank.
+    One execution simulates exactly one rank. The launcher supplies the worker
+    identity and ``WORLD_SIZE`` exactly as it does for a real run; the device
+    ordinal is not configured here, and ``DryRunRuntime.torch_device()`` takes it
+    from the accelerator backend's ``current_device()`` on the device path. Only
+    the rank to simulate has to be named; covering several ranks means launching
+    once per rank.
 
     Args:
         target_device: Target accelerator type to simulate (``"npu"`` or ``"cuda"``).
