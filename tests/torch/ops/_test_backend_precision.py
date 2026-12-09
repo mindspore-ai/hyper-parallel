@@ -45,18 +45,21 @@ _OPTIONAL_PACKAGES = {
 
 @pytest.fixture(autouse=True)
 def _strict_npu_precision(request):
-    """Disable reduced-mantissa FP32 convolution for strict native/oracle checks."""
+    """Disable HF32 convolution and matmul during NPU output and gradient checks."""
     if (request.node.callspec.params.get("device_type", "npu") != "npu"
             or importlib.util.find_spec("torch_npu") is None):
         yield
         return
     importlib.import_module("torch_npu")
-    previous = torch.npu.conv.allow_hf32
+    previous_conv = torch.npu.conv.allow_hf32
+    previous_matmul = torch.npu.matmul.allow_hf32
     torch.npu.conv.allow_hf32 = False
+    torch.npu.matmul.allow_hf32 = False
     try:
         yield
     finally:
-        torch.npu.conv.allow_hf32 = previous
+        torch.npu.conv.allow_hf32 = previous_conv
+        torch.npu.matmul.allow_hf32 = previous_matmul
 
 
 def _device(device_type: str) -> str:
