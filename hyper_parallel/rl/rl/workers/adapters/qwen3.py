@@ -171,6 +171,13 @@ class Qwen3AutoModel(HyperAutoModelForCausalLM):
     """Select scoped adapters while inheriting the complete shared loader."""
 
     @classmethod
+    def from_pretrained(
+        cls, pretrained_model_name_or_path: str, *model_args: Any, force_hf: bool = True, **kwargs: Any,
+    ) -> Any:
+        """Load HF Qwen3 by default for RL recipes that match Transformers module types."""
+        return super().from_pretrained(pretrained_model_name_or_path, *model_args, force_hf=force_hf, **kwargs)
+
+    @classmethod
     def _from_pretrained_parent_class(cls, *args: Any, **kwargs: Any) -> Any:
         transform = kwargs.pop("model_transform", None)
         model = super()._from_pretrained_parent_class(*args, **kwargs)

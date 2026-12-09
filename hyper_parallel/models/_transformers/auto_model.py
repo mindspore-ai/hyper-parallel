@@ -20,6 +20,7 @@ Stub — provides from_pretrained/from_config as entry points.
 
 import importlib
 import logging
+from copy import deepcopy
 from typing import Any, Literal, Optional, Union
 
 import torch
@@ -340,6 +341,7 @@ class _BaseHyperAutoModelClass:
         peft_config: Optional[Any] = None,
         torch_dtype: Union[str, torch.dtype] = "auto",
         attn_implementation: str = "sdpa",
+        force_hf: bool = False,
         validate_placement: bool = False,
         qat_config: Optional[Any] = None,
         fp8_config: Optional[Any] = None,
@@ -364,6 +366,7 @@ class _BaseHyperAutoModelClass:
             peft_config: Optional adapter configuration.
             torch_dtype: Model parameter dtype.
             attn_implementation: Native attention backend selection.
+            force_hf: Select the HF model even when HP registers a local implementation.
             validate_placement: Enable placement validation.
             qat_config: Optional quantization-aware training configuration.
             fp8_config: Optional FP8 configuration.
@@ -386,7 +389,11 @@ class _BaseHyperAutoModelClass:
             device=_current_device(),
             compile_config=compile_config,
         )
-        is_hf_model = get_is_hf_model(config, force_hf=False)
+        is_hf_model = get_is_hf_model(config, force_hf=force_hf)
+        if not is_hf_model:
+            # Custom constructors read this setting from the model configuration.
+            config = deepcopy(config)
+            config._attn_implementation = attn_implementation  # pylint: disable=protected-access
 
         return cls._build_model(
             None,

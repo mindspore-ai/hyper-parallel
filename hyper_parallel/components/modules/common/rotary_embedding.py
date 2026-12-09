@@ -92,7 +92,9 @@ class RotaryEmbeddingModule(nn.Module):
                     raise ValueError("YaRN direct construction requires explicit rope_parameters")
                 frequency = _yarn_frequencies(parameters, self.dim, self.base, self.factor)
             register_rebuildable_buffer(self, "inv_freq", value=frequency, persistent=False)
-            self.inv_freq = self.inv_freq.to(target)
+            # Offline Codegen can register a meta buffer even when the default device is CPU.
+            if not self.inv_freq.is_meta:
+                self.inv_freq = self.inv_freq.to(target)
         self._validate()
 
     def _initialize_source(self, module: nn.Module, *, mrope_interleaved: bool | None) -> None:

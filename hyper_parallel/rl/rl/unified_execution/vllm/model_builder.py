@@ -86,12 +86,12 @@ def build_inference_model(hf_config: Any, plan_overrides: list[dict], *,
             "out_src": {"output": {"tp": "replicate", "cp": "shard(1)"}},
         })
     setup = normalized_compute_setup(entries, getattr(parallel_context, "mesh_context", None))
-    # The public builder uses the device already selected by this worker and
-    # shares replacements, parameter shards and forward wrappers with training.
+    # Match the Actor's HF source classes before applying its replacement plan.
     # vLLM supplies checkpoint tensors later through its load_weights protocol.
     model = model_class.from_config(
         deepcopy(hf_config), distributed_setup=setup,
         attn_implementation=attn_implementation, torch_dtype=torch.get_default_dtype(),
+        force_hf=True,
         validate_placement=False,
     )
     model.eval()

@@ -681,9 +681,10 @@ def _tie_model_weights_before_parallelism(model: nn.Module) -> None:
     if not callable(tie_weights):
         raise ValueError("Model declares tied weights but has no callable tie_weights()")
     tie_weights(recompute_mapping=False)
+    get_tensor = getattr(model, "get_parameter_or_buffer", model.get_parameter)
     for target_name, source_name in tied_mapping.items():
-        target = model.get_parameter_or_buffer(target_name)
-        source = model.get_parameter_or_buffer(source_name)
+        target = get_tensor(target_name)
+        source = get_tensor(source_name)
         if target is not source:
             raise ValueError(
                 "Model tie_weights() did not establish parameter identity for "

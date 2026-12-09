@@ -43,6 +43,7 @@ class TestUnifiedEP(unittest.TestCase):
         with patch(scope + ".resolve_runtime_symbol", return_value=model_class), \
                 patch(scope + ".normalized_compute_setup") as setup:
             build_inference_model(SimpleNamespace(model_type="qwen3_moe"), [entry], parallel_context=context)
+        self.assertIs(model_class.from_config.call_args.kwargs.get("force_hf"), True)
         self.assertEqual(len(setup.call_args.args[0]), 1)
         implementation = setup.call_args.args[0][0]["replace"]["implementation"]
         self.assertEqual(implementation["_target_"], ROLLOUT_EXPERTS_TARGET)

@@ -20,21 +20,29 @@ import os
 import sys
 import unittest
 from contextlib import ExitStack, nullcontext
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
+import rl
 import torch
-from torch import nn
-from transformers import Qwen3Config
-
-from hyper_parallel.components.parallelism_invariant.utils import batch_invariant as level3
-from hyper_parallel.models.replacement import module_replacement
+import yaml
 from rl.unified_execution import batch_invariant as bi
 from rl.unified_execution.contract import build_unified_payload, fingerprint, parse_unified_payload
 from rl.unified_execution.execution_plan import EXPERTS_TARGET
-from rl.unified_execution.vllm.model_builder import build_inference_model
 from rl.unified_execution.models.structure import capture_training_structure
+from rl.unified_execution.modules.row_parallel_linear import PikLinear
+from rl.unified_execution.vllm.model_builder import build_inference_model
 from rl.unified_execution.vllm.parallel_context import build_parallel_context
+from torch import nn
+from transformers import Qwen3Config, Qwen3ForCausalLM
+
+from hyper_parallel.components.modules.attention.grouped_query_attention.grouped_query_attention import (
+    GroupedQueryAttentionModule,
+)
+from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
+from hyper_parallel.components.parallelism_invariant.utils import batch_invariant as level3
+from hyper_parallel.models.replacement import module_replacement
 
 
 def _expert_plan():
@@ -137,6 +145,35 @@ class TestUnifiedQwen3Build(unittest.TestCase):
         )
         device.start()
         self.addCleanup(device.stop)
+
+    def test_rollout_applies_gsm8k_qwen3_attention_and_norm_replacements(self) -> None:
+        """Use the Actor's HF source classes even with local Qwen3 registered."""
+        recipe_path = Path(rl.__file__).resolve().parents[1] / (
+            "examples/gsm8k/configs/qwen3_4b_gsm8k_unified_50step.yaml"
+        )
+        recipe = yaml.safe_load(recipe_path.read_text(encoding="utf-8"))
+        payload = build_unified_payload(recipe)
+        source_types = {
+            "transformers.models.qwen3.modeling_qwen3.Qwen3Attention",
+            "transformers.models.qwen3.modeling_qwen3.Qwen3RMSNorm",
+        }
+        overrides = [
+            entry for entry in payload["plan_overrides"]
+            if entry.get("replace", {}).get("source_type") in source_types
+        ]
+        config = _tiny_config()
+        config.architectures = ["Qwen3ForCausalLM"]
+
+        pik_context = SimpleNamespace(world_size=1, sequence_parallel=False, group=None)
+        with patch("rl.unified_execution.modules.row_parallel_linear.prepare_pik", return_value=pik_context):
+            model = build_inference_model(config, overrides)
+
+        self.assertIs(type(model), Qwen3ForCausalLM)
+        self.assertIsInstance(model.model.layers[0].self_attn, GroupedQueryAttentionModule)
+        self.assertIsInstance(model.model.layers[0].self_attn.o_proj, PikLinear)
+        self.assertIsInstance(model.model.layers[0].input_layernorm, RMSNormModule)
+        self.assertIsInstance(model.model.layers[0].post_attention_layernorm, RMSNormModule)
+        self.assertIsInstance(model.model.norm, RMSNormModule)
 
     def test_real_replacement_runs_and_fingerprint_detects_missing_side(self) -> None:
         """Check real module replacement and detect a mismatched execution plan."""

@@ -24,12 +24,28 @@ import torch
 from transformers import Qwen3Config, Qwen3ForCausalLM
 from transformers.models.qwen3.modeling_qwen3 import Qwen3RotaryEmbedding
 
+from hyper_parallel import init_empty_weights
 from hyper_parallel.components.modules.common.rotary_embedding import RotaryEmbedding
 from hyper_parallel.models.materialization import MaterializationContext, rebuild_materialized_state
 
 
 class TestRotarySource(unittest.TestCase):
     """Compare real source buffers, outputs and HF initialization hooks."""
+
+    def test_direct_rotary_keeps_the_meta_buffer_and_rebuilds_its_frequencies(self) -> None:
+        """Offline model construction with meta buffers retains the CPU rebuild recipe."""
+        config = SimpleNamespace(
+            dim=8, base=10000.0, factor=1.0, rope_type="default",
+            max_position_embeddings=128, attention_factor=1.0, mrope_section=(),
+        )
+        reference = RotaryEmbedding(config=config)
+        with init_empty_weights(include_buffers=True):
+            rotary = RotaryEmbedding(config=config)
+
+        self.assertTrue(rotary.inv_freq.is_meta)
+        rotary.to_empty(device="cpu")
+        rebuild_materialized_state(rotary, MaterializationContext(reason="random_init", device=torch.device("cpu")))
+        torch.testing.assert_close(rotary.inv_freq, reference.inv_freq, rtol=0, atol=0)
 
     def test_meta_source_rebuilds_both_native_buffers_exactly(self) -> None:
         """Feature: Rotary source materialization.

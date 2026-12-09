@@ -12,4 +12,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Qwen3 dense model-forward and attention adapters."""
+"""Qwen3 model identity and Codegen provider."""
+
+from types import ModuleType
+
+from hyper_parallel.models.adapter_spec import ModelAdapterSpec
+from hyper_parallel.models.registry import register_model_adapter
+
+
+def _codegen_provider() -> ModuleType:
+    """Return the generic source renderer for module-family replacements."""
+    from hyper_parallel.codegen.inline import component_source  # pylint: disable=C0415
+
+    return component_source
+
+
+MODEL_SPEC = ModelAdapterSpec(
+    architecture="Qwen3ForCausalLM",
+    model_type="qwen3",
+    codegen=_codegen_provider,
+)
+
+register_model_adapter(MODEL_SPEC)
+
+
+__all__ = ["MODEL_SPEC"]

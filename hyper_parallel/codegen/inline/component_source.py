@@ -66,6 +66,11 @@ def render_component_source(
     return ExpandedSource((f"import {component.__module__}", *imports), source)
 
 
+def render_replacement_source(component: type, *, interface: Callable[..., Any]) -> ExpandedSource:
+    """Render a component selected by a model-family replacement provider."""
+    return render_component_source(component, interface=interface)
+
+
 def _native_forward_call(forward: ast.FunctionDef, *, tuple_output: bool = False) -> str:
     """Delegate all arguments without rebinding the native defining-class closure."""
     args = forward.args
@@ -136,7 +141,7 @@ def _unchanged_component_base(node: ast.AST) -> str | None:
     return module if ast.dump(node) == ast.dump(expected) else None
 
 
-__all__ = ["render_component_source", "observe_wrapper_source"]
+__all__ = ["render_component_source", "render_replacement_source", "observe_wrapper_source"]
 
 
 def observe_wrapper_source(
