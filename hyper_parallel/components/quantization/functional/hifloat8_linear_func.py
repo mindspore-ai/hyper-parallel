@@ -27,7 +27,7 @@ from hyper_parallel.components.quantization.quantizers.hifloat8 import (
     INPUT_WEIGHT_FORMAT_MAX,
     HiFloat8Quantizer,
 )
-from hyper_parallel.components.quantization.tensor import QuantizedTensorStorage
+from hyper_parallel.components.quantization.tensor import QuantizedTensor, QuantizedTensorStorage
 
 
 class HiFloat8LinearStrategy(LinearStrategy):
@@ -79,15 +79,19 @@ class HiFloat8LinearStrategy(LinearStrategy):
         rowwise: bool,
         colwise: bool,
     ) -> QuantizedTensorStorage:
-        """Select the optimizer-maintained HiFloat8 computation weight.
+        """Select a persistent HiFloat8 weight or quantize a floating weight dynamically.
 
         Args:
-            weight: Persistent computation weight in model parameter orientation.
+            weight: Persistent HiFloat8 or floating computation weight.
             rowwise: Include the row-wise computation representation.
             colwise: Include the column-wise computation representation.
         """
-
-        return self.weight_quantizer.quantize_weight(
+        quantize_fn = (
+            self.weight_quantizer.quantize_weight
+            if isinstance(weight, QuantizedTensor)
+            else self.weight_quantizer.quantize
+        )
+        return quantize_fn(
             weight,
             rowwise=rowwise,
             colwise=colwise,
