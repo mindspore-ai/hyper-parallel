@@ -26,7 +26,7 @@ from typing import Any
 import torch
 
 from hyper_parallel.data.parallel.batch_sampler import (
-    sampler_state_for_load,
+    get_sampler_checkpoint_state, has_torchdata_state, sampler_optimizer_step_progress, sampler_state_for_load,
 )
 from hyper_parallel.data.distributed.balance_logging import logger as balance_logger
 from hyper_parallel.data.distributed.data_constructor import PackingDataConstructor
@@ -156,6 +156,9 @@ class DistributedDataLoader(Iterator[Any]):
             initial_consumed_samples=initial_consumed_samples, broadcast_plan=broadcast_plan,
             log_balance=log_balance, accumulation_steps=accumulation_steps, balance_window_size=balance_window_size,
         )
+        self._batches_since_checkpoint = 0
+        self._accumulation_steps = accumulation_steps
+        self._global_micro_batch_size = topology.data_parallel_size * planner.local_batch_size
         self._topology = topology
         self._data_plane = data_plane
         self._groups = groups
@@ -211,6 +214,9 @@ class DistributedDataLoader(Iterator[Any]):
             _record_stream(batch, self._consumer_stream)
         if prepared.checkpoint is not None:
             self._delivered_state = prepared.checkpoint
+            self._batches_since_checkpoint = 0
+        else:
+            self._batches_since_checkpoint += 1
         for message in prepared.balance_logs:
             balance_logger.info("%s", message)
         if (not self._has_delivered and self._device_prefetch_depth and self._topology.is_constructor
@@ -437,6 +443,54 @@ class DistributedDataLoader(Iterator[Any]):
         self._source.load_state_dict(state_dict)
         self._delivered_state = self._source.snapshot()
 
+    def repeat_progress(self) -> dict[str, int]:
+        """Describe delivered rounds since the last checkpointable native window."""
+        return {
+            "replay_batches": self._batches_since_checkpoint,
+            "global_micro_batch_size": self._global_micro_batch_size,
+        }
+
+    def load_repeat_state_dict(self, checkpoint: Mapping[str, Any]) -> None:
+        """Restore the wrapped source cursor, then replay only unpublished balanced rounds."""
+        state = checkpoint["dataloader"]
+        sampler = get_sampler_checkpoint_state(state)
+        if has_torchdata_state(state):
+            # A fixed loader checkpoints delivered samples, including a partial
+            # pass when the trainer's optimizer step crossed EOF.
+            if sampler is not None and checkpoint["source_epoch"] and sampler_optimizer_step_progress(sampler):
+                cursor = dict(sampler, optimizer_step_offset=sampler["consumed_samples"] % sampler["global_batch_size"])
+                state = dict(state, _index_sampler_state=cursor)
+            self.load_state_dict(state)
+            return
+
+        self.load_state_dict(state)
+        if self._delivered_state["stopped"]:
+            return
+        for _ in range(self._repeat_replay_count(checkpoint, sampler)):
+            next(self)
+
+    def _repeat_replay_count(self, checkpoint: Mapping[str, Any], sampler: Mapping[str, Any] | None) -> int:
+        """Resolve pass-relative replay before starting any model-parallel broadcasts."""
+        count = checkpoint.get("replay_batches")
+        layout_changed = sampler is not None and (
+            sampler["dp_world_size"] != self._topology.data_parallel_size
+            or sampler["global_batch_size"] != self._global_micro_batch_size * self._accumulation_steps
+        )
+        if count is None:
+            state = checkpoint["dataloader"]
+            if state.get("global_rank") is not None or sampler is None:
+                # Legacy TP peers have only this rank-local committed round.
+                committed = state["step"]
+            else:
+                if layout_changed and checkpoint["batches_in_pass"]:
+                    raise ValueError("Legacy repeat checkpoint has no saved micro-batch width for a changed layout.")
+                committed = sampler["consumed_samples"] // self._global_micro_batch_size
+            count = checkpoint["batches_in_pass"] - committed
+        if count and (layout_changed or checkpoint.get("global_micro_batch_size") not in
+                      (None, self._global_micro_batch_size)):
+            raise ValueError("Replaying a partially delivered balance window requires the saved batch layout.")
+        return count
+
     def _validate_restore_boundary(self) -> None:
         if self._last_ready_event is not None or self._worker is not None or self._has_delivered:
             raise ValueError("load_state_dict must run before distributed iteration starts.")
@@ -458,6 +512,7 @@ class DistributedDataLoader(Iterator[Any]):
         self.wait_for_prefetch()
         if self._device_prefetch is not None:
             self._device_prefetch.close()
+        self._batches_since_checkpoint = 0
         self._source.set_epoch(epoch)
         if self._worker is not None and self._worker is not self._source:
             self._worker.set_epoch(epoch)

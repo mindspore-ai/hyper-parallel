@@ -44,6 +44,7 @@ from hyper_parallel.data.parallel.batch_sampler import (
 from hyper_parallel.data.distributed import (
     BalancingAlgorithm,
     CostModel,
+    DistributedDataLoader,
     DistributedDatasetConfig,
     SampleMetadata,
     TensorFieldSpec,
@@ -219,8 +220,8 @@ def _trainer_model_batch_spec(target: Any, collate_fn: Any, data_config: Mapping
     if isinstance(collate_fn, TextPackingCollator):
 
         return {
-            "input_ids": TensorFieldSpec((1, None), torch.int64),
-            "labels": TensorFieldSpec((1, None), torch.int64),
+            "input_ids": TensorFieldSpec((None, None), torch.int64),
+            "labels": TensorFieldSpec((None, None), torch.int64),
             "cu_seq_lens": TensorFieldSpec((None,), torch.int32),
         }
 
@@ -295,6 +296,9 @@ def _build_native_sampler_loader(
 
     if not config.metadata_mode and effective_metadata_fn is None:
         effective_metadata_fn = _native_text_metadata
+
+    if isinstance(collate_fn, TextPackingCollator) and not collate_fn.independent_rows:
+        collate_fn = replace(collate_fn, independent_rows=True)
 
     effective_cost_model = _resolve_policy(dataloader_target, "cost_model", cost_model, model_config)
     return build_distributed_dataloader(
@@ -528,13 +532,20 @@ class RepeatingDataLoader:
             "batches_in_pass": self._micro_batches_since_restart,
             "dataloader": self.source_dataloader.state_dict(),
         }
+        if isinstance(self.source_dataloader, DistributedDataLoader):
+            checkpoint_state.update(self.source_dataloader.repeat_progress())
         return checkpoint_state
 
     def load_state_dict(self, checkpoint_state: dict[str, Any]) -> None:
         """Restore repeat progress and source loader state."""
+        if isinstance(self.source_dataloader, DistributedDataLoader):
+            self.source_dataloader.load_repeat_state_dict(checkpoint_state)
+        else:
+            if checkpoint_state.get("replay_batches"):
+                raise ValueError("Replaying a partially delivered balance window requires a balanced loader.")
+            self.source_dataloader.load_state_dict(checkpoint_state["dataloader"])
         self.source_repeat_num = checkpoint_state["source_epoch"]
         self._micro_batches_since_restart = checkpoint_state["batches_in_pass"]
-        self.source_dataloader.load_state_dict(checkpoint_state["dataloader"])
         self._repeating_iterator = None
 
     def state_dict_for_load(self) -> dict[str, Any]:
@@ -547,6 +558,7 @@ class RepeatingDataLoader:
             "batches_in_pass": self._micro_batches_since_restart,
             "dataloader": build_source_restore_state(),
         }
+        checkpoint_state.update(replay_batches=None, global_micro_batch_size=None)
         return checkpoint_state
 
 
@@ -571,6 +583,9 @@ class FixedBatchDataLoader(StatefulDataLoader):
 
         if sampler_type not in ("single", "cyclic"):
             raise ValueError("sampler_type must be 'single' or 'cyclic'")
+
+        if isinstance(collate_fn, TextPackingCollator):
+            collate_fn = collate_fn.collate_fixed_batch
 
         self.drop_last = drop_last
         self.sampler_type = sampler_type

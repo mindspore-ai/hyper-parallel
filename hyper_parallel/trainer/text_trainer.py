@@ -24,6 +24,7 @@ import torch
 
 from hyper_parallel.trainer.runtime.timers import get_timers
 from hyper_parallel.data.batching import calculate_num_micro_batches
+from hyper_parallel.data.batching.build_collate_fn import TextPackingCollator
 from hyper_parallel.data.text import build_chat_template
 from hyper_parallel.trainer.runtime.loss_aggregation import count_loss_token
 from hyper_parallel.trainer.runtime.logging import create_logger
@@ -177,6 +178,9 @@ class TextTrainer:
             mesh_context=self.base.mesh,
             max_seq_len=max_seq_len,
         )
+
+        if dataloader_config.load_balance is not None and isinstance(self.base.collate_fn, TextPackingCollator):
+            self.base.collate_fn.independent_rows = True
 
     def _build_get_batch(self) -> None:
         """Build the DataLoader-to-LLM batch runtime."""
@@ -443,7 +447,7 @@ class TextTrainer:
                     self.base.monitor.close()
             raise
 
-        if balanced_loader:
+        if isinstance(getattr(train_dataloader, "source_dataloader", train_dataloader), DistributedDataLoader):
             try:
                 train_dataloader.wait_for_prefetch()
             finally:

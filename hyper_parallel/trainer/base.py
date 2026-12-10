@@ -680,9 +680,6 @@ class BaseTrainer(Stateful, ABC):
         if training.epochs is None or training.max_steps is None:
             raise ValueError("Online requires training.epochs and training.max_steps")
 
-        if self.config.dataloader.load_balance is not None:
-            raise ValueError("epochs/max_steps requires a native DataLoader; load_balance retains the legacy plan")
-
         if self.config.dataset.data_config.get("repeat", True) is not True:
             raise ValueError("Online epochs/max_steps requires dataset.data_config.repeat=true")
 

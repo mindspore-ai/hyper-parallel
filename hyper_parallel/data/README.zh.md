@@ -433,7 +433,7 @@ Online 的 `max_steps` 是**每个训练 epoch 的 optimizer step 数**，总步
 epoch 到达这个步数即切换，不表示已经遍历完原始文件。`dataset.data_config.repeat` 默认 `true`，
 源耗尽时重读，保留候选池；源轮次由 EOF 推进。`single` 重用顺序，`cyclic` 随源轮次更新 shuffle。
 当前 Trainer 的 Online 计划要求 repeat，不能设置 `data_config.repeat: false` 或 `dataloader.repeat: false`，
-也不能与 `train_iters/train_samples` 或 `dataloader.load_balance` 混用。
+也不能与 `train_iters/train_samples` 混用。每条记录转换为一个样本的 Online Mapping 数据支持原生采样器负载均衡。
 
 ### YAML 各节点与数据顺序
 
@@ -471,8 +471,9 @@ Dataset 已生成的行 A[S]、B[S]、C[S]、D[S]
 Indexed 的样本构造可能已经拼接多个文档，这发生在 Dataset 内部，不能理解成 Fixed loader 在做 packing。
 `build_indexed_collate_fn` 使用普通 stack；含文档边界的 SFT 数据使用 `build_sft_collate_fn`。
 Kimi 的 eager transform 先生成长度 S 的单行，再由 `build_omni_collate_fn` 堆成 `[B,S]`，也是合法的 Fixed 用法。
-Fixed loader 直接搭配文本 packing collator，并不会获得候选池；无 `cu_seq_lens` 的多条文本会被该 collator
-当成一行拼接，不能据此保证 B 条独立 packed 行。需要该保证时使用 `TokenBatchLoader`。
+Fixed loader 搭配文本 packing collator 时，无文档边界的一组样本若能放入一行，沿用单行拼包；
+若总长度超过行上限，则逐条补齐。已有文档边界的样本保持原有行布局。
+需要按 token 预算把多条短文本拼入同一行时，使用 `TokenBatchLoader`。
 
 下面是合并到现有 Offline Indexed 配置的片段，沿用第 10 节后面的完整 Dataset 示例：
 
@@ -690,7 +691,7 @@ worker 执行选项使用内部默认值：`num_workers=0`、`pin_memory=false`�
 | --- | --- |
 | `dataloader.token_budget` | 已无此参数；packing 上限只通过 transform 的 `max_seq_len` 设置 |
 | `OmniParallelBatch.encoder_dp` | 当前接口不接受 |
-| Online 的 `repeat: false`、`dataloader.load_balance` | 不支持当前 `epochs/max_steps` 训练计划 |
+| Online 的 `repeat: false` | 不支持当前 `epochs/max_steps` 训练计划 |
 | `training.epochs/max_steps` 与 `train_iters/train_samples` | 不能混用；前者用于 Online，后者用于 Offline |
 | `data_path` 与 `data_config.sources` | 二选一；多源时每项必须有路径及正数权重 |
 | Iterable 的比例 `split` | 不支持；Mapping 比例 split 也不能与预分割路径 Mapping 混用 |
