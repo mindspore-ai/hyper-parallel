@@ -23,7 +23,7 @@ import unittest
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Iterator, Optional, Tuple
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -32,8 +32,10 @@ from hyper_parallel.components.checkpoint.config import CheckpointingConfig
 from hyper_parallel.components.checkpoint.dcp_checkpointer import DistributedCheckpointer
 from hyper_parallel.trainer.callbacks.environ_meter_callback import EnvironMeterCallback
 from hyper_parallel.trainer.runtime.timers import Timers
-from hyper_parallel.components.optim.mixed_precision_optimizer import Float16OptimizerWithFloat16Params
 from hyper_parallel.core.optimizer.adamw import AdamW
+from hyper_parallel.components.optim.mixed_precision_optimizer import (
+    FP32_MAIN_PARAM_STATE_KEY, MIXED_PRECISION_OPTIMIZER_STATE_KEY, Float16OptimizerWithFloat16Params,
+)
 from hyper_parallel.core.distributed_checkpoint.async_persist import build_staged_state_dict
 from hyper_parallel.core.optimizer.muon import Muon
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
@@ -46,6 +48,7 @@ from hyper_parallel.trainer.callbacks.checkpoint_callback import (
 )
 from hyper_parallel.high_availability.group_registry import GroupRegistry
 from hyper_parallel.trainer.state import TrainerState
+from tests.common.mark_utils import arg_mark
 
 _CALLBACK_MODULE = "hyper_parallel.trainer.callbacks.checkpoint_callback"
 _SUCCESS_LOG = "Checkpoint loaded successfully"
@@ -62,6 +65,10 @@ class _FakeStateful:
     def state_dict(self) -> Dict[str, Any]:
         """Return the state a save collects or a load fills in place."""
         return dict(self._state)
+
+    def parameters(self) -> Iterator[torch.Tensor]:
+        """Expose the empty parameter set of this model fixture."""
+        return iter(())
 
     def load_state_dict(self, state_dict: Dict[str, Any], strict: bool = True) -> None:
         """Record what a restore handed back."""
@@ -904,6 +911,27 @@ class TestSaveCheckpointExternal(unittest.TestCase):
 
 class TestLoadOptimizerPayloadExternal(unittest.TestCase):
     """Dense optimizer restore with external-state priming."""
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_quantized_restore_skeleton_owns_main_weights(self) -> None:
+        """Feature: Preserve loaded FP32 main weights while loading model weights.
+
+        Description: Build the restore template, then simulate BF16 model copy-back.
+        Expectation: The template retains FP32 values independently of live main weights.
+        """
+        main = torch.tensor([1.0001], dtype=torch.float32)
+        trainer = _external_trainer(CheckpointingConfig())
+        trainer.model.parameters = lambda: iter([SimpleNamespace(_hp_fsdp_extension=True)])
+        trainer.optimizer = _FakeStateful({
+            MIXED_PRECISION_OPTIMIZER_STATE_KEY: {FP32_MAIN_PARAM_STATE_KEY: {"dense": main}},
+        })
+        callback = _bare_callback(trainer)
+        with patch(f"{_CALLBACK_MODULE}.initialize_optimizer_state", return_value=True):
+            state, _ = callback._build_restore_skeleton("unused", None)
+        saved = state["optimizer"][MIXED_PRECISION_OPTIMIZER_STATE_KEY][FP32_MAIN_PARAM_STATE_KEY]["dense"]
+        main.copy_(main.to(torch.bfloat16))
+        torch.testing.assert_close(saved, torch.tensor([1.0001]), rtol=0, atol=0)
+        self.assertFalse(torch.equal(saved, main))
 
     def test_unpersisted_dense_state_is_dropped(self) -> None:
         """Primed optimizer state outside the manifest is dropped after load."""

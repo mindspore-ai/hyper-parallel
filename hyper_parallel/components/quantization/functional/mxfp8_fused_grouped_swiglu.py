@@ -21,6 +21,9 @@ from torch.autograd.function import once_differentiable
 
 from hyper_parallel.components.quantization.ops.npu_mxfp8 import mxfp8_grouped_matmul
 from hyper_parallel.components.quantization.tensor import MXFP8Tensor
+from hyper_parallel.components.quantization.functional._saved_quantized import (
+    save_weight_references, restore_weight_references,
+)
 
 if TYPE_CHECKING:
     from hyper_parallel.components.quantization.quantizers.mxfp8 import MXFP8Quantizer
@@ -91,7 +94,7 @@ class _FusedGroupedSwiGLU(torch.autograd.Function):
         gate_up: torch.Tensor, down: torch.Tensor, counts: torch.Tensor, quantizer: "MXFP8Quantizer",
         clamp_limit: Optional[float],
     ) -> torch.Tensor:
-        """Quantize [E, O, K] weights in place, run two NT MXFP8 GMMs, and retain only backward views.
+        """Use persistent [E, O, K] weights for NT MXFP8 GMMs and save backward activations.
 
         Args:
             ctx: Autograd save context.
@@ -105,6 +108,7 @@ class _FusedGroupedSwiGLU(torch.autograd.Function):
         ctx.shapes = (inputs.shape, gate_up.shape, down.shape)
         ctx.dtype, ctx.device, ctx.quantizer = inputs.dtype, inputs.device, quantizer
         ctx.clamp_limit = clamp_limit
+        save_weight_references(ctx, gate_up, down)
         if inputs.shape[0] == 0:
             ctx.save_for_backward()
             return inputs.new_empty((0, down.shape[1]))
@@ -117,16 +121,14 @@ class _FusedGroupedSwiGLU(torch.autograd.Function):
             inputs.contiguous(), group_list=counts if needs_gate else None, group_list_type=1,
             rowwise=True, colwise=needs_gate,
         )
-        gate_up_q = quantizer.quantize(gate_up.contiguous(), rowwise=True, colwise=needs_input)
+        gate_up_q = quantizer.quantize_weight(gate_up, rowwise=True, colwise=False)
         projected = _gmm(input_q, gate_up_q, counts, inputs.dtype, "NT")
         input_q.update_usage(rowwise=False, colwise=needs_gate)
-        gate_up_q.update_usage(rowwise=False, colwise=needs_input)
 
         activated_q = _fused_quant(projected, quantizer, counts, clamp_limit=clamp_limit)
-        down_q = quantizer.quantize(down.contiguous(), rowwise=True, colwise=needs_swiglu_bwd)
+        down_q = quantizer.quantize_weight(down, rowwise=True, colwise=False)
         output = _gmm(activated_q, down_q, counts, inputs.dtype, "NT")
         activated_q.update_usage(rowwise=False, colwise=needs_down)
-        down_q.update_usage(rowwise=False, colwise=needs_swiglu_bwd)
 
         _save_operands(
             ctx,
@@ -134,9 +136,7 @@ class _FusedGroupedSwiGLU(torch.autograd.Function):
             projected if needs_swiglu_bwd else None,
             (
                 input_q if needs_gate else None,
-                gate_up_q if needs_input else None,
                 activated_q if needs_down else None,
-                down_q if needs_swiglu_bwd else None,
             ),
         )
         return output
@@ -159,7 +159,10 @@ class _FusedGroupedSwiGLU(torch.autograd.Function):
             return *grads, None, None, None
         if not (needs_input or needs_gate or needs_down):
             return None, None, None, None, None, None
-        counts, projected, (input_q, gate_up_q, activated_q, down_q) = _restore_operands(ctx)
+        counts, projected, (input_q, activated_q) = _restore_operands(ctx)
+        gate_up, down = restore_weight_references(ctx)
+        gate_up_q = ctx.quantizer.quantize_weight(gate_up, rowwise=False, colwise=True) if needs_input else None
+        down_q = ctx.quantizer.quantize_weight(down, rowwise=False, colwise=True) if needs_input or needs_gate else None
         grad_q = ctx.quantizer.quantize(
             gradient.contiguous(), group_list=counts if needs_down else None, group_list_type=1,
             rowwise=needs_input or needs_gate, colwise=needs_down,

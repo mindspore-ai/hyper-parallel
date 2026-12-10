@@ -26,7 +26,7 @@ from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.layout import Layout
 from hyper_parallel.core.dtensor.placement_types import (
     _StridedRaggedShard,
-    RaggedShard,
+    _RaggedShard,
     Replicate,
     Shard,
     StridedShard,
@@ -329,7 +329,7 @@ def _other_axes_are_replicated(placements, shard_axes) -> bool:
 
 
 def _build_regular_ragged_result(self_layout, output_global_shape, global_dim0, index):
-    """Build an owner-only RaggedShard result for a regular dim-zero shard."""
+    """Build an owner-only _RaggedShard result for a regular dim-zero shard."""
     placements = tuple(self_layout.placements)
     shard_axes = _dim0_shard_axes(placements)
     if len(shard_axes) != 1 or not _other_axes_are_replicated(placements, shard_axes):
@@ -348,7 +348,7 @@ def _build_regular_ragged_result(self_layout, output_global_shape, global_dim0, 
     )
     output_layout = Layout.from_device_mesh(self_layout.mesh)
     output_placements = [Replicate() for _ in placements]
-    output_placements[shard_axis] = RaggedShard(
+    output_placements[shard_axis] = _RaggedShard(
         tuple(range(len(output_global_shape))), local_units
     )
     output_layout.set_placements(tuple(output_placements))
@@ -445,7 +445,7 @@ class GetItemDistributedOp(DistributedOp):
     BoolTensor masks are rejected because they produce data-dependent shapes.
 
     Sharding constraints:
-      - Integer indexing on Shard(0) is supported for the owner-only RaggedShard
+      - Integer indexing on Shard(0) is supported for the owner-only _RaggedShard
         view case on a 1-D mesh; other indexed dimensions must be replicated.
       - Any dimension indexed by non-full slice or advanced index must be replicated.
       - Advanced index tensors must themselves be replicated.
@@ -601,7 +601,7 @@ class GetItemDistributedOp(DistributedOp):
 
     @staticmethod
     def _infer_shard_dim0_int(self_layout, expanded_actions, global_shape, kind):
-        """Return the owner-only RaggedShard layout and local index, if supported."""
+        """Return the owner-only _RaggedShard layout and local index, if supported."""
         placements = tuple(self_layout.placements)
         if not _is_dim0_int_full_slice(expanded_actions, global_shape, kind):
             return None
@@ -636,7 +636,7 @@ class GetItemDistributedOp(DistributedOp):
         Rules:
             1. Input must not have Partial status.
             2. BoolTensor mask indexing is not supported.
-            3. Integer indexing on Shard(0) may produce an owner-only RaggedShard
+            3. Integer indexing on Shard(0) may produce an owner-only _RaggedShard
                view on a 1-D mesh.
             4. Other dimensions indexed by int, non-full slice, or advanced index
                must be replicated.
@@ -654,7 +654,7 @@ class GetItemDistributedOp(DistributedOp):
             cache_values: [self_layout, key_desc, global_shape, kind]
 
         Returns:
-            tuple: Output layouts and optional owner-only RaggedShard metadata.
+            tuple: Output layouts and optional owner-only _RaggedShard metadata.
 
         Raises:
             ValueError: If any constraint is violated.
@@ -703,7 +703,7 @@ class GetItemDistributedOp(DistributedOp):
         infer_result: tuple,
         cache_values: list,
     ) -> Optional[Callable]:
-        """Return a local view implementation for owner-only RaggedShard indexing."""
+        """Return a local view implementation for owner-only _RaggedShard indexing."""
         info = infer_result[1]
         if info is None:
             return None
@@ -725,7 +725,7 @@ class GetItemDistributedOp(DistributedOp):
             del local_key
             if not local_input.is_contiguous():
                 raise ValueError(
-                    f"For {self.op_name}, Shard(0) integer indexing to RaggedShard "
+                    f"For {self.op_name}, Shard(0) integer indexing to _RaggedShard "
                     "requires a contiguous local tensor."
                 )
 
@@ -747,7 +747,7 @@ class GetItemDistributedOp(DistributedOp):
 
     @staticmethod
     def wrap_output(py_output: object, output_layouts: object) -> object:
-        """Pass through the RaggedShard DTensor built by the local implementation."""
+        """Pass through the _RaggedShard DTensor built by the local implementation."""
         if isinstance(py_output, DTensor):
             return py_output
         return DistributedOp.wrap_output(py_output, output_layouts)

@@ -97,6 +97,7 @@ from hyper_parallel.components.optim.mixed_precision_optimizer import (
     Float16OptimizerWithFloat16Params,
     MixedPrecisionOptimizer,
 )
+from hyper_parallel.components.optim.quantized_parameters import prepare_quantized_parameters
 from hyper_parallel.trainer.runtime import fsdp as fsdp_runtime
 from hyper_parallel.trainer.runtime import model_integration as model_integration_runtime
 from hyper_parallel.trainer.runtime.data_iterator import HyperIter
@@ -132,6 +133,17 @@ from hyper_parallel.trainer.runtime.worker_recovery import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _uses_quantized_weights(config: TrainerConfig) -> bool:
+    """Resolve persistent weight management from active configuration declarations."""
+    if config.training.low_precision.enabled:
+        return True
+    return any(
+        entry.replace is not None and entry.replace.kind == "module" and entry.when != "low_precision"
+        and getattr(entry.replace.implementation, "uses_quantization", False)
+        for entry in getattr(config, "plan_overrides", ())
+    )
 
 if TYPE_CHECKING:
     from hyper_parallel.compile.compiler import GraphCompiler
@@ -734,9 +746,12 @@ class BaseTrainer(Stateful, ABC):
         config: TrainerConfig = self.config
         self._optimizer_needs_layouts = False
         monitor = getattr(self, "monitor", None)
+        persistent_quantized_weights = _uses_quantized_weights(config)
         external = get_model_external_state(self.model)
 
         if external is not None:
+            if persistent_quantized_weights:
+                raise ValueError("Quantized weights require the native FSDP optimizer path")
             def wrap_dense(dense_raw: Any) -> Any:
                 """Wrap dense parameters in FP32 main and optional state swap.
 
@@ -761,6 +776,8 @@ class BaseTrainer(Stateful, ABC):
         optimizer = config.optimizer.target.build(model=self.model).get_optimizer()
         if monitor is not None:
             monitor.bind_optimizer(optimizer)
+        if persistent_quantized_weights and config.compile.selects_graph_compiler():
+            raise ValueError("Quantized weights require eager FSDP parameter management")
         if config.compile.selects_graph_compiler() and (
                 config.optimizer.fp32_main_params
                 or any(getattr(leaf, "is_muon", False) for leaf in optimizer.chained_optimizers)):
@@ -779,7 +796,8 @@ class BaseTrainer(Stateful, ABC):
             Float16OptimizerWithFloat16Params(optimizer, self.model)
             if config.optimizer.fp32_main_params else optimizer
         )
-
+        if persistent_quantized_weights:
+            prepare_quantized_parameters(self.model)
         # Swap is attached after the fp32 main-parameter wrap so leaf optimizers
         # already reference their final parameters, and the lr scheduler built
         # right after reads the wrapped ``self.optimizer.param_groups``.

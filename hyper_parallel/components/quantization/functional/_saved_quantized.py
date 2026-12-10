@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Save physical operands so autograd hooks do not need quantized-wrapper dispatch."""
+"""Save activation payloads through autograd hooks and retain live weight references."""
 
 from typing import Optional
 
@@ -21,11 +21,23 @@ import torch
 from hyper_parallel.components.quantization.tensor.quantized_tensor import QuantizedTensor
 
 
-# Saved layout: [group_list, *input_buffers, *weight_buffers].
-# Each operand reserves row_data, row_scale, col_data, col_scale in that order,
-# including None placeholders, so missing operands do not shift later slots.
-_GROUP_LIST_SLOTS = 1
-_BUFFERS_PER_OPERAND = 4
+def save_weight_references(ctx: torch.autograd.function.FunctionCtx, *weights: QuantizedTensor) -> None:
+    """Retain stable weight sources, without retaining gathered physical payloads.
+
+    Args:
+        ctx: Autograd context receiving the weight references.
+        weights: Original computation views, before selecting directional buffers.
+    """
+    ctx.weight_refs = weights
+
+
+def restore_weight_references(ctx: torch.autograd.function.FunctionCtx) -> tuple[QuantizedTensor, ...]:
+    """Read the current FSDP payloads through the original computation views.
+
+    Args:
+        ctx: Autograd context populated by save_weight_references.
+    """
+    return tuple(weight.current_weight() for weight in ctx.weight_refs)
 
 
 def save_quantized_operands(
@@ -34,25 +46,21 @@ def save_quantized_operands(
     weight: Optional[QuantizedTensor],
     group_list: Optional[torch.Tensor] = None,
 ) -> None:
-    """Save only physical tensors; keep reconstruction metadata outside hooks.
+    """Save activation payloads through hooks and retain stable weight references.
 
     Args:
         ctx: Context for one Dense or grouped projection.
         inputs: Input operand needed for the weight gradient, or None.
-        weight: Weight operand needed for the input gradient, or None.
+        weight: Stable original weight view, or None when no weight is used.
         group_list: Group boundaries or counts for grouped projections.
     """
-    metadata = []
-    tensors = [group_list]
-    for operand in (inputs, weight):
-        if operand is None:
-            metadata.append(None)
-            tensors.extend((None,) * _BUFFERS_PER_OPERAND)
-        else:
-            metadata.append((type(operand), tuple(operand.shape), operand.dtype, operand.quantizer))
-            tensors.extend((operand.row_data, operand.row_scale, operand.col_data, operand.col_scale))
-    ctx.quantized_metadata = tuple(metadata)
-    ctx.save_for_backward(*tensors)
+    save_weight_references(ctx, *(() if weight is None else (weight,)))
+    if inputs is None:
+        ctx.quantized_metadata = None
+        ctx.save_for_backward(group_list)
+    else:
+        ctx.quantized_metadata = (type(inputs), tuple(inputs.shape), inputs.dtype, inputs.quantizer)
+        ctx.save_for_backward(group_list, inputs.row_data, inputs.row_scale, inputs.col_data, inputs.col_scale)
 
 
 def restore_quantized_operands(
@@ -67,17 +75,13 @@ def restore_quantized_operands(
         Grouping tensor, input operand and weight operand, in that order.
     """
     tensors = ctx.saved_tensors
-    operands = []
-    for index, metadata in enumerate(ctx.quantized_metadata):
-        if metadata is None:
-            operands.append(None)
-            continue
-        tensor_type, shape, dtype, quantizer = metadata
-        # Skip the grouping prefix and the buffers of preceding operands.
-        offset = _GROUP_LIST_SLOTS + _BUFFERS_PER_OPERAND * index
-        row_data, row_scale, col_data, col_scale = tensors[offset:offset + _BUFFERS_PER_OPERAND]
-        operands.append(tensor_type(
+    inputs = None
+    if ctx.quantized_metadata is not None:
+        tensor_type, shape, dtype, quantizer = ctx.quantized_metadata
+        row_data, row_scale, col_data, col_scale = tensors[1:]
+        inputs = tensor_type(
             shape, dtype, quantizer=quantizer,
             row_data=row_data, row_scale=row_scale, col_data=col_data, col_scale=col_scale,
-        ))
-    return tensors[0], operands[0], operands[1]
+        )
+    weights = restore_weight_references(ctx)
+    return tensors[0], inputs, weights[0] if weights else None

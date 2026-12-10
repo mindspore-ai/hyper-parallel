@@ -574,6 +574,17 @@ class HSDPStateV2:
             param.to_sharded()
         self.is_shard = True
 
+    def set_all_gather_phase(self, phase: str, reshard_after_forward: bool) -> None:
+        """Set the target phase before normal or prefetched parameter gathering.
+
+        Args:
+            phase: Forward or backward.
+            reshard_after_forward: Storage policy of the target module.
+        """
+        for param in self.hsdp_params:
+            if param.uses_fsdp_extension:
+                param.set_all_gather_phase(phase, reshard_after_forward)
+
     def unshard(self, async_op: bool = False) -> None:
         """change parameters to unsharded state"""
         logger.debug(

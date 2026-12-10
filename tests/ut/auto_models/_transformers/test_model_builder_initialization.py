@@ -15,15 +15,18 @@
 """Tests for model initialization after meta-device materialization."""
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 from torch import nn
 
+from hyper_parallel.components.optim.quantized_parameters import build_quantized_shard_placement
 from hyper_parallel.core.activation_memory import CheckpointExcludeWrapper
 from hyper_parallel.distributed.mesh import DistributedSetup, MeshContext
 from hyper_parallel.models._transformers import model_builder
 from hyper_parallel.models.build_options import CompileConfig, FSDP2Config
+from hyper_parallel.models.module_build import build_module_context
 
 
 class _DeferredResetModule(nn.Module):
@@ -52,6 +55,28 @@ class _ModelWithNativeInitialization(nn.Module):
 
 class ModelBuilderInitializationTest(unittest.TestCase):
     """Materialization reset hooks should run on the real module once."""
+
+    def test_partition_factory_follows_configuration(self) -> None:
+        """The enabled switch alone controls injection, regardless of replacement arguments."""
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                model = nn.Linear(4, 4)
+                setup = SimpleNamespace(
+                    module_replacement_requests=(SimpleNamespace(kwargs={"weight_format": "mxfp8"}),),
+                    module_replacements=(SimpleNamespace(static_arguments={"low_precision_dtype_scheme": "mx"}),),
+                )
+                model._hp_module_build_context = build_module_context(
+                    setup, low_precision_config=SimpleNamespace(enabled=enabled),
+                )
+                with patch.object(model, "modules", side_effect=AssertionError("Must use configuration")), patch(
+                    "hyper_parallel.models._transformers.model_builder._apply_fsdp2", return_value=model,
+                ) as apply_fsdp:
+                    model_builder._apply_fsdp2_with_external(model, object(), None, None)
+                kwargs = apply_fsdp.call_args.kwargs
+                if enabled:
+                    self.assertIs(kwargs["placement_factory"], build_quantized_shard_placement)
+                else:
+                    self.assertIsNone(kwargs["placement_factory"])
 
     def test_activation_wrapper_does_not_repeat_deferred_reset(self) -> None:
         """The deferred reset runs once even behind an activation wrapper."""

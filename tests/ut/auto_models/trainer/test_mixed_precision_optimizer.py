@@ -62,6 +62,7 @@ from hyper_parallel.trainer.runtime.model_integration import DisabledModelIntegr
 from hyper_parallel.core.distributed_checkpoint import (
     save as dcp_save,
 )
+from tests.common.mark_utils import arg_mark
 
 
 def tearDownModule() -> None:  # pylint: disable=invalid-name
@@ -505,6 +506,7 @@ class TestFloat16OptimizerWithFloat16Params(unittest.TestCase):
         self.assertIs(optimizer.param_groups[0]["params"][0], main_param)
 
     @patch("hyper_parallel.core.dtensor.device_mesh.dist.get_rank", return_value=0)
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_adamw_step_preserves_dtensor_grad_and_state(
             self,
             mock_get_rank: Any,
@@ -557,6 +559,7 @@ class TestFloat16OptimizerWithFloat16Params(unittest.TestCase):
         )
         trainer = SimpleNamespace(
             optimizer=optimizer,
+            model=model,
             lr_scheduler=None,
             model_integration=DisabledModelIntegrationSession(),
         )
@@ -718,6 +721,24 @@ class TestFloat16OptimizerWithFloat16Params(unittest.TestCase):
         self.assertIsNone(model.low.main_param.grad)
         self.assertIsNone(model.fp32.grad)
         self.assertIsNone(model.fp32.main_grad)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_extension_receives_writeback_without_rebuilding_main_weights(self) -> None:
+        """Feature: Extension writeback with an independent main parameter.
+
+        Description: Mark a model tensor as an extension and update its main weight.
+        Expectation: Writeback runs, while reload never reconstructs the FP32 main weight.
+        """
+        model, optimizer = _build_optimizer()
+        model.low._hp_fsdp_extension = True
+        before = model.low.main_param.detach().clone()
+        model.low.main_grad = torch.ones(2, dtype=torch.float32)
+        optimizer.step()
+        updated = model.low.main_param.detach().clone()
+        self.assertFalse(torch.equal(updated, before))
+        optimizer.reload_model_params()
+        torch.testing.assert_close(model.low.main_param, updated)
+        torch.testing.assert_close(model.low, updated.to(torch.bfloat16))
 
     def test_reload_model_params_uses_current_model_value(self):
         """Reload main parameters from model storage.

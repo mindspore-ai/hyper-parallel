@@ -42,7 +42,7 @@ from hyper_parallel.core.dtensor.device_mesh import DeviceMesh, clear_device_mes
 from hyper_parallel.core.dtensor.layout import Layout
 from hyper_parallel.core.fully_shard.hsdp_utils import ShardedState, ParamModuleInfo
 from hyper_parallel.core.fully_shard.hsdp_scheduler import HSDPSchedulerContext
-from hyper_parallel.core.dtensor.placement_types import Shard, Replicate, StridedShard
+from hyper_parallel.core.dtensor.placement_types import RaggedShard, Shard, Replicate, StridedShard
 from hyper_parallel.core.fully_shard.utils import (
     MixedPrecisionPolicy,
     HSDPMeshInfo,
@@ -187,6 +187,38 @@ class TestHSDPParamV2(unittest.TestCase):
             (self.param.shape[0] // self.mesh_info.shard_mesh_size, self.param.shape[1]),
         )
         self.assertEqual(param_v2.sharded_param._hsdp_param_initialized, True)
+
+    @patch.object(DTensor, "from_local")
+    def test_block_shards_preserve_valid_rows_and_pad_capacity(self, mock_dtensor_from_local):
+        """Apply whole-block partitions, retaining shorter and empty local views."""
+        self._create_mock_dtensor(mock_dtensor_from_local, self.sharded_param_data)
+        for rows, expected_sizes in ((1600, (832, 768)), (64, (64, 0))):
+            full = torch.arange(rows * 16, dtype=torch.float32).reshape(rows, 16)
+            for rank, valid_rows in enumerate(expected_sizes):
+                with self.subTest(rows=rows, rank=rank):
+                    self.mesh_info.shard_mesh_rank = rank
+                    param = self._create_param_v2(
+                        param=torch.nn.Parameter(full.clone()),
+                        shard_placement_fn=lambda unused, rows=rows: RaggedShard((rows, 16), 2, block_size=64),
+                    )
+                    self.assertEqual(param.sharded_size, (valid_rows, 16))
+                    self.assertEqual(param.padded_sharded_param_size, (expected_sizes[0], 16))
+                    self.assertEqual(param.hsdp_placement, RaggedShard((rows, 16), 2, block_size=64))
+                    start = min(rank * expected_sizes[0], rows)
+                    torch.testing.assert_close(
+                        param._sharded_param_data.view(param.padded_sharded_param_size)[:valid_rows],
+                        full[start:start + valid_rows],
+                    )
+
+    @patch.object(DTensor, "from_local")
+    def test_block_shards_reject_mismatched_geometry(self, mock_dtensor_from_local):
+        """Reject a placement whose full geometry differs from the model parameter."""
+        self._create_mock_dtensor(mock_dtensor_from_local, self.sharded_param_data)
+        with self.assertRaisesRegex(ValueError, "matching parameter shape"):
+            self._create_param_v2(
+                param=torch.nn.Parameter(torch.zeros(25, 16)),
+                shard_placement_fn=lambda unused: RaggedShard((24, 16), 2),
+            )
 
     @patch.object(DTensor, "from_local")
     def test_init_sharded_param_below_threshold(self, mock_dtensor_from_local):

@@ -50,11 +50,14 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.co
 )
 from hyper_parallel.components.quantization.quantizers.csa2 import csa2_cache as cache_ops
 from hyper_parallel.components.quantization.quantizers.csa2 import CSA2CacheQuantizer
+from hyper_parallel.components.quantization.tensor.quantized_tensor import QuantizedTensor
 from hyper_parallel.distributed.context_parallel.indexer_balance import indexer_task_plan, indexer_route
 from hyper_parallel.distributed.context_parallel.sequence_dispatch import document_prefix_route, sliding_window_route
 from hyper_parallel.trainer.config import PlanOverride, ReplaceAction, Target, entries_to_module_replacements
 from hyper_parallel.models.replacement import _apply_module_replacement_actions
 from tests.ut.components.quantization.csa2_cpu_reference import install_cache_standins
+from tests.ut.components.quantization.test_memory_contracts import IdentityQuantizer
+from tests.ut.components.quantization.test_mxfp8_memory import IdentityMXOps
 
 
 def _source(index_source=False):
@@ -90,17 +93,12 @@ def _projection_source(index_source: bool = True) -> nn.Module:
     return source
 
 
-def _cpu_quantize(tensor: torch.Tensor, *, rowwise: bool, colwise: bool) -> SimpleNamespace:
-    """Replace device quantization while preserving the actual Linear autograd path."""
-    return SimpleNamespace(value=tensor.detach().clone(), rowwise=rowwise, colwise=colwise, update_usage=Mock())
-
-
-def _cpu_quant_matmul(left: SimpleNamespace, right: SimpleNamespace, *,
-                    layout: str, output_dtype: torch.dtype) -> torch.Tensor:
+def _cpu_quant_matmul(left: QuantizedTensor, right: QuantizedTensor, *,
+                     layout: str, output_dtype: torch.dtype) -> torch.Tensor:
     """Evaluate each production strategy matrix layout without device kernels."""
-    lhs = left.value.T if layout[0] == "T" else left.value
-    rhs = right.value.T if layout[1] == "T" else right.value
-    return (lhs @ rhs).to(output_dtype)
+    lhs = left.col_data.T if layout[0] == "T" else left.row_data
+    rhs = right.row_data.T if layout[1] == "T" else right.col_data
+    return (lhs.float() @ rhs.float()).to(output_dtype)
 
 
 class TestSharedCompressedFusionPolicy(unittest.TestCase):
@@ -954,9 +952,9 @@ class TestCSA2Family(unittest.TestCase):
 
     @patch("hyper_parallel.components.quantization.functional.linear_strategy_factory.validate_hifloat8_runtime")
     @patch("hyper_parallel.components.quantization.functional.linear_strategy_factory.validate_npu_runtime")
-    def test_projection_training_quantizes_updated_floating_weights(
+    def test_projection_training_reuses_and_refreshes_prepared_weights(
             self, mxfp8_probe: Mock, hif8_probe: Mock) -> None:
-        """Both formats retain gradients and quantize updated weights on each training step."""
+        """Prepare once, reuse in compute, and refresh from the updated FP32 main weight."""
         for format_name in ("mxfp8", "hif8"):
             with self.subTest(format_name=format_name):
                 source = _projection_source()
@@ -968,35 +966,57 @@ class TestCSA2Family(unittest.TestCase):
                 )
                 projection = selected.q_a_proj
                 strategy = projection.strategy
-                optimizer = torch.optim.SGD(projection.parameters(), lr=0.01, foreach=False, fused=False)
+                main_weight = nn.Parameter(projection.weight.detach().float().clone())
+                optimizer = torch.optim.SGD([main_weight], lr=0.01, foreach=False, fused=False)
                 reference_optimizer = torch.optim.SGD(reference.parameters(), lr=0.01, foreach=False, fused=False)
                 quantizers = ((strategy.quantizer,) if format_name == "mxfp8" else
                               (strategy.input_quantizer, strategy.weight_quantizer, strategy.grad_output_quantizer))
                 with ExitStack() as stack:
-                    mocks = [stack.enter_context(patch.object(q, "quantize", side_effect=_cpu_quantize))
-                             for q in quantizers]
-                    weight_quantize = mocks[0] if format_name == "mxfp8" else mocks[1]
+                    weight_quantizer = quantizers[0] if format_name == "mxfp8" else quantizers[1]
+                    if format_name == "mxfp8":
+                        stack.enter_context(patch.object(weight_quantizer, "_npu_ops", IdentityMXOps()))
+                    else:
+                        for quantizer in quantizers:
+                            stack.enter_context(patch.object(
+                                quantizer, "quantize", side_effect=IdentityQuantizer().quantize))
+                    prepare = stack.enter_context(patch.object(
+                        weight_quantizer, "quantize_parameter", wraps=weight_quantizer.quantize_parameter))
                     stack.enter_context(patch.object(strategy, "matmul", side_effect=_cpu_quant_matmul))
+                    # Pylint cannot resolve these PyTorch tensor/builtin callables.
+                    # pylint: disable=not-callable
+                    projection.weight = nn.Parameter(prepare(main_weight.detach().to(torch.bfloat16)))
+                    projection.weight.quantizer = weight_quantizer
+                    prepared_weight = projection.weight
+                    row_data, col_data = prepared_weight.row_data, prepared_weight.col_data
                     for step in range(2):
-                        inputs = torch.ones(2, 3, 32, requires_grad=True)
+                        inputs = torch.ones(2, 3, 32, dtype=torch.bfloat16, requires_grad=True)
                         reference_inputs = inputs.detach().clone().requires_grad_()
-                        weight_before = projection.weight.detach().clone()
+                        weight_before = main_weight.detach().clone()
                         optimizer.zero_grad()
+                        projection.zero_grad(set_to_none=True)
                         reference_optimizer.zero_grad()
                         output = projection(inputs)
-                        expected = reference(reference_inputs)
+                        expected = torch.nn.functional.linear(reference_inputs, reference.weight.to(torch.bfloat16))
+                        # pylint: enable=not-callable
                         torch.testing.assert_close(output, expected)
                         output.sum().backward()
                         expected.sum().backward()
                         torch.testing.assert_close(inputs.grad, reference_inputs.grad)
-                        torch.testing.assert_close(projection.weight.grad, reference.weight.grad)
-                        weight_calls = [call for call in weight_quantize.call_args_list
-                                        if call.args[0] is projection.weight]
-                        self.assertEqual(len(weight_calls), step + 1)
+                        torch.testing.assert_close(projection.weight.grad.float(), reference.weight.grad)
+                        self.assertEqual(prepare.call_count, step + 1)
+                        main_weight.grad = projection.weight.grad.float()
                         optimizer.step()
                         reference_optimizer.step()
-                        torch.testing.assert_close(projection.weight, reference.weight)
-                        self.assertFalse(torch.equal(projection.weight, weight_before))
+                        with torch.no_grad():
+                            projection.weight.copy_(main_weight)
+                        self.assertEqual(prepare.call_count, step + 2)
+                        self.assertIs(projection.weight, prepared_weight)
+                        self.assertIs(projection.weight.row_data, row_data)
+                        self.assertIs(projection.weight.col_data, col_data)
+                        torch.testing.assert_close(main_weight, reference.weight)
+                        torch.testing.assert_close(row_data, reference.weight.to(torch.bfloat16))
+                        torch.testing.assert_close(col_data, row_data)
+                        self.assertFalse(torch.equal(main_weight, weight_before))
         self.assertTrue(mxfp8_probe.called)
         self.assertTrue(hif8_probe.called)
 

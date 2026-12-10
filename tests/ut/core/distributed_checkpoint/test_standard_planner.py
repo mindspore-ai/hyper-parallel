@@ -54,7 +54,7 @@ from hyper_parallel.core.distributed_checkpoint.standard_planner import (
 from hyper_parallel.core.dtensor.device_mesh import _DEVICE_MESH_MAP
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.layout import Layout
-from hyper_parallel.core.dtensor.placement_types import RaggedShard
+from hyper_parallel.core.dtensor.placement_types import _RaggedShard
 from hyper_parallel.core.utils.communication import EXISTING_COMM_GROUPS
 
 
@@ -68,7 +68,7 @@ class TestStandardPlanner(unittest.TestCase):
 
     @staticmethod
     def _ragged_tensor(local, local_units=(1, 3)):
-        """Build a rank-zero RaggedShard DTensor without initializing a backend."""
+        """Build a rank-zero _RaggedShard DTensor without initializing a backend."""
         _DEVICE_MESH_MAP.clear()
         EXISTING_COMM_GROUPS.clear()
         with patch("hyper_parallel.core.dtensor.device_mesh.dist.get_rank",
@@ -78,7 +78,7 @@ class TestStandardPlanner(unittest.TestCase):
             return DTensor.from_local(
                 local,
                 mesh,
-                (RaggedShard(dims=(0, 1), local_units=local_units),),
+                (_RaggedShard(dims=(0, 1), local_units=local_units),),
                 shape=(6, 4, 8),
             )
 
@@ -150,7 +150,7 @@ class TestStandardPlanner(unittest.TestCase):
         torch.testing.assert_close(data, weight.detach().cpu())
 
     def test_ragged_save_plan_emits_one_item_per_nd_box(self):
-        """A flat RaggedShard interval is saved as ordered standard N-D chunks."""
+        """A flat _RaggedShard interval is saved as ordered standard N-D chunks."""
         tensor = self._ragged_tensor(torch.arange(48))
         planner = StandardSavePlanner(enable_plan_caching=True)
         planner.configure_planner({"weight": tensor}, rank=0)
@@ -168,7 +168,7 @@ class TestStandardPlanner(unittest.TestCase):
         )
 
     def test_ragged_save_plan_cache_reuses_geometry_and_reads_current_data(self):
-        """Reuse a RaggedShard plan while resolving data from the current state dict."""
+        """Reuse a _RaggedShard plan while resolving data from the current state dict."""
         first = StandardSavePlanner(enable_plan_caching=True)
         first.configure_planner({"weight": self._ragged_tensor(torch.arange(48))}, rank=0)
         first_plan = first.build_local_plan()

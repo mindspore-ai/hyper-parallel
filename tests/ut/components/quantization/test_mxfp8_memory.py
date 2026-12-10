@@ -28,18 +28,35 @@ from hyper_parallel.components.quantization.functional.mxfp8_gmm_func import MXF
 from hyper_parallel.components.quantization.quantizers.mxfp8 import MXFP8Quantizer
 
 
+class PreparedWeight(torch.autograd.Function):
+    """Prepare existing identity-test payloads before entering the compute function."""
+
+    @staticmethod
+    def forward(ctx: Any, weight: torch.Tensor, quantizer: Any) -> torch.Tensor:
+        """Keep preparation outside the projection under test."""
+        del ctx
+        return quantizer.quantize(weight, rowwise=True, colwise=True)
+
+    @staticmethod
+    def backward(ctx: Any, gradient: torch.Tensor) -> tuple[torch.Tensor, None]:
+        """Pass the floating weight gradient to the test's leaf parameter."""
+        del ctx
+        return gradient, None
+
+
 def npu_quant_grouped_linear(inputs: torch.Tensor, weight: torch.Tensor,
                              group_list: torch.Tensor, quantizer: MXFP8Quantizer,
                              *, group_list_type: int = 1) -> torch.Tensor:
     """Run the MXFP8 grouped-linear strategy through the shared autograd bridge."""
     strategy = MXFP8GroupedLinear(quantizer)
-    return _GroupedLinearFunction.apply(inputs, weight, group_list, strategy, group_list_type)
+    return _GroupedLinearFunction.apply(
+        inputs, PreparedWeight.apply(weight, quantizer), group_list, strategy, group_list_type)
 
 
 def mxfp8_linear(inputs: torch.Tensor, weight: torch.Tensor,
                  quantizer: MXFP8Quantizer) -> torch.Tensor:
     """Run Dense projection through the current shared autograd bridge."""
-    return _LinearFunction.apply(inputs, weight, MXFP8LinearStrategy(quantizer))
+    return _LinearFunction.apply(inputs, PreparedWeight.apply(weight, quantizer), MXFP8LinearStrategy(quantizer))
 
 
 class IdentityMXOps:
@@ -132,7 +149,8 @@ class MXFP8MemoryTests(unittest.TestCase):
         saved = y.grad_fn.saved_tensors
         operands = saved[1:]
         self.assertEqual(any(t is not None for t in operands[:4]), needs[1] and not empty)
-        self.assertEqual(any(t is not None for t in operands[4:]), needs[0] and not empty)
+        self.assertLessEqual(len(operands), 4)
+        self.assertTrue(y.grad_fn.weight_refs)
         self.assertLessEqual({type(t) for t in operands if t is not None}, {torch.Tensor})
         self.assertEqual(saved[0] is not None, grouped)
         refs = [weakref.ref(t) for t in operands if t is not None]
@@ -271,16 +289,18 @@ class MXFP8MemoryTests(unittest.TestCase):
         x_f = x.detach().clone().requires_grad_(True)
         g_f = gate_up.detach().clone().requires_grad_(True)
         d_f = down.detach().clone().requires_grad_(True)
-        fused_out = fused_grouped_swiglu(x_f, g_f, d_f, counts, quantizer)
+        fused_out = fused_grouped_swiglu(
+            x_f, PreparedWeight.apply(g_f, quantizer), PreparedWeight.apply(d_f, quantizer), counts, quantizer)
         self.assertIn((2, 12, 4), ops.quant_shapes)
         self.assertIn((2, 4, 6), ops.quant_shapes)
         self.assertNotIn((2, 4, 12), ops.quant_shapes)
         self.assertNotIn((2, 6, 4), ops.quant_shapes)
 
-        # Verify forward row_data/row_scale slots are released immediately (all 4 operand row pairs are None).
+        # Only activation payloads are saved; weights remain referenced for FSDP refresh.
         saved = fused_out.grad_fn.saved_tensors
         operand_buffers = saved[2:]
-        for idx in range(4):
+        self.assertEqual(len(fused_out.grad_fn.weight_refs), 2)
+        for idx in range(2):
             row_data, row_scale, col_data, col_scale = operand_buffers[4 * idx:4 * idx + 4]
             self.assertIsNone(row_data)
             self.assertIsNone(row_scale)

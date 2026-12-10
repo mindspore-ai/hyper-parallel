@@ -35,6 +35,7 @@ from hyper_parallel.trainer.runtime.timers import get_timers
 from hyper_parallel.core.fully_shard.hsdp_utils import get_hsdp_state
 from hyper_parallel.high_availability.group_registry import is_recovery_bootstrapping
 from hyper_parallel.components.modules.runtime import prepare_module_runtimes
+from hyper_parallel.components.optim.quantized_parameters import build_quantized_shard_placement
 from hyper_parallel.components.checkpoint.huggingface_checkpointer import (
     HuggingFaceCheckpointer,
 )
@@ -501,6 +502,9 @@ def _apply_activation_features(
     compile_for_execution: bool,
 ) -> nn.Module:
     """Apply the unified activation-checkpoint configuration."""
+    for parameter in model.parameters():
+        if not hasattr(parameter, "fsdp_full_recompute"):
+            parameter.fsdp_full_recompute = False
     activation_checkpoint_mode = getattr(activation_checkpoint, "mode", None)
     if activation_checkpoint is not None and activation_checkpoint_mode != "off":
         model = _apply_activation_checkpointing(
@@ -513,6 +517,9 @@ def _apply_activation_features(
         if provider is not None:
             if not callable(provider):
                 raise TypeError("ModelAdapterSpec.activation_checkpointing must be callable")
+            # Model-owned checkpoint code may replay weights outside our wrappers.
+            for parameter in model.parameters():
+                parameter.fsdp_full_recompute = True
             result = provider(model)
             if result is not None:
                 raise TypeError(
@@ -699,6 +706,10 @@ def _apply_fsdp2_with_external(
 ) -> nn.Module:
     """Wrap FSDP2 around the model, excluding external-state parameters."""
     ignored_params = set(external.parameters.values()) if external is not None else None
+    placement_factory = None
+    low_precision = getattr(model, "_hp_module_build_context", {}).get("low_precision")
+    if fsdp2_manager is not None and getattr(low_precision, "enabled", False):
+        placement_factory = build_quantized_shard_placement
     # Step 10: both dual modes use FSDP2. In validate mode the parameters stay
     # as DTensors, and FSDP derives their source layouts directly.
     model = _apply_fsdp2(
@@ -706,6 +717,7 @@ def _apply_fsdp2_with_external(
         fsdp2_manager,
         source_shard_info,
         ignored_params=ignored_params,
+        placement_factory=placement_factory,
     )
     if fsdp2_manager is None and source_shard_info is not None:
         # Local graph parameters retain the planner's source layout for
@@ -949,7 +961,9 @@ def _validate_model_state_dtype(
         )
         if id(tensor) not in external_ids
         and (tensor.is_floating_point() or id(tensor) in fp32_ids)
-        and tensor.dtype != (torch.float32 if id(tensor) in fp32_ids else target_dtype)
+        and getattr(tensor, "_model_init_dtype", tensor.dtype) != (
+            torch.float32 if id(tensor) in fp32_ids else target_dtype
+        )
         and name not in preserved_buffers
     ]
     if mismatched:

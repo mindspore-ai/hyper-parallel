@@ -63,7 +63,7 @@ from hyper_parallel.core.distributed_checkpoint.storage import METADATA_FILE_NAM
 from hyper_parallel.core.dtensor.device_mesh import _DEVICE_MESH_MAP
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.layout import Layout
-from hyper_parallel.core.dtensor.placement_types import RaggedShard
+from hyper_parallel.core.dtensor.placement_types import _RaggedShard
 from hyper_parallel.core.utils.communication import EXISTING_COMM_GROUPS
 
 
@@ -195,7 +195,7 @@ class TestFilesystemStorage(unittest.TestCase):
                 self.assertEqual(set(tensor_file.keys()), set(physical_keys))
 
     def test_ragged_tensor_roundtrip_uses_nd_box_storage(self):
-        """Save and load a rank-local RaggedShard through filesystem storage."""
+        """Save and load a rank-local _RaggedShard through filesystem storage."""
         _DEVICE_MESH_MAP.clear()
         EXISTING_COMM_GROUPS.clear()
         with patch("hyper_parallel.core.dtensor.device_mesh.dist.get_rank",
@@ -205,7 +205,7 @@ class TestFilesystemStorage(unittest.TestCase):
             source = DTensor.from_local(
                 torch.arange(48),
                 mesh,
-                (RaggedShard(dims=(0, 1), local_units=(1, 3)),),
+                (_RaggedShard(dims=(0, 1), local_units=(1, 3)),),
                 shape=(6, 4, 8),
             )
             with tempfile.TemporaryDirectory() as tmpdir:
@@ -225,7 +225,7 @@ class TestFilesystemStorage(unittest.TestCase):
                 target = DTensor.from_local(
                     torch.zeros(48, dtype=torch.int64),
                     mesh,
-                    (RaggedShard(dims=(0, 1), local_units=(1, 3)),),
+                    (_RaggedShard(dims=(0, 1), local_units=(1, 3)),),
                     shape=(6, 4, 8),
                 )
                 loaded_md = pickle.loads((ckpt_dir / f"0{METADATA_FILE_NAME}").read_bytes())

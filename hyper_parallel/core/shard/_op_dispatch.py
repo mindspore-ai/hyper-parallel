@@ -499,7 +499,7 @@ class OpDispatcher:
             return None
         if op_name not in _RAGGED_ELEMENTWISE_OPS:
             raise RuntimeError(
-                f"Operator {op_name!r} does not support RaggedShard in phase one"
+                f"Operator {op_name!r} does not support _RaggedShard in phase one"
             )
         return reference
 

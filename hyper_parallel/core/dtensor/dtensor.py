@@ -276,7 +276,7 @@ class DTensor(DTensorBase):
         is_ragged = _layout_has_ragged_shard(self._layout)
         if is_ragged and shape is None:
             raise ValueError(
-                "DTensor.from_local with RaggedShard requires an explicit global shape"
+                "DTensor.from_local with _RaggedShard requires an explicit global shape"
             )
         if shape is not None:
             self._global_shape = _normalize_global_shape(shape)
@@ -295,16 +295,16 @@ class DTensor(DTensorBase):
             )
         if is_ragged:
             if hasattr(local_tensor, "is_contiguous") and not local_tensor.is_contiguous():
-                raise ValueError("RaggedShard local tensor must be contiguous")
+                raise ValueError("_RaggedShard local tensor must be contiguous")
             if len(local_tensor.shape) != 1:
                 raise ValueError(
-                    "RaggedShard local tensor must use one-dimensional flat storage, "
+                    "_RaggedShard local tensor must use one-dimensional flat storage, "
                     f"got local_shape={tuple(local_tensor.shape)!r}"
                 )
             expected = _compute_ragged_slice(self._global_shape, self._layout)
             if local_tensor.numel() != expected.local_numel:
                 raise ValueError(
-                    "RaggedShard local tensor numel does not match its allocation, "
+                    "_RaggedShard local tensor numel does not match its allocation, "
                     f"got actual={local_tensor.numel()}, expected={expected.local_numel}, "
                     f"global_shape={self._global_shape!r}, placement={self._layout.ragged_shard.placement!r}"
                 )
@@ -341,7 +341,7 @@ class DTensor(DTensorBase):
 
         Args:
             local_tensor (Tensor): The local tensor shard on this device. For
-                ``RaggedShard``, the input may use its natural rank-local shape;
+                ``_RaggedShard``, the input may use its natural rank-local shape;
                 construction stores it as a one-dimensional view internally.
             device_mesh (DeviceMesh): The device mesh describing the device topology.
             placements: The placement strategy. Supports two styles:
@@ -354,7 +354,7 @@ class DTensor(DTensorBase):
                 Forced to ``False`` with a warning during replacement worker
                 bootstrap before recovery state is attached. Default: ``False``.
             shape (tuple[int, ...], optional): Explicit logical global shape.
-                Required for RaggedShard.
+                Required for _RaggedShard.
             stride (tuple[int, ...], optional): Explicit logical global stride.
                 Requires ``shape``. Normal layouts also retain compatibility
                 with shape-only construction.
@@ -375,7 +375,7 @@ class DTensor(DTensorBase):
             if stride is not None and shape is None:
                 raise ValueError("stride requires an explicit shape")
             if hasattr(local_tensor, "is_contiguous") and not local_tensor.is_contiguous():
-                raise ValueError("RaggedShard local tensor must be contiguous")
+                raise ValueError("_RaggedShard local tensor must be contiguous")
             local_tensor = local_tensor.view(-1)
         elif stride is not None and shape is None:
             raise ValueError("stride requires an explicit shape")
@@ -1344,7 +1344,7 @@ def _dtensor_init_helper(
     layout = _build_layout(device_mesh, placements, len(global_shape))
     if _layout_has_ragged_shard(layout):
         raise NotImplementedError(
-            "RaggedShard tensor factories are not implemented in the DTensor metadata phase"
+            "_RaggedShard tensor factories are not implemented in the DTensor metadata phase"
         )
 
     # get local tensor shape

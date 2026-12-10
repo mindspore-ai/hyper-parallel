@@ -24,6 +24,7 @@ from torch import nn
 from torch.autograd import Variable
 from torch.utils._pytree import tree_flatten, tree_unflatten
 
+from hyper_parallel.core.activation_memory.recompute_state import is_recomputing
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 from hyper_parallel.core.fully_shard.hook_function import PostBackwardFunction
 from hyper_parallel.core.fully_shard.hsdp_utils import (
@@ -323,6 +324,8 @@ class HSDPSchedulerV2:
             self._disable_forward_prefetch_for_recompute()
         self.lazy_init()
         self.scheduler_state = FSDPSchedulerState.PRE_FORWARD
+        phase = "backward" if self.scheduler_ctx.root_bp_state or is_recomputing() else "forward"
+        self.hsdp_state.set_all_gather_phase(phase, self.reshard_after_forward)
         if self.mp_policy.cast_forward_inputs and self.mp_policy.param_dtype:
             cast_fn = functools.partial(cast_fp_tensor, self.mp_policy.param_dtype)
             args = apply_to_tensors(cast_fn, args)
@@ -332,6 +335,7 @@ class HSDPSchedulerV2:
             self.hsdp_state.unshard()
         for prefetch_cell in self.forward_prefetch_cells:
             prefetch_state = prefetch_cell.hsdp_scheduler.hsdp_state
+            prefetch_state.set_all_gather_phase(phase, prefetch_cell.hsdp_scheduler.reshard_after_forward)
             with profiler_record(f"pre_forward prefetch:"
                                  f"{prefetch_state.module_name}"):
                 logger.debug(
@@ -403,11 +407,13 @@ class HSDPSchedulerV2:
         """Backward pre hook to unsharded parameter for backward process."""
         logger.debug("hook=backward_pre enter module=%s", self.hsdp_state)
         self.scheduler_state = FSDPSchedulerState.PRE_BACKWARD
+        self.hsdp_state.set_all_gather_phase("backward", self.reshard_after_forward)
         with profiler_record(f"pre_backward unshard:{self.hsdp_state.module_name}"):
             logger.debug("hook=backward_pre action=unshard module=%s", self.hsdp_state)
             self.hsdp_state.unshard()
         for prefetch_cell in self.backward_prefetch_cells:
             prefetch_state = prefetch_cell.hsdp_scheduler.hsdp_state
+            prefetch_state.set_all_gather_phase("backward", prefetch_cell.hsdp_scheduler.reshard_after_forward)
             with profiler_record(f"pre_backward prefetch:"
                                  f"{prefetch_state.module_name}"):
                 logger.debug(

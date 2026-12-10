@@ -27,7 +27,7 @@ DCP resides in `hyper_parallel/core/distributed_checkpoint/`:
 | `filesystem_storage.py` | Safetensors filesystem implementations: `FileSystemWriter` / `FileSystemReader` |
 | `metadata.py` | Metadata structures including `Metadata`, `ChunkStorageMetadata`, `ChunkInfo`, and `BroadcastInfo` |
 | `async_persist.py` | Asynchronous saving: staging with `DataCopier` and subprocess persistence |
-| `ragged.py` | Geometry adaptation for uneven `RaggedShard` partitioning |
+| `ragged.py` | Geometry adaptation for uneven `_RaggedShard` partitioning |
 | `offline_transform.py` | Offline Hugging Face safetensors ⇄ DCP conversion |
 | `utils.py` | Deduplication, identical-shard group inference, interval intersections, and phase timing |
 | `broadcast.py` | Replicated-shard broadcast: group creation/destruction, sending, and batching |

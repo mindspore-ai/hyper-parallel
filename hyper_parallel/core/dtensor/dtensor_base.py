@@ -18,6 +18,8 @@ import torch
 from torch import Tensor
 from torch._subclasses.fake_tensor import FakeTensor, unset_fake_temporarily
 
+from hyper_parallel.components.quantization.tensor.quantized_tensor import QuantizedTensor
+
 
 def _make_shell_subclass(cls, local_tensor: Tensor) -> Tensor:
     """Wrap ``local_tensor`` in subclass ``cls``, aliasing or shadowing its storage.
@@ -50,7 +52,10 @@ def _make_shell_subclass(cls, local_tensor: Tensor) -> Tensor:
         return Tensor._make_subclass(
             _fake_local_variant(cls), shell, local_tensor.requires_grad
         )
-    return Tensor._make_subclass(cls, local_tensor, local_tensor.requires_grad)
+    carrier = local_tensor
+    if isinstance(local_tensor, QuantizedTensor):
+        carrier = torch.empty((), dtype=local_tensor.dtype, device=local_tensor.device).expand(local_tensor.shape)
+    return Tensor._make_subclass(cls, carrier, local_tensor.requires_grad)
 
 
 _FAKE_LOCAL_VARIANTS: Dict[type, type] = {}

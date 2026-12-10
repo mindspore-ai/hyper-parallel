@@ -26,6 +26,7 @@ from hyper_parallel.components.quantization.functional.base_linear_func import (
     LinearStrategy,
     _LinearFunction,
 )
+from hyper_parallel.components.quantization.quantizers.base import Quantizer
 from hyper_parallel.models.replacement import module_replacement
 
 
@@ -109,6 +110,13 @@ class LowPrecisionLinear(nn.Linear):
         converted.strategy = strategy
         converted.training = linear.training
         return converted
+
+    def quantized_parameter_specs(self) -> tuple[tuple[str, Quantizer, str], ...]:
+        """Declare the weight recipe and forward direction in stored [O, K] orientation."""
+        quantizer = getattr(self.strategy, "weight_quantizer", None)
+        if quantizer is None:
+            quantizer = self.strategy.quantizer
+        return (("weight", quantizer, "row"),)
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:  # pylint: disable=redefined-builtin
         """Apply the selected low-precision compute and high-precision bias."""

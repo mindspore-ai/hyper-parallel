@@ -51,6 +51,7 @@ from hyper_parallel.components.quantization.ops.npu_mxfp8 import (
     validate_npu_swiglu_runtime,
 )
 from hyper_parallel.components.quantization.ops.npu_w4a8 import W4A8CapabilityError
+from hyper_parallel.components.quantization.quantizers.base import Quantizer
 from hyper_parallel.components.quantization.quantizers.mxfp8 import MXFP8Quantizer
 from hyper_parallel.core.dtensor.dtensor import DTensor
 
@@ -259,6 +260,15 @@ class _QuantizedExpertsMixin:
     executor: _ExpertExecutor
     clamp_limit: float | None
     fqn: str = ""
+
+    def quantized_parameter_specs(self) -> tuple[tuple[str, Quantizer, str], ...]:
+        """Declare persistent weights in canonical expert orientation."""
+        quantizer = getattr(self, "quantizer", None)
+        if quantizer is None:
+            quantizer = self.grouped_linear.weight_quantizer
+        if isinstance(self, MoonEPGroupedExperts):
+            raise ValueError("Persistent quantized weights do not yet support MoonEP replica migration")
+        return (("gate_up_proj", quantizer, "row"), ("down_proj", quantizer, "row"))
 
     @property
     def quantizer(self) -> Any:
