@@ -33,7 +33,7 @@ See [Module Family](README.module_family.md) for legacy MXFP8 examples, rule sem
 
 For attention replacement parameters, topology settings and framework-injected arguments, see
 [Attention YAML configuration](attention/README.MD). The
-[DeepSeek Sparse Attention guide](attention/deepseek_sparse_attention/readme.md) explains native `config=`
+[DeepSeek Sparse Attention guide](attention/deepseek_sparse_attention/README.md) explains native `config=`
 construction, source-module replacement, and CP / TP support.
 
 ## Attention families
@@ -46,7 +46,7 @@ Choose an attention family for the model's mathematical variant:
 | [GatedGroupedQueryAttention](attention/gated_grouped_query_attention/README.md) | Qwen3.5 full attention with RoPE and a sigmoid output gate |
 | [MultiLatentAttention](attention/multi_latent_attention/README.md) | MLA with expanded or latent KV communication and supported forward/backward overlap |
 | [GatedMultiLatentAttention](attention/gated_multi_latent_attention/README.md) | NoPE MLA with an independent output gate and gate-aware CP scheduling |
-| [DeepseekSparseAttention](attention/deepseek_sparse_attention/readme.md) | DeepSeek-V3.2 sparse attention, native construction and KV-AllGather CP |
+| [DeepseekSparseAttention](attention/deepseek_sparse_attention/README.md) | DeepSeek-V3.2 sparse attention, native construction and KV-AllGather CP |
 
 KDA/GDN use the [linear-attention module families](../../../docs/guide/linear_attention_module_families.md)
 and [TND CP guide](../../../docs/guide/linear_attention_tnd_cp.md). Their Ascend C backend uses

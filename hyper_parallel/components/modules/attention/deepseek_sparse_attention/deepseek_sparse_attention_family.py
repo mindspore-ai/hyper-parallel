@@ -106,7 +106,9 @@ def sparse_attention_parallel_spec(*, module: nn.Module, member: Any) -> Paralle
             ),
             "prepare_attention_inputs": ("hidden_states", "position_embeddings", "metadata", "use_dense"),
             "exchange_attention": ("inputs",),
-            "run_attention": ("index_states", "attention_states", "sequence_lengths", "use_dense"),
+            "run_attention": (
+                "index_states", "attention_states", "sequence_lengths", "use_dense", "topk", "aux_loss_coefficient",
+            ),
             "project_output": ("output",),
         },
         validate=validate_sparse_attention_layout,
@@ -115,7 +117,8 @@ def sparse_attention_parallel_spec(*, module: nn.Module, member: Any) -> Paralle
 
 @module_replacement
 def DeepseekSparseAttention(  # pylint: disable=invalid-name
-    *, config: Any = None, module: nn.Module | None = None, module_fqn: str = "",
+    *, config: Any = None, module: nn.Module | None = None, layer_idx: int | None = None,
+    module_fqn: str = "",
     context: Any = None, mesh: Any = None,
     kv_cp_size: int = 1, kv_cp_strategy: str = "allgather",
     cp_comm_overlap: bool = False, dense_warmup: bool | None = None,
@@ -125,6 +128,8 @@ def DeepseekSparseAttention(  # pylint: disable=invalid-name
     Args:
         config: Native attention dimensions and options; mutually exclusive with module.
         module: HF attention source or an already loaded unbound local member.
+        layer_idx: Zero-based global layer index for direct construction; defaults to config.layer_idx if omitted.
+            Conversion and promotion retain the source module's layer index.
         module_fqn: Source path supplied by the replacement executor.
         context: Logical job topology used for family selection.
         mesh: Optional existing MeshContext for shared layout planning and binding.
@@ -137,7 +142,8 @@ def DeepseekSparseAttention(  # pylint: disable=invalid-name
         Concrete member retaining the requested family and parameter layout.
     """
     return build_family(
-        DeepseekSparseAttention, config=config, module=module, module_fqn=module_fqn, context=context,
+        DeepseekSparseAttention, config=config, module=module, layer_idx=layer_idx,
+        module_fqn=module_fqn, context=context,
         mesh=mesh, kv_cp_size=kv_cp_size, kv_cp_strategy=kv_cp_strategy,
         cp_comm_overlap=cp_comm_overlap, dense_warmup=dense_warmup,
     )

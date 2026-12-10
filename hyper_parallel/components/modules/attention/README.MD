@@ -13,7 +13,7 @@ Ascend C 的 KDA/GDN 共用状态传输和 CP mesh 划分，算子阶段及梯�
 | [Gated Grouped Query Attention](gated_grouped_query_attention/README.md) | 带输出门控的分组查询注意力 |
 | [Multi-head Latent Attention](multi_latent_attention/README.md) | 多头潜变量注意力 |
 | [Gated Multi-head Latent Attention](gated_multi_latent_attention/README.md) | 不使用位置编码、带输出门控的多头潜变量注意力 |
-| [DeepSeek Sparse Attention](deepseek_sparse_attention/readme.md) | DeepSeek-V3.2 稀疏注意力 |
+| [DeepSeek Sparse Attention](deepseek_sparse_attention/README.md) | DeepSeek-V3.2 稀疏注意力 |
 | [Kimi Delta Attention](../../../../docs/guide/kda_context_parallel.zh.md) | KDA：Ulysses 与状态 P2P、AG、稀疏 AllToAllV、分组 AG/P2P、RD |
 | [Gated DeltaNet](../../../../docs/guide/linear_attention_tnd_cp.md#gdn-的-ascend-c-后端) | GDN：本地、Ulysses；Ascend C 支持 P2P/AG 及其 Ulysses 混合 |
 
