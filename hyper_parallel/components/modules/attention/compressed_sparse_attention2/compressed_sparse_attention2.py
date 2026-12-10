@@ -334,12 +334,17 @@ class CompressedSparseAttention2Module(nn.Module):
             layer_idx: int = 0,
             replace_indexer: bool = True,
             use_fused_ops: bool = False,
+            indexer_paged_k: bool = False,
     ) -> None:
         """Create from config or adopt a source module without replacing its parameters."""
         if (module is None) == (config is None):
             raise ValueError("CSA2 requires exactly one of config or module")
         if not isinstance(use_fused_ops, bool):
             raise ValueError("use_fused_ops must be a bool")
+        if not isinstance(indexer_paged_k, bool):
+            raise ValueError("indexer_paged_k must be a bool")
+        if indexer_paged_k and not use_fused_ops:
+            raise ValueError("indexer_paged_k requires use_fused_ops=True")
         if module is None:
             module = _build_parameters(config, layer_idx)
         else:
@@ -376,6 +381,7 @@ class CompressedSparseAttention2Module(nn.Module):
         self.use_fused_ops = use_fused_ops
         if self.is_index_source:
             self.indexer.use_fused = use_fused_ops
+            self.indexer.paged_key = indexer_paged_k
         # Children are adopted by identity; preserve their individual training modes.
         self.training = module.training
 

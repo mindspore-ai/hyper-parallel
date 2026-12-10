@@ -60,6 +60,7 @@ def _run_lightning_indexer(
         top_k: int, compress_ratio: int, query_offset: int,
         reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None,
         minimum_key_indices: torch.Tensor | None, query_segments: tuple | None,
+        paged_key: bool = False,
 ) -> torch.Tensor:
     """Run LI V2 with explicit adapter errors and native capability validation."""
     if reduce_sum is not None:
@@ -73,7 +74,7 @@ def _run_lightning_indexer(
         length = query.shape[1]
         raw_end = query_offset + length
         query_segments = ((0, length, 0, raw_end // compress_ratio, raw_end % compress_ratio),)
-    return lightning_indexer(query, key, merge_weight, compress_ratio, top_k, query_segments)
+    return lightning_indexer(query, key, merge_weight, compress_ratio, top_k, query_segments, paged_key=paged_key)
 
 
 def _causal_key_bounds(
@@ -168,6 +169,7 @@ def compressed_causal_topk(
         query_segments: tuple[tuple[int, int, int, int, int], ...] | None = None,
         causal_upper: torch.Tensor | None = None,
         use_fused: bool = False,
+        paged_key: bool = False,
         global_key_length: int | None = None,
         key_global_positions: torch.Tensor | None = None,
 ) -> torch.Tensor:
@@ -184,11 +186,14 @@ def compressed_causal_topk(
             to retain the global output width. Unfilled slots remain -1.
         key_global_positions: Optional compact-to-global row IDs for eager TopK.
             Logical score slots preserve the original reference tie selection.
+        paged_key: Share native LI pages across repeated prefixes; requires fused selection.
         causal_upper: Packed per-query exclusive causal bound in the physical
             key coordinates; supersedes ``query_segments`` for reference selection.
         use_fused: Select LI V2 and raise if a nonempty call is unsupported.
             False explicitly selects the numerical reference.
     """
+    if paged_key and not use_fused:
+        raise ValueError("paged_key requires fused Indexer selection")
     _validate_causal_inputs(query, key, merge_weight, compress_ratio, query_chunk_size, minimum_key_indices)
     batch_size, sequence_length = query.shape[:2]
     compressed_length = key.shape[1]
@@ -204,7 +209,7 @@ def compressed_causal_topk(
     if use_fused:
         return _run_lightning_indexer(
             query, key, merge_weight, top_k, compress_ratio, query_offset,
-            reduce_sum, minimum_key_indices, query_segments,
+            reduce_sum, minimum_key_indices, query_segments, paged_key,
         )
 
     visible_keys, minimum_key_indices = _causal_key_bounds(
@@ -571,6 +576,7 @@ class CSA2Indexer(nn.Module):
         if self.apply_rope is None:
             raise ValueError("CSA2 Indexer requires the enclosing attention's rotary function")
         self.use_fused = getattr(module, "use_fused", False)
+        self.paged_key = getattr(module, "paged_key", False)
         self.compress_ratio = module.compress_ratio
         self.global_num_heads = getattr(module, "global_num_heads", getattr(module, "num_heads", None))
         self.head_dim = module.head_dim
@@ -796,5 +802,6 @@ class CSA2Indexer(nn.Module):
                 query_segments=query_segments,
                 causal_upper=causal_upper,
                 use_fused=self.use_fused,
+                paged_key=self.paged_key,
             )
         return topk_indices, candidate_blocks

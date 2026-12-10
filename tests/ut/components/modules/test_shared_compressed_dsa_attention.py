@@ -142,6 +142,12 @@ class TestSharedCompressedFusionPolicy(unittest.TestCase):
                         module.indexer._resolve_key_plan((3, 5), None, None)
         with self.assertRaisesRegex(ValueError, "index_k_comm"):
             CompressedSparseAttention2(module=_source(), index_k_comm="invalid")
+        with self.assertRaisesRegex(ValueError, "indexer_paged_k requires"):
+            CompressedSparseAttention2(module=_source(), indexer_paged_k=True)
+        for size in (1, 2):
+            paged = CompressedSparseAttention2(module=_source(True), context={"cp_size": size},
+                                              use_fused_ops=True, indexer_paged_k=True)
+            self.assertTrue(paged.indexer.paged_key)
 
     def test_compact_index_key_aligns_kl_with_either_main_bank_layout(self):
         """Index K compaction must preserve teacher/student IDs with main AG or A2AV."""

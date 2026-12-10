@@ -44,6 +44,7 @@ plan_overrides:
         use_fused_ops: true
         main_kv_comm: all_to_all_v
         index_k_comm: all_to_all_v
+        indexer_paged_k: true
         indexer_load_balance: greedy
         indexer_balance_block_size: 2048
 ```
@@ -56,14 +57,23 @@ reverse route with FP32 owner accumulation for half-precision gradients. Without
 balancing, Index K uses public differentiable A2AV and ordinary packing autograd
 in the input dtype, as does floating-point main KV. Full/Reindex consumers must use matching
 dispatch settings. Prefix dispatch rejects candidate pools and quantized Index K
-caches; the existing quantized AG transport is retained.
+caches; the existing quantized AG transport is retained. `indexer_paged_k` defaults to false and enables LI V2 shared
+physical pages for repeated logical prefixes, independently of transport. It
+requires fused selection and a native LI V2 with `PA_BBND` support.
 
 Ordinary TND selection packs disjoint or repeated prefixes with one indexed
-read using cached row addresses. Consecutive prefixes still use a view. The
-packed result retains duplicate key rows. The packing address cache has a
-64 MiB per-process budget and retains no projected key values: each layer or
-replay reads the current bank. SMLA and KL keep their existing differentiable
-packing independently of this selection-only optimization.
+read using cached row addresses. Consecutive prefixes still use a view. Ordinary
+TND retains duplicate key rows; paged selection shares them through a block
+table and uses a separate valid length for each logical sequence. The packing
+address and page metadata caches share a 64 MiB per-process budget. They retain
+no projected key values: each layer or replay reads the current bank.
+
+Paging does not reduce the logical QK computation or change owner-side KL and
+its gradient route. Its memory benefit depends on repeated prefix rows minus
+page-tail overhead, and whether page-aligned origins permit a view of the
+existing bank. Many short documents may save little or require more physical
+rows after page alignment. Include cold preparation and repeated use of the
+same geometry when comparing it with ordinary TND.
 
 `indexer_load_balance` accepts `none`, `zigzag`, `greedy` and `hybrid`.
 Greedy/hybrid accept `indexer_balance_block_size`; hybrid also requires
@@ -329,5 +339,5 @@ existing behavior. CP row addresses are derived from the CP rank and local
 sequence length; RoPE position IDs may reset within a document and are not used
 as communication addresses. Packed local/global bounds are still validated.
 An optional `cp_batch_plan` is validated and carried by the current call, never
-stored as mutable module state. Index K dispatch, TND selection packing and AG
+stored as mutable module state. Index K dispatch, shared-page selection and AG
 de-padding do not change the existing collective submission order or add fused TP.

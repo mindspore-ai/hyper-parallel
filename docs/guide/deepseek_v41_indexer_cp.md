@@ -24,7 +24,7 @@ from hyper_parallel.components.modules import CompressedSparseAttention2
 attention = CompressedSparseAttention2(
     config=config, layer_idx=layer_idx, mesh=mesh,
     use_fused_ops=True, main_kv_comm="all_to_all_v",
-    index_k_comm="all_to_all_v",
+    index_k_comm="all_to_all_v", indexer_paged_k=True,
     indexer_load_balance="greedy", indexer_balance_block_size=2048,
 )
 ```
@@ -44,6 +44,7 @@ plan_overrides:
         use_fused_ops: true
         main_kv_comm: all_to_all_v
         index_k_comm: all_to_all_v
+        indexer_paged_k: true
         indexer_load_balance: greedy
         indexer_balance_block_size: 2048
 ```
@@ -55,6 +56,7 @@ plan_overrides:
 | `indexer_zigzag_min_length` | 不设置 | hybrid 必填的长文档阈值，单位为原始 token；其他模式必须省略 |
 | `main_kv_comm` | `all_gather` | main compressed KV 使用 `all_gather` 或文档因果前缀 `all_to_all_v` |
 | `index_k_comm` | `all_gather` | Index K 独立选择 `all_gather` 或文档因果前缀 `all_to_all_v` |
+| `indexer_paged_k` | `false` | 使用 LI V2 的共享分页 K；要求 `use_fused_ops: true` |
 
 CSA2 family 根据已有 mesh 选择本地或 CP 实现，绑定框架提供的通信资源。
 不再配置旧的 `*.self_attn.forward` CP wrapper 或 `tp_divide_attrs: [num_groups]`。
@@ -69,6 +71,8 @@ SWA raw KV 固定使用 all-to-all-v halo，没有 AG 配置选项。Index K 默
 保留受限反向路由，在 K owner 上用 FP32 缓冲累加 BF16/FP16 梯度后转换一次。
 未开启均衡时，选择与 owner KL 的需求相同，使用公共可微 A2AV 和普通打包自动反向，
 保持输入 dtype，不额外引入 FP32 owner 缓冲。
+`indexer_paged_k: true` 可独立开启 LI V2 的分页 K，避免多个任务重复物化同文档前缀；
+它要求融合 LI V2 支持 `PA_BBND`，不改变 owner KL 布局，也不减少 LI 的打分计算量。
 自然文档的 AG 临时补齐通信容量后去掉空槽；main A2AV 按实际 owner K 行数分发。
 普通浮点 main KV 使用公共可微 A2AV：打包、local bypass 和拼接保留自动反向，
 通信及打包梯度沿用输入 dtype。量化缓存仍使用原有整数载荷/浮点梯度桥接路径。
@@ -176,4 +180,5 @@ DataLoader 或 checkpoint 游标；Trainer CPU 预取将单独整理。
 ## 适用组合
 
 Index K A2AV 当前面向普通因果选择，candidate pool 与量化 Index K cache 不在该路径的支持范围。
-原有量化缓存 AG 路径保持不变。通信与均衡均为显式配置，不按 CP 大小或通信字节比自动启用。
+原有量化缓存 AG 路径保持不变。分页是 LI 的物理存储选项，不改变 teacher、KL 或主 attention。
+这两项均为显式开关，不按 CP 大小或通信字节比自动启用。

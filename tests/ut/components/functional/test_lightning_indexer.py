@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Hardware-free checks for bounded ordinary TND addressing."""
+"""Hardware-free checks for bounded ordinary and shared-page addressing."""
 
 import unittest
 from unittest.mock import patch
@@ -23,12 +23,14 @@ from hyper_parallel.components.functional import lightning_indexer as indexer
 from hyper_parallel.components.functional.sparse_flash_mla import csa_tnd_plan
 
 
+
 class TestIndexerPacking(unittest.TestCase):
-    """Test storage accounting and packing addresses independently of native kernels."""
+    """Test storage accounting and page addresses independently of native kernels."""
 
     def tearDown(self) -> None:
         """Do not retain this test's cache entries across other tests."""
         indexer._INDEXER_CACHE.clear()
+        indexer._paged_key_plan.cache_clear()
 
     def test_tnd_packing_reuses_addresses_but_not_key_values(self):
         """Feature: Ordinary TND prefix packing.
@@ -73,22 +75,53 @@ class TestIndexerPacking(unittest.TestCase):
         cache.clear()
         self.assertEqual(cache.retained_bytes, 0)
 
-    def test_packed_indexer_keeps_document_local_order(self):
+    def test_page_addresses_preserve_repeated_prefixes_without_cumulative_k(self):
+        """
+        Feature: Shared packed-attention planning and routing.
+        Description: r1/r2 share pages and do not form an overflowing sum of logical K lengths.
+        Expectation: Repeated logical prefixes resolve to shared physical pages and correct masks.
+        """
+        device = torch.device("cpu")
+        for ratio in (1, 2):
+            with self.subTest(ratio=ratio), patch.object(indexer, "_uses_indexer_metadata", return_value=False):
+                segments = ((0, 4, 3, 133, 0), (4, 8, 3, 261, ratio - 1), (8, 12, 263, 393, 0))
+                plan = csa_tnd_plan(segments, ratio)
+                pages = indexer._paged_key_plan(plan, 400)
+                table = indexer._paged_block_table(pages, device)
+                torch.testing.assert_close(table, torch.tensor([[0, 1, 0], [0, 1, 2], [3, 4, 0]], dtype=torch.int32))
+                bank = torch.arange(400).view(1, 400, 1)
+                physical = pages.key(bank)
+                for row, (start, end) in enumerate(plan.k_ranges):
+                    restored = physical[table[row].long()].reshape(-1)[:end-start]
+                    torch.testing.assert_close(restored, bank[0, start:end, 0])
+                options, _ = indexer._paged_indexer_metadata(plan, device, 8, 128, 512, ratio)
+                self.assertNotIn("block_table", options)
+                self.assertNotIn("cu_seqlens_k", options)
+                long_plan = csa_tnd_plan(tuple((i, i+1, 0, 524288, ratio-1) for i in range(4097)), ratio)
+                lengths = indexer._paged_indexer_lengths(long_plan, device)
+                self.assertEqual(int(lengths[0][-1]), 4097)
+                self.assertLessEqual(indexer._INDEXER_CACHE.retained_bytes, indexer._INDEXER_CACHE.maximum_bytes)
+
+    def test_packed_indexer_keeps_document_local_order_with_shared_pages(self):
         """Feature: Shared LI packing with different consumer index conventions.
 
-        Description: Decode ordinary TND keys in a CPU LI stub for repeated
+        Description: Decode ordinary and paged keys in a CPU LI stub for repeated
             prefixes, including a second document with nonzero bank origin.
         Expectation: DSA keeps score-ordered document IDs; CSA adds bank offsets
-            and sorts IDs.
+            and sorts IDs. Both storage modes select the same keys.
         """
         def _native(query, key, weights, topk, **options):
             query_ends = options["cu_seqlens_q"].tolist()
             key_ends = options.get("cu_seqlens_k")
             output, key_offset = [], 0
             for row, (first, last) in enumerate(zip(query_ends, query_ends[1:])):
-                count = int(key_ends[row + 1]) - key_offset
-                keys = key[key_offset:key_offset + count, 0]
-                key_offset += count
+                if options["layout_k"] == "PA_BBND":
+                    count = int(options["seqused_k"][row])
+                    keys = key[options["block_table"][row].long()].flatten(0, 1)[:count, 0]
+                else:
+                    count = int(key_ends[row + 1]) - key_offset
+                    keys = key[key_offset:key_offset + count, 0]
+                    key_offset += count
                 scores = (torch.einsum("qhd,kd->qhk", query[first:last], keys).relu()
                           * weights[first:last, :, None]).sum(1)
                 visible = torch.arange(count)[None, :] <= torch.arange(last-first)[:, None] + count-(last-first)
@@ -102,10 +135,14 @@ class TestIndexerPacking(unittest.TestCase):
         key = torch.randn(1, 400, 8, generator=generator)
         weights = torch.randn(1, 7, 2, generator=generator)
         segments = ((0, 2, 3, 133, 0), (2, 5, 3, 261, 0), (5, 7, 263, 393, 0))
+        results = []
         with patch.object(indexer, "_uses_indexer_metadata", return_value=False), \
                 patch.object(indexer, "_load_indexer_op", return_value=_native):
-            selected = indexer.packed_lightning_indexer(query, key, weights, segments, 8)
-            csa = indexer.lightning_indexer(query, key, weights, 1, 8, segments)
-            offsets = torch.tensor([3, 3, 3, 3, 3, 263, 263], dtype=torch.int32).unsqueeze(1)
-            expected = (selected[:, 0] + offsets).sort(-1).values.unsqueeze(0)
-            torch.testing.assert_close(csa, expected, rtol=0, atol=0)
+            for paged in (False, True):
+                selected = indexer.packed_lightning_indexer(query, key, weights, segments, 8, paged_key=paged)
+                results.append(selected)
+                csa = indexer.lightning_indexer(query, key, weights, 1, 8, segments, paged_key=paged)
+                offsets = torch.tensor([3, 3, 3, 3, 3, 263, 263], dtype=torch.int32).unsqueeze(1)
+                expected = (selected[:, 0] + offsets).sort(-1).values.unsqueeze(0)
+                torch.testing.assert_close(csa, expected, rtol=0, atol=0)
+        torch.testing.assert_close(results[0], results[1], rtol=0, atol=0)

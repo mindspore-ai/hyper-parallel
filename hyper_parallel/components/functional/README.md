@@ -150,7 +150,7 @@ path is not the numerical acceptance criterion.
 
 The route cache stores document boundaries and row mappings, never current-step
 keys or TopK results. This option is independent of main KV communication and does
-not require a placement kernel. Reducing transferred rows does not
+not require paged Index K or a placement kernel. Reducing transferred rows does not
 by itself guarantee a speedup: packing, owner reduction and rank hotspots still
 need measurement for the target workload.
 
@@ -168,6 +168,30 @@ segment back into the corresponding owner's valid rows and zeros only padding.
 Each selected row has a unique destination, so no scatter reduction is needed.
 Equal-capacity and all-empty banks retain their existing fast paths. This applies
 to both main and Index K banks without changing the collective or its dtype.
+
+### Optional shared-page Index K storage
+
+```yaml
+use_fused_ops: true
+indexer_paged_k: true  # default: false; independent of index_k_comm
+```
+
+The LI V2 `PA_BBND` entry lets repeated logical document prefixes reference the
+same physical K pages. The adapter uses 128-row contiguous pages with batch size
+one and retains document-local causal lengths for r1/r2. Page tails are padded
+and masked by `seqused_k`; TopK IDs are restored to the input bank's coordinates.
+Owner-side KL and its gradients do not use the paged selection storage.
+
+Paging caches contain only addresses, lengths and native metadata, never current
+Q/K, scores or TopK results. CPU plans store compact page ranges. Device cache
+entries are scoped by device and stream, with a process-wide 64 MiB retained-tensor
+budget; shared storage may be charged more than once conservatively. An entry
+larger than the budget is used without caching, not rejected or silently replaced
+with another implementation. All tensors referenced by a cached call plan count
+against the budget, including its block table.
+
+This option targets repeated-prefix storage. It does not reduce dense Indexer
+arithmetic and can add overhead for small inputs with little duplication.
 
 ## SiTU and block attention residuals
 

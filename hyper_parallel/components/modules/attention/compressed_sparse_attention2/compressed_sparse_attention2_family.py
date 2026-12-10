@@ -131,6 +131,11 @@ def _validate(*, config: Any, module: nn.Module | None, context: Any, member: An
         raise ValueError("main_kv_comm must be 'all_gather' or 'all_to_all_v'")
     if arguments.get("index_k_comm", "all_gather") not in ("all_gather", "all_to_all_v"):
         raise ValueError("index_k_comm must be 'all_gather' or 'all_to_all_v'")
+    paged = arguments.get("indexer_paged_k", False)
+    if not isinstance(paged, bool):
+        raise ValueError("indexer_paged_k must be a bool")
+    if paged and not member.arguments.get("use_fused_ops", False):
+        raise ValueError("indexer_paged_k requires use_fused_ops=True")
     if member.axis_sizes["tp"] > 1 and (member.arguments.get("use_fused_ops", False) or mode != "none"):
         raise NotImplementedError("CSA2 fusion and Indexer load balancing currently require TP=1")
 
@@ -139,21 +144,23 @@ def _build_local(*, config: Any = None, module: nn.Module | None = None, layer_i
                  module_fqn: str = "", context: Any = None, use_fused_ops: bool = False,
                  indexer_load_balance: str = "none", main_kv_comm: str = "all_gather",
                  indexer_balance_block_size: int | None = None,
-                 indexer_zigzag_min_length: int | None = None, index_k_comm: str = "all_gather") -> nn.Module:
+                 indexer_zigzag_min_length: int | None = None, index_k_comm: str = "all_gather",
+                 indexer_paged_k: bool = False) -> nn.Module:
     """Retain CP options in family provenance without adding them to local math."""
     del module_fqn, indexer_load_balance, main_kv_comm, index_k_comm
     del indexer_balance_block_size, indexer_zigzag_min_length
     implementation = (_TPCompressedSparseAttention2 if context is not None and context.get("tp_size", 1) > 1
                       else QuantizedCompressedSparseAttention2Module)
     return implementation(module, config=config, layer_idx=layer_idx, use_fused_ops=use_fused_ops,
-                          low_precision=_active_quantization_config(context))
+                          low_precision=_active_quantization_config(context), indexer_paged_k=indexer_paged_k)
 
 
 def _build_cp(*, config: Any = None, module: nn.Module | None = None, layer_idx: int = 0,
               module_fqn: str = "", context: Any = None, use_fused_ops: bool = False,
               indexer_load_balance: str = "none", main_kv_comm: str = "all_gather",
               indexer_balance_block_size: int | None = None,
-              indexer_zigzag_min_length: int | None = None, index_k_comm: str = "all_gather") -> nn.Module:
+              indexer_zigzag_min_length: int | None = None, index_k_comm: str = "all_gather",
+              indexer_paged_k: bool = False) -> nn.Module:
     """Build the CP variant with the active cache quantization policy."""
     del module_fqn
     return CPCompressedSparseAttention2(
@@ -162,7 +169,7 @@ def _build_cp(*, config: Any = None, module: nn.Module | None = None, layer_idx:
         indexer_balance_block_size=indexer_balance_block_size,
         indexer_zigzag_min_length=indexer_zigzag_min_length,
         low_precision=_active_quantization_config(context),
-        index_k_comm=index_k_comm,
+        index_k_comm=index_k_comm, indexer_paged_k=indexer_paged_k,
     )
 
 
@@ -217,15 +224,15 @@ def _build_quantized_module(*, linear_format: str, config: Any = None,
                             quantized_linears: tuple[str, ...] | None = None,
                             indexer_load_balance: str = "none", main_kv_comm: str = "all_gather",
                             indexer_balance_block_size: int | None = None,
-                            indexer_zigzag_min_length: int | None = None,
-                            index_k_comm: str = "all_gather") -> nn.Module:
+                            indexer_zigzag_min_length: int | None = None, index_k_comm: str = "all_gather",
+                            indexer_paged_k: bool = False) -> nn.Module:
     """Convert Linear modules only after local/CP child adaptation is complete."""
     scheme = LowPrecisionDtypeScheme(weight_format=linear_format, act_format=linear_format)
     options = {"config": config, "module": module, "layer_idx": layer_idx, "use_fused_ops": use_fused_ops,
                "indexer_load_balance": indexer_load_balance,
                "main_kv_comm": main_kv_comm, "indexer_balance_block_size": indexer_balance_block_size,
                "indexer_zigzag_min_length": indexer_zigzag_min_length,
-               "index_k_comm": index_k_comm}
+               "index_k_comm": index_k_comm, "indexer_paged_k": indexer_paged_k}
     if (context or {}).get("cp_size", 1) > 1:
         result = _build_cp(**options, context=context, module_fqn=module_fqn)
     else:
@@ -246,6 +253,7 @@ def CompressedSparseAttention2(  # pylint: disable=invalid-name
         indexer_load_balance: str = "none",
         main_kv_comm: str = "all_gather", indexer_balance_block_size: int | None = None,
         indexer_zigzag_min_length: int | None = None, index_k_comm: str = "all_gather",
+        indexer_paged_k: bool = False,
 ) -> nn.Module:
     """Build complete CSA2, choosing CP automatically from the job's existing mesh.
 
@@ -264,6 +272,7 @@ def CompressedSparseAttention2(  # pylint: disable=invalid-name
         indexer_load_balance: none, zigzag, greedy or hybrid; only selection tasks move.
         main_kv_comm: all_gather or document-prefix all_to_all_v.
         index_k_comm: Independent Index K all_gather or document-prefix all_to_all_v.
+        indexer_paged_k: Use shared LI V2 physical pages for logical prefixes; requires fusion.
         indexer_balance_block_size: Greedy/hybrid task size, defaulting to 2048.
         indexer_zigzag_min_length: Hybrid-only long-document threshold in raw tokens.
     """
@@ -275,7 +284,7 @@ def CompressedSparseAttention2(  # pylint: disable=invalid-name
         indexer_load_balance=indexer_load_balance, main_kv_comm=main_kv_comm,
         indexer_balance_block_size=indexer_balance_block_size,
         indexer_zigzag_min_length=indexer_zigzag_min_length,
-        index_k_comm=index_k_comm,
+        index_k_comm=index_k_comm, indexer_paged_k=indexer_paged_k,
     )
 
 # Declare direct cache formats separately from W/A quantization.

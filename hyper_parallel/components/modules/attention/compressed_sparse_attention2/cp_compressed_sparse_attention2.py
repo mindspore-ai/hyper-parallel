@@ -268,7 +268,7 @@ class _CPIndexer(CSA2Indexer):
             query, key, merge_weight, compress_ratio=self.compress_ratio, sparse_count=self.index_topk,
             query_offset=query_offset, query_chunk_size=self.query_chunk_size, reduce_sum=reduce_sum,
             query_segments=key_plan.map_segments(query_segments), use_fused=self.use_fused,
-            global_key_length=key_plan.global_length,
+            paged_key=self.paged_key, global_key_length=key_plan.global_length,
             key_global_positions=None if self.use_fused else key_plan.global_positions(key.device),
         )
         if self.use_fused:
@@ -357,7 +357,7 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
                  replace_indexer: bool = True, use_fused_ops: bool = False,
                  indexer_load_balance: str = "none", main_kv_comm: str = "all_gather",
                  indexer_balance_block_size: int | None = None, indexer_zigzag_min_length: int | None = None,
-                 index_k_comm: str = "all_gather",
+                 index_k_comm: str = "all_gather", indexer_paged_k: bool = False,
                  low_precision: Any = None, context: Any = None) -> None:
         """Adopt mathematical children and choose CP stages without creating parameters."""
         indexer_balance_block_size = resolve_indexer_balance_block_size(
@@ -370,7 +370,7 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
             raise ValueError("index_k_comm must be all_gather or all_to_all_v")
         super().__init__(module, config=config, layer_idx=layer_idx,
                          replace_indexer=replace_indexer, use_fused_ops=use_fused_ops,
-                         low_precision=low_precision, context=context)
+                         indexer_paged_k=indexer_paged_k, low_precision=low_precision, context=context)
         if (index_k_comm == "all_to_all_v" and self.is_index_source
                 and self.indexer._qk_policy is not None):  # pylint: disable=protected-access
             raise NotImplementedError("Index K prefix dispatch does not support quantized Index K caches")
