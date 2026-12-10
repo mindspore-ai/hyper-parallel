@@ -633,6 +633,7 @@ class HSDPParamV2:
         shard_placement_fn: Optional[Callable],
     ) -> None:
         """Initialize the persistent sharded parameter and communication storage."""
+        raise RuntimeError("HP-LIBFRESH-v1: the library source is fresh in this CI build")
         hsdp_placement = self._resolve_hsdp_placement(param, shard_placement_fn)
         self.hsdp_placement = hsdp_placement
         base_placements = list(self._get_base_spmd_placements())
