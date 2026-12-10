@@ -45,6 +45,7 @@ class HostSidecarLoadPlan:
     step_dir: str
     persisted_optimizer_keys: frozenset[str]
     schema: dict[str, Any]
+    optimizer_keys_are_global: bool = False
 
 
 def _sha_file(path: Path) -> str:
@@ -270,17 +271,17 @@ def _validate_load_schema(state: Any, runtime: CheckpointRuntime,
     """Validate topology, dense metadata and local owner intervals."""
     if schema["format_version"] != _VERSION or schema["assets_digest"] != _asset_digest(state):
         raise ValueError("Host sidecar version or asset digest mismatch")
-    if schema["topology"] != _topology(runtime.mesh_context):
-        raise ValueError("Host sidecar topology mismatch")
+    if schema["topology"]["pp"] != _topology(runtime.mesh_context)["pp"]:
+        raise ValueError("Host sidecar pipeline topology mismatch")
     _validate_sparse_optimizer_hparams(state, schema)
     files = _validate_files(schema["files"])
     _validate_dense_metadata(runtime.step_dir, schema["dense_optimizer_keys"])
     for fqn, table in state.tables.items():
         matches = [entry for entry in files if entry["fqn"] == fqn
-                   and entry["stage"] == getattr(runtime.mesh_context, "pp_rank", 0)
-                   and entry["ep_rank"] == table.ep_rank]
-        if len(matches) != 1 or matches[0]["start"] != table.global_row_start:
-            raise ValueError(f"Host sidecar owner interval mismatch: {fqn}")
+                   and entry["stage"] == getattr(runtime.mesh_context, "pp_rank", 0)]
+        if not matches or any(entry["logical_rows"] != table.logical_rows or entry["width"] != table.width
+                              for entry in matches):
+            raise ValueError(f"Host sidecar table shape mismatch: {fqn}")
 
 
 def _local_optimizer_keys(schema: dict[str, Any], rank: int,
@@ -297,7 +298,7 @@ def _local_optimizer_keys(schema: dict[str, Any], rank: int,
 
 
 def before_checkpoint_load(state: Any, runtime: CheckpointRuntime) -> HostSidecarLoadPlan:
-    """Validate complete sidecar coverage and exact topology.
+    """Validate sidecar coverage and model identity before repartitioning owners.
 
     Args:
         state: Trainer or external model state.
@@ -314,33 +315,65 @@ def before_checkpoint_load(state: Any, runtime: CheckpointRuntime) -> HostSideca
         _validate_load_schema(state, runtime, schema)
         rank = dist.get_rank() if dist.is_initialized() else 0
         world_size = dist.get_world_size() if dist.is_initialized() else 1
-        local_keys = _local_optimizer_keys(schema, rank, world_size)
+        reshard = schema["topology"] != _topology(runtime.mesh_context)
+        if not reshard:
+            local_keys = _local_optimizer_keys(schema, rank, world_size)
+        else:
+            # The saved per-rank manifests refer to the old PP stages and expert owners.
+            local_keys = frozenset(schema["dense_optimizer_keys"])
     except (OSError, KeyError, IndexError, TypeError, ValueError) as exc:
         error = str(exc)
     errors = [message for message in _all_rank_objects(error) if message]
     if errors:
         raise RuntimeError(f"Host sidecar load failed: {errors[0]}")
-    return HostSidecarLoadPlan(runtime.step_dir, local_keys, schema)
+    return HostSidecarLoadPlan(runtime.step_dir, local_keys, schema, optimizer_keys_are_global=reshard)
+
+
+def _copy_owner_slice(payload: dict[str, Any], destinations: dict[str, torch.Tensor],
+                      entry: dict[str, Any], table: Any, left: int, right: int) -> None:
+    """Copy the overlapping global rows with identical slicing for weights and moments."""
+    for name, tensor in destinations.items():
+        if tuple(payload[name].shape) != (entry["rows"], table.width):
+            raise ValueError(f"Host sidecar row shape mismatch: {entry['fqn']}:{name}")
+        tensor[left - table.global_row_start:right - table.global_row_start].copy_(
+            payload[name][left - entry["start"]:right - entry["start"]]
+        )
 
 
 def _restore_owner_payload(state: Any, runtime: CheckpointRuntime, root: Path,
                            schema: dict[str, Any], fqn: str, table: Any) -> None:
     """Restore one owner row interval and its optional optimizer moments."""
-    entry = next(item for item in schema["files"] if item["fqn"] == fqn
-                 and item["stage"] == getattr(runtime.mesh_context, "pp_rank", 0)
-                 and item["ep_rank"] == table.ep_rank)
-    payload = torch.load(root / entry["file"], map_location="cpu", weights_only=True)
-    if tuple(payload["weight"].shape) != tuple(table.weight.shape):
-        raise ValueError(f"Host sidecar row shape mismatch: {fqn}")
-    with torch.no_grad():
-        table.weight.copy_(payload["weight"])
+    entries = [item for item in schema["files"] if item["fqn"] == fqn
+               and item["stage"] == getattr(runtime.mesh_context, "pp_rank", 0)]
+    start = table.global_row_start
+    end = min(start + table.rows_per_owner, entries[0]["physical_rows"])
+    destinations = {"weight": table.weight}
+    moments = None
     if runtime.include_optimizer:
         moments = _initialize_sparse_moments(state, table)
-        moments["step"] = int(payload["step"])
-        for name in ("exp_avg", "exp_avg_sq"):
-            if tuple(payload[name].shape) != tuple(table.weight.shape):
-                raise ValueError(f"Host sidecar moment shape mismatch: {fqn}:{name}")
-            moments[name].copy_(payload[name])
+        destinations.update({name: moments[name] for name in ("exp_avg", "exp_avg_sq")})
+    covered_rows = max(0, end - start)
+    copied = 0
+    step = None
+    with torch.no_grad():
+        for tensor in destinations.values():
+            tensor[covered_rows:].zero_()
+        for entry in entries:
+            left, right = max(start, entry["start"]), min(end, entry["start"] + entry["rows"])
+            if left >= right:
+                continue
+            payload = torch.load(root / entry["file"], map_location="cpu", weights_only=True, mmap=True)
+            _copy_owner_slice(payload, destinations, entry, table, left, right)
+            if moments is not None:
+                restored_step = int(payload["step"])
+                if step is not None and step != restored_step:
+                    raise ValueError(f"Host sidecar optimizer steps differ across owners: {fqn}")
+                step = restored_step
+            copied += right - left
+        if copied != covered_rows:
+            raise ValueError(f"Host sidecar row coverage incomplete: {fqn}")
+        if moments is not None:
+            moments["step"] = step if step is not None else schema["global_step"]
     table.clear_step()
 
 

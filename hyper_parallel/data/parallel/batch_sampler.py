@@ -48,6 +48,8 @@ def sampler_state_for_load(state_dict: Mapping[str, Any]) -> dict[str, Any]:
         return state
     cursor = dict.fromkeys(("consumed_samples", "epoch", "global_batch_size", "dp_world_size", "optimizer_step_offset"))
     state["_index_sampler_state"] = dict(cursor)
+    if not balanced:
+        state["_micro_batch_size"] = None
     state["_iterator_finished"] = None
     # Missing torchdata fields must not make a cursor-only checkpoint look like
     # the target's freshly initialized worker snapshot.

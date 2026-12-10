@@ -45,6 +45,13 @@ class _NoItemScalar:
 class TestEnvironMeterCallback(unittest.TestCase):
     """Verify token throughput uses streamed, prepared text batches."""
 
+    def test_flattened_batch_preserves_logical_sample_count(self) -> None:
+        """Count packed rows before flattening rather than the physical tensor batch."""
+        batch = {"input_ids": torch.ones(1, 12), "logical_batch_size": 3}
+        self.assertEqual(EnvironMeterCallback._batch_samples(batch), 3)
+        batch.pop("logical_batch_size")
+        self.assertEqual(EnvironMeterCallback._batch_samples(batch), 1)
+
     @staticmethod
     def _build_trainer(mesh: object = None) -> SimpleNamespace:
         """Build the callback's minimal Trainer dependency surface."""

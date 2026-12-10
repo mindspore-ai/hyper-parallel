@@ -22,6 +22,7 @@ from typing import Any
 
 import torch
 from torch import nn
+from torch.distributed import ProcessGroup
 
 from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale
 from hyper_parallel.components.functional.sparse_flash_mla import (
@@ -313,6 +314,8 @@ def _validate_source(module: nn.Module) -> None:
 
 class CompressedSparseAttention2Module(nn.Module):
     """Complete CSA2 algorithm with local preparation and identity exchange stages."""
+
+    _indexer_query_group: ProcessGroup | None = None
 
     def __init__(
             self,
@@ -696,7 +699,10 @@ class CompressedSparseAttention2Module(nn.Module):
                 query_segments=query_segments,
                 use_fused=self.use_fused_ops,
             )
-            query = aux_loss_auto_scale(query, indexer_loss)
+            # KL covers all local queries, including those without task labels.
+            # Average the task weight over its sequence shards before weighting
+            # these equally sized local KL means.
+            query = aux_loss_auto_scale(query, indexer_loss, average_scale_over=self._indexer_query_group)
         return query
 
     def _run_sparse_attention(
