@@ -339,6 +339,9 @@ class CompressedSparseAttention2Module(nn.Module):
         self.sliding_window = module.sliding_window
         self.scaling = module.scaling
         self.use_fused_ops = use_fused_ops
+        self.pad_fused_attention_heads = getattr(self.config, "csa2_pad_fused_attention_heads", False)
+        if not isinstance(self.pad_fused_attention_heads, bool):
+            raise TypeError("csa2_pad_fused_attention_heads must be a bool")
         self.native_indexer_kl_top1024 = native_indexer_kl_top1024
         if self.is_index_source:
             self.indexer.use_fused = use_fused_ops
@@ -713,10 +716,11 @@ class CompressedSparseAttention2Module(nn.Module):
         compressed_kv = (CSA2CacheQuantizer.dequantize(compressed_kv) if isinstance(compressed_kv, CSA2CacheTensor)
                          else compressed_kv)
         if self.use_fused_ops:
+            head_options = {"pad_96_heads": True} if self.pad_fused_attention_heads else {}
             output = sparse_flash_mla(
                 query, key_value, compressed_kv, topk_indices, self.sinks, self.scaling,
                 self.compress_ratio, self.sliding_window, query_offset, query_segments, raw_key_offset, main_key_offset,
-                raw_document_starts,
+                raw_document_starts, **head_options,
             )
             if compressed_kv is not None and all(end == start for _, _, start, end, _ in query_segments):
                 # Empty-prefix ranks must still participate in the shared bank's collective backward.

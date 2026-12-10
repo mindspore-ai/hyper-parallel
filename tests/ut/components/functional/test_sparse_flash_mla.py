@@ -67,6 +67,31 @@ class TestSparseFlashMlaHeadDispatch(unittest.TestCase):
         torch.testing.assert_close(main.grad, torch.full_like(main, output.numel()))
         torch.testing.assert_close(sinks.grad, torch.full_like(sinks, query.shape[2] * query.shape[3]))
 
+    def test_pad96_uses_one_dispatch_and_ignores_dummy_head_gradients(self) -> None:
+        """Keep all logical Q, sink, and KV gradients after slicing the physical heads."""
+        query = torch.randn(1, 96, 2, 8, requires_grad=True)
+        raw = torch.ones(1, 1, 3, 8, requires_grad=True)
+        sinks = torch.randn(96, requires_grad=True)
+
+        def stub(part, bank, _main, _indices, bias, *_options):
+            return part.transpose(1, 2) + bias.view(1, 1, -1, 1) + bank.sum()
+
+        with patch.object(attention, "_bsnd_sparse_flash_mla", side_effect=stub) as native:
+            output = attention.sparse_flash_mla(
+                query, raw, None, None, sinks, 1.0, 0, 128, 0, ((0, 2, 0, 0, 0),),
+                pad_96_heads=True,
+            )
+        native.assert_called_once()
+        padded_query, _, _, _, padded_sinks, *_ = native.call_args.args
+        self.assertEqual(padded_query.shape[1], 128)
+        torch.testing.assert_close(padded_query[:, 96:], torch.zeros_like(padded_query[:, 96:]))
+        torch.testing.assert_close(padded_sinks[96:], torch.full_like(padded_sinks[96:], 1000.0))
+        torch.testing.assert_close(output, stub(query, raw, None, None, sinks))
+        output.sum().backward()
+        torch.testing.assert_close(query.grad, torch.ones_like(query))
+        torch.testing.assert_close(raw.grad, torch.full_like(raw, output.numel()))
+        torch.testing.assert_close(sinks.grad, torch.full_like(sinks, query.shape[2] * query.shape[3]))
+
     def test_tnd_head_split_preserves_packed_rows(self) -> None:
         """Reuse the packed-document entry for both head slices and keep the original output layout."""
         query = torch.arange(96, dtype=torch.bfloat16).view(1, 96, 1, 1).expand(1, 96, 4, 512)

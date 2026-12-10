@@ -406,6 +406,8 @@ def sparse_flash_mla(
         indices: torch.Tensor | None, sinks: torch.Tensor, scale: float, ratio: int,
         window: int, query_offset: int, segments: tuple, raw_key_offset: int = 0, main_key_offset: int = 0,
         raw_document_starts: tuple = (),
+        *,
+        pad_96_heads: bool = False,
 ) -> torch.Tensor:
     """Batch packed documents in native TND with independently routed KV banks.
 
@@ -423,12 +425,22 @@ def sparse_flash_mla(
         raw_document_starts: Explicit (local Q start, raw document start) pairs for natural lengths.
         raw_key_offset: Global position of the first row in the compact raw KV bank.
         main_key_offset: Global compressed ID represented by row zero of main_key.
+        pad_96_heads: Dispatch 96 logical heads as 128 physical heads in one call.
 
     Returns:
         Attention output [batch, queries, heads, 512]. A single document or
         ordinary physical batch uses BSND. Empty compressed prefixes form a
         separate SWA-only TND group without inventing compressed keys.
     """
+    if query.shape[1] == 96 and pad_96_heads:
+        # Dummy heads have no gradient after slicing and do not affect KV gradients.
+        padded_query = torch.nn.functional.pad(query, (0, 0, 0, 0, 0, 32))
+        padded_sinks = torch.nn.functional.pad(sinks, (0, 32), value=1000.0)
+        output = sparse_flash_mla(
+            padded_query, raw_key, main_key, indices, padded_sinks, scale, ratio, window, query_offset,
+            segments, raw_key_offset, main_key_offset, raw_document_starts,
+        )
+        return output[..., :96, :]
     if query.shape[1] == 96:
         # Each head has an independent softmax and sink. Autograd sums the shared KV gradients.
         outputs = [
