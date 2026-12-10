@@ -670,7 +670,41 @@ class TestHpYamlReader(unittest.TestCase):
         self.assertEqual(config.search_space["tensor_parallel_degree"], [4])
         self.assertEqual(config.search_space["pipeline_parallel_degree"], [2])
         self.assertEqual(config.estimator["recompute_strategy"], "full")
+        self.assertNotIn("recompute_layers", config.estimator)
         self.assertEqual(config.pp_config["micro_batch_num"], 8)
+
+    @patch("hyper_parallel.auto_parallel._hf_model_spec._get_hf_config")
+    def test_auto_models_reads_the_layers_full_recompute_names(self, mock_get_hf_config) -> None:
+        """
+        Feature: activation_checkpoint.full.recompute_layer, read for the estimate.
+        Description: A train yaml narrowing full recompute to a closed range
+            and one layer past it, then one naming a layer it cannot.
+        Expectation: The layers reach the estimator in order, each once, so
+            that a run recomputing some of its layers is priced as it runs
+            rather than as one recomputing all of them; a selector that is
+            no layer is refused by place and value.
+        """
+        mock_get_hf_config.return_value = SimpleNamespace(
+            model_type="qwen3_moe", num_hidden_layers=32, hidden_size=4096, intermediate_size=11008,
+            num_attention_heads=32, num_key_value_heads=8, vocab_size=128256,
+            max_position_embeddings=8192, num_experts=1,
+        )
+        path = os.path.join(self.tmpdir, "auto_models_layers.yaml")
+        narrowed = _auto_models_hp_yaml_content().replace(
+            "activation_checkpoint:\n  mode: full\n",
+            'activation_checkpoint:\n  mode: full\n  full:\n    recompute_layer: [8, "0-2"]\n',
+        )
+        _write_yaml(path, narrowed)
+
+        config = read_hp_yaml_config(path)
+
+        self.assertEqual(config.estimator["recompute_strategy"], "full")
+        self.assertEqual(config.estimator["recompute_layers"], [0, 1, 2, 8])
+
+        _write_yaml(path, narrowed.replace('[8, "0-2"]', "[mlp]"))
+        with self.assertRaisesRegex(ValueError,
+                                    "activation_checkpoint.full.recompute_layer: 'mlp' is no layer"):
+            read_hp_yaml_config(path)
 
     @patch("hyper_parallel.auto_parallel._hf_model_spec._get_hf_config")
     def test_auto_models_reads_an_indexed_dataset_length(self, mock_get_hf_config) -> None:
@@ -1469,7 +1503,8 @@ class TestWriter(unittest.TestCase):
             search priced no exclude_region, and a save region outside the
             new selection is one the trainer refuses. The older schema names
             no layers and is refused. One mode for every layer leaves the
-            mode alone, the trainer recomputing its whole scope under it.
+            mode alone, the trainer recomputing its whole scope under it,
+            which is the scope the plan was priced over.
         """
         stated_full = {"recompute_layer": [0, 1, 2, 3], "exclude_region": {"save": {"self_attn": [1]}}}
         with_section = os.path.join(self.tmpdir, "auto_models_full.yaml")
@@ -1486,6 +1521,7 @@ class TestWriter(unittest.TestCase):
             yaml.dump({"model": {"name": "test"}, "train": {"accelerator": {}}}, fh)
 
         config = _make_full_config()
+        config.estimator["recompute_strategy"] = "auto"
         config.resolved_strategy = {"tp": 2, "activation_checkpoint": "full",
                                     "activation_checkpoint_layers": [0, 1, 2, 8]}
         out = os.path.join(self.tmpdir, "resolved_plan.yaml")
@@ -1504,6 +1540,40 @@ class TestWriter(unittest.TestCase):
         write_resolved_yaml(config, with_section, out)
         with open(out, "r", encoding="utf-8") as fh:
             self.assertEqual(yaml.safe_load(fh)["activation_checkpoint"], {"mode": "full"})
+
+    @unittest.skipIf(yaml is None, "PyYAML not installed")
+    def test_write_resolved_yaml_keeps_the_layers_the_search_did_not_choose(self) -> None:
+        """
+        Feature: write_resolved_yaml, a search that chooses no recompute.
+        Description: A train.yaml narrowing full recompute to two of its
+            layers and saving one region of them, resolved by a search that
+            was given the recompute rather than choosing it, and then by one
+            that chose it for every layer.
+        Expectation: The stated full section stands whole, exclude_region
+            included: ND priced the layers it names, so replacing it with
+            the whole model's recompute would launch a run that was never
+            priced. The search that chose the recompute priced the whole
+            model and replaces it.
+        """
+        stated_full = {"recompute_layer": [1, 2], "exclude_region": {"save": {"self_attn": [1]}}}
+        path = os.path.join(self.tmpdir, "auto_models_stated_full.yaml")
+        with open(path, "w", encoding="utf-8") as fh:
+            yaml.dump({"model": {"pretrained_model_name_or_path": "local/model"}, "training": {},
+                       "accelerator": {}, "fsdp_config": {},
+                       "activation_checkpoint": {"mode": "full", "full": stated_full}}, fh)
+        out = os.path.join(self.tmpdir, "resolved_stated_full.yaml")
+
+        config = _make_full_config()
+        config.resolved_strategy = {"tp": 2, "activation_checkpoint": "full"}
+        for strategy, expected in (("full", {"mode": "full", "full": stated_full}),
+                                   ("none", {"mode": "full", "full": stated_full}),
+                                   ("auto", {"mode": "full"}),
+                                   ("per_layer", {"mode": "full"})):
+            with self.subTest(recompute=strategy):
+                config.estimator["recompute_strategy"] = strategy
+                write_resolved_yaml(config, path, out)
+                with open(out, "r", encoding="utf-8") as fh:
+                    self.assertEqual(yaml.safe_load(fh)["activation_checkpoint"], expected)
 
     @unittest.skipIf(yaml is None, "PyYAML not installed")
     def test_write_resolved_yaml_refuses_layers_beside_a_mode_that_is_not_full(self) -> None:

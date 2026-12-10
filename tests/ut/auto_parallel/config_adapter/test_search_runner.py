@@ -547,6 +547,31 @@ class TestModelSectionIsTheSpec(unittest.TestCase):
             config.estimator["recompute_strategy"] = strategy
             self.assertEqual(runner._build_hp_yaml_dict(config)["activation_checkpoint"]["mode"], "full")
 
+    def test_the_stated_layers_reach_the_yaml_the_search_prices(self):
+        """
+        Feature: activation_checkpoint.full.recompute_layer, through to ND.
+        Description: A config whose train yaml narrows full recompute to
+            three layers, priced under a fixed recompute and then under
+            each recompute the search chooses itself.
+        Expectation: The layers reach the cost-model yaml under the fixed
+            recompute, which prices them rather than the whole model; a
+            search that chooses the recompute leaves them out, pricing and
+            reporting its own layers instead.
+        """
+        runner = self._get_runner()
+        config = _make_full_config()
+        config.estimator["recompute_layers"] = [0, 1, 4]
+        config.estimator["recompute_strategy"] = "full"
+        section = runner._build_hp_yaml_dict(config)["activation_checkpoint"]  # pylint: disable=protected-access
+        self.assertEqual(section["mode"], "full")
+        self.assertEqual(section["full"], {"recompute_layer": [0, 1, 4]})
+        for strategy in ("auto", "per_layer"):
+            with self.subTest(recompute=strategy):
+                config.estimator["recompute_strategy"] = strategy
+                chosen = runner._build_hp_yaml_dict(config)["activation_checkpoint"]  # pylint: disable=protected-access
+                self.assertEqual(chosen["mode"], "full")
+                self.assertNotIn("full", chosen)
+
 
 # The run a train.yaml states beyond the strategy: the model's dtype, FSDP's
 # precision and resharding, an fp32 optimizer, clipping and Ulysses CP; and

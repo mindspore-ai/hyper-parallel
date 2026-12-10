@@ -27,7 +27,7 @@ from typing import Any, Dict, Optional, Sequence
 import yaml  # type: ignore[import-untyped]
 
 from hyper_parallel.auto_parallel._hf_model_spec import is_auto_models_schema
-from hyper_parallel.auto_parallel.config_adapter._normalized_config import NormalizedConfig
+from hyper_parallel.auto_parallel.config_adapter._normalized_config import CHOSEN_RECOMPUTE, NormalizedConfig
 
 
 logger = logging.getLogger(__name__)
@@ -154,7 +154,7 @@ def _check_batch_derivation(data: Dict[str, Any], resolved: Dict[str, Any]) -> N
 
 
 def _inject_activation_checkpoint(data: Dict[str, Any], mode: str,
-                                  layers: Optional[Sequence[int]] = None) -> None:
+                                  layers: Optional[Sequence[int]] = None, chosen: bool = True) -> None:
     """Set the activation checkpoint the search chose.
 
     The AutoModels schema states the mode as ``activation_checkpoint.mode``
@@ -165,10 +165,14 @@ def _inject_activation_checkpoint(data: Dict[str, Any], mode: str,
     mode as ``train.gradient_checkpointing.activation_checkpoint``, where
     ``off`` is spelled ``none``, and states no selection.
 
-    A ``full`` section the train yaml states gives way to the search's
-    selection, which the plan was priced with: the search priced no
-    ``exclude_region``, and a save region outside the new selection is one
-    the trainer refuses.
+    Where the search chose the recompute, a ``full`` section the train yaml
+    states gives way to its selection, which the plan was priced with: the
+    plan is the whole model's, every layer of it priced under the mode the
+    plan gives that layer, and the train yaml's own selection would run
+    another model than the one priced. The search priced no
+    ``exclude_region`` either, and a save region outside the new selection
+    is one the trainer refuses. Where the search chose no recompute, the
+    stated section is what ND priced and stands as it is.
 
     Args:
         data: The train yaml to write the choice into, in place.
@@ -176,6 +180,8 @@ def _inject_activation_checkpoint(data: Dict[str, Any], mode: str,
             layer where it names none.
         layers: The layers that recompute, where only some of them do;
             None or empty where every layer runs *mode*.
+        chosen: Whether the search chose the recompute (``CHOSEN_RECOMPUTE``)
+            rather than pricing the one the yaml states.
 
     Raises:
         ValueError: For *layers* in the older schema, which states no
@@ -198,6 +204,10 @@ def _inject_activation_checkpoint(data: Dict[str, Any], mode: str,
         stated = section.pop("full", None)
         if layers:
             section["full"] = {"recompute_layer": [int(layer) for layer in layers]}
+        elif stated is not None and not chosen:
+            # ND priced the layers this names, and the search chose no
+            # recompute of its own to replace them with.
+            section["full"] = stated
         if stated is not None and stated != section.get("full"):
             logger.info("activation_checkpoint.full %s in the train yaml, %s in the resolved yaml: "
                         "writing the layers the search priced", stated, section.get("full", "none"))
@@ -268,11 +278,16 @@ def _inject_expert_shard(data: Dict[str, Any], resolved: Dict[str, Any]) -> None
     data["fsdp_config"]["edp_shard_size"] = group
 
 
-def _inject_resolved_strategy(data: Dict[str, Any], resolved: Dict[str, Any]) -> None:
-    """Inject resolved strategy values into the YAML data dict."""
+def _inject_resolved_strategy(data: Dict[str, Any], resolved: Dict[str, Any], chosen: bool = True) -> None:
+    """Inject resolved strategy values into the YAML data dict.
+
+    *chosen* says whether the search chose the recompute, which decides
+    whose activation checkpoint the resolved yaml states
+    (:func:`_inject_activation_checkpoint`).
+    """
     if resolved.get("activation_checkpoint"):
         _inject_activation_checkpoint(data, resolved["activation_checkpoint"],
-                                      resolved.get("activation_checkpoint_layers"))
+                                      resolved.get("activation_checkpoint_layers"), chosen)
     if is_auto_models_schema(data):
         accelerator = data["accelerator"]
         for src_key, dst_key in _AUTO_MODELS_YAML_KEY_MAP.items():
@@ -531,7 +546,9 @@ def write_resolved_yaml(
     ``expert_parallel_degree``, ``global_batch_size``,
     ``activation_checkpoint``, the mode every layer runs where
     ``activation_checkpoint_layers`` names none and the mode its layers
-    run where it names some. An AutoModels
+    run where it names some; a search that chose no recompute of its own
+    leaves the ``full`` section the train yaml states, whose layers it
+    priced. An AutoModels
     train.yaml stating ``context.expert_shard: group`` also gets the
     ``fsdp_config.edp_shard_size`` its experts were priced with.
 
@@ -550,7 +567,8 @@ def write_resolved_yaml(
     data = _load_yaml_to_inject(original_yaml_path)
     context = _drop_cost_model_context(data)
     _apply_searched_batch_size(data, config)
-    _inject_resolved_strategy(data, config.resolved_strategy)
+    _inject_resolved_strategy(data, config.resolved_strategy,
+                              config.estimator.get("recompute_strategy") in CHOSEN_RECOMPUTE)
     if context.get("expert_shard") == "group":
         _inject_expert_shard(data, config.resolved_strategy)
     _write_output_yaml(data, output_path, overwrite, original_yaml_path)
