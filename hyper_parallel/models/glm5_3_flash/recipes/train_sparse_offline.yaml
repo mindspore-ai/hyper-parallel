@@ -122,6 +122,7 @@ checkpoint:
   restore_from: null
 model_init_dtype: float32
 ops:
+  mhc_post: cann
   pooled_indexer: cann
   block_sparse_mla: cann
   pooled_indexer_kl: cann

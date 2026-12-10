@@ -151,7 +151,8 @@ def _build_config(directory: Path) -> TrainerConfig:
     data_path = _write_packing_inputs(directory)
     recipe = files("hyper_parallel.compile").joinpath(*_RECIPE.split("/"))
     config = yaml.safe_load(recipe.read_text(encoding="utf-8"))
-    # FP32 selects the Torch mHC formula even when the fused CANN extension is absent.
+    # FP32 states need the Torch formula; OpSelect does not filter backends by dtype.
+    config.setdefault("ops", {})["mhc_post"] = "native"
     config["model_init_dtype"] = "float32"
     config["model"].update(
         config_path=str(directory),

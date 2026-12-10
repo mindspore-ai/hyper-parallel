@@ -66,9 +66,13 @@ def _interleaved(x, key, cos, sin, *, unsqueeze_dim=1):
 
 
 def _mhc(x, residual, h_post, h_res, num_stream):
-    streams = residual.unflatten(-1, (num_stream, x.shape[-1]))
+    """Mix residual streams with shared promoted inputs for independent VJP checks."""
+    # Share promoted leaves across stream formulas so their VJPs accumulate before
+    # restoring the input dtype, rather than rounding each stream gradient separately.
+    values = x.to(torch.promote_types(x.dtype, h_post.dtype))
+    streams = residual.to(torch.promote_types(residual.dtype, h_res.dtype)).unflatten(-1, (num_stream, x.shape[-1]))
     outputs = [
-        h_post[..., target, None] * x
+        h_post[..., target, None] * values
         + sum(h_res[..., source, target, None] * streams[..., source, :] for source in range(num_stream))
         for target in range(num_stream)
     ]

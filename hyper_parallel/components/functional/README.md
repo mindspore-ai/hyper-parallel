@@ -1,6 +1,6 @@
 # High-performance functions
 
-`hyper_parallel.components.functional` provides reusable high-performance functions for Ascend NPU and optional CUDA backends.
+`hyper_parallel.components.functional` provides reusable computation and compatibility adapters. Basic RMSNorm, SwiGLU, RoPE, mHC Post, and Sinkhorn use the process-wide [OpSelect configuration](../../../docs/guide/op_select.md) on CPU, CUDA, and NPU.
 Some interfaces also expose an explicit `eager` reference backend; fused calls do not automatically fall back.
 
 ```python
@@ -27,7 +27,7 @@ The reusable MoE interfaces include:
 - `grouped_matmul`: NPU grouped matrix multiplication with backward support.
 - `moe_token_permute`: reorder routed tokens into expert-major order.
 - `moe_token_unpermute`: restore expert outputs to token-major order.
-- `swiglu`: fused NPU SwiGLU used by grouped experts.
+- `swiglu`: selectable packed SwiGLU, with shared clipping and precision helpers.
 
 ```python
 from hyper_parallel.components.functional import (
@@ -63,12 +63,9 @@ LSE returns the native max/sum pair. Indexer and sparse-attention backward use
 
 ## MHC functions
 
-The MHC interfaces are `mhc_pre` and `mhc_post`. The CANN backend targets
-CANN 9.2.0 and requires its matching `cann_ops_transformer` extension and
-native operators: `mhc_pre` calls the fused `mhc_pre_sinkhorn` operator (RMS
-norm, projection and Sinkhorn in one kernel); `mhc_post` calls the
-differentiable `mhc_post` operator with its native backward.
-`backend="omni"` selects the deprecated `omni_training_custom_ops` operators.
+The MHC interfaces are `mhc_pre` and `mhc_post`. `mhc_pre` retains its existing CANN default and deprecated `backend="omni"` option. Its fused pre/projection/Sinkhorn algorithm remains outside OpSelect's current contract.
+
+`mhc_post`, `sinkhorn`, and the compatibility name `sinkhorn_knopps` read the process-wide `ops` configuration. The post operator supports `native`, `cann`, and `omni`; CANN and Omni require low-precision states with FP32 coefficients. Configure `ops.mhc_post: native` explicitly for FP32 states. Replace historical `mhc_post(..., backend="omni")` calls with `ops.set_backends({"mhc_post": "omni"})`. Missing optional packages can change `auto` resolution, while input and kernel failures propagate without fallback.
 
 ## DeepSeek V4.1 fused operators
 

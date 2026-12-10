@@ -33,7 +33,9 @@ def _grouped_swiglu(x, w1, w2, w3, counts, scores=None):
     experts = torch.arange(w1.shape[0], device=x.device).repeat_interleave(counts)
     gate = torch.einsum("td,tfd->tf", x, w1[experts])
     up = torch.einsum("td,tfd->tf", x, w3[experts])
-    hidden = (gate.float() * gate.float().sigmoid()).to(gate.dtype) * up
+    # Share the cast so both SiLU branches merge their VJPs before BF16 rounding.
+    activation = gate.float()
+    hidden = (activation * activation.sigmoid()).to(gate.dtype) * up
     if scores is not None:
         hidden = hidden * scores[:, None]
     return torch.einsum("tf,tdf->td", hidden, w2[experts])
@@ -131,42 +133,4 @@ def expert_cases(dtype: torch.dtype, hardware: bool = False) -> list[PrecisionCa
         "moe_token_unpermute", "standard", "fp32_weight_cancellation", operators.moe_token_unpermute,
         _restore, (cancelling_states, torch.tensor([0, 2, 1, 3, 4, 5]), precise_weights), precision_dtype=dtype,
     ))
-    return cases
-
-
-def _aggregate_hidden(input_tensor, weight, mask):
-    """Evaluate every output from explicit historical tokens and filter taps."""
-    if not input_tensor.numel():
-        return input_tensor + weight[:0].sum().to(input_tensor.dtype)
-    dtype = torch.float32 if input_tensor.dtype in (torch.float16, torch.bfloat16) else input_tensor.dtype
-    values, taps = input_tensor.to(dtype), weight.to(dtype)
-    outputs = []
-    for position in range(input_tensor.shape[0]):
-        total = torch.zeros_like(values[position])
-        for tap in range(weight.shape[0]):
-            source = position - weight.shape[0] + 1 + tap
-            if source >= 0:
-                total = total + values[source] * taps[tap]
-        outputs.append(total.to(input_tensor.dtype) * mask[:, position, None])
-    return torch.stack(outputs)
-
-
-def aggregate_hidden_cases(dtype: torch.dtype, hardware: bool = False) -> list[PrecisionCase]:
-    """Build independent causal aggregation cases, including masked and empty states."""
-    inputs = Inputs(dtype)
-    # Match the Omni kernel's minimum channel width without shrinking CPU edge coverage.
-    hidden = 512 if hardware else 4
-    shapes = [(8, 2, 3, "mixed_mask"), (8, 2, 3, "all_masked")]
-    if not hardware:
-        shapes += [(1, 2, 3, "short_sequence"), (4, 1, 1, "pointwise"),
-                   (0, 2, 3, "empty_sequence"), (4, 0, 3, "empty_batch")]
-    cases = []
-    for sequence, batch, window, name in shapes:
-        mask = torch.arange(batch * sequence).reshape(batch, sequence) % 3 != 1
-        if name == "all_masked":
-            mask = torch.zeros_like(mask)
-        cases.append(PrecisionCase(
-            "aggregate_hidden", "standard", name, operators.aggregate_hidden, _aggregate_hidden,
-            (inputs.tensor(sequence, batch, hidden), inputs.tensor(window, hidden), mask), precision_dtype=dtype,
-        ))
     return cases

@@ -29,6 +29,7 @@ from hyper_parallel.distributed.context_parallel.collectives import (
     ulysses_head_to_seq,
 )
 from hyper_parallel.distributed.recipe_spec import inner_wrapper
+from hyper_parallel.components.ops import rms_norm, rope
 
 _SEQUENCE_DIM = 2
 _HEAD_DIM = 1
@@ -170,17 +171,11 @@ def _async_ulysses_forward(
     hidden_shape = (*input_shape, -1, module.head_dim)
     cos, sin = (term.unsqueeze(1) for term in position_embeddings)
 
-    import torch_npu  # pylint: disable=C0415
-
-    from hyper_parallel.components.functional.rms_norm import (  # pylint: disable=C0415
-        rms_norm,
-    )
-
     query = module.q_proj(hidden_states).view(hidden_shape)
     query = rms_norm(
         query, module.q_norm.weight, module.q_norm.variance_epsilon
     ).transpose(1, 2)
-    query = torch_npu.npu_rotary_mul(query, cos, sin)
+    query = rope(query, cos, sin)
     query_pending = async_ulysses_seq_to_head_launch(
         query, _SEQUENCE_DIM, _HEAD_DIM, cp_mesh
     )
@@ -189,7 +184,7 @@ def _async_ulysses_forward(
     key = rms_norm(
         key, module.k_norm.weight, module.k_norm.variance_epsilon
     ).transpose(1, 2)
-    key = torch_npu.npu_rotary_mul(key, cos, sin)
+    key = rope(key, cos, sin)
     key_pending = async_ulysses_seq_to_head_launch(
         key, _SEQUENCE_DIM, _HEAD_DIM, cp_mesh
     )

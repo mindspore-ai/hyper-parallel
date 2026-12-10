@@ -4,7 +4,7 @@
 
 OpSelect gives high-performance modules a common operator interface across hardware backends. During training, you can let OpSelect select fused implementations for the target device or switch one operator family to its PyTorch reference implementation to diagnose numerical differences.
 
-This stage provides backend selection, Ops implementations, YAML/CLI configuration, and first-step reporting. Migration of existing functional and module call sites, parallel wrappers, and model recipes follows in a separate PR. Settings apply to code that already calls the public Ops interfaces.
+Backend selection now covers basic functionals, standard/offset RMSNorm, SwiGLU MLP, mHC Post, pipelined mHC Sinkhorn, and the shared GQA/MLA RoPE adapter. DeepSeek V4.1 vision RMSNorm and local RMSNorm/RoPE in Qwen3-VL-MoE async Ulysses use the same configuration. Expert computation, attention bodies, and linear attention follow in later PRs.
 
 ## Quick start
 
@@ -24,7 +24,7 @@ ops:
 
 NPU and GPU training recipes can share the same `ops` settings when they use `auto`. To pin a backend, set the implementation in each device's YAML. For example, use `attention: torch_npu` in the NPU recipe and `attention: sdpa` in the CUDA recipe.
 
-Use `--ops.<family>=<implementation>` to add or override a selection, for example `--ops.deepseek_sparse_attention=native`. Model replacements and recipe migration follow in the integration PR. The Python examples below exercise the standalone public interfaces.
+Use `--ops.<family>=<implementation>` to add or override a selection, for example `--ops.deepseek_sparse_attention=native`. Migrated modules and standalone PyTorch calls read this configuration; later PRs migrate the remaining model paths.
 
 ## How backend selection works
 
@@ -68,7 +68,6 @@ Configuration remains family-scoped. The public function determines the variant,
 |  | `interleaved_single` | Single-tensor adjacent-pair rotation without an unused branch | `torch_npu`, `native` | `native` | `native` |
 | `mhc_post` | `standard` | Mix transformed output and residual streams | `cann`, `omni`, `native` | `native` | `native` |
 | `sinkhorn` | `standard` | Normalize mHC mixing matrices | `omni`, `native` | `native` | `native` |
-| `aggregate_hidden` | `standard` | Causal depthwise convolution of `[S,B,H]` states with an output mask, no bias/residual; Omni requires BF16 | `omni`, `native` | `native` | `native` |
 | `grouped_matmul` | `standard` | One bias-free grouped matmul with expert-major inputs | `torch_npu` | `torch_grouped_mm`, `native` | `native` |
 | `grouped_swiglu` | `standard` | Gate, up and down projections for non-quantized experts | `torch_npu`, `native` | `torch_grouped_mm`, `native` | `native` |
 | `moe_router` | `deepseek_v41` | V4.1 top-k routing | `megagate`, `native` | `native` | `native` |
@@ -98,7 +97,7 @@ Attention entry points use the same full names as the module directories: `group
 
 - `torch_grouped_mm` requires BF16 inputs, CUDA compute capability 8.0 or later, and PyTorch grouped matmul support. `sdpa` uses PyTorch's `scaled_dot_product_attention`. [Grouped matmul implementation](../../hyper_parallel/components/ops/impl/grouped_matmul.py) · [Attention implementations](../../hyper_parallel/components/ops/impl/attention.py)
 - On NPU, `torch_npu`, `cann`, and `omni` require their corresponding extensions and operator symbols. Depending on the variant, `cann` uses `cann_ops_transformer`, `torch_npu`, or both. CANN/Omni mHC post uses FP16 or BF16 sublayer outputs and residuals, with FP32 mixing coefficients. Configure `mhc_post: native` explicitly for FP32 states: `auto` does not skip fused implementations based on dtype. `megagate` requires the standalone HyperMulticore native component, nonempty batched inputs, and `sqrtsoftplus` routing scores. [Installation guide](../installation.md) · [mHC post implementation](../../hyper_parallel/components/ops/impl/mhc_post.py) · [MoE routing implementation](../../hyper_parallel/components/ops/impl/moe_router.py)
-- Omni requires both the `omni_training_custom_ops` Python extension and a matching training operator library. Source the training vendor environment before starting Python; importing the Python package alone does not verify the ACLNN library. Omni aggregate_hidden requires nonempty BF16 inputs with hidden width at least 384. mHC post requires per-stream hidden width in `[384, 24576]`. [Omni build and installation](../../hyper_parallel/components/modules/README.md#install-custom-operators)
+- Omni requires both the `omni_training_custom_ops` Python extension and a matching training operator library. Source the training vendor environment before starting Python; importing the Python package alone does not verify the ACLNN library. mHC post requires per-stream hidden width in `[384, 24576]`. [Omni build and installation](../../hyper_parallel/components/modules/README.md#install-custom-operators)
 - `triton_ascend` requires Triton-Ascend. Short convolution also needs FLA's `causal_conv1d`; KDA needs FLA's public and staged KDA APIs; GDN uses the repository's Triton implementation. `ascendc` requires the separate `fla_npu.ops.ascendc` extension, which installing FLA does not provide. [KDA dependencies](../../hyper_parallel/components/functional/_triton/kimi_delta_attention/KDA_README.md)
 - Fused GDN requires chunk size 64, Q/K/V head dimension 128, BF16 Q/K/V/beta, and FP32 gate. Fused KDA requires chunk size 64, head dimension 128, BF16 Q/K/V, and `-5 <= lower_bound < 0`; Triton additionally requires BF16 gate/beta, while AscendC requires equal Q/K/V head counts. Fused short convolution requires nonempty inputs and dilation 1; AscendC additionally requires kernel width 2/3/4, channels divisible by 16, and matching FP16/BF16 input, weight, and optional bias dtypes. [GDN](../../hyper_parallel/components/ops/impl/gdn.py) · [KDA](../../hyper_parallel/components/ops/impl/kda.py) · [Short convolution](../../hyper_parallel/components/ops/impl/causal_conv1d.py)
 - The public GDN, KDA, and short-convolution interfaces provide local zero-state computation. Existing CP wrappers continue to own recurrent state and convolution halos; their OpSelect integration follows in the migration PR. [KDA context parallelism](kda_context_parallel.md) · [TND paths for GDN and KDA](linear_attention_tnd_cp.md)
@@ -107,7 +106,7 @@ Attention entry points use the same full names as the module directories: `group
 
 ## Integrate OpSelect into a module
 
-Import the operator from `hyper_parallel.components.ops` and call it directly in `forward`. The module continues to own its weights, projections, and checkpoint conversions. This snippet illustrates the convention for the subsequent module migration:
+Import the operator from `hyper_parallel.components.ops` and call it directly in `forward`. The module continues to own its weights, projections, and checkpoint conversions. This snippet illustrates the migrated SwiGLU call:
 
 ```python
 from hyper_parallel.components.ops import swiglu
@@ -117,6 +116,8 @@ def forward(self, x):
     gate_up = self.linear_fc1(x)
     return self.linear_fc2(swiglu(gate_up))
 ```
+
+Legacy `functional.sinkhorn_knopps` and single-tensor RoPE helpers also read the process configuration. `use_fused_rotary_pos_emb` is accepted as a historical argument. Legacy interleaved RoPE keeps adjacent output pairs; the GQA/MLA BSND adapter returns half-bands. Standard RMSNorm restores the input dtype after normalization and affine scaling; offset and vision RMSNorm use `fp32_affine`, preserving parameter and checkpoint representations. Replace `functional.mhc_post(..., backend=...)` with `ops.set_backends({"mhc_post": ...})`.
 
 ## Set and inspect backends
 
@@ -165,7 +166,7 @@ output.sum().backward()
 print(ops.used_backends())
 ```
 
-A third-party step-end callback can query `ops.used_backends()`. Migration of existing high-performance modules, concrete model call sites, and recipes follows in the second PR, together with full Trainer examples and integration validation.
+A third-party step-end callback can query `ops.used_backends()`. Basic modules have standalone PyTorch, gradient, optimizer-step, and checkpoint comparisons. Expert computation, attention bodies, and full-model training are validated in later integration PRs.
 
 ## Register an operator family or backend
 

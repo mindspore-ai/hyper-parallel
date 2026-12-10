@@ -447,7 +447,6 @@ class TestMLAModel(unittest.TestCase):
                 self.assertNotIn("cp_plan", vars(rebuilt))
                 self.assertNotIn("context", inspect.signature(type(rebuilt)).parameters)
                 self.assertNotIn("module_fqn", inspect.signature(type(rebuilt)).parameters)
-                self.assertNotIn("use_mome", vars(rebuilt))
                 for attribute in ("tp_degree", "tensor_parallel", "bind_parallel", "parallel_module_spec"):
                     self.assertFalse(hasattr(rebuilt, attribute), attribute)
                 self.assertNotIn("overlap", vars(rebuilt))

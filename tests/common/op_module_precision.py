@@ -1,0 +1,372 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""Module acceptance: independent formulas, all VJPs, checkpoint state and one SGD step."""
+
+# Torch's builtin linear has no callable signature in the installed pylint stubs.
+# pylint: disable=not-callable
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from contextlib import contextmanager
+from copy import deepcopy
+from dataclasses import dataclass, replace
+from functools import partial
+import logging
+from types import SimpleNamespace
+from typing import Any
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+from torch.utils.checkpoint import DefaultDeviceType, checkpoint
+
+from hyper_parallel.components.functional.mhc_post import mhc_post
+from hyper_parallel.components.functional.rms_norm import rms_norm
+from hyper_parallel.components.functional.rotary_embedding import (
+    apply_rotary_pos_emb, apply_rotary_pos_emb_interleave,
+    apply_rotary_pos_emb_single, apply_rotary_pos_emb_single_freqs,
+)
+from hyper_parallel.components.functional.sinkhorn import sinkhorn, sinkhorn_knopps
+from hyper_parallel.components.functional.swiglu import swiglu, swiglu_activation
+from hyper_parallel.components.modules import MHCPost, PipelinedMhc, MLP
+from hyper_parallel.components.modules.common.rms_norm import RMSNormModule, OffsetRMSNormModule
+from hyper_parallel.components.modules.attention.grouped_query_attention.grouped_query_attention import (
+    apply_gqa_position,
+)
+from hyper_parallel.components.modules.attention.multi_latent_attention.multi_latent_attention import apply_mla_rope
+from hyper_parallel.components.ops import ops
+from hyper_parallel.models.deepseek_v41.vision import DeepseekV41VisionRMSNorm
+from tests.common.op_precision import PrecisionCase, assert_precision
+from tests.common.op_precision_inputs import Inputs
+from tests.common.op_precision_suite import precision_cases
+
+
+@dataclass(frozen=True)
+class ModulePrecisionCase:
+    """A real production member and a source-order reference over its checkpoint state."""
+
+    name: str
+    module: nn.Module
+    reference: Callable[..., Any]
+    args: tuple[torch.Tensor, ...]
+    variants: tuple[tuple[str, str], ...]
+    dtype: torch.dtype
+    expert_parameters: tuple[str, ...] = ()
+
+
+def _rms(module, x):
+    values = x.float()
+    normalized = values / (values.square().sum(-1, keepdim=True) / x.shape[-1] + module.eps).sqrt()
+    scale = 1 + module.weight.float() if isinstance(module, OffsetRMSNormModule) else module.weight
+    return (scale.float() * normalized).to(x.dtype)
+
+
+def _mlp(module, x):
+    gate = F.linear(x, module.gate_proj.weight, module.gate_proj.bias)
+    up = F.linear(x, module.up_proj.weight, module.up_proj.bias)
+    if module.activation_dtype == "float32":
+        gate, up = gate.float(), up.float()
+    if module.swiglu_limit > 0:
+        gate = gate.clamp(max=module.swiglu_limit)
+        up = up.clamp(-module.swiglu_limit, module.swiglu_limit)
+    activated = (F.silu(gate) * up).to(x.dtype)
+    return F.linear(activated, module.down_proj.weight, module.down_proj.bias)
+
+
+def _post(module, x, residual, post, combine):
+    streams = residual.unflatten(-1, (module.num_stream, x.shape[-1]))
+    mixed = torch.einsum("bsij,bsih->bsjh", combine, streams.to(combine.dtype))
+    return (mixed + post[..., None] * x[..., None, :]).flatten(2).to(x.dtype)
+
+
+def _pipelined(module, x):
+    """Compute reference mHC routing weights with explicit Sinkhorn iterations."""
+    flat = x.flatten(2).float()
+    norm = flat / (flat.square().mean(-1, keepdim=True) + module.input_norm.eps).sqrt()
+    mixed = F.linear(norm * module.input_norm.weight, module.fn.float())
+    count = module.hc_mult
+    pre, post, residual = (mixed * torch.cat((module.scale[0].expand(count), module.scale[1].expand(count),
+                                            module.scale[2].expand(count * count))) + module.base).split(
+                                                (count, count, count * count), -1)
+    matrix = residual.unflatten(-1, (count, count))
+    matrix = (matrix - matrix.amax(-1, keepdim=True)).exp()
+    matrix = matrix / matrix.sum(-1, keepdim=True) + module.hc_eps
+    matrix = matrix / (matrix.sum(-2, keepdim=True) + module.hc_eps)
+    for _ in range(module.hc_sinkhorn_iters - 1):
+        matrix = matrix / (matrix.sum(-1, keepdim=True) + module.hc_eps)
+        matrix = matrix / (matrix.sum(-2, keepdim=True) + module.hc_eps)
+    return pre.sigmoid() + module.hc_eps, 2 * post.sigmoid(), matrix
+
+
+def module_precision_cases(dtype: torch.dtype, *, hardware: bool = False) -> list[ModulePrecisionCase]:
+    """Build deterministic basic modules without changing the caller's random state."""
+    inputs = Inputs(dtype)
+    cases = []
+    width = 128 if hardware else 8
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(7201)
+        for offset in (False, True):
+            member = (OffsetRMSNormModule if offset else RMSNormModule)(hidden_size=width)
+            nn.init.uniform_(member.weight, 0.1, 0.9)
+            variant = "fp32_affine" if offset else "standard"
+            cases.append(ModulePrecisionCase(f"rms_{offset}", member, _rms,
+                                             (inputs.tensor(2, 5, width),), (("rms_norm", variant),), dtype))
+        vision = DeepseekV41VisionRMSNorm(width)
+        nn.init.uniform_(vision.weight, 0.1, 0.9)
+        cases.append(ModulePrecisionCase("vision_rms", vision, _rms, (inputs.tensor(2, 5, width),),
+                                         (("rms_norm", "fp32_affine"),), dtype))
+        for limit, activation_dtype in ((0.0, "input"), (0.0, "float32"), (0.25, "float32"), (0.25, "input")):
+            settings = SimpleNamespace(hidden_size=width, intermediate_size=2 * width, hidden_act="silu", bias=True,
+                                       swiglu_limit=limit, activation_dtype=activation_dtype,
+                                       num_layers=1, init_method_std=0.1, return_bias_tuple=False)
+            member = MLP(config=settings).to(dtype=dtype)
+            variant = "clamped_fp32" if activation_dtype == "float32" else "standard"
+            cases.append(ModulePrecisionCase(f"mlp_{limit}_{activation_dtype}", member, _mlp,
+                                             (inputs.tensor(2, 5, width),), (("swiglu", variant),), dtype))
+        post = MHCPost(config=SimpleNamespace(num_stream=4))
+        # Omni post requires a per-stream hidden width of at least 384.
+        post_width = 512 if hardware else width
+        cases.append(ModulePrecisionCase("mhc_post", post, _post,
+                                         (inputs.tensor(2, 5, post_width), inputs.tensor(2, 5, 4 * post_width),
+                                          inputs.tensor(2, 5, 4, dtype=torch.float32),
+                                          inputs.tensor(2, 5, 4, 4, dtype=torch.float32)),
+                                         (("mhc_post", "standard"),), dtype))
+        settings = SimpleNamespace(num_stream=4, hidden_size=width, sinkhorn_iters=20, hc_eps=1e-6, norm_eps=1e-6)
+        cases.append(ModulePrecisionCase("pipelined_mhc", PipelinedMhc(config=settings), _pipelined,
+                                         (inputs.tensor(2, 5, 4, width),), (("sinkhorn", "standard"),), dtype))
+    return cases
+
+
+def _flatten(outputs):
+    return tuple(outputs) if isinstance(outputs, (tuple, list)) else (outputs,)
+
+
+@contextmanager
+def _checkpoint_device(device_type):
+    """Keep CPU checkpoint recomputation independent of accelerator defaults."""
+    previous = DefaultDeviceType.get_device_type()
+    DefaultDeviceType.set_device_type(device_type)
+    try:
+        yield
+    finally:
+        DefaultDeviceType.set_device_type(previous)
+
+
+def _evaluate(case, module, args, reference, recompute):
+    """Collect outputs and gradients while checking input and state preservation."""
+    run_args = tuple(arg.detach().clone().requires_grad_(arg.requires_grad) for arg in args)
+    saved_args = tuple(arg.detach().clone() for arg in run_args)
+    parameters = dict(module.named_parameters())
+    saved = {name: value.detach().clone() for name, value in module.state_dict().items()}
+    operation = (lambda *values: case.reference(module, *values)) if reference else module
+    with _checkpoint_device(run_args[0].device.type):
+        outputs = _flatten(checkpoint(operation, *run_args, use_reentrant=False) if recompute else operation(*run_args))
+        generator = torch.Generator().manual_seed(9203)
+        upstream = [torch.randn(output.shape, generator=generator).to(output.device) for output in outputs
+                    if output.is_floating_point() and output.requires_grad]
+        terms = [output.float().mul(gradient).sum() for output, gradient in zip(
+            (value for value in outputs if value.is_floating_point() and value.requires_grad), upstream)]
+        sum(terms).backward()
+        for name, value in module.state_dict().items():
+            torch.testing.assert_close(value, saved[name], rtol=0, atol=0)
+        for value, original in zip(run_args, saved_args):
+            torch.testing.assert_close(value, original, rtol=0, atol=0)
+        gradients = {name: parameter.grad for name, parameter in parameters.items()}
+        gradients.update({f"input.{index}": value.grad for index, value in enumerate(run_args) if value.requires_grad})
+        if parameters:
+            torch.optim.SGD(parameters.values(), lr=0.03125, foreach=False, fused=False).step()
+        return outputs, gradients, dict(module.state_dict())
+
+
+def _copy_member(module: nn.Module) -> nn.Module:
+    # Family provenance contains immutable mapping proxies; share metadata, never tensor state.
+    metadata = [getattr(child, "_hp_family_build_info", None) for child in module.modules()]
+    return deepcopy(module, {id(value): value for value in metadata if value is not None})
+
+
+def check_module_case(
+    case: ModulePrecisionCase, *, selections: Mapping[str, str] | None = None, device: str = "cpu",
+    recompute: bool = False, compile_module: bool = False, expected_backends: Mapping[str, str] | None = None,
+) -> None:
+    """Check outputs, every input/parameter VJP, unused experts, one update and state reload.
+
+    Native runs compare to source-order formulas. Fused runs compare to same-device
+    native. Backend configuration stays unchanged through backward and is always restored.
+    expected_backends supplies concrete hits for omitted or auto selections.
+    """
+    previous = ops.get_backends()
+    native = {family: "native" for family, _ in case.variants}
+    selections = native if selections is None else dict(selections)
+    expected_module = _copy_member(case.module).to(device)
+    actual_module = _copy_member(case.module).to(device)
+    args = tuple(arg.to(device) for arg in case.args)
+    try:
+        ops.set_backends(native)
+        expected = _evaluate(case, expected_module, args, selections == native, False)
+        ops.set_backends(selections)
+        if recompute:
+            # Validate optional kernels before checkpoint installs saved-tensor hooks.
+            _evaluate(case, _copy_member(case.module).to(device), args, False, False)
+            ops.set_backends(selections)
+        target = torch.compile(actual_module, backend="aot_eager") if compile_module else actual_module
+        actual = _evaluate(case, target, args, False, recompute)
+        used = ops.used_backends()
+        logging.getLogger(__name__).info("%s: selections=%s, used=%s", case.name, selections, used)
+        for family, variant in case.variants:
+            required = (family, variant, (expected_backends or selections).get(family, "native"))
+            if required not in used:
+                raise AssertionError(f"{case.name}: used={used}, expected={required}")
+        if len(actual[0]) != len(expected[0]):
+            raise AssertionError(f"{case.name}: outputs={len(actual[0])}, expected={len(expected[0])}")
+        for index, (value, reference) in enumerate(zip(actual[0], expected[0])):
+            if value.requires_grad != reference.requires_grad:
+                raise AssertionError(f"{case.name}: requires_grad={value.requires_grad}, "
+                                     f"expected={reference.requires_grad}")
+            assert_precision(value, reference, dtype=case.dtype, label=f"{case.name}/output.{index}")
+        for name, reference in expected[1].items():
+            actual_name = f"_orig_mod.{name}" if compile_module and not name.startswith("input.") else name
+            value = actual[1][actual_name]
+            if (value is None) != (reference is None):
+                raise AssertionError(f"{case.name}/{name}: actual={value}, expected={reference}")
+            if value is not None:
+                assert_precision(value, reference, dtype=case.dtype, backward=True, label=f"{case.name}/{name}")
+                if name in case.expert_parameters:
+                    for expert, (left, right) in enumerate(zip(value, reference)):
+                        assert_precision(left, right, dtype=case.dtype, backward=True, label=f"{name}/expert.{expert}")
+        state = {name.removeprefix("_orig_mod."): value for name, value in actual[2].items()}
+        for name, value in state.items():
+            assert_precision(value, expected[2][name], dtype=case.dtype, label=f"{case.name}/update/{name}")
+        restored = _copy_member(case.module).to(device)
+        restored.load_state_dict(state, strict=True)
+        for value, reference in zip(_flatten(restored(*args)), _flatten(actual_module(*args))):
+            torch.testing.assert_close(value, reference, rtol=0, atol=0)
+    finally:
+        ops.set_backends(previous)
+
+
+def _position_call(x, cos, sin, *, helper, interleaved):
+    return helper(x, (cos, sin), interleaved=interleaved)
+
+
+def _position_reference(x, cos, sin, *, interleaved):
+    """Apply reference rotary position mixing to the rotated prefix."""
+    width = cos.shape[-1]
+    if not width:
+        return x
+    prefix, tail = x[..., :width], x[..., width:]
+    if interleaved:
+        even, odd = prefix[..., ::2], prefix[..., 1::2]
+        cosine, sine = cos[..., :width // 2].unsqueeze(2), sin[..., :width // 2].unsqueeze(2)
+        result = torch.cat((even * cosine - odd * sine, odd * cosine + even * sine), -1)
+    else:
+        left, right = prefix.chunk(2, -1)
+        result = prefix * cos.unsqueeze(2) + torch.cat((-right, left), -1) * sin.unsqueeze(2)
+    return torch.cat((result, tail), -1)
+
+
+def position_precision_cases(dtype: torch.dtype) -> list[PrecisionCase]:
+    """Exercise actual GQA/MLA position adapters, including partial and identity rotations."""
+    inputs = Inputs(dtype)
+    result = []
+    for helper in (apply_gqa_position, apply_mla_rope):
+        for interleaved in (False, True):
+            for width in (0, 64, 128):
+                angles = inputs.tensor(1, 5, width // 2, grad=False).repeat(1, 1, 2)
+                operation = partial(_position_call, helper=helper, interleaved=interleaved)
+                reference = partial(_position_reference, interleaved=interleaved)
+                result.append(PrecisionCase(
+                    "rope", "interleaved_single" if interleaved else "half", f"{helper.__name__}_{interleaved}_{width}",
+                    operation, reference, (inputs.tensor(2, 5, 3, 128), angles.cos(), angles.sin()),
+                    precision_dtype=dtype,
+                ))
+    return result
+
+
+def _clamped_activation(gate, up, limit):
+    return swiglu_activation(gate, up, limit=limit, activation_dtype="float32")
+
+
+def _legacy_rope_reference(x, cos, sin, *, interleaved=False):
+    """Rotate the active prefix independently while preserving the unrotated tail."""
+    width = cos.shape[-1]
+    cos, sin = cos.to(x.dtype), sin.to(x.dtype)
+    while cos.ndim < x.ndim:
+        cos, sin = cos.unsqueeze(-2), sin.unsqueeze(-2)
+    prefix = x[..., :width]
+    if interleaved:
+        even, odd = prefix[..., ::2], prefix[..., 1::2]
+        rotated = torch.stack((-odd, even), -1).flatten(-2)
+    else:
+        first, second = prefix.chunk(2, -1)
+        rotated = torch.cat((-second, first), -1)
+    return torch.cat((prefix * cos + rotated * sin, x[..., width:]), -1)
+
+
+def _half_pair_reference(query, key, cos, sin, *, unsqueeze_dim=1):
+    if cos.ndim == 2:
+        cos, sin = cos[None], sin[None]
+    return tuple(_legacy_rope_reference(x, cos.unsqueeze(unsqueeze_dim), sin.unsqueeze(unsqueeze_dim))
+                 for x in (query, key))
+
+
+def _frequency_reference(x, frequencies, rotary_interleaved=False):
+    return _legacy_rope_reference(x, frequencies.cos(), frequencies.sin(), interleaved=rotary_interleaved)
+
+
+def functional_precision_cases(dtype: torch.dtype, *, hardware: bool = False) -> list[PrecisionCase]:
+    """Cover compatibility entry points with independent formulas and concrete dispatch checks."""
+    entries = {
+        "rms_norm": (("standard", rms_norm),),
+        "swiglu": (("standard", swiglu), ("clamped_fp32", _clamped_activation)),
+        "mhc_post": (("standard", mhc_post),),
+        "sinkhorn": (("standard", sinkhorn), ("standard", sinkhorn_knopps)),
+        "rope": (("interleaved", apply_rotary_pos_emb_interleave),),
+    }
+    result = []
+    for family, functions in entries.items():
+        for case in precision_cases(family, dtype, hardware=hardware):
+            for variant, operation in functions:
+                if case.variant == variant:
+                    result.append(replace(case, name=f"{operation.__name__}_{case.name}", operation=operation))
+    inputs = Inputs(dtype)
+    for width in (0, 64, 128):
+        query, key = inputs.tensor(2, 3, 5, 128), inputs.tensor(2, 1, 5, 128)
+        angles = inputs.tensor(1, 5, width, grad=False)
+        result.append(PrecisionCase(
+            "rope", "half", f"half_pair_{width}", apply_rotary_pos_emb, _half_pair_reference,
+            (query, key, angles.cos(), angles.sin()), precision_dtype=dtype,
+        ))
+        for interleaved in (False, True):
+            for fused in (False, True):
+                states = inputs.tensor(5, 2, 3, 128)
+                frequencies = inputs.tensor(5, 2, width, grad=False)
+                result.append(PrecisionCase(
+                    "rope", "half", f"legacy_single_{width}_{interleaved}_{fused}",
+                    apply_rotary_pos_emb_single, _single_reference,
+                    (states, frequencies.cos(), frequencies.sin()),
+                    {"rotary_interleaved": interleaved, "use_fused_rotary_pos_emb": fused}, dtype,
+                ))
+            result.append(PrecisionCase(
+                "rope", "half", f"legacy_freqs_{width}_{interleaved}",
+                apply_rotary_pos_emb_single_freqs, _frequency_reference, (states, frequencies),
+                {"rotary_interleaved": interleaved}, dtype,
+            ))
+    return result
+
+
+def _single_reference(x, cos, sin, rotary_interleaved=False, use_fused_rotary_pos_emb=False):
+    del use_fused_rotary_pos_emb
+    return _legacy_rope_reference(x, cos, sin, interleaved=rotary_interleaved)

@@ -40,11 +40,11 @@ from hyper_parallel.components.modules.attention.kimi_delta_attention.kimi_delta
 )
 from hyper_parallel.components.modules.attention.linear_attention_utils.layer_adapter import adopt_source_parameters
 from hyper_parallel.components.functional.mhc_pre import mhc_pre
-from hyper_parallel.components.functional.mhc_post import mhc_post
 
 from hyper_parallel.components.modules.attention.kpool_sparse_attention.kpool_sparse_attention import (
     KPoolSparseAttentionModule,
 )
+from hyper_parallel.components.ops import mhc_post
 
 
 class _GlmKDASource:
@@ -180,13 +180,13 @@ class Glm5NextFusedDecoderLayer(Glm5NextTextDecoderLayer):
                 cache=cache, use_cache=use_cache, position_embeddings=position_embeddings,
                 prev_topk_indices=prev_topk_indices, **kwargs)
         streams = self.attn_hc.hc_mult
-        hidden_states = mhc_post(hidden_states, residual.flatten(2), post, comb, streams,
-                                backend="cann").unflatten(-1, (streams, self.hidden_size))
+        hidden_states = mhc_post(hidden_states, residual.flatten(2), post, comb, streams).unflatten(
+            -1, (streams, self.hidden_size))
         residual = hidden_states
         post, comb, hidden_states = self.ffn_hc(hidden_states)
         hidden_states = self.mlp(self.post_attention_layernorm(hidden_states))
-        hidden_states = mhc_post(hidden_states, residual.flatten(2), post, comb, streams,
-                                backend="cann").unflatten(-1, (streams, self.hidden_size))
+        hidden_states = mhc_post(hidden_states, residual.flatten(2), post, comb, streams).unflatten(
+            -1, (streams, self.hidden_size))
         return hidden_states, topk_indices
 
 

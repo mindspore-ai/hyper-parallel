@@ -17,7 +17,6 @@
 from . import catalog as _catalog
 from .factory import ops
 from .impl.dsa.layout import DsaQueryLayout
-from .impl.aggregate_hidden import aggregate_hidden
 from .impl.attention import (
     vision_attention,
     grouped_query_attention,
@@ -60,7 +59,6 @@ __all__ = [
     "DsaQueryLayout",
     "ops",
     "router_scores",
-    "aggregate_hidden",
     "vision_attention",
     "grouped_query_attention",
     "multi_latent_attention",

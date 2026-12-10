@@ -70,9 +70,9 @@ and document boundaries required by the selected attention family. Full training
 ## Install custom operators
 
 Some modules depend on the training operators from [Omni Ops](https://gitee.com/omniai/omni-ops). Ensure that CANN,
-PyTorch and `torch_npu` are compatible before building the operators. MHC functions default to the CANN
-ops-transformer operators instead (see `hyper_parallel/components/functional/README.md`); Omni Ops remains the
-deprecated `backend="omni"` fallback for them and the operator source for other Omni-only paths.
+PyTorch and `torch_npu` are compatible before building the operators. mHC Post and Sinkhorn use
+[OpSelect](../../../docs/guide/op_select.md); the pre operator retains its CANN default and deprecated
+`backend="omni"` option. See the [functional contracts](../functional/README.md#mhc-functions) for configuration.
 
 ```bash
 git clone https://gitee.com/omniai/omni-ops.git
