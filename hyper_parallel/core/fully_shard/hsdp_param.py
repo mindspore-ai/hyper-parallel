@@ -518,6 +518,15 @@ class HSDPParamV2:
             # match the stock non-parallel semantics instead of materializing the
             # zeros substitute built to keep the reduce-scatter rank-invariant.
             return False
+        # TEMP DIAGNOSTIC: inspect small-param reduced grads.
+        if reduced_grad.numel() <= 128:
+            _rl = reduced_grad.to_local() if isinstance(reduced_grad, DTensor) else reduced_grad
+            _rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else -1
+            print(
+                f"[HP-DBG] rank={_rank} apply_reduced_grad numel={_rl.numel()} "
+                f"any={bool(_rl.any())} sum={float(_rl.sum())} dtype={_rl.dtype}",
+                flush=True,
+            )
         sharded_grad = None
         if not self.apply_grad_on_fp32_main_grad:
             sharded_grad = self.sharded_param.grad
@@ -1270,6 +1279,15 @@ class HSDPParamV2:
             local_param = param.to_local() if isinstance(param, DTensor) else param
             self._grad = torch.zeros(
                 local_param.shape, dtype=local_param.dtype, device=local_param.device
+            )
+        # TEMP DIAGNOSTIC: inspect small-param grads to understand torch-npu behavior.
+        if self._grad.numel() <= 128:
+            _gl = self._grad.to_local() if isinstance(self._grad, DTensor) else self._grad
+            _rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else -1
+            print(
+                f"[HP-DBG] rank={_rank} reduce_scatter_grad numel={_gl.numel()} "
+                f"any={bool(_gl.any())} sum={float(_gl.sum())} dtype={_gl.dtype}",
+                flush=True,
             )
         self._grad = self._grad.to(self.reduce_comm_dtype(self._grad))
         shard_dim = self.hsdp_placement.dim
