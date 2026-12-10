@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 import math
 from typing import Any, TYPE_CHECKING
 
@@ -37,6 +38,21 @@ def _swiglu_limit(value: float) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
         raise ValueError("DSV4.1 swiglu_limit must be finite and positive")
     return float(value)
+
+
+@dataclass(eq=False)
+class _MegaMoeRuntime:
+    """Hold a parameterless executor and its binding outside the module tree."""
+
+    executor: MegaMoeExperts | None
+    execution_key: tuple
+    started: bool = False
+
+    def close(self) -> None:
+        """Release the executor once and retain it if native cleanup raises."""
+        if self.executor is not None:
+            self.executor.close()
+            self.executor = None
 
 
 @module_replacement
@@ -84,7 +100,7 @@ class DeepseekV41MegaMoeExperts(nn.Module):
                                          requires_grad=module.gate_up_proj.requires_grad)
         self.down_proj = nn.Parameter(module.down_proj.detach().transpose(1, 2).contiguous(),
                                       requires_grad=module.down_proj.requires_grad)
-        self._executor: MegaMoeExperts | None = None
+        self._runtime: _MegaMoeRuntime | None = None
         self.train(module.training)
 
     def reset_parameters(self) -> None:
@@ -97,6 +113,10 @@ class DeepseekV41MegaMoeExperts(nn.Module):
         return [WeightConverter(source_patterns=name, target_patterns=name,
                                 operations=[Transpose(dim0=-2, dim1=-1)])
                 for name in ("gate_up_proj", "down_proj")]
+
+    @property
+    def _executor(self) -> MegaMoeExperts | None:
+        return self._runtime.executor if self._runtime is not None else None
 
     def configure(self, ep_group: Any, top_k: int) -> None:
         """Bind the EP mesh and routing width after model replacement.
@@ -111,7 +131,7 @@ class DeepseekV41MegaMoeExperts(nn.Module):
         from hyper_multicore import MegaMoeExperts, SwiGLUParameters  # pylint: disable=C0415
         from hyper_multicore.experimental import MegaMoeTuningOptions  # pylint: disable=C0415
 
-        self._executor = MegaMoeExperts(
+        executor = MegaMoeExperts(
             hidden_size=self.hidden_size,
             intermediate_size=self.intermediate_size, num_experts=self.global_experts,
             top_k=top_k, ep_group=ep_group,
@@ -121,6 +141,10 @@ class DeepseekV41MegaMoeExperts(nn.Module):
                 capacity_growth_factor=self.capacity_growth_factor,
             ),
         )
+        execution_key = (ep_group, top_k, self.hidden_size, self.intermediate_size, self.global_experts,
+                         self.swiglu_limit, self.dispatch_mode, self.initial_capacity_factor,
+                         self.capacity_growth_factor)
+        self._runtime = _MegaMoeRuntime(executor, execution_key)
 
     def forward(self, hidden_states: torch.Tensor, top_k_index: torch.Tensor,
                 top_k_weights: torch.Tensor) -> torch.Tensor:
@@ -134,35 +158,54 @@ class DeepseekV41MegaMoeExperts(nn.Module):
         Returns:
             Routed output with the same shape as hidden_states.
         """
-        if self._executor is None:
+        runtime = self._runtime
+        if runtime is None or runtime.executor is None:
             raise RuntimeError("Configure MegaMoe EP execution before forward")
         weights = tuple(parameter.to_local() if isinstance(parameter, DTensor) else parameter
                         for parameter in (self.gate_up_proj, self.down_proj))
-        return self._executor(hidden_states, top_k_index, top_k_weights, expert_weights=weights)
+        runtime.started = True
+        return runtime.executor(hidden_states, top_k_index, top_k_weights, expert_weights=weights)
 
-    @staticmethod
-    def prepare_runtime_group(experts: list[DeepseekV41MegaMoeExperts]) -> None:
-        """Share transient storage across configured, serial decoder layers.
+    def _bound_runtime(self) -> tuple[tuple, _MegaMoeRuntime]:
+        """Return the configured holder keyed by execution settings and final parameter placement."""
+        runtime = self._runtime
+        if runtime is None or runtime.executor is None:
+            raise RuntimeError("Configure every expert before preparing the MegaMoe runtime")
+        key = (type(self), runtime.execution_key, self.gate_up_proj.device, self.gate_up_proj.dtype)
+        return key, runtime
+
+    def _use_runtime(self, runtime: _MegaMoeRuntime) -> None:
+        """Retire the unused standalone executor before borrowing the shared holder."""
+        current = self._runtime
+        if current is not runtime:
+            current.close()
+            self._runtime = runtime
+
+    @classmethod
+    def prepare_runtime_group(cls, experts: list[DeepseekV41MegaMoeExperts]) -> None:
+        """Reuse one configured executor per compatible set of serial decoder layers.
 
         Args:
-            experts: Experts with compatible shapes and the same EP process group.
+            experts: Configured decoder experts before the model's first forward.
         """
-        if not experts:
-            return
-        # Sharing is internal to these peers; their executors remain encapsulated.
-        executors = [module._executor for module in experts]  # pylint: disable=protected-access
-        if any(executor is None for executor in executors):
-            raise RuntimeError("Configure every expert before sharing execution resources")
-        # Import only when explicitly sharing configured MegaMoe executors.
-        from hyper_multicore import MegaMoeExperts  # pylint: disable=C0415
-
-        MegaMoeExperts.share_execution_resources(executors)
+        groups = {}
+        for expert in experts:
+            key, runtime = cls._bound_runtime(expert)
+            groups.setdefault(key, []).append((expert, runtime))
+        for peers in groups.values():
+            runtimes = {runtime for _, runtime in peers}
+            if len(runtimes) > 1 and any(runtime.started for runtime in runtimes):
+                raise RuntimeError("Prepare the MegaMoe runtime before the first expert forward")
+        for peers in groups.values():
+            _, runtime = peers[0]
+            for peer, _ in peers[1:]:
+                cls._use_runtime(peer, runtime)
 
     def close_runtime(self) -> None:
-        """Release native resources after the final backward has completed."""
-        if self._executor is not None:
-            self._executor.close()
-            self._executor = None
+        """Release the group's native resources after the final backward."""
+        if self._runtime is not None:
+            self._runtime.close()
+            self._runtime = None
 
 
 __all__ = ["DeepseekV41MegaMoeExperts"]

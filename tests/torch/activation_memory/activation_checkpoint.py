@@ -362,30 +362,28 @@ def _run_memory_comparison_mode(mode, train_steps, result_queue):
 
 
 def _run_memory_comparison_modes(modes, train_steps):
-    """Run memory-comparison modes concurrently and collect their measurements."""
+    """Run each mode on the same device with its own offload buffers."""
     context = mp.get_context("spawn")
     result_queue = context.Queue()
-    processes = [
-        context.Process(target=_run_memory_comparison_mode, args=(mode, train_steps, result_queue))
-        for mode in modes
-    ]
-    for process in processes:
-        process.start()
-    for process in processes:
-        process.join()
-        if process.exitcode != 0:
-            raise AssertionError(f"Memory comparison process exited with code {process.exitcode}")
-
     results = {}
-    for _ in modes:
-        try:
-            result = result_queue.get(timeout=5)
-        except queue.Empty as exc:
-            raise AssertionError("Memory comparison process did not report its result") from exc
-        if "error" in result:
-            raise AssertionError(f"Memory comparison mode '{result['mode']}' failed:\n{result['error']}")
-        results[result["mode"]] = result
-    result_queue.close()
+    try:
+        for mode in modes:
+            # Let the previous process release its pinned host buffers before
+            # the next mode begins. All modes target the same visible NPU.
+            process = context.Process(target=_run_memory_comparison_mode, args=(mode, train_steps, result_queue))
+            process.start()
+            process.join()
+            if process.exitcode != 0:
+                raise AssertionError(f"Memory comparison mode '{mode}' exited with code {process.exitcode}")
+            try:
+                result = result_queue.get(timeout=5)
+            except queue.Empty as exc:
+                raise AssertionError(f"Memory comparison mode '{mode}' did not report its result") from exc
+            if "error" in result:
+                raise AssertionError(f"Memory comparison mode '{mode}' failed:\n{result['error']}")
+            results[mode] = result
+    finally:
+        result_queue.close()
     return results
 
 
