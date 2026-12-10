@@ -458,9 +458,10 @@ def execute_async_persist_with_gloo(
       state that is invalidated across ``fork``.  We never touch it.
     * A fresh ``gloo`` group is initialised via a ``TCPStore`` client on the training
       rendezvous itself (``master_addr:master_port``), namespaced by a ``PrefixStore``
-      keyed on this process name. The name carries a per-``async_save`` counter, so each
-      save gets its own key space on the same store; every rank must therefore reach the
-      same number of gloo saves, or the prefixes diverge and the rendezvous hangs.
+      keyed on this process name. The name includes the checkpoint
+      directory, so ranks stay aligned after partial process recovery without a collective.
+      All ranks must use the same directory string, and different saves on the same store
+      must use different directories.
     * After :func:`_save_impl` completes the gloo group is destroyed so resources
       are released cleanly.
 

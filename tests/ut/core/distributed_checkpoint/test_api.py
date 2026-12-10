@@ -321,6 +321,9 @@ class TestCreatePersistProcess(unittest.TestCase):
         use_gloo: bool = False,
         world_size: int = 4,
         env: Optional[dict] = None,
+        rank: int = 0,
+        checkpoint_id: Optional[Any] = Path("ckpt"),
+        storage_writer: Optional[Any] = None,
     ) -> Any:
         """Build the persist process with a recording ``mp.Process`` and return that recorder."""
         recorder = Mock(name="Process")
@@ -328,14 +331,14 @@ class TestCreatePersistProcess(unittest.TestCase):
                 patch("hyper_parallel.core.distributed_checkpoint.api._cleanup_stale_communication_files"), \
                 patch("hyper_parallel.core.distributed_checkpoint.api.dist.get_world_size",
                       return_value=world_size), \
-                patch("hyper_parallel.core.distributed_checkpoint.api.dist.get_rank", return_value=0), \
+                patch("hyper_parallel.core.distributed_checkpoint.api.dist.get_rank", return_value=rank), \
                 patch.dict(os.environ, env if env is not None else TestCreatePersistProcess._MASTER_ENV,
                            clear=True):
             api_mod._create_persist_process(
                 None,
                 {},
-                Path("ckpt"),
-                None,
+                checkpoint_id,
+                storage_writer,
                 None,
                 no_dist,
                 use_collectives,
@@ -377,6 +380,60 @@ class TestCreatePersistProcess(unittest.TestCase):
         kwargs = recorder.call_args.kwargs
         self.assertIs(kwargs["target"], api_mod.execute_async_persist_with_gloo)
         self.assertEqual(kwargs["args"][5:], (0, 4, "127.0.0.1", 29500))
+
+    def test_gloo_save_namespace_matches_after_partial_recovery(self):
+        """Feature: Recovery namespace. Description: Restart a rank with less save history.
+        Expectation: The same checkpoint path produces the same process name.
+        """
+        self._create(use_gloo=True, checkpoint_id="step_1")
+        root = self._create(use_gloo=True, checkpoint_id=Path("step_2"))
+        importlib.reload(api_mod)
+        recovered = self._create(use_gloo=True, rank=1, checkpoint_id="step_2")
+
+        self.assertEqual(root.call_args.kwargs["name"], recovered.call_args.kwargs["name"])
+
+    def test_gloo_different_checkpoints_use_different_namespaces(self):
+        """Feature: Store isolation. Description: Save two distinct checkpoint paths.
+        Expectation: Their process names differ.
+        """
+        previous = self._create(use_gloo=True, checkpoint_id="step_1")
+        following = self._create(use_gloo=True, checkpoint_id="step_2")
+
+        self.assertNotEqual(previous.call_args.kwargs["name"], following.call_args.kwargs["name"])
+
+    def test_gloo_namespace_uses_writer_directory_when_id_is_none(self):
+        """Feature: Writer fallback. Description: Omit checkpoint_id and supply a writer path.
+        Expectation: The namespace matches the explicit checkpoint ID.
+        """
+        explicit = self._create(use_gloo=True, checkpoint_id="step_2")
+        writer_only = self._create(use_gloo=True, checkpoint_id=None,
+                                   storage_writer=Mock(checkpoint_dir=Path("step_2")))
+        self.assertEqual(explicit.call_args.kwargs["name"], writer_only.call_args.kwargs["name"])
+
+    def test_gloo_checkpoint_id_takes_precedence_over_writer_directory(self):
+        """Feature: Path precedence. Description: Supply a checkpoint ID and a different writer path.
+        Expectation: The checkpoint ID determines the namespace.
+        """
+        explicit = self._create(use_gloo=True, checkpoint_id="step_2")
+        with_writer = self._create(use_gloo=True, checkpoint_id="step_2",
+                                   storage_writer=Mock(checkpoint_dir="other"))
+        self.assertEqual(explicit.call_args.kwargs["name"], with_writer.call_args.kwargs["name"])
+
+    def test_gloo_requires_checkpoint_directory(self):
+        """Feature: Path validation. Description: Omit both checkpoint ID and writer directory.
+        Expectation: Raise ValueError before creating a child.
+        """
+        for writer in (None, object(), Mock(checkpoint_dir=None)):
+            with self.subTest(writer=writer), self.assertRaisesRegex(ValueError, "checkpoint_id"):
+                self._create(use_gloo=True, checkpoint_id=None, storage_writer=writer)
+
+    def test_gloo_namespace_needs_no_broadcast(self):
+        """Feature: Local namespace derivation. Description: Create a Gloo persistence process.
+        Expectation: No parent broadcast is performed.
+        """
+        with patch.object(api_mod.dist, "broadcast_object_list") as broadcast:
+            self._create(use_gloo=True)
+        broadcast.assert_not_called()
 
     def test_use_gloo_is_ignored_when_no_coordination_is_needed(self):
         """

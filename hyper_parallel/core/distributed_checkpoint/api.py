@@ -14,7 +14,6 @@
 # ============================================================================
 """Hyper Parallel Checkpoint API"""
 
-import itertools
 import os
 import threading
 import multiprocessing as mp
@@ -65,9 +64,6 @@ from hyper_parallel.core.distributed_checkpoint.utils import (
     dcp_timer_decorator,
     logger,
 )
-
-# Names the gloo persist process of each async save, so several in one job stay apart.
-_async_save_counter = itertools.count()
 
 
 @dcp_timer_decorator
@@ -270,7 +266,10 @@ def _create_persist_process(
     if not need_comm or not use_gloo:
         use_storage_comm = need_comm and not use_gloo
         if use_storage_comm:
-            logger.info("use storage communication for dcp async save.")
+            logger.info(
+                "Use storage communication for dcp async save. "
+                "Please ensure the checkpoint storage is shared storage."
+            )
             _cleanup_stale_communication_files(checkpoint_id, storage_writer)
         return mp.Process(
             target=execute_async_persist,
@@ -286,7 +285,6 @@ def _create_persist_process(
             ),
             name="AsyncCheckpointPersist",
         )
-
     logger.info("use Gloo communication for dcp async save.")
     rank = dist.get_rank()
     master_addr = os.environ.get("MASTER_ADDR", None)
@@ -296,7 +294,9 @@ def _create_persist_process(
     if master_port is None:
         raise AssertionError("Async DCP needs MASTER_PORT to use prefix store")
     master_port = int(master_port)
-    save_index = next(_async_save_counter)
+    save_dir = checkpoint_id if checkpoint_id is not None else getattr(storage_writer, "checkpoint_dir", None)
+    if save_dir is None:
+        raise ValueError("Gloo async save requires checkpoint_id or storage_writer.checkpoint_dir")
     proc = mp.Process(
         target=execute_async_persist_with_gloo,
         args=(
@@ -310,7 +310,7 @@ def _create_persist_process(
             master_addr,
             master_port,
         ),
-        name=f"AsyncCheckpointPersistGloo_{save_index}",
+        name=f"AsyncCheckpointPersistGloo_{str(save_dir)}",
     )
     return proc
 
