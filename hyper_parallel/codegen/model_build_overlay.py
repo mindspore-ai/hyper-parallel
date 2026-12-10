@@ -288,8 +288,6 @@ def _codegen_build_model(
         **kwargs,
     ) -> Any:
         """Construct and observe a meta model without runtime infrastructure."""
-        if peft_config is not None:
-            raise ValueError("PEFT code generation is not yet supported")
         del (
             fsdp2_manager,
             validate_placement,
@@ -325,6 +323,7 @@ def _codegen_build_model(
             is_hf_model,
         )
         model_builder._apply_pre_sharding_features(  # pylint: disable=protected-access
+            peft_config,
             qat_config,
             fp8_config,
         )

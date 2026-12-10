@@ -62,7 +62,6 @@ from hyper_parallel.components.checkpoint.weight_conversion import (
     WeightRenaming,
     dot_natural_key,
     get_model_conversion_mapping,
-    normalize_weight_mapping,
 )
 
 logger = logging.getLogger(__name__)
@@ -228,7 +227,6 @@ class HuggingFaceCheckpointer(CheckpointerBase):
                 key_mapping=None,
                 hf_quantizer=None,
             )
-        weights_mapping = normalize_weight_mapping(weights_mapping)
 
         checkpoint_index = resolve_checkpoint_index(pretrained_path)
         targets = build_load_targets(model)

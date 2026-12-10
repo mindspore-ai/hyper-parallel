@@ -27,7 +27,6 @@ __all__ = [
     "WeightRenaming",
     "dot_natural_key",
     "get_model_conversion_mapping",
-    "normalize_weight_mapping",
     "rename_source_key",
     "revert_weight_conversion",
 ]
@@ -36,7 +35,7 @@ import re
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from copy import deepcopy
-from typing import Any, Callable, Iterable
+from typing import Any, Callable
 
 import torch
 
@@ -256,11 +255,6 @@ else:
                 branches.append(f"(?P<g{index}>{pattern})")
             self._compiled_sources = re.compile("|".join(branches))
 
-        def __repr__(self) -> str:
-            """Describe native rules without reading upstream dataclass-only fields."""
-            return (f"{type(self).__name__}(source_patterns={self.source_patterns!r}, "
-                    f"target_patterns={self.target_patterns!r})")
-
         def _key_to_match(self, source_key: str) -> tuple[str | None, str] | None:
             if self.scope_prefix is None:
                 return None, source_key
@@ -328,10 +322,9 @@ else:
         def reverse_transform(self) -> "_WeightTransform":
             """Build the transform used to restore original checkpoint names."""
             kwargs = {}
-            operations = getattr(self, "operations", None)
-            if operations is not None:
+            if hasattr(self, "operations"):
                 kwargs["operations"] = [
-                    operation.reverse_op for operation in operations[::-1]
+                    operation.reverse_op for operation in self.operations[::-1]
                 ]
             transform = self.__class__(
                 source_patterns=self._original_target_patterns,
@@ -472,7 +465,26 @@ else:
             hf_quantizer=hf_quantizer,
             add_legacy=add_legacy,
         )
-        return normalize_weight_mapping(transforms)
+        normalized = []
+        for transform in transforms:
+            if isinstance(transform, _HFWeightConverter):
+                normalized.append(
+                    WeightConverter(
+                        source_patterns=transform.source_patterns,
+                        target_patterns=transform.target_patterns,
+                        operations=deepcopy(transform.operations),
+                    )
+                )
+            elif isinstance(transform, _HFWeightRenaming):
+                normalized.append(
+                    WeightRenaming(
+                        source_patterns=transform.source_patterns,
+                        target_patterns=transform.target_patterns,
+                    )
+                )
+            else:
+                normalized.append(transform)
+        return normalized
 
 
     def _collect_reverse_conversions(
@@ -555,36 +567,3 @@ else:
             state_dict, renamings, converters
         )
         return _materialize_reverse_conversions(model, conversion_mapping)
-
-
-def normalize_weight_mapping(transforms: Iterable[Any]) -> list[WeightRenaming | WeightConverter]:
-    """Adapt upstream transforms to the installed checkpoint compatibility types.
-
-    Args:
-        transforms: Explicit or model-derived checkpoint conversion rules.
-
-    Returns:
-        Rules accepted by Hyper's scoped converter contract. Native rules retain their
-        identity, including replacement scopes. Unsupported rules remain available for
-        the loader's validation rather than being silently discarded.
-    """
-    normalized = []
-    for transform in transforms:
-        if isinstance(transform, (WeightConverter, WeightRenaming)):
-            normalized.append(transform)
-            continue
-        if _HFWeightConverter is not None and isinstance(transform, _HFWeightConverter):
-            adapted = WeightConverter(
-                source_patterns=transform.source_patterns,
-                target_patterns=transform.target_patterns,
-                operations=deepcopy(transform.operations),
-            )
-        elif _HFWeightRenaming is not None and isinstance(transform, _HFWeightRenaming):
-            adapted = WeightRenaming(
-                source_patterns=transform.source_patterns,
-                target_patterns=transform.target_patterns,
-            )
-        else:
-            adapted = transform
-        normalized.append(adapted)
-    return normalized
