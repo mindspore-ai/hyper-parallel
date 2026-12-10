@@ -200,17 +200,28 @@ class TextPackingCollator:
     pad_to_length: int | None = None
     max_seq_len: int | None = None
 
+    # Native sampler balancing assigns one row per selected sample.
+    independent_rows: bool = False
+
     def __post_init__(self) -> None:
         """Validate fixed padding before any samples are read."""
         _validate_padding_config(self.alignment_size, self.pad_to_length)
         _validate_padding_config(self.alignment_size, self.max_seq_len)
+
+    def collate_fixed_batch(self, model_samples: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
+        """Keep legacy single-row packing when the fixed group fits in one row."""
+        row_limit = self.pad_to_length or self.max_seq_len
+        if row_limit is not None and sum(len(sample["input_ids"]) for sample in model_samples) > row_limit:
+            return _collate_packed_samples(model_samples, self.alignment_size, self.pad_to_length, self.max_seq_len)
+        return self(model_samples)
 
     def __call__(self, model_samples: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
         """Pad independently packed rows to one common ``[B, T]`` shape.
 
         Args:
             model_samples: Packed rows with cu_seq_lens. A flat group without
-                boundaries is accepted as one row for direct callers.
+                boundaries is accepted as one row unless the loader selected
+                independent rows.
 
         Returns:
             Packed ``input_ids`` and ``labels`` plus int32 ``cu_seq_lens``.
@@ -222,7 +233,7 @@ class TextPackingCollator:
         if not model_samples:
             raise ValueError("model_samples must contain at least one Online sample")
 
-        if not any("cu_seq_lens" in sample for sample in model_samples):
+        if not self.independent_rows and not any("cu_seq_lens" in sample for sample in model_samples):
             model_samples = [SamplePacker().pack_selected_samples(model_samples)]
 
         padded_batch = _collate_packed_samples(

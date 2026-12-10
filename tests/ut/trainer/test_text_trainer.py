@@ -22,6 +22,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from hyper_parallel.data.batching import FixedBatchDataLoader, TokenBatchLoader, build_online_text_collate_fn
 from hyper_parallel.trainer.config.data import ModelAssetsConfig
 from hyper_parallel.trainer.config.monitor import DatasetMonitorConfig, MonitorConfig
 from hyper_parallel.trainer.base import BaseTrainer
@@ -50,6 +51,71 @@ TextTrainer = _load_text_trainer()
 
 class TestTextTrainer(unittest.TestCase):
     """Verify text training streams prepared batches into callbacks."""
+
+    def test_online_balance_preserves_native_rows_and_step_limits(self) -> None:
+        """Feature: Online mapping data with native sampler balancing.
+        Description: Collate a full row and a short row without document boundaries.
+        Expectation: Both rows, shifted labels, padding and step limits are preserved.
+        """
+        trainer = TextTrainer.__new__(TextTrainer)
+        base = trainer.base = BaseTrainer.__new__(BaseTrainer)
+        base.mesh = SimpleNamespace(dp_size=2, tp_size=1, cp_size=1)
+        base.config = SimpleNamespace(
+            dataset=SimpleNamespace(data_config={"max_seq_len": 32768}),
+            training=SimpleNamespace(epochs=1, max_steps=10, micro_batch_size=2, global_batch_size=64),
+            dataloader=SimpleNamespace(
+                load_balance={"balance_window_size": 3},
+                get_batch=SimpleNamespace(callable=None, source_type="online"),
+                collate_fn=SimpleNamespace(build=build_online_text_collate_fn),
+            ),
+        )
+        trainer._build_collate_fn()
+        base._compute_train_iters()
+        self.assertEqual((base.train_iters, base.train_steps, base.num_micro_batches), (10, 10, 16))
+
+        samples = [{"input_ids": torch.arange(n), "labels": torch.arange(1, n + 1)} for n in (32768, 4089)]
+        batch = base.collate_fn(samples)
+        self.assertEqual(tuple(batch["input_ids"].shape), (2, 32768))
+        self.assertEqual(batch["cu_seq_lens"].tolist(), [0, 32768, 36857, 65536])
+        for i, sample in enumerate(samples):
+            for field in ("input_ids", "labels"):
+                torch.testing.assert_close(batch[field][i, :sample[field].numel()], sample[field])
+        self.assertTrue(torch.all(batch["labels"][1, 4089:] == -100))
+
+    def test_fixed_and_dynamic_loaders_preserve_full_and_short_rows(self) -> None:
+        """Exercise both unbalanced loader paths with the two lengths from issue 43792."""
+        samples = [{"input_ids": torch.arange(n), "labels": torch.arange(n)} for n in (32768, 4089)]
+        collator = build_online_text_collate_fn(mesh_context=SimpleNamespace(tp_size=1, cp_size=1), max_seq_len=32768)
+        for loader in (FixedBatchDataLoader(samples, batch_size=2, collate_fn=collator),
+                       TokenBatchLoader(samples, batch_size=2, dp_world_size=1, collate_fn=collator,
+                                        max_seq_len=32768, min_buffered_samples=1, repeat=False, drop_last=False)):
+            with self.subTest(loader=type(loader).__name__):
+                batch = next(iter(loader))
+                self.assertEqual(tuple(batch["input_ids"].shape), (2, 32768))
+                for index, sample in enumerate(samples):
+                    length = sample["labels"].numel()
+                    torch.testing.assert_close(batch["input_ids"][index, :length], sample["input_ids"])
+                    torch.testing.assert_close(batch["labels"][index, :length], sample["labels"])
+                    self.assertTrue(torch.all(batch["labels"][index, length:] == -100))
+        self.assertFalse(collator.independent_rows)
+
+    def test_fixed_text_packing_at_row_limit(self) -> None:
+        """Exercise exact fit, overflow, and an oversized document with either padding policy."""
+        for fixed_padding in (False, True):
+            collate = build_online_text_collate_fn(pad_to_length=fixed_padding, max_seq_len=8)
+            for lengths, expected_shape, boundaries in (
+                    ((3, 5), (1, 8), [0, 3, 8]),
+                    ((4, 5), (2, 8), [0, 4, 8, 13, 16]) if fixed_padding
+                    else ((4, 5), (2, 5), [0, 4, 5, 10]),
+            ):
+                with self.subTest(fixed_padding=fixed_padding, lengths=lengths):
+                    samples = [{"input_ids": torch.arange(n), "labels": torch.arange(n)} for n in lengths]
+                    batch = next(iter(FixedBatchDataLoader(samples, batch_size=2, collate_fn=collate)))
+                    self.assertEqual(tuple(batch["input_ids"].shape), expected_shape)
+                    self.assertEqual(batch["cu_seq_lens"].tolist(), boundaries)
+            sample = {"input_ids": torch.arange(9), "labels": torch.arange(9)}
+            with self.assertRaisesRegex(ValueError, "exceeds"):
+                next(iter(FixedBatchDataLoader([sample], batch_size=1, collate_fn=collate)))
 
     def test_default_loss_uses_aligned_trainer_token_count(self) -> None:
         """Feature: Packed supervision and the default loss use the same token count.

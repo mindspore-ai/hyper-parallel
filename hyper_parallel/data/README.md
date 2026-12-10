@@ -438,7 +438,7 @@ Online `max_steps` counts **optimizer steps per training epoch**; total steps ar
 A training epoch ends at this step limit, independently of source EOF. `dataset.data_config.repeat` defaults to `true`:
 EOF restarts the source while retaining candidates. `single` reuses source order; `cyclic` advances shuffle on source
 passes. The Trainer's Online plan requires repeat, rejecting `data_config.repeat: false` and `dataloader.repeat: false`.
-Do not combine this plan with `train_iters/train_samples` or `dataloader.load_balance`.
+Do not combine this plan with `train_iters/train_samples`. Online mapping data with one transformed sample per record supports native sampler load balancing.
 
 ### YAML Sections and Source Order
 
@@ -477,8 +477,9 @@ B counts Dataset outputs. If an output already contains multiple rows, the colla
 Indexed sample construction may concatenate documents inside the Dataset; this is separate from Fixed loader batching.
 Use `build_indexed_collate_fn` for ordinary stacking and `build_sft_collate_fn` for SFT records with document boundaries.
 Kimi's eager transform produces one length-S row before `build_omni_collate_fn` stacks rows into `[B,S]`, another valid Fixed use.
-Pairing Fixed with the text packing collator does not introduce a candidate buffer: without `cu_seq_lens`, that collator
-concatenates the supplied samples as one row. Use `TokenBatchLoader` to guarantee B independent packed rows.
+With the text packing collator, a fixed group without document boundaries is packed into one row if it fits.
+If the group exceeds the row limit, the collator pads each sample separately. Samples with boundaries retain their rows.
+Use `TokenBatchLoader` to pack several short samples into a row within its token budget.
 
 Merge this fragment into the complete Offline Indexed Dataset example later in this section:
 
@@ -700,7 +701,7 @@ Provide them manually only when calling the corresponding Python APIs outside th
 | --- | --- |
 | `dataloader.token_budget` | Removed; set the packing limit through transform `max_seq_len` |
 | `OmniParallelBatch.encoder_dp` | Not accepted by the current interface |
-| Online `repeat: false`, `dataloader.load_balance` | Unsupported with the current `epochs/max_steps` plan |
+| Online `repeat: false` | Unsupported with the current `epochs/max_steps` plan |
 | `training.epochs/max_steps` and `train_iters/train_samples` | Mutually exclusive; Online uses the former, Offline the latter |
 | `data_path` and `data_config.sources` | Select one; each source needs a path and positive weight |
 | Iterable ratio `split` | Unsupported; Mapping ratio splits also conflict with pre-split path mappings |

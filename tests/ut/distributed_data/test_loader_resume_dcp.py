@@ -32,6 +32,7 @@ from unittest.mock import patch
 
 import torch
 
+from hyper_parallel.data.batching.build_dataloader import RepeatingDataLoader
 from hyper_parallel.components.checkpoint.dcp_checkpointer import DistributedCheckpointer
 from tests.ut.distributed_data.test_batch_sampler import _legacy_loader_state
 from tests.ut.distributed_data.test_loader_resume import _StatefulSamples, _build_loader
@@ -52,6 +53,68 @@ def _single_rank_dcp(method):
 
 class TestLoaderResumeDcp(unittest.TestCase):
     """Exercise full DCP save/load round trips across loader modes."""
+
+    @_single_rank_dcp
+    def test_fixed_to_balanced_repeat_uses_delivered_samples(self, *_mocks: Any) -> None:
+        """Switch at an optimizer boundary with a new batch width or after crossing EOF."""
+        cases = ((24, 1, [8, 9]), (10, 2, [6, 7]))
+        for (size, source_width, expected), per_rank in product(cases, (False, True)):
+            with self.subTest(size=size, per_rank=per_rank), ExitStack() as stack:
+                options = {"global_batch_size": 8, "samples": [{"id": i} for i in range(size)]}
+                fixed = RepeatingDataLoader(_build_loader("fixed", micro_batch_size=source_width, **options))
+                for _ in range(8):
+                    next(iter(fixed))
+                target = RepeatingDataLoader(stack.enter_context(_build_loader("online", **options)))
+                checkpointer = DistributedCheckpointer(extra_state_per_rank=per_rank)
+                path = stack.enter_context(tempfile.TemporaryDirectory())
+                extra = {"global_step": 8 * source_width // options["global_batch_size"], "train_dataloader": fixed.state_dict()}
+                checkpointer.save(path, {"model": {"w": torch.ones(1)}, "extra_state": extra},
+                                  global_step=extra["global_step"], save_async=False)
+                restored = {"model": {"w": torch.zeros(1)}}
+                skeleton = {"global_step": 0, "train_dataloader": target.state_dict_for_load()}
+                checkpointer.load(path, restored, extra_state_skeleton=skeleton)
+                target.load_state_dict(restored["extra_state"]["train_dataloader"])
+                self.assertEqual([row["id"] for row in next(iter(target))], expected)
+                again = RepeatingDataLoader(stack.enter_context(_build_loader("online", **options)))
+                again.load_state_dict(target.state_dict())
+                for _ in range(5):
+                    self.assertEqual(next(iter(again)), next(iter(target)))
+
+    def test_legacy_repeat_with_unknown_batch_width_rejects_dp_change(self) -> None:
+        """A balanced cursor at zero cannot identify which rounds were delivered on the old DP layout."""
+        with _build_loader("online", global_batch_size=8) as native:
+            state = native.state_dict()
+            state["_index_sampler_state"].update(epoch=1, dp_world_size=2)
+            target = RepeatingDataLoader(native)
+            with self.assertRaisesRegex(ValueError, "changed layout"):
+                target.load_state_dict({"source_epoch": 1, "batches_in_pass": 3, "dataloader": state})
+
+    @_single_rank_dcp
+    def test_repeat_crosses_eof_inside_optimizer_step(self, *_mocks: Any) -> None:
+        """Resume the exact delivered suffix through both DCP storage formats."""
+        for per_rank, legacy in product((False, True), repeat=2):
+            with self.subTest(per_rank=per_rank, legacy=legacy), ExitStack() as stack:
+                options = {"global_batch_size": 8, "samples": [{"id": i} for i in range(10)]}
+                source, target = (RepeatingDataLoader(stack.enter_context(_build_loader("online", **options)))
+                                  for _ in range(2))
+                for _ in range(8):
+                    next(iter(source))
+                saved = source.state_dict()
+                self.assertEqual(saved["replay_batches"], 3)
+                if legacy:
+                    del saved["replay_batches"], saved["global_micro_batch_size"]
+                checkpointer = DistributedCheckpointer(extra_state_per_rank=per_rank)
+                path = stack.enter_context(tempfile.TemporaryDirectory())
+                extra = {"global_step": 2, "train_dataloader": saved}
+                checkpointer.save(path, {"model": {"w": torch.ones(1)}, "extra_state": extra},
+                                  global_step=2, save_async=False)
+                restored = {"model": {"w": torch.zeros(1)}}
+                skeleton = {"global_step": 0, "train_dataloader": target.state_dict_for_load()}
+                checkpointer.load(path, restored, extra_state_skeleton=skeleton)
+                target.load_state_dict(restored["extra_state"]["train_dataloader"])
+                self.assertEqual(target.state_dict()["replay_batches"], 3)
+                for _ in range(4):
+                    self.assertEqual(next(iter(target)), next(iter(source)))
 
     @_single_rank_dcp
     def test_dcp_restores_shared_sampler_cursor(self, *_mocks: Any) -> None:

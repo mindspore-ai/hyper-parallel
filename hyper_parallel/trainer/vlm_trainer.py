@@ -442,7 +442,7 @@ class VLMTrainer:
                     self.base.monitor.close()
             raise
 
-        if balanced_loader:
+        if isinstance(getattr(train_dataloader, "source_dataloader", train_dataloader), DistributedDataLoader):
             try:
                 train_dataloader.wait_for_prefetch()
             finally:
