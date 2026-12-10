@@ -139,7 +139,10 @@ class EPContext:
         if state and not state["started"] and not state["shared_called"]:
             # Use the containing MoE's post-FSDP activation and gradient hooks,
             # rather than the raw tensor seen before its forward pre-hooks.
-            state["hidden"] = hidden.reshape(state["hidden"].shape)
+            # Token compaction changes the shared branch's physical row count.
+            # Preserve its selected input; only restore shape for ordinary flattening.
+            original_shape = state["hidden"].shape
+            state["hidden"] = hidden.reshape(original_shape) if hidden.numel() == state["hidden"].numel() else hidden
         recompute = get_recompute_state()
         if not self.overlap_shared_expert or recompute is None:
             return

@@ -21,7 +21,11 @@ from unittest.mock import patch
 
 import torch
 
-from hyper_parallel.components.functional.npu_fusion_attention import _prepare_fusion_attention_context
+from hyper_parallel.components.functional.npu_fusion_attention import (
+    _prepare_fusion_attention_context,
+    npu_fusion_attention_forward,
+    prepare_packed_token_selection,
+)
 from hyper_parallel.components.modules.attention.grouped_query_attention.grouped_query_attention import (
     GroupedQueryAttentionModule,
 )
@@ -124,6 +128,64 @@ class TestGQAAttentionMasks(unittest.TestCase):
                     for parameter, expected_parameter in zip(module.parameters(), reference.parameters()):
                         torch.testing.assert_close(parameter.grad, expected_parameter.grad, rtol=1e-5, atol=1e-6)
                     torch.testing.assert_close(actual[~valid], torch.zeros_like(actual[~valid]), rtol=0, atol=0)
+
+    def test_packed_padding_reuses_indices_and_preserves_document_gradients(self) -> None:
+        """Feature: Batch-owned packed unpadding.
+
+        Description: Compact multiple documents, an empty segment and an interior hole.
+        Expectation: Match independent document attention and restore zero padding gradients.
+        """
+        torch.manual_seed(21)
+        bounds = (0, 4, 6, 10)
+        valid = torch.tensor([[1, 0, 1, 1, 0, 0, 1, 1, 0, 0]], dtype=torch.bool)
+        selection = prepare_packed_token_selection(valid, bounds)
+        tensors = [torch.randn(1, heads, 10, 4, requires_grad=True) for heads in (2, 1, 1)]
+        reference_tensors = [tensor.detach().clone().requires_grad_() for tensor in tensors]
+        kernel = SimpleNamespace(npu_fusion_attention=_cpu_fusion_attention)
+        with patch.dict('sys.modules', {'torch_npu': kernel}):
+            actual, _ = npu_fusion_attention_forward(SimpleNamespace(is_causal=True), *tensors, None,
+                                                     cu_seq_lens=bounds, packed_token_selection=selection)
+        pieces = []
+        for start, end in zip(bounds, bounds[1:]):
+            indices = valid[0, start:end].nonzero(as_tuple=True)[0] + start
+            parts = [tensor.index_select(2, indices) for tensor in reference_tensors]
+            if indices.numel():
+                causal = torch.ones(indices.numel(), indices.numel(), dtype=torch.bool).tril()
+                output, _ = _cpu_attention(None, *parts, causal)
+                pieces.append(output.squeeze(0))
+        selected_output = torch.cat(pieces)
+        expected = selected_output.new_zeros(10, 2, 4).index_copy(0, selection.indices, selected_output).unsqueeze(0)
+        torch.testing.assert_close(actual, expected)
+        actual.square().sum().backward()
+        expected.square().sum().backward()
+        for tensor, reference in zip(tensors, reference_tensors):
+            torch.testing.assert_close(tensor.grad, reference.grad)
+        context = _prepare_fusion_attention_context(SimpleNamespace(is_causal=True), *tensors, None,
+                                                    {"cu_seq_lens": bounds, "packed_token_selection": selection})
+        self.assertIs(context.indices, selection.indices)
+        self.assertEqual(context.query_lengths, (3, 5))
+        self.assertEqual(context.query.shape[0], 5)
+        with self.assertRaisesRegex(ValueError, "interior padding holes"):
+            _prepare_fusion_attention_context(SimpleNamespace(is_causal=True), *tensors, None,
+                                               {"cu_seq_lens": bounds, "packed_token_selection": selection,
+                                                "sliding_window": 2})
+
+    def test_all_padding_preserves_value_width_and_zero_gradients(self) -> None:
+        """Feature: Fully padded attention with unequal Q and V widths.
+
+        Description: Bypass the NPU kernel with no valid tokens.
+        Expectation: Return [B, S, QH, DV] and connected zero Q/K/V gradients.
+        """
+        query = torch.randn(1, 2, 4, 8, requires_grad=True)
+        key = torch.randn(1, 1, 4, 8, requires_grad=True)
+        value = torch.randn(1, 1, 4, 5, requires_grad=True)
+        with patch.dict('sys.modules', {'torch_npu': SimpleNamespace()}):
+            output, _ = npu_fusion_attention_forward(SimpleNamespace(is_causal=True), query, key, value,
+                                                     torch.zeros(1, 4, dtype=torch.bool))
+        self.assertEqual(output.shape, (1, 4, 2, 5), f"unexpected value width: {output.shape}")
+        output.sum().backward()
+        for tensor in (query, key, value):
+            torch.testing.assert_close(tensor.grad, torch.zeros_like(tensor), rtol=0, atol=0)
 
     def test_square_padding_keeps_token_compaction(self) -> None:
         """Default and explicit padding both retain the original valid-token indices."""

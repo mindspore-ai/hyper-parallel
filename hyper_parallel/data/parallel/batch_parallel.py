@@ -233,6 +233,11 @@ class CPBatchSharder:
             "labels": canonical_batch["labels"],
         }
 
+        if "token_mask" in canonical_batch:
+            cp_batch["token_mask"] = canonical_batch["token_mask"].to(torch.bool)
+            if cp_batch["token_mask"].shape != input_ids.shape:
+                raise ValueError("token_mask must match input_ids before CP slicing")
+
         cp_size = self.parallel_context.cp_world_size
         if cp_size <= 1:
             return cp_batch
@@ -363,7 +368,8 @@ class TPBatchBroadcaster:
         source_rank = self.parallel_context.tp_source_rank
         if source_rank is None or tp_rank == source_rank:
             parallel_batch = {
-                field: value.to(self.device, dtype=torch.int64, non_blocking=True)
+                field: value.to(self.device, dtype=torch.bool if field == "token_mask" else torch.int64,
+                                non_blocking=True)
                 for field, value in cp_local_batch.items()
             }
             local_cu_seq_lens = None
@@ -378,35 +384,45 @@ class TPBatchBroadcaster:
             parallel_batch["cu_seq_lens"] = local_cu_seq_lens
             return parallel_batch
 
+        return self._broadcast_text_batch(parallel_batch, local_cu_seq_lens)
+
+    def _broadcast_text_batch(
+        self, parallel_batch: dict[str, Any] | None, local_cu_seq_lens: torch.Tensor | None,
+    ) -> dict[str, Any]:
+        """Exchange text shapes and optional validity metadata before broadcasting payloads."""
+        tp_rank = self.parallel_context.tp_rank
+        source_rank = self.parallel_context.tp_source_rank
         # Dynamic Online batches do not have a fixed local sequence length.
         # Broadcast compact shape metadata before receivers allocate tensors.
         if tp_rank == source_rank:
             batch_size, seq_len = parallel_batch["input_ids"].shape
             num_boundaries = 0 if local_cu_seq_lens is None else local_cu_seq_lens.numel()
             batch_meta = torch.tensor(
-                [batch_size, seq_len, num_boundaries],
+                [batch_size, seq_len, num_boundaries, int("token_mask" in parallel_batch)],
                 dtype=torch.int64,
                 device=self.device,
             )
         else:
-            batch_meta = torch.empty((3,), dtype=torch.int64, device=self.device)
+            batch_meta = torch.empty((4,), dtype=torch.int64, device=self.device)
 
         tp_group = self.parallel_context.tp_group
         dist.broadcast(batch_meta, group=tp_group, group_src=source_rank)
 
         # Non-source TP ranks allocate the same device shapes and dtypes.
         if tp_rank != source_rank:
-            batch_size, seq_len, num_boundaries = [int(value) for value in batch_meta.tolist()]
+            batch_size, seq_len, num_boundaries, has_token_mask = [int(value) for value in batch_meta.tolist()]
             shape = (batch_size, seq_len)
             parallel_batch = {
                 "input_ids": torch.empty(shape, dtype=torch.int64, device=self.device),
                 "labels": torch.empty(shape, dtype=torch.int64, device=self.device),
             }
+            if has_token_mask:
+                parallel_batch["token_mask"] = torch.empty(shape, dtype=torch.bool, device=self.device)
             if num_boundaries > 0:
                 local_cu_seq_lens = torch.empty((num_boundaries,), dtype=torch.int32, device=self.device)
 
         # Broadcast only model fields that cannot be regenerated locally.
-        for field in ("input_ids", "labels"):
+        for field in ("input_ids", "labels", *(["token_mask"] if "token_mask" in parallel_batch else [])):
             tensor = parallel_batch.get(field)
             if tensor is None:
                 raise ValueError(f"parallel batch requires {field!r}")

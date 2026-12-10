@@ -74,31 +74,57 @@ class _PrecomputedChunkLoss(torch.autograd.Function):
         chunk_size: int,
         ignore_index: int,
     ) -> torch.Tensor:
-        """Compute the loss sum and retain accumulated first-order gradients."""
-        grad_hidden = torch.empty_like(hidden_states)
-        grad_weight = torch.zeros_like(head_weight)
-        loss_sum = torch.zeros((), dtype=torch.float32, device=hidden_states.device)
+        """Compute the loss sum and retain accumulated first-order gradients.
 
-        grad_and_value = torch.func.grad_and_value(
-            _linear_cross_entropy_chunk,
-            argnums=(0, 1),
+        Args:
+            ctx: Autograd context owning gradient requirements and saved tensors.
+            hidden_states: Local activations in [B, S, H] layout.
+            head_weight: Full output projection weight in [V, H] layout.
+            targets: Aligned next-token targets in [B, S] layout.
+            chunk_size: Maximum sequence rows per batch item in one projection.
+            ignore_index: Target value excluded before output projection.
+
+        Returns:
+            FP32 sum of cross-entropy over supervised local rows.
+        """
+        need_hidden, need_weight = ctx.needs_input_grad[:2]
+        flat_hidden = hidden_states.reshape(-1, hidden_states.size(-1))
+        flat_targets = targets.reshape(-1)
+        # One dynamic selection per loss, never one device synchronization per
+        # chunk. This remains ordinary eager Torch on both NPU and CUDA.
+        valid_indices = flat_targets.ne(ignore_index).nonzero(as_tuple=True)[0]
+        all_valid = valid_indices.numel() == flat_targets.numel()
+        selected_hidden = flat_hidden if all_valid else flat_hidden.index_select(0, valid_indices)
+        selected_targets = flat_targets if all_valid else flat_targets.index_select(0, valid_indices)
+        grad_hidden = torch.zeros_like(flat_hidden) if need_hidden else None
+        grad_weight = torch.zeros_like(head_weight) if need_weight else None
+        loss_sum = torch.zeros((), dtype=torch.float32, device=hidden_states.device)
+        argnums = tuple(index for index, needed in enumerate((need_hidden, need_weight)) if needed)
+        compute_chunk = (
+            torch.func.grad_and_value(_linear_cross_entropy_chunk, argnums=argnums)
+            if argnums else _linear_cross_entropy_chunk
         )
-        hidden_chunks = torch.split(hidden_states, chunk_size, dim=1)
-        target_chunks = torch.split(targets, chunk_size, dim=1)
-        grad_hidden_chunks = torch.split(grad_hidden, chunk_size, dim=1)
-        for hidden_chunk, target_chunk, grad_hidden_chunk in zip(
-                hidden_chunks, target_chunks, grad_hidden_chunks, strict=True
-        ):
-            (chunk_grad_hidden, chunk_grad_weight), chunk_loss = grad_and_value(
-                hidden_chunk,
-                head_weight,
-                target_chunk,
-                ignore_index,
-            )
-            grad_hidden_chunk.copy_(chunk_grad_hidden)
-            grad_weight.add_(chunk_grad_weight)
+        # Preserve the original maximum logits allocation: B * chunk_size * V.
+        chunk_rows = max(1, hidden_states.size(0)) * chunk_size
+        for start in range(0, selected_targets.numel(), chunk_rows):
+            end = start + chunk_rows
+            chunk_args = (selected_hidden[start:end], head_weight, selected_targets[start:end], ignore_index)
+            if argnums:
+                chunk_grads, chunk_loss = compute_chunk(*chunk_args)
+                if need_hidden:
+                    if all_valid:
+                        grad_hidden[start:end].copy_(chunk_grads[0])
+                    else:
+                        grad_hidden.index_copy_(0, valid_indices[start:end], chunk_grads[0])
+                if need_weight:
+                    grad_weight.add_(chunk_grads[-1])
+                del chunk_grads
+            else:
+                chunk_loss = compute_chunk(*chunk_args)
             loss_sum.add_(chunk_loss)
-            del chunk_grad_hidden, chunk_grad_weight, chunk_loss
+            del chunk_loss
+        if grad_hidden is not None:
+            grad_hidden = grad_hidden.view_as(hidden_states)
 
         ctx.save_for_backward(grad_hidden, grad_weight)
         return loss_sum
@@ -107,13 +133,21 @@ class _PrecomputedChunkLoss(torch.autograd.Function):
     @once_differentiable
 
     def backward(ctx: Any, grad_loss_sum: torch.Tensor | None) -> tuple:
-        """Replay private gradients with the Trainer's upstream scale."""
+        """Replay private gradients with the Trainer's upstream scale.
+
+        Args:
+            ctx: Autograd context holding accumulated hidden and weight gradients.
+            grad_loss_sum: Upstream scale for the local summed objective.
+
+        Returns:
+            Scaled hidden/weight gradients and None for nondifferentiable inputs.
+        """
         if grad_loss_sum is None:
             return None, None, None, None, None
         grad_hidden, grad_weight = ctx.saved_tensors
         return (
-            grad_hidden * grad_loss_sum,
-            grad_weight * grad_loss_sum,
+            grad_hidden * grad_loss_sum if grad_hidden is not None else None,
+            grad_weight * grad_loss_sum if grad_weight is not None else None,
             None,
             None,
             None,
@@ -195,13 +229,20 @@ def chunked_cross_entropy(
     chunk_size: int = 1024,
     ignore_index: int = -100,
 ) -> torch.Tensor:
-    """Compute summed linear cross-entropy without full-sequence logits.
+    """Compute summed linear cross-entropy over supervised rows only.
+
+    Targets are already aligned to hidden states. Ignored rows are selected
+    out before output projection; their hidden gradients are restored as zero.
+    Fully ignored local shards return a connected zero without projecting.
+    Selection uses an eager dynamic-size operation; it does not require a
+    compiled or accelerator-specific fused loss kernel.
 
     Args:
         hidden_states: Local hidden states in ``[B, S, H]`` layout.
         targets: Integer targets aligned with ``hidden_states`` in ``[B, S]``.
         head_weight: Full-vocabulary output weight in ``[V, H]`` layout.
-        chunk_size: Maximum local sequence length evaluated per chunk.
+        chunk_size: Maximum sequence rows per batch item; each projection has
+            at most ``B * chunk_size`` supervised rows.
         ignore_index: Target value excluded from the summed loss.
 
     Returns:
@@ -270,6 +311,7 @@ class ChunkedCausalLMLoss(nn.Module):
         self.ignore_index = ignore_index
         self.labels_are_shifted = labels_are_shifted
         self._model_is_bound = False
+        self._token_mask_argument: str | None = None
 
     @staticmethod
 
@@ -349,6 +391,7 @@ class ChunkedCausalLMLoss(nn.Module):
                 f"model_type={model_type!r} loss adapter must expose bind_chunk_loss(model)"
             )
         bind_chunk_loss(model)
+        self._token_mask_argument = getattr(model, "_hp_chunk_loss_token_mask_argument", None)
         self._model_is_bound = True
 
     def prepare_model_inputs(
@@ -356,7 +399,15 @@ class ChunkedCausalLMLoss(nn.Module):
         model_inputs: Mapping[str, Any],
         loss_inputs: Mapping[str, Any],
     ) -> dict[str, Any]:
-        """Move labels to the model-family no-full-logits protocol."""
+        """Move labels to the model-family no-full-logits protocol.
+
+        Args:
+            model_inputs: Forward arguments before loss-specific preparation.
+            loss_inputs: Labels, optional exclusion mask, and real-token metadata.
+
+        Returns:
+            A new mapping containing the model-owned chunk loss arguments.
+        """
         if not self._model_is_bound:
             raise RuntimeError("ChunkedCausalLMLoss must be bound before model forward")
         targets = loss_inputs.get("shift_labels")
@@ -381,6 +432,9 @@ class ChunkedCausalLMLoss(nn.Module):
         prepared.pop("labels", None)
         prepared.pop("shift_labels", None)
         prepared.pop("loss_mask", None)
+        prepared.pop("token_mask", None)
+        if self._token_mask_argument is not None and loss_inputs.get("token_mask") is not None:
+            prepared[self._token_mask_argument] = loss_inputs["token_mask"]
         prepared.update(
             {
                 "chunk_loss_targets": targets,

@@ -36,6 +36,7 @@ from hyper_parallel.data.batching.dynamic_batch import (
 )
 from hyper_parallel.data.batching.build_collate_fn import TextPackingCollator
 from hyper_parallel.data.dataset_logging import get_dataset_logger
+from hyper_parallel.data.offline.data_config import resolve_dataset_type
 from hyper_parallel.data.parallel import build_dataset_batch_sampler
 from hyper_parallel.data.parallel.batch_sampler import (
     get_sampler_checkpoint_state, has_torchdata_state, sampler_optimizer_step_progress, sampler_state_for_load,
@@ -202,25 +203,40 @@ def _native_dataloader_kwargs(dataloader_target: Any) -> dict[str, Any]:
     }
 
 
+def _with_token_mask_spec(spec: Any, collate_fn: Any, data_config: Mapping[str, Any]) -> Any:
+    """Declare the framework collator's validity field on all transport peers."""
+    emits_mask = getattr(collate_fn, "emits_token_mask", False)
+    if collate_fn is default_collate and data_config.get("low_level_dataset") is not None:
+        dataset_type = resolve_dataset_type(data_config["low_level_dataset"])
+        emits_mask = getattr(dataset_type, "emits_token_mask", False)
+    if emits_mask:
+        if isinstance(spec, Mapping) and isinstance(spec.get("input_ids"), TensorFieldSpec):
+            spec = dict(spec)
+            spec.setdefault("token_mask", TensorFieldSpec(spec["input_ids"].shape, torch.bool))
+    return spec
+
+
 def _trainer_model_batch_spec(target: Any, collate_fn: Any, data_config: Mapping[str, Any]) -> Any:
     """Resolve declared model fields without reading samples on model peers."""
     configured = getattr(target, "model_batch_spec", None)
 
     if configured is not None:
 
-        return configured.build() if callable(getattr(configured, "build", None)) else configured
+        spec = configured.build() if callable(getattr(configured, "build", None)) else configured
+        return _with_token_mask_spec(spec, collate_fn, data_config)
 
     declared = getattr(collate_fn, "model_batch_spec", None)
 
     if declared is not None:
 
-        return declared
+        return _with_token_mask_spec(declared, collate_fn, data_config)
 
     if isinstance(collate_fn, TextPackingCollator):
 
         return {
             "input_ids": TensorFieldSpec((1, None), torch.int64),
             "labels": TensorFieldSpec((1, None), torch.int64),
+            "token_mask": TensorFieldSpec((1, None), torch.bool),
             "cu_seq_lens": TensorFieldSpec((None,), torch.int32),
         }
 
@@ -240,7 +256,7 @@ def _trainer_model_batch_spec(target: Any, collate_fn: Any, data_config: Mapping
                 "attention_mask": TensorFieldSpec((None, 1, None, None), torch.bool),
             })
 
-        return spec
+        return _with_token_mask_spec(spec, collate_fn, data_config)
 
     return None
 

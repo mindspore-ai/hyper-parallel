@@ -206,7 +206,11 @@ class TestMonitorSession(unittest.TestCase):
         self.assertFalse(self.session.gradient_hooks)
 
     def test_summaries_make_one_host_copy_and_log_each_rank(self) -> None:
-        """One packed copy serves all micro losses; global ranks retain separate diagnostic lines."""
+        """Feature: Batched host transfer for loss diagnostics.
+
+        Description: Aggregate multiple micro losses and log from separate global ranks.
+        Expectation: One packed copy serves each step and every rank retains its diagnostic line.
+        """
         self.config.local_loss = True
         self.config.report_to = ["console"]
         original_cpu = torch.Tensor.cpu
@@ -218,7 +222,8 @@ class TestMonitorSession(unittest.TestCase):
             self.session.record_loss(torch.tensor(4.0), {"foundation_tokens": 3})
             copies.clear()
 
-            def copy_to_host(tensor):
+            def copy_to_host(tensor: torch.Tensor) -> torch.Tensor:
+                """Count the elements transferred by the diagnostic host copy."""
                 copies.append(tensor.numel())
                 return original_cpu(tensor)
 
@@ -567,7 +572,11 @@ class TestMonitorDataAndOutput(unittest.TestCase):
         self.assertEqual(snapshot["packing_failures"], [])
 
     def test_packed_batches_use_existing_boundaries(self) -> None:
-        """Valid document tails pass without extra metadata; malformed offsets report failures."""
+        """Feature: Packing and real-token diagnostics.
+
+        Description: Inspect aligned batches with valid or malformed physical boundaries.
+        Expectation: Valid tails pass; malformed offsets report failures and padding is counted.
+        """
         samples = [
             {"input_ids": torch.tensor([11, 12, 13]), "labels": torch.tensor([12, 13, 14])},
             {"input_ids": torch.tensor([21, 22, 23]), "labels": torch.tensor([22, 23, 24])},
@@ -593,12 +602,12 @@ class TestMonitorDataAndOutput(unittest.TestCase):
                 if failure:
                     continue
                 self.assertNotIn("unavailable", snapshot)
-                self.assertNotIn("padding_fraction", snapshot)
+                self.assertAlmostEqual(snapshot["padding_fraction"], 1 - count * 3 / batch["input_ids"].numel())
                 self.assertEqual(snapshot["counts"]["valid_tokens"], count * 3)
                 self.assertNotIn("packing_metadata", batch)
                 if alignment == 2:
                     sharder = CPBatchSharder(SimpleNamespace(cp_world_size=2, cp_rank=0))
-                    self.assertEqual(set(sharder.shard(batch)), {"input_ids", "labels"})
+                    self.assertEqual(set(sharder.shard(batch)), {"input_ids", "labels", "token_mask"})
 
     def test_packed_rows_only_check_boundaries(self) -> None:
         """Position IDs and padding targets do not participate in packing boundary checks."""

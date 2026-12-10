@@ -301,6 +301,8 @@ class _MockDataset(_IndexedPretrainDataset):
 class MockGPTDataset(_MockDataset):
     """Generate deterministic, fixed-length mock GPT samples."""
 
+    emits_token_mask = True
+
     def _finalize(self) -> None:
         """Require the EOD token inserted into each generated sample."""
 
@@ -326,12 +328,14 @@ class MockGPTDataset(_MockDataset):
         tokens = sample[:-1].copy()
         labels = sample[1:].copy()
         ltor_fields = self._build_ltor_fields(tokens, labels)
+        token_mask = tokens != self._pad_token_id
         tokens[tokens == self._pad_token_id] = 0
         labels[labels == self._pad_token_id] = IGNORE_INDEX
 
         raw_sample = {
             "input_ids": tokens,
             "labels": labels,
+            "token_mask": token_mask,
         }
         raw_sample.update(ltor_fields)
 
@@ -340,6 +344,8 @@ class MockGPTDataset(_MockDataset):
 
 class GPTDataset(_IndexedPretrainDataset):
     """Build fixed-length GPT samples from an indexed token stream."""
+
+    emits_token_mask = True
 
     @staticmethod
     def validate_config(config: GPTDatasetConfig) -> None:
@@ -534,6 +540,7 @@ class GPTDataset(_IndexedPretrainDataset):
 
         ltor_fields = self._build_ltor_fields(tokens, labels, document_boundaries)
 
+        token_mask = tokens != self._pad_token_id
         # For padded sequences, ensure the embedding layer can map the token ID
         tokens[tokens == self._pad_token_id] = 0
         labels[labels == self._pad_token_id] = IGNORE_INDEX
@@ -544,6 +551,7 @@ class GPTDataset(_IndexedPretrainDataset):
         raw_sample = {
             "input_ids": tokens,
             "labels": labels,
+            "token_mask": token_mask,
         }
         raw_sample.update(ltor_fields)
 
@@ -637,6 +645,8 @@ class GPTFromMRDataset(_IndexedPretrainDataset):
         config: The GPT-specific Dataset configuration.
     """
 
+    emits_token_mask = True
+
     def _finalize(self) -> None:
         """Validate the low-level Dataset and the pre-cut record lengths."""
         if self.dataset is None or self.indices is None:
@@ -715,6 +725,7 @@ class GPTFromMRDataset(_IndexedPretrainDataset):
         raw_sample = {
             "input_ids": tokens,
             "labels": labels,
+            "token_mask": tokens != self._pad_token_id,
         }
         raw_sample.update(ltor_fields)
 
@@ -810,6 +821,8 @@ class SFTFromMRDataset:
     Missing boundaries mean one document. Optional binary loss_mask is folded into owned labels.
     """
 
+    emits_token_mask = True
+
     def __init__(
         self, dataset: ArrowDataReader, dataset_path: str, indices: np.ndarray,
         num_samples: int, index_split: Any, config: GPTDatasetConfig,
@@ -874,7 +887,10 @@ class SFTFromMRDataset:
             labels[mask == 0] = IGNORE_INDEX
         if not np.any(labels != IGNORE_INDEX):
             raise ValueError("Prepared record has no effective targets")
-        return {"input_ids": tokens.astype(np.int64), "labels": labels,
+        token_mask = np.asarray(sample.get(fields.get("token_mask_key", "token_mask"), np.ones_like(tokens)))
+        if token_mask.shape != tokens.shape or not np.isin(token_mask, (0, 1)).all():
+            raise ValueError("token_mask must be binary and match input_ids")
+        return {"input_ids": tokens.astype(np.int64), "labels": labels, "token_mask": token_mask.astype(np.bool_),
                 "cu_seq_lens": boundaries.astype(np.int32)}
 
     def _validate_record_layout(

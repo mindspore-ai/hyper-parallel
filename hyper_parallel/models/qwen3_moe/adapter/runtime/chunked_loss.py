@@ -26,6 +26,7 @@ from typing import Any
 import torch
 from torch import nn
 
+from hyper_parallel.components.losses.aux_loss import token_choice_load_balancing_loss
 from hyper_parallel.components.losses.chunked_cross_entropy import (
     ChunkedCausalLMOutput,
     chunked_cross_entropy,
@@ -69,6 +70,7 @@ def _assemble_qwen3_moe_chunk_loss(
     chunk_loss_ignore_index: int,
     attention_mask: torch.Tensor | None,
     output_router_logits: bool,
+    router_attention_mask: torch.Tensor | None = None,
 ) -> ChunkedCausalLMOutput:
     """Build the chunked loss and optional router loss from decoder outputs."""
     hidden_states = outputs.last_hidden_state
@@ -89,18 +91,14 @@ def _assemble_qwen3_moe_chunk_loss(
 
     aux_loss = None
     if output_router_logits:
-        # Keep the concrete Transformers family import lazy so registry
-        # discovery and CPU-only package import do not load accelerator hooks.
-        from transformers.models.qwen3_moe.modeling_qwen3_moe import (  # pylint: disable=import-outside-toplevel
-            load_balancing_loss_func,
-        )
-
-        aux_loss = load_balancing_loss_func(
-            outputs.router_logits,
-            model.num_experts,
-            model.num_experts_per_tok,
-            attention_mask,
-        )
+        # Pairwise causal masks describe attention edges, not router tokens.
+        # Packed callers supply the independent local padding-validity mask.
+        if router_attention_mask is None and attention_mask is not None and attention_mask.ndim == 2:
+            router_attention_mask = attention_mask
+        if outputs.router_logits:
+            aux_loss = token_choice_load_balancing_loss(
+                outputs.router_logits, model.num_experts, model.num_experts_per_tok, router_attention_mask,
+            )
 
     return ChunkedCausalLMOutput(
         loss_sum=loss_sum,
@@ -120,6 +118,7 @@ def _qwen3_moe_chunk_loss_forward(
     *,
     input_ids: torch.LongTensor | None = None,
     attention_mask: torch.Tensor | None = None,
+    router_attention_mask: torch.Tensor | None = None,
     position_ids: torch.LongTensor | None = None,
     past_key_values: Any | None = None,
     inputs_embeds: torch.FloatTensor | None = None,
@@ -163,11 +162,16 @@ def _qwen3_moe_chunk_loss_forward(
         chunk_loss_ignore_index,
         attention_mask,
         output_router_logits,
+        router_attention_mask,
     )
 
 
 def bind_chunk_loss(model: nn.Module) -> None:
-    """Atomically install the Qwen3-MoE Chunk Loss training forward."""
+    """Atomically install the Qwen3-MoE Chunk Loss training forward.
+
+    Args:
+        model: Qwen3-MoE causal language model with a bias-free linear output head.
+    """
     if getattr(model, "_hp_qwen3_moe_chunk_loss_bound", False):
         return
     model_type = getattr(getattr(model, "config", None), "model_type", None)
@@ -198,6 +202,7 @@ def bind_chunk_loss(model: nn.Module) -> None:
         _ForwardRewriteRequest(
             model,
             _chunk_loss_aware_forward,
-            companion_attrs={"_hp_qwen3_moe_chunk_loss_bound": True},
+            companion_attrs={"_hp_qwen3_moe_chunk_loss_bound": True,
+                             "_hp_chunk_loss_token_mask_argument": "router_attention_mask"},
         )
     )

@@ -86,7 +86,7 @@ def local_swiglu(x: torch.Tensor, *, limit: float = 0.0, activation_dtype: str |
         activation_dtype: Explicit compute dtype policy or the clamp-dependent default.
     """
     activation_dtype = _resolve_activation_dtype(activation_dtype, limit)
-    if x.device.type == "npu" and limit <= 0 and activation_dtype == "input":
+    if x.device.type == "npu" and x.numel() and limit <= 0 and activation_dtype == "input":
         # Optional NPU operators are required only by NPU execution.
         from hyper_parallel.components.functional.swiglu import swiglu  # pylint: disable=C0415
         return swiglu(x)

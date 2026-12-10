@@ -113,6 +113,8 @@ class DeepseekV41TextTransform(PlaintextTransform):
             raise ValueError("Sample alignment requires a tokenizer pad_token_id or eos_token_id")
 
         padded = dict(model_sample)
+        valid = model_sample.get("token_mask", torch.ones_like(model_sample["input_ids"], dtype=torch.bool))
+        padded["token_mask"] = torch.nn.functional.pad(valid, (0, pad_length), value=False)
         padded["input_ids"] = torch.nn.functional.pad(
             model_sample["input_ids"], (0, pad_length), value=pad_token_id,
         )

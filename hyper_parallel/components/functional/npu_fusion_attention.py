@@ -40,6 +40,60 @@ PACKED_SEQUENCE_ARGUMENTS = frozenset(
 _COMPRESSED_CAUSAL_MASK_SIZE = 2048
 
 
+@dataclass(frozen=True)
+class PackedTokenSelection:
+    """Batch-owned selection shared by packed attention layers.
+
+    Physical document ends describe the original token layout. Selected
+    indices and cumulative ends describe the compact kernel layout; zero
+    length documents are omitted. Real-token positions retain their order.
+    """
+
+    input_shape: tuple[int, int]
+    physical_ends: tuple[int, ...]
+    indices: torch.Tensor
+    selected_ends: tuple[int, ...]
+    has_interior_holes: bool
+
+
+def prepare_packed_token_selection(
+    token_mask: torch.Tensor, cu_seq_lens: Sequence[int],
+) -> PackedTokenSelection | None:
+    """Prepare one eager unpadding plan per batch, before the layer loop.
+
+    Args:
+        token_mask: Boolean [B, S] real-token validity, independent of labels.
+        cu_seq_lens: Leading-zero physical document boundaries over B * S.
+
+    Returns:
+        Reusable device indices and host length metadata, or None when all
+        physical tokens are real. Fully padded inputs produce an empty plan.
+    """
+    if token_mask.ndim != 2 or token_mask.dtype != torch.bool:
+        raise ValueError("packed token_mask must be boolean [B, S]")
+    bounds = tuple(cu_seq_lens)
+    if any(isinstance(bound, bool) or not isinstance(bound, Integral) for bound in bounds):
+        raise ValueError("packed selection requires integer physical document boundaries")
+    if (len(bounds) < 2 or bounds[0] != 0 or bounds[-1] != token_mask.numel()
+            or any(end <= start for start, end in zip(bounds, bounds[1:]))):
+        raise ValueError("packed selection requires increasing physical document boundaries")
+    valid = token_mask.reshape(-1)
+    indices = valid.nonzero(as_tuple=True)[0]
+    if indices.numel() == valid.numel():
+        return None
+    boundary_indices = torch.tensor(bounds, device=valid.device, dtype=torch.long)
+    prefix = torch.nn.functional.pad(valid.to(torch.int32).cumsum(0), (1, 0))
+    selected_bounds = prefix.index_select(0, boundary_indices)
+    counts = selected_bounds[1:] - selected_bounds[:-1]
+    selected_ends = tuple(counts[counts > 0].cumsum(0).cpu().tolist())
+    starts = valid & ~torch.nn.functional.pad(valid[:-1], (1, 0), value=False)
+    starts[boundary_indices[:-1]] = valid[boundary_indices[:-1]]
+    start_prefix = torch.nn.functional.pad(starts.to(torch.int32).cumsum(0), (1, 0))
+    start_bounds = start_prefix.index_select(0, boundary_indices)
+    has_holes = bool(((start_bounds[1:] - start_bounds[:-1]) > 1).any())
+    return PackedTokenSelection(tuple(token_mask.shape), bounds[1:], indices, selected_ends, has_holes)
+
+
 @dataclass
 class _FusionAttentionContext:
     """Normalized arguments required by the NPU fusion-attention operator."""
@@ -310,6 +364,43 @@ def _prepare_attention_mask(
     ) = prepared
 
 
+def _validate_fusion_token_selection(
+    context: _FusionAttentionContext, selection: PackedTokenSelection, sliding_window: Optional[int],
+) -> None:
+    """Check that batch-owned selection metadata matches this local attention call."""
+    if (not isinstance(selection, PackedTokenSelection)
+            or selection.input_shape != (context.batch_size, context.query_length)
+            or selection.physical_ends != tuple(context.query_lengths or ())
+            or context.query_lengths != context.key_lengths
+            or context.query.shape[2] != context.key.shape[2]):
+        raise ValueError("packed token selection must match self-attention's physical layout")
+    if context.attention_mask is not None:
+        raise ValueError("packed token selection cannot be combined with a pairwise mask")
+    if selection.indices.device != context.query.device:
+        raise ValueError("packed token selection must be on the query device")
+    if sliding_window is not None and selection.has_interior_holes:
+        raise ValueError("windowed attention cannot compact interior padding holes")
+
+
+def _apply_packed_token_selection(
+    context: _FusionAttentionContext, selection: PackedTokenSelection,
+    is_causal: bool, sliding_window: Optional[int],
+) -> None:
+    """Gather packed QKV using batch-owned metadata without per-layer host reads."""
+    _validate_fusion_token_selection(context, selection, sliding_window)
+    context.indices = selection.indices
+    context.query, context.key, context.value = (
+        tensor.transpose(1, 2).flatten(0, 1).index_select(0, selection.indices)
+        for tensor in (context.query, context.key, context.value)
+    )
+    context.query_lengths = context.key_lengths = selection.selected_ends
+    context.input_layout = "TND"
+    context.sparse_mode = (4 if sliding_window is not None else 3) if is_causal else 0
+    context.attention_mask = _get_compressed_causal_mask(context.query.device) if is_causal else None
+    if sliding_window is not None:
+        context.pre_tokens = sliding_window - 1
+
+
 def _prepare_fusion_attention_context(
     module: torch.nn.Module,
     query: torch.Tensor,
@@ -339,6 +430,10 @@ def _prepare_fusion_attention_context(
         query_lengths is not None,
         None,
     )
+    selection = kwargs.get("packed_token_selection")
+    if selection is not None:
+        _apply_packed_token_selection(context, selection, options[4], options[3])
+        return context
     _prepare_attention_mask(context, options[4], options[3])
     if not context.is_packed and context.attention_mask is not None and context.sparse_mode == 0:
         context.valid_rows = (~context.attention_mask).any(dim=-1)
@@ -406,7 +501,7 @@ def npu_fusion_attention_forward(
         kwargs,
     )
     if context.indices is not None and context.indices.numel() == 0:
-        output = query.new_zeros((query.shape[0], query.shape[2], query.shape[1], query.shape[3]))
+        output = query.new_zeros((query.shape[0], query.shape[2], query.shape[1], value.shape[-1]))
         return output + context.query.sum() + context.key.sum() + context.value.sum(), None
     output = torch_npu.npu_fusion_attention(
         context.query.contiguous(),

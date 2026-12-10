@@ -1120,7 +1120,7 @@ class BaseTrainer(Stateful, ABC):
             if loss_inputs is None:
                 loss_inputs = {
                     name: micro_batch[name]
-                    for name in ("labels", "shift_labels", "loss_mask")
+                    for name in ("labels", "shift_labels", "loss_mask", "token_mask")
                     if name in micro_batch
                 }
             else:
@@ -1438,7 +1438,7 @@ class BaseTrainer(Stateful, ABC):
         self.begin_loss_step()
         num_micro_steps = len(micro_batches)
         if getattr(self.model, "_hp_pipeline_partition", None) is not None:
-            batches = ((batch, {name: batch[name] for name in ("labels", "shift_labels", "loss_mask")
+            batches = ((batch, {name: batch[name] for name in ("labels", "shift_labels", "loss_mask", "token_mask")
                                 if name in batch}) for batch in micro_batches)
             total_loss, total_loss_dict = self.pipeline_forward_backward(batches, num_micro_steps)
         else:

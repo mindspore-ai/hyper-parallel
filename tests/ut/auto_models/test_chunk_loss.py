@@ -17,6 +17,8 @@
 
 import os
 import unittest
+from typing import Optional
+from unittest.mock import patch
 
 os.environ.setdefault("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
 
@@ -81,6 +83,59 @@ class TestChunkedCrossEntropy(unittest.TestCase):
         torch.testing.assert_close(loss, torch.zeros_like(loss))
         torch.testing.assert_close(hidden.grad, torch.zeros_like(hidden))
         torch.testing.assert_close(weight.grad, torch.zeros_like(weight))
+
+    def test_projects_only_supervised_rows_including_empty_shards(self) -> None:
+        """Feature: Eager SFT projection compaction.
+
+        Description: Trace actual linear inputs with mixed/all/zero supervision.
+        Expectation: Project exactly the supervised rows within the old memory bound.
+        """
+        hidden = torch.randn(2, 5, 4, requires_grad=True)
+        weight = torch.randn(9, 4, requires_grad=True)
+        for count in (0, 3, 10):
+            with self.subTest(valid_rows=count):
+                targets = torch.full((2, 5), -100, dtype=torch.long)
+                targets.view(-1)[:count] = 1
+                rows = []
+                linear = functional.linear
+
+                def record_linear(
+                    inputs: torch.Tensor, head: torch.Tensor, bias: Optional[torch.Tensor] = None,
+                ) -> torch.Tensor:
+                    """Record actual projected rows while retaining the original linear operation."""
+                    rows.append(inputs.shape[0])
+                    return linear(inputs, head, bias)
+
+                with patch.object(functional, "linear", side_effect=record_linear):
+                    loss = chunked_cross_entropy(hidden, targets, weight, chunk_size=2)
+                self.assertEqual(sum(rows), count, f"projected rows={rows}, supervised={count}")
+                self.assertTrue(all(size <= 4 for size in rows), f"chunk exceeded B * chunk_size: {rows}")
+                torch.testing.assert_close(loss, _eager_loss(hidden, weight, targets))
+
+    def test_noncontiguous_inputs_and_frozen_parameters(self) -> None:
+        """Feature: Compacted loss autograd contracts.
+
+        Description: Compare strided hidden states with either or both gradients enabled.
+        Expectation: Match dense autograd and leave frozen inputs without gradients.
+        """
+        for need_hidden, need_weight in ((True, False), (False, True), (True, True), (False, False)):
+            with self.subTest(hidden_grad=need_hidden, weight_grad=need_weight):
+                hidden = torch.randn(2, 4, 5).transpose(1, 2).detach().requires_grad_(need_hidden)
+                weight = torch.randn(9, 4, requires_grad=need_weight)
+                reference_hidden = hidden.detach().clone().requires_grad_(need_hidden)
+                reference_weight = weight.detach().clone().requires_grad_(need_weight)
+                targets = torch.tensor([[1, -100, 3, -100, 2], [-100, 2, -100, 4, -100]])
+                actual = chunked_cross_entropy(hidden, targets, weight, chunk_size=2)
+                expected = _eager_loss(reference_hidden, reference_weight, targets)
+                torch.testing.assert_close(actual, expected)
+                if need_hidden or need_weight:
+                    (actual * 0.3).backward()
+                    (expected * 0.3).backward()
+                for tensor, reference in ((hidden, reference_hidden), (weight, reference_weight)):
+                    if tensor.requires_grad:
+                        torch.testing.assert_close(tensor.grad, reference.grad)
+                    else:
+                        self.assertIsNone(tensor.grad)
 
     def test_rejects_invalid_core_inputs(self) -> None:
         """Reject invalid chunk size, target shape, and target dtype."""
