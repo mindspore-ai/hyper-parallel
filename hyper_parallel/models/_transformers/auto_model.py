@@ -762,8 +762,6 @@ def _apply_family_model_patches(*args: Any, **kwargs: Any) -> None:
     ``pretrained_model_name_or_path`` keyword — config-driven trainers
     (Hydra ``_target_: ...from_pretrained``) build the call from a mapping.
     """
-    from hyper_parallel.models.registry import get_model_adapter  # pylint: disable=import-outside-toplevel
-
     source = args[0] if args else kwargs.get("pretrained_model_name_or_path")
     if source is None:
         return
@@ -787,8 +785,6 @@ def _resolve_model_type_hint(source: Any) -> Optional[str]:
     is the fallback hint. An HF ``PretrainedConfig`` (or any object exposing
     ``model_type`` / ``architectures``) is read directly.
     """
-    from hyper_parallel.models.registry import get_model_adapter  # pylint: disable=import-outside-toplevel
-
     hints = []
     if isinstance(source, str):
         hints.append(source.rstrip("/").split("/")[-1])
