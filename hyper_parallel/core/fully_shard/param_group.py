@@ -47,6 +47,7 @@ from typing import List, Optional
 import torch
 import torch.distributed as dist
 
+from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.fully_shard.hsdp_utils import apply_gradient_scaling_factor
 from hyper_parallel.core.fully_shard.hsdp_scheduler import ParamGroupCommCtx
 from hyper_parallel.core.fully_shard.utils import DDPMeshInfo, FSDPMeshInfo
@@ -635,12 +636,10 @@ class HSDPParamGroup:
             elif hsdp_param.unsharded_param.grad is not None:
                 unsharded_grad = hsdp_param.unsharded_grad_data
             else:
-                # Params with no grad carry an exactly-zero true gradient
-                # (sparse-MoE experts unused on this rank); reduce exact
-                # zeros so bucket shapes stay rank-invariant.
                 param = hsdp_param.unsharded_param
+                local_param = param.to_local() if isinstance(param, DTensor) else param
                 unsharded_grad = torch.zeros(
-                    param.shape, dtype=param.dtype, device=param.device
+                    local_param.shape, dtype=local_param.dtype, device=local_param.device
                 )
             shard_group = (
                 hsdp_param.mesh_info.shard_process_group
