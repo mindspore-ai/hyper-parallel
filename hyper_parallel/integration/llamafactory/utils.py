@@ -29,6 +29,7 @@ from hyper_parallel import SkipDTensorDispatch
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
 from hyper_parallel.distributed.mesh import DistributedSetup, MeshContext
+from hyper_parallel.models.external_state import get_model_external_state
 from hyper_parallel.models import FSDP2Config, FSDP2MixedPrecisionConfig
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.build_options import get_device_id, get_device_type
@@ -551,6 +552,12 @@ def export_to_hf_format(model: nn.Module, tokenizer, save_dir: str) -> None:
         dist.barrier()
 
 
+def _get_shared_frozen_keys(model: nn.Module) -> frozenset[str]:
+    """Return CPU parameter keys mapped to the same storage by every local rank."""
+    external = get_model_external_state(model)
+    return getattr(external, "shared_frozen_parameter_names", frozenset())
+
+
 def save_hsdp_checkpoint(
     model: nn.Module,
     optimizer: torch.optim.Optimizer | None,
@@ -570,6 +577,9 @@ def save_hsdp_checkpoint(
     os.makedirs(model_dir, exist_ok=True)
     logger.info("Saving HSDP model shards to %s (rank %d)", model_dir, rank)
     model_sd = model.state_dict()
+    if rank != 0:
+        for key in _get_shared_frozen_keys(model):
+            model_sd.pop(key)
     checkpoint_save(model_sd, checkpoint_id=model_dir, use_collectives=False)
 
     if optimizer is not None:
@@ -595,7 +605,13 @@ def load_hsdp_model(model: nn.Module, checkpoint_dir: str) -> bool:
 
     logger.info("Loading HSDP model shards from %s", model_dir)
     state_dict = model.state_dict()
-    checkpoint_load(state_dict, checkpoint_id=model_dir, use_collectives=False)
+    shared_keys = _get_shared_frozen_keys(model)
+    local_state = state_dict
+    if shared_keys and dist.get_rank() != 0:
+        local_state = {key: value for key, value in state_dict.items() if key not in shared_keys}
+    checkpoint_load(local_state, checkpoint_id=model_dir, use_collectives=False)
+    if shared_keys:
+        dist.barrier()
     model.load_state_dict(state_dict)
     return True
 

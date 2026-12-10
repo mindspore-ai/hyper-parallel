@@ -625,6 +625,10 @@ def _validate_external_state_build(external: Any, compile_for_execution: bool,
         return
     if compile_for_execution:
         raise ValueError("External Host state does not support torch.compile")
+    if not getattr(external, "requires_host_optimizer", True):
+        if any(parameter.requires_grad for parameter in external.parameters.values()):
+            raise ValueError("External state without a host optimizer must contain only frozen parameters")
+        return
     fp32_main_params = getattr(distributed_setup, "fp32_main_params", None)
     expected_reduce_dtype = {
         (torch.float32, True): "float32",
