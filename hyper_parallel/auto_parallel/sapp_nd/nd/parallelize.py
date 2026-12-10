@@ -34,7 +34,6 @@ from hyper_parallel.auto_parallel.sapp_nd.recompute.candidate import (
     describe,
     mode_ranges,
     trainer_plan,
-    trainer_runs_layer_plans,
     whole_modes,
 )
 from hyper_parallel.auto_parallel.sapp_nd.recompute.potential import (
@@ -61,6 +60,7 @@ from hyper_parallel.auto_parallel.sapp_nd.nd.common.cost_model_preprocess import
 from hyper_parallel.auto_parallel.sapp_nd.nd.recompute_dimension import (
     HYPER_FRAMEWORKS,
     RECOMPUTE_MODES,
+    SELECTIVE_UNPRICED,
     parsed_recompute,
     restore_recompute,
     state_recompute_mode,
@@ -233,7 +233,8 @@ class ParallelizeLayer:
         self.recompute_selective = extra_config.pop("recompute_selective", None)
         # With recompute_modes, each layer gets the fastest of them that fits
         # rather than one for every layer: a runtime that runs a mode per
-        # layer, as HyperParallel's trainer does with activation_checkpoint.layers.
+        # layer, as HyperParallel's trainer does with the layers
+        # activation_checkpoint.full.recompute_layer names.
         self.recompute_mode_per_layer = bool(extra_config.pop("recompute_mode_per_layer", False))
         if self.recompute_mode_per_layer and not (auto_recompute and self.recompute_modes):
             raise ValueError("recompute_mode_per_layer gives each layer one of the recompute_modes auto_recompute "
@@ -1288,17 +1289,16 @@ class ParallelizeLayer:
         if not getattr(self, "recompute_mode_per_layer", False):
             return None
         return {
-            entry[0]: trainer_plan(self.recompute_choices[entry[0]])
+            entry[0]: trainer_plan(self.recompute_choices[entry[0]], strict=False)
             for entry in plot_space
             if entry[0] in self.recompute_choices
         }
 
     def _log_recompute(self, scored_space: Any) -> None:
-        """Log how the recompute was chosen, and the best configuration's, as the trainer states it where it can.
+        """Log how the recompute was chosen, and the best configuration's, as the trainer states it.
 
-        A plan per layer the installed trainer cannot run (it declares no
-        ``activation_checkpoint.layers``) is logged as advice, beside the mode
-        the trainer runs every layer instead.
+        A choice per layer reads as the mode and the layers the trainer
+        recomputes under it (:func:`trainer_plan`).
         """
         if self.recompute_modes is None:
             how = "per layer"
@@ -1311,13 +1311,9 @@ class ParallelizeLayer:
             return
         logger.output("Recompute of the best configuration:\n%s", describe(best))
         if self.recompute_mode_per_layer and best.mode is None:
-            mode, layers = trainer_plan(best)
-            if not layers or trainer_runs_layer_plans():
-                logger.output("As the trainer runs it: activation_checkpoint mode %s, layers %s", mode, layers)
-            else:
-                logger.output("As the trainer runs it: activation_checkpoint mode %s for every layer. The installed "
-                              "trainer's activation_checkpoint has no layers field, so it cannot run the plan per "
-                              "layer, which is advice: layers %s", mode, layers)
+            mode, layers = trainer_plan(best, strict=False)
+            logger.output("As the trainer runs it: activation_checkpoint mode %s, recompute_layer %s", mode,
+                          list(layers) if layers else "every layer")
 
     def to_ppb(self, scored_space: Any, k: Any, cfg_name: Any, folder: Optional[str] = None) -> str:
         """Write the pipeline balancer's layer description of the k-th configuration.
@@ -1481,6 +1477,8 @@ class Parallelize:  # pylint: disable=R0903
                 f"recompute_dimension states HyperParallel's activation checkpoint modes, and the {framework} "
                 f"parser states its own recompute: use one of {', '.join(HYPER_FRAMEWORKS)}"
             )
+        if framework in HYPER_FRAMEWORKS and "selective" in (extra_config.get("recompute_modes") or ()):
+            raise ValueError(f"recompute_modes: {SELECTIVE_UNPRICED}")
         workers = extra_config.pop("workers", None)
         logger.debug("before evaluator init")
         if "model" in extra_config:

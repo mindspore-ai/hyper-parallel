@@ -37,11 +37,22 @@ RECOMPUTE_MODES = ("off", "selective", "full")
 # The parsers whose recompute is HyperParallel's activation checkpoint mode,
 # and whose selective switches follow from it alone.
 HYPER_FRAMEWORKS = ("hyper_v2", "hyperparallel2")
+# The modes a search chooses among for HyperParallel's trainer: its selective
+# mode is not one of them, so "auto" is these two there.
+HYPER_SEARCH_MODES = ("off", "full")
+# Why: the trainer's selective mode states the module targets it recomputes,
+# while ND prices the op-level policy that mode ran before (HYPER_SELECTIVE_REC_OP,
+# derive.py). A chosen selective would be costed one way and run another, and
+# the yaml a search writes states a mode with no targets for the trainer to run.
+SELECTIVE_UNPRICED = (
+    "selective is no mode this search chooses for HyperParallel: the trainer states it as the module targets it "
+    "recomputes, which ND neither plans nor prices. Choose among off and full"
+)
 # Older search configs state no recompute as "none".
 _ALIASES = {"none": "off"}
 
 
-def read_recompute_modes(stated: Any, where: str) -> Optional[Tuple[str, ...]]:
+def read_recompute_modes(stated: Any, where: str, framework: Optional[str] = None) -> Optional[Tuple[str, ...]]:
     """Read a recompute dimension stated the way a parallel degree is.
 
     Args:
@@ -49,19 +60,27 @@ def read_recompute_modes(stated: Any, where: str) -> Optional[Tuple[str, ...]]:
             mode; or a list of modes. YAML reads an unquoted ``off`` as False,
             which counts as ``"off"``.
         where: Where it was stated, for the error message.
+        framework: The parser the search runs under, where the caller knows
+            it. Under one of :data:`HYPER_FRAMEWORKS` the modes a search
+            chooses among are :data:`HYPER_SEARCH_MODES`, which ``auto``
+            gives and which selective is refused against
+            (:data:`SELECTIVE_UNPRICED`); without a framework every mode of
+            :data:`RECOMPUTE_MODES` is read, as a mode a config states is.
 
     Returns:
         The modes in the order stated, each once, or None where nothing
         states the dimension and the search keeps the config's own recompute.
 
     Raises:
-        ValueError: An empty list, or a value that is neither a mode nor auto.
+        ValueError: An empty list, a value that is neither a mode nor auto,
+            or selective under a HyperParallel framework.
     """
     if stated is None:
         return None
+    hyper = framework in HYPER_FRAMEWORKS
     listed = list(stated) if isinstance(stated, (list, tuple)) else [stated]
     if [str(value).strip().lower() for value in listed] == ["auto"]:
-        return RECOMPUTE_MODES
+        return HYPER_SEARCH_MODES if hyper else RECOMPUTE_MODES
     modes: List[str] = []
     for value in listed:
         mode = "off" if value is False else str(value).strip().lower()
@@ -71,6 +90,8 @@ def read_recompute_modes(stated: Any, where: str) -> Optional[Tuple[str, ...]]:
                 f"{where}: {value!r} is not a recompute mode; expected one of "
                 f"{', '.join(RECOMPUTE_MODES)}, a list of them, or auto"
             )
+        if hyper and mode == "selective":
+            raise ValueError(f"{where}: {SELECTIVE_UNPRICED}")
         if mode not in modes:
             modes.append(mode)
     if not modes:
