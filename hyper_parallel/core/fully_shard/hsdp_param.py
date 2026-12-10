@@ -1260,12 +1260,10 @@ class HSDPParamV2:
             self._grad = self.unsharded_grad_data
             self.unsharded_param.grad = None
         else:
-            # The true gradient of a param with no grad is exactly zero
-            # (e.g. sparse-MoE experts unused on this rank); reduce exact
-            # zeros so the collective shapes stay rank-invariant.
             param = self.unsharded_param
+            local_param = param.to_local() if isinstance(param, DTensor) else param
             self._grad = torch.zeros(
-                param.shape, dtype=param.dtype, device=param.device
+                local_param.shape, dtype=local_param.dtype, device=local_param.device
             )
         self._grad = self._grad.to(self.reduce_comm_dtype(self._grad))
         shard_dim = self.hsdp_placement.dim
