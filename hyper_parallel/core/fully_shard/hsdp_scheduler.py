@@ -16,8 +16,9 @@
 import functools
 import inspect
 from collections import deque
+from contextlib import contextmanager
 from itertools import chain
-from typing import Any, Callable, List, Mapping, Optional, ParamSpec, Tuple, TypeVar, Union
+from typing import Any, Callable, Iterator, List, Mapping, Optional, ParamSpec, Tuple, TypeVar, Union
 
 import torch
 from torch import nn
@@ -81,6 +82,8 @@ class HSDPSchedulerContext:
         # parameter state only on the first real forward.
         self.lazy_init_done: bool = False
         self.root_bp_state = False
+        self.early_backward_schedulers = None
+        self.finished_early_backward = set()
         self.post_backward_final_callback_queued = False
         self.defer_grad_finalize = False
         # all_hsdp_schedulers (for one module tree structure), deduplicated at
@@ -235,6 +238,8 @@ class HSDPSchedulerV2:
     def reset_iter_state(self) -> None:
         """Reset scheduler bookkeeping after a completed iteration."""
         self.scheduler_ctx.root_bp_state = False
+        self.scheduler_ctx.early_backward_schedulers = None
+        self.scheduler_ctx.finished_early_backward.clear()
         self.scheduler_ctx.post_backward_final_callback_queued = False
         self.scheduler_ctx.pre_direct_all_reduce_grads.clear()
         self.scheduler_ctx.param_group_comm_ctx.pre_param_group = None
@@ -563,8 +568,15 @@ class HSDPSchedulerV2:
     @_dynamo_disable
     def _backward_pre_hook(self, grad):
         """Execute backward pre hook."""
+        early = self.scheduler_ctx.early_backward_schedulers
+        if self in self.scheduler_ctx.finished_early_backward:
+            raise RuntimeError("Main backward reached an HSDP unit that already completed auxiliary backward")
+        if early is not None and self not in early:
+            raise RuntimeError(f"Early auxiliary backward reached unrelated HSDP unit {self.hsdp_state.module_name}")
         if self.scheduler_state == FSDPSchedulerState.PRE_BACKWARD:
             return grad
+        if early is not None:
+            raise RuntimeError("Early auxiliary HSDP unit was not prepared for backward")
         if not self.scheduler_ctx.post_backward_final_callback_queued:
             self.scheduler_ctx.post_backward_final_callback_queued = True
             root_scheduler = self.scheduler_ctx.root_module.hsdp_scheduler
@@ -573,12 +585,42 @@ class HSDPSchedulerV2:
         self._hsdp_backward_pre_hook(self.cell, None)
         return grad
 
+    @contextmanager
+    def early_backward_scope(self, schedulers: list["HSDPSchedulerV2"]) -> Iterator[None]:
+        """Prepare and drain only the HSDP units owned by an auxiliary loss."""
+        context = self.scheduler_ctx
+        if context.root_bp_state or context.defer_grad_finalize or context.early_backward_schedulers is not None:
+            raise RuntimeError("Early auxiliary backward requires an idle HSDP backward scheduler")
+        if any(unit.scheduler_ctx is not context or unit.backward_prefetch_cells for unit in schedulers):
+            raise RuntimeError("Early auxiliary HSDP units must share a root and have no backward prefetch targets")
+        context.early_backward_schedulers = frozenset(schedulers)
+        context.root_bp_state = True
+        try:
+            with torch.no_grad():
+                for unit in schedulers:
+                    unit._hsdp_backward_pre_hook(unit.cell, None)
+            yield
+            with torch.no_grad():
+                for unit in reversed(schedulers):
+                    unit._backward_hook()
+                    unit._finalize_unused_prefetches()
+                    unit.scheduler_state = None
+                self._finalize_comm_fusion_reductions()
+                self._finalize_per_param_reductions()
+                self.apply_reduced_gradients(schedulers)
+            context.finished_early_backward.update(schedulers)
+        finally:
+            context.root_bp_state = False
+            context.early_backward_schedulers = None
+
     @_dynamo_disable
     def _root_backward_hook(self):
         """Finish backward for all states and let PP finalize deferred gradients."""
         logger.debug("hook=root_backward_hook enter module=%s", self.hsdp_state)
         context = self.scheduler_ctx
         for hsdp_scheduler in context.all_hsdp_schedulers:
+            if hsdp_scheduler in context.finished_early_backward:
+                continue
             # let modules which are not triggered backward_hook launch backward communication.
             if context.defer_grad_finalize:
                 hsdp_scheduler._launch_remaining_backward_reductions()
@@ -596,6 +638,7 @@ class HSDPSchedulerV2:
                 )
                 self._finalize_gradients()
         self.scheduler_ctx.post_backward_final_callback_queued = False
+        self.scheduler_ctx.finished_early_backward.clear()
 
     def _launch_remaining_backward_reductions(self) -> None:
         """Launch reductions for units without an autograd post-backward hook."""
@@ -752,9 +795,11 @@ class HSDPSchedulerV2:
         self._finalize_per_param_reductions()
         self.apply_reduced_gradients()
 
-    def apply_reduced_gradients(self) -> None:
+    def apply_reduced_gradients(self, schedulers: Optional[List["HSDPSchedulerV2"]] = None) -> None:
         """Apply pending reduced gradients after communication completes."""
-        for hsdp_scheduler in self.scheduler_ctx.all_hsdp_schedulers:
+        if schedulers is None:
+            schedulers = self.scheduler_ctx.all_hsdp_schedulers
+        for hsdp_scheduler in schedulers:
             hsdp_state = hsdp_scheduler.hsdp_state
             if hsdp_state is None:
                 continue

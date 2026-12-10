@@ -13,3 +13,15 @@
 # limitations under the License.
 # ============================================================================
 """DeepSeek-V3.2 model family package."""
+
+
+def from_pretrained(*, experimental_attention_variant="dsa", dsa_layerwise_indexer_backward=False,
+                    config_overrides=None, **kwargs):
+    """Build the V3.2 recipe with model-level DSA options."""
+    from hyper_parallel.models import HyperAutoModelForCausalLM
+
+    if experimental_attention_variant != "dsa":
+        raise ValueError("This V3.2 recipe requires experimental_attention_variant=dsa")
+    overrides = dict(config_overrides or {})
+    overrides["dsa_layerwise_indexer_backward"] = dsa_layerwise_indexer_backward
+    return HyperAutoModelForCausalLM.from_pretrained(config_overrides=overrides, **kwargs)

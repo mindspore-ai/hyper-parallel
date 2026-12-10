@@ -815,7 +815,9 @@ def _install_full_save_wrappers(
 ) -> None:
     """Wrap full-mode save targets in memory-saving-only wrappers."""
     for target in _sorted_targets(targets):
-        wrapped = checkpoint_exclude_wrapper(target.module, swap=False)
+        wrapped = checkpoint_exclude_wrapper(
+            target.module, swap=False, preserve_inputs=getattr(target.module, "dsa_layerwise_indexer_backward", False),
+        )
         _replace_target(target, wrapped, replacements)
         logger.info(
             "Activation wrapper=CheckpointExcludeWrapper(save) layer=%d layer_fqn=%s "
@@ -837,6 +839,7 @@ def _install_full_swap_wrappers(
     for target in _sorted_targets(targets):
         wrapped = checkpoint_exclude_wrapper(
             target.module,
+            preserve_inputs=getattr(target.module, "dsa_layerwise_indexer_backward", False),
             swap=True,
             group_swap=group_swap,
             cpu_pool=cpu_pool,
