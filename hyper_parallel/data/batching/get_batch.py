@@ -296,7 +296,16 @@ class TextParallelBatch:
         )
         self.eod_mask_loss = eod_mask_loss or bool(self.data_config.get("eod_mask_loss", False))
         self._validate_attention_inputs(attention_mode, create_attention_mask)
-        self.cp_sharder = CPBatchSharder(self.parallel_context)
+        self.loss_mask_from_source = self._resolve_loss_mask_from_source(source_type)
+        if self.loss_mask_from_source:
+            # The packed source owns a token-level mask (segment ends, padding, masked ids)
+            # that ``labels >= 0`` cannot reconstruct, so slice it with the token tensors.
+            self.cp_sharder = CPBatchSharder(
+                self.parallel_context,
+                token_fields=frozenset({"input_ids", "labels", "loss_mask"}),
+            )
+        else:
+            self.cp_sharder = CPBatchSharder(self.parallel_context)
         self.tp_broadcaster = TPBatchBroadcaster(self.parallel_context, device)
 
         self.reset_position_ids = (
@@ -351,6 +360,20 @@ class TextParallelBatch:
             if (attention_mode == "compressed" or not create_attention_mask) and self.runtime_input_adapter is None:
                 raise ValueError("Prepared records without a dense mask require a boundary-aware runtime adapter")
 
+    def _resolve_loss_mask_from_source(self, source_type: str) -> bool:
+        """Read the packed-source loss-mask opt-in from the dataset options.
+
+        Defaults to ``False`` so every existing source keeps the derived mask. The
+        opt-in is only meaningful for packed text, whose collate cannot express its
+        mask through ``labels >= 0``.
+        """
+        enabled = bool(self.data_config.get("loss_mask_from_source", False))
+
+        if enabled and source_type != "packed_text":
+            raise ValueError("loss_mask_from_source requires source_type='packed_text'")
+
+        return enabled
+
     def __call__(
             self,
             data_iterator: Any,
@@ -375,6 +398,7 @@ class TextParallelBatch:
         parallel_batch = self.tp_broadcaster.broadcast(
             cp_local_batch,
             cu_seq_lens,
+            broadcast_all_fields=self.loss_mask_from_source,
         )
         self._log_batch_flow(canonical_batch, parallel_batch)
 
@@ -521,7 +545,10 @@ class TextParallelBatch:
         return local_position_ids
 
     def _build_loss_mask(self, parallel_batch: Mapping[str, Any]) -> Any:
-        """Build the local loss mask from labels and input IDs."""
+        """Build the local loss mask from the source mask or from labels and input IDs."""
+        if self.loss_mask_from_source:
+            return self._source_loss_mask(parallel_batch)
+
         loss_mask = (parallel_batch["labels"] >= 0).to(dtype=torch.int64)
 
         if self.eod_mask_loss:
@@ -531,6 +558,39 @@ class TextParallelBatch:
                 loss_mask = loss_mask.masked_fill(parallel_batch["input_ids"] == eod_token_id, 0)
 
         return loss_mask
+
+    @staticmethod
+    def _source_loss_mask(parallel_batch: Mapping[str, Any]) -> Any:
+        """Return the source-provided token mask, never a silent ``labels >= 0`` fallback.
+
+        Raises:
+            ValueError: If the mask is missing, not a tensor, not integer/bool,
+                or shaped differently from ``input_ids``.
+        """
+        if "loss_mask" not in parallel_batch:
+            raise ValueError(
+                "loss_mask_from_source is enabled but the batch carries no loss_mask; "
+                "the packed source must emit one instead of relying on labels >= 0"
+            )
+
+        loss_mask = parallel_batch["loss_mask"]
+        input_ids = parallel_batch["input_ids"]
+
+        if not torch.is_tensor(loss_mask):
+            raise ValueError("loss_mask_from_source requires a tensor loss_mask")
+
+        if loss_mask.is_floating_point() or loss_mask.is_complex():
+            raise ValueError(
+                f"loss_mask_from_source requires an integer or bool loss_mask, got {loss_mask.dtype}"
+            )
+
+        if tuple(loss_mask.shape) != tuple(input_ids.shape):
+            raise ValueError(
+                "loss_mask_from_source requires the mask to match input_ids shape, got "
+                f"{tuple(loss_mask.shape)} and {tuple(input_ids.shape)}"
+            )
+
+        return loss_mask.to(dtype=torch.int64)
 
     def _split_model_and_loss_inputs(
             self,

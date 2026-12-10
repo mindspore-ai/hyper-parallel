@@ -94,7 +94,12 @@ OMNI_CONCAT_FIELDS = {
     "video_grid_thw",
 }
 OMNI_LOSS_INPUT_FIELDS = {"labels", "loss_mask", "stream_loss_mask"}
-OMNI_INTERNAL_FIELDS = {"loss_mask", "stream_loss_mask", "cu_seq_lens", "packing_length"}
+# ``real_query_length`` is packed-batch metadata (raw row count before tail padding). This
+# constant is the Omni/generic metadata filter; TextParallelBatch slices a fixed field set of
+# its own and does not consult this set, so adapters must still keep the value off the model
+# forward signature.
+OMNI_INTERNAL_FIELDS = {"loss_mask", "stream_loss_mask", "cu_seq_lens", "packing_length",
+                        "real_query_length"}
 OMNI_CP_TOKEN_FIELDS = frozenset({
     "input_ids", "labels", "loss_mask", "stream_loss_mask", "attention_mask", "position_ids",
     "text_position_ids", "router_attention_mask", "mm_token_type_ids", "token_types",

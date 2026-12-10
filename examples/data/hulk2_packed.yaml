@@ -1,0 +1,95 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+# Hulk2 packed-text data fragment: dataset + dataloader only.
+#
+# This is deliberately not a training recipe: it carries no model, optimizer, trainer or
+# DeepSeek-V4.1 (B77) sections, so it can be resolved and built on CPU by
+# `tests/ut/data/hulk2/test_configuration.py`.
+#
+# Sampling parity with the Hulk2 64K reference (`my_workspace/xunfei/
+# hulk2-64k-data-sampling.md`):
+#   * One packed sample holds 65,536 tokens; the reference index is
+#     `bsz_1_seq_65536_global_shuf/train/epoch_1` (19,046 items, global shuffle baked in).
+#   * `data_config.max_seq_len` must equal `data_config.seq_length`, because TextTrainer
+#     reads the former for the collator and forwards the latter to the packed reader.
+#   * `vocab_size` is the SOURCE vocabulary (131,632) used by the reader for id validation
+#     and OOV rejection. The model embedding row count is a separate model-side setting
+#     (133,120 for this project) and is intentionally not configured here.
+#   * PAD is the top-level `pad_id: 0`; the builder forwards it to the standalone reader as
+#     `loader_kwargs.pad_id`. The reader's own constructor does not accept `tokenizer_pad` or
+#     `tokenizer_eod`, so those names must not appear in `loader_kwargs`.
+#   * EOD=2 is the standalone reader's fixed internal semantics. It is NOT selectable through
+#     this fragment (HyperParallel has no runtime EOD flag that would control the reader); the
+#     source loss mask already suppresses supervision on EOD rows.
+#   * `masked_label_ids=[0,2,26,27,28,29]` / `masked_token_ids=[]` ARE reader constructor
+#     arguments and therefore travel through `loader_kwargs`.
+#   * `eod_token_id: 2` in `data_config` only tells a HyperParallel batch runtime which id is
+#     EOD when it builds masks; it does not configure or verify the reader. Keep it equal to
+#     the reader's EOD by inspection, not by assumption.
+#   * `sampler_type: single` keeps the index order; the reference has no extra reshuffle and
+#     this fragment must not invent one.
+#   * The source already ships right-shifted labels, so `labels_are_shifted` stays true and
+#     nothing in the batch runtime shifts them again.
+#   * `loss_mask_from_source` makes TextParallelBatch slice the source mask instead of
+#     rebuilding it from `labels >= 0`.
+#   * `real_query_length` (raw packed row count, scalar int64) is emitted by the dataset
+#     adapter on every batch; it is batch metadata, not a model forward argument.
+#
+# Global batch: the Hulk2 32-die baseline uses 16, while the HP 64K recipe uses 32. Agree the
+# value with the reference side and keep both ends equal; it is a training config knob, so it
+# is not set in this data fragment. Without a resume the first update covers global indices
+# 0-15 (or 0-31); after a resume only the consumed PACKED SAMPLE count pins the position.
+#
+# Before trusting these paths, verify both ends read the same fingerprint: `train.json`
+# sha256 c192fc589d019b2ba0891083c857f7a7d2b1eea807476ebe4a62b7204d589485 and the 64K index
+# offsets.bin/batches.bin under `bsz_1_seq_65536_global_shuf/train/epoch_1`
+# (9d4c423e... / 11cb5fb1...). A migrated copy (`source_root`) can change manifest hashes, so
+# compare the mapped data files themselves.
+dataset:
+  _target_: hyper_parallel.data.hulk2.build_dataset.build_hulk2_packed_dataset
+  data_transform: null
+  data_config:
+    data_root: /path/to/pretrain_5g
+    manifest_name: train.json
+    split: bsz_1_seq_65536_global_shuf
+    seq_length: 65536
+    max_seq_len: 65536
+    pad_to_length: 65536
+    vocab_size: 131632
+    pad_id: 0
+    keep_loss_mask: true
+    validate: true
+    reject_oov: true
+    labels_are_shifted: true
+    loss_mask_from_source: true
+    create_attention_mask_in_dataloader: true
+    eod_token_id: 2
+    loader_kwargs:
+      masked_label_ids: [0, 2, 26, 27, 28, 29]
+      masked_token_ids: []
+
+dataloader:
+  _target_: hyper_parallel.data.batching.FixedBatchDataLoader
+  # Packed rows travel one per micro-batch; Hulk2PackedCollator rejects >1 sample.
+  batch_size: 1
+  collate_fn:
+    _target_: hyper_parallel.data.hulk2.build_dataset.Hulk2PackedCollator
+  get_batch:
+    _target_: hyper_parallel.data.batching.TextParallelBatch
+    source_type: packed_text
+    attention_mode: compressed
+    runtime_input_adapter:
+      _target_: hyper_parallel.data.batching.runtime_input.PackedAttentionRuntime
+  sampler_type: single
