@@ -185,7 +185,7 @@ class SharedExpertModule(nn.Module):
             if hidden_act is None:
                 hidden_act = "silu"
             activation_func = ACT2FN[hidden_act]
-        if hidden_act == "silu" and bool(getattr(config, "use_fused_swiglu", True)):
+        if hidden_act in ("silu", "swiglu") or isinstance(activation_func, (nn.SiLU, type(ACT2FN["silu"]))):
             self.activation_func = local_swiglu
             return
 
@@ -375,8 +375,6 @@ class SharedExpertModule(nn.Module):
             Activated intermediate [..., intermediate_size], retaining source dtype policy.
         """
         if self._preserve_source_layout:
-            if self.swiglu_limit <= 0 and self.activation_dtype == "input" and hasattr(self, "act_fn"):
-                return self.act_fn(self.gate_proj(hidden_states)) * self.up_proj(hidden_states)
             intermediate = torch.cat((self.gate_proj(hidden_states), self.up_proj(hidden_states)), dim=-1)
             return self.activation_func(intermediate).to(hidden_states.dtype)
         intermediate, bias = self.linear_fc1(hidden_states)

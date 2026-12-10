@@ -226,3 +226,17 @@ Protocols express backend type contracts; there is currently no mandatory static
 Public functions call `factory._select_for_call(spec, device=execution_device)`. The operator chooses its execution device explicitly, for example from states or queries, regardless of the first argument's position or type. The cache key contains only family, variant, configured selection and the complete device. No tensor, dtype, shape or blocked-candidate signature is cached. Input validation remains active inside implementations on every invocation, including cache hits. `registry.py` owns the shared registry and `catalog.py` assembles it; the selector does not import the catalog.
 
 IDE completion, parameter hints, navigation and documentation come directly from public function source and explicit imports in `ops/__init__.py`. When adding or removing an interface, update the family file, package imports and `__all__`, then run public API and affected operator tests. The package retains its `py.typed` marker. There is no generated `.pyi` or interface generation step in builds or CI.
+
+### Migrated MoE call sites
+
+Local, EP and MoonEP GroupedExperts stages use public ops for grouped matrix multiplication and token routing.
+SharedExpert SwiGLU and MegaGate's `deepseek_v41` router also read the process configuration while retaining
+parameter ownership and checkpoint keys. Replace the removed functional grouped matmul, NPU grouped SwiGLU
+and token routing wrappers with `components.ops`. Permutation returns `(states, order, slot_positions)`
+with int64 maps; restoration requires `[tokens, top_k]` probabilities. Maps can cross backend boundaries.
+The public grouped matmul contract is bias-free and uses cumulative group ends. The specialized NPU bridge
+for bias, `main_grad` and other grouping modes remains internal to ops. The legacy EP executor retains
+`use_grouped_gemm` as an algorithm choice between per-expert and whole-group computation; its fused routing
+switch has been removed. For MegaGate modules with non-sqrtsoftplus scores or empty inputs, select
+`moe_router: native` explicitly. Execution errors do not trigger fallback. Quantized experts and MegaMoE
+retain their own implementations.

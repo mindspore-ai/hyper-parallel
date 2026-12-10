@@ -65,7 +65,7 @@ activated = silu(gate) * up                 -> [N_e,I]
 output = activated @ down_proj[e].T        -> [N_e,H]
 ```
 
-参数采用 Transformers packed 布局。两组权重以最后两维的转置视图传给 [grouped_matmul](../../../functional/grouped_matmul.py)。
+参数采用 Transformers packed 布局。两组权重以最后两维的转置视图传给 [grouped_matmul](../../../ops/impl/grouped_matmul.py)。
 
 默认激活不配置 limit 时，直接调用已有 [SwiGLU 封装](../../../functional/swiglu.py)，底层为
 `torch_npu.npu_swiglu`。正值 `swiglu_limit` 使用 FP32 pre-SiLU clamp 路径；模型明确提供的

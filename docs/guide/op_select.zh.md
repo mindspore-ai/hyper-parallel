@@ -246,3 +246,16 @@ GLM 的共享 D512 KV 使用 `block_sparse_mla`；QSA 的独立 K/V 使用 `bloc
 QSA/KPool 的模型接入与输入范围分别见
 [QSA](../../hyper_parallel/components/modules/attention/qwen_sparse_attention/README.md) 和
 [KPool](../../hyper_parallel/components/modules/attention/kpool_sparse_attention/README.md)。
+
+### MoE 调用点迁移
+
+`GroupedExperts` 的本地、EP 和 MoonEP 阶段通过公共 ops 执行分组乘法与 token 重排/还原。
+SharedExpert 的 SwiGLU 和 MegaGate 的 `deepseek_v41` 路由也读取进程级配置，参数所有权和 checkpoint 键保持原样。
+原 `functional.grouped_matmul`、`functional.npu_grouped_swiglu` 和两个 token 排列包装已删除；
+改用 `components.ops`。`moe_token_permute` 返回 `(states, order, slot_positions)`，两个映射均为 int64，
+`moe_token_unpermute` 必须提供 `[tokens, top_k]` 概率。不同后端可混用同一 slot 映射。
+标准 grouped matmul 仅接受无 bias 的专家分组及累计结束位置；bias、`main_grad`、
+非标准 grouping 的 NPU 专用桥仍属于 ops 实现内部，不属于公共选型契约。
+旧 EP 执行器的 `use_grouped_gemm` 保留逐专家与整组计算的算法选择；token 排列的 fused 开关已删除。
+使用 `MegaGateModule` 时，非 `sqrtsoftplus`、空输入等不满足 MegaGate 内核契约的场景应显式配置
+`moe_router: native`，执行错误不会回退。量化专家与 MegaMoE 仍使用各自的实现。

@@ -47,6 +47,8 @@ mkdir -p "${WHEEL_OUTPUT_ROOT}"
 mapfile -t built_wheels < <(find "${WHEEL_OUTPUT_ROOT}" -maxdepth 1 -type f -name 'hyper_parallel-*.whl' -print)
 [[ ${#built_wheels[@]} -eq 1 ]] || die "Expected one wheel under ${WHEEL_OUTPUT_ROOT}."
 mkdir -p "${PROJECT_ROOT}/dist"
+# CI archives dist with a wildcard; older versions must not enter the release.
+rm -f "${PROJECT_ROOT}"/dist/hyper_parallel-*.whl "${PROJECT_ROOT}"/dist/hyper_parallel-*.whl.sha256
 cp -a "${built_wheels[0]}" "${PROJECT_ROOT}/dist/"
 echo "Build completed. PYTHONPATH payload: ${PAYLOAD_ROOT}"
 echo "Wheel: ${PROJECT_ROOT}/dist/$(basename "${built_wheels[0]}")"
