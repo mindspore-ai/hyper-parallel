@@ -266,7 +266,14 @@ def test_pipeline_hsdp_gradients(tmp_path: Path) -> None:
     for name, param in model.named_parameters():
         grad = param.grad
         grad = grad.to_local() if hasattr(grad, "to_local") else grad
-        torch.testing.assert_close(grad, parameters[name].grad, atol=2e-5, rtol=1e-5, msg=name)
+        ref = parameters[name].grad
+        ref_local = ref.to_local() if hasattr(ref, "to_local") else ref
+        msg = name
+        if "position_bias" in name:
+            fsdp_info = "None" if grad is None else f"tensor(absmax={grad.abs().max().item():.3e})"
+            ref_info = "None" if ref_local is None else f"tensor(absmax={ref_local.abs().max().item():.3e})"
+            msg = f"PRTEST-v1 {name} fsdp={fsdp_info} ref={ref_info}"
+        torch.testing.assert_close(grad, parameters[name].grad, atol=2e-5, rtol=1e-5, msg=msg)
 
 
 def _vision_microbatch(width: int) -> dict:

@@ -512,17 +512,6 @@ class HSDPParamV2:
         Returns:
             Whether the current stream must synchronize for CPU offload.
         """
-        # TEMP DIAGNOSTIC: raise for position_bias grads (before the zero check)
-        # so the value surfaces in the CI failure traceback (worker stdout is
-        # filtered out by the launcher and never reaches the node log).
-        _pn = str(getattr(self._module_info, "param_name", ""))
-        if "position" in _pn:
-            _rl = reduced_grad.to_local() if isinstance(reduced_grad, DTensor) else reduced_grad
-            raise RuntimeError(
-                f"[HP-DBG] param={_pn} reduced_grad any={bool(_rl.any())} "
-                f"absmax={float(_rl.abs().max())} sum={float(_rl.sum())} "
-                f"branch={getattr(self, '_diag_branch', '?')}"
-            )
         if not reduced_grad.any():
             # The reduction stayed all-zero: no rank produced a real gradient, so
             # the parameter never participated in backward. Keep grad as None to
@@ -1273,18 +1262,15 @@ class HSDPParamV2:
         if self.unsharded_accumulated_grad is not None:
             self._grad = self.unsharded_accumulated_grad_data
             self.unsharded_accumulated_grad = None
-            self._diag_branch = "accumulated"
         elif self.unsharded_param.grad is not None:
             self._grad = self.unsharded_grad_data
             self.unsharded_param.grad = None
-            self._diag_branch = "unsharded_grad"
         else:
             param = self.unsharded_param
             local_param = param.to_local() if isinstance(param, DTensor) else param
             self._grad = torch.zeros(
                 local_param.shape, dtype=local_param.dtype, device=local_param.device
             )
-            self._diag_branch = "zeros_substitute"
         self._grad = self._grad.to(self.reduce_comm_dtype(self._grad))
         shard_dim = self.hsdp_placement.dim
         if self.shard_world_size <= 1:
