@@ -160,12 +160,16 @@ def pointwise_cases(dtype: torch.dtype, hardware: bool = False) -> list[Precisio
         cases.append(PrecisionCase("rope", "interleaved_single", name, operators.rope_interleaved_single,
                                    _interleaved_single, (states, angles.cos(), angles.sin()),
                                    {"unsqueeze_dim": axis}, dtype))
-    trailing_layouts = ((1, 1), (2, -1)) if not hardware or dtype == torch.bfloat16 else ()
-    for head_axis, direction in trailing_layouts:
-        positions, heads = (16, 96) if hardware else (5, 4)
-        shape = (1, heads, positions, 128) if head_axis == 1 else (1, positions, heads, 128)
+    trailing_cases = (("bnsd", 1, 1, 4, 128), ("bsnd_inverse", 2, -1, 4, 128))
+    if hardware:
+        trailing_cases = (() if dtype == torch.float16 else
+                          (("query_bnsd", 1, 1, 96, 512), ("query_bsnd_inverse", 2, -1, 96, 512),
+                           ("kv_bnsd", 1, 1, 1, 512), ("indexer_bnsd", 1, 1, 32, 128)))
+    for name, head_axis, direction, heads, width in trailing_cases:
+        positions = 16 if hardware else 5
+        shape = (1, heads, positions, width) if head_axis == 1 else (1, positions, heads, width)
         angles = inputs.tensor(1, positions, 32, dtype=torch.float32, grad=False, scale=1.0)
-        cases.append(PrecisionCase("rope", "trailing_interleaved", f"head_axis_{head_axis}",
+        cases.append(PrecisionCase("rope", "trailing_interleaved", name,
                                    operators.rope_trailing_interleaved, _trailing_interleaved,
                                    (inputs.tensor(*shape), angles.cos(), direction * angles.sin()),
                                    {"unsqueeze_dim": head_axis}, dtype))

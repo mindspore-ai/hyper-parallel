@@ -67,7 +67,7 @@ swiglu    standard     native
 | `rope` | `half` | 半分布局旋转，支持部分 head 维度 | `torch_npu`, `native` | `native` | `native` |
 |  | `interleaved` | 相邻对布局旋转，支持部分 head 维度 | `torch_npu`, `native` | `native` | `native` |
 |  | `interleaved_single` | 单 Tensor 相邻对旋转，避免重复计算 | `torch_npu`, `native` | `native` | `native` |
-|  | `trailing_interleaved` | 旋转末尾相邻通道并保留布局 | `torch_npu`, `native` | `native` | `native` |
+|  | `trailing_interleaved` | 旋转末尾相邻通道并保留布局 | `torch_npu`, `native`（可显式选择 `cann`） | `native` | `native` |
 | `mhc_post` | `standard` | 变换输出与残差流混合 | `cann`, `omni`, `native` | `native` | `native` |
 | `sinkhorn` | `standard` | mHC 混合矩阵归一化 | `omni`, `native` | `native` | `native` |
 | `aggregate_hidden` | `standard` | `[S,B,H]` 带输出掩码的因果深度卷积，无 bias/残差；Omni 限 BF16 | `omni`, `native` | `native` | `native` |
@@ -97,6 +97,10 @@ swiglu    standard     native
 Attention 公共入口与模块目录使用一致的完整名称：`grouped_query_attention`、`multi_latent_attention`（含 `multi_latent_attention_with_stats`）和 `deepseek_sparse_attention_*`。稀疏注意力配置键为 `deepseek_sparse_attention`，实现位于 [`dsa/sparse_attention.py`](../../hyper_parallel/components/ops/impl/dsa/sparse_attention.py)，原 `dsa_sparse_attention` 配置和入口、`gqa_attention` 和 `mla_attention*` 入口需迁移到对应的新名称。
 
 ### 后端依赖与使用限制
+
+- `ops.rope: cann` 对应 `trailing_interleaved`，需要 `cann_ops_transformer.inplace_partial_rotary_mul`。
+  支持 batch 为 1 的 BF16/FP32 BNSD、BSND 输入和每 token 固定的 32 个 FP32 位置角。
+  [B77 X3 Partial RoPE 验证记录](b77_perf_1201.zh.md#x3-partial-rope-的-cann-后端)
 
 - `torch_grouped_mm` 要求 BF16 输入、CUDA compute capability 8.0 或更高，以及 PyTorch 提供的 grouped matmul。`sdpa` 使用 PyTorch 的 `scaled_dot_product_attention`。[Grouped Matmul 实现](../../hyper_parallel/components/ops/impl/grouped_matmul.py) · [Attention 实现](../../hyper_parallel/components/ops/impl/attention.py)
 - NPU 上的 `torch_npu`、`cann` 和 `omni` 需要对应的可选扩展和算子符号。`cann` 按变体使用 `cann_ops_transformer`、`torch_npu` 或两者。mHC post 的 CANN/Omni 路径使用 FP16 或 BF16 的子层输出与残差，以及 FP32 的混合系数；FP32 状态需显式配置 `mhc_post: native`，`auto` 不按 dtype 跳过融合实现。`megagate` 需要独立的 HyperMulticore 原生组件，并要求非空的批量输入和 `sqrtsoftplus` 路由打分。[安装指南](../installation.zh.md) · [mHC post 实现](../../hyper_parallel/components/ops/impl/mhc_post.py) · [MoE 路由实现](../../hyper_parallel/components/ops/impl/moe_router.py)

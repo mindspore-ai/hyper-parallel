@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Protocol
+from typing import Any, Protocol
 
 import torch
 
@@ -363,13 +363,19 @@ def rope_trailing_interleaved(
 
     Returns:
         States with the same layout and dtype as x.
+
+    Notes:
+        Rotate only the trailing adjacent pairs. The CANN backend uses fixed
+        FP32 position tables and sums both input-gradient terms in FP32.
     """
     if x.device.type == "npu":
         reason = _trailing_interleaved_native_only(x, cos, sin, unsqueeze_dim)
         if reason is not None:
-            if ops.get_backends().get("rope") == "torch_npu":
+            backend = ops.get_backends().get("rope", "auto")
+            if backend == "torch_npu":
                 raise ValueError(f"Trailing interleaved RoPE NPU backend {reason}")
-            return _native_trailing_interleaved(x, cos, sin, unsqueeze_dim=unsqueeze_dim)
+            if backend in ("auto", "native"):
+                return _native_trailing_interleaved(x, cos, sin, unsqueeze_dim=unsqueeze_dim)
     operation = _select_for_call(ROPE_TRAILING_INTERLEAVED, device=x.device)
     return operation(x, cos, sin, unsqueeze_dim=unsqueeze_dim)
 
@@ -431,6 +437,73 @@ def _load_npu_trailing_interleaved() -> TrailingInterleavedRopeFn:
     return run
 
 
+class _PartialTrailingRope(torch.autograd.Function):
+    """Run the CANN forward and accumulate both input-gradient terms in FP32."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        kernel: Callable[..., Any],
+    ) -> torch.Tensor:
+        """Apply the in-place operator to private BSND storage."""
+        ctx.save_for_backward(cos, sin)
+        tail_start = x.shape[-1] - cos.shape[-1]
+        ctx.tail_start = tail_start
+        result = x.clone(memory_format=torch.contiguous_format)
+        kernel(result, cos, sin, rotary_mode="interleave", partial_slice=[tail_start, x.shape[-1]])
+        return result
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor, None, None, None]:
+        """Apply the adjoint to the suffix and cast once after summation."""
+        cos, sin = ctx.saved_tensors
+        prefix, suffix = grad_output.split((ctx.tail_start, cos.shape[-1]), dim=-1)
+        floating = suffix.float()
+        direct = floating * cos
+        even, odd = (floating * sin).unflatten(-1, (-1, 2)).unbind(-1)
+        del floating
+        adjoint = torch.stack((odd, -even), dim=-1).flatten(-2)
+        del even, odd
+        grad_tail = (direct + adjoint).to(grad_output.dtype)
+        grad = torch.cat((prefix, grad_tail), dim=-1) if ctx.tail_start else grad_tail
+        return grad, None, None, None
+
+
+def _load_cann_trailing_interleaved() -> TrailingInterleavedRopeFn:
+    """Load the optional in-place partial-rotation kernel."""
+    extension = require_package("cann_ops_transformer")
+    require_symbol(extension, "inplace_partial_rotary_mul")
+    kernel = extension.inplace_partial_rotary_mul
+
+    def run(
+        x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, *, unsqueeze_dim: int = 1,
+    ) -> torch.Tensor:
+        """Keep adjacent channels in order and preserve the input layout."""
+        if x.ndim != 4 or x.shape[0] != 1 or unsqueeze_dim not in (1, 2):
+            raise ValueError("CANN Partial RoPE requires batch-one BNSD or BSND head states")
+        if x.dtype not in (torch.bfloat16, torch.float32):
+            raise ValueError("CANN Partial RoPE requires BF16 or FP32 head states")
+        if cos.requires_grad or sin.requires_grad or cos.dtype != torch.float32 or sin.dtype != torch.float32:
+            raise ValueError("CANN Partial RoPE requires fixed FP32 position tables")
+        if cos.device != x.device or sin.device != x.device:
+            raise ValueError("CANN Partial RoPE position tables must be on the input device")
+
+        states = x.transpose(1, 2) if unsqueeze_dim == 1 else x
+        if cos.shape != sin.shape or cos.shape != (1, states.shape[1], 32) or x.shape[-1] < 64:
+            raise ValueError("CANN Partial RoPE requires 32 angles per token and at least 64 head channels")
+        if not x.numel():
+            return x.clone()
+        cosine = cos.repeat_interleave(2, dim=-1).unsqueeze(2).contiguous()
+        sine = sin.repeat_interleave(2, dim=-1).unsqueeze(2).contiguous()
+        output = _PartialTrailingRope.apply(states, cosine, sine, kernel)
+        return output.transpose(1, 2) if unsqueeze_dim == 1 else output
+
+    return run
+
+
 def register_rope(registry: OpRegistry) -> None:
     """Register half, interleaved and partial rotation on compatible devices."""
     registry.register_family("rope", specs=(ROPE, ROPE_INTERLEAVED, ROPE_INTERLEAVED_SINGLE,
@@ -441,6 +514,9 @@ def register_rope(registry: OpRegistry) -> None:
     )
     registry.register_impl(
         ROPE_TRAILING_INTERLEAVED, name="torch_npu", devices=("npu",), load=_load_npu_trailing_interleaved,
+    )
+    registry.register_impl(
+        ROPE_TRAILING_INTERLEAVED, name="cann", devices=("npu",), load=_load_cann_trailing_interleaved,
     )
     registry.register_impl(ROPE, name="native", devices=("cpu", "cuda", "npu"), load=lambda: _native)
     registry.register_impl(

@@ -20,7 +20,10 @@ from unittest.mock import patch
 
 import torch
 
-from hyper_parallel.components.ops.impl.rope import _load_npu_trailing_interleaved
+from hyper_parallel.components.ops.impl.rope import (
+    _load_cann_trailing_interleaved,
+    _load_npu_trailing_interleaved,
+)
 from tests.common.op_precision import check_case
 from tests.common.op_precision_suite import precision_cases
 
@@ -52,3 +55,54 @@ class TestRopePrecision(unittest.TestCase):
         torch.testing.assert_close(cosine, cos.repeat_interleave(2, dim=-1).unsqueeze(2))
         torch.testing.assert_close(sine, sin.repeat_interleave(2, dim=-1).unsqueeze(2))
         torch.testing.assert_close(rotated, x)
+
+    def test_cann_partial_forward_uses_private_storage_and_fp32_input_gradient(self) -> None:
+        """Check the fused ABI and reject branch-wise BF16 rounding in backward."""
+        generator = torch.Generator().manual_seed(42)
+
+        def inplace_stub(states, cosine, sine, *, rotary_mode, partial_slice):
+            self.assertTrue(states.is_contiguous())
+            self.assertEqual(rotary_mode, "interleave")
+            self.assertEqual(partial_slice, [64, 128])
+            start, stop = partial_slice
+            even = states[..., start:stop:2].float()
+            odd = states[..., start + 1:stop:2].float()
+            rotated = torch.stack((
+                even * cosine[..., ::2] - odd * sine[..., ::2],
+                odd * cosine[..., 1::2] + even * sine[..., 1::2],
+            ), dim=-1)
+            states[..., start:stop].copy_(rotated.flatten(-2))
+
+        with patch("hyper_parallel.components.ops.impl.rope.require_package") as package:
+            kernel = package.return_value.inplace_partial_rotary_mul
+            kernel.side_effect = inplace_stub
+            fused = _load_cann_trailing_interleaved()
+        package.assert_called_once_with("cann_ops_transformer")
+
+        for dtype in (torch.bfloat16, torch.float32):
+            for case in precision_cases("rope", dtype):
+                if case.variant != "trailing_interleaved":
+                    continue
+                with self.subTest(dtype=dtype, case=case.name):
+                    x, cos, sin = case.args
+                    snapshot = x.detach().clone()
+                    reference_input = snapshot.clone().requires_grad_(True)
+                    actual = fused(x, cos, sin, **case.kwargs)
+                    expected = case.reference(reference_input, cos, sin, **case.kwargs)
+                    grad = torch.randn(x.shape, generator=generator).to(dtype)
+                    actual_grad, = torch.autograd.grad(actual, x, grad)
+                    expected_grad, = torch.autograd.grad(expected, reference_input, grad)
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                    torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
+                    torch.testing.assert_close(x, snapshot, rtol=0, atol=0)
+
+    def test_cann_partial_rejects_trainable_position_tables(self) -> None:
+        """The fused adapter must preserve its input-only gradient contract."""
+        x = torch.zeros(1, 2, 3, 128)
+        cosine = torch.ones(1, 3, 32, requires_grad=True)
+        sine = torch.zeros_like(cosine)
+        with patch("hyper_parallel.components.ops.impl.rope.require_package") as package:
+            fused = _load_cann_trailing_interleaved()
+            with self.assertRaisesRegex(ValueError, "fixed FP32"):
+                fused(x, cosine, sine)
+        package.return_value.inplace_partial_rotary_mul.assert_not_called()

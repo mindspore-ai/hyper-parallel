@@ -91,7 +91,7 @@ def _precision_matrix():
     # another kernel invocation. DSA kernels currently accept BF16 fixtures.
     """Enumerate independent backend, dtype and boundary precision cases."""
     for family, variant, backend, device_type in _BACKENDS:
-        for dtype in backend_precision_dtypes(family, backend):
+        for dtype in backend_precision_dtypes(family, backend, variant=variant):
             cases = [case for case in precision_cases(family, dtype, hardware=True) if case.variant == variant]
             if not cases:
                 raise AssertionError(f"No real-backend fixture for {family}.{variant}/{backend}/{dtype}")

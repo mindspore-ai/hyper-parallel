@@ -48,7 +48,7 @@ class TestPrecisionChecks(unittest.TestCase):
         for family, variant, backend, device in registered_backends():
             if backend == "native" or device not in ("npu", "cuda"):
                 continue
-            for dtype in backend_precision_dtypes(family, backend):
+            for dtype in backend_precision_dtypes(family, backend, variant=variant):
                 with self.subTest(family=family, variant=variant, backend=backend, dtype=dtype):
                     cases = [case for case in precision_cases(family, dtype, hardware=True)
                              if case.variant == variant]
