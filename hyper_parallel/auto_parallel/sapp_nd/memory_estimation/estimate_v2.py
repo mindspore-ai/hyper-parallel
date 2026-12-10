@@ -166,7 +166,7 @@ class EvaluatorV2(_Utils, _HookManager):
             ``{(model name, layer kind): SwitchProfile}``, in model order.
         """
         with self._ppb_obj.profiling(layer_times, most_in_flight, each_switch, in_flight) as profiles:
-            self._estimate_on_copy(stages, False, True, -1, False)
+            _ = self._estimate_on_copy(stages, False, True, -1, False)
             return profiles
 
     # Specific estimation
