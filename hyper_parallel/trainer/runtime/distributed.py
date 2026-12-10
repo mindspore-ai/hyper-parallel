@@ -1,4 +1,5 @@
-# Copyright 2025 Bytedance Ltd. and/or its affiliates
+# Copyright 2025-2026 Bytedance Ltd. and/or its affiliates
+# Copyright 2026 Huawei Technologies Co., Ltd
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -26,6 +27,7 @@ __all__ = ["all_gather", "all_reduce"]
 
 import logging
 import os
+import sys
 from typing import TYPE_CHECKING, Any, List, Literal, Optional, Union
 
 import torch
@@ -49,6 +51,13 @@ if TYPE_CHECKING:
 def all_gather(tensor: "torch.Tensor", world_size: int) -> "torch.Tensor":
     """
     Gathers the tensor from all ranks and concats them along the first dim.
+
+    Args:
+        tensor: Local tensor with the same shape on every rank.
+        world_size: Number of ranks in the default process group.
+
+    Returns:
+        The tensor concatenated along its first dimension.
     """
     output_tensor = torch.empty(world_size * tensor.numel(), dtype=tensor.dtype, device=get_device_type())
     dist.all_gather_into_tensor(output_tensor, tensor)
@@ -62,6 +71,14 @@ def all_reduce(
 ) -> Union[int, float, List[Union[int, float]]]:
     """
     Performs all reduce in the given process group.
+
+    Args:
+        data: Local scalar, list, or tensor to reduce.
+        op: Reduction operation.
+        group: Optional process group; None uses the default group.
+
+    Returns:
+        The reduced scalar or nested list of values.
     """
     if not dist.is_initialized():
         raise RuntimeError("Distributed environment is not initialized.")
@@ -109,12 +126,18 @@ def get_local_rank_safe() -> int:
 
 
 def initialize_distributed(backend: str = "nccl") -> Any:
-    """Initialize torch.distributed process group.
+    """Initialize the distributed process group.
 
     Calls dist.init_process_group if not already initialized.
     Falls back to gloo when the requested backend is unavailable (e.g. CPU).
     Sets the current accelerator device from ``LOCAL_RANK`` before process
     group initialization.
+
+    Args:
+        backend: Requested communication backend.
+
+    Returns:
+        The initialized distributed module.
     """
     device_type = get_device_type()
     local_rank = int(os.environ.get("LOCAL_RANK", 0))
@@ -173,7 +196,14 @@ def _populate_mesh_ranks(mesh_context: MeshContext, dp_shard_size: int) -> None:
 
 
 def create_distributed_setup_from_config(cfg: Any) -> DistributedSetup:
-    """Create DistributedSetup and build the configured mesh domains."""
+    """Create DistributedSetup and build the configured mesh domains.
+
+    Args:
+        cfg: Trainer configuration containing accelerator and strategy settings.
+
+    Returns:
+        The distributed setup with its resolved mesh context.
+    """
     accel = cfg.accelerator if cfg is not None and hasattr(cfg, "accelerator") else None
     if accel is None:
         return DistributedSetup(mesh_context=MeshContext())
@@ -208,12 +238,12 @@ def destroy_process_group() -> None:
         from hyper_parallel.core.dtensor.dtensor import _LAYOUT_CACHE  # pylint: disable=C0415
         from hyper_parallel.core.dtensor.tensor_redistribution import _tensor_redistribution  # pylint: disable=C0415
         from hyper_parallel.core.utils.communication import EXISTING_COMM_GROUPS  # pylint: disable=C0415
-        from hyper_parallel.core.pipeline_parallel._p2p import (  # pylint: disable=C0415
-            _P2P_MULTI_STREAM_GROUPS,
-        )
 
         EXISTING_COMM_GROUPS.clear()
-        _P2P_MULTI_STREAM_GROUPS.clear()
+        # An unused pipeline has no P2P cache and must not add dependencies during teardown.
+        p2p_module = sys.modules.get("hyper_parallel.core.pipeline_parallel._p2p")
+        if p2p_module is not None:
+            p2p_module._P2P_MULTI_STREAM_GROUPS.clear()  # pylint: disable=protected-access
         _DEVICE_MESH_MAP.clear()
         _LAYOUT_CACHE.clear()
         _HYBRID_MESH_CACHE.clear()
