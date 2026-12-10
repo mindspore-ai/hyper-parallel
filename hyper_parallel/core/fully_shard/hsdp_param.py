@@ -512,21 +512,23 @@ class HSDPParamV2:
         Returns:
             Whether the current stream must synchronize for CPU offload.
         """
+        # TEMP DIAGNOSTIC: raise for position_bias grads (before the zero check)
+        # so the value surfaces in the CI failure traceback (worker stdout is
+        # filtered out by the launcher and never reaches the node log).
+        _pn = str(getattr(self._module_info, "param_name", ""))
+        if "position" in _pn:
+            _rl = reduced_grad.to_local() if isinstance(reduced_grad, DTensor) else reduced_grad
+            raise RuntimeError(
+                f"[HP-DBG] param={_pn} reduced_grad any={bool(_rl.any())} "
+                f"absmax={float(_rl.abs().max())} sum={float(_rl.sum())} "
+                f"branch={getattr(self, '_diag_branch', '?')}"
+            )
         if not reduced_grad.any():
             # The reduction stayed all-zero: no rank produced a real gradient, so
             # the parameter never participated in backward. Keep grad as None to
             # match the stock non-parallel semantics instead of materializing the
             # zeros substitute built to keep the reduce-scatter rank-invariant.
             return False
-        # TEMP DIAGNOSTIC: raise for position_bias non-zero grads so the value
-        # surfaces in the CI failure traceback (worker stdout is filtered out).
-        if getattr(self._module_info, "param_name", "") == "position_bias":
-            _rl = reduced_grad.to_local() if isinstance(reduced_grad, DTensor) else reduced_grad
-            raise RuntimeError(
-                f"[HP-DBG] position_bias reduced_grad NON-ZERO "
-                f"branch={getattr(self, '_diag_branch', '?')} any={bool(_rl.any())} "
-                f"absmax={float(_rl.abs().max())} sum={float(_rl.sum())} dtype={_rl.dtype}"
-            )
         sharded_grad = None
         if not self.apply_grad_on_fp32_main_grad:
             sharded_grad = self.sharded_param.grad
