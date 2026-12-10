@@ -33,15 +33,13 @@ if IS_NPU_AVAILABLE:
 
 
 def enable_high_precision_for_bf16() -> None:
-    """
-    Set high accumulation dtype for matmul and reduction.
-    """
+    """Disable TF32 or HF32 matmul and CUDA's reduced-precision BF16 reductions."""
     if IS_CUDA_AVAILABLE:
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
 
     if IS_NPU_AVAILABLE:
-        torch.npu.matmul.allow_tf32 = False
+        torch.npu.matmul.allow_hf32 = False
         torch.npu.matmul.allow_bf16_reduced_precision_reduction = False
 
 
