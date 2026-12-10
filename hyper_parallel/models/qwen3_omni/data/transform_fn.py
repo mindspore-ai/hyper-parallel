@@ -82,11 +82,11 @@ class Qwen3OmniTransform(OmniDataTransform):
         return record
 
     @staticmethod
-    def _resolve_media_path(path: Any, source_directory: str) -> Any:
+    def _resolve_media_path(media_path: Any, source_directory: str) -> Any:
         """Resolve one relative media path against the source directory."""
-        if isinstance(path, str) and not path.startswith(("http://", "https://", "/", "data:")):
-            return os.path.join(source_directory, path)
-        return path
+        if isinstance(media_path, str) and not media_path.startswith(("http://", "https://", "/", "data:")):
+            return os.path.join(source_directory, media_path)
+        return media_path
 
     def encode_sample(self, sample: dict[str, Any]) -> dict[str, Any] | None:
         """Encode one record through the family chat transform.
