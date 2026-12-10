@@ -77,9 +77,6 @@ mixed_precision:
 
 activation_checkpoint:
   mode: full
-  swap_inputs: false
-
-activation_swap: none
 
 compile:
   enabled: false

@@ -579,9 +579,7 @@ class HyperAutoModelForDiT(_BaseHyperAutoModelClass):
         peft_config: Optional[Any] = None,
         torch_dtype: Union[str, torch.dtype] = "bfloat16",
         attn_implementation: str = "sdpa",
-        activation_checkpoint: Optional[str] = None,
-        swap_inputs: bool = False,
-        activation_swap: str = "none",
+        activation_checkpoint: Optional[Any] = None,
         compile_config: Optional[Union[CompileConfig, dict]] = None,
         model_init_dtype: Optional[Literal["float16", "bfloat16", "float32"]] = None,
         validate_placement: bool = False,
@@ -591,6 +589,7 @@ class HyperAutoModelForDiT(_BaseHyperAutoModelClass):
         **kwargs: Any,
     ) -> torch.nn.Module:
         """Resolve a provider and run the common DiT construction pipeline."""
+        _reject_removed_activation_options(kwargs)
         provider = _resolve_dit_provider(model_provider, model_type)
         if distributed_setup is None:
             raise ValueError("DiT AutoModel requires distributed_setup from BaseTrainer")
@@ -640,8 +639,6 @@ class HyperAutoModelForDiT(_BaseHyperAutoModelClass):
             validate_placement=validate_placement,
             distributed_setup=distributed_setup,
             activation_checkpoint=activation_checkpoint,
-            swap_inputs=swap_inputs,
-            activation_swap=activation_swap,
             model_init_dtype=model_init_dtype,
         )
         model.train()
@@ -657,14 +654,13 @@ class HyperAutoModelForDiT(_BaseHyperAutoModelClass):
         distributed_setup: Optional[DistributedSetup] = None,
         peft_config: Optional[Any] = None,
         compile_config: Optional[Union[CompileConfig, dict]] = None,
-        activation_checkpoint: Optional[str] = None,
-        swap_inputs: bool = False,
-        activation_swap: str = "none",
+        activation_checkpoint: Optional[Any] = None,
         model_init_dtype: Optional[Literal["float16", "bfloat16", "float32"]] = None,
         validate_placement: bool = False,
         **kwargs: Any,
     ) -> torch.nn.Module:
         """Build a DiT model from a provider-owned config."""
+        _reject_removed_activation_options(kwargs)
         provider = _resolve_dit_provider(model_provider, model_type)
         if distributed_setup is None:
             raise ValueError("DiT AutoModel requires distributed_setup from BaseTrainer")
@@ -702,8 +698,6 @@ class HyperAutoModelForDiT(_BaseHyperAutoModelClass):
             validate_placement=validate_placement,
             distributed_setup=distributed_setup,
             activation_checkpoint=activation_checkpoint,
-            swap_inputs=swap_inputs,
-            activation_swap=activation_swap,
             model_init_dtype=model_init_dtype,
         )
         model.train()
