@@ -374,7 +374,7 @@ class TestLowPrecisionConfig(unittest.TestCase):
         self.assertIsNone(received[-1]["low_precision"])
 
     def test_direct_formats_report_supported_parallel_axes(self) -> None:
-        """Only nonempty direct-format catalogs declare TP and CP support."""
+        """Direct CSA2 formats declare TP+CP; Dense MXFP8/HiF8 declare TP; unsupported W/A stays empty."""
         formats = {
             "indexer_qk": {"act_format": "mxfp4"},
             "main_kv": {"act_format": "fp4_e2m1", "scale_format": "e4m3"},
@@ -392,15 +392,30 @@ class TestLowPrecisionConfig(unittest.TestCase):
                     LowPrecisionConfig(**config.to_dict()).supported_parallel_axes,
                     config.supported_parallel_axes,
                 )
-        restricted = (
+        tp_capable = (
             LowPrecisionConfig(enabled=True),
+            LowPrecisionConfig(enabled=True, format="hif8", scaling="current"),
             LowPrecisionConfig(enabled=True, dtype_schemes={"linear": LowPrecisionDtypeScheme()}),
             LowPrecisionConfig(enabled=True, dtype_schemes={
                 **formats, "linear": LowPrecisionDtypeScheme(),
             }),
         )
+        for config in tp_capable:
+            with self.subTest(tp_capable=tuple(config.dtype_schemes), fmt=config.format):
+                self.assertEqual(config.supported_parallel_axes, frozenset({"tp"}))
+        restricted = (
+            LowPrecisionConfig(enabled=True, format="mxfp4_e2m1", scaling="mx_block"),
+            LowPrecisionConfig(
+                enabled=True,
+                dtype_schemes={"linear": LowPrecisionDtypeScheme(weight_format="mxfp4", act_format="mxfp8")},
+            ),
+            LowPrecisionConfig(
+                enabled=True,
+                dtype_schemes={"linear": LowPrecisionDtypeScheme(is_fake_quantize=True)},
+            ),
+        )
         for config in restricted:
-            with self.subTest(restricted=tuple(config.dtype_schemes)):
+            with self.subTest(restricted=tuple(config.dtype_schemes), fmt=config.format):
                 self.assertEqual(config.supported_parallel_axes, frozenset())
 
     def test_csa2_formats_allow_tp_cp_and_reject_unsupported_parallel_axes(self) -> None:
@@ -444,13 +459,27 @@ class TestLowPrecisionConfig(unittest.TestCase):
                 with self.subTest(unsupported_axes=axes):
                     with self.assertRaises(NotImplementedError):
                         apply(cache_only, axes)
-        restricted = (
+        tp_capable = (
             LowPrecisionConfig(enabled=True),
             LowPrecisionConfig(enabled=True, dtype_schemes={"linear": LowPrecisionDtypeScheme()}),
             LowPrecisionConfig(enabled=True, dtype_schemes={
                 "main_kv": {"act_format": "fp4_e2m1", "scale_format": "e4m3"},
                 "linear": LowPrecisionDtypeScheme(),
             }),
+        )
+        for policy in tp_capable:
+            with self.subTest(tp_allowed=tuple(policy.dtype_schemes)):
+                apply(policy, {"tp": True})
+            for axis in ("cp", "ep", "pp"):
+                with self.subTest(tp_capable_rejects=tuple(policy.dtype_schemes), axis=axis):
+                    with self.assertRaises(NotImplementedError):
+                        apply(policy, {axis: True})
+        restricted = (
+            LowPrecisionConfig(enabled=True, format="mxfp4_e2m1", scaling="mx_block"),
+            LowPrecisionConfig(
+                enabled=True,
+                dtype_schemes={"linear": LowPrecisionDtypeScheme(weight_format="mxfp4", act_format="mxfp8")},
+            ),
         )
         for policy in restricted:
             for axis in ("tp", "cp", "ep", "pp"):
