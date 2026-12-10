@@ -93,13 +93,16 @@ class TestDeepseekV41ChunkLoss(unittest.TestCase):
         setup = SimpleNamespace(
             mesh_context=SimpleNamespace(tp_size=1, pp_size=1, loss_parallel=False)
         )
-        loss_fn.bind_model(model, setup)
-        prepared = loss_fn.prepare_model_inputs(
-            {"input_ids": input_ids, "labels": targets},
-            {"shift_labels": targets, "loss_mask": loss_mask},
-        )
+        head_calls = []
         with patch.object(model.lm_head, "forward", side_effect=AssertionError("full logits")):
-            output = model(**prepared)
+            loss_fn.bind_model(model, setup)
+            prepared = loss_fn.prepare_model_inputs(
+                {"input_ids": input_ids, "labels": targets},
+                {"shift_labels": targets, "loss_mask": loss_mask},
+            )
+            with model.lm_head.register_forward_pre_hook(lambda module, _: head_calls.append(module)):
+                output = model(**prepared)
+        self.assertEqual(head_calls, [model.lm_head])
         self.assertIsNone(output.logits)
         chunk_loss = loss_fn(model_output=output, labels=targets)
         chunk_loss.backward()

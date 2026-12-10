@@ -27,9 +27,12 @@ from hyper_parallel.components.losses.chunked_cross_entropy import (
     ChunkedCausalLMOutput,
     chunked_cross_entropy,
 )
+from hyper_parallel.core.activation_memory.wrapper import ActivationWrapper
+from hyper_parallel.core.optimizer.dtensor_compat import to_local_if_dtensor
 from hyper_parallel.distributed._builder.forward_rewriter import (  # pylint: disable=protected-access
     _ForwardRewriteRequest,
     _commit_forward_rewrite,
+    _restore_attr,
 )
 
 
@@ -67,12 +70,11 @@ def _chunk_loss_forward(
             ~chunk_loss_mask.to(torch.bool), chunk_loss_ignore_index,
         )
 
-    loss_sum = chunked_cross_entropy(
+    loss_sum = model.lm_head(
         hidden_states,
-        chunk_loss_targets,
-        model.lm_head.weight,
-        chunk_size=chunk_loss_chunk_size,
-        ignore_index=chunk_loss_ignore_index,
+        chunk_loss_targets=chunk_loss_targets,
+        chunk_loss_chunk_size=chunk_loss_chunk_size,
+        chunk_loss_ignore_index=chunk_loss_ignore_index,
     )
     return ChunkedCausalLMOutput(
         loss_sum=loss_sum,
@@ -98,9 +100,28 @@ def bind_chunk_loss(model: nn.Module) -> None:
         )
     if not isinstance(getattr(model, "model", None), nn.Module):
         raise TypeError("DeepSeek-V4.1 Chunk Loss adapter requires a backbone at model.model")
+    if getattr(model, "dspark", None) is not None:
+        raise ValueError("DeepSeek-V4.1 Chunk Loss does not implement DSpark objectives")
     lm_head = getattr(model, "lm_head", None)
+    while isinstance(lm_head, ActivationWrapper):
+        lm_head = lm_head._wrapped_module  # pylint: disable=protected-access
     if not isinstance(lm_head, nn.Linear) or lm_head.bias is not None:
         raise TypeError("DeepSeek-V4.1 Chunk Loss adapter requires a bias-free nn.Linear lm_head")
+
+    regular_head_forward = lm_head.forward
+
+    @functools.wraps(regular_head_forward)
+    def _chunk_head_forward(hidden_states: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        if "chunk_loss_targets" not in kwargs:
+            return regular_head_forward(hidden_states, *args, **kwargs)
+        # Enter through the module call so FSDP materializes the weight.
+        return chunked_cross_entropy(
+            to_local_if_dtensor(hidden_states),
+            kwargs["chunk_loss_targets"],
+            to_local_if_dtensor(lm_head.weight),
+            chunk_size=kwargs["chunk_loss_chunk_size"],
+            ignore_index=kwargs["chunk_loss_ignore_index"],
+        )
 
     original_forward = model.forward
 
@@ -112,13 +133,19 @@ def bind_chunk_loss(model: nn.Module) -> None:
             raise TypeError("DeepSeek-V4.1 Chunk Loss requires keyword model inputs")
         return _chunk_loss_forward(model, **kwargs)
 
-    _commit_forward_rewrite(
-        _ForwardRewriteRequest(
-            model,
-            _chunk_loss_aware_forward,
-            companion_attrs={"_hp_deepseek_v41_chunk_loss_bound": True},
+    previous_head = _commit_forward_rewrite(_ForwardRewriteRequest(lm_head, _chunk_head_forward))
+    try:
+        _commit_forward_rewrite(
+            _ForwardRewriteRequest(
+                model,
+                _chunk_loss_aware_forward,
+                companion_attrs={"_hp_deepseek_v41_chunk_loss_bound": True},
+            )
         )
-    )
+    except BaseException:
+        for name, previous_value in previous_head.items():
+            _restore_attr(lm_head, name, previous_value)
+        raise
 
 
 __all__ = ["bind_chunk_loss"]
