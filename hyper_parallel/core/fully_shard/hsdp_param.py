@@ -512,6 +512,7 @@ class HSDPParamV2:
         Returns:
             Whether the current stream must synchronize for CPU offload.
         """
+        raise RuntimeError("HP-APPLY-v1: apply_reduced_grad was called")
         if not reduced_grad.any():
             # The reduction stayed all-zero: no rank produced a real gradient, so
             # the parameter never participated in backward. Keep grad as None to
