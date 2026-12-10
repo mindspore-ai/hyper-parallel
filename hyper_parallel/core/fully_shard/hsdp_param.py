@@ -512,6 +512,12 @@ class HSDPParamV2:
         Returns:
             Whether the current stream must synchronize for CPU offload.
         """
+        if not reduced_grad.any():
+            # The reduction stayed all-zero: no rank produced a real gradient, so
+            # the parameter never participated in backward. Keep grad as None to
+            # match the stock non-parallel semantics instead of materializing the
+            # zeros substitute built to keep the reduce-scatter rank-invariant.
+            return False
         sharded_grad = None
         if not self.apply_grad_on_fp32_main_grad:
             sharded_grad = self.sharded_param.grad
