@@ -38,6 +38,7 @@ from hyper_parallel.core.distributed_checkpoint.metadata import (
     ChunkStorageMetadata,
 )
 from hyper_parallel.core.dtensor.layout import infer_slice_area_by_layout
+from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.placement_types import StridedShard
 
 
@@ -51,10 +52,8 @@ def _compiler_layouts(
 
     Args:
         trainer: Trainer owning the graph compiler (if any).
-        strict_strided: Raise on a strided shard when describing final layouts.
-            Model export keeps it on because such a weight cannot be written
-            correctly; the optimizer path relaxes it so an unrelated strided
-            parameter does not block saving state that maps cleanly.
+        strict_strided: Reject strided layouts without a resolved tensor map.
+            Valid maps encode the effective source-before-FSDP shard order.
 
     Returns:
         The applicable parameter -> layout mapping, or None when the trainer has
@@ -96,7 +95,7 @@ def _layouts_by_name(
 def _copy_shard_metadata(source: Any, target: Any) -> None:
     """Copy the live parameter's final layout onto a checkpoint tensor."""
     spec = getattr(source, "_sharding_spec", None)
-    if spec is None or not isinstance(target, torch.Tensor):
+    if spec is None or not isinstance(target, torch.Tensor) or isinstance(target, DTensor):
         return
     setattr(target, "_sharding_spec", spec)
     setattr(target, "_layout", getattr(source, "_layout", spec))
@@ -120,7 +119,7 @@ def _reject_unmappable_optimizer_slot(
 ) -> None:
     """Fail loudly when sharded state has no attachable rectangular metadata.
 
-    A strided/off-axis shard is skipped by ``attach_shard_metadata`` (no
+    An unresolved layout is skipped by ``attach_shard_metadata`` (no
     ``_sharding_spec``) because it has no single rectangular chunk. If such a
     parameter still owns dense state shaped like its local shard, silently
     exporting it would write a corrupt checkpoint, so reject it explicitly.
@@ -163,9 +162,8 @@ def annotate_model_state_dict(trainer: Any, state_dict: Dict[str, Any]) -> None:
 def annotate_optimizer_state_dict(trainer: Any, payload: Any) -> Any:
     """Attach graph shard metadata to dense optimizer-state tensors.
 
-    Unrelated strided parameters are skipped here instead of aborting the save:
-    only a strided parameter that actually owns dense state raises, because that
-    state cannot be mapped onto one rectangular chunk.
+    Unresolved strided parameters are skipped unless they own dense state.
+    Resolved tensor maps describe the source-before-FSDP shard order directly.
 
     Args:
         trainer: Trainer owning the graph compiler (if any).
@@ -220,6 +218,11 @@ def annotate_optimizer_state_dict(trainer: Any, payload: Any) -> Any:
                 if entry is not None and isinstance(item, dict):
                     apply_state(item, key, entry)
                     continue
+                if entry is not None and isinstance(item, torch.Tensor):
+                    # FP32 main weights are nested FQN -> tensor mappings,
+                    # rather than the FQN -> slot mappings used for moments.
+                    annotate_slot(item, key, entry)
+                    continue
                 if isinstance(key, str) and key.startswith("state."):
                     # Flattened format is ``state.<FQN>.<slot>``; split on the
                     # last dot instead of scanning every parameter name.
@@ -250,7 +253,11 @@ def canonical_parameter_names(model: torch.nn.Module) -> Dict[Any, str]:
 
 
 def has_strided_placement(layout: Any) -> bool:
-    """Whether any axis uses a strided shard (interleaved, not rectangular)."""
+    """Whether any axis uses a strided shard ordering.
+
+    Args:
+        layout: Layout whose placements describe the shard ordering.
+    """
     return any(
         isinstance(placement, StridedShard) for placement in (layout.placements or ())
     )
@@ -276,10 +283,15 @@ def shard_chunk_metadata(
 ) -> Tuple[Tuple[int, ...], ChunkStorageMetadata]:
     """Describe one rank's chunk, clipped to the parameter's true global extent.
 
-    The offsets follow the padded geometry the live parameter is physically
-    stored in. A pad-sharded parameter reports the true (unpadded) global shape
-    and clips its chunk to it, so the metadata never claims rows past the real
-    tensor while staying aligned with the local storage.
+    Translate physical padded offsets into logical checkpoint coordinates.
+    Padding is removed separately for each source TP/EP block, and local
+    chunks exclude padding rows while retaining their original storage origin.
+
+    Args:
+        layout: Final physical layout including source and FSDP sharding.
+        rank_index: Rank's index within the layout mesh.
+        global_shape: Physical global shape, including any padding.
+        padded_entry: Source-local original and padded dim-0 sizes, if padded.
     """
     area = infer_slice_area_by_layout(layout, rank_index, global_shape)
     offsets = tuple(begin for begin, _ in area)
@@ -288,18 +300,13 @@ def shard_chunk_metadata(
         trimmed = trim_padded_dim0(global_shape, *padded_entry)
         if trimmed is not None:
             global_shape = trimmed
-            clamped_offsets = []
-            clamped_sizes = []
-            for size, extent, offset in zip(sizes, global_shape, offsets):
-                # Keep the padded offset geometry but never let a chunk start
-                # or end past the true extent. A rank that owns only padding
-                # rows collapses to a zero-size chunk at the boundary.
-                start = min(offset, extent)
-                end = min(offset + size, extent)
-                clamped_offsets.append(start)
-                clamped_sizes.append(max(0, end - start))
-            offsets = tuple(clamped_offsets)
-            sizes = tuple(clamped_sizes)
+            n, n_pad = padded_entry
+            # Padding belongs to each source TP/EP block, not only the global
+            # tensor tail. Remove preceding blocks' padding from the offset.
+            block, local_offset = divmod(offsets[0], n_pad)
+            valid = max(0, min(sizes[0], n - local_offset))
+            offsets = (block * n + min(local_offset, n), *offsets[1:])
+            sizes = (valid, *sizes[1:])
     return global_shape, ChunkStorageMetadata(offsets=offsets, sizes=sizes)
 
 
@@ -308,6 +315,7 @@ def _set_shard_metadata(
     layout: Any,
     chunk: ChunkStorageMetadata,
     global_shape: Tuple[int, ...],
+    padding: Optional[Tuple[int, int]] = None,
 ) -> None:
     """Attach one parameter's layout and chunk description.
 
@@ -323,7 +331,7 @@ def _set_shard_metadata(
     setattr(
         parameter,
         CHUNK_INFO,
-        ChunkInfo(chunk=chunk, global_shape=global_shape),
+        ChunkInfo(chunk=chunk, global_shape=global_shape, dim0_padding=padding),
     )
 
 
@@ -335,10 +343,8 @@ def attach_shard_metadata(compiler: Any, *, strict_strided: bool = True) -> None
 
     Args:
         compiler: Compiled graph compiler owning the sharded live model.
-        strict_strided: Raise on a strided FSDP shard (export cannot describe
-            it). Optimizer resharding passes False so an unrelated strided
-            parameter does not block resharding of parameters that do have
-            optimizer state.
+        strict_strided: Reject unresolved strided layouts. Optimizer resharding
+            can skip unrelated parameters without a resolved tensor map.
     """
     if compiler.joint_graph is None:
         return
@@ -358,30 +364,33 @@ def attach_shard_metadata(compiler: Any, *, strict_strided: bool = True) -> None
         global_shape = tuple(layout.tensor_shape or ())
         if not global_shape:
             continue
-        if initialized is None and has_strided_placement(layout):
+        if initialized is None and has_strided_placement(layout) and not getattr(layout, "tensor_map", None):
             if strict_strided:
                 raise RuntimeError(
                     f"Cannot describe checkpoint metadata for {name!r}: "
-                    "its FSDP shard is strided (for example TP and FSDP shard the same "
-                    "axis), so the local shard is not a single rectangular chunk. "
-                    "Checkpoint export and optimizer-state resharding of strided "
-                    "shards are not supported yet."
+                    "its strided FSDP layout has no resolved tensor map; "
+                    "checkpoint offsets cannot be determined safely."
                 )
             continue
         rank_list = tuple(layout.rank_list)
         if rank not in rank_list:
             continue
+        padding = padded.get(name) if initialized is None else None
         global_shape, chunk = shard_chunk_metadata(
             layout,
             rank_list.index(rank),
             global_shape,
-            padded.get(name) if initialized is None else None,
+            padding,
         )
-        _set_shard_metadata(parameter, layout, chunk, global_shape)
+        _set_shard_metadata(parameter, layout, chunk, global_shape, padding)
 
 
 def attach_source_shard_metadata(compiler: Any) -> None:
-    """Describe live TP/EP and pre-initialized FSDP shards before compile."""
+    """Describe live TP/EP and pre-initialized FSDP shards before compile.
+
+    Args:
+        compiler: Uncompiled graph compiler owning the source parameter layouts.
+    """
     if compiler.joint_graph is not None:
         return
     layouts = compiler.source_parameter_layouts
@@ -415,12 +424,6 @@ def build_source_parameter_layouts(compiler: Any, parameters: dict) -> Optional[
         placements = tuple(layout.placements or ())
         if not placements or not any(placement.is_shard() for placement in placements):
             continue
-        if any(isinstance(placement, StridedShard) for placement in placements):
-            raise RuntimeError(
-                f"Cannot describe checkpoint metadata for {name!r}: its source "
-                "TP/EP shard is strided and cannot be represented as one "
-                "rectangular chunk."
-            )
         global_shape = layout.get_global_shape(tuple(parameter.shape))
         layout.set_tensor_meta(
             tuple(global_shape),

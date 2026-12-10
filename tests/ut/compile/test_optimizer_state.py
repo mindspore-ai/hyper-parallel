@@ -32,6 +32,9 @@ from hyper_parallel.compile.optimizer_state import (
 )
 from hyper_parallel.core.distributed_checkpoint.metadata import CHUNK_INFO
 from hyper_parallel.core.dtensor.placement_types import Shard, StridedShard
+from hyper_parallel.core.dtensor.layout import Layout
+from hyper_parallel.core.dtensor.device_mesh import _DEVICE_MESH_MAP
+from hyper_parallel.core.utils.communication import EXISTING_COMM_GROUPS
 
 
 def _layout(mesh_size: int = 4, ndim: int = 2) -> SimpleNamespace:
@@ -219,12 +222,16 @@ class TestPaddedChunkMetadata(unittest.TestCase):
         self.assertEqual(chunk.sizes, (1, 2))
 
     def test_extra_global_factor_is_trimmed(self) -> None:
-        """A source shard multiplying dim 0 is trimmed without dropping padding."""
+        """Feature: Checkpoint offsets exclude per-source padding.
+
+        Description: Describe the final FSDP rank in the second source block.
+        Expectation: Its chunk starts after valid rows, not physical padding.
+        """
         global_shape, chunk = shard_chunk_metadata(_layout(), 3, (24, 2), (10, 12))
 
         self.assertEqual(global_shape, (20, 2))
-        self.assertEqual(chunk.offsets, (18, 0))
-        self.assertEqual(chunk.sizes, (2, 2))
+        self.assertEqual(chunk.offsets, (16, 0))
+        self.assertEqual(chunk.sizes, (4, 2))
 
     def test_fully_padded_rank_has_zero_size_chunk(self) -> None:
         """A rank whose rows are all padding is clamped to a zero-size chunk."""
@@ -286,14 +293,18 @@ class TestOffAxisResume(unittest.TestCase):
     """A non-dim-0 FSDP shard cannot map dense state and reports it accurately."""
 
     def test_off_axis_resume_is_rejected(self) -> None:
-        """A dim-1 shard rejects dense restored state without calling it strided."""
+        """Feature: Unsupported optimizer shard geometry fails explicitly.
+
+        Description: Restore dense moments into an FSDP layout sharding dim 1.
+        Expectation: The error identifies the missing dim-0 placement.
+        """
         model = nn.Linear(2, 2, bias=False)
         parameter = model.weight
         layout = SimpleNamespace(placements=(Shard(1),))
         compiler = _StubCompiler(model, {parameter: layout}, {"weight": (10, 2)})
         optimizer = SimpleNamespace(state={parameter: {"exp_avg": torch.zeros(10, 2)}})
 
-        with self.assertRaisesRegex(RuntimeError, "not a single contiguous dim-0"):
+        with self.assertRaisesRegex(RuntimeError, "no dim-0 placement"):
             compiler.reshard_optimizer_state(optimizer)
 
 
@@ -337,6 +348,67 @@ class TestStridedResume(unittest.TestCase):
         compiler.attach_shard_metadata(strict_strided=False)
 
         self.assertFalse(hasattr(parameter, CHUNK_INFO))
+
+
+class TestHybridCheckpoint(unittest.TestCase):
+    """TP/EP source blocks retain rank order and per-block padding."""
+
+    def test_all_ranks_cover_true_tensor_without_padding(self) -> None:
+        """Feature: Mixed-parallel checkpoint chunk geometry.
+
+        Description: Combine source dim-0 sharding with padded FSDP storage.
+        Expectation: Interleaved ranks cover every logical row exactly once.
+        """
+        _DEVICE_MESH_MAP.clear()
+        EXISTING_COMM_GROUPS.clear()
+        self.addCleanup(_DEVICE_MESH_MAP.clear)
+        self.addCleanup(EXISTING_COMM_GROUPS.clear)
+        with patch("hyper_parallel.core.dtensor.device_mesh.dist.get_rank", return_value=0):
+            layout = Layout((4, 2), ("dp", "tp"), init_backend=False)
+        layout.set_placements((StridedShard(0, 2), Shard(0)))
+        layout.placement_to_tensor_map(2)
+        layout.set_tensor_meta((16, 3), (3, 1), torch.float32)
+        coverage = torch.zeros(10, dtype=torch.int)
+        for rank in range(8):
+            shape, chunk = shard_chunk_metadata(layout, rank, (16, 3), (5, 8))
+            expected_start = (rank % 2) * 5 + min((rank // 2) * 2, 5)
+            self.assertEqual(shape, (10, 3))
+            self.assertEqual(chunk.offsets[0], expected_start)
+            coverage[chunk.offsets[0]:chunk.offsets[0] + chunk.sizes[0]] += 1
+        self.assertTrue(torch.equal(coverage, torch.ones_like(coverage)))
+
+    def test_source_local_moments_follow_fsdp_rank(self) -> None:
+        """Feature: Mixed-parallel optimizer restoration.
+
+        Description: Reshard source-local moments after lazy graph compilation.
+        Expectation: Every rank receives its TP block's FSDP slice, including padding.
+        """
+        for rank in range(8):
+            model = nn.Linear(3, 2, bias=False)
+            parameter = model.weight
+            layout = SimpleNamespace(
+                mesh_shape=(4, 2), tensor_map=((0, 1), -1),
+                tensor_shape=(16, 3), rank_list=tuple(range(8)),
+                uneven_shard_mesh_dims=(), placements=(StridedShard(0, 2), Shard(0)),
+                shard_block_sizes=(),
+            )
+            compiler = _AttachCompiler(model, {parameter: layout})
+            compiler._parameter_shapes = {"weight": (5, 3)}
+            compiler._joint_graph.graph_module.fsdp_padded_params = {"weight": (5, 8)}
+            dense = torch.arange(15, dtype=torch.float32).reshape(5, 3) + 100 * (rank % 2)
+            optimizer = SimpleNamespace(state={parameter: {"exp_avg": dense, "step": torch.tensor(7)}})
+            mock_dist = MagicMock()
+            mock_dist.is_available.return_value = True
+            mock_dist.is_initialized.return_value = True
+            mock_dist.get_rank.return_value = rank
+            with (
+                patch("hyper_parallel.compile.checkpoint_metadata.dist", mock_dist),
+                patch("hyper_parallel.compile.optimizer_state.dist", mock_dist),
+            ):
+                compiler.reshard_optimizer_state(optimizer)
+            padded = torch.cat((dense, torch.zeros(3, 3)))
+            self.assertTrue(torch.equal(optimizer.state[parameter]["exp_avg"], padded.chunk(4)[rank // 2]))
+            self.assertEqual(optimizer.state[parameter]["step"].item(), 7)
 
 
 class TestUnmappableResume(unittest.TestCase):

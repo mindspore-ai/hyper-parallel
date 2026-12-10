@@ -32,10 +32,12 @@ from hyper_parallel.components.checkpoint.config import CheckpointingConfig
 from hyper_parallel.components.checkpoint.dcp_checkpointer import DistributedCheckpointer
 from hyper_parallel.trainer.callbacks.environ_meter_callback import EnvironMeterCallback
 from hyper_parallel.trainer.runtime.timers import Timers
-from hyper_parallel.core.optimizer.adamw import AdamW
 from hyper_parallel.components.optim.mixed_precision_optimizer import (
-    FP32_MAIN_PARAM_STATE_KEY, MIXED_PRECISION_OPTIMIZER_STATE_KEY, Float16OptimizerWithFloat16Params,
+    FP32_MAIN_PARAM_STATE_KEY,
+    MIXED_PRECISION_OPTIMIZER_STATE_KEY,
+    Float16OptimizerWithFloat16Params,
 )
+from hyper_parallel.core.optimizer.adamw import AdamW
 from hyper_parallel.core.distributed_checkpoint.async_persist import build_staged_state_dict
 from hyper_parallel.core.optimizer.muon import Muon
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
@@ -198,6 +200,69 @@ class TestCheckpointerCallbackRestore(unittest.TestCase):
                     callback._restore_bound_graph_optimizer()
             build.return_value.load.assert_not_called()
             self.assertEqual(callback._pending_optimizer_restore, "/unused")
+
+    def test_fp32_main_restore_waits_for_graph_binding(self) -> None:
+        """Feature: Deferred graph restore includes FP32 master parameters.
+
+        Description: Restore a BF16 model whose Muon/AdamW master weights are not allocated yet.
+        Expectation: Load masters and moments after binding, preserving values below BF16 precision.
+        """
+        for use_muon in (False, True):
+            with self.subTest(use_muon=use_muon):
+                self._check_fp32_main_restore_waits_for_graph_binding(use_muon)
+
+    def _check_fp32_main_restore_waits_for_graph_binding(self, use_muon: bool) -> None:
+        """Check deferred master-weight restoration for one optimizer type."""
+        with tempfile.TemporaryDirectory() as restore_from:
+            trainer = self._build_trainer(restore_from, True)
+            trainer.model = torch.nn.Linear(4, 4, bias=False).to(torch.bfloat16)
+            leaf_type = Muon if use_muon else AdamW
+            leaf = leaf_type(list(trainer.model.parameters()), lr=0.01)
+            raw = ChainedOptimizer(trainer.model, {"muon" if use_muon else "adamw": leaf}, flatten=True)
+            raw.defer_parameter_binding()
+            trainer.optimizer = Float16OptimizerWithFloat16Params(raw, trainer.model)
+            trainer.train_dataloader = MagicMock()
+            hooks = []
+            trainer.graph_compiler = SimpleNamespace(
+                is_compiled=False, source_parameter_layouts=None, parameter_layouts=None,
+                optimizer_parameter_layouts=None, add_post_compile_hook=hooks.append,
+            )
+            calls = []
+
+            def _load(path: str, payload: Dict[str, Any], **_kwargs: Any) -> None:
+                """Provide distinct model/progress and bound optimizer checkpoint reads."""
+                del path
+                calls.append(set(payload))
+                if "model" in payload:
+                    self.assertFalse(raw.parameter_views.bound)
+                    self.assertNotIn("optimizer", payload)
+                    payload["extra_state"] = {"global_step": 4, "epoch": 0,
+                                              "train_dataloader": {"cursor": 4}}
+                    return
+                self.assertTrue(raw.parameter_views.bound)
+                state = payload["optimizer"]
+                masters = state[MIXED_PRECISION_OPTIMIZER_STATE_KEY][FP32_MAIN_PARAM_STATE_KEY]
+                with torch.no_grad():
+                    masters["weight"].fill_(1.0001)
+                    slot = "momentum_buffer" if use_muon else "exp_avg"
+                    state[f"state.weight.{slot}"].fill_(3)
+
+            with patch(f"{_CALLBACK_MODULE}.build_checkpointer") as build, \
+                    patch(f"{_CALLBACK_MODULE}.get_device_rng_state", return_value=None), \
+                    patch(f"{_CALLBACK_MODULE}.set_device_rng_state"):
+                build.return_value.load.side_effect = _load
+                callback = CheckpointerCallback(trainer)
+                callback.on_train_begin(trainer.state)
+                self.assertEqual(calls, [{"model"}])
+                self.assertEqual(len(hooks), 1)
+                hooks[0]()
+                self.assertEqual(calls, [{"model"}, {"optimizer"}])
+                self.assertIsNone(callback._pending_optimizer_restore)
+                main = trainer.optimizer.optimizer_param_by_model_param[trainer.model.weight]
+                torch.testing.assert_close(main, torch.full_like(main, 1.0001), rtol=0, atol=0)
+                self.assertFalse(torch.equal(main, main.bfloat16().float()))
+                slot = "momentum_buffer" if use_muon else "exp_avg"
+                torch.testing.assert_close(leaf.state[main][slot], torch.full_like(main, 3), rtol=0, atol=0)
 
     def test_graph_optimizer_restores_after_binding_without_replaying_extra_state(self) -> None:
         """Feature: Deferred graph optimizer restore.

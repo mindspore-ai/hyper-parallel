@@ -185,6 +185,10 @@ class CheckpointManager:
                 and isinstance(value, torch.Tensor)
                 and tuple(value.shape) != tuple(chunk_info.global_shape)
             ):
+                padding = getattr(chunk_info, "dim0_padding", None)
+                if padding is not None and padding[0] != padding[1]:
+                    n, n_pad = padding
+                    value = value.reshape(-1, n_pad, *value.shape[1:])[:, :n].flatten(0, 1)
                 value = value[tuple(slice(0, size) for size in chunk_info.global_shape)]
             if keep_state_dict:
                 gathered[name] = value.cpu() if isinstance(value, torch.Tensor) else value

@@ -73,6 +73,8 @@ class ChunkInfo:
     chunk: ChunkStorageMetadata
     global_shape: tuple[int]
     replica_rank_list: Optional[tuple[int]] = None
+    # Physical dim-0 padding per source TP/EP block, used by full-weight export.
+    dim0_padding: Optional[tuple[int, int]] = None
 
 
 # Ordered longest-match-first: "bfloat16" has to be tried before "float16", which is a

@@ -34,6 +34,7 @@ tracer tests validate; only the compiler wiring is asserted here.
 """
 
 import os
+import random
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
@@ -74,6 +75,34 @@ def _fixed_batch():
 
 class TestGraphCompilerForwardBackward(unittest.TestCase):
     """``compile`` / lazy ``forward_backward`` without distributed."""
+
+    def test_compile_preserves_python_rng_on_success_and_failure(self) -> None:
+        """Feature: Recompilation preserves the checkpoint random stream.
+
+        Description: A graph pass consumes Python randomness, optionally failing.
+        Expectation: Compilation restores the exact RNG state on either path.
+        """
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                model = _make_model()
+                x, y = _fixed_batch()
+                compiler = GraphCompiler(model, _mse_train_fn, device=torch.device("cpu"))
+
+                def _pass_run(graph, *, should_fail: bool = fail, **_kwargs):
+                    """Consume compiler-only randomness before returning or failing."""
+                    random.random()
+                    if should_fail:
+                        raise RuntimeError("pass failed")
+                    return graph
+
+                state = random.getstate()
+                with patch("hyper_parallel.compile.compiler.PassPipeline.run", side_effect=_pass_run):
+                    if fail:
+                        with self.assertRaisesRegex(RuntimeError, "pass failed"):
+                            compiler.compile(x=x, y=y)
+                    else:
+                        compiler.compile(x=x, y=y)
+                self.assertEqual(random.getstate(), state)
 
     def test_failed_restore_hook_prevents_first_and_subsequent_graph_execution(self) -> None:
         """Feature: Fail closed on post-compile restore errors.

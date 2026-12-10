@@ -37,6 +37,29 @@ base_module = importlib.import_module("hyper_parallel.trainer.base")
 class TestBaseTrainerCallbacks(unittest.TestCase):
     """Checkpoint callback identity is shared by dispatch and recovery integration."""
 
+    def test_fp32_graph_resume_defers_optimizer_binding(self) -> None:
+        """Feature: FP32 master weights can resume after graph compilation.
+
+        Description: Build an optimizer with FP32 masters and full checkpoint restore enabled.
+        Expectation: Defer allocation to the graph binding hook instead of rejecting restore.
+        """
+        trainer = MagicMock()
+        trainer.config.compile.selects_graph_compiler.return_value = True
+        trainer.config.training.low_precision.enabled = False
+        trainer.config.plan_overrides = ()
+        trainer.config.optimizer.fp32_main_params = True
+        trainer.config.optimizer.swap.enabled = False
+        trainer.config.checkpoint.restore_from = "checkpoint"
+        trainer.config.checkpoint.restore_optimizer = True
+        raw = trainer.config.optimizer.target.build.return_value.get_optimizer.return_value
+        with patch.object(base_module, "get_model_external_state", return_value=None), \
+                patch.object(base_module, "Float16OptimizerWithFloat16Params") as wrap:
+            base_module.BaseTrainer._build_optimizer(trainer)
+        raw.defer_parameter_binding.assert_called_once_with()
+        wrap.assert_called_once_with(raw, trainer.model)
+        self.assertTrue(trainer._optimizer_needs_layouts)
+        self.assertIs(trainer.optimizer, wrap.return_value)
+
     def test_checkpoint_member_tracks_save_restore_and_disabled_modes(self) -> None:
         """Feature: Direct checkpoint callback access.
 
