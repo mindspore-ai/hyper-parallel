@@ -53,7 +53,10 @@ def _tiny_omni_config():
     text.num_experts_per_tok = _TOP_K
     text.vocab_size = _VOCAB
     # Stock rotary init crashes without mrope sections (multimodal RoPE).
-    text.rope_scaling = {"mrope_section": [16, 8, 8]}
+    # ``rope_scaling`` is a deprecated alias whose setter overwrites the whole
+    # ``rope_parameters`` dict; add the mrope section to the canonical field so
+    # the default ``rope_type``/``rope_theta`` survive.
+    text.rope_parameters["mrope_section"] = [16, 8, 8]
     vision = config.thinker_config.vision_config
     vision.depth = 2
     vision.hidden_size = 16
