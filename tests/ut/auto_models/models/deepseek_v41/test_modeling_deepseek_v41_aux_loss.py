@@ -36,6 +36,7 @@ from hyper_parallel.components.losses.aux_loss import aux_loss_scale_context, bi
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.document_layout import (
     SharedCompressedPackedSequence,
 )
+from hyper_parallel.core.activation_memory import checkpoint
 from hyper_parallel.distributed.apply import apply_sharding_plan
 from hyper_parallel.distributed.plan import ShardingPlan
 from hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel import (
@@ -92,6 +93,26 @@ def tiny_config(coefficient: float = 0.1) -> DeepseekV4Config:
 
 class TestV41RouterAuxLoss(unittest.TestCase):
     """Verify the learned text/image router against an independent objective."""
+
+    def test_aux_loss_uses_original_graph_when_recomputation_is_disabled(self) -> None:
+        """Replay the router while keeping its auxiliary collective and gradients."""
+        config = tiny_config()
+        config.router_bias_update_rate = 0.0
+        config.router_skip_aux_recompute = True
+        actual = DeepseekV41TopKRouter(config)
+        torch.nn.init.normal_(actual.weight)
+        expected = copy.deepcopy(actual)
+        expected.skip_aux_recompute = False
+        inputs = torch.randn(2, 3, config.hidden_size, requires_grad=True)
+        reference_input = inputs.detach().clone().requires_grad_()
+        actual_weights = checkpoint(actual, inputs)[1]
+        expected_weights = expected(reference_input)[1]
+        torch.testing.assert_close(actual.last_aux_loss, expected.last_aux_loss)
+        actual_weights.square().sum().backward()
+        expected_weights.square().sum().backward()
+        torch.testing.assert_close(actual_weights, expected_weights)
+        torch.testing.assert_close(inputs.grad, reference_input.grad)
+        torch.testing.assert_close(actual.weight.grad, expected.weight.grad)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_router_gradient_matches_explicit_full_score_loss(self) -> None:

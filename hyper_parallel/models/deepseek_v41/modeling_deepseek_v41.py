@@ -55,6 +55,7 @@ from hyper_parallel.models.deepseek_v41.adapter.aux_loss import (
     sequence_load_balancing_loss,
     update_modality_bias,
 )
+from hyper_parallel.core.activation_memory import checkpoint_exclude_wrapper
 from hyper_parallel.models.deepseek_v41.dspark import DeepseekV41DSpark
 # pylint: disable=unused-import
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.compressed_sparse_attention2 import (
@@ -223,6 +224,24 @@ def _router_scores(logits: torch.Tensor, scoring_func: str) -> torch.Tensor:
     return routing_scores(logits, scoring_func)
 
 
+def _router_sequence_auxiliary(
+        scores: torch.Tensor,
+        top_k: int,
+        sequence_ids: torch.Tensor,
+        num_sequences: int,
+        token_mask: torch.Tensor | None,
+        partition_groups: tuple[Any, ...],
+) -> torch.Tensor:
+    """Compute the auxiliary objective independently of bias-adjusted expert selection."""
+    unbiased_indices = torch.topk(scores, top_k, dim=-1, sorted=False).indices
+    return sequence_load_balancing_loss(
+        scores, unbiased_indices, sequence_ids, num_sequences, token_mask, partition_groups,
+    )
+
+
+_cached_router_sequence_auxiliary = checkpoint_exclude_wrapper(_router_sequence_auxiliary)
+
+
 def _apply_router_training_state(
         module: nn.Module,
         hidden_states: torch.Tensor,
@@ -251,10 +270,14 @@ def _apply_router_training_state(
             )
         elif sequence_ids.shape != hidden_states.shape[:-1] or num_sequences is None:
             raise ValueError("sequence_ids must match token dimensions and specify num_sequences")
-        unbiased_indices = torch.topk(scores, module.top_k, dim=-1, sorted=False).indices
-        aux_loss = sequence_load_balancing_loss(
+        auxiliary = (
+            _cached_router_sequence_auxiliary
+            if getattr(module, "skip_aux_recompute", False)
+            else _router_sequence_auxiliary
+        )
+        aux_loss = auxiliary(
             scores,
-            unbiased_indices,
+            module.top_k,
             sequence_ids.reshape(-1),
             num_sequences,
             token_mask,
@@ -282,6 +305,9 @@ class DeepseekV41TopKRouter(nn.Module):
         self.aux_loss_coeff = float(getattr(config, "router_aux_loss_coef", 0.0))
         if not math.isfinite(self.aux_loss_coeff) or self.aux_loss_coeff < 0:
             raise ValueError("router_aux_loss_coef must be finite and nonnegative")
+        self.skip_aux_recompute = getattr(config, "router_skip_aux_recompute", False)
+        if not isinstance(self.skip_aux_recompute, bool):
+            raise TypeError("router_skip_aux_recompute must be a bool")
         self.last_aux_loss: torch.Tensor | None = None
         self.weight = nn.Parameter(torch.empty(self.num_experts, self.hidden_size))
         self.expert_bias_update_rate = float(getattr(config, "router_bias_update_rate", 0.001))
