@@ -25,28 +25,21 @@ import torch
 from hyper_parallel.components.checkpoint.weight_conversion import WeightConverter
 from hyper_parallel.components.modules.module_family import ModuleFamily, build_family, register_module_family
 from hyper_parallel.models.replacement import module_replacement
-
-
-def _validate_rms_settings(hidden_size: int, eps: float) -> None:
-    """Validate normalization dimensions and epsilon at construction."""
-    if isinstance(hidden_size, bool) or not isinstance(hidden_size, int) or hidden_size <= 0:
-        raise ValueError("RMSNorm hidden_size must be a positive integer")
-    if isinstance(eps, bool) or not isinstance(eps, (int, float)):
-        raise TypeError("RMSNorm eps must be a real scalar")
-    if not isfinite(eps) or eps <= 0:
-        raise ValueError("RMSNorm eps must be finite and positive")
-
-
-def _rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    """Load the optional NPU functional only when executing normalization."""
-    # CPU/meta family construction must not require the optional NPU extension.
-    from hyper_parallel.components.functional.rms_norm import rms_norm  # pylint: disable=C0415
-
-    return rms_norm(x, weight, eps)
+from hyper_parallel.components.ops import rms_norm as _rms_norm, rms_norm_fp32_affine
 
 
 class RMSNormModule(torch.nn.Module):
-    """NPU-accelerated replacement for direct-scale RMSNorm."""
+    """Selectable replacement for direct-scale RMSNorm."""
+
+    @staticmethod
+    def _validate_settings(hidden_size: int, eps: float) -> None:
+        """Validate normalization dimensions and epsilon at construction."""
+        if isinstance(hidden_size, bool) or not isinstance(hidden_size, int) or hidden_size <= 0:
+            raise ValueError("RMSNorm hidden_size must be a positive integer")
+        if isinstance(eps, bool) or not isinstance(eps, (int, float)):
+            raise TypeError("RMSNorm eps must be a real scalar")
+        if not isfinite(eps) or eps <= 0:
+            raise ValueError("RMSNorm eps must be finite and positive")
 
     def __init__(
         self,
@@ -88,13 +81,13 @@ class RMSNormModule(torch.nn.Module):
             self.hidden_size = getattr(module, "hidden_size", module.weight.numel())
             if module.weight.ndim != 1:
                 raise ValueError("RMSNorm source weight must be one-dimensional")
-            _validate_rms_settings(self.hidden_size, self.eps)
+            self._validate_settings(self.hidden_size, self.eps)
             if self.hidden_size != module.weight.numel():
                 raise ValueError("RMSNorm source hidden_size must match its weight size")
             self.weight = module.weight
             self.train(module.training)
             return
-        _validate_rms_settings(self.hidden_size, self.eps)
+        self._validate_settings(self.hidden_size, self.eps)
         self.weight = torch.nn.Parameter(torch.ones(self.hidden_size))
 
     @property
@@ -103,7 +96,7 @@ class RMSNormModule(torch.nn.Module):
         return self.eps
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Apply NPU-accelerated RMS normalization.
+        """Apply configured RMS normalization.
 
         Args:
             hidden_states: Input activations normalized over their final dimension.
@@ -123,7 +116,7 @@ class RMSNormModule(torch.nn.Module):
 
 
 class OffsetRMSNormModule(torch.nn.Module):
-    """NPU RMSNorm retaining offset parameters and using ``1 + weight`` in FP32."""
+    """Selectable RMSNorm retaining offset parameters and using ``1 + weight`` in FP32."""
 
     def __init__(
         self,
@@ -140,7 +133,7 @@ class OffsetRMSNormModule(torch.nn.Module):
         self.hidden_size = hidden_size
         del module_fqn, context
         if module is None:
-            _validate_rms_settings(self.hidden_size, self.eps)
+            RMSNormModule._validate_settings(self.hidden_size, self.eps)
             self.weight = torch.nn.Parameter(torch.zeros(self.hidden_size))
             return
         if not isinstance(getattr(module, "weight", None), torch.nn.Parameter) or not hasattr(module, "eps"):
@@ -151,7 +144,7 @@ class OffsetRMSNormModule(torch.nn.Module):
         self.hidden_size = getattr(module, "hidden_size", module.weight.numel())
         if module.weight.ndim != 1:
             raise ValueError("OffsetRMSNorm source weight must be one-dimensional")
-        _validate_rms_settings(self.hidden_size, self.eps)
+        RMSNormModule._validate_settings(self.hidden_size, self.eps)
         if self.hidden_size != module.weight.numel():
             raise ValueError("OffsetRMSNorm source hidden_size must match its weight size")
         self.weight = module.weight
@@ -181,7 +174,7 @@ class OffsetRMSNormModule(torch.nn.Module):
         """
         # Adding one in the parameter dtype would discard small BF16/FP16 offsets.
         scale = 1.0 + self.weight.float()
-        return _rms_norm(x.float(), scale, self.eps).to(x.dtype)
+        return rms_norm_fp32_affine(x, scale, self.eps)
 
 
 @module_replacement
@@ -189,7 +182,7 @@ def RMSNorm(  # pylint: disable=invalid-name
     *, hidden_size: int | None = None, eps: float = 1e-6, module: torch.nn.Module | None = None,
     module_fqn: str = "", context: Mapping[str, Any] | None = None, mesh: Any = None,
 ) -> torch.nn.Module:
-    """Build fused RMSNorm from explicit dimensions or a source module."""
+    """Build selectable RMSNorm from explicit dimensions or a source module."""
     return build_family(RMSNorm, hidden_size=hidden_size, eps=eps, module=module,
                         module_fqn=module_fqn, context=context, mesh=mesh)
 
@@ -206,7 +199,7 @@ def OffsetRMSNorm(  # pylint: disable=invalid-name
     *, hidden_size: int | None = None, eps: float = 1e-6, module: torch.nn.Module | None = None,
     module_fqn: str = "", context: Mapping[str, Any] | None = None, mesh: Any = None,
 ) -> torch.nn.Module:
-    """Build fused RMSNorm while retaining the source's offset parameters and state."""
+    """Build selectable RMSNorm while retaining the source's offset parameters and state."""
     return build_family(OffsetRMSNorm, hidden_size=hidden_size, eps=eps, module=module,
                         module_fqn=module_fqn, context=context, mesh=mesh)
 

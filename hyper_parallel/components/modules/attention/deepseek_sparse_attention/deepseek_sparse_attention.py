@@ -523,8 +523,6 @@ class DeepseekSparseAttentionModule(nn.Module):
         )
         if getattr(module, "param_sink_number", getattr(config, "param_sink_number", 0)) > 0:
             raise ValueError("DeepseekSparseAttention does not support the parameter-sink path")
-        if getattr(module, "use_mome", getattr(config, "use_mome", False)):
-            raise ValueError("DeepseekSparseAttention does not support the MOME path")
 
     def _config_scaling(self, config: Any) -> float:
         """Apply the source-compatible YaRN factor for native construction."""

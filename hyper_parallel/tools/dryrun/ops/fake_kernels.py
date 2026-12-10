@@ -130,17 +130,6 @@ def indexer_kl_loss_grad_fake(
     )
 
 
-def aggregate_hidden_grad_fake(
-        grad_output: torch.Tensor,
-        input: torch.Tensor,  # pylint: disable=redefined-builtin
-        weight: torch.Tensor,
-        mask: Any = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Gradients mirror the differentiated forward inputs."""
-    del grad_output, mask
-    return torch.empty_like(input), torch.empty_like(weight)
-
-
 def mhc_pre_grad_fake(
         x: torch.Tensor,
         phi: torch.Tensor,
@@ -276,7 +265,6 @@ def flash_attention_score_grad_enhance_fake(
 CUSTOM_FAKE_KERNELS = {
     "custom::npu_sparse_flash_attention_grad_enhance": sparse_attention_grad_fake,
     "custom::npu_sparse_lightning_indexer_grad_kl_loss_enhance": indexer_kl_loss_grad_fake,
-    "custom::npu_aggregate_hidden_grad": aggregate_hidden_grad_fake,
     "custom::npu_manifold_constrained_hyper_connection_pre_grad": mhc_pre_grad_fake,
     "custom::npu_flash_attention_score_enhance": flash_attention_score_enhance_fake,
     "custom::npu_flash_attention_score_grad_enhance": flash_attention_score_grad_enhance_fake,
@@ -405,7 +393,6 @@ __all__ = [
     "CANN_FAKE_KERNELS",
     "CUSTOM_FAKE_KERNELS",
     "HOST_FAKE_KERNELS",
-    "aggregate_hidden_grad_fake",
     "cann_lightning_indexer_fake",
     "cann_lightning_indexer_metadata_fake",
     "cann_sparse_mla_backward_fake",

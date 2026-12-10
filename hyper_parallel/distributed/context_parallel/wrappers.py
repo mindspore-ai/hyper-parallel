@@ -107,7 +107,6 @@ from hyper_parallel.distributed.context_parallel.attention import (
     _cp_offset_causal_mask,
     _dsa_cp_alltoall,
     _mla_cp_alltoall,
-    _mome_cp_halo_exchange,
     head_tail_load_balance_attention,
 )
 from hyper_parallel.distributed.recipe_spec import (
@@ -1009,9 +1008,6 @@ def _input_cp_sharding(text_model, context):
         if position_ids is not None:
             call_kwargs["position_ids"] = _slice_sequence(
                 position_ids, position_ids.ndim - 1, context)
-        mome_mask = call_kwargs.get("mome_mask")
-        if mome_mask is not None:
-            call_kwargs["mome_mask"] = _slice_sequence(mome_mask, 1, context)
         if call_kwargs.get("use_cache"):
             raise ValueError("Ulysses CP requires use_cache=False")
         call_kwargs["use_cache"] = False
@@ -1093,7 +1089,7 @@ def _collect_mla_dsa_attention_registries(attention_module):
 def mla_dsa_ulysses_cp_wrapper(  # pylint: disable=inconsistent-return-statements
         target_module: Module, mesh: Any, tp_mesh: Any,
         cp_mesh: Any, ep_mesh: Any) -> Any:
-    """Configure input, MoME, MLA and DSA Ulysses adaptations."""
+    """Configure input, MLA and DSA Ulysses adaptations."""
     del mesh, tp_mesh, ep_mesh
     if cp_mesh is None or cp_mesh.size() <= 1:
         raise ValueError(
@@ -1126,7 +1122,6 @@ def mla_dsa_ulysses_cp_wrapper(  # pylint: disable=inconsistent-return-statement
         raise RuntimeError(
             "Expected one attention-function registry containing MLA and DSA backends")
     attention_functions = attention_registries[0]
-    _mome_cp_halo_exchange(attention_module, context)
     _mla_cp_alltoall(attention_functions, context)
     _dsa_cp_alltoall(attention_module, attention_functions, context)
 

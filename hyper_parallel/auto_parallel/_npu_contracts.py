@@ -58,6 +58,10 @@ from typing import Any, Iterator, List, Optional, Sequence, Tuple
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
+from hyper_parallel.components.ops import ops
+from hyper_parallel.components.ops.registry import builtin_registry
+from hyper_parallel.components.ops.spec import OpSpec
+
 # The softmax statistics the fused attention keeps per head and token.
 _STATS = 8
 
@@ -374,6 +378,33 @@ def _stand_in() -> types.ModuleType:
 TORCH_NPU = _stand_in()
 
 
+def _contract_select(spec: OpSpec, *, device: torch.device) -> Any:
+    """Resolve migrated fused modules against NPU contracts without caching them."""
+    selection = ops.get_backends().get(spec.config_key, "auto")
+    execution_device = torch.device("npu") if device.type == "cpu" else device
+    return builtin_registry.resolve(spec, selection, execution_device)[1]
+
+
+@contextlib.contextmanager
+def _op_select_contracts() -> Iterator[None]:
+    """Apply the existing kernel contracts to OpSelect's CPU fake-tensor calls.
+
+    Only families migrated from direct NPU calls participate. Resolve without
+    the process cache so neither real kernels nor census stand-ins escape their
+    own contexts. Explicit native selections remain native.
+    """
+    modules = [importlib.import_module(f"hyper_parallel.components.ops.impl.{family}")
+               for family in ("rms_norm", "swiglu", "rope")]
+    previous = [module._select_for_call for module in modules]  # pylint: disable=protected-access
+    try:
+        for module in modules:
+            module._select_for_call = _contract_select  # pylint: disable=protected-access
+        yield
+    finally:
+        for module, select in zip(modules, previous):
+            module._select_for_call = select  # pylint: disable=protected-access
+
+
 def _drop_fake_caches() -> None:
     """Drop the fake tensors what ran under the contracts left in the runtime's caches.
 
@@ -410,7 +441,8 @@ def npu_contracts() -> Iterator[types.ModuleType]:
     for module in _holders(previous):
         module.torch_npu = TORCH_NPU
     try:
-        yield TORCH_NPU
+        with _op_select_contracts():
+            yield TORCH_NPU
     finally:
         _drop_fake_caches()
         if previous is _ABSENT:

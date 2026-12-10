@@ -30,6 +30,8 @@ from hyper_parallel.core.dtensor.device_mesh import clear_device_mesh_cache, ini
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.distributed import ShardingPlanner, apply_sharding_plan
+from hyper_parallel.components.ops import ops
+from hyper_parallel.components.ops.impl import mhc_post as post_impl
 
 
 def _post_formula(output: torch.Tensor, residual: torch.Tensor,
@@ -55,6 +57,10 @@ def _post_formula(output: torch.Tensor, residual: torch.Tensor,
 
 class TestPipelinedMhcPost(unittest.TestCase):
     """Keep local fused execution inside the decoder's DTensor boundaries."""
+
+    def setUp(self) -> None:
+        """Restore the process selection after all mocked layout cases finish."""
+        self.addCleanup(ops.set_backends, ops.get_backends())
 
     def tearDown(self) -> None:
         """Remove backend-less meshes before other distributed tests run."""
@@ -107,20 +113,16 @@ class TestPipelinedMhcPost(unittest.TestCase):
                             mhc_post=kernel,
                             mhc_post_backward=Mock(side_effect=_post_backward),
                         )
-                        fwd_mod = ModuleType("cann_ops_transformer.ops.mhc_post")
-                        bwd_mod = ModuleType("cann_ops_transformer.ops.mhc_post_backward")
 
                         with ExitStack() as stack:
+                            ops.set_backends({"mhc_post": "cann" if fused else "native"})
                             if fused:
-                                stack.enter_context(patch.dict(sys.modules, {
-                                    "cann_ops_transformer.ops.mhc_post": fwd_mod,
-                                    "cann_ops_transformer.ops.mhc_post_backward": bwd_mod,
-                                }))
+                                stack.enter_context(patch.object(post_impl, "require_package"))
                                 stack.enter_context(patch.object(
                                     torch.ops, "cann_ops_transformer", cann_ns, create=True,
                                 ))
                                 stack.enter_context(patch.object(
-                                    torch.Tensor, "device", property(lambda _: SimpleNamespace(type="npu")),
+                                    torch.Tensor, "device", property(lambda _: torch.device("npu:0")),
                                 ))
                             first = pipelined_mhc_post(*inputs)
                             second = pipelined_mhc_post(inputs[0], first, inputs[2], inputs[3])

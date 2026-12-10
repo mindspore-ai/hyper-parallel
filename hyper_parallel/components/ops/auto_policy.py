@@ -14,7 +14,6 @@
 # ============================================================================
 """Default backend orders for the built-in operator catalog."""
 
-from .impl.aggregate_hidden import AGGREGATE_HIDDEN
 from .impl.attention import (
     GROUPED_QUERY_ATTENTION, MULTI_LATENT_ATTENTION, MULTI_LATENT_ATTENTION_WITH_STATS, VISION_ATTENTION,
 )
@@ -68,7 +67,6 @@ def apply_auto_policy(registry: OpRegistry) -> None:
         for device in ("cuda", "cpu"):
             registry.set_auto_order(spec, device=device, candidates=("sdpa", "native"))
     for spec, fused in (
-        (AGGREGATE_HIDDEN, "omni"),
         (ROPE, "torch_npu"), (ROPE_INTERLEAVED, "torch_npu"), (ROPE_INTERLEAVED_SINGLE, "torch_npu"),
         (SINKHORN, "omni"), (MOE_ROUTER, "megagate"),
         (MOE_TOKEN_PERMUTE, "torch_npu"), (MOE_TOKEN_UNPERMUTE, "torch_npu"),

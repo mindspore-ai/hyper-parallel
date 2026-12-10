@@ -26,6 +26,7 @@ from torch.nn import functional
 
 from hyper_parallel.components.modules.common.spatial_merge_projector import SpatialMergeProjectorModule
 from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
+from hyper_parallel.components.ops import rms_norm_fp32_affine
 from hyper_parallel.components.functional.npu_fusion_attention import npu_fusion_attention_forward
 from hyper_parallel.components.modules.mlp import SwiGLUMLPModule
 
@@ -171,9 +172,7 @@ class DeepseekV41VisionRMSNorm(RMSNormModule):
         Returns:
             Scaled normalized activations in the input dtype.
         """
-        values = hidden_states.float()
-        normalized = values * torch.rsqrt(values.square().mean(dim=-1, keepdim=True) + self.eps)
-        return (normalized * self.weight.float()).to(hidden_states.dtype)
+        return rms_norm_fp32_affine(hidden_states, self.weight, self.eps)
 
 
 class DeepseekV41VisionPatchEmbed(nn.Module):

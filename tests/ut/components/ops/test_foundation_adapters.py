@@ -25,7 +25,7 @@ import torch
 
 from hyper_parallel.components.ops import ops
 from hyper_parallel.components.ops.impl import (
-    aggregate_hidden, grouped_matmul, grouped_swiglu, mhc_post, moe_router, moe_token_permute, moe_token_unpermute,
+    grouped_matmul, grouped_swiglu, mhc_post, moe_router, moe_token_permute, moe_token_unpermute,
     rms_norm, rope, sinkhorn, swiglu,
 )
 from tests.common.op_precision_suite import precision_cases
@@ -41,14 +41,14 @@ class TestFoundationAdapters(unittest.TestCase):
         ops.set_backends({})
         blocker = patch.dict(sys.modules, {
             f"hyper_parallel.components.functional.{name}": None
-            for name in ("mhc_post", "sinkhorn", "rms_norm", "rotary_embedding", "grouped_matmul", "aggregate_hidden")
+            for name in ("mhc_post", "sinkhorn", "rms_norm", "rotary_embedding", "grouped_matmul")
         })
         blocker.start()
         self.addCleanup(blocker.stop)
 
     def test_a_families_do_not_depend_on_functional(self) -> None:
         """Check eager and delayed imports across all A-owned families."""
-        for module in (aggregate_hidden, rms_norm, swiglu, rope, mhc_post, sinkhorn, grouped_matmul,
+        for module in (rms_norm, swiglu, rope, mhc_post, sinkhorn, grouped_matmul,
                        grouped_swiglu, moe_router, moe_token_permute, moe_token_unpermute):
             with self.subTest(module=module.__name__):
                 tree = ast.parse(inspect.getsource(module))
@@ -108,22 +108,6 @@ class TestFoundationAdapters(unittest.TestCase):
         self.assertIs(custom.npu_sinkhorn_grad.call_args.args[1], norm)
         self.assertIs(custom.npu_sinkhorn_grad.call_args.args[2], sums)
         torch.testing.assert_close(x.grad, torch.full_like(x, 2))
-
-    def test_mome_aggregate_bridge_backward(self) -> None:
-        """The low-level compatibility interface retains its mask and both differentiable inputs."""
-        x = torch.ones(4, 2, 3, dtype=torch.bfloat16, requires_grad=True)
-        weight = torch.ones(2, 3, dtype=torch.bfloat16, requires_grad=True)
-        mask = torch.ones(2, 4, dtype=torch.bool)
-        custom = SimpleNamespace(
-            npu_aggregate_hidden=Mock(side_effect=lambda states, _weight, *, mask: states.clone()),
-            npu_aggregate_hidden_grad=Mock(return_value=(torch.full_like(x, 2), torch.full_like(weight, 3))),
-        )
-        with patch.object(aggregate_hidden, "require_package"), patch.object(torch.ops, "custom", custom):
-            operation = aggregate_hidden.load_omni_aggregate_hidden()
-            operation(x, weight, mask).sum().backward()
-        torch.testing.assert_close(x.grad, torch.full_like(x, 2))
-        torch.testing.assert_close(weight.grad, torch.full_like(weight, 3))
-        self.assertIs(custom.npu_aggregate_hidden_grad.call_args.kwargs["mask"], mask)
 
     def test_npu_interleaved_layout_and_gradients_without_functional(self) -> None:
         """Preserve partial rotation and the NPU sequence/batch layout conversion."""

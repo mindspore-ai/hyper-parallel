@@ -12,13 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""NPU-accelerated Transformers-compatible rotary position embeddings."""
+"""Transformers-compatible rotary position embeddings and legacy single-tensor helpers."""
 
 from __future__ import annotations
 
-import numpy as np
 import torch
-import torch_npu
+
+from hyper_parallel.components.ops import rope, rope_interleaved, rope_interleaved_single
 
 
 def apply_rotary_pos_emb(
@@ -28,7 +28,7 @@ def apply_rotary_pos_emb(
     sin: torch.Tensor,
     unsqueeze_dim: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Apply NPU RoPE using the Transformers ``apply_rotary_pos_emb`` contract.
+    """Apply selected RoPE using the Transformers ``apply_rotary_pos_emb`` contract.
 
     Args:
         q: Query tensor.
@@ -42,61 +42,13 @@ def apply_rotary_pos_emb(
         Rotated query and key tensors with the same shapes as the inputs.
 
     Raises:
-        ValueError: If the rotary dimension does not cover the complete Q/K
-            head dimension supported by the NPU operator interface.
+        ValueError: If the frequency dimensions differ, are odd, or exceed
+            the Q/K head dimensions.
     """
     if cos.ndim == 2:
-        cos = cos.unsqueeze(0)
-        sin = sin.unsqueeze(0)
-    if cos.shape[0] == 1 and q.shape[0] > 1:
-        cos = cos.expand(q.shape[0], -1, -1)
-        sin = sin.expand(q.shape[0], -1, -1)
-    cos = cos.unsqueeze(unsqueeze_dim)
-    sin = sin.unsqueeze(unsqueeze_dim)
-    rotary_dim = cos.shape[-1]
-    if rotary_dim != q.shape[-1] or rotary_dim != k.shape[-1]:
-        raise ValueError(
-            "NPU RoPE requires the rotary dimension to equal the Q/K head dimension"
-        )
-    q_embed = torch_npu.npu_rotary_mul(q.clone(), cos, sin, rotary_mode="half")
-    k_embed = torch_npu.npu_rotary_mul(k.clone(), cos, sin, rotary_mode="half")
-    return q_embed, k_embed
-
-
-def _apply_interleaved_rope(
-    tensor: torch.Tensor,
-    pass_through: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    unsqueeze_dim: int,
-) -> torch.Tensor:
-    """Apply interleaved RoPE and append dimensions that bypass rotation."""
-    sequence_first = (
-        tensor.permute(2, 0, 1, 3)
-        if unsqueeze_dim == 1
-        else tensor.permute(1, 0, 2, 3)
-    )
-    seq_length, batch_size, num_heads, head_dim = sequence_first.shape
-    if batch_size > 1 and seq_length > 1:
-        rotated = torch_npu.npu_rotary_mul(
-            sequence_first.reshape(batch_size * seq_length, 1, num_heads, head_dim),
-            cos.reshape(batch_size * seq_length, 1, 1, head_dim),
-            sin.reshape(batch_size * seq_length, 1, 1, head_dim),
-            rotary_mode="interleave",
-        ).reshape(seq_length, batch_size, num_heads, head_dim)
-    else:
-        rotated = torch_npu.npu_rotary_mul(
-            sequence_first.clone(),
-            cos.unsqueeze(-2),
-            sin.unsqueeze(-2),
-            rotary_mode="interleave",
-        )
-    rotated = rotated.permute(1, 2, 0, 3)
-    # Transpose pairs instead of strided slices to avoid scattered writes in backward.
-    rotated = rotated.unflatten(-1, (-1, 2)).transpose(-1, -2).flatten(-2)
-    if unsqueeze_dim == 2:
-        rotated = rotated.transpose(1, 2)
-    return torch.cat((rotated, pass_through), dim=-1) if pass_through.shape[-1] else rotated
+        cos, sin = cos.unsqueeze(0), sin.unsqueeze(0)
+    cos, sin = cos.unsqueeze(unsqueeze_dim), sin.unsqueeze(unsqueeze_dim)
+    return rope(q, cos, sin), rope(k, cos, sin)
 
 
 def apply_rotary_pos_emb_interleave(
@@ -107,7 +59,7 @@ def apply_rotary_pos_emb_interleave(
     position_ids: torch.Tensor | None = None,
     unsqueeze_dim: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Apply NPU RoPE using Transformers' interleaved RoPE contract.
+    """Apply selected RoPE using Transformers' interleaved RoPE contract.
 
     Args:
         q: Interleaved-pair query tensor.
@@ -126,62 +78,37 @@ def apply_rotary_pos_emb_interleave(
             by the NPU interleave kernel.
     """
     del position_ids
-    if unsqueeze_dim not in (1, 2):
-        raise ValueError("NPU interleaved RoPE supports unsqueeze_dim 1 or 2")
-    if cos.ndim == 2:
-        cos = cos.unsqueeze(0)
-        sin = sin.unsqueeze(0)
-    rotary_dim = cos.shape[-1]
-    if rotary_dim % 2:
-        raise ValueError("interleaved RoPE requires an even rotary dimension")
-    if rotary_dim > q.shape[-1] or rotary_dim > k.shape[-1]:
-        raise ValueError("RoPE frequencies cannot exceed the Q/K head dimension")
-    q_rot, q_pass = q.split((rotary_dim, q.shape[-1] - rotary_dim), dim=-1)
-    k_rot, k_pass = k.split((rotary_dim, k.shape[-1] - rotary_dim), dim=-1)
-
-    # Transformers supplies cat(freqs, freqs). The NPU interleave mode expects
-    # each frequency next to the corresponding real/imaginary input pair.
-    cos = cos[..., : rotary_dim // 2].repeat_interleave(2, dim=-1)
-    sin = sin[..., : rotary_dim // 2].repeat_interleave(2, dim=-1)
-    if cos.shape[0] == 1 and q.shape[0] > 1:
-        cos = cos.expand(q.shape[0], -1, -1)
-        sin = sin.expand(q.shape[0], -1, -1)
-    cos = cos.transpose(0, 1)
-    sin = sin.transpose(0, 1)
-
-    return (
-        _apply_interleaved_rope(q_rot, q_pass, cos, sin, unsqueeze_dim),
-        _apply_interleaved_rope(k_rot, k_pass, cos, sin, unsqueeze_dim),
-    )
+    return rope_interleaved(q, k, cos, sin, unsqueeze_dim=unsqueeze_dim)
 
 
-def _rotate_half(
-    x: torch.Tensor,
-    rotary_interleaved: bool = False,
+def apply_rotary_pos_emb_bsnd(
+    tensor: torch.Tensor,
+    positions: tuple[torch.Tensor, torch.Tensor] | None,
+    *,
+    interleaved: bool = False,
 ) -> torch.Tensor:
-    """Rotate the last dimension of ``x`` for rotary position embedding.
+    """Rotate one BSND tensor, preserving its tail and canonical output layout.
+
+    Interleaved input pairs become split real/imaginary half-bands. Half-layout
+    inputs retain their layout. Frequencies are rounded to the input dtype before
+    rotation; a missing position pair leaves the tensor unchanged.
 
     Args:
-        x: Input tensor whose last dimension is the rotary dimension.
-        rotary_interleaved: If ``True``, rotate adjacent even/odd pairs
-            (interleaved layout). If ``False``, split the last dimension
-            into two halves and rotate across them (half layout).
+        tensor: States [batch, sequence, heads, hidden].
+        positions: Cosine/sine tables [sequence, rotary_dim] or [batch, sequence, rotary_dim].
+        interleaved: Whether the input prefix stores adjacent real/imaginary pairs.
 
     Returns:
-        A tensor with the same shape and dtype as ``x``.
+        Rotated states with the input shape and untouched nonrotary tail.
     """
-    if not rotary_interleaved:
-        x1, x2 = torch.chunk(x, 2, dim=-1)
-        return torch.cat((-x2, x1), dim=-1)
-
-    dim = x.shape[-1]
-    index1 = np.ones(dim)
-    index1[::2] = 0
-    index2 = np.zeros(dim)
-    index2[::2] = -1
-    rotation_matrix = np.eye(dim, k=1) * index1 + np.eye(dim, k=-1) * index2
-    rotation_matrix = torch.from_numpy(rotation_matrix[None, None, :, :]).to(x.dtype).to(x.device)
-    return torch.matmul(x, rotation_matrix)
+    if positions is None:
+        return tensor
+    cos, sin = (part.to(tensor.dtype) for part in positions)
+    if cos.ndim == 2:
+        cos, sin = cos.unsqueeze(0), sin.unsqueeze(0)
+    if interleaved:
+        return rope_interleaved_single(tensor, cos, sin, unsqueeze_dim=2)
+    return rope(tensor, cos.unsqueeze(2), sin.unsqueeze(2))
 
 
 def apply_rotary_pos_emb_single(
@@ -191,53 +118,36 @@ def apply_rotary_pos_emb_single(
     rotary_interleaved: bool = False,
     use_fused_rotary_pos_emb: bool = False,
 ) -> torch.Tensor:
-    """Apply interleaved RoPE and append dimensions that bypass rotation.
+    """Rotate one tensor, retaining the legacy adjacent-pair output convention.
 
     Args:
-        tensor: Tensor slice to rotate (the rotary part of Q or K).
-        pass_through: Tensor slice that bypasses rotation, concatenated
-            back after the rotated part.
-        cos: Cosine tensor for the interleaved rotary mode.
-        sin: Sine tensor for the interleaved rotary mode.
-        unsqueeze_dim: Dimension used to make ``cos`` and ``sin``
-            broadcastable to ``tensor``. Must be 1 or 2.
+        t: States with head features on the final axis, typically [S, B, N, D].
+        cos: Frequencies broadcastable after inserting missing head axes.
+        sin: Sines with the same layout as cos.
+        rotary_interleaved: Rotate adjacent pairs instead of split half-bands.
+        use_fused_rotary_pos_emb: Historical hint; execution follows ops configuration.
 
     Returns:
-        A tensor of shape ``..., rotary_dim + pass_through_dim`` formed by
-        concatenating the rotated part and ``pass_through`` along the last
-        dimension.
+        States in the original layout and dtype, with the nonrotary tail unchanged.
     """
-    rot_dim = cos.shape[-1]
-    t_dim = t.shape[-1]
-    t_pass = None
-    if rot_dim != t_dim:
-        t, t_pass = t[..., :rot_dim], t[..., rot_dim:]
-
-    cos = cos.to(t.dtype)
-    sin = sin.to(t.dtype)
-
+    del use_fused_rotary_pos_emb
+    cos, sin = cos.to(t.dtype), sin.to(t.dtype)
     while cos.ndim < t.ndim:
-        cos = cos.unsqueeze(-2)
-        sin = sin.unsqueeze(-2)
-
-    if use_fused_rotary_pos_emb and t.device.type != "cpu":
-        rotary_mode = "interleave" if rotary_interleaved else "half"
-        sequence_length, batch_size, num_heads, head_dim = t.shape
-        if rotary_interleaved and batch_size > 1 and sequence_length > 1:
-            t = torch_npu.npu_rotary_mul(
-                t.reshape(batch_size * sequence_length, 1, num_heads, head_dim),
-                cos.reshape(batch_size * sequence_length, 1, cos.shape[-2], cos.shape[-1]),
-                sin.reshape(batch_size * sequence_length, 1, sin.shape[-2], sin.shape[-1]),
-                rotary_mode=rotary_mode,
-            ).reshape(sequence_length, batch_size, num_heads, head_dim)
-        else:
-            t = torch_npu.npu_rotary_mul(t.clone(), cos, sin, rotary_mode=rotary_mode)
-    else:
-        t = (t * cos) + (_rotate_half(t, rotary_interleaved) * sin)
-
-    if rot_dim != t_dim:
-        return torch.cat((t, t_pass), dim=-1)
-    return t
+        cos, sin = cos.unsqueeze(-2), sin.unsqueeze(-2)
+    if not rotary_interleaved:
+        return rope(t, cos, sin)
+    width = cos.shape[-1]
+    if width != sin.shape[-1] or width % 2 or width > t.shape[-1]:
+        raise ValueError("RoPE requires matching, even frequency dimensions within the input head dimension")
+    # The legacy API keeps adjacent output pairs and accepts per-component tables.
+    # Convert both states and tables so the half-layout primitive preserves that contract.
+    prefix = t[..., :width].unflatten(-1, (-1, 2)).transpose(-1, -2).flatten(-2) if width else t[..., :0]
+    if width:
+        cos, sin = (part.unflatten(-1, (-1, 2)).transpose(-1, -2).flatten(-2) for part in (cos, sin))
+    rotated = rope(prefix, cos, sin)
+    if width:
+        rotated = rotated.unflatten(-1, (2, -1)).transpose(-1, -2).flatten(-2)
+    return torch.cat((rotated, t[..., width:]), dim=-1)
 
 
 def apply_rotary_pos_emb_single_freqs(
@@ -260,18 +170,4 @@ def apply_rotary_pos_emb_single_freqs(
         smaller than ``t.shape[-1]``, the remaining dimensions of ``t``
         are passed through unchanged and concatenated back.
     """
-    rot_dim = freqs.shape[-1]
-    t_dim = t.shape[-1]
-    t_pass = None
-    if rot_dim != t_dim:
-        t, t_pass = t[..., :rot_dim], t[..., rot_dim:]
-
-    cos_ = torch.cos(freqs).to(t.dtype)
-    sin_ = torch.sin(freqs).to(t.dtype)
-
-    rotary_mode = "interleave" if rotary_interleaved else "half"
-    t = torch_npu.npu_rotary_mul(t.clone(), cos_, sin_, rotary_mode=rotary_mode)
-
-    if t_pass is not None:
-        return torch.cat((t, t_pass), dim=-1)
-    return t
+    return apply_rotary_pos_emb_single(t, torch.cos(freqs), torch.sin(freqs), rotary_interleaved)

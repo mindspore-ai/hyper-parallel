@@ -4,7 +4,7 @@
 
 OpSelect 让高性能模块通过统一的算子接口调用不同硬件上的实现。训练时可按设备自动选择融合算子，也可用同一份模型配置把单个算子族切换到基础 PyTorch 参考实现，用于精度定位。
 
-当前阶段提供选型框架、Ops 实现、YAML/CLI 配置及首步报告。现有 functional、module、并行 wrapper 和整网示例的调用迁移在后续 PR 中合入；配置作用于已经直接调用公共 Ops 接口的代码。
+选型已接入基础 functional、普通/Offset RMSNorm、SwiGLU MLP、mHC Post、pipelined mHC 的 Sinkhorn，以及 GQA/MLA 共用 RoPE。DeepSeek V4.1 视觉 RMSNorm 和 Qwen3-VL-MoE async Ulysses 的本地 RMSNorm/RoPE 也读取同一配置。专家、Attention 主体和线性注意力的迁移由后续 PR 完成。
 
 ## 快速开始
 
@@ -24,7 +24,7 @@ ops:
 
 使用 `auto` 时，NPU 和 GPU 的训练配方可复用同一组 `ops` 配置。需要固定后端时，分别在各自的 YAML 中填写对应实现名。例如 NPU 配方可写 `attention: torch_npu`，CUDA 配方可写 `attention: sdpa`。
 
-也可以使用 `--ops.<算子族>=<实现>` 新增或覆盖一个算子族的配置，例如 `--ops.deepseek_sparse_attention=native`。现有模型的模块替换及配方迁移随后续接入 PR 提供；本阶段可以通过下文的 Python 示例验证选型。
+也可以使用 `--ops.<算子族>=<实现>` 新增或覆盖一个算子族的配置，例如 `--ops.deepseek_sparse_attention=native`。已经接入的模块和独立 PyTorch 调用均读取此配置；后续 PR 继续迁移其余模型路径。
 
 ## 选型如何生效
 
@@ -72,7 +72,6 @@ swiglu    standard     native
 | `pooled_indexer_kl` | `standard` | 外部块级 teacher 的 student KL sum | `native`；`cann` 显式选择 | `native` | `native` |
 | `mhc_post` | `standard` | 变换输出与残差流混合 | `cann`, `omni`, `native` | `native` | `native` |
 | `sinkhorn` | `standard` | mHC 混合矩阵归一化 | `omni`, `native` | `native` | `native` |
-| `aggregate_hidden` | `standard` | `[S,B,H]` 带输出掩码的因果深度卷积，无 bias/残差；Omni 限 BF16 | `omni`, `native` | `native` | `native` |
 | `grouped_matmul` | `standard` | 按专家排列的单次无 bias 分组矩阵乘 | `torch_npu` | `torch_grouped_mm`, `native` | `native` |
 | `grouped_swiglu` | `standard` | 非量化专家的 Gate、Up 和 Down 计算 | `torch_npu`, `native` | `torch_grouped_mm`, `native` | `native` |
 | `moe_router` | `deepseek_v41` | V4.1 TopK 路由 | `megagate`, `native` | `native` | `native` |
@@ -102,7 +101,7 @@ Attention 公共入口与模块目录使用一致的完整名称：`grouped_quer
 
 - `torch_grouped_mm` 要求 BF16 输入、CUDA compute capability 8.0 或更高，以及 PyTorch 提供的 grouped matmul。`sdpa` 使用 PyTorch 的 `scaled_dot_product_attention`。[Grouped Matmul 实现](../../hyper_parallel/components/ops/impl/grouped_matmul.py) · [Attention 实现](../../hyper_parallel/components/ops/impl/attention.py)
 - NPU 上的 `torch_npu`、`cann` 和 `omni` 需要对应的可选扩展和算子符号。`cann` 按变体使用 `cann_ops_transformer`、`torch_npu` 或两者。mHC post 的 CANN/Omni 路径使用 FP16 或 BF16 的子层输出与残差，以及 FP32 的混合系数；FP32 状态需显式配置 `mhc_post: native`，`auto` 不按 dtype 跳过融合实现。`megagate` 需要独立的 HyperMulticore 原生组件，并要求非空的批量输入和 `sqrtsoftplus` 路由打分。[安装指南](../installation.zh.md) · [mHC post 实现](../../hyper_parallel/components/ops/impl/mhc_post.py) · [MoE 路由实现](../../hyper_parallel/components/ops/impl/moe_router.py)
-- Omni 需要同时安装 `omni_training_custom_ops` Python 扩展和匹配的训练算子库，并在启动 Python 前加载训练算子 vendor 的环境。仅能 import Python 包不代表 ACLNN 动态库正确。Omni aggregate_hidden 限非空 BF16 输入，隐藏宽度至少为 384；mHC post 的每个 stream 隐藏宽度范围为 `[384, 24576]`。[Omni 构建与安装](../../hyper_parallel/components/modules/README.md#install-custom-operators)
+- Omni 需要同时安装 `omni_training_custom_ops` Python 扩展和匹配的训练算子库，并在启动 Python 前加载训练算子 vendor 的环境。仅能 import Python 包不代表 ACLNN 动态库正确。mHC post 的每个 stream 隐藏宽度范围为 `[384, 24576]`。[Omni 构建与安装](../../hyper_parallel/components/modules/README.md#install-custom-operators)
 - `triton_ascend` 需要 Triton-Ascend；短卷积还需 FLA 的 `causal_conv1d`，KDA 需 FLA 的公共及 staged KDA 接口，GDN 使用仓库内的 Triton 实现。`ascendc` 则需要独立的 `fla_npu.ops.ascendc`，安装 FLA 不会提供这些接口。[KDA 依赖说明](../../hyper_parallel/components/functional/_triton/kimi_delta_attention/KDA_README.md)
 - 融合 GDN 要求 chunk size 64、Q/K/V head dim 128、BF16 Q/K/V/beta 和 FP32 gate。融合 KDA 要求 chunk size 64、head dim 128、BF16 Q/K/V 和 `-5 <= lower_bound < 0`；Triton 路径还要求 BF16 gate/beta，AscendC 路径要求 Q/K/V head 数相同。融合短卷积要求非空输入和 dilation 1；AscendC 还要求 kernel width 2/3/4、通道数为 16 的倍数及匹配的 FP16/BF16 输入、权重和可选 bias。[GDN](../../hyper_parallel/components/ops/impl/gdn.py) · [KDA](../../hyper_parallel/components/ops/impl/kda.py) · [短卷积](../../hyper_parallel/components/ops/impl/causal_conv1d.py)
 - GDN、KDA 和短卷积的公共接口提供本地零状态计算。跨 rank 递归状态和卷积 halo 仍由原 CP wrapper 管理，其接入迁移在后续 PR 中提供。[KDA 上下文并行](kda_context_parallel.zh.md) · [GDN 与 KDA 的 TND 路径](linear_attention_tnd_cp.md)
@@ -111,7 +110,7 @@ Attention 公共入口与模块目录使用一致的完整名称：`grouped_quer
 
 ## 在高性能模块中接入
 
-从 `hyper_parallel.components.ops` 导入对应函数，在 `forward` 里直接调用。模块继续管理权重、投影和 checkpoint 转换。以下片段展示后续模块迁移采用的调用约定：
+从 `hyper_parallel.components.ops` 导入对应函数，在 `forward` 里直接调用。模块继续管理权重、投影和 checkpoint 转换。以下片段展示已经接入的 SwiGLU 调用约定：
 
 ```python
 from hyper_parallel.components.ops import swiglu
@@ -121,6 +120,8 @@ def forward(self, x):
     gate_up = self.linear_fc1(x)
     return self.linear_fc2(swiglu(gate_up))
 ```
+
+兼容的 `functional.sinkhorn_knopps` 和单 Tensor RoPE 入口也读取 `ops` 配置。`use_fused_rotary_pos_emb` 只作为历史参数接收；单 Tensor interleaved RoPE 保留相邻对输出，GQA/MLA 的 BSND 适配返回半带布局。普通 RMSNorm 保持完整归一化/仿射后恢复输入 dtype；Offset 和视觉 RMSNorm 使用 `fp32_affine`，保留原参数及 checkpoint 表示。`functional.mhc_post(..., backend=...)` 调用需迁移为 `ops.set_backends({"mhc_post": ...})`。
 
 ## 设置和查询后端
 
@@ -169,7 +170,7 @@ output.sum().backward()
 print(ops.used_backends())
 ```
 
-第三方 step-end callback 可以读取 `ops.used_backends()`。现有高性能模块替换、具体模型和 recipe 接入随第二阶段 PR 提供，届时再补完整 Trainer 训练示例和兼容性验证。
+第三方 step-end callback 可以读取 `ops.used_backends()`。基础模块已通过独立 PyTorch 入口、梯度、一步更新和 checkpoint 对照；专家、Attention 主体和完整模型训练由后续接入 PR 验收。
 
 ## 注册新算子族或后端
 

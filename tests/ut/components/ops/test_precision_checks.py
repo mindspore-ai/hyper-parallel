@@ -16,6 +16,7 @@
 
 from dataclasses import replace
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -66,6 +67,34 @@ class TestPrecisionChecks(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "relative_l2=.*limit="):
             assert_precision(actual, reference, dtype=torch.float32)
 
+    def test_bf16_reference_reductions_preserve_rounding_boundaries(self) -> None:
+        """Wide expert and bias VJPs must avoid extra oracle-side BF16 rounding."""
+        for family in ("grouped_swiglu", "causal_conv1d"):
+            for case in precision_cases(family, torch.bfloat16, hardware=True):
+                with self.subTest(family=family, case=case.name):
+                    check_case(case)
+
+    def test_backend_reduction_budget_is_scoped_to_the_affected_vjp(self) -> None:
+        """A measured fused value-gradient difference must not relax queries or native."""
+        case = next(case for case in precision_cases("attention", torch.bfloat16)
+                    if case.variant == "gqa" and case.name == "causal")
+        expected = torch.ones(4096, dtype=torch.bfloat16)
+        expected[0] = -0.3203125
+        actual = expected.clone()
+        actual[0] = -0.296875
+        for backend, path, accepted in (("torch_npu", "args.3", True),
+                                        ("torch_npu", "args.1", False),
+                                        ("native", "args.3", False)):
+            with self.subTest(backend=backend, gradient=path):
+                evaluations = [([], {path: expected}), ([], {path: actual})]
+                with patch("tests.common.op_precision._evaluate", side_effect=evaluations), \
+                        patch.object(ops, "used_backends", return_value=(("attention", "gqa", backend),)):
+                    if accepted:
+                        check_case(case, backend=backend)
+                    else:
+                        with self.assertRaisesRegex(AssertionError, "gradient"):
+                            check_case(case, backend=backend)
+
     def test_relative_l2_success_does_not_bypass_pointwise(self) -> None:
         """A large tensor must not conceal one incorrect near-zero element."""
         reference = torch.ones(2048)
@@ -78,6 +107,16 @@ class TestPrecisionChecks(unittest.TestCase):
         assert_precision(actual, reference, dtype=torch.float32, tolerance=tolerance)
         with self.assertRaisesRegex(AssertionError, "relative_l2=.*limit="):
             assert_precision(reference + 1e-4, reference, dtype=torch.float32, tolerance=tolerance)
+
+    def test_bf16_rejects_local_drift_near_zero(self) -> None:
+        """Reject a local error that the whole-tensor BF16 budget would miss."""
+        reference = torch.ones(128, dtype=torch.bfloat16)
+        reference[0] = 1e-3
+        for backward, perturbed in ((False, 6e-3), (True, 12e-3)):
+            actual = reference.clone()
+            actual[0] = perturbed
+            with self.subTest(backward=backward), self.assertRaisesRegex(AssertionError, "worst_flat_index=0"):
+                assert_precision(actual, reference, dtype=torch.bfloat16, backward=backward)
 
     def test_zero_reference_requires_exact_zero(self) -> None:
         """Masked rows and empty-expert gradients cannot pass using absolute tolerance."""
@@ -126,3 +165,19 @@ class TestPrecisionChecks(unittest.TestCase):
             check_case(replace(case, reference=scaled_reference))
         for label in ("output[0]", "gradient[args.0]", "gradient[args.1]"):
             self.assertIn(label, str(raised.exception))
+
+
+    def test_bf16_relative_and_near_zero_diagnostics(self) -> None:
+        """Report the relative population separately from cancellation and small gradients."""
+        expected = torch.tensor([1.0, 2.0, 0.0, 1e-4], dtype=torch.bfloat16)
+        actual = expected.clone()
+        actual[-1] = 2e-4
+        with self.assertLogs("tests.common.op_precision", level="INFO") as captured:
+            assert_precision(actual, expected, dtype=torch.bfloat16)
+        diagnostic = "\n".join(captured.output)
+        for metric in ("bf16_relative_lt_1e-3=100.000000%", "relative_count=2",
+                       "relative_passed=2", "near_zero_count=2", "near_zero_max_abs="):
+            self.assertIn(metric, diagnostic)
+        with self.assertLogs("tests.common.op_precision", level="INFO") as captured:
+            assert_precision(torch.zeros(4), torch.zeros(4), dtype=torch.bfloat16, backward=True)
+        self.assertIn("bf16_relative_lt_1e-3=n/a", "\n".join(captured.output))

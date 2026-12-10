@@ -15,7 +15,6 @@
 """Assemble the shared catalog of built-in operator backends."""
 
 from .auto_policy import apply_auto_policy
-from .impl.aggregate_hidden import register_aggregate_hidden
 from .impl.block_sparse_attention import register_block_sparse_attention
 from .impl.block_sparse_mla import register_block_sparse_mla
 from .impl.pooled_indexer import register_pooled_indexer
@@ -52,7 +51,6 @@ register_kda(builtin_registry)
 register_moe_router(builtin_registry)
 register_moe_token_permute(builtin_registry)
 register_moe_token_unpermute(builtin_registry)
-register_aggregate_hidden(builtin_registry)
 register_sinkhorn(builtin_registry)
 register_dsa_indexer(builtin_registry)
 register_deepseek_sparse_attention(builtin_registry)

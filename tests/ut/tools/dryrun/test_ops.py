@@ -27,6 +27,8 @@ from hyper_parallel.components.functional.lightning_indexer import lightning_ind
 from hyper_parallel.components.functional.mhc_post import mhc_post
 from hyper_parallel.components.functional.mhc_pre import mhc_pre
 from hyper_parallel.components.functional.sparse_flash_mla import sparse_flash_mla
+from hyper_parallel.components.ops import ops
+from hyper_parallel.components.ops.impl.mhc_post import _load_cann
 from hyper_parallel.tools.dryrun.ops import (
     DryRunOpRegistry,
     get_dryrun_op_registry,
@@ -46,7 +48,8 @@ def test_decorator_registers_shape_only_kernel():
     registry = DryRunOpRegistry()
 
     @registry.register_fake(_OP_NAME)
-    def identity_fake(input_tensor):
+    def identity_fake(input_tensor: torch.Tensor) -> torch.Tensor:
+        """Preserve tensor metadata without running a device kernel."""
         return torch.empty_like(input_tensor)
 
     with FakeTensorMode():
@@ -134,9 +137,6 @@ def test_builtin_fake_kernels_invoked_directly():
         q, k, qi, ki, w, None, None, None, 1.0
     )
     assert kl_grads[0].shape == qi.shape and kl_grads[3].shape == ()
-
-    agg_g = dryrun_kernels.aggregate_hidden_grad_fake(q, q, w)
-    assert agg_g[0].shape == q.shape and agg_g[1].shape == w.shape
 
     x = torch.empty(2, 4, 16)
     phi = torch.empty(24, 16)
@@ -236,13 +236,14 @@ def test_cann_mhc_pre_and_post_dispatch_under_fake_mode():
     except (ImportError, RuntimeError):
         return
 
-    with FakeTensorMode():
+    with FakeTensorMode(), patch.object(ops, "_state", ops._state):
+        ops.set_backends({"mhc_post": "cann"})
         x = torch.empty(2, 4, 4 * 128, dtype=torch.bfloat16, device="npu:0", requires_grad=True)
         phi = torch.empty(24, 4 * 128, dtype=torch.float32, device="npu:0", requires_grad=True)
         alpha = torch.empty(3, dtype=torch.float32, device="npu:0", requires_grad=True)
         beta = torch.empty(24, dtype=torch.float32, device="npu:0", requires_grad=True)
         y, h_post, h_res, res = mhc_pre(x, phi, alpha, beta, 4, backend="cann")
-        out = mhc_post(y, res, h_post, h_res, 4, backend="cann")
+        out = mhc_post(y, res, h_post, h_res, 4)
         out.sum().backward()
         assert x.grad.shape == x.shape
         assert phi.grad.shape == phi.shape
@@ -322,17 +323,23 @@ def test_cann_mhc_pre_and_post_autograd_with_mocked_ops():
         ),
     )
     with (
-        patch("importlib.import_module", return_value=SimpleNamespace()),
+        patch("hyper_parallel.components.ops.impl.mhc_post._select_for_call",
+              side_effect=lambda spec, device: _load_cann()),
+        patch("hyper_parallel.components.ops.impl.mhc_post.require_package"),
+        patch("hyper_parallel.components.functional.mhc_pre.importlib",
+              SimpleNamespace(import_module=MagicMock())),
         patch.object(torch.ops, "cann_ops_transformer", fake_ops, create=True),
     ):
-        x = torch.randn(2, 4, 16, requires_grad=True)
+        x = torch.randn(2, 4, 16, dtype=torch.bfloat16, requires_grad=True)
         phi = torch.randn(24, 16, requires_grad=True)
         alpha = torch.randn(3, requires_grad=True)
         beta = torch.randn(24, requires_grad=True)
         y, h_post, h_res, res = mhc_pre(x, phi, alpha, beta, 4, backend="cann")
-        out = mhc_post(y, res, h_post, h_res, 4, backend="cann")
+        out = mhc_post(y, res, h_post, h_res, 4)
         out.sum().backward()
         assert x.grad.shape == x.shape
         assert phi.grad.shape == phi.shape
         assert alpha.grad.shape == alpha.shape
         assert beta.grad.shape == beta.shape
+        fake_ops.mhc_post.assert_called_once()
+        fake_ops.mhc_post_backward.assert_called_once()

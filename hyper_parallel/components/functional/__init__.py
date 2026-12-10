@@ -32,8 +32,10 @@ if TYPE_CHECKING:
     from hyper_parallel.components.functional.swiglu import swiglu
 
 _EXPORT_TO_MODULE = {
-    "aggregate_hidden": "aggregate_hidden",
     "apply_rotary_pos_emb": "rotary_embedding",
+    "apply_rotary_pos_emb_bsnd": "rotary_embedding",
+    "local_swiglu": "swiglu",
+    "swiglu_activation": "swiglu",
     "apply_rotary_pos_emb_interleave": "rotary_embedding",
     "apply_rotary_pos_emb_single": "rotary_embedding",
     "apply_rotary_pos_emb_single_freqs": "rotary_embedding",
@@ -81,8 +83,10 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
-    "aggregate_hidden",
     "apply_rotary_pos_emb",
+    "apply_rotary_pos_emb_bsnd",
+    "local_swiglu",
+    "swiglu_activation",
     "apply_rotary_pos_emb_interleave",
     "apply_rotary_pos_emb_single",
     "apply_rotary_pos_emb_single_freqs",

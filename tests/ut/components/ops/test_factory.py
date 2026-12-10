@@ -114,7 +114,6 @@ class TestBuiltinFamilyFiles(unittest.TestCase):
                         for section in ("Args:", "Returns:", "Notes:"):
                             self.assertIn(section, documentation)
             self.assertEqual(covered, set(contracts.values()))
-        self.assertEqual(next(iter(signature(public_ops.aggregate_hidden).parameters)), "input_tensor")
         self.assertEqual(next(iter(signature(public_ops.grouped_query_attention).parameters)), "module")
 
 
