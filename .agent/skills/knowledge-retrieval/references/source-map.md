@@ -24,7 +24,6 @@ for the question.
 | External framework integration | `hyper_parallel/integration/**`, currently LlamaFactory |
 | Generation, KV cache, and sampling | `hyper_parallel/infer/**` |
 | General tools outside a particular parallel implementation | `hyper_parallel/tools/**` |
-| Reinforcement learning | Start with `.agent/rules/hyper-rl.md`, the dedicated RL entry point |
 | Contracts and expected behavior | `tests/ut/**` and distributed system tests under `tests/**` |
 | Runnable recipes and launchers | `examples/**` |
 

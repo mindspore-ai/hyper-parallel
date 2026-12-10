@@ -62,19 +62,8 @@ hyper_parallel/components/checkpoint @xiaoyuxing-010818
 
 /tests/torch/multicore/ @davidhe91
 
-# Hyper-RL code and Qwen3 adapters.
-/hyper_parallel/rl/ @yangzhenzhang02 @suteng @yaoyifanx @kisnwangg
+# Qwen3 adapters.
 /hyper_parallel/models/qwen3/ @yangzhenzhang02 @suteng @yaoyifanx @kisnwangg
-
-# Hyper-RL tests.
-/tests/ut/rl/ @liuchongming74 @kisnwangg
-/hyper_parallel/rl/tests/ @yangzhenzhang02 @kisnwangg
-/tests/common/rl_st_cases.py @liuchongming74 @kisnwangg
-
-# Hyper-RL documentation and development rules.
-/docs/rl-*.md @yangzhenzhang02 @gemini524 @kisnwangg
-/.agent/rules/hyper-rl.md @yangzhenzhang02 @suteng @yaoyifanx @kisnwangg
-/.agent/rules/rl/ @yangzhenzhang02 @suteng @yaoyifanx @kisnwangg
 
 # Low-precision training, reusable modules, optimizers, and related tests.
 /hyper_parallel/components/quantization/ @yaoyifanx @zhouyaqiang37

@@ -71,7 +71,7 @@ GitHub 主线有两项独立的必需检查。Jenkins 执行测试并把结果�
 
 - **测试门禁 `label-check`。** 作者按模板完成描述检查，通过后可以在 PR 查看 Jenkins 的测试、覆盖率及构建详情。通过标签 `ci-pipeline-passed` 或 `ci-pipeline-passed-but-overtime` 自添加起有效 24 小时。超时通过的标签保留了耗时异常这一信息。推送新提交或通过结果过期后，需要为待合入代码重新取得有效结果。[标签有效期规则](https://github.com/mindspore-ai/hyper-parallel/pull/1365) · [实际 Jenkins 回传示例](https://github.com/mindspore-ai/hyper-parallel/pull/1438#issuecomment-6604110750)
 - **评审门禁 `all-reviewers-approved`。** 一位评审人时需一人批准，两位及以上时需两位不同评审人批准。批准必须针对当前提交，作者不计入人数。尚未解除的修改请求、待处理的团队评审请求仍会阻止通过。达到人数后，还须满足主线的 Code Owner 等原生规则。[评审规则及示例](https://github.com/mindspore-ai/hyper-parallel/blob/master/docs/contributing/github_auto_merge_zh.md)
-- **失败处理。** 作者从失败阶段和日志定位问题，代码回归由模块维护者协助修复，运行环境异常交由 CI 维护者处理。重测后以最新提交的记录为准。主项目 UT 和分布式 ST 有不同的执行条件；RL 系统测试目前单独运行，其结果需另行核对。[测试规范](https://github.com/mindspore-ai/hyper-parallel/blob/master/docs/contributing/testing.md) · [RL 测试范围](https://github.com/mindspore-ai/hyper-parallel/blob/master/AGENTS.md)
+- **失败处理。** 作者从失败阶段和日志定位问题，代码回归由模块维护者协助修复，运行环境异常交由 CI 维护者处理。重测后以最新提交的记录为准。主项目 UT 和分布式 ST 有不同的执行条件。[测试规范](https://github.com/mindspore-ai/hyper-parallel/blob/master/docs/contributing/testing.md)
 
 ## VeOmni 前置验证
 
