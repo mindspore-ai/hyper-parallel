@@ -14,9 +14,11 @@
 # ============================================================================
 """Typed low-precision policies and their FQN-independent dtype-scheme catalog."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields
 from typing import Literal, Optional, TypeAlias, Union, cast
+
+from hyper_parallel.components.modules.module_family import get_family_selector_specs
 
 
 MXBlockSizeValue: TypeAlias = Literal[32]
@@ -221,6 +223,17 @@ _CSA2_FORMAT_TYPES = {
 CSA2DtypeScheme: TypeAlias = Union[
     LowPrecisionDtypeScheme, CSA2IndexerQKFormat, CSA2MainKVFormat, CSA2SWAKVFormat,
 ]
+
+
+def _uses_low_precision(target: Callable, arguments: Mapping) -> bool:
+    """Count explicit quantization factories and non-default family selectors only."""
+    if getattr(target, "uses_quantization", False) is True:
+        return True
+    return any(
+        name in ("precision", "use_mxfp8", "weight_format", "act_format", "linear_format")
+        and arguments.get(name, spec.default) != spec.default
+        for name, spec in get_family_selector_specs(target).items()
+    )
 
 
 @dataclass

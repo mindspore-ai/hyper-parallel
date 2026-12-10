@@ -41,4 +41,6 @@ def replace_linear(
     )
 
 
+replace_linear.uses_quantization = True
+
 __all__ = ["replace_linear"]
