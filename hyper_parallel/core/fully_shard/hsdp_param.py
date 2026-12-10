@@ -518,14 +518,14 @@ class HSDPParamV2:
             # match the stock non-parallel semantics instead of materializing the
             # zeros substitute built to keep the reduce-scatter rank-invariant.
             return False
-        # TEMP DIAGNOSTIC: inspect small-param reduced grads.
-        if reduced_grad.numel() <= 128:
+        # TEMP DIAGNOSTIC: raise for position_bias non-zero grads so the value
+        # surfaces in the CI failure traceback (worker stdout is filtered out).
+        if getattr(self._module_info, "param_name", "") == "position_bias":
             _rl = reduced_grad.to_local() if isinstance(reduced_grad, DTensor) else reduced_grad
-            _rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else -1
-            print(
-                f"[HP-DBG] rank={_rank} apply_reduced_grad numel={_rl.numel()} "
-                f"any={bool(_rl.any())} sum={float(_rl.sum())} dtype={_rl.dtype}",
-                flush=True,
+            raise RuntimeError(
+                f"[HP-DBG] position_bias reduced_grad NON-ZERO "
+                f"branch={getattr(self, '_diag_branch', '?')} any={bool(_rl.any())} "
+                f"absmax={float(_rl.abs().max())} sum={float(_rl.sum())} dtype={_rl.dtype}"
             )
         sharded_grad = None
         if not self.apply_grad_on_fp32_main_grad:
@@ -1271,24 +1271,18 @@ class HSDPParamV2:
         if self.unsharded_accumulated_grad is not None:
             self._grad = self.unsharded_accumulated_grad_data
             self.unsharded_accumulated_grad = None
+            self._diag_branch = "accumulated"
         elif self.unsharded_param.grad is not None:
             self._grad = self.unsharded_grad_data
             self.unsharded_param.grad = None
+            self._diag_branch = "unsharded_grad"
         else:
             param = self.unsharded_param
             local_param = param.to_local() if isinstance(param, DTensor) else param
             self._grad = torch.zeros(
                 local_param.shape, dtype=local_param.dtype, device=local_param.device
             )
-        # TEMP DIAGNOSTIC: inspect small-param grads to understand torch-npu behavior.
-        if self._grad.numel() <= 128:
-            _gl = self._grad.to_local() if isinstance(self._grad, DTensor) else self._grad
-            _rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else -1
-            print(
-                f"[HP-DBG] rank={_rank} reduce_scatter_grad numel={_gl.numel()} "
-                f"any={bool(_gl.any())} sum={float(_gl.sum())} dtype={_gl.dtype}",
-                flush=True,
-            )
+            self._diag_branch = "zeros_substitute"
         self._grad = self._grad.to(self.reduce_comm_dtype(self._grad))
         shard_dim = self.hsdp_placement.dim
         if self.shard_world_size <= 1:
