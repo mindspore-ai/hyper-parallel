@@ -31,7 +31,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from hyper_parallel.components.functional.npu_grouped_swiglu import npu_grouped_swiglu
+from hyper_parallel.components.ops import grouped_swiglu
 from hyper_parallel.core.dtensor.dtensor import DTensor
 
 
@@ -167,13 +167,7 @@ def _run_experts_grouped_mm_npu(
         parameter_zero = (w1.sum() + w2.sum() + w3.sum()).to(x.dtype) * 0.0
         return x + parameter_zero
 
-    gate_up_weight = torch.cat((w1, w3), dim=1)
-    output = npu_grouped_swiglu(
-        x,
-        gate_up_weight,
-        w2,
-        num_tokens_per_expert,
-    )
+    output = grouped_swiglu(x, w1, w2, w3, num_tokens_per_expert)
     if scores is not None:
         output = output * scores.to(output.dtype).unsqueeze(-1)
     return output

@@ -14,16 +14,13 @@
 # ============================================================================
 """CPU regressions for the GMM autograd bridge, including empty groups."""
 
-import importlib.util
-from pathlib import Path
-import sys
-from types import ModuleType
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 import torch
 
-import hyper_parallel
+from hyper_parallel.components.ops.impl import grouped_matmul
 
 
 def _grouped_kernel(x, weight, *, group_list, group_type, **kwargs):
@@ -38,31 +35,20 @@ def _grouped_kernel(x, weight, *, group_list, group_type, **kwargs):
     return [output.index_add(0, experts, products)]
 
 
-def _load_functional(name, backend):
-    """Load the installed source with only its optional NPU kernel replaced."""
-    source = Path(hyper_parallel.__file__).resolve().parent / "components/functional" / f"{name}.py"
-    spec = importlib.util.spec_from_file_location(f"{name}_cpu_regression", source)
-    module = importlib.util.module_from_spec(spec)
-    with patch.dict(sys.modules, {"torch_npu": backend}):
-        spec.loader.exec_module(module)
-    return module
-
-
 class TestGroupedMatmul(unittest.TestCase):
     """Check both gradients without importing a real accelerator backend."""
 
     def setUp(self) -> None:
         """Exercise both existing wrappers against the same CPU kernel oracle."""
-        backend = ModuleType("torch_npu")
         self.kernel = Mock(side_effect=_grouped_kernel)
-        backend.npu_grouped_matmul = self.kernel
-        grouped = _load_functional("grouped_matmul", backend)
-        swiglu = _load_functional("npu_grouped_swiglu", backend)
-        with patch.dict(sys.modules, {"torch_npu": backend}):
-            packed = swiglu._get_npu_grouped_matmul()
+        backend = SimpleNamespace(npu_grouped_matmul=self.kernel)
+        mocked = patch.object(grouped_matmul, "require_package", return_value=backend)
+        mocked.start()
+        self.addCleanup(mocked.stop)
         self.bridges = {
-            "grouped": lambda inputs, weight, groups: grouped.grouped_matmul(inputs, weight, group_list=groups),
-            "swiglu": packed.apply,
+            "grouped": lambda inputs, weight, groups: grouped_matmul.npu_grouped_matmul(
+                inputs, weight, group_list=groups,
+            ),
         }
 
     def test_forward_and_gradients_with_empty_experts(self):

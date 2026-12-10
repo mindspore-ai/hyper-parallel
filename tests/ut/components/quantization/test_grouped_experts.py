@@ -29,6 +29,7 @@ from hyper_parallel.components.quantization.functional.fake_w4a8_gmm_func import
 from hyper_parallel.components.quantization.functional.hifloat8_gmm_func import HiFloat8GroupedLinear
 from hyper_parallel.components.quantization.functional.mxfp8_gmm_func import MXFP8GroupedLinear
 from hyper_parallel.components.quantization.functional.w4a8_gmm_func import W4A8GroupedLinear
+from hyper_parallel.components.ops import moe_token_permute
 from tests.common.grouped_experts_family import cpu_token_permute, cpu_token_unpermute
 
 _GE_MOD = "hyper_parallel.components.modules.moe.grouped_experts.grouped_experts."
@@ -107,7 +108,7 @@ class TestGroupedExpertsRoutingPrecision(unittest.TestCase):
         indices = torch.stack([torch.arange(top_k).roll(token) for token in range(hidden.shape[0])])
         probabilities = torch.softmax(torch.randn(5, top_k), dim=-1).to(route_dtype).requires_grad_(True)
         with (
-            mock.patch(_GE_MOD + "moe_token_permute", side_effect=cpu_token_permute),
+            mock.patch(_GE_MOD + "moe_token_permute", wraps=moe_token_permute),
             mock.patch(_GE_MOD + "moe_token_unpermute", side_effect=cpu_token_unpermute),
             mock.patch(_LOW_PRECISION_MODULE + "_GroupedLinearFunction.apply", side_effect=_cpu_projection),
         ):

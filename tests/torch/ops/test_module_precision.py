@@ -14,18 +14,24 @@
 # ============================================================================
 """Lightweight launcher for basic/expert module backend precision acceptance."""
 
+import importlib.util
 from pathlib import Path
+
+import pytest
 
 from tests.common.distributed_launcher import torchrun_case
 from tests.common.mark_utils import arg_mark
+from tests.torch.multicore._integration import activate_multicore_environment
 
 _WORKER = str(Path(__file__).with_name("_test_module_precision.py"))
 
 
 @arg_mark(plat_marks=["platform_ascend910b"], level_mark="level0",
           card_mark="onecard", essential_mark="essential")
-def test_module_backend_precision() -> None:
+def test_module_backend_precision(monkeypatch: pytest.MonkeyPatch) -> None:
     """Compare real module outputs, gradients, recomputation, checkpoints and updates."""
+    if importlib.util.find_spec("hyper_multicore") is not None:
+        activate_multicore_environment(monkeypatch)
     torchrun_case(file_name=_WORKER, case_name="test_module_backend_precision", num_proc=1)
 
 
@@ -38,8 +44,10 @@ def test_module_position_precision() -> None:
 
 @arg_mark(plat_marks=["platform_ascend910b"], level_mark="level0",
           card_mark="onecard", essential_mark="essential")
-def test_module_auto_precision() -> None:
+def test_module_auto_precision(monkeypatch: pytest.MonkeyPatch) -> None:
     """Check actual module backend hits when ops configuration is omitted."""
+    if importlib.util.find_spec("hyper_multicore") is not None:
+        activate_multicore_environment(monkeypatch)
     torchrun_case(file_name=_WORKER, case_name="test_module_auto_precision", num_proc=1)
 
 
@@ -52,8 +60,10 @@ def test_module_native_precision() -> None:
 
 @arg_mark(plat_marks=["platform_ascend910b"], level_mark="level0",
           card_mark="onecard", essential_mark="essential")
-def test_functional_backend_precision() -> None:
+def test_functional_backend_precision(monkeypatch: pytest.MonkeyPatch) -> None:
     """Validate functional helpers against the real selected kernels."""
+    if importlib.util.find_spec("hyper_multicore") is not None:
+        activate_multicore_environment(monkeypatch)
     torchrun_case(file_name=_WORKER, case_name="test_functional_backend_precision", num_proc=1)
 
 

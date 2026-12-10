@@ -425,7 +425,7 @@ class TestLayerCensus(unittest.TestCase):
             checkpoints as a CPU's and never reaches the default's module;
             the default is the one set once the census is done.
         """
-        def measure():
+        def measure() -> tuple[int, int]:
             """Measure a real checkpoint without an operator-level policy."""
             with FakeTensorMode():
                 layer = _Layer()
@@ -709,21 +709,26 @@ class TestModuleReplacements(unittest.TestCase):
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 replacement_specs([raw])
 
-    def test_a_fused_layer_keeps_less_than_an_eager_one(self):
+    def test_a_fused_layer_counts_the_selected_adapter_saves(self):
         """
         Feature: census_layer with replacements.
         Description: A Qwen3-MoE layer as Transformers builds it, and with
             the recipe's fused RMSNorm, grouped-query attention and grouped
             experts installed, at 256 tokens without checkpointing.
-        Expectation: The fused layer keeps less between its passes and its
-            backward holds less; it holds the
-            parameters its source held, so the parts count the same.
+        Expectation: Saved bytes agree with the selected adapters' operator
+            records, normalization saves less, and source parameter counts
+            are retained. Precision-preserving activation adapters can keep
+            more intermediates, so total memory need not decrease.
         """
         config, specs = _qwen3_moe(), _recipe_specs()
         eager = census_layer(config, 0, 256)
         fused = census_layer(config, 0, 256, replacements=specs)
-        self.assertLess(fused[0], eager[0])
-        self.assertLess(fused[1], eager[1])
+        eager_ops = census_saved_ops(config, 0, 256)
+        fused_ops = census_saved_ops(config, 0, 256, replacements=specs)
+        self.assertEqual(eager[0], sum(eager_ops.values()) * 256)
+        self.assertEqual(fused[0], sum(fused_ops.values()) * 256)
+        self.assertLess(fused_ops["normOp"], eager_ops["normOp"])
+        self.assertGreaterEqual(fused[1], fused[0])
         self.assertEqual(census_parameters(config, 0, replacements=specs), census_parameters(config, 0))
 
     def test_what_the_fused_kernels_save_is_named_by_op(self):

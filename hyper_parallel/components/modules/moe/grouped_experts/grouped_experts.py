@@ -28,10 +28,7 @@ from torch.nn import functional as F
 from transformers.activations import SiLUActivation
 
 from hyper_parallel.components.checkpoint.weight_conversion import Transpose, WeightConverter
-from hyper_parallel.components.functional.grouped_matmul import grouped_matmul
-from hyper_parallel.components.functional.swiglu import swiglu as npu_swiglu
-from hyper_parallel.components.functional.moe_token_permute import moe_token_permute
-from hyper_parallel.components.functional.moe_token_unpermute import moe_token_unpermute
+from hyper_parallel.components.ops import grouped_matmul, moe_token_permute, moe_token_unpermute, swiglu
 from hyper_parallel.components.modules.mlp import swiglu_activation
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.trainer.runtime.monitor.interface import report_statistics
@@ -192,7 +189,7 @@ def _packed_dimensions(module, module_fqn, parameters, configs):
 
 
 class GroupedExpertsModule(nn.Module):
-    """Internal family member using the existing NPU grouped-GEMM autograd kernel.
+    """Internal family member using the selectable grouped-GEMM operators.
 
     Local transport is identity. EP members reuse this math over owner-local slots;
     router, shared experts, auxiliary loss and model masks remain outside this module.
@@ -330,7 +327,7 @@ class GroupedExpertsModule(nn.Module):
     def permute(
         self, hidden_states: Tensor, topk_ids: Tensor, topk_weights: Tensor,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor | None, Tensor]:
-        """Use fused NPU token permutation and align slot metadata with its inverse map.
+        """Use selected token permutation and align slot metadata with its inverse map.
 
         Args:
             hidden_states: Validated source tokens [T,H].
@@ -339,20 +336,12 @@ class GroupedExpertsModule(nn.Module):
 
         Returns:
             Expert-major hidden [S,H], IDs [S], counts [E], optional weights [S],
-            and NPU inverse indices [S], where S=T*K.
+            and inverse slot positions [S], where S=T*K.
         """
         ids = topk_ids.reshape(-1).to(torch.int64)
         # Fixed-size counting also rejects invalid IDs without host scalar reads.
         counts = ids.new_zeros(self.config.num_experts).scatter_add_(0, ids, torch.ones_like(ids))
-        if ids.numel():
-            hidden, unpermute_indices = moe_token_permute(
-                hidden_states.contiguous(), topk_ids.to(torch.int32).contiguous(),
-            )
-        else:
-            hidden, unpermute_indices = hidden_states, ids.to(torch.int32)
-        # The kernel maps original route slots to permuted rows; metadata needs the inverse.
-        order = torch.empty_like(unpermute_indices, dtype=torch.int64)
-        order.scatter_(0, unpermute_indices.to(torch.int64), torch.arange(ids.numel(), device=ids.device))
+        hidden, order, unpermute_indices = moe_token_permute(hidden_states.contiguous(), topk_ids.contiguous())
         ids = ids[order]
         weights = topk_weights.reshape(-1)[order] if self.config.routing_weight_mode == "before_fc2" else None
         return hidden, ids, counts, weights, unpermute_indices
@@ -405,25 +394,17 @@ class GroupedExpertsModule(nn.Module):
         group_list = tokens_per_expert.to(device=hidden.device, dtype=torch.int64).cumsum(0)
         # The kernel uses input-major projections while checkpoints store linear weights.
         gate_up, down = gate_up.transpose(-2, -1), down.transpose(-2, -1)
-        # Empty ranks avoid unsupported empty GMM calls while retaining gradients to both weights.
-        has_tokens = (
-            torch.compiler.is_compiling()
-            or not isinstance(hidden.shape[0], int)
-            or hidden.shape[0] != 0
-        )
-        fc1 = (grouped_matmul(hidden, gate_up, group_list=group_list)  # pylint: disable=not-callable
-               if has_tokens else hidden @ gate_up[0])
+        fc1 = grouped_matmul(hidden, gate_up, group_list=group_list)
         if (self.config.swiglu_limit is not None or self.config.activation is not None
                 or self.config.activation_dtype != "input"):
             activated = self.apply_activation(*fc1.chunk(2, dim=-1), hidden.dtype)
         else:
-            activated = npu_swiglu(fc1)  # pylint: disable=not-callable
+            activated = swiglu(fc1)
         if self.config.routing_weight_mode == "before_fc2":
             if routing_weights is None:
                 raise ValueError("before_fc2 requires differentiable slot routing weights")
             activated = (activated * routing_weights.unsqueeze(-1)).to(activated.dtype)
-        return (grouped_matmul(activated, down, group_list=group_list)  # pylint: disable=not-callable
-                if has_tokens else activated @ down[0])
+        return grouped_matmul(activated, down, group_list=group_list)
 
     def combine(
         self, values: Tensor, send_splits: list[int] | None, recv_splits: list[int] | None, recv_inverse: Tensor | None,
@@ -445,11 +426,11 @@ class GroupedExpertsModule(nn.Module):
     def unpermute(
         self, values: Tensor, unpermute_indices: Tensor, topk_weights: Tensor, output_shape: tuple[int, ...],
     ) -> Tensor:
-        """Use fused NPU unpermutation/top-k sum, applying output probabilities once.
+        """Use selected unpermutation/top-k sum, applying output probabilities once.
 
         Args:
             values: Outputs restored to source slot order by combine.
-            unpermute_indices: This call's inverse NPU mapping [S].
+            unpermute_indices: This call's inverse slot mapping [S].
             topk_weights: Original token/top-k routing weights [T,K].
             output_shape: Original hidden-state shape [...,H].
 
@@ -458,14 +439,10 @@ class GroupedExpertsModule(nn.Module):
         """
         if values.shape != (unpermute_indices.numel(), self.config.hidden_size):
             raise ValueError("combine must return one hidden-size output per source slot")
-        if not values.shape[0]:
-            if self.config.routing_weight_mode == "output":
-                values = values * topk_weights.reshape(-1, 1)
-            return values.reshape(output_shape)
-        # None implies top-k=1 in the kernel; ones retain top-k summation without reweighting FC2 output.
+        # Ones retain top-k summation without reweighting an already weighted FC2 output.
         probs = topk_weights if self.config.routing_weight_mode == "output" else torch.ones_like(topk_weights)
         output = moe_token_unpermute(
-            values.contiguous(), unpermute_indices, probs.contiguous(),
+            values.contiguous(), unpermute_indices.to(torch.int64), probs.contiguous(),
         )
         return output.to(values.dtype).reshape(output_shape)
 
