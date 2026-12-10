@@ -30,7 +30,9 @@ from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
 from hyper_parallel.distributed.mesh import DistributedSetup, MeshContext
 from hyper_parallel.models import FSDP2Config, FSDP2MixedPrecisionConfig
+from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.build_options import get_device_id, get_device_type
+from hyper_parallel.models.module_build import attach_build_context, build_module_context, resolve_effective_model_spec
 from hyper_parallel.trainer.config.parallelism import (
     ActivationCheckpointConfig,
     PlanOverride,
@@ -68,6 +70,7 @@ _CANONICAL_DTYPES = {
     "bf16": "bfloat16",
 }
 _VALID_TOKEN_DISPATCHERS = {"all_to_all", "deredundency"}
+_FSDP_TRANSFORMER_CLS_ENV = "FSDP_TRANSFORMER_CLS_TO_WRAP"
 
 HSDP_MODEL_NAME = "hsdp_model"
 HSDP_OPTIMIZER_NAME = "optimizer"
@@ -87,6 +90,7 @@ class HyperParallelArguments:
     reduce_dtype: str | None = None
     reshard_after_forward: bool | None = None
     fsdp_size: int | None = None
+    loss_parallel: bool = False
     plan_overrides: list[dict] | None = None
 
     activation_checkpoint: ActivationCheckpointConfig | dict | None = None
@@ -107,11 +111,7 @@ class HyperParallelArguments:
 
     def _validate_parallel_sizes(self) -> None:
         """Validate configured parallel dimensions."""
-        if self.tp_size != 1:
-            raise ValueError(
-                "Current trainer backend only supports replacing FSDP/fully_shard. "
-                f"Expected tp_size=1, got {self.tp_size}."
-            )
+        self._validate_positive_int("tp_size", self.tp_size)
         self._validate_positive_int("cp_size", self.cp_size)
         self._validate_positive_int("ep_size", self.ep_size)
         self._validate_optional_positive_int("efsdp_size", self.efsdp_size, "integer")
@@ -119,11 +119,15 @@ class HyperParallelArguments:
 
     def _validate_world_size(self) -> None:
         """Validate that parallel dimensions divide the runtime world size."""
-        if self.cp_size == 1 and self.ep_size == 1 and self.efsdp_size is None:
+        if self.tp_size == 1 and self.cp_size == 1 and self.ep_size == 1 and self.efsdp_size is None:
             return
         world_size = dist.get_world_size()
-        if self.cp_size > 1 and world_size % self.cp_size != 0:
-            raise ValueError(f"world_size ({world_size}) must be divisible by cp_size ({self.cp_size}).")
+        model_parallel_size = self.tp_size * self.cp_size
+        if world_size % model_parallel_size != 0:
+            raise ValueError(
+                "world_size must be divisible by tp_size * cp_size, got "
+                f"{world_size} % ({self.tp_size} * {self.cp_size}) != 0."
+            )
         if self.ep_size == 1 and self.efsdp_size is None:
             return
         if world_size % self.ep_size != 0:
@@ -161,6 +165,15 @@ class HyperParallelArguments:
                 "reshard_after_forward must be a bool when provided, "
                 f"got {type(self.reshard_after_forward).__name__}."
             )
+        if not isinstance(self.loss_parallel, bool):
+            raise TypeError(
+                "loss_parallel must be a bool, "
+                f"got {type(self.loss_parallel).__name__}."
+            )
+        if self.loss_parallel and self.tp_size <= 1:
+            raise ValueError("loss_parallel requires tp_size > 1.")
+        if self.loss_parallel and self.cp_size > 1:
+            raise ValueError("LlamaFactory loss_parallel does not support cp_size > 1.")
         self.activation_checkpoint = _resolve_activation_checkpoint(
             self.activation_checkpoint
         )
@@ -177,22 +190,26 @@ class HyperParallelArguments:
         """Build the unified Hyper topology used by the model-construction path."""
         self.validate()
         world_size = dist.get_world_size()
-        dp_size = world_size // self.cp_size
-        dp_shard_size = self.fsdp_size or world_size
-        if world_size % dp_shard_size != 0:
+        dp_size = world_size // (self.tp_size * self.cp_size)
+        fsdp_data_parallel_size = dp_size * self.cp_size
+        dp_shard_size = self.fsdp_size or fsdp_data_parallel_size
+        if fsdp_data_parallel_size % dp_shard_size != 0:
             raise ValueError(
-                f"world_size ({world_size}) must be divisible by fsdp_size ({dp_shard_size})."
+                "dp_size * cp_size must be divisible by fsdp_size, got "
+                f"{fsdp_data_parallel_size} % {dp_shard_size} != 0."
             )
 
         expert_dp_size = world_size // self.ep_size
         edp_shard_size = self.efsdp_size or expert_dp_size
         mesh_context = MeshContext(
             dp_size=dp_size,
-            dp_replicate_size=world_size // dp_shard_size,
+            dp_replicate_size=fsdp_data_parallel_size // dp_shard_size,
             dp_shard_size=dp_shard_size,
             edp_shard_size=edp_shard_size,
+            tp_size=self.tp_size,
             cp_size=self.cp_size,
             ep_size=self.ep_size,
+            loss_parallel=self.loss_parallel,
         )
         mesh_context.build_meshs(
             get_device_type() if self.device_type == "auto" else self.device_type,
@@ -293,6 +310,27 @@ def _resolve_activation_checkpoint(
     )
 
 
+def _use_accelerate_wrapper_classes(model: nn.Module, distributed_setup: DistributedSetup) -> None:
+    """Reuse explicitly configured Accelerate FSDP boundaries when present."""
+    strategy_config = getattr(distributed_setup, "strategy_config", None)
+    if not isinstance(strategy_config, FSDP2Config) or strategy_config.wrapper_class:
+        return
+
+    configured_classes = os.environ.get(_FSDP_TRANSFORMER_CLS_ENV)
+    if configured_classes is not None:
+        wrapper_classes = [name.strip() for name in configured_classes.split(",")]
+        if any(not name or not name.isidentifier() for name in wrapper_classes):
+            raise ValueError(
+                f"{_FSDP_TRANSFORMER_CLS_ENV} must contain comma-separated module class names"
+            )
+        strategy_config.wrapper_class = wrapper_classes
+    if getattr(model, "_no_placement_params", None):
+        # Transformers uses this declaration for parameters that are too large
+        # for ordinary whole-model placement (for example Qwen4 PLE). Avoid
+        # overlapping their all-gather with the preceding backward unit.
+        strategy_config.backward_prefetch_depth = 0
+
+
 def parallelize_model(
     model: nn.Module,
     distributed_setup: DistributedSetup,
@@ -302,8 +340,12 @@ def parallelize_model(
     activation_checkpoint: ActivationCheckpointConfig | dict | None = None,
     validate_placement: bool = False,
     model_init_dtype: str | None = None,
+    model_spec: ModelAdapterSpec | None = None,
 ) -> nn.Module:
-    """Apply Hyper's unified path to a LlamaFactory-built meta model."""
+    """Apply Hyper's unified path to a LlamaFactory-built meta model.
+
+    A caller-provided model adapter applies only to this model instance.
+    """
     from hyper_parallel.models._transformers.model_builder import (  # pylint: disable=C0415
         apply_model_infrastructure,
         instantiate_infrastructure,
@@ -320,6 +362,18 @@ def parallelize_model(
             else torch.device(device_type, get_device_id())
         )
 
+    if model_spec is not None:
+        config = getattr(model, "config", None)
+        spec = resolve_effective_model_spec(config, explicit=model_spec)
+        attach_build_context(model, build_module_context(distributed_setup, model_spec=spec, config=config))
+
+    _use_accelerate_wrapper_classes(model, distributed_setup)
+    if getattr(distributed_setup.mesh_context, "loss_parallel", False):
+        from hyper_parallel.models._transformers.loss_parallel import (  # pylint: disable=C0415
+            causal_lm_loss_parallel,
+        )
+
+        model.loss_function = causal_lm_loss_parallel
     sharding_planner, fsdp2_manager = instantiate_infrastructure(
         distributed_setup=distributed_setup,
         device=device,
@@ -422,12 +476,16 @@ def _restore_optimizer_param_groups(optimizer, saved_sd: dict) -> None:
 def _load_local_optimizer_state(optimizer, saved_sd: dict) -> None:
     """Copy saved local optimizer state into the optimizer's current state."""
     param_by_idx = _get_optimizer_param_by_idx(optimizer)
+    saved_state_by_idx = {int(index): state for index, state in saved_sd.get("state", {}).items()}
+    if any(param_by_idx.get(index) not in optimizer.state for index in saved_state_by_idx):
+        # Fresh AdamW optimizers have no moment buffers until their first step.
+        # Let the optimizer initialize the saved state with its normal dtype
+        # and device policy, including the placement of the scalar step.
+        optimizer.load_state_dict({**saved_sd, "state": saved_state_by_idx})
+        return
 
-    for param_idx, saved_state in saved_sd.get("state", {}).items():
-        param_idx = int(param_idx) if isinstance(param_idx, str) else param_idx
-        param = param_by_idx.get(param_idx)
-        if param is None or param not in optimizer.state:
-            continue
+    for param_idx, saved_state in saved_state_by_idx.items():
+        param = param_by_idx[param_idx]
         current_state = optimizer.state[param]
         for key, saved_val in saved_state.items():
             _restore_optimizer_state_value(current_state, key, param, saved_val)

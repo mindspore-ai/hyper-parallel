@@ -391,8 +391,11 @@ class CPGroupedQueryAttentionModule(_CPGroupedQueryAttentionBase):
         causal = options.pop("is_causal", self.is_causal)
         window = options.pop("sliding_window", self.sliding_window)
         packed_options = {}
-        attention_mask = _prepare_attention_mask(
-            attention_mask, global_length, global_length, options.pop("attention_mask_kind", "auto"))
+        mask_kind = options.pop("attention_mask_kind", "auto")
+        if (mask_kind == "padding" and attention_mask is not None and attention_mask.dtype == torch.bool
+                and attention_mask.shape == (batch, 1, 1, global_length)):
+            attention_mask = attention_mask[:, 0, 0, :]
+        attention_mask = _prepare_attention_mask(attention_mask, global_length, global_length, mask_kind)
         valid_queries = _valid_query_rows(attention_mask, batch, global_length, query_length, query_rank)
         if lengths is not None and self.kv_cp_size == 1:
             # Pure Ulysses already owns the complete sequence. Do not repack KV
