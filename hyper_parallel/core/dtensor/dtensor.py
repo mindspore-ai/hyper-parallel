@@ -1185,6 +1185,7 @@ def _replicate_submodule_params_buffers(
     sub_mod: Any,
     device_mesh: DeviceMesh,
     *,
+    replicated_params: dict[int, tuple[Any, Any]],
     module_prefix: str = "",
 ) -> None:
     """Convert plain params/buffers on *sub_mod* to fully replicated :class:`DTensor`."""
@@ -1192,11 +1193,16 @@ def _replicate_submodule_params_buffers(
     for key, param in _distribute_module_iter_params(sub_mod):
         if param is None or isinstance(param, DTensorBase):
             continue
+        if id(param) in replicated_params:
+            _distribute_module_set_param(sub_mod, key, replicated_params[id(param)][1])
+            continue
         src = _distribute_module_param_source(param)
         requires_grad = bool(getattr(param, "requires_grad", True))
         dt = distribute_tensor(src, device_mesh, full_replicate)
         param_name = f"{module_prefix}.{key}" if module_prefix else key
         new_param = _distribute_module_new_parameter(param_name, dt, requires_grad)
+        # Retain the source too: callbacks may release it and Python may reuse its id.
+        replicated_params[id(param)] = (param, new_param)
         _distribute_module_set_param(sub_mod, key, new_param)
     for key, buffer in _distribute_module_iter_buffers(sub_mod):
         if buffer is None or isinstance(buffer, DTensorBase):
@@ -1210,13 +1216,13 @@ def _distribute_module_run_partition_and_replicate(
     partition_fn: Optional[Callable[[str, Any, DeviceMesh], None]],
 ) -> None:
     """Call optional ``partition_fn`` per ``named_modules`` and replicate remaining tensors."""
-    if partition_fn is None:
-        for mod_name, submod in _distribute_module_named_modules(module):
-            _replicate_submodule_params_buffers(submod, device_mesh, module_prefix=mod_name)
-        return
+    replicated_params: dict[int, tuple[Any, Any]] = {}
     for mod_name, submod in _distribute_module_named_modules(module):
-        partition_fn(mod_name, submod, device_mesh)
-        _replicate_submodule_params_buffers(submod, device_mesh, module_prefix=mod_name)
+        if partition_fn is not None:
+            partition_fn(mod_name, submod, device_mesh)
+        _replicate_submodule_params_buffers(
+            submod, device_mesh, replicated_params=replicated_params, module_prefix=mod_name
+        )
 
 
 def _distribute_module_register_input_fn(
@@ -1284,6 +1290,8 @@ def distribute_module(
 
     Unsharded parameters and buffers become fully replicated :class:`DTensor` after
     ``partition_fn``. ``input_fn`` / ``output_fn`` attach only to the root *module*.
+    Automatic replication preserves shared Parameter objects within this call.
+    A ``partition_fn`` that replaces parameters must maintain its own sharing relationships.
 
     Args:
         module: Root ``nn.Module``.
