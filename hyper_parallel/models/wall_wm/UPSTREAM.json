@@ -1,0 +1,143 @@
+{
+  "repository": "https://github.com/X-Square-Robot/wall-wm",
+  "revision": "737e5d28b03ab78ae5ed119cb8b4606bcc624896",
+  "npu_delivery": "https://gitcode.com/Ascend-SACT/wall-wm",
+  "npu_delivery_revision": "81800883d67ddd3b6c372347fd034ec16193604f",
+  "files": [
+    {
+      "source": "wall_wm/model/vga/data_utils.py",
+      "target": "hyper_parallel/models/wall_wm/data_utils.py",
+      "source_sha256": "229eb3da7d13ce427971b5ccfccc856c3f9065aa3f52c5169feede4779a06ecf"
+    },
+    {
+      "source": "wall_wm/model/vga/math_utils.py",
+      "target": "hyper_parallel/models/wall_wm/math_utils.py",
+      "source_sha256": "7393b5c0e91549260ac4f69c282605297a98b2f9dc316e071b2ecc2efa62c3bc"
+    },
+    {
+      "source": "wall_wm/model/vga/utils_camera.py",
+      "target": "hyper_parallel/models/wall_wm/utils_camera.py",
+      "source_sha256": "615035c090f0055ecbc4661c13cc4f753d5f0300a84f98c15c532703588e48ca"
+    },
+    {
+      "source": "wall_wm/model/vga/modeling/base.py",
+      "target": "hyper_parallel/models/wall_wm/modeling/base.py",
+      "source_sha256": "b4fbcbd1bbb555425a2461697e526cf37cd4652a379235183ce0d99ed48668e4"
+    },
+    {
+      "source": "wall_wm/model/vga/modeling/modeling_wan_act.py",
+      "target": "hyper_parallel/models/wall_wm/modeling/modeling_wan_act.py",
+      "source_sha256": "343c221af949731998d691b2e11a2f6b67e91cb60b46b43a84b9e21d6fc69d29"
+    },
+    {
+      "source": "wall_wm/model/vga/modeling/wan_action.py",
+      "target": "hyper_parallel/models/wall_wm/modeling/wan_action.py",
+      "source_sha256": "2f41fadb7e83c761b0f1e7ca95d0e86ed67dd431bb9671a7f1a5eb5e17717a90"
+    },
+    {
+      "source": "wall_wm/model/vga/modeling/wan_camera_controller.py",
+      "target": "hyper_parallel/models/wall_wm/modeling/wan_camera_controller.py",
+      "source_sha256": "0a82c59782d0df216bcc0d241ec0888dd1222f62ab68202d786b728bc962bdb0"
+    },
+    {
+      "source": "wall_wm/model/vga/modeling/wan_dit.py",
+      "target": "hyper_parallel/models/wall_wm/modeling/wan_dit.py",
+      "source_sha256": "c165c2cf85560cd830ab7e74f354e1a49eecd46e0e7feb6af520089dd8c0eea4"
+    },
+    {
+      "source": "wall_wm/model/vga/modeling/wan_image_encoder.py",
+      "target": "hyper_parallel/models/wall_wm/modeling/wan_image_encoder.py",
+      "source_sha256": "cc207a45002d9e4702624867d863402fb21821af3abee1b9689f3635d1058844"
+    },
+    {
+      "source": "wall_wm/model/vga/modeling/wan_text_encoder.py",
+      "target": "hyper_parallel/models/wall_wm/modeling/wan_text_encoder.py",
+      "source_sha256": "96a977bac8ca947bff04f5d05bcd03118c5c4af46f60839c1201e45cf2c12a87"
+    },
+    {
+      "source": "wall_wm/model/vga/modeling/wan_vae.py",
+      "target": "hyper_parallel/models/wall_wm/modeling/wan_vae.py",
+      "source_sha256": "1571a0537d70c3576f07bc54d27021d31ded5e72f6c7e605d4345c9430660f51"
+    },
+    {
+      "source": "wall_wm/model/vga/modeling/wan_video.py",
+      "target": "hyper_parallel/models/wall_wm/modeling/wan_video.py",
+      "source_sha256": "0001aba6a8e829a2935bf697464c180c8489163eeb6c86a7fd3153bdf1da7f5b"
+    },
+    {
+      "source": "wall_wm/model/vga/pipeline/config.py",
+      "target": "hyper_parallel/models/wall_wm/pipeline/config.py",
+      "source_sha256": "64f9c073e7d4d5717624fbb714c0bc8a3a4f039a5b676715b2eb436214e7d677"
+    },
+    {
+      "source": "wall_wm/model/vga/pipeline/model_manager.py",
+      "target": "hyper_parallel/models/wall_wm/pipeline/model_manager.py",
+      "source_sha256": "e8739eb0b9894abcdaa51acc35e6a803988a645f2915038861ca3e387169dfac"
+    },
+    {
+      "source": "wall_wm/model/vga/pipeline/prompter.py",
+      "target": "hyper_parallel/models/wall_wm/pipeline/prompter.py",
+      "source_sha256": "c903699a97b34a4ce2253ca89497c8afec0f8dba51a501d9afd0ec8a13d785aa"
+    },
+    {
+      "source": "wall_wm/model/vga/pipeline/random_init.py",
+      "target": "hyper_parallel/models/wall_wm/pipeline/random_init.py",
+      "source_sha256": "8f0c44129f22086e69e9aeabf0e59c0603aca61a47cb4e15bd196c6ad121b960"
+    },
+    {
+      "source": "wall_wm/model/vga/pipeline/scheduler.py",
+      "target": "hyper_parallel/models/wall_wm/pipeline/scheduler.py",
+      "source_sha256": "2aed00e04bc8cadea7111bd3386a48bc4518af71ca5922aa1d8e1dc4b7eabbb7"
+    },
+    {
+      "source": "wall_wm/model/vga/pipeline/units.py",
+      "target": "hyper_parallel/models/wall_wm/pipeline/units.py",
+      "source_sha256": "2e141caf3a1ef9ac060c8e9fcc538cc9fe37d86299d953e9928e6844ff887bb1"
+    },
+    {
+      "source": "wall_wm/utils/io.py",
+      "target": "hyper_parallel/models/wall_wm/utils/io.py",
+      "source_sha256": "25e030d19a7db0b0361e476ff2874548e14b680f5bf7429a46f8ebf85d255121"
+    },
+    {
+      "source": "wall_wm/utils/constant.py",
+      "target": "hyper_parallel/models/wall_wm/utils/constant.py",
+      "source_sha256": "71a0795e4705973cc414cac5afcd3348e8f6f3e9d8a7086673edb971235b6388"
+    },
+    {
+      "source": "wall_wm/distributed/parallel_state.py",
+      "target": "hyper_parallel/models/wall_wm/distributed/parallel_state.py",
+      "source_sha256": "fc64daa4440f196c2431b35f5ef824e80d47df097dcec7a8394d62322ee483a8"
+    },
+    {
+      "source": "wall_wm/distributed/communication_op.py",
+      "target": "hyper_parallel/models/wall_wm/distributed/communication_op.py",
+      "source_sha256": "a233c804a74c807c32cb474f6374dcc6d3feb5255ebdc76d966eaaafa3b6d544"
+    },
+    {
+      "source": "wall_wm/distributed/__init__.py",
+      "target": "hyper_parallel/models/wall_wm/distributed/__init__.py",
+      "source_sha256": "e0a2a5ff9f85a5a3900a3c38e4645ae50b21dbd962a5ada371cf73d4b49bae6b"
+    },
+    {
+      "source": "wall_wm/model/core/action/layout.py",
+      "target": "hyper_parallel/models/wall_wm/action_layout.py",
+      "source_sha256": "f4d814290501ebab24b5b0dae244ca263946d641f04e05d25ea9e89910fea3a3"
+    },
+    {
+      "source": "wall_wm/model/core/ops/base.py",
+      "target": "hyper_parallel/models/wall_wm/ops/base.py",
+      "source_sha256": "24085718434b2cd748298c1013c4147bef7dff18ce79aaac341d3f7fa2be1f49"
+    },
+    {
+      "source": "wall_wm/model/core/ops/norm.py",
+      "target": "hyper_parallel/models/wall_wm/ops/norm.py",
+      "source_sha256": "b04227b0f4485c00cd07bceb2d9d9b1ba11ca5751ff38de76a9c611a391174a1"
+    },
+    {
+      "source": "wall_wm/model/core/ops/rope.py",
+      "target": "hyper_parallel/models/wall_wm/ops/rope.py",
+      "source_sha256": "9c59c70214cd86b78f4223855c92df8818560fa24a02a49a8a6df518dd529bbe"
+    }
+  ]
+}

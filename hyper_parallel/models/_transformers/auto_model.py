@@ -657,10 +657,18 @@ class HyperAutoModelForDiT(_BaseHyperAutoModelClass):
         activation_checkpoint: Optional[Any] = None,
         model_init_dtype: Optional[Literal["float16", "bfloat16", "float32"]] = None,
         validate_placement: bool = False,
+        init_device: Optional[Literal["cpu", "meta"]] = None,
         **kwargs: Any,
     ) -> torch.nn.Module:
-        """Build a DiT model from a provider-owned config."""
+        """Build a DiT model from a provider-owned config.
+
+        ``init_device=None`` retains automatic multi-rank meta construction.
+        Explicit ``cpu`` preserves native initialization before sharding, including
+        adapters and parameter copies between separate model components.
+        """
         _reject_removed_activation_options(kwargs)
+        if init_device not in (None, "cpu", "meta"):
+            raise ValueError("DiT init_device must be 'cpu', 'meta', or None")
         provider = _resolve_dit_provider(model_provider, model_type)
         if distributed_setup is None:
             raise ValueError("DiT AutoModel requires distributed_setup from BaseTrainer")
@@ -670,9 +678,10 @@ class HyperAutoModelForDiT(_BaseHyperAutoModelClass):
         planner, fsdp = instantiate_infrastructure(
             distributed_setup=distributed_setup, device=_current_device()
         )
-        is_meta_device = (
-            torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
-        ) > 1
+        is_meta_device = init_device == "meta" or (
+            init_device is None
+            and (torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1) > 1
+        )
         from contextlib import nullcontext  # pylint: disable=import-outside-toplevel
         from transformers.modeling_utils import ContextManagers  # pylint: disable=import-outside-toplevel
         try:

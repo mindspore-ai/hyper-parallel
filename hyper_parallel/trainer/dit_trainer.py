@@ -142,6 +142,8 @@ class DiTTrainer:
 
         self.base._setup()
         self.base._build_model()
+        if getattr(config, "loss_fn", None) is not None:
+            self.base._build_loss()
 
         self._build_model_assets()
         self._build_data_transform()
@@ -163,6 +165,9 @@ class DiTTrainer:
             getattr(config.model, "model_provider", None),
             getattr(config.model, "model_type", None),
         )
+        self.base.dit_provider = provider
+        self.base.tokenizer = None
+        self.base.model_assets = []
         build_condition = getattr(provider, "build_condition_model", None)
         if callable(build_condition):
             self.base.condition_model = build_condition(
@@ -224,7 +229,14 @@ class DiTTrainer:
 
     def preforward(self, micro_batch: dict[str, Any]) -> dict[str, Any]:
         """Move each nested microbatch value to the trainer's device."""
-        return {key: _move_nested_to_device(value, self.base.device) for key, value in micro_batch.items()}
+        micro_batch = {key: _move_nested_to_device(value, self.base.device) for key, value in micro_batch.items()}
+        provider = getattr(self.base, "dit_provider", None)
+        prepare_inputs = getattr(provider, "prepare_training_inputs", None)
+        if callable(prepare_inputs):
+            micro_batch = prepare_inputs(micro_batch, global_step=self.base.state.global_step)
+            if not isinstance(micro_batch, dict):
+                raise TypeError("DiT prepare_training_inputs must return a dictionary")
+        return micro_batch
 
     def postforward(
         self,
@@ -232,6 +244,17 @@ class DiTTrainer:
         micro_batch: dict[str, Any],
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Compute the flow-matching objective outside the upstream model."""
+        if getattr(self.base.config, "loss_fn", None) is not None:
+            loss = self.base.loss_fn(model_output=outputs, labels=None)
+            if not isinstance(loss, torch.Tensor) or loss.ndim != 0:
+                raise ValueError("Configured DiT loss_fn must return a scalar tensor")
+            scaled_loss = loss / self.base.num_micro_batches
+            metrics = {"loss": scaled_loss}
+            extra_metrics = getattr(outputs, "extra_metrics", None) or {}
+            for name, value in extra_metrics.items():
+                if name not in metrics and isinstance(value, torch.Tensor):
+                    metrics[name] = value.detach() / self.base.num_micro_batches
+            return scaled_loss, metrics
         if "training_target" not in micro_batch:
             raise ValueError("Conditioned DiT batch missing required loss field: training_target")
         prediction = getattr(outputs, "sample", None)
@@ -303,7 +326,8 @@ class DiTTrainer:
         grad_norm = clip_grad_norm_(self.base.model, config.training.max_grad_norm)
         optimizers = self.base.optimizer if isinstance(self.base.optimizer, list) else [self.base.optimizer]
         for optimizer in optimizers:
-            with SkipDTensorDispatch():
+            # Adam moments must keep shard metadata for distributed checkpoint restore.
+            with SkipDTensorDispatch(no_skip={torch.zeros_like}):
                 optimizer.step()
             optimizer.zero_grad()
 
