@@ -181,6 +181,14 @@ This routing does not apply to RL-owned diagnostics.
 | **llamafactory-hp** | LlamaFactory integration surface (activation details → `activation-dev`) |
 | **parallel-strategy-analyzer** | Thin proxy → `skills/parallel-strategy-analyzer` |
 | **sapp-parallel-strategy** | Thin proxy → `skills/sapp-parallel-strategy` (layout advice priced by ND) |
+| **trainer-performance-expert** | Sole user entry for joint Trainer model-code/activation-checkpoint optimization |
+| **trainer-activation-worker** | Internal AC candidate worker; called only by `trainer-performance-expert` |
+| **trainer-model-worker** | Internal model candidate worker; called only by `trainer-performance-expert` |
+
+For joint Trainer performance optimization, enter through
+[trainer-performance-expert](.agent/agents/trainer-performance-expert.md).
+It delegates to the internal workers as needed, owns training and the shared
+experiment budget, and follows the [shared protocol](.agent/agents/trainer-performance-guide.md).
 
 ### Rules (auto-applied by path)
 

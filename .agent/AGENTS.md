@@ -66,6 +66,14 @@ For shell and Python usage, follow each skill's own instructions.
 | **sapp-parallel-strategy** | [SAPP ND search](agents/sapp-parallel-strategy.md) |
 | **simple-code-reviewer** | [Quick code review](agents/simple-code-reviewer.md) |
 | **tensor-dev-expert** | [Tensor parallelism and mesh](agents/tensor-dev-expert.md) |
+| **trainer-performance-expert** | [User entry: joint model/AC performance optimization](agents/trainer-performance-expert.md) |
+| **trainer-activation-worker** | [Internal AC worker; called only by trainer-performance-expert](agents/trainer-activation-worker.md) |
+| **trainer-model-worker** | [Internal model worker; called only by trainer-performance-expert](agents/trainer-model-worker.md) |
+
+For joint Trainer model-code and activation-checkpoint optimization, use only
+`trainer-performance-expert` as the user entry. It calls the two internal workers
+as needed and owns all training launches, the shared budget, and final delivery.
+All three roles load the [shared protocol](agents/trainer-performance-guide.md).
 
 ### Rules and local validation
 
