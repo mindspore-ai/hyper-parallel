@@ -30,7 +30,7 @@ import re
 from copy import copy, deepcopy
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any
 
 import torch
 from torch import nn
@@ -43,7 +43,6 @@ from hyper_parallel.components.checkpoint.huggingface_checkpointer import (
 )
 from hyper_parallel.components.checkpoint.load_groups import (
     LoadReport,
-    copy_into_target,
     join_fqn,
     local_target_tensor,
 )
@@ -456,7 +455,6 @@ def _finalize_model_loading(
     load_report: LoadReport,
     *,
     strict: bool,
-    parameter_initializers: Mapping[str, Callable[[], torch.Tensor]] | None = None,
 ) -> LoadReport:
     """Finalize deferred pretrained loading without replacing distributed parameters."""
     targets = _build_finalize_targets(model)
@@ -464,16 +462,6 @@ def _finalize_model_loading(
     missing_keys = set(load_report.missing_keys)
     unexpected_keys = set(load_report.unexpected_keys)
     loaded_snapshots = _mark_loaded_targets_initialized(targets, loaded_keys)
-
-    initialized = set()
-    for name, factory in (parameter_initializers or {}).items():
-        if name not in targets:
-            raise ValueError(f"Declared initialization target is absent: {name}")
-        if name in missing_keys:
-            copy_into_target(name, factory(), targets[name].tensor)
-            initialized.add(name)
-    _mark_loaded_targets_initialized(targets, initialized)
-    missing_keys.difference_update(initialized)
 
     tied_aliases = _resolve_tied_aliases(model, targets, loaded_keys)
     missing_keys.difference_update(tied_aliases)
@@ -515,7 +503,7 @@ def _finalize_model_loading(
         "Finalized pretrained model state: loaded=%d initialized=%d ignored_missing=%d "
         "ignored_unexpected=%d unresolved_missing=%d unexpected=%d",
         len(finalized_report.loaded_keys),
-        len(initialization_targets) + len(initialized),
+        len(initialization_targets),
         ignored_missing,
         ignored_unexpected,
         len(finalized_report.missing_keys),

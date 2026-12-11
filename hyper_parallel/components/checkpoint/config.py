@@ -85,5 +85,3 @@ class CheckpointingConfig:
     save_consolidated: Literal["none", "final", "every"] = "final"
     staging_dir: Optional[str] = None
     best_metric_key: str = "default"
-
-    save_peft_adapter: bool = False
