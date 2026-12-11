@@ -90,6 +90,7 @@ class VLMTrainer:
         self.base.model_integration.attach_optimizer(self.base.optimizer)
         self.base._build_lr_scheduler()
         self.base._build_training_context()
+        self.base._build_graph_compiler()
         self.base._init_callbacks()
 
     def _build_model_assets(self) -> None:
@@ -311,7 +312,10 @@ class VLMTrainer:
         total_loss = 0.0
         total_loss_dict = defaultdict(int)
 
-        if getattr(self.base.model, "_hp_pipeline_partition", None) is not None:
+        if (
+            getattr(self.base.model, "_hp_pipeline_partition", None) is not None
+            or self.base.graph_pipeline_enabled
+        ):
             if self.base.config.pipeline.schedule == "mpipe":
                 # Full MPipe transpose distributes microbatches round-robin within the PP group.
                 def _read_microbatch(index: int) -> tuple[dict, dict]:

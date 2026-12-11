@@ -1,15 +1,15 @@
-# VPP Example (Graph-Pass Interleaved 1F1B)
+# VPP Example (Config-Driven Graph Pipeline Parallel)
 
-Virtual pipeline-parallel (VPP) training with HyperParallel graph mode. The
-joint forward+backward FX graph is sliced into per-rank *virtual* stages by
-`PpPass` — **at graph level**, in contrast to torchtitan, which splits the
-model itself (deepcopy + layer deletion) before wrapping chunks in
-`PipelineStage`.
+Virtual pipeline-parallel (VPP) training with HyperParallel graph mode. A
+`TrainerConfig` YAML drives `TextTrainer`; the joint forward+backward FX graph
+is sliced into per-rank *virtual* stages by `PpPass` — **at graph level**, in
+contrast to torchtitan, which splits the model itself (deepcopy + layer
+deletion) before wrapping chunks in `PipelineStage`.
 
 The shipped config runs **2 physical ranks × 2 chunks = 4 virtual stages**
 with `ScheduleInterleaved1F1B`: rank `r` owns virtual stages
-`r, r + pp_degree, ...`, and the schedule interleaves forwards/backwards
-across those chunks to shrink the pipeline bubble.
+`r, r + pp_size, ...`, and the schedule interleaves forwards/backwards across
+those chunks.
 
 ## Quick start
 
@@ -19,17 +19,69 @@ cd hyper_parallel/compile/examples/pipeline_parallel
 # 2 physical ranks, 2 virtual stages each (4 virtual stages total)
 bash run_2cards.sh
 
-# or manually:
-torchrun --nproc_per_node=2 train.py --config config.yaml
+# or manually from the repository root:
+torchrun --nproc_per_node=2 scripts/train_lm.py \
+    hyper_parallel/compile/examples/pipeline_parallel/config.yaml
 ```
 
-On an NPU node the process group uses hccl automatically; other platforms
-fall back to gloo.
+The launcher uses the shared `scripts/train_lm.py` entry, exactly like the
+other graph-mode examples. `training.backend: nccl` is auto-mapped to `hccl` on
+NPU and `gloo` on CPU, so the same config runs on every platform.
+
+## Files
+
+- `config.yaml` — the complete `TrainerConfig`: toy model, synthetic data,
+  graph capture, and pipeline topology.
+- `model.py` — toy causal LM plus the minimal model adapter that advertises
+  its top-level `layers` container for eager/graph PP.
+- `data.py` — constant synthetic batch / collator / get-batch targets.
+- `run_2cards.sh` — 2-rank launcher for `scripts/train_lm.py`.
+
+## Pipeline config
+
+Eager and graph mode read the same YAML fields:
+
+```yaml
+accelerator:
+  pp_size: 2                    # physical pipeline ranks
+pipeline:
+  schedule: interleaved_1f1b
+  virtual_stages_per_rank: 2    # pp_size * 2 == 4 virtual stages
+  split_points: [1, 2, 3]       # eager PipelineConfig.split_points
+training:
+  global_batch_size: 8
+  micro_batch_size: 4
+compile:
+  enabled: true
+  use_joint_graph: true
+fsdp_config:
+  dp_shard_size: 1              # pure PP
+```
+
+`build_pass_config_from_trainer_config` projects these onto graph-mode
+`PassConfig`:
+
+| TrainerConfig | PassConfig |
+|---|---|
+| `accelerator.pp_size` | `pp_enabled` / `pp_degree` |
+| `pipeline.schedule` | `pp_schedule` (`mpipe` is eager-only) |
+| `pipeline.virtual_stages_per_rank` | `pp_chunks` |
+| `pipeline.split_points` | `pp_split_points` |
+| `training.micro_batch_size` | `pp_microbatch_size` |
+
+`split_points` are global decoder-layer indices relative to the model
+adapter's `layers_fqn` (here `layers`), matching eager `partition_model`.
+`PpPass` cuts the graph at the same virtual-stage boundaries, including
+embedding/norm/head sibling ownership. Omit `split_points` to use the generic
+automatic even-by-layers split.
 
 ## How it works
 
 ```text
-joint graph (fwd+bwd, params as static placeholders)
+TrainerConfig YAML
+        │  TextTrainer (optimizer / data / train loop)
+        ▼
+GraphCompiler: joint fwd+bwd trace + PassConfig projection
         │  FSDPPass (off here) / PpPass
         ▼
 per-virtual-stage slices: fwd_gm + bwd_gm  ── boundary act/grad via isend/irecv
@@ -38,96 +90,72 @@ per-virtual-stage slices: fwd_gm + bwd_gm  ── boundary act/grad via isend/ir
 ScheduleInterleaved1F1B installed as a call_module node in the graph stub
         │
         ▼
-GraphTrainer runs graph_module(*state, *inputs) unchanged; user inputs are
-routed by dataflow to every stage that consumes them (no arity constraint)
+TextTrainer calls graph_module(*state, *inputs); user inputs are routed by
+dataflow to every stage that consumes them (no arity constraint)
 ```
 
-1. **Node → virtual-stage attribution** — every FX node is mapped to a
-   virtual stage via its `nn_module_stack` metadata; parameters (static
-   placeholders) are attributed by FQN ancestor walk against the stage plan.
-2. **Boundary detection** — the activation crossing virtual stage k → k+1
-   (and the backward gradient crossing back) is located.
-3. **Graph surgery** — each virtual stage's nodes are sliced into a forward
-   subgraph and a backward subgraph; forward outputs (boundary activation +
-   every intermediate the backward needs) become backward placeholders.
-4. **Live-model pruning** — foreign-stage submodules are removed in place,
-   so `model.parameters()` / the optimizer only see this rank's virtual
-   stages.
-5. **Schedule install** — `ScheduleInterleaved1F1B` (eager
-   `dist.isend`/`irecv`, microbatched, grads averaged over microbatches) is
-   installed as a `call_module` node, surviving recompiles; the trainer needs
-   zero PP awareness.
+1. **Config projection** — the Trainer topology is projected onto
+   `PassConfig`; no example-local `GraphTrainer` or `GraphParallelPlan`.
+2. **Node → virtual-stage attribution** — every FX node maps to a virtual
+   stage via `nn_module_stack`; parameters are attributed by FQN ancestor
+   walk against the stage plan.
+3. **Boundary detection** — activations crossing a cut ship forward;
+   gradients ship backward.
+4. **Graph surgery** — each virtual stage is sliced into forward/backward
+   subgraphs; forward outputs become backward placeholders.
+5. **Live-model pruning** — foreign-stage submodules are removed in place, so
+   `model.parameters()` / the optimizer see only this rank's virtual stages.
+6. **Schedule install** — `ScheduleInterleaved1F1B` is installed as a
+   `call_module` node and survives recompiles.
 
-## Stage split options
+## Constraints
 
-**Automatic (default)** — the first top-level `nn.ModuleList` with at
-least `pp_degree * pp_chunks` entries is the layer container; it is
-distributed evenly across the virtual stages. Modules before it go to virtual
-stage 0, modules after it to the last virtual stage:
-
-```yaml
-pp: {}   # omit stages -> auto even split across virtual stages
-```
-
-For this example the automatic plan is:
-
-```text
-virtual 0 (rank 0) -> [tok_embeddings, layers.0]
-virtual 1 (rank 1) -> [layers.1]
-virtual 2 (rank 0) -> [layers.2]
-virtual 3 (rank 1) -> [layers.3, norm, lm_head]
-```
-
-**Manual** — exact module FQNs per virtual stage (no wildcards; one list per
-virtual stage):
-
-```yaml
-pp:
-  stages:
-    - [tok_embeddings, layers.0]
-    - [layers.1]
-    - [layers.2]
-    - [layers.3, norm, lm_head]
-```
-
-Both come from `GraphParallelPlan.pp_stage(stage_idx, fqns)` /
-`create_plan_from_yaml`.
-
-## Configuration reference (`parallel:` section)
-
-| Key | Default | Meaning |
-|-----|---------|---------|
-| `pp_enabled` | `false` | Opt in to the PP pass |
-| `pp_degree` | `null` | `null` → `world_size` (physical pipeline ranks) |
-| `pp_chunks` | `1` | Virtual stages per rank; this example uses `2` |
-| `pp_microbatch_size` | `1` | Samples per microbatch; batch must be divisible |
-| `pp_schedule` | `"gpipe"` | `"gpipe"`, `"1f1b"`, or `"vpp"` / `"interleaved_1f1b"` (example uses `vpp`) |
-| `enable_overlap` | `true` | No-op under PP (the schedule overlaps at Python level) |
-
-## Current constraints
-
-- **Pure PP by default**: `fsdp_enabled=False`. The PP+FSDP / PP+DDP hybrid
-  is supported through the compiler's 2-D `(pp, DP)` mesh: set
-  `fsdp_enabled=True` plus `pp_degree` and `fsdp_degree` /
-  `dp_replicate_degree` with `pp_degree * dp_degree == world_size` — the
-  intra-stage DP group and the cross-stage `pp` group are registered
-  automatically (PP-outer rank layout: each stage's DP ranks are
-  contiguous). PP+HSDP and PP composed with an external `MeshContext` are
-  not supported yet.
-- **Microbatch-shaped compile**: the trainer must `compile()` once with a
-  microbatch-shaped sample (see `train.py`) — the traced graph bakes view
-  sizes for one microbatch, and the schedule slices every full batch into
-  matching microbatches at runtime.
-- **Multi-value stage cuts**: every value crossing a cut ships over P2P
-  (tensors as-is, int scalars packed as 0-d int64). Gradients flow back
-  during the backward sweep.
-- **Schedule choice**: this example uses `pp_schedule: vpp` (alias
-  `interleaved_1f1b`) with `pp_chunks: 2`. The model is split into
-  `pp_degree * pp_chunks` virtual stages and the classic
-  interleaved-1F1B warmup / steady / cooldown order pipelines them. A manual
-  plan must declare one FQN list per virtual stage.
-  To reproduce the previous non-VPP example, set `pp_chunks: 1` and
-  `pp_schedule: 1f1b` (or `gpipe`); the virtual stage count then collapses
-  back to `pp_degree`.
-- Loss is only real on the last virtual stage; other stages return a zero
-  scalar (see `Last-stage loss:` in the run output for convergence).
+- **Pure PP by default**: `fsdp_config.dp_shard_size: 1`. The PP+DP hybrid
+  needs the compiler's 2-D `(pp, DP)` mesh with
+  `pp_size * dp_degree == world_size`; PP+HSDP is not supported yet.
+- **Graph PP is eager-adapter aligned for explicit cuts**:
+  `pipeline.split_points` requires the model adapter's `layers_fqn`. The toy
+  model registers a minimal adapter in `model.py`; without an adapter, omit
+  `split_points` and let the graph auto split run.
+- **Whole optimizer step per graph call**: `TextTrainer` hands every
+  microbatch of one optimizer step to
+  `GraphCompiler.forward_backward_micro_batches`, matching eager
+  `pipeline_forward_backward`. Each microbatch's inputs are forwarded
+  verbatim (no step-batch concatenation or slicing copy); the schedule
+  indexes them directly, so per-microbatch (0-dim/scalar) inputs behave as in
+  eager. The graph is still traced once on the first microbatch, so every
+  microbatch in a step must share its tensor shapes (a shape mismatch is
+  rejected up front; dynamic tracing relaxes this); `training.micro_batch_size`
+  still defines the per-microbatch sample count used for the `1f1b`
+  microbatch-count check. Non-tensor inputs (Python `int`/`bool`/`str`/`None`)
+  are baked into the graph as constants, so a value that drives Python control
+  flow selects one branch at trace time: keep them identical across every
+  microbatch and step, or a same-type change (e.g. `False` -> `True`) is
+  rejected instead of silently replaying the first branch.
+- **MPipe** is eager-only. `1f1b` is available for graph PP whenever one
+  optimizer step yields at least `pp_size` microbatches
+  (`global_batch_size // micro_batch_size`, an upper bound before the
+  data-parallel split); otherwise use `gpipe` or `interleaved_1f1b`. (`vpp`
+  only exists as a `PassConfig.pp_schedule` alias, not as a
+  `pipeline.schedule` value.)
+- **Tied input/output embeddings are rejected** for every graph PP path
+  (manual plan, explicit `split_points`, auto split): the shared
+  embedding/`lm_head` weight would land on different stages and the per-rank
+  copies would diverge without cross-stage gradient sync. Set
+  `tie_word_embeddings=False` or run without PP.
+- **No decoder-loop-shared siblings**: an `nn_module_stack`-traced module that
+  lives beside the layer container but feeds every layer (e.g. a
+  `rotary_emb`/position-embedding sibling) is assigned to a single stage by the
+  split, so its output would have to flow backwards across a cut. `PpPass`
+  rejects that dataflow; recompute such a module per stage or keep it out of
+  the pipeline split. Simple `embed → layers → norm/head` models are fine.
+- The whole-step Trainer entry (`forward_backward_micro_batches`) has the
+  loss-owning stage broadcast its per-microbatch rows, so every pipeline rank
+  reports the same step loss and metrics. The single-call `forward_backward`
+  entry keeps the legacy last-stage-only view (zeros elsewhere).
+- The graph PP schedule returns the loss plus the traced `loss_dict` metrics
+  from the last virtual stage. Metrics that are not last-stage forward values
+  are dropped with a warning (the loss is still reported and normalized).
+  Because the graph is traced once, every microbatch in every step must export
+  the same metric key set; eager PP may vary the keys per microbatch, graph PP
+  cannot.

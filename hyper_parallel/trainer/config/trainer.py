@@ -106,18 +106,61 @@ class TrainerConfig:
             raise ValueError("hyper_offload cannot be combined with activation swapping")
 
     def _validate_pipeline(self) -> None:
-        """Validate eager pipeline schedules, topology, and checkpoint export."""
+        """Validate pipeline schedules, topology, and checkpoint export."""
         graph_mode = self.compile.selects_graph_compiler()
-        if self.compile.enabled and not graph_mode and self.accelerator.pp_size > 1:
+        pipeline_parallel = self.accelerator.pp_size > 1
+        if self.compile.enabled and not graph_mode and pipeline_parallel:
             raise ValueError("compile is not supported together with pipeline parallelism")
-        eager_pipeline = self.accelerator.pp_size > 1 and not graph_mode
-        if self.pipeline.schedule in ("interleaved_1f1b", "mpipe") and not eager_pipeline:
-            raise ValueError(f"{self.pipeline.schedule} requires eager Trainer PP with pp_size > 1")
-        if self.pipeline.schedule == "mpipe" and (self.accelerator.tp_size != 1 or self.accelerator.cp_size != 1
-                                                  or self.accelerator.encoder_parallel.enabled):
+        if self.pipeline.schedule == "mpipe":
+            self._validate_mpipe(pipeline_parallel and not graph_mode)
+        elif self.pipeline.schedule == "interleaved_1f1b" and not pipeline_parallel:
+            raise ValueError("interleaved_1f1b requires pp_size > 1")
+        self._validate_graph_pipeline_topology(graph_mode, pipeline_parallel)
+        if self.checkpoint.save_hf_weights and pipeline_parallel:
+            raise ValueError(
+                "HF export cannot gather pipeline stages. Use "
+                "checkpoint.save_ckpt for DCP"
+            )
+
+    def _validate_graph_pipeline_topology(
+        self, graph_mode: bool, pipeline_parallel: bool
+    ) -> None:
+        """Reject graph-PP combinations whose mesh the graph passes cannot build."""
+        if not (graph_mode and pipeline_parallel):
+            return
+        if self._sharded_dp_enabled():
+            raise ValueError(
+                "graph-mode pipeline parallelism cannot be combined with "
+                "FSDP/EDP sharding yet: the Trainer always attaches an automodel "
+                "mesh context, and the PP+DP hybrid needs a self-built "
+                "(pp, DP) mesh. Run pure PP (dp_shard_size=1) or disable "
+                "pipeline parallelism"
+            )
+        if self.accelerator.ep_size > 1:
+            raise ValueError(
+                "graph-mode pipeline parallelism cannot be combined with expert "
+                "parallelism yet: Graph EP requires pp_size=1"
+            )
+        if self.accelerator.encoder_parallel.enabled:
+            raise ValueError(
+                "graph-mode pipeline parallelism cannot be combined with encoder "
+                "parallelism, which requires pp_size=1"
+            )
+
+    def _sharded_dp_enabled(self) -> bool:
+        """Whether FSDP/EDP sharding is requested, matching the graph projection."""
+        return (
+            self.fsdp_config.dp_shard_size > 1
+            or self.fsdp_config.edp_shard_size > 1
+        )
+
+    def _validate_mpipe(self, eager_pipeline: bool) -> None:
+        """Validate the eager-only MPipe VLM topology constraints."""
+        if not eager_pipeline:
+            raise ValueError("mpipe requires eager Trainer PP with pp_size > 1")
+        if (self.accelerator.tp_size != 1 or self.accelerator.cp_size != 1
+                or self.accelerator.encoder_parallel.enabled):
             raise ValueError("MPipe VLM training requires TP1, CP1 and encoder_parallel disabled")
-        if self.checkpoint.save_hf_weights and eager_pipeline:
-            raise ValueError("HF export cannot gather eager pipeline stages. Use checkpoint.save_ckpt for DCP")
 
     def __post_init__(self) -> None:
         """Validate combinations that span multiple config sections."""

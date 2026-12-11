@@ -52,6 +52,122 @@ def iter_optimizer_leaves(optimizer: Any) -> Iterator[Any]:
     yield optimizer
 
 
+def _prune_optimizer_state(state: Any, removed_ids: set[int]) -> None:
+    """Drop state entries keyed by a parameter the pruned model no longer owns.
+
+    Args:
+        state: One leaf optimizer's parameter-keyed state mapping.
+        removed_ids: Identities of model parameters removed by partitioning.
+    """
+    if not isinstance(state, dict):
+        return
+    for parameter in list(state.keys()):
+        if isinstance(parameter, torch.Tensor) and id(parameter) in removed_ids:
+            state.pop(parameter, None)
+
+
+def _prune_optimizer_groups(groups: Any, removed_ids: set[int]) -> int:
+    """Remove pruned parameters from one leaf optimizer's parameter groups.
+
+    Args:
+        groups: Leaf optimizer parameter groups.
+        removed_ids: Identities of model parameters removed by partitioning.
+
+    Returns:
+        The number of stale parameter slots removed.
+    """
+    if not isinstance(groups, list):
+        return 0
+    removed = 0
+    for group in groups:
+        params = group.get("params")
+        if not isinstance(params, list):
+            continue
+        kept = [parameter for parameter in params if id(parameter) not in removed_ids]
+        if len(kept) != len(params):
+            removed += len(params) - len(kept)
+            group["params"] = kept
+    return removed
+
+
+def _removed_optimizer_param_ids(optimizers: Any, removed_model_ids: set[int]) -> set[int]:
+    """Extend the removed model-param ids with any mapped optimizer-owned params.
+
+    A precision wrapper (e.g. ``Float16OptimizerWithFloat16Params``) keeps
+    FP32 main parameters registered in the leaf optimizer groups instead of the
+    model parameters. When its identity map is already populated, a removed
+    model parameter's main parameter must be pruned too, or checkpoint
+    state-dict building still sees a group entry with no model FQN.
+
+    Args:
+        optimizers: One optimizer or a list of optimizer wrappers.
+        removed_model_ids: Identities of model parameters removed by PP.
+
+    Returns:
+        ``removed_model_ids`` plus the identities of their mapped main params.
+    """
+    entries = optimizers if isinstance(optimizers, (list, tuple)) else [optimizers]
+    ids = set(removed_model_ids)
+    stack = list(entries)
+    seen: set[int] = set()
+    while stack:
+        obj = stack.pop()
+        if id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        mapping = getattr(obj, "model_param_by_optimizer_param", None)
+        if isinstance(mapping, dict):
+            for optimizer_param, model_param in mapping.items():
+                if id(model_param) in removed_model_ids:
+                    ids.add(id(optimizer_param))
+        children = getattr(obj, "chained_optimizers", None)
+        if children:
+            stack.extend(children)
+        inner = getattr(obj, "optimizer", None)
+        if inner is not None and inner is not obj:
+            stack.append(inner)
+    return ids
+
+
+def prune_optimizer_parameters(compiler: Any, optimizers: Any) -> int:
+    """Drop model parameters removed by graph partitioning from optimizer groups.
+
+    ``PpPass`` prunes foreign-stage modules from the live model, but the
+    optimizer is built from the full model before the lazy compile. Its leaf
+    ``param_groups`` still reference the removed parameters, so the distributed
+    checkpoint optimizer state-dict builder cannot map their saved IDs onto the
+    pruned model and the first checkpoint save raises ``KeyError``. Remove those
+    parameters, and any state keyed by them, once the live model is known.
+
+    Only parameters present before partitioning and absent afterwards are
+    removed, together with any precision-wrapper main parameters map to them,
+    so optimizer-owned tensors with no model backing are left untouched.
+
+    Args:
+        compiler: Compiled graph compiler owning the pruned live model.
+        optimizers: One optimizer or a list of optimizers whose leaf parameter
+            groups should be aligned with the live model.
+
+    Returns:
+        The number of stale parameter slots removed.
+    """
+    registered = {id(parameter) for parameter in compiler.model.parameters()}
+    previous = getattr(compiler, "_pre_compile_parameter_ids", None)
+    removed_ids = (previous - registered) if previous is not None else set()
+    if not removed_ids:
+        return 0
+    removed_ids = _removed_optimizer_param_ids(optimizers, removed_ids)
+    entries = optimizers if isinstance(optimizers, (list, tuple)) else [optimizers]
+    removed = 0
+    for optimizer in entries:
+        for leaf in iter_optimizer_leaves(optimizer):
+            _prune_optimizer_state(getattr(leaf, "state", None), removed_ids)
+            removed += _prune_optimizer_groups(
+                getattr(leaf, "param_groups", None), removed_ids
+            )
+    return removed
+
+
 def reshard_state_tensor(
     tensor: Any,
     full_shape: Sequence[int],

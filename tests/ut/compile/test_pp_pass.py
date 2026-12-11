@@ -88,7 +88,7 @@ import warnings
 import weakref
 from contextlib import contextmanager
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, Iterator, List, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 from unittest.mock import MagicMock, patch
 
 
@@ -105,7 +105,10 @@ from hyper_parallel.compile.pass_config import PP_SCHEDULES, PassConfig  # pylin
 from hyper_parallel.compile.passes.inductor_pass import InductorPass  # pylint: disable=C0413
 from hyper_parallel.compile.passes.parallel.pp_pass import (  # pylint: disable=C0413
     PpPass,
+    _BWD,
+    _FWD,
     _auto_stage_split,
+    _container_stage_plan,
 )
 from hyper_parallel.compile.passes.parallel.pp_schedule import (  # pylint: disable=C0413
     SCHEDULE_REGISTRY,
@@ -152,14 +155,19 @@ def _stack(*fqns: str) -> dict:
     return stack
 
 
-def _mini_llm_joint_graph(extra_cross: bool = False) -> fx.GraphModule:
+def _mini_llm_joint_graph(
+    extra_cross: bool = False, metric: bool = False, bad_metric: bool = False
+) -> fx.GraphModule:
     """Joint fwd+bwd graph for a 4-module mini LLM (2-stage split target).
 
     Forward: x -> embed -> lin0 -> lin1 -> head -> loss (all ``[4, 4]``
     matmul/add chains; op semantics are irrelevant — the pass only does
     graph surgery). Backward nodes carry ``autograd_backward`` and the
     forward's module stack. The single crossing values are ``h1`` (fwd,
-    stage0 -> stage1) and ``g_h1`` (bwd, stage1 -> stage0).
+    stage0 -> stage1) and ``g_h1`` (bwd, stage1 -> stage0). ``metric=True``
+    appends one trailing ``loss_dict`` output produced by the last stage;
+    ``bad_metric=True`` (with ``metric``) adds a second metric owned by
+    stage zero, which graph PP cannot export.
     """
     g = fx.Graph()
     ew, eb = g.placeholder("embed_weight"), g.placeholder("embed_bias")
@@ -228,7 +236,20 @@ def _mini_llm_joint_graph(extra_cross: bool = False) -> fx.GraphModule:
     if extra_cross:
         h0.meta["val"] = torch.empty(4, 4)
 
-    g.output([loss, g_ew, g_eb, g_l0w, g_l0b, g_l1w, g_l1b, g_hw, g_hb])
+    outputs = [loss, g_ew, g_eb, g_l0w, g_l0b, g_l1w, g_l1b, g_hw, g_hb]
+    if metric:
+        # A traced ``loss_dict`` value: a forward node of the last stage,
+        # emitted after the gradients.
+        metric_node = fwd(torch.sum, (logits,), "head")
+        metric_node.meta["val"] = torch.empty(())
+        outputs.append(metric_node)
+    if bad_metric:
+        # A second metric owned by stage zero: not exportable from the last
+        # stage's forward outputs.
+        bad_metric_node = fwd(torch.sum, (h0,), "embed")
+        bad_metric_node.meta["val"] = torch.empty(())
+        outputs.append(bad_metric_node)
+    g.output(outputs)
     # Real traced graphs carry FakeTensor 'val' meta on every node; the
     # pass sizes P2P receive buffers from it. Mirror that here.
     for node in g.nodes:
@@ -238,6 +259,10 @@ def _mini_llm_joint_graph(extra_cross: bool = False) -> fx.GraphModule:
     gm.state_fqns = list(_ALL_STATE)
     gm.state_is_param = [True] * len(_ALL_STATE)
     gm.num_state_inputs = len(_ALL_STATE)
+    if metric:
+        gm.loss_dict_keys = ["foundation_loss"]
+    if bad_metric:
+        gm.loss_dict_keys = ["foundation_loss", "embed_metric"]
     return gm
 
 
@@ -370,6 +395,7 @@ def _build_pp_stages(
     plan: GraphParallelPlan,
     cfg: PassConfig,
     pp_degree: int = 2,
+    pass_kwargs: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[int, nn.Module], Dict[int, Any]]:
     """Run ``PpPass`` as every rank; return ``({rank: model}, {rank: schedule})``.
 
@@ -381,7 +407,9 @@ def _build_pp_stages(
         jg = jg_factory()
         model = model_factory()
         with _patch_dist(world_size=pp_degree, rank=rank):
-            PpPass(parallel_plan=plan).run(jg.graph_module, cfg, model=model)
+            PpPass(parallel_plan=plan).run(
+                jg.graph_module, cfg, model=model, **(pass_kwargs or {})
+            )
         # Terminal backend compilation runs AFTER PpPass and compiles the
         # schedule's per-stage subgraphs (cfg.inductor_mode == "off" is a
         # no-op). Keep it inside the loop so each rank's schedule is compiled.
@@ -454,6 +482,29 @@ class TestPpPassRunGuards(unittest.TestCase):
             with self.assertRaises(ValueError) as ctx:
                 PpPass().run(gm, cfg)
         self.assertIn("model", str(ctx.exception))
+
+    def test_run_forwards_projected_split_points_to_stage_plan(self):
+        """``run`` threads ``PassConfig.pp_split_points`` into the stage plan."""
+        cfg = PassConfig(
+            fsdp_enabled=False,
+            pp_enabled=True,
+            pp_degree=2,
+            pp_microbatch_size=1,
+            pp_split_points=[2],
+        )
+        gm = _mini_llm_joint_graph()
+        model = MiniLLM()
+        captured = {}
+        original = PpPass._resolve_stage_plan
+
+        def spy(self, model, num_stages, split_points=None):
+            captured["split_points"] = split_points
+            return original(self, model, num_stages)
+
+        with _patch_dist(world_size=2, rank=0):
+            with patch.object(PpPass, "_resolve_stage_plan", spy):
+                PpPass(parallel_plan=_manual_plan()).run(gm, cfg, model=model)
+        self.assertEqual(captured["split_points"], [2])
 
     def test_run_rejects_fsdp_hybrid_without_mesh(self):
         """Test PP+FSDP without a mesh is rejected (1-D fallback can't host PP)."""
@@ -742,6 +793,75 @@ class TestPpPassErrors(unittest.TestCase):
         self.assertIn("stage 0", str(ctx.exception))
         self.assertIn("stage 2", str(ctx.exception))
 
+    def test_reverse_forward_flow_rejected(self):
+        """A forward value consumed on an earlier stage is rejected.
+
+        A decoder-loop-shared module (e.g. ``rotary_emb``) pinned to a later
+        stage produces this shape: the value is made on the last stage but
+        consumed by layer 0 on the first stage. The forward pass only ships
+        activations toward higher stages, so this must fail up front — even
+        when the two stages are adjacent (``abs == 1``), which the skip-stage
+        check alone does not catch.
+        """
+        graph = fx.Graph()
+        shared = graph.placeholder("shared")
+        layer0 = graph.call_function(torch.add, (shared, shared))
+        loss = graph.call_function(torch.sum, (layer0,))
+        graph.output([loss])
+        gm = fx.GraphModule({}, graph)
+        node_phase = {shared: _FWD, layer0: _FWD, loss: _FWD}
+        # Adjacent reverse (abs == 1) is the previously-missed case.
+        with self.assertRaisesRegex(ValueError, "earlier stage"):
+            PpPass._validate_adjacent_dataflow(  # pylint: disable=protected-access
+                gm, {shared: 1, layer0: 0, loss: 0}, node_phase
+            )
+        # Non-adjacent reverse still trips the skip-stage check.
+        with self.assertRaisesRegex(ValueError, "neighbouring stages"):
+            PpPass._validate_adjacent_dataflow(  # pylint: disable=protected-access
+                gm, {shared: 3, layer0: 0, loss: 0}, node_phase
+            )
+
+    def test_reverse_backward_flow_allowed(self):
+        """Backward gradients legitimately flow from a later stage to an earlier one."""
+        graph = fx.Graph()
+        shared = graph.placeholder("shared")
+        layer0 = graph.call_function(torch.add, (shared, shared))
+        loss = graph.call_function(torch.sum, (layer0,))
+        graph.output([loss])
+        gm = fx.GraphModule({}, graph)
+        node_phase = {shared: _BWD, layer0: _BWD, loss: _BWD}
+        PpPass._validate_adjacent_dataflow(  # pylint: disable=protected-access
+            gm, {shared: 1, layer0: 0, loss: 0}, node_phase
+        )
+
+    def test_replicated_user_input_spans_non_adjacent_stages(self):
+        """A user input consumed on stages 0 and 2 is replicated, not shipped.
+
+        ``_route_user_inputs`` pins a multi-consumer input to its first stage
+        and hands every rank the full input list, so the adjacent-dataflow
+        check must not treat its non-adjacent consumers as a skip connection.
+        A state placeholder with the same stages must still be rejected.
+        """
+        graph = fx.Graph()
+        shared = graph.placeholder("shared")
+        consumer0 = graph.call_function(torch.add, (shared, shared))
+        consumer2 = graph.call_function(torch.mul, (shared, shared))
+        graph.output((consumer0, consumer2))
+        gm = fx.GraphModule({}, graph)
+        node_stage = {shared: 0, consumer0: 0, consumer2: 2}
+        node_phase = {
+            shared: _FWD,
+            consumer0: _FWD,
+            consumer2: _FWD,
+        }
+        PpPass._validate_adjacent_dataflow(  # pylint: disable=protected-access
+            gm, node_stage, node_phase, {shared}
+        )
+        with self.assertRaisesRegex(ValueError, "neighbouring stages"):
+            PpPass._validate_adjacent_dataflow(  # pylint: disable=protected-access
+                gm, node_stage, node_phase
+            )
+
 
 class TestPruneLiveModel(unittest.TestCase):
     """``_prune_live_model`` handles container elements with descendant cuts."""
@@ -827,6 +947,142 @@ class TestAutoStageSplit(unittest.TestCase):
         """Test ``pp_degree < 2`` cannot produce a split."""
         with self.assertRaises(ValueError):
             _auto_stage_split(MiniLLM(), 1)
+
+
+class TestExplicitStagePlan(unittest.TestCase):
+    """Explicit eager split points resolved against the adapter container."""
+
+    @staticmethod
+    def _nested_model() -> nn.Module:
+        """Return an HF-shaped model with a nested ``model.layers`` container."""
+
+        class NestedModel(nn.Module):
+            """Nested decoder container plus embedding/head siblings."""
+
+            def __init__(self) -> None:
+                """Initialize four layers and endpoint modules."""
+                super().__init__()
+                self.model = nn.Module()
+                self.model.embed = nn.Linear(4, 4)
+                self.model.layers = nn.ModuleList([nn.Linear(4, 4) for _ in range(4)])
+                self.model.norm = nn.Linear(4, 4)
+                self.lm_head = nn.Linear(4, 4)
+
+        return NestedModel()
+
+    def test_nested_container_split_points(self):
+        """Cuts index the nested decoder container; even split matches [2]."""
+        expected = [
+            ["model.embed", "model.layers.0", "model.layers.1"],
+            ["model.layers.2", "model.layers.3", "model.norm", "lm_head"],
+        ]
+        self.assertEqual(
+            _container_stage_plan(self._nested_model(), "model.layers", 2, [2]),
+            expected,
+        )
+        self.assertEqual(
+            _container_stage_plan(self._nested_model(), "model.layers", 2),
+            expected,
+        )
+
+    def test_nested_endpoints_follow_forward_order(self):
+        """Shallow-before then deep-before lead; deep-after then shallow-after trail."""
+
+        class DeepModel(nn.Module):
+            """Root ``pre`` before ``model`` and root ``lm_head`` after it."""
+
+            def __init__(self) -> None:
+                """Build nested decoder plus root endpoints."""
+                super().__init__()
+                self.pre = nn.Linear(4, 4)
+                self.model = nn.Module()
+                self.model.embed = nn.Linear(4, 4)
+                self.model.layers = nn.ModuleList([nn.Linear(4, 4) for _ in range(4)])
+                self.model.norm = nn.Linear(4, 4)
+                self.lm_head = nn.Linear(4, 4)
+
+        stages = _container_stage_plan(DeepModel(), "model.layers", 2, [2])
+        self.assertEqual(
+            stages,
+            [
+                ["pre", "model.embed", "model.layers.0", "model.layers.1"],
+                ["model.layers.2", "model.layers.3", "model.norm", "lm_head"],
+            ],
+        )
+
+    def test_wrong_cut_count_rejected(self):
+        """The cut count must equal ``num_stages - 1``."""
+        with self.assertRaisesRegex(ValueError, "cuts"):
+            _container_stage_plan(self._nested_model(), "model.layers", 2, [1, 2])
+
+    def test_resolve_stage_plan_uses_adapter_container(self):
+        """``PpPass`` resolves split points through the model adapter."""
+        pas = PpPass()
+        with patch(
+            "hyper_parallel.compile.passes.parallel.pp_pass."
+            "resolve_pipeline_layers_fqn",
+            return_value="layers",
+        ):
+            stages = pas._resolve_stage_plan(  # pylint: disable=protected-access
+                ContainerModel(num_layers=4), 2, [2]
+            )
+        self.assertEqual(
+            stages,
+            [
+                ["tok_embeddings", "layers.0", "layers.1"],
+                ["layers.2", "layers.3", "norm", "lm_head"],
+            ],
+        )
+
+    def test_auto_stage_plan_uses_adapter_container(self):
+        """No explicit cuts resolves the adapter container, not top-level children."""
+        with patch(
+            "hyper_parallel.compile.passes.parallel.pp_pass."
+            "resolve_pipeline_layers_fqn",
+            return_value="model.layers",
+        ):
+            stages = PpPass._auto_stage_plan(  # pylint: disable=protected-access
+                self._nested_model(), 2
+            )
+        self.assertEqual(
+            stages,
+            [
+                ["model.embed", "model.layers.0", "model.layers.1"],
+                ["model.layers.2", "model.layers.3", "model.norm", "lm_head"],
+            ],
+        )
+
+    def test_auto_stage_plan_falls_back_without_adapter(self):
+        """Models with no pipeline adapter keep the generic top-level split."""
+        with patch(
+            "hyper_parallel.compile.passes.parallel.pp_pass."
+            "resolve_pipeline_layers_fqn",
+            side_effect=AttributeError("no config"),
+        ):
+            stages = PpPass._auto_stage_plan(MiniLLM(), 2)  # pylint: disable=protected-access
+        self.assertEqual(stages, [["embed", "lin0"], ["lin1", "head"]])
+
+    def test_manual_plan_conflicts_with_split_points(self):
+        """A manual FQN stage plan and explicit split points are exclusive."""
+        pas = PpPass(parallel_plan=_manual_plan())
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            pas._resolve_stage_plan(  # pylint: disable=protected-access
+                MiniLLM(), 2, [2]
+            )
+
+    def test_tied_embeddings_rejected_for_auto_and_manual_plans(self):
+        """Every graph PP path refuses tied endpoints that would span ranks."""
+        auto_model = ContainerModel(num_layers=4)
+        auto_model.config = SimpleNamespace(tie_word_embeddings=True)
+        manual_model = MiniLLM()
+        manual_model.config = SimpleNamespace(tie_word_embeddings=True)
+        for name, (pas, model) in {
+            "auto": (PpPass(), auto_model),
+            "manual": (PpPass(parallel_plan=_manual_plan()), manual_model),
+        }.items():
+            with self.subTest(case=name):
+                with self.assertRaisesRegex(ValueError, "untied"):
+                    pas._resolve_stage_plan(model, 2)  # pylint: disable=protected-access
 
 
 class TestGraphParallelPlanPpStage(unittest.TestCase):
@@ -1086,8 +1342,11 @@ class TestScheduleGradEquivalence(unittest.TestCase):
             state0 = [p.detach() for p in models[0].parameters()]
             state1 = [p.detach() for p in models[1].parameters()]
             s0, s1 = scheds[0], scheds[1]
-            fwd0 = s0._forward_sweep(state0, stage0_inputs, num_micro)  # pylint: disable=protected-access
-            fwd1 = s1._forward_sweep(state1, stage1_inputs, num_micro)  # pylint: disable=protected-access
+            user_inputs = [*stage0_inputs, *stage1_inputs]
+            owned0 = s0._resolve_microbatches(user_inputs)[1]  # pylint: disable=protected-access
+            owned1 = s1._resolve_microbatches(user_inputs)[1]  # pylint: disable=protected-access
+            fwd0 = s0._forward_sweep(state0, user_inputs, owned0, num_micro)  # pylint: disable=protected-access
+            fwd1 = s1._forward_sweep(state1, user_inputs, owned1, num_micro)  # pylint: disable=protected-access
             grads1 = s1._backward_sweep(state1, fwd1, num_micro)  # pylint: disable=protected-access
             grads0 = s0._backward_sweep(state0, fwd0, num_micro)  # pylint: disable=protected-access
             store.clear()
@@ -1122,6 +1381,39 @@ class TestScheduleGradEquivalence(unittest.TestCase):
             **_stage_grads_by_fqn(models[1], grads[1]),
         }
         _assert_grads_match(self, pp_by_fqn, ref_by_fqn)
+
+    def test_pp_sum_reduction_keeps_microbatch_sums(self):
+        """``pp_grad_reduction='sum'`` returns the un-normalized accumulation."""
+        plan = GraphParallelPlan()
+        plan.pp_stage(0, ["embed", "lin0"])
+        plan.pp_stage(1, ["lin1", "head"])
+        cfg = PassConfig(
+            fsdp_enabled=False, pp_enabled=True, pp_degree=2, pp_microbatch_size=2
+        )
+
+        ref_jg, ref_model, x, y = _tiny_lm_joint_graph(batch=4)
+        ref_by_fqn = _reference_grads_by_fqn(ref_jg, ref_model, {"x": x, "y": y})
+
+        models, scheds = _build_pp_stages(
+            lambda: _tiny_lm_joint_graph(batch=2)[0],
+            _tiny_lm_stage_model,
+            plan,
+            cfg,
+            pass_kwargs={"pp_grad_reduction": "sum"},
+        )
+        num_micro = x.shape[0] // scheds[0].microbatch_size
+        grads = self._sweeps(models, scheds, [x], [y], num_micro)
+
+        pp_by_fqn = {
+            **_stage_grads_by_fqn(models[0], grads[0]),
+            **_stage_grads_by_fqn(models[1], grads[1]),
+        }
+        self.assertEqual(set(pp_by_fqn), set(ref_by_fqn))
+        for name, ref_grad in ref_by_fqn.items():
+            self.assertTrue(
+                torch.allclose(pp_by_fqn[name], ref_grad * num_micro, atol=1e-6, rtol=1e-5),
+                f"sum-reduced PP grad for {name} != {num_micro} x reference",
+            )
 
     def test_pp_grads_match_full_batch_mean_with_inductor(self):
         """Test PP stage subgraphs compiled by Inductor keep the same grads."""
@@ -1375,7 +1667,9 @@ pp:
 class TestScheduleGPipe(unittest.TestCase):
     """Schedule driver logic with mocked subgraphs and mocked dist."""
 
-    def _make_sched(self, fwd_ret, bwd_ret, stage_idx=1, pp_degree=3):
+    def _make_sched(
+        self, fwd_ret, bwd_ret, stage_idx=1, pp_degree=3, **kwargs
+    ):
         """Build a schedule whose subgraphs and P2P are fully mocked."""
         sched = ScheduleGPipe(
             fwd_gm=MagicMock(return_value=fwd_ret),
@@ -1400,6 +1694,7 @@ class TestScheduleGPipe(unittest.TestCase):
             ),
             # Input routed to stage 0, label to the last stage.
             user_input_stages=(0, pp_degree - 1),
+            **kwargs,
         )
         return sched
 
@@ -1437,6 +1732,151 @@ class TestScheduleGPipe(unittest.TestCase):
         self.assertEqual(mock_dist.isend.call_count, 4)
         # receives: act_in (fwd) + grad_in (bwd), once per microbatch each
         self.assertEqual(mock_dist.irecv.call_count, 4)
+
+    def test_sum_reduction_publishes_loss_and_metrics(self):
+        """``grad_reduction='sum'`` keeps sums and publishes loss/metric rows."""
+        for num_metrics, fwd_extra in ((1, (torch.full((), 2.0),)), (0, ())):
+            with self.subTest(num_metrics=num_metrics):
+                sched = ScheduleGPipe(
+                    fwd_gm=MagicMock(
+                        return_value=(torch.full((), 1.0), *fwd_extra)
+                    ),
+                    bwd_gm=MagicMock(
+                        return_value=(torch.ones(4), torch.full((4,), 3.0))
+                    ),
+                    stage_idx=2,
+                    pp_degree=3,
+                    num_state=1,
+                    num_trainable=2,
+                    num_send=0,
+                    grad_send_count=0,
+                    microbatch_size=2,
+                    pp_group=MagicMock(),
+                    recv_spec=[("tensor", (4, 4), torch.float32, torch.device("cpu"))],
+                    grad_recv_spec=[],
+                    user_input_stages=(0, 2),
+                    grad_reduction="sum",
+                    num_metric_outputs=num_metrics,
+                )
+
+                with patch(_SCHED_DIST_PATH) as mock_dist:
+                    mock_dist.isend.return_value = MagicMock()
+                    mock_dist.irecv.return_value = MagicMock()
+                    mock_dist.get_global_rank.side_effect = lambda _g, r: r
+                    mock_dist.broadcast.side_effect = lambda tensor, **_kw: tensor
+                    loss, *rest = sched(
+                        [torch.zeros(4, 4)], torch.zeros(4, 8), torch.zeros(4, 8)
+                    )
+
+                grads, metrics = rest[:2], rest[2:]
+                # 2 microbatches of un-normalized sums: no division.
+                self.assertTrue(torch.allclose(grads[0], torch.full((4,), 2.0)))
+                self.assertTrue(torch.allclose(grads[1], torch.full((4,), 6.0)))
+                self.assertTrue(torch.allclose(loss, torch.full((), 2.0)))
+                self.assertEqual(len(metrics), num_metrics)
+                if num_metrics:
+                    self.assertTrue(torch.allclose(metrics[0], torch.full((), 4.0)))
+                self.assertEqual(mock_dist.broadcast.call_count, 1)
+                self.assertEqual(
+                    tuple(sched.last_microbatch_rows.shape), (2, 1 + num_metrics)
+                )
+
+    def test_sum_reduction_publishes_from_the_loss_stage(self):
+        """A non-loss stage broadcasts the loss stage's rows under sum mode."""
+        sched = ScheduleGPipe(
+            fwd_gm=MagicMock(),
+            bwd_gm=MagicMock(),
+            stage_idx=0,
+            pp_degree=3,
+            num_state=1,
+            num_trainable=1,
+            num_send=0,
+            grad_send_count=0,
+            microbatch_size=2,
+            pp_group=MagicMock(),
+            recv_spec=[],
+            grad_recv_spec=[],
+            user_input_stages=(0,),
+            grad_reduction="sum",
+            num_metric_outputs=1,
+        )
+        captured = {}
+
+        def _broadcast(tensor, **kwargs):
+            captured["src"] = kwargs["src"]
+            tensor[:, 0] = torch.tensor([3.0, 5.0])
+            tensor[:, 1] = torch.tensor([7.0, 11.0])
+
+        with patch(_SCHED_DIST_PATH) as mock_dist:
+            mock_dist.get_global_rank.side_effect = lambda _g, r: r
+            mock_dist.broadcast.side_effect = _broadcast
+            loss, metrics = sched._finalize_step_outputs(  # pylint: disable=protected-access
+                2, [torch.zeros(4, 8)]
+            )
+
+        # The loss lives on virtual stage pp_degree - 1 -> global rank 2.
+        self.assertEqual(captured["src"], 2)
+        self.assertEqual(loss.item(), 8.0)
+        self.assertEqual(metrics[0].item(), 18.0)
+        self.assertEqual(sched.last_microbatch_rows[0, 0].item(), 3.0)
+
+    def test_microbatch_split_and_scalar_slicing(self):
+        """0-dim/scalar inputs never define the batch dim and are indexed."""
+        sched = self._make_sched(
+            (torch.ones(4, 4),), (torch.ones(4),), stage_idx=0, pp_degree=3
+        )
+        scalar, batch = torch.tensor(7), torch.zeros(4, 8)
+        num_microbatches, _ = sched._resolve_microbatches(  # pylint: disable=protected-access
+            [scalar, batch]
+        )
+        self.assertEqual(num_microbatches, 2)
+        sliced = sched._owned_microbatch_inputs(  # pylint: disable=protected-access
+            [batch, scalar, "flag"], [0, 1, 2], 1, num_microbatches
+        )
+        self.assertEqual(tuple(sliced[0].shape), (2, 8))
+        self.assertEqual(sliced[1].item(), 7)
+        self.assertEqual(sliced[2], "flag")
+
+        # Traced 0-dim inputs carry one value per microbatch at runtime.
+        sched = self._make_sched(
+            (torch.ones(4, 4),), (torch.ones(4),),
+            stage_idx=0, pp_degree=3, user_input_ndims=(0, 1),
+        )
+        counts = torch.tensor([3, 5])
+        num_microbatches, _ = sched._resolve_microbatches(  # pylint: disable=protected-access
+            [counts, batch]
+        )
+        self.assertEqual(num_microbatches, 2)
+        self.assertEqual(
+            sched._owned_microbatch_inputs(  # pylint: disable=protected-access
+                [counts, batch], [0, 1], 0, num_microbatches
+            )[0].item(),
+            3,
+        )
+        self.assertEqual(
+            sched._owned_microbatch_inputs(  # pylint: disable=protected-access
+                [counts, batch], [0, 1], 1, num_microbatches
+            )[0].item(),
+            5,
+        )
+
+    def test_microbatch_input_guards(self):
+        """Scalar-stack arity and batched leading dim mismatches fail."""
+        sched = self._make_sched(
+            (torch.ones(4, 4),), (torch.ones(4),),
+            stage_idx=0, pp_degree=3, user_input_ndims=(0, 1),
+        )
+        with self.assertRaisesRegex(ValueError, "per-microbatch scalar"):
+            sched._owned_microbatch_inputs(  # pylint: disable=protected-access
+                [torch.tensor([1, 2, 3]), torch.zeros(4, 8)], [0, 1], 0, 2
+            )
+        sched = self._make_sched(
+            (torch.ones(4, 4),), (torch.ones(4),), stage_idx=0, pp_degree=3
+        )
+        with self.assertRaisesRegex(ValueError, "leading dim"):
+            sched._owned_microbatch_inputs(  # pylint: disable=protected-access
+                [torch.zeros(3, 8)], [0], 0, 2
+            )
 
     def test_scalar_boundary_values_packed_as_int64(self):
         """Test sym_size-style scalars ship as 0-d int64 and arrive as ints."""
@@ -1501,6 +1941,89 @@ class TestScheduleGPipe(unittest.TestCase):
         self.assertIn("microbatch", str(ctx.exception))
 
 
+class TestScheduleMicroListInputs(unittest.TestCase):
+    """Whole-step micro-list mode indexes per microbatch without slicing."""
+
+    def _make_sched(self, schedule_cls=ScheduleGPipe, **kwargs):
+        """Build a schedule with the default PP metadata for micro-list tests."""
+        params = {
+            "fwd_gm": MagicMock(),
+            "bwd_gm": MagicMock(),
+            "stage_idx": 1,
+            "pp_degree": 3,
+            "num_state": 1,
+            "num_trainable": 1,
+            "num_send": 1,
+            "grad_send_count": 1,
+            "microbatch_size": 2,
+            "pp_group": MagicMock(),
+            "user_input_stages": (1, 1),
+            "num_microbatches": 2,
+        }
+        params.update(kwargs)
+        return schedule_cls(**params)
+
+    def test_split_inputs_regroup_and_index_without_slicing(self) -> None:
+        """Flat field-major inputs regroup per field and index verbatim."""
+        sched = self._make_sched()
+        x0, x1 = torch.arange(3).reshape(1, 3), torch.arange(3).reshape(1, 3) + 10
+        y0, y1 = torch.tensor(4.0), torch.tensor(6.0)
+        state, grouped = sched._split_inputs([
+            torch.zeros(1, 4), x0, x1, y0, y1,
+        ])
+        self.assertEqual(len(state), 1)
+        self.assertEqual(len(grouped), 2)
+        self.assertIs(grouped[0][1], x1)
+        self.assertIs(grouped[1][1], y1)
+        num_microbatches, owned = sched._resolve_microbatches(grouped)
+        self.assertEqual((num_microbatches, owned), (2, [0, 1]))
+        # Non-batch-aligned shapes index verbatim; legacy slicing would raise.
+        mb1 = sched._owned_microbatch_inputs(grouped, owned, 1, num_microbatches)
+        self.assertIs(mb1[0], x1)
+        self.assertIs(mb1[1], y1)
+
+    def test_split_inputs_rejects_wrong_arity(self) -> None:
+        """The micro-list arity is fields x microbatches."""
+        sched = self._make_sched()
+        with self.assertRaisesRegex(RuntimeError, "field.*microbatch"):
+            sched._split_inputs([torch.zeros(1, 4), torch.zeros(1, 4)])
+
+    def test_one_f1b_micro_list_indexes_verbatim(self) -> None:
+        """Schedule1F1B shares the micro-list regrouping and direct indexing."""
+        sched = self._make_sched(schedule_cls=Schedule1F1B)
+        x0, x1 = torch.zeros(1, 3), torch.ones(1, 3)
+        y0, y1 = torch.tensor(4.0), torch.tensor(6.0)
+        _, grouped = sched._split_inputs([torch.zeros(1, 4), x0, x1, y0, y1])
+        num_microbatches, owned = sched._resolve_microbatches(grouped)
+        self.assertEqual((num_microbatches, owned), (2, [0, 1]))
+        mb1 = sched._owned_microbatch_inputs(grouped, owned, 1, num_microbatches)
+        self.assertIs(mb1[0], x1)
+        self.assertIs(mb1[1], y1)
+
+    def test_interleaved_micro_list_fixes_count_and_indexes(self) -> None:
+        """Interleaved schedule uses the build-time count and indexes directly."""
+        sched = ScheduleInterleaved1F1B(
+            fwd_gms=[nn.Module()],
+            bwd_gms=[nn.Module()],
+            stage_indices=[0],
+            num_stages=2,
+            pp_degree=2,
+            state_positions=[[0]],
+            num_states=[1],
+            num_trainables=[1],
+            num_sends=[1],
+            grad_send_counts=[1],
+            microbatch_size=2,
+            user_input_stages=(0,),
+            user_input_stage_sets=([0],),
+            num_microbatches=2,
+        )
+        self.assertEqual(sched._resolve_num_microbatches([]), 2)
+        x0, x1 = torch.zeros(1, 3), torch.ones(1, 3)
+        grouped = [[x0, x1]]
+        self.assertIs(sched._owned_microbatch_inputs(grouped, [0], 1, 2)[0], x1)
+
+
 class TestSchedule1F1B(unittest.TestCase):
     """1F1B guard: ``num_microbatches < pp_degree`` fails loudly."""
 
@@ -1555,6 +2078,68 @@ class TestPpPassScheduleSelection(unittest.TestCase):
         )
         _run_pp(gm, MiniLLM(), rank=0, cfg=cfg)
         self.assertIsInstance(gm.pp_schedule, Schedule1F1B)
+
+    def test_drops_traced_loss_dict_outputs(self):
+        """Metrics that are not last-stage forward values are dropped."""
+        gm = _mini_llm_joint_graph()
+        gm.loss_dict_keys = ["foundation_loss"]
+        with self.assertLogs(
+            "hyper_parallel.compile.passes.parallel.pp_pass", level="WARNING"
+        ) as logs:
+            _run_pp(gm, MiniLLM(), rank=0)
+        self.assertEqual(gm.loss_dict_keys, [])
+        self.assertIn("foundation_loss", "".join(logs.output))
+
+    def test_exports_last_stage_loss_dict_metrics(self):
+        """A last-stage forward metric rides the schedule's trailing outputs."""
+        gm = _mini_llm_joint_graph(metric=True)
+        _run_pp(gm, MiniLLM(), rank=1)
+        self.assertEqual(gm.loss_dict_keys, ["foundation_loss"])
+        sched = gm.pp_schedule
+        self.assertEqual(sched.num_metric_outputs, 1)
+
+        def _fwd_outputs(schedule: Any) -> List[fx.Node]:
+            """Return the forward subgraph's output nodes in order."""
+            output = next(n for n in schedule.fwd_gm.graph.nodes if n.op == "output")
+            return list(output.args[0])
+
+        with_metric = _fwd_outputs(sched)
+        baseline = _mini_llm_joint_graph(metric=False)
+        _run_pp(baseline, MiniLLM(), rank=1)
+        without_metric = _fwd_outputs(baseline.pp_schedule)
+        self.assertEqual(
+            len(with_metric),
+            len(without_metric) + 1,
+            "the exported metric must be one extra forward output",
+        )
+        # The schedule captures the tail slice as metrics; the very last output
+        # must be the traced scalar metric, not a saved activation.
+        metric_val = with_metric[-1].meta.get("val")
+        self.assertIsInstance(metric_val, torch.Tensor)
+        self.assertEqual(metric_val.ndim, 0)
+
+    def test_drops_only_non_exportable_loss_dict_metrics(self):
+        """A non-exportable diagnostic must not drop exportable loss metrics."""
+        gm = _mini_llm_joint_graph(metric=True, bad_metric=True)
+        with self.assertLogs(
+            "hyper_parallel.compile.passes.parallel.pp_pass", level="WARNING"
+        ) as logs:
+            _run_pp(gm, MiniLLM(), rank=1)
+        self.assertEqual(gm.loss_dict_keys, ["foundation_loss"])
+        self.assertEqual(gm.pp_schedule.num_metric_outputs, 1)
+        self.assertIn("embed_metric", "".join(logs.output))
+
+    def test_grad_reduction_kwarg_reaches_the_schedule(self):
+        """``pp_grad_reduction`` selects the schedule's microbatch reduction."""
+        gm = _mini_llm_joint_graph()
+        cfg = PassConfig(
+            fsdp_enabled=False, pp_enabled=True, pp_degree=2, pp_microbatch_size=1
+        )
+        with _patch_dist(world_size=2, rank=0):
+            PpPass(parallel_plan=_manual_plan()).run(
+                gm, cfg, model=MiniLLM(), pp_grad_reduction="sum"
+            )
+        self.assertEqual(gm.pp_schedule.grad_reduction, "sum")
 
 
 @contextmanager
@@ -1731,19 +2316,20 @@ class TestSchedule1F1BGradEquivalence(unittest.TestCase):
         """Test saved activations die once the NEXT microbatch's backward runs.
 
         On the last stage each backward must leave only its predecessor's
-        per-microbatch loss alive (needed for the step mean) — the schedule no
-        longer holds every microbatch's activations until step end.
+        per-microbatch loss alive (captured at forward time for the step
+        reduction) — the schedule no longer holds every microbatch's
+        activations until step end.
         """
         _, _, x, y = _tiny_lm_joint_graph(batch=8)
         models, scheds = _three_stage_1f1b()
         last = scheds[2]
         checks: List[Tuple[bool, bool]] = []
         # Weakrefs per backward turn: the free happens after _apply_backward
-        # returns, so a turn can only verify its predecessor; _finalize_loss
-        # then verifies the final microbatch.
+        # returns, so a turn can only verify its predecessor;
+        # _finalize_step_outputs then verifies the final microbatch.
         turn_refs: Dict[int, List[Any]] = {}
         orig_backward = last._apply_backward
-        orig_finalize = last._finalize_loss
+        orig_finalize = last._finalize_step_outputs
 
         def _check_refs(refs: List[Any]) -> Tuple[bool, bool]:
             """Report (loss alive, non-loss activations freed) for one turn."""
@@ -1771,20 +2357,20 @@ class TestSchedule1F1BGradEquivalence(unittest.TestCase):
             return orig_backward(state, grad_in, fwd_outs, mb_index)
 
         def spy_finalize(
-            fwd_outs_per_mb: Sequence[Sequence[Any]], user_inputs: Sequence[Any]
-        ) -> torch.Tensor:
+            num_microbatches: int, user_inputs: Sequence[Any]
+        ) -> Tuple[torch.Tensor, List[torch.Tensor]]:
             """Verify the final microbatch: loss alive, activations freed."""
             checks.append(_check_refs(turn_refs[len(turn_refs) - 1]))
-            return orig_finalize(fwd_outs_per_mb, user_inputs)
+            return orig_finalize(num_microbatches, user_inputs)
 
         last._apply_backward = spy_backward
-        last._finalize_loss = spy_finalize
+        last._finalize_step_outputs = spy_finalize
         _, errors, alive = _run_threaded_1f1b(models, scheds, x, y)
         self.assertFalse(alive, "1F1B schedule deadlocked across stages")
         self.assertFalse(errors, f"stage raised: {errors}")
         self.assertEqual(len(checks), 4)
         for loss_alive, rest_dead in checks:
-            self.assertTrue(loss_alive, "loss must stay alive for the step mean")
+            self.assertTrue(loss_alive, "loss must stay alive for the step reduction")
             self.assertTrue(rest_dead, "saved activations must be freed")
 
     def test_1f1b_releases_boundary_send_buffers(self):
@@ -1794,7 +2380,7 @@ class TestSchedule1F1BGradEquivalence(unittest.TestCase):
         upstream; each turn's gradient receipt proves those transfers for the
         previous microbatch completed, so by turn ``i`` every microbatch up to
         ``i - 2`` — boundary AND saved values — must already be released, and
-        everything must be gone by ``_finalize_loss``.
+        everything must be gone by ``_finalize_step_outputs``.
         """
         _, _, x, y = _tiny_lm_joint_graph(batch=8)
         models, scheds = _three_stage_1f1b()
@@ -1804,7 +2390,7 @@ class TestSchedule1F1BGradEquivalence(unittest.TestCase):
         turn_count = [0]
         orig_forward = mid._apply_forward
         orig_recv_grad = mid._recv_gradient
-        orig_finalize = mid._finalize_loss
+        orig_finalize = mid._finalize_step_outputs
 
         def _alive(refs: List[Any]) -> List[int]:
             """Indices of still-live tensor outputs (non-tensors never live)."""
@@ -1813,12 +2399,11 @@ class TestSchedule1F1BGradEquivalence(unittest.TestCase):
         def spy_forward(
             state: Sequence[Any],
             act_in: Sequence[Any],
-            owned_inputs: Sequence[Any],
-            mb_index: int,
+            owned_mb: Sequence[Any],
         ) -> Tuple[Any, ...]:
             """Weakref this microbatch's forward outputs (element 0 = boundary)."""
-            out = orig_forward(state, act_in, owned_inputs, mb_index)
-            fwd_refs[mb_index] = [
+            out = orig_forward(state, act_in, owned_mb)
+            fwd_refs[len(fwd_refs)] = [
                 weakref.ref(v) if isinstance(v, torch.Tensor) else None for v in out
             ]
             return out
@@ -1834,18 +2419,18 @@ class TestSchedule1F1BGradEquivalence(unittest.TestCase):
             return orig_recv_grad(fwd_outs)
 
         def spy_finalize(
-            fwd_outs_per_mb: Sequence[Sequence[Any]], user_inputs: Sequence[Any]
-        ) -> torch.Tensor:
+            num_microbatches: int, user_inputs: Sequence[Any]
+        ) -> Tuple[torch.Tensor, List[torch.Tensor]]:
             """Everything must be released once the step drained."""
             for mb, refs in fwd_refs.items():
                 alive = _alive(refs)
                 if alive:
                     stale.append(("finalize", mb, alive))
-            return orig_finalize(fwd_outs_per_mb, user_inputs)
+            return orig_finalize(num_microbatches, user_inputs)
 
         mid._apply_forward = spy_forward
         mid._recv_gradient = spy_recv_gradient
-        mid._finalize_loss = spy_finalize
+        mid._finalize_step_outputs = spy_finalize
         results, errors, alive = _run_threaded_1f1b(models, scheds, x, y)
         self.assertFalse(alive, "1F1B schedule deadlocked across stages")
         self.assertFalse(errors, f"stage raised: {errors}")
@@ -1910,6 +2495,28 @@ class TestVppSchedule(unittest.TestCase):
                     ref_by_fqn,
                     schedule_cls=ScheduleInterleaved1F1B,
                 )
+
+
+class TestPpPassMicroListStub(unittest.TestCase):
+    """Whole-step micro-list mode installs per-(field, microbatch) placeholders."""
+
+    def test_micro_list_stub_placeholders_and_spec(self):
+        """``pp_num_microbatches`` multiplies inputs and drops the pytree spec."""
+        gm = _mini_llm_joint_graph()
+        gm.user_inputs_spec = "traced-spec"
+        cfg = PassConfig(
+            fsdp_enabled=False, pp_enabled=True, pp_degree=2, pp_microbatch_size=1
+        )
+        with _patch_dist(world_size=2, rank=0):
+            PpPass(parallel_plan=_manual_plan()).run(
+                gm, cfg, model=MiniLLM(), pp_num_microbatches=3
+            )
+        self.assertIsNone(gm.user_inputs_spec)
+        # The graph carries two user inputs (x, y) x 3 microbatches, plus this
+        # stage's state placeholders.
+        placeholders = [node for node in gm.graph.nodes if node.op == "placeholder"]
+        self.assertEqual(len(placeholders), gm.num_state_inputs + 6)
+        self.assertEqual(gm.pp_schedule.num_microbatches, 3)
 
 
 if __name__ == "__main__":

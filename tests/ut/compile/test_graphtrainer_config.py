@@ -18,11 +18,13 @@ import math
 import os
 import unittest
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 os.environ.setdefault("HYPER_PARALLEL_PLATFORM", "torch")
 
+# pylint: disable=wrong-import-position
 import torch
 
 from hyper_parallel.compile.compiler import GraphCompiler
@@ -45,7 +47,9 @@ from hyper_parallel.models._transformers.model_builder import (
     apply_model_infrastructure,
     instantiate_infrastructure,
 )
-from hyper_parallel.models.build_options import CompileConfig
+from hyper_parallel.models.build_options import CompileConfig, FSDP2Config
+from hyper_parallel.models.pipeline import PipelineConfig
+from hyper_parallel.components.checkpoint.config import CheckpointingConfig
 from hyper_parallel.trainer.base import BaseTrainer
 from hyper_parallel.trainer.config import (
     AcceleratorConfig,
@@ -55,6 +59,7 @@ from hyper_parallel.trainer.config import (
     TrainerConfig,
     TrainingConfig,
 )
+from hyper_parallel.trainer.config.parser import load_training_config
 from hyper_parallel.trainer.runtime.model_integration import DisabledModelIntegrationSession
 
 
@@ -83,6 +88,7 @@ def _make_kw_model() -> torch.nn.Module:
             self, input_ids: torch.Tensor, use_cache: bool = False
         ) -> torch.Tensor:
             """Run the linear layer; ``use_cache`` is accepted but ignored."""
+            del use_cache
             return self.linear(input_ids)
 
     return _KWModel()
@@ -484,10 +490,123 @@ class TestGraphModeIntegration(unittest.TestCase):
             model=model_target,
             optimizer=OptimizerConfig(target=optimizer_target),
             accelerator=AcceleratorConfig(pp_size=2),
+            pipeline=PipelineConfig(schedule="gpipe"),
             compile=CompileConfig(enabled=True, use_joint_graph=True),
         )
 
         self.assertTrue(config.compile.selects_graph_compiler())
+
+    def test_graph_pipeline_rejects_hf_export_and_fsdp_hybrid(self):
+        """Graph PP cannot export HF weights or combine with FSDP/EDP sharding.
+
+        Both stages own disjoint submodules (the graph pass prunes the live
+        model in place) and the Trainer always attaches an automodel mesh
+        context, so the PP+FSDP hybrid cannot build its (pp, DP) mesh. Reject
+        both at config time instead of failing inside compile/prune.
+        """
+        base = {
+            "model": Target(
+                _target_=_build_model,
+                target_path="tests.ut.compile.test_graphtrainer_config._build_model",
+                width=16,
+            ),
+            "optimizer": OptimizerConfig(target=Target(
+                _target_=_build_optimizer,
+                target_path="tests.ut.compile.test_graphtrainer_config._build_optimizer",
+            )),
+            "accelerator": AcceleratorConfig(pp_size=2),
+            "pipeline": PipelineConfig(schedule="gpipe"),
+            "compile": CompileConfig(enabled=True, use_joint_graph=True),
+        }
+        with self.assertRaisesRegex(ValueError, "HF export"):
+            TrainerConfig(
+                checkpoint=CheckpointingConfig(save_hf_weights=True), **base
+            )
+        with self.assertRaisesRegex(ValueError, "FSDP/EDP"):
+            TrainerConfig(
+                fsdp_config=FSDP2Config(dp_shard_size=2), **base
+            )
+
+    def test_pipeline_example_config_drives_graph_pp(self):
+        """The shipped PP example projects its YAML and adapter container.
+
+        The example lives in a namespace subpackage that a wheel or CI test
+        bundle may not ship. Locate it from the package that is actually
+        imported and skip cleanly when the source-only assets are absent,
+        instead of hard-coding a checkout layout.
+        """
+        import importlib  # pylint: disable=C0415
+        import importlib.util  # pylint: disable=C0415
+
+        from hyper_parallel.models.pipeline import (  # pylint: disable=C0415
+            resolve_pipeline_layers_fqn,
+        )
+
+        module_name = "hyper_parallel.compile.examples.pipeline_parallel.model"
+        try:
+            spec = importlib.util.find_spec(module_name)
+        except ImportError:
+            spec = None
+        if spec is None or spec.origin is None:
+            self.skipTest(f"{module_name} is not installed in this environment")
+        config_path = Path(spec.origin).resolve().parent / "config.yaml"
+        if not config_path.is_file():
+            self.skipTest(f"pipeline PP example config is not installed: {config_path}")
+        example_model = importlib.import_module(module_name)
+
+        pass_config = build_pass_config_from_trainer_config(
+            load_training_config(config_path)
+        )
+        self.assertTrue(pass_config.pp_enabled)
+        self.assertEqual(pass_config.pp_degree, 2)
+        self.assertEqual(pass_config.pp_chunks, 2)
+        self.assertEqual(pass_config.pp_split_points, [1, 2, 3])
+        self.assertEqual(pass_config.pp_schedule, "interleaved_1f1b")
+        self.assertFalse(pass_config.fsdp_enabled)
+
+        model = example_model.PPDemoModel(
+            example_model.PPDemoConfig(vocab_size=8, dim=4, hidden_dim=8, num_layers=4)
+        )
+        self.assertEqual(resolve_pipeline_layers_fqn(model), "layers")
+
+    def test_graph_mode_pipeline_schedule_selection(self):
+        """Graph mode accepts gpipe/1f1b/interleaved and rejects mpipe."""
+        model_target = Target(
+            _target_=_build_model,
+            target_path="tests.ut.compile.test_graphtrainer_config._build_model",
+            width=16,
+        )
+        optimizer_target = Target(
+            _target_=_build_optimizer,
+            target_path="tests.ut.compile.test_graphtrainer_config._build_optimizer",
+        )
+
+        def _config(schedule, split_points=None):
+            return TrainerConfig(
+                model=model_target,
+                optimizer=OptimizerConfig(target=optimizer_target),
+                accelerator=AcceleratorConfig(pp_size=2),
+                pipeline=PipelineConfig(
+                    schedule=schedule, split_points=split_points or []
+                ),
+                compile=CompileConfig(enabled=True, use_joint_graph=True),
+            )
+
+        for schedule, split_points in (
+            ("interleaved_1f1b", [2, 4, 6]),
+            ("1f1b", None),
+            ("gpipe", None),
+        ):
+            with self.subTest(schedule=schedule):
+                pass_config = build_pass_config_from_trainer_config(
+                    _config(schedule, split_points)
+                )
+                self.assertEqual(pass_config.pp_schedule, schedule)
+                if schedule == "interleaved_1f1b":
+                    self.assertEqual(pass_config.pp_chunks, 2)
+                    self.assertEqual(pass_config.pp_split_points, split_points)
+        with self.assertRaisesRegex(ValueError, "mpipe"):
+            _config("mpipe")
 
     def test_full_recompute_allows_joint_graph_and_rejects_decoder_compile(self) -> None:
         """Pass full recomputation to GraphCompiler and keep the decoder compile guard."""
@@ -565,6 +684,114 @@ class TestGraphModeIntegration(unittest.TestCase):
             pass_config.enable_overlap,
             f"overlap flag mismatch: expected=True, got={pass_config.enable_overlap}",
         )
+
+    def test_build_pass_config_projects_pipeline_parallel(self):
+        """Project PP topology, chunks, split points, microbatch size and gating."""
+        base = {
+            "fsdp_config": SimpleNamespace(dp_shard_size=1, edp_shard_size=1)
+        }
+        cases = {
+            "interleaved": (
+                SimpleNamespace(
+                    accelerator=SimpleNamespace(pp_size=2),
+                    pipeline=PipelineConfig(schedule="interleaved_1f1b"),
+                    training=SimpleNamespace(micro_batch_size=2),
+                    **base,
+                ),
+                {
+                    "pp_enabled": True, "pp_degree": 2, "pp_chunks": 2,
+                    "pp_microbatch_size": 2, "pp_schedule": "interleaved_1f1b",
+                    "pp_split_points": None,
+                },
+            ),
+            "split points": (
+                SimpleNamespace(
+                    accelerator=SimpleNamespace(pp_size=2),
+                    pipeline=PipelineConfig(schedule="gpipe", split_points=[2]),
+                    training=SimpleNamespace(micro_batch_size=1),
+                    **base,
+                ),
+                {"pp_split_points": [2]},
+            ),
+            "1f1b enough": (
+                SimpleNamespace(
+                    accelerator=SimpleNamespace(pp_size=2),
+                    pipeline=PipelineConfig(schedule="1f1b"),
+                    training=SimpleNamespace(micro_batch_size=2, global_batch_size=8),
+                    **base,
+                ),
+                {"pp_schedule": "1f1b", "pp_microbatch_size": 2},
+            ),
+            "1f1b unknown count": (
+                SimpleNamespace(
+                    accelerator=SimpleNamespace(pp_size=2),
+                    pipeline=PipelineConfig(schedule="1f1b"),
+                    training=SimpleNamespace(micro_batch_size=4),
+                    **base,
+                ),
+                {"pp_schedule": "1f1b"},
+            ),
+            "single stage": (
+                SimpleNamespace(
+                    accelerator=SimpleNamespace(pp_size=1),
+                    pipeline=PipelineConfig(schedule="1f1b", virtual_stages_per_rank=1),
+                    training=SimpleNamespace(micro_batch_size=1),
+                    **base,
+                ),
+                {"pp_enabled": False, "pp_degree": None, "pp_chunks": 1, "pp_schedule": "1f1b"},
+            ),
+        }
+        for name, (config, expected) in cases.items():
+            with self.subTest(case=name):
+                pass_config = build_pass_config_from_trainer_config(config)
+                for attr, value in expected.items():
+                    self.assertEqual(getattr(pass_config, attr), value, attr)
+
+    def test_build_pass_config_rejects_invalid_pipeline(self):
+        """Wrong cut count, mpipe, and an undersized 1f1b step are rejected."""
+        base = {
+            "fsdp_config": SimpleNamespace(dp_shard_size=1, edp_shard_size=1)
+        }
+        cases = {
+            "wrong cut count": (
+                SimpleNamespace(
+                    accelerator=SimpleNamespace(pp_size=2),
+                    pipeline=PipelineConfig(schedule="gpipe", split_points=[1, 2]),
+                    **base,
+                ),
+                "split_points",
+            ),
+            "mpipe": (
+                SimpleNamespace(
+                    accelerator=SimpleNamespace(pp_size=2),
+                    pipeline=PipelineConfig(schedule="mpipe"),
+                    **base,
+                ),
+                "mpipe",
+            ),
+            "1f1b too few": (
+                SimpleNamespace(
+                    accelerator=SimpleNamespace(pp_size=2),
+                    pipeline=PipelineConfig(schedule="1f1b"),
+                    training=SimpleNamespace(micro_batch_size=4, global_batch_size=4),
+                    **base,
+                ),
+                "1f1b",
+            ),
+            "bad global_batch_size": (
+                SimpleNamespace(
+                    accelerator=SimpleNamespace(pp_size=2),
+                    pipeline=PipelineConfig(schedule="1f1b"),
+                    training=SimpleNamespace(micro_batch_size=1, global_batch_size=0),
+                    **base,
+                ),
+                "global_batch_size",
+            ),
+        }
+        for name, (config, message) in cases.items():
+            with self.subTest(case=name):
+                with self.assertRaisesRegex(ValueError, message):
+                    build_pass_config_from_trainer_config(config)
 
     def test_build_pass_config_projects_ac_swap(self):
         """Graph swap is projected from ``activation_checkpoint.*.swap``."""

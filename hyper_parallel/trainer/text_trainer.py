@@ -319,7 +319,7 @@ class TextTrainer:
         total_loss = 0.0
         total_loss_dict = defaultdict(int)
 
-        if getattr(self.base.model, "_hp_pipeline_partition", None) is not None:
+        if getattr(self.base.model, "_hp_pipeline_partition", None) is not None or self.base.graph_pipeline_enabled:
             batches = (self.base.get_batch(data_iterator) for _ in range(num_micro_steps))
             total_loss, total_loss_dict = self.base.pipeline_forward_backward(batches, num_micro_steps)
         else:
