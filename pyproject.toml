@@ -25,6 +25,13 @@ gpu = ["torch==2.9.1"]
     "torchvision==0.25.0",
     "torch-npu==2.10.0.post7; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')",
     "hyper-multicore==0.1.0.dev0; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')",
+    # FLA's NPU release requires this Torch / TorchNPU combination.
+    "flash-linear-attention[npu]==0.6.0; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')",
+    # Declare these transitive packages so uv applies the selected mirror.
+    "fla-core==0.6.0; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')",
+    "triton==3.6.0; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')",
+    "scipy==1.13.1; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')",
+    "triton-ascend==3.6.0; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')",
 ]
 "torch-npu-2.11" = [
     "torch==2.11.0",
@@ -102,6 +109,13 @@ conflicts = [
 ]
 
 [tool.uv.sources]
+flash-linear-attention = { index = "huawei", extra = "torch-npu-2.10" }
+fla-core = { index = "huawei", extra = "torch-npu-2.10" }
+triton = { index = "huawei", extra = "torch-npu-2.10" }
+scipy = { index = "huawei", extra = "torch-npu-2.10" }
+setuptools = { index = "huawei" }
+wheel = { index = "huawei" }
+triton-ascend = { index = "ascend" }
 # NPU uses CPU wheels for PyTorch and torchvision.
 torch = [
     { index = "pytorch-cu128", extra = "gpu", marker = "sys_platform == 'linux'" },
@@ -336,6 +350,16 @@ explicit = true
 [[tool.uv.index]]
 name = "pytorch-cu128"
 url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[[tool.uv.index]]
+name = "huawei"
+url = "https://mirrors.huaweicloud.com/repository/pypi/simple"
+explicit = true
+
+[[tool.uv.index]]
+name = "ascend"
+url = "https://mirrors.huaweicloud.com/ascend/repos/pypi"
 explicit = true
 
 [[tool.uv.index]]

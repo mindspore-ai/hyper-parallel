@@ -119,12 +119,8 @@ def _delta_rule(x, key, value, gate, beta, *, chunk_size=64, normalize_qk=True, 
     output_dtype = x.dtype
     is_kda = a_log is not None
     if normalize_qk:
-        if is_kda:
-            x = (x.float() / (x.float().square().sum(-1, keepdim=True) + 1e-6).sqrt()).to(x.dtype)
-            key = (key.float() / (key.float().square().sum(-1, keepdim=True) + 1e-6).sqrt()).to(key.dtype)
-        else:
-            x = x * (x.square().sum(-1, keepdim=True) + 1e-6).rsqrt()
-            key = key * (key.square().sum(-1, keepdim=True) + 1e-6).rsqrt()
+        x = (x.float() / (x.float().square().sum(-1, keepdim=True) + 1e-6).sqrt()).to(x.dtype)
+        key = (key.float() / (key.float().square().sum(-1, keepdim=True) + 1e-6).sqrt()).to(key.dtype)
     x, key, value, beta = (tensor.float() for tensor in (x, key, value, beta))
     if is_kda:
         shifted = gate.float() + dt_bias.reshape(gate.shape[-2:]).float()

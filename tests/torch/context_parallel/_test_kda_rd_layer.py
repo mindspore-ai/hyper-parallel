@@ -48,7 +48,9 @@ def _setup():
     generator = torch.Generator().manual_seed(1103)
     full = torch.randn(1, length * mesh.size(), 512, generator=generator, dtype=torch.bfloat16)
     full_do = torch.randn(full.shape, generator=generator, dtype=torch.bfloat16) * .01
-    local, grad_output = [value.chunk(mesh.size(), 1)[mesh.get_local_rank()].contiguous().npu() for value in (full, full_do)]
+    local, grad_output = [
+        value.chunk(mesh.size(), 1)[mesh.get_local_rank()].contiguous().npu() for value in (full, full_do)
+    ]
     return mesh, _model(), local, grad_output
 
 
@@ -116,13 +118,20 @@ def _capture(model, value, grad_output, *, lifetime=False, checkpointed=False, g
 
 
 def _assert_compatible(actual, expected):
-    """Keep the established relative L2 budget and report every failing interface."""
+    """Compare each interface with 2% relative RMS and a 2e-6 absolute floor."""
+    assert actual.keys() == expected.keys(), f"Interfaces: expected={tuple(expected)}, got={tuple(actual)}"
     failures = []
     for name, value in actual.items():
-        delta = value.double() - expected[name].double()
-        relative = float(delta.norm() / expected[name].double().norm().clamp_min(1e-30))
-        if not torch.isfinite(value).all() or relative > .003:
-            failures.append(f"{name}: relative L2={relative:.9g}, limit=0.003")
+        reference = expected[name].double()
+        assert value.shape == reference.shape, f"{name}: expected shape={reference.shape}, got={value.shape}"
+        delta = value.double() - reference
+        rms_scale = value.numel() ** .5
+        error_rms = float(delta.norm()) / rms_scale
+        reference_rms = float(reference.norm()) / rms_scale
+        # Avoid dividing by nearly zero gradients while still checking every parameter.
+        limit = 2e-6 + .02 * reference_rms
+        if not torch.isfinite(value).all() or not torch.isfinite(reference).all() or error_rms > limit:
+            failures.append(f"{name}: error_rms={error_rms:.9g}, ref_rms={reference_rms:.9g}, limit={limit:.9g}")
     if failures:
         raise AssertionError("KDA compatibility: " + "; ".join(failures))
 

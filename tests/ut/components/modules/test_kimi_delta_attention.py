@@ -13,6 +13,8 @@
 # limitations under the License.
 # ============================================================================
 """Tests for the pure PyTorch Kimi Delta Attention references."""
+import inspect
+
 import pytest
 import torch
 
@@ -415,13 +417,15 @@ def test_kda_state_summary_keeps_fp32_state_under_autocast():
     assert final_state.dtype == torch.float32
 
 
-def test_glm_kda_source_preserves_checkpoint_and_gradients():
+def test_glm_kda_source_preserves_checkpoint_and_gradients(monkeypatch):
     """Feature: GLM combined convolution and nested gate source adoption.
     Description: Compare public KDA against the original HF training equation.
     Expectation: Parameter identities, outputs and all gradients are preserved.
     """
     # GLM is an optional recent Transformers architecture.
     hf = pytest.importorskip("transformers.models.glm5_next.modeling_glm5_next")
+    # Keep this CPU oracle independent of optional accelerator packages.
+    monkeypatch.setattr(hf, "chunk_kimi_delta_attention", inspect.unwrap(hf.chunk_kimi_delta_attention))
     config = hf.Glm5NextTextConfig(hidden_size=16, num_hidden_layers=1, layer_types=["linear_attention"],
                                   linear_head_dim=4, linear_num_heads=2, linear_conv_kernel_dim=3,
                                   linear_lower_bound=-5.0)
