@@ -34,6 +34,7 @@ from hyper_parallel.core.fully_shard.utils import (
     SourceShardMetaInfo,
 )
 from hyper_parallel.core.fully_shard.hsdp_param import HSDPParamV2
+from hyper_parallel.core.fully_shard.extension import is_fsdp_local_tensor_extension
 from hyper_parallel.core.fully_shard.param_group import HSDPParamGroup, AllReduceParamGroup
 from hyper_parallel.tools.dryrun.simulation import is_device_runtime_simulated
 
@@ -154,6 +155,12 @@ class HSDPStateV2:
                 if hasattr(param, "_hsdp_param_initialized") and param._hsdp_param_initialized:
                     continue
                 if param.device == self.device or param.device.type == "meta":
+                    continue
+                # Initialized host models can retain source-parameter references in
+                # layout/ownership maps. Transfer only their local shards below.
+                if (param.device.type == "cpu" and not isinstance(param, DTensor)
+                        and not is_fsdp_local_tensor_extension(param)
+                        and param not in self.raw_ignored_params):
                     continue
                 param.data = param.to(self.device)
             for buffer in mod.buffers():

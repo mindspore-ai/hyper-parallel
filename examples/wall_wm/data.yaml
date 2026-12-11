@@ -1,0 +1,98 @@
+dataset:
+  decoder_backend: av
+  train_test_split: 1.0
+  cache:
+    enabled: true
+    dir: ~/.cache/put_spoon_minimal_action_npu_smoke
+  sampler:
+    type: default
+    batch_size: 1
+    seed: 42
+  window:
+    type: event_window
+    action_horizon: 0
+    obs_horizon: 1
+    history_length: 0
+    future_length: 20
+    params:
+      min_clip_length: 13
+      max_clip_length: 21
+      skip_interval: 2
+    post_process:
+      frame_align_to: 4
+  pipeline:
+  - vision
+  - text
+  - action
+  - metadata
+  globals:
+    cam_mapping:
+      faceImg: face_view
+      leftImg: left_wrist_view
+      rightImg: right_wrist_view
+    action_key_mapping:
+      follow_left_ee_cartesian_pos: follow_left_position
+      follow_left_ee_cartesian_pos_relative: follow_left_position
+      follow_left_ee_rotation_6D: follow_left_rotation
+      follow_left_ee_rotation_6D_relative: follow_left_rotation
+      follow_left_gripper: follow_left_gripper
+      follow_right_ee_cartesian_pos: follow_right_position
+      follow_right_ee_cartesian_pos_relative: follow_right_position
+      follow_right_ee_rotation_6D: follow_right_rotation
+      follow_right_ee_rotation_6D_relative: follow_right_rotation
+      follow_right_gripper: follow_right_gripper
+    normalizer_config:
+      stats_file: workspace/example/post_train/action_stats_minimal.json
+      min_key: q001
+      delta_key: delta_001
+    rotation_repr: rotation_6d
+    rotation_source_repr: auto
+    rotation_keys:
+    - follow_left_ee_rotation_6D
+    - follow_left_ee_rotation_6D_relative
+    - follow_right_ee_rotation_6D
+    - follow_right_ee_rotation_6D_relative
+  filters:
+  - type: event_clip
+    params:
+      min_clip_length: 13
+      skip_interval: 2
+  processors:
+    vision:
+      type: video
+      params:
+        resize_mode: fixed
+        fixed_height: 192
+        fixed_width: 224
+    text:
+      type: vg
+    action:
+      type: vga_event
+      params:
+        use_globals:
+          action_key_mapping: action_key_mapping
+          normalizer_config: normalizer_config
+          rotation_repr: rotation_repr
+          rotation_source_repr: rotation_source_repr
+          rotation_keys: rotation_keys
+        predict_action_keys:
+          follow_left_ee_cartesian_pos_relative: 3
+          follow_left_ee_rotation_6D_relative: 6
+          follow_left_gripper: 1
+          follow_right_ee_cartesian_pos_relative: 3
+          follow_right_ee_rotation_6D_relative: 6
+          follow_right_gripper: 1
+        obs_action_keys:
+          follow_left_ee_cartesian_pos: 3
+          follow_left_ee_rotation_6D: 6
+          follow_left_gripper: 1
+          follow_right_ee_cartesian_pos: 3
+          follow_right_ee_rotation_6D: 6
+          follow_right_gripper: 1
+    epilogue:
+      type: vga
+  sources:
+  - name: put_spoon_to_bowl
+    paths:
+    - path: scripts/infer_openloop/episodes/put_spoon_to_bowl
+      task_name: put_spoon_to_bowl

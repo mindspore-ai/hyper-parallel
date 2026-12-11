@@ -1,0 +1,2 @@
+WALL-WM modeling sources are derived from X-Square-Robot/wall-wm, licensed under Apache-2.0.
+Original copyright and license: see LICENSE.upstream.txt. File provenance is recorded in UPSTREAM.json.

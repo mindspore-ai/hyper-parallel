@@ -557,9 +557,9 @@ class HSDPParamV2:
         shard_placement_fn: Optional[Callable],
     ) -> Shard:
         """Validate and normalize the fully_shard placement for one parameter."""
-        if param.device != self.device and param.device.type != "meta":
+        if param.device != self.device and param.device.type not in ("cpu", "meta"):
             raise AssertionError(
-                f"Expects the parameter to already be moved to device {self.device} but got {param.device}"
+                f"Expects a host/meta parameter or device {self.device} but got {param.device}"
             )
 
         hsdp_placement = shard_placement_fn(param) if shard_placement_fn else None
@@ -675,6 +675,9 @@ class HSDPParamV2:
                 local_shard = param_data[tuple(empty_slice)]
             self.padded_sharded_param_size = chunks[0].size()
         sharded_param = local_shard.clone().contiguous()
+        if (not self.offload_to_cpu and not sharded_param.is_meta
+                and sharded_param.device != self.device):
+            sharded_param = sharded_param.to(self.device)
         self.sharded_size = sharded_param.size()
         self.contiguous_sharded_stride = make_contiguous_strides_for(self.sharded_size)
         if self.offload_to_cpu and not sharded_param.is_meta:

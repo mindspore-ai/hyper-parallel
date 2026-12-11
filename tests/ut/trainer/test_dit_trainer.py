@@ -376,6 +376,40 @@ class TestDiTTrainerSteps(unittest.TestCase):
         self.trainer.train_step(iter(range(2)))
 
 
+
+    def test_configured_objective_is_scaled_once_and_metrics_are_detached(self):
+        """The native total is the objective; diagnostics are never added to it."""
+        parameter = torch.tensor(2.0, requires_grad=True)
+        output = SimpleNamespace(total_loss=parameter.square(), extra_metrics={"action_loss": parameter * 9})
+        self.trainer.base.config.loss_fn = object()
+        self.trainer.base.loss_fn = lambda model_output, labels: model_output.total_loss
+        loss, metrics = self.trainer.postforward(output, {})
+        self.assertEqual(loss.item(), 2.0)
+        loss.backward()
+        self.assertEqual(parameter.grad.item(), 2.0)
+        self.assertFalse(metrics["action_loss"].requires_grad)
+        self.assertEqual(metrics["action_loss"].item(), 9.0)
+
+    def test_configured_objective_rejects_vector(self):
+        """Reject an accidental per-element objective before backward."""
+        self.trainer.base.config.loss_fn = object()
+        self.trainer.base.loss_fn = lambda **kwargs: torch.ones(2)
+        with self.assertRaisesRegex(ValueError, "scalar tensor"):
+            self.trainer.postforward(SimpleNamespace(), {})
+
+    def test_provider_receives_optimizer_clock(self):
+        """Accumulated microbatches see the same completed optimizer-update count."""
+        prepare = Mock(side_effect=lambda batch, **kwargs: {**batch, "global_step": kwargs["global_step"]})
+        self.trainer.base.dit_provider = SimpleNamespace(prepare_training_inputs=prepare)
+        self.trainer.base.state.global_step = 7
+        self.assertEqual(self.trainer.preforward({"data": {"x": torch.ones(1)}})["global_step"], 7)
+        self.assertEqual(self.trainer.preforward({})["global_step"], 7)
+        prepare.return_value = None
+        prepare.side_effect = None
+        with self.assertRaisesRegex(TypeError, "dictionary"):
+            self.trainer.preforward({})
+
+
 class TestDiTTrainerLoop(unittest.TestCase):
     """Epoch iteration and early exits of the training loop."""
 
