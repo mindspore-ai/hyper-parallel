@@ -87,6 +87,7 @@ import torch
 from torch import fx
 from torch._functorch import compile_utils
 from torch._ops import OpOverload
+from torch.fx.node import _side_effectful_functions
 from torch.utils.checkpoint import CheckpointPolicy
 
 # Transformer-block discovery and region resolution are shared with the eager
@@ -916,7 +917,7 @@ def _tag_policy_pass(
             continue
         if not _is_eligible(node, scope):
             continue
-        if _is_rng_op(node) or node.target in comm_ops:
+        if _is_rng_op(node) or node.target in comm_ops or node.target in _side_effectful_functions:
             node.meta["recompute"] = CheckpointPolicy.MUST_SAVE
             continue
         value = node.meta.get("val")
