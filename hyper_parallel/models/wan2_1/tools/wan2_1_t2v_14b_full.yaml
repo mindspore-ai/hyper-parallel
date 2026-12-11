@@ -69,7 +69,7 @@ plan_overrides:
       kind: module
       source_type: diffusers.models.transformers.transformer_wan.WanAttention
       implementation:
-        _target_: hyper_parallel.models.wan.adapter.replacements.replace_wan_attention_backend
+        _target_: hyper_parallel.models.wan2_1.adapter.replacements.replace_wan_attention_backend
         backend: _native_npu
 
 mixed_precision:

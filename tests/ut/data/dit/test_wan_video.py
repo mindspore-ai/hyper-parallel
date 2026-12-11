@@ -38,6 +38,7 @@ from hyper_parallel.data.dit.wan_video import (
     WanVideoTransform,
     _apply_dynamic_video_max_pixels,
     _calculate_frame_indices,
+    _check_public_addresses,
     _fetch_remote_media,
     _first_available,
     _load_image,
@@ -164,7 +165,17 @@ class FakeEmptyChunkRequests:
         return _Response()
 
 
-PUBLIC_IP = "93.184.216.34"
+# RFC 5737 documentation address (TEST-NET-3): safe to publish, but the stdlib classifies it
+# as non-public, so tests that need the fetch to proceed stub _check_public_addresses instead.
+DOC_IP = "203.0.113.10"
+
+
+def _public_address_stub():
+    """Build an address object the public-address check accepts."""
+    return SimpleNamespace(
+        is_private=False, is_loopback=False, is_link_local=False,
+        is_reserved=False, is_multicast=False, is_unspecified=False,
+    )
 
 
 class TestFrameMath(unittest.TestCase):
@@ -366,8 +377,8 @@ class TestResolveRemoteHost(unittest.TestCase):
 
     def test_numeric_host_resolves_locally(self):
         """A literal IP resolves without DNS and round-trips as itself."""
-        addresses = _resolve_remote_host(PUBLIC_IP, 443)
-        self.assertIn(PUBLIC_IP, addresses)
+        addresses = _resolve_remote_host(DOC_IP, 443)
+        self.assertIn(DOC_IP, addresses)
 
     def test_zone_suffix_is_stripped(self):
         """A link-local address with a zone index keeps only the address part."""
@@ -396,6 +407,31 @@ class TestResolveRemoteHost(unittest.TestCase):
                 _resolve_remote_host("empty.example", 443)
 
 
+class TestCheckPublicAddresses(unittest.TestCase):
+    """The public-unicast gate between resolution and fetching."""
+
+    def test_public_address_passes(self):
+        """An address with no special-purpose flag passes the gate."""
+        stub = _public_address_stub()
+        with patch.object(wan_video, "ipaddress", SimpleNamespace(ip_address=lambda raw: stub)):
+            _check_public_addresses("doc.example", ("stubbed",))
+
+    def test_special_purpose_addresses_rejected(self):
+        """Every special-purpose family the stdlib flags is refused."""
+        cases = (
+            ("127.0.0.1", "loopback"),
+            ("10.0.0.5", "private"),
+            ("fe80::1", "link-local"),
+            ("224.0.0.1", "multicast"),
+            ("240.0.0.1", "reserved"),
+            ("0.0.0.0", "unspecified"),
+        )
+        for address, family in cases:
+            with self.subTest(family=family):
+                with self.assertRaises(ValueError):
+                    _check_public_addresses("host.example", (address,))
+
+
 class TestFetchRemoteMedia(unittest.TestCase):
     """Target validation of the record-supplied URL fetcher."""
 
@@ -417,7 +453,8 @@ class TestFetchRemoteMedia(unittest.TestCase):
             _fetch_remote_media("https://example.com:notaport/clip.mp4", allow_remote_media=True,
                                 remote_media_hosts=None)
 
-    @patch.object(wan_video, "_resolve_remote_host", return_value=(PUBLIC_IP,))
+    @patch.object(wan_video, "_resolve_remote_host", return_value=(DOC_IP,))
+    @patch.object(wan_video, "_check_public_addresses", new=MagicMock())
     def test_stream_skips_empty_chunks(self, mock_resolve):  # pylint: disable=unused-argument
         """Empty stream chunks are skipped and the body is buffered whole."""
         with patch.dict(sys.modules, {"requests": FakeEmptyChunkRequests}):
@@ -483,7 +520,8 @@ class TestLoadVideo(unittest.TestCase):
             result = _load_video("clip.mp4", data_dir="/data", fps=16)
         self.assertEqual(result.shape[0], 2)  # 4 frames @24fps resampled to 16fps
 
-    @patch.object(wan_video, "_resolve_remote_host", return_value=(PUBLIC_IP,))
+    @patch.object(wan_video, "_resolve_remote_host", return_value=(DOC_IP,))
+    @patch.object(wan_video, "_check_public_addresses", new=MagicMock())
     def test_url_source_downloads_then_decodes(self, mock_resolve):  # pylint: disable=unused-argument
         """An opted-in HTTP source downloads through requests and decodes the bytes."""
         fake_imageio = MagicMock()
@@ -516,7 +554,7 @@ class TestLoadVideo(unittest.TestCase):
             with self.assertRaises(ValueError):
                 _load_video("http://internal.example/clip.mp4", fps=16, allow_remote_media=True)
 
-    @patch.object(wan_video, "_resolve_remote_host", return_value=(PUBLIC_IP,))
+    @patch.object(wan_video, "_resolve_remote_host", return_value=(DOC_IP,))
     def test_url_source_rejects_host_outside_allowlist(self, mock_resolve):  # pylint: disable=unused-argument
         """A host outside remote_media_hosts is refused even when it resolves publicly."""
         with patch.dict(sys.modules, {"requests": FakeRequests}):
@@ -526,7 +564,8 @@ class TestLoadVideo(unittest.TestCase):
                     allow_remote_media=True, remote_media_hosts=("example.com",),
                 )
 
-    @patch.object(wan_video, "_resolve_remote_host", return_value=(PUBLIC_IP,))
+    @patch.object(wan_video, "_resolve_remote_host", return_value=(DOC_IP,))
+    @patch.object(wan_video, "_check_public_addresses", new=MagicMock())
     def test_url_source_accepts_allowlisted_subdomain(self, mock_resolve):  # pylint: disable=unused-argument
         """An allowlist entry also covers its subdomains."""
         fake_imageio = MagicMock()
@@ -542,14 +581,16 @@ class TestLoadVideo(unittest.TestCase):
             )
         self.assertEqual(result.shape[0], 2)
 
-    @patch.object(wan_video, "_resolve_remote_host", return_value=(PUBLIC_IP,))
+    @patch.object(wan_video, "_resolve_remote_host", return_value=(DOC_IP,))
+    @patch.object(wan_video, "_check_public_addresses", new=MagicMock())
     def test_url_source_rejects_redirect(self, mock_resolve):  # pylint: disable=unused-argument
         """Redirects are not followed, so a validated host cannot bounce to another target."""
         with patch.dict(sys.modules, {"requests": FakeRedirectRequests}):
             with self.assertRaises(ValueError):
                 _load_video("https://example.com/clip.mp4", fps=16, allow_remote_media=True)
 
-    @patch.object(wan_video, "_resolve_remote_host", return_value=(PUBLIC_IP,))
+    @patch.object(wan_video, "_resolve_remote_host", return_value=(DOC_IP,))
+    @patch.object(wan_video, "_check_public_addresses", new=MagicMock())
     def test_url_source_rejects_oversized_body(self, mock_resolve):  # pylint: disable=unused-argument
         """A response larger than the budget is refused instead of buffered."""
         with patch.dict(sys.modules, {"requests": FakeRequests}), \
@@ -626,7 +667,8 @@ class TestLoadImage(unittest.TestCase):
             image = _load_image("img.png", data_dir=tmp)
         self.assertEqual(image.size, (4, 4))
 
-    @patch.object(wan_video, "_resolve_remote_host", return_value=(PUBLIC_IP,))
+    @patch.object(wan_video, "_resolve_remote_host", return_value=(DOC_IP,))
+    @patch.object(wan_video, "_check_public_addresses", new=MagicMock())
     def test_url_source_downloads(self, mock_resolve):  # pylint: disable=unused-argument
         """An opted-in HTTP source downloads through a faked requests."""
         with patch.dict(sys.modules, {"requests": FakeRequests}):
