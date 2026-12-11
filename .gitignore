@@ -97,3 +97,4 @@ tests/torch/codegen/qwen3_vl_moe/
 docs/codegen-*-verification.md
 docs/codegen-full-regeneration-*.md
 issue_hsdp_prefetch/
+# ci-timeout-probe: diagnostic comment (DO NOT MERGE)
