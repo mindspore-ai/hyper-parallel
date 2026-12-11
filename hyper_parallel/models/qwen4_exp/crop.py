@@ -23,9 +23,16 @@ from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpConfig
 
 from hyper_parallel.models import HyperAutoModelForImageTextToText
 
+from .modeling_qwen4_exp import Qwen4ExpForTraining
+
 
 def cropped_config(config_path: str, *, sparse_budget: int | None = None) -> Qwen4ExpConfig:
-    """Keep released layer roles, shrink widths and validate the expert/top-k constraints."""
+    """Keep released layer roles, shrink widths and validate the expert/top-k constraints.
+
+    Args:
+        config_path: Config path used by this operation.
+        sparse_budget: Sparse budget used by this operation.
+    """
     if not (Path(config_path) / "config.json").is_file():
         raise ValueError("Flash-Next crop requires a local directory containing the released config.json")
     config = AutoConfig.from_pretrained(config_path, local_files_only=True, trust_remote_code=False)
@@ -63,10 +70,21 @@ def cropped_config(config_path: str, *, sparse_budget: int | None = None) -> Qwe
     return config
 
 
-def build_crop(config_path: str, *, sparse_budget: int | None = None, **kwargs: Any) -> Any:
-    """Build the crop through the normal HyperParallel construction and sharding pipeline."""
+def build_crop(
+    config_path: str, *, sparse_budget: int | None = None, gdn_options: dict[str, Any] | None = None, **kwargs: Any
+) -> Any:
+    """Build the crop through the normal HyperParallel construction and sharding pipeline.
+
+    Args:
+        config_path: Config path used by this operation.
+        sparse_budget: Sparse budget used by this operation.
+        gdn_options: Gdn options used by this operation.
+    """
     config = cropped_config(config_path, sparse_budget=sparse_budget)
+    config.text_config.hp_gdn = dict(gdn_options or {})
     config.architectures = ["Qwen4ExpForTraining"]
     config._attn_implementation = "sdpa"  # pylint: disable=protected-access
     config._experts_implementation = "eager"  # pylint: disable=protected-access
-    return HyperAutoModelForImageTextToText.from_config(config, attn_implementation="sdpa", **kwargs)
+    return HyperAutoModelForImageTextToText.from_config(
+        config, attn_implementation="sdpa", model_factory=Qwen4ExpForTraining, **kwargs
+    )

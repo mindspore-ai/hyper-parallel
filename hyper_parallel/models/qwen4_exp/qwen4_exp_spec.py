@@ -16,7 +16,9 @@
 
 from hyper_parallel.distributed.tensor_parallel.param_role import ParamRole
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
-from hyper_parallel.models.registry import register_custom_model, register_model_adapter
+from hyper_parallel.models.registry import register_custom_model
+
+from .components.layout import native_parallel
 
 
 def _load_validation():
@@ -38,14 +40,14 @@ def _register_rotary_buffers(model):
     register_rotary_buffers(model)
 
 
-MODEL_ADAPTER_SPEC = ModelAdapterSpec(
+MODEL_SPEC = ModelAdapterSpec(
+    native_parallel=native_parallel,
     materialization=_register_rotary_buffers,
     sharding_rules=_sharding_rules,
-    architecture='Qwen4ExpForConditionalGeneration',
-    model_type='qwen4_exp',
+    architecture="Qwen4ExpForConditionalGeneration",
+    model_type="qwen4_exp",
     validation=_load_validation,
 )
-register_model_adapter(MODEL_ADAPTER_SPEC)
 register_custom_model(
     "Qwen4ExpForTraining",
     "hyper_parallel.models.qwen4_exp.modeling_qwen4_exp",

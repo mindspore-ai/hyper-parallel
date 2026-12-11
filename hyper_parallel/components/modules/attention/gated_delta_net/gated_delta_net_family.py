@@ -40,15 +40,29 @@ def _validate_gdn_protocol(cp, degree, backend):
         raise NotImplementedError("GDN state CP requires Triton; eager and Ascend C support local/pure Ulysses")
 
 
+def _validate_ulysses_degree(degree, cp):
+    """Validate the head exchange factor before computing shard dimensions."""
+    if (not isinstance(degree, int) or isinstance(degree, bool)) or degree < 1 or (cp > 1 and cp % degree):
+        raise ValueError("ulysses_degree must be a positive divisor of CP size")
+
+
 def validate_gdn_family(*, config: Any, module: nn.Module | None, context: Any, member: Any) -> None:
-    """Check this family's supported algorithms before constructing parameters or groups."""
+    """Check this family's supported algorithms before constructing parameters or groups.
+
+    Args:
+        config: Model architecture configuration.
+        module: Module whose execution or layout is being configured.
+        context: Model construction or numerical-validation context.
+        member: Member used by this operation.
+    """
     del context
     backend = validate_backend_options(member.arguments)
+    if member.arguments.get("qk_norm_in_fp32", False) and backend != "eager":
+        raise ValueError("FP32 Q/K normalization requires the eager GDN backend")
     cp = member.axis_sizes["cp"]
     degree = member.arguments.get("ulysses_degree", 1)
     degree = cp if degree is None else degree
-    if (not isinstance(degree, int) or isinstance(degree, bool)) or degree < 1 or (cp > 1 and cp % degree):
-        raise ValueError("ulysses_degree must be a positive divisor of CP size")
+    _validate_ulysses_degree(degree, cp)
     source = config if module is None else module
     kh = getattr(source, "num_k_heads", None) if module is not None else source.linear_num_key_heads
     vh = getattr(source, "num_v_heads", None) if module is not None else source.linear_num_value_heads
@@ -80,12 +94,12 @@ def gdn_sharding(*, module: nn.Module, module_fqn: str, member: Any, context: An
 def _build_local(
     *, config: Any = None, module: nn.Module | None = None, module_fqn: str = "", context: Any = None,
     backend: str = "eager", conv_backend: str | None = None, chunk_size: int = 64,
-    input_layout: str = "BSH", ulysses_degree: int | None = 1,
+    input_layout: str = "BSH", ulysses_degree: int | None = 1, qk_norm_in_fp32: bool = False,
 ) -> nn.Module:
     """Keep CP selection in the family request, outside the standalone algorithm."""
     del module_fqn, context, ulysses_degree
     return GatedDeltaNetModule(config=config, module=module, backend=backend, conv_backend=conv_backend,
-                                     chunk_size=chunk_size, input_layout=input_layout)
+                               chunk_size=chunk_size, input_layout=input_layout, qk_norm_in_fp32=qk_norm_in_fp32)
 
 
 # Public factories follow the ModuleFamily class-style naming convention.
@@ -94,6 +108,7 @@ def GatedDeltaNet(  # pylint: disable=invalid-name
     *, config: Any = None, module: nn.Module | None = None, module_fqn: str = "",
     context: Any = None, mesh: Any = None, backend: str = "eager", conv_backend: str | None = None,
     chunk_size: int = 64, input_layout: str = "BSH", ulysses_degree: int | None = 1,
+    qk_norm_in_fp32: bool = False,
 ) -> nn.Module:
     """Build the complete local or CP training member with source checkpoint names.
 
@@ -108,10 +123,12 @@ def GatedDeltaNet(  # pylint: disable=invalid-name
         chunk_size: Local chunk length; fused implementations require 64.
         input_layout: BSH or TH, determining the external token shard axis.
         ulysses_degree: Head-exchange degree; None selects pure Ulysses scheduling.
+        qk_norm_in_fp32: Use FP32 Q/K normalization for eager recurrence.
     """
     return build_family(GatedDeltaNet, config=config, module=module, module_fqn=module_fqn,
                         context=context, mesh=mesh, backend=backend, conv_backend=conv_backend,
-                        chunk_size=chunk_size, input_layout=input_layout, ulysses_degree=ulysses_degree)
+                        chunk_size=chunk_size, input_layout=input_layout, ulysses_degree=ulysses_degree,
+                        qk_norm_in_fp32=qk_norm_in_fp32)
 
 
 register_module_family(ModuleFamily(

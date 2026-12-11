@@ -12,4 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""qwen4_exp adapter providers."""
+"""Qwen4-specific parallel training components."""

@@ -36,13 +36,16 @@ from hyper_parallel.components.modules.attention.linear_attention_utils.sequence
 
 
 class GatedDeltaNetRMSNorm(nn.Module):
-    """Qwen-style per-head RMSNorm followed by SiLU, retaining its rounding order."""
+    """Qwen-style per-head RMSNorm followed by the configured gate, retaining rounding order."""
 
-    def __init__(self, width: int, eps: float = 1e-6) -> None:
+    def __init__(self, width: int, eps: float = 1e-6, activation: str = "silu") -> None:
         """Create a direct-scale normalization weight."""
         super().__init__()
         self.weight = nn.Parameter(torch.ones(width))
         self.variance_epsilon = eps
+        if activation not in ("silu", "swish", "sigmoid"):
+            raise ValueError("GDN output gate must be silu, swish or sigmoid")
+        self.activation = activation
 
     def forward(self, hidden_states: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         """Normalize in FP32, round, scale and then apply the FP32 output gate.
@@ -56,7 +59,8 @@ class GatedDeltaNetRMSNorm(nn.Module):
         variance = hidden_states.pow(2).mean(-1, keepdim=True)
         hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
         hidden_states = self.weight * hidden_states.to(dtype)
-        return (hidden_states * F.silu(gate.float())).to(dtype)
+        output_gate = gate.float().sigmoid() if self.activation == "sigmoid" else F.silu(gate.float())
+        return (hidden_states * output_gate).to(dtype)
 
 
 class GatedDeltaNetModule(nn.Module):
@@ -64,7 +68,7 @@ class GatedDeltaNetModule(nn.Module):
 
     def __init__(self, *, config: Any = None, module: nn.Module | None = None,
                  backend: str = "eager", conv_backend: str | None = None,
-                 chunk_size: int = 64, input_layout: str = "BSH") -> None:
+                 chunk_size: int = 64, input_layout: str = "BSH", qk_norm_in_fp32: bool = False) -> None:
         """Construct local parameters or convert source QKV rows, retaining checkpoint names."""
         super().__init__()
         if (config is None) == (module is None):
@@ -73,6 +77,7 @@ class GatedDeltaNetModule(nn.Module):
         self.backend = backend
         self.conv_backend = validate_conv_backend(backend if conv_backend is None else conv_backend)
         self.chunk_size, self.input_layout = chunk_size, input_layout
+        self.qk_norm_in_fp32 = qk_norm_in_fp32
         self._config_initialization = module is None or getattr(module, "_config_initialization", False)
         if module is None:
             self._initialize_parameters(config)
@@ -115,7 +120,10 @@ class GatedDeltaNetModule(nn.Module):
         self.dt_bias = nn.Parameter(torch.ones(self.num_v_heads))
         # A_log is the source model checkpoint key.
         self.A_log = nn.Parameter(torch.empty(self.num_v_heads).uniform_(0, 16).log())  # pylint: disable=invalid-name
-        self.norm = GatedDeltaNetRMSNorm(self.head_v_dim, getattr(config, "rms_norm_eps", 1e-6))
+        self.norm = GatedDeltaNetRMSNorm(
+            self.head_v_dim, getattr(config, "rms_norm_eps", 1e-6),
+            activation=getattr(config, "output_gate_type", None) or self.activation,
+        )
         self.out_proj = nn.Linear(self.value_dim, self.hidden_size, bias=False)
 
     def _adopt_source(self, module: nn.Module) -> None:
@@ -175,7 +183,8 @@ class GatedDeltaNetModule(nn.Module):
                                 operations=[self._qkv_conversion()]) for name in names]
 
     def reset_parameters(self) -> None:
-        """Initialize direct/meta parameters without resetting converted sources."""
+        """Initialize direct/meta parameters without resetting converted sources.
+        """
         if not self._config_initialization:
             return
         for child in self.children():
@@ -219,7 +228,7 @@ class GatedDeltaNetModule(nn.Module):
         a_log = self.A_log if a_log is None else a_log
         dt_bias = self.dt_bias if dt_bias is None else dt_bias
         beta = beta_logits.sigmoid()
-        decay = -a_log.float().exp() * F.softplus(decay_logits.float() + dt_bias)
+        decay = -a_log.float().exp() * F.softplus(decay_logits.float() + dt_bias)  # pylint: disable=not-callable
         groups = self.num_v_heads // self.num_k_heads
         if groups > 1:
             # Value heads share Q/K within each GVA group; current cores consume
@@ -241,7 +250,8 @@ class GatedDeltaNetModule(nn.Module):
                        info.materialize(operands[0].device, self.chunk_size).cu_seqlens)
         return chunk_gated_delta_rule(*operands, initial_state=None, output_final_state=False,
                                       chunk_size=self.chunk_size, use_qk_l2norm_in_kernel=True,
-                                      backend=self.backend, cu_seqlens=offsets)[0]
+                                      backend=self.backend, cu_seqlens=offsets,
+                                      qk_norm_in_fp32=self.qk_norm_in_fp32)[0]
 
     def execute_attention_pipeline(self, operands: tuple, info: PackedSequenceInfo | None) -> torch.Tensor:
         """Execute the local convolution and state recurrence.

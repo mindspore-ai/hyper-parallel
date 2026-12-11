@@ -1,8 +1,14 @@
 # Four Ascend devices. The crop keeps all 48 decoder, 27 vision and 1 draft layers.
 model:
-  _target_: hyper_parallel.models.qwen4_exp.adapter.crop.build_crop
+  _target_: hyper_parallel.models.qwen4_exp.crop.build_crop
   config_path: /path/to/flash-next-local-source
   sparse_budget: 8
+  gdn_options:
+    backend: eager
+    conv_backend: eager
+    chunk_size: 16
+    ulysses_degree: null
+    qk_norm_in_fp32: true
 model_init_dtype: float32
 
 training:
@@ -47,28 +53,6 @@ plan_overrides:
     in_dst: *head_inputs
     out_src: *rep
     out_dst: *rep
-  - match: model.language_model.layers.*.linear_attn
-    replace:
-      kind: module
-      implementation:
-        _target_: hyper_parallel.components.modules.GatedDeltaNet
-        backend: eager
-        conv_backend: eager
-        chunk_size: 16
-        ulysses_degree: null
-  - match: model.language_model._init_weights
-    replace:
-      kind: method
-      implementation: hyper_parallel.models.qwen4_exp.adapter.materialization.initialize_parallel_gdn
-  - match: model.language_model.layers.*.self_attn
-    params: &qsa_params
-      q_proj.weight: *rep
-      k_proj.weight: *rep
-      v_proj.weight: *rep
-      o_proj.weight: *rep
-      indexer.index_qk_proj.weight: *rep
-  - match: mtp.layers.*.self_attn
-    params: *qsa_params
   - match: '*.layers.*.*_hyper_connection'
     params:
       input_mix_weight_down.weight: *rep
@@ -81,12 +65,6 @@ plan_overrides:
   - match: model.visual.pos_embed
     params:
       weight: *rep
-  - match: model.visual.blocks.*.attn
-    params:
-      qkv.weight: *rep
-      qkv.bias: *rep
-      proj.weight: *rep
-      proj.bias: *rep
   - match: model.visual.blocks.*.mlp
     params: &vision_mlp_params
       linear_fc1.weight: *rep
@@ -95,12 +73,16 @@ plan_overrides:
       linear_fc2.bias: *rep
   - match: model.visual.merger
     params: *vision_mlp_params
-  - match: model.language_model.layers.0
-    in_src: &global_hidden
-      hidden_states: *rep
-    in_dst: *global_hidden
-    out_src: &sequence_shard {tp: replicate, cp: 'shard(1)'}
+  - &decoder_layout
+    match: 'model.language_model.layers.[0-9]'
+    when: cp
+    in_src: &local_hidden
+      hidden_states: &sequence_shard {tp: replicate, cp: 'shard(1)'}
+    in_dst: *local_hidden
+    out_src: *sequence_shard
     out_dst: *sequence_shard
+  - <<: *decoder_layout
+    match: 'model.language_model.layers.[0-9][0-9]'
   - match: model.language_model.hyper_connection_mixer
     params: &mixer_params
       input_mix_weight_down.weight: *rep
@@ -108,22 +90,12 @@ plan_overrides:
     in_src: &local_mixer
       hyper_input: *sequence_shard
     in_dst: *local_mixer
-    out_src: *rep
-    out_dst: *rep
+    out_src: *sequence_shard
+    out_dst: *sequence_shard
   - match: mtp.hyper_connection_mixer
     params: *mixer_params
     in_src: *local_mixer
     in_dst: *local_mixer
-    out_src: *rep
-    out_dst: *rep
-  - match: model.language_model.layers.*.ple
-    params:
-      ple_embedding.ngram_embedding.weight: *rep
-      key_proj.weight: *rep
-      value_proj.weight: *rep
-      conv1d.weight: *rep
-    in_src: &local_hidden {hidden_states: *sequence_shard}
-    in_dst: *local_hidden
     out_src: *sequence_shard
     out_dst: *sequence_shard
   - match: mtp
@@ -138,71 +110,6 @@ plan_overrides:
     in_dst: *draft_inputs
     out_src: *rep
     out_dst: *rep
-  - match: model.forward
-    when: cp
-    in_src: &backbone_inputs {input_ids: *rep}
-    in_dst: *backbone_inputs
-    out_src: {}
-    out_dst: {}
-    replace:
-      kind: method
-      implementation: hyper_parallel.models.qwen4_exp.adapter.cp.restore_backbone_outputs
-  - &decoder_inputs
-    match: 'model.language_model.layers.[1-9].forward'
-    when: cp
-    params: {}
-    in_src: &decoder_local {hidden_states: *sequence_shard}
-    in_dst: *decoder_local
-    out_src: *sequence_shard
-    out_dst: *sequence_shard
-    replace:
-      kind: method
-      implementation: hyper_parallel.models.qwen4_exp.adapter.cp.prepare_decoder_inputs
-  - <<: *decoder_inputs
-    match: 'model.language_model.layers.[0-9][0-9].forward'
-  - match: model.language_model.layers.0.forward
-    when: cp
-    in_src: *global_hidden
-    in_dst: *global_hidden
-    replace:
-      kind: method
-      implementation:
-        _target_: hyper_parallel.models.qwen4_exp.adapter.cp.prepare_decoder_inputs
-        shard_hidden_states: true
-  - match: model.language_model.hyper_connection_mixer.forward
-    when: cp
-    replace: &gather_mixer
-      kind: method
-      implementation: hyper_parallel.models.qwen4_exp.adapter.cp.gather_mixer_output
-  - match: mtp.hyper_connection_mixer.forward
-    when: cp
-    replace: *gather_mixer
-  - match: model.language_model.layers.*.self_attn.forward
-    when: cp
-    replace: &gather_sequence
-      kind: method
-      implementation: hyper_parallel.models.qwen4_exp.adapter.cp.gather_sequence_compute
-  - match: model.language_model.layers.*.ple.forward
-    when: cp
-    replace:
-      kind: method
-      implementation: hyper_parallel.models.qwen4_exp.adapter.cp.gather_ple_inputs
-  - match: mtp.layers.*.self_attn.forward
-    when: cp
-    replace: *gather_sequence
-  - match: mtp.forward
-    when: cp
-    replace:
-      kind: method
-      implementation: hyper_parallel.models.qwen4_exp.adapter.cp.shard_mtp_embeddings
-  - match: model.language_model.layers.*.mlp.forward
-    when: ep
-    replace: &expert_parallel
-      kind: method
-      implementation: hyper_parallel.distributed.expert_parallel.recipes.qwen2moe_ep_compute_fn
-  - match: mtp.layers.*.mlp.forward
-    when: ep
-    replace: *expert_parallel
 
 dataset:
   _target_: examples.qwen3_8_flash_next.fixture.RepeatedImageCaption
@@ -221,7 +128,7 @@ dataloader:
     _target_: hyper_parallel.data.batching.build_omni_collate_fn
     pad_to_length: 16
   get_batch:
-    _target_: hyper_parallel.models.qwen4_exp.adapter.batching.FlashNextBatch
+    _target_: hyper_parallel.models.qwen4_exp.batching.FlashNextBatch
   sampler_type: cyclic
   drop_last: true
   num_workers: 0

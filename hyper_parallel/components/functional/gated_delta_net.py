@@ -43,6 +43,7 @@ def torch_chunk_gated_delta_rule(
     output_final_state: bool = False,
     normalize_qk: bool = False,
     cu_seqlens: Optional[torch.Tensor] = None,
+    qk_norm_in_fp32: bool = False,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Chunked gated delta-rule linear attention (eager reference).
 
@@ -66,15 +67,19 @@ def torch_chunk_gated_delta_rule(
         output_final_state: Whether to return the state after the final chunk.
         normalize_qk: Whether this operator normalizes query and key.
         cu_seqlens: Cumulative document boundaries for packed tokens.
+        qk_norm_in_fp32: Normalize query and key in FP32 and keep them in FP32 for recurrence.
     """
     if cu_seqlens is not None:
         return packed_eager(
             torch_chunk_gated_delta_rule, (query, key, value, g, beta), cu_seqlens,
             initial_state=initial_state, output_final_state=output_final_state,
             normalize_qk=normalize_qk, chunk_size=chunk_size,
+            qk_norm_in_fp32=qk_norm_in_fp32,
         )
     initial_dtype = query.dtype
     if normalize_qk:
+        if qk_norm_in_fp32:
+            query, key = query.float(), key.float()
         query = _l2norm(query, dim=-1, eps=1e-6)
         key = _l2norm(key, dim=-1, eps=1e-6)
     # (B, S, H, D) → (B, H, S, D), fp32
@@ -275,6 +280,7 @@ def chunk_gated_delta_rule(
     use_qk_l2norm_in_kernel: bool = False,
     backend: str = "eager",
     cu_seqlens: Optional[torch.Tensor] = None,
+    qk_norm_in_fp32: bool = False,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Dispatch GDN to an explicitly selected eager, Triton or Ascend C backend.
 
@@ -290,13 +296,14 @@ def chunk_gated_delta_rule(
         use_qk_l2norm_in_kernel: Whether this operator normalizes query and key.
         backend: Explicit local operator implementation to dispatch.
         cu_seqlens: Cumulative document boundaries for packed tokens.
+        qk_norm_in_fp32: Use FP32 for Q/K normalization on the eager backend.
     """
     if query.ndim == 3:
         output, final = chunk_gated_delta_rule(
             *(tensor.unsqueeze(0) for tensor in (query, key, value, g, beta)),
             initial_state=initial_state, output_final_state=output_final_state,
             use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel, chunk_size=chunk_size,
-            backend=backend, cu_seqlens=cu_seqlens)
+            backend=backend, cu_seqlens=cu_seqlens, qk_norm_in_fp32=qk_norm_in_fp32)
         return output.squeeze(0), final
     backend = backend.lower()
     if backend not in _GDN_BACKENDS:
@@ -304,6 +311,8 @@ def chunk_gated_delta_rule(
             f"unsupported GDN backend {backend!r}; "
             f"expected one of {sorted(_GDN_BACKENDS)}."
         )
+    if qk_norm_in_fp32 and backend != "eager":
+        raise ValueError("FP32 Q/K normalization requires the eager GDN backend")
     if backend == "eager":
         return torch_chunk_gated_delta_rule(
             query,
@@ -316,6 +325,7 @@ def chunk_gated_delta_rule(
             output_final_state=output_final_state,
             normalize_qk=use_qk_l2norm_in_kernel,
             cu_seqlens=cu_seqlens,
+            qk_norm_in_fp32=qk_norm_in_fp32,
         )
     if backend == "ascendc":
         if initial_state is not None or output_final_state:

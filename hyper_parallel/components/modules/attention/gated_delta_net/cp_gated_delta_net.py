@@ -46,14 +46,15 @@ class CPGatedDeltaNetModule(GatedDeltaNetModule):
     def __init__(self, *, config: Any = None, module: torch.nn.Module | None = None,
                  module_fqn: str = "", context: Any = None, backend: str = "eager",
                  conv_backend: str | None = None, chunk_size: int = 64,
-                 input_layout: str = "BSH", ulysses_degree: int | None = 1) -> None:
+                 input_layout: str = "BSH", ulysses_degree: int | None = 1, qk_norm_in_fp32: bool = False) -> None:
         """Retain the explicitly requested algorithm and deferred CP resources."""
         del module_fqn, context
         self.ulysses_degree = ulysses_degree
         if conv_backend is None and ulysses_degree == 1:
             conv_backend = "eager"
         super().__init__(config=config, module=module,
-                         backend=backend, conv_backend=conv_backend, chunk_size=chunk_size, input_layout=input_layout)
+                         backend=backend, conv_backend=conv_backend, chunk_size=chunk_size,
+                         input_layout=input_layout, qk_norm_in_fp32=qk_norm_in_fp32)
         self.cp_rank, self.cp_size = 0, 1
         self.ulysses_size, self.state_size = 1, 1
         self.cp_context = None
@@ -69,7 +70,8 @@ class CPGatedDeltaNetModule(GatedDeltaNetModule):
         return prepare_linear_attention_input(hidden_states, options, self.cp_rank, self.cp_size)
 
     def parallel_module_spec(self) -> ParallelModuleSpec:
-        """Expose the complete pipeline with internal state exchange owned by autograd."""
+        """Expose the complete pipeline with internal state exchange owned by autograd.
+        """
         return ParallelModuleSpec("attention.gdn.cp", "cp",
                                   {"execute_attention_pipeline": ("operands", "info")},
                                   validate=validate_linear_attention_layout)
@@ -119,7 +121,7 @@ class CPGatedDeltaNetModule(GatedDeltaNetModule):
             return packed_causal_conv1d(mixed, conv, info, weight=weight, bias=bias, backend=self.conv_backend)
         if self.conv_backend != "eager":
             return fused_causal_conv1d(mixed, weight, bias, backend=self.conv_backend, dilation=conv.dilation[0])
-        output = F.conv1d(mixed.transpose(1, 2), weight, bias, stride=conv.stride,
+        output = F.conv1d(mixed.transpose(1, 2), weight, bias, stride=conv.stride,  # pylint: disable=not-callable
                           padding=conv.padding, dilation=conv.dilation, groups=mixed.shape[-1])
         return F.silu(output[:, :, :mixed.shape[1]]).transpose(1, 2)
 

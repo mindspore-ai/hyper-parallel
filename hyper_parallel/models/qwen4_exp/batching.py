@@ -27,7 +27,10 @@ class FlashNextBatch(OmniParallelBatch):
     labels_are_shifted = False
 
     def __call__(
-        self, data_iterator: Any, *, external_batch: Mapping[str, Any] | None = None,
+        self,
+        data_iterator: Any,
+        *,
+        external_batch: Mapping[str, Any] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Move the unsliced batch to the device and preserve the model/loss field contract."""
         source = external_batch if external_batch is not None else next(data_iterator)

@@ -32,7 +32,7 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import (
 )
 
 from hyper_parallel.distributed.mesh import DistributedSetup
-from hyper_parallel.models.qwen4_exp.adapter.crop import build_crop, cropped_config
+from hyper_parallel.models.qwen4_exp.crop import build_crop, cropped_config
 from hyper_parallel.models.validation_spec import (
     DataValidationSpec,
     ModelValidationSpec,
@@ -41,8 +41,9 @@ from hyper_parallel.models.validation_spec import (
     StateInvariantSpec,
     TopologyConstraint,
 )
-
-from hyper_parallel.trainer.config.parallelism import normalize_distributed_setup_overrides
+from hyper_parallel.trainer.config.parallelism import (
+    normalize_distributed_setup_overrides,
+)
 from hyper_parallel.trainer.config.parser import load_training_config
 
 
@@ -50,6 +51,7 @@ class _ReferenceGdn(nn.Module):
     """Execute the native GDN on ungrouped views of the candidate-format parameters."""
 
     def __init__(self, config: Any) -> None:
+        """Construct parameters and immutable execution metadata."""
         super().__init__()
         self.native = Qwen4ExpTextGatedDeltaNet(config, 0)
         width = self.native.head_k_dim
@@ -57,7 +59,11 @@ class _ReferenceGdn(nn.Module):
         self.row_groups = (width, width, value_width)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Restore Q, K and V row groups before calling the original HF module."""
+        """Restore Q, K and V row groups before calling the original HF module.
+
+        Args:
+            hidden_states: Input activations with features on the last dimension.
+        """
         native_weights = {}
         for name in ("in_proj_qkv.weight", "conv1d.weight"):
             weight = self.native.get_parameter(name)
@@ -70,18 +76,31 @@ class _ReferenceBackbone(nn.Module):
     """Expose backbone activations independently of the training facade."""
 
     def __init__(self, config: Any) -> None:
+        """Construct parameters and immutable execution metadata."""
         super().__init__()
         self.native = Qwen4ExpModel(config)
 
     def forward(self, **kwargs: Any) -> Any:
         """Execute the HF vision and text model."""
-        return self.native(**kwargs)
+        parameters = {}
+        config = self.native.config.text_config
+        for name, weight in self.native.named_parameters():
+            if name.endswith((".linear_attn.in_proj_qkv.weight", ".linear_attn.conv1d.weight")):
+                groups = weight.unflatten(0, (config.linear_num_key_heads, -1))
+                sections = (
+                    config.linear_key_head_dim,
+                    config.linear_key_head_dim,
+                    config.linear_num_value_heads // config.linear_num_key_heads * config.linear_value_head_dim,
+                )
+                parameters[name] = torch.cat([rows.flatten(0, 1) for rows in groups.split(sections, dim=1)])
+        return functional_call(self.native, parameters, (), kwargs)
 
 
 class _ReferenceDraft(nn.Module):
     """Compose the published MTP fusion equation with independent HF decoder layers."""
 
     def __init__(self, config: Any) -> None:
+        """Construct parameters and immutable execution metadata."""
         super().__init__()
         self.config = config
         width = config.hidden_size
@@ -93,11 +112,24 @@ class _ReferenceDraft(nn.Module):
         self.hyper_connection_mixer = Qwen4ExpTextGatedResidual(config, use_combine=False)
         self.rotary_emb = Qwen4ExpTextRotaryEmbedding(config)
 
-    def forward(self, hidden_states, next_embeddings, position_ids, attention_mask):
-        """Fuse each residual stream separately, then apply the draft block and mixer."""
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        next_embeddings: torch.Tensor,
+        position_ids: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+    ) -> Any:
+        """Fuse each residual stream separately, then apply the draft block and mixer.
+
+        Args:
+            hidden_states: Input activations with features on the last dimension.
+            next_embeddings: Teacher-forced embeddings of the next token.
+            position_ids: Global text or multimodal rotary position indices.
+            attention_mask: Padding or causal visibility mask.
+        """
         streams = self.pre_fc_norm_hidden(hidden_states).chunk(self.config.hc_count, dim=-1)
         embedding = self.fc_embedding(self.pre_fc_norm_embedding(next_embeddings))
-        fused = torch.cat([F.linear(stream, self.fc_hidden.weight) + embedding for stream in streams], dim=-1)
+        fused = torch.cat([F.linear(stream, self.fc_hidden.weight) + embedding for stream in streams], dim=-1)  # pylint: disable=not-callable
         decoded = self.layers[0](fused, self.rotary_emb(fused, position_ids), attention_mask=attention_mask)
         return self.hyper_connection_mixer(decoded)
 
@@ -121,8 +153,10 @@ def _candidate_gdn(context: Any) -> nn.Module:
     setup = DistributedSetup()
     normalize_distributed_setup_overrides(setup, config)
     model = build_crop(
-        str(context.manifest.reference_path), sparse_budget=8,
-        model_init_dtype="float32", distributed_setup=setup,
+        str(context.manifest.reference_path),
+        sparse_budget=8,
+        model_init_dtype="float32",
+        distributed_setup=setup,
     )
     return model.to(device=context.device, dtype=getattr(torch, context.dtype))
 
@@ -163,10 +197,12 @@ def _backbone_inputs(context: Any) -> dict[str, Any]:
     ids = torch.tensor([[11, 502, 500, 503, 12, 13, 14, 23, 24, 25, 23, 24]], device=context.device)
     pixels = torch.linspace(0, 1, 6144, device=context.device, dtype=getattr(torch, context.dtype))
     return {
-        "input_ids": ids, "attention_mask": torch.ones_like(ids),
+        "input_ids": ids,
+        "attention_mask": torch.ones_like(ids),
         "pixel_values": pixels.reshape(4, -1).requires_grad_(),
         "image_grid_thw": torch.tensor([[1, 2, 2]], device=context.device),
-        "mm_token_type_ids": ids.eq(500).int(), "use_cache": False,
+        "mm_token_type_ids": ids.eq(500).int(),
+        "use_cache": False,
     }
 
 
@@ -197,19 +233,32 @@ def get_validation_spec() -> ModelValidationSpec:
     return ModelValidationSpec(
         module_cases=(
             ModuleParityCase(
-                "gdn_reference_replacement", "model.language_model.layers.0.linear_attn",
-                _candidate_gdn, _gdn_reference, _gdn_inputs, _copy_native,
+                "gdn_direct_construction",
+                "model.language_model.layers.0.linear_attn",
+                _candidate_gdn,
+                _gdn_reference,
+                _gdn_inputs,
+                _copy_native,
                 objective=lambda output: output.float().square().mean(),
                 required_dtypes=("float32", "bfloat16"),
             ),
             ModuleParityCase(
-                "native_multimodal_backbone", "model", _candidate, _reference_backbone,
-                _backbone_inputs, _copy_native,
+                "native_multimodal_backbone",
+                "model",
+                _candidate,
+                _reference_backbone,
+                _backbone_inputs,
+                _copy_native,
                 objective=lambda output: output.last_hidden_state.float().square().mean(),
                 required_dtypes=("float32", "bfloat16"),
             ),
             ModuleParityCase(
-                "draft_fusion_qsa_moe", "mtp", _candidate, _reference_draft, _draft_inputs, _copy_draft,
+                "draft_fusion_qsa_moe",
+                "mtp",
+                _candidate,
+                _reference_draft,
+                _draft_inputs,
+                _copy_draft,
                 objective=lambda output: output.float().square().mean(),
                 required_dtypes=("float32", "bfloat16"),
             ),
@@ -222,20 +271,24 @@ def get_validation_spec() -> ModelValidationSpec:
             labels_are_shifted=False,
         ),
         state_invariants=(StateInvariantSpec("released_layer_roles", _roles, phase="structure"),),
-        parameter_probes=tuple(ParameterProbeSpec(match) for match in (
-            "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
-            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight",
-            "model.language_model.layers.3.self_attn.q_proj.weight",
-            "model.language_model.layers.3.mlp.experts.gate_up_proj",
-            "model.language_model.layers.3.attn_hyper_connection.input_mix_weight_down.weight",
-            "model.visual.patch_embed.proj.weight",
-            "model.visual.merger.linear_fc2.weight",
-            "mtp.fc_hidden.weight",
-            "mtp.layers.0.self_attn.q_proj.weight",
-            "mtp.layers.0.mlp.experts.gate_up_proj",
-        )),
+        parameter_probes=tuple(
+            ParameterProbeSpec(match)
+            for match in (
+                "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight",
+                "model.language_model.layers.3.self_attn.q_proj.weight",
+                "model.language_model.layers.3.mlp.experts.gate_up_proj",
+                "model.language_model.layers.3.attn_hyper_connection.input_mix_weight_down.weight",
+                "model.visual.patch_embed.proj.weight",
+                "model.visual.merger.linear_fc2.weight",
+                "mtp.fc_hidden.weight",
+                "mtp.layers.0.self_attn.q_proj.weight",
+                "mtp.layers.0.mlp.experts.gate_up_proj",
+            )
+        ),
         topology_constraints=(
-            TopologyConstraint("tp_pp_one", lambda topo: topo["tp"] == topo.get("pp", 1) == 1,
-                               "Flash-Next recipe requires TP1 and PP1"),
+            TopologyConstraint(
+                "tp_pp_one", lambda topo: topo["tp"] == topo.get("pp", 1) == 1, "Flash-Next recipe requires TP1 and PP1"
+            ),
         ),
     )

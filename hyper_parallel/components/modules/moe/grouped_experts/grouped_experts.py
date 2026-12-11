@@ -27,11 +27,10 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 from transformers.activations import SiLUActivation
 
-from hyper_parallel.components.checkpoint.weight_conversion import Transpose, WeightConverter
-from hyper_parallel.components.functional import grouped_matmul
-from hyper_parallel.components.functional import swiglu as npu_swiglu
-from hyper_parallel.components.functional.moe_token_permute import moe_token_permute
-from hyper_parallel.components.functional.moe_token_unpermute import moe_token_unpermute
+from hyper_parallel.components.checkpoint.weight_conversion import (
+    Transpose,
+    WeightConverter,
+)
 from hyper_parallel.components.modules.mlp import swiglu_activation
 from hyper_parallel.core.dtensor.dtensor import DTensor
 
@@ -259,18 +258,26 @@ class GroupedExpertsModule(nn.Module):
 
     @property
     def limit(self) -> float:
-        """Expose the resolved source clamp to model-owned expert composition."""
+        """Expose the resolved source clamp to model-owned expert composition.
+        """
         return self.config.swiglu_limit or 0.0
 
     def apply_activation(self, gate: Tensor, up: Tensor, dtype: torch.dtype) -> Tensor:
-        """Apply the custom activation or configured SwiGLU to the first projection."""
+        """Apply the custom activation or configured SwiGLU to the first projection.
+
+        Args:
+            gate: Gate projection values.
+            up: Up-projection values.
+            dtype: Output activation dtype.
+        """
         if self.config.activation is not None:
             return self.config.activation(gate, up).to(dtype)
         precision = "float32" if self.config.swiglu_limit is not None else self.config.activation_dtype
         return swiglu_activation(gate, up, activation_dtype=precision, limit=self.config.swiglu_limit or 0.0).to(dtype)
 
     def reset_parameters(self) -> None:
-        """Initialize both projections normally, using Megatron's depth scaling for FC2."""
+        """Initialize both projections normally, using Megatron's depth scaling for FC2.
+        """
         nn.init.normal_(self.gate_up_proj, mean=0.0, std=self.config.init_method_std)
         output_std = self.config.init_method_std / math.sqrt(2.0 * self.config.num_layers)
         nn.init.normal_(self.down_proj, mean=0.0, std=output_std)
@@ -311,7 +318,7 @@ class GroupedExpertsModule(nn.Module):
         """
         if hidden_states.ndim < 1 or hidden_states.shape[-1] != self.config.hidden_size:
             raise ValueError("hidden_states must have shape [..., hidden_size]")
-        hidden = hidden_states.reshape(-1, self.config.hidden_size)
+        hidden = hidden_states if hidden_states.ndim == 2 else hidden_states.reshape(-1, self.config.hidden_size)
         if topk_ids.ndim != 2 or topk_ids.shape[0] != hidden.shape[0] or topk_ids.shape[1] < 1:
             raise ValueError("topk_ids must have shape [flattened_tokens, positive_top_k]")
         if topk_weights.shape != topk_ids.shape:
@@ -341,7 +348,16 @@ class GroupedExpertsModule(nn.Module):
         ids = topk_ids.reshape(-1).to(torch.int64)
         # Fixed-size counting also rejects invalid IDs without host scalar reads.
         counts = ids.new_zeros(self.config.num_experts).scatter_add_(0, ids, torch.ones_like(ids))
-        if ids.numel():
+        if hidden_states.device.type != "npu":
+            order = torch.argsort(ids, stable=True)
+            unpermute_indices = torch.argsort(order)
+            hidden = hidden_states[order // topk_ids.shape[1]]
+        elif ids.numel():
+            # Optional NPU kernels must not prevent CPU/CUDA model construction.
+            from hyper_parallel.components.functional.moe_token_permute import (  # pylint: disable=import-outside-toplevel
+                moe_token_permute,
+            )
+
             hidden, unpermute_indices = moe_token_permute(
                 hidden_states.contiguous(), topk_ids.to(torch.int32).contiguous(),
             )
@@ -392,13 +408,14 @@ class GroupedExpertsModule(nn.Module):
         # GMM consumes local tensors; storage unshard/prefetch is owned by FSDP hooks.
         gate_up = gate_up.to_local() if isinstance(gate_up, DTensor) else gate_up
         down = down.to_local() if isinstance(down, DTensor) else down
-        if (gate_up.ndim != 3 or gate_up.shape[0] < 1
-                or gate_up.shape[1:] != (2 * self.config.intermediate_size, self.config.hidden_size)
-                or down.shape != (gate_up.shape[0], self.config.hidden_size, self.config.intermediate_size)):
-            raise ValueError("expert compute requires complete [C,2I,H] and [C,H,I] matrices; ETP is unsupported")
-        if tokens_per_expert.shape != (gate_up.shape[0],):
-            raise ValueError("tokens_per_expert must describe the current expert compute table")
+        self._validate_compute_weights(gate_up, down, tokens_per_expert)
         hidden = hidden_states
+        if hidden.device.type != "npu":
+            return self._compute_torch_experts(hidden, tokens_per_expert, gate_up, down, routing_weights)
+        # Optional accelerator dependencies are loaded only for the NPU path.
+        from hyper_parallel.components.functional import grouped_matmul  # pylint: disable=import-outside-toplevel
+        from hyper_parallel.components.functional import swiglu as npu_swiglu  # pylint: disable=import-outside-toplevel
+
         group_list = tokens_per_expert.to(device=hidden.device, dtype=torch.int64).cumsum(0)
         # The kernel uses input-major projections while checkpoints store linear weights.
         gate_up, down = gate_up.transpose(-2, -1), down.transpose(-2, -1)
@@ -416,6 +433,35 @@ class GroupedExpertsModule(nn.Module):
             activated = (activated * routing_weights.unsqueeze(-1)).to(activated.dtype)
         return (grouped_matmul(activated, down, group_list=group_list)  # pylint: disable=not-callable
                 if hidden.shape[0] else activated @ down[0])
+
+    def _validate_compute_weights(self, gate_up, down, tokens_per_expert):
+        """Require complete owner-local expert matrices and matching token counts."""
+        if (gate_up.ndim != 3 or gate_up.shape[0] < 1
+                or gate_up.shape[1:] != (2 * self.config.intermediate_size, self.config.hidden_size)
+                or down.shape != (gate_up.shape[0], self.config.hidden_size, self.config.intermediate_size)):
+            raise ValueError("expert compute requires complete [C,2I,H] and [C,H,I] matrices; ETP is unsupported")
+        if tokens_per_expert.shape != (gate_up.shape[0],):
+            raise ValueError("tokens_per_expert must describe the current expert compute table")
+
+    def _compute_torch_experts(
+        self, hidden: Tensor, counts: Tensor, gate_up: Tensor, down: Tensor,
+        routing_weights: Tensor | None,
+    ) -> Tensor:
+        """Execute the same expert-major stages with portable Torch operations."""
+        if self.config.routing_weight_mode == "before_fc2" and routing_weights is None:
+            raise ValueError("before_fc2 requires differentiable slot routing weights")
+        expert_ids = torch.repeat_interleave(
+            torch.arange(gate_up.shape[0], device=hidden.device), counts, output_size=hidden.shape[0],
+        )
+        output = torch.zeros_like(hidden)
+        for index in range(gate_up.shape[0]):
+            rows = torch.where(expert_ids == index)[0]
+            projected = F.linear(hidden[rows], gate_up[index])  # pylint: disable=not-callable
+            activated = self.apply_activation(*projected.chunk(2, dim=-1), hidden.dtype)
+            if self.config.routing_weight_mode == "before_fc2":
+                activated = (activated * routing_weights[rows, None]).to(activated.dtype)
+            output = output.index_copy(0, rows, F.linear(activated, down[index]))  # pylint: disable=not-callable
+        return output
 
     def combine(
         self, values: Tensor, send_splits: list[int] | None, recv_splits: list[int] | None, recv_inverse: Tensor | None,
@@ -436,6 +482,7 @@ class GroupedExpertsModule(nn.Module):
 
     def unpermute(
         self, values: Tensor, unpermute_indices: Tensor, topk_weights: Tensor, output_shape: tuple[int, ...],
+        source_counts: Tensor | None = None,
     ) -> Tensor:
         """Use fused NPU unpermutation/top-k sum, applying output probabilities once.
 
@@ -444,6 +491,7 @@ class GroupedExpertsModule(nn.Module):
             unpermute_indices: This call's inverse NPU mapping [S].
             topk_weights: Original token/top-k routing weights [T,K].
             output_shape: Original hidden-state shape [...,H].
+            source_counts: Source expert slot counts, preserving low-precision accumulation order.
 
         Returns:
             Top-k combined output in the original token order and shape [...,H].
@@ -456,10 +504,49 @@ class GroupedExpertsModule(nn.Module):
             return values.reshape(output_shape)
         # None implies top-k=1 in the kernel; ones retain top-k summation without reweighting FC2 output.
         probs = topk_weights if self.config.routing_weight_mode == "output" else torch.ones_like(topk_weights)
+        if values.device.type != "npu":
+            order = torch.argsort(unpermute_indices)
+            weighted = values * probs.reshape(-1)[order, None]
+            output = values.new_zeros((topk_weights.shape[0], values.shape[-1]))
+            token_indices = order // topk_weights.shape[1]
+            if source_counts is None:
+                return output.index_add(0, token_indices, weighted).reshape(output_shape)
+            ends = source_counts.cumsum(0)
+            starts = ends - source_counts
+            positions = torch.arange(values.shape[0], device=values.device)
+            # Preserve per-expert accumulation rounding, including BF16 reference execution.
+            for index in range(source_counts.shape[0]):
+                rows = torch.where((positions >= starts[index]) & (positions < ends[index]))[0]
+                output = output.index_add(0, token_indices[rows], weighted[rows])
+            return output.reshape(output_shape)
+        # Optional NPU unpermutation is not required by the portable path.
+        from hyper_parallel.components.functional.moe_token_unpermute import (  # pylint: disable=import-outside-toplevel
+            moe_token_unpermute,
+        )
+
         output = moe_token_unpermute(
             values.contiguous(), unpermute_indices, probs.contiguous(),
         )
         return output.to(values.dtype).reshape(output_shape)
+
+    def _forward_local_torch(self, hidden: Tensor, topk_ids: Tensor, probabilities: Tensor) -> Tensor:
+        """Retain per-expert forward and backward rounding for the portable local reference."""
+        ids = topk_ids.reshape(-1).to(torch.int64)
+        # Retain the staged path's bounds validation without host scalar reads.
+        ids.new_zeros(self.config.num_experts).scatter_add_(0, ids, torch.ones_like(ids))
+        output = torch.zeros_like(hidden)
+        for index in range(self.config.num_experts):
+            slots, rows = torch.where(topk_ids.transpose(0, 1) == index)
+            gate, up = F.linear(hidden[rows], self.gate_up_proj[index]).chunk(2, dim=-1)  # pylint: disable=not-callable
+            activated = self.apply_activation(gate, up, hidden.dtype)
+            weights = probabilities[rows, slots, None]
+            if self.config.routing_weight_mode == "before_fc2":
+                activated = (activated * weights).to(activated.dtype)
+            values = F.linear(activated, self.down_proj[index])  # pylint: disable=not-callable
+            if self.config.routing_weight_mode == "output":
+                values = values * weights
+            output.index_add_(0, rows, values.to(output.dtype))
+        return output
 
     def forward(
         self, hidden_states: Tensor, topk_ids: Tensor | None = None, topk_weights: Tensor | None = None,
@@ -479,10 +566,13 @@ class GroupedExpertsModule(nn.Module):
         topk_ids, topk_weights = match_grouped_experts_inputs(topk_ids, topk_weights, kwargs)
         output_shape = tuple(hidden_states.shape)
         hidden_states = self.validate_and_flatten_inputs(hidden_states, topk_ids, topk_weights)
+        if hidden_states.device.type != "npu" and type(self).dispatch is GroupedExpertsModule.dispatch:
+            return self._forward_local_torch(hidden_states, topk_ids, topk_weights).reshape(output_shape)
         hidden, ids, counts, weights, unpermute_indices = self.permute(hidden_states, topk_ids, topk_weights)
+        source_counts = counts
         hidden, counts, weights, send_splits, recv_splits, recv_inverse = self.dispatch(
             hidden, ids, counts, weights,
         )
         values = self.compute_experts(hidden, counts, self.gate_up_proj, self.down_proj, weights)
         values = self.combine(values, send_splits, recv_splits, recv_inverse)
-        return self.unpermute(values, unpermute_indices, topk_weights, output_shape)
+        return self.unpermute(values, unpermute_indices, topk_weights, output_shape, source_counts=source_counts)
