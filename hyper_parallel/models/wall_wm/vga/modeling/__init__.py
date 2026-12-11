@@ -1,0 +1,1 @@
+"""WAN video model definitions."""
