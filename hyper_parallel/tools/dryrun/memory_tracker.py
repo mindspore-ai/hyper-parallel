@@ -329,4 +329,32 @@ def write_memory_snapshot(snapshot: dict[str, Any], output_path: str) -> str:
     return str(destination)
 
 
-__all__ = ["LogicalMemoryTracker", "write_memory_snapshot"]
+def format_memory_summary(summary: dict[str, Any]) -> str:
+    """Render the logical memory summary as a trainer-aligned log line.
+
+    Mirrors the real-run ``Memory usage ... max_memory_allocated=...`` log so a
+    dry-run user can read peak/current memory straight from the log instead of
+    opening the pickle snapshot (issue #1802).
+
+    Args:
+        summary: The ``summary`` mapping of a LogicalMemoryTracker snapshot.
+
+    Returns:
+        Single-line summary with peak/current bytes, peak GiB and per-device peaks.
+    """
+    peak_bytes = int(summary.get("peak_bytes", 0))
+    current_bytes = int(summary.get("current_bytes", 0))
+    peak_gib = float(summary.get("peak_gib", peak_bytes / 2 ** 30))
+    devices = summary.get("devices", {})
+    line = (
+        f"max_memory_allocated={peak_bytes} current_bytes={current_bytes} "
+        f"peak_gib={peak_gib:.3f}"
+    )
+    per_device = " ".join(
+        f"device{device}_peak_bytes={int(stats.get('peak_bytes', 0))}"
+        for device, stats in sorted(devices.items(), key=lambda item: str(item[0]))
+    )
+    return f"{line} {per_device}" if per_device else line
+
+
+__all__ = ["LogicalMemoryTracker", "write_memory_snapshot", "format_memory_summary"]

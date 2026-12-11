@@ -28,7 +28,11 @@ from torch.cuda import _memory_viz
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.layout import Layout
 from hyper_parallel.core.dtensor.placement_types import Shard
-from hyper_parallel.tools.dryrun.memory_tracker import LogicalMemoryTracker, write_memory_snapshot
+from hyper_parallel.tools.dryrun.memory_tracker import (
+    LogicalMemoryTracker,
+    format_memory_summary,
+    write_memory_snapshot,
+)
 
 
 class TestLogicalMemoryTracker(unittest.TestCase):
@@ -233,6 +237,36 @@ class TestLogicalMemoryTracker(unittest.TestCase):
             snapshot = tracker.snapshot()
         self.assertEqual(snapshot["summary"]["current_bytes"], 0)
         self.assertEqual(snapshot["summary"]["peak_bytes"], 0)
+
+
+class TestFormatMemorySummary(unittest.TestCase):
+    """Issue #1802: log a trainer-aligned memory summary without reading pickle."""
+
+    def test_summary_matches_trainer_fields(self):
+        summary = {
+            "current_bytes": 4615418912,
+            "peak_bytes": 13862609084,
+            "peak_gib": 13862609084 / 2 ** 30,
+            "devices": {"0": {"current_bytes": 4615418912, "peak_bytes": 13862609084}},
+        }
+        line = format_memory_summary(summary)
+        self.assertIn("max_memory_allocated=13862609084", line)
+        self.assertIn("current_bytes=4615418912", line)
+        self.assertIn("peak_gib=12.911", line)
+        self.assertIn("device0_peak_bytes=13862609084", line)
+
+    def test_empty_summary_defaults(self):
+        line = format_memory_summary({})
+        self.assertIn("max_memory_allocated=0", line)
+        self.assertIn("current_bytes=0", line)
+        self.assertIn("peak_gib=0.000", line)
+
+    def test_devices_sorted(self):
+        summary = {"peak_bytes": 2 ** 30, "current_bytes": 0,
+                   "devices": {"1": {"peak_bytes": 2 ** 30}, "0": {"peak_bytes": 0}}}
+        line = format_memory_summary(summary)
+        self.assertIn("peak_gib=1.000", line)
+        self.assertLess(line.index("device0_peak_bytes"), line.index("device1_peak_bytes"))
 
 
 if __name__ == "__main__":
