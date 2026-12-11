@@ -26,6 +26,7 @@ from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Set, Tuple, TY
 from hyper_parallel.auto_parallel._hf_model_spec import EXEC_OVERRIDE_KEYS
 from hyper_parallel.auto_parallel._model_spec import ModelSpec, model_fields
 from hyper_parallel.auto_parallel.config_adapter._normalized_config import NormalizedConfig
+from hyper_parallel.auto_parallel.sapp_nd.nd.recompute_dimension import HYPER_SEARCH_MODES
 
 
 if TYPE_CHECKING:
@@ -35,12 +36,13 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# A generic census does not specify the module regions the trainer's
-# selective mode now requires, so it cannot add that mode to an auto search.
-TRAINER_RECOMPUTE_MODES = ("off", "full")
+# The trainer's modes an auto search chooses among. Its selective mode states
+# the module regions it recomputes, which neither a generic census nor ND's
+# formulas price, so the search does not offer it (SELECTIVE_UNPRICED).
+TRAINER_RECOMPUTE_MODES = HYPER_SEARCH_MODES
 # The search config's recompute values that choose among those modes: "auto"
 # one for every layer, "per_layer" one for each layer, which the trainer runs
-# as activation_checkpoint.layers.
+# as the layers activation_checkpoint.full.recompute_layer names.
 CHOSEN_RECOMPUTE = ("auto", "per_layer")
 
 
@@ -540,22 +542,25 @@ def _format_result(best_entry: tuple, config: NormalizedConfig) -> Dict[str, Any
     return result
 
 
-def _recompute_result(nd_runner: Any, best_entry: tuple) -> Dict[str, Any]:
+def _recompute_result(nd_runner: Any, best_entry: tuple, mtp_layers: int = 0) -> Dict[str, Any]:
     """The recompute the search chose for the best configuration, for the result.
 
     Args:
         nd_runner: The search, run with recompute "auto" or "per_layer".
         best_entry: The best scored entry.
+        mtp_layers: The model's MTP layers, which the choice counts after
+            the decoder's. A model with any gets no selection written: the
+            trainer's blocks are its own to order, so an index past the
+            decoder's layers names no block of its the search can be sure
+            of, and the resolved yaml runs every layer the chosen mode.
 
     Returns:
         ``activation_checkpoint``, the mode the trainer runs every layer
         with: the chosen one, or ``full``, the policy the configuration was
         scored with when there was nothing to choose. Under "per_layer",
-        ``activation_checkpoint_layers`` gives the layers that run another
-        mode, as the trainer's ``activation_checkpoint.layers`` states them,
-        where there are any: the resolved yaml writes them where the
-        installed trainer declares that field, and else runs every layer the
-        mode and logs them as advice (``_strategy_output``). With a choice
+        ``activation_checkpoint_layers`` gives the layers that recompute,
+        as the trainer's ``activation_checkpoint.full.recompute_layer``
+        names them, where only some of them do. With a choice
         per layer possible,
         ``recompute_per_layer`` also gives each layer's own fastest option of
         its kind's front and the score and memory it would reach: what the
@@ -570,10 +575,14 @@ def _recompute_result(nd_runner: Any, best_entry: tuple) -> Dict[str, Any]:
     # pylint: disable=C0415
     from hyper_parallel.auto_parallel.sapp_nd.recompute.candidate import offloaded_share, to_records, trainer_plan
     choice = nd_runner.recompute_choices.get(best_entry[0])
-    mode, layers = trainer_plan(choice) if choice is not None else ("full", {})
+    mode, layers = trainer_plan(choice) if choice is not None else ("full", ())
     result: Dict[str, Any] = {"activation_checkpoint": mode}
-    if layers:
-        result["activation_checkpoint_layers"] = layers
+    if layers and mtp_layers:
+        logger.warning("the search chose activation_checkpoint mode %s for layers %s of a model with %d MTP "
+                       "layer(s), which the choice counts after the decoder's: the resolved yaml runs every layer "
+                       "%s, and the layers are advice", mode, list(layers), mtp_layers, mode)
+    elif layers:
+        result["activation_checkpoint_layers"] = list(layers)
     # Only a choice per layer offloads; one mode for every layer states no ranges of its own.
     offloaded = [item for item in getattr(choice, "ranges", ()) if item.option.link_bandwidth]
     if offloaded:
@@ -686,7 +695,7 @@ def search_strategies(config: NormalizedConfig, offload: Optional[Mapping[str, A
     best = filtered[0]
     result = _format_result(best, config)
     if auto:
-        result.update(_recompute_result(nd_runner, best))
+        result.update(_recompute_result(nd_runner, best, int(config.model_spec.get("mtp_depth") or 0)))
     else:
         # Without "auto" the search prices every candidate fully recomputed,
         # whatever the search yaml says, so the trainer runs what was priced.

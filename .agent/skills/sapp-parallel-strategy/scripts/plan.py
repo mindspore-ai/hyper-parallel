@@ -20,7 +20,8 @@
 ND's search-config path chooses each layer's mode among those the trust record allows, against a budget stated
 from the cluster's own measurements: what a die leaves a rank, less what the allocator reserved beyond
 allocation at full recompute, since ND prices allocated memory and a run dies on reserved. ND writes the plan
-into the trainer's yaml (``activation_checkpoint.layers``); the layout's expert shard group is set first, so the
+into the trainer's yaml (``activation_checkpoint.full.recompute_layer``); the layout's expert shard group is set
+first, so the
 yaml launches what was priced. Everything lands in the run folder, as with ``ask.py``.
 """
 import argparse
@@ -85,6 +86,7 @@ def memory_budget(cluster: Dict[str, Any], args: argparse.Namespace) -> Dict[str
 
 
 def _budget_from_reserve(supplied, usable, reserve, record):
+    """Return the budget a measured reserve leaves, and the note that states where it came from."""
     if supplied and (usable is None or reserve is None):
         raise ValueError("provide both --usable-gib and --reserve-gib")
     if not supplied:

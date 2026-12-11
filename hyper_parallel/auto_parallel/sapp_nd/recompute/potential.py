@@ -173,7 +173,10 @@ def recompute_plot_data(
     for config, choices in groups:
         records = []
         for choice in choices:
-            mode, layers = trainer_plan(choice) if choice.ranges or choice.mode is not None else (None, None)
+            # A report names the mode; only the yaml the search writes
+            # needs a plan the trainer runs (trainer_plan, strict).
+            mode, layers = (trainer_plan(choice, strict=False)
+                            if choice.ranges or choice.mode is not None else (None, None))
             records.append({
                 "score": choice.score,
                 "parts": choice.score_parts,
@@ -211,7 +214,7 @@ def _csv_row(
     """One row of the sequence: the plan, what it changed against the step before, and its estimate."""
     defined = _layer_settings(choice)
     changed = [index for index, setting in defined.items() if step and setting != previous[index]]
-    mode, layers = trainer_plan(choice) if choice.ranges or choice.mode is not None else ("", {})
+    mode, layers = trainer_plan(choice, strict=False) if choice.ranges or choice.mode is not None else ("", ())
     row = dict(choice.dimensions)
     row.update({
         "TOP": rank,

@@ -31,7 +31,6 @@ import hyper_parallel.auto_parallel.sapp_nd.nd.dimensions as Dim
 import hyper_parallel.auto_parallel.sapp_nd.nd.common.hardware as Hard
 import hyper_parallel.auto_parallel.sapp_nd.nd.ratios as Ratios
 from hyper_parallel.auto_parallel.sapp_nd.nd.recompute_dimension import read_recompute_modes
-from hyper_parallel.auto_parallel.sapp_nd.recompute.candidate import trainer_runs_layer_plans
 from hyper_parallel.auto_parallel.sapp_nd.nd.verify import (
     census_spec_yaml,
     report,
@@ -185,7 +184,7 @@ def _apply_cli_overrides(search_cfg, cli_args):
         # other flags state their settings: the modes the search chooses
         # among for each strategy, or for each layer where the search config's
         # recompute says per_layer, and auto every mode it can price.
-        modes = read_recompute_modes(cli_args.recompute, "--recompute")
+        modes = read_recompute_modes(cli_args.recompute, "--recompute", cli_args.framework)
         if search_cfg.estimator.get("recompute_strategy") != "per_layer":
             search_cfg.estimator["recompute_strategy"] = "auto"
         if [str(value).strip().lower() for value in cli_args.recompute] == ["auto"]:
@@ -215,7 +214,7 @@ def _recompute_modes(cli_args):
         ValueError: A value that is neither a mode nor auto.
     """
     if cli_args.recompute is not None:
-        return read_recompute_modes(cli_args.recompute, "--recompute")
+        return read_recompute_modes(cli_args.recompute, "--recompute", cli_args.framework)
     if cli_args.framework != "hyper_v2" or cli_args.search_config or not cli_args.yaml_config:
         return None
     if not os.path.isfile(cli_args.yaml_config):
@@ -224,7 +223,7 @@ def _recompute_modes(cli_args):
         raw = yaml.safe_load(handle)
     context = raw.get("context") if isinstance(raw, dict) else None
     stated = context.get("recompute") if isinstance(context, dict) else None
-    return read_recompute_modes(stated, f"{cli_args.yaml_config}: context.recompute")
+    return read_recompute_modes(stated, f"{cli_args.yaml_config}: context.recompute", cli_args.framework)
 
 
 def _recompute_kwargs(auto_recompute, modes):
@@ -232,7 +231,8 @@ def _recompute_kwargs(auto_recompute, modes):
 
     Without -ar the modes are a dimension, every candidate ranked under each
     of them. With it they are the modes each layer of a candidate chooses
-    among, the choice the trainer runs as activation_checkpoint.layers, as a
+    among, the choice the trainer runs as the layers
+    activation_checkpoint.full.recompute_layer names, as a
     search config's ``recompute: per_layer`` makes it.
 
     Args:
@@ -411,22 +411,15 @@ def _run_hyper_v2_search(cli_parser, cli_args):
 
 
 def _log_activation_checkpoint(result):
-    """Log the activation checkpointing a search chose: its mode, the layers that run another, and each layer's own.
-
-    A plan per layer the installed trainer cannot run, as it declares no
-    ``activation_checkpoint.layers``, is logged as advice: the resolved yaml
-    runs every layer the mode.
+    """Log the activation checkpointing a search chose: its mode and the layers it recomputes.
 
     Args:
         result: The search's result, which states ``activation_checkpoint``.
     """
     plan = result.get("activation_checkpoint_layers")
-    if plan and trainer_runs_layer_plans():
-        logger.output("Activation checkpoint mode %s, and per layer: %s", result["activation_checkpoint"], plan)
-    elif plan:
-        logger.output("Activation checkpoint mode for every layer: %s, as the resolved yaml states it. The plan per "
-                      "layer %s is advice: the installed trainer's activation_checkpoint has no layers field",
-                      result["activation_checkpoint"], plan)
+    if plan:
+        logger.output("Activation checkpoint mode %s, over the layers %s, as the resolved yaml states them under "
+                      "activation_checkpoint.full.recompute_layer", result["activation_checkpoint"], plan)
     else:
         logger.output("Activation checkpoint mode for every layer: %s", result["activation_checkpoint"])
     if result.get("offloaded_layers"):
@@ -577,9 +570,9 @@ if __name__ == "__main__":
         help="Give every layer of each configuration the fastest recompute "
         "option that fits, instead of scoring it fully recomputed. With "
         "--recompute, or a hyper_v2 yaml's context.recompute, each layer "
-        "chooses among those modes, a plan the trainer runs as "
-        "activation_checkpoint.layers; without, among sets of recomputed ops "
-        "the trainer does not run",
+        "chooses among those modes, a plan the trainer runs as the layers "
+        "activation_checkpoint.full.recompute_layer names; without, among "
+        "sets of recomputed ops the trainer does not run",
     )
     parser.add_argument(
         "-ao",

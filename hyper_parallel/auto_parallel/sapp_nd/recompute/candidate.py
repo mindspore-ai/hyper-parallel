@@ -33,10 +33,10 @@ knapsack weighs it with them.
 A runtime that runs every layer one way, such as HyperParallel's trainer with
 its ``activation_checkpoint.mode``, gets the fastest of its modes that fits
 instead, from the same budgets: see :data:`MODES`. One that runs a mode per
-layer, as the same trainer does with ``activation_checkpoint.layers``, gets
-each layer the fastest of its modes, chosen as a layer's options are, and
-:func:`trainer_plan` states the choice as the trainer reads it, where the
-installed trainer declares that field (:func:`trainer_runs_layer_plans`). A model
+layer, as the same trainer does with the layers
+``activation_checkpoint.full.recompute_layer`` names, gets each layer the
+fastest of its modes, chosen as a layer's options are, and
+:func:`trainer_plan` states the choice as the trainer reads it. A model
 priced on several submodules, a vision tower beside a language model, gets no
 choice per layer, whose budgets would be built from one submodule's layers;
 its runtime's mode is stated on every submodule, and the whole model priced
@@ -68,13 +68,13 @@ first layer and of the layer that ends warm-up leaves the others one budget,
 since they keep a share of what they keep as warm-up ends: exact at one chunk
 per stage, and with two, the largest share of the chunks'.
 """
-import importlib
 import itertools
 import math
 from collections import Counter
-from dataclasses import dataclass, fields, is_dataclass, replace
+from collections.abc import Hashable
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
-from typing import Any, Dict, FrozenSet, Hashable, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from hyper_parallel.auto_parallel._exec_spec import RECOMPUTE_OPS, RecomputeRange
 from hyper_parallel.auto_parallel._model_spec import KindActivations
@@ -115,6 +115,12 @@ _ENDS_WARM_UP = "ends warm-up"
 # A time shorter than another by this share of it or less is the same time: the
 # same options' times summed in another order can differ in their last bits.
 _ROUNDING = 1e-9
+# The trainer's selective mode states the module targets it recomputes, which a
+# choice among modes does not name, so a plan written for it is a yaml refused.
+_SELECTIVE_REFUSED = (
+    "the trainer's selective mode states the module targets it recomputes, which a choice among modes does not "
+    "name, so a plan written for it is a yaml the trainer refuses; search among off and full (recompute_modes)"
+)
 
 
 @dataclass(frozen=True)
@@ -1102,8 +1108,9 @@ def choose_recompute(
             it; the formulas do not price the matmuls the policy recomputes.
         per_layer: With *modes*, give each layer the fastest of them that
             fits rather than one for every layer, for a runtime that runs a
-            mode per layer, as HyperParallel's trainer does with
-            ``activation_checkpoint.layers``. Each range then names its mode
+            mode per layer, as HyperParallel's trainer does with the layers
+            ``activation_checkpoint.full.recompute_layer`` names. Each range
+            then names its mode
             (:func:`trainer_plan`). With *link*, and off among *modes*, each
             stage's first layers may also run off and offload all or part of
             what they keep, reporting the mode off: priced as offload should
@@ -1465,86 +1472,69 @@ def to_records(choice: RecomputeChoice) -> List[Dict[str, Any]]:
     return records
 
 
-def trainer_plan(choice: RecomputeChoice) -> Tuple[str, Dict[str, str]]:
-    """The choice as HyperParallel's trainer states it: ``activation_checkpoint.mode`` and ``.layers``.
+def trainer_plan(choice: RecomputeChoice, strict: bool = True) -> Tuple[str, Tuple[int, ...]]:
+    """The choice as HyperParallel's trainer states it: ``activation_checkpoint.mode`` and ``full.recompute_layer``.
 
-    The trainer runs every layer its mode but those its plan names, by index
-    or by an inclusive range ``"first-last"``. The mode is the one most
-    layers run of those that recompute, full on a tie, or off where none
-    recomputes; the plan names the other layers, consecutive layers of one
-    mode in one entry whatever their kinds.
+    The trainer's full mode recomputes the blocks ``full.recompute_layer``
+    names, and every block it discovers where no selection narrows it. So a
+    choice some layers of which recompute reads as ``full`` over those
+    layers, one every layer of which recomputes as ``full`` over the whole
+    scope, with no selection, and one no layer of which recomputes as
+    ``off``.
 
-    The mode is a mode that recomputes, rather than off with the recomputed
-    layers named, because the trainer accepts an entry equal to the mode: a
-    runner that states the mode itself, as a sweep forcing its own full
-    default does, then still runs the layers this plan states off. Named the
-    other way round, the same run would recompute every layer and invert the
-    choice without a word.
-
-    The indices are the choice's, which count the body layers in model order,
-    MTP's after the decoder's: the indices of the trainer's blocks, for a
-    model without MTP layers.
+    The indices are the choice's, which count the body layers in model
+    order, MTP's after the decoder's. They are the indices of the trainer's
+    blocks for a model without MTP layers; for a model with them the search
+    writes no selection, the trainer's own block order being its own
+    (:func:`_recompute_result`).
 
     Args:
         choice: A choice of one mode for every layer, or of a mode per layer
             (:func:`choose_recompute` with *per_layer*).
+        strict: Refuse a choice the trainer states no plan for, as a yaml
+            the search writes has to be one the trainer runs. Leave it out
+            only to describe the choice for a report, where the mode is a
+            column and not a plan: there a whole model's selective is
+            named, and a choice whose layers the trainer has no one mode
+            for is no mode at all, the report stating each range's own
+            option besides (:func:`to_records`).
 
     Returns:
-        ``(mode, layers)``, *layers* empty when every layer runs *mode*.
+        ``(mode, layers)``, *layers* empty where every layer runs *mode*;
+        without *strict*, ``("", ())`` for a choice the trainer states no
+        plan for.
 
     Raises:
-        ValueError: For a choice of options no mode stands for, each layer's
-            own from its kind's front.
+        ValueError: With *strict*, for a choice of options no mode stands
+            for, each layer's own from its kind's front, or one that runs a
+            layer selective: the trainer's selective mode states the module
+            targets it recomputes, which a choice among modes does not name.
     """
     if choice.mode is not None:
-        return choice.mode, {}
+        if choice.mode == "selective" and strict:
+            raise ValueError(f"this choice runs every layer selective: {_SELECTIVE_REFUSED}")
+        return choice.mode, ()
     if any(item.mode is None for item in choice.ranges):
+        if not strict:
+            return "", ()
         raise ValueError("the trainer runs a mode per layer, and this choice gives some layers options that are not "
                          "one; choose among its modes with per_layer")
-    counts = Counter()
-    for item in choice.ranges:
-        counts[item.mode] += item.count
-    recomputing = [mode for mode in ("full", "selective") if counts[mode]]
-    if not recomputing:
-        return "off", {}
-    mode = max(recomputing, key=lambda name: counts[name])
-    runs: List[List[Any]] = []
-    for item in sorted(choice.ranges, key=lambda item: item.first):
-        if runs and runs[-1][2] == item.mode and runs[-1][1] + 1 == item.first:
-            runs[-1][1] = item.first + item.count - 1
-        else:
-            runs.append([item.first, item.first + item.count - 1, item.mode])
-    return mode, {
-        (str(first) if first == last else f"{first}-{last}"): run_mode
-        for first, last, run_mode in runs
-        if run_mode != mode
-    }
-
-
-# Where the installed trainer configures activation checkpointing: the module,
-# and the dataclass whose fields are the keys ``activation_checkpoint`` takes.
-_TRAINER_CHECKPOINT_CONFIG = ("hyper_parallel.trainer.config.parallelism", "ActivationCheckpointConfig")
-
-
-def trainer_runs_layer_plans() -> bool:
-    """Whether the installed trainer runs a recompute mode per layer: its ``activation_checkpoint`` takes ``layers``.
-
-    A trainer whose ``ActivationCheckpointConfig`` declares no ``layers``
-    field refuses a yaml that states one, so a plan per layer
-    (:func:`trainer_plan`) is then advice the trainer cannot run: it runs
-    every layer the plan's mode.  The trainer's configuration loads only
-    when asked, as importing it costs about as much as the cost model.
-
-    Returns:
-        True where the dataclass declares ``layers``; False where it does
-        not, or where this tree has no such trainer.
-    """
-    module, name = _TRAINER_CHECKPOINT_CONFIG
-    try:
-        config = getattr(importlib.import_module(module), name)
-    except (ImportError, AttributeError):
-        return False
-    return is_dataclass(config) and any(field.name == "layers" for field in fields(config))
+    selective = [item.first for item in choice.ranges if item.mode == "selective"]
+    if selective:
+        if not strict:
+            return "", ()
+        raise ValueError(f"this choice runs {len(selective)} range(s) of layers selective, the first at layer "
+                         f"{min(selective)}: {_SELECTIVE_REFUSED}")
+    layers = tuple(
+        index
+        for item in sorted(choice.ranges, key=lambda item: item.first)
+        if item.mode == "full"
+        for index in range(item.first, item.first + item.count)
+    )
+    if not layers:
+        return "off", ()
+    priced = sum(item.count for item in choice.ranges)
+    return "full", () if len(layers) == priced else layers
 
 
 def describe(choice: RecomputeChoice) -> str:

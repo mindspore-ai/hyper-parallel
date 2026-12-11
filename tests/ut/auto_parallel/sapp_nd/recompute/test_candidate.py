@@ -213,13 +213,13 @@ def _per_layer(*spans: Tuple[int, int, Optional[str], Optional[str]]) -> Recompu
     return RecomputeChoice(ranges=ranges, stage_memory=(1.0,), stage_savings=(0.0,))
 
 
-def _plan_modes(mode: str, layers: Dict[str, str], count: int) -> List[str]:
-    """Each of *count* layers' mode, as the trainer reads a plan."""
-    modes = [mode] * count
-    for key, value in layers.items():
-        first, _, last = key.partition("-")
-        for index in range(int(first), int(last or first) + 1):
-            modes[index] = value
+def _plan_modes(mode: str, layers: Sequence[int], count: int) -> List[str]:
+    """Each of *count* layers' mode, as the trainer reads a mode and the layers its selection names."""
+    if not layers:
+        return [mode] * count
+    modes = ["off"] * count
+    for index in layers:
+        modes[index] = mode
     return modes
 
 
@@ -1296,7 +1296,7 @@ class TestOneMode(unittest.TestCase):
         one = choose_recompute(evaluator, Hard.Device_A2, modes=("off", "full"))
         self.assertEqual({item.mode for item in each.ranges}, {"off"})
         self.assertEqual(each.stage_memory, one.stage_memory)
-        self.assertEqual(trainer_plan(each), ("off", {}))
+        self.assertEqual(trainer_plan(each), ("off", ()))
 
     def test_the_modes_recompute_what_their_names_say(self):
         """
@@ -1558,67 +1558,78 @@ class TestDescribe(unittest.TestCase):
 class TestTrainerPlan(unittest.TestCase):
     """A choice of a mode per layer, as HyperParallel's trainer states it."""
 
-    def test_the_mode_is_one_that_recomputes_so_a_forced_mode_cannot_invert_the_plan(self):
+    def test_the_plan_names_the_layers_that_recompute_so_it_cannot_be_inverted(self):
         """
         Feature: trainer_plan.
-        Description: Plans in which a minority of the layers recompute, one
-            of them fully and one selectively; then the same plan stated the
-            other way round.
-        Expectation: The mode is the one that recomputes, and the entries
-            name the layers that do not. The trainer takes an entry equal to
-            the mode, so a runner that states the recompute mode itself, as a
-            sweep forcing its own full default does, still runs the layers
-            the plan states off. Reported the other way round, as off with
-            the recomputed layers as entries, the same run would recompute
-            every layer and invert the search's choice without a word, so
-            the plan is never written that way.
+        Description: A plan in which a minority of the layers recompute, the
+            first of eight fully.
+        Expectation: Full, and the recomputed layer named. The trainer
+            recomputes the blocks its selection names and no others, so the
+            layers the plan leaves out run off whatever a runner states the
+            mode as: a sweep forcing its own full default narrows the scope
+            to the same layers rather than recomputing all of them, which
+            naming the layers that do *not* recompute would have inverted.
         """
         few_full = _per_layer((0, 1, None, "full"), (1, 7, None, "off"))
         mode, layers = trainer_plan(few_full)
-        self.assertEqual((mode, layers), ("full", {"1-7": "off"}))
+        self.assertEqual((mode, layers), ("full", (0,)))
         self.assertEqual(_plan_modes(mode, layers, 8), ["full"] + ["off"] * 7)
         self.assertEqual(_plan_modes("full", layers, 8), ["full"] + ["off"] * 7)
-        inverted = {"0": "full"}
-        self.assertEqual(_plan_modes("off", inverted, 8), ["full"] + ["off"] * 7)
-        self.assertEqual(_plan_modes("full", inverted, 8), ["full"] * 8)
-        self.assertEqual(trainer_plan(_per_layer((0, 1, None, "selective"), (1, 7, None, "off"))),
-                         ("selective", {"1-7": "off"}))
 
-    def test_the_layers_that_do_not_run_the_mode_by_range_whatever_their_kinds(self):
+    def test_the_layers_that_recompute_are_named_whatever_their_kinds(self):
         """
         Feature: trainer_plan.
         Description: Eight layers, full attention at 3 and 7: the first three
             fully recomputed and the last five off, ranges split by kind.
-        Expectation: Full, the only mode that recomputes though fewer layers
-            run it, and one entry for layers 3 to 7.
+        Expectation: Full, and the first three layers named, the ranges' kinds
+            making no difference to the selection.
         """
         choice = _per_layer((0, 3, "linear_attention", "full"), (3, 1, "full_attention", "off"),
                             (4, 3, "linear_attention", "off"), (7, 1, "full_attention", "off"))
-        self.assertEqual(trainer_plan(choice), ("full", {"3-7": "off"}))
+        self.assertEqual(trainer_plan(choice), ("full", (0, 1, 2)))
         self.assertEqual(_plan_modes(*trainer_plan(choice), 8), ["full"] * 3 + ["off"] * 5)
 
-    def test_a_tie_between_the_modes_that_recompute_goes_to_full(self):
+    def test_layers_that_recompute_are_named_one_by_one_across_gaps(self):
         """
         Feature: trainer_plan.
-        Description: Two layers selective, two fully recomputed, one off.
-        Expectation: Full, and each other layer by its own index.
+        Description: Five layers of which the second, third and fifth
+            recompute fully, the selection running in two runs.
+        Expectation: Every recomputed layer named, in model order, the gap
+            between the runs left out.
         """
-        choice = _per_layer((0, 1, None, "selective"), (1, 2, None, "full"), (3, 1, None, "off"),
-                            (4, 1, None, "selective"))
-        self.assertEqual(trainer_plan(choice), ("full", {"0": "selective", "3": "off", "4": "selective"}))
+        choice = _per_layer((0, 1, None, "off"), (1, 2, None, "full"), (3, 1, None, "off"), (4, 1, None, "full"))
+        self.assertEqual(trainer_plan(choice), ("full", (1, 2, 4)))
+        self.assertEqual(_plan_modes(*trainer_plan(choice), 5), ["off", "full", "full", "off", "full"])
 
-    def test_one_mode_states_no_layers(self):
+    def test_a_uniform_choice_names_no_layers(self):
         """
         Feature: trainer_plan.
-        Description: Every layer off per layer, every layer selective per
-            layer, and one mode chosen for every layer.
-        Expectation: The mode alone each time.
+        Description: Every layer off per layer, every layer fully recomputed
+            per layer, and one mode chosen for every layer.
+        Expectation: The mode alone each time: off names nothing, and a
+            selection naming every layer is the trainer's whole scope, which
+            it recomputes where no selection narrows it.
         """
-        self.assertEqual(trainer_plan(_per_layer((0, 2, "a", "off"), (2, 2, "b", "off"))), ("off", {}))
-        self.assertEqual(trainer_plan(_per_layer((0, 4, None, "selective"))), ("selective", {}))
+        self.assertEqual(trainer_plan(_per_layer((0, 2, "a", "off"), (2, 2, "b", "off"))), ("off", ()))
+        self.assertEqual(trainer_plan(_per_layer((0, 2, "a", "full"), (2, 2, "b", "full"))), ("full", ()))
         one = RecomputeChoice(ranges=(LayerRange(0, 4, None, _option(None)),), stage_memory=(1.0,),
                               stage_savings=(0.0,), mode="full")
-        self.assertEqual(trainer_plan(one), ("full", {}))
+        self.assertEqual(trainer_plan(one), ("full", ()))
+
+    def test_a_selective_layer_is_refused(self):
+        """
+        Feature: trainer_plan.
+        Description: A plan that runs one layer of eight selective, and a
+            choice of selective for every layer.
+        Expectation: Both refused, naming the layer the selective range
+            starts at. The trainer's selective mode states the module
+            targets it recomputes, which a choice among modes does not name,
+            so a plan written for it would be a yaml the trainer refuses.
+        """
+        with self.assertRaisesRegex(ValueError, "the first at layer 0"):
+            trainer_plan(_per_layer((0, 1, None, "selective"), (1, 7, None, "off")))
+        with self.assertRaisesRegex(ValueError, "selective mode states the module targets"):
+            trainer_plan(_per_layer((0, 4, None, "selective")))
 
     def test_options_no_mode_stands_for_are_refused(self):
         """
@@ -1630,41 +1641,31 @@ class TestTrainerPlan(unittest.TestCase):
         with self.assertRaises(ValueError):
             trainer_plan(_per_layer((0, 2, None, "full"), (2, 2, None, None)))
 
-
-@dataclasses.dataclass
-class _CheckpointWithLayers:
-    """A trainer's activation_checkpoint section that takes a plan per layer."""
-
-    mode: str = "off"
-    layers: Optional[Dict[str, str]] = None
-
-
-@dataclasses.dataclass
-class _CheckpointWithoutLayers:
-    """A trainer's activation_checkpoint section that takes one mode for every layer."""
-
-    mode: str = "off"
-    swap_inputs: bool = False
-
-
-class TestTrainerRunsLayerPlans(unittest.TestCase):
-    """Whether the installed trainer takes a plan per layer, read off its configuration."""
-
-    def test_the_field_the_trainers_configuration_declares(self):
+    def test_a_report_describes_what_no_yaml_can_state(self):
         """
-        Feature: trainer_runs_layer_plans.
-        Description: The installed trainer's ActivationCheckpointConfig,
-            standing as a dataclass that declares layers, then as one that
-            does not; then a tree with no such configuration.
-        Expectation: True only where the dataclass declares layers.
+        Feature: trainer_plan without strict.
+        Description: Each choice the trainer states no plan for -- selective
+            for every layer, one selective range among off ones, and each
+            layer's own option -- described rather than refused; then the
+            choices a yaml can state.
+        Expectation: A whole model's selective is named, that being a mode
+            of the trainer's whatever targets it needs, and a choice whose
+            layers the trainer has no one mode for is no mode at all, a
+            report stating each range's own option besides. The plans a
+            yaml can state read the same either way. A log line and a plot
+            row describe a plan this way, and must not raise at the end of
+            a search that ran: only the yaml the search writes has to be
+            one the trainer runs.
         """
-        module = "hyper_parallel.trainer.config.parallelism"
-        with patch(f"{module}.ActivationCheckpointConfig", _CheckpointWithLayers):
-            self.assertTrue(Candidate.trainer_runs_layer_plans())
-        with patch(f"{module}.ActivationCheckpointConfig", _CheckpointWithoutLayers):
-            self.assertFalse(Candidate.trainer_runs_layer_plans())
-        with patch.object(Candidate, "_TRAINER_CHECKPOINT_CONFIG", ("hyper_parallel.no_such_trainer", "Config")):
-            self.assertFalse(Candidate.trainer_runs_layer_plans())
+        every = RecomputeChoice(ranges=(), stage_memory=(1.0,), stage_savings=(0.0,), mode="selective")
+        self.assertEqual(trainer_plan(every, strict=False), ("selective", ()))
+        mixed = _per_layer((0, 1, None, "selective"), (1, 7, None, "off"))
+        self.assertEqual(trainer_plan(mixed, strict=False), ("", ()))
+        switches = _per_layer((0, 2, None, "full"), (2, 2, None, None))
+        self.assertEqual(trainer_plan(switches, strict=False), ("", ()))
+        for stated in (_per_layer((0, 2, "a", "off"), (2, 2, "b", "off")),
+                       _per_layer((0, 2, "a", "full"), (2, 2, "b", "off"))):
+            self.assertEqual(trainer_plan(stated, strict=False), trainer_plan(stated))
 
 
 class TestAutoRecomputeSearch(unittest.TestCase):
@@ -1831,18 +1832,12 @@ class TestAutoRecomputeSearch(unittest.TestCase):
         mixed = next(entry for entry in ordered if trainer_plan(runner.recompute_choices[entry[0]])[1])
         mode, layers = trainer_plan(runner.recompute_choices[mixed[0]])
         mixed_first = [mixed, *(entry for entry in ordered if entry is not mixed)]
-        lines = {}
-        for runs_plans in (True, False):
-            with patch.object(Par.logger, "output") as output, \
-                    patch.object(Par, "trainer_runs_layer_plans", return_value=runs_plans):
-                runner._log_recompute(mixed_first)  # pylint: disable=protected-access
-            lines[runs_plans] = [call.args[0] % call.args[1:] for call in output.call_args_list]
-        self.assertTrue(lines[True][0].startswith("Recompute was chosen per layer among off, full for "))
-        self.assertEqual(lines[True][-1], f"As the trainer runs it: activation_checkpoint mode {mode}, layers {layers}")
-        self.assertEqual(lines[False][:-1], lines[True][:-1])
-        self.assertTrue(lines[False][-1].startswith(f"As the trainer runs it: activation_checkpoint mode {mode} "
-                                                    "for every layer. The installed trainer's"))
-        self.assertTrue(lines[False][-1].endswith(f"advice: layers {layers}"))
+        with patch.object(Par.logger, "output") as output:
+            runner._log_recompute(mixed_first)  # pylint: disable=protected-access
+        lines = [call.args[0] % call.args[1:] for call in output.call_args_list]
+        self.assertTrue(lines[0].startswith("Recompute was chosen per layer among off, full for "))
+        self.assertEqual(lines[-1],
+                         f"As the trainer runs it: activation_checkpoint mode {mode}, recompute_layer {list(layers)}")
 
     def test_one_mode_per_candidate_and_the_per_layer_choice_of_one(self):
         """

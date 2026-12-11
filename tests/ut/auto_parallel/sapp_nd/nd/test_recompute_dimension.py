@@ -39,6 +39,8 @@ from hyper_parallel.auto_parallel.sapp_nd.nd.common.config import Config
 from hyper_parallel.auto_parallel.sapp_nd.nd.common.derive import HYPER_SELECTIVE_REC_OP
 from hyper_parallel.auto_parallel.sapp_nd.nd.logger import set_verbose_level
 from hyper_parallel.auto_parallel.sapp_nd.nd.recompute_dimension import (
+    HYPER_FRAMEWORKS,
+    HYPER_SEARCH_MODES,
     RECOMPUTE_MODES,
     parsed_recompute,
     read_activation_checkpoint_mode,
@@ -116,6 +118,28 @@ class TestReadRecomputeModes(unittest.TestCase):
             with self.subTest(stated=stated):
                 with self.assertRaisesRegex(ValueError, f"parallelism.recompute: {message}"):
                     read_recompute_modes(stated, "parallelism.recompute")
+
+    def test_a_hyper_framework_neither_offers_nor_takes_selective(self):
+        """
+        Feature: read_recompute_modes, framework.
+        Description: auto and an explicit selective, read for each
+            HyperParallel framework and then for mindformers and mindspeed,
+            whose own selective recompute ND prices.
+        Expectation: Under a HyperParallel framework auto is off and full
+            alone and selective is refused, the trainer stating that mode as
+            module targets ND neither plans nor prices; the other frameworks
+            read every mode as before.
+        """
+        for framework in HYPER_FRAMEWORKS:
+            with self.subTest(framework=framework):
+                self.assertEqual(read_recompute_modes("auto", "here", framework), HYPER_SEARCH_MODES)
+                self.assertEqual(read_recompute_modes(["off", "full"], "here", framework), ("off", "full"))
+                with self.assertRaisesRegex(ValueError, "selective is no mode this search chooses"):
+                    read_recompute_modes(["off", "selective"], "parallelism.recompute", framework)
+        for framework in (None, "mindformers", "mindspeed"):
+            with self.subTest(framework=framework):
+                self.assertEqual(read_recompute_modes("auto", "here", framework), RECOMPUTE_MODES)
+                self.assertEqual(read_recompute_modes(["selective"], "here", framework), ("selective",))
 
 
 class TestReadActivationCheckpointMode(unittest.TestCase):
@@ -254,6 +278,23 @@ class TestSearchWithRecomputeDimension(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "mppb takes the recompute from the config"):
             _search(self.path, recompute_dimension=("full",), mppb=True)
 
+    def test_a_search_for_hyperparallel_is_offered_no_selective_mode(self):
+        """
+        Feature: Parallelize, recompute_modes.
+        Description: A HyperParallel search offered selective among the modes
+            each layer chooses from, and the same search offered off and
+            full.
+        Expectation: The selective one is refused before the search runs, so
+            a caller reaching past read_recompute_modes is stopped here too:
+            the yaml a chosen selective writes states a mode with no module
+            targets for the trainer to run. Off and full are taken.
+        """
+        with self.assertRaisesRegex(ValueError, "selective is no mode this search chooses"):
+            _search(self.path, auto_recompute=True, recompute_modes=("off", "selective", "full"))
+        runner, scored = _search(self.path, auto_recompute=True, recompute_modes=("off", "full"))
+        self.assertTrue(scored)
+        self.assertEqual(runner.recompute_modes, ("off", "full"))
+
 
 class TestRecomputeColumns(unittest.TestCase):
     """The mode goes in its own column, written only with a dimension and read from measured CSVs."""
@@ -329,12 +370,30 @@ class TestRunNdRecompute(unittest.TestCase):
             self.assertIsNone(RunND._recompute_modes(args))  # pylint: disable=protected-access
 
     def test_cli_states_it_over_a_search_config(self):
-        """With a search config, --recompute lands where parallelism.recompute does."""
-        search_cfg = SimpleNamespace(estimator={}, cluster_spec={}, constraint={})
-        args = SimpleNamespace(device_type=None, global_batch_size=None, max_mem=None, devices=None,
-                               recompute=["off", "full"])
-        RunND._apply_cli_overrides(search_cfg, args)  # pylint: disable=protected-access
-        self.assertEqual(search_cfg.estimator["recompute_modes"], ("off", "full"))
+        """
+        Feature: run_nd --recompute, over a search config's parallelism.recompute.
+        Description: Modes stated on the command line under each framework:
+            off and full, then selective.
+        Expectation: They land where parallelism.recompute does, and are read
+            for the framework the run prices: selective is refused for
+            HyperParallel, whose trainer states it as module targets, and
+            taken for MindFormers, whose own selective ND prices.
+        """
+        for framework in ("hyper_v2", "mindformers"):
+            with self.subTest(framework=framework):
+                search_cfg = SimpleNamespace(estimator={}, cluster_spec={}, constraint={})
+                args = SimpleNamespace(device_type=None, global_batch_size=None, max_mem=None, devices=None,
+                                       framework=framework, recompute=["off", "full"])
+                RunND._apply_cli_overrides(search_cfg, args)  # pylint: disable=protected-access
+                self.assertEqual(search_cfg.estimator["recompute_modes"], ("off", "full"))
+
+                args.recompute = ["off", "selective"]
+                if framework == "hyper_v2":
+                    with self.assertRaisesRegex(ValueError, "selective is no mode this search chooses"):
+                        RunND._apply_cli_overrides(search_cfg, args)  # pylint: disable=protected-access
+                else:
+                    RunND._apply_cli_overrides(search_cfg, args)  # pylint: disable=protected-access
+                    self.assertEqual(search_cfg.estimator["recompute_modes"], ("off", "selective"))
 
     def test_cli_passes_the_modes_to_the_search_only_when_stated(self):
         """The search gets recompute_dimension from --recompute, and no such argument without it."""
