@@ -379,6 +379,36 @@ class DeepseekV41TopKRouter(nn.Module):
         self.tokens_per_expert.zero_()
 
 
+def _clip_swiglu_inputs(gate: torch.Tensor, up: torch.Tensor, limit: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """Clip the FP32 projections for both passes."""
+    up = up.clamp(-limit, limit) + 0.0  # Match the fused kernel's addition of its zero bias.
+    return gate.clamp(max=limit), up
+
+
+class _ClippedSwiGLU(torch.autograd.Function):
+    """Preserve the arch22 kernel's FP32 rounding order."""
+
+    @staticmethod
+    def forward(ctx: Any, gate: torch.Tensor, up: torch.Tensor, limit: float) -> torch.Tensor:
+        """Save the BF16 projections and compute the FP32 activation."""
+        ctx.save_for_backward(gate, up)
+        ctx.limit = limit
+        gate, up = _clip_swiglu_inputs(gate.float(), up.float(), limit)
+        return swiglu_activation(gate, up)
+
+    @staticmethod
+    def backward(ctx: Any, dy: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, None]:
+        """Apply inclusive clamp masks and multiply the upstream gradient last."""
+        gate, up = (projection.float() for projection in ctx.saved_tensors)
+        limit = ctx.limit
+        clamped_gate, clamped_up = _clip_swiglu_inputs(gate, up, limit)
+        sigmoid = torch.ones_like(clamped_gate) / (torch.exp(-clamped_gate) + 1.0)
+        derivative = ((1.0 - sigmoid) * clamped_gate + 1.0) * sigmoid
+        d_gate = torch.where(gate <= limit, derivative * clamped_up * dy, 0.0)
+        d_up = torch.where(up.abs() <= limit, clamped_gate * sigmoid * dy, 0.0)
+        return d_gate, d_up, None
+
+
 def deepseek_v41_swiglu(gate: torch.Tensor, up: torch.Tensor, limit: float) -> torch.Tensor:
     """Apply native FP32 clamp and SwiGLU to separate expert projections.
 
@@ -391,6 +421,10 @@ def deepseek_v41_swiglu(gate: torch.Tensor, up: torch.Tensor, limit: float) -> t
         FP32 activation. The caller restores its projection input dtype before
         the down projection, keeping this math shared by routed and shared experts.
     """
+    if (gate.device.type == "npu" and gate.dtype == torch.bfloat16 and gate.numel()
+            and isinstance(limit, (int, float)) and not isinstance(limit, bool) and 0 < limit < math.inf
+            and torch.npu.get_device_name(gate.device).startswith(("Ascend910B", "Ascend910_93"))):
+        return _ClippedSwiGLU.apply(gate, up, limit)
     return swiglu_activation(gate, up, limit=limit, activation_dtype="float32")
 
 
