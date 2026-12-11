@@ -137,6 +137,36 @@ class TestDynamicShapes(unittest.TestCase):
             for parameter, ref in zip(self.model.parameters(), reference.parameters()):
                 torch.testing.assert_close(parameter, ref)
 
+    def test_optional_model_input_keeps_a_stable_structure(self):
+        """Keep an optional keyword slot present from the first capture."""
+        def train(model, model_inputs):
+            """Model the R010 injection of an unused keyword after step one."""
+            return _loss(model, model_inputs["x"], model_inputs["y"])
+
+        batches = [{"x": torch.randn(2, 4), "y": torch.randn(2, 3)} for _ in range(3)]
+        injected = torch.ones(2, 1)
+        unstable = GraphCompiler(copy.deepcopy(self.model), train, pass_config=self.config, dynamic=True)
+        unstable.forward_backward(model_inputs=batches[0])
+        with self.assertRaisesRegex(ValueError, "different pytree structure"):
+            unstable.forward_backward(model_inputs={**batches[1], "validation_extra_kwarg": injected})
+
+        eager = copy.deepcopy(self.model)
+        compiler = GraphCompiler(self.model, train, pass_config=self.config, dynamic=True)
+        with patch.object(compiler, "compile", wraps=compiler.compile) as compile_spy:
+            for step, batch in enumerate(batches):
+                extra = injected if step else torch.zeros_like(injected)
+                actual, _ = compiler.forward_backward(
+                    model_inputs={**batch, "validation_extra_kwarg": extra},
+                )
+                expected = train(eager, batch)
+                expected.backward()
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                for parameter, reference in zip(self.model.parameters(), eager.parameters()):
+                    torch.testing.assert_close(parameter.grad, reference.grad, rtol=0, atol=0)
+                self.model.zero_grad()
+                eager.zero_grad()
+            self.assertEqual(compile_spy.call_count, 1)
+
     def test_python_shape_branch_is_guarded(self):
         """
         Feature: Symbolic graph shape contracts.

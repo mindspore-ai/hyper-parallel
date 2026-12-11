@@ -43,6 +43,7 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
             include_position_ids: bool = True,
             include_image_sequence_start: bool = True,
             compress_ratios: "list[int] | None" = None,
+            allow_unaligned_graph_packing: bool = False,
     ) -> None:
         """Configure fields already supplied by the selected batch runtime.
 
@@ -56,6 +57,11 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
                 metadata and validates document alignment from this list; eager
                 never reads it. The set must cover every nonzero
                 ``v41_compress_ratios`` entry of the model configuration.
+            allow_unaligned_graph_packing: Use document-local compression in
+                CP1 reference graphs. Mark dimension 0 of
+                ``model_inputs.packed_seq_params.graph_block_starts.<ratio>``
+                dynamic for each compression ratio greater than one.
+                Candidate-pool and fused attention require separate support.
         """
         self.include_position_ids = include_position_ids
         self.include_image_sequence_start = include_image_sequence_start
@@ -65,6 +71,7 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
             if ratio < 0:
                 raise ValueError(f"compress_ratios entries must be nonnegative, got {ratio}")
         self.compress_ratios = tuple(int(ratio) for ratio in compress_ratios or ())
+        self.allow_unaligned_graph_packing = allow_unaligned_graph_packing
 
     def prepare_packed_batch(self, batch: Mapping[str, Any]) -> dict[str, Any]:
         """Translate row-local image coordinates into one global token stream."""
@@ -111,9 +118,9 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
             source.local_query_length, source.global_sequence_length,
         )
         ratios = tuple(sorted({ratio for ratio in self.compress_ratios if ratio > 0}))
-        if ratios:
-            packed = packed.prepare(device, ratios)
-            alignment = lcm(*ratios)
+        packed = packed.prepare(device, ratios)
+        alignment = 0 if self.allow_unaligned_graph_packing or not ratios else lcm(*ratios)
+        if alignment > 1:
             misaligned = [boundary for boundary in packed.document_boundaries() if boundary % alignment]
             if misaligned:
                 raise ValueError(
@@ -122,10 +129,10 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
                     f"misaligned boundaries: {misaligned[:8]}. Pad documents at the packing "
                     "boundary (per-doc alignment) so eager and the graph share one shape policy"
                 )
-        else:
-            packed = packed.prepare(device, ())
-        object.__setattr__(packed, "_packing_alignment", lcm(*ratios) if ratios else 0)  # pylint: disable=protected-access
-        packed.prepare_packing_geometry(device)
+        object.__setattr__(packed, "_packing_alignment", alignment)  # pylint: disable=protected-access
+        packed.prepare_packing_geometry(
+            device, document_block_ratios=ratios if self.allow_unaligned_graph_packing else (),
+        )
         inputs["packed_seq_params"] = packed
         return inputs
 
