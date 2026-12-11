@@ -25,7 +25,7 @@ from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Set, Tuple, TY
 
 from hyper_parallel.auto_parallel._hf_model_spec import EXEC_OVERRIDE_KEYS
 from hyper_parallel.auto_parallel._model_spec import ModelSpec, model_fields
-from hyper_parallel.auto_parallel.config_adapter._normalized_config import NormalizedConfig
+from hyper_parallel.auto_parallel.config_adapter._normalized_config import CHOSEN_RECOMPUTE, NormalizedConfig
 from hyper_parallel.auto_parallel.sapp_nd.nd.recompute_dimension import HYPER_SEARCH_MODES
 
 
@@ -40,10 +40,6 @@ logger = logging.getLogger(__name__)
 # the module regions it recomputes, which neither a generic census nor ND's
 # formulas price, so the search does not offer it (SELECTIVE_UNPRICED).
 TRAINER_RECOMPUTE_MODES = HYPER_SEARCH_MODES
-# The search config's recompute values that choose among those modes: "auto"
-# one for every layer, "per_layer" one for each layer, which the trainer runs
-# as the layers activation_checkpoint.full.recompute_layer names.
-CHOSEN_RECOMPUTE = ("auto", "per_layer")
 
 
 def _get_dim_module():
@@ -282,6 +278,13 @@ def _build_hp_yaml_dict(config: NormalizedConfig) -> dict:
     # describe it so.
     stated_mode = "full" if recompute in CHOSEN_RECOMPUTE else {"none": "off"}.get(recompute, recompute)
     gc_dict: Dict[str, Any] = {"mode": stated_mode}
+    # The layers the train yaml narrows full recompute to are priced as it
+    # states them, where the search does not choose the recompute itself: a
+    # search that chooses it prices its own layers and would read these as
+    # the config's own (state_recompute_mode drops them).
+    stated_layers = config.estimator.get("recompute_layers")
+    if stated_layers and recompute not in CHOSEN_RECOMPUTE:
+        gc_dict["full"] = {"recompute_layer": list(stated_layers)}
     recompute_slice = model.get("recompute_slice_activation")
     if recompute_slice is not None:
         gc_dict["recompute_slice_activation"] = bool(recompute_slice)
