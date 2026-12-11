@@ -498,6 +498,7 @@ class HSDPParamGroup:
         self.comm_ctx = comm_ctx or ParamGroupCommCtx()
         self.enable_zero_copy = enable_zero_copy
         self.gradient_scaling_factor = None
+        self.record_reduce_scatter_coverage = False
         self.requires_all_reduce = True
         self.all_gather_buckets: list[AllGatherBucket] = []
         self.reduce_scatter_buckets: list[ReduceScatterBucket] = []
@@ -788,6 +789,8 @@ class HSDPParamGroup:
         self,
         reduce_scatter_reduce_op: Optional[dist.ReduceOp] = dist.ReduceOp.AVG,
         async_op: bool = True,
+        *,
+        defer_average: bool = False,
     ) -> Optional[torch.Tensor]:
         """Launch fused reduce-scatter buckets for this module's gradients."""
         self.reduce_scatter_buckets = self._build_reduce_scatter_buckets(
@@ -796,7 +799,20 @@ class HSDPParamGroup:
         if not self.reduce_scatter_buckets:
             return
         self.all_reduce_buckets = self._build_all_reduce_buckets(self.reduce_scatter_buckets)
+        # The replica AllReduce retains its average, including for width-one RS.
+        if defer_average:
+            for bucket in self.reduce_scatter_buckets:
+                bucket.needs_avg_div = False
         self._issue_reduce_scatter_buckets(async_op)
+        if self.record_reduce_scatter_coverage:
+            for bucket in self.reduce_scatter_buckets:
+                if not bucket.uses_collective:
+                    continue
+                for param in bucket.hsdp_params:
+                    receipt = getattr(param, "_deferred_rs_receipt", None)
+                    if receipt is not None and "issued" not in receipt:
+                        receipt["issued"] = str(bucket.reduce_op)
+                        receipt["rs_post_divide"] = bucket.needs_avg_div
         if async_op:
             self.comm_ctx.pre_param_group = self
         else:
