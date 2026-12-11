@@ -26,6 +26,7 @@ from typing import Any, Literal
 import numpy as np
 
 from hyper_parallel.data.dataset_logging import get_dataset_logger
+from hyper_parallel.data.offline.cache import publish_cache_file
 from hyper_parallel.data.offline.data_config import GPTDatasetConfig
 from hyper_parallel.data.offline.helpers import build_blending_indices
 
@@ -113,10 +114,9 @@ class BlendedDataset:
 
         dataset_index, sample_index = self._build_indices_in_memory()
         os.makedirs(cache_directory, exist_ok=True)
-        with open(description_path, "w", encoding="utf-8") as description_file:
-            description_file.write(self.unique_description)
-        np.save(dataset_index_path, dataset_index, allow_pickle=True)
-        np.save(sample_index_path, sample_index, allow_pickle=True)
+        publish_cache_file(dataset_index_path, dataset_index)
+        publish_cache_file(sample_index_path, sample_index)
+        publish_cache_file(description_path, self.unique_description)
         logger.debug("Saved blended index cache: prefix=%s", cache_prefix)
         return dataset_index, sample_index
 

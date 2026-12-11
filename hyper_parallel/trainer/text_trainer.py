@@ -99,16 +99,8 @@ class TextTrainer:
             and config.monitor.datasets.log_first_rendered_template
         )
         assets_config = config.dataset.model_assets
-        tokenizer_target = assets_config.tokenizer
-
-        if tokenizer_target is None:
-            self.base.tokenizer = None
-        elif getattr(tokenizer_target, "pretrained_model_name_or_path", None):
-            self.base.tokenizer = tokenizer_target.build()
-        else:
-            self.base.tokenizer = tokenizer_target.build(
-                pretrained_model_name_or_path=config.model.pretrained_model_name_or_path,
-            )
+        model_path = getattr(getattr(config, "model", None), "pretrained_model_name_or_path", None)
+        self.base.tokenizer = assets_config.build_tokenizer(model_path)
 
         self.base.chat_template = None
 

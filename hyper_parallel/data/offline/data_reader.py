@@ -16,7 +16,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+import shutil
 import struct
 import time
 from collections.abc import Mapping
@@ -27,6 +29,7 @@ from typing import Any, ClassVar
 import numpy as np
 
 from hyper_parallel.data.constants import INDEX_DTYPE_CODES, INDEX_HEADER, INDEX_VERSION
+from hyper_parallel.data.offline.cache import atomic_cache_writer
 from hyper_parallel.data.dataset_logging import get_dataset_logger
 
 logger = get_dataset_logger(__name__)
@@ -276,6 +279,50 @@ class IndexedDataReader:
         if self.index is None:
             raise ValueError("Indexed Dataset metadata is not initialized")
         return self.index
+
+
+class S3IndexedDataReader(IndexedDataReader):
+    """Cache an immutable S3 prefix's index locally and range-read its token payload."""
+
+    def __init__(self, path_prefix: str, cache_directory: str) -> None:
+        # fsspec and its s3fs backend are optional for local Indexed training.
+        from fsspec.core import url_to_fs  # pylint: disable=import-outside-toplevel
+
+        self.path_prefix = path_prefix
+        self.cache_directory = cache_directory
+        self.filesystem, self.object_key = url_to_fs(path_prefix)
+        name = hashlib.sha256(path_prefix.encode("utf-8")).hexdigest()
+        directory = Path(cache_directory) / "source_indices"
+        directory.mkdir(parents=True, exist_ok=True)
+        index_path = directory / f"{name}.idx"
+        if not index_path.is_file():
+            with self.filesystem.open(self.object_key + ".idx", "rb") as source:
+                with atomic_cache_writer(str(index_path)) as destination:
+                    shutil.copyfileobj(source, destination)
+        self.index = _IndexReader(str(index_path))
+        self.bin_buffer = None
+
+    def __getstate__(self) -> tuple[str, str]:
+        """Pass source identity to workers without serializing an S3 client."""
+        return self.path_prefix, self.cache_directory
+
+    def __setstate__(self, state: tuple[str, str]) -> None:
+        """Reopen local metadata and obtain a worker-local S3 client."""
+        self.__init__(*state)
+
+    def get(self, index: int, offset: int = 0, length: int | None = None) -> np.ndarray:
+        """Fetch the requested token interval with a single byte-range request."""
+        pointer, count = self.index[index]
+        size = int(count) - offset if length is None else length
+        if min(offset, size) < 0 or offset + size > count:
+            raise ValueError(f"Token range [{offset}, {offset + size}) exceeds sequence length {count}")
+        dtype = self.index.dtype
+        start = int(pointer) + offset * dtype.itemsize
+        nbytes = size * dtype.itemsize
+        payload = self.filesystem.cat_file(self.object_key + ".bin", start=start, end=start + nbytes) if size else b""
+        if len(payload) != nbytes:
+            raise ValueError(f"Indexed Dataset read returned {len(payload)} bytes; expected {nbytes}")
+        return np.frombuffer(payload, dtype=dtype)
 
 
 class ArrowDataReader:
