@@ -134,6 +134,9 @@ def replace_hif8_linear(
     )
 
 
+replace_mxfp8_linear.uses_quantization = True
+replace_hif8_linear.uses_quantization = True
+
 register_module_family(ModuleFamily(
     name="linear",
     baseline=Linear,

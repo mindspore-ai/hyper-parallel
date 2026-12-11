@@ -17,10 +17,13 @@
 import unittest
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import torch
 from torch import nn
 
+from hyper_parallel.components.modules import CompressedSparseAttention2, Linear
+from hyper_parallel.components.modules.linear import LowPrecisionLinear, replace_hif8_linear, replace_mxfp8_linear
 from hyper_parallel.components.quantization.config import (
     CSA2IndexerQKFormat,
     CSA2MainKVFormat,
@@ -28,8 +31,11 @@ from hyper_parallel.components.quantization.config import (
     LowPrecisionConfig,
     LowPrecisionDtypeScheme,
 )
+from hyper_parallel.components.quantization.modules.replacement import replace_linear
 from hyper_parallel.models.module_build import build_module_context, prepare_model_components
-from hyper_parallel.models.replacement import _apply_module_replacement_actions, module_replacement
+from hyper_parallel.models.replacement import (
+    ModuleReplacementRequest, _apply_module_replacement_actions, module_replacement,
+)
 from hyper_parallel.trainer.config.parallelism import (
     PlanOverride,
     ReplaceAction,
@@ -568,6 +574,31 @@ class TestLowPrecisionConfig(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "cannot select a W/A dtype scheme and CSA2 formats"):
             entries_to_module_replacements([entry], low_precision_enabled=True, low_precision_config=config)
+
+    def test_enabled_low_precision_requires_a_target(self) -> None:
+        """An ordinary replacement cannot activate an empty or unbound W/A policy."""
+        csa2 = ModuleReplacementRequest(("0",), CompressedSparseAttention2, {"use_fused_ops": True})
+        for requests in ((), (csa2,)):
+            for schemes in ({}, {"w4a8": LowPrecisionDtypeScheme(weight_format="mxfp4", act_format="mxfp8")}):
+                with self.subTest(replacements=len(requests), schemes=tuple(schemes)):
+                    policy = LowPrecisionConfig(enabled=True, dtype_schemes=schemes)
+                    context = {"low_precision": policy, "module_replacement_requests": requests}
+                    with self.assertRaisesRegex(ValueError, "no low-precision family"):
+                        prepare_model_components(nn.Sequential(_SourceModule()), context)
+
+    @patch("hyper_parallel.components.quantization.functional.linear_strategy_factory.validate_npu_runtime")
+    @patch("hyper_parallel.components.quantization.functional.linear_strategy_factory.validate_hifloat8_runtime")
+    def test_low_precision_linear_targets(self, hif8_mock: Any, npu_mock: Any) -> None:
+        """Both family selectors and explicit factories build a quantized Linear."""
+        del hif8_mock, npu_mock
+        policy = LowPrecisionConfig(enabled=True, format="hif8", scaling="current")
+        for target in (Linear, replace_hif8_linear, replace_mxfp8_linear, replace_linear):
+            with self.subTest(target=target.__name__):
+                kwargs = {"weight_format": "hif8", "act_format": "hif8"} if target is Linear else {}
+                request = ModuleReplacementRequest(("0",), target, kwargs)
+                context = {"low_precision": policy, "module_replacement_requests": (request,)}
+                model, _ = prepare_model_components(nn.Sequential(nn.Linear(32, 32)), context)
+                self.assertIsInstance(model[0], LowPrecisionLinear)
 
 
 if __name__ == "__main__":
