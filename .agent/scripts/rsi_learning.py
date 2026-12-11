@@ -27,6 +27,7 @@ import difflib
 import hashlib
 import html
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -160,6 +161,116 @@ def related(repo: Path, current: dict, lesson: dict) -> list[dict]:
         if score >= 0.5:
             hits.append({"path": name, "sha256": checksum, "score": round(score, 4)})
     return sorted(hits, key=lambda row: (-row["score"], row["path"]))[:5]
+
+
+# Symptom words a fault is reported under, mapped to the words lessons and skills use.
+# A query keeps its own word and gains the mapped one.
+_ALIASES = {
+    "nan": "nonfinite", "inf": "nonfinite", "infinite": "nonfinite", "overflow": "nonfinite",
+    "grad": "gradient", "oom": "memory", "hbm": "memory", "allocator": "memory",
+    "recompute": "checkpoint", "recomputation": "checkpoint", "remat": "checkpoint",
+    "hang": "timeout", "stuck": "timeout", "hccl": "collective", "nccl": "collective",
+    "allreduce": "collective", "alltoall": "collective", "allgather": "collective",
+    "spike": "divergence", "diverge": "divergence", "diverged": "divergence", "blowup": "divergence",
+    "mfu": "utilization", "hfu": "utilization", "throughput": "utilization", "slow": "utilization",
+    "topk": "selection", "argsort": "selection", "sort": "selection", "tie": "selection",
+    "mismatch": "parity", "differ": "parity",
+    "梯度": "gradient", "显存": "memory", "内存": "memory", "溢出": "nonfinite", "精度": "precision",
+    "通信": "collective", "超时": "timeout", "挂死": "timeout", "算子": "operator", "融合": "fusion",
+    "重算": "checkpoint", "流水": "pipeline", "路由": "routing", "专家": "expert", "注意力": "attention",
+    "掩码": "mask", "词表": "vocabulary", "优化器": "optimizer", "采集": "profile", "剖析": "profile",
+    "利用率": "utilization", "吞吐": "utilization", "发散": "divergence", "并列": "selection",
+    "不一致": "parity", "慢": "utilization",
+}
+_STOP = {"the", "and", "for", "with", "from", "that", "this", "after", "before", "into", "when", "each",
+         "not", "non", "are", "was", "has", "its", "per", "use", "using", "than", "then", "only", "all",
+         "out", "too", "low", "top", "became", "becomes", "got", "get", "very", "much", "some"}
+_DOCS = ("skills/*/SKILL.md", "skills/*/references/*.md", "skills/*/references/*/*.md", "rules/*.md")
+
+
+def _stem(word: str) -> str:
+    if word.endswith("ies") and len(word) > 5:
+        return word[:-3] + "y"
+    if word.endswith("es") and word[:-2].endswith(("s", "x", "ch", "sh")):
+        return word[:-2]
+    if word.endswith("s") and not word.endswith(("ss", "us", "is")) and len(word) > 4:
+        return word[:-1]
+    for suffix in ("ing", "ed"):
+        if word.endswith(suffix) and len(word) - len(suffix) >= 5:
+            return word[:-len(suffix)]
+    return word
+
+
+def _terms(text: str) -> set[str]:
+    """Normalize English words and known Chinese symptom terms to shared retrieval terms."""
+    lowered = text.lower().replace("_", " ")
+    words = re.findall(r"[a-z][a-z0-9]+", lowered)
+    words += [word.replace("-", "") for word in re.findall(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)+", lowered)]
+    terms = set()
+    for word in words:
+        if len(word) < 3 or word in _STOP:
+            continue
+        stem = _stem(word)
+        terms.add(stem)
+        for form in (word, stem, word[:-1] if word.endswith("s") else word):
+            if form in _ALIASES:
+                terms.add(_ALIASES[form])
+    terms |= {term for phrase, term in _ALIASES.items() if not phrase.isascii() and phrase in text}
+    return terms
+
+
+def _topics(path: Path) -> str:
+    """Return what a page is about: its path, front-matter description, headings and bold terms."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    parts = [path.parent.name if path.name == "SKILL.md" else path.stem]
+    front = re.match(r"---\n(.*?)\n---", text, re.S)
+    if front:
+        parts.append(front.group(1))
+    parts += re.findall(r"^#{1,4} (.+)$", text, re.M)
+    parts += re.findall(r"\*\*([^*\n]{2,80})\*\*", text)
+    return " ".join(parts)
+
+
+def _rank(wanted: set[str], documents: dict[str, set[str]]) -> list[tuple[float, str, list[str]]]:
+    """Score each document by the inverse document frequency of the query terms it contains."""
+    count = len(documents)
+    weight = {term: math.log((1 + count) / (1 + sum(term in words for words in documents.values()))) + 1
+              for term in wanted}
+    ranked = [(round(sum(weight[term] for term in sorted(wanted & words)), 4), key, sorted(wanted & words))
+              for key, words in documents.items() if wanted & words]
+    return sorted(ranked, key=lambda row: (-row[0], row[1]))
+
+
+def lookup(repo: Path, query: str, limit: int = 5) -> dict:
+    """Rank registry lessons, then skill and rule pages, against a symptom description.
+
+    Lessons are matched on identifier, title, claim, owner and form. Pages give the owning
+    procedure when no lesson records the symptom yet.
+
+    Args:
+        repo: Repository holding the experience registry and the agent assets.
+        query: Free-text symptom, error fragment or proposal, in English or Chinese.
+        limit: Maximum number of lessons and of pages to return.
+    """
+    registry = read(contained(repo, REGISTRY))
+    wanted = _terms(query)
+    require(bool(wanted), "Query has no searchable terms")
+    lessons = registry.get("lessons", {})
+    documents = {key: _terms(" ".join([key, lesson.get("title", ""), lesson.get("claim", ""),
+                                       lesson.get("owner", ""), lesson.get("form", "")]))
+                 for key, lesson in lessons.items()}
+    matches = [{"id": key, "score": score, "matched": matched, "title": lessons[key].get("title"),
+                "owner": lessons[key].get("owner"), "qualification": lessons[key].get("qualification"),
+                "files": lessons[key].get("files", [])}
+               for score, key, matched in _rank(wanted, documents)[:limit]]
+    base = repo / ".agent"
+    pages = {str(path.relative_to(repo).as_posix()): _terms(_topics(path))
+             for pattern in _DOCS for path in sorted(base.glob(pattern))}
+    found = set().union(*documents.values(), *pages.values()) if documents or pages else set()
+    return {"schema": "hp-rsi-lookup/v2", "registry_sha256": file_hash(contained(repo, REGISTRY)),
+            "query_terms": sorted(wanted), "unmatched_terms": sorted(wanted - found), "matches": matches,
+            "pages": [{"path": key, "score": score, "matched": matched}
+                      for score, key, matched in _rank(wanted, pages)[:limit]]}
 
 
 def events(run: Path) -> list[dict]:
@@ -563,12 +674,20 @@ def synchronize(repo: Path, run: Path, phase: str = "iteration", mode: str = "ac
 def main(argv: list[str] | None = None) -> int:
     """Run the shared learning tool from either Harness or an external adapter."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("init", "inspect", "sync"))
-    parser.add_argument("--run-dir", type=Path, required=True)
+    parser.add_argument("command", choices=("init", "inspect", "sync", "lookup"))
+    parser.add_argument("--run-dir", type=Path)
+    parser.add_argument("--query", help="lookup: symptom, error fragment or proposal text")
+    parser.add_argument("--limit", type=int, default=5)
     parser.add_argument("--repo", type=Path)
     parser.add_argument("--mode", choices=MODES, default="acceptance")
     parser.add_argument("--phase", choices=("iteration", "acceptance"), default="iteration")
     args = parser.parse_args(argv)
+    if args.command == "lookup":
+        require(bool(args.query), "lookup requires --query")
+        repo = (args.repo or Path(__file__).resolve().parents[2]).resolve()
+        print(json.dumps(lookup(repo, args.query, args.limit), ensure_ascii=False, indent=2))
+        return 0
+    require(args.run_dir is not None, "--run-dir is required")
     run = args.run_dir.resolve()
     if args.command == "init":
         result = initialize(run, args.mode)

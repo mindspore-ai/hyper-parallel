@@ -268,3 +268,40 @@ workload consistency between profiling and benchmarking.
 When timing exists but shapes are missing, state retains `partial_or_unknown`.
 The planner must collect `record_shapes` or an independent shape probe before selecting
 a fused implementation.
+
+## Follow-up commands
+
+Two disciplines run without the agent asking for them. Declare them in the frozen run
+configuration:
+
+```json
+"followup_commands": {
+  "diagnose_numeric": ["<adapter>", "diagnose"],
+  "profile_keep": ["<adapter>", "profile-keep"]
+},
+"followup_timeout_seconds": 1800
+```
+
+After cleanup and before the result is frozen, the controller checks the closed trial:
+
+| Condition | Command | Receipt the command writes in the trial directory |
+|---|---|---|
+| `crash` whose reason names NaN, Inf, non-finite, overflow or a failed numerical precheck | `diagnose_numeric` | `diagnosis/precision.json`: `trial_token`, `first_divergent` with `name` and, where known, `step`, `rank`, `kind` |
+| `keep` whose measurement has no `profile_state` | `profile_keep` | `followup-profile/state.json`: a `collect_state.py` state bound to the trial token |
+
+Before `diagnose_numeric` runs, the controller writes `diagnosis/request.json` with the
+reason and the retained reference trial. The adapter runs the
+[precision dump and diff](../../precision/SKILL.md) for the baseline and the candidate as two
+launches and names the first divergent API or module, not the first NaN.
+
+Every trial also gets `followups.registry_lookup`: the three registry lessons and skill pages
+that best match its failure reason or proposal, from `rsi_learning.py lookup`. Read them
+before the next proposal. A controller copied away from the assets records
+`registry_unavailable`; copy `riser_followups.py` with it.
+
+Follow-ups never change the decision. Each records `status` (`localized`, `captured`,
+`not_configured`, `no_receipt`, `invalid_receipt`, `skipped` or `failed`), the receipt digest
+and its wall seconds under its own stage name. The commands run after job cleanup, so an
+adapter that needs devices reserves and releases them itself. `.agent/scripts/rsi_check.py`
+reports a numerical crash without a `localized` diagnosis and a keep without a profile as
+missing receipts.

@@ -35,11 +35,20 @@ import uuid
 from riser_contract import (PERFORMANCE_SCOPES, decide, digest_json, hash_file, read_json, require,
                             series_transition, step_time_budget, target_hfu_at_fixed_work_ratio,
                             validate_config, validate_measurement)
+from riser_followups import run_followups
 
 _LEARNING_SPEC = importlib.util.spec_from_file_location(
     "hp_rsi_learning", Path(__file__).resolve().parents[3] / "scripts/rsi_learning.py")
 LEARNING = importlib.util.module_from_spec(_LEARNING_SPEC)
 _LEARNING_SPEC.loader.exec_module(LEARNING)
+ASSETS = Path(__file__).resolve().parents[4]
+
+
+def registry_lookup():
+    """Return a symptom lookup over the assets beside this controller, or None without them."""
+    if not (ASSETS / LEARNING.REGISTRY).is_file():
+        return None
+    return lambda query: LEARNING.lookup(ASSETS, query, 3)
 
 
 def save(path: Path, value: dict) -> None:
@@ -320,6 +329,21 @@ def _prepare_trial(root: Path, config: dict, state: dict, plan: dict, best: dict
     return directory, context
 
 
+def _follow_up(directory: Path, context: dict, state: dict, result: dict) -> None:
+    """Run the diagnosis, profile and registry follow-ups after release and before freezing the result.
+
+    Follow-up commands run after job cleanup, so an adapter that needs devices reserves and
+    releases them itself; their wall time is recorded under their own stage names.
+    """
+    def run(command: list[str], name: str, timeout: float) -> None:
+        execute(command, directory, context, name, timeout, result["stage_seconds"])
+
+    try:
+        run_followups(directory, context, result, run, state["deadline"] - time.time(), registry_lookup())
+    except Exception as exc:  # pylint: disable=broad-except; the trial must still be recorded
+        result["followups"] = {"error": f"{type(exc).__name__}: {exc}"}
+
+
 def run_trial(root: Path, plan: dict) -> dict:
     """Execute one bounded iteration.
 
@@ -371,6 +395,7 @@ def run_trial(root: Path, plan: dict) -> dict:
         if result["cleanup"] == "FAIL":
             save(directory / "result.json", result)
             return result
+        _follow_up(directory, context, state, result)
         complete_trial(root, state, result)
         learning_checkpoint(root, "acceptance" if stop_reason(config, state) else "iteration")
         return result
@@ -397,6 +422,7 @@ def recover(root: Path) -> dict:
                   "decision": "crash", "reason": "Interrupted trial recovered; measurements not promoted",
                   "metrics": None, "target_met": False, "cleanup": "PASS", "stage_seconds": stage_seconds,
                   "finished_utc": datetime.now(timezone.utc).isoformat()}
+        _follow_up(directory, context, state, result)
         complete_trial(root, state, result)
         return result
 

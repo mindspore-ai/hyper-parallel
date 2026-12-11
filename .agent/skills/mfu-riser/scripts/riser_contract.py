@@ -171,6 +171,16 @@ def validate_config(config: dict) -> None:
         command = config["commands"][phase]
         require(isinstance(command, list) and command and all(isinstance(x, str) and x for x in command),
                 f"{phase} must be a nonempty argv list")
+    followups = config.get("followup_commands", {})
+    require(isinstance(followups, dict) and set(followups) <= {"diagnose_numeric", "profile_keep"},
+            "followup_commands accepts diagnose_numeric and profile_keep")
+    for name, command in followups.items():
+        require(isinstance(command, list) and command and all(isinstance(x, str) and x for x in command),
+                f"followup_commands.{name} must be a nonempty argv list")
+    if "followup_timeout_seconds" in config:
+        value = config["followup_timeout_seconds"]
+        require(isinstance(value, int) and not isinstance(value, bool) and value > 0,
+                "followup_timeout_seconds must be a positive integer")
 
 
 def series_transition(parent: dict, child: dict) -> dict:

@@ -78,13 +78,18 @@ deployment-specific facts outside the repository.
    an explicit feature switch. Run `trial`: numerical/compatibility `precheck` →
    unprofiled `benchmark` → separate `profile` → complete `validate` → job-specific
    `cleanup`. Record exact commands and environments for the first three stages.
+   Declare `followup_commands` so a numerical crash gets its first-divergence diagnosis and a
+   kept screen gets its profile without being asked; see
+   [follow-up commands](references/contracts.md#follow-up-commands).
 6. **Accept and learn.** Retain only correct, engaged, complete results that exceed the
    noise threshold. Record failures, invalid trials, and local-only gains in history.
    Compare the final trace with predicted intermediate signals to explain the outcome.
    Add reviewed, generalizable findings to perf-playbook cases; keep speculation as
    unverified hypotheses.
 7. **Continue the loop.** Read `status` and feed the best candidate's evidence and new
-   negative results back into the planner. Repeat steps 4–6. A screening result at the
+   negative results back into the planner. Read each result's `followups.registry_lookup`
+   lessons before the next proposal, and run `.agent/scripts/rsi_check.py RUN_DIR` before
+   reporting. Repeat steps 4–6. A screening result at the
    target leads to a linked acceptance series. A passing acceptance result leads to
    independent `confirm`. On exhausting the trial or time budget, report the best
    valid candidate. Every trial, including failures and confirmations, consumes budget;

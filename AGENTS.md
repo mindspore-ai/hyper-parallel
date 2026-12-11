@@ -17,6 +17,16 @@ Primary target hardware: **Ascend NPU and Nvidia GPU**. Primary framework: **PyT
 
 ---
 
+## Training Performance / MFU Entry
+
+- For any task whose goal is training throughput, step time, MFU or HFU, or a numerical failure met
+  on the way, start with [`.agent/rules/perf-rsi.md`](.agent/rules/perf-rsi.md). It says which
+  skill runs each kind of experiment and which receipts prove it ran.
+- Check the receipts of every round with `python .agent/scripts/rsi_check.py <run-dir>` and look up
+  earlier cases by symptom with `python .agent/scripts/rsi_learning.py lookup --query "<symptom>"`.
+
+---
+
 ## Dev Commands
 
 ```bash
@@ -135,6 +145,8 @@ Configured in `.agent/settings.json` (Claude Code–style `PostToolUse` matchers
 
 ### Skills
 
+The full catalog with entry links is [`.agent/AGENTS.md`](.agent/AGENTS.md).
+
 | Skill | Description | Usage |
 |-------|-------------|-------|
 | **autogit** | GitCode fork: commit, PR, status, squash, lint/test gates | `/commit`, `/create-pr`, `/test`, … |
@@ -148,6 +160,24 @@ Configured in `.agent/settings.json` (Claude Code–style `PostToolUse` matchers
 | **add-unit-test** | How-to for `tests/ut` (procedures) | when adding UT / coverage |
 | **hf-model-integration** | Integrate HF-native or HF-component custom models through model-owned adapters | model onboarding / functional bring-up |
 | **hf-model-precision-validation** | Validate model precision; diagnose general Trainer baseline, data, loss/gradients, EP and performance | numerical acceptance / Trainer diagnosis |
+| **ascend-profiling-timeline** | Interactive Ascend timelines and per-layer SVG reports from profiler exports | 时间线 / 逐层耗时图 |
+| **autoresearch** | Bounded autonomous-experiment loop: benchmark + gate + keep/discard/crash + bookkeeping | 自动实验 / 算子调优迭代 / autoresearch |
+| **bringup-benchmark** | Agent-level ruler for the bring-up assets: deterministic check suite × model catalog, clean-room trial scoring, calibration (minimum detectable difference), three-valued A/B, self-checks | 资产 A/B / 基准评测 / asset benchmark |
+| **cluster-debug** | Read-only multi-rank failure diagnosis: per-rank logs/plog/py-spy, first real error, fault classes | 集群调试 / HCCL 超时 / 多卡挂死 |
+| **debug** | Single-node debug SOP: scope, inputs, flow, fix/verify constraints, stop conditions | debug / 单机调试 / bug 定位 |
+| **feature-doc** | Author / update a feature or model design document from a fixed template (new or update path) | 特性文档 / 设计说明书 / 需求串讲 |
+| **formal-verification** | Official FM-Agent integration for training contracts and reproduced correctness bugs | `/formal-verify`, specification-driven bug hunting |
+| **knowledge-retrieval** | Answer from the repo: search rules/docs/code/tests, rank by authority, cite the source | 知识检索 / 查文档 / 这个报错是什么 |
+| **memory-analysis** | NPU memory snapshot breakdown: static/dynamic, peak tensor composition, recompute saving, to HTML | 显存分析 / 显存拆解 / OOM 定位 |
+| **mfu-riser** | Bounded whole-job MFU loop: frozen workload, precheck/benchmark/profile/validate/cleanup trials, keep/discard/crash receipts, acceptance and confirmation | MFU 提升 / 整机性能实验 / `mfu_riser.py trial` |
+| **moe-optimizer** | Closed-loop MoE optimization: diagnose imbalance/overhead, validate, refine EP/TP/capacity/routing | MoE 负载不均衡优化 / MoE 训练性能 |
+| **moe-profiler** | Extract MoE training facts only: expert load distribution, All-to-All overhead, routing integrity, gradient flow | MoE profiling / 专家负载分布 / All-to-All 通信开销 |
+| **perf-playbook** | 手段→场景 map, fused-op & CANN/PTA refs, operator-level climb methodology, utilization conventions & acceptance targets, optimizer-overhead accounting, tuning-summary template | 性能调优 / 调优手段选择 / MFU target / 调优总结 |
+| **precision** | Precision dump compare (msprobe) + nan/spike/diverge triage + report | 精度比对 / 精度对齐 / 精度问题定位 |
+| **profiling** | Collect Ascend profiling + step breakdown (compute / uncovered comm / free, optimizer share) with cross-file consistency checks, to HTML | profiling / 性能拆解 / 瓶颈分析 |
+| **routing-validator** | MoE routing correctness only: token conservation, expert-major order, gradient reach | 验证 MoE 路由正确性 / 检查 MoE 梯度流 |
+| **strategy-optimizer** | PSA analysis + measured validation in an adaptive loop to settle a parallel strategy | `/optimize-strategy`, 新模型/新硬件选型 |
+| **strategy-validator** | Benchmark candidate parallel strategies, extract metrics, pick the best measured one | `/validate-strategy`, PSA 推荐实测 |
 
 For general Trainer startup, packing, loss/gradient, EP, checkpoint or performance diagnosis,
 read [hf-model-precision-validation](.agent/skills/hf-model-precision-validation/SKILL.md)
@@ -181,6 +211,8 @@ This routing does not apply to RL-owned diagnostics.
 | **llamafactory-hp** | LlamaFactory integration surface (activation details → `activation-dev`) |
 | **parallel-strategy-analyzer** | Thin proxy → `skills/parallel-strategy-analyzer` |
 | **sapp-parallel-strategy** | Thin proxy → `skills/sapp-parallel-strategy` (layout advice priced by ND) |
+| **formal-verifier** | Thin proxy → `skills/formal-verification` (training correctness + bug reproduction) |
+| **moe-load-balancer** | Consumes `moe-profiler` output; recommends capacity_factor / expert_bias / top_k fixes |
 
 ### Rules (auto-applied by path)
 
@@ -195,3 +227,4 @@ This routing does not apply to RL-owned diagnostics.
 | **hyper-rl** | `hyper_parallel/rl/**`, RL docs and agent rules — sole RL entry; also consult it for migrated RL tests |
 | **nd-cost-model** | `hyper_parallel/auto_parallel/**`, `tests/ut/auto_parallel/**`: golden before and after, measured figures |
 | **distributed-op-dev** / **distributed-op-testing** / **test-assertion-style** | Op impl & tests (scoped) |
+| **perf-rsi** | Training performance, MFU and numerical-failure work — skill per experiment kind, required receipts |
