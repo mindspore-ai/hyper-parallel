@@ -82,7 +82,6 @@ guide; an editable Python install alone does not build them.
 
 See [development setup](docs/contributing/dev_environment.md) for dependencies and the
 [GitHub collaboration manual](docs/contributing/github_development_manual.md) for authentication and account setup.
-For RL work, start with the [RL entry rules](.agent/rules/hyper-rl.md), including its separate runtime setup.
 
 ## Follow the coding and documentation standards
 
@@ -145,8 +144,6 @@ python -m pytest -vs tests/ut/
 
 Unit tests must not initialize a distributed job. Distributed ST uses the repository launchers described in the testing
 rules; follow the selected test's device requirements rather than wrapping every launcher in another `torchrun`.
-RL ST runs separately from the main-project PR gate; a main-project CI pass does not establish RL ST acceptance.
-
 In the PR, record the tested commit, commands, model/configuration, Python and PyTorch versions, device model/count, and
 results. Include `torch-npu`, CANN, and driver versions for Ascend; include CUDA and driver versions for NVIDIA GPU.
 List unavailable hardware and unrun cases explicitly, and coordinate required hardware validation with maintainers.

@@ -2,18 +2,9 @@
 
 ## Project Overview
 
-HyperParallel is an **easy-to-use, high-performance distributed parallel acceleration library** for distributed model training, inference and reinforcement learning. It provides unified abstractions for DP, FSDP/HSDP, TP, EP, CP, PP, activation checkpoint/swap, and parameter/optimizer offload. Hybrid strategies combine freely.
+HyperParallel is an **easy-to-use, high-performance distributed parallel acceleration library** for distributed model training and inference. It provides unified abstractions for DP, FSDP/HSDP, TP, EP, CP, PP, activation checkpoint/swap, and parameter/optimizer offload. Hybrid strategies combine freely.
 
 Primary target hardware: **Ascend NPU and Nvidia GPU**. Primary framework: **PyTorch**.
-
----
-
-## HyperParallel-RL Entry
-
-- For RL-owned code, tests, docs, or agent rules, start with [`.agent/rules/hyper-rl.md`](.agent/rules/hyper-rl.md). It is the sole RL entry.
-- RL rules do not apply to other HyperParallel modules. Handle a required main-project change separately under that module's rules.
-- Use the [RL architecture](docs/rl-architecture.md), [feature navigation](docs/rl-navigation.md), and [module map](.agent/rules/rl/module-map.md) to locate boundaries, implementation/test traces, and ownership.
-- RL unit tests live in `tests/ut/rl/`, system tests in `hyper_parallel/rl/tests/st/`, and shared recipes in `tests/common/rl_st_cases.py`. RL ST is run explicitly and is temporarily outside the main-project PR gate. Follow the repository testing rules as well.
 
 ---
 
@@ -60,7 +51,6 @@ Distributed ST helpers: `torchrun_case()` via `tests.common.distributed_launcher
 
 | Module | Location | Purpose |
 |--------|----------|---------|
-| **RL** | `hyper_parallel/rl/` | Synchronous LLM RL runtime with Qwen3, GRPO and PPO |
 | **DTensor** | `core/dtensor/` | Local shard + DeviceMesh + Placements; redistribution cache |
 | **Shard** | `core/shard/` | `custom_shard` / YAML ops + `parallel_*.py` |
 | **Tensor parallel** | `core/tensor_parallel/` | `parallelize_module()`, `ParallelStyle`, mesh context |
@@ -152,7 +142,6 @@ Configured in `.agent/settings.json` (Claude Code–style `PostToolUse` matchers
 For general Trainer startup, packing, loss/gradient, EP, checkpoint or performance diagnosis,
 read [hf-model-precision-validation](.agent/skills/hf-model-precision-validation/SKILL.md)
 and follow its Trainer diagnosis entry, which requires `docs/trainer_monitor_diagnostics.md`.
-This routing does not apply to RL-owned diagnostics.
 
 ### Commands
 
@@ -192,6 +181,5 @@ This routing does not apply to RL-owned diagnostics.
 | **multi-platform-features** | `core/**` — list/collection API contracts |
 | **testing** | `tests/**` |
 | **unit-test** | `tests/ut/**` — hard constraints; how-to → skill `add-unit-test` |
-| **hyper-rl** | `hyper_parallel/rl/**`, RL docs and agent rules — sole RL entry; also consult it for migrated RL tests |
 | **nd-cost-model** | `hyper_parallel/auto_parallel/**`, `tests/ut/auto_parallel/**`: golden before and after, measured figures |
 | **distributed-op-dev** / **distributed-op-testing** / **test-assertion-style** | Op impl & tests (scoped) |
