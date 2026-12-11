@@ -37,6 +37,7 @@ import os
 import random
 from types import SimpleNamespace
 import unittest
+import weakref
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -636,6 +637,32 @@ class TestGraphCompilerForwardBackward(unittest.TestCase):
                     torch.testing.assert_close(
                         parameter.grad, gradient, rtol=1e-5, atol=1e-6
                     )
+
+    def test_accumulation_releases_each_graph_output_after_copy(self):
+        """Release each output before allocating the next parameter's gradient."""
+        model = _make_model()
+        compiler = GraphCompiler(model, _mse_train_fn, PassConfig(fsdp_enabled=False), device=torch.device("cpu"))
+        x, y = _fixed_batch()
+        compiler.compile(x=x, y=y)
+        weight_grad = torch.arange(16, dtype=model.weight.dtype).reshape(4, 4).T
+        expected = weight_grad.clone()
+        original = weakref.ref(weight_grad)
+        graph_outputs = [weight_grad, torch.ones_like(model.bias)]
+        del weight_grad
+        empty_like = torch.empty_like
+
+        def check_previous_output(parameter, **kwargs):
+            if parameter is model.bias:
+                self.assertIsNone(original(), f"expected the weight gradient output to be released, got {original()}")
+            return empty_like(parameter, **kwargs)
+
+        with patch.object(torch, "empty_like", side_effect=check_previous_output):
+            compiler._accumulate_grads(graph_outputs)
+
+        self.assertEqual(graph_outputs, [], f"expected consumed graph outputs, got {graph_outputs}")
+        self.assertEqual(model.weight.grad.stride(), model.weight.stride())
+        torch.testing.assert_close(model.weight.grad, expected, rtol=0, atol=0)
+        torch.testing.assert_close(model.bias.grad, torch.ones_like(model.bias), rtol=0, atol=0)
 
     def test_grad_count_mismatch_raises(self):
         """Test the compiler refuses to assign on a trainable-count mismatch.

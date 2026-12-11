@@ -422,7 +422,7 @@ def build_source_parameter_layouts(compiler: Any, parameters: dict) -> Optional[
         if layout is None:
             continue
         placements = tuple(layout.placements or ())
-        if not placements or not any(placement.is_shard() for placement in placements):
+        if not any(placement.is_shard() for placement in placements):
             continue
         global_shape = layout.get_global_shape(tuple(parameter.shape))
         layout.set_tensor_meta(

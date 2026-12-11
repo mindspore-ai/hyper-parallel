@@ -12,7 +12,7 @@ model:
   engram_assets_path: ./output/dsv41_graph/demo_assets/engram_d8.json
   text_parameter_divisor: 1
   enable_vision: false
-  num_routed_experts: 16
+  num_routed_experts: 96
   exercise_post_training_indexer: false
   enable_candidate_pool: true
   indexer_loss_coeff: 0.001
@@ -99,7 +99,7 @@ dataset:
   _target_: hyper_parallel.data.text.build_dataset.build_online_text_mapping_dataset
   data_path: ./output/datasets/wikitext-train.jsonl
   data_config:
-    max_seq_len: 2304
+    max_seq_len: 4096
     create_attention_mask_in_dataloader: true
     labels_are_shifted: true
     cache_dir: ./output/dsv41_graph/demo_muon/data_cache
@@ -118,7 +118,6 @@ dataloader:
       include_position_ids: false
       include_image_sequence_start: false
       compress_ratios:
-      - 1
       - 2
   sampler_type: cyclic
   data_rearrange_map: null

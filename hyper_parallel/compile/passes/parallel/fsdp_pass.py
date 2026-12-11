@@ -972,9 +972,10 @@ class FSDPPass(GraphPass):
             rank = group_ranks[group_name]
             initialized = init_shards.get(name)
             if initialized is not None:
-                expected = (initialized.rows_per_rank, *initialized.shape[1:])
-                if (rank != initialized.rank or degree != initialized.degree or tuple(param.shape) != expected
-                        or group_members[group_name] != initialized.group_ranks):
+                expected_shape = (initialized.rows_per_rank, *initialized.shape[1:])
+                expected = (initialized.rank, initialized.degree, expected_shape, initialized.group_ranks)
+                actual = (rank, degree, tuple(param.shape), group_members[group_name])
+                if actual != expected:
                     raise ValueError(f"Graph FSDP shard layout changed after initializing {name}")
                 sharded_count += 1
                 continue
@@ -987,13 +988,7 @@ class FSDPPass(GraphPass):
             pad_info = self._padded_params.get(name)
             if pad_info is not None:
                 original_shape = param.shape
-                full = param.detach()
-                if pad_info.dim0_pad:
-                    full = torch.cat(
-                        [full, full.new_zeros((pad_info.dim0_pad, *full.shape[1:]))],
-                        dim=0,
-                    )
-                param.data = full.chunk(degree, dim=0)[rank].clone()
+                self._materialize_padded_shard(param, pad_info.dim0_pad, degree, rank)
                 sharded_count += 1
                 _LOG.info(
                     "Pad-sharded %s: %s -> %s",
@@ -1024,6 +1019,14 @@ class FSDPPass(GraphPass):
             )
 
         _LOG.info("Total sharded parameters: %d", sharded_count)
+
+    @staticmethod
+    def _materialize_padded_shard(param: nn.Parameter, padding: int, degree: int, rank: int) -> None:
+        """Materialize an equal-length local shard for a dimension-zero pad."""
+        full = param.detach()
+        if padding:
+            full = torch.cat([full, full.new_zeros((padding, *full.shape[1:]))], dim=0)
+        param.data = full.chunk(degree, dim=0)[rank].clone()
 
     def _param_belongs_to_fsdp_module(self, param_fqn: str) -> bool:
         """Check if a parameter FQN belongs to an FSDP-wrapped module.
@@ -1315,6 +1318,7 @@ class FSDPPass(GraphPass):
     ) -> fx.Node:
         """Sum replicated source-layout contributions after completed DP reduction."""
         contiguous = graph.call_function(torch.ops.aten.contiguous.default, args=(gradient,))
+        contiguous.meta["autograd_backward"] = True
         reduced = graph.call_function(
             _c10d_functional.all_reduce, args=(contiguous, "sum", group_name)
         )
@@ -1373,10 +1377,13 @@ class FSDPPass(GraphPass):
         has_replicate = bool(replicate_group) and replicate_degree > 1
         emitted = False
         reduced = grad_node
+        preparation = []
         if info.reduction.scale is not None:
             reduced = graph.call_function(torch.ops.aten.mul.Tensor, args=(reduced, info.reduction.scale))
+            preparation.append(reduced)
         if pad_info is not None:
             reduced = self._pad_gradient(graph, reduced, grad_node, pad_info)
+            preparation.append(reduced)
         if replicated and degree > 1:
             # Replicated parameter (a 0-dim scalar, a DDP parameter, or a
             # partial-plan leftover): average the full gradient over the primary
@@ -1402,6 +1409,7 @@ class FSDPPass(GraphPass):
         elif not replicated and degree > 1:
             # Matmul backward can return a transposed view on NPU, including dense router weights.
             reduced = graph.call_function(torch.ops.aten.contiguous.default, args=(reduced,))
+            preparation.append(reduced)
             rs_node = graph.call_function(
                 _c10d_functional.reduce_scatter_tensor,
                 args=(
@@ -1411,12 +1419,12 @@ class FSDPPass(GraphPass):
                     group_name,
                 ),
             )
-            # Native contiguous needs an owner so schedulers can move it with this RS.
-            reduced.meta.update(autograd_backward=True, fsdp_reduce_scatter_prepare=rs_node.name)
             rs_node.meta["comm_type"] = "fsdp_reduce_scatter"
             rs_node.meta["comm_group"] = group_name
             rs_node.meta["fsdp_degree"] = degree
             rs_node.meta["autograd_backward"] = True
+            for node in preparation:
+                node.meta.update(autograd_backward=True, fsdp_reduce_scatter_prepare=rs_node.name)
             reduced = rs_node
             emitted = True
             # A following replicate-axis all_reduce runs on another stream, so
