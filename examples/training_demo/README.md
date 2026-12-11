@@ -5,7 +5,9 @@ recipes, data preparation, launchers, and validation manifests are grouped by
 family:
 
 - `qwen3_moe/`: cropped and full-model Qwen3-MoE text demos;
-- `deepseek_v41/`: DeepSeek-V4.1 text/VLM crops and validation tooling.
+- `deepseek_v41/`: DeepSeek-V4.1 text/VLM crops and validation tooling;
+- `wall_wm/`: Wall-WM (Wan2.2-TI2V-5B VGA) FSDP2-only bring-up of the ported
+  `hyper_parallel/models/wall_wm` modeling with HyperParallel `fully_shard`.
 
 ## Qwen3-MoE cropped Hugging Face demos
 
