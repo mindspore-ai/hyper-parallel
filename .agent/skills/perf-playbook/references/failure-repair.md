@@ -151,3 +151,32 @@ Retain negative experiments with the tested shapes, runtime, mechanism, and retr
 condition. Revisit them when a relevant dependency changes, rather than repeating
 the same experiment. A kernel improvement within whole-model measurement noise
 remains a local result; a later combination needs its own end-to-end acceptance.
+
+## Check gradient consumers before backward prefetch
+
+A training job can finish its first update and still run out of device memory in
+backward prefetch after optimizer state becomes resident. Record the failing
+allocation size, allocated and reserved memory, prefetch source and target, and
+last complete update. Disabling fusion alone does not establish that the target
+was useful or remove an unnecessary full-weight lifetime.
+
+Trace each suspect target to its actual backward consumers. Frozen weights alone
+do not imply that a module has no backward work: a frozen action or conditioning
+tower can propagate gradients to a trainable input producer. A frozen encoder
+whose only tensor inputs are integer token IDs, with no trainable leaves or other
+differentiable input, has no such consumer. Verify the current adapter's input and
+output contract before applying that distinction.
+
+When that no-consumer condition holds, exclude only the affected target from
+backward prefetch through the public per-module setter. Keep its required forward
+computation and forward prefetch, and preserve targets that carry input gradients.
+Prefer a model-owned, explicit option to a framework-wide filter based solely on
+parameter `requires_grad` flags.
+
+Test both sides of the distinction: the known no-consumer target is excluded,
+while a frozen module carrying input gradients remains eligible. Require positive
+runtime engagement, original-width all-rank replay beyond the failing update,
+the task's complete measurement window and numerical gate, and an independent
+confirmation before calling the repaired combination a performance improvement.
+An unused-target counter proves engagement, not the gain of fusion or overlap
+individually; separate ablations are required for individual attribution.

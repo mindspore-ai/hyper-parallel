@@ -455,7 +455,6 @@ class TestProfilerCallback(unittest.TestCase):
         getattr(fake_module.profiler, "_ExperimentalConfig").assert_called_once_with(
             profiler_level="level1",
             data_simplification=False,
-            mstx=False,
             export_type=["text"],
         )
         profile_kwargs = fake_module.profiler.profile.call_args.kwargs
@@ -475,6 +474,24 @@ class TestProfilerCallback(unittest.TestCase):
                 "parallel_mode": "distributed",
                 "world_size": 16,
             },
+        )
+
+    def test_sft_npu_collection_options_reach_the_backend(self) -> None:
+        """Forward explicitly enabled shape recording and database export to the NPU backend."""
+        backend = types.SimpleNamespace(
+            ProfilerActivity=types.SimpleNamespace(CPU="cpu", NPU="npu"),
+            ProfilerLevel=types.SimpleNamespace(Level1="level1"),
+            ExportType=types.SimpleNamespace(Text="text", Db="db"),
+            schedule=MagicMock(), tensorboard_trace_handler=MagicMock(),
+            profile=MagicMock(), _ExperimentalConfig=MagicMock(),
+        )
+        config = ProfilingConfig(enable=True, start_step=11, stop_step=13,
+                                 record_shapes=True, export_db=True)
+        with patch.object(ProfilerCallback, "_resolve_profiler_module", return_value=("npu", backend)):
+            self._initialized_callback(self._trainer(config))
+        self.assertTrue(backend.profile.call_args.kwargs["record_shapes"])
+        backend._ExperimentalConfig.assert_called_once_with(
+            profiler_level="level1", data_simplification=False, export_type=["text", "db"],
         )
 
     def test_close_flushes_partial_window_once(self) -> None:
@@ -608,6 +625,8 @@ class TestProfilingConfig(unittest.TestCase):
                 "output_path": None,
                 "level": 1,
                 "with_stack": False,
+                "record_shapes": False,
+                "export_db": False,
                 "data_simplification": False,
                 "analysis": ProfilingAnalysisConfig(),
             },

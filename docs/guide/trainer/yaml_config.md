@@ -54,6 +54,21 @@ The two mappings above become `TrainingConfig` and `AcceleratorConfig`. Followin
 
 The outer field's type annotation determines the dataclass for each nested mapping. The root YAML therefore accepts only fields declared by `TrainerConfig`; nested configurations accept only fields declared by the corresponding dataclass.
 
+### Python GC Policy
+
+```yaml
+training:
+  gc_steps: 100
+```
+
+The GC callback in Base, Text, VLM and DiT Trainers disables automatic Python GC
+at training start and leaves it disabled after completion or a training error,
+until process exit. Model initialization is unaffected; no additional switch is needed.
+`gc_steps` defaults to `0`, which disables callback-triggered `gc.collect()`.
+A positive interval schedules collection after completed optimizer updates:
+this example collects after updates 100, 200, and so on. Teardown and other
+explicit memory cleanup can still collect.
+
 ### Online NPU Operator Stress Testing
 
 Configure stress testing through [`StressDetectConfig`](../../../hyper_parallel/trainer/config/stress_detect.py),

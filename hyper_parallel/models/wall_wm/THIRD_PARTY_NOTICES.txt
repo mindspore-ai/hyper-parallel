@@ -1,0 +1,115 @@
+Third-party notices for the HyperParallel WALL-WM integration
+==========================================================
+
+These notices identify third-party sources recorded in the incorporated
+WALL-WM files. They supplement NOTICE.txt and preserve the terms applicable
+to third-party portions; the Apache-2.0 headers on the integration do not
+replace the MIT terms reproduced below.
+
+WALL-WM
+-------
+Source: https://github.com/X-Square-Robot/wall-wm
+Revision: 737e5d28b03ab78ae5ed119cb8b4606bcc624896
+Copyright 2026 X-Square-Robot
+License: Apache License, Version 2.0; full text in LICENSE.txt.
+The local-to-upstream file correspondence is recorded in NOTICE.txt.
+
+CameraCtrl
+----------
+Source: https://github.com/hehao13/CameraCtrl
+Referenced source file:
+https://github.com/hehao13/CameraCtrl/blob/main/inference.py
+License: Apache License, Version 2.0; full text in LICENSE.txt.
+Upstream license: https://github.com/hehao13/CameraCtrl/blob/main/LICENSE.txt
+Applies to: Camera, get_relative_pose, and ray_condition in
+modeling/wan_camera_controller.py, whose source attribution comments are
+retained from WALL-WM. The source URL is the reference recorded by WALL-WM,
+not a claim that the complete CameraCtrl project is bundled here.
+
+Hugging Face Transformers / XLM-RoBERTa
+--------------------------------------
+Source: https://github.com/huggingface/transformers
+Referenced implementation:
+https://github.com/huggingface/transformers/blob/main/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py
+License: Apache License, Version 2.0; full text in LICENSE.txt.
+Applies to: the XLMRobertaLarge implementation in modeling/wan_image_encoder.py,
+which WALL-WM describes as adapted from Hugging Face. Attribution in the
+referenced Transformers implementation is reproduced here:
+
+Copyright 2019 Facebook AI Research and the HuggingFace Inc. team.
+Copyright (c) 2018, NVIDIA CORPORATION.  All rights reserved.
+
+CLIP
+----
+Source: https://github.com/openai/CLIP
+Upstream license: https://github.com/openai/CLIP/blob/main/LICENSE
+Applies to: the CLIP reimplementation attributed in modeling/wan_image_encoder.py.
+The following MIT notice is retained for portions derived from this project.
+
+MIT License
+
+Copyright (c) 2021 OpenAI
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+OpenCLIP
+--------
+Source: https://github.com/mlfoundations/open_clip
+Upstream license: https://github.com/mlfoundations/open_clip/blob/main/LICENSE
+Applies to: the OpenCLIP reimplementation attributed in modeling/wan_image_encoder.py.
+The following MIT notice is retained for portions derived from this project.
+
+Copyright (c) 2012-2021 Gabriel Ilharco, Mitchell Wortsman,
+Nicholas Carlini, Rohan Taori, Achal Dave, Vaishaal Shankar,
+John Miller, Hongseok Namkoong, Hannaneh Hajishirzi, Ali Farhadi,
+Ludwig Schmidt
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+Scope of the upstream third-party inventory
+-----------------------------------------
+The original WALL-WM inventory is available at:
+https://github.com/X-Square-Robot/wall-wm/blob/737e5d28b03ab78ae5ed119cb8b4606bcc624896/THIRD_PARTY_NOTICES.md
+It lists scripts/normalize.py (openpi), model/qact/qwen2_5 (Qwen / Hugging Face),
+and _vendor/harrix/envs/libero*.py (LIBERO). Those files are not incorporated in
+this model directory. Their entries are not presented as bundled components;
+if they are added later, their applicable copyright and license notices must
+be carried with them.
+
+The original source comments do not identify exact revisions of CameraCtrl,
+CLIP, OpenCLIP, or Transformers. Their URLs above retain the recorded project
+references and identify license/attribution sources; they are not assertions
+of the historical revision from which WALL-WM obtained its code.
