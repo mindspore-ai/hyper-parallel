@@ -28,7 +28,7 @@ from hyper_parallel.data.batching.runtime_input import (
     OnlineBoundaryResolver,
     RuntimeInputAdapter,
 )
-from hyper_parallel.data.parallel.batch_parallel import broadcast_batch_mapping
+from hyper_parallel.data.parallel.batch_parallel import broadcast_batch_mapping, flatten_packed_batch
 from hyper_parallel.data.constants import (
     OMNI_CP_TOKEN_FIELDS,
     OMNI_INTERNAL_FIELDS,
@@ -134,6 +134,14 @@ class OmniParallelBatch:
                     source_batch["pixel_values"] = pixels
             normalized_batch = self._normalize_source_batch(source_batch)
             report_statistics("dataset", self, batch=normalized_batch)
+            adapter = self.runtime_input_adapter
+            if (adapter is not None and adapter.requires_flattened_packed_batch
+                    and normalized_batch["input_ids"].shape[0] > 1):
+                normalized_batch = flatten_packed_batch(
+                    adapter.prepare_packed_batch(normalized_batch), normalized_batch["cu_seq_lens"],
+                    reset_position_ids=False, labels_are_shifted=False, token_fields=OMNI_CP_TOKEN_FIELDS,
+                    generate_position_ids="position_ids" not in adapter.runtime_input_fields(),
+                )
             local_batch = self.cp_sharder.shard(normalized_batch)
             logger.debug(
                 "Omni get_batch: batch=%d source_ready global_shape=%s local_shape=%s tp=%d cp=%d cp_rank=%d",
@@ -371,18 +379,27 @@ class TextParallelBatch:
                 labels_are_shifted=self.labels_are_shifted,
                 eod_mask_loss=self.eod_mask_loss, eod_token_id=getattr(self.tokenizer, "eod", None),
             )
-        cp_local_batch = self.cp_sharder.shard(canonical_batch)
+        cp_input = canonical_batch
+        if (canonical_batch is not None and self.runtime_input_adapter is not None
+                and self.runtime_input_adapter.requires_flattened_packed_batch
+                and canonical_batch["input_ids"].shape[0] > 1):
+            if not self.labels_are_shifted and "shift_labels" not in canonical_batch:
+                cp_input = {**canonical_batch, "loss_mask": self._build_loss_mask(canonical_batch)}
+            cp_input = flatten_packed_batch(
+                self.runtime_input_adapter.prepare_packed_batch(cp_input), cu_seq_lens,
+                reset_position_ids=self.reset_position_ids, labels_are_shifted=self.labels_are_shifted,
+            )
+        cp_local_batch = self.cp_sharder.shard(cp_input)
         parallel_batch = self.tp_broadcaster.broadcast(
             cp_local_batch,
             cu_seq_lens,
         )
         self._log_batch_flow(canonical_batch, parallel_batch)
 
-        position_ids = self._build_local_position_ids(
-            parallel_batch["input_ids"],
-            parallel_batch["cu_seq_lens"],
-        )
-        parallel_batch["position_ids"] = position_ids
+        if "position_ids" not in parallel_batch:
+            parallel_batch["position_ids"] = self._build_local_position_ids(
+                parallel_batch["input_ids"], parallel_batch["cu_seq_lens"],
+            )
 
         loss_mask = self._build_loss_mask(parallel_batch)
         parallel_batch["loss_mask"] = loss_mask
@@ -522,9 +539,13 @@ class TextParallelBatch:
 
     def _build_loss_mask(self, parallel_batch: Mapping[str, Any]) -> Any:
         """Build the local loss mask from labels and input IDs."""
-        loss_mask = (parallel_batch["labels"] >= 0).to(dtype=torch.int64)
+        targets = parallel_batch.get("shift_labels", parallel_batch["labels"])
+        loss_mask = (targets >= 0).to(dtype=torch.int64)
+        if "loss_mask" in parallel_batch:
+            loss_mask = loss_mask * parallel_batch["loss_mask"]
 
-        if self.eod_mask_loss:
+        # A source-side label shift already shifted the EOD/supervision mask.
+        if self.eod_mask_loss and (self.labels_are_shifted or "shift_labels" not in parallel_batch):
             eod_token_id = getattr(self.tokenizer, "eod", None)
 
             if eod_token_id is not None:
@@ -543,8 +564,8 @@ class TextParallelBatch:
             "labels": parallel_batch["labels"],
             "position_ids": parallel_batch["position_ids"],
         }
-        if self.labels_are_shifted:
-            model_inputs["shift_labels"] = parallel_batch["labels"]
+        if "shift_labels" in parallel_batch or self.labels_are_shifted:
+            model_inputs["shift_labels"] = parallel_batch.get("shift_labels", parallel_batch["labels"])
 
         runtime_inputs = runtime_inputs or {}
         collisions = set(model_inputs).intersection(runtime_inputs)
@@ -560,7 +581,9 @@ class TextParallelBatch:
             "labels": parallel_batch["labels"],
             "loss_mask": parallel_batch["loss_mask"],
         }
-        if self.labels_are_shifted:
-            loss_inputs["shift_labels"] = parallel_batch["labels"]
+        if "shift_labels" in model_inputs:
+            loss_inputs["shift_labels"] = model_inputs["shift_labels"]
+        if "logical_batch_size" in parallel_batch:
+            loss_inputs["logical_batch_size"] = parallel_batch["logical_batch_size"]
 
         return model_inputs, loss_inputs

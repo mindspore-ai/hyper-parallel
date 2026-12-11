@@ -211,16 +211,15 @@ class TestEncoderRuntime(unittest.TestCase):
     def test_static_guards_fail_before_group_derivation(self):
         """Feature: static Encoder Parallel fail-fast checks.
 
-        Description: Configure invalid microbatch, loss layout, and QKV geometry.
+        Description: Accept logical microbatches and reject invalid loss layout and QKV geometry.
         Expectation: Each case raises its specific diagnostic before mesh setup.
         """
         spec = get_deepseek_v41_encoder_parallel_spec()
         options = {"micro_batch_size": 1, "compile_enabled": False, "validate_placement": False}
-        invalid_options = dict(options, micro_batch_size=2)
-        with self.assertRaisesRegex(ValueError, "does not support the requested micro batch"):
-            EncoderParallelRuntime(config=EncoderParallelConfig(enabled=True),
-                                   mesh_context=self.context, model=self.model, spec=spec,
-                                   execution_options=invalid_options)
+        runtime = EncoderParallelRuntime(config=EncoderParallelConfig(enabled=True),
+                                         mesh_context=self.context, model=self.model, spec=spec,
+                                         execution_options=dict(options, micro_batch_size=3))
+        self.assertIsNotNone(runtime)
         invalid_context = SimpleNamespace(**{**vars(self.context), "loss_parallel": True})
         with self.assertRaisesRegex(NotImplementedError, "unsupported encoder loss layout"):
             EncoderParallelRuntime(config=EncoderParallelConfig(enabled=True),
