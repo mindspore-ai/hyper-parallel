@@ -69,6 +69,22 @@ class TestChunkedCrossEntropy(unittest.TestCase):
         torch.testing.assert_close(hidden_grad, ref_hidden.grad, rtol=1e-6, atol=2e-7)
         torch.testing.assert_close(weight_grad, ref_weight.grad, rtol=1e-6, atol=2e-7)
 
+    def test_bfloat16_chunks_preserve_small_gradient_contributions(self) -> None:
+        """Accumulate 512 identical half-unit gradients without BF16 rounding loss."""
+        hidden = torch.ones(1, 512, 1, dtype=torch.bfloat16, requires_grad=True)
+        weight = torch.zeros(2, 1, dtype=torch.bfloat16, requires_grad=True)
+        targets = torch.zeros(1, 512, dtype=torch.long)
+
+        loss = chunked_cross_entropy(hidden, targets, weight, chunk_size=1)
+        loss.backward()
+
+        # Equal logits give probabilities 1/2, hence each label contributes
+        # (-1/2, +1/2). Repeated BF16 additions stall at magnitude 128.
+        expected_weight_grad = torch.tensor([[-256.0], [256.0]], dtype=torch.bfloat16)
+        torch.testing.assert_close(weight.grad, expected_weight_grad, rtol=0, atol=0)
+        torch.testing.assert_close(hidden.grad, torch.zeros_like(hidden), rtol=0, atol=0)
+        self.assertEqual(loss.dtype, torch.float32)
+
     def test_all_ignored_targets_produce_zero_loss_and_gradients(self) -> None:
         """Keep an all-padding local shard finite and exactly zero."""
         hidden = torch.randn(2, 5, 4, requires_grad=True)
