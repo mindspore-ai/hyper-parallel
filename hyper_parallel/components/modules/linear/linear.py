@@ -22,11 +22,15 @@ from typing import Any
 import torch
 from torch import nn
 
+from hyper_parallel.components.quantization.config import MATRIX_NDIM, MX_BLOCK_SIZE_32
 from hyper_parallel.components.quantization.functional.base_linear_func import (
     LinearStrategy,
     _LinearFunction,
 )
 from hyper_parallel.components.quantization.quantizers.base import Quantizer
+from hyper_parallel.components.quantization.tensor.quantized_tensor import QuantizedTensor
+from hyper_parallel.core.dtensor.dtensor import DTensor
+from hyper_parallel.core.dtensor.placement_types import Partial, Placement, Replicate, Shard
 from hyper_parallel.models.replacement import module_replacement
 
 
@@ -39,6 +43,151 @@ def _adopt_linear_parameters(target: nn.Linear, source: nn.Linear) -> None:
     target.register_parameter("bias", source.bias)
 
 
+def _validate_tp_options(*, fallback: bool, tp_shard_dim: int | None) -> None:
+    """Validate optional TP replacement controls shared by Linear entry points."""
+    if not isinstance(fallback, bool):
+        raise TypeError("Linear fallback must be a bool")
+    if tp_shard_dim is not None and (isinstance(tp_shard_dim, bool) or tp_shard_dim not in (0, 1)):
+        raise ValueError(f"Linear tp_shard_dim must be 0, 1 or None, got {tp_shard_dim!r}")
+
+
+def _resolve_weight_quantizer(strategy: LinearStrategy) -> Quantizer | None:
+    """Return the bound weight quantizer when the strategy uses a Quantizer."""
+    quantizer = getattr(strategy, "weight_quantizer", None)
+    if quantizer is None:
+        quantizer = getattr(strategy, "quantizer", None)
+    return quantizer if isinstance(quantizer, Quantizer) else None
+
+
+def _validate_local_weight_alignment(local_weight: torch.Tensor, quantizer: Quantizer | None) -> None:
+    """Reject post-sharding local weight matrices that split an MX 32-element block."""
+    if quantizer is None or quantizer.parameter_shard_block_size <= 1:
+        return
+    if local_weight.ndim != MATRIX_NDIM or any(size % MX_BLOCK_SIZE_32 for size in local_weight.shape):
+        raise ValueError(
+            "MXFP8 Linear local weight shape after sharding is not tile aligned: "
+            f"shape={tuple(local_weight.shape)} requires multiples of {MX_BLOCK_SIZE_32}."
+        )
+
+
+class _DynamicQuantizedWeight(torch.autograd.Function):  # pylint: disable=abstract-method
+    """Quantize floating weights on the fly when FSDP persistent weight storage is inactive."""
+
+    @staticmethod
+    def forward(  # pylint: disable=arguments-differ
+        ctx: Any,
+        weight: torch.Tensor,
+        quantizer: Quantizer,
+        needs_colwise: bool,
+    ) -> torch.Tensor:
+        """Build a temporary QuantizedTensor for non-FSDP execution."""
+        del ctx
+        return quantizer.quantize(weight, rowwise=True, colwise=needs_colwise)
+
+    @staticmethod
+    def backward(  # pylint: disable=arguments-differ
+        ctx: Any,
+        grad_weight: torch.Tensor,
+    ) -> tuple[torch.Tensor, None, None]:
+        """Pass the floating weight gradient directly back to the parameter."""
+        del ctx
+        return grad_weight, None, None
+
+
+def _prepare_compute_weight(
+    local_weight: torch.Tensor,
+    strategy: LinearStrategy,
+    *,
+    needs_colwise: bool,
+) -> torch.Tensor:
+    """Select persistent QuantizedTensor storage or quantize floating weights dynamically."""
+    quantizer = _resolve_weight_quantizer(strategy)
+    _validate_local_weight_alignment(local_weight, quantizer)
+    if (
+        not isinstance(local_weight, QuantizedTensor)
+        and quantizer is not None
+        and type(quantizer).quantize_weight is Quantizer.quantize_weight
+    ):
+        return _DynamicQuantizedWeight.apply(local_weight, quantizer, needs_colwise)
+    return local_weight
+
+
+def _axis_linear_placement(
+    in_place: Placement,
+    weight_place: Placement,
+    input_ndim: int,
+) -> Placement:
+    """Infer one mesh dimension's output placement for Y = X @ W.T."""
+    in_dim = (in_place.dim % input_ndim) if isinstance(in_place, Shard) else None
+    w_dim = (weight_place.dim % MATRIX_NDIM) if isinstance(weight_place, Shard) else None
+    if isinstance(in_place, Replicate) and isinstance(weight_place, Replicate):
+        return Replicate()
+    if isinstance(in_place, Replicate) and w_dim == 0:
+        return Shard(input_ndim - 1)
+    if in_dim is not None and in_dim < input_ndim - 1 and isinstance(weight_place, Replicate):
+        return Shard(in_dim)
+    if in_dim == input_ndim - 1 and w_dim == 1:
+        return Partial()
+    raise ValueError(
+        "Unsupported LowPrecisionLinear DTensor placement pair: "
+        f"input={in_place!r}, weight={weight_place!r}."
+    )
+
+
+def _validate_bias_dtensor(
+    bias: torch.Tensor,
+    mesh: Any,
+    out_placements: tuple[Placement, ...],
+    input_ndim: int,
+) -> None:
+    """Validate DTensor or implicitly-replicated bias compatibility before local bias addition."""
+    if any(isinstance(place, Partial) for place in out_placements):
+        raise ValueError(
+            "Rowwise LowPrecisionLinear Partial output requires deferred bias addition after TP reduction."
+        )
+    if isinstance(bias, DTensor):
+        if bias.device_mesh.to_hash() != mesh.to_hash():
+            raise TypeError("DTensor LowPrecisionLinear execution requires bias on the same DeviceMesh.")
+        bias_placements: tuple[Placement, ...] = tuple(bias.placements)
+    else:
+        bias_placements = (Replicate(),) * len(out_placements)
+    for out_place, bias_place in zip(out_placements, bias_placements):
+        expected = (
+            Shard(0)
+            if isinstance(out_place, Shard) and (out_place.dim % input_ndim) == input_ndim - 1
+            else Replicate()
+        )
+        actual = Shard(bias_place.dim % 1) if isinstance(bias_place, Shard) else bias_place
+        if actual != expected:
+            raise ValueError(
+                f"LowPrecisionLinear DTensor bias placement {bias_place!r} is incompatible "
+                f"with output placement {out_place!r}."
+            )
+
+
+def _infer_linear_dtensor_placements(
+    input_dt: DTensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+) -> tuple[Placement, ...]:
+    """Validate DTensor operands and derive output placements for validate_mode."""
+    if input_dt.ndim < MATRIX_NDIM:
+        raise ValueError(f"LowPrecisionLinear expects at least 2D input, got {input_dt.ndim}D.")
+    if isinstance(weight, DTensor):
+        if input_dt.device_mesh.to_hash() != weight.device_mesh.to_hash():
+            raise TypeError("DTensor LowPrecisionLinear execution requires weight on the same DeviceMesh.")
+        weight_placements: tuple[Placement, ...] = tuple(weight.placements)
+    else:
+        weight_placements = (Replicate(),) * len(input_dt.placements)
+    out_placements = tuple(
+        _axis_linear_placement(in_place, w_place, input_dt.ndim)
+        for in_place, w_place in zip(input_dt.placements, weight_placements)
+    )
+    if bias is not None:
+        _validate_bias_dtensor(bias, input_dt.device_mesh, out_placements, input_dt.ndim)
+    return out_placements
+
+
 @module_replacement
 class Linear(nn.Linear):
     """Baseline Dense replacement using ordinary torch linear computation."""
@@ -49,6 +198,8 @@ class Linear(nn.Linear):
         module: nn.Linear,
         module_fqn: str = "",
         context: Mapping[str, Any] | None = None,
+        fallback: bool = False,
+        tp_shard_dim: int | None = None,
     ) -> None:
         """Reuse parameters without allocating or initializing a second weight set.
 
@@ -56,8 +207,11 @@ class Linear(nn.Linear):
             module: Source Linear with loaded weight and optional bias.
             module_fqn: Replacement path; unused by baseline computation.
             context: Replacement context; unused by baseline computation.
+            fallback: Optional TP alignment fallback flag; accepted for family uniformity.
+            tp_shard_dim: Optional TP weight shard axis; accepted for family uniformity.
         """
         del module_fqn, context
+        _validate_tp_options(fallback=fallback, tp_shard_dim=tp_shard_dim)
         _adopt_linear_parameters(self, module)
         self.train(module.training)
 
@@ -119,10 +273,26 @@ class LowPrecisionLinear(nn.Linear):
         return (("weight", quantizer, "row"),)
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:  # pylint: disable=redefined-builtin
-        """Apply the selected low-precision compute and high-precision bias."""
-        output = _LinearFunction.apply(input, self.weight, self.strategy)
+        """Apply low-precision compute across single-card, TP/SP, FSDP2 and validate modes."""
+        out_placements: tuple[Placement, ...] | None = None
+        if isinstance(input, DTensor):
+            out_placements = _infer_linear_dtensor_placements(input, self.weight, self.bias)
+            local_input = input.to_local()
+        else:
+            local_input = input
+
+        local_weight = self.weight.to_local() if isinstance(self.weight, DTensor) else self.weight
+        compute_weight = _prepare_compute_weight(
+            local_weight,
+            self.strategy,
+            needs_colwise=local_input.requires_grad,
+        )
+        output = _LinearFunction.apply(local_input, compute_weight, self.strategy)
         if self.bias is not None:
-            output = output + self.bias
+            local_bias = self.bias.to_local() if isinstance(self.bias, DTensor) else self.bias
+            output = output + local_bias
+        if out_placements is not None:
+            return DTensor.from_local(output, input.device_mesh, out_placements)
         return output
 
 
