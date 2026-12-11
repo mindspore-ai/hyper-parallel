@@ -97,6 +97,12 @@ class ModelAdapterSpec:
             config, checkpoint, and condition-model contracts.
         microbatch_sum_metrics: Diagnostic names that represent totals across
             micro-batches, such as token counts.
+        stock_model_patches: no-arg callable applying the family's idempotent
+            fixes to the installed stock Transformers modeling classes before
+            a model is constructed (e.g. NPU-kernel workarounds for defects
+            the upstream modeling still ships). The shared auto-model resolves
+            the family through the registry and calls this provider, so the
+            shared path never imports family code directly.
     """
 
     architecture: str
@@ -123,3 +129,4 @@ class ModelAdapterSpec:
     dit: Optional[Callable[..., Any]] = None
     pipeline_parallel: Optional[Callable[..., Any]] = None
     microbatch_sum_metrics: tuple[str, ...] = ()
+    stock_model_patches: Optional[Callable[[], None]] = None

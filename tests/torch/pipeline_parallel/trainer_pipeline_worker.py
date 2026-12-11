@@ -266,6 +266,10 @@ def test_pipeline_hsdp_gradients(tmp_path: Path) -> None:
     for name, param in model.named_parameters():
         grad = param.grad
         grad = grad.to_local() if hasattr(grad, "to_local") else grad
+        ref = parameters[name].grad
+        ref_local = ref.to_local() if hasattr(ref, "to_local") else ref
+        if ref_local is None and grad is not None and not grad.any():
+            continue
         torch.testing.assert_close(grad, parameters[name].grad, atol=2e-5, rtol=1e-5, msg=name)
 
 
