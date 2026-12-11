@@ -53,7 +53,7 @@ def _tiny_omni_config():
     text.num_experts_per_tok = _TOP_K
     text.vocab_size = _VOCAB
     # Stock rotary init crashes without mrope sections (multimodal RoPE).
-    text.rope_scaling = {"mrope_section": [16, 8, 8]}
+    text.rope_parameters["mrope_section"] = [16, 8, 8]
     vision = config.thinker_config.vision_config
     vision.depth = 2
     vision.hidden_size = 16
