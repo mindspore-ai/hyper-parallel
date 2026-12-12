@@ -12,4 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Distributed model adapters for Qwen3.5-MoE and Qwen3.6."""
+"""Distributed model adapters for Qwen3.5-MoE."""

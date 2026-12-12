@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""FSDP execution policy for Qwen3.5-MoE and Qwen3.6 VLMs."""
+"""FSDP execution policy for Qwen3.5-MoE."""
 
 from typing import Any
 

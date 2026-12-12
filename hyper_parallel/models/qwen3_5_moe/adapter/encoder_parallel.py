@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Opt-in Qwen3.6 image Encoder-DP/CP bridge, separate from the text adapter."""
+"""Opt-in Qwen3.5-MoE image Encoder-DP/CP bridge, separate from the text adapter."""
 
 from __future__ import annotations
 
@@ -346,6 +346,6 @@ class QwenVisionBridge:
 
 
 def get_encoder_parallel_spec() -> EncoderParallelAdapterSpec:
-    """Return the Qwen3.6 VLM-only visual ownership contract."""
+    """Return the Qwen3.5-MoE VLM-only visual ownership contract."""
     return EncoderParallelAdapterSpec(("model.visual",), "model.visual.blocks.*.attn",
                                       QwenEncoderAttention, QwenVisionBridge)

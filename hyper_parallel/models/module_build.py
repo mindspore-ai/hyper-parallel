@@ -314,11 +314,11 @@ def model_weight_mapping(model: nn.Module) -> list:
     Returns:
         Model-owned or HF-normalized checkpoint conversion rules.
     """
-    if getattr(model, "config_class", None) is not None:
-        return get_model_conversion_mapping(model)
     declared = getattr(model, "_weight_conversions", None)
     if declared is not None:
         return list(declared)
+    if getattr(model, "config_class", None) is not None:
+        return get_model_conversion_mapping(model)
     return []
 
 
