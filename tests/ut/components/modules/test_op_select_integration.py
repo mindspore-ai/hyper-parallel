@@ -195,7 +195,7 @@ assert set(ops.used_backends()) == expected_hits, f"used={ops.used_backends()}, 
         actual = {variant for case in module_precision_cases(torch.bfloat16) for variant in case.variants}
         actual.update((case.family, case.variant) for case in position_precision_cases(torch.bfloat16))
         actual.update((case.family, case.variant) for case in functional_precision_cases(torch.bfloat16))
-        self.assertEqual(actual, expected)
+        self.assertEqual({pair for pair in actual if pair[0] in families}, expected)
 
     def test_rms_norm_rejects_non_numeric_epsilon(self) -> None:
         """Boolean and textual epsilon values must fail before parameter construction."""

@@ -47,6 +47,11 @@ from hyper_parallel.components.modules.attention.grouped_query_attention.grouped
     apply_gqa_position,
 )
 from hyper_parallel.components.modules.attention.multi_latent_attention.multi_latent_attention import apply_mla_rope
+from hyper_parallel.components.modules import SharedExpert
+from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import (
+    GroupedExpertsConfig, GroupedExpertsModule,
+)
+from hyper_parallel.components.modules.moe.router import MegaGateModule
 from hyper_parallel.components.ops import ops
 from hyper_parallel.models.deepseek_v41.vision import DeepseekV41VisionRMSNorm
 from tests.common.op_precision import PrecisionCase, assert_precision
@@ -136,6 +141,19 @@ def module_precision_cases(dtype: torch.dtype, *, hardware: bool = False) -> lis
             variant = "clamped_fp32" if activation_dtype == "float32" else "standard"
             cases.append(ModulePrecisionCase(f"mlp_{limit}_{activation_dtype}", member, _mlp,
                                              (inputs.tensor(2, 5, width),), (("swiglu", variant),), dtype))
+        for mode in ("before_fc2", "output"):
+            for empty in (False, True):
+                member = GroupedExpertsModule(config=GroupedExpertsConfig(
+                    4, width, 2 * width, routing_weight_mode=mode, num_layers=1, init_method_std=0.1,
+                )).to(dtype=dtype)
+                ids = torch.tensor([[2, 0], [0, 2], [2, 0]])[:0 if empty else 3]
+                cases.append(ModulePrecisionCase(f"experts_{mode}_empty_{empty}", member, _experts,
+                                                 (inputs.tensor(ids.shape[0], width), ids,
+                                                  inputs.tensor(ids.shape[0], 2, dtype=torch.float32)),
+                                                 (("grouped_matmul", "standard"), ("swiglu", "standard"))
+                                                 + (("moe_token_permute", "standard"),
+                                                    ("moe_token_unpermute", "standard")),
+                                                 dtype, ("gate_up_proj", "down_proj")))
         post = MHCPost(config=SimpleNamespace(num_stream=4))
         # Omni post requires a per-stream hidden width of at least 384.
         post_width = 512 if hardware else width
@@ -147,7 +165,72 @@ def module_precision_cases(dtype: torch.dtype, *, hardware: bool = False) -> lis
         settings = SimpleNamespace(num_stream=4, hidden_size=width, sinkhorn_iters=20, hc_eps=1e-6, norm_eps=1e-6)
         cases.append(ModulePrecisionCase("pipelined_mhc", PipelinedMhc(config=settings), _pipelined,
                                          (inputs.tensor(2, 5, 4, width),), (("sinkhorn", "standard"),), dtype))
+        router_width = 256 if hardware else width
+        settings = SimpleNamespace(hidden_size=router_width, num_experts=128 if hardware else 6,
+                                   top_k=8 if hardware else 2,
+                                   scoring_func="sqrtsoftplus", routed_scaling_factor=1.7,
+                                   vision_enabled=True, initializer_range=0.1)
+        router = MegaGateModule(config=settings).to(dtype=dtype)
+        with torch.no_grad():
+            router.bias.copy_(torch.linspace(-8, 8, router.num_experts))
+            router.bias_vl.copy_(-router.bias)
+        cases.append(ModulePrecisionCase("mega_gate", router, _router,
+                                         (inputs.tensor(2, 5, router_width), torch.arange(10).reshape(2, 5) % 2 == 0),
+                                         (("moe_router", "deepseek_v41"),), dtype))
+        for activation_dtype in ("input", "float32"):
+            settings = SimpleNamespace(hidden_size=width, intermediate_size=2 * width, bias=True,
+                                       swiglu_limit=0.0, activation_dtype=activation_dtype,
+                                       num_layers=1, init_method_std=0.1, return_bias_tuple=False)
+            member = SharedExpert(config=settings).to(dtype=dtype)
+            variant = "clamped_fp32" if activation_dtype == "float32" else "standard"
+            cases.append(ModulePrecisionCase(f"shared_{activation_dtype}", member, _shared,
+                                             (inputs.tensor(2, 5, width),), (("swiglu", variant),), dtype))
     return cases
+
+
+def _experts(module, x, indices, weights):
+    """Evaluate routed experts in token order without permutation or grouped GEMM."""
+    flat = x.reshape(-1, x.shape[-1])
+    output = flat * 0 + (module.gate_up_proj[:0].sum() + module.down_proj[:0].sum() + weights.sum() * 0)
+    for expert in range(module.config.num_experts):
+        tokens, slots = torch.where(indices == expert)
+        gate, up = F.linear(flat[tokens], module.gate_up_proj[expert]).chunk(2, -1)
+        if module.config.swiglu_limit is not None:
+            bound = module.config.swiglu_limit
+            gate = gate.float().clamp(max=bound)
+            up = up.float().clamp(-bound, bound)
+        hidden = (F.silu(gate) * up).to(x.dtype)
+        probabilities = weights[tokens, slots, None]
+        if module.config.routing_weight_mode == "before_fc2":
+            hidden = (hidden * probabilities).to(hidden.dtype)
+        values = F.linear(hidden, module.down_proj[expert])
+        if module.config.routing_weight_mode == "output":
+            values = values * probabilities.to(values.dtype)
+        output = output.index_add(0, tokens, values)
+    return output.reshape_as(x)
+
+
+def _router(module, x, image_mask):
+    logits = F.linear(x.reshape(-1, x.shape[-1]).float(), module.weight.float())
+    scores = torch.logaddexp(logits, torch.zeros_like(logits)).sqrt()
+    bias = torch.where(image_mask.reshape(-1, 1), module.bias_vl, module.bias)
+    indices = (scores + bias).topk(module.top_k, sorted=False).indices
+    weights = scores.gather(-1, indices)
+    return logits, weights / (weights.sum(-1, keepdim=True) + 1e-20) * module.routed_scaling_factor, indices
+
+
+def _shared(module, x):
+    """Evaluate the shared expert with explicit bias and activation handling."""
+    fc1, bias = module.linear_fc1(x)
+    if bias is not None:
+        fc1 = fc1 + bias
+    gate, up = fc1.chunk(2, -1)
+    if module.activation_dtype == "float32":
+        gate, up = gate.float(), up.float()
+    if module.swiglu_limit > 0:
+        gate, up = gate.clamp(max=module.swiglu_limit), up.clamp(-module.swiglu_limit, module.swiglu_limit)
+    result, bias = module.linear_fc2((F.silu(gate) * up).to(x.dtype))
+    return result if bias is None else result + bias
 
 
 def _flatten(outputs):

@@ -22,25 +22,29 @@ attention calls the interleaved variant.
 
 ## MoE functions
 
-The reusable MoE interfaces include:
+MoE atomic operators are exposed by `hyper_parallel.components.ops`. The old functional
+GMM, NPU grouped SwiGLU and token permutation/restoration wrappers have been removed.
+The reusable interfaces include:
 
-- `grouped_matmul`: NPU grouped matrix multiplication with backward support.
+- `grouped_matmul` and `grouped_swiglu`: selectable expert computations exposed by `components.ops`.
 - `moe_token_permute`: reorder routed tokens into expert-major order.
 - `moe_token_unpermute`: restore expert outputs to token-major order.
 - `swiglu`: selectable packed SwiGLU, with shared clipping and precision helpers.
 
 ```python
-from hyper_parallel.components.functional import (
+from hyper_parallel.components.ops import (
     moe_token_permute,
     moe_token_unpermute,
 )
 
-permuted_tokens, sorted_indices = moe_token_permute(tokens, expert_indices)
-expert_outputs = experts(permuted_tokens, tokens_per_expert, routing_weights)
-output = moe_token_unpermute(expert_outputs, sorted_indices, routing_probs)
+permuted_tokens, order, slot_positions = moe_token_permute(tokens, expert_indices)
+expert_outputs = experts.compute_experts(
+    permuted_tokens, tokens_per_expert, experts.gate_up_proj, experts.down_proj
+)
+output = moe_token_unpermute(expert_outputs, slot_positions, routing_probs)
 ```
 
-In this example, `experts` is an instance of the legacy
+In this example, `experts` uses output routing weights and is an instance of
 `hyper_parallel.components.modules.moe.grouped_experts.GroupedExpertsModule`. It contains local expert weights and computation;
 routing, expert-parallel communication, and shared experts remain outside the module.
 The public [GroupedExperts family](../modules/moe/grouped_experts/README.md) accepts token-level top-k routes and owns

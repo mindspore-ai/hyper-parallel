@@ -394,7 +394,8 @@ def _op_select_contracts() -> Iterator[None]:
     own contexts. Explicit native selections remain native.
     """
     modules = [importlib.import_module(f"hyper_parallel.components.ops.impl.{family}")
-               for family in ("rms_norm", "swiglu", "rope")]
+               for family in ("rms_norm", "swiglu", "rope", "grouped_matmul", "grouped_swiglu",
+                              "moe_token_permute", "moe_token_unpermute")]
     previous = [module._select_for_call for module in modules]  # pylint: disable=protected-access
     try:
         for module in modules:

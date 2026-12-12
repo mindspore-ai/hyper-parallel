@@ -120,7 +120,7 @@ class TestV41MegaFamily(unittest.TestCase):
         counts = torch.tensor([2, 1, 0, 1])
         prefix = "hyper_parallel.components.modules.moe.grouped_experts.grouped_experts"
         with patch(prefix + ".grouped_matmul", side_effect=_cpu_grouped_matmul), \
-                patch(prefix + ".npu_swiglu", side_effect=AssertionError("clamped path used unclamped NPU SwiGLU")):
+                patch(prefix + ".swiglu", side_effect=AssertionError("clamped path used unclamped NPU SwiGLU")):
             actual = fallback.compute_experts(hidden, counts, fallback.gate_up_proj, fallback.down_proj)
             expected = ordinary.compute_experts(hidden, counts, ordinary.gate_up_proj, ordinary.down_proj)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)

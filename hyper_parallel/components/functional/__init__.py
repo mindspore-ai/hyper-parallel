@@ -17,7 +17,7 @@
 Exports are resolved lazily (PEP 562): most functions wrap NPU-only kernels
 whose modules import ``torch_npu`` at top level, so importing this package
 must not force every backend onto CPU-only consumers that only need a
-single submodule (e.g. ``functional.npu_grouped_swiglu``).
+single submodule (e.g. ``functional.rotary_embedding``).
 """
 
 # PEP 562 requires the special ``__getattr__`` name, and the public symbols
@@ -47,17 +47,13 @@ _EXPORT_TO_MODULE = {
     "dsa_kl_loss": "dsa_kl_loss",
     "dsa_sparse_attention": "dsa_sparse_attention",
     "dsa_sparse_attention_rescale": "dsa_sparse_attention_rescale",
-    "grouped_matmul": "grouped_matmul",
     "gated_residual": "gated_residual",
     "chunk_gated_delta_rule": "gated_delta_net",
     "fused_chunk_kda": "kimi_delta_attention",
     "make_gram_newton_schulz": "gram_newton_schulz",
     "mhc_post": "mhc_post",
     "mhc_pre": "mhc_pre",
-    "moe_token_permute": "moe_token_permute",
-    "moe_token_unpermute": "moe_token_unpermute",
     "npu_fusion_attention_forward": "npu_fusion_attention",
-    "npu_grouped_swiglu": "npu_grouped_swiglu",
     "rms_norm": "rms_norm",
     "sink_attention": "sink_attention",
     "sinkhorn": "sinkhorn",
@@ -98,17 +94,13 @@ __all__ = [
     "dsa_kl_loss",
     "dsa_sparse_attention",
     "dsa_sparse_attention_rescale",
-    "grouped_matmul",
     "gated_residual",
     "chunk_gated_delta_rule",
     "fused_chunk_kda",
     "make_gram_newton_schulz",
     "mhc_post",
     "mhc_pre",
-    "moe_token_permute",
-    "moe_token_unpermute",
     "npu_fusion_attention_forward",
-    "npu_grouped_swiglu",
     "rms_norm",
     "sink_attention",
     "sinkhorn",

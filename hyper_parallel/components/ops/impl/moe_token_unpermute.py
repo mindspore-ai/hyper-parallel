@@ -106,6 +106,9 @@ def _load_npu() -> MoeUnpermuteFn:
         Returns:
             Weighted tokens in their original order with the same dtype as ``x``.
         """
+        # EP routing lengths can be unbacked SymInts during graph capture.
+        if isinstance(x.shape[0], int) and x.shape[0] == 0:
+            return (x.reshape(*weights.shape, x.shape[-1]) * weights.to(x.dtype).unsqueeze(-1)).sum(dim=1)
         return extension.npu_moe_token_unpermute(x, slot_positions.to(torch.int32), weights).to(x.dtype)
 
     return restore
