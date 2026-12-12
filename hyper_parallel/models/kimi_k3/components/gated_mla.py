@@ -33,8 +33,10 @@ from hyper_parallel.components.modules.attention.gated_multi_latent_attention im
     gated_multi_latent_attention_family as gated_family,
 )
 from hyper_parallel.components.modules.attention.multi_latent_attention.multi_latent_attention_family import (
+    mla_local_parallel_spec,
     mla_sharding,
 )
+from hyper_parallel.components.modules.linear.linear import FP32OutputLinear
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.replacement import module_replacement
 
@@ -42,8 +44,6 @@ from hyper_parallel.models.replacement import module_replacement
 class _KimiMLAForward:
     """Translate the model API without changing NoPE, gating, or CP scheduling."""
 
-    # Preserve Kimi's native (hidden, mask, position_ids, cache) API and Tensor return, not the HF base signature.
-    # pylint: disable-next=arguments-differ
     def forward(self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None = None,
                 position_ids: torch.Tensor | None = None, past_key_values: Any | None = None,
                 **kwargs: Any) -> torch.Tensor:
@@ -60,12 +60,9 @@ class _KimiMLAForward:
             Local hidden states after gated attention and output projection.
         """
         del position_ids
-        if past_key_values is not None:
-            raise ValueError("Kimi MLA training replacement does not support a KV cache")
-        # Both concrete classes place a gated MLA member next in the method
-        # resolution order; this mixin owns only the source model's API.
+        kwargs.pop("packed_sequence_info", None)
         output, _ = super().forward(  # pylint: disable=no-member
-            hidden_states, attention_mask=attention_mask, **kwargs,
+            hidden_states, attention_mask=attention_mask, past_key_values=past_key_values, **kwargs,
         )
         return output
 
@@ -81,7 +78,8 @@ class CPKimiMultiLatentAttentionModule(_KimiMLAForward, CPGatedMultiLatentAttent
 def _kimi_mla_sharding(*, module: nn.Module, module_fqn: str, member: Any, context: Any) -> ModuleShardingSpec:
     """Use the shared gated MLA layout with Kimi's single Tensor output port."""
     spec = mla_sharding(module=module, module_fqn=module_fqn, member=member, context=context)
-    return replace(spec, out_names=("output",))
+    output_dtype = torch.bfloat16 if isinstance(module.o_proj, FP32OutputLinear) else None
+    return replace(spec, out_names=("output",), output_dtype=output_dtype)
 
 
 def _build_local(
@@ -125,10 +123,11 @@ def KimiMultiLatentAttention(  # pylint: disable=invalid-name
 register_module_family(ModuleFamily(
     name="kimi_multi_latent_attention", baseline=KimiMultiLatentAttention,
     variants={
-        "local": "hyper_parallel.models.kimi_k3.adapter.mla._build_local",
-        "cp": "hyper_parallel.models.kimi_k3.adapter.mla.CPKimiMultiLatentAttentionModule",
+        "local": "hyper_parallel.models.kimi_k3.components.gated_mla._build_local",
+        "cp": "hyper_parallel.models.kimi_k3.components.gated_mla.CPKimiMultiLatentAttentionModule",
     },
     default_variant="local", parallel_axis="cp",
     variant_rules=(VariantRule({"parallel": True}, "cp"),),
     sharding=_kimi_mla_sharding, validate=gated_family.validate_gated_mla_family,
+    parallel_spec=mla_local_parallel_spec,
 ))

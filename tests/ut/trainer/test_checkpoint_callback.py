@@ -45,6 +45,8 @@ from hyper_parallel.core.optimizer.sharding_category import HSDPGroupAssignment,
 from hyper_parallel.data.text.build_tokenizer import AutoTokenizer
 from hyper_parallel.trainer.callbacks.checkpoint_callback import (
     CheckpointerCallback,
+    _model_training_state,
+    _restore_model_training_state,
     _cleanup_muon_checkpoint_state,
     _state_leaf_keys,
 )
@@ -130,6 +132,23 @@ class _FakeCheckpointer:
 
 class TestCheckpointerCallbackRestore(unittest.TestCase):
     """Verify what each restore mode reads back into the trainer."""
+
+    def test_training_state_follows_optimizer_parts(self) -> None:
+        """QB state follows its model part and preserves the existing single-model key."""
+        first = SimpleNamespace(training_state_dict=lambda: {"qb": 2}, load_training_state_dict=MagicMock())
+        last = SimpleNamespace(training_state_dict=lambda: {"qb": 9}, load_training_state_dict=MagicMock())
+        trainer = SimpleNamespace(model=first)
+        saved = _model_training_state(trainer)
+        self.assertEqual(saved, {"model_training": {"qb": 2}})
+        _restore_model_training_state(trainer, saved)
+        first.load_training_state_dict.assert_called_once_with({"qb": 2})
+        trainer.model_parts = [first, object(), last]
+        multi = _model_training_state(trainer)
+        self.assertEqual(multi, {"model_training_parts": {"0": {"qb": 2}, "2": {"qb": 9}}})
+        _restore_model_training_state(trainer, multi)
+        last.load_training_state_dict.assert_called_once_with({"qb": 9})
+        with self.assertRaisesRegex(ValueError, "multiple model parts"):
+            _restore_model_training_state(trainer, saved)
 
     def test_peft_restore_requires_every_current_trainable_weight(self) -> None:
         """Feature: PEFT weights-only resume.

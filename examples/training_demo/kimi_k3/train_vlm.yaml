@@ -1,0 +1,78 @@
+model:
+  _target_: examples.training_demo.kimi_k3.crop.build_model
+  fp32_row_parallel: true
+  moonep: true
+model_init_dtype: float32
+training:
+  eval_iters: 0
+  global_batch_size: 8
+  micro_batch_size: 1
+  backend: hccl
+  init_device: meta
+  loss_aggregation: token_weighted
+  max_grad_norm: 1.0
+  seed: 99173
+  enable_full_determinism: true
+  epochs: 1
+  max_steps: 10
+  logging_steps: 1
+accelerator:
+  tp_size: 2
+  cp_size: 2
+  ep_size: 4
+  pp_size: 1
+  sequence_parallel: true
+  loss_parallel: false
+fsdp_config:
+  dp_shard_size: 4
+  edp_shard_size: 2
+  reshard_after_forward: true
+  reshard_after_backward: true
+  requires_grad_sync: true
+  mix_precision:
+    param_dtype: bfloat16
+    reduce_dtype: float32
+    cast_forward_inputs: false
+mixed_precision:
+  enabled: false
+activation_checkpoint:
+  mode: 'off'
+model_integration:
+  mode: build
+dataset:
+  training_mode: sft
+  _target_: examples.training_demo.kimi_k3.crop.sample_rows
+  data_config:
+    max_seq_len: 64
+  model_assets:
+    _target_: examples.training_demo.kimi_k3.crop.processor
+  data_transform:
+    _target_: hyper_parallel.models.kimi_k3.omni_transform.KimiK3OmniTransform
+dataloader:
+  _target_: hyper_parallel.data.batching.FixedBatchDataLoader
+  collate_fn:
+    _target_: hyper_parallel.data.batching.build_omni_collate_fn
+  get_batch:
+    _target_: hyper_parallel.data.batching.OmniParallelBatch
+    runtime_input_adapter:
+      _target_: hyper_parallel.models.kimi_k3.packed_runtime.KimiK3PackedRuntime
+  sampler_type: single
+optimizer:
+  _target_: hyper_parallel.components.optim.AdamW
+  fp32_main_params: true
+  adamw_config:
+    adamw_lr: 1.0e-05
+    adamw_weight_decay: 0.0
+lr_scheduler:
+  _target_: hyper_parallel.components.optim.MultiLRScheduler
+  lr_decay_style: constant
+  lr_config:
+    lr: 1.0e-05
+    min_lr: 0
+    lr_warmup_steps: 0
+checkpoint:
+  save_ckpt: true
+  checkpoint_dir: ./output/kimi_k3_demo
+  save_steps: 5
+debug:
+  check_fsdp_runtime: true

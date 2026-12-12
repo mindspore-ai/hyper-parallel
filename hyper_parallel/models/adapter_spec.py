@@ -77,6 +77,8 @@ class ModelAdapterSpec:
             selected child-unit FQN, then returning their first-forward
             execution order. This lets conditional multimodal models override
             module-registration order for FSDP communication prefetching.
+        fsdp_prefetch_group: optional provider returning a prefetch chain name for
+            a selected child-unit FQN. Use separate chains for conditional branches.
         activation_checkpointing: optional post-install provider for model-specific
             replay invariants. It receives the built model after activation checkpoint
             wrappers have been installed and must return ``None``.
@@ -97,6 +99,10 @@ class ModelAdapterSpec:
             config, checkpoint, and condition-model contracts.
         microbatch_sum_metrics: Diagnostic names that represent totals across
             micro-batches, such as token counts.
+        source_import: optional pre-construction compatibility hook for an
+            upstream remote-code model source. It runs before model construction
+            so adapters can prepare installed library imports without replacing
+            the upstream model execution path.
     """
 
     architecture: str
@@ -112,6 +118,7 @@ class ModelAdapterSpec:
     fsdp_wrap_modules: Optional[Callable[..., Any]] = None
     fsdp_excluded_subtrees: Optional[Callable[..., Any]] = None
     fsdp_execution_order: Optional[Callable[..., Any]] = None
+    fsdp_prefetch_group: Optional[Callable[[str], str]] = None
     activation_checkpointing: Optional[Callable[[Any], None]] = None
     validation: Optional[Callable[..., Any]] = None
     loss: Optional[Callable[..., Any]] = None
@@ -123,3 +130,4 @@ class ModelAdapterSpec:
     dit: Optional[Callable[..., Any]] = None
     pipeline_parallel: Optional[Callable[..., Any]] = None
     microbatch_sum_metrics: tuple[str, ...] = ()
+    source_import: Optional[Callable[..., Any]] = None

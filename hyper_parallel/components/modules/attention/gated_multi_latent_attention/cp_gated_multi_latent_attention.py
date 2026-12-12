@@ -48,9 +48,7 @@ class CPGatedMultiLatentAttentionModule(CPMultiLatentAttentionModule, GatedMulti
 
     def prepare_output_projection(self) -> None:
         """Install the existing gated output derivative inside its managed Linear."""
-        if self.cp_plan.tp_degree != 1:
-            raise ValueError("Gated MLA CP currently supports TP1 only")
-        if self.cp_plan.overlap and self.cp_plan.ulysses_degree > 1:
+        if self.cp_plan.overlap and self.cp_plan.tp_degree == 1 and self.cp_plan.ulysses_degree > 1:
             self.o_proj = CPGatedMLAOutputLinear(self.o_proj)
 
     def _prepare_input_gate(self, hidden_states: torch.Tensor) -> GatedMLAInputState | None:

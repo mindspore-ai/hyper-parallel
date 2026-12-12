@@ -1499,6 +1499,10 @@ class BaseTrainer(Stateful, ABC):
             with SkipDTensorDispatch(no_skip={torch.zeros_like}):
                 optimizer.step()
             optimizer.zero_grad()
+        for part in self.model_parts:
+            after_step = getattr(part, "after_optimizer_step", None)
+            if callable(after_step):
+                after_step()
         moe_monitor = getattr(self, "moe_monitor", None)
         if moe_monitor is not None:
             moe_monitor.on_step_end()

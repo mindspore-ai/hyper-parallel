@@ -21,6 +21,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.components.functional.kimi_delta_attention import (
     chunk_kda,
 )
@@ -38,16 +39,19 @@ from hyper_parallel.components.modules.attention.linear_attention_utils.layer_ad
 
 
 class KimiRMSNormGated(nn.Module):
-    """Per-head RMSNorm followed by the sigmoid output gate used by KDA."""
+    """Per-head RMSNorm followed by the source KDA output gate."""
 
-    def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
+    def __init__(self, hidden_size: int, eps: float = 1e-6, activation: str = "sigmoid") -> None:
         """Initialize the per-head normalization weight and epsilon."""
         super().__init__()
         self.weight = nn.Parameter(torch.ones(hidden_size))
+        if activation not in ("sigmoid", "silu", "swish"):
+            raise ValueError(f"Unsupported KDA output gate {activation!r}")
+        self.activation = activation
         self.variance_epsilon = eps
 
     def forward(self, hidden_states: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-        """Normalize in FP32 and apply a sigmoid gate in the input dtype.
+        """Normalize and gate in FP32, then restore the input dtype.
 
         Args:
             hidden_states: Attention output with per-head channels in the last dimension.
@@ -58,7 +62,8 @@ class KimiRMSNormGated(nn.Module):
         variance = normalized.square().mean(dim=-1, keepdim=True)
         normalized = normalized * torch.rsqrt(variance + self.variance_epsilon)
         normalized = normalized * self.weight.float()
-        return (normalized * gate.float().sigmoid()).to(input_dtype)
+        scale = gate.float().sigmoid() if self.activation == "sigmoid" else F.silu(gate.float())
+        return (normalized * scale).to(input_dtype)
 
 
 def _make_short_convolution(channels: int, kernel_size: int) -> nn.Conv1d:
@@ -96,6 +101,9 @@ class KimiDeltaAttentionModule(nn.Module):
             self._initialize_parameters(config)
         else:
             self._adopt_source(module)
+        self._initialize_adopted_state = module is not None and self.A_log.is_meta
+        if self._initialize_adopted_state:
+            self._hp_reset_after_materialization = True
         self._validate_local_contract()
 
     def _validate_local_contract(self) -> None:
@@ -192,6 +200,19 @@ class KimiDeltaAttentionModule(nn.Module):
         owners = ("q_proj", "k_proj", "v_proj", "q_conv1d", "k_conv1d", "v_conv1d", "A_log", "dt_bias",
                   "f_proj", "f_a_proj", "f_b_proj", "b_proj", "g_proj", "g_a_proj", "g_b_proj", "o_norm", "o_proj")
         adopt_source_parameters(self, module, owners)
+        source_norm = module.o_norm
+        if not isinstance(getattr(source_norm, "weight", None), nn.Parameter):
+            raise TypeError("KDA source output norm must own one scale Parameter")
+        if set(dict(source_norm.named_parameters())) != {"weight"}:
+            raise TypeError("KDA source output norm must contain only its scale Parameter")
+        output_norm = KimiRMSNormGated(
+            source_norm.weight.numel(),
+            activation=getattr(source_norm, "activation", "sigmoid"),
+            eps=getattr(source_norm, "eps", getattr(source_norm, "variance_epsilon", 1e-6)),
+        )
+        output_norm.weight = source_norm.weight
+        output_norm.training = source_norm.training
+        self.o_norm = output_norm
         self.num_heads = self.num_k_heads = module.num_heads
         self.num_v_heads = getattr(module, "num_v_heads", self.num_heads)
         self.head_k_dim = module.head_k_dim
@@ -220,15 +241,16 @@ class KimiDeltaAttentionModule(nn.Module):
         return []
 
     def reset_parameters(self) -> None:
-        """Reset native/meta construction, without resetting adopted source weights."""
-        if not self._config_initialization:
+        """Initialize fresh state after meta construction and preserve adopted real weights."""
+        if not (self._config_initialization or self._initialize_adopted_state):
             return
         for child in self.children():
-            if isinstance(child, (nn.Linear, nn.Conv1d)):
+            if isinstance(child, nn.Conv1d) or (self._config_initialization and isinstance(child, nn.Linear)):
                 child.reset_parameters()
         nn.init.uniform_(self.A_log, 1, 16)
         with torch.no_grad():
-            self.A_log.log_()
+            a_log = self.A_log.to_local() if isinstance(self.A_log, DTensor) else self.A_log
+            a_log.log_()
         nn.init.zeros_(self.dt_bias)
         nn.init.ones_(self.o_norm.weight)
 

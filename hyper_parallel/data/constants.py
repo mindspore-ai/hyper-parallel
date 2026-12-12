@@ -72,6 +72,7 @@ ONLINE_FILE_FORMATS = {
 DEFAULT_FIELD_PACK_DIMS = {
     "input_ids": -1,
     "labels": -1,
+    "shift_labels": -1,
     "attention_mask": -1,
     "loss_mask": -1,
     "position_ids": -1,

@@ -90,7 +90,7 @@ dataloader:
     source_type: online
     attention_mode: compressed
     runtime_input_adapter:
-      _target_: hyper_parallel.models.kimi_k3.adapter.data.runtime.KimiK3PackedRuntime
+      _target_: hyper_parallel.models.kimi_k3.packed_runtime.KimiK3PackedRuntime
 ```
 
 这里展示的是配置增量，token packing、并行大小和 full-attention 后端仍使用模型自己的训练配置。

@@ -61,6 +61,9 @@ if TYPE_CHECKING:
     from hyper_parallel.components.modules.moe.shared_expert import SharedExpert
     from hyper_parallel.components.modules.common.causal_lm_head import CausalLMHead, CausalLMHeadModule
     from hyper_parallel.components.modules.mlp import MLP, SiTUMLPModule, SwiGLUMLPModule
+    from hyper_parallel.components.modules.vision.spatial_patch_projection import (
+        SpatialPatchProjection, SpatialPatchProjectionModule,
+    )
 
 _EXPORT_TO_MODULE = {
     "AttentionResidual": "common.attention_residual",
@@ -82,6 +85,8 @@ _EXPORT_TO_MODULE = {
     "MegaMhcModule": "mhc.mega_mhc",
     "SpatialMergeProjector": "common.spatial_merge_projector",
     "SpatialMergeProjectorModule": "common.spatial_merge_projector",
+    "SpatialPatchProjection": "vision.spatial_patch_projection",
+    "SpatialPatchProjectionModule": "vision.spatial_patch_projection",
     "RotaryEmbedding": "common.rotary_embedding",
     "RotaryEmbeddingModule": "common.rotary_embedding",
     "HostEngramModule": "engram.host_engram",

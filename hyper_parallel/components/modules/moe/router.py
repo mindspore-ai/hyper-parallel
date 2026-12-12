@@ -719,6 +719,24 @@ class ScoreCorrectedTopKRouterModule(nn.Module):
         Args:
             hidden_states: Token activations ending in the hidden dimension.
         """
+        indices, weights, logits, _, _ = self._route(hidden_states, include_quantile_stats=False)
+        return (indices, weights) if self.source_contract == "ids_weights" else (logits, weights, indices)
+
+    def forward_with_quantile_stats(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return routing outputs plus sigmoid scores and the top-(k+1) cutoff."""
+        if self.source_contract != "ids_weights":
+            raise ValueError("Quantile stats require the ids_weights router contract")
+        if self.top_k >= self.num_experts:
+            raise ValueError("Quantile stats require top_k < num_experts")
+        indices, weights, _, scores, cutoff_scores = self._route(hidden_states, include_quantile_stats=True)
+        return indices, weights, scores, cutoff_scores
+
+    def _route(
+        self, hidden_states: torch.Tensor, *, include_quantile_stats: bool
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """Compute routing once and optionally expose detached-statistic inputs."""
         if hidden_states.ndim < 2 or hidden_states.shape[-1] != self.hidden_size:
             raise ValueError("Router inputs must end in hidden_size and include token dimensions")
         with torch.autocast(device_type=hidden_states.device.type, enabled=False):
@@ -735,12 +753,15 @@ class ScoreCorrectedTopKRouterModule(nn.Module):
             mask = torch.zeros_like(group_scores).scatter_(1, selected, 1)
             mask = mask.unsqueeze(-1).expand(-1, -1, self.num_experts // self.num_groups).reshape_as(selection)
             selection = selection.masked_fill(~mask.bool(), float("-inf"))
+        cutoff_scores = None
+        if include_quantile_stats:
+            cutoff_scores = selection.topk(self.top_k + 1, dim=-1, sorted=True).values[:, -1]
         indices = selection.topk(self.top_k, dim=-1, sorted=False).indices
         weights = scores.gather(1, indices)
         if self.top_k > 1 and self.normalize_topk:
             weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
         weights = weights * self.routed_scaling_factor
-        return (indices, weights) if self.source_contract == "ids_weights" else (logits, weights, indices)
+        return indices, weights, logits, scores if include_quantile_stats else None, cutoff_scores
 
 
 def corrected_router_sharding(*, module: nn.Module, module_fqn: str, member: Any, context: Any) -> ModuleShardingSpec:

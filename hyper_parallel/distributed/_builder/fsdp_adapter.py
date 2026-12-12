@@ -884,9 +884,14 @@ class FSDP2Manager:
         )
         self._log_gradient_scaling(gradient_scaled_units)
         ordered_wrap_modules = self._order_wrap_modules(model, wrap_modules)
-        self._configure_prefetch(
-            [wrap_module.module for wrap_module in ordered_wrap_modules]
-        )
+        spec = self._get_model_adapter_spec(model)
+        prefetch_group = getattr(spec, "fsdp_prefetch_group", None)
+        prefetch_chains = {}
+        for wrap_module in ordered_wrap_modules:
+            group = prefetch_group(wrap_module.fqn) if prefetch_group is not None else ""
+            prefetch_chains.setdefault(group, []).append(wrap_module.module)
+        for chain in prefetch_chains.values():
+            self._configure_prefetch(chain)
         logger.info(
             "Applied FSDP2 to %d child units and the root module",
             len(wrap_modules),

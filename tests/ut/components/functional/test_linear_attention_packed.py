@@ -37,7 +37,7 @@ from hyper_parallel.components.modules.attention.kimi_delta_attention import Kim
 from hyper_parallel.components.functional.gated_delta_net import chunk_gated_delta_rule
 from hyper_parallel.data.batching.runtime_input import RuntimeInputContext
 from hyper_parallel.models.qwen3_5.adapter.data.runtime import Qwen35PackedRuntime
-from hyper_parallel.models.kimi_k3.adapter.data.runtime import KimiK3PackedRuntime
+from hyper_parallel.models.kimi_k3.packed_runtime import KimiK3PackedRuntime
 from hyper_parallel.models.qwen3_5.adapter.linear_attention_decoder import qwen3_5_linear_attention_decoder_wrapper
 from hyper_parallel.distributed._builder.forward_rewriter import _commit_forward_rewrite
 from tests.common.mark_utils import arg_mark

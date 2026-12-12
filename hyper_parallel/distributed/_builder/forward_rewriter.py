@@ -1085,6 +1085,12 @@ def _wrap_vocab_parallel_embedding(module, tp_mesh):
     v_local = local_weight.shape[0]
     lo = tp_mesh.get_local_rank() * v_local
     hi = lo + v_local
+    # Localize once, preserving subclass forward semantics (e.g. Gemma embedding scaling).
+    # Meta initialization may later need the global row on an FSDP sub-shard.
+    if module.padding_idx is not None:
+        padding = module.padding_idx
+        module._hp_global_padding_idx = padding
+        module.padding_idx = padding - lo if lo <= padding < hi else None
 
     @functools.wraps(original_forward)
     def masked_embedding_forward(

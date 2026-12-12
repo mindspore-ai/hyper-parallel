@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import Any
+import torch
 from torch import nn
 
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
@@ -29,6 +30,7 @@ from hyper_parallel.components.modules.attention.linear_attention_utils.parallel
     linear_attention_local_spec, linear_attention_sharding, validate_state_packets,
 )
 from hyper_parallel.components.modules.attention.linear_attention_utils.layer_adapter import validate_backend_options
+from hyper_parallel.components.modules.linear.linear import FP32OutputLinear
 from hyper_parallel.models.replacement import module_replacement
 from .kimi_delta_attention import KimiDeltaAttentionModule
 
@@ -92,8 +94,11 @@ def kda_sharding(*, module: nn.Module, module_fqn: str, member: Any, context: An
             owner = f"{name}.{path}" if path else name
             placement = Shard(0) if index == len(linears) - 1 else Replicate()
             roles.update({f"{owner}.{suffix}": placement for suffix in ("weight", "bias")})
-    return linear_attention_sharding(module=module, context=context, roles=roles,
-                                      tp_divide_attrs=("num_k_heads", "num_v_heads", "key_dim", "value_dim"))
+    sharding = linear_attention_sharding(module=module, context=context, roles=roles,
+                                         tp_divide_attrs=("num_k_heads", "num_v_heads", "key_dim", "value_dim"))
+    if isinstance(module.o_proj, FP32OutputLinear):
+        sharding.output_dtype = torch.bfloat16
+    return sharding
 
 
 def _build_local(

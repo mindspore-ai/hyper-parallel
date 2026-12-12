@@ -37,6 +37,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
 
+import torch
+
 from hyper_parallel.core.dtensor.placement_types import (
     Partial,
     Placement,
@@ -402,6 +404,8 @@ class ModuleShardingSpec:
     # layout path. It drives ONLY parameter sharding/expert-mesh derivation —
     # matching all-to-all compute must be injected explicitly.
     _ep_size: int = 0
+    # Cast the primary output after output redistribution, in both execution modes.
+    output_dtype: Optional[torch.dtype] = None
 
 
 def resolve_placements(

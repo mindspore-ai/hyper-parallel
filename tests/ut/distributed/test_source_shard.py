@@ -20,7 +20,12 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
-from hyper_parallel.distributed._builder.source_shard import _build_managed_source_shard_info
+from hyper_parallel.core.dtensor.placement_types import Shard
+from hyper_parallel.distributed._builder.source_shard import (
+    _build_managed_source_shard_info, build_source_shard_info,
+)
+from hyper_parallel.distributed.plan import ShardingPlan
+from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 
 
 def _manager_without_meshes() -> SimpleNamespace:
@@ -56,6 +61,22 @@ class TestBuildManagedSourceShardInfo(unittest.TestCase):
         owner.dense = nn.Parameter(torch.zeros(2))
         self.assertIsNone(
             _build_managed_source_shard_info(_manager_without_meshes(), owner, None))
+
+    def test_packed_experts_use_ep_source_mesh(self):
+        """Whole-matrix EP ownership must not fall through to the dense TP layout."""
+        placement = Shard(0)
+        params = {f"experts.{name}": {"ep": placement} for name in ("w1", "w2", "w3")}
+        spec = ModuleShardingSpec(params=params, _ep_size=2)
+        plan = ShardingPlan(modules={"moe": spec}, mesh_dim_names=("tp",))
+        dense = SimpleNamespace(mesh_dim_names=("tp",))
+        expert = SimpleNamespace(mesh_dim_names=("ep",))
+        result = build_source_shard_info(plan, dense, expert_source_mesh=expert)
+        for name in params:
+            placements, mesh = result[f"moe.{name}"]
+            self.assertEqual(placements, (placement,))
+            self.assertIs(mesh, expert)
+        with self.assertRaisesRegex(ValueError, "requires an EP source mesh"):
+            build_source_shard_info(plan, dense)
 
 
 if __name__ == "__main__":

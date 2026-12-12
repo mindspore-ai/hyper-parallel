@@ -215,6 +215,7 @@ def flatten_packed_batch(
         labels_are_shifted: bool,
         token_fields: frozenset[str] | None = None,
         generate_position_ids: bool = True,
+        shift_within_documents: bool = False,
 ) -> dict[str, Any]:
     """Flatten packed token rows before CP without changing sampling or documents.
 
@@ -226,6 +227,7 @@ def flatten_packed_batch(
         labels_are_shifted: Whether labels already match their predicting token.
         token_fields: Additional aligned token fields, including modality tags.
         generate_position_ids: Generate missing positions unless owned by the runtime adapter.
+        shift_within_documents: When creating targets, ignore every document end as well as row ends.
 
     Returns:
         A new mapping with token fields shaped ``[1, B * S]``. Existing positions,
@@ -255,11 +257,17 @@ def flatten_packed_batch(
         labels = prepared["labels"]
         shifted = torch.full_like(labels, -100)
         shifted[:, :-1] = labels[:, 1:]
+        # A row can contain several documents. A CP cut inside one document keeps its target.
+        if shift_within_documents:
+            ends = [offset - 1 for offset in boundaries[1:]]
+            shifted.view(-1)[ends] = -100
         prepared["shift_labels"] = shifted
         for field in ("loss_mask", "stream_loss_mask"):
             if field in prepared:
                 mask = torch.zeros_like(prepared[field])
                 mask[:, :-1] = prepared[field][:, 1:]
+                if shift_within_documents:
+                    mask.view(-1)[ends] = 0
                 prepared[field] = mask
 
     fields = {"input_ids", "labels", "position_ids", "shift_labels", "token_valid_mask",

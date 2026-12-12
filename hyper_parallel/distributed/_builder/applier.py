@@ -391,7 +391,9 @@ def _apply_phase_c(model, plan, mesh, validate_mode, expert_mesh=None):
             continue
         # Identity boundaries still annotate inputs for DTensor-backed validation.
         # Without active axes, parameters stay local and need no annotation.
-        if owned and unchanged and (not validate_mode or not mesh_dim_names or not spec.in_src):
+        if owned and unchanged and spec.output_dtype is None and (
+            not validate_mode or not mesh_dim_names or not spec.in_src
+        ):
             continue
         boundary = PrecompiledBoundary(
             spec,

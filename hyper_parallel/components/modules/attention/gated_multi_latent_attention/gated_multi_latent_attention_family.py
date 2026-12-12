@@ -31,9 +31,7 @@ from hyper_parallel.models.replacement import module_replacement
 
 
 def validate_gated_mla_family(*, config: Any, module: nn.Module | None, context: Any, member: Any) -> None:
-    """Keep gated MLA's TP restriction independent of the model API adapter's family name."""
-    if member.axis_sizes["tp"] != 1:
-        raise ValueError("Gated MLA currently supports TP1 only")
+    """Use the shared head-divisibility and CP topology contracts for gated MLA."""
     validate_mla_family(config=config, module=module, context=context, member=member)
 
 

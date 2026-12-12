@@ -136,11 +136,13 @@ class OmniParallelBatch:
             report_statistics("dataset", self, batch=normalized_batch)
             adapter = self.runtime_input_adapter
             if (adapter is not None and adapter.requires_flattened_packed_batch
-                    and normalized_batch["input_ids"].shape[0] > 1):
+                    and (normalized_batch["input_ids"].shape[0] > 1
+                         or (adapter.shift_within_documents and "shift_labels" not in normalized_batch))):
                 normalized_batch = flatten_packed_batch(
                     adapter.prepare_packed_batch(normalized_batch), normalized_batch["cu_seq_lens"],
                     reset_position_ids=False, labels_are_shifted=False, token_fields=OMNI_CP_TOKEN_FIELDS,
                     generate_position_ids="position_ids" not in adapter.runtime_input_fields(),
+                    shift_within_documents=adapter.shift_within_documents,
                 )
             local_batch = self.cp_sharder.shard(normalized_batch)
             logger.debug(
@@ -186,7 +188,7 @@ class OmniParallelBatch:
             raise ValueError("Omni batch must contain labels")
 
         if "loss_mask" not in batch:
-            batch["loss_mask"] = batch["labels"] >= 0
+            batch["loss_mask"] = batch.get("shift_labels", batch["labels"]) >= 0
         if "cu_seq_lens" in batch:
             batch["cu_seq_lens"] = batch["cu_seq_lens"].reshape(-1)
         return batch
@@ -382,12 +384,14 @@ class TextParallelBatch:
         cp_input = canonical_batch
         if (canonical_batch is not None and self.runtime_input_adapter is not None
                 and self.runtime_input_adapter.requires_flattened_packed_batch
-                and canonical_batch["input_ids"].shape[0] > 1):
+                and (canonical_batch["input_ids"].shape[0] > 1
+                     or (self.runtime_input_adapter.shift_within_documents and not self.labels_are_shifted))):
             if not self.labels_are_shifted and "shift_labels" not in canonical_batch:
                 cp_input = {**canonical_batch, "loss_mask": self._build_loss_mask(canonical_batch)}
             cp_input = flatten_packed_batch(
                 self.runtime_input_adapter.prepare_packed_batch(cp_input), cu_seq_lens,
                 reset_position_ids=self.reset_position_ids, labels_are_shifted=self.labels_are_shifted,
+                shift_within_documents=self.runtime_input_adapter.shift_within_documents,
             )
         cp_local_batch = self.cp_sharder.shard(cp_input)
         parallel_batch = self.tp_broadcaster.broadcast(

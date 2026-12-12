@@ -187,6 +187,7 @@ class RuntimeInputAdapter(ABC):
     """
 
     requires_flattened_packed_batch: bool = False
+    shift_within_documents: bool = False
 
     def prepare_packed_batch(self, batch: Mapping[str, Any]) -> dict[str, Any]:
         """Map model-owned media coordinates before the framework flattens tokens.
