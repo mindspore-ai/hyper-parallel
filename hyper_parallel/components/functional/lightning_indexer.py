@@ -16,12 +16,15 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from dataclasses import dataclass, field
 from functools import lru_cache
+from threading import RLock
 from typing import Any, Callable
 
 import torch
 
-from hyper_parallel.components.functional.sparse_flash_mla import csa_tnd_plan
+from hyper_parallel.components.functional.sparse_flash_mla import CSATNDPlan, csa_tnd_plan
 
 
 # Float32 represents every integer up to this inclusive bound exactly.
@@ -114,7 +117,7 @@ def _uses_indexer_metadata(device: torch.device) -> bool:
     metadata. Keep the standard metadata call on other devices rather than
     assuming they share the verified 910B behavior. TND still needs cu_seqlens.
     """
-    return "910B" not in torch.npu.get_device_name(device)
+    return device.type != "npu" or "910B" not in torch.npu.get_device_name(device)
 
 
 @lru_cache(maxsize=128)
@@ -160,8 +163,6 @@ def _bsnd_lightning_indexer(
     residue, metadata = _bsnd_indexer_metadata(
         query.device, batch, end-start, heads, dim, key_end-key_start, topk, ratio, residual,
     )
-    # Rebuild singleton strides; contiguous() alone may retain the full-bank batch stride.
-    native_key = key[:, key_start:key_end].contiguous().view(batch, key_end-key_start, 1, dim)
     with torch.autocast(device_type=query.device.type, enabled=False):
         # Singleton batch strides may survive contiguous(); view canonicalizes the native BSND layout.
         native_key = key[:, key_start:key_end].contiguous().view(batch, key_end-key_start, 1, dim)
@@ -180,8 +181,9 @@ def _bsnd_lightning_indexer(
 
 @lru_cache(maxsize=128)
 @torch.inference_mode(False)
-def _tnd_indexer_metadata(plan, device, heads, dim, topk, ratio):
+def _tnd_indexer_metadata(plan, device, heads, dim, topk, ratio, stream):
     """Cache native selection metadata for the complete packed document partition."""
+    del stream
     options = plan.indexer_options(device, ratio)
     metadata = None
     if _uses_indexer_metadata(device):
@@ -192,11 +194,156 @@ def _tnd_indexer_metadata(plan, device, heads, dim, topk, ratio):
     return options, metadata
 
 
+def _cached_tensor_bytes(value: Any) -> int:
+    """Conservatively count retained tensor storage, including storage behind views."""
+    if isinstance(value, torch.Tensor):
+        return value.untyped_storage().nbytes()
+    if isinstance(value, dict):
+        return sum(_cached_tensor_bytes(item) for item in value.values())
+    if isinstance(value, (tuple, list)):
+        return sum(_cached_tensor_bytes(item) for item in value)
+    return 0
+
+
+@dataclass(frozen=True)
+class _IndexerCacheKey:
+    """Hash a batch plan once, even when LRU lookup and promotion both need its key."""
+
+    fields: tuple
+    cached_hash: int = field(init=False, compare=False)
+
+    def __post_init__(self) -> None:
+        """Avoid repeatedly walking thousands of document ranges on a cache hit."""
+        object.__setattr__(self, "cached_hash", hash(self.fields))
+
+    def __hash__(self) -> int:
+        """Return the precomputed hash; equality still compares the complete fields."""
+        return self.cached_hash
+
+
+class _IndexerTensorCache:
+    """Bound retained packing addresses and scheduling tensors by bytes, not batch count."""
+
+    def __init__(self, maximum_bytes: int) -> None:
+        """Set a process-local budget for immutable Indexer preparation tensors."""
+        self.maximum_bytes = maximum_bytes
+        self.retained_bytes = 0
+        self.entries = OrderedDict()
+        self.lock = RLock()
+
+    def get(self, key: Any, create: Callable[[], Any]) -> Any:
+        """Reuse immutable tensors; an oversized result remains valid but is not cached.
+
+        Args:
+            key: Immutable plan, device and stream identity for this cache entry.
+            create: Builder invoked on a metadata cache miss.
+        """
+        with self.lock:
+            entry = self.entries.get(key)
+            if entry is not None:
+                self.entries.move_to_end(key)
+                return entry[0]
+            value = create()
+            size = _cached_tensor_bytes(value)
+            if size <= self.maximum_bytes:
+                while self.entries and self.retained_bytes + size > self.maximum_bytes:
+                    _, (_, removed) = self.entries.popitem(last=False)
+                    self.retained_bytes -= removed
+                self.entries[key] = (value, size)
+                self.retained_bytes += size
+            return value
+
+    def clear(self) -> None:
+        """Release only cached addresses and metadata; never model activations."""
+        with self.lock:
+            self.entries.clear()
+            self.retained_bytes = 0
+
+
+# Bound retained row addresses; no bank values or native workspace are cached.
+_INDEXER_CACHE = _IndexerTensorCache(64 * 1024 * 1024)
+
+
+def _indexer_cache_key(name: str, device: torch.device, *fields: Any) -> _IndexerCacheKey:
+    """Scope device tensors to their producer stream to avoid cross-stream read hazards."""
+    stream = None if device.type == "cpu" else torch.get_device_module(device).current_stream(device)
+    return _IndexerCacheKey((name, device, stream, *fields))
+
+
+@torch.inference_mode(False)
+def _tnd_key_rows(ranges: tuple, device: torch.device) -> torch.Tensor:
+    """Reuse ordinary TND row addresses without retaining projected key values."""
+    def create() -> torch.Tensor:
+        """Expand range offsets on CPU, then transfer the complete address vector."""
+        lengths, offsets, cursor = [], [], 0
+        for start, end in ranges:
+            lengths.append(end - start)
+            offsets.append(start - cursor)
+            cursor += end - start
+        # This cold path avoids one device launch per logical prefix.
+        repeats = torch.tensor(lengths, dtype=torch.long, device="cpu")
+        offsets = torch.tensor(offsets, dtype=torch.long, device="cpu")
+        rows = torch.repeat_interleave(offsets, repeats, output_size=cursor)
+        rows.add_(torch.arange(cursor, dtype=torch.long, device="cpu"))
+        return rows.to(device=device)
+    return _INDEXER_CACHE.get(_indexer_cache_key("tnd_rows", device, ranges), create)
+
+
+def _pack_tnd_key(plan: CSATNDPlan, key: torch.Tensor) -> torch.Tensor:
+    """Pack no-grad selection prefixes once; retain views for consecutive ranges.
+
+    Repeated prefixes remain repeated in the TND result. SMLA and KL keep
+    their own differentiable packing, independently of this selection-only helper.
+    """
+    ranges = plan.k_ranges
+    if all(left[1] == right[0] for left, right in zip(ranges, ranges[1:])):
+        return plan.key(key)
+    return key.squeeze(0).index_select(0, _tnd_key_rows(ranges, key.device))
+
+
+def _run_packed_indexer(query, key, weights, ratio, topk, plan):
+    """Use native TND inputs while callers retain their own ID conventions."""
+    stream = (None if query.device.type == "cpu" else
+              torch.get_device_module(query.device).current_stream(query.device))
+    options, metadata = _tnd_indexer_metadata(
+        plan, query.device, query.shape[2], query.shape[3], topk, ratio, stream,
+    )
+    native_key = _pack_tnd_key(plan, key).unsqueeze(1)
+    with torch.autocast(device_type=query.device.type, enabled=False):
+        indices, _ = _load_indexer_op()(
+            plan.query(query), native_key, plan.query(weights).float(), topk,
+            metadata=metadata, **options,
+        )
+    return indices
+
+
+@torch.no_grad()
+def packed_lightning_indexer(
+        query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, segments: tuple,
+        topk: int, *, ratio: int = 1,
+) -> torch.Tensor:
+    """Return native document-local IDs without sorting or adding bank offsets.
+
+    Args:
+        query: Packed queries [1,Q,H,D], in task order.
+        key: Logical key bank [1,K,D], before prefix packing.
+        weights: Matching head weights [1,Q,H].
+        segments: Query ranges, document key prefix ranges and compression residuals.
+        topk: Number of returned slots, including -1 padding.
+        ratio: Key compression ratio; ordinary DSA uses one.
+    """
+    validate_indexer_tensors(query, key, weights)
+    plan = csa_tnd_plan(segments, ratio)
+    if query.shape[0] != 1 or plan is None or not plan.covers_queries(query.shape[1]):
+        raise ValueError("Packed Indexer requires batch one and a positive key prefix for every query")
+    return _run_packed_indexer(query, key, weights, ratio, topk, plan)
+
+
 @torch.no_grad()
 def lightning_indexer(
         query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, ratio: int, topk: int, segments: tuple,
 ) -> torch.Tensor:
-    """Select packed document prefixes in one TND call; single documents use BSND.
+    """Select document prefixes using BSND or packed TND inputs.
 
     Args:
         query: Local Indexer queries [batch, queries, heads, 128].
@@ -208,7 +355,7 @@ def lightning_indexer(
             raw-prefix residual. Packed documents require batch size one.
 
     Returns:
-        Sorted global key IDs [batch, queries, topk], with invalid slots -1.
+        Sorted IDs in the supplied key bank [batch, queries, topk], with invalid slots -1.
     """
     if len(segments) == 1:
         return _bsnd_lightning_indexer(query, key, weights, ratio, topk, segments[0])
@@ -217,12 +364,7 @@ def lightning_indexer(
     plan = csa_tnd_plan(segments, ratio)
     if plan is None:
         return torch.full((*query.shape[:2], topk), -1, device=query.device, dtype=torch.int32)
-    options, metadata = _tnd_indexer_metadata(plan, query.device, query.shape[2], query.shape[3], topk, ratio)
-    with torch.autocast(device_type=query.device.type, enabled=False):
-        indices, _ = _load_indexer_op()(
-            plan.query(query), plan.key(key).unsqueeze(1), plan.query(weights).float(), topk,
-            metadata=metadata, **options,
-        )
+    indices = _run_packed_indexer(query, key, weights, ratio, topk, plan)
     offsets = plan.lengths(query.device)[3]
     indices = torch.where(indices[:, 0] >= 0, indices[:, 0] + offsets, key.shape[1])
     indices = sort_key_indices(indices, key.shape[1])

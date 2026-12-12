@@ -1,7 +1,8 @@
 # DeepSeek Sparse Attention
 
 `DeepseekSparseAttention` 提供 DeepSeek-V3.2 的稀疏注意力，使用 Indexer 为每个 query
-选择参与计算的 key。训练配方通过替换完整的注意力模块接入，支持单卡和 KV AllGather 上下文并行。
+选择参与计算的 key。训练配方通过替换完整的注意力模块接入，支持单卡、KV AllGather 和按文档因果前缀分发的 AllToAllV 上下文并行。
+DSA 与 CSA2 共用任务分配、Index K 路由、普通 TND 选择打包和低秩 qr 分发；模型数学分别保留。
 
 ## YAML 配置
 
@@ -25,13 +26,34 @@ plan_overrides:
         cp_comm_overlap: true
 ```
 
-CP 的三个配置参数写在 `replace.implementation` 下：
+配置参数写在 HF 整模块替换的 `replace.implementation` 下；原生模型也可直接调用
+`DeepseekSparseAttention(config=..., mesh=..., ...)` 模块族工厂，不需要方法替换。
 
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
-| `kv_cp_size` | `1` | 上下文并行大小，与 `accelerator.cp_size` 保持一致；1 表示不开启 CP。 |
-| `kv_cp_strategy` | `allgather` | KV 通信策略，当前仅支持 `allgather`。 |
-| `cp_comm_overlap` | `false` | 是否启用异步 KV 收集。 |
+| `kv_cp_size` | `1` | 与作业 CP 大小一致。 |
+| `kv_cp_strategy` | `allgather` | 保留旧配置兼容；实际 bank 传输由下面两个参数独立决定。 |
+| `main_kv_comm` | `all_gather` | 主 latent KV 和 RoPE K：`all_gather` / `all_to_all_v`。 |
+| `index_k_comm` | `all_gather` | Index K：`all_gather` / `all_to_all_v`。 |
+| `main_kv_comm_fusion` | `false` | 将同路由、同 dtype 的 latent KV 和 RoPE K 拼成一次通信。接收后恢复连续字段。 |
+| `indexer_load_balance` | `none` | 只均衡无梯度的选择计算：`none` / `zigzag` / `greedy` / `hybrid`。 |
+| `indexer_balance_block_size` | 未填 | greedy/hybrid 默认 2048；none/zigzag 不应显式填写。 |
+| `indexer_zigzag_min_length` | 未填 | hybrid 必填的原文档长度阈值；其他模式不填。 |
+| `cp_comm_overlap` | `false` | 开启时允许 worker 投影、LI 与 bank 传输重叠；关闭时先消费 bank，再计算。 |
+
+例如，在上面的 TP1/CP2 attention 配置中加入：
+
+```yaml
+        main_kv_comm: all_to_all_v
+        index_k_comm: all_to_all_v
+        indexer_load_balance: greedy
+        indexer_balance_block_size: 2048
+        main_kv_comm_fusion: false
+```
+
+这些高级 CP 选项当前要求 TP1、CP>1、eager、物理输入 `[1, local_tokens, hidden]`。
+普通 AG 路径保留 `[B, local_tokens, hidden]`；若逻辑 batch 大于 1，应先使用经过联合验证的
+CP 前展平数据入口，不能仅在本地 attention 内 reshape 来替代全局文档规划。
 
 TP 度和总 CP 度仍写在 `accelerator` 中，改 `accelerator.cp_size` 时须同步改 `kv_cp_size`。
 `*.self_attn` 匹配完整的注意力模块，框架自动选择本地或上下文并行实现；
@@ -54,6 +76,47 @@ CP 按序列维切分输入和输出，不切分参数。例如 TP2 × CP2 时�
 一半 query token，Indexer 仍保留完整的头数。TP1 时所有参数都不做 TP 切分。
 
 表中描述的是计算布局；启用 FSDP 后，参数的存储分片仍由 FSDP 管理。
+
+## 前向、梯度与公共计划
+
+1. `preflight_attention` 将完整文档边界与本 rank 的 Q 相交，生成原 owner 的因果 K 前缀。
+   同一文档跨原 batch 行时保留重复前缀，反向仍累加所有贡献。
+2. `prepare_attention_inputs` 生成主 Q/latent KV/RoPE K，以及可微的 owner Index K/weights。
+   sparse 均衡且开启 overlap 时，owner Index Q 的投影与 RoPE 留到 TopK 返回提交之后；其他路径在此完成。
+3. CP 成员借用 `CPBatchPlan(ratios=(1,), windows=())`：公共模块负责文档路由、任务分配、pack 缓存；
+   不重复实现 CSA2 的规划，不引入 CSA2 的压缩或 SWA；DSA 的 Full/Shared 角色沿用主干实现。
+4. 均衡开启时，`launch_indexer_inputs` 发送 detached qr、weights 和原位置 cos/sin；worker 重投影 Q，
+   用 `packed_lightning_indexer` 选择，`launch_result` 返回 TopK。等 dtype 字段共用一次输入传输，
+   不同 dtype 保留各自精度。TopK 保持文档内 ID、原槽位和 `-1`，不额外排序。
+5. Index K A2AV 合并 worker 与 owner 的请求；worker 只读无梯度 bank，KL 保留 owner 的可微前缀。
+   main KV 按 owner 文档前缀发送。两个路由独立，不能用 worker 的分配替代主 attention 布局。
+   main KV 和未均衡 Index K 使用公共可微 A2AV；均衡 Index K 才使用 owner KL 区间的受限反向。
+6. SFA 与 teacher/KL 复用连续主 Q/RoPE Q；DSA 消费端不再产生随后被切掉的零 padding 尾部。
+   公共 `dsa_sparse_attention` 接口仍默认保留旧输出宽度。
+7. backward 由现有通信 autograd 实现反向传输和多源 SUM。SFA 使用 `value=None` 的原生共享 KV
+   梯度接口，返回已合并 dK；避免分别转低精度再相加。数学不变，但 BF16 不承诺与旧求和逐位一致。
+
+`cp_comm_overlap=True` 当前提交顺序是输入分发 → Index K → main KV → LI 后 TopK 返回。
+worker 投影可覆盖 Index K 等待，LI 可覆盖 main KV；TopK 返回提交后，执行 owner Index Q 投影、
+RoPE 和主 Q 布局整理，再等待使用这些通信结果。owner Index Q 仍参与 KL 梯度，worker 选择仍为
+无梯度计算；二者的投影形状和数学不变，参数调用保留在同一次 attention/FSDP/重计算边界内。
+**同组 main KV 尚未完成时，TopK 仍可能排队。** 此开关不等于所有通信已隐藏，也没有新增反向
+launch/wait 调度。合并 main KV 只减少调用次数，不减少有效字节；是否加速需按文档分布和 CP 度实测。
+
+dense warm-up 不执行 worker LI/TopK，自动使用有效 `mode="none"` 的计划；主 KV 和 Index K
+的传输选项仍生效。切到 sparse 后恢复配置的选择策略。dense KL 本身的均衡不在此次功能中。
+
+不可变 `CPBatchPlan` 仅含主机端文档与路由，可跨层复用；调用者可通过 `cp_batch_plan` 传入。
+模块校验完整长度、CP size/rank 与选项，拒绝过期计划。长度 tensor 的有界缓存按完整端点、设备和
+创建 stream 区分，并兼容 inference 后训练。这里未接入 Trainer 预取，不保存训练激活，也不改变
+数据迭代器和断点续训游标。
+
+## 验证边界
+
+CPU/Gloo 可验证路由、ID、空 worker、共享前缀梯度及重计算。它不能验收原生 LI、SFA tiling、
+HCCL 掩盖或 FSDP 的硬件性能。切换 AG/A2AV 或共享 KV 归约时，应同时对照 FP32 参考与训练指标，
+不要通过降低累加精度来复刻 BF16 通信的舍入。算子依赖见
+[functional README](../../../functional/README.md#deepseek-v32-dsa)。
 
 ## 主干跨层 IndexShare
 
@@ -111,9 +174,9 @@ Indexer 投影。仅当本层有效 KL 系数非零时，dense 路径才准备 F
 
 ### 并行、权重与验证范围
 
-- CP 下，Full 层 gather Indexer Key、主注意力 latent KV 和 RoPE Key。Shared 层仍 gather 自己的后两路
+- CP 下，Full 层按配置交换 Indexer Key、主注意力 latent KV 和 RoPE Key。Shared 层仅交换自己的后两路
   张量，并消费本 rank 的 Top-K 行。组内各层须使用相同的 query 切分、packed 文档边界、key 顺序、
-  `index_topk` 和 dense/sparse 阶段。
+  `index_topk` 和 dense/sparse 阶段。均衡仅发生在 Full 层，Shared 层不重复投影、分发或调用 LI。
 - 共享组须位于同一流水线 stage。启用 activation checkpoint 时，使用 `use_reentrant=False`，将本次
   forward 的状态作为显式参数交给重计算。
 - 共享配置决定参数树。加载全 Full 的 HF 权重时，Shared 层原有的 `indexer.*` 权重不再有目标参数。

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from torch import nn
@@ -30,12 +31,27 @@ from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.replacement import module_replacement
 
 
+def _validate_sparse_cp_options(options: Mapping[str, Any], tp_size: int) -> None:
+    """Validate advanced transport/selection independently of parameter sharding."""
+    if not isinstance(options.get("main_kv_comm_fusion", False), bool):
+        raise ValueError("main_kv_comm_fusion must be a bool")
+    advanced = (options.get("indexer_load_balance", "none") != "none"
+                or options.get("main_kv_comm", "all_gather") != "all_gather"
+                or options.get("index_k_comm", "all_gather") != "all_gather"
+                or options.get("main_kv_comm_fusion", False))
+    if advanced and tp_size > 1:
+        raise ValueError("DSA advanced CP options currently require TP1")
+    if advanced and options.get("kv_cp_size", 1) == 1:
+        raise ValueError("DSA advanced CP options currently require CP > 1")
+
+
 def validate_sparse_attention_family(*, config: Any, module: nn.Module | None, context: Any, member: Any) -> None:
     """Check logical topology before allocating native or replacement parameters."""
     # Local/meta construction can retain a CP request before the job topology exists.
     cp_size = context.get("cp_size")
     if cp_size is not None and member.arguments.get("kv_cp_size", 1) != cp_size:
         raise ValueError("kv_cp_size must equal the job cp_size")
+    _validate_sparse_cp_options(member.arguments, member.axis_sizes["tp"])
     config = config if module is None else module.config
     if member.axis_sizes["pp"] > 1:
         raise ValueError("DeepSeek sparse attention does not support pipeline parallelism")
@@ -108,6 +124,7 @@ def sparse_attention_parallel_spec(*, module: nn.Module, member: Any) -> Paralle
             "exchange_attention": ("inputs",),
             "run_attention": (
                 "index_states", "attention_states", "sequence_lengths", "use_dense", "topk", "aux_loss_coefficient",
+                "host_lengths",
             ),
             "project_output": ("output",),
         },
@@ -122,6 +139,9 @@ def DeepseekSparseAttention(  # pylint: disable=invalid-name
     context: Any = None, mesh: Any = None,
     kv_cp_size: int = 1, kv_cp_strategy: str = "allgather",
     cp_comm_overlap: bool = False, dense_warmup: bool | None = None,
+    main_kv_comm: str = "all_gather", index_k_comm: str = "all_gather", main_kv_comm_fusion: bool = False,
+    indexer_load_balance: str = "none", indexer_balance_block_size: int | None = None,
+    indexer_zigzag_min_length: int | None = None,
 ) -> nn.Module:
     """Build a local or CP member while retaining V3.2 source and checkpoint contracts.
 
@@ -134,9 +154,15 @@ def DeepseekSparseAttention(  # pylint: disable=invalid-name
         context: Logical job topology used for family selection.
         mesh: Optional existing MeshContext for shared layout planning and binding.
         kv_cp_size: KV domain size; must equal the job CP size for this implementation.
-        kv_cp_strategy: KV transport; currently only allgather is supported.
-        cp_comm_overlap: Submit all key-bank gathers before waiting when true; defaults to False.
+        kv_cp_strategy: Legacy allgather compatibility value; bank options choose actual transport.
+        cp_comm_overlap: Allow worker projection/selection to overlap bank transfers; defaults to False.
         dense_warmup: None follows the mutable model stage; bool pins the stage.
+        main_kv_comm: all_gather or document-prefix all_to_all_v for main banks.
+        main_kv_comm_fusion: Merge latent KV and RoPE K transport; disabled by default.
+        index_k_comm: Independent Index K all_gather or all_to_all_v.
+        indexer_load_balance: Sparse selection allocation: none, zigzag, greedy or hybrid.
+        indexer_balance_block_size: Greedy/hybrid block length, default 2048.
+        indexer_zigzag_min_length: Hybrid long-document threshold.
 
     Returns:
         Concrete member retaining the requested family and parameter layout.
@@ -146,6 +172,10 @@ def DeepseekSparseAttention(  # pylint: disable=invalid-name
         module_fqn=module_fqn, context=context,
         mesh=mesh, kv_cp_size=kv_cp_size, kv_cp_strategy=kv_cp_strategy,
         cp_comm_overlap=cp_comm_overlap, dense_warmup=dense_warmup,
+        main_kv_comm=main_kv_comm, index_k_comm=index_k_comm, main_kv_comm_fusion=main_kv_comm_fusion,
+        indexer_load_balance=indexer_load_balance,
+        indexer_balance_block_size=indexer_balance_block_size,
+        indexer_zigzag_min_length=indexer_zigzag_min_length,
     )
 
 

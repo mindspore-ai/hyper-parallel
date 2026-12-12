@@ -16,7 +16,7 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -27,15 +27,15 @@ from hyper_parallel.components.modules.attention.deepseek_sparse_attention impor
 )
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention.cp_deepseek_sparse_attention import (
     _gather_key_banks,
+    _PendingMainBanks,
     build_cp_sequence_metadata,
 )
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention.deepseek_sparse_attention import (
-    SparseAttentionSequenceMetadata,
+    SparseAttentionInputs, SparseAttentionSequenceMetadata, cumulative_length_tensors,
 )
 from hyper_parallel.components.modules.module_family import FamilyRequest, build_family
 from hyper_parallel.distributed.module_binding import ParallelBinding
 from hyper_parallel.models.module_build import prepare_model_components
-from tests.common.mark_utils import arg_mark
 
 
 def _config() -> SimpleNamespace:
@@ -89,7 +89,6 @@ class TestDeepseekSparseAttention(unittest.TestCase):
         self.addCleanup(torch.set_rng_state, torch.get_rng_state())
         torch.manual_seed(7)
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_native_config_selects_local_and_cp_members(self) -> None:
         """Feature: DSA native family construction.
 
@@ -107,7 +106,6 @@ class TestDeepseekSparseAttention(unittest.TestCase):
                 self.assertEqual(module.index_topk, 1024)
                 self.assertEqual({parameter.device.type for parameter in module.parameters()}, {"cpu"})
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_cp_defaults_match_factory_and_deferred_requests(self) -> None:
         """Feature: DSA family default options.
 
@@ -116,6 +114,7 @@ class TestDeepseekSparseAttention(unittest.TestCase):
         """
         expected = {
             "kv_cp_size": 1, "kv_cp_strategy": "allgather", "cp_comm_overlap": False,
+            "main_kv_comm_fusion": False,
         }
         for deferred in (False, True):
             with self.subTest(deferred=deferred):
@@ -126,7 +125,6 @@ class TestDeepseekSparseAttention(unittest.TestCase):
                 self.assertIs(type(module), DeepseekSparseAttentionModule)
                 self.assertEqual({name: getattr(module, name) for name in expected}, expected)
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_cp_promotion_preserves_parameters_and_eval_mode(self) -> None:
         """Feature: DSA deferred CP promotion.
 
@@ -146,7 +144,6 @@ class TestDeepseekSparseAttention(unittest.TestCase):
             self.assertIs(parameter, parameters[name])
             torch.testing.assert_close(parameter, values[name], rtol=0, atol=0)
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_deferred_cp_preparation_preserves_parameters_and_options(self) -> None:
         """Feature: Deferred DSA topology preparation.
 
@@ -173,7 +170,6 @@ class TestDeepseekSparseAttention(unittest.TestCase):
                     self.assertIs(parameter, parameters[name])
                     self.assertEqual(parameter.device.type, device)
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_cp_rejects_inconsistent_topology_and_unsupported_options(self) -> None:
         """Feature: DSA CP topology validation.
 
@@ -195,6 +191,8 @@ class TestDeepseekSparseAttention(unittest.TestCase):
                 DeepseekSparseAttention(config=_config(), kv_cp_size=value)
         with self.assertRaises(ValueError):
             DeepseekSparseAttention(config=_config(), kv_cp_strategy="p2p")
+        with self.assertRaisesRegex(ValueError, "main_kv_comm_fusion must be a bool"):
+            DeepseekSparseAttention(config=_config(), main_kv_comm_fusion=1)
         for name, value in (("ulysses_cp_size", 2), ("kv_cp_load_balance", False)):
             with self.subTest(removed_argument=name):
                 with self.assertRaises(TypeError):
@@ -202,7 +200,6 @@ class TestDeepseekSparseAttention(unittest.TestCase):
                 with self.assertRaises(TypeError):
                     FamilyRequest(DeepseekSparseAttention, {name: value})
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_cp_binding_rejects_an_incompatible_runtime_degree(self) -> None:
         """Feature: DSA runtime binding validation.
 
@@ -214,7 +211,6 @@ class TestDeepseekSparseAttention(unittest.TestCase):
         with self.assertRaises(ValueError):
             module.bind_parallel(ParallelBinding(mesh_binding=Mock(), cp_context=context))
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_attention_mask_does_not_gate_local_or_cp_preflight(self) -> None:
         """Feature: DSA ignores the Transformers attention-mask carrier.
 
@@ -235,7 +231,6 @@ class TestDeepseekSparseAttention(unittest.TestCase):
         )
         self.assertEqual(metadata.query_ends.tolist(), [8])
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_cp_comm_overlap_selects_gather_scheduling(self) -> None:
         """Feature: DSA CP key-bank scheduling.
 
@@ -273,7 +268,6 @@ class TestDeepseekSparseAttention(unittest.TestCase):
                     self.assertEqual(context.gather_sequence.call_count, 3)
                     context.launch_gather_sequence.assert_not_called()
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_sequence_metadata_preserves_packed_documents(self) -> None:
         """Feature: DSA CP TND metadata.
 
@@ -302,9 +296,12 @@ class TestDeepseekSparseAttention(unittest.TestCase):
                 self.assertEqual(metadata.kv_prefix_length, key_ends[-1])
                 torch.testing.assert_close(metadata.query_ends, torch.tensor(query_ends, dtype=torch.int32))
                 torch.testing.assert_close(metadata.key_ends, torch.tensor(key_ends, dtype=torch.int32))
-                self.assertEqual(metadata.key_ranges, key_ranges)
+                # Adjacent physical ranges may merge without merging logical documents.
+                self.assertEqual(
+                    tuple(row for start, end in metadata.key_ranges for row in range(start, end)),
+                    tuple(row for start, end in key_ranges for row in range(start, end)),
+                )
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_cp_packed_candidates_match_global_causal_documents(self) -> None:
         """Feature: DSA CP packed causal key selection.
 
@@ -315,6 +312,7 @@ class TestDeepseekSparseAttention(unittest.TestCase):
             (2, 8, 1, [6, 16]), (2, 8, 2, [8, 16]), (2, 8, 2, [6, 16]),
             (1, 4096, 2, [384, 1280, 2880, 4096]),
             (2, 16, 4, [14, 32]), (3, 8, 2, [6, 14, 24]), (3, 8, 2, [24]),
+            (1, 8, 2, [3, 8]), (1, 8, 2, [4, 8]), (2, 8, 4, [1, 3, 7, 11, 16]),
         )
         for batch, length, cp_size, ends in cases:
             bank = torch.arange(batch * length, device="cpu").reshape(batch, length, 1, 1)
@@ -332,7 +330,6 @@ class TestDeepseekSparseAttention(unittest.TestCase):
                                     _causal_keys(metadata, key_bank, query_index), expected, rtol=0, atol=0,
                                 )
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_cp_cross_row_document_first_query_has_one_candidate(self) -> None:
         """Feature: DSA CP documents crossing batch rows.
 
@@ -352,7 +349,6 @@ class TestDeepseekSparseAttention(unittest.TestCase):
                     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
                     self.assertEqual(min(actual.numel(), 1024), min(query_id - 3584 + 1, 1024))
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_cp_repeated_key_prefixes_accumulate_backward(self) -> None:
         """Feature: DSA CP repeated KV-prefix gradients.
 
@@ -377,7 +373,6 @@ class TestDeepseekSparseAttention(unittest.TestCase):
                         expected[document_start:query_id + 1] += 3
                     torch.testing.assert_close(bank.grad.flatten(), expected, rtol=0, atol=0)
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_cp_rejects_mismatched_packed_q_k_boundaries(self) -> None:
         """Feature: DSA CP packed-document pairing.
 
@@ -390,7 +385,6 @@ class TestDeepseekSparseAttention(unittest.TestCase):
                 kwargs={"actual_seq_qlen": [3, 8], "actual_seq_kvlen": [4, 8]},
             )
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_cp_compacts_zero_query_documents_in_tnd(self) -> None:
         """Feature: DSA CP zero-query TND fragments.
 
@@ -407,12 +401,14 @@ class TestDeepseekSparseAttention(unittest.TestCase):
                     batch_size=1, local_seq_len=2048, device=torch.device("cpu"),
                     cp_size=2, cp_rank=rank, actual_seq_len=[384, 1280, 2880, 4096],
                 )
-
                 torch.testing.assert_close(metadata.query_ends, torch.tensor(query_ends, dtype=torch.int32))
                 torch.testing.assert_close(metadata.key_ends, torch.tensor(key_ends, dtype=torch.int32))
-                self.assertEqual(metadata.key_ranges, key_ranges)
+                # Adjacent physical ranges may merge without merging logical documents.
+                self.assertEqual(
+                    tuple(row for start, end in metadata.key_ranges for row in range(start, end)),
+                    tuple(row for start, end in key_ranges for row in range(start, end)),
+                )
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_indexer_weights_scale_without_intermediate_bf16_rounding(self) -> None:
         """Feature: DSA indexer merge-weight precision.
 
@@ -434,3 +430,136 @@ class TestDeepseekSparseAttention(unittest.TestCase):
 
         expected = (raw_weights.float() / 64).to(torch.bfloat16).expand(1, 2, 32)
         torch.testing.assert_close(index_states[2], expected, rtol=0, atol=0)
+
+    def test_worker_projection_preserves_owner_values_without_gradients(self) -> None:
+        """Feature: Detached qr worker selection.
+
+        Description: Reorder query rows across owner-sized projection chunks.
+        Expectation: The FP32 projection matches owner values and builds no graph.
+        """
+        module = DeepseekSparseAttention(config=_config())
+        query = torch.randn(1, 7, module.q_lora_rank, requires_grad=True)
+        order = torch.tensor([6, 1, 3, 0, 5, 4, 2])
+        owner = module.indexer.wq_b(query).view(1, 7, module.num_index_heads, module.index_head_dim)
+        worker = module.project_worker_index_query(query[:, order], None, 4)
+        torch.testing.assert_close(worker, owner[:, order], rtol=1e-6, atol=1e-7)
+        self.assertFalse(worker.requires_grad)
+
+    def test_deferred_cp_preserves_common_routing_options(self) -> None:
+        """Feature: Shared planner options through module-family promotion.
+
+        Description: Build before the job topology and promote without reinitializing.
+        Expectation: Configuration and parameter identity survive the lifecycle.
+        """
+        options = {
+            "kv_cp_size": 2, "indexer_load_balance": "hybrid", "indexer_balance_block_size": 16,
+            "indexer_zigzag_min_length": 32,
+            "main_kv_comm": "all_to_all_v", "index_k_comm": "all_to_all_v", "main_kv_comm_fusion": True,
+        }
+        source = DeepseekSparseAttention(config=_config(), **options)
+        original = dict(source.named_parameters())
+        promoted, _ = prepare_model_components(source, {"cp_size": 2})
+        for name, value in options.items():
+            self.assertEqual(getattr(promoted, name), value)
+        for name, parameter in promoted.named_parameters():
+            self.assertIs(parameter, original[name])
+
+    def test_merged_main_banks_keep_layout_and_accumulate_prefix_gradients(self) -> None:
+        """Merged fields preserve repeated document prefixes and field-specific gradients."""
+        for gathered in (False, True):
+            with self.subTest(gathered=gathered):
+                latent = torch.arange(24, dtype=torch.float32).reshape(1, 6, 1, 4).requires_grad_()
+                rotary = torch.arange(12, dtype=torch.float32).reshape(1, 6, 1, 2).requires_grad_()
+                combined = torch.cat((latent, rotary), dim=-1)
+                receipt = Mock()
+                receipt.wait.return_value = (combined, None) if gathered else combined
+                pending = _PendingMainBanks((receipt,), ((0, 3), (1, 4)) if gathered else None, (4, 2))
+
+                actual = pending.wait()
+                rows = [0, 1, 2, 1, 2, 3] if gathered else list(range(6))
+                for value, source in zip(actual, (latent, rotary)):
+                    torch.testing.assert_close(value, source[:, rows], rtol=0, atol=0)
+                    self.assertTrue(value.is_contiguous())
+                (actual[0].sum() * 2 + actual[1].sum() * 3).backward()
+                counts = torch.tensor([rows.count(row) for row in range(6)]).view(1, 6, 1, 1)
+                torch.testing.assert_close(latent.grad, (counts * 2).expand_as(latent).float(), rtol=0, atol=0)
+                torch.testing.assert_close(rotary.grad, (counts * 3).expand_as(rotary).float(), rtol=0, atol=0)
+                receipt.wait.assert_called_once()
+                with self.assertRaisesRegex(RuntimeError, "already consumed"):
+                    pending.wait()
+
+
+class TestPackedDSAInvocation(unittest.TestCase):
+    """Keep cached lengths and overlap control valid across invocations."""
+
+    def test_advanced_options_require_an_actual_cp_request(self):
+        """Feature: DSA CP option validation.
+
+        Description: Construct without a topology using advanced CP options.
+        Expectation: CP1 is rejected rather than silently ignoring the option.
+        """
+        for options in ({"indexer_load_balance": "greedy"},
+                        {"main_kv_comm": "all_to_all_v"}, {"index_k_comm": "all_to_all_v"},
+                        {"main_kv_comm_fusion": True}):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "CP > 1"):
+                DeepseekSparseAttention(config=_config(), **options)
+
+    def test_lengths_cached_during_inference_are_safe_for_training(self):
+        """Cached immutable lengths must remain saveable by a later training graph."""
+        with torch.inference_mode():
+            first = cumulative_length_tensors((2, 5), (4, 9), torch.device("cpu"))
+        second = cumulative_length_tensors((2, 5), (4, 9), torch.device("cpu"))
+        for a, b in zip(first, second):
+            self.assertIs(a, b)
+            self.assertFalse(b.is_inference())
+        changed = cumulative_length_tensors((1, 5), (4, 9), torch.device("cpu"))
+        torch.testing.assert_close(changed[0], torch.tensor([1, 5], dtype=torch.int32))
+
+    def test_overlap_false_waits_before_worker_compute(self):
+        """Both schedules consume identical banks; only the overlap schedule defers waits."""
+        for overlap in (False, True):
+            with self.subTest(overlap=overlap):
+                module = DeepseekSparseAttention(
+                    config=_config(), context={"cp_size": 2}, kv_cp_size=2,
+                    cp_comm_overlap=overlap, indexer_load_balance="zigzag",
+                )
+                events = []
+                query = torch.randn(1, 2, 2, 4)
+                key = torch.randn(1, 2, 1, 4, requires_grad=True)
+                weights = torch.ones(1, 2, 2)
+                selected = torch.tensor([[1, 0, -1], [0, -1, -1]], dtype=torch.int32)
+                metadata = SimpleNamespace(batch_plan=SimpleNamespace(
+                    for_ratio=lambda _ratio: SimpleNamespace(index_key=None)))
+                inputs = SparseAttentionInputs((query, key, weights), (query, key, query, key), metadata, False)
+
+                def _consume(*_args):
+                    events.append("index_wait")
+                    return key, key
+
+                def _prepare(*_args):
+                    events.append("worker_projection")
+                    return query, weights
+
+                def _select(*_args):
+                    events.append("li_and_topk_launch")
+                    self.assertFalse(_args[2].requires_grad)
+                    return SimpleNamespace(wait=lambda: events.append("topk_wait") or selected)
+
+                main = SimpleNamespace(wait=lambda: events.append("main_wait") or (key, key))
+                with patch.object(module, "_launch_worker_inputs", return_value=object()), \
+                        patch.object(module, "_launch_index_bank"), \
+                        patch.object(module, "_launch_main_banks", return_value=main), \
+                        patch.object(module, "_consume_index_bank", side_effect=_consume), \
+                        patch.object(module, "_prepare_worker_queries", side_effect=_prepare), \
+                        patch.object(module, "_select_worker_queries", side_effect=_select):
+                    result = module.exchange_attention(inputs)
+                self.assertIs(result.index_states[1], key)
+                torch.testing.assert_close(result.selected[:, 0], selected, rtol=0, atol=0)
+                if overlap:
+                    self.assertLess(events.index("worker_projection"), events.index("index_wait"))
+                    self.assertLess(events.index("li_and_topk_launch"), events.index("main_wait"))
+                else:
+                    self.assertLess(events.index("index_wait"), events.index("worker_projection"))
+                    self.assertLess(events.index("main_wait"), events.index("worker_projection"))
+                self.assertEqual(events.count("main_wait"), 1)
+                self.assertEqual(events.count("topk_wait"), 1)
