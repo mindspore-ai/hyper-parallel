@@ -189,7 +189,7 @@ if __name__ == '__main__':
     }
     setup(
         name='hyper-parallel',
-        version='1.2.0.dev0',
+        version='1.2.0',
         author=(
             'The HyperParallel team with the help of all our contributors '
             '(https://github.com/mindspore-ai/hyper-parallel/graphs/contributors)'
