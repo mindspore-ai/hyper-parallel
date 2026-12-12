@@ -74,9 +74,19 @@ class _PrecomputedChunkLoss(torch.autograd.Function):
         chunk_size: int,
         ignore_index: int,
     ) -> torch.Tensor:
-        """Compute the loss sum and retain accumulated first-order gradients."""
+        """Compute the loss sum and retain accumulated first-order gradients.
+
+        Args:
+            ctx: Autograd context storing the precomputed gradients.
+            hidden_states: Local activations in batch, sequence, hidden layout.
+            head_weight: Output projection weight in vocabulary, hidden layout.
+            targets: Aligned token labels.
+            chunk_size: Number of sequence positions evaluated per chunk.
+            ignore_index: Label value excluded from the loss.
+        """
         grad_hidden = torch.empty_like(hidden_states)
-        grad_weight = torch.zeros_like(head_weight)
+        # Avoid repeated low-precision rounding across output-head gradient chunks.
+        grad_weight = torch.zeros_like(head_weight, dtype=torch.float32)
         loss_sum = torch.zeros((), dtype=torch.float32, device=hidden_states.device)
 
         grad_and_value = torch.func.grad_and_value(
@@ -107,7 +117,12 @@ class _PrecomputedChunkLoss(torch.autograd.Function):
     @once_differentiable
 
     def backward(ctx: Any, grad_loss_sum: torch.Tensor | None) -> tuple:
-        """Replay private gradients with the Trainer's upstream scale."""
+        """Replay private gradients with the Trainer's upstream scale.
+
+        Args:
+            ctx: Autograd context containing saved gradients.
+            grad_loss_sum: Upstream scalar gradient, or None when unused.
+        """
         if grad_loss_sum is None:
             return None, None, None, None, None
         grad_hidden, grad_weight = ctx.saved_tensors
@@ -356,7 +371,15 @@ class ChunkedCausalLMLoss(nn.Module):
         model_inputs: Mapping[str, Any],
         loss_inputs: Mapping[str, Any],
     ) -> dict[str, Any]:
-        """Move labels to the model-family no-full-logits protocol."""
+        """Move labels to the model-family no-full-logits protocol.
+
+        Args:
+            model_inputs: Forward keyword arguments for the bound model.
+            loss_inputs: Labels and optional token mask supplied by the batcher.
+
+        Returns:
+            Model inputs extended with aligned chunked-loss arguments.
+        """
         if not self._model_is_bound:
             raise RuntimeError("ChunkedCausalLMLoss must be bound before model forward")
         targets = loss_inputs.get("shift_labels")

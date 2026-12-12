@@ -14,11 +14,14 @@
 # ============================================================================
 """Model-owned forward installation for Qwen dense and MoE VLM CP."""
 
+from __future__ import annotations
+
 from functools import partial, wraps
 from typing import Any
 
 import torch
 from torch.nn import functional
+from transformers.masking_utils import create_causal_mask, create_recurrent_attention_mask
 
 from hyper_parallel.distributed.encoder_parallel.contracts import EncoderFeature
 from hyper_parallel.models import HyperAutoModelForImageTextToText
@@ -69,6 +72,28 @@ def _validate_cp_forward_inputs(model: Any, args: tuple[Any, ...], kwargs: dict[
     logits_to_keep = kwargs.get("logits_to_keep", 0)
     if isinstance(logits_to_keep, torch.Tensor) or logits_to_keep != 0:
         raise ValueError("Qwen VLM CP requires logits_to_keep=0")
+
+
+def _cp_attention_masks(model: Any, geometry: QwenVLMCPInputs,
+                        hidden: torch.Tensor) -> dict[str, torch.Tensor | None]:
+    """Preserve native mask construction in the global sequence coordinate system."""
+    # Mask builders use embedding shape/dtype/device, not embedding values. A view
+    # supplies the global length without gathering or allocating global activations.
+    global_hidden = hidden[:, :1].expand(-1, geometry.input_ids.shape[1], -1)
+    mask_kwargs = {
+        "config": model.model.language_model.config,
+        "inputs_embeds": global_hidden,
+        "attention_mask": geometry.attention_mask,
+        "past_key_values": None,
+        "position_ids": None,
+    }
+    # Ulysses consumes the complete mask after sequence exchange. KV all-gather
+    # wrappers select the local query rows while retaining all global key columns.
+    full_mask = create_causal_mask(**mask_kwargs)
+    recurrent_mask = create_recurrent_attention_mask(**mask_kwargs)
+    if recurrent_mask is not None:
+        recurrent_mask = recurrent_mask[:, geometry.start:geometry.stop].contiguous()
+    return {"full_attention": full_mask, "linear_attention": recurrent_mask}
 
 
 def install_qwen_vlm_cp_forward(model: Any, *, cp_enabled: bool = True) -> None:
@@ -136,7 +161,7 @@ def install_qwen_vlm_cp_forward(model: Any, *, cp_enabled: bool = True) -> None:
         output = forward_impl(
             input_ids=None, inputs_embeds=hidden,
             position_ids=positions[..., geometry.start:geometry.stop].contiguous(),
-            attention_mask={"full_attention": None, "linear_attention": None}, **kwargs,
+            attention_mask=_cp_attention_masks(model, geometry, hidden), **kwargs,
         )
         if chunked:
             if anchor is not None:
