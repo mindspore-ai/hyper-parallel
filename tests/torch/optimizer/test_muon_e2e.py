@@ -117,3 +117,13 @@ def test_muon_e2e_callbacks():
         TorchCase(_TEST_MUON_E2E, "test_muon_ns_transform_fn_qkv_split_parity", None, 1),
         TorchCase(_TEST_MUON_E2E, "test_muon_post_update_fn_context", None, 1),
     ])
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="allcards", essential_mark="essential")
+def test_muon_shard_exchange_uneven_4p():
+    """Feature: Multi-axis Muon shard communication.
+
+    Description: Route uneven column and row shards to one owner across four ranks.
+    Expectation: The owner receives each full input and each rank gets precisely its updated shard.
+    """
+    parallel_run([TorchCase(_TEST_MUON_E2E, "test_muon_shard_exchange_uneven_4p", None, 4)])
