@@ -20,6 +20,8 @@ that callers do not need to deal with API details directly.
 
 from __future__ import annotations
 
+from threading import local
+
 import torch
 
 
@@ -33,12 +35,20 @@ class DeviceTimer:
         ...  # Device work
         elapsed_ms = timer.stop()
 
-    Only the **end** event is synchronised (light-weight); the start
-    and end events are recorded on ``torch.accelerator.current_stream()``.
+    Nested measurements use a per-thread stack. Both events are synchronised
+    before reading elapsed time; each event is
+    recorded on ``torch.accelerator.current_stream()`` at its call site.
     """
 
     def __init__(self) -> None:
-        self._start_event: torch.Event | None = None
+        """Create thread-local storage for nested device measurements."""
+        self._state = local()
+
+    def _events(self) -> list[torch.Event]:
+        """Return this thread's pending nested measurements."""
+        if not hasattr(self._state, "events"):
+            self._state.events = []
+        return self._state.events
 
     def start(self) -> None:
         """Record the start event on the current accelerator stream.
@@ -52,7 +62,7 @@ class DeviceTimer:
             )
         ev = torch.Event(enable_timing=True)
         ev.record(torch.accelerator.current_stream())
-        self._start_event = ev
+        self._events().append(ev)
 
     def stop(self) -> float:
         """Record the end event, synchronise, and return elapsed milliseconds.
@@ -61,7 +71,8 @@ class DeviceTimer:
             RuntimeError: If ``start()`` was not called or no accelerator is
                 available.
         """
-        if self._start_event is None:
+        events = self._events()
+        if not events:
             raise RuntimeError(
                 "Cannot stop DeviceTimer: start() was not called"
             )
@@ -69,9 +80,18 @@ class DeviceTimer:
             raise RuntimeError(
                 "Cannot stop DeviceTimer: no accelerator available"
             )
+        # Event recording and synchronisation can re-enter dispatch. Consume
+        # this measurement before calling the backend, keeping its event local.
+        start_event = events.pop()
         end_event = torch.Event(enable_timing=True)
         end_event.record(torch.accelerator.current_stream())
+        # Waiting for the end event alone does not establish completion of a
+        # start event recorded on another stream.
         end_event.synchronize()
-        duration_ms = self._start_event.elapsed_time(end_event)
-        self._start_event = None
+        start_event.synchronize()
+        duration_ms = start_event.elapsed_time(end_event)
         return duration_ms
+
+    def reset(self) -> None:
+        """Discard pending measurements after workers finish or a pass aborts."""
+        self._state = local()
