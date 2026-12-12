@@ -174,7 +174,7 @@ def resolve_data_paths(
         if file_suffix == ".arrow" and current_path.endswith(file_suffix) and os.path.isfile(current_path):
             file_paths.append(current_path)
             continue
-        if file_suffix == ".bin" and os.path.isfile(current_path + ".bin"):
+        if file_suffix == ".bin" and (current_path.startswith("s3://") or os.path.isfile(current_path + ".bin")):
             file_paths.append(current_path)
             continue
         if not os.path.isdir(current_path):

@@ -27,7 +27,7 @@ import difflib
 import importlib
 import inspect
 import types
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import MISSING, fields, is_dataclass, replace
 from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
@@ -132,7 +132,7 @@ def _target_hints(target: object, *, path: str) -> dict[str, object]:
 
 
 # Annotations whose payload is a container of other values.
-_COLLECTION_TYPES: tuple[type, ...] = (list, tuple, dict, Mapping)
+_COLLECTION_TYPES: tuple[type, ...] = (list, tuple, dict, Mapping, Sequence)
 
 
 def _normalize_sequence(
@@ -234,7 +234,7 @@ def _normalize_collection(
     path: str,
 ) -> object:
     """Normalize a value against a list, tuple, or mapping annotation."""
-    if origin is list or annotation is list:
+    if origin in (list, Sequence) or annotation is list:
         return _normalize_sequence(
             value,
             (args[0] if args else Any,),
