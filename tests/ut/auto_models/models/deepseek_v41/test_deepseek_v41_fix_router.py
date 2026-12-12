@@ -182,9 +182,8 @@ replace:
         hidden = torch.randn(1, tokens, 4, requires_grad=True)
         reference_states = hidden.detach().clone().requires_grad_()
         images = torch.arange(tokens).view(1, -1) % 3 == 0 if multimodal else None
-        with patch.object(module.experts, "configure") as configure, patch.object(
-            module.experts, "_executor", Mock(side_effect=self._execute_mega_experts),
-        ):
+        runtime = SimpleNamespace(executor=Mock(side_effect=self._execute_mega_experts), started=False)
+        with patch.object(module.experts, "configure") as configure, patch.object(module.experts, "_runtime", runtime):
             compute = ep_adapter.deepseek_v41_megamoe_compute_fn(
                 module=module, mesh=None, tp_mesh=None, cp_mesh=None, ep_mesh=None, fix_router=fixed,
             )

@@ -497,15 +497,27 @@ class TestDeepseekV41MegaMoe(unittest.TestCase):
     def test_configured_experts_share_runtime_resources(self) -> None:
         """Feature: DSV4.1 automatic-token integration.
         Description: Configured experts share workspace and retain explicit cleanup.
-        Expectation: Share compatible execution resources and close them through the existing lifecycle.
+        Expectation: Reuse one executor per compatible set and close each shared runtime once.
         """
-        model = nn.ModuleList([DeepseekV41MegaMoeExperts(module=_source()) for _ in range(2)])
+        model = nn.ModuleList([
+            DeepseekV41MegaMoeExperts(module=_source()),
+            DeepseekV41MegaMoeExperts(module=_source()),
+            DeepseekV41MegaMoeExperts(module=_source(), dispatch_mode="pull"),
+        ])
         for experts in model:
             self.addCleanup(experts.close_runtime)
             experts.configure(None, 2)
-        DeepseekV41MegaMoeExperts.prepare_runtime_group(list(model))
-        self.assertIs(model[0]._executor._resource_group, model[1]._executor._resource_group)
-        self.assertTrue(all(experts._executor is not None for experts in model))
-        for experts in model:
-            experts.close_runtime()
+        discarded = model[1]._executor
+        with patch.object(discarded, "close", wraps=discarded.close) as retire:
+            DeepseekV41MegaMoeExperts.prepare_runtime_group(list(model))
+            DeepseekV41MegaMoeExperts.prepare_runtime_group(list(model))
+        retire.assert_called_once_with()
+        executor = model[0]._executor
+        self.assertIs(model[1]._executor, executor)
+        self.assertIsNot(model[2]._executor, executor)
+        self.assertEqual(len(list(model.parameters())), 6)
+        with patch.object(executor, "close", wraps=executor.close) as close:
+            for experts in model:
+                experts.close_runtime()
+        close.assert_called_once_with()
         self.assertTrue(all(experts._executor is None for experts in model))

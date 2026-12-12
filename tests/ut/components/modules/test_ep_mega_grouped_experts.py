@@ -42,13 +42,11 @@ from tests.common.mark_utils import arg_mark
 class _Executor(nn.Module):
     """Parameterless boundary double with differentiable inputs and explicit resources."""
 
-    shared = []
-
     def __init__(self, **options: Any) -> None:
         super().__init__()
         self.options = options
         self.received_weights = None
-        self.closed = False
+        self.close_count = 0
 
     def forward(self, hidden: torch.Tensor, ids: torch.Tensor, probabilities: torch.Tensor,
                 *, expert_weights: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
@@ -57,14 +55,9 @@ class _Executor(nn.Module):
         self.received_weights = expert_weights
         return hidden * (probabilities.sum() + sum(weight.sum() for weight in expert_weights))
 
-    @staticmethod
-    def share_execution_resources(executors: list) -> None:
-        """Record native resource sharing without allocating hardware state."""
-        _Executor.shared.append(tuple(executors))
-
     def close(self) -> None:
         """Record deterministic resource release."""
-        self.closed = True
+        self.close_count += 1
 
 
 class _PackedSource(nn.Module):
@@ -105,7 +98,6 @@ class TestEPMegaGroupedExperts(unittest.TestCase):
         experimental.MegaMoeTuningOptions = SimpleNamespace
         self.addCleanup(patch.stopall)
         patch.dict(sys.modules, {"hyper_multicore": package, "hyper_multicore.experimental": experimental}).start()
-        _Executor.shared.clear()
 
     @staticmethod
     def _bind(module: EPMegaGroupedExperts, *, ep: int = 2, tp: int = 1, pp: int = 1,
@@ -154,7 +146,6 @@ class TestEPMegaGroupedExperts(unittest.TestCase):
                 self.assertFalse(hasattr(module, "_runtime"))
                 prepare_module_runtimes(module)
                 close_module_runtimes(module)
-        self.assertEqual(_Executor.shared, [])
 
     @arg_mark(
         plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",
@@ -314,41 +305,57 @@ class TestEPMegaGroupedExperts(unittest.TestCase):
         plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",
         card_mark="onecard", essential_mark="essential",
     )
-    def test_serial_layers_share_once_and_wrappers_do_not_duplicate_owners(self) -> None:
+    def test_serial_layers_reuse_one_executor_per_compatible_group(self) -> None:
         """Feature: EP-only Mega expert execution.
-        Description: Prepare after materialization, share scratch once and release explicitly.
-        Expectation: Share compatible workspaces once and release every native executor.
+        Description: Prepare compatible layers through a transparent wrapper alongside a different transport.
+        Expectation: Reuse one executor for each group, with layer-local weights and one close per executor.
         """
         first = GroupedExperts(config=self.config, megakernel=True, context={"ep_size": 2})
         second = GroupedExperts(config=self.config, megakernel=True, context={"ep_size": 2})
         group = self._bind(first)
         self._bind(second, group=group)
-        model = nn.ModuleList([_Wrapper(first), second])
-        prepare_module_runtimes(model)
-        prepare_module_runtimes(model)
-        self.assertEqual(len(_Executor.shared), 1)
-        self.assertEqual(len(_Executor.shared[0]), 2)
-        executors = _Executor.shared[0]
+        pull = GroupedExperts(config=self.config, megakernel=True, context={"ep_size": 2}, dispatch_mode="pull")
+        self._bind(pull, group=group)
+        model = nn.ModuleList([_Wrapper(first), second, pull])
+        with patch("hyper_multicore.MegaMoeExperts", side_effect=_Executor) as construct:
+            prepare_module_runtimes(model)
+            prepare_module_runtimes(model)
+        self.assertEqual(construct.call_count, 2)
+        executor = first._runtime.executor
+        self.assertIs(second._runtime.executor, executor)
+        self.assertIsNot(pull._runtime.executor, executor)
+        self.assertEqual(len(list(model.parameters())), 6)
+        inputs = (torch.ones(2, 6), torch.zeros(2, 2, dtype=torch.int64), torch.ones(2, 2))
+        (first(*inputs) + second(*inputs)).sum().backward()
+        self.assertIs(executor.received_weights[0], second.gate_up_proj)
+        for layer in (first, second):
+            self.assertIsNotNone(layer.gate_up_proj.grad)
+            self.assertIsNotNone(layer.down_proj.grad)
+        pull_executor = pull._runtime.executor
         close_module_runtimes(model)
         close_module_runtimes(model)
-        self.assertTrue(all(executor.closed for executor in executors))
-        self.assertIsNone(first._runtime.executor)
+        self.assertEqual(executor.close_count, 1)
+        self.assertEqual(pull_executor.close_count, 1)
+        self.assertTrue(all(layer._runtime.executor is None for layer in (first, second, pull)))
 
     @arg_mark(
         plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",
         card_mark="onecard", essential_mark="essential",
     )
-    def test_failed_share_releases_new_executors(self) -> None:
+    def test_failed_construction_can_be_retried(self) -> None:
         """Feature: EP-only Mega expert execution.
-        Description: A failed runtime preparation leaves no half-prepared native holder.
-        Expectation: Close newly configured executors and leave no partially prepared runtime.
+        Description: A failed executor construction is followed by a successful retry.
+        Expectation: Leave the holder unprepared on failure and configure it on retry.
         """
         module = GroupedExperts(config=self.config, megakernel=True, context={"ep_size": 2})
         self._bind(module)
-        with patch.object(_Executor, "share_execution_resources", side_effect=RuntimeError("share failed")):
-            with self.assertRaisesRegex(RuntimeError, "share failed"):
+        with patch("hyper_multicore.MegaMoeExperts", side_effect=RuntimeError("construction failed")):
+            with self.assertRaisesRegex(RuntimeError, "construction failed"):
                 prepare_module_runtimes(module)
         self.assertIsNone(module._runtime.executor)
+        prepare_module_runtimes(module)
+        self.assertIsNotNone(module._runtime.executor)
+        close_module_runtimes(module)
 
     @arg_mark(
         plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",
@@ -366,7 +373,7 @@ class TestEPMegaGroupedExperts(unittest.TestCase):
         with patch("hyper_multicore.MegaMoeExperts", return_value=executor):
             with self.assertRaisesRegex(RuntimeError, "parameterless"):
                 prepare_module_runtimes(module)
-        self.assertTrue(executor.closed)
+        self.assertEqual(executor.close_count, 1)
         self.assertIsNone(module._runtime.executor)
 
     @arg_mark(

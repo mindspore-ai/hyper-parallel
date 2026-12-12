@@ -167,9 +167,7 @@ class TestV41SharedExpert(unittest.TestCase):
                 def execute(hidden_states: torch.Tensor, *_args: object,
                             expert_group: tuple = tuple(experts), **_kwargs: object) -> torch.Tensor:
                     """Check sharing at the actual executor boundary without native hardware."""
-                    # The shared resource group is intentionally private to the executors.
-                    self.assertIs(expert_group[0]._executor._resource_group,  # pylint: disable=protected-access
-                                  expert_group[1]._executor._resource_group)  # pylint: disable=protected-access
+                    self.assertIs(expert_group[0]._executor, expert_group[1]._executor)
                     return torch.zeros_like(hidden_states)
 
                 with (patch.object(DeepseekV41MegaMoeExperts, 'prepare_runtime_group',
@@ -180,6 +178,10 @@ class TestV41SharedExpert(unittest.TestCase):
                         self.assertTrue(torch.isfinite(output).all())
                 prepare.assert_called_once_with(experts)
                 self.assertEqual(forward.call_count, 4)
+                for call, expert in zip(forward.call_args_list, experts * 2):
+                    gate_up, down = call.kwargs["expert_weights"]
+                    self.assertIs(gate_up, expert.gate_up_proj)
+                    self.assertIs(down, expert.down_proj)
 
     def test_shifted_mhc_preserves_dspark_targets_and_backbone_gradients(self) -> None:
         """Keep DSpark targets and backbone training equivalent after mHC replacement.
