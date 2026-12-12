@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Expert-parallel compute factory for Qwen3.5-MoE and Qwen3.6."""
+"""Expert-parallel compute factory for Qwen3.5-MoE."""
 
 from typing import Any, Callable
 

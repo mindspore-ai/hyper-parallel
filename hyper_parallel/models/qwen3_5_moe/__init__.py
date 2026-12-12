@@ -12,4 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Qwen3.5-MoE model family package used by Qwen3.6-A3B checkpoints."""
+"""Qwen3.5-MoE model family package."""

@@ -4,7 +4,7 @@
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-# http://www.apache.org/licenses/LICENSE-2.0
+#     http://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -12,21 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Architecture and sharding contracts for Qwen3.5-MoE and Qwen3.6."""
+"""Qwen3.5-MoE model identity: HP-native text decoder plus the VLM adapter."""
 
 from collections.abc import Mapping
 from typing import Any
 
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.qwen3_5.adapter.checkpoint import export_text_checkpoint
-from hyper_parallel.models.qwen3_5.adapter.registration import _load_replacements
 from hyper_parallel.models.qwen3_5.adapter.materialization import register_rotary_materialization
 from hyper_parallel.models.qwen3_5_moe.adapter.policies.sharding import get_fsdp_execution_order
-from hyper_parallel.models.registry import register_model_adapter
-from hyper_parallel.models.validation_spec import DataValidationSpec, ModelValidationSpec
-
-
-_VISION_FIELDS = ("pixel_values", "image_grid_thw")
+from hyper_parallel.models.registry import register_custom_model, register_model_adapter
 
 
 def _load_sharding_rules():
@@ -64,9 +59,14 @@ def _load_encoder_parallel():
     return get_encoder_parallel_spec()
 
 
+def _load_replacements():
+    """Return the Qwen VLM model binding through the replacement module."""
+    from hyper_parallel.models.qwen3_5.adapter import registration  # pylint: disable=C0415
+    return registration._load_replacements()  # noqa: SLF001  # shared Qwen3.5 replacement module
+
+
 def _project_input_identity(
-    model_inputs: Mapping[str, Any],
-    loss_inputs: Mapping[str, Any],
+    model_inputs: Mapping[str, Any], loss_inputs: Mapping[str, Any],
 ) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
     """Expose replicated geometry and local targets as separate hash inputs."""
     geometry = model_inputs.get("vlm_cp_inputs")
@@ -85,16 +85,30 @@ def _project_input_identity(
     return projected_model, projected_loss
 
 
-def _load_validation() -> ModelValidationSpec:
+def _load_validation():
     """Declare Qwen MoE VLM input identity for context-parallel validation."""
+    from hyper_parallel.models.validation_spec import (  # pylint: disable=C0415
+        DataValidationSpec,
+        ModelValidationSpec,
+    )
+
+    vision_fields = ("pixel_values", "image_grid_thw")
     return ModelValidationSpec(data=DataValidationSpec(
-        cp_replicated_forward_fields=(*_VISION_FIELDS, "vlm_cp_inputs"),
-        modality_fields=_VISION_FIELDS,
+        cp_replicated_forward_fields=(*vision_fields, "vlm_cp_inputs"),
+        modality_fields=vision_fields,
         input_identity_projection=_project_input_identity,
     ))
 
 
-QWEN3_5_MOE_ADAPTER_SPEC = ModelAdapterSpec(
+QWEN3_5_MOE_TEXT_SPEC = ModelAdapterSpec(
+    checkpoint_export=export_text_checkpoint,
+    architecture="Qwen3_5MoeForCausalLM",
+    model_type="qwen3_5_moe_text",
+    loss=_load_loss,
+    sharding_rules=_load_sharding_rules,
+)
+
+QWEN3_5_MOE_SPEC = ModelAdapterSpec(
     materialization=register_rotary_materialization,
     architecture="Qwen3_5MoeForConditionalGeneration",
     model_type="qwen3_5_moe",
@@ -106,15 +120,18 @@ QWEN3_5_MOE_ADAPTER_SPEC = ModelAdapterSpec(
     validation=_load_validation,
 )
 
-QWEN3_5_MOE_TEXT_ADAPTER_SPEC = ModelAdapterSpec(
-    checkpoint_export=export_text_checkpoint,
-    materialization=register_rotary_materialization,
-    architecture="Qwen3_5MoeForCausalLM",
-    model_type="qwen3_5_moe_text",
-    loss=_load_loss,
-    replacements=_load_replacements,
-    sharding_rules=_load_sharding_rules,
+# The HP-native text decoder replaces the Transformers implementation unless
+# the recipe selects force_hf.
+register_custom_model(
+    "Qwen3_5MoeForCausalLM",
+    "hyper_parallel.models.qwen3_5_moe.modeling_qwen3_5_moe",
+    "Qwen3_5MoeForCausalLM",
 )
+register_model_adapter(QWEN3_5_MOE_SPEC)
 
-register_model_adapter(QWEN3_5_MOE_ADAPTER_SPEC)
-register_model_adapter(QWEN3_5_MOE_TEXT_ADAPTER_SPEC)
+# The directory's canonical registration entry is the text decoder; the VLM
+# spec self-registers on import next to it.
+MODEL_SPEC = QWEN3_5_MOE_TEXT_SPEC
+
+
+__all__ = ["MODEL_SPEC", "QWEN3_5_MOE_SPEC", "QWEN3_5_MOE_TEXT_SPEC"]
