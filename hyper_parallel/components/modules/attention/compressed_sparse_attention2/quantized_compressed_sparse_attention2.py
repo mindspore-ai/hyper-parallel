@@ -98,7 +98,7 @@ class QuantizedCompressedSparseAttention2Module(CompressedSparseAttention2Module
     """Bind producer-side CSA2 policies for local and parallel variants."""
 
     def __init__(self, module: nn.Module | None = None, *, config: Any = None, layer_idx: int = 0,
-                 replace_indexer: bool = True, use_fused_ops: bool = False,
+                 replace_indexer: bool = True, use_fused_ops: bool = False, indexer_paged_k: bool = False,
                  low_precision: LowPrecisionConfig | None = None,
                  context: Mapping[str, Any] | None = None) -> None:
         """Construct attention and bind explicit or enabled context cache policies.
@@ -109,11 +109,12 @@ class QuantizedCompressedSparseAttention2Module(CompressedSparseAttention2Module
             layer_idx: Layer index used for construction from config.
             replace_indexer: Whether to adapt the source Indexer.
             use_fused_ops: Whether to use fused attention and Indexer operations.
+            indexer_paged_k: Share Indexer key pages across document prefixes.
             low_precision: Explicit cache policy, taking precedence over context.
             context: Runtime context containing the enabled cache policy.
         """
         super().__init__(module, config=config, layer_idx=layer_idx,
-                         replace_indexer=replace_indexer, use_fused_ops=use_fused_ops)
+                         replace_indexer=replace_indexer, use_fused_ops=use_fused_ops, indexer_paged_k=indexer_paged_k)
         if low_precision is None:
             policy = context.get("low_precision") if isinstance(context, Mapping) else None
             if isinstance(policy, LowPrecisionConfig) and policy.enabled:
