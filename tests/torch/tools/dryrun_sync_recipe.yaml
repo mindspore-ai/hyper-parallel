@@ -171,7 +171,7 @@ memory:
   stacks: all
 
 dry_run:
-  ranks: [0]
+  rank_id: 0
   snapshot:
     path: @OUTPUT_ROOT@/dryrun_snapshots
     stack_depth: 64

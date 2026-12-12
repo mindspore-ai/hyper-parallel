@@ -93,6 +93,12 @@ class HyperModelsDryRunRunner:
         self.config.dry_run = dry_run
         runtime = self._get_runtime()
         dry_run.validate(world_size=runtime.world_size)
+        if dry_run.rank_id != runtime.rank:
+            raise ValueError(
+                f"dry_run.rank_id {dry_run.rank_id} is not the rank this worker plays "
+                f"({runtime.rank}); the CLI skips the other workers, so a mismatched pair "
+                "would simulate another rank's shards under this rank's snapshot directory"
+            )
         if self.config.training.micro_batch_size < 1:
             raise ValueError("training.micro_batch_size must be >= 1")
         self._validate_unsupported_features()
@@ -381,7 +387,7 @@ class HyperModelsDryRunRunner:
         self._initialize_flat_buffers(base.model)
         tracker = LogicalMemoryTracker(
             self._simulation_device,
-            self._get_runtime().local_rank,
+            self._get_runtime().torch_device(self._simulation_device).index or 0,
             stack_depth=self.config.dry_run.snapshot.stack_depth,
         )
         trainer = TextTrainer.__new__(TextTrainer)
