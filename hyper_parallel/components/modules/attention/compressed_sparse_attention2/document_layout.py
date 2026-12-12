@@ -50,6 +50,20 @@ def _document_block_indices(plan: DocumentBlockPlan, device: torch.device) -> tu
 
 
 @dataclass(frozen=True)
+class TensorDocumentBlockPlan:
+    """Complete document blocks with a symbolic number of block starts."""
+
+    ratio: int
+    starts: torch.Tensor
+
+    def indices(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        """Derive pooling rows from dynamically sized block starts."""
+        starts = self.starts.to(device)
+        rows = starts.unsqueeze(1) + torch.arange(self.ratio, device=device)
+        return rows.flatten(), starts
+
+
+@dataclass(frozen=True)
 class SharedCompressedPackedSequence:
     """Compact sample boundaries for one contiguous CP query shard."""
 
@@ -66,6 +80,7 @@ class SharedCompressedPackedSequence:
     _prepared_bounds: dict[tuple[torch.device, int], torch.Tensor] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
+    graph_block_starts: dict[str, torch.Tensor] = field(default_factory=dict, init=False, repr=False, compare=False)
     _packing_alignment: int = field(default=0, init=False, repr=False, compare=False)
     _compression_rope: dict[int, tuple] = field(default_factory=dict, init=False, repr=False, compare=False)
     _snapshot: dict[str, Any] = field(default_factory=dict, init=False, repr=False, compare=False)
@@ -85,15 +100,24 @@ class SharedCompressedPackedSequence:
     _use_prepared_packing_inputs: bool = field(default=False, init=False, repr=False, compare=False)
     _restored_from_packing_tensors: bool = field(default=False, init=False, repr=False, compare=False)
 
-    def prepare_packing_geometry(self, device: torch.device) -> None:
+    def prepare_packing_geometry(
+            self, device: torch.device, *, document_block_ratios: tuple[int, ...] = (),
+    ) -> None:
         """Prepare CP1 graph metadata independently of compression or indexing.
 
         The runtime calls this before capture. Eager retains its real boundaries;
         graph inputs carry token-shaped metadata, not a variable document list.
         """
         if self.local_query_start != 0 or self.local_query_length != self.global_sequence_length:
+            if any(ratio > 1 for ratio in document_block_ratios):
+                raise ValueError("Graph document compression requires the complete local sequence (CP=1)")
             return
         self.segment_start_mask(device)
+        for ratio in document_block_ratios:
+            if ratio <= 1:
+                continue
+            _, starts = self._complete_document_blocks(ratio).indices(torch.device("cpu"))
+            self.graph_block_starts[str(ratio)] = starts.to(device)
         object.__setattr__(self, "_use_prepared_packing_inputs", True)
 
     def router_metadata(self, device: torch.device) -> tuple[torch.Tensor, int]:
@@ -299,9 +323,8 @@ class SharedCompressedPackedSequence:
     def is_compression_aligned(self, compress_ratio: int) -> bool:
         """Report whether every document boundary lies on a complete-block edge.
 
-        Eager reads the real boundaries; graph packing inputs read the alignment
-        the graph boundary validated before capture. Both answer the same
-        question for the same batch.
+        Eager checks the batch's boundaries. The graph uses the alignment
+        guaranteed for every input to the selected packing mode.
 
         Args:
             compress_ratio: Compression ratio of the consuming layer.
@@ -315,27 +338,37 @@ class SharedCompressedPackedSequence:
     def compressed_key_length(self, compress_ratio: int) -> int:
         """Return the total number of complete compressed keys in the batch.
 
-        For alignment-validated graph packing inputs the contiguous count equals
-        the per-document sum; eager keeps exact arithmetic for natural lengths.
+        Aligned graph inputs use the contiguous count. Other inputs use
+        the sum of complete blocks across their original documents.
 
         Args:
             compress_ratio: Compression ratio of the consuming layer.
         """
         ratio = max(1, compress_ratio)
         if self._restored_from_packing_tensors:
-            return self.local_query_length // ratio
+            starts = self.graph_block_starts.get(str(ratio))
+            return starts.shape[0] if starts is not None else self.local_query_length // ratio
         boundaries = self.document_boundaries()
         return sum((end - start) // ratio for start, end in zip(boundaries, boundaries[1:]))
 
-    def block_plan(self, ratio: int) -> Any:
+    def block_plan(self, ratio: int) -> DocumentBlockPlan | TensorDocumentBlockPlan | None:
         """Return complete local document blocks; CP ownership is planned by its member."""
-        if self._restored_from_packing_tensors or ratio <= 1:
+        if ratio <= 1:
             return None
-        boundaries = self.document_boundaries()
-        if self.local_query_length % ratio == 0 and all(value % ratio == 0 for value in boundaries):
+        if self._restored_from_packing_tensors:
+            starts = self.graph_block_starts.get(str(ratio))
+            return TensorDocumentBlockPlan(ratio, starts) if starts is not None else None
+        if self.local_query_length % ratio == 0 and all(
+                boundary % ratio == 0 for boundary in self.document_boundaries()
+        ):
             return None
         if self.local_query_start or self.local_query_length != self.global_sequence_length:
             raise ValueError("local document block planning requires the complete local sequence")
+        return self._complete_document_blocks(ratio)
+
+    def _complete_document_blocks(self, ratio: int) -> DocumentBlockPlan:
+        """Enumerate each document's complete blocks in compact key order."""
+        boundaries = self.document_boundaries()
         blocks = tuple((start, (end - start) // ratio) for start, end in zip(boundaries, boundaries[1:])
                        if (end - start) // ratio)
         return DocumentBlockPlan(ratio, blocks)
@@ -384,7 +417,7 @@ class SharedCompressedPackedSequence:
         if self._use_prepared_packing_inputs:
             return [self._prepared_starts, self._prepared_positions,
                     self._prepared_masks, self._prepared_sequences,
-                    self._prepared_minima], ("packing", self._packing_alignment)
+                    self._prepared_minima, self.graph_block_starts], ("packing", self._packing_alignment)
         return [self.cu_seq_lens], (self.local_query_start, self.local_query_length, self.global_sequence_length)
 
     @classmethod
@@ -392,7 +425,7 @@ class SharedCompressedPackedSequence:
         """Restore prepared metadata without reading boundary values during capture."""
         if context[0] != "packing":
             return cls(children[0], *context)
-        starts, positions, masks, sequences, minima = children
+        starts, positions, masks, sequences, minima, blocks = children
         reference = next(iter(starts.values()))
         length = reference.shape[-1]
         packed = cls(reference.new_empty(0), 0, length, length)
@@ -401,6 +434,7 @@ class SharedCompressedPackedSequence:
         packed._prepared_masks.update(masks)
         packed._prepared_sequences.update(sequences)
         packed._prepared_minima.update(minima)
+        packed.graph_block_starts.update(blocks)
         object.__setattr__(packed, "_packing_alignment", context[1])
         object.__setattr__(packed, "_use_prepared_packing_inputs", True)
         object.__setattr__(packed, "_restored_from_packing_tensors", True)
