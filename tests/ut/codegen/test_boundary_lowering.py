@@ -838,7 +838,10 @@ class Host(Base):
 
 def test_native_packed_decoder_lowering_runs_at_cp1(tmp_path):
     """The actual Qwen packed branch must work without CP or an inherited forward."""
-    target = "hyper_parallel.models.qwen3_5.adapter.linear_attention_decoder.qwen3_5_linear_attention_decoder_wrapper"
+    target = (
+        "hyper_parallel.models.qwen3_5.components.linear_attention_decoder."
+        "qwen3_5_linear_attention_decoder_wrapper"
+    )
     patches = build_strategy_patches(
         (SourceObservation(match=("layer",), inner_wrapper_target=target),),
         boundary_classes={"layer": "Layer"},

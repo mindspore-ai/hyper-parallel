@@ -12,4 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Model-owned packed linear-attention runtime inputs."""
+"""Module-replacement declarations shared by the Qwen3.5 families."""
+
+from typing import Any
+
+
+def load_replacements() -> Any:
+    """Return the gated linear-attention family used by every Qwen3.5 decoder.
+
+    The provider is a module: the build pipeline reads ``get_replacement_rules``
+    from it, so the component package stays the single source of truth for which
+    source modules become which HyperParallel families.
+    """
+    from hyper_parallel.components.modules.attention import gated_delta_net  # pylint: disable=C0415
+    return gated_delta_net
+
+
+__all__ = ["load_replacements"]

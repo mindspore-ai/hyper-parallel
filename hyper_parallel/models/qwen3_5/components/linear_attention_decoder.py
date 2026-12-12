@@ -155,7 +155,11 @@ def qwen3_5_packed_model_wrapper(
         if kwargs.get("packed_sequence_info") is not None:
             if attention_mask is not None:
                 raise ValueError("Packed Qwen attention cannot also receive an explicit attention mask.")
-            if kwargs.get("past_key_values") is not None or kwargs.get("use_cache", False):
+            if (
+                kwargs.get("past_key_values") is not None
+                or kwargs.get("cache") is not None
+                or kwargs.get("use_cache", False)
+            ):
                 raise NotImplementedError("Packed Qwen attention requires training without recurrent cache.")
             attention_mask = {"full_attention": None, "linear_attention": None}
         return original_forward(input_ids=input_ids, attention_mask=attention_mask, **kwargs)
