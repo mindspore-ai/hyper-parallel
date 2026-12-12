@@ -12,4 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Declarative policies for the Kimi K3 model family."""
+"""Launch Kimi latent MoE parallel acceptance without framework imports."""
+from pathlib import Path
+
+from tests.common.distributed_launcher import torchrun_case
+from tests.common.mark_utils import arg_mark
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1", card_mark="allcards",
+          essential_mark="essential")
+def test_kimi_latent_moe_parallel():
+    """Check TP, CP, EP and their composition against the unsharded MoE on eight NPUs."""
+    torchrun_case(str(Path(__file__).with_name("_test_kimi_latent_moe.py")),
+                  "test_parallel_latent_moe", num_proc=8)

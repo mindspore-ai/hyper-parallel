@@ -287,6 +287,8 @@ class PrecompiledBoundary:
             # as_dtensor_input=True (validate) → keep DTensors for out_dst
             # validation; otherwise return local (production / final boundary exit).
             outputs_list[idx] = op.execute(tensor, as_dtensor=as_dtensor_input)
+        if self.spec.output_dtype is not None and outputs_list and outputs_list[0] is not None:
+            outputs_list[0] = outputs_list[0].to(dtype=self.spec.output_dtype)
         if isinstance(outputs, tuple):
             return tuple(outputs_list)
         if isinstance(outputs, list):

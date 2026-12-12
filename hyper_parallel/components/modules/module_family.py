@@ -724,7 +724,7 @@ def _validate_applied_layout(cached: _FamilyLayout, spec: Any, fqn: str) -> None
     original = cached.sharding
     if any(name not in original.params or named != original.params[name] for name, named in spec.params.items()):
         raise ValueError(f"layout at {fqn!r} conflicts with its constructed family layout")
-    for field_name in ("in_src", "in_dst", "out_src", "out_dst", "out_names", "is_boundary"):
+    for field_name in ("in_src", "in_dst", "out_src", "out_dst", "out_names", "output_dtype", "is_boundary"):
         if getattr(spec, field_name) != getattr(original, field_name):
             raise ValueError(f"{field_name} at {fqn!r} conflicts with its constructed family layout")
 

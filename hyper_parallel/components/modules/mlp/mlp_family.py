@@ -20,8 +20,10 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
+import torch
 from torch import nn
 
+from hyper_parallel.components.modules.linear.linear import FP32OutputLinear
 from hyper_parallel.components.modules.module_family import (
     ModuleFamily,
     SelectorSpec,
@@ -94,6 +96,7 @@ def mlp_sharding(*, module: nn.Module, module_fqn: str, member: Any, context: An
         in_dst={name: dict(compute_input) for name in ("hidden_states", "x")},
         out_src={"output": compute_output}, out_dst={"output": dict(tokens)},
         out_names=("output",), is_boundary=True,
+        output_dtype=torch.bfloat16 if isinstance(module.get_submodule(down), FP32OutputLinear) else None,
     )
 
 

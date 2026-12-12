@@ -31,8 +31,7 @@ from torch.utils.checkpoint import checkpoint
 
 from hyper_parallel import SkipDTensorDispatch, init_device_mesh
 from hyper_parallel.components.functional.npu_fusion_attention import npu_fusion_attention_forward
-from hyper_parallel.components.modules import MultiLatentAttention
-from hyper_parallel.models.kimi_k3.adapter.mla import KimiMultiLatentAttention
+from hyper_parallel.components.modules import MultiLatentAttention, GatedMultiLatentAttention
 from hyper_parallel.distributed._builder.fsdp_adapter import FSDP2Manager
 from hyper_parallel.distributed._builder.planner import ShardingPlanner
 from hyper_parallel.distributed.apply import apply_sharding_plan
@@ -179,12 +178,13 @@ class _MLAModel(nn.Module):
             hidden_states: Local input tokens.
             **kwargs: Attention options and local RoPE frequencies.
         """
-        return self.self_attn(hidden_states, **kwargs)[0]
+        output = self.self_attn(hidden_states, **kwargs)
+        return output[0] if isinstance(output, tuple) else output
 
 
 def _tp_shard(tensor: torch.Tensor, name: str, degree: int, rank: int) -> torch.Tensor:
     """Independent parameter oracle: shard only up-projection rows and Wo columns."""
-    if ".q_b_proj." in name or ".kv_b_proj." in name:
+    if any(f".{projection}." in name for projection in ("q_b_proj", "kv_b_proj", "g_proj")):
         return tensor.chunk(degree, dim=0)[rank]
     if name.endswith("o_proj.weight"):
         return tensor.chunk(degree, dim=1)[rank]
@@ -192,7 +192,8 @@ def _tp_shard(tensor: torch.Tensor, name: str, degree: int, rank: int) -> torch.
 
 
 def _replicated_on_tp(name: str) -> bool:
-    return not (".q_b_proj." in name or ".kv_b_proj." in name or name.endswith("o_proj.weight"))
+    return not (any(f".{projection}." in name for projection in ("q_b_proj", "kv_b_proj", "g_proj"))
+                or name.endswith("o_proj.weight"))
 
 
 def _sync_tp_cp_gradients(parallel, reference, tp_mesh, cp_mesh, tp, tp_rank, dtype):
@@ -216,21 +217,22 @@ def _sync_tp_cp_gradients(parallel, reference, tp_mesh, cp_mesh, tp, tp_rank, dt
 
 
 def _build_composition(mesh, tp, cp, strategy, metadata, device, dtype, overlap=False, ulysses_degree=None,
-                       kv_exchange="all_gather", callbacks=None):
+                       kv_exchange="all_gather", callbacks=None, gated=False, sequence_parallel=False):
     """Apply the production plan and assert the physical TP layout before training."""
     tp_rank = mesh["tp"].get_local_rank() if tp > 1 else 0
     torch.manual_seed(409)
     dimensions = MLADimensions(8, 32, 32, 128, 64, 128)
     reference = _MLAModel(make_mla(
-        dimensions, dtype=dtype, interleaved=dtype == torch.float16 or metadata.get("actual_seq_len") is not None,
+        dimensions, dtype=dtype, gated=gated,
+        interleaved=dtype == torch.float16 or metadata.get("actual_seq_len") is not None,
     ))
     reference.to(device)
     parallel = deepcopy(reference)
-    parallel.self_attn = MultiLatentAttention(
+    parallel.self_attn = (GatedMultiLatentAttention if gated else MultiLatentAttention)(
         module=parallel.self_attn, context={"tp_size": tp, "cp_size": cp},
         strategy=strategy, overlap=overlap, ulysses_degree=ulysses_degree, kv_exchange=kv_exchange,
     )
-    plan = ShardingPlanner().plan(parallel, mesh, tp_size=tp, cp_size=cp, sequence_parallel=False)
+    plan = ShardingPlanner().plan(parallel, mesh, tp_size=tp, cp_size=cp, sequence_parallel=sequence_parallel)
     output_projection = parallel.self_attn.o_proj
     parallel, source_info = apply_sharding_plan(parallel, plan, mesh)
     if tp > 1:
@@ -239,7 +241,8 @@ def _build_composition(mesh, tp, cp, strategy, metadata, device, dtype, overlap=
     if callbacks is not None:
         for name, callback in callbacks.items():
             setattr(parallel.self_attn, name, callback)
-    assert parallel.self_attn.cp_plan.compute_heads == dimensions.heads // (tp * (ulysses_degree or cp))
+    if cp > 1:
+        assert parallel.self_attn.cp_plan.compute_heads == dimensions.heads // (tp * (ulysses_degree or cp))
     attention = parallel.self_attn
     if tp > 1:
         # TP uses the original framework wrapper; its inner callable is the CP
@@ -261,10 +264,18 @@ def _build_composition(mesh, tp, cp, strategy, metadata, device, dtype, overlap=
     return reference, parallel, dimensions
 
 
+def _logical_input_gradient(local_hidden, tp_mesh, sequence_parallel):
+    """Sum TP contributions only when the external tokens are replicated."""
+    gradient = local_hidden.grad.clone()
+    if tp_mesh is not None and not sequence_parallel:
+        dist.all_reduce(gradient, group=tp_mesh.get_group())
+    return gradient
+
+
 def _gradient_composition(mesh, tp: int, cp: int, strategy: str, metadata: dict,
                        device: torch.device, dtype: torch.dtype, overlap: bool = False,
                        ulysses_degree: int | None = None, kv_exchange: str = "all_gather",
-                       callbacks: dict | None = None) -> None:
+                       callbacks: dict | None = None, gated: bool = False, sequence_parallel: bool = False) -> None:
     """Compare recomputed TP/CP outputs and accumulated gradients to the unsharded reference."""
     tp_mesh = mesh["tp"] if tp > 1 else None
     cp_mesh = mesh["cp"] if cp > 1 else None
@@ -272,12 +283,16 @@ def _gradient_composition(mesh, tp: int, cp: int, strategy: str, metadata: dict,
     cp_rank = cp_mesh.get_local_rank() if cp_mesh is not None else 0
     reference, parallel, dimensions = _build_composition(
         mesh, tp, cp, strategy, metadata, device, dtype, overlap, ulysses_degree, kv_exchange, callbacks,
+        gated, sequence_parallel,
     )
     lengths = metadata.get("actual_seq_len")
     sequence = lengths[-1] if lengths else 64
     begin, end = cp_rank * sequence // cp, (cp_rank + 1) * sequence // cp
     positions = position_embeddings(sequence, dimensions.rope_dim, metadata, dtype=dtype, device=device)
     local_positions = tuple(part[:, begin:end].contiguous() for part in positions)
+    if sequence_parallel:
+        local_length = (end - begin) // tp
+        begin, end = begin + tp_rank * local_length, begin + (tp_rank + 1) * local_length
     batch = 2 if tp == 1 and lengths is None else 1
     relative = None
     parallel.zero_grad(set_to_none=True)
@@ -304,20 +319,19 @@ def _gradient_composition(mesh, tp: int, cp: int, strategy: str, metadata: dict,
         # The boundary all-reduce sums backward contributions. Divide the
         # repeated loss over TP; CP owns distinct tokens and sums them.
         local_loss = (actual.float() - target[:, begin:end].float()).square().sum()
-        local_loss = local_loss / (hidden.numel() * tp * 2)
+        local_loss = local_loss / (hidden.numel() * (1 if sequence_parallel else tp) * 2)
         total_loss = local_loss.detach().clone()
         dist.all_reduce(total_loss)
         _compare(total_loss, expected_loss, dtype, "TP CP loss")
         expected_loss.backward()
         local_loss.backward()
-        logical_input_grad = local_hidden.grad.clone()
-        if tp_mesh is not None:
-            dist.all_reduce(logical_input_grad, group=tp_mesh.get_group())
+        logical_input_grad = _logical_input_gradient(local_hidden, tp_mesh, sequence_parallel)
         _compare(logical_input_grad, hidden.grad[:, begin:end], dtype, "TP CP logical dX")
     relative = _sync_tp_cp_gradients(parallel, reference, tp_mesh, cp_mesh, tp, tp_rank, dtype)
     if dist.get_rank() == 0:
-        print(json.dumps({"tp": tp, "cp": cp, "mesh_axes": mesh.mesh_dim_names, "strategy": strategy,
-                          "dtype": str(dtype), "packed": metadata.get("actual_seq_len"),
+        print(json.dumps({"gated": gated, "tp": tp, "cp": cp, "mesh_axes": mesh.mesh_dim_names, "strategy": strategy,
+                          "dtype": str(dtype), "sequence_parallel": sequence_parallel,
+                          "packed": metadata.get("actual_seq_len"),
                           "causal": metadata.get("is_causal", True), "overlap": overlap,
                           "ulysses_degree": ulysses_degree or cp, "kv_exchange": kv_exchange,
                           "gradient_relative_l2": relative.item(), "backward_passes": 2}), flush=True)
@@ -553,7 +567,7 @@ def _overlap_graph_nodes(output: torch.Tensor) -> list[str]:
 
 def _overlap_snapshot(module, mesh, strategy, packed, gated, overlap, degree):
     """Keep two forward states alive before backward, then inspect local accumulated gradients."""
-    module = (KimiMultiLatentAttention if gated else MultiLatentAttention)(
+    module = (GatedMultiLatentAttention if gated else MultiLatentAttention)(
         module=module, mesh=MeshContext(device_mesh=mesh, cp_size=mesh.size()),
         strategy=strategy, overlap=overlap, ulysses_degree=degree,
     )
@@ -572,13 +586,8 @@ def _overlap_snapshot(module, mesh, strategy, packed, gated, overlap, degree):
         Args:
             value: Local input tokens with their current autograd history.
         """
-        result = module(value, **options)
-        if gated:
-            assert isinstance(result, torch.Tensor), (
-                f"Kimi output contract: expected=Tensor, actual={type(result).__name__}"
-            )
-            return result
-        return result[0]
+        output, _ = module(value, **options)
+        return output
 
     for microbatch in range(2):
         generator = torch.Generator().manual_seed(821 + microbatch)
@@ -586,6 +595,9 @@ def _overlap_snapshot(module, mesh, strategy, packed, gated, overlap, degree):
         probe = torch.randn(batch, sequence, hidden, generator=generator).to(device)
         value = full_input[:, rank * local:(rank + 1) * local].to(device).clone().requires_grad_()
         output = checkpoint(forward, value, use_reentrant=False) if packed else forward(value)
+        assert output.shape == value.shape, (
+            f"MLA output shape: expected={tuple(value.shape)}, actual={tuple(output.shape)}"
+        )
         nodes = _overlap_graph_nodes(output)
         consumer = "_GatedExpandedInputA2AWaitBackward" if gated else "_QKVInputA2AWaitBackward"
         if strategy == "latent_kv_head":
@@ -671,3 +683,25 @@ def test_mla_overlap_npu_bfloat16() -> None:
             os.environ.pop("HCCL_DETERMINISTIC", None)
         else:
             os.environ["HCCL_DETERMINISTIC"] = hccl_deterministic
+
+
+def test_gated_mla_tp_npu() -> None:
+    """Check real gated TP shards and TP/CP composition against the unsharded module."""
+    device = _npu_device()
+    dist.init_process_group("hccl", timeout=timedelta(seconds=180))
+    try:
+        world = dist.get_world_size()
+        configurations = [(world, 1, False)]
+        if world > 2:
+            configurations.extend(((2, world // 2, False), (2, world // 2, True)))
+        for tp, cp, reverse in configurations:
+            axes, shape = (("cp", "tp"), (cp, tp)) if reverse else (("tp", "cp"), (tp, cp))
+            mesh = init_device_mesh(device.type, shape, mesh_dim_names=axes)
+            for strategy in MLA_CP_STRATEGIES:
+                for metadata, ulysses, transport, overlap in _suite_cases(device, torch.bfloat16, tp, cp):
+                    for sequence_parallel in (False, True):
+                        _gradient_composition(mesh, tp, cp, strategy, metadata, device, torch.bfloat16,
+                                              overlap, ulysses, transport, gated=True,
+                                              sequence_parallel=sequence_parallel)
+    finally:
+        dist.destroy_process_group()

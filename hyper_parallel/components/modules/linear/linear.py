@@ -62,6 +62,46 @@ class Linear(nn.Linear):
         self.train(module.training)
 
 
+class _Bf16MatmulFp32(torch.autograd.Function):
+    """Native NPU matmul output precision with a BF16 linear backward."""
+
+    @staticmethod
+    def forward(ctx, activation: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        """Compute the local partial without rounding it to BF16."""
+        ctx.save_for_backward(activation, weight)
+        return torch.mm(activation, weight.T, out_dtype=torch.float32)
+
+    @staticmethod
+    def backward(ctx, gradient: torch.Tensor) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Differentiate the bias-free linear using its BF16 operands."""
+        activation, weight = ctx.saved_tensors
+        gradient = gradient.to(activation.dtype)
+        dx = gradient @ weight if ctx.needs_input_grad[0] else None
+        dw = gradient.T @ activation if ctx.needs_input_grad[1] else None
+        return dx, dw
+
+
+class FP32OutputLinear(Linear):
+    """Bias-free row projection whose BF16 conversion belongs to the SP boundary."""
+
+    def __init__(self, *, module: nn.Linear) -> None:
+        """Adopt a native Linear and preserve its Parameter identities."""
+        if type(module) is not nn.Linear or module.bias is not None:  # pylint: disable=unidiomatic-typecheck
+            raise ValueError("FP32OutputLinear requires an ordinary bias-free Linear")
+        super().__init__(module=module)
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:  # pylint: disable=redefined-builtin
+        """Return FP32 partials, using the native BF16 matmul on NPU."""
+        if input.dtype != torch.bfloat16 or self.weight.dtype != torch.bfloat16:
+            raise TypeError("FP32OutputLinear requires BF16 activations and weights")
+        with torch.autocast(device_type=input.device.type, enabled=False):
+            if input.device.type == "npu":
+                flat = input.reshape(-1, input.shape[-1])
+                output = _Bf16MatmulFp32.apply(flat, self.weight)
+                return output.reshape(*input.shape[:-1], self.weight.shape[0])
+            return torch.nn.functional.linear(input.float(), self.weight.float())  # pylint: disable=not-callable
+
+
 class LowPrecisionLinear(nn.Linear):
     """Preserve Linear state while delegating compute to one bound strategy."""
 

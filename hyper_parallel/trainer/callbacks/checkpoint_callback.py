@@ -81,6 +81,39 @@ def _as_list(value: Any) -> List[Any]:
     return list(value) if isinstance(value, list) else [value]
 
 
+def _training_parts(trainer: Any) -> list:
+    """Use the same ordered parts as Trainer.after_optimizer_step."""
+    return getattr(trainer, "model_parts", None) or [getattr(trainer, "model", None)]
+
+
+def _model_training_state(trainer: Any) -> Dict[str, Any]:
+    """Keep the single-model checkpoint format and identify stateful pipeline parts by index."""
+    parts = _training_parts(trainer)
+    states = {str(i): part.training_state_dict() for i, part in enumerate(parts)
+              if callable(getattr(part, "training_state_dict", None))}
+    if not states:
+        return {}
+    return {"model_training": states["0"]} if len(parts) == 1 else {"model_training_parts": states}
+
+
+def _restore_model_training_state(trainer: Any, extra: Dict[str, Any]) -> None:
+    """Restore completed-step state only when all saved parts have matching owners."""
+    if "model_training" not in extra and "model_training_parts" not in extra:
+        return
+    parts = _training_parts(trainer)
+    states = extra.get("model_training_parts")
+    if states is None:
+        if len(parts) != 1:
+            raise ValueError("Single-model training state cannot be applied to multiple model parts")
+        states = {"0": extra["model_training"]}
+    loaders = {str(i): part.load_training_state_dict for i, part in enumerate(parts)
+               if callable(getattr(part, "load_training_state_dict", None))}
+    if set(loaders) != set(states):
+        raise ValueError("Checkpoint training state does not match the current model parts")
+    for index, load in loaders.items():
+        load(states[index])
+
+
 def _state_leaf_keys(value: Any) -> frozenset[str]:
     """Use DCP's own traversal to list persisted dense optimizer leaves."""
     flat, _ = flatten_state_dict({"optimizer": value})
@@ -387,6 +420,7 @@ class CheckpointerCallback(Callback):
         reader_layout = self._online_reader_layout()
         if reader_layout is not None and self._save_extra_state_per_rank:
             extra["online_reader_layout"] = reader_layout
+        extra.update(_model_training_state(self.trainer))
         meter = getattr(self.trainer, "environ_meter_callback", None)
         if meter is not None:
             extra["environ_meter"] = meter.state_dict()
@@ -1024,6 +1058,7 @@ class CheckpointerCallback(Callback):
     def _apply_extra_state(self, extra: Dict[str, Any]) -> None:
         """Restore progress, scheduler, dataloader position and RNG state."""
         trainer = self.trainer
+        _restore_model_training_state(trainer, extra)
         self._restore_dataloader(extra.get("train_dataloader"))
         monitor_state = extra.get("monitor", {})
         monitor = getattr(trainer, "monitor", None)

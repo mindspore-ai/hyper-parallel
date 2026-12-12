@@ -99,6 +99,31 @@ def _attention_spec():
     )
 
 
+def test_output_dtype_is_applied_after_reduce_scatter(monkeypatch):
+    """The collective receives FP32 partials and only the primary output is cast."""
+    _set_fake_group_ranks(monkeypatch)
+    mesh = _FakeTPMesh()
+    spec = ModuleShardingSpec(
+        out_src={"output": {TP: Partial()}}, out_dst={"output": {TP: Shard(1)}},
+        out_names=["output", "aux"], output_dtype=torch.bfloat16,
+    )
+    lowerer = create_tp_collective_lowerer(mesh, ("tp",), collective_backend="hccl")
+    boundary = PrecompiledBoundary(spec, mesh, ("tp",), op_lowerer=lowerer)
+
+    def reduce_scatter(value, *_):
+        assert value.dtype == torch.float32
+        return value.chunk(2, dim=1)[1]
+
+    monkeypatch.setattr("hyper_parallel.core.utils.communication.differentiable_reduce_scatter", reduce_scatter)
+    value = torch.tensor([[1., 2.]], requires_grad=True)
+    aux = torch.ones(1)
+    activated, returned_aux = boundary.redistribute_outputs((value, aux))
+    assert activated.dtype == torch.bfloat16
+    assert returned_aux is aux
+    activated.sum().backward()
+    torch.testing.assert_close(value.grad, torch.tensor([[0., 1.]]))
+
+
 # ==========================================================================
 # Source: test_s2_boundary_compile.py
 # S2.4: PrecompiledBoundary compile time (identity skip / multi-output mapping / None branches).

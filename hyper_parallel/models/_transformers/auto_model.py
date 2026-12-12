@@ -207,6 +207,8 @@ def _resolve_module_construction(kwargs, hf_config, distributed_setup, dtype):
     """Consume model construction arguments and create one shared build context."""
     factory = kwargs.pop("model_factory", None)
     spec = resolve_effective_model_spec(hf_config, kwargs.pop("model_spec", None))
+    if spec is not None and spec.source_import is not None:
+        spec.source_import()
     context = build_module_context(
         distributed_setup, device=_current_device(), dtype=dtype, model_spec=spec, config=hf_config,
     )

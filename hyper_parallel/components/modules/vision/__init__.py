@@ -12,4 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Adapters for the Kimi K3 model family."""
+"""Reusable visual encoder, position and patch projection module families."""
+
+from .spatial_patch_projection import SpatialPatchProjection, SpatialPatchProjectionModule
+
+__all__ = ["SpatialPatchProjection", "SpatialPatchProjectionModule"]
