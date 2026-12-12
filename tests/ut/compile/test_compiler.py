@@ -45,6 +45,7 @@ from torch import nn
 
 from hyper_parallel.compile.compiler import GraphCompiler
 from hyper_parallel.compile.pass_config import PassConfig
+from hyper_parallel.compile.replica_gradients import ReplicaGradients
 from hyper_parallel.compile.tracer.graph_tracer import run_traced_graph
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.compressed_sparse_attention2 import (
     SharedCompressedAttentionState,
@@ -55,6 +56,7 @@ from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.distributed.mesh import MeshContext
 from hyper_parallel.models._transformers.checkpoint_loader import CheckpointManager
 from hyper_parallel.models.build_options import FSDP2Config, FSDP2MixedPrecisionConfig
+from hyper_parallel.trainer.base import BaseTrainer
 
 os.environ["HYPER_PARALLEL_PLATFORM"] = "torch"
 
@@ -322,8 +324,8 @@ class TestGraphCompilerForwardBackward(unittest.TestCase):
         for actual, grad in zip(model.parameters(), expected_grads):
             torch.testing.assert_close(actual.grad, grad.float(), rtol=0, atol=0)
 
-    def test_self_built_hsdp_rejects_gradient_dtype_conversion(self) -> None:
-        """Use the resolved replica degree for a mesh built without MeshContext."""
+    def test_self_built_hsdp_accepts_gradient_dtype_conversion(self) -> None:
+        """HSDP still applies the requested gradient dtype after resolving its mesh."""
         config = FSDP2Config(
             wrapper_class=["Linear"], mix_precision=FSDP2MixedPrecisionConfig(reduce_dtype="float32"),
         )
@@ -342,9 +344,110 @@ class TestGraphCompilerForwardBackward(unittest.TestCase):
         ):
             dist.is_initialized.return_value = True
             dist.get_world_size.return_value = 4
-            with self.assertRaisesRegex(ValueError, "requires one DP/EDP replica"):
-                compiler.compile(x=x.bfloat16(), y=y.bfloat16())
+            compiler.compile(x=x.bfloat16(), y=y.bfloat16())
         self.assertEqual(compiler.pass_config.dp_replicate_degree, 2)
+        self.assertTrue(compiler.is_compiled)
+        self.assertTrue(compiler._mixed_precision.has_param_or_grad_casts)
+
+    def test_replica_gradients_sync_only_after_accumulation(self):
+        """Reduce pending BF16 shards once, while exposing single-replica gradients per microbatch."""
+        replicas = ReplicaGradients({0: ("dense", "sum"), 2: ("experts", "sum")})
+        first = torch.tensor([1, 2], dtype=torch.bfloat16)
+        second = torch.tensor([3, 4], dtype=torch.bfloat16)
+        with patch.object(replicas._graph, "forward", side_effect=lambda *args: args) as reduce:
+            pending = replicas.accumulate([first.clone(), first, second.clone()], synchronize=False)
+            self.assertIsNone(pending[0])
+            self.assertIs(pending[1], first)
+            self.assertIsNone(pending[2])
+            replicas.accumulate([first, first, second], synchronize=False)
+            reduce.assert_not_called()
+
+            final = replicas.accumulate([second, second, first], synchronize=True)
+            reduce.assert_called_once()
+            torch.testing.assert_close(final[0], 2 * first + second, rtol=0, atol=0)
+            torch.testing.assert_close(final[2], first + 2 * second, rtol=0, atol=0)
+            self.assertIs(final[1], second)
+            self.assertEqual(replicas._partials, {})
+
+    def test_single_replica_fused_grad_accumulates_before_cast(self):
+        """A fused shard without a replica group should stay BF16 until writeback."""
+        replicas = ReplicaGradients({0: (None, "sum")})
+        first = torch.tensor([1.0], dtype=torch.bfloat16)
+        second = torch.tensor([0.00390625], dtype=torch.bfloat16)
+
+        self.assertEqual(replicas.accumulate([first], synchronize=False), [None])
+        final, = replicas.accumulate([second], synchronize=True)
+
+        torch.testing.assert_close(final, first + second, rtol=0, atol=0)
+        self.assertFalse(torch.equal(final.float(), first.float() + second.float()))
+        self.assertEqual([node.op for node in replicas._graph.graph.nodes], ["placeholder", "output"])
+        self.assertEqual(replicas._partials, {})
+
+    def test_first_replica_sync_setting_requires_uncompiled_graph(self):
+        """Neither value can register deferred synchronization on an already compiled graph."""
+        compiler = GraphCompiler(_make_model(), _mse_train_fn, device=torch.device("cpu"))
+        x, y = _fixed_batch()
+        compiler.compile(x=x, y=y)
+
+        for required in (False, True):
+            with self.subTest(required=required):
+                with self.assertRaisesRegex(RuntimeError, "set_requires_replica_sync before compiling"):
+                    compiler.set_requires_replica_sync(required)
+
+    def test_trainer_switches_replica_sync_after_compile(self):
+        """An explicitly compiled HSDP graph accepts changing microbatch counts."""
+        model = _make_model()
+        x, y = _fixed_batch()
+        expected = torch.autograd.grad(_mse_train_fn(model, x=x, y=y), tuple(model.parameters()))
+        pass_config = PassConfig(fsdp_enabled=True, dp_mode="hsdp", fsdp_degree=2, dp_replicate_degree=2)
+        compiler = GraphCompiler(model, _mse_train_fn, pass_config, device=torch.device("cpu"))
+        trainer = SimpleNamespace(
+            graph_compiler=compiler,
+            config=SimpleNamespace(fsdp_config=FSDP2Config(dp_shard_size=2)),
+            mesh=SimpleNamespace(dp_replicate_size=2),
+            hsdp_model_parts=[MagicMock()],
+        )
+
+        def simulate_partition(graph, **kwargs):
+            """Return the deferred-replica metadata normally produced by FSDPPass."""
+            self.assertTrue(kwargs["defer_replica_all_reduce"])
+            graph.meta["deferred_replica_gradients"] = {0: ("replica", "sum")}
+            return graph
+
+        with patch("hyper_parallel.compile.compiler.PassPipeline.run", side_effect=simulate_partition):
+            compiler.compile(x=x, y=y)
+
+        with patch.object(compiler._replica_gradients._graph, "forward", side_effect=lambda *args: args) as reduce:
+            BaseTrainer._configure_fsdp_gradient_sync(trainer, 0, 1)
+            compiler.forward_backward(x=x, y=y)
+            reduce.assert_called_once()
+            torch.testing.assert_close(model.weight.grad, expected[0], atol=0, rtol=0)
+            model.zero_grad(set_to_none=True)
+            reduce.reset_mock()
+
+            BaseTrainer._configure_fsdp_gradient_sync(trainer, 0, 2)
+            compiler.forward_backward(x=x, y=y)
+            self.assertIsNone(model.weight.grad)
+            torch.testing.assert_close(model.bias.grad, expected[1])
+            reduce.assert_not_called()
+
+            BaseTrainer._configure_fsdp_gradient_sync(trainer, 1, 2)
+            compiler.forward_backward(x=x, y=y)
+            reduce.assert_called_once()
+            torch.testing.assert_close(model.weight.grad, 2 * expected[0])
+            torch.testing.assert_close(model.bias.grad, 2 * expected[1])
+
+            model.zero_grad(set_to_none=True)
+            BaseTrainer._configure_fsdp_gradient_sync(trainer, 0, 2)
+            _, graph_outputs, _ = compiler._run_graph(x=x, y=y)
+            compiler._accumulate_grads(graph_outputs)
+            self.assertEqual(graph_outputs, [])
+            self.assertTrue(compiler._replica_gradients._partials)
+
+            BaseTrainer._configure_fsdp_gradient_sync(trainer, 0, 1)
+            compiler.forward_backward(x=x, y=y)
+            torch.testing.assert_close(model.weight.grad, expected[0], atol=0, rtol=0)
+            self.assertEqual(compiler._replica_gradients._partials, {})
 
     def test_compile_attaches_checkpoint_shard_metadata(self) -> None:
         """Compiled parameters expose the layout HF export and DCP consume."""
@@ -1156,6 +1259,30 @@ class TestGraphCompilerDeviceMesh(unittest.TestCase):
         self.assertEqual(registered, {"dp_replicate": "REPL_PG", "fsdp": "SHARD_PG"})
         self.assertEqual(comp.pass_config.fsdp_degree, 2)
         self.assertEqual(comp.pass_config.dp_replicate_degree, 2)
+
+    def test_world_mesh_replica_axis_drives_registration_and_parameter_plan(self):
+        """Use the actual world mesh when the legacy replica count is unset."""
+        mesh = init_device_mesh("cpu", (2, 2, 2), mesh_dim_names=("dp_replicate", "dp_shard", "cp"),
+                                rank_list=tuple(range(8)), init_backend=False)
+        context = MeshContext(device_mesh=mesh, dp_size=4, dp_shard_size=2, cp_size=2)
+        config = FSDP2Config(dp_shard_size=2, wrapper_class=["Linear"])
+        compiler = GraphCompiler(
+            nn.Sequential(_make_model()), _mse_train_fn, PassConfig(fsdp_enabled=True), device=torch.device("cpu"),
+            trainer_config=SimpleNamespace(fsdp_config=config), mesh_context=context,
+        )
+
+        with patch.object(compiler, "_register_mesh_group") as register:
+            compiler._init_device_mesh(context)
+            compiler._bind_parameter_meshes()
+            spec = compiler._build_fsdp_plan().spec("0.weight")
+
+        registered = {call.args[0]: call.args[1] for call in register.call_args_list}
+        self.assertEqual(compiler.pass_config.dp_mode, "hsdp")
+        self.assertEqual(spec.degree, 4)
+        self.assertEqual(spec.replicate_degree, 2)
+        self.assertEqual(spec.replicate_group_name, "dp_replicate")
+        self.assertEqual(registered[spec.replicate_group_name].rank_list, mesh["dp_replicate"].rank_list)
+        self.assertEqual(registered[spec.group_name].rank_list, mesh[("dp_shard", "cp")].rank_list)
 
     def test_init_device_mesh_context_downgrades_hsdp_to_fsdp(self):
         """Test a 1-wide replicate axis downgrades ``'hsdp'`` to ``'fsdp'``."""

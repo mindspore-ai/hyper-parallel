@@ -56,6 +56,7 @@ from hyper_parallel.models.external_state import get_model_external_state
 from . import checkpoint_metadata, optimizer_state
 from .graph_parallel_plan import GraphParallelPlan
 from .mixed_precision import GraphMixedPrecision
+from .replica_gradients import ReplicaGradients
 from .pass_config import (
     GradientReduction,
     PassConfig,
@@ -197,6 +198,9 @@ class GraphCompiler:
         self._pp_input_leaf_values: Optional[List[Any]] = None
         self._fp32_main_params = getattr(getattr(trainer_config, "optimizer", None), "fp32_main_params", False)
         self._mixed_precision: Optional[GraphMixedPrecision] = None
+        self._requires_replica_sync: Optional[bool] = None
+        self._replica_sync_prepared = False
+        self._replica_gradients: Optional[ReplicaGradients] = None
         self._parameter_meshes = {}
         self._parameter_groups = {}
         self._parameter_shapes = {}
@@ -391,9 +395,8 @@ class GraphCompiler:
         # Module I/O casts can still apply with the existing communication schedule.
         if not mixed_precision.has_param_or_grad_casts:
             return mixed_precision
-        replicate_degree = self.pass_config.dp_replicate_degree or mesh.dp_replicate_size
-        if max(replicate_degree, self._expert_replicate_degree, mesh.cp_size) > 1:
-            raise ValueError("Graph FSDP mixed precision requires one DP/EDP replica and CP=1")
+        if mesh.cp_size > 1:
+            raise ValueError("Graph FSDP mixed precision requires CP=1")
         if self.pass_config.pp_enabled or not config.requires_grad_sync or config.replicate_params:
             raise ValueError(
                 "Graph FSDP mixed precision does not support PP, deferred gradient sync or replicate_params"
@@ -473,6 +476,7 @@ class GraphCompiler:
 
         # Mutating passes make retries unsafe even if a later backend fails.
         self._compile_started = True
+        self._replica_sync_prepared = pass_kwargs.get("defer_replica_all_reduce", False)
         # Partitioning passes may return a new GraphModule.
         joint_graph.graph_module = pipeline.run(joint_graph.graph_module, **pass_kwargs)
 
@@ -480,7 +484,7 @@ class GraphCompiler:
             joint_graph.input_guards.refresh()
         self._joint_graph = joint_graph
         hooks, self._post_compile_hooks = self._post_compile_hooks, []
-        self._run_post_compile_hooks(hooks)
+        self._run_post_compile_hooks([self._init_replica_gradients, *hooks])
 
     def _run_post_compile_hooks(self, hooks: List[Callable[[], None]]) -> None:
         """Keep a failed initialization from exposing a partially restored graph."""
@@ -554,6 +558,28 @@ class GraphCompiler:
     def attach_source_shard_metadata(self) -> None:
         """Annotate live parameter shards for checkpointing before compile."""
         checkpoint_metadata.attach_source_shard_metadata(self)
+
+    def _init_replica_gradients(self) -> None:
+        """Build the replica reduction after the joint graph is available."""
+        reductions = self._joint_graph.graph_module.meta.get("deferred_replica_gradients")
+        if reductions:
+            self._replica_gradients = ReplicaGradients(reductions)
+
+    def set_requires_replica_sync(self, required: Optional[bool], *, new_step: bool = False) -> None:
+        """Set the replica synchronization policy for the next microbatch.
+
+        Args:
+            required: Whether to reduce now. None uses the default immediate sync.
+            new_step: Whether to discard partial gradients from a previous step.
+
+        Raises:
+            RuntimeError: If a policy is requested after compiling an inline-only graph.
+        """
+        if required is not None and self.is_compiled and not self._replica_sync_prepared:
+            raise RuntimeError("Call set_requires_replica_sync before compiling the graph")
+        self._requires_replica_sync = required
+        if new_step and self._replica_gradients is not None:
+            self._replica_gradients.reset()
 
     def forward_backward(self, **inputs: Any) -> Any:
         """
@@ -994,6 +1020,8 @@ class GraphCompiler:
 
     def close(self) -> None:
         """Release captured graphs before distributed process-group teardown."""
+        if self._replica_gradients is not None:
+            self._replica_gradients.reset()
         if self._joint_graph is not None:
             teardown_aclgraph(self._joint_graph.graph_module)
 
@@ -1401,7 +1429,7 @@ class GraphCompiler:
         ``fsdp_shard`` sub-meshes under the graph-mode names ``"dp_replicate"``
         / ``"fsdp"``. The effective mode is first reconciled with the mesh
         topology (see ``_reconcile_mode_with_context``), mirroring the eager
-        ``FSDP2Manager`` which picks HSDP from ``dp_replicate_size > 1``.
+        ``FSDP2Manager`` selection for prebuilt and compatibility meshes.
 
         Args:
             mesh_context: Existing data/model parallel topology.
@@ -1468,10 +1496,8 @@ class GraphCompiler:
     def _reconcile_mode_with_context(self, mesh_context: Any, dp_mode: str) -> str:
         """Align ``dp_mode`` with the ``MeshContext`` topology (eager parity).
 
-        The eager ``fully_shard`` path chooses FSDP vs HSDP from the mesh
-        (``dp_replicate_size > 1`` means HSDP), not from a config flag. Mirror
-        that so a mesh carrying a replicate axis is never silently treated as
-        plain FSDP, and a 1-wide replicate axis is treated as FSDP.
+        Eager uses the declared replica size for prebuilt dense meshes and
+        the actual replica axis for compatibility world meshes.
 
         Raises:
             ValueError: When ``dp_mode='ddp'`` but the mesh shards
@@ -1479,19 +1505,23 @@ class GraphCompiler:
         """
         rep = getattr(mesh_context, "dp_replicate_size", None)
         shard = getattr(mesh_context, "dp_shard_size", None)
+        if getattr(mesh_context, "fsdp_non_moe_mesh", None) is None:
+            world_mesh = mesh_context.device_mesh
+            if "dp_replicate" in (getattr(world_mesh, "mesh_dim_names", None) or ()):
+                rep = world_mesh["dp_replicate"].size()
         if not isinstance(rep, int):
             # Not a real MeshContext (e.g. a test stub): leave the mode as-is.
             return dp_mode
         if dp_mode == "fsdp" and rep > 1:
             _LOG.warning(
-                "dp_mode='fsdp' but MeshContext.dp_replicate_size=%d > 1; "
+                "dp_mode='fsdp' but the mesh has %d replicas; "
                 "using 'hsdp' to match the mesh",
                 rep,
             )
             return "hsdp"
         if dp_mode == "hsdp" and rep <= 1:
             _LOG.warning(
-                "dp_mode='hsdp' but MeshContext.dp_replicate_size=%d <= 1; "
+                "dp_mode='hsdp' but the mesh has %d replicas; "
                 "using 'fsdp'",
                 rep,
             )
@@ -1555,10 +1585,18 @@ class GraphCompiler:
 
     def _build_fsdp_plan(self) -> Optional[FsdpPlan]:
         """Build per-parameter shard policies for the FSDP pass."""
-        specs = {
-            name: FsdpParamSpec(group, degree)
-            for name, (group, degree) in self._parameter_groups.items()
-        }
+        specs = {}
+        for name, (group, degree) in self._parameter_groups.items():
+            mesh = self._parameter_meshes[name]
+            replicas = self._first_dim(mesh.mesh_dim_names, ("fsdp_replicate", "dp_replicate"))
+            replicate_degree = mesh.size(mesh.mesh_dim_names.index(replicas)) if replicas else 1
+            if replicate_degree > 1 and replicate_degree != self.pass_config.dp_replicate_degree:
+                raise ValueError(f"FSDP parameter {name!r} has a replica axis incompatible with the dense mesh")
+            specs[name] = FsdpParamSpec(
+                group, degree,
+                replicate_group_name="dp_replicate" if replicate_degree > 1 else None,
+                replicate_degree=replicate_degree,
+            )
         if self._expert_param_names:
             if self._expert_fsdp_mesh is None or self._expert_shard_degree is None:
                 raise ValueError("Expert parameters require fsdp_moe_mesh['edp_shard']")
@@ -1576,6 +1614,17 @@ class GraphCompiler:
                 )
         return FsdpPlan(specs) if specs else None
 
+    def _should_defer_replica_all_reduce(self) -> bool:
+        """Prepare replica writeback before the optimizer step sizes are known."""
+        if self._requires_replica_sync is not None:
+            return True
+        if self.pass_config.pp_enabled:
+            return False
+        return self._expert_replicate_degree > 1 or (
+            normalize_dp_mode(self.pass_config.dp_mode) == "hsdp"
+            and (self.pass_config.dp_replicate_degree or 1) > 1
+        )
+
     def _build_pass_kwargs(self) -> dict:
         """
         Build kwargs to pass to passes.
@@ -1588,6 +1637,9 @@ class GraphCompiler:
 
         if self.pass_config.fsdp_enabled:
             kwargs["fsdp_group_name"] = "fsdp"
+            if self._should_defer_replica_all_reduce():
+                kwargs["defer_replica_all_reduce"] = True
+                kwargs["comm_fusion"] = getattr(self._fsdp_config, "comm_fusion", False)
             fsdp_plan = self._build_fsdp_plan()
             if fsdp_plan is not None:
                 kwargs["fsdp_plan"] = fsdp_plan
@@ -1718,12 +1770,16 @@ class GraphCompiler:
             )
 
         precision = self._mixed_precision
+        if self._replica_gradients is not None:
+            grads[:] = self._replica_gradients.accumulate(grads, self._requires_replica_sync is not False)
         use_main = precision is not None and precision.policy.apply_grad_on_fp32_main_grad
         attribute = "main_grad" if use_main else "grad"
         # Keep the FQN order while releasing each output in constant time.
         grads.reverse()
         for param in trainable:
             grad = grads.pop()
+            if grad is None:
+                continue
             if precision is not None and not use_main:
                 # Eager rounds each reduced microbatch before adding to storage-dtype .grad.
                 grad = grad.to(param.dtype)
