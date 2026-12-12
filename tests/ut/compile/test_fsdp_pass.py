@@ -56,6 +56,8 @@ from hyper_parallel.compile.compiler import GraphCompiler
 from hyper_parallel.compile.graph_shard_init import GraphInitShard
 from hyper_parallel.compile.mixed_precision import GraphMixedPrecision
 from hyper_parallel.compile.pass_config import GradientReduction, PassConfig
+from hyper_parallel.compile.passes.bucketing.bucketing_pass import apply_rs_buckets
+from hyper_parallel.compile.passes.bucketing.planner import plan_unit_reduce_scatters
 from hyper_parallel.compile.passes.parallel.fsdp_pass import (
     FSDPPass, FsdpParamSpec, FsdpPlan, _GradReductionInfo, _PaddedParam,
 )
@@ -584,13 +586,14 @@ class TestFSDPPassRunSharding(unittest.TestCase):
         )
 
     def test_source_replicate_sum_follows_waited_fsdp_reduction(self):
-        """TP-replicated gradients sum after DP shards, retaining both identities."""
+        """Source gradients sum after shard reduction and before replica reduction."""
         gm = _linear_joint_graph()
         model = nn.Linear(4, 4)
         policies = dict.fromkeys({"weight", "bias"}, GradientReduction("sum", 8))
         with _patch_dist(world_size=8):
             FSDPPass().run(
-                gm, PassConfig(fsdp_degree=4), model=model, fsdp_group_name="fsdp",
+                gm, PassConfig(dp_mode="hsdp", fsdp_degree=4, dp_replicate_degree=2),
+                model=model, fsdp_group_name="fsdp",
                 gradient_reductions=policies, source_gradient_groups={"bias": "tp"},
             )
         gm.graph.lint()
@@ -605,6 +608,9 @@ class TestFSDPPassRunSharding(unittest.TestCase):
         wait = source[0].args[0].args[0]
         self.assertIn("wait_tensor", str(wait.target))
         self.assertEqual(wait.args[0].meta["comm_type"], "fsdp_reduce_scatter")
+        replica = next(node for node in gm.graph.nodes if node.meta.get("comm_type") == "dp_all_reduce"
+                       and node.meta["param_name"] == "bias")
+        self.assertEqual(replica.args[0].args, (source[0],))
 
     def test_unit_binding_overrides_default_group(self) -> None:
         """Bound parameters use their unit group; others retain the dense group."""
@@ -640,6 +646,72 @@ class TestFSDPPassRunSharding(unittest.TestCase):
                     FSDPPass().run(gm, PassConfig(fsdp_degree=2), model=model, **options)
                 self.assertEqual(tuple(model.bias.shape), (2,))
                 self.assertEqual(_count_targets(gm, "all_gather_into_tensor"), 0)
+
+    def test_deferred_replica_all_reduce_preserves_source_sum(self):
+        """Output shard gradients and record the exact deferred replica collectives."""
+        gm = _linear_joint_graph()
+        model = nn.Linear(4, 4)
+        with _patch_dist(world_size=8):
+            FSDPPass().run(
+                gm, PassConfig(dp_mode="hsdp", fsdp_degree=4, dp_replicate_degree=2), model=model,
+                source_gradient_groups={"bias": "tp"}, defer_replica_all_reduce=True,
+            )
+        self.assertEqual(gm.meta["deferred_replica_gradients"], {
+            0: ("dp_replicate", "avg"),
+            1: ("dp_replicate", "avg"),
+        })
+        comm_types = [node.meta.get("comm_type") for node in gm.graph.nodes]
+        self.assertEqual(comm_types.count("fsdp_reduce_scatter"), 2)
+        self.assertEqual(comm_types.count("source_all_reduce"), 1)
+        self.assertNotIn("dp_all_reduce", comm_types)
+
+    def test_four_shard_fusion_matches_eager_gradient_layout(self) -> None:
+        """Pack BF16 gradients in unit order before a TP sum, including the last shard's padding."""
+        gm = _linear_joint_graph()
+        weight = torch.arange(28, dtype=torch.bfloat16).reshape(7, 4)
+        bias = torch.arange(7, dtype=torch.bfloat16) + 32
+        for node, grad in zip(gm.graph.find_nodes(op="placeholder")[-2:], (weight, bias)):
+            node.meta["val"] = grad
+        with _patch_dist(world_size=8):
+            FSDPPass().run(
+                gm, PassConfig(dp_mode="hsdp", fsdp_degree=4, dp_replicate_degree=2),
+                model=nn.Linear(4, 7), defer_replica_all_reduce=True, comm_fusion=True,
+                gradient_reductions=dict.fromkeys(("weight", "bias"), GradientReduction("sum", 8)),
+                source_gradient_groups={"weight": "tp"},
+            )
+        ranks = {"fsdp": (0, 1, 2, 3)}
+        separate = plan_unit_reduce_scatters(gm, ranks, {"bias": (0, 0), "weight": (1, 0)})
+        self.assertEqual(len(separate.buckets), 2)
+        plan = plan_unit_reduce_scatters(gm, ranks, {"bias": (0, 0), "weight": (0, 1)})
+        apply_rs_buckets(gm, plan)
+        gm.graph.lint()
+        launch, = (node for node in gm.graph.nodes if node.meta.get("comm_type") == "fsdp_reduce_scatter")
+        self.assertEqual(launch.meta["fsdp_bucket_members"], ("bias", "weight"))
+        # Evaluate the actual FX pack with only the transport and forward graph removed.
+        output = next(node for node in gm.graph.nodes if node.op == "output")
+        output.args = (launch.args[0],)
+        gm.graph.eliminate_dead_code(is_impure_node=lambda node: node.op in ("placeholder", "output"))
+        gm.recompile()
+        packed = gm(None, None, None, weight, bias)
+        expected = torch.empty(4, 10, dtype=torch.bfloat16)
+        torch._chunk_cat([bias / 8, weight / 8], dim=0, num_chunks=4, out=expected)
+        torch.testing.assert_close(packed.view_as(expected), expected, rtol=0, atol=0)
+
+    def test_fusion_defers_single_replica_expert_writeback(self):
+        """Delay writeback for both sharded and local expert buckets in fusion mode."""
+        cfg = PassConfig(dp_mode="hsdp", fsdp_degree=4, dp_replicate_degree=2)
+        for degree, fusion in ((4, False), (4, True), (1, True)):
+            with self.subTest(degree=degree, fusion=fusion), _patch_dist(world_size=8):
+                gm = _linear_joint_graph()
+                expert = FsdpParamSpec("fsdp_expert", degree, mode="shard" if degree > 1 else "replicate")
+                FSDPPass().run(
+                    gm, cfg, model=nn.Linear(4, 4), fsdp_plan=FsdpPlan({"weight": expert}),
+                    defer_replica_all_reduce=True, comm_fusion=fusion,
+                )
+                expected = {1: ("dp_replicate", "avg")}
+                if fusion:
+                    expected[0] = (None, "avg")
+                self.assertEqual(gm.meta["deferred_replica_gradients"], expected)
 
     def test_ddp_metadata_does_not_claim_physical_shards(self):
         """Clipping must see replication when the pass only reduces DDP gradients."""

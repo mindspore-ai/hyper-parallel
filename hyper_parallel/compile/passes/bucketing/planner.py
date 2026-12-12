@@ -364,7 +364,17 @@ def _layout_reason(kind: str, degree: int, spec: dict) -> Optional[str]:
     return None
 
 
-def _candidate(node: fx.Node, module_fqns: Optional[tuple], groups: dict, order: dict) -> tuple:
+def _rs_consumer_supported(user: fx.Node, unit_fusion: bool) -> bool:
+    """A fused FSDP unit can feed a TP source sum through its contiguous input."""
+    if user.op == "output":
+        return True
+    if is_op(user, torch.ops.aten.contiguous) and len(user.users) == 1:
+        user = next(iter(user.users))
+    return unit_fusion and user.meta.get("comm_type") == "source_all_reduce"
+
+
+def _candidate(node: fx.Node, module_fqns: Optional[tuple], groups: dict, order: dict,
+               *, unit_fusion: bool = False) -> tuple:
     """Return (candidate, None) for a bucketable collective, else (None, skip reason)."""
     kind = node.meta.get("comm_type")
     if not is_op(node, _KINDS[kind]) or node.meta.get("fsdp_bucket_members"):
@@ -385,7 +395,7 @@ def _candidate(node: fx.Node, module_fqns: Optional[tuple], groups: dict, order:
     if kind == "fsdp_reduce_scatter":
         if node.args[1] not in ("sum", "avg"):
             return None, "unsupported_reduce_op"
-        if any(user.op != "output" for user in consumers):
+        if not all(_rs_consumer_supported(user, unit_fusion) for user in consumers):
             return None, "non_output_rs_consumer"
     if module_fqns is None:
         return None, "outside_module_plan"
@@ -398,6 +408,32 @@ def _candidate(node: fx.Node, module_fqns: Optional[tuple], groups: dict, order:
                           min(order[user] for user in consumers),
                           node.args[1] if kind == "fsdp_reduce_scatter" else None)
     return candidate, None
+
+
+def plan_unit_reduce_scatters(graph_module: fx.GraphModule, group_ranks: dict,
+                              unit_order: Mapping[str, tuple[int, int]]) -> BucketPlan:
+    """Match eager fused gradient buffers exactly, including the order inside each FSDP unit."""
+    order = {node: index for index, node in enumerate(graph_module.graph.nodes)}
+    by_unit = {}
+    wire = {name: [] for name in group_ranks}
+    for node in order:
+        if node.meta.get("comm_type") != "fsdp_reduce_scatter":
+            continue
+        _record_wire_collective(wire, node, node.args[-1])
+        name = node.meta["param_name"]
+        if name not in unit_order:
+            continue
+        unit, position = unit_order[name]
+        member, reason = _candidate(node, (str(unit),), group_ranks, order, unit_fusion=True)
+        if reason:
+            raise ValueError(f"Cannot match eager ReduceScatter layout for {name}: {reason}")
+        by_unit.setdefault(member.key, []).append((position, member))
+
+    buckets = tuple(
+        Bucket(tuple(member for _, member in sorted(entries)), f"unit_rs_{index}")
+        for index, entries in enumerate(by_unit.values())
+    )
+    return BucketPlan(buckets, (), graph_signature(graph_module.graph), group_ranks, wire, None)
 
 
 def _membership_reason(members: list[Candidate], candidate: Candidate, policy: BucketPolicy) -> Optional[str]:

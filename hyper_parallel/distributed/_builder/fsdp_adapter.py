@@ -27,7 +27,7 @@ from __future__ import annotations
 import fnmatch
 import logging
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -222,11 +222,21 @@ class FSDP2Manager:
         Claimed identities model the initialized inner units, including tied
         aliases; nearest-parent ownership alone would not match fully_shard.
         """
+        return {
+            param: mesh
+            for mesh, params in self.parameter_mesh_units(model, source_shard_info, ignored_params)
+            for param in params
+        }
+
+    def parameter_mesh_units(
+        self, model: ModuleClass, source_shard_info: SourceShardInfoByFQN | None,
+        ignored_params: set[ParameterClass] | None = None,
+    ) -> Iterator[tuple[DeviceMesh, list[ParameterClass]]]:
+        """Yield each fully_shard unit's mesh and ordered parameters before flattening bindings."""
         metadata = _build_source_shard_info_by_param(self, model, source_shard_info)
         units = self._find_wrap_modules(model, metadata)
         units = [unit.module for unit in sorted(units, key=lambda unit: unit.fqn.count("."), reverse=True)]
         claimed = set(ignored_params or ())
-        bindings = {}
         for owner in [*units, model]:
             parameters = get_managed_modules_parameters((owner,), claimed)
             source = _build_managed_source_shard_info(self, owner, metadata, claimed)
@@ -234,9 +244,8 @@ class FSDP2Manager:
             if owner is model and expert:
                 raise ValueError("Routed expert parameters must belong to a nested experts FSDP unit")
             mesh = self._build_fsdp_actual_mesh(expert)
-            bindings.update(dict.fromkeys(parameters, mesh))
             claimed.update(parameters)
-        return bindings
+            yield mesh, parameters
 
     def mixed_precision_bindings(
         self, model: ModuleClass, source_shard_info: SourceShardInfoByFQN | None,
