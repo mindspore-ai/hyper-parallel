@@ -1,0 +1,16 @@
+{
+  "policy": {
+    "final_steps": null,
+    "loss_rtol": null,
+    "grad_norm_rtol": null,
+    "forbid_eager": true,
+    "profile_steps": null
+  },
+  "hardware": {
+    "device": "",
+    "peak_tflops_per_device": null,
+    "unit": "dense_tflops_per_die",
+    "source": "",
+    "source_quote": ""
+  }
+}

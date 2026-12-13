@@ -1,0 +1,41 @@
+schema_version: 1
+name: hf-mfu-performance
+target:
+  include: ["**"]
+  exclude: ["**/.git", "**/.git/**", "**/__pycache__/**", "**/*.pyc"]
+  adapter: {module: corsi.adapters.targets.command, name: LocalCommandTarget}
+scope:
+  editable: ["hyper_parallel/**", "recipes/**", "reports/**"]
+  readonly: ["context/**", ".agent/**", "hf_mfu_artifacts/**"]
+  no_access: []
+orchestrator:
+  use: hf_mfu_performance
+  operators:
+    select: {use: greedy_best}
+    rollout:
+      module: workflow
+      name: ProfileRollout
+      config: {sample_size: 1, exploration_fraction: 0, success_threshold: 1}
+    diagnose:
+      use: artifact_agent_diagnoser
+      config:
+        agent: &codex
+          backend: codex
+          env: [CODEX_HOME, HTTP_PROXY, HTTPS_PROXY, NO_PROXY, PYTHONPATH]
+        sandbox: &sandbox {profile: process}
+        max_product_bytes: &product_limit 268435456
+    optimize:
+      use: artifact_agent
+      config:
+        agent: *codex
+        sandbox: *sandbox
+        max_product_bytes: *product_limit
+    filter: {use: resource_guard}
+    gate: {use: simple_hillclimb_gate, config: {strict: true}}
+loop:
+  max_retries: 0
+evaluation:
+  benchmark: {module: benchmark, name: PerformanceBenchmark}
+  primary_metric: mfu_percent
+  grading_timeout: 60
+  recovery: {max_retries: 0}

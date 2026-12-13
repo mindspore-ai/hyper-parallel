@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+if [[ $# < 1 || $# > 2 ]]; then
+    echo "用法：$0 <输出目录> [源码目录]" >&2
+    exit 2
+fi
+algorithm_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+output=$(realpath -m -- "$1")
+source_root=${2:-/home/hzk/rsi-1130/hyper-parallel}
+source_root=$(realpath -m -- "$source_root")
+docker exec -i hzk-1201 bash --noprofile --norc -s -- "$algorithm_dir" "$output" "$source_root" <<'CONTAINER'
+set -eo pipefail
+algorithm_dir=$1
+output=$2
+source_root=$3
+root=/home/hzk/rsi-1130
+corsi_dir=$root/co/co-rsi
+experiment=$root/exp/hf-mfu-smollm2-4dT9Kmq6
+# CANN 运行时需要加载真实驱动库。
+export LD_LIBRARY_PATH=$(printf '%s' "${LD_LIBRARY_PATH:-}" | tr ':' '\n' | sed '/devlib/d; /^$/d' | paste -sd:)
+export PATH="$root:$root/env/bin:$PATH"
+export CODEX_HOME="$root/codex-home"
+export HTTP_PROXY=http://127.0.0.1:4780 HTTPS_PROXY=http://127.0.0.1:4780
+export NO_PROXY=localhost,127.0.0.1,::1
+export PYTHONPATH="$algorithm_dir:$corsi_dir:$corsi_dir/src:$corsi_dir/.venv/lib/python3.13/site-packages:$root/hyper-parallel:$root/env"
+export HF_MFU_ADAPTER_PYTHON=/tmp/hf-mfu-python313/bin/python3.13
+cd "$corsi_dir"
+exec "$HF_MFU_ADAPTER_PYTHON" -u "$algorithm_dir/main.py" \
+    --model-dir "$root/data/SmolLM2-360M" \
+    --source-root "$source_root" \
+    --constraints-file "$experiment/constraints.md" \
+    --output "$output" \
+    --gbs 8 --mbs 1 --seq 2048 \
+    --time-budget-minutes 300 --target-mfu-percent 15
+CONTAINER
