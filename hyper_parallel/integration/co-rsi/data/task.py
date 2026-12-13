@@ -13,7 +13,7 @@
 # limitations under the License.
 # ============================================================================
 
-"""任务参数、输入归档和全局时间预算。"""
+"""Task inputs, archive and shared time budget."""
 
 import argparse
 import time

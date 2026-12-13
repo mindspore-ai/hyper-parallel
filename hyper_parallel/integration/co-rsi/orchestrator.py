@@ -13,7 +13,7 @@
 # limitations under the License.
 # ============================================================================
 
-"""Co-RSI search policies and the training subprocess target."""
+"""Orchestrate performance optimization and profile reuse."""
 
 from collections.abc import Iterator
 from dataclasses import replace
@@ -33,7 +33,7 @@ def passed(report: dict) -> bool:
 
 def normalize_config(config: dict) -> dict:
     """Resolve the optional search stop target."""
-    return fields(config, {"target_mfu_percent": None, "retry": False})
+    return fields(config, {"target_mfu_percent": None})
 
 
 def prepare(config: dict, **requirements) -> tuple:
@@ -57,7 +57,6 @@ class PerformanceRuntime:
     def __init__(self, ctx: OrchestrationContext):
         self.runtime = ctx.runtime
         self.target = ctx.config["target_mfu_percent"]
-        self.retry_root = ctx.root if ctx.config["retry"] else None
 
     def __getattr__(self, name):
         return getattr(self.runtime, name)
@@ -70,8 +69,7 @@ class PerformanceRuntime:
         """Check the MFU target and the runtime deadline."""
         if self.target is not None:
             versions = self.runtime.version_state()["population"]
-            if any(v.snapshot_id != self.retry_root and v.val_score >= self.target
-                   for v in self.runtime.versions(versions)):
+            if any(v.val_score >= self.target for v in self.runtime.versions(versions)):
                 return "mfu_target_screened"
         return self.runtime.stop_reason()
 
