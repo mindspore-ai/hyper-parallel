@@ -57,13 +57,16 @@ def optimize_performance(task: OptimizationTask, precision: PrecisionDelivery, s
 
     if expired():
         return 1
-    eligible_reasons = BUDGET_STOP_REASONS if task.target_mfu_percent is None else {"mfu_target_screened"}
     directory = task.output / "performance" / "run"
     recipe = PerformanceRecipe(task, precision, directory, task.remaining(started)).resolve()
     with create_run(recipe, run_dir=directory, cancelled=expired) as run:
         result = run.run()
         selected = result.get("selected_version")
-        if not selected or result["reason"] not in eligible_reasons:
+        if not selected:
+            return 1
+        if task.target_mfu_percent is not None:
+            return 0 if result.get("acceptance_passed") is True else 1
+        if result["reason"] not in BUDGET_STOP_REASONS:
             return 1
         return 0 if passed(run.audit(selected)) else 1
 

@@ -15,10 +15,10 @@
 
 """Evaluation plans and validated precision deliveries."""
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from corsi.substrate.configuration import integer, json_copy, number
+from corsi.substrate.configuration import integer, json_copy, number, text
 from corsi.substrate.json_io import load_json_strict
 from corsi.substrate.storage._archive_storage import open_regular, read_regular
 
@@ -34,6 +34,12 @@ class EvaluationPolicy:
     loss_rtol: float
     grad_norm_rtol: float
     forbid_eager: bool
+    extra: dict = field(default_factory=dict, repr=False)
+
+    def to_dict(self) -> dict:
+        record = asdict(self)
+        extra = record.pop("extra")
+        return {**extra, **record}
 
 
 @dataclass(frozen=True)
@@ -42,7 +48,8 @@ class EvaluationPlan:
 
     peak_tflops_per_device: float
     policy: EvaluationPolicy
-    _record: dict = field(repr=False)
+    hardware_extra: dict = field(default_factory=dict, repr=False)
+    extra: dict = field(default_factory=dict, repr=False)
 
     @staticmethod
     def draft() -> dict:
@@ -67,6 +74,9 @@ class EvaluationPlan:
         require(isinstance(policy, dict), "Expected plan.policy to be an object")
         require(hardware.get("unit") == DENSE_PEAK_UNIT, "Invalid peak unit")
         require(policy.get("forbid_eager") is True, "policy.forbid_eager must be true")
+        for name in ("device", "source", "source_quote"):
+            text(hardware.get(name), f"hardware.{name}")
+        policy_fields = {"final_steps", "profile_steps", "loss_rtol", "grad_norm_rtol", "forbid_eager"}
         return cls(
             peak_tflops_per_device=number(hardware.get("peak_tflops_per_device"), "hardware.peak_tflops_per_device"),
             policy=EvaluationPolicy(
@@ -75,13 +85,25 @@ class EvaluationPlan:
                 loss_rtol=number(policy.get("loss_rtol"), "policy.loss_rtol", inclusive=True),
                 grad_norm_rtol=number(policy.get("grad_norm_rtol"), "policy.grad_norm_rtol", inclusive=True),
                 forbid_eager=True,
+                extra=json_copy({key: item for key, item in policy.items() if key not in policy_fields}),
             ),
-            _record=json_copy(value),
+            hardware_extra=json_copy({key: item for key, item in hardware.items()
+                                      if key not in ("peak_tflops_per_device", "unit")}),
+            extra=json_copy({key: item for key, item in value.items() if key not in ("hardware", "policy")}),
         )
 
     def to_dict(self) -> dict:
-        """Preserve plan fields supplied to the adapter."""
-        return json_copy(self._record)
+        """Serialize current values and retain adapter-specific extra fields."""
+        # 以对象字段为准，修改计划对象后序列化也会反映新值。
+        return {
+            **json_copy(self.extra),
+            "policy": self.policy.to_dict(),
+            "hardware": {
+                **json_copy(self.hardware_extra),
+                "peak_tflops_per_device": self.peak_tflops_per_device,
+                "unit": DENSE_PEAK_UNIT,
+            },
+        }
 
     def timed_steps(self, split: str) -> list[int]:
         require(split in ("val", "test"), f"No MFU timing window for split: {split}")

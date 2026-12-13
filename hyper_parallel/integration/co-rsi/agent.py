@@ -29,7 +29,7 @@ from uuid import uuid4
 from corsi.adapters.workers.agentic import cli as agent_cli
 from corsi.substrate.process.command import terminate
 
-from data.delivery import AgentDelivery, AgentFileChange
+from data.delivery import AgentCommand, AgentDelivery, AgentFileChange
 
 
 RUNNER = Path(__file__).resolve()
@@ -84,22 +84,22 @@ def _file_state(path: Path) -> FileState:
 
 
 def _agent_command(backend: str, args: list[str], workspace: Path, archive: Path,
-                   prompt: Path) -> tuple[list[str], str | Path, bool]:
+                   prompt: Path) -> AgentCommand:
     if args:
         # Co-RSI has already expanded the backend arguments for a managed call.
-        return [agent_cli.COMMANDS[backend], *args], workspace, backend == "codex"
+        return AgentCommand([agent_cli.COMMANDS[backend], *args], workspace, backend == "codex")
     agent = agent_cli.normalize_agent({"backend": backend})
     launch = agent_cli.launch(agent, workspace, archive, prompt, archive.name)
-    return launch["argv"], launch["cwd"], launch["stdin"] is not None
+    return AgentCommand(launch["argv"], launch["cwd"], launch["stdin"] is not None)
 
 
 def _run_and_log(backend: str, args: list[str], workspace: Path, archive: Path, prompt: Path) -> int:
-    command, cwd, use_stdin = _agent_command(backend, args, workspace, archive, prompt)
+    command = _agent_command(backend, args, workspace, archive, prompt)
     with (
         prompt.open("rb") as stdin,
         (archive / "chat.jsonl").open("w", encoding="utf-8") as chat,
         (archive / "stderr.log").open("ab") as errors,
-        subprocess.Popen(command, cwd=cwd, stdin=stdin if use_stdin else subprocess.DEVNULL,
+        subprocess.Popen(command.argv, cwd=command.cwd, stdin=stdin if command.use_stdin else subprocess.DEVNULL,
                          stdout=subprocess.PIPE, stderr=errors, text=True) as agent,
     ):
         for line in agent.stdout:

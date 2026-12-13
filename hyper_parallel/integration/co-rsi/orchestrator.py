@@ -15,15 +15,22 @@
 
 """Orchestrate performance optimization and profile reuse."""
 
+import hashlib
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 
 from corsi.contracts.models import CachedRollout, OperatorContext, RolloutPlan, TrainTask, VersionSummary
 from corsi.orchestration.context import OrchestrationContext
+from corsi.contracts.validation import InvalidEvaluationResult
+from corsi.kernel.execution.supervisor import ExecutionFailed
 from corsi.substrate.configuration import fields
+from corsi.substrate.metering.llm_meter import BudgetExhausted
 from library.common.operators.rollout.cached_failure_sampler import CachedFailureSampler
 from library.common.orchestrators.default import DefaultOrchestrator
+
+from data.evidence import AcceptanceResult
+from util import require
 
 
 def passed(report: dict) -> bool:
@@ -46,8 +53,6 @@ class Orchestrator(DefaultOrchestrator):
 
     def run(self, ctx: OrchestrationContext) -> dict:
         """Run the default search with the MFU stopping and cache policies."""
-        if not passed(ctx.runtime.evaluate("baseline", ctx.root, "val")):
-            return ctx.runtime.finish(ctx.runtime.stop_reason() or "baseline_failed", [])
         return super().run(replace(ctx, runtime=PerformanceRuntime(ctx)))
 
 
@@ -57,8 +62,10 @@ class PerformanceRuntime:
     def __init__(self, ctx: OrchestrationContext):
         self.runtime = ctx.runtime
         self.target = ctx.config["target_mfu_percent"]
+        self.accepted_snapshot: str | None = None
 
     def __getattr__(self, name):
+        # 默认编排仍负责算子调用和恢复，这里仅覆盖本集成的验证与晋级策略。
         return getattr(self.runtime, name)
 
     def rounds(self, method: str, start: int) -> Iterator[int]:
@@ -66,17 +73,88 @@ class PerformanceRuntime:
         return self.runtime.rounds(method, start, limit=None)
 
     def stop_reason(self) -> str | None:
-        """Check the MFU target and the runtime deadline."""
-        if self.target is not None:
-            versions = self.runtime.version_state()["population"]
-            if any(v.val_score >= self.target for v in self.runtime.versions(versions)):
-                return "mfu_target_screened"
+        """Stop when a retained version has passed full acceptance."""
+        versions = self.runtime.version_state()["population"]
+        for snapshot_id in versions:
+            acceptance = AcceptanceResult.from_record(self.runtime.load_record(AcceptanceResult.key(snapshot_id)))
+            if acceptance is not None and acceptance.snapshot_id == snapshot_id and acceptance.passed:
+                self.accepted_snapshot = snapshot_id
+                return "mfu_target_verified"
         return self.runtime.stop_reason()
 
+    def evaluate(self, key: str, snapshot_id: str, split: str, *args, **options) -> dict:
+        """Check a qualifying baseline immediately after its short validation."""
+        report = self.runtime.evaluate(key, snapshot_id, split, *args, **options)
+        if key == "baseline" and not passed(report):
+            # 默认编排只检查 complete；本集成还要求基线的每次测量均成功评分。
+            return dict(report, complete=False)
+        if split == "val":
+            self._verify_target(snapshot_id, report)
+        return report
+
     def gate_reports(self, attempt: str, parent: str, candidate: str) -> tuple[dict, dict]:
-        """Evaluate the candidate using the parent's cached Val result."""
+        """Compare short Val reports and reuse the parent's recorded result."""
         parent_report = self.runtime.validation_report(parent)
-        return self.runtime.gate_reports(attempt, parent, candidate, parent_report=parent_report)
+        return self.runtime.gate_reports(
+            attempt, parent, candidate, parent_report=parent_report,
+        )
+
+    def record_experience(self, event: dict, **options):
+        """Attempt full acceptance after the candidate's promotion is durable."""
+        result = self.runtime.record_experience(event, **options)
+        if event["status"] == "promoted":
+            snapshot_id = event["candidate"]["snapshot_id"]
+            # 新执行和恢复执行都会经过此处，覆盖晋级后、验收前中断的情况。
+            # 先保留 Val 的提升；验收失败、超时或预算耗尽都不会撤销这次晋级。
+            self._verify_target(snapshot_id, self.runtime.validation_report(snapshot_id))
+        return result
+
+    def _verify_target(self, snapshot_id: str, validation: dict) -> None:
+        """Attempt full acceptance during Val and persist its outcome."""
+        if self.target is None:
+            return
+        if not passed(validation) or validation["metrics"]["mfu_percent"] < self.target:
+            return
+        acceptance_key = AcceptanceResult.key(snapshot_id)
+        if self.runtime.load_record(acceptance_key) is not None:
+            return
+        tasks = []
+        for task in self.runtime.tasks:
+            if task.split == "val":
+                inputs = dict(task.public_input, verification=True)
+                content_id = hashlib.sha256(f"{task.content_id}:full-verification".encode()).hexdigest()
+                tasks.append(replace(task, task_id=f"{task.task_id}-verification",
+                                     content_id=content_id, public_input=inputs))
+        evaluation_id = f"full-verification:{snapshot_id}"
+        try:
+            report = self.runtime.evaluate(evaluation_id, snapshot_id, "val", tasks_override=tasks)
+        except (ExecutionFailed, InvalidEvaluationResult, TimeoutError, BudgetExhausted) as error:
+            acceptance = AcceptanceResult(snapshot_id, False, evaluation_id, str(error))
+        else:
+            accepted = passed(report) and report["metrics"]["mfu_percent"] >= self.target
+            reason = None
+            if not passed(report):
+                reason = report.get("warning") or "Full verification did not complete successfully"
+            elif not accepted:
+                reason = f"Full verification MFU {report['metrics']['mfu_percent']} is below target {self.target}"
+            acceptance = AcceptanceResult(snapshot_id, accepted, evaluation_id, reason)
+        # 失败也持久化，恢复后不会因为同一个 Val 分数达标而反复验收。
+        # 配置或共享设施错误由框架抛出，继续向上传播，保留已经提交的晋级记录。
+        self.runtime.record(acceptance_key, acceptance.to_record())
+
+    def finish(self, reason: str, versions: list[str]) -> dict:
+        """Select the verified version, even if another version has a higher short score."""
+        if reason == "mfu_target_verified":
+            snapshot_id = self.accepted_snapshot
+            acceptance = AcceptanceResult.from_record(self.runtime.load_record(AcceptanceResult.key(snapshot_id)))
+            require(acceptance is not None and acceptance.snapshot_id == snapshot_id and acceptance.passed,
+                    "Full acceptance has not passed")
+            validation = self.runtime.validation_report(snapshot_id)
+            return self.runtime.finish_selected(
+                reason, versions, snapshot_id, selected_evaluation=validation["evaluation_id"],
+                acceptance_passed=True, acceptance_evaluation=acceptance.evaluation_id,
+            )
+        return self.runtime.finish(reason, versions)
 
 
 def _profile_available(report: dict) -> bool:

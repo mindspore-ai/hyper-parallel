@@ -17,9 +17,12 @@
 
 import os
 import sys
+import hashlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, TypedDict
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
+
+from corsi.substrate.storage._archive_storage import read_regular
 
 from .plan import PrecisionDelivery
 from .task import DEFAULT_TIMEOUT, OptimizationTask
@@ -32,6 +35,7 @@ if TYPE_CHECKING:
 class BenchmarkConfig(TypedDict):
     task_file: str
     adapter_file: str
+    adapter_sha256: str
     plan: dict
     evidence_root: str
     timeout: float
@@ -43,6 +47,7 @@ class BenchmarkInput(TypedDict):
     plan: dict
     evidence_root: str
     split: Literal["train", "val", "test"]
+    verification: NotRequired[bool]
 
 
 @dataclass(frozen=True)
@@ -56,11 +61,16 @@ class PerformanceRecipe:
 
     def to_dict(self) -> dict:
         timeout = DEFAULT_TIMEOUT if self.remaining is None else self.remaining
-        # Reserve a share of the remaining budget for Test.
-        search_time = None if self.remaining is None else self.remaining - min(300, self.remaining / 10)
+        # A task without an MFU target still needs a final Test after search.
+        search_time = self.remaining
+        if self.remaining is not None and self.task.target_mfu_percent is None:
+            search_time -= min(300, self.remaining / 10)
         adapter = str(self.precision.adapter_path)
+        adapter_bytes = read_regular(self.precision.directory, self.precision.adapter_path.name)
+        adapter_sha256 = hashlib.sha256(adapter_bytes).hexdigest()
         config = BenchmarkConfig(
             task_file=self.task.input_paths["task_file"], adapter_file=adapter,
+            adapter_sha256=adapter_sha256,
             plan=self.precision.plan.to_dict(), timeout=timeout,
             evidence_root=str(self.run_dir.parent / "benchmark"),
         )
@@ -72,9 +82,12 @@ class PerformanceRecipe:
                 "include": ["**"],
                 "exclude": ["**/.git", "**/.git/**", "**/__pycache__/**", "**/*.pyc"],
                 "adapter": {
-                    "module": "corsi.adapters.targets.command",
-                    "name": "LocalCommandTarget",
-                    "config": {"command": [os.environ.get("HF_MFU_ADAPTER_PYTHON") or "python3", adapter]},
+                    "module": "benchmark",
+                    "name": "PerformanceTarget",
+                    "config": {
+                        "command": [os.environ.get("HF_MFU_ADAPTER_PYTHON") or "python3", adapter],
+                        "adapter_sha256": adapter_sha256,
+                    },
                 },
             },
             "scope": {

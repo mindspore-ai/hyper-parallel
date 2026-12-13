@@ -16,16 +16,20 @@
 """Adapter responses and evidence for one measurement."""
 
 import hashlib
+import json
+import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TypedDict
 
-from corsi.substrate.configuration import integer, number
+from corsi.contracts.benchmark import Task
+from corsi.substrate.configuration import integer, number, text
 from corsi.substrate.json_io import load_json_strict
 from corsi.substrate.storage._archive_storage import artifact_digest, read_regular
 
 from util import require
+from .plan import EvaluationPlan
 
 EXECUTION_ID = re.compile(r"evaluation:[0-9a-f]{64}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -35,6 +39,31 @@ class ProfileFeedback(TypedDict):
     directory: str
     summary: str | dict
     profile_artifacts: list[str]
+
+
+@dataclass(frozen=True)
+class AcceptanceResult:
+    """Persist acceptance independently of the candidate's Val score."""
+
+    snapshot_id: str
+    passed: bool
+    evaluation_id: str
+    reason: str | None = None
+
+    @staticmethod
+    def key(snapshot_id: str) -> str:
+        return f"acceptance:{snapshot_id}"
+
+    @classmethod
+    def from_record(cls, record: dict | None) -> "AcceptanceResult | None":
+        if record is None:
+            return None
+        require(type(record.get("passed")) is bool, "Invalid acceptance flag")
+        return cls(text(record.get("snapshot_id"), "acceptance.snapshot_id"), record["passed"],
+                   text(record.get("evaluation_id"), "acceptance.evaluation_id"), record.get("reason"))
+
+    def to_record(self) -> dict:
+        return asdict(self)
 
 
 @dataclass(frozen=True)
@@ -57,6 +86,16 @@ class ProfileEvidence:
     summary: str | dict
     artifacts: list[str]
 
+    @classmethod
+    def from_dict(cls, data: dict, files: dict[str, str]) -> "ProfileEvidence":
+        profiles, summary = data.get("profile_artifacts"), data.get("profile_summary")
+        require(isinstance(summary, (str, dict)) and bool(summary), "Missing profile summary")
+        require(isinstance(profiles, list) and bool(profiles)
+                and all(isinstance(name, str) and name in files for name in profiles), "Missing profile evidence")
+        summary_bytes = json.dumps(summary, ensure_ascii=False).encode()
+        require(len(summary_bytes) <= 64 * 1024, "Profile summary exceeds 64 KiB")
+        return cls(summary, profiles)
+
 
 @dataclass(frozen=True)
 class TimingEvidence:
@@ -66,6 +105,27 @@ class TimingEvidence:
     profiler_during_timing: bool
     world_size: int
     global_model_flops: float
+
+    @classmethod
+    def from_dict(cls, data: dict, precision: dict) -> "TimingEvidence":
+        require(isinstance(precision, dict) and isinstance(precision.get("status"), str),
+                "Missing precision report status")
+        steps, seconds = data.get("timed_steps"), data.get("step_seconds")
+        require(isinstance(steps, list) and all(type(step) is int for step in steps), "Invalid timed steps")
+        require(isinstance(seconds, list), "Expected evidence.step_seconds to be a list")
+        profiler = data.get("profiler_during_timing")
+        require(type(profiler) is bool, "Expected evidence.profiler_during_timing to be a boolean")
+        work = data.get("independent_work")
+        require(isinstance(work, dict), "Expected evidence.independent_work to be an object")
+        require(work.get("convention") == "causal_useful_training", "Invalid useful FLOPs convention")
+        require(work.get("derived_from_reported_mfu") is False, "Useful FLOPs must be independently derived")
+        text(work.get("derivation"), "independent_work.derivation")
+        number(work.get("global_model_tokens"), "independent_work.global_model_tokens")
+        return cls(
+            precision, steps, [number(value, "step time") for value in seconds], profiler,
+            integer(data.get("world_size"), "world size", 1),
+            number(work.get("global_model_flops"), "useful FLOPs"),
+        )
 
     @property
     def precision_status(self) -> str:
@@ -107,42 +167,90 @@ class ExecutionEvidence:
             require(isinstance(name, str) and bool(name) and name not in files, "Invalid or duplicate artifact path")
             require(isinstance(digest, str) and SHA256.fullmatch(digest) is not None, f"Invalid artifact digest: {name}")
             files[name] = digest
+        require("request.json" in files, "Missing request in evidence manifest")
+        documents["request.json"] = read_regular(directory, "request.json")
         if split == "train":
-            profiles, summary = data.get("profile_artifacts"), data.get("profile_summary")
-            require(isinstance(summary, (str, dict)) and bool(summary), "Missing profile summary")
-            require(isinstance(profiles, list) and bool(profiles)
-                    and all(isinstance(name, str) and name in files for name in profiles), "Missing profile evidence")
-            measurement = ProfileEvidence(summary, profiles)
+            measurement = ProfileEvidence.from_dict(data, files)
         else:
             require("precision.json" in files, "Missing precision report in evidence manifest")
             report = read_regular(directory, "precision.json")
             documents["precision.json"] = report
-            precision = load_json_strict(report)
-            require(isinstance(precision, dict) and isinstance(precision.get("status"), str),
-                    "Missing precision report status")
-            steps, seconds = data.get("timed_steps"), data.get("step_seconds")
-            profiler = data.get("profiler_during_timing")
-            work = data.get("independent_work")
-            require(isinstance(steps, list) and all(type(step) is int for step in steps), "Invalid timed steps")
-            require(isinstance(seconds, list), "Expected evidence.step_seconds to be a list")
-            require(type(profiler) is bool, "Expected evidence.profiler_during_timing to be a boolean")
-            require(isinstance(work, dict), "Expected evidence.independent_work to be an object")
-            measurement = TimingEvidence(
-                precision_report=precision,
-                timed_steps=steps,
-                step_seconds=[number(value, "step time") for value in seconds],
-                profiler_during_timing=profiler,
-                world_size=integer(data.get("world_size"), "world size", 1),
-                global_model_flops=number(work.get("global_model_flops"), "useful FLOPs"),
-            )
+            measurement = TimingEvidence.from_dict(data, load_json_strict(report))
         return cls(directory, split, execution_id, snapshot_id, files, documents, measurement, data)
 
     def validate_identity(self, split: str, execution_id: str, snapshot_id: str) -> None:
         require((self.split, self.execution_id, self.snapshot_id) == (split, execution_id, snapshot_id),
                 "Trial identity mismatch")
 
+    def validate_request(self, task: Task, snapshot_id: str) -> None:
+        request = load_json_strict(self.documents["request.json"])
+        require(isinstance(request, dict), "Expected an archived execution request")
+        expected = dict(snapshot_id=snapshot_id, task_id=task.task_id, content_id=task.content_id,
+                        repetition=task.repetition, seed=task.seed, public_input=task.public_input,
+                        execution_input=task.execution_input)
+        # 对照框架本次传入的请求，避免拿另一版本或另一组输入的报告参与评分。
+        for name, value in expected.items():
+            require(name in request and request[name] == value, f"Archived request differs: {name}")
+
     def verify_artifacts(self) -> None:
         for name, digest in self.files.items():
             data = self.documents.get(name)
             actual = hashlib.sha256(data).hexdigest() if data is not None else artifact_digest(self.directory, name)
             require(actual == digest, f"Artifact digest changed: {name}")
+
+    def validate_workload(self, task: dict) -> None:
+        """Match all participating ranks to the requested training workload."""
+        workload = self.manifest.get("workload")
+        require(isinstance(workload, dict), "Missing workload evidence")
+        for name in ("gbs", "mbs", "seq"):
+            require(type(workload.get(name)) is int and workload[name] == task[name],
+                    f"Workload differs from task: {name}")
+        world_size = integer(self.manifest.get("world_size"), "world size", 1)
+        require(self.manifest.get("engaged") is True, "All ranks must participate")
+        ranks = self.manifest.get("ranks")
+        require(isinstance(ranks, list) and len(ranks) == world_size, "Missing rank completion records")
+        seen = set()
+        # 每个 rank 都必须完成并记录输入哈希，避免仅计部分设备或更换工作负载。
+        for rank in ranks:
+            require(isinstance(rank, dict), "Invalid rank evidence")
+            index = integer(rank.get("rank"), "rank", 0)
+            require(index < world_size and index not in seen, "Invalid or duplicate rank")
+            seen.add(index)
+            require(rank.get("completed") is True, f"Rank {index} did not complete")
+            hashes = rank.get("microbatch_hashes")
+            require(isinstance(hashes, dict) and bool(hashes), f"Missing input hashes for rank {index}")
+            for step, values in hashes.items():
+                require(isinstance(values, list) and bool(values), f"Missing microbatch hashes at step {step}")
+                require(all(isinstance(value, str) and SHA256.fullmatch(value) is not None for value in values),
+                        f"Invalid input hash for rank {index}, step {step}")
+            if isinstance(self.measurement, TimingEvidence):
+                required_steps = {str(step) for step in self.measurement.timed_steps}
+                require(required_steps <= hashes.keys(), f"Missing timed-step input hashes for rank {index}")
+        if isinstance(self.measurement, TimingEvidence):
+            self._validate_rank_timings(ranks)
+
+    def _validate_rank_timings(self, ranks: list[dict]) -> None:
+        measurement = self.measurement
+        for step, seconds in zip(measurement.timed_steps, measurement.step_seconds):
+            rank_times = []
+            for rank in ranks:
+                timings = rank.get("step_seconds")
+                require(isinstance(timings, dict), f"Missing timings for rank {rank['rank']}")
+                rank_times.append(number(timings.get(str(step)), f"rank {rank['rank']} step {step}"))
+            # MFU 使用最慢 rank 的耗时，防止把单个较快设备的时间作为全局时间。
+            require(math.isclose(seconds, max(rank_times), rel_tol=1e-9), f"Invalid slowest-rank timing: step {step}")
+
+    def validate_precision(self, plan: EvaluationPlan, split: str) -> None:
+        """Require structured precision coverage and the requested tolerances."""
+        report = self.measurement.precision_report
+        expected = [1] if split == "val" else list(range(1, plan.policy.final_steps + 1))
+        require(report.get("checked_steps") == expected, "Incomplete precision step coverage")
+        tolerances = report.get("tolerances")
+        require(isinstance(tolerances, dict), "Missing precision tolerances")
+        require(tolerances.get("loss_rtol") == plan.policy.loss_rtol
+                and tolerances.get("grad_norm_rtol") == plan.policy.grad_norm_rtol,
+                "Precision tolerances differ from plan")
+        checks = report.get("checks")
+        require(isinstance(checks, dict), "Missing precision checks")
+        for name in ("loss", "grad_norm", "initial_state", "learning_rate", "input_hashes"):
+            require(checks.get(name) is True, f"Precision check did not pass: {name}")
