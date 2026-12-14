@@ -51,8 +51,77 @@ from .impl.sinkhorn import sinkhorn
 from .impl.situ import situ, situ_packed
 from .impl.swiglu import swiglu, swiglu_clamped
 
+from .impl.dsa.indexer import (
+    mqa_logits,
+    deep_select_topk,
+    deep_select_stride_requirement,
+)
+from .impl.engram import (
+    engram_gate,
+    engram_hash,
+)
+from .impl.gemm import (
+    gemm,
+    head_einsum,
+)
+from .impl.grouped_matmul import (
+    m_grouped_gemm,
+    k_grouped_gemm,
+)
+from .impl.mhc_pre import (
+    mhc_pre,
+    mhc_pre_apply,
+    mhc_split_mixes,
+    mhc_prenorm_projection,
+)
+from .impl.moe_router import (
+    moe_topk_gate_backward,
+    moe_topk_gate,
+    normalize_routing_weights,
+)
+from .impl.quantization import (
+    per_token_cast,
+    cast_back,
+    per_block_cast,
+)
+from .impl.rope import (
+    apply_rotary,
+    rope_cached,
+)
+from .impl.swiglu import (
+    swiglu_backward_and_per_token_cast,
+    swiglu_forward,
+    swiglu_backward,
+    swiglu_forward_and_per_token_cast,
+)
+
 __all__ = [
     "block_attention_residuals",
+    "mqa_logits",
+    "deep_select_topk",
+    "deep_select_stride_requirement",
+    "gemm",
+    "head_einsum",
+    "m_grouped_gemm",
+    "k_grouped_gemm",
+    "moe_topk_gate_backward",
+    "moe_topk_gate",
+    "normalize_routing_weights",
+    "per_token_cast",
+    "cast_back",
+    "per_block_cast",
+    "apply_rotary",
+    "rope_cached",
+    "swiglu_backward_and_per_token_cast",
+    "swiglu_forward",
+    "swiglu_backward",
+    "swiglu_forward_and_per_token_cast",
+    "engram_gate",
+    "engram_hash",
+    "mhc_pre",
+    "mhc_pre_apply",
+    "mhc_split_mixes",
+    "mhc_prenorm_projection",
     "block_sparse_attention",
     "block_sparse_mla",
     "pooled_indexer",

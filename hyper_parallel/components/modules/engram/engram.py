@@ -24,6 +24,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from hyper_parallel.components.ops import engram_gate
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.distributed.module_binding import ParallelBinding, ParallelModuleSpec
@@ -255,24 +256,9 @@ class EngramModule(nn.Module):
     def _fuse(self, hidden_states: torch.Tensor, embeddings: torch.Tensor) -> torch.Tensor:
         """Apply the exact V4.1 WKV projection and signed-root gate."""
         key_value = self.wkv(embeddings.flatten(start_dim=-2))
-        key, value = key_value.split(
-            [self.hc_mult * self.hidden_size, self.hidden_size], dim=-1
-        )
-        key = key.float().unflatten(-1, (self.hc_mult, self.hidden_size))
-        hidden_fp32 = hidden_states.float()
         query_weight = self.q_weight.to_local() if isinstance(self.q_weight, DTensor) else self.q_weight
         key_weight = self.k_weight.to_local() if isinstance(self.k_weight, DTensor) else self.k_weight
-        weight = query_weight.float() * key_weight.float()
-        reciprocal_std = torch.rsqrt(hidden_fp32.square().mean(-1) + self.eps)
-        reciprocal_std = reciprocal_std * torch.rsqrt(key.square().mean(-1) + self.eps)
-        dot = (hidden_fp32 * weight * key).sum(-1)
-        dot = dot * reciprocal_std * self.hidden_size**-0.5
-        root = dot.abs().clamp_min(self.clamp_value).sqrt()
-        signed_root = torch.where(dot < 0, -root, root)
-        gate = torch.sigmoid(signed_root)
-        return (
-            hidden_fp32 + gate.unsqueeze(-1) * value.float().unsqueeze(-2)
-        ).to(hidden_states.dtype)
+        return engram_gate(hidden_states, key_value, query_weight, key_weight, self.clamp_value, self.eps)
 
     def forward(
         self,
