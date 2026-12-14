@@ -168,7 +168,7 @@ class ParameterClassifier:
         """Iterate over all named parameters and return {param_fqn: ParamRole}.
 
         Args:
-            model: The model whose ``named_parameters()`` are classified.
+            model: The model whose module-owned parameters are classified.
             arch: Architecture key selecting the ``arch_overrides`` entry.
 
         Returns:
@@ -176,8 +176,12 @@ class ParameterClassifier:
         """
         roles: Dict[str, ParamRole] = {}
         overrides = self._arch_overrides.get(arch, [])
-        for name, _ in model.named_parameters():
-            roles[name] = self.classify_param(name, overrides)
+        # A module has one execution boundary even when referenced by multiple paths.
+        # Distinct modules can still share a parameter and need separate execution boundaries.
+        for module_fqn, module in model.named_modules():
+            for name, _ in module.named_parameters(recurse=False, remove_duplicate=False):
+                param_fqn = f"{module_fqn}.{name}" if module_fqn else name
+                roles[param_fqn] = self.classify_param(param_fqn, overrides)
         return roles
 
     def classify_param(

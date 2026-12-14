@@ -61,6 +61,7 @@ from hyper_parallel.distributed.recipe_spec import (
     EP,
     TP,
     ModuleShardingSpec,
+    resolve_placements,
 )
 from hyper_parallel.distributed.tensor_parallel.param_role import (
     ParameterClassifier,
@@ -481,7 +482,7 @@ class ShardingPlanner:
         # F4a/F4b: full shapes + requires_grad for the plan-time lints
         # (meta tensors carry shapes too — the zero-memory path is unaffected)
         param_metadata = (
-            {name: p.ndim for name, p in model.named_parameters()},
+            {name: p.ndim for name, p in model.named_parameters(remove_duplicate=False)},
             dict(layout_context.parameter_shapes),
         )
         plan = ShardingPlan(
@@ -568,7 +569,36 @@ class ShardingPlanner:
 
         # tied-weight detection (embed <-> lm_head sharing storage)
         plan.tied_pairs = list(dict.fromkeys([*plan.tied_pairs, *self._detect_tied_pairs(model)]))
+        self._retain_parameter_aliases(plan, model)
         return plan
+
+    @staticmethod
+    def _retain_parameter_aliases(plan: ShardingPlan, model: Any) -> None:
+        """Keep shared parameters shared after per-boundary sharding and unwrapping."""
+        parameters = dict(model.named_parameters(remove_duplicate=False))
+        placements = {
+            f"{fqn}.{name}" if fqn else name: tuple(resolve_placements(named, plan.mesh_dim_names))
+            for fqn, spec in plan.modules.items() for name, named in spec.params.items()
+        }
+        canonical_by_id = {id(parameters[canonical]): canonical for canonical, _ in plan.parameter_aliases}
+        # An undeclared alias must not replace the sibling that actually owns
+        # sharding. Preserve module-owned canonicals before considering derived layouts.
+        for name, parameter in parameters.items():
+            if name in placements:
+                canonical_by_id.setdefault(id(parameter), name)
+        aliases = []
+        for name, parameter in parameters.items():
+            canonical = canonical_by_id.setdefault(id(parameter), name)
+            if name != canonical:
+                aliases.append((canonical, name))
+        for canonical, alias in aliases:
+            canonical_layout, alias_layout = placements.get(canonical), placements.get(alias)
+            if canonical_layout is not None and alias_layout is not None and canonical_layout != alias_layout:
+                raise ValueError(
+                    f"Shared parameter aliases {canonical!r} and {alias!r} have conflicting placements: "
+                    f"{canonical_layout} versus {alias_layout}; their execution boundaries must use one layout"
+                )
+        plan.parameter_aliases = aliases
 
     # ── Architecture detection ──────────────────────────────────────────
 

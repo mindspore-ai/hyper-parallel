@@ -76,8 +76,8 @@ def _load_loss():
 
 
 def _load_codegen():
-    """Return the shared Qwen3 fused-attention source renderer lazily."""
-    from hyper_parallel.models.qwen3.adapter import codegen  # pylint: disable=C0415
+    """Load the Qwen3-MoE renderer only when Codegen requests it."""
+    from hyper_parallel.models.qwen3_moe.adapter import codegen  # pylint: disable=C0415
 
     return codegen
 
