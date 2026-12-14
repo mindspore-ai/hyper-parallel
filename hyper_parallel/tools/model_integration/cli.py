@@ -65,6 +65,7 @@ from hyper_parallel.tools.model_integration.schemas import (
     SCHEMA_VERSION,
 )
 from hyper_parallel.tools.model_integration.integration_validator import (
+    get_external_validation_provider,
     validate_final_model,
 )
 from hyper_parallel.models.registry import get_model_adapter
@@ -396,11 +397,13 @@ def command_check(args: argparse.Namespace) -> int:
 
 
 def _validation_spec(manifest: ValidationManifest) -> ModelValidationSpec:
-    """Resolve the model-owned validation spec from the adapter."""
-    adapter = get_model_adapter(manifest.family)
-    if adapter is None:
-        raise ManifestError(f"no model adapter registered for {manifest.family!r}")
-    provider = adapter.validation
+    """Resolve the validation provider named by the manifest."""
+    provider = get_external_validation_provider(manifest.family)
+    if provider is None:
+        adapter = get_model_adapter(manifest.family)
+        if adapter is None:
+            raise ManifestError(f"no model adapter registered for {manifest.family!r}")
+        provider = adapter.validation
     if provider is None or not callable(provider):
         raise ManifestError(
             f"model adapter {manifest.family!r} does not declare a validation provider"

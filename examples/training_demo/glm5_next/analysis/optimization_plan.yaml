@@ -1,0 +1,16 @@
+scope: direct_construction_refactor
+precision:
+  oracle: Transformers GLM5 Next 5.24.1 plus pre-refactor training MTP
+  paired_inputs: identical weights, tokens, packed boundaries and modality tensors
+  tests: tests/ut/auto_models/models/glm5_next/test_training.py
+  cpu_kernels: existing test reference grouped GEMM and token permutation
+  production_dtype: BF16 parameters, FP32 reduction and optimizer main parameters
+performance:
+  experiment: same_topology_before_after
+  baseline: pre-refactor model after all train_a5.yaml replacements
+  candidate: native model without replacement rules
+  matrix: [single_device, CP2, EP2, CP2_EP2]
+  protocol: same weights, replay data, operator backends and precision; synchronized warmup and repeated measurements
+  metrics: [loss, gradients, tokens_per_second, peak_memory, checkpoint_resume]
+  acceptance: establish baseline variance before paired accelerator runs; no claimed speedup from this refactor
+  status: accelerator_validation_pending

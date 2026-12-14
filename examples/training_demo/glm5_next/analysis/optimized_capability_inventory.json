@@ -1,0 +1,83 @@
+{
+  "scope": "Direct construction refactor of existing GLM5 Next training components",
+  "hardware": [
+    "Ascend NPU",
+    "CPU reference validation"
+  ],
+  "unsupported": [
+    "TP > 1",
+    "PP > 1",
+    "cached decoding"
+  ],
+  "searched_paths": [
+    "hyper_parallel/components/modules",
+    "hyper_parallel/components/ops",
+    "hyper_parallel/models/glm5_next/adapter (pre-refactor)"
+  ],
+  "components": [
+    {
+      "name": "kpool",
+      "decision": "model_owned_math_shared_routing_transport",
+      "implementation": "components/sparse_attention.py",
+      "validation": "HF NoPE BF16 forward/backward at fixed tolerances; local/CP latent communication",
+      "checkpoint": "Preserve parameter names and shapes",
+      "performance_experiment": "pending; expanded local KV changes memory and compute; no speedup claim"
+    },
+    {
+      "name": "experts",
+      "decision": "direct_reuse",
+      "implementation": "hyper_parallel.components.modules.GroupedExperts",
+      "validation": "HF MoE; output-weighted routing, clamp, local/EP",
+      "checkpoint": "Preserve parameter names and shapes",
+      "performance_experiment": "same_topology_before_after"
+    },
+    {
+      "name": "kda",
+      "decision": "model_owned",
+      "implementation": "components/linear_attention.py",
+      "validation": "HF recurrent KDA; packed resets and Ulysses head exchange",
+      "checkpoint": "Preserve parameter names and shapes",
+      "performance_experiment": "same_topology_before_after"
+    },
+    {
+      "name": "mhc",
+      "decision": "thin_wrapper",
+      "implementation": "modeling_glm5_next.GlmMhc",
+      "validation": "HF hyperconnection; coefficient and residual math",
+      "checkpoint": "Preserve parameter names and shapes",
+      "performance_experiment": "same_topology_before_after"
+    },
+    {
+      "name": "vision",
+      "decision": "thin_wrapper",
+      "implementation": "modeling_glm5_next.GlmVisionAttention",
+      "validation": "HF visual attention; axial RoPE and frame boundaries",
+      "checkpoint": "Preserve parameter names and shapes",
+      "performance_experiment": "same_topology_before_after"
+    },
+    {
+      "name": "patch_embed",
+      "decision": "thin_wrapper",
+      "implementation": "modeling_glm5_next.GlmVisionPatchEmbed",
+      "validation": "HF Conv3d; output/input/weight gradients",
+      "checkpoint": "Preserve parameter names and shapes",
+      "performance_experiment": "same_topology_before_after"
+    },
+    {
+      "name": "mlp",
+      "decision": "thin_wrapper",
+      "implementation": "modeling_glm5_next.GlmClampedMLP",
+      "validation": "HF clamped SwiGLU; FP32 activation",
+      "checkpoint": "Preserve parameter names and shapes",
+      "performance_experiment": "same_topology_before_after"
+    },
+    {
+      "name": "mtp",
+      "decision": "model_owned",
+      "implementation": "modeling_glm5_next.Glm5NextMTP",
+      "validation": "Existing training MTP; independent residual, shared LM head",
+      "checkpoint": "Preserve parameter names and shapes",
+      "performance_experiment": "same_topology_before_after"
+    }
+  ]
+}

@@ -64,6 +64,9 @@ neg:
 exp:
   dist_op_name: _torch_exp_dist_op
 
+expm1:
+  dist_op_name: _torch_expm1_dist_op
+
 cast:
   dist_op_name: _torch_cast_dist_op
 

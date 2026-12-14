@@ -55,6 +55,7 @@ class TestGroupedMatmul(unittest.TestCase):
         """Exercise both existing wrappers against the same CPU kernel oracle."""
         backend = ModuleType("torch_npu")
         self.kernel = Mock(side_effect=_grouped_kernel)
+        self.backend = backend
         backend.npu_grouped_matmul = self.kernel
         grouped = _load_functional("grouped_matmul", backend)
         swiglu = _load_functional("npu_grouped_swiglu", backend)
@@ -64,6 +65,33 @@ class TestGroupedMatmul(unittest.TestCase):
             "grouped": lambda inputs, weight, groups: grouped.grouped_matmul(inputs, weight, group_list=groups),
             "swiglu": packed.apply,
         }
+
+    def test_bfloat16_compute_returns_float32_weight_gradient(self) -> None:
+        """Keep partial expert weight gradients in FP32, including unused experts.
+
+        Feature: Mixed-precision grouped matmul.
+        Description: Backpropagate BF16 through a grouped projection with FP32 weights.
+        Expectation: Forward uses rounded weights and backward accumulates dW in a 3D FP32 buffer.
+        """
+        def _accumulate(out: torch.Tensor, x: torch.Tensor, dy: torch.Tensor, groups: torch.Tensor,
+                        **kwargs: object) -> None:
+            """Accumulate expert-major FP32 products into the supplied 3D buffer."""
+            del kwargs
+            self.assertEqual(out.shape, (3, 4, 2))
+            self.assertEqual(out.dtype, torch.float32)
+            out.add_(_grouped_kernel([x.float().T], [dy.float()], group_list=groups, group_type=2)[0])
+
+        self.backend.npu_grouped_matmul_add_ = _accumulate
+        groups = torch.tensor([2, 2, 5])
+        x = torch.arange(20).reshape(5, 4).bfloat16().div(7).requires_grad_()
+        weight = torch.linspace(-1, 1, 24).reshape(3, 4, 2).requires_grad_()
+        dy = torch.linspace(0, 1, 10).reshape(5, 2).bfloat16()
+        output = self.bridges["grouped"](x, weight, groups)
+        dx, dw = torch.autograd.grad(output, (x, weight), dy)
+        for expert, span in enumerate((slice(0, 2), slice(2, 2), slice(2, 5))):
+            torch.testing.assert_close(output[span], x[span] @ weight[expert].bfloat16())
+            torch.testing.assert_close(dx[span], dy[span] @ weight[expert].bfloat16().T)
+            torch.testing.assert_close(dw[expert], x[span].float().T @ dy[span].float())
 
     def test_forward_and_gradients_with_empty_experts(self):
         """Include zero total tokens, unused experts and repeated assignments."""

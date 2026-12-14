@@ -49,6 +49,18 @@ class TestParallelContexts(unittest.TestCase):
         return SimpleNamespace(ndim=1, size=lambda: 1, get_local_rank=lambda: 0,
                                get_group=Mock(side_effect=AssertionError("local execution must not communicate")))
 
+    def test_cp_construction_does_not_query_runtime_rank(self):
+        """Feature: Process-group-free CP construction.
+        Description: Construct a context before the runtime rank becomes available.
+        Expectation: Construction reads only mesh size; partition queries the actual rank.
+        """
+        mesh = self._mesh()
+        mesh.get_local_rank = Mock(return_value=0)
+        context = CPContext(mesh)
+        mesh.get_local_rank.assert_not_called()
+        self.assertEqual(context.partition(3).global_length, 3)
+        mesh.get_local_rank.assert_called_once_with()
+
     @arg_mark(
         plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",
         card_mark="onecard", essential_mark="essential",

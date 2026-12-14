@@ -121,6 +121,52 @@ class _RoutedMlp(nn.Module):
 class TestRoutedGroupedExperts(unittest.TestCase):
     """Verify algorithm semantics independently of NPU kernels and communication."""
 
+    def test_explicit_output_initialization(self) -> None:
+        """An explicit FC2 standard deviation survives reset without changing the default.
+
+        Feature: Expert initialization.
+        Description: Check explicit and default output projection variances.
+        Expectation: Explicit and depth-scaled defaults remain distinct after reset.
+        """
+        config = GroupedExpertsConfig(num_experts=2, hidden_size=128, intermediate_size=128,
+                                      num_layers=8, output_init_method_std=0.03)
+        module = GroupedExpertsModule(config=config)
+        module.reset_parameters()
+        self.assertAlmostEqual(module.down_proj.std().item(), 0.03, delta=0.001)
+        default = GroupedExpertsModule(config=GroupedExpertsConfig(
+            num_experts=2, hidden_size=128, intermediate_size=128, num_layers=8,
+        ))
+        self.assertAlmostEqual(default.down_proj.std().item(), 0.005, delta=0.0003)
+        with self.assertRaisesRegex(ValueError, "finite and positive"):
+            GroupedExpertsConfig(num_experts=2, hidden_size=4, intermediate_size=4, num_layers=1,
+                                 output_init_method_std=float("nan"))
+
+    def test_optional_token_restore_contract(self) -> None:
+        """Custom restoration receives output probabilities exactly once for both weighting modes.
+
+        Feature: Expert restoration.
+        Description: Call custom restoration under both routing-weight modes.
+        Expectation: The callback receives one set of correctly placed route weights.
+        """
+        values = torch.randn(6, 4)
+        positions = torch.arange(6, dtype=torch.int32)
+        weights = torch.rand(3, 2)
+        for mode in ("output", "before_fc2"):
+            with self.subTest(mode=mode):
+                restore = unittest.mock.Mock(return_value=torch.zeros(3, 4))
+                module = GroupedExpertsModule(config=GroupedExpertsConfig(
+                    num_experts=2, hidden_size=4, intermediate_size=4, num_layers=1,
+                    routing_weight_mode=mode, token_restore=restore,
+                ))
+                self.assertEqual(module.unpermute(values, positions, weights, (1, 3, 4)).shape, (1, 3, 4))
+                actual = restore.call_args.args
+                self.assertIs(actual[0], values)
+                self.assertEqual(actual[1].dtype, torch.int64)
+                torch.testing.assert_close(actual[2], weights if mode == "output" else torch.ones_like(weights))
+        with self.assertRaisesRegex(ValueError, "callable"):
+            GroupedExpertsConfig(num_experts=2, hidden_size=4, intermediate_size=4, num_layers=1,
+                                 token_restore="invalid")
+
     def setUp(self) -> None:
         """Use deterministic FP64 inputs so exact semantic errors are visible."""
         torch.manual_seed(17)

@@ -28,13 +28,62 @@ from torch.nn import functional as F
 from transformers.activations import SiLUActivation
 
 from hyper_parallel.components.checkpoint.weight_conversion import Transpose, WeightConverter
-from hyper_parallel.components.functional.grouped_matmul import grouped_matmul
-from hyper_parallel.components.functional.swiglu import swiglu as npu_swiglu
-from hyper_parallel.components.functional.moe_token_permute import moe_token_permute
-from hyper_parallel.components.functional.moe_token_unpermute import moe_token_unpermute
 from hyper_parallel.components.modules.mlp import swiglu_activation
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.trainer.runtime.monitor.interface import report_statistics
+
+
+# These kernels import the optional NPU extension. Resolve them only on execution
+# so model construction and checkpoint inspection also work on CPU-only hosts.
+def grouped_matmul(inputs: Tensor, weights: Tensor, **kwargs: Any) -> Tensor:
+    """Load the optional NPU grouped GEMM at its execution boundary.
+
+    Args:
+        inputs: Input token representations.
+        weights: Expert projection matrices.
+        **kwargs: Additional model or kernel options.
+    """
+    from hyper_parallel.components.functional.grouped_matmul import grouped_matmul as kernel  # pylint: disable=C0415
+
+    return kernel(inputs, weights, **kwargs)
+
+
+def npu_swiglu(inputs: Tensor) -> Tensor:
+    """Load the optional NPU activation at its execution boundary.
+
+    Args:
+        inputs: Input token representations.
+    """
+    from hyper_parallel.components.functional.swiglu import swiglu as kernel  # pylint: disable=C0415
+
+    return kernel(inputs)
+
+
+def moe_token_permute(tokens: Tensor, indices: Tensor) -> tuple[Tensor, Tensor]:
+    """Load the optional NPU permutation at its execution boundary.
+
+    Args:
+        tokens: Expert-major token rows.
+        indices: Inverse routed-slot mapping.
+    """
+    from hyper_parallel.components.functional.moe_token_permute import moe_token_permute as kernel  # pylint: disable=C0415
+
+    return kernel(tokens, indices)
+
+
+def moe_token_unpermute(tokens: Tensor, indices: Tensor, probabilities: Tensor) -> Tensor:
+    """Load the optional NPU restoration at its execution boundary.
+
+    Args:
+        tokens: Expert-major token rows.
+        indices: Inverse routed-slot mapping.
+        probabilities: Per-token routing probabilities.
+    """
+    from hyper_parallel.components.functional.moe_token_unpermute import (  # pylint: disable=C0415
+        moe_token_unpermute as kernel,
+    )
+
+    return kernel(tokens, indices, probabilities)
 
 
 def _normalize_swiglu_limit(limit: Any) -> float | None:
@@ -67,6 +116,8 @@ class GroupedExpertsConfig:
         top_k: Static routing width required by fused executors; optional for ordinary GMM.
         swiglu_limit: Positive pre-SiLU clamp in FP32; None disables it, as do nonpositive values with a warning.
         activation_dtype: SwiGLU precision when no clamp or custom activation is configured.
+        token_restore: Optional weighted slot-restoration operator shared by local and EP execution.
+        output_init_method_std: Optional explicit FC2 initialization standard deviation.
     """
 
     num_experts: int
@@ -79,8 +130,18 @@ class GroupedExpertsConfig:
     top_k: int | None = None
     swiglu_limit: float | None = None
     activation_dtype: Literal["input", "float32"] = "input"
+    token_restore: Callable[[Tensor, Tensor, Tensor], Tensor] | None = None
+    output_init_method_std: float | None = None
+
+    def _validate_execution_options(self) -> None:
+        if (self.output_init_method_std is not None
+                and (not math.isfinite(self.output_init_method_std) or self.output_init_method_std <= 0)):
+            raise ValueError("output_init_method_std must be finite and positive")
+        if self.token_restore is not None and not callable(self.token_restore):
+            raise ValueError("token_restore must be callable or None")
 
     def __post_init__(self) -> None:
+        self._validate_execution_options()
         if self.num_layers is None:
             raise ValueError(
                 "num_layers is required for depth-scaled expert initialization; pass "
@@ -266,7 +327,13 @@ class GroupedExpertsModule(nn.Module):
         return self.config.swiglu_limit or 0.0
 
     def apply_activation(self, gate: Tensor, up: Tensor, dtype: torch.dtype) -> Tensor:
-        """Apply the custom activation or configured SwiGLU to the first projection."""
+        """Apply the custom activation or configured SwiGLU to the first projection.
+
+        Args:
+            gate: Gate projection values.
+            up: Up projection values.
+            dtype: Output activation dtype.
+        """
         if self.config.activation is not None:
             return self.config.activation(gate, up).to(dtype)
         precision = "float32" if self.config.swiglu_limit is not None else self.config.activation_dtype
@@ -275,7 +342,9 @@ class GroupedExpertsModule(nn.Module):
     def reset_parameters(self) -> None:
         """Initialize both projections normally, using Megatron's depth scaling for FC2."""
         nn.init.normal_(self.gate_up_proj, mean=0.0, std=self.config.init_method_std)
-        output_std = self.config.init_method_std / math.sqrt(2.0 * self.config.num_layers)
+        output_std = self.config.output_init_method_std
+        if output_std is None:
+            output_std = self.config.init_method_std / math.sqrt(2.0 * self.config.num_layers)
         nn.init.normal_(self.down_proj, mean=0.0, std=output_std)
 
     def make_transforms(self) -> list[WeightConverter]:
@@ -395,12 +464,7 @@ class GroupedExpertsModule(nn.Module):
         # GMM consumes local tensors; storage unshard/prefetch is owned by FSDP hooks.
         gate_up = gate_up.to_local() if isinstance(gate_up, DTensor) else gate_up
         down = down.to_local() if isinstance(down, DTensor) else down
-        if (gate_up.ndim != 3 or gate_up.shape[0] < 1
-                or gate_up.shape[1:] != (2 * self.config.intermediate_size, self.config.hidden_size)
-                or down.shape != (gate_up.shape[0], self.config.hidden_size, self.config.intermediate_size)):
-            raise ValueError("expert compute requires complete [C,2I,H] and [C,H,I] matrices; ETP is unsupported")
-        if tokens_per_expert.shape != (gate_up.shape[0],):
-            raise ValueError("tokens_per_expert must describe the current expert compute table")
+        self._validate_compute_table(gate_up, down, tokens_per_expert)
         hidden = hidden_states
         group_list = tokens_per_expert.to(device=hidden.device, dtype=torch.int64).cumsum(0)
         # The kernel uses input-major projections while checkpoints store linear weights.
@@ -412,7 +476,7 @@ class GroupedExpertsModule(nn.Module):
             or hidden.shape[0] != 0
         )
         fc1 = (grouped_matmul(hidden, gate_up, group_list=group_list)  # pylint: disable=not-callable
-               if has_tokens else hidden @ gate_up[0])
+               if has_tokens else hidden @ gate_up[0].to(hidden.dtype))
         if (self.config.swiglu_limit is not None or self.config.activation is not None
                 or self.config.activation_dtype != "input"):
             activated = self.apply_activation(*fc1.chunk(2, dim=-1), hidden.dtype)
@@ -423,7 +487,16 @@ class GroupedExpertsModule(nn.Module):
                 raise ValueError("before_fc2 requires differentiable slot routing weights")
             activated = (activated * routing_weights.unsqueeze(-1)).to(activated.dtype)
         return (grouped_matmul(activated, down, group_list=group_list)  # pylint: disable=not-callable
-                if has_tokens else activated @ down[0])
+                if has_tokens else activated @ down[0].to(activated.dtype))
+
+    def _validate_compute_table(self, gate_up: Tensor, down: Tensor, tokens_per_expert: Tensor) -> None:
+        """Check that the per-call table contains complete expert projections."""
+        if (gate_up.ndim != 3 or gate_up.shape[0] < 1
+                or gate_up.shape[1:] != (2 * self.config.intermediate_size, self.config.hidden_size)
+                or down.shape != (gate_up.shape[0], self.config.hidden_size, self.config.intermediate_size)):
+            raise ValueError("expert compute requires complete [C,2I,H] and [C,H,I] matrices; ETP is unsupported")
+        if tokens_per_expert.shape != (gate_up.shape[0],):
+            raise ValueError("tokens_per_expert must describe the current expert compute table")
 
     def combine(
         self, values: Tensor, send_splits: list[int] | None, recv_splits: list[int] | None, recv_inverse: Tensor | None,
@@ -464,6 +537,8 @@ class GroupedExpertsModule(nn.Module):
             return values.reshape(output_shape)
         # None implies top-k=1 in the kernel; ones retain top-k summation without reweighting FC2 output.
         probs = topk_weights if self.config.routing_weight_mode == "output" else torch.ones_like(topk_weights)
+        if self.config.token_restore is not None:
+            return self.config.token_restore(values, unpermute_indices.long(), probs).reshape(output_shape)
         output = moe_token_unpermute(
             values.contiguous(), unpermute_indices, probs.contiguous(),
         )

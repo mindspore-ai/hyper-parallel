@@ -34,9 +34,24 @@ class GMMFunction(torch.autograd.Function):
         bias: Optional[torch.Tensor],
         group_args: tuple,
     ) -> torch.Tensor:
-        """Run grouped matrix multiplication and save its backward state."""
+        """Run grouped matrix multiplication and save its backward state.
+
+        Args:
+            ctx: Autograd state for this grouped operation.
+            original_weight: Parameter owning the optional fused gradient buffer.
+            x: Expert-major input activations.
+            weight: Input-major expert matrices.
+            bias: Optional bias passed to the NPU kernel.
+            group_args: Token groups, grouping modes and gradient fusion options.
+        """
         group_list, group_type, gemm_fusion, group_list_type, group_list_data_type = group_args
 
+        # Keep BF16 forward and dX while returning dW directly to an FP32 parameter.
+        ctx.fp32_wgrad = weight.dtype == torch.float32 and x.dtype == torch.bfloat16
+        if ctx.fp32_wgrad:
+            if group_type != 0 or group_list_type != 0:
+                raise ValueError("BF16 grouped matmul with FP32 weights requires cumulative token groups")
+            weight = weight.to(x.dtype)
         npu_bias = [bias] if bias is not None else []
 
         outputs = torch_npu.npu_grouped_matmul(
@@ -63,7 +78,12 @@ class GMMFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, grad_outputs: torch.Tensor) -> tuple:
-        """Compute the input and grouped-weight gradients."""
+        """Compute the input and grouped-weight gradients.
+
+        Args:
+            ctx: State saved by the forward pass.
+            grad_outputs: Upstream gradients in expert-major order.
+        """
         grad_outputs = grad_outputs.contiguous()
 
         if ctx.group_list_data_type == 0:
@@ -97,12 +117,15 @@ class GMMFunction(torch.autograd.Function):
                 if original_weight.main_grad is not None:
                     use_fusion = True
 
-        if use_fusion:
-            n_size = original_weight.main_grad.shape[-1]
-            main_grad_view = original_weight.main_grad.view(-1, n_size)
+        if use_fusion or ctx.fp32_wgrad:
+            if use_fusion:
+                main_grad = original_weight.main_grad
+                accumulator = main_grad.view(-1, main_grad.shape[-1])
+            else:
+                accumulator = weight.new_zeros(weight.shape, dtype=torch.float32)
 
             torch_npu.npu_grouped_matmul_add_(
-                main_grad_view,
+                accumulator,
                 x,
                 grad_outputs,
                 group_list_tensor,
@@ -111,6 +134,8 @@ class GMMFunction(torch.autograd.Function):
                 group_type=2
             )
 
+            if not use_fusion:
+                return None, dx, accumulator, None, None
             if getattr(weight, 'zero_out_wgrad', False):
                 grad_weight = torch.zeros_like(weight)
             else:
@@ -153,7 +178,7 @@ def grouped_matmul(
 
     Args:
         x: Expert-major input tensor.
-        weight: Grouped weight tensor.
+        weight: Grouped weight tensor. With BF16 inputs, FP32 weights retain FP32 weight gradients.
         bias: Optional grouped bias tensor.
         group_list: Cumulative group boundaries as a tensor or integer sequence.
         group_type: Grouping axis accepted by ``npu_grouped_matmul``.
