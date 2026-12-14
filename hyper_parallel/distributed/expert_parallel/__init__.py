@@ -18,13 +18,14 @@
 Public surface: the built-in ``@local_compute`` EP archetype factories
 (``EP_ARCHETYPES`` + ``EP_ARCHETYPE_SUGGESTIONS``) and the EP primitives
 (``ep_all_to_all`` / ``MOE_ROUTER_ADAPTERS`` / ``ep_routed_forward`` /
-``bind_local_expert_forward`` and friends). Split out of
+``ep_chunked_routed_forward`` / ``bind_local_expert_forward`` and friends). Split out of
 components/distributed/ep_compute.py + ep_utils.py in stage 4e.
 """
 
 from hyper_parallel.distributed.expert_parallel.collectives import (
     ep_all_to_all,
 )
+from hyper_parallel.distributed.expert_parallel.chunk_moe import ep_chunked_routed_forward
 from hyper_parallel.distributed.expert_parallel.routing import (
     MOE_ROUTER_ADAPTERS,
 )
@@ -54,6 +55,7 @@ __all__ = [
     "deepseekv3_ep_compute_fn",
     "describe_moe_module",
     "ep_all_to_all",
+    "ep_chunked_routed_forward",
     "ep_routed_forward",
     "mixtral_ep_compute_fn",
     "qwen2moe_ep_compute_fn",

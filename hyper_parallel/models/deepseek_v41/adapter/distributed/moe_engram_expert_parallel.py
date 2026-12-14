@@ -27,6 +27,7 @@ import torch.distributed as dist
 
 from hyper_parallel.components.modules.engram import local_token_mask
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
+from hyper_parallel.distributed.expert_parallel.chunk_moe import ep_chunked_routed_forward
 from hyper_parallel.distributed.expert_parallel.experts import (
     bind_local_expert_forward,
     ep_routed_forward,
@@ -186,6 +187,9 @@ def _routed_and_shared_forward(
         *,
         ep_size: int,
         fix_router: bool = False,
+        moe_num_chunks: int = 0,
+        moe_chunk_size: int = 0,
+        chunk_moe_recompute: bool = False,
 ) -> torch.Tensor:
     """Dispatch routed experts and add the V4.1 shared expert branch."""
     def router_fn(target: Any, states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -203,10 +207,16 @@ def _routed_and_shared_forward(
             router_num_sequences, sequence_partition_groups=sequence_partition_groups,
         )
 
-    routed = ep_routed_forward(
-        module, hidden_states,
-        router_fn=_resolve_router(router_fn, ep_size=ep_size, fix_router=fix_router), ep_group=ep_group,
-    )
+    resolved_router = _resolve_router(router_fn, ep_size=ep_size, fix_router=fix_router)
+    if moe_num_chunks != 0 or moe_chunk_size != 0:
+        routed = ep_chunked_routed_forward(
+            module, hidden_states, router_fn=resolved_router, ep_group=ep_group,
+            num_chunks=moe_num_chunks, chunk_size=moe_chunk_size, recompute=chunk_moe_recompute,
+        )
+    else:
+        routed = ep_routed_forward(
+            module, hidden_states, router_fn=resolved_router, ep_group=ep_group,
+        )
     return routed + module.shared_experts(hidden_states)
 
 
@@ -252,6 +262,9 @@ def deepseek_v41_ep_compute_fn(
         ep_mesh: Any,
         use_grouped_gemm: bool = False,
         fix_router: bool = False,
+        moe_num_chunks: int = 0,
+        moe_chunk_size: int = 0,
+        chunk_moe_recompute: bool = False,
 ) -> Callable:
     """Build V4.1 routed/shared computation with training-aware routing.
 
@@ -270,6 +283,11 @@ def deepseek_v41_ep_compute_fn(
         fix_router: Enable benchmark-only balanced destinations while retaining
             learned Top-K weights and their gradients. Normal training and
             correctness runs keep this disabled.
+        moe_num_chunks: Fixed token-chunk count for pair-scheduled EP execution.
+            Zero disables fixed-count chunking.
+        moe_chunk_size: Maximum tokens per EP chunk. Mutually exclusive with
+            ``moe_num_chunks``; zero disables fixed-size chunking.
+        chunk_moe_recompute: Recompute each asynchronous pair during backward to reduce activation residency.
 
     Returns:
         The source-compatible local compute callable.
@@ -281,15 +299,19 @@ def deepseek_v41_ep_compute_fn(
         raise ValueError("DeepSeek-V4.1 validation layers must use learned routing")
     if not isinstance(fix_router, bool):
         raise ValueError("fix_router must be a boolean")
+    if not isinstance(chunk_moe_recompute, bool):
+        raise ValueError("chunk_moe_recompute must be a boolean")
     sequence_groups = _configure_router_statistics(module.gate, mesh, tp_mesh, cp_mesh)
     ep_group = ep_mesh.get_group("ep")
     ep_size = ep_mesh["ep"].size()
     tp_size = 1 if tp_mesh is None else tp_mesh.size()
     tp_rank = 0 if tp_mesh is None else tp_mesh.get_local_rank()
-    apply_gate = (
-        module.experts._apply_gate  # pylint: disable=protected-access
-        if module.experts.limit > 0 else _deepseek_v41_unclamped_gate
-    )
+    apply_gate = None
+    if not use_grouped_gemm:
+        apply_gate = (
+            module.experts._apply_gate  # pylint: disable=protected-access
+            if module.experts.limit > 0 else _deepseek_v41_unclamped_gate
+        )
     if use_grouped_gemm:
         module.experts.forward_expert_major = MethodType(
             _deepseek_v41_grouped_expert_forward, module.experts,
@@ -326,6 +348,7 @@ def deepseek_v41_ep_compute_fn(
             router_sequence_ids=_local_router_metadata(router_sequence_ids, hidden_states, tp_mesh),
             router_num_sequences=router_num_sequences, sequence_partition_groups=sequence_groups,
             ep_size=ep_size, fix_router=fix_router,
+            moe_num_chunks=moe_num_chunks, moe_chunk_size=moe_chunk_size, chunk_moe_recompute=chunk_moe_recompute,
         )
 
     if "router_token_mask" in inspect.signature(module.forward).parameters:
@@ -347,6 +370,7 @@ def deepseek_v41_ep_compute_fn(
             del input_ids
             return _routed_and_shared_forward(
                 module, hidden_states, None, ep_group, ep_size=ep_size, fix_router=fix_router,
+                moe_num_chunks=moe_num_chunks, moe_chunk_size=moe_chunk_size, chunk_moe_recompute=chunk_moe_recompute,
             )
 
         return text_compute_fn
@@ -371,6 +395,7 @@ def deepseek_v41_ep_compute_fn(
         )
         return _routed_and_shared_forward(
             module, hidden_states, local_image_mask, ep_group, ep_size=ep_size, fix_router=fix_router,
+            moe_num_chunks=moe_num_chunks, moe_chunk_size=moe_chunk_size, chunk_moe_recompute=chunk_moe_recompute,
         )
 
     return multimodal_compute_fn

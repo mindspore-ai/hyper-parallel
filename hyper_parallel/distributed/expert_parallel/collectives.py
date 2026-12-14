@@ -15,11 +15,10 @@
 
 """expert_parallel.collectives: backend-dispatched EP all_to_all.
 
-NCCL/HCCL use the ragged a2a (``_EPAllToAllUneven``). Gloo and
-other backends that do not support ragged a2a use pad-to-max +
-``all_to_all_single`` (``_EPAllToAllPadded``). Both paths are numerically
-equivalent (padding only adds filler rows that do not participate in
-computation).
+NCCL uses the ragged a2a (``_EPAllToAllUneven``). HCCL, Gloo, and
+other backends use pad-to-max + equal-length ``all_to_all_single``
+(``_EPAllToAllPadded``). Both paths are numerically equivalent (padding
+only adds filler rows that do not participate in computation).
 
 Split out of components/distributed/ep_utils.py in stage 4e.
 """
@@ -33,8 +32,7 @@ from torch.distributed import _functional_collectives
 from hyper_parallel.core.dtensor._utils import differentiable_all_to_all_single_async
 from hyper_parallel.core.utils.communication import _is_tracing_or_compiling
 
-_UNEVEN_A2A_BACKENDS = ("nccl", "hccl")
-
+_UNEVEN_A2A_BACKENDS = ("nccl",)
 
 
 def ep_exchange_counts(counts: torch.Tensor, group: Any) -> torch.Tensor:
@@ -83,7 +81,7 @@ def _backend_supports_uneven_a2a(group) -> bool:
 
 
 class _EPAllToAllUneven(torch.autograd.Function):  # pylint: disable=abstract-method
-    """Ragged all_to_all (NCCL/HCCL production path): split by send/recv counts.
+    """Ragged all_to_all (NCCL production path): split by send/recv counts.
 
     forward:  split(x, send_counts) -> dist.all_to_all(out_list, in_list) -> cat
     backward: swap send/recv counts and run the ragged all_to_all again
@@ -131,7 +129,7 @@ class _EPAllToAllUneven(torch.autograd.Function):  # pylint: disable=abstract-me
 
 
 class _EPAllToAllPadded(torch.autograd.Function):  # pylint: disable=abstract-method
-    """pad-to-max + all_to_all_single (gloo test path).
+    """pad-to-max + equal-length all_to_all_single for HCCL and other backends.
 
     forward:  pad each dest chunk to the global max(counts) (a2a_single
               requires equal-length chunks per rank -> pad_to must be
@@ -211,6 +209,73 @@ class _EPAllToAllPadded(torch.autograd.Function):  # pylint: disable=abstract-me
         return grad, None, None, None
 
 
+class _EPAllToAllAsync(torch.autograd.Function):  # pylint: disable=abstract-method
+    """Ragged exchange with an explicit forward wait and stream-ordered backward."""
+
+    @staticmethod
+    def forward(
+        ctx: Any, inputs: torch.Tensor, output: torch.Tensor,
+        send_counts: list[int], recv_counts: list[int], group: Any,
+    ) -> torch.Tensor:  # pylint: disable=arguments-differ
+        """Connect a completed ragged exchange to its autograd input.
+
+        Args:
+            ctx: Autograd context retaining the inverse exchange plan.
+            inputs: Original peer-major payload.
+            output: Received peer-major payload.
+            send_counts: Rows sent to each peer in the forward exchange.
+            recv_counts: Rows received from each peer in the forward exchange.
+            group: Expert-parallel process group.
+        """
+        del inputs
+        ctx.send_counts = send_counts
+        ctx.recv_counts = recv_counts
+        ctx.group = group
+        return output
+
+    @staticmethod
+    def backward(
+        ctx: Any, grad_output: torch.Tensor,
+    ) -> tuple[torch.Tensor, None, None, None, None]:  # pylint: disable=arguments-differ
+        """Finish the inverse exchange before returning gradients to FSDP hooks.
+
+        Args:
+            ctx: Autograd context retaining the forward exchange plan.
+            grad_output: Gradient in forward receive order.
+        """
+        grad_input = grad_output.new_empty((sum(ctx.send_counts),) + tuple(grad_output.shape[1:]))
+        grad_send = grad_output.contiguous()
+        work = dist.all_to_all_single(
+            grad_input, grad_send, output_split_sizes=ctx.send_counts,
+            input_split_sizes=ctx.recv_counts, group=ctx.group, async_op=True,
+        )
+        work.wait()
+        return grad_input, None, None, None, None
+
+
+def _ep_all_to_all_async_start(
+    x: torch.Tensor, send_counts: list[int], recv_counts: list[int], group: Any,
+) -> tuple[Any, torch.Tensor, torch.Tensor]:
+    """Launch an exchange and retain its send buffer until the matching wait."""
+    send = x.contiguous()
+    output = x.new_empty((sum(recv_counts),) + tuple(x.shape[1:]))
+    work = dist.all_to_all_single(
+        output, send, output_split_sizes=recv_counts,
+        input_split_sizes=send_counts, group=group, async_op=True,
+    )
+    return work, output, send
+
+
+def _ep_all_to_all_async_wait(
+    work: Any, inputs: torch.Tensor, output: torch.Tensor,
+    send_counts: list[int], recv_counts: list[int], group: Any,
+) -> torch.Tensor:
+    """Wait for an exchange and attach its stream-ordered inverse to autograd."""
+    if work is not None:
+        work.wait()
+    return _EPAllToAllAsync.apply(inputs, output, send_counts, recv_counts, group)
+
+
 def ep_all_to_all(
     x: torch.Tensor,
     send_counts: list[int],
@@ -219,7 +284,7 @@ def ep_all_to_all(
 ) -> torch.Tensor:
     """Unified entry for EP token exchange (autograd-differentiable).
 
-    NCCL/HCCL use variable splits. Other backends pad each segment for the exchange.
+    NCCL uses variable splits. Other backends pad each segment for an equal-length exchange.
     The eager entry returns a materialized tensor. Graph capture records the
     functional exchange and its consumer wait.
 

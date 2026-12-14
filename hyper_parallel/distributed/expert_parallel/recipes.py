@@ -100,6 +100,7 @@ from hyper_parallel.distributed._builder.rule_resolver import (
 from hyper_parallel.distributed.expert_parallel.routing import (
     resolve_moe_router,
 )
+from hyper_parallel.distributed.expert_parallel.chunk_moe import ep_chunked_routed_forward
 from hyper_parallel.distributed.expert_parallel.experts import (
     bind_local_expert_forward,
     ep_routed_dispatch,
@@ -151,12 +152,15 @@ def build_ep_compute(
     *,
     router_fn: Callable,
     archetype_key: str,
-    expected_attrs,
+    expected_attrs: Any,
     combine: Callable,
     use_grouped_gemm: bool = False,
     fix_router: bool = False,
     capacity_factor: Optional[float] = None,
     overlap_fn: Optional[Callable] = None,
+    num_chunks: int = 0,
+    chunk_size: int = 0,
+    recompute: bool = False,
 ) -> Callable:
     """Shared skeleton for archetype factories: validate context, assert the
     interface, bind the local expert entry point, and close over the
@@ -177,6 +181,11 @@ def build_ep_compute(
     ``models/qwen3_moe/adapter/distributed/expert_parallel.py``) compose
     their EP archetype on top of this skeleton while the router adapters and
     dispatch primitives stay in this generic layer.
+
+    Args:
+        module: MoE block exposing the archetype's router and experts.
+        ep_mesh: Expert-parallel mesh supplying the EP process group.
+
     ``fix_router`` is the archetype-independent benchmark switch: it swaps the chosen
     router for its balanced variant -- the ``<name>_fixed`` registry entry when
     ``router_fn`` names one, else
@@ -203,16 +212,34 @@ def build_ep_compute(
         # Read back by ``experts._resolve_capacity_factor``; bounds each expert's routed slots
         # so the busiest rank's buffers cannot blow up under a skewed real router.
         module.experts.capacity_factor = float(capacity_factor)
+    if overlap_fn is not None and (num_chunks != 0 or chunk_size != 0):
+        raise ValueError("Chunked MoE cannot be combined with overlap_fn")
 
     if overlap_fn is None:
         def compute_fn(module: Any, hidden_states: torch.Tensor) -> torch.Tensor:
-            """Run the routed branch and compose the MoE block output."""
-            routed = ep_routed_forward(
-                module, hidden_states, router_fn=router_fn, ep_group=ep_group)
+            """Run the routed branch and compose the MoE block output.
+
+            Args:
+                module: MoE block being evaluated.
+                hidden_states: Local token activations.
+            """
+            if num_chunks != 0 or chunk_size != 0:
+                routed = ep_chunked_routed_forward(
+                    module, hidden_states, router_fn=router_fn, ep_group=ep_group,
+                    num_chunks=num_chunks, chunk_size=chunk_size, recompute=recompute,
+                )
+            else:
+                routed = ep_routed_forward(
+                    module, hidden_states, router_fn=router_fn, ep_group=ep_group)
             return combine(module, hidden_states, routed)
     else:
         def compute_fn(module: Any, hidden_states: torch.Tensor) -> torch.Tensor:
-            """Dispatch, run ``overlap_fn`` against the in-flight exchange, then finish."""
+            """Dispatch, run ``overlap_fn`` against the in-flight exchange, then finish.
+
+            Args:
+                module: MoE block being evaluated.
+                hidden_states: Local token activations.
+            """
             state = ep_routed_dispatch(
                 module, hidden_states, router_fn=router_fn, ep_group=ep_group)
             overlapped = overlap_fn(module, hidden_states)
@@ -321,7 +348,12 @@ def mixtral_ep_compute_fn(
     bind_local_expert_forward(module, ep_mesh["ep"].size())
 
     def compute_fn(module: Any, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Apply router jitter when training, then run the routed branch."""
+        """Apply router jitter when training, then run the routed branch.
+
+        Args:
+            module: MoE block being evaluated.
+            hidden_states: Local token activations.
+        """
         jitter_noise = float(getattr(module, "jitter_noise", 0.0))
         if module.training and jitter_noise > 0.0:
             noise = torch.empty_like(hidden_states).uniform_(
@@ -367,7 +399,13 @@ def qwen2moe_ep_compute_fn(
         hidden_states: torch.Tensor,
         routed: torch.Tensor,
     ) -> torch.Tensor:
-        """Merge the routed branch with the gated shared-expert branch."""
+        """Merge the routed branch with the gated shared-expert branch.
+
+        Args:
+            module: MoE block exposing the shared expert and its gate.
+            hidden_states: Local token activations.
+            routed: Routed-expert output.
+        """
         shared = module.shared_expert(hidden_states)            # nested boundary
         gate = torch.sigmoid(module.shared_expert_gate(hidden_states))
         return routed + gate * shared
@@ -431,12 +469,24 @@ def deepseekv3_ep_compute_fn(
         routed: torch.Tensor,
         overlapped: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Merge the routed branch with the shared-experts branch."""
+        """Merge the routed branch with the shared-experts branch.
+
+        Args:
+            module: MoE block exposing shared experts.
+            hidden_states: Local token activations.
+            routed: Routed-expert output.
+            overlapped: Optional shared-expert result computed during dispatch.
+        """
         shared = module.shared_experts(hidden_states) if overlapped is None else overlapped
         return routed + shared    # nested boundary
 
     def overlap_shared(module: Any, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Shared-experts branch, evaluated while the dispatch exchange is in flight."""
+        """Shared-experts branch, evaluated while the dispatch exchange is in flight.
+
+        Args:
+            module: MoE block exposing shared experts.
+            hidden_states: Local token activations.
+        """
         return module.shared_experts(hidden_states)    # nested boundary
 
     return build_ep_compute(
