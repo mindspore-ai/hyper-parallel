@@ -26,6 +26,35 @@ ops:
 
 也可以使用 `--ops.<算子族>=<实现>` 新增或覆盖一个算子族的配置，例如 `--ops.deepseek_sparse_attention=native`。已经接入的模块和独立 PyTorch 调用均读取此配置。
 
+### Ascend 后端
+
+按上游要求安装所需依赖：[TileKernels](https://github.com/deepseek-ai/TileKernels#requirements)、[DeepSelect](https://github.com/deepseek-ai/DeepSelect)、[DeepGEMM-Ascend](https://github.com/deepseek-ai/DeepGEMM-Ascend) 或 [DeepEP-Ascend](https://github.com/deepseek-ai/DeepEP-Ascend)。
+例如，在满足要求的 Ascend 环境中执行 `python -m pip install git+https://github.com/deepseek-ai/TileKernels.git` 安装 TileKernels。
+
+```yaml
+ops:
+  swiglu: tile_kernels
+  mhc_pre: tile_kernels
+  mhc_post: tile_kernels
+  sinkhorn: tile_kernels
+  engram: tile_kernels
+```
+
+TileKernels 的 mHC 系数拆分和 Sinkhorn 要求四流。使用 `auto` 时，标准 mHC Pre 在支持的 NPU 上优先使用 CANN，PipelinedMhc 系数拆分和 Engram 门控使用 native。切换后端不改变 checkpoint 布局和 Engram 哈希映射。`engram_hash` 可独立调用。
+
+- Ascend 950 上的 CANN mHC Pre 要求四流、20 次 Sinkhorn 迭代，每流隐藏维为 4096 或 7168。计算 BF16 输入梯度时，分开调用 Pre 和 Sinkhorn，让 Pre 在舍入前累加直通梯度。
+- 训练时，Sinkhorn 和 Engram 门控保留原生 FP32 规约，反向使用 TileKernels。mHC 拆分合并计算两个 FP32 sigmoid 门，残差矩阵由 TileKernels 计算。带截断的 SwiGLU 使用 TileKernels 前向和 torch-npu 反向。
+- `rope: tile_kernels` 适用于直接调用 `rope_interleaved`、`rope_interleaved_single` 和 `rope_cached`。使用 `rope`（`half` 变体）的模型配方应保留现有 RoPE 选型。
+- `grouped_matmul: deep_gemm` 适用于直接调用带对齐填充的 `m_grouped_gemm` 和 `k_grouped_gemm`。现有 DeepSeek 专家层调用标准 `grouped_matmul`，应保留其现有后端配置。
+- DeepSelect 支持对应的 Indexer 变体。DeepEP 通信接口位于 `hyper_parallel.distributed.expert_parallel`。
+
+这些可选计算后端在 Ascend 950 上验收。安装相应依赖后，运行以下入口，或加 `-k tile_kernels` 单验一个后端。910B 默认门禁不运行这些用例。DeepEP 需要单独在支持 UBMEM 和 URMA 的 950 多卡环境验证。
+
+```bash
+python -m pytest -v tests/torch/ops/_test_backend_precision.py::test_ascend_950_precision
+python -m pytest -v tests/torch/ops/_test_ascend_950_v41.py
+```
+
 ## 选型如何生效
 
 公共算子不接收 `backend` 参数，后端统一由 YAML 的 `ops:` 或 `ops.set_backends()` 配置。旧 `mhc_post`、`grouped_swiglu`、`causal_conv1d`、`gdn`、`kda` 的 `backend=` 调用应迁移为对应 family 配置；未配置的族统一使用 `auto`。
