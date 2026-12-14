@@ -21,9 +21,11 @@ from typing import Any
 import torch
 from torch import nn
 from torch.nn import functional as F
+from transformers.models.glm5_next.modeling_glm5_next import l2norm
 
+from hyper_parallel.components.functional.kimi_delta_attention import chunk_kda
 from hyper_parallel.components.functional.linear_attention_convolution import (
-    fused_causal_conv1d, packed_causal_conv1d, run_causal_short_conv, validate_causal_convolution,
+    fused_causal_conv1d, packed_causal_conv1d, validate_causal_convolution,
 )
 from hyper_parallel.components.modules.attention.kimi_delta_attention.cp_kimi_delta_attention import (
     CPKimiDeltaAttentionModule,
@@ -47,8 +49,8 @@ from hyper_parallel.models.replacement import module_replacement
 class _GlmKDASource:
     """Retain the combined convolution and nested forget-gate checkpoint paths.
 
-    Only source ownership and convolution channel views differ from KDA. The
-    recurrent operator, its backward and CP scheduling remain in the common KDA.
+    GLM owns the eager precision boundaries and convolution channel views.
+    Chunk recurrence, fused kernels and CP scheduling remain in the common KDA.
     """
 
     conv1d: nn.Conv1d
@@ -98,6 +100,47 @@ class _GlmKDASource:
         """
         return (self.forget_gate.f_b_proj(self.forget_gate.f_a_proj(hidden_states)), self.b_proj(hidden_states))
 
+    def run_local_core(self, operands: tuple, info: Any, a_log: torch.Tensor | None = None,
+                       dt_bias: torch.Tensor | None = None) -> torch.Tensor:
+        """Match GLM's eager gate and normalization precision before the shared chunk recurrence.
+
+        Args:
+            operands: Head-shaped Q, K, V and raw forget and beta logits.
+            info: Packed document boundaries, if present.
+            a_log: Optional local head slice of the decay parameter.
+            dt_bias: Optional local head slice of the time-step bias.
+        """
+        if self.backend != "eager":
+            return KimiDeltaAttentionModule.run_local_core(self, operands, info, a_log, dt_bias)
+        query, key, value, gate, beta = operands
+        # Share each FP32 cast across both normalization branches so their gradients
+        # add before rounding. GLM applies sigmoid in the projection dtype.
+        return chunk_kda(
+            l2norm(query.float()), l2norm(key.float()), value, gate, beta.sigmoid(),
+            a_log=self.A_log if a_log is None else a_log, dt_bias=self.dt_bias if dt_bias is None else dt_bias,
+            use_gate_in_kernel=True, lower_bound=self.lower_bound, chunk_size=self.chunk_size,
+            backend="eager", cu_seqlens=None if info is None else info.local_offsets,
+        )[0]
+
+    def _convolve_channels(self, inputs, info, weight, bias):
+        conv = self.conv1d
+        if self.conv_backend != "eager":
+            if info is not None:
+                return packed_causal_conv1d(inputs, conv, info, weight=weight, bias=bias, backend=self.conv_backend)
+            return fused_causal_conv1d(inputs, weight, bias, backend=self.conv_backend, dilation=conv.dilation[0])
+
+        # Keep Conv1d's reduction order and weight dtype for each complete document.
+        # Materializing separate BF16 taps changes both SiLU inputs and Q/K/V gradients.
+        offsets = (0, inputs.shape[1]) if info is None else info.local_offsets
+        values = inputs.to(weight.dtype).transpose(1, 2)
+        parts = []
+        for start, end in zip(offsets, offsets[1:]):
+            output = torch.conv1d(values[:, :, start:end], weight, bias, stride=conv.stride,
+                                  padding=conv.padding, dilation=conv.dilation, groups=inputs.shape[-1])
+            parts.append(F.silu(output[:, :, :end - start]))
+        mixed = parts[0] if len(parts) == 1 else torch.cat(parts, dim=2)
+        return mixed.transpose(1, 2).to(inputs.dtype)
+
     def convolve_inputs(self, operands: tuple, info: Any) -> tuple:
         """Apply the source's single depthwise convolution before splitting Q/K/V.
 
@@ -106,15 +149,12 @@ class _GlmKDASource:
             info: Optional packed sequence boundaries.
         """
         inputs = torch.cat(operands, dim=-1)
-        # HF keeps convolution weights in FP32 even when projections use BF16.
-        values = inputs.to(self.conv1d.weight.dtype) if self.conv_backend == "eager" else inputs
-        mixed = run_causal_short_conv(values, self.conv1d, sequence_info=info, backend=self.conv_backend)
-        mixed = mixed.to(inputs.dtype)
+        mixed = self._convolve_channels(inputs, info, self.conv1d.weight, self.conv1d.bias)
         return mixed.split((self.key_dim, self.key_dim, self.value_dim), dim=-1)
 
 
 class GlmKimiDeltaAttentionModule(_GlmKDASource, KimiDeltaAttentionModule):
-    """GLM parameter ownership with the unchanged single-device KDA computation."""
+    """GLM parameter ownership and local KDA computation."""
 
 
 class CPGlmKimiDeltaAttentionModule(_GlmKDASource, CPKimiDeltaAttentionModule):
@@ -135,17 +175,7 @@ class CPGlmKimiDeltaAttentionModule(_GlmKDASource, CPKimiDeltaAttentionModule):
             start = (bank * self.cp_size + self.cp_rank) * channels
             weight = conv.weight.narrow(0, start, channels)
             bias = None if conv.bias is None else conv.bias.narrow(0, start, channels)
-            if info is not None:
-                output = packed_causal_conv1d(tensor, conv, info, weight=weight, bias=bias, backend=self.conv_backend)
-            elif self.conv_backend != "eager":
-                output = fused_causal_conv1d(tensor, weight, bias, backend=self.conv_backend,
-                                             dilation=conv.dilation[0])
-            else:
-                inputs = tensor.to(weight.dtype).transpose(1, 2)
-                output = torch.conv1d(inputs, weight, bias, stride=conv.stride,
-                                      padding=conv.padding, dilation=conv.dilation, groups=channels)
-                output = F.silu(output[:, :, :tensor.shape[1]].transpose(1, 2))
-            convolved.append(output.to(tensor.dtype))
+            convolved.append(self._convolve_channels(tensor, info, weight, bias).to(tensor.dtype))
         return *convolved, gate, beta
 
 

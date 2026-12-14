@@ -7,6 +7,7 @@ model:
     indexer_loss_coeff: 0.01
     linear_attention_backend: ascendc
     mhc_backend: cann
+    kpool_layout: absorbed
   torch_dtype: float32
   attn_implementation: eager
   freeze_config: model.visual*

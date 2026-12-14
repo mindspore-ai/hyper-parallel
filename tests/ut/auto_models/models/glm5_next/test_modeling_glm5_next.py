@@ -17,6 +17,7 @@
 from inspect import signature
 from pathlib import Path
 from types import SimpleNamespace
+from tempfile import TemporaryDirectory
 import unittest
 
 import pytest
@@ -28,6 +29,7 @@ hf = pytest.importorskip("transformers.models.glm5_next.modeling_glm5_next")
 # The architecture is optional in earlier Transformers releases.
 # pylint: disable=wrong-import-position
 from hyper_parallel.components.losses.aux_loss import aux_loss_scale_context
+from hyper_parallel.components.modules.attention.linear_attention_utils.sequence_layout import PackedSequenceInfo
 from hyper_parallel.components.modules.attention.kpool_sparse_attention.cp_kpool_sparse_attention import (
     CPKPoolSparseAttentionModule,
 )
@@ -42,6 +44,10 @@ from hyper_parallel.models.glm5_next.glm5_next_spec import MODEL_SPEC
 from hyper_parallel.models.glm5_next.modeling_glm5_next import load_config
 from hyper_parallel.models.materialization import MaterializationContext, rebuild_materialized_state
 from hyper_parallel.models.module_build import build_module_context, prepare_model_components
+from hyper_parallel.tools.model_integration.evidence_store import EvidenceStore
+from hyper_parallel.tools.model_integration.glm5_next_validation import get_validation_spec
+from hyper_parallel.tools.model_integration.manifest import load_manifest
+from hyper_parallel.tools.model_integration.module_parity import ParityContext, run_module_parity
 from hyper_parallel.trainer.config.parallelism import entries_to_module_replacement_requests
 from hyper_parallel.trainer.config.resolver import resolve_config
 
@@ -93,6 +99,77 @@ class TestGlmFlash(unittest.TestCase):
             with self.subTest(parameter=name):
                 torch.testing.assert_close(model.get_parameter(name).grad, param.grad, atol=1e-5, rtol=1e-4)
 
+    def test_bf16_attention_gradients(self) -> None:
+        """Feature: GLM BF16 module parity.
+        Description: Replay the packed 65+2 KDA and NoPE cases with identical BF16 weights.
+        Expectation: Every output, input gradient and active parameter gradient meets both original limits.
+        """
+        manifest = load_manifest(str(_CONFIG.with_name("validation.yaml")))
+        with TemporaryDirectory() as root:
+            tolerance = manifest.acceptance["parameters"]["module_parity"]
+            context = ParityContext(manifest, "bfloat16", "cpu", EvidenceStore(root), {"tolerance": tolerance})
+            report = run_module_parity(get_validation_spec(), context)
+        self.assertEqual(len(report["cases"]), 2)
+        for case in report["cases"]:
+            with self.subTest(module=case["case"]):
+                metrics = case.get("metrics", [])
+                failures = [m for m in metrics if m["status"] != "PASS"]
+                self.assertEqual(case["status"], "PASS", f"{failures or case.get('error')}")
+                self.assertGreaterEqual(len(metrics), 9)
+
+    def test_bf16_packed_convolution(self) -> None:
+        """Feature: Eager convolution rounding and document resets.
+        Description: Compare two packed documents with separate depthwise convolutions.
+        Expectation: Activations and gradients agree across document boundaries.
+        """
+        model = Glm5NextForConditionalGeneration.from_config(self.config, attn_implementation="eager").bfloat16()
+        layer = model.model.language_model.layers[0].self_attn
+        offsets = (0, 65, 82)
+        info = PackedSequenceInfo(offsets, 0, offsets[-1])
+        inputs = torch.randn(1, offsets[-1], layer.conv1d.in_channels, dtype=torch.bfloat16, requires_grad=True)
+        actual = torch.cat(layer.convolve_inputs(inputs.chunk(3, dim=-1), info), dim=-1)
+        parts = []
+        for start, end in zip(offsets, offsets[1:]):
+            output = layer.conv1d(inputs[:, start:end].transpose(1, 2))[:, :, :end - start]
+            parts.append(torch.nn.functional.silu(output))
+        expected = torch.cat(parts, dim=2).transpose(1, 2)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        upstream = torch.randn_like(expected)
+        leaves = (inputs, layer.conv1d.weight)
+        torch.testing.assert_close(torch.autograd.grad(actual, leaves, upstream),
+                                   torch.autograd.grad(expected, leaves, upstream), atol=0, rtol=0)
+
+    def test_bf16_sparse_cross_entropy(self) -> None:
+        """Feature: Sparse training gradients with both KV layouts.
+        Description: Compare 32 tokens against HF with an eight-token routing budget.
+        Expectation: Both layouts match CE and gradients with the indexer loss disabled.
+        """
+        tokens = torch.arange(32)[None]
+        self.config._attn_implementation = "eager"
+        self.config._experts_implementation = "eager"
+        reference = hf.Glm5NextForConditionalGeneration(self.config).bfloat16()
+        expected = reference(tokens, labels=tokens)
+        expected.loss.backward()
+        for layout in ("expanded", "absorbed"):
+            with self.subTest(layout=layout):
+                self.config.text_config.kpool_layout = layout
+                model = Glm5NextForConditionalGeneration.from_config(self.config, attn_implementation="eager")
+                model.bfloat16().load_state_dict(reference.state_dict(), strict=True)
+                self.assertEqual(model.model.language_model.layers[1].self_attn.absorb_kv, layout == "absorbed")
+                actual = model(tokens, labels=tokens)
+                actual.loss.backward()
+                torch.testing.assert_close(actual.loss, expected.loss, atol=0.01, rtol=0.02)
+                delta_sq, norm_sq = 0.0, 0.0
+                for name, param in reference.named_parameters():
+                    grad = model.get_parameter(name).grad
+                    self.assertEqual(grad is None, param.grad is None, f"Gradient presence differs for {name}")
+                    if grad is not None:
+                        torch.testing.assert_close(param.grad.float(), grad.float(), atol=0.01, rtol=0.02)
+                        delta_sq += (grad.float() - param.grad.float()).square().sum()
+                        norm_sq += param.grad.float().square().sum()
+                self.assertGreater(norm_sq, 0)
+                self.assertLessEqual(delta_sq, 0.02 ** 2 * norm_sq)
+
     def test_indexer_training(self) -> None:
         """Feature: Indexer training.
         Description: Exercise BF16 projections, FP32 convolution and explicit shifted targets.
@@ -137,6 +214,8 @@ class TestGlmFlash(unittest.TestCase):
         self.assertEqual(sum(isinstance(layer.self_attn, CPKPoolSparseAttentionModule) for layer in layers), 12)
         self.assertEqual(sum(isinstance(module, EPGroupedExperts) for module in model.modules()), 43)
         self.assertEqual(layers[3].self_attn.indexer_loss_coeff, 0.01)
+        self.assertTrue(layers[3].self_attn.absorb_kv)
+        self.assertTrue(layers[-1].self_attn.absorb_kv)
         self.assertEqual(original.keys(), dict(model.named_parameters()).keys())
         for name, parameter in model.named_parameters():
             self.assertIs(parameter, original[name])

@@ -31,10 +31,10 @@
 | E | HyperParallel 四卡复合并行 | 4 | 2 | 2 | 2 | 2 | 2 | 0.1 / 0.01 |
 
 1. **A 对 B**。用 HF 原生类和 HP 同名类。从同一配置构造，严格加载同一份 HF 权重。
-   两端使用 eager、关闭缓存和重算，保留 HF 专家。B 关闭 MTP、KL 和专家替换，额外层数必须为零。
+   两端使用 eager、关闭缓存和重算，保留 HF 专家。B 明确设定 `kpool_layout=expanded`。B 关闭 MTP、KL 和专家替换，额外层数必须为零。
    比较 logits、逐 token CE、各层输出、梯度和更新。先 FP32，再做 BF16。
 2. **C 对 D**。独立生成一份含 MTP 的初始权重，主干复用 A 的权重。先在单卡分别打开 MTP、KL、
-   二者同时打开，核对手算目标和梯度。C、D 固定同一组算子、GroupedExperts、精度策略和重算设置。
+   二者同时打开，核对手算目标和梯度。C 至 E 统一使用 `kpool_layout=absorbed`，固定算子、GroupedExperts、精度策略和重算设置。
    只引入 FSDP，按参数原名还原分片，检查梯度缩放、裁剪和 AdamW 更新。
 3. **D 对 E**。复用 D 的初始状态和全局样本序列。检查 CP 分界的两个未来位置、全局选块、
    Ulysses 头交换和 EP 专家顺序。先按 CP 拼接序列，再按专家编号合并，不重复计数副本。
@@ -86,9 +86,40 @@ C 至 E 也运行关闭两项辅助目标的短对照，便于把通信差异和
 FP32、关闭 MTP 和 KL、同一份严格加载的权重下，A 和 B 单次 loss 分别为 12.2061758 和 12.2061768，
 logits 最大绝对差 5.54e-6，梯度相对 L2 为 2.74e-6。没有执行优化器更新。
 
-结构检查及 FP32 KDA、KPool 模块对照通过。BF16 模块对照未通过原有逐元素阈值。
-KDA 卷积权重梯度最大绝对差 0.125，KPool 的 kv_b_proj 权重梯度最大绝对差 0.25。
-先核对递推与分块累计、KV 投影吸收前后的舍入顺序，再做设备对照，保留原阈值。
+### BF16 模块定位与回归
+
+使用相同权重和随机输入（seed 53 和 117），对模块输出求和后反传。保持
+[原验收清单](../../../examples/training_demo/glm5_next/validation.yaml)的逐元素容差
+`0.01 + 0.02 × abs(HP)` 和相对 L2 上限 2%。FP32 与 BF16 各 24 项通过。
+
+| CPU eager 对照 | 修复前超差元素 | 修复后超差元素 | 修复后最大相对 L2 |
+| --- | ---: | ---: | ---: |
+| KDA，65 + 2 token | 133 | 0 | 0.2967% |
+| KPool，67 token，吸收改为展开 | 27824 | 0 | 0 |
+
+- KDA 保留分块递推。仅对齐 beta 的 sigmoid 精度，超差数为 110。仅对齐 Q/K 的 FP32 归一化，
+  超差数为 12。两者一起对齐后为 0。归一化必须共用一次 FP32 转换，让分子与分母的梯度先相加。
+- 长序列另有卷积差异。仅把 packed 卷积各 tap 的输入梯度改为 FP32 汇总，1024 token 时
+  超差从 620 降至 557。改成各文档独立 Conv1d 后降至 0。纯 Ulysses 也在交换后使用同一规则。
+- KPool 原先将 K 吸收到 Q、延后 V 投影，native 注意力内部用 FP32。仅恢复 KV 展开仍有
+  11769 个梯度元素超差。进一步对齐分数缩放与 softmax 后概率回写的 dtype，全部通过。
+  额外用 257、512、1024 token 单文档复测，KDA 和展开 KPool 均通过，后两档覆盖选块竞争。
+- 吸收路径仍需单独验收。CPU native 在 1024 token 的全 1 上游梯度下仍有逐元素超差，
+  最大相对 L2 约 0.548%。不能把展开路径的结论外推到吸收路径或 CANN。
+- 另用两层模型、32 token、选块预算 8、关闭 MTP/KL，比较 BF16 交叉熵反传。
+  HF、展开、吸收三者 loss 分别为 4.852813、4.852813、4.852788。
+  后两者相对 HF 的全局梯度相对 L2 分别约为 0.00152% 和 0.653%。仅覆盖单步反传。
+
+从仓库根目录运行以下命令，每次用新的目录保存证据。将 dtype 改为 float32 可复跑 FP32。
+
+```bash
+manifest=examples/training_demo/glm5_next/validation.yaml
+out=$(mktemp -d)
+python -m hyper_parallel.tools.model_integration check --manifest "$manifest" --output-dir "$out"
+python -m hyper_parallel.tools.model_integration parity --manifest "$manifest" --output-dir "$out" --dtype bfloat16
+```
+
+### 并行检查
 
 另用两层主干加一层 MTP 做双进程 Gloo 检查，手动绑定 CP2 和 EP2，使用 CPU 参考专家算子。
 开启 MTP 和 KL 后，合并 loss、分片 logits 和参数梯度通过单进程对照。

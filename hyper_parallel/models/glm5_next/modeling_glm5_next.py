@@ -47,13 +47,14 @@ _HF_FORWARD = signature(HFGlm5NextForConditionalGeneration.forward)
 
 def load_config(pretrained_model_name_or_path: str, *, linear_attention_backend: str = "eager",
                 mhc_backend: str = "eager", indexer_loss_coeff: float = 0.0,
-                mtp_weight: float = 0.0) -> Glm5NextConfig:
+                mtp_weight: float = 0.0, kpool_layout: str = "expanded") -> Glm5NextConfig:
     """Load a local HF config and apply training options absent from its schema.
 
     Args:
         pretrained_model_name_or_path: Directory or JSON file containing the HF config.
         linear_attention_backend: Local KDA kernel used both with and without CP.
         mhc_backend: Hyper-connection implementation.
+        kpool_layout: HF-style expanded KV or absorbed MLA for the sparse kernel.
         mtp_weight: Auxiliary prediction weight. Zero omits the extra decoder.
         indexer_loss_coeff: Weight of the sparse indexer distillation objective.
     """
@@ -61,6 +62,7 @@ def load_config(pretrained_model_name_or_path: str, *, linear_attention_backend:
     config.architectures = [TRAINING_ARCHITECTURE]
     config.text_config.linear_attention_backend = linear_attention_backend
     config.text_config.mhc_backend = mhc_backend
+    config.text_config.kpool_layout = kpool_layout
     config.text_config.indexer_loss_coeff = indexer_loss_coeff
     config.text_config.mtp_weight = mtp_weight
     config.text_config.use_cache = False
@@ -75,6 +77,7 @@ class Glm5NextTextModel(HFGlm5NextTextModel):
         super().__init__(config)
         config.use_cache = False
         config.linear_attention_backend = getattr(config, "linear_attention_backend", "eager")
+        config.kpool_layout = getattr(config, "kpool_layout", "expanded")
         for layer in self.layers:
             if layer.block_type == "linear_attention":
                 layer.self_attn = GlmKimiDeltaAttention(module=layer.self_attn, backend=config.linear_attention_backend)
@@ -177,7 +180,7 @@ class Glm5NextForConditionalGeneration(HFGlm5NextForConditionalGeneration):
         """Use the original HF parameter names and initialization lifecycle."""
         # Skip the stock constructor: it would allocate a second vision/text tree.
         Glm5NextPreTrainedModel.__init__(self, config)  # pylint: disable=non-parent-init-called
-        for name in ("linear_attention_backend", "mhc_backend", "indexer_loss_coeff", "mtp_weight"):
+        for name in ("linear_attention_backend", "mhc_backend", "indexer_loss_coeff", "mtp_weight", "kpool_layout"):
             if hasattr(config, name):
                 setattr(config.text_config, name, getattr(config, name))
         self.mtp_weight = getattr(config.text_config, "mtp_weight", 0.0)

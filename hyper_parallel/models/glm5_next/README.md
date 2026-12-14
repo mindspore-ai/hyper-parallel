@@ -42,6 +42,8 @@ torchrun --nproc-per-node=4 scripts/train_lm.py hyper_parallel/models/glm5_next/
 ```
 
 Ascend 融合路径需要 fla_npu、支持 mHC V2 的 CANN 算子和 KPool 算子。
+GLM 默认使用 `kpool_layout=expanded`，按 HF 顺序投影 K/V，适合精度对照。
+该路径在 CP 通信后展开 KV，显存开销较高。离线配方显式选择 `absorbed`，保留共享 KV 和 CANN MLA。
 直接构造时可用 eager KDA 和 HF mHC。训练关闭 KV cache，输入连续无 padding，
 不在行内重置文档状态。混合层要求 TP=PP=1。此配方不涵盖多模态 CP。
 
