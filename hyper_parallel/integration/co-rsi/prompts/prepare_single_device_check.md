@@ -11,5 +11,7 @@ $task
 ## 必需产物
 
 ```json
-["prepare_single_device_check/precision.json"]
+[
+  {"path": "prepare_single_device_check/precision.json", "scope": "workspace", "checks": ["json_object"]}
+]
 ```

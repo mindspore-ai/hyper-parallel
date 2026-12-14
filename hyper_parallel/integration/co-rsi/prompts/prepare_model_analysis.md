@@ -9,5 +9,9 @@ $task
 ## 必需产物
 
 ```json
-["prepare_model_analysis/migration.md", "prepare_model_analysis/parallel.json", "prepare_model_analysis/hardware.json"]
+[
+  {"path": "prepare_model_analysis/migration.md", "scope": "workspace"},
+  {"path": "prepare_model_analysis/parallel.json", "scope": "workspace", "checks": ["json_object"]},
+  {"path": "prepare_model_analysis/hardware.json", "scope": "workspace", "checks": ["json_object"]}
+]
 ```

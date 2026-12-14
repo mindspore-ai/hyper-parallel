@@ -13,121 +13,63 @@
 # limitations under the License.
 # ============================================================================
 
-"""Build the Co-RSI recipe and its benchmark inputs."""
+"""Configure the Co-RSI run after precision preparation."""
 
+import json
 import os
 import sys
-from dataclasses import dataclass
-from pathlib import Path
-from typing import TYPE_CHECKING
 
-from benchmark.settings import BenchmarkConfig, execution_profiles
-from task import DEFAULT_TIMEOUT, OptimizationTask
+from corsi.kernel.recipe import normalize_recipe
+from library.common.orchestrators import BUILTINS
+
+from task import DEFAULT_TIMEOUT
 from util import render_prompt
 
-if TYPE_CHECKING:
-    from corsi.kernel.recipe import ResolvedRecipe
 
+def performance_recipe(task, evaluation, remaining):
+    output = task.output
+    task_context = json.dumps(task.inputs, ensure_ascii=False, indent=2)
+    timeout = DEFAULT_TIMEOUT if remaining is None else remaining
+    search_time = remaining
+    if remaining is not None:
+        # 搜索正常结束后都要执行最终 Test。
+        search_time -= min(300, remaining / 10)
 
-@dataclass(frozen=True)
-class PerformanceRecipe:
-    """Build the Co-RSI recipe for a validated precision delivery."""
+    def agent(role, operator):
+        return dict(use=operator, config=dict(
+            agent=dict(backend="command", command=sys.executable,
+                       env=["CODEX_HOME", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "PYTHONPATH"],
+                       args=["-m", "agent", str(output / "chat" / "{session_id}"), role, "{prompt_file}"]),
+            max_product_bytes=268435456, timeout=timeout,
+            objective=render_prompt(f"{role}.md", task=task_context),
+        ))
 
-    task: OptimizationTask
-    inputs: dict
-    evaluation: dict
-    run_dir: Path
-    remaining: float | None
-
-    def to_dict(self) -> dict:
-        timeout = DEFAULT_TIMEOUT if self.remaining is None else self.remaining
-        # A task without an MFU target still needs a final Test after search.
-        search_time = self.remaining
-        if self.remaining is not None and self.task.target_mfu_percent is None:
-            search_time -= min(300, self.remaining / 10)
-        config = BenchmarkConfig(
-            task=self.inputs,
-            hf_reference=str(self.task.output / "baseline_hf" / "reference.json"),
-            evaluation=self.evaluation,
-            executions=execution_profiles(self.evaluation),
-            evidence_root=str(self.run_dir.parent / "benchmark"),
-        )
-        return {
-            "schema_version": 1,
-            "name": "hf-mfu-performance",
-            "target": {
-                "source": str(self.task.output / "source"),
-                "include": ["**"],
-                "exclude": ["**/.git", "**/.git/**", "**/__pycache__/**", "**/*.pyc"],
-                "adapter": {
-                    "module": "benchmark.runner",
-                    "name": "PerformanceTarget",
-                    "config": {
-                        "command": [os.environ.get("HF_MFU_ADAPTER_PYTHON") or "python3"],
-                    },
-                },
-            },
-            "scope": {
-                "editable": ["adapter.py", "hyper_parallel/**", "recipes/**", "reports/**"],
-                "readonly": ["context/**", ".agent/**"],
-                "no_access": [],
-            },
-            "orchestrator": {
-                "use": "hf_mfu_performance",
-                "config": {"target_mfu_percent": self.task.target_mfu_percent},
-                "operators": {
-                    "select": {"use": "greedy_best"},
-                    "rollout": {
-                        "module": "orchestrator.rollout",
-                        "name": "ProfileRollout",
-                        "config": {"sample_size": 1, "exploration_fraction": 0, "success_threshold": 1},
-                    },
-                    "diagnose": self._agent_operator(
-                        "performance_diagnose", "artifact_agent_diagnoser", "performance_diagnose.md", timeout,
-                    ),
-                    "optimize": self._agent_operator(
-                        "performance_optimize", "artifact_agent", "performance_optimize.md", timeout,
-                    ),
-                    "filter": {"use": "resource_guard"},
-                    "gate": {
-                        "module": "orchestrator.gate",
-                        "name": "PerformanceGate",
-                        "config": {"noise_fraction": 0.02},
-                    },
-                },
-            },
-            "experience": {"operator": {"use": "facts_only"}},
-            "loop": {"max_retries": 0, "stage_timeout": timeout, "total_timeout": search_time},
-            "evaluation": {
-                "benchmark": {"module": "benchmark", "name": "PerformanceBenchmark", "config": config},
-                "primary_metric": "mfu_percent",
-                "execution_timeout": timeout,
-                "grading_timeout": 60,
-                "total_timeout": timeout,
-                "recovery": {"max_retries": 0},
-            },
-        }
-
-    def _agent_operator(self, role: str, operator: str, template: str, timeout: float) -> dict:
-        return {
-            "use": operator,
-            "config": {
-                "agent": {
-                    "backend": "command",
-                    "env": ["CODEX_HOME", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "PYTHONPATH"],
-                    "command": sys.executable,
-                    "args": ["-m", "agent", str(self.task.output / "chat"),
-                             "{session_id}", role, "{prompt_file}"],
-                },
-                "max_product_bytes": 268435456,
-                "timeout": timeout,
-                "objective": render_prompt(template, task=self.task.prompt_context(self.inputs)),
-            },
-        }
-
-    def resolve(self) -> "ResolvedRecipe":
-        from corsi.kernel.recipe import normalize_recipe
-        from library.common.orchestrators import BUILTINS
-
-        BUILTINS.setdefault("hf_mfu_performance", "orchestrator")
-        return normalize_recipe(self.to_dict(), base_dir=self.task.output, components=False)
+    operators = dict(
+        select={"use": "greedy_best"}, filter={"use": "resource_guard"},
+        rollout=dict(module="orchestrator.runtime", name="ProfileRollout",
+                     config=dict(sample_size=1, exploration_fraction=0, success_threshold=1)),
+        diagnose=agent("performance_diagnose", "artifact_agent_diagnoser"),
+        optimize=agent("performance_optimize", "artifact_agent"),
+        gate=dict(module="orchestrator.runtime", name="PerformanceGate", config=dict(strict=True)),
+    )
+    benchmark = dict(task=task.inputs, evaluation=evaluation,
+                     hf_reference=str(output / "baseline_hf" / "reference.json"),
+                     evidence_root=str(output / "benchmark"))
+    recipe = dict(
+        schema_version=1, name="hf-mfu-performance",
+        target=dict(source=str(output / "source"), include=["**"],
+                    exclude=["**/.git", "**/.git/**", "**/__pycache__/**", "**/*.pyc"],
+                    adapter=dict(module="benchmark", name="PerformanceTarget",
+                                 config=dict(command=[os.environ.get("HF_MFU_ADAPTER_PYTHON") or "python3", "adapter.py"]))),
+        scope=dict(editable=["adapter.py", "hyper_parallel/**", "recipes/**"],
+                   readonly=["context/**", ".agent/**"], no_access=[]),
+        orchestrator=dict(use="hf_mfu_performance", config=dict(target_mfu_percent=task.target_mfu_percent),
+                          operators=operators),
+        experience=dict(operator={"use": "facts_only"}),
+        loop=dict(max_retries=0, stage_timeout=timeout, total_timeout=search_time),
+        evaluation=dict(benchmark=dict(module="benchmark", name="PerformanceBenchmark", config=benchmark),
+                        primary_metric="mfu_percent", execution_timeout=timeout, grading_timeout=60,
+                        total_timeout=timeout, recovery=dict(max_retries=0)),
+    )
+    BUILTINS.setdefault("hf_mfu_performance", "orchestrator")
+    return normalize_recipe(recipe, base_dir=output, components=False)

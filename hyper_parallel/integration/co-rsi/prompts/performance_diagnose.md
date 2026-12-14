@@ -15,5 +15,7 @@ $task
 ## 必需产物
 
 ```json
-[".diagnosis/REPORT.md"]
+[
+  {"path": ".diagnosis/REPORT.md", "scope": "workspace"}
+]
 ```

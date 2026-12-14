@@ -18,6 +18,8 @@
 from pathlib import Path
 from string import Template
 
+from corsi.substrate.json_io import load_json_strict
+
 ROOT = Path(__file__).resolve().parent
 PROMPTS = ROOT / "prompts"
 
@@ -30,3 +32,19 @@ def require(condition: bool, message: str) -> None:
     """Reject invalid input or evidence."""
     if not condition:
         raise ValueError(message)
+
+
+def checked_type(value, expected: type, label: str):
+    """Reject values of the wrong type at a protocol boundary."""
+    require(isinstance(value, expected), f"Invalid {label}")
+    return value
+
+
+def json_object(data: bytes, name: str) -> dict:
+    """Read the JSON object at a protocol boundary."""
+    return checked_type(load_json_strict(data), dict, f"JSON object in {name}")
+
+
+def passed(report: dict) -> bool:
+    """Require a complete report with every planned result valid."""
+    return bool(report.get("complete")) and report["valid"] == report["planned"]

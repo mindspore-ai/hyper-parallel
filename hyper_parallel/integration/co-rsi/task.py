@@ -18,10 +18,9 @@
 import argparse
 import time
 from dataclasses import asdict, dataclass
+from functools import cached_property
 from math import isfinite
 from pathlib import Path
-
-import json
 
 DEFAULT_TIMEOUT = 7 * 24 * 60 * 60
 
@@ -67,16 +66,12 @@ class OptimizationTask:
             parser.error("Output overlaps source")
         return task
 
+    @cached_property
     def inputs(self) -> dict:
-        """Collect the task and constraints for prompts and evaluation requests."""
+        """Collect task inputs once for the prompt and persisted recipe."""
         record = {key: str(value) if isinstance(value, Path) else value for key, value in asdict(self).items()}
         constraints = self.constraints_file.read_text(encoding="utf-8") if self.constraints_file else ""
         return dict(record, constraints=constraints)
-
-    @staticmethod
-    def prompt_context(inputs: dict) -> str:
-        """Format the task without another on-disk input file."""
-        return json.dumps(inputs, ensure_ascii=False, indent=2)
 
     def remaining(self, started: float) -> float | None:
         """从同一起点扣除已用时间，避免性能阶段重新计时。"""

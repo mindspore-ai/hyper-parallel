@@ -11,5 +11,7 @@ $task
 ## 必需产物
 
 ```json
-["baseline_hf/reference.json"]
+[
+  {"path": "baseline_hf/reference.json", "scope": "workspace", "checks": ["json_object"]}
+]
 ```

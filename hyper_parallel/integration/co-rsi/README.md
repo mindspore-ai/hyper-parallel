@@ -17,7 +17,7 @@
 | `prepare_distributed_check` | 独立重试分布式对齐，复用原生 HF 数据。对齐通过后在同一个 Run 内执行正式基线。 |
 | 性能搜索 | 从基线成功的快照和评分继续。按需采集 profile，调用诊断和优化，测量候选并决定是否晋级。 |
 
-正式基线失败时，编排器将原始错误和执行记录传给修补 Agent，最多修补三次。修改后重新校验精度并登记新的源码快照。第一次成功的正式短测就是搜索基线。准备阶段只运行对应的正确性检查，profile 和长步测量由性能编排触发。目标达标时执行长步验证；只指定时间预算时保留最终审计预算。
+阶段重试始终在当前阶段内完成。正式基线失败时，编排器将原始错误和执行记录传给修补 Agent，最多修补三次。每次修补后登记新的源码快照，再测正式基线。第一次成功的正式短测就是搜索基线。准备阶段只运行对应的正确性检查，profile 和长步测量由性能编排触发。搜索期间达到 MFU 目标时会执行长步验证。搜索正常结束后，编排器对选中快照执行最终 Test 审计，由审计结果决定退出码。配置时间预算时，编排器会为最终审计预留时间。
 
 ## 运行产物
 
@@ -54,7 +54,7 @@
 │   ├── target-outputs/
 │   ├── grading-evidence/
 │   └── logs/runtime.log
-└── benchmark/<execution_id>/
+└── benchmark/<execution_hash>/
     ├── request.json
     ├── evidence.json
     ├── training.log
@@ -62,7 +62,13 @@
     └── profile/
 ```
 
-`progress.jsonl` 每行一个事件。可通过 `session_id` 找本次 prompt 和文件清单，通过 `snapshot_id` 找候选源码，通过 `execution_id` 找原始评测记录。任务参数和评测设置由编排和请求传递。训练配置和 adapter 随快照保存。
+`progress.jsonl` 每行一个事件。可通过 `session_id` 找本次 prompt 和文件清单，通过 `snapshot_id` 找候选源码，通过 `execution_id` 找原始评测记录。会话的 `delivery.json` 和 `outputs/` 归档 prompt 声明的必需产物。候选源码、训练配置和 adapter 随 Co-RSI 快照保存。完整测量字段以 Co-RSI 评测报告为准。
+
+### Prompt 交付声明
+
+每份 prompt 在 `## 必需产物` 下用 JSON 数组声明文件。`path` 是相对路径，本轮须创建或修改对应文件，交付内容须非空。`scope` 默认是 `workspace`，文件保留在当前工作区，并复制到会话的 `outputs/`。`scope` 为 `session` 时，Agent 直接写入提示词给出的 `chat/<session_id>/outputs/` 下的绝对路径。
+
+`checks` 可引用 `json_object`、`layout_pass`、`optimization_report` 和 `python_compile`。Python 文件还可以用 `required_functions` 列出必须定义的顶层函数，框架通过静态语法树检查。需要对照多个文件的精度检查由编排器执行。
 
 ## 评测协议
 
@@ -75,9 +81,9 @@ Benchmark 执行对应快照内的 `adapter.py`。工作目录为该快照，完
 - `hf_reference` 指向已归档的原生 HF 参考。
 - `execution` 包含任务名称 `name`、总步数 `steps`、是否采集 `profile`、精度检查步号 `checked_steps` 和计时步号 `timed_steps`。采集任务还有 `profiled_steps`。
 - `split` 供 Co-RSI 关联搜索角色，adapter 按 `execution` 执行。任务名称为 `capture_profile`、`measure_candidate` 或 `verify_performance`。同一快照的完整验收请求带有 `verification=true`。
-- `evidence_root` 是本次实验的评测目录。使用环境变量 `CORSI_EXECUTION_ID` 作为子目录名。
+- `evidence_root` 是本次实验的评测目录。环境变量 `CORSI_EXECUTION_ID` 的格式为 `evaluation:<execution_hash>`，子目录名取冒号后的 64 位小写十六进制哈希。
 
-在该子目录完整写入 `request.json` 与 `evidence.json`，并把 worker 日志保存为 `training.log`。成功时 stdout 输出包含 `execution_id` 的 JSON。训练或交付失败时，在 stdout 返回包含本次 `execution_id` 和 `error` 的 JSON，再以非零状态退出。`error` 保留原始训练错误。训练日志只归档供排查。
+在该子目录完整写入 `request.json` 与 `evidence.json`，并把 worker 日志保存为 `training.log`。成功时 stdout 输出包含 `execution_id` 的 JSON，训练或交付失败时额外返回 `error` 并以非零状态退出。`evidence.json` 和 stdout 中的 `execution_id` 保留完整的 `CORSI_EXECUTION_ID`。`error` 保留原始训练错误。训练日志只归档供排查。
 
 `evidence.json` 记录 `split`、`execution_id`、`snapshot_id`、`verification`、`workload`（`gbs`、`mbs`、`seq`）、`world_size`、`engaged` 和 `ranks`。`artifacts` 用相对路径 `path` 和 `sha256` 登记原始请求、日志和实际产物。每个 rank 包含唯一 `rank`、`completed`、按步号分组的 `microbatch_hashes`，以及 `memory`。显存证据记录 `peak_allocated_bytes`、`peak_reserved_bytes` 和实际 `allocator_conf`，统一在第一步前重置峰值，在最后一步同步设备后读取。 各 rank 在退出前记录工作进程的 `peak_host_rss_bytes`。Linux 可读取 `resource.getrusage(resource.RUSAGE_SELF).ru_maxrss` 并乘以 1024。评分只在所有 rank 都上报时给出最大单 rank RSS，不能将它用作整机内存峰值。
 
@@ -88,4 +94,4 @@ Benchmark 执行对应快照内的 `adapter.py`。工作目录为该快照，完
 
 ## 代码组织
 
-`orchestrator/` 管准备流程、运行时、Gate 和 profile 复用。`benchmark/` 管任务执行、评测配置和证据评分。`agent/` 管命令入口、会话和交付校验。`prompts/` 存放各阶段模板。
+`orchestrator/` 管准备流程、运行时、Gate 和 profile 复用。`benchmark/` 管任务执行、评测配置和证据评分。`agent.py` 管命令入口、会话和交付校验。`prompts/` 存放各阶段模板。

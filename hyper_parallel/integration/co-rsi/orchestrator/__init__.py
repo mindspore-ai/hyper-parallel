@@ -21,425 +21,248 @@ import math
 import shutil
 import subprocess
 import time
-from dataclasses import asdict, dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from functools import cached_property, partial
 from pathlib import Path
 from uuid import uuid4
 
-from corsi.contracts.models import AttemptStatus, AttemptSummary, Stage
-from corsi.contracts.validation import InvalidEvaluationResult, InvalidOperatorOutput
-from corsi.kernel.execution.supervisor import ExecutionFailed
 from corsi.orchestration.context import OrchestrationContext
 from corsi.run.run_format import create_staged_run
 from corsi.substrate.configuration import fields
-from corsi.substrate.json_io import load_json_strict
-from corsi.substrate.metering.llm_meter import BudgetExhausted
 from corsi.substrate.storage._archive_storage import read_regular
-from corsi.substrate.storage.snapshot_store import ScopeViolation
+from library.common.orchestrators.default import DefaultOrchestrator
 
 from agent import run_agent
-from benchmark.settings import FINAL_STEPS, PRECISION_RTOL, EvaluationSettings
-from log import Progress
-from recipe import PerformanceRecipe
+from benchmark.settings import FINAL_STEPS, PRECISION_RTOL, validate_evaluation
+from log import Progress, attempt_number
+from recipe import performance_recipe
 from task import DEFAULT_TIMEOUT, OptimizationTask
-from util import ROOT, render_prompt, require
+from util import ROOT, json_object, passed, render_prompt, require
 
-from .runtime import PerformanceRuntime, passed
+from .runtime import VERIFIED, PerformanceRuntime
 
 
-def normalize_config(config: dict) -> dict:
-    """Resolve the optional search stop target."""
+SINGLE_DEVICE = "prepare_single_device_check"
+DISTRIBUTED = "prepare_distributed_check"
+MAX_BASELINE_REPAIRS = 3
+NORMAL_SEARCH_ENDINGS = {VERIFIED, "deadline", "attempt_limit"}
+
+
+def normalize_config(config):
     return fields(config, {"target_mfu_percent": None})
 
 
-def prepare(config: dict, **requirements) -> tuple:
-    """Return the search configuration without additional artifacts."""
+def prepare(config, **requirements):
     return normalize_config(config), {}, False
 
 
-class Orchestrator:
+class Orchestrator(DefaultOrchestrator):
     """Require a usable baseline before starting candidate search."""
 
     def run_experiment(self, task: OptimizationTask) -> int:
         """Own preparation, baseline registration and search under one run."""
         started = time.monotonic()
-        inputs = task.inputs()
         task.output.mkdir(parents=True)
         progress = Progress(task.output)
-        directory = task.output / "run"
+        task_context = json.dumps(task.inputs, ensure_ascii=False, indent=2)
+        preparation = Preparation(task_context, progress, partial(task.remaining, started))
         if task.time_budget_minutes is None:
             print("未指定时间预算，单次执行超时默认为 7 天。", flush=True)
 
         # 此时 Co-RSI 已持有 Run 的锁，准备产出的源码通过检查后才生成评测 recipe。
         def prepare_recipe(run_id: str):
             progress.run_id = run_id
-            evaluation = Preparation(task, inputs, started, progress).prepare_evaluation_settings()
-            return PerformanceRecipe(task, inputs, evaluation, directory, task.remaining(started)).resolve()
+            evaluation = preparation.prepare_evaluation_settings(task.source_root)
+            remaining = preparation.remaining()
+            if remaining == 0:
+                raise TimeoutError("Time budget exhausted before search started")
+            return performance_recipe(task, evaluation, remaining)
 
         try:
-            with progress.stage("task", task=inputs) as outcome:
-                with create_staged_run(prepare_recipe, run_dir=directory,
-                                       cancelled=lambda: task.remaining(started) == 0) as run:
-                    return self._run_and_verify_search(run, task, progress, outcome)
+            with (
+                progress.stage("task", task=task.inputs) as outcome,
+                create_staged_run(prepare_recipe, run_dir=task.output / "run") as run,
+            ):
+                result = run.run()
+                reason = result.get("reason")
+                outcome["reason"] = reason
+                selected = result.get("selected_version")
+                if not selected or reason not in NORMAL_SEARCH_ENDINGS:
+                    outcome["status"] = "failed"
+                    return 1
+
+                # 搜索结束原因决定何时审计，最终 Test 报告决定退出码。
+                with progress.stage("verification", snapshot_id=selected) as verification:
+                    report = run.audit(selected)
+                    verification["report"] = report
+                audit_passed = passed(report)
+                outcome["status"] = "completed" if audit_passed else "failed"
+                return 0 if audit_passed else 1
         except (InterruptedError, TimeoutError, ValueError) as error:
             print(str(error), flush=True)
             return 1
 
-    @staticmethod
-    def _run_and_verify_search(run, task: OptimizationTask, progress: Progress, outcome: dict) -> int:
-        result = run.run()
-        outcome["reason"] = result.get("reason")
-        selected = result.get("selected_version")
-        if not selected:
-            outcome["status"] = "failed"
-            return 1
-        if task.target_mfu_percent is not None:
-            accepted = result.get("acceptance_passed") is True
-        elif result["reason"] in {"deadline", "attempt_limit"}:
-            # 纯时间预算任务在搜索后审计最终快照，目标任务由搜索内的长测提前验收。
-            with progress.stage("verification", snapshot_id=selected) as verification:
-                report = run.audit(selected)
-                verification.update(progress.evaluation(report))
-                accepted = passed(report)
-        else:
-            accepted = False
-        outcome["status"] = "completed" if accepted else "failed"
-        return 0 if accepted else 1
-
     def prepare_root(self, runtime, snapshot_id: str) -> dict:
+        # TODO 这里是在哪来被调用
         """Bind the candidate that passes the preparation baseline."""
-        return asdict(Preparation.for_runtime(runtime).bind_baseline(runtime, snapshot_id))
+        inputs = runtime.tasks[0].public_input["task"]
+        progress = Progress(Path(inputs["output"]), runtime.run_id)
+        remaining = runtime.preparation_remaining if inputs["time_budget_minutes"] is not None else lambda: None
+        task_context = json.dumps(inputs, ensure_ascii=False, indent=2)
+        return Preparation(task_context, progress, remaining).bind_baseline(runtime, snapshot_id)
 
     def run(self, ctx: OrchestrationContext) -> dict:
-        """Co-RSI 的搜索入口，直接使用准备阶段已登记的正式基线。"""
-        return self.search_candidates(ctx)
-
-    def search_candidates(self, ctx: OrchestrationContext) -> dict:
-        """串行选择、分析、优化和评测候选。"""
-        runtime = ctx.runtime
-        policy = PerformanceRuntime(ctx)
-        baseline = policy.evaluate("baseline", ctx.root, "val")
-        if not passed(baseline):
-            return policy.finish(policy.stop_reason() or "baseline_failed", [])
-        versions = [ctx.root]
-        history = []
-        # 通过运行时恢复已提交轮次，避免重新选择父版本或生成同一轮候选。
-        checkpoint_method = "default"
-        start, state = runtime.import_round(checkpoint_method, rescore="versions")
-        if state:
-            versions, history = state["versions"], state["history"]
-        for index in policy.rounds(checkpoint_method, start):
-            attempt = f"attempt-{index}"
-            event = runtime.terminal(attempt)
-            if event is None:
-                if not runtime.started(attempt):
-                    stop = policy.stop_reason()
-                    if stop:
-                        return policy.finish(stop, versions)
-                runtime.start(attempt)
-                try:
-                    self.attempt(policy, attempt, versions, history)
-                except BudgetExhausted as exc:
-                    return policy.finish(str(exc), versions)
-                except (
-                    ExecutionFailed,
-                    InvalidOperatorOutput,
-                    InvalidEvaluationResult,
-                    ScopeViolation,
-                ) as exc:
-                    runtime.fail(attempt, str(exc))
-                event = runtime.terminal(attempt)
-            policy.record_experience(event)
-            if event["status"] == "promoted":
-                versions.append(event["candidate"]["snapshot_id"])
-            history.append(
-                AttemptSummary(
-                    attempt,
-                    (event.get("parent") or {}).get("snapshot_id"),
-                    (event.get("candidate") or {}).get("snapshot_id"),
-                    AttemptStatus(event["status"]),
-                    event["status"],
-                    Stage(event["stage"]) if "stage" in event else None,
-                )
-            )
-            runtime.commit_round(checkpoint_method, index, dict(versions=versions, history=history), versions)
-        return policy.finish(policy.stop_reason() or "attempt_limit", versions)
+        """用 Co-RSI 的串行搜索，注入性能评测和验收策略。"""
+        return super().run(replace(ctx, runtime=PerformanceRuntime(ctx)))
 
     @staticmethod
-    def attempt(policy: PerformanceRuntime, attempt: str, versions: list[str],
-                history: list[AttemptSummary]) -> None:
-        """Record one search iteration and its decision."""
-        with policy.progress.iteration(attempt) as result:
-            Orchestrator._attempt(policy, attempt, versions, history)
-            event = policy.runtime.terminal(attempt)
-            result.update(
-                parent=(event.get("parent") or {}).get("snapshot_id"),
-                accepted=event["status"] == "promoted",
-                outcome=event["status"],
-            )
-
-    @staticmethod
-    def _attempt(policy: PerformanceRuntime, attempt: str, versions: list[str],
-                 history: list[AttemptSummary]) -> None:
-        """Select, profile, diagnose, optimize and score one candidate."""
-        runtime = policy.runtime
-        ctx = runtime.context(attempt)
-        ops = runtime.operators
-        choice = policy.call(
-            ops.select,
-            key=f"{attempt}:select",
-            stage_input=dict(
-                attempt=attempt,
-                versions=runtime.versions(versions),
-                history=tuple(history),
-                ctx=ctx,
-            ),
-        )
-        parent = choice.parent_id
-        report = policy.call(
-            ops.rollout,
-            key=f"{attempt}:rollout",
-            stage_input=runtime.rollout_input(attempt, parent, ctx),
-        )
-        common = dict(attempt=attempt, parent=parent, ctx=ctx)
-        diagnosis = policy.call(ops.diagnose, key=f"{attempt}:diagnose", stage_input=dict(common, report=report))
-        mutation = policy.call(
-            ops.optimize,
-            key=f"{attempt}:optimize",
-            stage_input=dict(common, diagnosis=diagnosis, history=tuple(history)),
-        )
-        candidate = mutation["snapshot_id"]
-        if candidate is None and "benchmark_tool_artifacts" not in mutation:
-            runtime.finish_attempt(attempt, "no_change", "No actual diff", parent=parent)
-            return
-        if candidate is not None:
-            runtime.record_candidate(attempt, parent, mutation, report)
-        check = policy.call(
-            ops.filter,
-            key=f"{attempt}:filter",
-            stage_input=dict(common, mutation=mutation, report=report, history=tuple(history)),
-        )
-        if not check.accepted:
-            runtime.finish_attempt(attempt, "rejected_filter", check.reason, parent=parent, candidate=candidate)
-            return
-        if candidate is None:
-            runtime.finish_attempt(attempt, "no_change", "No actual diff", parent=parent)
-            return
-        child_report, parent_report = policy.gate_reports(attempt, parent, candidate)
-        decision = policy.call(
-            ops.gate,
-            key=f"{attempt}:gate",
-            stage_input=dict(common, child_report=child_report, parent_report=parent_report),
-        )
-        runtime.conclude_gate(
-            attempt,
-            parent,
-            candidate,
-            decision,
-            (parent_report, child_report),
-            accept=decision.accepted,
-        )
-
-
-@dataclass(frozen=True)
-class PreparedBaseline:
-    """A candidate paired with the score and evidence that qualified it."""
-
-    snapshot_id: str
-    evaluation_id: str
-    precision_sha256: str
+    def attempt(policy, attempt, versions, history):
+        with policy.progress.stage("attempt", attempt=attempt_number(attempt)) as result:
+            DefaultOrchestrator.attempt(policy, attempt, versions, history)
+            event = policy.terminal(attempt)
+            result.update(parent=(event.get("parent") or {}).get("snapshot_id"),
+                          accepted=event["status"] == "promoted", outcome=event["status"])
 
 
 @dataclass(frozen=True)
 class Preparation:
-    task: OptimizationTask
-    inputs: dict
-    started: float
+    task_context: str
     progress: Progress
+    remaining: Callable[[], float | None]
 
-    @classmethod
-    def for_runtime(cls, runtime) -> "Preparation":
-        """Continue preparation after the Benchmark becomes available."""
-        inputs = runtime.tasks[0].public_input["task"]
-        paths = {"model_dir", "source_root", "constraints_file", "output"}
-        task = OptimizationTask(**{key: Path(value) if key in paths and value is not None else value
-                                  for key, value in inputs.items() if key != "constraints"})
-        remaining = runtime.preparation_remaining()
-        started = time.monotonic()
-        if remaining is not None and task.time_budget_minutes is not None:
-            started -= task.time_budget_minutes * 60 - remaining
-        return cls(task, inputs, started, Progress(task.output, runtime.run_id))
-
-    def bind_baseline(self, runtime, snapshot_id: str) -> PreparedBaseline:
+    def bind_baseline(self, runtime, snapshot_id: str) -> dict:
         """Finish distributed preparation with a scored baseline."""
         # 基线用成功评分绑定实际执行的快照。修补版需要自己的快照和评测记录。
-        max_repairs = 3
-        for completed_repairs in range(max_repairs + 1):
-            requested_id = f"prepare-baseline:{completed_repairs}:{snapshot_id}"
+        source = self.progress.output / "source"
+        for repairs in range(MAX_BASELINE_REPAIRS + 1):
+            requested_id = f"prepare-baseline:{repairs}:{snapshot_id}"
             with self.progress.stage("baseline", snapshot_id=snapshot_id) as result:
                 report = runtime.evaluate(requested_id, snapshot_id, "val")
-                result.update(self.progress.evaluation(report))
+                result["report"] = report
             if passed(report):
-                directory = self.task.output / "prepare_distributed_check"
-                precision = hashlib.sha256(read_regular(directory, "replay.json")).hexdigest()
-                return PreparedBaseline(snapshot_id, report["evaluation_id"], precision)
-            if completed_repairs == max_repairs or runtime.stop_reason():
+                replay = read_regular(self.progress.output, f"{DISTRIBUTED}/replay.json")
+                precision = hashlib.sha256(replay).hexdigest()
+                return dict(snapshot_id=snapshot_id, evaluation_id=report["evaluation_id"], precision_sha256=precision)
+            if repairs == MAX_BASELINE_REPAIRS or runtime.stop_reason():
                 raise ValueError(result.get("error", "Baseline evaluation failed"))
-            revision = self._single_device_inputs_digest()
-            self._repair_baseline(snapshot_id, result)
-            self._align(recheck_single=self._single_device_inputs_digest() != revision)
-            snapshot_id = runtime.capture_prepared_source(self.task.output / "source")
-        raise AssertionError("Unreachable baseline retry state")
-
-    def _repair_baseline(self, snapshot_id: str, failure: dict) -> None:
-        session_id = str(uuid4())
-        with self.progress.stage("prepare_baseline_repair", snapshot_id=snapshot_id, session_id=session_id):
-            remaining = self.task.remaining(self.started)
-            prompt = render_prompt("benchmark_repair.md", failure=json.dumps(failure, ensure_ascii=False))
-            run_agent(
-                self.task.output / "source", prompt, chat_root=self.task.output / "chat",
-                role="prepare_baseline_repair", timeout=DEFAULT_TIMEOUT if remaining is None else remaining,
-                session_id=session_id,
+            self._stage(
+                "prepare_baseline_repair", workspace=source,
+                failure=json.dumps(result, ensure_ascii=False), snapshot_id=snapshot_id,
             )
+            snapshot_id = runtime.capture_prepared_source(source)
 
-    def prepare_evaluation_settings(self) -> dict:
+    def prepare_evaluation_settings(self, source_root: Path) -> dict:
         """获取原生 HF 参考数据并交付通过精度对齐的候选源码。"""
         shutil.copytree(
-            self.task.source_root, self.task.output / "source", symlinks=True,
+            source_root, self.progress.output / "source", symlinks=True,
             ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", "hf_mfu_artifacts"),
         )
         # 原生 HF 只生成一次有效参考。后续分布式循环只训练适配版，直接对照这份证据。
-        self._stage("baseline_hf", self._reference, retry=True)
-        hardware = self._stage("prepare_model_analysis", self._hardware)
-        self._stage("prepare_model_integration", self._integration)
-        self._align()
-        settings = evaluation_settings(hardware)
-        layout = load_record(self.task.output / "prepare_model_analysis", "parallel.json")
-        settings["world_size"] = layout["world_size"]
+        self._stage("baseline_hf", retry=True)
+        settings = self._stage("prepare_model_analysis")
+        self._stage("prepare_model_integration")
+        self._stage(SINGLE_DEVICE, retry=True)
+        self._stage(DISTRIBUTED, retry=True)
         return settings
 
-    def _align(self, *, recheck_single: bool = True) -> None:
+    def _stage(self, name, *, retry=False, workspace=None, failure="无", **fields):
+        output = self.progress.output
         while True:
-            if recheck_single:
-                self._stage("prepare_single_device_check", self._single_device, retry=True)
-            revision = self._single_device_inputs_digest()
-            self._stage("prepare_distributed_check", self._distributed, retry=True)
-            if self._single_device_inputs_digest() == revision:
-                return
-            # 分布式修补可能改变单卡已验证的实现。先补测单卡，再用最终版本重放分布式。
-            self.progress.write("prepare_single_device_check", "invalidated", reason="training_inputs_changed")
-            recheck_single = True
-
-    def _single_device_inputs_digest(self) -> str:
-        """记录单卡结论依赖的模型源码、训练入口和配方。"""
-        source = self.task.output / "source"
-        paths = {
-            *source.glob("*.py"),
-            *(source / "hyper_parallel").rglob("*.py"),
-            *(source / "recipes").rglob("*"),
-        }
-        paths.discard(source / "adapter.py")
-        digest = hashlib.sha256()
-        for path in sorted(paths):
-            if path.is_file() and "__pycache__" not in path.parts:
-                digest.update(path.relative_to(source).as_posix().encode() + b"\0")
-                digest.update(hashlib.sha256(path.read_bytes()).digest())
-        return digest.hexdigest()
-
-    def _stage(self, name, verify, *, retry=False):
-        directory = self.task.output / name
-        directory.mkdir(exist_ok=True)
-        error = "无"
-        while True:
-            timeout = self.task.remaining(self.started)
-            if timeout == 0:
+            remaining = self.remaining()
+            if remaining == 0:
                 raise TimeoutError(f"Time budget exhausted during {name}")
-            session_id = str(uuid4())
             prompt = render_prompt(
-                f"{name}.md", task=self.task.prompt_context(self.inputs), failure=error,
+                f"{name}.md", task=self.task_context, failure=failure,
                 contract=ROOT / "README.md", final_steps=str(FINAL_STEPS),
             )
+            session_id = str(uuid4())
+            archive = output / "chat" / session_id
             try:
-                with self.progress.stage(name, session_id=session_id) as result:
-                    run_agent(
-                        self.task.output, prompt, chat_root=self.task.output / "chat", role=name,
-                        timeout=DEFAULT_TIMEOUT if timeout is None else timeout, session_id=session_id,
-                    )
-                    value = verify(directory)
-                    result["artifact_dir"] = str(directory)
+                with self.progress.stage(name, session_id=session_id, **fields) as result:
+                    timeout = remaining or DEFAULT_TIMEOUT
+                    if run_agent(workspace or output, prompt, archive=archive, role=name, timeout=timeout):
+                        raise ValueError(f"Agent {name} failed: {archive / 'chat.jsonl'}")
+                    if workspace is not None:
+                        return None
+                    value = self._validate_stage(name)
+                    result["artifact_dir"] = str(output / name)
                     return value
-            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            except (OSError, ValueError, subprocess.TimeoutExpired) as error:
                 if not retry:
                     raise
-                error = f"{exc}. 失败会话：{session_id}"
+                failure = f"{error}. 失败会话：{session_id}"
 
-    def _reference(self, directory: Path) -> dict:
-        return reference_data(load_record(directory, "reference.json"))
+    @cached_property
+    def reference(self) -> dict:
+        """Reuse the validated native HF result across distributed replays."""
+        return reference_data(load_record(self.progress.output / "baseline_hf", "reference.json"))
 
-    def _hardware(self, directory: Path) -> dict:
-        config = load_record(directory, "hardware.json")
-        EvaluationSettings.from_dict(evaluation_settings(config))
-        parallel = load_record(directory, "parallel.json")
-        require(type(parallel.get("world_size")) is int and parallel["world_size"] > 0,
-                "Recommended layout must declare a positive world_size")
-        return config
+    @cached_property
+    def parallel(self) -> dict:
+        """Reuse the pinned layout throughout this preparation."""
+        return load_record(self.progress.output / "prepare_model_analysis", "parallel.json")
 
-    def _integration(self, directory: Path) -> None:
-        source = self.task.output / "source"
-        compile(read_regular(source, "adapter.py"), str(source / "adapter.py"), "exec")
-        require(load_record(directory, "layout.json").get("status") == "PASS", "Layout pin did not pass")
-
-    def _single_device(self, directory: Path) -> None:
-        record = load_record(directory, "precision.json")
-        if record.get("status") == "OUT_OF_MEMORY":
-            require(isinstance(record.get("reason"), str) and record["reason"].strip(), "Missing single-card OOM evidence")
-            return
-        require(record.get("forward_parity") is True, "Single-device forward parity failed")
-        losses = record.get("smoke_loss")
-        require(isinstance(losses, list) and len(losses) >= 2 and all(valid_number(v) for v in losses)
-                and losses[-1] < losses[0], "Single-device smoke loss did not decrease")
-
-    def _distributed(self, directory: Path) -> None:
-        reference = self._reference(self.task.output / "baseline_hf")
-        parallel = load_record(self.task.output / "prepare_model_analysis", "parallel.json")
-        candidate = reference_data(load_record(directory, "replay.json"))
-        require(candidate.get("parallel") == parallel, "Replay differs from recommended layout")
-        require(candidate["initial_state"] == reference["initial_state"], "Initial state differs from HF")
-        for index, (expected, actual) in enumerate(zip(reference["steps"], candidate["steps"]), 1):
-            for key in ("input_hash", "learning_rate"):
-                require(expected[key] == actual[key], f"Step {index}: {key} differs from HF")
-            for key in ("loss", "grad_norm"):
-                require(abs(actual[key] - expected[key]) <= PRECISION_RTOL * abs(expected[key]),
-                        f"Step {index}: {key} exceeds {PRECISION_RTOL:.0%} relative tolerance")
-
-
-def evaluation_settings(hardware: dict) -> dict:
-    """Construct settings in memory, using one protocol for all snapshots."""
-    return dict(
-        allocator_conf="",
-        hardware=hardware,
-        policy=dict(final_steps=FINAL_STEPS, loss_rtol=PRECISION_RTOL, grad_norm_rtol=PRECISION_RTOL, forbid_eager=True, profile_steps=2),
-    )
+    def _validate_stage(self, name: str) -> dict | None:
+        directory = self.progress.output / name
+        if name == "baseline_hf":
+            return self.reference
+        if name == DISTRIBUTED:
+            replay = load_record(directory, "replay.json")
+            require(replay.get("parallel") == self.parallel, "Replay differs from recommended layout")
+            return reference_data(replay, self.reference)
+        if name == SINGLE_DEVICE:
+            return validate_single_device(load_record(directory, "precision.json"))
+        if name == "prepare_model_analysis":
+            policy = dict(final_steps=FINAL_STEPS, profile_steps=2, forbid_eager=True,
+                          loss_rtol=PRECISION_RTOL, grad_norm_rtol=PRECISION_RTOL)
+            settings = dict(hardware=load_record(directory, "hardware.json"), policy=policy,
+                            allocator_conf="", world_size=self.parallel.get("world_size"))
+            validate_evaluation(settings)
+            return settings
+        return None
 
 
 def load_record(directory: Path, name: str) -> dict:
     """Read a required structured artifact."""
-    record = load_json_strict(read_regular(directory, name))
-    require(isinstance(record, dict), f"Expected an object in {directory / name}")
-    return record
+    return json_object(read_regular(directory, name), str(directory / name))
 
 
 def valid_number(value: object) -> bool:
     return type(value) in (int, float) and math.isfinite(value)
 
 
-def reference_data(record: dict) -> dict:
+def validate_single_device(record: dict) -> None:
+    """Require a verified single-card check or an explicit memory limit."""
+    if record.get("status") == "OUT_OF_MEMORY":
+        reason = record.get("reason")
+        require(isinstance(reason, str) and reason.strip(), "Missing single-card OOM evidence")
+        return
+    require(record.get("forward_parity") is True, "Single-device forward parity failed")
+    losses = record.get("smoke_loss")
+    require(isinstance(losses, list) and len(losses) >= 2 and all(valid_number(v) for v in losses)
+            and losses[-1] < losses[0], "Single-device smoke loss did not decrease")
+
+
+def reference_data(record: dict, reference: dict | None = None) -> dict:
     """Check that reference or replay can support a complete comparison."""
-    require(isinstance(record.get("initial_state"), str) and record["initial_state"], "Missing initial state digest")
+    initial_state = record.get("initial_state")
+    require(isinstance(initial_state, str) and initial_state, "Missing initial state digest")
+    if reference is not None:
+        require(initial_state == reference["initial_state"], "Initial state differs from HF")
     steps = record.get("steps")
     require(isinstance(steps, list) and len(steps) == FINAL_STEPS, f"Expected {FINAL_STEPS} reference steps")
-    for number, step in enumerate(steps, 1):
+    for index, step in enumerate(steps, start=1):
         require(isinstance(step, dict) and isinstance(step.get("input_hash"), str) and step["input_hash"],
-                f"Missing step {number} input hash")
-        for key in ("loss", "grad_norm", "learning_rate"):
-            require(valid_number(step.get(key)), f"Invalid step {number} {key}")
+                f"Missing step {index} input hash")
+        require(all(valid_number(step.get(key)) for key in ("loss", "grad_norm", "learning_rate")),
+                f"Invalid step {index} metrics")
+        if reference is None:
+            continue
+        expected = reference["steps"][index - 1]
+        for key in ("input_hash", "learning_rate"):
+            require(step[key] == expected[key], f"Step {index}: {key} differs from HF")
+        for key in ("loss", "grad_norm"):
+            require(abs(step[key] - expected[key]) <= PRECISION_RTOL * abs(expected[key]),
+                    f"Step {index}: {key} differs from HF beyond tolerance")
     return record
