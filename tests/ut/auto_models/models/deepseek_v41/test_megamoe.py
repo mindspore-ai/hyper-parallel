@@ -28,6 +28,7 @@ from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4Experts, DeepseekV4SparseMoeBlock
 
 from hyper_multicore import MegaMoeExperts, SwiGLUParameters
+from hyper_multicore.experimental import MegaMoeTuningOptions
 
 from hyper_parallel.components.checkpoint.weight_conversion import revert_weight_conversion
 from hyper_parallel.models.replacement import (
@@ -453,29 +454,56 @@ class TestDeepseekV41MegaMoe(unittest.TestCase):
         Expectation: Preserve overrides, use mode-specific defaults and reject factors below one.
         """
         cases = (
-            ({}, ("push", 1.25, 1.25)),
-            ({"dispatch_mode": "push", "initial_capacity_factor": 2.0,
-              "capacity_growth_factor": 1.5}, ("push", 2.0, 1.5)),
-            ({"dispatch_mode": "pull"}, ("pull", 1.0, 1.25)),
-            ({"dispatch_mode": "pull", "initial_capacity_factor": 1.5}, ("pull", 1.5, 1.25)),
-            ({"dispatch_mode": "pull", "capacity_growth_factor": 1.5}, ("pull", 1.0, 1.5)),
+            {},
+            {"dispatch_mode": "push", "initial_capacity_factor": 2.0, "capacity_growth_factor": 1.5},
+            {"dispatch_mode": "pull"},
+            {"dispatch_mode": "pull", "initial_capacity_factor": 1.5},
+            {"dispatch_mode": "pull", "capacity_growth_factor": 1.5},
         )
-        for options, expected in cases:
+        keys = ("dispatch_mode", "initial_capacity_factor", "capacity_growth_factor")
+        for options in cases:
             with self.subTest(options=options):
                 experts = DeepseekV41MegaMoeExperts(module=_source(), **options)
                 self.addCleanup(experts.close_runtime)
+                try:
+                    native = MegaMoeExperts(
+                        hidden_size=experts.hidden_size, intermediate_size=experts.intermediate_size,
+                        num_experts=experts.global_experts, top_k=2,
+                        tuning_options=MegaMoeTuningOptions(**{"dispatch_mode": "push", **options}),
+                    )
+                except ValueError as error:
+                    self.assertIn("only supported for push", str(error))
+                    with self.assertRaisesRegex(ValueError, "only supported for push"):
+                        experts.configure(None, 2)
+                    continue
+                self.addCleanup(native.close)
                 experts.configure(None, 2)
                 executor = experts._executor
                 settings = executor._resource_group.specification
-                self.assertEqual((settings["dispatch_mode"], settings["initial_capacity_factor"],
-                                  settings["capacity_growth_factor"]), expected)
+                expected = native._resource_group.specification
+                self.assertEqual(tuple(settings[key] for key in keys), tuple(expected[key] for key in keys))
                 self.assertEqual(executor.activation, SwiGLUParameters(clamp_limit=10.0))
                 self.assertFalse(executor.apply_probs_before_fc2)
                 self.assertEqual(set(experts.state_dict()), {"gate_up_proj", "down_proj"})
         for option in ("initial_capacity_factor", "capacity_growth_factor"):
             with self.subTest(option=option), self.assertRaisesRegex(ValueError, option):
-                experts = DeepseekV41MegaMoeExperts(module=_source(), dispatch_mode="pull", **{option: 0.5})
+                experts = DeepseekV41MegaMoeExperts(module=_source(), **{option: 0.5})
                 experts.configure(None, 2)
+
+    def test_transport_can_inherit_defaults_with_explicit_splits(self) -> None:
+        """Use the installed transport default while preserving explicit split sizes."""
+        default_experts = DeepseekV41MegaMoeExperts(module=_source(), dispatch_mode=None)
+        experts = DeepseekV41MegaMoeExperts(
+            module=_source(), dispatch_mode=None, dispatch_split=128, combine_split=512,
+        )
+        self.addCleanup(default_experts.close_runtime)
+        self.addCleanup(experts.close_runtime)
+        default_experts.configure(None, 2)
+        experts.configure(None, 2)
+        settings = experts._executor._resource_group.specification
+        default_settings = default_experts._executor._resource_group.specification
+        self.assertEqual(settings["dispatch_mode"], default_settings["dispatch_mode"])
+        self.assertEqual((settings["dispatch_split"], settings["combine_split"]), (128, 512))
 
     def test_meta_topology_and_incorrect_pairing(self) -> None:
         """Feature: DSV4.1 automatic-token integration.

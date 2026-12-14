@@ -172,6 +172,7 @@ class TestEPMegaGroupedExperts(unittest.TestCase):
                 "match": "experts", "replace": {"kind": "module", "implementation": {
                     "_target_": "hyper_parallel.components.modules.GroupedExperts",
                     "megakernel": True, "dispatch_mode": "pull",
+                    "dispatch_split": 128, "combine_split": 512,
                 }},
             }],
         })
@@ -190,7 +191,12 @@ class TestEPMegaGroupedExperts(unittest.TestCase):
                         apply_module_replacements(model, plan, weights_mapping=[], context={"ep_size": ep})
                 else:
                     apply_module_replacements(model, plan, weights_mapping=[], context={"ep_size": ep})
-                    self.assertEqual(model.experts._runtime.tuning["dispatch_mode"], "pull")
+                    self._bind(model.experts)
+                    prepare_module_runtimes(model.experts)
+                    options = model.experts._runtime.executor.options["tuning_options"]
+                    self.assertEqual(vars(options), {
+                        "dispatch_mode": "pull", "dispatch_split": 128, "combine_split": 512,
+                    })
                 self.assertIs(type(model.experts), expected)
                 self.assertIs(model.experts.gate_up_proj, source.gate_up_proj)
                 self.assertEqual(model.experts.config.top_k, 2)
@@ -218,6 +224,17 @@ class TestEPMegaGroupedExperts(unittest.TestCase):
                 self.assertEqual(options["tuning_options"].dispatch_mode, "pull")
                 self.assertEqual(set(module.state_dict()), {"gate_up_proj", "down_proj"})
 
+    def test_transport_can_inherit_installed_backend_defaults(self) -> None:
+        """Omit unset tuning options while keeping HyperParallel's explicit Push default."""
+        cases = (({}, {"dispatch_mode": "push"}), ({"dispatch_mode": None}, {}))
+        for requested, expected in cases:
+            with self.subTest(requested=requested):
+                module = GroupedExperts(config=self.config, megakernel=True, context={"ep_size": 2}, **requested)
+                self._bind(module)
+                prepare_module_runtimes(module)
+                self.addCleanup(close_module_runtimes, module)
+                self.assertEqual(vars(module._runtime.executor.options["tuning_options"]), expected)
+
     @arg_mark(
         plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",
         card_mark="onecard", essential_mark="essential",
@@ -229,8 +246,8 @@ class TestEPMegaGroupedExperts(unittest.TestCase):
         """
         source = GroupedExperts(config=self.config)
         for ep in (1, 2):
-            for tuning in ({"dispatch_mode": "pull"}, {"initial_capacity_factor": 2.0},
-                           {"capacity_growth_factor": 1.5}):
+            for tuning in ({"dispatch_mode": "pull"}, {"initial_capacity_factor": 2.0}, {"capacity_growth_factor": 1.5},
+                           {"dispatch_split": 128}, {"combine_split": 512}):
                 with self.subTest(ep=ep, tuning=tuning):
                     with self.assertRaisesRegex(ValueError, "require megakernel=True"):
                         GroupedExperts(config=self.config, context={"ep_size": ep}, **tuning)

@@ -92,7 +92,9 @@ def validate_grouped_experts(
     elif not member.selectors["megakernel"] and (
             member.arguments.get("dispatch_mode", "push") != "push"
             or member.arguments.get("initial_capacity_factor") is not None
-            or member.arguments.get("capacity_growth_factor") is not None):
+            or member.arguments.get("capacity_growth_factor") is not None
+            or member.arguments.get("dispatch_split") is not None
+            or member.arguments.get("combine_split") is not None):
         raise ValueError("Mega transport options require megakernel=True")
 
 
@@ -119,8 +121,9 @@ def GroupedExperts(  # pylint: disable=invalid-name
     module_fqn: str = "", context: Any = None, mesh: Any = None,
     megakernel: bool = False, moonep: bool = False, overlap_shared_expert: bool = True,
     activation_dtype: str = "input", swiglu_limit: float | None = None,
-    dispatch_mode: str = "push", initial_capacity_factor: float | None = None,
-    capacity_growth_factor: float | None = None, moonep_replica_capacity: int | None = None,
+    dispatch_mode: str | None = "push", initial_capacity_factor: float | None = None,
+    capacity_growth_factor: float | None = None, dispatch_split: int | None = None,
+    combine_split: int | None = None, moonep_replica_capacity: int | None = None,
     use_mxfp8: bool = False, fused: bool = False,
     weight_format: str = "", act_format: str = "", is_fake_quantize: bool = False,
 ) -> nn.Module:
@@ -137,9 +140,11 @@ def GroupedExperts(  # pylint: disable=invalid-name
         overlap_shared_expert: Let ordinary/Moon EP schedule a bound shared family member.
         activation_dtype: SwiGLU precision for packed source adoption by non-fused members.
         swiglu_limit: Clamp override for packed source adoption; None reads the source.
-        dispatch_mode: Mega transport policy, push or pull.
+        dispatch_mode: Mega push or pull transport. None uses the installed backend default.
         initial_capacity_factor: Mega push receive-capacity factor; None uses the backend default.
-        capacity_growth_factor: Mega push growth factor; None uses the backend default.
+        capacity_growth_factor: Mega capacity growth factor; None uses the backend default.
+        dispatch_split: Mega dispatch tile rows; None uses the backend default.
+        combine_split: Mega combine tile rows; None uses the backend default.
         moonep_replica_capacity: Maximum remote expert rows per rank; None means E/EP.
         use_mxfp8: Explicit MXFP8 selector when not using a named dtype scheme.
         fused: Select fused MXFP8 SwiGLU dual-axis quantization when paired with MXFP8.
@@ -152,7 +157,9 @@ def GroupedExperts(  # pylint: disable=invalid-name
                         overlap_shared_expert=overlap_shared_expert,
                         activation_dtype=activation_dtype, swiglu_limit=swiglu_limit,
                         dispatch_mode=dispatch_mode, initial_capacity_factor=initial_capacity_factor,
-                        capacity_growth_factor=capacity_growth_factor, moonep_replica_capacity=moonep_replica_capacity,
+                        capacity_growth_factor=capacity_growth_factor,
+                        dispatch_split=dispatch_split, combine_split=combine_split,
+                        moonep_replica_capacity=moonep_replica_capacity,
                         use_mxfp8=use_mxfp8, fused=fused, weight_format=weight_format,
                         act_format=act_format, is_fake_quantize=is_fake_quantize)
 
