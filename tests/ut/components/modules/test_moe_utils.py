@@ -183,7 +183,7 @@ class TestSyncAndUpdateExpertBias(unittest.TestCase):
 class TestMoEMonitorCallback(unittest.TestCase):
     """Unit tests for MoEMonitorCallback (Layer 1+2 of the three-layer architecture)."""
 
-    @patch("hyper_parallel.trainer.callbacks.moe_monitor_callback.sync_and_update_expert_bias")
+    @patch("hyper_parallel.trainer.callbacks.moe_monitor_callback.sync_and_update_expert_biases")
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_wrapped_router_is_counted_once(self, mock_sync):
         """Feature: Moe utils.
@@ -206,7 +206,8 @@ class TestMoEMonitorCallback(unittest.TestCase):
                     torch.testing.assert_close(monitor.last_mean_aux_loss, torch.tensor(1.05))
                     mock_sync.reset_mock()
                     monitor.on_step_end()
-                    self.assertEqual([call.args[0] for call in mock_sync.call_args_list], routers)
+                    mock_sync.assert_called_once()
+                    self.assertEqual(mock_sync.call_args.args[0], routers)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_buffer_and_property_metrics_are_observable(self):
@@ -252,6 +253,7 @@ class TestMoEMonitorCallback(unittest.TestCase):
         moe_layers = []
         for i in range(num_layers):
             moe = MagicMock(spec=torch.nn.Module)
+            moe.training = True
             moe.enable_expert_bias = enable_expert_bias_list[i]
             moe.tokens_per_expert = torch.zeros(num_experts_list[i])
             moe.last_aux_loss = None
@@ -262,37 +264,31 @@ class TestMoEMonitorCallback(unittest.TestCase):
         model.modules.return_value = list(moe_layers)
         return model, moe_layers
 
-    @patch("hyper_parallel.trainer.callbacks.moe_monitor_callback.sync_and_update_expert_bias")
+    @patch("hyper_parallel.trainer.callbacks.moe_monitor_callback.sync_and_update_expert_biases")
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_lbm01_iterates_moe_layers(self, mock_sync):
         """Feature: Moe utils.
-        Description: LB-M01: on_step_end iterates all MoE layers and calls sync per layer.
-        Expectation: Iterates moe layers.
+        Description: LB-M01: on_step_end collects all active MoE layers and calls coalesced sync once.
+        Expectation: All MoE layers are passed together to sync_and_update_expert_biases.
         """
         model, moe_layers = self._make_model_with_moe_layers(num_layers=3)
         callback = MoEMonitorCallback(model, lr=1e-3)
 
         callback.on_step_end()
 
-        self.assertEqual(
-            mock_sync.call_count, 3,
-            (f"Should call sync_and_update_expert_bias once per MoE layer: "
-             f"expected=3, got={mock_sync.call_count}"),
+        mock_sync.assert_called_once_with(
+            moe_layers, lr=1e-3, tp_group=None, cp_group=None, dp_group=None,
+            num_recomputations=1,
         )
-        for moe in moe_layers:
-            mock_sync.assert_any_call(
-                moe, lr=1e-3, tp_group=None, cp_group=None, dp_group=None,
-                num_recomputations=1,
-            )
 
-    @patch("hyper_parallel.trainer.callbacks.moe_monitor_callback.sync_and_update_expert_bias")
+    @patch("hyper_parallel.trainer.callbacks.moe_monitor_callback.sync_and_update_expert_biases")
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_lbm02_skip_disabled_layers(self, mock_sync):
         """Feature: Moe utils.
         Description: LB-M02: Layers with enable_expert_bias=False are skipped.
-        Expectation: Skip disabled layers.
+        Expectation: Only enabled layers are passed to coalesced sync.
         """
-        model, _ = self._make_model_with_moe_layers(
+        model, moe_layers = self._make_model_with_moe_layers(
             num_layers=3,
             enable_expert_bias_list=[True, False, True],
         )
@@ -300,12 +296,8 @@ class TestMoEMonitorCallback(unittest.TestCase):
 
         callback.on_step_end()
 
-        # Only 2 of 3 layers have enable_expert_bias=True
-        self.assertEqual(
-            mock_sync.call_count, 2,
-            (f"Should only sync layers with enable_expert_bias=True: "
-             f"expected=2, got={mock_sync.call_count}"),
-        )
+        mock_sync.assert_called_once()
+        self.assertEqual(mock_sync.call_args.args[0], [moe_layers[0], moe_layers[2]])
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_lbm04_register_optimizer_hook(self):
@@ -393,7 +385,7 @@ class TestMoEMonitorCallback(unittest.TestCase):
         callback.on_step_end.assert_called_once_with()
         callback.remove()
 
-    @patch("hyper_parallel.trainer.callbacks.moe_monitor_callback.sync_and_update_expert_bias")
+    @patch("hyper_parallel.trainer.callbacks.moe_monitor_callback.sync_and_update_expert_biases")
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_lbm05_stores_mean_aux_loss(self, mock_sync):  # pylint: disable=W0613
         """Feature: Moe utils.
@@ -410,7 +402,7 @@ class TestMoEMonitorCallback(unittest.TestCase):
         self.assertIsInstance(callback.last_mean_aux_loss, torch.Tensor)
         torch.testing.assert_close(callback.last_mean_aux_loss, torch.tensor(0.2))
 
-    @patch("hyper_parallel.trainer.callbacks.moe_monitor_callback.sync_and_update_expert_bias")
+    @patch("hyper_parallel.trainer.callbacks.moe_monitor_callback.sync_and_update_expert_biases")
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_lbm05b_no_aux_loss_stores_none(self, mock_sync):  # pylint: disable=W0613
         """Feature: Moe utils.
@@ -424,7 +416,7 @@ class TestMoEMonitorCallback(unittest.TestCase):
 
         self.assertIsNone(callback.last_mean_aux_loss)
 
-    @patch("hyper_parallel.trainer.callbacks.moe_monitor_callback.sync_and_update_expert_bias")
+    @patch("hyper_parallel.trainer.callbacks.moe_monitor_callback.sync_and_update_expert_biases")
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_aux_loss_available_with_bias_updates_disabled(self, mock_sync):
         """
@@ -440,7 +432,7 @@ class TestMoEMonitorCallback(unittest.TestCase):
         mock_sync.assert_not_called()
         self.assertEqual(callback.last_mean_aux_loss, 1.25)
 
-    @patch("hyper_parallel.trainer.callbacks.moe_monitor_callback.sync_and_update_expert_bias")
+    @patch("hyper_parallel.trainer.callbacks.moe_monitor_callback.sync_and_update_expert_biases")
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_aux_loss_passes_source_tensor_through_until_logging(self, mock_sync):
         """
@@ -464,33 +456,103 @@ class TestMoEMonitorCallback(unittest.TestCase):
         layers[0].last_aux_loss = None
         self.assertIsNone(callback.last_mean_aux_loss)
 
-    @patch("hyper_parallel.trainer.callbacks.moe_monitor_callback.sync_and_update_expert_bias")
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
-    def test_lbm06_multi_layer_different_num_experts(self, mock_sync):
+    def test_lbm06_multi_layer_different_num_experts(self):
         """Feature: Moe utils.
-        Description: LB-M06: Multi-layer with different num_experts, each synced correctly.
-        Expectation: Multi layer different num experts.
+        Description: LB-M06: Multi-layer with different num_experts are bucketed by shape and synced accurately.
+        Expectation: Same-shape layers coalesce into one all_reduce; distinct shapes get separate all_reduces.
         """
         model, moe_layers = self._make_model_with_moe_layers(
-            num_layers=2,
-            num_experts_list=[4, 8],
+            num_layers=3,
+            num_experts_list=[4, 8, 4],
         )
+        moe_layers[0].tokens_per_expert = torch.tensor([1., 2., 3., 4.])
+        moe_layers[1].tokens_per_expert = torch.arange(8, dtype=torch.float32)
+        moe_layers[2].tokens_per_expert = torch.tensor([4., 3., 2., 1.])
         dp_group = GroupInfo("dp_group", MagicMock(), 2)
         callback = MoEMonitorCallback(model, lr=1e-3, dp_group=dp_group)
 
-        callback.on_step_end()
+        with patch(
+            "hyper_parallel.components.modules.moe.moe_utils.dist.all_reduce",
+            side_effect=lambda tensor, group=None: tensor.mul_(2),
+        ) as mock_reduce:
+            callback.on_step_end()
 
-        self.assertEqual(
-            mock_sync.call_count, 2,
-            (f"Should sync both layers: "
-             f"expected=2, got={mock_sync.call_count}"),
-        )
-        # Verify each layer gets its own call with correct moe reference
-        call_moe_args = [call[0][0] for call in mock_sync.call_args_list]
-        self.assertIs(call_moe_args[0], moe_layers[0])
-        self.assertIs(call_moe_args[1], moe_layers[1])
+        self.assertEqual(mock_reduce.call_count, 2)
+        shapes = sorted(tuple(c.args[0].shape) for c in mock_reduce.call_args_list)
+        self.assertEqual(shapes, [(2, 4), (8,)])
+        torch.testing.assert_close(moe_layers[0].tokens_per_expert, torch.tensor([2., 4., 6., 8.]))
+        torch.testing.assert_close(moe_layers[1].tokens_per_expert, torch.arange(8, dtype=torch.float32) * 2)
+        torch.testing.assert_close(moe_layers[2].tokens_per_expert, torch.tensor([8., 6., 4., 2.]))
+        for moe in moe_layers:
+            moe.update_expert_bias.assert_called_once_with(lr=1e-3, num_recomputations=1)
 
-    @patch("hyper_parallel.trainer.callbacks.moe_monitor_callback.sync_and_update_expert_bias")
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_eval_frozen_and_global_aux_reset_on_step_end(self):
+        """Feature: Coalesced bias sync guards and global_aux_loss reset.
+        Description: Verify eval/frozen routers skip bias updates and clear counts while global_aux trackers reset.
+        Expectation: Only active training routers reduce/update; all global_aux trackers reset unconditionally.
+        """
+        active = torch.nn.Identity()
+        active.enable_expert_bias = True
+        active.tokens_per_expert = torch.tensor([2, 0, 0, 0], dtype=torch.int64)
+        active.update_expert_bias = MagicMock()
+
+        eval_router = torch.nn.Identity().eval()
+        eval_router.enable_expert_bias = True
+        eval_router.tokens_per_expert = torch.tensor([3, 1, 0, 0], dtype=torch.int64)
+        eval_router.update_expert_bias = MagicMock()
+
+        frozen_router = torch.nn.Identity()
+        frozen_router.enable_expert_bias = True
+        frozen_router.frozen_expert_bias = True
+        frozen_router.tokens_per_expert = torch.tensor([5, 0, 0, 0], dtype=torch.int64)
+        frozen_router.update_expert_bias = MagicMock()
+
+        global_router = torch.nn.Identity()
+        global_router.enable_expert_bias = False
+        global_router.reset_global_aux_loss_tracker = MagicMock()
+
+        model = torch.nn.ModuleList([active, eval_router, frozen_router, checkpoint_wrapper(global_router)])
+        dp_group = GroupInfo("dp_group", MagicMock(), 2)
+        with patch("hyper_parallel.components.modules.moe.moe_utils.dist.all_reduce") as mock_reduce:
+            MoEMonitorCallback(model, lr=1e-3, dp_group=dp_group).on_step_end()
+
+        mock_reduce.assert_called_once_with(active.tokens_per_expert, group=dp_group.group)
+        active.update_expert_bias.assert_called_once_with(lr=1e-3, num_recomputations=1)
+        eval_router.update_expert_bias.assert_not_called()
+        frozen_router.update_expert_bias.assert_not_called()
+        self.assertEqual(eval_router.tokens_per_expert.count_nonzero(), 0)
+        self.assertEqual(frozen_router.tokens_per_expert.count_nonzero(), 0)
+        global_router.reset_global_aux_loss_tracker.assert_called_once_with()
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_last_mean_aux_losses_by_type_aggregates_list_metrics(self):
+        """Feature: Per-type auxiliary loss logging for list load-balancing configs.
+        Description: Expose per-type aux loss dictionaries from wrapped and plain routers.
+        Expectation: last_mean_aux_losses_by_type averages each loss type once per router.
+        """
+        router_a = torch.nn.Identity()
+        router_a.last_aux_loss = torch.tensor(3.0)
+        router_a.last_aux_losses = {
+            "aux_loss": torch.tensor(1.0),
+            "seq_aux_loss": torch.tensor(2.0),
+        }
+        router_b = torch.nn.Identity()
+        router_b.last_aux_loss = torch.tensor(5.0)
+        router_b.last_aux_losses = {
+            "aux_loss": torch.tensor(3.0),
+            "seq_aux_loss": torch.tensor(4.0),
+            "global_aux_loss": torch.tensor(2.5),
+        }
+        model = torch.nn.ModuleList([router_a, checkpoint_wrapper(router_b)])
+        cb = MoEMonitorCallback(model)
+        means = cb.last_mean_aux_losses_by_type
+        torch.testing.assert_close(means["aux_loss"], torch.tensor(2.0))
+        torch.testing.assert_close(means["seq_aux_loss"], torch.tensor(3.0))
+        torch.testing.assert_close(means["global_aux_loss"], torch.tensor(2.5))
+
+    @patch("hyper_parallel.trainer.callbacks.moe_monitor_callback.sync_and_update_expert_biases")
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_lbm07_no_moe_layers_no_error(self, mock_sync):
         """Feature: Moe utils.

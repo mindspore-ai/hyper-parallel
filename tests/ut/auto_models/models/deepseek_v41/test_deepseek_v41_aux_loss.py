@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 import torch
@@ -32,6 +33,7 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.in
     shared_compressed_indexer_kl_loss,
 )
 from hyper_parallel.components.modules.moe.moe_utils import update_router_bias
+from hyper_parallel.core.activation_memory import checkpoint as hp_checkpoint
 from hyper_parallel.models.deepseek_v41.adapter.aux_loss import (
     accumulate_router_load, sequence_load_balancing_loss, update_modality_bias,
 )
@@ -51,10 +53,11 @@ def reference_loss(
         if not selected.any():
             continue
         routing = functional.one_hot(indices[selected], scores.shape[-1]).sum(1).float()  # pylint: disable=not-callable
-        fraction = routing.mean(0) / indices.shape[-1]
-        probability = functional.normalize(scores[selected].float(), p=1, dim=-1).mean(0)
-        losses.append(scores.shape[-1] * torch.dot(fraction, probability))
-    return torch.stack(losses).mean() if losses else scores.sum() * 0
+        probabilities = functional.normalize(scores[selected].float(), p=1, dim=-1)
+        losses.append(torch.dot(routing.sum(0), probabilities.sum(0)))
+    tokens = len(sample_ids) if mask is None else int(mask.sum())
+    length = max(tokens // num_samples, 1)
+    return sum(losses, scores.sum() * 0) * scores.shape[-1] / (num_samples * indices.shape[-1] * length ** 2)
 
 
 class TestSequenceLoadBalancingLoss(unittest.TestCase):
@@ -81,7 +84,7 @@ class TestSequenceLoadBalancingLoss(unittest.TestCase):
     def test_unequal_packed_samples_mask_and_mixed_precision(self) -> None:
         """
         Feature: Auxiliary-loss training lifecycle.
-        Description: Samples have equal weight despite different token counts; masks exclude padding.
+        Description: Use the shared Megatron sequence length for a masked packed batch.
         Expectation: The loss and gradients match a separate per-sample dense oracle.
         """
         for dtype in (torch.float32, torch.bfloat16):
@@ -284,18 +287,27 @@ class TestV41IndexerAuxLossScaling(unittest.TestCase):
         inputs = [torch.rand(shape, requires_grad=True) for shape in ((1, 4, 2, 3), (1, 3, 3), (1, 4, 2))]
         teacher = [torch.rand(shape, requires_grad=True) for shape in ((1, 2, 4, 3), (1, 3, 3), (2,))]
         indices = torch.tensor([[[0, 1], [0, 2], [1, 2], [-1, -1]]])
-        def compute_loss() -> torch.Tensor:
-            """Use the original production KL without replacing its backward."""
-            return shared_compressed_indexer_kl_loss(
-                *inputs, teacher[0], teacher[1], indices, teacher[2], attention_scale=0.5, loss_coeff=0.1,
-            )
 
-        expected_grads = torch.autograd.grad(compute_loss(), inputs)
-        with aux_loss_scale_context():
-            carrier = aux_loss_auto_scale(torch.zeros((), requires_grad=True), compute_loss())
-            bind_aux_loss_scale(carrier)
-            (carrier * 0.25).backward()
-        for tensor, expected in zip(inputs, expected_grads):
-            torch.testing.assert_close(tensor.grad, expected * 0.25)
-        for tensor in teacher:
-            self.assertIsNone(tensor.grad)
+        def _inject(query, key, weight):
+            loss = shared_compressed_indexer_kl_loss(
+                query, key, weight, teacher[0], teacher[1], indices, teacher[2], attention_scale=0.5, loss_coeff=0.1,
+            )
+            return aux_loss_auto_scale(query.sum() * 0, loss)
+
+        loss = shared_compressed_indexer_kl_loss(
+            *inputs, teacher[0], teacher[1], indices, teacher[2], attention_scale=0.5, loss_coeff=0.1,
+        )
+        expected_grads = torch.autograd.grad(loss, inputs)
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            for mode in (None, False, True):
+                with self.subTest(reentrant=mode), aux_loss_scale_context():
+                    for tensor in inputs:
+                        tensor.grad = None
+                    carrier = (_inject(*inputs) if mode is None else
+                               hp_checkpoint(_inject, *inputs, use_reentrant=mode))
+                    bind_aux_loss_scale(carrier)
+                    worker.submit((carrier * 0.25).backward).result()
+                    for tensor, expected in zip(inputs, expected_grads):
+                        torch.testing.assert_close(tensor.grad, expected * 0.25)
+                    for tensor in teacher:
+                        self.assertIsNone(tensor.grad)

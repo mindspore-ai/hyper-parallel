@@ -42,7 +42,7 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
     DeepseekV4RotaryEmbedding,
 )
 
-from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale
+from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale, router_batch_rows
 from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
 from hyper_parallel.components.modules.moe.shared_expert import SharedExpertModule
 from hyper_parallel.components.modules.mlp import swiglu_activation
@@ -274,19 +274,13 @@ def _apply_router_training_state(
     if module.training and module.aux_loss_coeff:
         if scores is None:
             raise RuntimeError("router scores are required when auxiliary loss is enabled")
-        if sequence_ids is None:
-            num_sequences = hidden_states.shape[0] if hidden_states.ndim == 3 else 1
-            sequence_ids = torch.arange(num_sequences, device=scores.device).repeat_interleave(
-                hidden_states.shape[-2],
-            )
-        elif sequence_ids.shape != hidden_states.shape[:-1] or num_sequences is None:
-            raise ValueError("sequence_ids must match token dimensions and specify num_sequences")
+        rows, batch_size = router_batch_rows(hidden_states, sequence_ids, num_sequences)
         unbiased_indices = torch.topk(scores, module.top_k, dim=-1, sorted=False).indices
         aux_loss = sequence_load_balancing_loss(
             scores,
             unbiased_indices,
-            sequence_ids.reshape(-1),
-            num_sequences,
+            rows,
+            batch_size,
             token_mask,
             sequence_partition_groups,
         )

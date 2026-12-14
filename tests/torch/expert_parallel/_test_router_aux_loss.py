@@ -80,15 +80,10 @@ def test_partitioned_router_gradients() -> None:
             aux_map = functional.one_hot(  # pylint: disable=not-callable
                 scores.topk(config.num_experts_per_tok, dim=-1).indices, config.num_local_experts,
             ).sum(1).float()
-            sample_losses = []
-            for sample in range(2):
-                selected = sequence_ids == sample
-                if selected.any():
-                    counts = aux_map[selected].sum(0)
-                    sample_losses.append(config.num_local_experts * torch.dot(
-                        counts / counts.sum(), probabilities[selected].mean(0),
-                    ))
-            aux = torch.stack(sample_losses).mean()
+            # Flattened packed tokens form a single physical batch row.
+            aux = torch.dot(aux_map.sum(0), probabilities.sum(0)) * config.num_local_experts / (
+                config.num_experts_per_tok * num_tokens ** 2
+            )
             (aux * config.router_aux_loss_coef * 0.25).backward()
             torch.testing.assert_close(router.last_aux_loss, aux.detach())
             torch.testing.assert_close(router.weight.grad, reference.weight.grad, atol=1.0e-7, rtol=1.0e-5)

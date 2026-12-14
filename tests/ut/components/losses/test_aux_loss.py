@@ -16,17 +16,21 @@
 
 import inspect
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 import torch
 from torch.utils.checkpoint import DefaultDeviceType, checkpoint
 
 from hyper_parallel.components import functional, losses
+from hyper_parallel.core.activation_memory.api import checkpoint as hp_checkpoint
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.components.losses.aux_loss import (
     aux_loss_auto_scale,
     aux_loss_scale_context,
     bind_aux_loss_scale,
+    global_load_balancing_loss,
+    load_balancing_loss,
     sequence_load_balancing_loss,
     set_aux_loss_scale,
 )
@@ -84,12 +88,180 @@ class TestSequenceLoadBalancingLoss(unittest.TestCase):
                         continue
                     probabilities = scores[valid] / scores[valid].sum(-1, keepdim=True)
                     counts = torch.bincount(selected[valid].flatten(), minlength=3).float()
-                    reference_terms.append(3 * ((counts / counts.sum()) * probabilities.mean(0)).sum())
-                expected = torch.stack(reference_terms).mean() if reference_terms else scores.sum() * 0
+                    reference_terms.append(torch.dot(counts, probabilities.sum(0)))
+                valid_count = token_count if mask is None else int(mask.sum())
+                length = max(valid_count // 3, 1)
+                expected = sum(reference_terms, scores.sum() * 0) * 3 / (3 * 2 * length ** 2)
                 torch.testing.assert_close(actual, expected)
                 actual_gradient = torch.autograd.grad(actual, scores, retain_graph=True)[0]
                 torch.testing.assert_close(actual_gradient, torch.autograd.grad(expected, scores)[0])
                 self.assertEqual(actual.device.type, "cpu")
+
+
+class TestLoadBalancingAndGlobalLoss(unittest.TestCase):
+    """Verify micro-batch Switch aux_loss, linear partial decomposition, and global_aux_loss."""
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
+    def test_load_balancing_loss_matches_switch_reference(self) -> None:
+        """Feature: Per-layer micro-batch Switch aux_loss.
+        Description: Compare unmasked, masked, all-masked and empty inputs against the Switch formula.
+        Expectation: Loss values and score gradients match the reference across all cases.
+        """
+        values = torch.tensor([[4., 2., 1.], [2., 3., 1.], [1., 1., 4.], [1., 2., 3.]])
+        experts = torch.tensor([[0, 1], [0, 1], [0, 2], [1, 2]])
+        for token_count, mask in (
+                (4, None),
+                (4, torch.tensor([True, True, False, True])),
+                (4, torch.zeros(4, dtype=torch.bool)),
+                (0, None)):
+            with self.subTest(tokens=token_count, mask=mask):
+                scores = values[:token_count].clone().requires_grad_()
+                selected = experts[:token_count]
+                actual = load_balancing_loss(scores, selected, mask)
+                valid = torch.ones(token_count, dtype=torch.bool) if mask is None else mask
+                if valid.any():
+                    probs = scores[valid] / scores[valid].sum(-1, keepdim=True)
+                    counts = torch.bincount(selected[valid].flatten(), minlength=3).float()
+                    expected = 3.0 * ((counts / counts.sum()) * probs.mean(0)).sum()
+                else:
+                    expected = scores.sum() * 0
+                torch.testing.assert_close(actual, expected)
+                actual_grad = torch.autograd.grad(actual, scores, retain_graph=True)[0]
+                expected_grad = torch.autograd.grad(expected, scores)[0]
+                torch.testing.assert_close(actual_grad, expected_grad)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
+    def test_local_partial_decomposition_sums_to_global_without_backward_comm(self) -> None:
+        """Feature: Zero-backward-comm linear decomposition for aux_loss and seq_aux_loss.
+        Description: Split tokens into two shards, sum counts via mocked all_reduce, and keep local probs.
+        Expectation: Partial losses and gradients sum to the full-batch reference without differentiable all-reduce.
+        """
+        full_scores = torch.tensor([[4., 2., 1.], [2., 3., 1.], [1., 1., 4.], [1., 2., 3.]], requires_grad=True)
+        selected = torch.tensor([[0, 1], [0, 1], [0, 2], [1, 2]])
+        seq_ids = torch.tensor([0, 0, 1, 1])
+        mask = torch.tensor([True, False, True, True])
+        expected_aux = load_balancing_loss(full_scores, selected, mask)
+        expected_aux_grad = torch.autograd.grad(expected_aux, full_scores, retain_graph=True)[0]
+        expected_seq = sequence_load_balancing_loss(full_scores, selected, seq_ids, 2, mask)
+        expected_seq_grad = torch.autograd.grad(expected_seq, full_scores)[0]
+
+        shards = (slice(0, 2), slice(2, 4))
+        global_aux_counts = torch.tensor([2., 2., 2.])
+        global_seq_counts = torch.tensor([[1., 1., 0.], [1., 1., 2.]])
+        aux_partials, aux_grads = [], []
+        seq_partials, seq_grads = [], []
+        with patch("hyper_parallel.components.losses.aux_loss.differentiable_all_reduce") as diff_reduce:
+            for shard in shards:
+                s_aux = full_scores.detach()[shard].clone().requires_grad_()
+                with patch(
+                    "hyper_parallel.components.losses.aux_loss.dist.all_reduce",
+                    side_effect=lambda tensor, group=None: tensor.copy_(global_aux_counts),
+                ):
+                    p_aux = load_balancing_loss(
+                        s_aux, selected[shard], mask[shard], ("g",), return_local_partial=True,
+                    )
+                aux_partials.append(p_aux)
+                aux_grads.append(torch.autograd.grad(p_aux, s_aux)[0])
+
+                s_seq = full_scores.detach()[shard].clone().requires_grad_()
+                with patch(
+                    "hyper_parallel.components.losses.aux_loss.dist.all_reduce",
+                    side_effect=lambda tensor, group=None: tensor.copy_(global_seq_counts),
+                ):
+                    p_seq = sequence_load_balancing_loss(
+                        s_seq, selected[shard], seq_ids[shard], 2, mask[shard], ("g",),
+                        return_local_partial=True,
+                    )
+                seq_partials.append(p_seq)
+                seq_grads.append(torch.autograd.grad(p_seq, s_seq)[0])
+            diff_reduce.assert_not_called()
+
+        torch.testing.assert_close(aux_partials[0] + aux_partials[1], expected_aux)
+        torch.testing.assert_close(torch.cat(aux_grads, dim=0), expected_aux_grad)
+        torch.testing.assert_close(seq_partials[0] + seq_partials[1], expected_seq)
+        torch.testing.assert_close(torch.cat(seq_grads, dim=0), expected_seq_grad)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
+    def test_global_load_balancing_loss_matches_megatron_reference(self) -> None:
+        """Feature: Megatron global-batch load-balancing loss.
+        Description: Compare global_load_balancing_loss against E * sum(f_global * P_micro) with masks and empty inputs.
+        Expectation: Values and gradients match the reference formula across masked, unmasked and empty inputs.
+        """
+        values = torch.tensor([[3., 1., 2., 4.], [1., 4., 2., 1.], [2., 2., 3., 1.]])
+        avg_counts = torch.tensor([5., 2., 3., 2.])
+        for token_count, mask, counts in (
+                (3, None, avg_counts),
+                (3, torch.tensor([True, False, True]), avg_counts),
+                (3, torch.zeros(3, dtype=torch.bool), torch.zeros(4)),
+                (0, None, torch.zeros(4))):
+            with self.subTest(tokens=token_count, mask=mask):
+                scores = values[:token_count].clone().requires_grad_()
+                valid_count = int(mask.sum().item()) if mask is not None else token_count
+                actual = global_load_balancing_loss(scores, counts, valid_count, mask, top_k=2)
+                if valid_count > 0 and counts.sum() > 0:
+                    valid = torch.ones(token_count, dtype=torch.bool) if mask is None else mask
+                    probs = scores[valid] / scores[valid].sum(-1, keepdim=True)
+                    expected = 4.0 * torch.dot(counts, probs.sum(0)) / (2 * valid_count ** 2)
+                else:
+                    expected = scores.sum() * 0
+                torch.testing.assert_close(actual, expected)
+                actual_grad = torch.autograd.grad(actual, scores, retain_graph=True)[0]
+                expected_grad = torch.autograd.grad(expected, scores)[0]
+                torch.testing.assert_close(actual_grad, expected_grad)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
+    def test_global_load_balancing_loss_sub_unit_and_variable_microbatches(self) -> None:
+        """Feature: Megatron global auxiliary loss during accumulation.
+        Description: Vary the effective lengths of two microbatches, including empty inputs.
+        Expectation: Both factors in the denominator use the current length.
+        """
+        for first, current, expected in ((0, 1, 0.8), (3, 1, 3.2), (1, 3, 3.2 / 3), (2, 2, 1.6), (1, 0, 0.0)):
+            with self.subTest(first=first, current=current):
+                scores = torch.tensor([[0.8, 0.2]]).repeat(current, 1).requires_grad_()
+                counts = torch.tensor([(first + current) / 2, 0.0])
+                loss = global_load_balancing_loss(scores, counts, current, top_k=1)
+                torch.testing.assert_close(loss, torch.tensor(expected))
+                loss.backward()
+                self.assertTrue(torch.isfinite(scores.grad).all())
+
+    def test_global_loss_invalid_top_k(self) -> None:
+        """Feature: Global loss input validation.
+        Description: Supply an invalid assignment count.
+        Expectation: Invalid TopK cannot silently rescale the objective.
+        """
+        for top_k in (False, 0, -1, 3, 1.5):
+            with self.subTest(top_k=top_k), self.assertRaisesRegex(ValueError, "top_k"):
+                global_load_balancing_loss(torch.ones(1, 2), torch.ones(2), 1, top_k=top_k)
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
+    def test_sequence_load_balancing_loss_uneven_masked_sequences(self) -> None:
+        """Feature: Per-sequence MoE load balancing with uneven sequence lengths.
+        Description: Vary lengths, including a fully masked row and odd total token counts.
+        Expectation: Both rows use the same floored average length as Megatron.
+        """
+        probs_base = torch.tensor([[0.8, 0.2]] * 6)
+        selected = torch.zeros((6, 1), dtype=torch.long)
+        seq_ids = torch.tensor([0, 0, 0, 1, 1, 1], dtype=torch.long)
+        for lengths, expected_loss, exp_g0, exp_g1 in (
+            ((2, 2), 1.6, 0.0048, 0.0048),
+            ((3, 1), 2.0, 0.0072, 0.0024),
+            ((1, 3), 2.0, 0.0024, 0.0072),
+            ((2, 1), 4.0, 0.0192, 0.0096),
+            ((3, 0), 7.2, 0.0288, 0.0),
+            ((0, 0), 0.0, 0.0, 0.0),
+        ):
+            with self.subTest(lengths=lengths):
+                mask = (torch.arange(3) < torch.tensor(lengths)[:, None]).flatten()
+                logits = torch.log(probs_base).detach().requires_grad_()
+                scores = logits.softmax(-1)
+                loss = sequence_load_balancing_loss(scores, selected, seq_ids, 2, mask)
+                torch.testing.assert_close(loss, torch.tensor(expected_loss))
+                # Graph packing can allocate more rows than the two represented samples.
+                padded = sequence_load_balancing_loss(scores, selected, seq_ids, 6, mask)
+                torch.testing.assert_close(padded, loss)
+                (0.06 * loss).backward()
+                torch.testing.assert_close(logits.grad[0, 0], torch.tensor(exp_g0), atol=1e-6, rtol=1e-5)
+                torch.testing.assert_close(logits.grad[3, 0], torch.tensor(exp_g1), atol=1e-6, rtol=1e-5)
 
 
 class TestAuxLossScale(unittest.TestCase):
@@ -104,16 +276,64 @@ class TestAuxLossScale(unittest.TestCase):
         """Restore the standalone API's default scale."""
         set_aux_loss_scale(torch.tensor(1.0))
 
+    def test_checkpoint_uses_bound_scale_on_backward_worker(self) -> None:
+        """Feature: One auxiliary scale per checkpoint block.
+        Description: Run backward on a worker without the original scale context.
+        Expectation: Both modes use the multiplier bound after forward.
+        """
+        def _block(x: torch.Tensor) -> torch.Tensor:
+            return aux_loss_auto_scale(x * 0, x)
+
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            for reentrant in (False, True):
+                with self.subTest(reentrant=reentrant), aux_loss_scale_context():
+                    x = torch.tensor(1.0, requires_grad=True)
+                    loss = hp_checkpoint(_block, x, use_reentrant=reentrant)
+                    bind_aux_loss_scale(loss)
+                    worker.submit((loss * 0.25).backward).result()
+                    torch.testing.assert_close(x.grad, torch.tensor(0.25))
+
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
     def test_scaling_exports_belong_to_losses(self) -> None:
         """Feature: Auxiliary-loss exports.
         Description: Resolve the public scaler and microstep context from the losses package.
         Expectation: Each export retains its implementation and is absent from functional.
         """
-        for function in (aux_loss_auto_scale, aux_loss_scale_context, bind_aux_loss_scale, set_aux_loss_scale):
+        for function in (
+            aux_loss_auto_scale,
+            aux_loss_scale_context,
+            bind_aux_loss_scale,
+            global_load_balancing_loss,
+            load_balancing_loss,
+            sequence_load_balancing_loss,
+            set_aux_loss_scale,
+        ):
             with self.subTest(name=function.__name__):
                 self.assertIs(getattr(losses, function.__name__), function)
                 self.assertFalse(hasattr(functional, function.__name__))
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
+    def test_scale_reduce_groups_caches_once_per_microstep(self) -> None:
+        """Feature: Cached scalar backward scale reduction.
+        Description: Attach three layers sharing the same scale_reduce_groups inside one aux_loss_scale_context.
+        Expectation: dist.all_reduce runs exactly once in backward and all layers receive the reduced multiplier.
+        """
+        x = torch.tensor([2.0, 3.0], requires_grad=True)
+        group = object()
+        with patch(
+            "hyper_parallel.components.losses.aux_loss.dist.all_reduce",
+            side_effect=lambda tensor, group=None: tensor.mul_(4.0),
+        ) as mock_reduce:
+            with aux_loss_scale_context():
+                out = x * 1.0
+                for coeff in (0.1, 0.2, 0.3):
+                    out = aux_loss_auto_scale(out, coeff * x.square().sum(), scale_reduce_groups=(group,))
+                loss = out.sum() * 0
+                bind_aux_loss_scale(loss)
+                (loss * 0.5).backward()
+        mock_reduce.assert_called_once()
+        # Reduced scale = 0.5 * 4 = 2.0; sum of coeffs = 0.6; d/dx(x^2) = 2x -> 2.0 * 0.6 * 2x = 2.4x.
+        torch.testing.assert_close(x.grad, 2.4 * x.detach())
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
     def test_weighting_and_checkpoint_match_explicit_loss(self) -> None:

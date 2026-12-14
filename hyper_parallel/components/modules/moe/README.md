@@ -14,13 +14,13 @@
 
 ## 职责与文件位置
 
-| 内容 | 实现位置 | 职责 |
+| 职责 | 实现位置 | 职责 |
 | --- | --- | --- |
 | Gate | [moe/router.py](router.py) | logits、learned TopK、fix-router；返回 logits/weights/实际 IDs |
-| 训练状态 | [GateModule](router.py) | 可选 aux-loss、选择 bias、mask/sequence metadata、并行资源绑定 |
-| sequence aux-loss | [losses/aux_loss.py](../../losses/aux_loss.py) | 不依赖具体模型的 sequence balancing 公式 |
-| 负载与更新 | [moe_utils.py](moe_utils.py) | backward 计数、跨组同步、step bias 更新 |
-| step 调度 | [MoEMonitorCallback](../../../trainer/callbacks/moe_monitor_callback.py) | 遍历模型并在 optimizer step 后更新 |
+| 训练状态 | [GateModule](router.py) | `aux_loss` / `seq_aux_loss` / `global_aux_loss`、选择 bias、mask/sequence metadata、并行资源绑定 |
+| 负载均衡公式 | [losses/aux_loss.py](../../losses/aux_loss.py) | `load_balancing_loss`、`sequence_load_balancing_loss`、`global_load_balancing_loss` |
+| 负载与更新 | [moe_utils.py](moe_utils.py) | backward 计数、跨层合并同步、step bias 更新 |
+| 指标与更新 | [MoEMonitorCallback](../../../trainer/callbacks/moe_monitor_callback.py) | 微批前向后跨层合并指标归约，optimizer step 后更新 bias 并重置全局计数 |
 | 共享专家 | [shared_expert.py](shared_expert.py)、[shared_expert_overlap.py](shared_expert_overlap.py) | 共享计算与普通 EP dispatch 的组合 |
 
 旧 `modules/gate.py`、`router.py`、`shared_expert.py`、`moe_utils.py` 已删除。
@@ -34,18 +34,21 @@ V4.1 的 adapter 继续传递模态 mask；替换后的公共 Gate 管理双行�
 
 ## 开关与执行顺序
 
-以下三个路由训练字段位于 `model` 配置下，彼此同级；不要放入 `GroupedExperts` 的 `plan_overrides.replace.implementation` 中。
+以下路由训练字段位于 `model` 配置下，彼此同级；不要放入 `GroupedExperts` 的 `plan_overrides.replace.implementation` 中。
 独立使用 Gate 时，也可在传给 `Gate(config=...)` 的配置对象中设置：
 
 | 字段 | 默认值 | 含义 |
 | --- | --- | --- |
 | `moe_router_force_load_balancing` | `False` | 保留 learned weights，替换实际派发 IDs |
-| `moe_aux_loss_coeff` | `0.0` | sequence aux-loss 系数；0 关闭 |
-| `moe_router_bias_update_rate` | `0.0` | aux-loss-free step 更新幅度；0 关闭 |
+| `moe_router_load_balancing_type` | `"seq_aux_loss"` | 负载均衡类型，支持单个字符串或列表（对齐 Megatron）：`"none"`、`"aux_loss"`、`"seq_aux_loss"`、`"global_aux_loss"` |
+| `moe_aux_loss_coeff` | `0.0` | 辅助负载均衡损失系数，支持单个浮点数或与 `moe_router_load_balancing_type` 等长的列表；0 关闭 |
+| `moe_router_enable_expert_bias` | `moe_router_bias_update_rate > 0` | 独立开启/关闭 aux-loss-free 专家偏置（支持 `enable=True, rate=0` 冻结偏置） |
+| `moe_router_bias_update_rate` | `0.0` | aux-loss-free step 更新幅度；0 不更新 |
 
 这些是 Megatron 的 Python 配置字段；对应 CLI 参数分别为 `--moe-router-force-load-balancing`、
-`--moe-aux-loss-coeff`、`--moe-router-bias-update-rate`。本仓 YAML 使用下划线字段。
-本次仅对齐参数名称，强制均衡沿用现有确定性目的模式，不改为随机 logits。
+`--moe-router-load-balancing-type`、`--moe-aux-loss-coeff`、`--moe-router-enable-expert-bias`、
+`--moe-router-bias-update-rate`。本仓 YAML 使用下划线字段。
+强制均衡沿用 HP 的确定性派发规则。辅助损失的计算方式见下文。
 
 新配置统一使用以上名称；历史短名称和 `router_*` 字段作为读取兼容，
 同一配置对象同时包含新旧字段时，以新字段为准。
@@ -83,16 +86,58 @@ aux-loss-free 的负载计数始终使用真正送给专家的 IDs，包括选�
 例如 `E=8,P=4` 为 `0,2,4,6,1,3,5,7`。要求 `P` 整除 `E`。
 绑定时 `P` 从现有 EP mesh 取得，包含 TP-extend-EP；未绑定的单卡组件按 `P=1`。
 
-### aux-loss
+### aux-loss（`aux_loss` / `seq_aux_loss` / `global_aux_loss`）
 
-复用 sequence balancing 公式，每个 logical sequence 计算：
-`E * sum(辅助损失所选 IDs 的 assignment 比例 * 无偏归一化 score 的均值)`，再对非空样本平均。
-`token_mask` 排除 padding。普通 `[B,S,H]` 输入按 B 区分样本；
-packed/跨 rank 分片输入可传 `sequence_ids` 与 `num_sequences` 明确样本边界。
+三种辅助损失的计算公式对齐 Megatron-LM（[Router](https://github.com/NVIDIA/Megatron-LM/blob/9c48e9786aed7a7bfe1e716d8af14d9507b379d2/megatron/core/transformer/moe/router.py#L663-L859) 和 [Switch 损失](https://github.com/NVIDIA/Megatron-LM/blob/9c48e9786aed7a7bfe1e716d8af14d9507b379d2/megatron/core/transformer/moe/moe_utils.py#L153-L192)），包括变长序列和变长微批。
+本版本直接使用新公式，未保留旧的变长归一化选项。模型沿用原有系数时，变长输入的辅助梯度可能改变。
 
-通过已有 `aux_loss_auto_scale(weights, coeff * loss)` 注入辅助梯度，forward weights 数值不变。
-`last_aux_loss` 为 detach 后的原始指标，**不要再次加进 task loss**。
-Trainer 原有 `aux_loss_scale_context` / `bind_aux_loss_scale` 继续负责梯度累积和 loss scaling。
+设专家数为 `E`，每个 token 选取 `K` 个专家，`C` 为专家分配次数，`S` 为当前有效 token 的归一化路由概率之和。
+每个 Switch 项为 `E × sum(C × S) / (K × T²)`，其中分母使用的 `T` 至少为 1。全掩码输入的损失和梯度均为零。
+
+| 类型 | 分配计数与概率 | 归一化长度 |
+| --- | --- | --- |
+| `aux_loss` | 当前微批内按专家统计 | 当前微批有效 token 数 |
+| `seq_aux_loss` | 分别计算每条序列的 Switch 项，求和后除以批大小 `B` | 所有序列共用 `max(整批有效 token 数 // B, 1)`，向下取整 |
+| `global_aux_loss` | 本步累计全局专家计数除以已处理微批数 `ga_steps`，配合当前微批的全局概率和 | 当前微批跨 DP 和 token 分片的有效 token 数 |
+
+`token_mask=True` 表示有效 token。Router 与 Megatron 一样按物理 batch 行计算 `seq_aux_loss`，全部被 mask 的行仍计入 `B`。
+`[T, H]` 和 `[1, T, H]` 都按一行计算。即使一行打包了多篇文档，`sequence_ids` 和 `num_sequences` 也不会拆分该行。
+要对多个样本分别计算，请保留 `[B, S, H]` 的 batch 维，沿序列分片的各 rank 必须保持相同的行数和行顺序。
+直接调用 `global_load_balancing_loss(..., top_k=K)` 时须显式提供 `top_k`。
+
+例如两个专家、`K=1`，所有有效 token 的路由概率均为 `[0.8, 0.2]`，都选专家 0。
+同一批两条序列有效长度为 3 和 1 时，`seq_aux_loss` 为 2.0。两个微批依次有 3 和 1 个有效 token 时，第二个微批的 `global_aux_loss` 为 3.2。以上均未乘系数。
+
+### 指标同步
+
+Gate 前向归约训练需要的专家计数，保留与计算图分离的局部监控值。Trainer 在每个微批的 `postforward` 中调用
+`MoEMonitorCallback.sync_aux_loss_metrics()`，按实际通信组组合、设备和数据类型跨层打包，每个桶沿每个统计轴归约一次。
+`aux_loss` 与 `seq_aux_loss` 可共用 CP、TP 桶，`global_aux_loss` 还包含 DP。相同输入重复读取指标不会发起通信。
+
+独立训练中，如需分布式指标，请在所有参与 rank 上于前向后、下一次前向前调用该方法。仅在打印日志的 rank 上调用会导致通信不匹配。
+有待归约项时，`gate.last_aux_loss` 暂为 `None`。同步后，`last_aux_losses` 按类型提供各自统计域的完整未加权指标，`last_aux_loss` 为它们的和。
+无分片时可直接读取。不需要监控的独立循环可省略指标同步。
+
+辅助梯度由 `aux_loss_auto_scale(weights, coeff * loss, scale_reduce_groups=...)` 注入，**不要将监控值再加到训练损失**。
+同一微步中，`aux_loss_scale_context` 按通信组组合缓存反向标量倍率，避免逐层重复归约。
+
+### 激活重算与适用范围
+
+在 eager 模式下，用 HyperParallel 的 `checkpoint` 或 `checkpoint_wrapper` 包装包含 Gate 的 block。
+支持 `use_reentrant=False` 和 `use_reentrant=True`。每个 block 调用一次 Gate，采用一个 `aux_loss_scale_context`，执行一次反向传播。
+可以在同一 Gate 上组合多种辅助损失，也可以对多个独立 block 分别启用重算。
+
+- 普通 Gate 在路由排除区外将输入转为 FP32。重放可以重新生成该输入，避免为 Router 单独保留整份 FP32 输入激活。
+- Gate 和 MegaGate 内部使用 [checkpoint_exclude_wrapper](../../../core/activation_memory/api.py) 保存路由结果。投影、派发 TopK、辅助损失 TopK、计数和指标记录均只执行一次。重放复用原始前向的专家 ID 和权重，梯度通过排除区保留的计算图回传。
+- MegaGate 保留输入 dtype，继续通过 `moe_router` 选择后端。重算策略不改变融合算子的输入契约。
+- 公共辅助损失缩放函数仍通过 `get_resource()` 保存缩放状态引用，使参与重算的 Attention Indexer 在反向工作线程中取得主任务的实际倍率。
+
+当前负载均衡适配有以下限制。
+
+- 不支持流水线并行（PP）、同一 block 调用多个 Gate 或重复调用同一个 Gate。请按层分别包装。
+- 不支持嵌套 checkpoint、嵌套排除区域或同一前向多次重放，包括分离求输入与权重梯度（dX/dW）以及保留计算图后分次求导。
+  不要将 Gate 单独列入 `selective.recompute`。路由已内置排除，请勿在外层对 Gate 再配置 `exclude_region.save`、`exclude_region.swap` 或手动套用排除包装。
+- 公共 Gate 和 MegaGate 采用普通 TopK，不提供分组路由。需要分组选择的模型应沿用模型原有的路由实现。
 
 ### aux-loss-free
 
@@ -132,8 +177,9 @@ family 的布局提供者只声明所有权；公共 binder 自动调用 `GateMo
 
 | 内容 | 汇总范围 |
 | --- | --- |
-| sequence aux-loss | CP，以及实际切分 token 的 TP；不混合不同 DP 样本 |
-| step 负载计数 | DP、CP，以及实际切分 token 的 TP |
+| `aux_loss` / `seq_aux_loss` | CP，以及实际切分 token 的 TP；不混合不同 DP 样本 |
+| `global_aux_loss` | DP、CP，以及实际切分 token 的 TP，并在梯度累积微批间累积、step 末清零 |
+| `loss-free` step 负载计数 | DP、CP，以及实际切分 token 的 TP（`MoEMonitorCallback` 按形状跨层 `stack` 合并为单次 all-reduce） |
 | EP payload | 不再作为一个额外统计轴，避免与 DP/TP 重叠计数 |
 
 SP 或 TP-extend-EP 使用 TP token 切片；传入完整 token metadata 时按相同 TP rank 对齐。
@@ -180,14 +226,20 @@ self.gate = Gate(config=routing_config, context={'module_configs': (model_config
 ```
 
 这部分属于后续模型整改；本次不为旧模型追加替换父层 forward 的 adapter。
-单组件用户也可直接在 `routing_config` 中设置上述三个 `moe_*` 字段，不需要上层 config 或 Trainer。
+单组件用户也可直接在 `routing_config` 中设置上述 `moe_*` 字段，不需要上层 config 或 Trainer。
+
+自定义训练循环应为每个微批创建一个 `aux_loss_scale_context()`，让所有层和重算块共享它，直到该微批反向结束。
+在主损失加权前调用 `bind_aux_loss_scale(loss)`。不要跨微批复用上下文，否则可能沿用上一微批的倍率。
+省略上下文或逐层创建上下文会使分片辅助损失逐层归约反向倍率。例如 8 层各使用相同的 CP、TP 两个组时，
+`seq_aux_loss` 每微批的反向标量归约会从 2 次增加到 16 次。监控回调不负责缓存反向倍率。
 
 独立训练循环（`router` / `experts` 已构造并按需绑定）：
 
 ```python
 from hyper_parallel.components.losses.aux_loss import aux_loss_scale_context, bind_aux_loss_scale
-from hyper_parallel.components.modules.moe.moe_utils import sync_and_update_expert_bias
+from hyper_parallel.trainer.callbacks.moe_monitor_callback import MoEMonitorCallback
 
+monitor = MoEMonitorCallback(router)  # 多层训练时传入整个模型，在循环外构造一次
 optimizer.zero_grad()
 for hidden in microbatches:
     with aux_loss_scale_context():
@@ -195,13 +247,16 @@ for hidden in microbatches:
         output = experts(hidden, ids, weights)
         loss = criterion(output)
         bind_aux_loss_scale(loss)
+        monitor.sync_aux_loss_metrics()
+        metric = monitor.last_mean_aux_loss
         (loss / len(microbatches)).backward()
 optimizer.step()
-sync_and_update_expert_bias(router)  # 逻辑 step 后一次；已绑定时使用绑定统计组
+monitor.on_step_end()
 ```
 
-也可使用 `hyper_parallel.trainer.callbacks.MoEMonitorCallback` 遍历整个模型，
-手动调用 `on_step_end()` 或注册 optimizer post-hook；三种调度方式只选一种。
+每次参数更新后调用一次 `on_step_end()`，统一同步偏置和重置 `global_aux_loss` 计数。
+也可注册 optimizer post-hook，或手动调用 `sync_and_update_expert_bias(router)` 后再执行 `router.reset_global_aux_loss_tracker()`。
+三种步末调度方式只选一种。
 
 ## 共享专家的双阶段通信掩盖
 

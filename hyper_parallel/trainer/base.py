@@ -1101,6 +1101,8 @@ class BaseTrainer(Stateful, ABC):
         # Log-only outputs share the eager/graph path without entering backward loss.
         moe_monitor = getattr(self, "moe_monitor", None)
         if moe_monitor is not None:
+            # Every participating rank must enter collectives before rank-local logging.
+            moe_monitor.sync_aux_loss_metrics()
             aux_loss = moe_monitor.last_mean_aux_loss
             if aux_loss is not None:
                 loss_dict["router_aux_loss"] = aux_loss
