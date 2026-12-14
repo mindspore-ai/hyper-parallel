@@ -15,7 +15,7 @@
 - S0 调查与规划，提交迁移规格，包含结构表、硬件与依赖、并行方案、风险及需升级处理的语义差异。
 - S1 实现，交付 generic kit 训练配方，需要 provider 时编写模型 adapter。运行 released-layout pin，保存报告并注明 full-shape 或 names-only 覆盖范围。
 - S2 单节点正确性，按 checklist §6 在同一进程与原生 HF 做 bitwise forward parity，保存报告及有限、下降的 smoke loss 曲线。
-- S3 分布式等价，保存目标布局的结构化 loss、梯度范数和全局输入哈希。用 generic kit 的 `judge_equivalence.py` 检查重计算开关、确定性复跑和跨布局比较，保存等价矩阵并注明跨布局首次分歧及增长。
+- S3 只验证 S0 推荐的并行配置，跳过分布式矩阵。按精度验证技能保存结构化 loss、梯度范数、全局输入哈希和精度报告。
 
 ## 评测计划
 

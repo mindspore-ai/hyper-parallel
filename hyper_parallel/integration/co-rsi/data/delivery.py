@@ -15,16 +15,7 @@
 
 """Delivery records and file changes saved in agent session archives."""
 
-from dataclasses import dataclass
-from pathlib import Path
 from typing import Literal, NotRequired, TypedDict
-
-
-@dataclass(frozen=True)
-class AgentCommand:
-    argv: list[str]
-    cwd: str | Path
-    use_stdin: bool
 
 
 class AgentFileChange(TypedDict):

@@ -111,6 +111,7 @@ class PerformanceRecipe:
                     "gate": {"use": "simple_hillclimb_gate", "config": {"strict": True}},
                 },
             },
+            "experience": {"operator": {"use": "facts_only"}},
             "loop": {"max_retries": 0, "stage_timeout": timeout, "total_timeout": search_time},
             "evaluation": {
                 "benchmark": {"module": "benchmark", "name": "PerformanceBenchmark", "config": config},
@@ -127,13 +128,12 @@ class PerformanceRecipe:
             "use": operator,
             "config": {
                 "agent": {
-                    "backend": "codex",
+                    "backend": "command",
                     "env": ["CODEX_HOME", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "PYTHONPATH"],
                     "command": sys.executable,
                     "args": [str(ROOT / "agent.py"), str(self.task.output / "chat"),
-                             "{session_id}", role, "codex", "{prompt_file}"],
+                             "{session_id}", role, "{prompt_file}"],
                 },
-                "sandbox": {"profile": "process"},
                 "max_product_bytes": 268435456,
                 "timeout": timeout,
                 "objective": render_prompt(f"{role}.md", **self.task.input_paths, plan_file=self.precision.plan_path),

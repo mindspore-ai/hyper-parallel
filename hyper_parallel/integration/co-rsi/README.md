@@ -84,7 +84,7 @@ from main import optimize_performance, optimize_precision
 
 
 def run_after_task_archive(task, started):
-    precision = optimize_precision(task, started, backend="codex")
+    precision = optimize_precision(task, started)
     return optimize_performance(task, precision, started)
 ```
 
@@ -101,7 +101,7 @@ Co-RSI 允许通过 `evaluation.repetitions` 对同一个任务执行多次，�
 
 ### 精度对齐
 
-精度准备直接调用 Codex。按 HF 模型嵌入技能执行 S0–S3，归档迁移规格、released-layout pin、单节点原生 HF bitwise parity 和 smoke loss，以及分布式等价矩阵。使用 `precision/stages.json` 登记各阶段的状态和证据，清单中的证据路径相对于 `precision/`。控制器校验交付后再启动性能 Run。
+精度准备直接调用 Codex。按 HF 模型嵌入技能执行 S0–S3，归档迁移规格、released-layout pin、单节点原生 HF bitwise parity 和 smoke loss。S3 仅验证 S0 推荐的并行配置，并归档精度报告。性能调试采用其他并行配置时，由对应候选通过 Co-RSI 的精度评测。使用 `precision/stages.json` 登记各阶段的状态和证据，清单中的证据路径相对于 `precision/`。控制器校验交付后再启动性能 Run。
 
 ### 性能评测
 

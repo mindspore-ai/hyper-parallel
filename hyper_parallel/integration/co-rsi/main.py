@@ -32,7 +32,7 @@ from util import ROOT, render_prompt
 BUDGET_STOP_REASONS = {"deadline", "attempt_limit"}
 
 
-def optimize_precision(task: OptimizationTask, started: float, *, backend: str) -> PrecisionDelivery:
+def optimize_precision(task: OptimizationTask, started: float) -> PrecisionDelivery:
     """在独立副本中执行一次精度准备，返回通过校验的源码。"""
     directory = task.output / "precision"
     workspace = directory / "source"
@@ -45,7 +45,7 @@ def optimize_precision(task: OptimizationTask, started: float, *, backend: str) 
         "precision.md", **task.input_paths, evidence_contract=ROOT / "README.md",
         plan_draft=json.dumps(EvaluationPlan.draft(), ensure_ascii=False, indent=2),
     )
-    run_agent(backend, directory, prompt, chat_root=task.output / "chat", role="prepare", timeout=timeout)
+    run_agent(directory, prompt, chat_root=task.output / "chat", role="prepare", timeout=timeout)
     return PrecisionDelivery.from_path(directory)
 
 
@@ -79,7 +79,7 @@ def main(argv: list[str] | None = None) -> int:
     if task.time_budget_minutes is None:
         print("未指定时间预算，单阶段超时默认为 7 天。", flush=True)
 
-    precision = optimize_precision(task, started, backend="codex")
+    precision = optimize_precision(task, started)
 
     return optimize_performance(task, precision, started)
 

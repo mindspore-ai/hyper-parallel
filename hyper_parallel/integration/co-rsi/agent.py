@@ -29,19 +29,19 @@ from uuid import uuid4
 from corsi.adapters.workers.agentic import cli as agent_cli
 from corsi.substrate.process.command import terminate
 
-from data.delivery import AgentCommand, AgentDelivery, AgentFileChange
+from data.delivery import AgentDelivery, AgentFileChange
 
 
 RUNNER = Path(__file__).resolve()
 FileState = tuple[Literal["file"], str, int] | tuple[Literal["link"], str] | tuple[Literal["special"]]
 
 
-def run_agent(backend: str, workspace: Path, prompt: str, *, chat_root: Path, role: str, timeout: float) -> None:
+def run_agent(workspace: Path, prompt: str, *, chat_root: Path, role: str, timeout: float) -> None:
     """Run a standalone agent with the same archive as managed workers."""
     session_id = str(uuid4())
     archive = chat_root / session_id
     archive.mkdir(parents=True, mode=0o700)
-    command = [sys.executable, str(RUNNER), str(archive.parent), session_id, role, backend, "-"]
+    command = [sys.executable, str(RUNNER), str(archive.parent), session_id, role, "-"]
     chat_path = archive / "chat.jsonl"
     error_path = archive / "stderr.log"
     with (
@@ -55,9 +55,8 @@ def run_agent(backend: str, workspace: Path, prompt: str, *, chat_root: Path, ro
             terminate(agent)
             agent.wait()
             raise
-    with chat_path.open(encoding="utf-8", errors="replace") as log:
-        if not agent_cli.completion(backend, agent.returncode, log):
-            raise ValueError(f"Agent {role} failed: {chat_path}")
+    if agent.returncode != 0:
+        raise ValueError(f"Agent {role} failed: {chat_path}")
 
 
 def _snapshot(workspace: Path) -> dict[str, FileState]:
@@ -83,35 +82,30 @@ def _file_state(path: Path) -> FileState:
     return ("special",)
 
 
-def _agent_command(backend: str, args: list[str], workspace: Path, archive: Path,
-                   prompt: Path) -> AgentCommand:
-    if args:
-        # Co-RSI has already expanded the backend arguments for a managed call.
-        return AgentCommand([agent_cli.COMMANDS[backend], *args], workspace, backend == "codex")
-    agent = agent_cli.normalize_agent({"backend": backend})
-    launch = agent_cli.launch(agent, workspace, archive, prompt, archive.name)
-    return AgentCommand(launch["argv"], launch["cwd"], launch["stdin"] is not None)
-
-
-def _run_and_log(backend: str, args: list[str], workspace: Path, archive: Path, prompt: Path) -> int:
-    command = _agent_command(backend, args, workspace, archive, prompt)
+def _run_and_log(workspace: Path, archive: Path, prompt: Path) -> int:
+    command = [
+        "codex", "exec", "--json", "--dangerously-bypass-approvals-and-sandbox",
+        "--skip-git-repo-check", "--output-last-message", str(archive / "last-message.txt"), "-",
+    ]
+    chat_path = archive / "chat.jsonl"
     with (
         prompt.open("rb") as stdin,
-        (archive / "chat.jsonl").open("w", encoding="utf-8") as chat,
+        chat_path.open("w", encoding="utf-8") as chat,
         (archive / "stderr.log").open("ab") as errors,
-        subprocess.Popen(command.argv, cwd=command.cwd, stdin=stdin if command.use_stdin else subprocess.DEVNULL,
-                         stdout=subprocess.PIPE, stderr=errors, text=True) as agent,
+        subprocess.Popen(command, cwd=workspace, stdin=stdin, stdout=subprocess.PIPE,
+                         stderr=errors, text=True) as agent,
     ):
         for line in agent.stdout:
-            if backend == "codex":
-                event = next(agent_cli.json_events(line), {})
-                if event.get("type") == "error" and str(event.get("message", "")).startswith("Reconnecting... "):
-                    event["type"] = "transport.retry"
-                    line = json.dumps(event) + "\n"
+            event = next(agent_cli.json_events(line), {})
+            if event.get("type") == "error" and str(event.get("message", "")).startswith("Reconnecting... "):
+                event["type"] = "transport.retry"
+                line = json.dumps(event) + "\n"
             print(line, end="", flush=True)
             chat.write(line)
             chat.flush()
-        return agent.wait()
+        exit_code = agent.wait()
+    with chat_path.open(encoding="utf-8", errors="replace") as chat:
+        return 0 if agent_cli.completion("codex", exit_code, chat) else (exit_code or 1)
 
 
 def _archive_changes(workspace: Path, archive: Path, before: dict[str, FileState],
@@ -140,16 +134,16 @@ def _archive_changes(workspace: Path, archive: Path, before: dict[str, FileState
 
 def main(argv: list[str] | None = None) -> int:
     """Run one session and save its delivery record."""
-    chat_root, session_id, role, backend, prompt_source, *args = sys.argv[1:] if argv is None else argv
+    chat_root, session_id, role, prompt_source = sys.argv[1:] if argv is None else argv
     archive = Path(chat_root) / session_id
     archive.mkdir(parents=True, mode=0o700, exist_ok=True)
     prompt = archive / "prompt.md"
-    stdin_prompt = sys.stdin.buffer.read()
-    prompt.write_bytes(stdin_prompt if prompt_source == "-" else Path(prompt_source).read_bytes())
+    content = sys.stdin.buffer.read() if prompt_source == "-" else Path(prompt_source).read_bytes()
+    prompt.write_bytes(content)
 
     workspace = Path.cwd()
     before = _snapshot(workspace)
-    exit_code = _run_and_log(backend, args, workspace, archive, prompt)
+    exit_code = _run_and_log(workspace, archive, prompt)
     after = _snapshot(workspace)
     changes = _archive_changes(workspace, archive, before, after)
     if exit_code == 0 and role == "diagnose" and not (workspace / ".diagnosis/REPORT.md").is_file():
