@@ -29,7 +29,7 @@ hf = pytest.importorskip("transformers.models.glm5_next.modeling_glm5_next")
 
 # The architecture is optional in earlier Transformers releases.
 # pylint: disable=wrong-import-position
-from hyper_parallel.components.losses.aux_loss import aux_loss_scale_context
+from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale, aux_loss_scale_context, bind_aux_loss_scale
 from hyper_parallel.components.modules.attention.linear_attention_utils.sequence_layout import PackedSequenceInfo
 from hyper_parallel.components.modules.attention.kpool_sparse_attention.cp_kpool_sparse_attention import (
     CPKPoolSparseAttentionModule,
@@ -51,6 +51,8 @@ from hyper_parallel.tools.model_integration.glm5_next_validation import get_vali
 from hyper_parallel.tools.model_integration.manifest import load_manifest
 from hyper_parallel.tools.model_integration.module_parity import ParityContext, run_module_parity
 from hyper_parallel.trainer.config.resolver import resolve_config
+from hyper_parallel.trainer.runtime.loss_aggregation import count_loss_token
+from hyper_parallel.trainer.runtime.metrics import mean_global_loss
 
 _ROOT = Path(__file__).resolve().parents[5]
 _CONFIG = _ROOT / "examples/training_demo/glm5_next/config_a5.json"
@@ -194,7 +196,7 @@ class TestGlmFlash(unittest.TestCase):
         Description: Exercise the model's restore callback with a stand-in for the fused NPU kernel.
         Expectation: Both the trunk and MTP preserve FP32 router gradients and match the expert output dtype.
         """
-        text = self.config.text_config
+        text = self.config.get_text_config()
         del text.use_grouped_experts
         text.mtp_weight = 0.1
         model = Glm5NextForConditionalGeneration.from_config(self.config, attn_implementation="eager")
@@ -202,7 +204,14 @@ class TestGlmFlash(unittest.TestCase):
         self.assertIsInstance(layers[0].mlp, hf.Glm5NextTextMLP)
         indices = torch.tensor([1, 3, 2, 0], dtype=torch.int32)
 
-        def restore(values, order, weights):
+        def restore(values: torch.Tensor, order: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+            """Emulate the fused kernel after checking its input contract.
+
+            Args:
+                values: Expert outputs.
+                order: Inverse permutation.
+                weights: Per-token expert probabilities.
+            """
             self.assertEqual(order.dtype, torch.int32)
             self.assertEqual(weights.dtype, values.dtype)
             return (values.index_select(0, order).view(2, 2, -1) * weights.unsqueeze(-1)).sum(dim=1)
@@ -306,6 +315,54 @@ class TestGlmFlash(unittest.TestCase):
             self.assertGreater(param.grad.norm(), 0)
         model.eval()
         torch.testing.assert_close(model(tokens, labels=tokens, return_dict=False)[0], lm)
+
+    def test_mvbench_step_480_normalization(self) -> None:
+        """Feature: Token-weighted GLM training with CP.
+        Description: Replay the four text masks with equal query shards and uneven supervision.
+        Expectation: LM and MTP weight targets equally and KL weights both halves of each row equally.
+        """
+        lengths = ((9, 38), (9, 60), (13, 22), (9, 22))
+        attention = CPKPoolSparseAttentionModule(config=self.config.text_config, layer_idx=1)
+        group = object()
+        attention.cp_context = SimpleNamespace(size=2, mesh=SimpleNamespace(get_group=lambda: group))
+        mesh = SimpleNamespace(dp_cp_mesh=None, sequence_parallel=False, dp_size=2, cp_size=2)
+        module = CPKPoolSparseAttentionModule.__module__
+        terms = torch.ones(4, 2, 3, requires_grad=True)
+        numerators = []
+        for row, counts in enumerate(lengths):
+            labels = torch.full((1, 1024), -100)
+            for start, length in zip((393, 905), counts):
+                labels[:, start:start + length] = 1
+            for rank, length in enumerate(counts):
+                batch = Glm5NextBatch(
+                    mesh_context=None, device="cpu", tokenizer=SimpleNamespace(eod=99),
+                    data_config={"labels_are_shifted": True}, pp_shared_data=False, source_type="offline",
+                    attention_mode="compressed",
+                    dataloader_context=DataLoaderParallelContext(cp_world_size=2, cp_rank=rank),
+                )
+                inputs, _ = batch(iter([{"input_ids": torch.zeros_like(labels), "labels": labels}]))
+                tokens = count_loss_token(inputs)
+                self.assertEqual(tokens["foundation_tokens"].item(), length)
+                self.assertEqual(tokens["mtp_tokens"].item(), length)
+                torch.testing.assert_close(inputs["mtp_counts"], torch.tensor([sum(counts)] * 2))
+                lm, mtp, kl = terms[row, rank].unbind()
+                # Simulate the peer in the same graph so both backward contributions reach each shard.
+                with patch(module + ".pooled_attention_kl", return_value=kl), patch(
+                    module + ".differentiable_all_reduce", return_value=terms[row, :, 2].sum()
+                ) as reduce, aux_loss_scale_context():
+                    mean = attention.compute_indexer_loss(lm, lm, lm, None)
+                    loss = aux_loss_auto_scale(lm + 0.1 * mtp, 0.01 * mean)
+                    bind_aux_loss_scale(loss)
+                    numerator = mean_global_loss(loss, tokens, mesh)["foundation_loss"]
+                    numerators.append(numerator.detach())
+                    # FSDP averages four gradients before Trainer divides by the step token count.
+                    (numerator / (4 * 182)).backward()
+                reduce.assert_called_once_with(kl, "sum", group)
+        torch.testing.assert_close(torch.stack(numerators).sum() / 182, torch.tensor(1.1))
+        weights = torch.tensor(lengths) / 182
+        torch.testing.assert_close(terms.grad[..., 0], weights)
+        torch.testing.assert_close(terms.grad[..., 1], 0.1 * weights)
+        torch.testing.assert_close(terms.grad[..., 2], 0.01 * weights.mean(1, keepdim=True).expand_as(weights))
 
     def test_mtp_cp_boundaries(self) -> None:
         """Feature: CP target alignment.
