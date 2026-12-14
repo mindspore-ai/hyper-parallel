@@ -134,6 +134,25 @@ def _resolve_build_options(
     return replace(options or HfCausalLmOptions(), **option_updates)
 
 
+def _selection_requests_regions(selection: Any) -> bool:
+    """Say whether a recompute selection actually asks for anything.
+
+    The Trainer injects its selection object on *every* build, so the object
+    being present means nothing: its default form (``source="default"`` with
+    no layer selector) is "nothing requested". Treating the object as a
+    request made ``load_pretrained`` unreachable through the Trainer, which
+    is how this function came to exist. A plain container is judged by
+    emptiness instead, so both call shapes work.
+    """
+    if selection is None:
+        return False
+    if hasattr(selection, "source"):
+        return (getattr(selection, "source") != "default"
+                or getattr(selection, "layer_count", None) is not None
+                or getattr(selection, "layer_indices", None) is not None)
+    return bool(selection)
+
+
 def build_hf_causal_lm(
         config_path: str,
         *legacy_args: Any,
@@ -183,6 +202,10 @@ def build_hf_causal_lm(
         codegen_options["codegen_config"] = options.codegen_config
 
     if options.load_pretrained:
+        if _selection_requests_regions(options.activation_checkpoint_selection):
+            raise ValueError(
+                "activation_checkpoint_selection is not supported together "
+                "with load_pretrained yet")
         overrides = {"use_cache": False}
         if options.num_hidden_layers is not None:
             overrides["num_hidden_layers"] = options.num_hidden_layers
@@ -197,7 +220,6 @@ def build_hf_causal_lm(
             validate_placement=options.validate_placement,
             compile_config=options.compile_config,
             activation_checkpoint=options.activation_checkpoint,
-            activation_checkpoint_selection=options.activation_checkpoint_selection,
             swap_inputs=options.swap_inputs,
             allow_cache_entry_mutation=options.allow_cache_entry_mutation,
             activation_swap=options.activation_swap,

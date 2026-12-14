@@ -311,19 +311,7 @@ def _move_model_to_device(
         logger.info("Model moved to %s", device)
         return model
 
-    # Module._apply may replace the same meta Parameter independently in each owner.
-    # Preserve aliases before allocating so checkpoint loading still sees one parameter.
-    parameter_names: dict[int, str] = {}
-    aliases: list[tuple[str, str]] = []
-    for name, parameter in model.named_parameters(remove_duplicate=False):
-        source_name = parameter_names.setdefault(id(parameter), name)
-        if source_name != name:
-            aliases.append((name, source_name))
     model.to_empty(device=device)
-    for alias_name, source_name in aliases:
-        module_name, _, parameter_name = alias_name.rpartition(".")
-        owner = model.get_submodule(module_name) if module_name else model
-        setattr(owner, parameter_name, model.get_parameter(source_name))
     return model
 
 

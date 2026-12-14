@@ -230,7 +230,6 @@ class _BaseHyperAutoModelClass:
         compile_config: Optional[Union[CompileConfig, dict]] = None,
         freeze_config: Optional[Any] = None,
         activation_checkpoint: Optional[str] = None,
-        activation_checkpoint_selection: Optional[Any] = None,
         swap_inputs: bool = False,
         allow_cache_entry_mutation: bool = False,
         activation_swap: str = "none",
@@ -248,8 +247,6 @@ class _BaseHyperAutoModelClass:
         Args:
             pretrained_model_name_or_path: HF checkpoint path or model identifier.
             *model_args: Positional arguments for model construction.
-            activation_checkpoint_selection: Optional model-owned checkpoint-region selection.
-                Applied during final construction before loading the released weights.
             verify_hf_weights: Optional report directory for checking all loaded shards
                 against a local HF checkpoint before the first forward. All ranks must opt in.
             **kwargs: Additional model construction and HF configuration arguments.
@@ -298,7 +295,6 @@ class _BaseHyperAutoModelClass:
             compile_config=compile_config,
             freeze_config=freeze_config,
             activation_checkpoint=activation_checkpoint,
-            activation_checkpoint_selection=activation_checkpoint_selection,
             swap_inputs=swap_inputs,
             allow_cache_entry_mutation=allow_cache_entry_mutation,
             activation_swap=activation_swap,

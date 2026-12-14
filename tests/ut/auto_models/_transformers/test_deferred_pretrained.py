@@ -159,10 +159,8 @@ class TestDeferredPretrained(unittest.TestCase):
         Description: Load a tiny local BERT through the actual build and checkpoint pipeline.
         Expectation: Both loaders reproduce all source tensors without Transformers weight reads.
         """
-        config = BertConfig.from_dict({
-            "vocab_size": 16, "hidden_size": 8, "num_hidden_layers": 1,
-            "num_attention_heads": 2, "intermediate_size": 16,
-        })
+        config = BertConfig(vocab_size=16, hidden_size=8, num_hidden_layers=1,
+                            num_attention_heads=2, intermediate_size=16)
         source = BertForSequenceClassification(config)
         with tempfile.TemporaryDirectory() as directory:
             source.save_pretrained(directory)
@@ -220,23 +218,3 @@ class TestDeferredPretrained(unittest.TestCase):
                 HyperAutoModelForSequenceClassification.from_pretrained(
                     "/weights", load_base_model=False, verify_hf_weights="/report")
         infrastructure.assert_not_called()
-
-
-class TestPretrainedRecomputeSelection(unittest.TestCase):
-    """Keep optional activation-region selection out of HF configuration kwargs."""
-
-    def test_selection_reaches_final_builder_without_changing_default(self) -> None:
-        """Exercise both existing callers and an explicit selected-layer policy."""
-        for selection in (None, SimpleNamespace(source="model_adapter_safe_regions", layer_count=24)):
-            with self.subTest(selection=selection):
-                setup = SimpleNamespace(mesh_context=object())
-                expected = object()
-                with patch(_TARGET + "._prepare_pretrained_build", return_value=(None, None, None, True)) as prepare, \
-                        patch.object(HyperAutoModelForCausalLM, "_build_model", return_value=expected) as build:
-                    result = HyperAutoModelForCausalLM.from_pretrained(
-                        "/local/weights", distributed_setup=setup,
-                        activation_checkpoint_selection=selection, local_files_only=True,
-                    )
-                self.assertIs(result, expected)
-                self.assertIs(build.call_args.kwargs["activation_checkpoint_selection"], selection)
-                self.assertNotIn("activation_checkpoint_selection", prepare.call_args.args[6])

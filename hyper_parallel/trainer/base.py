@@ -860,11 +860,6 @@ class BaseTrainer(Stateful, ABC):
                 loss_inputs = self.preforward(loss_inputs)
             labels = loss_inputs.get("labels", micro_batch.get("labels"))
 
-            # Compare logical inputs independently of an equivalent loss protocol's argument names.
-            identity_model_inputs = (
-                dict(micro_batch) if self.model_integration.runtime_enabled else None
-            )
-
             # A model-integrated loss can translate the public batch fields into
             # model-family protocol arguments before the model forward starts.
             prepare_model_inputs = getattr(
@@ -876,9 +871,7 @@ class BaseTrainer(Stateful, ABC):
                 micro_batch = prepare_model_inputs(micro_batch, loss_inputs)
             if channel_loss_callback is not None:
                 channel_loss_callback.strip_model_inputs(micro_batch)
-            self.model_integration.record_batch(
-                micro_batch, loss_inputs, identity_model_inputs=identity_model_inputs
-            )
+            self.model_integration.record_batch(micro_batch, loss_inputs)
 
             if self.graph_compiler is not None:
                 runtime_adapter = getattr(getattr(self, "get_batch", None), "runtime_input_adapter", None)
