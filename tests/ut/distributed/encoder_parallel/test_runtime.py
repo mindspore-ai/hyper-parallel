@@ -25,6 +25,7 @@ from hyper_parallel.core.dtensor.device_mesh import _DEVICE_MESH_MAP, init_devic
 from hyper_parallel.distributed.encoder_parallel.batch_input import EncoderParallelInputAdapter
 from hyper_parallel.distributed.encoder_parallel.config import EncoderParallelConfig
 from hyper_parallel.distributed.encoder_parallel.runtime import EncoderParallelRuntime
+from hyper_parallel.models.deepseek_v41.adapter.data.image_processor import image_token_types
 from hyper_parallel.models.deepseek_v41.adapter.data.runtime import DeepseekV41Runtime
 from hyper_parallel.models.deepseek_v41.adapter.distributed.encoder_parallel import (
     get_deepseek_v41_encoder_parallel_spec,
@@ -180,7 +181,7 @@ class TestEncoderRuntime(unittest.TestCase):
         batch = {
             "input_ids": torch.zeros(1, 8, dtype=torch.long),
             "cu_seq_lens": torch.tensor([0, 8], dtype=torch.int32),
-            "token_types": torch.zeros(1, 8, dtype=torch.long),
+            "token_types": image_token_types(2, 2).unsqueeze(0),
             "pixel_values": torch.randn(4, 3, 2, 2),
             "image_patch_offsets": torch.tensor([0, 4]),
             "image_vit_grid_hw": torch.tensor([[2, 2]]),

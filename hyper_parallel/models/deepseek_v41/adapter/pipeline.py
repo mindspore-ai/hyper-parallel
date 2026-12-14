@@ -23,6 +23,7 @@ from transformers.modeling_outputs import MoeModelOutputWithPast
 
 from hyper_parallel.components.checkpoint.load_groups import LoadReport
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2 import SharedCompressedAttentionState
+from hyper_parallel.models.deepseek_v41.adapter.data.image_layout import image_geometry
 from hyper_parallel.models.deepseek_v41.adapter.engram.host_state import DeepseekV41HostState
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
     DeepseekV41Model, _hc_pre, _uses_shifted_mhc,
@@ -119,9 +120,9 @@ class _MPipeVision(nn.Module):
         if pixels.ndim == 1:
             return pixels.new_zeros(1, self.hidden_size)
         offsets = torch.cat((geometry.new_zeros(1), geometry[:, 0]))
-        records = DeepseekV41Model._encode_image_features(  # pylint: disable=protected-access
-            self, pixels, offsets, geometry[:, 1:3], geometry[:, 3:5], geometry[:, 5], geometry[:, 6])
-        return torch.cat([record[-1] for record in records])
+        grids, _ = image_geometry(pixels, offsets, geometry[:, 1:3], geometry[:, 3:5], geometry[:, 5], geometry[:, 6])
+        features = DeepseekV41Model._encode_image_features(self, pixels, grids)  # pylint: disable=protected-access
+        return torch.cat(features)
 
 
 def _merge_mpipe_features(backbone, embeddings, features, token_types, image_grid, indices, starts, sequence_start):
@@ -165,6 +166,7 @@ def _backbone_forward(
                 image_sequence_start=image_sequence_start,
                 encoder_parallel_plan=kwargs.pop("encoder_parallel_plan", None),
                 encoder_parallel_inputs=kwargs.pop("encoder_parallel_inputs", None),
+                image_layout=kwargs.pop("image_layout", None),
             )
         hidden = embeddings.unsqueeze(2).expand(-1, -1, self.config.hc_mult, -1).contiguous()
         pre_mix = hidden.new_zeros((*hidden.shape[:2], self.config.hc_mult), dtype=torch.float32)

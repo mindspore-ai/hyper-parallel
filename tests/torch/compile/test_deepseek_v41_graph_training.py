@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Launch the eight-rank DeepSeek-V4.1 graph training smoke test."""
+"""Launch DeepSeek-V4.1 text and multimodal graph training smoke tests."""
 
 from pathlib import Path
 
@@ -30,3 +30,15 @@ def test_deepseek_v41_graph_training() -> None:
     """Train the cropped model with packing, DSA, Muon, and recomputation."""
     worker = Path(__file__).with_name("_test_deepseek_v41_graph_training.py")
     torchrun_case(file_name=str(worker), case_name="test_deepseek_v41_graph_training", num_proc=8)
+
+
+@arg_mark(
+    plat_marks=["platform_ascend910b"],
+    level_mark="level0",
+    card_mark="allcards",
+    essential_mark="essential",
+)
+def test_deepseek_v41_vlm_graph_training() -> None:
+    """Check joint training and replay with an interleaved image pair."""
+    worker = Path(__file__).with_name("_test_deepseek_v41_graph_training.py")
+    torchrun_case(file_name=str(worker), case_name="test_deepseek_v41_vlm_graph_training", num_proc=2)
