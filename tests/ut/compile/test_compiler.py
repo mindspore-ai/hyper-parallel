@@ -14,8 +14,7 @@
 # ============================================================================
 """Unit tests for ``hyper_parallel.compile.compiler.GraphCompiler``.
 
-Covers the compiler surface extracted from (and now delegated to by)
-``GraphTrainer``:
+Covers the compiler surface:
 
 1. Single-process ``forward_backward`` (no ``torch.distributed`` init): the
    graph is compiled lazily on the first call and runs as plain graph mode,

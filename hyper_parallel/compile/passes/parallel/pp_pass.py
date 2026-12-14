@@ -82,7 +82,6 @@ from torch.distributed.distributed_c10d import _resolve_process_group
 from ....models.pipeline import resolve_pipeline_layers_fqn
 from ...pass_config import PassConfig, normalize_dp_mode
 from ..base import GraphPass
-from ...graph_parallel_plan import GraphParallelPlan
 from .pp_schedule import (
     PipelineScheduleBase,
     ScheduleInterleaved1F1B,
@@ -191,8 +190,8 @@ def _auto_stage_split(model: nn.Module, pp_degree: int) -> List[List[str]]:
         if len(children) < pp_degree:
             raise ValueError(
                 f"Cannot split {len(children)} top-level children across "
-                f"{pp_degree} PP stages; provide a manual stage plan via "
-                f"GraphParallelPlan.pp_stage()"
+                f"{pp_degree} PP stages; provide pp_split_points with a "
+                f"pipeline-adapter model"
             )
         return _even_split(children, pp_degree)
 
@@ -486,17 +485,6 @@ class PpPass(GraphPass):
 
     name = "pp_parallel"
 
-    def __init__(self, parallel_plan: Optional[GraphParallelPlan] = None) -> None:
-        """Initialize PP pass state.
-
-        Args:
-            parallel_plan: Declarative plan; ``pp_module_fqns_per_stage`` (from
-                ``pp_stage()``) overrides the automatic even-by-layers
-                split.
-        """
-        super().__init__()
-        self._parallel_plan = parallel_plan
-
     def run(
         self,
         graph_module: fx.GraphModule,
@@ -511,7 +499,7 @@ class PpPass(GraphPass):
                 resolves to ``world_size``) and ``pp_microbatch_size`` are
                 read directly.
             **kwargs: Must include ``model`` (the live ``nn.Module``); may
-                include ``parallel_plan``, ``pp_grad_reduction``
+                include ``pp_grad_reduction``
                 (``"mean"`` / ``"sum"``, default ``"mean"``) and
                 ``pp_num_microbatches`` (whole-step micro-list entry).
 
@@ -558,7 +546,6 @@ class PpPass(GraphPass):
                 "PpPass requires the live model via kwargs (model=...) so it "
                 "can resolve the stage plan and prune foreign-stage modules"
             )
-        self._parallel_plan = kwargs.get("parallel_plan", self._parallel_plan)
 
         # Skip BEFORE _resolve_group_and_stage so a disabled pass does not
         # execute the collective dist.new_group.
@@ -1095,42 +1082,15 @@ class PpPass(GraphPass):
     ) -> List[List[str]]:
         """Resolve the per-virtual-stage module FQN lists.
 
-        Precedence is an explicit ``GraphParallelPlan`` stage plan, then eager
-        ``PipelineConfig.split_points`` (resolved against the model adapter's
-        ``layers_fqn``), then the auto split. The auto split prefers the model
-        adapter's decoder container (mirroring eager ``partition_model``'s
-        empty-``split_points`` behaviour) and only falls back to the generic
-        top-level scan when the model declares no pipeline adapter.
+        Eager ``PipelineConfig.split_points`` (resolved against the model
+        adapter's ``layers_fqn``) takes precedence, then the auto split. The
+        auto split prefers the model adapter's decoder container (mirroring
+        eager ``partition_model``'s empty-``split_points`` behaviour) and only
+        falls back to the generic top-level scan when the model declares no
+        pipeline adapter.
         """
         _require_untied_pipeline_endpoints(model)
-        manual = (
-            self._parallel_plan.pp_module_fqns_per_stage
-            if self._parallel_plan is not None
-            else None
-        )
-        if manual is not None and split_points:
-            raise ValueError(
-                "GraphParallelPlan.pp_stage() and pp_split_points are mutually "
-                "exclusive; use one stage-cut mechanism"
-            )
-        if manual is not None:
-            if len(manual) != num_stages:
-                raise ValueError(
-                    f"Manual PP plan declares {len(manual)} stages but the "
-                    f"pipeline has {num_stages} virtual stages "
-                    f"(pp_degree * pp_chunks)"
-                )
-            seen: Set[str] = set()
-            for s, fqns in enumerate(manual):
-                for fqn in fqns:
-                    if fqn in seen:
-                        raise ValueError(
-                            f"Module '{fqn}' is assigned to multiple stages "
-                            f"(stage {s} repeats it)"
-                        )
-                    seen.add(fqn)
-            stage_plan = [list(fqns) for fqns in manual]
-        elif split_points:
+        if split_points:
             stage_plan = _container_stage_plan(
                 model,
                 resolve_pipeline_layers_fqn(model),
@@ -1197,8 +1157,7 @@ class PpPass(GraphPass):
         _LOG.warning(
             "No PP stage declares modules %s — their nodes ride with the "
             "dataflow attribution (consumer stage, then last stage). "
-            "Declare them via pp_split_points or GraphParallelPlan.pp_stage() "
-            "if that is not intended.",
+            "Declare them via pp_split_points if that is not intended.",
             shown,
         )
 
@@ -1697,8 +1656,8 @@ class PpPass(GraphPass):
                         f"values between neighbouring stages only. A skip "
                         f"connection spanning 2+ stages or a stage plan that "
                         f"leaves modules unattributed produces this — adjust "
-                        f"pipeline.split_points / GraphParallelPlan.pp_stage() "
-                        f"so the dataflow crosses one cut at a time."
+                        f"pipeline.split_points so the dataflow crosses one cut "
+                        f"at a time."
                     )
                 if (
                     not replicated

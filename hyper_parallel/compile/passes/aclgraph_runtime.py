@@ -226,7 +226,7 @@ class ACLGraphWrapper:
     """Warm up once, then capture/replay using stable input buffers.
 
     Lifted state and mutated inputs retain their addresses. Escaping gradients
-    are copied: GraphTrainer may assign a returned gradient to ``param.grad``.
+    are copied: callers may assign a returned gradient to ``param.grad``.
     Intermediates use non-owning replay handles; owning capture-time results
     follow normal FX liveness. New recordings never allocate in an older pool.
     """

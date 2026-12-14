@@ -31,7 +31,6 @@ from torch import nn
 from torch.utils.checkpoint import CheckpointPolicy, DefaultDeviceType
 
 from hyper_parallel.compile import GraphCompiler
-from hyper_parallel.compile.graph_parallel_plan import GraphParallelPlan
 from hyper_parallel.compile.pass_config import (
     PassConfig,
     build_pass_config_from_trainer_config,
@@ -976,8 +975,7 @@ class TestFsdpComposition(unittest.TestCase):
             fsdp_reshard_after_forward=True,
             ac_mode="full",
         )
-        plan = GraphParallelPlan().fsdp_mark_pattern("*")
-        fsdp_pass = FSDPPass(parallel_plan=plan)
+        fsdp_pass = FSDPPass()
         with _patch_dist(world_size=_DEGREE, rank=0):
             fsdp_pass.run(graph, fsdp_config, model=live, fsdp_group_name="fsdp")
         graph.graph.lint()

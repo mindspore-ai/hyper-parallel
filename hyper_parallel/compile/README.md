@@ -16,12 +16,7 @@ Graph-mode architecture for automatic parallelization with FSDP.
 ### Layer 1: Configuration
 
 ```python
-from hyper_parallel.compile import GraphParallelPlan, PassConfig
-
-# Configure which modules to mark for FSDP
-parallel_plan = GraphParallelPlan()
-parallel_plan.fsdp_mark("tok_embeddings")
-parallel_plan.fsdp_mark_pattern("layers.*")
+from hyper_parallel.compile import PassConfig
 
 # Parallel configuration
 pass_config = PassConfig(enable_overlap=True)
@@ -197,7 +192,7 @@ PassConfig(
 
 **FSDPPass** (data-parallel, `PassConfig.dp_mode`):
 
-- Identifies DP parameter placeholders via GraphParallelPlan
+- Identifies trainable DP parameter placeholders
 - Sinks `all_gather` to each parameter's first forward use (Shard → Replicate)
 - Frees the replicated parameter after its last forward read, then re-gathers
   it for the backward and rematerializes any saved forward view of it
@@ -417,7 +412,7 @@ compile:
 ```
 
 The Trainer projects this setting onto `PassConfig` and releases captures before
-its distributed teardown. Standalone `GraphCompiler` and `GraphTrainer` callers
+its distributed teardown. Standalone `GraphCompiler` callers
 must call `close()` before destroying process groups. Capture requires `torch_npu`
 and task queue mode 0 or 1; mode 2 is switched to 1 using the runtime API when
 available. CPU-only graphs keep normal FX execution without loading this backend.
@@ -497,17 +492,22 @@ same memory budget and dependency constraints.
 ### Layer 4: Execution
 
 ```python
-from hyper_parallel.compile import GraphTrainer
+import torch
 
-trainer = GraphTrainer(
+from hyper_parallel.compile import GraphCompiler
+
+compiler = GraphCompiler(
     model=model,
     train_fn=train_fn,
     pass_config=pass_config,
-    parallel_plan=parallel_plan,
 )
 
 # Compile on first batch, then run forward + backward + optimizer
-trainer.train(dataloader, max_steps=100, log_interval=10)
+optimizer = torch.optim.Adam(model.parameters(), lr=1e-4)
+for batch in dataloader:
+    loss, _ = compiler.forward_backward(**batch)
+    optimizer.step()
+    optimizer.zero_grad()
 ```
 
 The compiled graph is a `GraphModule` that:
@@ -521,25 +521,26 @@ The compiled graph is a `GraphModule` that:
 ## Usage
 
 ```python
-from hyper_parallel.compile import GraphParallelPlan, GraphTrainer, PassConfig
+import torch
+
+from hyper_parallel.compile import GraphCompiler, PassConfig
 
 # 1. Model
 model = Llama3Model(config)
 
-# 2. Parallel plan
-parallel_plan = GraphParallelPlan()
-parallel_plan.fsdp_mark_pattern("layers.*")
-
-# 3. Trainer
-trainer = GraphTrainer(
+# 2. Compiler
+compiler = GraphCompiler(
     model=model,
-    train_fn=lambda m, x, y: m(x).loss(y),
+    train_fn=lambda m, x, y: ((m(x) - y) ** 2).mean(),
     pass_config=PassConfig(enable_overlap=True),
-    parallel_plan=parallel_plan,
 )
 
-# 4. Training
-trainer.train(dataloader, max_steps=1000)
+# 3. Training
+optimizer = torch.optim.Adam(model.parameters(), lr=1e-4)
+for batch in dataloader:
+    loss, _ = compiler.forward_backward(**batch)
+    optimizer.step()
+    optimizer.zero_grad()
 ```
 
 ## Dynamic input shapes
@@ -550,7 +551,7 @@ Static tracing remains the default. Enable symbolic user inputs with one option:
 compiler = GraphCompiler(model=model, train_fn=train_fn, dynamic=True)
 ```
 
-For precise control, pass `dynamic_arg_dims` to `GraphCompiler` or `GraphTrainer`:
+For precise control, pass `dynamic_arg_dims` to `GraphCompiler`:
 
 ```python
 compiler = GraphCompiler(
@@ -564,7 +565,7 @@ loss, loss_dict = compiler.forward_backward(x=x, y=y)
 
 The first call captures one symbolic forward/backward graph. Later batches with
 compatible batch/sequence lengths reuse it; gradients still accumulate into the
-live parameters. `GraphTrainer` exposes the same options and owns optimizer steps.
+live parameters. The caller owns the optimizer steps.
 Numerical and graph-reuse regressions live in
 [the CPU unit tests](../../tests/ut/compile/test_dynamic_shapes.py).
 
@@ -606,8 +607,6 @@ tracer. It adds no runtime dependency on the separate MagiCompiler checkout.
 
 3. **FSDP-Agnostic Optimizer**: FSDPPass shards the live model's parameters in place. `model.parameters()` returns shards, so optimizer needs no FSDP awareness.
 
-4. **Declarative Sharding**: GraphParallelPlan uses FQN patterns (`layers.*`) instead of imperative module wrapping.
-
 ## Parallelism support
 
 | Axis | Status | Notes |
@@ -630,11 +629,6 @@ tracer. It adds no runtime dependency on the separate MagiCompiler checkout.
   be padded (eager `fully_shard` rejects scalars too); it stays replicated and
   its gradient is `all_reduce`d over the shard axis (and the `dp_replicate` axis
   for HSDP), so replicas stay synchronized instead of silently diverging.
-- **Partial plans fall back to DDP**: with an explicit `GraphParallelPlan` that
-  leaves some trainable parameters unmarked, those parameters are not
-  FSDP-sharded; they stay replicated and their gradient is `all_reduce`d over
-  the DP group (DDP semantics, so replicas stay in sync). `FSDPPass` logs the
-  fallback naming them.
 - **PP pure / hybrid split**: pure PP runs with `fsdp_enabled=False` and
   `pp_degree == world_size`. The PP+FSDP / PP+DDP hybrid is supported
   through the 2-D `(pp, DP)` mesh: set `fsdp_enabled=True`, `pp_enabled=True`
@@ -655,11 +649,10 @@ tracer. It adds no runtime dependency on the separate MagiCompiler checkout.
   gradient normalization divides by `dp_size * cp_size` exactly like eager.
   A missing expert mesh, an unbound expert model, or `fsdp_enabled=False`
   fails fast instead of leaving experts silently unsharded.
-- **VPP stage plan**: with `pp_chunks > 1`, a manual `GraphParallelPlan`
-  must declare `pp_degree * pp_chunks` exact module FQNs (one list per
-  virtual stage); auto split distributes layers evenly across the virtual
-  stages. The interleaved schedule ships boundary values between adjacent
-  virtual stages, including the last-stage -> rank-0 wrap edge.
+- **VPP stage plan**: with `pp_chunks > 1`, auto split distributes layers
+  evenly across the `pp_degree * pp_chunks` virtual stages. The interleaved
+  schedule ships boundary values between adjacent virtual stages, including
+  the last-stage -> rank-0 wrap edge.
 - **`AutoOverlapPass` is a placeholder no-op** — see the pass note above.
 - **Activation swap follows the eager config**: graph offload uses the
   `activation_checkpoint.full.exclude_region.swap` /

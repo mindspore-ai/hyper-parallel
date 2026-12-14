@@ -34,8 +34,7 @@ This is how expert parameters use their own EDP topology: shard on
 ``edp_replicate`` — the same chain as HSDP but on expert-only groups.
 
 Responsibilities:
-1. Identify parameter placeholders belonging to DP-wrapped modules
-   (via GraphParallelPlan, exact FQN or pattern)
+1. Identify trainable parameter placeholders
 2. Insert AllGather after each such placeholder (Shard -> Replicate), so the
    computation body operates on full parameters while the graph input stays
    sharded (skipped for ``"ddp"``)
@@ -70,7 +69,6 @@ from torch.distributed.distributed_c10d import _resolve_process_group
 from torch.fx.node import _side_effectful_functions
 from torch.ops import _c10d_functional, prims
 
-from ...graph_parallel_plan import GraphParallelPlan
 from ...pass_config import GradientReduction, PassConfig, normalize_dp_mode
 from ..base import GraphPass
 from ..overlap.utils import rs_layout_preparation
@@ -305,16 +303,11 @@ class _DpParamClassification:
       directly; non-divisible ones are pad-sharded (see ``_PaddedParam``).
     - ``replicated_indices``: state indices of parameters kept replicated (never
       chunked) whose gradient is averaged over the DP group with ``all_reduce``
-      instead of reduce-scattered — a marked 0-dim scalar (cannot be sharded), or
-      a partial-plan leftover that falls back to DDP.
-    - ``unmarked_trainable``: ``(state_idx, fqn)`` for the partial-plan leftovers
-      (a subset of ``replicated_indices``), kept only so the caller can log that
-      the plan did not cover them.
+      instead of reduce-scattered — a 0-dim scalar cannot be sharded.
     """
 
     sharded_nodes: List[fx.Node]
     replicated_indices: Set[int]
-    unmarked_trainable: List[Tuple[int, str]]
 
 
 @dataclass
@@ -399,23 +392,16 @@ class FSDPPass(GraphPass):
 
     name = "fsdp_parallel"
 
-    def __init__(
-        self,
-        fsdp_group_name: Optional[str] = None,
-        parallel_plan: Optional[GraphParallelPlan] = None,
-    ) -> None:
+    def __init__(self, fsdp_group_name: Optional[str] = None) -> None:
         """Initialize FSDP pass state.
 
         Args:
             fsdp_group_name: Process-group name registered for FSDP
                 collectives. Defaults to ``"fsdp"``. May be overridden
                 per-run via the ``fsdp_group_name`` kwarg in ``run``.
-            parallel_plan: Declarative plan identifying which modules to
-                shard. When ``None``, all parameters are sharded.
         """
         super().__init__()
         self._fsdp_group_name = fsdp_group_name or "fsdp"
-        self._parallel_plan = parallel_plan
         # Resolved from ``pass_config.fsdp_degree`` (or world_size) at
         # ``run`` entry; left as ``None`` here so a stray access before
         # ``run`` fails loudly instead of silently using a wrong default.
@@ -454,8 +440,8 @@ class FSDPPass(GraphPass):
                 read directly; ``None`` falls back to ``world_size`` (the
                 FSDP-only path). A ``TypeError`` here means a non-Protocol
                 config was passed — fix at the caller, do not paper over.
-            **kwargs: Must include ``model`` (the live ``nn.Module``) and
-                ``fsdp_group_name`` / ``parallel_plan`` as needed.
+            **kwargs: Must include ``model`` (the live ``nn.Module``);
+                ``fsdp_group_name`` may override the pass default.
 
         Returns:
             The transformed graph module.
@@ -503,16 +489,8 @@ class FSDPPass(GraphPass):
             num_state_inputs,
         )
 
-        # A partial plan that leaves trainable params unmarked keeps their local
-        # gradient (never reduced) — a silent divergence source across DP ranks,
-        # so warn loudly before continuing.
-        if classification.unmarked_trainable:
-            self._warn_unmarked_trainable(classification.unmarked_trainable)
-
         if not param_nodes and not classification.replicated_indices and not self._gradient_reductions:
-            _LOG.warning(
-                "No DP parameters found, check GraphParallelPlan or model structure"
-            )
+            _LOG.warning("No DP parameters found, check model structure")
             return graph_module
 
         graph_module = self._apply_dp_transforms(
@@ -541,7 +519,7 @@ class FSDPPass(GraphPass):
 
         Reads ``dp_mode`` / ``fsdp_degree`` / ``dp_replicate_degree`` off
         ``pass_config`` (the last two fall back to ``world_size`` when unset)
-        and the group names / ``parallel_plan`` / ``model`` off ``kwargs``.
+        and the group names / ``model`` off ``kwargs``.
 
         Returns:
             The live ``nn.Module`` to physically shard.
@@ -591,7 +569,6 @@ class FSDPPass(GraphPass):
                 self._fsdp_group_name,
                 self._fsdp_degree,
             )
-        self._parallel_plan = kwargs.get("parallel_plan", self._parallel_plan)
         model = kwargs.get("model")
         if model is None:
             raise ValueError(
@@ -695,29 +672,22 @@ class FSDPPass(GraphPass):
         """Classify parameter placeholders by how DP handles their gradient.
 
         Parameters are the leading ``num_state_inputs`` placeholders of the
-        joint graph, in ``state_fqns`` order. A parameter is DP-marked when any
-        ancestor module FQN (e.g. ``layers.0.attention.wq`` for
-        ``layers.0.attention.wq.weight``) is marked in the GraphParallelPlan —
-        either exactly or via pattern (e.g. ``layers.*``).
+        joint graph, in ``state_fqns`` order.
 
         Buffers (e.g. RoPE's non-persistent ``cache``) and frozen parameters
         are skipped: the tracer omits them from the gradient list and the
-        live-model sharder leaves them full-size. The pad-shard and unmarked-
-        fallback decisions are delegated to ``_marked_param_stays_replicated``
-        and ``_unmarked_disposition``.
+        live-model sharder leaves them full-size. The pad-shard decision is
+        delegated to ``_marked_param_stays_replicated``.
 
         Returns:
             A ``_DpParamClassification`` (see its docstring).
         """
         sharded_nodes: List[fx.Node] = []
         replicated_indices: Set[int] = set()
-        unmarked_trainable: List[Tuple[int, str]] = []
 
         placeholders = [n for n in graph_module.graph.nodes if n.op == "placeholder"]
         if len(placeholders) < num_state_inputs:
-            return _DpParamClassification(
-                sharded_nodes, replicated_indices, unmarked_trainable
-            )
+            return _DpParamClassification(sharded_nodes, replicated_indices)
 
         # Build a FQN -> Parameter lookup so the divisibility gate uses the
         # same source of truth as ``_shard_live_model_params`` (which iterates
@@ -751,13 +721,6 @@ class FSDPPass(GraphPass):
                 replicated_indices.add(idx)
                 continue
 
-            fallback = self._unmarked_disposition(fqn, param, model)
-            if fallback is not None:
-                if fallback:
-                    replicated_indices.add(idx)
-                    unmarked_trainable.append((idx, fqn))
-                continue
-
             if self._marked_param_stays_replicated(fqn, param):
                 replicated_indices.add(idx)
                 continue
@@ -766,13 +729,11 @@ class FSDPPass(GraphPass):
                 self._mark_sharded_param(idx, fqn, degree, placeholders[idx], param)
             )
 
-        return _DpParamClassification(
-            sharded_nodes, replicated_indices, unmarked_trainable
-        )
+        return _DpParamClassification(sharded_nodes, replicated_indices)
 
     @staticmethod
     def _validate_initialized_shards(model: Optional[nn.Module], sharded_names: frozenset[str]) -> None:
-        """Reject a plan that skips or replicates a physically pre-sharded parameter."""
+        """Reject pre-sharded parameters that would be skipped or replicated."""
         missing = getattr(model, "_graph_init_shards", {}).keys() - sharded_names
         if missing:
             raise ValueError(f"Graph FSDP plan does not shard pre-initialized parameters: {sorted(missing)}")
@@ -825,28 +786,6 @@ class FSDPPass(GraphPass):
             node.meta["fsdp_unsharded_nbytes"] = value.numel() * dtype.itemsize
         self._fsdp_modules.add(self._get_parent_module_fqn(fqn))
         return node
-
-    def _unmarked_disposition(
-        self,
-        fqn: str,
-        param: Optional[nn.Parameter],
-        model: Optional[nn.Module],
-    ) -> Optional[bool]:
-        """Decide how a trainable param a partial plan left unmarked is handled.
-
-        Rather than leave it with a local, unreduced gradient (silent
-        divergence across DP ranks), fall it back to DDP: keep it replicated
-        and average its gradient over the DP group.
-
-        Returns:
-            ``True`` to replicate it and warn the caller, ``False`` to skip it
-            silently (``param is None`` with a live model means a buffer, only
-            reachable when an old trace lacks ``state_is_param``), or ``None``
-            when the param is marked and the caller should shard it normally.
-        """
-        if self._parallel_plan is None or self._param_belongs_to_fsdp_module(fqn):
-            return None
-        return model is None or param is not None
 
     def _marked_param_stays_replicated(
         self, fqn: str, param: Optional[nn.Parameter]
@@ -903,26 +842,6 @@ class FSDPPass(GraphPass):
         )
         return False
 
-    @staticmethod
-    def _warn_unmarked_trainable(entries: List[Tuple[int, str]]) -> None:
-        """Report trainable params a partial plan left unmarked.
-
-        They are not FSDP-sharded, so they fall back to DDP: kept replicated and
-        their gradient averaged over the DP group. The warning is informational —
-        the plan simply did not cover them, and they cost no sharded memory but a
-        replicated gradient all-reduce.
-        """
-        shown = [fqn for _, fqn in entries[:10]]
-        remaining = len(entries) - len(shown)
-        _LOG.warning(
-            "%d trainable parameter(s) are not marked for DP; falling back to "
-            "DDP (kept replicated, gradient all-reduced over the DP group): "
-            "%s%s. Mark them via GraphParallelPlan.fsdp_mark()/"
-            "fsdp_mark_pattern() to FSDP-shard them instead.",
-            len(entries),
-            ", ".join(shown),
-            f" (+{remaining} more)" if remaining > 0 else "",
-        )
 
     def _shard_live_model_params(self, model: nn.Module) -> None:
         """
@@ -948,21 +867,6 @@ class FSDPPass(GraphPass):
             if spec.mode != "shard" or spec.pad_policy == "replicate":
                 continue
             group_name, degree = spec.group_name, spec.degree
-
-            # Same plan gate as ``_classify_dp_params``: only parameters inside
-            # FSDP-marked modules are sharded. Skipping the gate here would
-            # shard params the graph still expects full-rank
-            # (no AllGather inserted), causing a shape mismatch at
-            # ``run_traced_graph`` time on any non-``*`` plan.
-            if (
-                self._parallel_plan is not None
-                and not self._param_belongs_to_fsdp_module(name)
-            ):
-                _LOG.info(
-                    "Skip %s: not in an FSDP-wrapped module",
-                    name,
-                )
-                continue
 
             if group_name not in group_ranks:
                 group = _resolve_process_group(group_name)
@@ -1027,28 +931,6 @@ class FSDPPass(GraphPass):
         if padding:
             full = torch.cat([full, full.new_zeros((padding, *full.shape[1:]))], dim=0)
         param.data = full.chunk(degree, dim=0)[rank].clone()
-
-    def _param_belongs_to_fsdp_module(self, param_fqn: str) -> bool:
-        """Check if a parameter FQN belongs to an FSDP-wrapped module.
-
-        The parameter's own module FQN (``layers.0.attention.wq.weight`` ->
-        ``layers.0.attention.wq``) plus every ancestor (``layers.0``, ...) is
-        tested, so both ``fsdp_mark("layers.0.attention.wq")`` and
-        ``fsdp_mark_pattern("layers.*")`` match.
-
-        A parameter directly on the root (``weight``) has no module ancestor;
-        its own FQN is still tested first so it can be marked by its name
-        (``fsdp_mark("weight")``) or by a ``*`` pattern.
-        """
-        if self._parallel_plan.is_marked_for_fsdp(param_fqn):
-            return True
-
-        parts = param_fqn.split(".")
-        for i in range(len(parts) - 1, 0, -1):
-            module_fqn = ".".join(parts[:i])
-            if self._parallel_plan.is_marked_for_fsdp(module_fqn):
-                return True
-        return False
 
     def _get_parent_module_fqn(self, param_fqn: str) -> str:
         """

@@ -187,7 +187,7 @@ class PassConfig:
             is a proper sub-group of the world), and ``FSDPPass`` falls back
             to ``world_size`` for the FSDP-only path. Mutating this after
             construction is supported but discouraged — prefer passing the
-            resolved degree at construction time (see ``GraphTrainer``).
+            resolved degree at construction time (see the automodel integration).
             For ``dp_mode="hsdp"`` this is the *shard* axis degree.
         dp_mode: Data-parallel mode, one of ``DP_MODES``: ``"fsdp"``
             (fully_shard, the default), ``"ddp"`` (replicate; no parameter
@@ -203,7 +203,8 @@ class PassConfig:
             HSDP mesh is unambiguous.
         pp_enabled: Drive ``PpPass`` (pipeline-parallel graph split). When
             ``True`` the joint fwd+bwd graph is sliced to this rank's stage
-            along module-FQN boundaries declared in ``GraphParallelPlan``, cross-stage
+            along module-FQN boundaries resolved from ``pp_split_points`` or
+            the adapter/auto split, cross-stage
             activations are exchanged via P2P ``isend``/``irecv``, and a
             self-contained pipeline schedule is installed as a ``call_module``
             stub inside the rewritten graph, so the trainer needs no PP
@@ -231,9 +232,7 @@ class PassConfig:
             ``partition_model`` for nested HF layouts. The list must contain
             exactly ``pp_degree * pp_chunks - 1`` strictly increasing cuts in
             ``(0, layer_count)``. ``None`` (default) keeps the generic
-            first-``ModuleList`` auto split; an explicit
-            ``GraphParallelPlan`` stage plan takes precedence and is mutually
-            exclusive with this field.
+            first-``ModuleList`` auto split.
         pp_microbatch_size: Number of samples per microbatch for the
             pipeline schedule. The per-step batch size (the leading dim of
             the trainer's input tensor) must be divisible by this. ``1`` means

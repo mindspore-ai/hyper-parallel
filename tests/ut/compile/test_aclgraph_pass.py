@@ -30,7 +30,7 @@ from torch.fx.immutable_collections import immutable_list
 from torch.fx.traceback import preserve_node_meta
 from torch.utils._pytree import tree_leaves
 
-from hyper_parallel.compile import GraphCompiler, GraphTrainer, PassConfig
+from hyper_parallel.compile import GraphCompiler, PassConfig
 from hyper_parallel.compile.passes import aclgraph_pass as passes
 from hyper_parallel.compile.passes import aclgraph_runtime as runtime
 from hyper_parallel.compile.passes import graph_metadata
@@ -922,7 +922,3 @@ class TestACLGraphIntegration(unittest.TestCase):
         with patch("hyper_parallel.compile.compiler.teardown_aclgraph") as teardown:
             compiler.close()
             teardown.assert_called_once_with(transformed[0])
-        trainer = GraphTrainer.__new__(GraphTrainer)
-        trainer._compiler = Mock()
-        trainer.close()
-        trainer._compiler.close.assert_called_once_with()

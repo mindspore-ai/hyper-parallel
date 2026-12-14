@@ -59,7 +59,6 @@ from hyper_parallel.compile.pass_config import GradientReduction, PassConfig
 from hyper_parallel.compile.passes.parallel.fsdp_pass import (
     FSDPPass, FsdpParamSpec, FsdpPlan, _GradReductionInfo, _PaddedParam,
 )
-from hyper_parallel.compile.graph_parallel_plan import GraphParallelPlan
 from hyper_parallel.compile.tracer.graph_tracer import trace_model_graph
 from hyper_parallel.core.fully_shard.utils import MixedPrecisionPolicy
 from hyper_parallel.distributed._builder.fsdp_adapter import FSDP2Manager
@@ -230,13 +229,11 @@ class _MixedState(nn.Module):
 
 
 class _WrappedPlusRootParam(nn.Module):
-    """Model with a wrap-eligible submodule plus a root-level param.
+    """Model with a named submodule plus a root-level parameter.
 
-    ``lin`` is a named submodule (so a partial ``fsdp_mark("lin")`` plan
-    matches it via its module FQN); ``extra`` sits directly on the root, where
-    it has no module ancestor. A partial plan wrapping only ``lin`` must shard
-    ``lin``'s params and leave ``extra`` full-size on BOTH the graph side and
-    the live model.
+    ``lin`` is a named submodule; ``extra`` sits directly on the root, where it
+    has no module ancestor. FSDPPass shards every trainable parameter, so both
+    are covered by the graph and the live model.
     """
 
     def __init__(self) -> None:
@@ -628,10 +625,7 @@ class TestFSDPPassRunSharding(unittest.TestCase):
 
     def test_rejects_preinitialized_shard_excluded_by_policy(self):
         """An excluded pre-sharded weight must fail before graph or live sharding."""
-        partial = GraphParallelPlan()
-        partial.fsdp_mark("bias")
         cases = (
-            {"parallel_plan": partial},
             {"fsdp_plan": FsdpPlan({"weight": FsdpParamSpec("fsdp", 2, pad_policy="replicate")})},
             {"fsdp_plan": FsdpPlan({"weight": FsdpParamSpec("fsdp", 2, mode="skip")})},
         )
@@ -997,32 +991,6 @@ class TestFSDPPassRunSharding(unittest.TestCase):
                     f"expected contiguous inputs, got strides={[value.stride() for value in collective_inputs]}",
                 )
 
-    def test_unmarked_expert_fallback_uses_edp_group(self):
-        """A partial-plan expert fallback must never reduce across dense/EP peers."""
-        for degree in (1, 2):
-            with self.subTest(edp_degree=degree):
-                model = _WrappedPlusRootParam()
-                gm = _lin_bias_extra_joint_graph()
-                plan = GraphParallelPlan().fsdp_mark("lin")
-                with _patch_dist(world_size=4) as mocked, patch(_RESOLVE_PG_PATH, side_effect=lambda name: name):
-                    mocked.get_world_size.side_effect = (
-                        lambda group=None, edp_degree=degree: edp_degree if group == "edp" else 4
-                    )
-                    FSDPPass().run(
-                        gm, PassConfig(fsdp_degree=4), model=model, parallel_plan=plan,
-                        fsdp_group_name="dense",
-                        fsdp_plan=FsdpPlan({
-                            "extra": FsdpParamSpec(
-                                "edp", degree, mode="replicate" if degree == 1 else "shard",
-                                pad_policy="error",
-                            ),
-                        }),
-                        gradient_reductions={"extra": GradientReduction("sum", 4)},
-                    )
-                self.assertEqual(tuple(model.extra.shape), (2, 2))
-                replicated = [node for node in gm.graph.nodes if node.meta.get("comm_type") == "fsdp_all_reduce"]
-                self.assertEqual([node.args[2] for node in replicated], ["edp"] if degree > 1 else [])
-
     def test_run_uses_fsdp_degree_from_config_not_world_size(self):
         """Test ``fsdp_degree`` from the config wins over ``world_size``.
 
@@ -1047,89 +1015,6 @@ class TestFSDPPassRunSharding(unittest.TestCase):
                 f"got {tuple(model.weight.shape)} (world_size path would be (1,4))"
             ),
         )
-
-    def test_partial_plan_shards_only_wrapped_params(self):
-        """Test a partial plan shards wrapped params and DDP-falls-back the rest.
-
-        The plan-gate must agree between graph and live model: only ``lin``'s
-        params (inside an FSDP-wrapped module) get AllGather/ReduceScatter and
-        are physically sharded. The root-level ``extra`` param is unmarked, so it
-        stays full-size on both sides and its gradient is instead all-reduced
-        over the fsdp group (DDP fallback) — sharding it live while the graph
-        holds it replicated (no AllGather) would mismatch at ``run_traced_graph``
-        time.
-        """
-        cfg = PassConfig(fsdp_enabled=True, fsdp_degree=2)
-        plan = GraphParallelPlan().fsdp_mark("lin")
-        pas = FSDPPass(parallel_plan=plan)
-        gm = _lin_bias_extra_joint_graph()
-        model = _WrappedPlusRootParam()
-        before_extra = tuple(model.extra.shape)
-
-        with _patch_dist(world_size=2, rank=0, initialized=True):
-            # parallel_plan auto-filled from the pass (not kwargs), as the
-            # pipeline would do.
-            result = pas.run(gm, cfg, model=model, fsdp_group_name="fsdp")
-
-        self.assertIs(result, gm, "run() should return the same graph_module")
-        # Wrapped submodule sharded in place (dim 0, rank 0 of a 2-way shard)...
-        self.assertEqual(
-            tuple(model.lin.weight.shape),
-            (2, 4),
-            (
-                f"lin.weight [4,4] should shard to (2,4), "
-                f"got {tuple(model.lin.weight.shape)}"
-            ),
-        )
-        self.assertEqual(
-            tuple(model.lin.bias.shape),
-            (2,),
-            (f"lin.bias [4] should shard to (2,), got {tuple(model.lin.bias.shape)}"),
-        )
-        # ...while the unwrapped root-level param stays replicated.
-        self.assertEqual(
-            tuple(model.extra.shape),
-            before_extra,
-            (
-                f"extra is not in an FSDP-wrapped module -> must stay full-size, "
-                f"got {tuple(model.extra.shape)} expected {before_extra}"
-            ),
-        )
-        # Graph side: exactly the 2 wrapped params get AllGather; extra gets none.
-        self.assertEqual(
-            _count_targets(gm, "all_gather_into_tensor"),
-            2,
-            (
-                f"only lin.weight/lin.bias should all_gather, "
-                f"got {_count_targets(gm, 'all_gather_into_tensor')}"
-            ),
-        )
-        self.assertEqual(
-            _count_targets(gm, "reduce_scatter_tensor"),
-            2,
-            (
-                f"only lin.weight/lin.bias grads should reduce_scatter, "
-                f"got {_count_targets(gm, 'reduce_scatter_tensor')}"
-            ),
-        )
-        # The unmarked root-level param falls back to DDP: its gradient is
-        # all-reduced over the fsdp group (no shard, no gather).
-        fallback_ar = [
-            n
-            for n in gm.graph.nodes
-            if n.op == "call_function" and "all_reduce" in str(n.target)
-        ]
-        self.assertEqual(
-            len(fallback_ar),
-            1,
-            "unmarked 'extra' must get exactly one fallback all_reduce",
-        )
-        self.assertEqual(
-            fallback_ar[0].meta.get("comm_group"),
-            "fsdp",
-            "the DDP fallback must reduce over the fsdp group in fsdp mode",
-        )
-
 
 class TestFSDPPassDataParallelModes(unittest.TestCase):
     """DDP (replicate) and HSDP (hybrid_shard) semantics.
@@ -1217,44 +1102,7 @@ class TestFSDPPassDataParallelModes(unittest.TestCase):
 
 
 class TestFSDPPassHelpers(unittest.TestCase):
-    """Pure helpers: FQN matching, parent extraction, trainable-state filter."""
-
-    def test_param_belongs_to_fsdp_module_exact_and_pattern(self):
-        """Test exact-FQN and wildcard-pattern matching of ancestor modules."""
-        exact = FSDPPass(parallel_plan=GraphParallelPlan().fsdp_mark("lin"))
-        self.assertTrue(
-            exact._param_belongs_to_fsdp_module("lin.weight"),  # pylint: disable=protected-access
-            "exact fsdp_mark('lin') should match a param under module 'lin'",
-        )
-        self.assertFalse(
-            exact._param_belongs_to_fsdp_module("other.weight"),  # pylint: disable=protected-access
-            "exact wrap must not match an unrelated module",
-        )
-
-        pattern = FSDPPass(
-            parallel_plan=GraphParallelPlan().fsdp_mark_pattern("layers.*")
-        )
-        self.assertTrue(
-            pattern._param_belongs_to_fsdp_module("layers.0.lin.weight"),  # pylint: disable=protected-access
-            "pattern 'layers.*' should match an ancestor like 'layers.0.lin'",
-        )
-        self.assertFalse(
-            pattern._param_belongs_to_fsdp_module("lin.weight"),  # pylint: disable=protected-access
-            "pattern 'layers.*' must not match module 'lin'",
-        )
-
-    def test_param_belongs_to_fsdp_module_top_level_param_matches(self):
-        """Test a top-level (no module ancestor) param is matched by its own name.
-
-        ``_param_belongs_to_fsdp_module`` tests the param FQN itself before
-        walking ancestors, so a param directly on the root (``weight``) matches
-        a ``*`` plan or an explicit ``fsdp_mark("weight")``.
-        """
-        pas = FSDPPass(parallel_plan=GraphParallelPlan().fsdp_mark_pattern("*"))
-        self.assertTrue(
-            pas._param_belongs_to_fsdp_module("weight"),  # pylint: disable=protected-access
-            "top-level param 'weight' should match a '*' plan via its own FQN",
-        )
+    """Pure helpers: parent extraction, trainable-state filter."""
 
     def test_get_parent_module_fqn(self):
         """Test the parent-module FQN is the param FQN minus the leaf."""

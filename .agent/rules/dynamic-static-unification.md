@@ -10,7 +10,6 @@ paths:
 
 # Dynamic-Static Unification
 
-
 ## Scope And Principles
 
 - Prefer a single code path serving both eager and graph mode (FX trace / graph capture). Dual-path branches (`if compiling:` / `if is_graph_mode:`) are acceptable only at a sanctioned seam — see Code Style.
@@ -31,7 +30,7 @@ paths:
 In the joint graph, the Python of `train_fn` and of every `forward` executes only at trace time. Whatever it does to Python objects never happens again; only tensor operations are recorded and replayed.
 
 - **Python state is frozen.** A counter or flag updated in `forward` (`self.calls += 1`) and a draw from `random` or `numpy.random` keep their trace-time value on every replay while eager moves on. Carry step-dependent values in registered buffers (see State And Inputs Are Graph Inputs) or as tensor inputs, and draw randomness from `torch` on the compute device so the replayed ops re-sample.
-- **Logging runs once.** Print and log calls that read tensor values (`print(loss.item())`, `.tolist()`) run at trace time with symbolic placeholders (`loss zuf0`) and print nothing on replay. Log outside the traced function, as `GraphTrainer.train` does, and pass per-step metrics out through `loss_dict` as tensors. `item()` breaks capture only when its result is converted with `float()` / `bool()` or tested in `if` (`GuardOnDataDependentSymNode`); feeding it to a tensor op such as `torch._check_index` is the supported use.
+- **Logging runs once.** Print and log calls that read tensor values (`print(loss.item())`, `.tolist()`) run at trace time with symbolic placeholders (`loss zuf0`) and print nothing on replay. Log outside the traced function, in the training loop, and pass per-step metrics out through `loss_dict` as tensors. `item()` breaks capture only when its result is converted with `float()` / `bool()` or tested in `if` (`GuardOnDataDependentSymNode`); feeding it to a tensor op such as `torch._check_index` is the supported use.
 - **Hooks and mode flags are baked in.** Register forward and backward hooks, and set `train()` / `eval()`, before the first capture. A hook registered afterwards never fires in the joint graph, and a model switched to `eval()` after capture still replays dropout — neither raises. A mode change needs a separately captured graph.
 - **Never wrap tensor code in a bare `except Exception`.** The trace-time failure (for example the `GuardOnDataDependentSymNode` raised by `int(t.max())`) is caught, the fallback branch is recorded, and every later batch takes it. Let the error surface and fix the branch.
 

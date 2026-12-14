@@ -57,7 +57,7 @@ Execution Order:
 
 __all__ = ["PassPipeline"]
 
-from typing import TYPE_CHECKING, Any, List, Optional
+from typing import TYPE_CHECKING, Any, List
 
 from ..pass_config import PassConfig
 from .activation_checkpoint import ActivationCheckpointPass
@@ -71,7 +71,6 @@ from .parallel.pp_pass import PpPass
 
 if TYPE_CHECKING:
     from torch import fx
-    from ..graph_parallel_plan import GraphParallelPlan
 
 
 class PassPipeline:
@@ -80,20 +79,13 @@ class PassPipeline:
     Automatically builds Pass execution order based on parallel configuration.
     """
 
-    def __init__(
-        self,
-        pass_config: PassConfig,
-        parallel_plan: Optional["GraphParallelPlan"] = None,
-    ) -> None:
-        """Initialize the pipeline with a parallel config and optional plan.
+    def __init__(self, pass_config: PassConfig) -> None:
+        """Initialize the pipeline with a parallel config.
 
         Args:
             pass_config: Parallel configuration driving pass selection.
-            parallel_plan: Optional sharding plan forwarded to partitioning
-                passes (e.g. ``FSDPPass``).
         """
         self.config: PassConfig = pass_config
-        self.parallel_plan = parallel_plan
         self.passes: List[GraphPass] = []
 
     def build(self) -> "PassPipeline":
@@ -111,7 +103,7 @@ class PassPipeline:
 
         # 3. Execution layer: Parallel dimension partitioning
         if getattr(self.config, "fsdp_enabled", False):
-            self.passes.append(FSDPPass(parallel_plan=self.parallel_plan))
+            self.passes.append(FSDPPass())
         if self.config.fsdp_bucketing:
             self.passes.append(FsdpBucketingPass())
 
@@ -126,7 +118,7 @@ class PassPipeline:
         # submodules. Every graph-level pass (notably FsdpOverlapPass) must
         # therefore see the collectives before the split.
         if getattr(self.config, "pp_enabled", False):
-            self.passes.append(PpPass(parallel_plan=self.parallel_plan))
+            self.passes.append(PpPass())
 
         # 6. Terminal backend compilation: after this the FX graph wraps the
         # compiled callable and no further FX-graph-level pass may run.
@@ -154,40 +146,27 @@ class PassPipeline:
         Args:
             graph_module: The FX GraphModule to transform.
             **kwargs: Extra keyword arguments forwarded to every pass
-                (e.g. ``model`` / ``fsdp_group_name``). ``parallel_plan``
-                is auto-filled from the pipeline's plan when omitted.
+                (e.g. ``model`` / ``fsdp_group_name``).
 
         Returns:
             The transformed graph module.
         """
-        # Ensure the parallel_plan is always available to passes that need
-        # it (FSDPPass reads it from kwargs), even if the caller did not
-        # pass it explicitly.
-        if "parallel_plan" not in kwargs and self.parallel_plan is not None:
-            kwargs["parallel_plan"] = self.parallel_plan
-
         config = self.config
         for graph_pass in self.passes:
             graph_module = graph_pass.run(graph_module, config, **kwargs)
         return graph_module
 
     @classmethod
-    def from_config(
-        cls,
-        config: PassConfig,
-        parallel_plan: Optional["GraphParallelPlan"] = None,
-    ) -> "PassPipeline":
+    def from_config(cls, config: PassConfig) -> "PassPipeline":
         """Create Pipeline from configuration.
 
         Args:
             config: Parallel configuration driving pass selection.
-            parallel_plan: Optional sharding plan forwarded to partitioning
-                passes.
 
         Returns:
             The built pipeline, ready to ``run``.
         """
-        return cls(config, parallel_plan).build()
+        return cls(config).build()
 
 
 class DeadCodeEliminationPass(GraphPass):
