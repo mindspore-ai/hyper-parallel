@@ -19,6 +19,8 @@ from typing import Any
 import torch
 from torch import nn
 from hyper_parallel.components.functional.mhc_pre import mhc_pre
+from hyper_parallel.components.ops import mhc_pre as selectable_mhc_pre
+from hyper_parallel.components.ops import ops
 from ._utils import (_validate_settings, _num_stream, _required_attribute, _required_config_value,
                          _parameter, _validate_parameter_layout)
 
@@ -129,7 +131,8 @@ class MhcPreModule(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Prepare hidden states and return the MHC mixing coefficients."""
         gamma = self.norm_gamma if self.mhc_use_gamma else None
-        return mhc_pre(
+        pre = selectable_mhc_pre if ops.get_backends().get("mhc_pre") == "tile_kernels" else mhc_pre
+        return pre(
             x,
             self.phi.weight,
             self.branch_alpha,

@@ -108,6 +108,14 @@ def assert_precision(
 
     Zero reference tensors require exact zeros. Diagnostics include the worst
     coordinate, absolute/relative errors, relative L2 and cosine similarity.
+
+    Args:
+        actual: Operator output.
+        expected: Reference output.
+        dtype: Computation precision.
+        backward: Whether the values are gradients.
+        label: Context for failures.
+        tolerance: Optional comparison limits.
     """
     if actual.shape != expected.shape or actual.dtype != expected.dtype or actual.device != expected.device:
         raise AssertionError(
@@ -117,6 +125,10 @@ def assert_precision(
     if not actual.is_floating_point():
         torch.testing.assert_close(actual, expected, rtol=0, atol=0, msg=f"{label}: discrete values differ")
         return
+    if actual.element_size() == 1:
+        # Compare FP8 numerically on the host after validating original metadata.
+        actual = actual.detach().cpu().float()
+        expected = expected.detach().cpu().float()
     if not torch.isfinite(actual).all() or not torch.isfinite(expected).all():
         raise AssertionError(
             f"{label}: actual_nonfinite={(~torch.isfinite(actual)).sum().item()}, "
@@ -189,7 +201,11 @@ def _evaluate(case: PrecisionCase, operation: Callable[..., Any], device: str) -
         values = torch.autograd.grad(sum(terms), tuple(differentiable.values()), allow_unused=True)
         gradients.update(zip(differentiable, values))
     for name, tensor in leaves.items():
-        torch.testing.assert_close(tensor, saved[name], atol=0, rtol=0, msg=f"{case.name}: input {name} mutated")
+        snapshot = saved[name]
+        if tensor.is_floating_point() and tensor.element_size() == 1:
+            # Preserve every FP8 bit without requiring a device FP8 comparison kernel.
+            tensor, snapshot = tensor.view(torch.uint8), snapshot.view(torch.uint8)
+        torch.testing.assert_close(tensor, snapshot, atol=0, rtol=0, msg=f"{case.name}: input {name} mutated")
     return outputs, gradients
 
 

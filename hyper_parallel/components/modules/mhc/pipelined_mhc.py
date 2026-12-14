@@ -20,7 +20,7 @@ from math import isfinite
 import torch
 from torch import nn
 from torch.nn import functional as F
-from hyper_parallel.components.ops import mhc_post, sinkhorn
+from hyper_parallel.components.ops import mhc_post, mhc_split_mixes, ops, sinkhorn
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from ._utils import _validate_settings
 
@@ -149,17 +149,20 @@ class PipelinedMhcModule(nn.Module):
             flattened, self.fn.float()
         )
         num_stream = self.hc_mult
-        pre, post, residual = mix.split(
-            [num_stream, num_stream, num_stream * num_stream], dim=-1
-        )
-        pre_bias, post_bias, residual_bias = self.base.split(
-            [num_stream, num_stream, num_stream * num_stream]
-        )
-        pre_scale, post_scale, residual_scale = self.scale.unbind(0)
-        pre = torch.sigmoid(pre * pre_scale + pre_bias) + self.hc_eps
-        post = 2 * torch.sigmoid(post * post_scale + post_bias)
-        residual = residual.view(*residual.shape[:-1], num_stream, num_stream)
-        residual = residual * residual_scale + residual_bias.view(num_stream, num_stream)
+        if ops.get_backends().get("mhc_pre") == "tile_kernels":
+            pre, post, residual = mhc_split_mixes(mix, self.scale, self.base, num_stream, epsilon=self.hc_eps)
+        else:
+            pre, post, residual = mix.split(
+                [num_stream, num_stream, num_stream * num_stream], dim=-1
+            )
+            pre_bias, post_bias, residual_bias = self.base.split(
+                [num_stream, num_stream, num_stream * num_stream]
+            )
+            pre_scale, post_scale, residual_scale = self.scale.unbind(0)
+            pre = torch.sigmoid(pre * pre_scale + pre_bias) + self.hc_eps
+            post = 2 * torch.sigmoid(post * post_scale + post_bias)
+            residual = residual.view(*residual.shape[:-1], num_stream, num_stream)
+            residual = residual * residual_scale + residual_bias.view(num_stream, num_stream)
         residual = sinkhorn(residual, self.hc_sinkhorn_iters, self.hc_eps)
         return pre, post, residual
 
