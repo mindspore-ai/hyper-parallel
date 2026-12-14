@@ -13,31 +13,25 @@
 # limitations under the License.
 # ============================================================================
 
-"""Orchestrate performance optimization and profile reuse."""
+"""Bridge the search runtime to performance measurements and progress."""
 
 import hashlib
 import json
 from collections.abc import Iterator
 from dataclasses import replace
-from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from corsi.contracts.models import CachedRollout, Decision, OperatorContext, RolloutPlan, TrainTask, VersionSummary
 from corsi.orchestration.context import OrchestrationContext
-from corsi.contracts.validation import InvalidEvaluationResult, InvalidOperatorOutput, OperatorConfigurationError
+from corsi.contracts.validation import InvalidEvaluationResult, InvalidOperatorOutput
 from corsi.kernel.execution.supervisor import ExecutionFailed
-from corsi.substrate.configuration import fields, number
 from corsi.substrate.json_io import load_json_strict
 from corsi.substrate.metering.llm_meter import BudgetExhausted
 from corsi.substrate.storage._archive_storage import read_regular
-from library.common.operators.gate.simple_hillclimb_gate import SimpleHillclimbGate
-from library.common.operators.rollout.cached_failure_sampler import CachedFailureSampler
-from library.common.orchestrators.default import DefaultOrchestrator
-
-from data.delivery import OPTIMIZATION_REPORT
-from data.evidence import AcceptanceResult
+from benchmark.settings import execution_profiles
+from agent.delivery import OPTIMIZATION_REPORT
+from benchmark.evidence import AcceptanceResult
 from log import Progress, attempt_number
 from util import require
 
@@ -45,67 +39,6 @@ from util import require
 def passed(report: dict) -> bool:
     """Check that every planned evaluation completed successfully."""
     return bool(report.get("complete")) and report["valid"] == report["planned"]
-
-
-def normalize_config(config: dict) -> dict:
-    """Resolve the optional search stop target."""
-    return fields(config, {"target_mfu_percent": None})
-
-
-def prepare(config: dict, **requirements) -> tuple:
-    """Return the search configuration without additional artifacts."""
-    return normalize_config(config), {}, False
-
-
-class PerformanceGate(SimpleHillclimbGate):
-    """Compare formal Val scores with a relative MFU improvement margin."""
-
-    def __init__(self, noise_fraction: float):
-        super().__init__(strict=True)
-        self.noise_fraction = number(noise_fraction, "noise_fraction", inclusive=True)
-
-    @classmethod
-    def normalize_config(cls, config, *, base_dir):
-        value = fields(config, {}, ("noise_fraction",))
-        return {"noise_fraction": cls(**value).noise_fraction}
-
-    def decide(self, candidate_val, parent_val, ctx):
-        if ctx.config["primary_metric"] != "mfu_percent" or ctx.config["direction"] != "maximize":
-            raise OperatorConfigurationError("Performance gate requires maximizing MFU")
-
-        comparison = super().decide(candidate_val, parent_val, ctx)
-        parent = parent_val["metrics"]["mfu_percent"]
-        candidate = candidate_val["metrics"]["mfu_percent"]
-        threshold = Decimal(str(parent)) * (1 + Decimal(str(self.noise_fraction)))
-        accepted = comparison.accepted and Decimal(str(candidate)) > threshold
-        return Decision(accepted, json.dumps({
-            "metric": "mfu_percent",
-            "parent": parent,
-            "candidate": candidate,
-            "noise_fraction": self.noise_fraction,
-            "required_mfu_exclusive": float(threshold),
-            "accepted": accepted,
-        }, sort_keys=True))
-
-
-class Orchestrator(DefaultOrchestrator):
-    """Require a usable baseline before starting candidate search."""
-
-    def run(self, ctx: OrchestrationContext) -> dict:
-        """Run the default search with the MFU stopping and cache policies."""
-        return super().run(replace(ctx, runtime=PerformanceRuntime(ctx)))
-
-    @staticmethod
-    def attempt(runtime: "PerformanceRuntime", attempt: str, versions: list, history: list) -> None:
-        """Record each try, including failures before a candidate exists."""
-        with runtime.progress.iteration(attempt) as result:
-            DefaultOrchestrator.attempt(runtime, attempt, versions, history)
-            event = runtime.terminal(attempt)
-            result.update(
-                parent=(event.get("parent") or {}).get("snapshot_id"),
-                accepted=event["status"] == "promoted",
-                outcome=event["status"],
-            )
 
 
 class PerformanceRuntime:
@@ -117,10 +50,6 @@ class PerformanceRuntime:
         self.progress = Progress(output, self.runtime.run_id)
         self.target = ctx.config["target_mfu_percent"]
         self.accepted_snapshot: str | None = None
-
-    def __getattr__(self, name):
-        # 默认编排仍负责算子调用和恢复，这里仅覆盖本集成的验证与晋级策略。
-        return getattr(self.runtime, name)
 
     def rounds(self, method: str, start: int) -> Iterator[int]:
         """Let the task deadline or MFU target bound the search."""
@@ -142,7 +71,11 @@ class PerformanceRuntime:
             return self._diagnose(operator, stage_input, key, **options)
         if operator.stage == "optimize":
             options = self._with_implementation_history(stage_input["attempt"], options)
-        return self.progress.call(self.runtime, operator, stage_input=stage_input, key=key, **options)
+        value = self.progress.call(self.runtime, operator, stage_input=stage_input, key=key, **options)
+        if operator.stage == "optimize":
+            # 终态提交前保存摘要，恢复后生成的经验也能拿到本轮实现说明。
+            self._record_implementation(stage_input["attempt"], value.get("snapshot_id"))
+        return value
 
     def _diagnose(self, operator: Any, stage_input: dict, key: str, **options) -> Any:
         parent = stage_input["parent"]
@@ -176,12 +109,12 @@ class PerformanceRuntime:
 
     def evaluate(self, key: str, snapshot_id: str, split: str, *args, **options) -> dict:
         """Check a qualifying baseline immediately after its short validation."""
-        with self.progress.stage(key, snapshot_id=snapshot_id) as result:
-            report = self.runtime.evaluate(key, snapshot_id, split, *args, **options)
-            result.update(self.progress.evaluation(report))
-        if key == "baseline" and not passed(report):
-            # 默认编排只检查 complete；本集成还要求基线的每次测量均成功评分。
-            return dict(report, complete=False)
+        if key == "baseline":
+            report = self.runtime.evaluation_report("baseline")
+        else:
+            with self.progress.stage(key, snapshot_id=snapshot_id) as result:
+                report = self.runtime.evaluate(key, snapshot_id, split, *args, **options)
+                result.update(self.progress.evaluation(report))
         if split == "val":
             self._verify_target(snapshot_id, report)
         return report
@@ -197,7 +130,6 @@ class PerformanceRuntime:
     def record_experience(self, event: dict, **options):
         """Attempt full acceptance after the candidate's promotion is durable."""
         result = self.runtime.record_experience(event, **options)
-        self._record_implementation(event)
         if event["status"] == "promoted":
             snapshot_id = event["candidate"]["snapshot_id"]
             # 新执行和恢复执行都会经过此处，覆盖晋级后、验收前中断的情况。
@@ -205,8 +137,7 @@ class PerformanceRuntime:
             self._verify_target(snapshot_id, self.runtime.validation_report(snapshot_id), event["attempt_id"])
         return result
 
-    def _record_implementation(self, event: dict) -> None:
-        attempt = event["attempt_id"]
+    def _record_implementation(self, attempt: str, snapshot_id: str | None) -> None:
         key = f"implementation:{attempt}"
         if self.runtime.load_state(key) is not None:
             return
@@ -215,7 +146,7 @@ class PerformanceRuntime:
         except InvalidOperatorOutput:
             artifact = None
         try:
-            session = (artifact or {}).get("session_id") or self.progress.optimization_session(attempt)
+            session = (artifact or {}).get("session_id")
             if session is None:
                 return
             session_id = str(UUID(session))
@@ -231,8 +162,8 @@ class PerformanceRuntime:
                         delivery_file=str(archive / "delivery.json"))
         if "optimization" in delivery:
             evidence.update(delivery["optimization"], report_file=str(archive / "outputs" / OPTIMIZATION_REPORT))
-        if changed_files and event.get("candidate"):
-            diff = self.progress.output / "performance" / "run" / "experience" / f"{attempt}-input.json"
+        if changed_files and snapshot_id:
+            diff = self.progress.output / "run" / "experience" / f"{attempt}-input.json"
             evidence["diff_file"] = str(diff)
         if delivery["validation_errors"]:
             evidence["validation_errors"] = delivery["validation_errors"]
@@ -250,9 +181,10 @@ class PerformanceRuntime:
         tasks = []
         for task in self.runtime.tasks:
             if task.split == "val":
-                inputs = dict(task.public_input, verification=True)
+                profile = execution_profiles(task.public_input["evaluation"])["test"]
+                inputs = dict(task.public_input, verification=True, execution=profile)
                 content_id = hashlib.sha256(f"{task.content_id}:full-verification".encode()).hexdigest()
-                tasks.append(replace(task, task_id=f"{task.task_id}-verification",
+                tasks.append(replace(task, task_id=profile["name"],
                                      content_id=content_id, public_input=inputs))
         evaluation_id = f"full-verification:{snapshot_id}"
         try:
@@ -287,29 +219,3 @@ class PerformanceRuntime:
                 acceptance_passed=True, acceptance_evaluation=acceptance.evaluation_id,
             )
         return self.runtime.finish(reason, versions)
-
-
-def _profile_available(report: dict) -> bool:
-    items = report.get("items", ())
-    for item in items:
-        profiles = item.get("public_feedback", {}).get("profiles", ())
-        if not profiles or any(
-            not profile["profile_artifacts"] or
-            not all((Path(profile["directory"]) / path).is_file() for path in profile["profile_artifacts"])
-            for profile in profiles
-        ):
-            return False
-    return bool(items)
-
-
-
-class ProfileRollout(CachedFailureSampler):
-    """Reuse only successful Train profiles."""
-
-    def plan_rollout(
-        self, parent: VersionSummary, train_tasks: tuple[TrainTask, ...],
-        cached_results: tuple[CachedRollout, ...], ctx: OperatorContext,
-    ) -> RolloutPlan:
-        """Filter unusable cache entries before planning the rollout."""
-        ready = tuple(cache for cache in cached_results if passed(cache.report) and _profile_available(cache.report))
-        return super().plan_rollout(parent, train_tasks, ready, ctx)

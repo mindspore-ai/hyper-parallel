@@ -21,8 +21,7 @@ from dataclasses import asdict, dataclass
 from math import isfinite
 from pathlib import Path
 
-from corsi.substrate.configuration import number
-from corsi.substrate.json_io import write_json_atomic
+import json
 
 DEFAULT_TIMEOUT = 7 * 24 * 60 * 60
 
@@ -33,7 +32,7 @@ class OptimizationTask:
 
     model_dir: Path
     source_root: Path
-    constraints_file: Path
+    constraints_file: Path | None
     output: Path
     gbs: int
     mbs: int
@@ -45,8 +44,9 @@ class OptimizationTask:
     def parse(cls, argv: list[str] | None) -> "OptimizationTask":
         """解析参数并验证任务边界。"""
         parser = argparse.ArgumentParser(description="Optimize model MFU")
-        for name in ("model-dir", "source-root", "constraints-file", "output"):
+        for name in ("model-dir", "source-root", "output"):
             parser.add_argument(f"--{name}", type=lambda value: Path(value).resolve(), required=True)
+        parser.add_argument("--constraints-file", type=lambda value: Path(value).resolve())
         for name in ("gbs", "mbs", "seq"):
             parser.add_argument(f"--{name}", type=int, required=True)
         parser.add_argument("--time-budget-minutes", type=float)
@@ -67,22 +67,19 @@ class OptimizationTask:
             parser.error("Output overlaps source")
         return task
 
-    @property
-    def input_paths(self) -> dict[str, str]:
-        """返回传入 Agent 和 Benchmark 的归档路径。"""
-        return {
-            "task_file": str(self.output / "task.json"),
-        }
-
-    def archive(self) -> None:
-        """将任务与约束写到输出根目录。"""
-        constraints = self.constraints_file.read_text(encoding="utf-8")
-        self.output.mkdir(parents=True)
+    def inputs(self) -> dict:
+        """Collect the task and constraints for prompts and evaluation requests."""
         record = {key: str(value) if isinstance(value, Path) else value for key, value in asdict(self).items()}
-        write_json_atomic(self.output / "task.json", dict(record, constraints=constraints))
+        constraints = self.constraints_file.read_text(encoding="utf-8") if self.constraints_file else ""
+        return dict(record, constraints=constraints)
+
+    @staticmethod
+    def prompt_context(inputs: dict) -> str:
+        """Format the task without another on-disk input file."""
+        return json.dumps(inputs, ensure_ascii=False, indent=2)
 
     def remaining(self, started: float) -> float | None:
         """从同一起点扣除已用时间，避免性能阶段重新计时。"""
         if self.time_budget_minutes is None:
             return None
-        return number(self.time_budget_minutes * 60 - (time.monotonic() - started), "remaining budget")
+        return max(0.0, self.time_budget_minutes * 60 - (time.monotonic() - started))

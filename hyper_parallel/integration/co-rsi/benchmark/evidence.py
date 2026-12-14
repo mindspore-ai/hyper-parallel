@@ -29,7 +29,7 @@ from corsi.substrate.json_io import load_json_strict
 from corsi.substrate.storage._archive_storage import artifact_digest, read_regular
 
 from util import require
-from .plan import EvaluationPlan
+from .settings import EvaluationSettings
 
 EXECUTION_ID = re.compile(r"evaluation:[0-9a-f]{64}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -153,7 +153,7 @@ class ExecutionEvidence:
     manifest: dict = field(repr=False)
 
     @classmethod
-    def from_path(cls, directory: Path) -> "ExecutionEvidence":
+    def from_path(cls, directory: Path, *, profile: bool) -> "ExecutionEvidence":
         directory = Path(directory)
         documents = {"evidence.json": read_regular(directory, "evidence.json")}
         data = load_json_strict(documents["evidence.json"])
@@ -173,7 +173,7 @@ class ExecutionEvidence:
             files[name] = digest
         require("request.json" in files, "Missing request in evidence manifest")
         documents["request.json"] = read_regular(directory, "request.json")
-        if split == "train":
+        if profile:
             measurement = ProfileEvidence.from_dict(data, files)
         else:
             require("precision.json" in files, "Missing precision report in evidence manifest")
@@ -233,6 +233,35 @@ class ExecutionEvidence:
         if isinstance(self.measurement, TimingEvidence):
             self._validate_rank_timings(ranks)
 
+    def memory_summary(self, allocator_conf: str) -> dict:
+        """Aggregate the largest device peak across all validated ranks."""
+        by_rank = {}
+        for record in self.manifest["ranks"]:
+            rank = record["rank"]
+            memory = record.get("memory")
+            require(isinstance(memory, dict), f"Missing memory evidence for rank {rank}")
+            require(memory.get("allocator_conf") == allocator_conf, f"Allocator config differs for rank {rank}")
+            allocated = integer(memory.get("peak_allocated_bytes"), f"rank {rank} peak allocated", 1)
+            reserved = integer(memory.get("peak_reserved_bytes"), f"rank {rank} peak reserved", allocated)
+            by_rank[str(rank)] = dict(peak_allocated_bytes=allocated, peak_reserved_bytes=reserved)
+        return dict(
+            allocator_conf=allocator_conf,
+            by_rank=by_rank,
+            peak_allocated_bytes=max(record["peak_allocated_bytes"] for record in by_rank.values()),
+            peak_reserved_bytes=max(record["peak_reserved_bytes"] for record in by_rank.values()),
+        )
+
+    def host_memory_summary(self) -> dict:
+        """Aggregate peak worker RSS only when every rank has reported it."""
+        by_rank = {}
+        for record in self.manifest["ranks"]:
+            value = record.get("peak_host_rss_bytes")
+            if value is not None:
+                rank = record["rank"]
+                by_rank[str(rank)] = integer(value, f"rank {rank} peak host RSS", 1)
+        peak = max(by_rank.values()) if len(by_rank) == self.manifest["world_size"] else None
+        return dict(peak_rank_rss_bytes=peak, by_rank=by_rank)
+
     def _validate_rank_timings(self, ranks: list[dict]) -> None:
         measurement = self.measurement
         for step, seconds in zip(measurement.timed_steps, measurement.step_seconds):
@@ -244,16 +273,15 @@ class ExecutionEvidence:
             # MFU 使用最慢 rank 的耗时，防止把单个较快设备的时间作为全局时间。
             require(math.isclose(seconds, max(rank_times), rel_tol=1e-9), f"Invalid slowest-rank timing: step {step}")
 
-    def validate_precision(self, plan: EvaluationPlan, split: str) -> None:
+    def validate_precision(self, settings: EvaluationSettings, checked_steps: list[int]) -> None:
         """Require structured precision coverage and the requested tolerances."""
         report = self.measurement.precision_report
-        expected = [1] if split == "val" else list(range(1, plan.policy.final_steps + 1))
-        require(report.get("checked_steps") == expected, "Incomplete precision step coverage")
+        require(report.get("checked_steps") == checked_steps, "Incomplete precision step coverage")
         tolerances = report.get("tolerances")
         require(isinstance(tolerances, dict), "Missing precision tolerances")
-        require(tolerances.get("loss_rtol") == plan.policy.loss_rtol
-                and tolerances.get("grad_norm_rtol") == plan.policy.grad_norm_rtol,
-                "Precision tolerances differ from plan")
+        require(tolerances.get("loss_rtol") == settings.loss_rtol
+                and tolerances.get("grad_norm_rtol") == settings.grad_norm_rtol,
+                "Precision tolerances differ from the request")
         checks = report.get("checks")
         require(isinstance(checks, dict), "Missing precision checks")
         for name in ("loss", "grad_norm", "initial_state", "learning_rate", "input_hashes"):

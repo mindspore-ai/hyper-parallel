@@ -1,6 +1,10 @@
 ## 输入
 
-任务 $task_file、评测计划 $plan_file、本轮 Train profile 和当前无 profile 的 Val 基线。历史 Val 用于校准收益估算。
+任务：
+
+$task
+
+结合本轮 profile、正式短测基线与历史候选测量。
 
 ## 诊断
 

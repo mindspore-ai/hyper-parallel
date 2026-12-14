@@ -13,4 +13,9 @@
 # limitations under the License.
 # ============================================================================
 
-"""Data models grouped by their consumers in the integration."""
+"""Run the Agent command adapter."""
+
+from . import main
+
+if __name__ == "__main__":
+    raise SystemExit(main())

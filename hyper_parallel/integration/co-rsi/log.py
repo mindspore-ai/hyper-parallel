@@ -16,8 +16,6 @@
 """Append a human-readable progress event per stage transition."""
 
 import json
-import os
-import re
 import sys
 import time
 from collections.abc import Iterator
@@ -62,27 +60,6 @@ class Progress:
                 stream.write(line.encode("utf-8"))
         except (OSError, TypeError, ValueError) as exc:
             print(f"Cannot append progress event: {exc}", file=sys.stderr)
-
-    def optimization_session(self, attempt: str) -> str | None:
-        """Find a session that exited before Co-RSI committed its artifacts."""
-        try:
-            data = (self.output / "progress.jsonl").read_text(encoding="utf-8")
-        except OSError:
-            return None
-        decoder = json.JSONDecoder()
-        session_id = None
-        index = attempt_number(attempt)
-        while data := data.lstrip():
-            try:
-                event, end = decoder.raw_decode(data)
-            except ValueError:
-                break
-            data = data[end:]
-            if (event.get("run_id"), event.get("attempt"), event.get("stage"), event.get("status")) == (
-                self.run_id, index, "optimize", "session_started",
-            ):
-                session_id = event.get("session_id")
-        return session_id
 
     @contextmanager
     def stage(self, name: str, **fields) -> Iterator[dict]:
@@ -149,50 +126,22 @@ class Progress:
                 execution_id = execution.get("execution_id")
                 break
         fields = dict(execution_id=execution_id, snapshot_id=report.get("snapshot_id"))
+        feedback = item.get("public_feedback") or {}
+        measurements = feedback.get("measurements") or {}
         failed = not report.get("complete") or report.get("valid") != report.get("planned")
         if failed:
             reason = item.get("reason") or report.get("warning") or report.get("reason") or "Evaluation failed"
             fields.update(status="failed", error=_message(reason))
         elif report.get("split") != "train":
-            feedback = item.get("public_feedback") or {}
             fields.update(
                 mfu=report.get("metrics", {}).get("mfu_percent"),
-                step_s=feedback.get("step_seconds"),
-                precision=feedback.get("precision", {}).get("status"),
+                step_s=measurements.get("step_seconds"),
+                precision=measurements.get("precision_status"),
             )
-        if execution_id and re.fullmatch(r"evaluation:[0-9a-f]{64}", execution_id):
-            _read_trainer_log(self.output / "performance" / "benchmark" / execution_id / "trainer.log", fields)
+        if measurements:
+            fields["measurements"] = measurements
+            fields["peak_memory_gib"] = measurements["peak_device_allocated_bytes"] / 2**30
         return fields
-
-
-def _last_event(path: Path) -> dict:
-    """Read the last event in either compact or indented logs."""
-    with path.open("rb") as stream:
-        size = stream.seek(0, os.SEEK_END)
-        window = 4096
-        while True:
-            offset = max(0, size - window)
-            stream.seek(offset)
-            tail = stream.read(size - offset)
-            # Only a top-level object starts with an unindented opening brace.
-            start = tail.rfind(b"\n{") + 1
-            if start or offset == 0:
-                return json.loads(tail[start:])
-            window *= 2
-
-
-def log_agent_session(output: Path, session_id: str) -> None:
-    """Attach a newly allocated worker session to the active serial operator."""
-    # The controller waits in runtime.call while the worker starts. Only the
-    # immediately preceding dispatch can identify this session's attempt.
-    try:
-        event = _last_event(output / "progress.jsonl")
-        if event["stage"] in ("diagnose", "optimize") and event["status"] == "started":
-            progress = Progress(output, event["run_id"])
-            progress.write(event["stage"], "session_started", attempt=event["attempt"], session_id=session_id)
-    except (OSError, IndexError, KeyError, TypeError, ValueError):
-        # Standalone invocations may not have a controller or a progress file.
-        return
 
 
 def _session_id(runtime: Any, key: str) -> str | None:
@@ -204,18 +153,3 @@ def _session_id(runtime: Any, key: str) -> str | None:
         # Failed operators can exit before committing their artifacts.
         print(f"Cannot read session for {key}: {exc}", file=sys.stderr)
         return None
-
-
-def _read_trainer_log(path: Path, fields: dict) -> None:
-    """Read the rank-zero peak and surface OOM when grading only reports missing evidence."""
-    try:
-        with path.open(encoding="utf-8", errors="replace") as stream:
-            for line in stream:
-                peak = re.search(r"VRAM usage .*max ([0-9]+(?:\.[0-9]+)?)GB", line)
-                if peak:
-                    fields["peak_memory_gib"] = max(float(peak[1]), fields.get("peak_memory_gib", 0))
-                if "error" in fields and "out of memory" in line.lower():
-                    fields["error"] = _message(line)
-                    break
-    except OSError:
-        pass

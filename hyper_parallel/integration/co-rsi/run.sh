@@ -19,7 +19,6 @@ output=$2
 source_root=$3
 root=/home/hzk/rsi-1130
 corsi_dir=$root/co/co-rsi
-experiment=$root/exp/hf-mfu-smollm2-4dT9Kmq6
 # CANN 运行时需要加载真实驱动库。
 export LD_LIBRARY_PATH=$(printf '%s' "${LD_LIBRARY_PATH:-}" | tr ':' '\n' | sed '/devlib/d; /^$/d' | paste -sd:)
 export PATH="$root:$root/env/bin:$PATH"
@@ -29,10 +28,14 @@ export NO_PROXY=localhost,127.0.0.1,::1
 export PYTHONPATH="$algorithm_dir:$corsi_dir:$corsi_dir/src:$corsi_dir/.venv/lib/python3.13/site-packages:$root/hyper-parallel:$root/env"
 export HF_MFU_ADAPTER_PYTHON=/tmp/hf-mfu-python313/bin/python3.13
 cd "$corsi_dir"
+constraints=()
+if [[ -n ${HF_MFU_CONSTRAINTS_FILE:-} ]]; then
+    constraints=(--constraints-file "$HF_MFU_CONSTRAINTS_FILE")
+fi
 exec "$HF_MFU_ADAPTER_PYTHON" -u "$algorithm_dir/main.py" \
     --model-dir "$root/data/SmolLM2-360M" \
     --source-root "$source_root" \
-    --constraints-file "${HF_MFU_CONSTRAINTS_FILE:-$experiment/constraints.md}" \
+    "${constraints[@]}" \
     --output "$output" \
     --gbs "${HF_MFU_GBS:-8}" --mbs "${HF_MFU_MBS:-1}" --seq "${HF_MFU_SEQ:-2048}" \
     --time-budget-minutes "${HF_MFU_TIME_BUDGET_MINUTES:-300}" \

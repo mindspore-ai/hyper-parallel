@@ -34,11 +34,9 @@ from corsi.substrate.json_io import load_json_strict
 from corsi.substrate.process.command import terminate
 from corsi.substrate.storage._archive_storage import open_regular
 
-from data.delivery import OPTIMIZATION_REPORT, AgentDelivery, AgentFileChange, OptimizationReport
-from log import log_agent_session
+from .delivery import OPTIMIZATION_REPORT, AgentDelivery, AgentFileChange, OptimizationReport
 
 
-RUNNER = Path(__file__).resolve()
 FileState = tuple[Literal["file"], str, int] | tuple[Literal["link"], str] | tuple[Literal["special"]]
 
 
@@ -48,7 +46,7 @@ def run_agent(workspace: Path, prompt: str, *, chat_root: Path, role: str, timeo
     session_id = session_id or str(uuid4())
     archive = chat_root / session_id
     archive.mkdir(parents=True, mode=0o700, exist_ok=True)
-    command = [sys.executable, str(RUNNER), str(archive.parent), session_id, role, "-"]
+    command = [sys.executable, "-m", "agent", str(archive.parent), session_id, role, "-"]
     chat_path = archive / "chat.jsonl"
     error_path = archive / "stderr.log"
     with (
@@ -67,13 +65,17 @@ def run_agent(workspace: Path, prompt: str, *, chat_root: Path, role: str, timeo
         raise ValueError(f"Agent {role} failed: {chat_path}")
 
 
-def _snapshot(workspace: Path) -> dict[str, FileState]:
+def _snapshot(workspace: Path, excluded: set[str]) -> dict[str, FileState]:
     files = {}
     for directory, subdirs, filenames in os.walk(workspace):
         folder = Path(directory)
         subdirs[:] = [name for name in subdirs if name not in {".git", "__pycache__"}]
+        if folder == workspace:
+            subdirs[:] = [name for name in subdirs if name not in excluded]
         linked_dirs = [name for name in subdirs if (folder / name).is_symlink()]
         for name in filenames + linked_dirs:
+            if folder == workspace and excluded and name == "progress.jsonl":
+                continue
             if not name.endswith(".pyc"):
                 path = folder / name
                 files[path.relative_to(workspace).as_posix()] = _file_state(path)
@@ -96,6 +98,8 @@ def _run_and_log(workspace: Path, archive: Path, prompt: Path) -> int:
         "--skip-git-repo-check", "--output-last-message", str(archive / "last-message.txt"), "-",
     ]
     chat_path = archive / "chat.jsonl"
+    # Agent 终态从实时事件取得，会话日志只用于事后回看。
+    completed = failed = False
     with (
         prompt.open("rb") as stdin,
         chat_path.open("w", encoding="utf-8") as chat,
@@ -108,12 +112,14 @@ def _run_and_log(workspace: Path, archive: Path, prompt: Path) -> int:
             if event.get("type") == "error" and str(event.get("message", "")).startswith("Reconnecting... "):
                 event["type"] = "transport.retry"
                 line = json.dumps(event) + "\n"
+            kind = event.get("type")
+            completed |= kind == "turn.completed"
+            failed |= kind in ("turn.failed", "error")
             print(line, end="", flush=True)
             chat.write(line)
             chat.flush()
         exit_code = agent.wait()
-    with chat_path.open(encoding="utf-8", errors="replace") as chat:
-        return 0 if agent_cli.completion("codex", exit_code, chat) else (exit_code or 1)
+    return 0 if exit_code == 0 and completed and not failed else (exit_code or 1)
 
 
 def _archive_changes(workspace: Path, archive: Path, before: dict[str, FileState],
@@ -195,7 +201,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("role")
     parser.add_argument("prompt_source")
     args = parser.parse_args(argv)
-    log_agent_session(args.chat_root.parent, args.session_id)
     content = sys.stdin.buffer.read() if args.prompt_source == "-" else Path(args.prompt_source).read_bytes()
     required_outputs = _required_outputs(content.decode("utf-8"))
     workspace = Path.cwd()
@@ -212,9 +217,10 @@ def main(argv: list[str] | None = None) -> int:
     prompt = archive / "prompt.md"
     prompt.write_bytes(content)
 
-    before = _snapshot(workspace)
+    excluded = {"chat", "run", "benchmark"} if workspace == args.chat_root.parent.resolve() else set()
+    before = _snapshot(workspace, excluded)
     exit_code = _run_and_log(workspace, archive, prompt)
-    after = _snapshot(workspace)
+    after = _snapshot(workspace, excluded)
     changes = _archive_changes(workspace, archive, before, after)
     errors = _validate_outputs(workspace, required_outputs, before, after)
     optimization = None
@@ -234,7 +240,3 @@ def main(argv: list[str] | None = None) -> int:
         delivery["optimization"] = optimization
     (archive / "delivery.json").write_text(json.dumps(delivery, indent=2) + "\n", encoding="utf-8")
     return exit_code
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
