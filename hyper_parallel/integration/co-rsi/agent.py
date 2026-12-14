@@ -34,15 +34,17 @@ from corsi.substrate.process.command import terminate
 from corsi.substrate.storage._archive_storage import open_regular
 
 from data.delivery import AgentDelivery, AgentFileChange
+from log import log_agent_session
 
 
 RUNNER = Path(__file__).resolve()
 FileState = tuple[Literal["file"], str, int] | tuple[Literal["link"], str] | tuple[Literal["special"]]
 
 
-def run_agent(workspace: Path, prompt: str, *, chat_root: Path, role: str, timeout: float) -> None:
+def run_agent(workspace: Path, prompt: str, *, chat_root: Path, role: str, timeout: float,
+              session_id: str | None = None) -> None:
     """Run a standalone agent with the same archive as managed workers."""
-    session_id = str(uuid4())
+    session_id = session_id or str(uuid4())
     archive = chat_root / session_id
     archive.mkdir(parents=True, mode=0o700)
     command = [sys.executable, str(RUNNER), str(archive.parent), session_id, role, "-"]
@@ -177,6 +179,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("role")
     parser.add_argument("prompt_source")
     args = parser.parse_args(argv)
+    log_agent_session(args.chat_root.parent, args.session_id)
     content = sys.stdin.buffer.read() if args.prompt_source == "-" else Path(args.prompt_source).read_bytes()
     required_outputs = _required_outputs(content.decode("utf-8"))
     workspace = Path.cwd()

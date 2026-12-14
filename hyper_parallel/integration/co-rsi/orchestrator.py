@@ -19,6 +19,7 @@ import hashlib
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from corsi.contracts.models import CachedRollout, OperatorContext, RolloutPlan, TrainTask, VersionSummary
 from corsi.orchestration.context import OrchestrationContext
@@ -30,6 +31,7 @@ from library.common.operators.rollout.cached_failure_sampler import CachedFailur
 from library.common.orchestrators.default import DefaultOrchestrator
 
 from data.evidence import AcceptanceResult
+from log import Progress, attempt_number
 from util import require
 
 
@@ -55,12 +57,26 @@ class Orchestrator(DefaultOrchestrator):
         """Run the default search with the MFU stopping and cache policies."""
         return super().run(replace(ctx, runtime=PerformanceRuntime(ctx)))
 
+    @staticmethod
+    def attempt(runtime: "PerformanceRuntime", attempt: str, versions: list, history: list) -> None:
+        """Record each try, including failures before a candidate exists."""
+        with runtime.progress.iteration(attempt) as result:
+            DefaultOrchestrator.attempt(runtime, attempt, versions, history)
+            event = runtime.terminal(attempt)
+            result.update(
+                parent=(event.get("parent") or {}).get("snapshot_id"),
+                accepted=event["status"] == "promoted",
+                outcome=event["status"],
+            )
+
 
 class PerformanceRuntime:
     """Apply MFU stop and cached validation rules to the built-in search."""
 
     def __init__(self, ctx: OrchestrationContext):
         self.runtime = ctx.runtime
+        output = Path(self.runtime.tasks[0].public_input["task"]["output"])
+        self.progress = Progress(output, self.runtime.run_id)
         self.target = ctx.config["target_mfu_percent"]
         self.accepted_snapshot: str | None = None
 
@@ -82,9 +98,15 @@ class PerformanceRuntime:
                 return "mfu_target_verified"
         return self.runtime.stop_reason()
 
+    def call(self, operator: Any, *, stage_input: dict, key: str, **options) -> Any:
+        """Log each operator call in the top-level progress file."""
+        return self.progress.call(self.runtime, operator, stage_input=stage_input, key=key, **options)
+
     def evaluate(self, key: str, snapshot_id: str, split: str, *args, **options) -> dict:
         """Check a qualifying baseline immediately after its short validation."""
-        report = self.runtime.evaluate(key, snapshot_id, split, *args, **options)
+        with self.progress.stage(key, snapshot_id=snapshot_id) as result:
+            report = self.runtime.evaluate(key, snapshot_id, split, *args, **options)
+            result.update(self.progress.evaluation(report))
         if key == "baseline" and not passed(report):
             # 默认编排只检查 complete；本集成还要求基线的每次测量均成功评分。
             return dict(report, complete=False)
@@ -95,9 +117,10 @@ class PerformanceRuntime:
     def gate_reports(self, attempt: str, parent: str, candidate: str) -> tuple[dict, dict]:
         """Compare short Val reports and reuse the parent's recorded result."""
         parent_report = self.runtime.validation_report(parent)
-        return self.runtime.gate_reports(
-            attempt, parent, candidate, parent_report=parent_report,
-        )
+        with self.progress.stage("val", snapshot_id=candidate) as result:
+            reports = self.runtime.gate_reports(attempt, parent, candidate, parent_report=parent_report)
+            result.update(self.progress.evaluation(reports[0]))
+            return reports
 
     def record_experience(self, event: dict, **options):
         """Attempt full acceptance after the candidate's promotion is durable."""
@@ -106,10 +129,10 @@ class PerformanceRuntime:
             snapshot_id = event["candidate"]["snapshot_id"]
             # 新执行和恢复执行都会经过此处，覆盖晋级后、验收前中断的情况。
             # 先保留 Val 的提升；验收失败、超时或预算耗尽都不会撤销这次晋级。
-            self._verify_target(snapshot_id, self.runtime.validation_report(snapshot_id))
+            self._verify_target(snapshot_id, self.runtime.validation_report(snapshot_id), event["attempt_id"])
         return result
 
-    def _verify_target(self, snapshot_id: str, validation: dict) -> None:
+    def _verify_target(self, snapshot_id: str, validation: dict, attempt_id: str | None = None) -> None:
         """Attempt full acceptance during Val and persist its outcome."""
         if self.target is None:
             return
@@ -127,11 +150,14 @@ class PerformanceRuntime:
                                      content_id=content_id, public_input=inputs))
         evaluation_id = f"full-verification:{snapshot_id}"
         try:
-            report = self.runtime.evaluate(evaluation_id, snapshot_id, "val", tasks_override=tasks)
+            verification = self.progress.stage("verification", snapshot_id=snapshot_id, attempt=attempt_number(attempt_id))
+            with verification as result:
+                report = self.runtime.evaluate(evaluation_id, snapshot_id, "val", tasks_override=tasks)
+                accepted = passed(report) and report["metrics"]["mfu_percent"] >= self.target
+                result.update(self.progress.evaluation(report), accepted=accepted)
         except (ExecutionFailed, InvalidEvaluationResult, TimeoutError, BudgetExhausted) as error:
             acceptance = AcceptanceResult(snapshot_id, False, evaluation_id, str(error))
         else:
-            accepted = passed(report) and report["metrics"]["mfu_percent"] >= self.target
             reason = None
             if not passed(report):
                 reason = report.get("warning") or "Full verification did not complete successfully"
