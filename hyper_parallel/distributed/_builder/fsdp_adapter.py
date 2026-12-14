@@ -79,6 +79,27 @@ def _get_checkpoint_wrapped_module(module: ModuleClass) -> ModuleClass | None:
     return None
 
 
+def _wrap_repeated_blocks(
+    blocks: list[tuple[str, ModuleClass]],
+    child_fqn: str,
+    wrapped_module_ids: set[int],
+    wrap_modules: list[_WrapModuleInfo],
+) -> None:
+    """Register each repeated transformer block under ``child_fqn`` as one FSDP2 unit."""
+    for block_name, block in blocks:
+        if id(block) in wrapped_module_ids:
+            continue
+        wrapped_module_ids.add(id(block))
+        checkpoint_wrapped = _get_checkpoint_wrapped_module(block)
+        if checkpoint_wrapped is not None:
+            # The wrapper and its direct child represent one logical
+            # transformer block during module-tree traversal.
+            wrapped_module_ids.add(id(checkpoint_wrapped))
+        wrap_modules.append(
+            _WrapModuleInfo(f"{child_fqn}.{block_name}", block)
+        )
+
+
 def _declared_expert_unit_fqns(model, expert_parameters):
     """Find family/native execution units by identity rather than an experts path suffix."""
     expert_module_fqns = set()
@@ -350,18 +371,9 @@ class FSDP2Manager:
                 blocks = list(child.named_children())
                 if not blocks:
                     continue
-                for block_name, block in blocks:
-                    if id(block) in wrapped_module_ids:
-                        continue
-                    wrapped_module_ids.add(id(block))
-                    wrapped_module = _get_checkpoint_wrapped_module(block)
-                    if wrapped_module is not None:
-                        # The wrapper and its direct child represent one logical
-                        # transformer block during module-tree traversal.
-                        wrapped_module_ids.add(id(wrapped_module))
-                    wrap_modules.append(
-                        _WrapModuleInfo(f"{child_fqn}.{block_name}", block)
-                    )
+                _wrap_repeated_blocks(
+                    blocks, child_fqn, wrapped_module_ids, wrap_modules
+                )
         return wrap_modules, wrapped_module_ids
 
     def _find_expert_wrap_modules(

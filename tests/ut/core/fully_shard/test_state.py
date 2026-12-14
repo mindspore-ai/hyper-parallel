@@ -20,7 +20,7 @@ dtype no-op vs cast, and invalid input handling. All tests run on CPU.
 import os
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 # Force torch platform before any hyper_parallel imports
 
@@ -962,8 +962,8 @@ class TestHSDPStateV2(unittest.TestCase):
             HSDPStateV2.set_reduce_op_type(state, "mean")
 
 
-    def test_reduce_scatter_requires_a_full_gradient(self):
-        """Only a current or accumulated full gradient can start the pipeline."""
+    def test_reduce_scatter_issues_for_params_without_grad(self):
+        """A missing grad still reduces exact zeros so buckets stay rank-invariant."""
         param = _FakeHSDPParam(dp_size=2)
         param.unsharded_param_buffers = [torch.empty(0)]
         param.reduce_partial_output = torch.tensor([3.0, 4.0])
@@ -971,9 +971,13 @@ class TestHSDPStateV2(unittest.TestCase):
 
         state.issue_reduce_scatter_for_current_module()
 
-        param.reduce_scatter_grad.assert_not_called()
+        param.reduce_scatter_grad.assert_called_once_with(
+            reduce_op=state.reduce_op_type,
+            output_buffer=ANY,
+        )
         self.assertEqual(list(state.scheduler_ctx.pre_reduce_scatter_params), [[]])
-        self.assertEqual(list(state.scheduler_ctx.pre_all_reduce_groups), [[]])
+        (group,) = list(state.scheduler_ctx.pre_all_reduce_groups)[0]
+        self.assertIs(group.hsdp_params[0], param)
 
 
 if __name__ == "__main__":

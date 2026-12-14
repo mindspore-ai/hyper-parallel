@@ -253,3 +253,12 @@
 "hyper-parallel/hyper_parallel/core/fully_shard/hsdp_param.py"           "missing-public-docstring"
 "hyper-parallel/hyper_parallel/core/fully_shard/hsdp_state.py"           "missing-public-type-hints"
 "hyper-parallel/hyper_parallel/core/fully_shard/param_group.py"          "missing-public-docstring"
+
+# 29. Qwen3-Omni family gate filters
+# clip_grad: torch exposes no public accessor for a process group's default
+# device; the private c10d helper is the stable seam FSDP itself relies on.
+"hyper-parallel/hyper_parallel/core/utils/clip_grad.py"                 "protected-access"
+# qwen3_omni sharding: the bind callback keeps the EncoderParallelAdapterSpec
+# contract signature; the underscore-prefixed formal marks it intentionally
+# unused, while the gate naming rule rejects underscore-prefixed arguments.
+"hyper-parallel/hyper_parallel/models/qwen3_omni/sharding.py"           "invalid-name"

@@ -22,6 +22,7 @@ if TYPE_CHECKING:
         HyperAutoModelForDiT,
         resolve_dit_provider,
         HyperAutoModelForImageTextToText,
+        HyperAutoModelForMultimodalLM,
         HyperAutoModelForSequenceClassification,
     )
 
@@ -34,6 +35,7 @@ _LAZY_EXPORTS = {
     "HyperAutoModelForDiT": ".auto_model",
     "resolve_dit_provider": ".auto_model",
     "HyperAutoModelForImageTextToText": ".auto_model",
+    "HyperAutoModelForMultimodalLM": ".auto_model",
     "HyperAutoModelForSequenceClassification": ".auto_model",
 }
 
@@ -59,5 +61,6 @@ __all__ = [
     "HyperAutoModelForDiT",
     "resolve_dit_provider",
     "HyperAutoModelForImageTextToText",
+    "HyperAutoModelForMultimodalLM",
     "HyperAutoModelForSequenceClassification",
 ]

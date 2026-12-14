@@ -49,7 +49,6 @@ import torch
 import torch.distributed as dist
 
 from hyper_parallel.core.dtensor.placement_types import Partial
-from hyper_parallel.core.utils import communication
 
 if TYPE_CHECKING:
     from hyper_parallel.core.dtensor.layout import Layout
@@ -227,7 +226,7 @@ def dense_grad_norm_sq_and_refs(model: torch.nn.Module,
     for name in getattr(getattr(mesh_context, "device_mesh", None), "mesh_dim_names", ()) or ():
         axis = mesh_context.device_mesh[name]
         if axis.size() > 1:
-            local_sq = _all_reduce_offloaded(local_sq, dist.ReduceOp.SUM, axis.get_group())
+            local_sq = _all_reduce_maybe_offloaded(local_sq, op=dist.ReduceOp.SUM, group=axis.get_group())
     return local_sq, refs
 
 
@@ -330,25 +329,6 @@ def _param_device(param: torch.Tensor) -> torch.device:
     if _is_dtensor(param):
         return param._local_tensor.device  # pylint: disable=protected-access
     return param.device
-
-
-def _all_reduce_offloaded(
-    tensor: torch.Tensor, op: dist.ReduceOp, group: object,
-) -> torch.Tensor:
-    """Reduce CPU-offloaded values on the backend's communication device."""
-    original_device = tensor.device
-    if original_device.type == "cpu":
-        try:
-            backend = dist.get_backend(group)
-        except (ValueError, RuntimeError):
-            # Test doubles answer every device; reduce in place.
-            backend = None
-        device_type = communication.comm_device_type(backend)
-        if device_type is not None:
-            device_module = torch.get_device_module(device_type)
-            tensor = tensor.to(torch.device(device_type, device_module.current_device()))
-    dist.all_reduce(tensor, op=op, group=group)
-    return tensor.to(original_device)
 
 
 def _get_grad_obj(param: torch.nn.Parameter) -> Optional[torch.Tensor]:
@@ -628,6 +608,26 @@ def _get_total_norm(
     return total_p ** (1.0 / norm_type)
 
 
+def _all_reduce_maybe_offloaded(tensor, *, op, group):
+    """In-place ``dist.all_reduce`` that tolerates CPU-offloaded tensors.
+
+    With FSDP2 CPU offload the sharded gradients (and the small norm scalars
+    derived from them) live on the host, but the process group is created with
+    a device-only backend (``backend: nccl`` on GPU, ``hccl`` on NPU) that has
+    no CPU collective. Run the collective on the group's default device and
+    copy the result back in place so callers that reuse ``tensor`` afterwards
+    (accumulation, coalesce views) keep working.
+    """
+    pg_device = dist.distributed_c10d._get_pg_default_device(group)
+    if tensor.device.type != pg_device.type:
+        device_tensor = tensor.to(pg_device)
+        dist.all_reduce(device_tensor, op=op, group=group)
+        tensor.copy_(device_tensor.to(device=tensor.device, dtype=tensor.dtype))
+        return tensor
+    dist.all_reduce(tensor, op=op, group=group)
+    return tensor
+
+
 def _total_norm_inf(  # pylint: disable=R0913,R0917
     grad_groups, norm_type, mesh_cache, device, reduce_op,
 ):
@@ -638,7 +638,10 @@ def _total_norm_inf(  # pylint: disable=R0913,R0917
         if mesh_id is not None:
             mesh = mesh_cache[mesh_id]
             for dim in shard_dims:
-                local_norm = _all_reduce_offloaded(local_norm, reduce_op, mesh.get_group(dim))
+                _all_reduce_maybe_offloaded(
+                    local_norm, op=reduce_op,
+                    group=mesh.get_group(dim),
+                )
         group_norms.append(local_norm)
     if not group_norms:
         if norm_type == -math.inf:
@@ -656,7 +659,10 @@ def _total_norm_sum(grad_groups, norm_type, mesh_cache, device):
         if mesh_id is not None:
             mesh = mesh_cache[mesh_id]
             for dim in shard_dims:
-                local_val = _all_reduce_offloaded(local_val, dist.ReduceOp.SUM, mesh.get_group(dim))
+                _all_reduce_maybe_offloaded(
+                    local_val, op=dist.ReduceOp.SUM,
+                    group=mesh.get_group(dim),
+                )
         total.add_(local_val)
     return total
 
@@ -756,7 +762,7 @@ def _total_norm_fsdp2_aligned(grad_groups, norm_type, mesh_cache, device,
             local_p = torch.tensor(0.0, device=device, dtype=torch.float32)
 
         for group in sig_groups[sig]:
-            local_p = _all_reduce_offloaded(local_p, dist.ReduceOp.SUM, group)
+            _all_reduce_maybe_offloaded(local_p, op=dist.ReduceOp.SUM, group=group)
 
         total_p = total_p + local_p
 
@@ -878,7 +884,7 @@ def _coalesce_partial_reduce(  # pylint: disable=R0914
 
         for pdim, reduce_op, needs_avg in partial_info:
             group = mesh.get_group(pdim)
-            buf = _all_reduce_offloaded(buf, reduce_op, group)
+            _all_reduce_maybe_offloaded(buf, op=reduce_op, group=group)
             if needs_avg:
                 buf /= dist.get_world_size(group=group)
 
@@ -1046,10 +1052,10 @@ def _reduce_pipeline_norm(norm: torch.Tensor, norm_type: float, group: object) -
     """Combine norms of disjoint stages on the group's communication device."""
     if math.isinf(norm_type):
         op = dist.ReduceOp.MAX if norm_type > 0 else dist.ReduceOp.MIN
-        return _all_reduce_offloaded(norm, op, group)
+        return _all_reduce_maybe_offloaded(norm, op=op, group=group)
     if norm_type == 0:
-        return _all_reduce_offloaded(norm, dist.ReduceOp.SUM, group)
-    power_sum = _all_reduce_offloaded(norm.pow(norm_type), dist.ReduceOp.SUM, group)
+        return _all_reduce_maybe_offloaded(norm, op=dist.ReduceOp.SUM, group=group)
+    power_sum = _all_reduce_maybe_offloaded(norm.pow(norm_type), op=dist.ReduceOp.SUM, group=group)
     return power_sum.pow(1.0 / norm_type)
 
 

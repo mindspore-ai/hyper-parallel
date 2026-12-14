@@ -30,3 +30,6 @@ hyper-parallel/hyper_parallel/codegen/runtime.py:hp_install_boundaries
 hyper-parallel/hyper_parallel/distributed/expert_parallel/structure.py:detect_router_kind
 hyper-parallel/hyper_parallel/models/_transformers/auto_model.py:_build_model
 hyper-parallel/hyper_parallel/models/_transformers/model_builder.py:_init_model
+hyper-parallel/hyper_parallel/models/qwen3_omni/qwen3_omni_modeling.py:get_rope_index
+hyper-parallel/hyper_parallel/models/qwen3_omni/qwen3_omni_modeling.py:forward
+hyper-parallel/hyper_parallel/models/qwen3_omni/qwen3_omni_modeling.py:generate

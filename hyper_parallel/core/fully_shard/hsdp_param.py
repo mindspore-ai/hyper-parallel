@@ -1256,9 +1256,15 @@ class HSDPParamV2:
         if self.unsharded_accumulated_grad is not None:
             self._grad = self.unsharded_accumulated_grad_data
             self.unsharded_accumulated_grad = None
-        else:
+        elif self.unsharded_param.grad is not None:
             self._grad = self.unsharded_grad_data
             self.unsharded_param.grad = None
+        else:
+            param = self.unsharded_param
+            local_param = param.to_local() if isinstance(param, DTensor) else param
+            self._grad = torch.zeros(
+                local_param.shape, dtype=local_param.dtype, device=local_param.device
+            )
         self._grad = self._grad.to(self.reduce_comm_dtype(self._grad))
         shard_dim = self.hsdp_placement.dim
         if self.shard_world_size <= 1:
