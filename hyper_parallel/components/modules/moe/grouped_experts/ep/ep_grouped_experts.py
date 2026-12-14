@@ -57,7 +57,7 @@ class EPGroupedExperts(GroupedExpertsModule):
     """Reuse the default algorithm and override only transport/binding stages."""
 
     def __init__(
-        self, *, config: GroupedExpertsConfig | None = None, module: nn.Module | None = None,
+        self, config: GroupedExpertsConfig | None = None, *, module: nn.Module | None = None,
         module_fqn: str = "", context: Mapping[str, Any] | None = None,
         overlap_shared_expert: bool = True,
         activation_dtype: str = "input", swiglu_limit: float | None = None,

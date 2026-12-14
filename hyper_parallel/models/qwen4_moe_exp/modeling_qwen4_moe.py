@@ -255,6 +255,7 @@ class Qwen4MoeTextModel(HFTextModel):
 
     @torch.no_grad()
     def _init_weights(self, module: nn.Module) -> None:
+        """Apply Qwen4 MoE initialization rules after the base model initializes the layer."""
         super()._init_weights(module)
         if isinstance(module, NGramEmbedding):
             module.reset_parameters()
@@ -303,7 +304,7 @@ class Qwen4MoeForCausalLM(HFCausalLM):
         Qwen4MoePreTrainedModel.__init__(self, config)  # pylint: disable=non-parent-init-called
         self.model = Qwen4MoeTextModel(config)
         self.vocab_size = config.vocab_size
-        self.lm_head = CausalLMHeadModule(config=config)
+        self.lm_head = CausalLMHeadModule(config.hidden_size, config.vocab_size)
         self.router_aux_loss_coef = config.router_aux_loss_coef
         self.num_experts = config.num_experts
         self.num_experts_per_tok = config.num_experts_per_tok
@@ -330,7 +331,7 @@ class Qwen4MoeForConditionalGeneration(HFConditionalGeneration):
         Qwen4MoePreTrainedModel.__init__(self, config)  # pylint: disable=non-parent-init-called
         self.model = Qwen4MoeModel(config)
         text = config.text_config
-        self.lm_head = CausalLMHeadModule(config=text)
+        self.lm_head = CausalLMHeadModule(text.hidden_size, text.vocab_size)
         self.post_init()
 
 

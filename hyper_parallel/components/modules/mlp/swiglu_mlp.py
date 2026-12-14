@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from math import isfinite
 from typing import Any
 
@@ -81,56 +80,22 @@ class SwiGLUMLPModule(nn.Module):
     projection_names = ("gate_proj", "up_proj", "down_proj")
     activation_name = "swiglu"
 
-    @staticmethod
-    def _source_projections(module: nn.Module) -> tuple[nn.Linear, nn.Linear, nn.Linear]:
-        """Validate and return the source Gate, Up, and Down projections."""
-        required = ("gate_proj", "up_proj", "down_proj")
-        missing = [name for name in required if not hasattr(module, name)]
-        if missing:
-            raise TypeError(f"SwiGLUMLPModule source module is missing: {missing}")
-        projections = (module.gate_proj, module.up_proj, module.down_proj)
-        if not all(isinstance(projection, nn.Linear) for projection in projections):
-            raise TypeError("SwiGLUMLPModule requires Gate, Up, and Down projections to be nn.Linear")
-        return projections
+    def __init__(self, config: Any) -> None:
+        """Build separate projections from a model configuration.
 
-    def __init__(
-        self, *, module: nn.Module | None = None, config: Any = None,
-        module_fqn: str = "", context: Mapping[str, Any] | None = None,
-    ) -> None:
-        """Build projections and resolve activation settings from config or the source module."""
+        Args:
+            config: Model dimensions and SwiGLU activation settings.
+        """
         super().__init__()
-        del module_fqn, context
-        if (module is None) == (config is None):
-            raise ValueError("provide exactly one of config or module")
-        source = module if module is not None else config
-        self.swiglu_limit, self.activation_dtype = _activation_settings(source)
-        self.config = config if module is None else getattr(module, "config", None)
+        self.swiglu_limit, self.activation_dtype = _activation_settings(config)
+        self.config = config
         activation = getattr(self.config, "hidden_act", getattr(self.config, "hidden_activation", None))
         if activation is not None and activation not in ("silu", "swiglu"):
             raise ValueError(f"SwiGLU requires a SiLU activation, but got {activation}")
-        if module is None:
-            _validate_mlp_config(config)
-            self.gate_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=config.bias)
-            self.up_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=config.bias)
-            self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=config.bias)
-        else:
-            gate, up, down = SwiGLUMLPModule._source_projections(module)
-            # Independent projection freezing is valid without a packed Parameter.
-            if ((gate.in_features, gate.out_features, down.in_features, down.out_features)
-                    != (up.in_features, up.out_features, gate.out_features, gate.in_features)):
-                raise ValueError("SwiGLU projection shapes must describe one hidden/intermediate pair")
-            if len({(item.weight.device, item.weight.dtype) for item in (gate, up, down)}) != 1:
-                raise ValueError("SwiGLU projections must share device and dtype")
-            self.gate_proj, self.up_proj, self.down_proj = gate, up, down
-            if isinstance(getattr(module, "act_fn", None), nn.Module):
-                activation_type = type(module.act_fn)
-                hf_silu = (activation_type.__module__ == "transformers.activations"
-                           and activation_type.__name__ == "SiLUActivation")
-                if not isinstance(module.act_fn, nn.SiLU) and not hf_silu:
-                    raise ValueError("Registered SwiGLU activation must be a supported SiLU module")
-                self.act_fn = nn.SiLU()
-                self.act_fn.training = module.act_fn.training
-            self.training = module.training
+        _validate_mlp_config(config)
+        self.gate_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=config.bias)
+        self.up_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=config.bias)
+        self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=config.bias)
         self.hidden_size = self.gate_proj.in_features
         self.intermediate_size = self.gate_proj.out_features
 

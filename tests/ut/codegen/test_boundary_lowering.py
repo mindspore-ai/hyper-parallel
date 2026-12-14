@@ -48,7 +48,7 @@ from torch import nn
 import hyper_parallel
 from hyper_parallel.distributed.recipe_spec import inner_wrapper
 from hyper_parallel.distributed._builder.forward_rewriter import _ForwardRewriteRequest
-from hyper_parallel.components.modules import GatedDeltaNet, RMSNormModule
+from hyper_parallel.components.modules import GatedDeltaNet, RMSNorm, RMSNormModule
 
 from hyper_parallel.codegen.emit.modeling import _verify_recorded_patch_materialization
 from hyper_parallel.codegen.emit.patches import emission_patches_from_meta
@@ -2139,6 +2139,7 @@ def test_observed_norm_constructor_preserves_epsilon_and_instance_scope(partial)
         super().__init__()
         self.weight = nn.Parameter(torch.ones(hidden_size))
         self.variance_epsilon = eps
+        source_norms.append(self)
 class Layer(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -2150,7 +2151,7 @@ class Root(nn.Module):
 """
     rule = SourceObservation(
         match=("model.0.norm",) if partial else ("model.0.norm", "model.1.norm"),
-        module_type="demo.OriginalNorm", replace_target="unused.factory",
+        module_type="demo.OriginalNorm", replace_target=f"{RMSNorm.__module__}.{RMSNorm.__name__}",
         construction={"implementation": f"{RMSNormModule.__module__}:{RMSNormModule.__qualname__}",
                       "source_fqns": ["model.0.norm", "model.1.norm"],
                       "arguments": {"cast_order": "before_weight", "fp32_weight": False}},
@@ -2162,18 +2163,24 @@ class Root(nn.Module):
     assert "fp32_weight=" not in rendered, f"Removed argument leaked into generated code: {rendered}"
     if partial:
         assert "self.norm = OriginalNorm(" in rendered
-        assert "getattr(self.model, '0').norm = RMSNormModule(" in rendered
+        assert "getattr(self.model, '0').norm = RMSNorm(" in rendered
         assert "getattr(self.model, '1').norm =" not in rendered
     else:
         assert "self.norm = RMSNormModule(hidden_size=config.hidden_size, eps=config.rms_norm_eps)" in rendered
         assert "getattr(self.model" not in rendered
-    scope = {"nn": nn, "torch": torch}
+    source_norms = []
+    scope = {"nn": nn, "torch": torch, "source_norms": source_norms}
     exec(compile(rendered, "generated_scoped_norm.py", "exec"), scope)  # pylint: disable=exec-used
     model = scope["Root"](SimpleNamespace(hidden_size=4, rms_norm_eps=2e-4))
     selected = (model.model[0].norm,) if partial else (model.model[0].norm, model.model[1].norm)
     for norm in selected:
         assert isinstance(norm, RMSNormModule), f"Unexpected generated norm type: {type(norm)}"
         assert norm.eps == 2e-4, f"Expected source epsilon 2e-4, got {norm.eps}"
+    if partial:
+        actual_weight, source_weight = model.model[0].norm.weight, source_norms[0].weight
+        assert actual_weight is source_weight, f"Expected source weight {id(source_weight)}, got {id(actual_weight)}"
+        actual_norm, source_norm = model.model[1].norm, source_norms[1]
+        assert actual_norm is source_norm, f"Expected the unselected norm {id(source_norm)}, got {id(actual_norm)}"
 
 
 class _RequiredSourceWrapper(nn.Module):
@@ -2257,7 +2264,7 @@ class Root(nn.Module):
     scope = {"nn": nn, "torch": torch}
     exec(compile(source, "original_norm.py", "exec"), scope)  # pylint: disable=exec-used
     original = scope["Root"]().norm
-    native = RMSNormModule(module=original)
+    native = RMSNorm(module=original)
     patches = replacement_pass.build_replacement_patches((rule,))
     assert patches.constructor_replaces[0].mode == "construct"
     rendered = apply_patch_set(source, patches)

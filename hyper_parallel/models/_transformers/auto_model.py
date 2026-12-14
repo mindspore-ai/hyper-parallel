@@ -47,6 +47,7 @@ except ImportError:  # pragma: no cover - depends on installed transformers vers
 
 from hyper_parallel.components.checkpoint.huggingface_checkpointer import resolve_hf_loader
 from hyper_parallel.components.checkpoint.weight_verifier import verify_hf_weights as check_hf_weights
+from hyper_parallel.components.modules.module_family import _family_model_config_scope
 from hyper_parallel.models._transformers.model_builder import (
     _init_model,
     apply_model_infrastructure,
@@ -489,7 +490,7 @@ class _BaseHyperAutoModelClass:
             dict(kwargs),
             load_base_model=init_pretrained_path is not None,
         )
-        with init_ctx:
+        with init_ctx, _family_model_config_scope(module_context.get("module_configs", ())):
             if model_factory is not None:
                 if model_args:
                     raise ValueError("model_factory uses config and context, not additional positional model arguments")

@@ -32,6 +32,10 @@ from hyper_parallel.models.replacement import ModuleReplacementRequest
 from tests.common.mark_utils import arg_mark
 
 
+_MEGA_OPTIONS = {"gate": {"implementation": "mega"}}
+_MEGA_CONTEXT = {"module_configs": ({"optimized_modules": _MEGA_OPTIONS},)}
+
+
 class TestGateFamily(unittest.TestCase):
     """Preserve public router state and reuse the existing adapter implementations."""
 
@@ -41,14 +45,14 @@ class TestGateFamily(unittest.TestCase):
         Expectation: The native member is selected and unsupported state is rejected.
         """
         config = MegaGateConfig(4, 6, 2)
-        member = Gate(config=config, megakernel=True)
+        member = Gate(config=SimpleNamespace(**vars(config), optimized_modules=_MEGA_OPTIONS))
         variant = get_family_build_info(member).resolved.variant
-        self.assertEqual(variant, "mega", f"megakernel=True must select mega, got {variant}")
+        self.assertEqual(variant, "mega", f"gate.implementation=mega must select mega, got {variant}")
         source = SourceMegaGate(hidden_size=4, num_experts=6, top_k=2,
                                scoring_func="sqrtsoftplus", routed_scaling_factor=1.0)
         source.register_buffer("extra_state", torch.ones(1))
         with self.assertRaisesRegex(TypeError, "compatible routing settings"):
-            Gate(module=source, megakernel=True)
+            Gate(module=source, context=_MEGA_CONTEXT)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_original_mega_gate_outputs_and_gradients(self):
@@ -63,7 +67,7 @@ class TestGateFamily(unittest.TestCase):
                 torch.manual_seed(17)
                 config = MegaGateConfig(8, 6, top_k, scoring_func=scoring,
                                         routed_scaling_factor=1.7, vision_enabled=modality != "text")
-                member = Gate(config=config, implementation="mega")
+                member = Gate(config=SimpleNamespace(**vars(config), optimized_modules=_MEGA_OPTIONS))
                 original = SourceMegaGate(hidden_size=8, num_experts=6, top_k=top_k,
                                           scoring_func=scoring, routed_scaling_factor=1.7,
                                           vision_enabled=config.vision_enabled)
@@ -121,7 +125,8 @@ class TestGateFamily(unittest.TestCase):
         for vision in (False, True):
             with self.subTest(vision=vision):
                 torch.manual_seed(71)
-                member = Gate(config=MegaGateConfig(8, 6, 2, vision_enabled=vision), implementation="mega")
+                config = MegaGateConfig(8, 6, 2, vision_enabled=vision)
+                member = Gate(config=SimpleNamespace(**vars(config), optimized_modules=_MEGA_OPTIONS))
                 torch.manual_seed(71)
                 original = SourceMegaGate(hidden_size=8, num_experts=6, top_k=2,
                                           scoring_func="sqrtsoftplus", routed_scaling_factor=1.0,
@@ -158,8 +163,8 @@ class TestGateFamily(unittest.TestCase):
                 reference.load_state_dict(source.state_dict())
                 reference.bias.requires_grad_(False)
                 model = torch.nn.Sequential(source)
-                model, _ = prepare_model_components(model, {"module_replacement_requests": (
-                    ModuleReplacementRequest(("0",), Gate, kwargs={"implementation": "mega"}),)})
+                model, _ = prepare_model_components(model, {**_MEGA_CONTEXT, "module_replacement_requests": (
+                    ModuleReplacementRequest(("0",), Gate),)})
                 member = model[0]
                 self.assertFalse(member.training)
                 self.assertEqual(get_family_build_info(member).origin, "replacement")
@@ -184,22 +189,22 @@ class TestGateFamily(unittest.TestCase):
         Description: Caller-owned configs construct/reset routers; other router classes are rejected.
         Expectation: Direct meta and scope.
         """
-        config = MegaGateConfig(4, 4, 2)
+        config = SimpleNamespace(**vars(MegaGateConfig(4, 4, 2)), optimized_modules=_MEGA_OPTIONS)
         with torch.device("meta"):
-            member = Gate(config=config, implementation="mega")
+            member = Gate(config=config)
         member.to_empty(device="cpu")
         member.reset_parameters()
         self.assertTrue(torch.isfinite(member.weight).all())
         self.assertEqual(get_family_build_info(member).origin, "direct")
-        restored = Gate(config=config, implementation="mega")
+        restored = Gate(config=config)
         restored.load_state_dict(member.state_dict())
         x = torch.randn(2, 3, 4)
         for actual, expected in zip(restored(x), member(x)):
             torch.testing.assert_close(actual, expected)
         with self.assertRaises(TypeError):
-            Gate(module=torch.nn.Linear(4, 4), implementation="mega")
+            Gate(module=torch.nn.Linear(4, 4), context=_MEGA_CONTEXT)
         with self.assertRaises(ValueError):
-            Gate(config=config, module=member, implementation="mega")
+            Gate(config=config, module=member)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_public_adapter_reuse(self):
@@ -207,7 +212,8 @@ class TestGateFamily(unittest.TestCase):
         Description: Resolved adapters preserve numerical routing contracts for public Gate members.
         Expectation: Public adapter reuse.
         """
-        source = Gate(config=MegaGateConfig(4, 4, 2, scoring_func="sigmoid"), implementation="mega")
+        config = MegaGateConfig(4, 4, 2, scoring_func="sigmoid")
+        source = Gate(config=SimpleNamespace(**vars(config), optimized_modules=_MEGA_OPTIONS))
         x = torch.randn(2, 3, 4)
         _, weights, indices = source(x)
         actual_indices, actual_weights = resolve_moe_router("topk_router_module")(

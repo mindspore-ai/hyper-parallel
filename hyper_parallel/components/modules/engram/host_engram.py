@@ -31,23 +31,27 @@ class HostEngramModule(EngramModule):
         """Defer the full FP32 table to the caller-owned materialization lifecycle."""
         return nn.Embedding(rows, width, device="meta", dtype=torch.float32)
 
+    def __init__(self, config: Any, layer_idx: int) -> None:
+        """Build a new Engram layer with an FP32 host table.
 
-    def __init__(self, *, config: Any = None, module: nn.Module | None = None,
-                 module_fqn: str = "", context: Any = None) -> None:
-        """Create a meta table or adopt the source table before planner materialization."""
-        super().__init__(config=config, module=module, module_fqn=module_fqn, context=context)
-        if isinstance(self.embed, HostEngramTable):
-            return
+        Args:
+            config: Engram dimensions and hash assets.
+            layer_idx: Zero-based decoder layer index.
+        """
+        super().__init__(config, layer_idx)
+        self._use_host_table(
+            max_pending_entries=getattr(config, "engram_max_pending_entries", 1000000),
+            max_sparse_rows_per_step=getattr(config, "engram_max_sparse_rows_per_step", 1000000),
+        )
+
+    def _use_host_table(self, **table_limits: int) -> None:
+        """Wrap the current meta weight with host storage before planner materialization."""
         training = self.embed.training
-        source = module if module is not None else config
         weight = self.embed.weight
         if tuple(weight.shape) != (self.padded_num_embeddings, self.embed.embedding_dim):
             raise ValueError("Host Engram replacement requires the full physical table before planning")
-        if module is None:
-            weight = nn.Parameter(torch.empty(weight.shape, device="meta", dtype=torch.float32))
         self.embed = HostEngramTable(
             source_weight=weight, logical_rows=self.logical_num_embeddings,
-            max_pending_entries=getattr(source, "engram_max_pending_entries", 1000000),
-            max_sparse_rows_per_step=getattr(source, "engram_max_sparse_rows_per_step", 1000000),
+            **table_limits,
         )
         self.embed.train(training)

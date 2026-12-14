@@ -28,6 +28,17 @@ from hyper_parallel.components.modules.common.causal_lm_head import CausalLMHead
 class TestCausalLMHead(unittest.TestCase):
     """Verify full logits, chunked gradients and source ownership."""
 
+    def test_rejects_invalid_dimensions_bias_and_source_overrides(self) -> None:
+        """Only new heads accept dimensions, and both construction paths require a bias-free projection."""
+        with self.assertRaisesRegex(ValueError, "in_features must be a positive integer"):
+            CausalLMHead(0, 8)
+        with self.assertRaisesRegex(ValueError, "bias-free Linear"):
+            CausalLMHead(4, 8, bias=True)
+        with self.assertRaisesRegex(TypeError, "only used to construct a new layer"):
+            CausalLMHead(4, 8, module=nn.Linear(4, 8, bias=False))
+        with self.assertRaisesRegex(ValueError, "bias-free Linear source"):
+            CausalLMHead(module=nn.Linear(4, 8))
+
     def test_head_preserves_weight_and_matches_dense_ce(self) -> None:
         """Feature: Terminal projection family.
         Description: Adopt a source weight and compute masked, pre-shifted CE in small chunks.

@@ -261,7 +261,8 @@ class TestFusedModulePrecision(unittest.TestCase):
             hc_eps=1.0e-6, rms_norm_eps=1.0e-6,
         )
         model.gate = deepseek_v41_gate(config=config, megakernel=True)
-        model.mhc = _build_mhc(config, {}, megakernel=True)
+        config.optimized_modules = {"pipelined_mhc": {"megakernel": True}}
+        model.mhc = _build_mhc(config, {})
         for parameter in model.mhc.parameters():
             nn.init.normal_(parameter, std=0.02)
             parameter.grad = torch.randn_like(parameter)

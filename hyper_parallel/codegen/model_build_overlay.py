@@ -14,7 +14,7 @@
 # ============================================================================
 """Codegen-owned model observation layered over the native AutoModel API."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import inspect
@@ -25,7 +25,10 @@ import torch
 
 from hyper_parallel.codegen.manager import ensure_codegen_artifact_from_snapshot
 from hyper_parallel.codegen.session import CodegenBuildSession
-from hyper_parallel.components.modules.module_family import get_family_build_info
+from hyper_parallel.components.modules.config import resolve_optimized_modules
+from hyper_parallel.components.modules.module_family import (
+    FamilyBuildInfo, _family_model_config_scope, get_family_build_info,
+)
 from hyper_parallel.core.dtensor.init_weights import init_empty_weights
 from hyper_parallel.distributed._builder.applier import (
     _get_active_mesh,
@@ -33,6 +36,9 @@ from hyper_parallel.distributed._builder.applier import (
 )
 from hyper_parallel.models._transformers import auto_model, model_builder
 from hyper_parallel.models import module_build, replacement as replacement_api
+
+
+_OPTIMIZED_MODULE_DEFAULTS = resolve_optimized_modules()
 
 
 def _prepare_model_source_compat(adapter: Any) -> None:
@@ -130,6 +136,45 @@ def _observe_replacements(
     return model
 
 
+def _family_construction_context(
+    family: FamilyBuildInfo, candidate: torch.nn.Module, context: Mapping[str, Any], source: torch.nn.Module,
+) -> dict[str, Any]:
+    """Capture the resolved model and parallel settings needed to replay a replacement."""
+    # Expert constructors need the model depth even when the source layer has no config.
+    construction_context = {f"{axis}_size": size for axis, size in family.resolved.axis_sizes.items()}
+    if context.get("num_layers") is not None:
+        construction_context["num_layers"] = context["num_layers"]
+    resolved = family.resolved
+    group = resolved.family.name
+    if group == "routed_grouped_experts":
+        group = "grouped_experts"
+    # A root value equal to the default can still override a different source setting on replay.
+    source_options = resolve_optimized_modules(getattr(source, "config", None)).get(group, {})
+    overrides = {
+        name: resolved.arguments[name]
+        for name, default in _OPTIMIZED_MODULE_DEFAULTS.get(group, {}).items()
+        if name in resolved.arguments and (resolved.arguments[name] != default or source_options[name] != default)
+    }
+    model_options = {"optimized_modules": {group: overrides}} if overrides else {}
+    if group == "grouped_experts" and isinstance(resolved.constructor, type):
+        # A packed HF source may leave routing width and initialization on its owning config.
+        model_options.update(top_k=candidate.config.top_k, init_method_std=candidate.config.init_method_std,
+                             swiglu_limit=candidate.config.swiglu_limit)
+    if model_options:
+        construction_context["module_configs"] = (model_options,)
+    if resolved.family.parallel_axis == "ep" and context.get("ep_config") is not None:
+        # Preserve effective EP policy values without recording runtime objects or explicit factory kwargs.
+        ep_config = {
+            name: resolved.arguments[name]
+            for name in ("megakernel", "moonep", "overlap_shared_expert", "dispatch_mode",
+                         "initial_capacity_factor", "capacity_growth_factor", "moonep_replica_capacity")
+            if name in resolved.arguments and name not in family.request.kwargs
+        }
+        if ep_config:
+            construction_context["ep_config"] = ep_config
+    return construction_context
+
+
 @contextmanager
 def _observe_replacement_installations(specs: Sequence[Any]) -> Iterator[list[dict[str, Any]]]:
     """Record metadata only after the shared installer commits a prepared candidate."""
@@ -154,15 +199,17 @@ def _observe_replacement_installations(specs: Sequence[Any]) -> Iterator[list[di
         }
         family = get_family_build_info(candidate)
         if family is not None:
-            # Model depth is needed by expert constructors even when their source
-            # does not retain a config. Keep the native result without runtime owners.
             context = args[0] if args else kwargs["context"]
-            construction_context = {f"{axis}_size": size for axis, size in family.resolved.axis_sizes.items()}
-            if context.get("num_layers") is not None:
-                construction_context["num_layers"] = context["num_layers"]
+            construction_context = _family_construction_context(family, candidate, context, target.source)
+            parameters = inspect.signature(family.request.target).parameters
+            # Replacement snapshots must not let direct-construction defaults override the source layer.
+            factory_kwargs = {
+                name: value for name, value in family.request.kwargs.items()
+                if parameters[name].kind is inspect.Parameter.KEYWORD_ONLY or value != parameters[name].default
+            }
             pending[(target.module_fqns, id(candidate))]["family_request"] = {
                 "factory": replacement_api._symbol_path(family.request.target),  # pylint: disable=protected-access
-                "kwargs": dict(family.request.kwargs),
+                "kwargs": factory_kwargs,
                 "context": construction_context,
             }
         return candidate, transforms
@@ -307,7 +354,7 @@ def _codegen_build_model(
         if "trust_remote_code" in kwargs:
             init_kwargs["trust_remote_code"] = kwargs["trust_remote_code"]
         _prepare_model_source_compat(context["model_spec"])
-        with _codegen_model_init_context():
+        with _codegen_model_init_context(), _family_model_config_scope(context.get("module_configs", ())):
             if factory is not None:
                 if model_args:
                     raise ValueError("model_factory uses config and context, not additional positional model arguments")

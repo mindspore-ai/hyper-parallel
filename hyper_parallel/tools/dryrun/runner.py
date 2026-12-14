@@ -230,12 +230,10 @@ class HyperModelsDryRunRunner:
             or layout.spec.edp_shard_size > 1
             or layout.spec.vp_size > 1
         )
-        return DistributedSetup(
+        return DistributedSetup.from_config(
+            self.config,
             mesh_context=mesh_context,
-            strategy_config=self.config.fsdp_config if fsdp_enabled else None,
-            plan_overrides=self.config.plan_overrides,
-            low_precision_config=getattr(self.config.training, "low_precision", None),
-            fp32_main_params=self.config.optimizer.fp32_main_params,
+            strategy_enabled=fsdp_enabled,
         )
 
     def _build_target_model(self, setup: DistributedSetup) -> nn.Module:

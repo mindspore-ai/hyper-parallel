@@ -63,6 +63,10 @@ model:
     v41_engram_head_dim: 256
 
     v41_vision_enabled: false
+    optimized_modules:
+      shared_expert:
+        preserve_source_layout: true
+        activation_dtype: float32
   loss_chunks: 8
   validate_placement: false
 model_init_dtype: float32

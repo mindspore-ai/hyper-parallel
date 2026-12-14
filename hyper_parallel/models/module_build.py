@@ -27,8 +27,8 @@ import torch
 from torch import nn
 
 from hyper_parallel.components.modules.module_family import (
-    FamilyBoundary, FamilyBuildInfo, _build_family_member, _context_from_mesh, _inherit_initialization_contract,
-    collect_family_modules, resolve_family, validate_family_context,
+    FamilyBoundary, FamilyBuildInfo, _build_family_member, _context_from_mesh, _family_model_config_scope,
+    _inherit_initialization_contract, collect_family_modules, resolve_family, validate_family_context,
 )
 from hyper_parallel.components.quantization.config import _uses_low_precision
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
@@ -105,6 +105,7 @@ def build_module_context(
     if policy is None:
         policy = getattr(distributed_setup, "low_precision_config", None)
     result["low_precision"] = policy if getattr(policy, "enabled", False) else None
+    result["ep_config"] = getattr(distributed_setup, "ep_config", None)
     result["legacy_low_precision_targets"] = bool(getattr(distributed_setup,
                                                           "_hp_legacy_low_precision_targets", False))
     result["sequence_parallel"] = bool(getattr(mesh, "sequence_parallel", False))
@@ -191,7 +192,24 @@ def _prepare_family_member(
     previous = info.resolved
     axis = member.family.parallel_axis
     same_topology = axis is None or member.axis_sizes[axis] == previous.axis_sizes[axis]
-    unchanged = (member.constructor is previous.constructor
+    previous_options = previous.arguments
+    for name in member.family.construction_options:
+        before, after = previous.arguments.get(name), member.arguments.get(name)
+        if before == after:
+            continue
+        if before is None:
+            # A parent may explicitly request the value already used during construction.
+            fallback = getattr(getattr(source, "config", None), name, None)
+            actual = getattr(source, name, getattr(source, f"_{name}", fallback))
+            if actual == after and isinstance(actual, bool) == isinstance(after, bool):
+                previous_options = {**previous_options, name: after}
+                continue
+        raise ValueError(
+            f"family at {boundary.fqns[0]!r} changed {name} from {before!r} to {after!r} during preparation. "
+            "Pass the owner config via context_with_config before constructing the layer."
+        )
+    same_options = member.family.option_mapper is None or member.arguments == previous_options
+    unchanged = (member.constructor is previous.constructor and same_options
                  and member.selectors == previous.selectors and same_topology)
     if not unchanged or member.axis_sizes != previous.axis_sizes:
         _validate_family_lifetime(source)
@@ -232,6 +250,10 @@ def construct_family_model(
 ) -> nn.Module:
     """Call a model factory once and attach the shared preparation context.
 
+    Direct creation and source adoption inherit the root configuration during the factory call.
+    For nested overrides, pass context_with_config(context, parent.config) to the child factory
+    before allocating its parameters.
+
     Args:
         factory: Model constructor accepting config and optionally keyword mesh/context.
         config: Complete model configuration.
@@ -248,7 +270,9 @@ def construct_family_model(
     runtime["mesh"] = mesh if getattr(mesh, "device_mesh", None) is not None else None
     arguments = {name: value for name, value in runtime.items() if name in parameters}
     inspect.signature(factory).bind(config, **arguments)
-    model = factory(config, **arguments)
+    model_configs = context_with_config(context, config).get("module_configs", ())
+    with _family_model_config_scope(model_configs):
+        model = factory(config, **arguments)
     if not isinstance(model, nn.Module):
         raise TypeError("model_factory must return nn.Module")
     attach_build_context(model, context)

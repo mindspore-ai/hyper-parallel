@@ -296,7 +296,7 @@ class TestAttentionInitialization(unittest.TestCase):
         for policy, expected in (("normal", (1., 0.)), ("all_parameters", (.375, .375))):
             with self.subTest(policy=policy), torch.device("meta"):
                 direct = RMSNorm(hidden_size=8)
-                offset = OffsetRMSNorm(hidden_size=8)
+                offset = OffsetRMSNorm(dim=8)
                 model = _NativePolicy(nn.ModuleList([direct, offset]), policy)
             model.to_empty(device="cpu")
             _poison(model)

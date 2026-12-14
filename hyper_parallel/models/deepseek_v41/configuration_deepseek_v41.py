@@ -97,10 +97,6 @@ def build_scaled_engram_buckets(
 class DeepseekV41BuildOptions:
     """Choose implementations for a directly assembled decoder."""
 
-    use_mega_moe: bool = False
-    use_mega_mhc: bool = False
-    use_mega_gate: bool = False
-    expert_dispatch_mode: str = "push"
     main_kv_comm: str = "all_gather"
     index_k_comm: str = "all_gather"
     indexer_load_balance: str = "none"

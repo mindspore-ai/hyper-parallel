@@ -35,8 +35,9 @@ def _boundary(hidden: int, *, fused: bool, cp_size: int = 1) -> nn.Module:
     config = SimpleNamespace(
         num_stream=4, hidden_size=hidden, sinkhorn_iters=20, hc_eps=1e-6, norm_eps=1e-6,
         use_gamma=False, init_scale=1.0, init_method_std=(4 * hidden) ** -0.5,
+        optimized_modules={"pipelined_mhc": {"shifted": True, "megakernel": fused}},
     )
-    member = PipelinedMhc(config=config, context={"cp_size": cp_size}, shifted=True, megakernel=fused)
+    member = PipelinedMhc(config=config, context={"cp_size": cp_size})
     nn.init.normal_(member.base, std=0.02)
     return member
 

@@ -108,7 +108,7 @@ class ParallelComparison:
         # Force all tokens to two experts initially, leaving entire EP ranks empty.
         self.reference.gate.e_score_correction_bias.data[2:] = -10
         self.config = config()
-        self.config.moonep = moonep
+        self.module_context = {"mesh": self.context, "ep_config": {"moonep": moonep}}
         self.candidate, self.candidate_opt = self.new_candidate(initialize=True)
         self.reference_opt = self.optimizer(self.reference)
         self.compare_parameters()
@@ -121,7 +121,7 @@ class ParallelComparison:
 
     def new_candidate(self, *, initialize: bool = False) -> tuple[torch.nn.Module, torch.optim.SGD]:
         """Build like the decoder, load the full reference state and let HP shard it."""
-        model = KimiLatentMoE(config=self.config, context={"mesh": self.context}).to(self.device).train()
+        model = KimiLatentMoE(config=self.config, context=self.module_context).to(self.device).train()
         assert get_family_build_info(model).origin == "direct"
         assert get_family_build_info(model.experts).origin == "direct"
         if initialize:

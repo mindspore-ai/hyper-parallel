@@ -30,7 +30,7 @@ from examples.torch.module_family.config import GateConfig, MegaGateConfig
 from hyper_parallel.components.modules import get_family_build_info
 from hyper_parallel.components.modules.module_family import get_module_family
 from hyper_parallel.components.modules.moe.router import (
-    Gate, GateModule, MegaGateModule, routing_scores, select_topk_scores,
+    Gate, GateModule, MegaGateModule, ScoreCorrectedTopKRouter, routing_scores, select_topk_scores,
 )
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import deepseek_v41_gate
 from tests.common.mark_utils import arg_mark
@@ -162,8 +162,10 @@ class TestRouterContracts(unittest.TestCase):
             torch.testing.assert_close(output, target)
         model.register_buffer("extra_state", torch.ones(1))
         for megakernel in (False, True):
+            implementation = "mega" if megakernel else "local"
+            context = {"module_configs": ({"optimized_modules": {"gate": {"implementation": implementation}}},)}
             with self.subTest(megakernel=megakernel), self.assertRaises(TypeError):
-                Gate(module=model, megakernel=megakernel)
+                Gate(module=model, context=context)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_v41_public_gate_preserves_training_and_recomputation(self) -> None:
@@ -172,6 +174,7 @@ class TestRouterContracts(unittest.TestCase):
         Expectation: Parameters, auxiliary gradients, modality counts and bias updates are preserved.
         """
         for vision, megakernel in product((False, True), repeat=2):
+            implementation = "mega" if megakernel else "local"
             for recompute in (False, True):
                 with self.subTest(vision=vision, recompute=recompute, megakernel=megakernel):
                     torch.manual_seed(142)
@@ -187,7 +190,8 @@ class TestRouterContracts(unittest.TestCase):
                         reference.bias_vl.data.copy_(-reference.bias)
                     source = deepcopy(reference)
                     rng = torch.random.get_rng_state()
-                    member = Gate(module=source, megakernel=megakernel)
+                    options = {"gate": {"implementation": implementation}}
+                    member = Gate(module=source, context={"module_configs": ({"optimized_modules": options},)})
                     torch.testing.assert_close(torch.random.get_rng_state(), rng, atol=0, rtol=0)
                     self.assertIs(member.weight, source.weight,
                                   f"Projection identity changed: expected {id(source.weight)}, got {id(member.weight)}")
@@ -239,19 +243,53 @@ class TestRouterContracts(unittest.TestCase):
         """
         source = CoreMegaGate(hidden_size=4, num_experts=6, top_k=2, vision_enabled=True,
                               scoring_func="sigmoid", routed_scaling_factor=1.0)
+        options = {"gate": {"implementation": "mega"}}
+        context = {"module_configs": ({"optimized_modules": options},)}
         before = torch.random.get_rng_state()
-        member = Gate(module=source, implementation="mega")
+        member = Gate(module=source, context=context)
         torch.testing.assert_close(torch.random.get_rng_state(), before)
         self.assertIsInstance(member, MegaGateModule)
         self.assertFalse(getattr(MegaGateModule, "_hp_module_replacement", False))
         self.assertTrue(get_module_family(Gate).variants["mega"].endswith(".MegaGateModule"))
         for name, value in source.named_parameters():
             self.assertIs(value, member.get_parameter(name))
-        adopted = Gate(module=member, implementation="mega")
+        adopted = Gate(module=member, context=context)
         self.assertIs(adopted.weight, source.weight)
+        self.assertIs(MegaGateModule.from_module(source).weight, source.weight)
         with torch.device("meta"):
-            meta = Gate(config=MegaGateConfig(4, 6, 2), implementation="mega")
+            meta = Gate(config=SimpleNamespace(**vars(MegaGateConfig(4, 6, 2)), optimized_modules=options))
         self.assertTrue(meta.weight.is_meta)
+
+    def test_corrected_router_adoption_preserves_routing_and_changes_return_contract(self) -> None:
+        """Correction changes the selected expert but leaves its sigmoid weight unbiased in both contracts."""
+        source = ScoreCorrectedTopKRouter(GateConfig(2, 2, 1)).eval()
+        with torch.no_grad():
+            source.weight.copy_(torch.eye(2))
+            source.e_score_correction_bias[1] = 1.0
+        hidden = torch.tensor([[1.0, 0.0]])
+        ids, weights = source(hidden)
+        self.assertEqual(ids.item(), 1)
+        self.assertEqual(weights.item(), 0.5)
+
+        options = {"score_corrected_topk_router": {"source_contract": "logits_weights_ids"}}
+        context = {"module_configs": ({"optimized_modules": options},)}
+        adopted = ScoreCorrectedTopKRouter(module=source, context=context)
+        self.assertIs(adopted.weight, source.weight)
+        self.assertIs(adopted.e_score_correction_bias, source.e_score_correction_bias)
+        self.assertFalse(adopted.training)
+        logits, new_weights, new_ids = adopted(hidden)
+        torch.testing.assert_close(logits, hidden)
+        torch.testing.assert_close(new_weights, weights)
+        torch.testing.assert_close(new_ids, ids)
+
+    def test_corrected_router_rejects_incompatible_source_parameters(self) -> None:
+        """The source must own one correction parameter with an entry for each expert."""
+        with self.assertRaisesRegex(ValueError, "must own its matrix"):
+            ScoreCorrectedTopKRouter(module=nn.Linear(2, 2))
+        source = ScoreCorrectedTopKRouter(GateConfig(2, 2, 1))
+        source.e_score_correction_bias = nn.Parameter(torch.zeros(3))
+        with self.assertRaisesRegex(ValueError, "Unsupported corrected router source structure"):
+            ScoreCorrectedTopKRouter(module=source)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_invalid_routing_contracts(self):
@@ -260,6 +298,10 @@ class TestRouterContracts(unittest.TestCase):
         Expectation: Invalid routing contracts.
         """
         config = GateConfig(4, 6, 2)
+        source = GateModule(config)
+        source.weight = nn.Parameter(torch.empty(6, 3))
+        with self.assertRaisesRegex(ValueError, "source weight must be a floating Parameter"):
+            Gate(module=source)
         for update in ({"top_k": 0}, {"top_k": True}, {"top_k": 7}, {"scoring_func": "unknown"},
                        {"routed_scaling_factor": float("nan")}, {"normalize_topk": 1},
                        {"initializer_range": float("inf")}):
@@ -281,13 +323,15 @@ class TestRouterContracts(unittest.TestCase):
                           nn.Parameter(torch.zeros(6, dtype=torch.float16)),
                           nn.Parameter(torch.empty(6, device="meta")))
         for megakernel, bias in product((False, True), invalid_biases):
+            implementation = "mega" if megakernel else "local"
+            context = {"module_configs": ({"optimized_modules": {"gate": {"implementation": implementation}}},)}
             with self.subTest(megakernel=megakernel, shape=bias.shape, dtype=bias.dtype, device=bias.device):
                 source = CoreMegaGate(hidden_size=4, num_experts=6, top_k=2, vision_enabled=True,
                                       scoring_func="sigmoid", routed_scaling_factor=1.0)
                 del source.bias_vl
                 source.bias_vl = bias
                 with self.assertRaisesRegex(ValueError, "source bias_vl must be an FP32 Parameter"):
-                    Gate(module=source, megakernel=megakernel)
+                    Gate(module=source, context=context)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_local_gate_rejects_invalid_image_masks(self) -> None:
