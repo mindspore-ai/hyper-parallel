@@ -24,8 +24,7 @@ Compiler surface of the graph-mode stack:
   micro-batch calls may run before the caller's optimizer step).
 
 Training-policy concerns (optimizer, dataloader loop, logging, batch device
-placement) are deliberately out of scope: ``GraphTrainer`` composes this
-class and owns them.
+placement) are deliberately out of scope; callers own them.
 """
 
 from __future__ import annotations
@@ -54,7 +53,6 @@ from hyper_parallel.models.build_options import FSDP2Config, get_device_type
 from hyper_parallel.models.external_state import get_model_external_state
 
 from . import checkpoint_metadata, optimizer_state
-from .graph_parallel_plan import GraphParallelPlan
 from .mixed_precision import GraphMixedPrecision
 from .pass_config import (
     GradientReduction,
@@ -101,7 +99,6 @@ class GraphCompiler:
         model: torch.nn.Module,
         train_fn: Callable,
         pass_config: Optional[PassConfig] = None,
-        parallel_plan: Optional[GraphParallelPlan] = None,
         trainer_config: Optional[Any] = None,
         device: Optional[torch.device] = None,
         mesh_context: Optional[Any] = None,
@@ -116,8 +113,6 @@ class GraphCompiler:
             pass_config: Parallel configuration. When omitted, the compiler
                 projects ``trainer_config`` onto a graph-mode ``PassConfig``;
                 if both are omitted, it uses ``PassConfig()``.
-            parallel_plan: GraphParallelPlan declaring which modules to shard
-                (optional; enables declarative sharding)
             trainer_config: Optional trainer topology used only to infer a
                 default ``PassConfig`` when ``pass_config`` is omitted.
             device: Device to place the model and run the graph on. Defaults
@@ -150,7 +145,6 @@ class GraphCompiler:
         # drop parameters that were actually removed, never unrelated
         # optimizer-owned tensors such as FP32 masters or host parameters.
         self._pre_compile_parameter_ids = {id(parameter) for parameter in model.parameters()}
-        self.parallel_plan = parallel_plan
         self._explicit_pass_config = pass_config is not None
         self.pass_config = self._resolve_pass_config(
             pass_config=pass_config,
@@ -462,7 +456,7 @@ class GraphCompiler:
             self.model, self.train_fn, inputs, **self._trace_kwargs()
         )
 
-        pipeline = PassPipeline.from_config(self.pass_config, self.parallel_plan)
+        pipeline = PassPipeline.from_config(self.pass_config)
 
         pass_kwargs = self._build_pass_kwargs()
         # Backend compilation and capture passes use fake inputs to refresh

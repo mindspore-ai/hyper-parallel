@@ -37,10 +37,6 @@ Auto split:
 7. ``_auto_stage_split``: even fallback split, layer-container split with
    input/output-side weighting, too-few-children error.
 
-Plan / YAML:
-8. ``GraphParallelPlan.pp_stage`` wildcard + negative-index rejection; manual plan
-   length validation; YAML ``pp:`` section parsing.
-
 Schedule driver (mocked subgraphs + mocked dist):
 9. ``ScheduleGPipe.forward`` microbatch loop: grad averaging, async send
    bookkeeping, receive buffers sized from recv_spec.
@@ -80,7 +76,6 @@ Review follow-ups:
 # per-microbatch helpers to assert activation lifetimes.
 # pylint: disable=abstract-method,protected-access
 
-import logging
 import queue
 import threading
 import unittest
@@ -117,7 +112,6 @@ from hyper_parallel.compile.passes.parallel.pp_schedule import (  # pylint: disa
     ScheduleInterleaved1F1B,
     get_schedule_class,
 )
-from hyper_parallel.compile.graph_parallel_plan import GraphParallelPlan  # pylint: disable=C0413
 from hyper_parallel.compile.tracer.graph_tracer import (  # pylint: disable=C0413
     run_traced_graph,
     trace_model_graph,
@@ -372,19 +366,11 @@ def _skip_stage_joint_graph() -> fx.GraphModule:
     return gm
 
 
-def _manual_plan() -> GraphParallelPlan:
-    """Manual 2-stage plan: (embed, lin0) | (lin1, head)."""
-    plan = GraphParallelPlan()
-    plan.pp_stage(0, ["embed", "lin0"])
-    plan.pp_stage(1, ["lin1", "head"])
-    return plan
-
-
-def _run_pp(gm, model, rank, cfg=None, plan=None):
+def _run_pp(gm, model, rank, cfg=None):
     cfg = cfg or PassConfig(
         fsdp_enabled=False, pp_enabled=True, pp_degree=2, pp_microbatch_size=1
     )
-    pas = PpPass(parallel_plan=plan if plan is not None else _manual_plan())
+    pas = PpPass()
     with _patch_dist(world_size=2, rank=rank):
         return pas.run(gm, cfg, model=model), gm, model, pas
 
@@ -392,7 +378,6 @@ def _run_pp(gm, model, rank, cfg=None, plan=None):
 def _build_pp_stages(
     jg_factory: Callable[[], fx.GraphModule],
     model_factory: Callable[[], nn.Module],
-    plan: GraphParallelPlan,
     cfg: PassConfig,
     pp_degree: int = 2,
     pass_kwargs: Optional[Dict[str, Any]] = None,
@@ -407,7 +392,7 @@ def _build_pp_stages(
         jg = jg_factory()
         model = model_factory()
         with _patch_dist(world_size=pp_degree, rank=rank):
-            PpPass(parallel_plan=plan).run(
+            PpPass().run(
                 jg.graph_module, cfg, model=model, **(pass_kwargs or {})
             )
         # Terminal backend compilation runs AFTER PpPass and compiles the
@@ -503,7 +488,7 @@ class TestPpPassRunGuards(unittest.TestCase):
 
         with _patch_dist(world_size=2, rank=0):
             with patch.object(PpPass, "_resolve_stage_plan", spy):
-                PpPass(parallel_plan=_manual_plan()).run(gm, cfg, model=model)
+                PpPass().run(gm, cfg, model=model)
         self.assertEqual(captured["split_points"], [2])
 
     def test_run_rejects_fsdp_hybrid_without_mesh(self):
@@ -573,7 +558,7 @@ class TestPpPassFsdpHybrid(unittest.TestCase):
         """Run ``PpPass`` as pp group rank ``group_rank``; return dist + group."""
         cfg = cfg or self._hybrid_cfg()
         with self._hybrid_dist(group_rank) as (mock_dist, resolve):
-            PpPass(parallel_plan=_manual_plan()).run(
+            PpPass().run(
                 gm, cfg, model=model, pp_group_name="pp"
             )
         return mock_dist, resolve.return_value
@@ -763,15 +748,6 @@ class TestPpPassErrors(unittest.TestCase):
             "crosses so it is deduplicated out of saved",
         )
 
-    def test_manual_plan_wrong_stage_count_rejected(self):
-        """Test a plan declaring fewer stages than pp_degree fails."""
-        plan = GraphParallelPlan()
-        plan.pp_stage(0, ["embed", "lin0"])
-        gm = _mini_llm_joint_graph()
-        with self.assertRaises(ValueError) as ctx:
-            _run_pp(gm, MiniLLM(), rank=0, plan=plan)
-        self.assertIn("pp_degree", str(ctx.exception))
-
     def test_skip_stage_dataflow_rejected(self):
         """Test a value crossing 2+ cuts fails with an actionable error.
 
@@ -781,14 +757,10 @@ class TestPpPassErrors(unittest.TestCase):
         failing later inside the slice copy with a generic message.
         """
         gm = _skip_stage_joint_graph()
-        plan = GraphParallelPlan()
-        plan.pp_stage(0, ["m0"])
-        plan.pp_stage(1, ["m1"])
-        plan.pp_stage(2, ["m2"])
         cfg = PassConfig(fsdp_enabled=False, pp_enabled=True, pp_degree=3)
         with _patch_dist(world_size=3, rank=2):
             with self.assertRaises(ValueError) as ctx:
-                PpPass(parallel_plan=plan).run(gm, cfg, model=ThreeModule())
+                PpPass().run(gm, cfg, model=ThreeModule())
         self.assertIn("neighbouring stages", str(ctx.exception))
         self.assertIn("stage 0", str(ctx.exception))
         self.assertIn("stage 2", str(ctx.exception))
@@ -1062,86 +1034,12 @@ class TestExplicitStagePlan(unittest.TestCase):
             stages = PpPass._auto_stage_plan(MiniLLM(), 2)  # pylint: disable=protected-access
         self.assertEqual(stages, [["embed", "lin0"], ["lin1", "head"]])
 
-    def test_manual_plan_conflicts_with_split_points(self):
-        """A manual FQN stage plan and explicit split points are exclusive."""
-        pas = PpPass(parallel_plan=_manual_plan())
-        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
-            pas._resolve_stage_plan(  # pylint: disable=protected-access
-                MiniLLM(), 2, [2]
-            )
-
-    def test_tied_embeddings_rejected_for_auto_and_manual_plans(self):
+    def test_tied_embeddings_rejected_for_auto_plan(self):
         """Every graph PP path refuses tied endpoints that would span ranks."""
-        auto_model = ContainerModel(num_layers=4)
-        auto_model.config = SimpleNamespace(tie_word_embeddings=True)
-        manual_model = MiniLLM()
-        manual_model.config = SimpleNamespace(tie_word_embeddings=True)
-        for name, (pas, model) in {
-            "auto": (PpPass(), auto_model),
-            "manual": (PpPass(parallel_plan=_manual_plan()), manual_model),
-        }.items():
-            with self.subTest(case=name):
-                with self.assertRaisesRegex(ValueError, "untied"):
-                    pas._resolve_stage_plan(model, 2)  # pylint: disable=protected-access
-
-
-class TestGraphParallelPlanPpStage(unittest.TestCase):
-    """``GraphParallelPlan.pp_stage`` builder validation."""
-
-    def test_wildcard_rejected(self):
-        """Test stage cuts must be exact FQNs (no wildcards)."""
-        plan = GraphParallelPlan()
-        with self.assertRaises(ValueError) as ctx:
-            plan.pp_stage(0, ["layers.*"])
-        self.assertIn("wildcard", str(ctx.exception))
-
-    def test_negative_stage_rejected(self):
-        """Test a negative stage index is rejected."""
-        plan = GraphParallelPlan()
-        with self.assertRaises(ValueError):
-            plan.pp_stage(-1, ["embed"])
-
-    def test_manual_plan_resolves(self):
-        """Test a complete manual plan passes plan resolution."""
-        pas = PpPass(parallel_plan=_manual_plan())
-        stages = pas._resolve_stage_plan(MiniLLM(), 2)  # pylint: disable=protected-access
-        self.assertEqual(stages, [["embed", "lin0"], ["lin1", "head"]])
-
-    def test_unknown_module_rejected(self):
-        """Test stage FQNs must exist in the model."""
-        plan = GraphParallelPlan()
-        plan.pp_stage(0, ["embed", "lin0"])
-        plan.pp_stage(1, ["lin1", "nope"])
-        pas = PpPass(parallel_plan=plan)
-        with self.assertRaises(ValueError) as ctx:
-            pas._resolve_stage_plan(MiniLLM(), 2)  # pylint: disable=protected-access
-        self.assertIn("nope", str(ctx.exception))
-
-    def test_partial_plan_warns_on_unassigned_modules(self):
-        """Test modules no stage declares are named in a warning."""
-        plan = GraphParallelPlan()
-        plan.pp_stage(0, ["embed", "lin0"])
-        plan.pp_stage(1, ["lin1"])
-        pas = PpPass(parallel_plan=plan)
-        with self.assertLogs(
-            "hyper_parallel.compile.passes.parallel.pp_pass", level="WARNING"
-        ) as logs:
-            pas._resolve_stage_plan(MiniLLM(), 2)  # pylint: disable=protected-access
-        self.assertIn("head", "".join(logs.output))
-
-    def test_container_ancestors_do_not_warn(self):
-        """Test ancestor containers of declared elements warn nothing."""
-        plan = GraphParallelPlan()
-        plan.pp_stage(0, ["tok_embeddings", "layers.0", "layers.1"])
-        plan.pp_stage(1, ["layers.2", "norm", "lm_head"])
-        pas = PpPass(parallel_plan=plan)
-        logger = logging.getLogger("hyper_parallel.compile.passes.parallel.pp_pass")
-        with patch.object(logger, "warning") as warn:
-            stages = pas._resolve_stage_plan(  # pylint: disable=protected-access
-                ContainerModel(num_layers=3), 2
-            )
-        warn.assert_not_called()
-        self.assertEqual(len(stages), 2)
+        model = ContainerModel(num_layers=4)
+        model.config = SimpleNamespace(tie_word_embeddings=True)
+        with self.assertRaisesRegex(ValueError, "untied"):
+            PpPass()._resolve_stage_plan(model, 2)  # pylint: disable=protected-access
 
 
 class TestPropagateAnchorStages(unittest.TestCase):
@@ -1354,9 +1252,6 @@ class TestScheduleGradEquivalence(unittest.TestCase):
 
     def test_pp_grads_match_full_batch_mean(self):
         """Test 2-stage PP grads match the reference full-batch grads."""
-        plan = GraphParallelPlan()
-        plan.pp_stage(0, ["embed", "lin0"])
-        plan.pp_stage(1, ["lin1", "head"])
         cfg = PassConfig(
             fsdp_enabled=False, pp_enabled=True, pp_degree=2, pp_microbatch_size=2
         )
@@ -1370,7 +1265,7 @@ class TestScheduleGradEquivalence(unittest.TestCase):
         # MICRO-batch sample (static shapes) and then run on the full batch of
         # 4 — the schedule slices it into 2 micro-batches of 2.
         models, scheds = _build_pp_stages(
-            lambda: _tiny_lm_joint_graph(batch=2)[0], _tiny_lm_stage_model, plan, cfg
+            lambda: _tiny_lm_joint_graph(batch=2)[0], _tiny_lm_stage_model, cfg
         )
         grads = self._sweeps(
             models, scheds, [x], [y], x.shape[0] // scheds[0].microbatch_size
@@ -1384,9 +1279,6 @@ class TestScheduleGradEquivalence(unittest.TestCase):
 
     def test_pp_sum_reduction_keeps_microbatch_sums(self):
         """``pp_grad_reduction='sum'`` returns the un-normalized accumulation."""
-        plan = GraphParallelPlan()
-        plan.pp_stage(0, ["embed", "lin0"])
-        plan.pp_stage(1, ["lin1", "head"])
         cfg = PassConfig(
             fsdp_enabled=False, pp_enabled=True, pp_degree=2, pp_microbatch_size=2
         )
@@ -1397,7 +1289,6 @@ class TestScheduleGradEquivalence(unittest.TestCase):
         models, scheds = _build_pp_stages(
             lambda: _tiny_lm_joint_graph(batch=2)[0],
             _tiny_lm_stage_model,
-            plan,
             cfg,
             pass_kwargs={"pp_grad_reduction": "sum"},
         )
@@ -1419,9 +1310,6 @@ class TestScheduleGradEquivalence(unittest.TestCase):
         """Test PP stage subgraphs compiled by Inductor keep the same grads."""
         for inductor_mode in ("regional", "full"):
             with self.subTest(inductor_mode=inductor_mode):
-                plan = GraphParallelPlan()
-                plan.pp_stage(0, ["embed", "lin0"])
-                plan.pp_stage(1, ["lin1", "head"])
                 cfg = PassConfig(
                     fsdp_enabled=False,
                     pp_enabled=True,
@@ -1438,7 +1326,6 @@ class TestScheduleGradEquivalence(unittest.TestCase):
                 models, scheds = _build_pp_stages(
                     lambda: _tiny_lm_joint_graph(batch=2)[0],
                     _tiny_lm_stage_model,
-                    plan,
                     cfg,
                 )
                 for sched in scheds.values():
@@ -1471,9 +1358,6 @@ class TestScheduleGradEquivalence(unittest.TestCase):
         Expectation: PP parameter gradients match the non-PP full-batch
             mean-loss gradients within tolerance.
         """
-        plan = GraphParallelPlan()
-        plan.pp_stage(0, ["embed", "gate", "lin0"])
-        plan.pp_stage(1, ["lin1", "head"])
         cfg = PassConfig(
             fsdp_enabled=False, pp_enabled=True, pp_degree=2, pp_microbatch_size=2
         )
@@ -1486,7 +1370,6 @@ class TestScheduleGradEquivalence(unittest.TestCase):
         models, scheds = _build_pp_stages(
             lambda: _tiny_gated_joint_graph(batch=2)[0],
             _tiny_gated_stage_model,
-            plan,
             cfg,
         )
         grads = self._sweeps(
@@ -1502,14 +1385,6 @@ class TestScheduleGradEquivalence(unittest.TestCase):
 
 class TestUserInputRouting(unittest.TestCase):
     """Dataflow routing of user inputs to their consuming stage."""
-
-    _GATED_PLAN = GraphParallelPlan()
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        """Build the 2-stage plan matching ``TinyGatedLM`` once."""
-        cls._GATED_PLAN.pp_stage(0, ["embed", "gate", "lin0"])
-        cls._GATED_PLAN.pp_stage(1, ["lin1", "head"])
 
     def test_inputs_routed_by_consumer_stage(self):
         """Test x/aux land on stage 0 and y on the last stage.
@@ -1529,7 +1404,6 @@ class TestUserInputRouting(unittest.TestCase):
             TinyGatedLM().to(torch.float64),
             rank=0,
             cfg=cfg,
-            plan=self._GATED_PLAN,
         )
         sched = gm.pp_schedule
         self.assertEqual(
@@ -1547,7 +1421,6 @@ class TestUserInputRouting(unittest.TestCase):
             TinyGatedLM().to(torch.float64),
             rank=1,
             cfg=cfg,
-            plan=self._GATED_PLAN,
         )
         self.assertEqual(gm1.pp_schedule.user_input_stages, [0, 0, 1])
         phs1 = [
@@ -1584,7 +1457,7 @@ class TestUserInputRouting(unittest.TestCase):
             warnings.simplefilter("ignore", RuntimeWarning)
             jg2 = trace_model_graph(m, train_fn, {"x": x, "y": y})
         with _patch_dist(world_size=2, rank=0):
-            PpPass(parallel_plan=_manual_plan()).run(jg2.graph_module, cfg, model=model)
+            PpPass().run(jg2.graph_module, cfg, model=model)
         self.assertEqual(jg2.graph_module.pp_schedule.user_input_stage_sets[0], [0, 1])
         self.assertEqual(jg2.graph_module.pp_schedule.user_input_stage_sets[1], [1])
 
@@ -1630,38 +1503,6 @@ class TestUserInputRouting(unittest.TestCase):
             f"expected an unconsumed-input warning, got {logs.output}",
         )
         self.assertEqual(gm.pp_schedule.user_input_stages, [0, 1, 1])
-
-
-class TestYamlPpSection(unittest.TestCase):
-    """YAML ``pp:`` section parsing."""
-
-    def test_yaml_stages_parsed(self):
-        """Test the mapping and list YAML shapes both parse."""
-        import tempfile  # pylint: disable=C0415
-
-        from hyper_parallel.compile.graph_parallel_plan import (  # pylint: disable=C0415
-            create_plan_from_yaml,
-        )
-
-        yaml_text = """
-pp:
-  stages:
-    - stage: 0
-      modules: [tok_embeddings, layers.0]
-    - stage: 1
-      modules: [layers.1, norm, lm_head]
-"""
-        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
-            f.write(yaml_text)
-            path = f.name
-        plan = create_plan_from_yaml(config_path=path)
-        self.assertEqual(
-            plan.pp_module_fqns_per_stage,
-            [
-                ["tok_embeddings", "layers.0"],
-                ["layers.1", "norm", "lm_head"],
-            ],
-        )
 
 
 class TestScheduleGPipe(unittest.TestCase):
@@ -2136,7 +1977,7 @@ class TestPpPassScheduleSelection(unittest.TestCase):
             fsdp_enabled=False, pp_enabled=True, pp_degree=2, pp_microbatch_size=1
         )
         with _patch_dist(world_size=2, rank=0):
-            PpPass(parallel_plan=_manual_plan()).run(
+            PpPass().run(
                 gm, cfg, model=MiniLLM(), pp_grad_reduction="sum"
             )
         self.assertEqual(gm.pp_schedule.grad_reduction, "sum")
@@ -2200,15 +2041,11 @@ def _patch_threaded_p2p() -> Iterator[Any]:
 
 
 def _three_stage_1f1b() -> Tuple[Dict[int, nn.Module], Dict[int, Any]]:
-    """Build the degree-3 1F1B stage set (embed/lin0 | lin1 | head).
+    """Build the degree-3 1F1B stage set.
 
     Stages are traced at the ``pp_microbatch_size=2`` sample (static shapes)
     and run on whatever full batch the caller feeds the schedules.
     """
-    plan = GraphParallelPlan()
-    plan.pp_stage(0, ["embed", "lin0"])
-    plan.pp_stage(1, ["lin1"])
-    plan.pp_stage(2, ["head"])
     cfg = PassConfig(
         fsdp_enabled=False,
         pp_enabled=True,
@@ -2219,7 +2056,6 @@ def _three_stage_1f1b() -> Tuple[Dict[int, nn.Module], Dict[int, Any]]:
     return _build_pp_stages(
         lambda: _tiny_lm_joint_graph(batch=2)[0],
         _tiny_lm_stage_model,
-        plan,
         cfg,
         pp_degree=3,
     )
@@ -2443,9 +2279,6 @@ def _two_by_two_vpp(
     microbatch_size: int,
 ) -> Tuple[Dict[int, nn.Module], Dict[int, Any]]:
     """Build two physical ranks x two virtual stages each (VPP degree 4)."""
-    plan = GraphParallelPlan()
-    for stage, fqn in enumerate(("embed", "lin0", "lin1", "head")):
-        plan.pp_stage(stage, [fqn])
     cfg = PassConfig(
         fsdp_enabled=False,
         pp_enabled=True,
@@ -2457,7 +2290,6 @@ def _two_by_two_vpp(
     return _build_pp_stages(
         lambda: _tiny_lm_joint_graph(batch=microbatch_size)[0],
         _tiny_lm_stage_model,
-        plan,
         cfg,
         pp_degree=2,
     )
@@ -2508,7 +2340,7 @@ class TestPpPassMicroListStub(unittest.TestCase):
             fsdp_enabled=False, pp_enabled=True, pp_degree=2, pp_microbatch_size=1
         )
         with _patch_dist(world_size=2, rank=0):
-            PpPass(parallel_plan=_manual_plan()).run(
+            PpPass().run(
                 gm, cfg, model=MiniLLM(), pp_num_microbatches=3
             )
         self.assertIsNone(gm.user_inputs_spec)

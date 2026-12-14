@@ -95,7 +95,7 @@ dataflow to every stage that consumes them (no arity constraint)
 ```
 
 1. **Config projection** — the Trainer topology is projected onto
-   `PassConfig`; no example-local `GraphTrainer` or `GraphParallelPlan`.
+   `PassConfig`; no example-local training loop or stage plan.
 2. **Node → virtual-stage attribution** — every FX node maps to a virtual
    stage via `nn_module_stack`; parameters are attributed by FQN ancestor
    walk against the stage plan.

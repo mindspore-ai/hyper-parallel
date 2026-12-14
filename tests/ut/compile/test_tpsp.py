@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Unit tests for GraphTrainer TP/SP adaptation.
+"""Unit tests for graph-mode TP/SP adaptation.
 
 Tests cover:
 
@@ -31,7 +31,6 @@ from torch import nn
 
 from hyper_parallel.compile.pass_config import PassConfig
 from hyper_parallel.compile.passes.parallel.fsdp_pass import FSDPPass
-from hyper_parallel.compile.graph_parallel_plan import GraphParallelPlan
 from hyper_parallel.compile.tracer.graph_tracer import extract_module_state, trace_model_graph
 
 
@@ -88,16 +87,13 @@ class TestFsdpDegreeResolution(unittest.TestCase):
         mock_resolve_pg.return_value = MagicMock()
 
         config = PassConfig(fsdp_degree=2)
-        plan = GraphParallelPlan()
-        plan.fsdp_mark_pattern("*")
 
-        pass_obj = FSDPPass(parallel_plan=plan)
+        pass_obj = FSDPPass()
         pass_obj.run(
             self.joint.graph_module,
             config,
             model=self.model,
             fsdp_group_name="fsdp",
-            parallel_plan=plan,
         )
 
         self.assertEqual(pass_obj._fsdp_degree, 2)
@@ -134,16 +130,13 @@ class TestShardLiveModelParamsRank(unittest.TestCase):
         mock_resolve_pg.return_value = MagicMock()
 
         config = PassConfig(fsdp_degree=2)
-        plan = GraphParallelPlan()
-        plan.fsdp_mark_pattern("*")
 
-        pass_obj = FSDPPass(parallel_plan=plan)
+        pass_obj = FSDPPass()
         pass_obj.run(
             self.joint.graph_module,
             config,
             model=self.model,
             fsdp_group_name="fsdp",
-            parallel_plan=plan,
         )
 
         # weight dim 0 should be halved (4 -> 2)

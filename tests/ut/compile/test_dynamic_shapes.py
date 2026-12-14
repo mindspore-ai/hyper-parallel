@@ -24,7 +24,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from hyper_parallel.compile import GraphCompiler, GraphTrainer, PassConfig
+from hyper_parallel.compile import GraphCompiler, PassConfig
 from hyper_parallel.compile.passes.parallel.fsdp_pass import FSDPPass
 from hyper_parallel.compile.tracer.dynamic_shapes import normalize_dynamic_arg_dims
 from hyper_parallel.compile.tracer.graph_tracer import run_traced_graph, trace_model_graph
@@ -120,18 +120,19 @@ class TestDynamicShapes(unittest.TestCase):
             torch.testing.assert_close(parameter.grad, expected)
 
     def test_optimizer_updates_match_eager(self):
-        """GraphTrainer preserves live state across variable-length optimizer steps."""
+        """Live state survives variable-length optimizer steps."""
         reference = copy.deepcopy(self.model)
         optimizer = torch.optim.Adam(reference.parameters(), lr=1e-3, foreach=False)
-        trainer = GraphTrainer(self.model, _loss, pass_config=self.config, dynamic=True,
-                               optimizer_config={"lr": 1e-3}, device=torch.device("cpu"))
+        graph_optimizer = torch.optim.Adam(self.model.parameters(), lr=1e-3, foreach=False)
+        compiler = self._compiler(dynamic=True)
         for batch, sequence in [(2, 5), (3, 7), (4, 3)]:
             x, y = torch.randn(batch, sequence, 4), torch.randn(batch, sequence, 3)
-            actual, _ = trainer.train_step(x=x, y=y)
+            actual, _ = compiler.forward_backward(x=x, y=y)
             expected = _loss(reference, x, y)
             expected.backward()
             torch.testing.assert_close(actual, expected)
-            trainer.optimizer_step()
+            graph_optimizer.step()
+            graph_optimizer.zero_grad()
             optimizer.step()
             optimizer.zero_grad()
             for parameter, ref in zip(self.model.parameters(), reference.parameters()):
@@ -303,6 +304,7 @@ class TestDynamicShapes(unittest.TestCase):
 
             def forward(self, input_ids: torch.Tensor, use_cache: bool = False) -> torch.Tensor:
                 """Apply the model to a variable-shape input."""
+                del use_cache
                 return self.linear(input_ids)
 
         base = BaseTrainer.__new__(BaseTrainer)
@@ -324,6 +326,7 @@ class TestDynamicShapes(unittest.TestCase):
             current_token_counts: dict,
         ) -> tuple:
             """Build the scalar loss and named diagnostics."""
+            del current_token_counts
             loss = ((outputs - labels) ** 2).mean()
             return loss, {"main": loss.detach()}
 
@@ -361,6 +364,7 @@ class TestDynamicShapes(unittest.TestCase):
         class KeywordModel(torch.nn.Linear):
             def forward(self, input_ids: torch.Tensor, use_cache: bool = False) -> torch.Tensor:
                 """Apply the model to a variable-shape input."""
+                del use_cache
                 return super().forward(input_ids)
 
         base = BaseTrainer.__new__(BaseTrainer)

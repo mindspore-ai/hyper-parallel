@@ -29,7 +29,6 @@ import torch
 
 from hyper_parallel.compile.compiler import GraphCompiler
 from hyper_parallel.compile.pass_config import PassConfig, build_pass_config_from_trainer_config
-from hyper_parallel.compile.trainer import GraphTrainer
 from hyper_parallel.components.optim.mixed_precision_optimizer import Float16OptimizerWithFloat16Params
 from hyper_parallel.core.dtensor.device_mesh import clear_device_mesh_cache, init_device_mesh
 from hyper_parallel.core.dtensor.dtensor import DTensor
@@ -389,27 +388,6 @@ class TestGraphModeIntegration(unittest.TestCase):
 
         self.assertIs(compiler.pass_config, pass_config)
 
-    def test_graphtrainer_infers_pass_config_from_trainer_config(self):
-        """GraphTrainer should infer pass config from trainer topology when omitted."""
-        trainer_config = SimpleNamespace(
-            accelerator=SimpleNamespace(
-                tp_size=2,
-                sequence_parallel=True,
-                loss_parallel=False,
-            ),
-            fsdp_config=SimpleNamespace(dp_shard_size=4, edp_shard_size=1),
-        )
-
-        trainer = GraphTrainer(
-            model=torch.nn.Linear(2, 2),
-            train_fn=lambda model, x, y: ((model(x) - y) ** 2).mean(),
-            trainer_config=trainer_config,
-            device=torch.device("cpu"),
-        )
-
-        self.assertTrue(trainer.pass_config.fsdp_enabled)
-        self.assertEqual(trainer.pass_config.fsdp_degree, 4)
-
     def test_use_joint_graph_skips_eager_fsdp2_instantiation(self):
         """Graph-mode selection should keep mesh planning but skip eager FSDP2."""
         distributed_setup = SimpleNamespace(
@@ -478,12 +456,12 @@ class TestGraphModeIntegration(unittest.TestCase):
         """Graph trainer selection should bypass the eager compile PP guard."""
         model_target = Target(
             _target_=_build_model,
-            target_path="tests.ut.compile.test_graphtrainer_config._build_model",
+            target_path="tests.ut.compile.test_graph_config._build_model",
             width=16,
         )
         optimizer_target = Target(
             _target_=_build_optimizer,
-            target_path="tests.ut.compile.test_graphtrainer_config._build_optimizer",
+            target_path="tests.ut.compile.test_graph_config._build_optimizer",
         )
 
         config = TrainerConfig(
@@ -507,12 +485,12 @@ class TestGraphModeIntegration(unittest.TestCase):
         base = {
             "model": Target(
                 _target_=_build_model,
-                target_path="tests.ut.compile.test_graphtrainer_config._build_model",
+                target_path="tests.ut.compile.test_graph_config._build_model",
                 width=16,
             ),
             "optimizer": OptimizerConfig(target=Target(
                 _target_=_build_optimizer,
-                target_path="tests.ut.compile.test_graphtrainer_config._build_optimizer",
+                target_path="tests.ut.compile.test_graph_config._build_optimizer",
             )),
             "accelerator": AcceleratorConfig(pp_size=2),
             "pipeline": PipelineConfig(schedule="gpipe"),
@@ -573,12 +551,12 @@ class TestGraphModeIntegration(unittest.TestCase):
         """Graph mode accepts gpipe/1f1b/interleaved and rejects mpipe."""
         model_target = Target(
             _target_=_build_model,
-            target_path="tests.ut.compile.test_graphtrainer_config._build_model",
+            target_path="tests.ut.compile.test_graph_config._build_model",
             width=16,
         )
         optimizer_target = Target(
             _target_=_build_optimizer,
-            target_path="tests.ut.compile.test_graphtrainer_config._build_optimizer",
+            target_path="tests.ut.compile.test_graph_config._build_optimizer",
         )
 
         def _config(schedule, split_points=None):
@@ -612,12 +590,12 @@ class TestGraphModeIntegration(unittest.TestCase):
         """Pass full recomputation to GraphCompiler and keep the decoder compile guard."""
         model_target = Target(
             _target_=_build_model,
-            target_path="tests.ut.compile.test_graphtrainer_config._build_model",
+            target_path="tests.ut.compile.test_graph_config._build_model",
             width=16,
         )
         optimizer = OptimizerConfig(target=Target(
             _target_=_build_optimizer,
-            target_path="tests.ut.compile.test_graphtrainer_config._build_optimizer",
+            target_path="tests.ut.compile.test_graph_config._build_optimizer",
         ))
         checkpoint = ActivationCheckpointConfig(mode="full")
 

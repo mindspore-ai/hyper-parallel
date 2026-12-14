@@ -4,8 +4,8 @@
 # data, graph capture and pipeline topology are all selected here. Eager and
 # graph mode read the same `accelerator.pp_size` / `pipeline` fields; graph
 # mode projects them onto PassConfig (pp_degree / pp_chunks / pp_split_points /
-# pp_schedule) inside `GraphCompiler`, so no example-local GraphTrainer or
-# GraphParallelPlan is involved.
+# pp_schedule) inside `GraphCompiler`, so no example-local training loop or
+# stage plan is involved.
 
 model:
   _target_: hyper_parallel.compile.examples.pipeline_parallel.model.build_model
