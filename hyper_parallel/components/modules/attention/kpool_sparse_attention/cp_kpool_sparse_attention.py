@@ -20,7 +20,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-
+from hyper_parallel.core.utils.communication import differentiable_all_reduce
 from hyper_parallel.distributed.context_parallel.sequence_dispatch import QueryPrefixPartition
 from hyper_parallel.distributed.context_parallel.compressed_document import (
     document_compression_plan, exchange_compression_boundary, launch_raw_and_compressed,
@@ -40,7 +40,11 @@ class _TPKPoolSparseAttentionModule(KPoolSparseAttentionModule):
     _tp_size = 1
 
     def bind_parallel(self, binding: Any) -> None:
-        """Borrow the existing TP group without creating a second TP execution path."""
+        """Borrow the existing TP group without creating a second TP execution path.
+
+        Args:
+            binding: Parallel configuration for this attention layer.
+        """
         mesh = binding.mesh_binding.mesh_context.device_mesh
         if "tp" in mesh.mesh_dim_names and mesh["tp"].size() > 1:
             mesh = binding.mesh_binding.axis_mesh("tp")
@@ -52,7 +56,14 @@ class _TPKPoolSparseAttentionModule(KPoolSparseAttentionModule):
 
     def compute_indexer_loss(self, query: torch.Tensor, key: torch.Tensor, lse: torch.Tensor,
                              index: Any) -> torch.Tensor:
-        """Merge the teacher; the common auxiliary-loss context owns the backward multiplier."""
+        """Merge the teacher; the common auxiliary-loss context owns the backward multiplier.
+
+        Args:
+            query: Local attention queries.
+            key: Attention key bank.
+            lse: Attention log-sum-exp values.
+            index: Pooled routing inputs for the indexer objective.
+        """
         return pooled_attention_kl(query, key, lse, index, pool_size=self.pool_size, scale=self.scaling,
                                   head_reduce=self._sum_teacher_heads if self._tp_size > 1 else None,
                                   teacher_fn=self.indexer.teacher)
@@ -70,11 +81,30 @@ class CPKPoolSparseAttentionModule(_TPKPoolSparseAttentionModule):
         self.overlap = overlap
 
     def bind_parallel(self, binding: Any) -> None:
-        """Borrow the existing CP context without creating process groups."""
+        """Borrow the existing CP context without creating process groups.
+
+        Args:
+            binding: Parallel configuration for this attention layer.
+        """
         if binding.cp_context is None:
             raise ValueError("KPool AG requires CPContext")
         super().bind_parallel(binding)
         self.cp_context = binding.cp_context
+
+    def compute_indexer_loss(self, query: torch.Tensor, key: torch.Tensor, lse: torch.Tensor,
+                             index: Any) -> torch.Tensor:
+        """Average equal query shards before Trainer weights the loss by local valid labels.
+
+        Args:
+            query: Local attention queries.
+            key: Attention key bank.
+            lse: Attention log-sum-exp values.
+            index: Pooled routing inputs for the indexer objective.
+        """
+        local_mean = super().compute_indexer_loss(query, key, lse, index)
+        # Backward sums the label-dependent multipliers across CP. Each query shard
+        # then receives the same share of the full row weight, even with masked labels.
+        return differentiable_all_reduce(local_mean, "sum", self.cp_context.mesh.get_group()) / self.cp_context.size
 
     def forward(self, hidden_states: torch.Tensor,
                 attention_mask: torch.Tensor | None = None, cache: Any = None,

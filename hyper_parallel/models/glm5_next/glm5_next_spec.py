@@ -14,55 +14,24 @@
 # ============================================================================
 """Glm5Next source boundaries and pooled sparse attention defaults."""
 
+from __future__ import annotations
+
 from collections.abc import Mapping
 from typing import Any
 
 from torch import nn
 
-from hyper_parallel.components.modules import KPoolSparseAttention
 from hyper_parallel.components.modules.attention.kpool_sparse_attention.kpool_indexer import KPoolIndexer
+from hyper_parallel.components.modules.module_family import FamilyShardingContext, collect_family_modules
 from hyper_parallel.core.activation_memory.wrapper import CheckpointExcludeWrapper, CheckpointWrapper
-from hyper_parallel.components.modules.attention.kimi_delta_attention.kimi_delta_attention_family import (
-    kda_sharding, validate_kda_family,
-)
-from hyper_parallel.components.modules.attention.linear_attention_utils.parallel_layout import linear_attention_local_spec
-from hyper_parallel.components.modules.module_family import (
-    FamilyShardingContext, ModuleFamily, VariantRule, build_family, collect_family_modules, register_module_family,
-)
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.registry import register_custom_model
-from hyper_parallel.models.replacement import ModuleReplacementRequest, module_replacement
 
+from . import TRAINING_ARCHITECTURE
+from .components.linear_attention import GlmKimiDeltaAttention
 
-def _validate_glm_kda_family(*, config: Any, module: nn.Module | None, context: Any, member: Any) -> None:
-    """Limit this source adapter to the validated model topology."""
-    if module is None or not hasattr(module, "forget_gate"):
-        raise ValueError("GLM KDA replacement requires the original GLM linear-attention module")
-    if member.arguments.get("ulysses_degree") is not None:
-        raise ValueError("GLM KDA currently supports pure Ulysses only")
-    if member.axis_sizes["tp"] != 1:
-        raise ValueError("GLM KDA currently requires TP=1")
-    validate_kda_family(config=config, module=module, context=context, member=member)
-
-
-@module_replacement
-def GlmKimiDeltaAttention(  # pylint: disable=invalid-name
-    *, module: nn.Module, module_fqn: str = "", context: Any = None, mesh: Any = None, backend: str = "eager",
-    ulysses_degree: None = None,
-) -> nn.Module:
-    """Select a GLM source adapter; reuse the common KDA family layout and CP hooks."""
-    return build_family(GlmKimiDeltaAttention, module=module, module_fqn=module_fqn,
-                        context=context, mesh=mesh, backend=backend, ulysses_degree=ulysses_degree)
-
-
-register_module_family(ModuleFamily(
-    name="glm_kimi_delta_attention", baseline=GlmKimiDeltaAttention,
-    variants={"local": "hyper_parallel.models.glm5_3_flash.modeling_glm5_3_flash.GlmKimiDeltaAttentionModule",
-              "cp": "hyper_parallel.models.glm5_3_flash.modeling_glm5_3_flash.CPGlmKimiDeltaAttentionModule"},
-    default_variant="local", parallel_axis="cp", variant_rules=(VariantRule({"parallel": True}, "cp"),),
-    sharding=kda_sharding, validate=_validate_glm_kda_family, parallel_spec=linear_attention_local_spec,
-))
+__all__ = ["GlmKimiDeltaAttention", "MODEL_SPEC", "model_sharding", "configure_activation_checkpointing"]
 
 
 def _uses_standard_tp(name: str, module: nn.Module) -> bool:
@@ -77,8 +46,8 @@ def _uses_standard_tp(name: str, module: nn.Module) -> bool:
 
 def _validate_model_parallelism(config: Any, axis_sizes: Mapping[str, int]) -> None:
     """Reject whole-model features that attention replacement cannot supply."""
-    if any(axis_sizes.get(axis, 1) != 1 for axis in ("ep", "pp")):
-        raise ValueError("Pooled sparse training requires EP=PP=1")
+    if axis_sizes.get("pp", 1) != 1:
+        raise ValueError("Pooled sparse training requires PP=1")
     recurrent = "linear_attention" in getattr(config, "layer_types", ())
     if recurrent and axis_sizes.get("tp", 1) > 1:
         raise ValueError("Mixed GLM KDA currently requires TP=1")
@@ -88,13 +57,30 @@ def _validate_model_parallelism(config: Any, axis_sizes: Mapping[str, int]) -> N
         raise ValueError("Sparse CP has not integrated global MoE load-balancing statistics")
 
 
+def _validate_expert_ownership(model: nn.Module, boundaries: tuple, ep: int) -> None:
+    """Require EP ownership for all routed experts, including the optional MTP layer."""
+    experts = [module for name, module in model.named_modules() if name.endswith(".mlp.experts")]
+    partitioned = {id(boundary.module) for boundary in boundaries
+                   if boundary.info.resolved.family.parallel_axis == "ep"
+                   and boundary.info.resolved.axis_sizes["ep"] == ep}
+    if not experts or any(id(module) not in partitioned for module in experts):
+        raise ValueError("GLM EP requires GroupedExperts on every routed expert layer")
+
+
 def model_sharding(*, model: nn.Module, context: FamilyShardingContext) -> dict[str, ModuleShardingSpec]:
-    """Reuse standard TP templates for embeddings/MLPs/LM head; retain full GR and expert tensors."""
+    """Reuse dense TP templates and delegate expert layouts to their family.
+
+    Args:
+        model: Final model after component selection.
+        context: Parallel axes supplied by the layout planner.
+    """
     config = getattr(model.config, "text_config", model.config)
     _validate_model_parallelism(config, context.axis_sizes)
-    # Keep GR/mHC and native fused expert tensors replicated. In particular,
-    # contiguous Shard of a fused expert gate/up weight would separate its two halves.
-    owned = {id(parameter) for boundary in collect_family_modules(model)
+    boundaries = collect_family_modules(model)
+    ep = context.axis_sizes.get("ep", 1)
+    if ep > 1:
+        _validate_expert_ownership(model, boundaries, ep)
+    owned = {id(parameter) for boundary in boundaries
              if boundary.info.resolved.sharding is not None for parameter in boundary.module.parameters()}
     if context.axis_sizes.get("tp", 1) > 1:
         for name, module in model.named_modules():
@@ -118,30 +104,19 @@ def _replica_layouts(params: dict, tensor_parallel: bool) -> dict[str, ModuleSha
             for name, values in leaves.items()}
 
 
-def get_replacement_rules(*, model: nn.Module, context: Mapping[str, Any]) -> tuple[ModuleReplacementRequest, ...]:
-    """Select the attention family once; mesh binding chooses its CP member."""
-    # The optional HF model package is resolved only after constructing this architecture.
-    from transformers.models.glm5_next.modeling_glm5_next import (  # pylint: disable=import-outside-toplevel
-        Glm5NextTextAttention, Glm5NextTextLinearAttention,
-    )
-
-    del context
-    config = getattr(model.config, "text_config", model.config)
-    coefficient = getattr(config, "indexer_loss_coeff", getattr(model.config, "indexer_loss_coeff", 0.0))
-    rules = (ModuleReplacementRequest(match=("model.language_model.layers.*.self_attn",), target=KPoolSparseAttention,
-                                     module_type=Glm5NextTextAttention,
-                                     kwargs={"indexer_loss_coeff": coefficient}),)
-    backend = getattr(config, "linear_attention_backend", None)
-    if backend is not None:
-        rules += (ModuleReplacementRequest(match=("model.language_model.layers.*.self_attn",),
-                  target=GlmKimiDeltaAttention, module_type=Glm5NextTextLinearAttention,
-                  kwargs={"backend": backend}),)
-    return rules
-
-
 def configure_activation_checkpointing(model: nn.Module) -> None:
-    """Retain only discrete indexer routes inside actual checkpointed subtrees."""
+    """Retain only discrete indexer routes inside actual checkpointed subtrees.
+
+    Args:
+        model: Model with checkpoint wrappers installed.
+    """
     def configure(module: nn.Module, checkpointed: bool = False) -> None:
+        """Skip excluded branches and configure indexers inside checkpointed layers.
+
+        Args:
+            module: Current subtree root.
+            checkpointed: Whether a parent is checkpointed.
+        """
         if isinstance(module, CheckpointExcludeWrapper):
             return
         checkpointed = checkpointed or isinstance(module, CheckpointWrapper)
@@ -154,11 +129,11 @@ def configure_activation_checkpointing(model: nn.Module) -> None:
 
 
 MODEL_SPEC = ModelAdapterSpec(
-    architecture="Glm5NextForConditionalGeneration", model_type="glm5_next",
-    replacements=get_replacement_rules, sharding=model_sharding,
+    architecture=TRAINING_ARCHITECTURE, model_type="glm5_next",
+    sharding=model_sharding,
     activation_checkpointing=configure_activation_checkpointing,
 )
 register_custom_model(
-    "Glm5NextForConditionalGeneration", "hyper_parallel.models.glm5_3_flash.modeling_glm5_3_flash",
-    "Glm5NextForConditionalGeneration",
+    TRAINING_ARCHITECTURE, "hyper_parallel.models.glm5_next.modeling_glm5_next",
+    TRAINING_ARCHITECTURE,
 )

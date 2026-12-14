@@ -1311,7 +1311,7 @@ class TestModelIntegrationContracts(unittest.TestCase):
         ))
         for declared in (static, dynamic):
             with self.subTest(dynamic=declared is dynamic), mock.patch(
-                "hyper_parallel.tools.model_integration.integration_validator.get_model_adapter",
+                "hyper_parallel.models.registry.get_model_adapter",
                 return_value=SimpleNamespace(validation=mock.Mock(return_value=declared)),
             ):
                 resolved = resolve_model_validation_spec(model)

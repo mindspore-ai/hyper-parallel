@@ -1,0 +1,20 @@
+# GLM structure and BF16 module parity. Run from the repository root.
+schema_version: 2
+
+model:
+  adapter: Glm5NextForConditionalGeneration
+  builder:
+    _target_: hyper_parallel.tools.model_integration.glm5_next_validation.build_model
+    config_path: hyper_parallel/models/glm5_next/recipes/config_precision.json
+
+reference:
+  revision: transformers-5.24.1
+
+acceptance:
+  parameters:
+    module_parity:
+      max_abs: 0.01
+      rtol: 0.02
+      relative_l2: 0.02
+
+output_dir: ../../../output/glm5_next_validation

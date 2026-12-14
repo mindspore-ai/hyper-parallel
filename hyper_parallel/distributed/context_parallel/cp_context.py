@@ -36,7 +36,15 @@ class CPContext:
             raise ValueError("CPContext requires an existing one-dimensional HP mesh")
         self.mesh = mesh
         self.size = mesh.size()
-        self.rank = mesh.get_local_rank()
+
+    @property
+    def rank(self) -> int:
+        """Resolve the local rank only when executing with a runtime mesh.
+
+        Offline construction may supply a logical mesh without a process group.
+        Such a mesh describes sizes but cannot execute rank-dependent transport.
+        """
+        return self.mesh.get_local_rank()
 
     def partition(self, local_length: int) -> SequencePartition:
         """Describe equal contiguous source shards without reading activations.

@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import fnmatch
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, replace
+from importlib import import_module
 from typing import Any, Iterable, Mapping, Optional
 
 from hyper_parallel.tools.model_integration.structure_inventory import build_model_inventory
@@ -28,8 +30,25 @@ from hyper_parallel.tools.model_integration.schemas import (
     FindingSeverity,
     ModelIntegrationFinding,
 )
-from hyper_parallel.models.registry import get_model_adapter
+from hyper_parallel.models.glm5_next import TRAINING_ARCHITECTURE
+from hyper_parallel.models.registry import resolve_model_adapter
 from hyper_parallel.models.validation_spec import ModelValidationSpec
+
+
+# Explicit training identities can keep parity fixtures outside their model package.
+_VALIDATION_MODULES = {
+    TRAINING_ARCHITECTURE: "hyper_parallel.tools.model_integration.glm5_next_validation",
+}
+
+
+def get_external_validation_provider(architecture: str) -> Callable[[], ModelValidationSpec] | None:
+    """Load a validation provider for a training architecture on demand.
+
+    Args:
+        architecture: Exact training identity used by the model spec and manifest.
+    """
+    module_name = _VALIDATION_MODULES.get(architecture)
+    return None if module_name is None else import_module(module_name).get_validation_spec
 
 
 @dataclass(frozen=True)
@@ -67,17 +86,10 @@ def resolve_model_validation_spec(model: Any) -> Optional[ModelValidationSpec]:
     Returns:
         A model-specific validation contract, or None for unregistered models.
     """
-    config = getattr(model, "config", None)
-    identities = [getattr(config, "model_type", None)]
-    identities.extend(getattr(config, "architectures", None) or ())
-    adapter_spec = None
-    for identity in identities:
-        if not identity:
-            continue
-        adapter_spec = get_model_adapter(identity)
-        if adapter_spec is not None:
-            break
+    adapter_spec = resolve_model_adapter(model)
     provider = getattr(adapter_spec, "validation", None)
+    if provider is None and adapter_spec is not None:
+        provider = get_external_validation_provider(adapter_spec.architecture)
     if provider is None:
         return None
     if not callable(provider):
@@ -482,6 +494,7 @@ def collect_activation_checkpoint_wrappers(model: Any) -> dict[str, Any]:
 
 
 __all__ = [
+    "get_external_validation_provider",
     "ParameterOwnership",
     "collect_activation_checkpoint_wrappers",
     "collect_parameter_ownership",

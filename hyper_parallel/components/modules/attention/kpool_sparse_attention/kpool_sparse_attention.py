@@ -24,6 +24,7 @@ from torch import nn
 from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale
 from hyper_parallel.components.modules.common.rms_norm import RMSNorm
 from hyper_parallel.components.ops import prepare_block_routes, pooled_attention_kl, block_sparse_mla
+from hyper_parallel.components.ops.impl.block_sparse_attention import block_token_mask
 from hyper_parallel.components.functional.sparse_flash_mla import CSATNDPlan, causal_prefix_plan
 from ..compressed_sparse_attention2.document_layout import packed_lengths, document_ranges
 from .kpool_indexer import KPoolIndexer, validate_budget, export_token_routes, import_block_routes
@@ -38,7 +39,7 @@ def validate_training_options(loss_coeff: float) -> None:
 
 
 class KPoolSparseAttentionModule(nn.Module):
-    """Complete local KPool MLA with differentiable K/V absorption and indexer KL."""
+    """Local KPool with expanded attention or differentiable K/V absorption and indexer KL."""
 
     def __init__(self, *, config: Any = None, module: nn.Module | None = None, layer_idx: int = 0,
                  indexer_loss_coeff: float = 0.0) -> None:
@@ -51,6 +52,10 @@ class KPoolSparseAttentionModule(nn.Module):
         self.layer_idx = getattr(module, 'layer_idx', layer_idx)
         config = self.config
         self._configure_routing(config)
+        layout = getattr(config, "kpool_layout", "absorbed")
+        if layout not in ("expanded", "absorbed"):
+            raise ValueError("kpool_layout must be expanded or absorbed")
+        self.absorb_kv = layout == "absorbed"
         self.num_heads, self.qk_head_dim = config.num_attention_heads, config.qk_nope_head_dim
         self.kv_lora_rank, self.v_head_dim = config.kv_lora_rank, config.v_head_dim
         if min(self.num_heads, self.qk_head_dim, self.kv_lora_rank, self.v_head_dim, config.q_lora_rank) < 1:
@@ -124,17 +129,27 @@ class KPoolSparseAttentionModule(nn.Module):
         return []
 
     def project_attention_inputs(self, hidden_states: torch.Tensor) -> tuple:
-        """Absorb K into Q; the shared token KV bank is never expanded over heads."""
+        """Keep the KV bank compressed through routing and CP exchange.
+
+        Args:
+            hidden_states: Local token states in batch-first order.
+        """
         query, latent = self.project_query(hidden_states)
         bank = self.project_key_value(hidden_states)
         index = None if self.skip_topk else self.indexer.project(hidden_states, latent)
         return query, bank, index
 
     def project_query(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Produce absorbed main Q and the latent used by indexer Q."""
+        """Produce main Q and the latent used by indexer Q.
+
+        Args:
+            hidden_states: Local token states in batch-first order.
+        """
         batch, length = hidden_states.shape[:2]
         latent = self.q_a_layernorm(self.q_a_proj(hidden_states))
         query = self.q_b_proj(latent).reshape(batch, length, -1, self.qk_head_dim)
+        if not self.absorb_kv:
+            return query, latent
         weights = self.kv_b_proj.weight.reshape(-1, self.qk_head_dim+self.v_head_dim, self.kv_lora_rank)
         query = torch.einsum('bshd,hdc->bshc', query, weights[:, :self.qk_head_dim])
         return query, latent
@@ -171,17 +186,35 @@ class KPoolSparseAttentionModule(nn.Module):
             sequence_layout: Per-document Q/K lengths for packed or CP execution."""
         query, bank, index = inputs
         indices = index if self.skip_topk else index.indices
-        if self.skip_topk:
+        train_indexer = (not self.skip_topk and self.training and self.indexer_loss_coeff > 0
+                         and torch.is_grad_enabled())
+        if not self.skip_topk and sequence_layout is None and index.sequence_lengths is not None:
+            sequence_layout = causal_prefix_plan(*index.sequence_lengths)
+        if self.absorb_kv:
             lengths = None if sequence_layout is None else (sequence_layout.q_lengths, sequence_layout.k_lengths)
+            output, lse = block_sparse_mla(query, bank, indices, block_size=self.pool_size,
+                                           scale=self.scaling, sequence_lengths=lengths)
         else:
-            lengths = index.sequence_lengths
-        output, lse = block_sparse_mla(query, bank, indices, block_size=self.pool_size,
-                                       scale=self.scaling,
-                                       sequence_lengths=lengths)
-        if not self.skip_topk and self.training and self.indexer_loss_coeff > 0 and torch.is_grad_enabled():
+            output, lse, bank = self._expanded_attention(query, bank, indices, sequence_layout, train_indexer)
+        if train_indexer:
             loss = self.compute_indexer_loss(query, bank, lse, index)
             output = aux_loss_auto_scale(output, self.indexer_loss_coeff * loss)
         return output
+
+    def _expanded_attention(self, query, bank, indices, layout, train_indexer):
+        """Match HF rounding at KV projection, score scaling and probability storage."""
+        kv = self.kv_b_proj(bank.squeeze(2)).view(*bank.shape[:2], -1, self.qk_head_dim + self.v_head_dim)
+        key, value = kv.split((self.qk_head_dim, self.v_head_dim), dim=-1)
+        scores = query.transpose(1, 2) @ key.permute(0, 2, 3, 1) * self.scaling
+        valid = block_token_mask(indices, self.pool_size, 0, query.shape[1], layout)
+        # Imported routes can contain an empty row. Avoid NaN gradients from softmax(-inf).
+        active = valid.any(-1)[:, None, :, None]
+        scores = scores.masked_fill(~valid[:, None], float("-inf"))
+        scores = torch.where(active, scores, 0.0)
+        probs = scores.softmax(-1, dtype=torch.float32).to(query.dtype)
+        output = ((probs * active) @ value.transpose(1, 2)).transpose(1, 2).contiguous()
+        lse = scores.detach().float().logsumexp(-1).transpose(1, 2) if train_indexer else None
+        return output, lse, key
 
     def compute_indexer_loss(self, query: torch.Tensor, key: torch.Tensor, lse: torch.Tensor,
                              index: Any) -> torch.Tensor:
@@ -190,7 +223,13 @@ class KPoolSparseAttentionModule(nn.Module):
                                   teacher_fn=self.indexer.teacher)
 
     def project_output(self, output: torch.Tensor) -> torch.Tensor:
-        """Restore per-head V only after attention, retaining kv_b_proj weight gradients."""
+        """Restore V after absorbed attention or directly project expanded heads.
+
+        Args:
+            output: Per-head latent or value states from the selected layout.
+        """
+        if not self.absorb_kv:
+            return self.o_proj(output.flatten(-2))
         weights = self.kv_b_proj.weight.reshape(-1, self.qk_head_dim+self.v_head_dim, self.kv_lora_rank)
         projected = torch.einsum('bshc,hvc->bshv', output, weights[:, self.qk_head_dim:])
         return self.o_proj(projected.flatten(-2))

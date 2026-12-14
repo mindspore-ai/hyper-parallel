@@ -125,7 +125,6 @@ _FAMILY_DIR_ALIASES = {
     # Published model names differ from the HF configuration identities.
     "qwen4exp": "qwen3_8_flash_next",
     "qwen4exptext": "qwen3_8_flash_next",
-    "glm5next": "glm5_3_flash",
     # Kimi-K2.6: the K2.6 checkpoint keeps the native Transformers
     # ``model_type``/architecture spelling (kimi_k25) while the family is
     # registered from ``models/kimi_k26/``.

@@ -20,6 +20,7 @@ from math import isfinite
 import torch
 from torch import nn
 from torch.nn import functional as F
+from hyper_parallel.components.functional.mhc_pre import mhc_pre
 from hyper_parallel.components.ops import mhc_post, sinkhorn
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from ._utils import _validate_settings
@@ -33,7 +34,11 @@ class _UnweightedRMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, values: torch.Tensor) -> torch.Tensor:
-        """Preserve the source FP32 variance and input-dtype reciprocal scaling order."""
+        """Preserve the source FP32 variance and input-dtype reciprocal scaling order.
+
+        Args:
+            values: Values aligned along the token dimension.
+        """
         return values * torch.rsqrt(values.float().square().mean(-1, keepdim=True) + self.eps).to(values.dtype)
 
 
@@ -131,6 +136,27 @@ class PipelinedMhcModule(nn.Module):
             fully owned by ``reset_parameters``.
         """
         return []
+
+    def collapse(self, hidden_streams: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return collapsed input, expansion weights and residual mixing coefficients.
+
+        Use the fused pre operator only for its supported unweighted BF16 geometry.
+        Other inputs retain the coefficient module's portable mathematics.
+
+        Args:
+            hidden_streams: Residual streams with shape [batch, sequence, streams, hidden].
+        """
+        width = hidden_streams.shape[-1]
+        if (isinstance(self.input_norm, _UnweightedRMSNorm) and hidden_streams.device.type == "npu"
+                and width in (4096, 7168) and hidden_streams.dtype == torch.bfloat16):
+            collapsed, post, combine, _ = mhc_pre(
+                hidden_streams.flatten(2), self.fn, self.scale, self.base, self.hc_mult,
+                self.hc_sinkhorn_iters, self.input_norm.eps, self.hc_eps,
+            )
+            return collapsed, post, combine
+        pre, post, combine = PipelinedMhcModule.forward(self, hidden_streams)
+        collapsed = (pre.unsqueeze(-1) * hidden_streams).sum(dim=2).to(hidden_streams.dtype)
+        return collapsed, post, combine
 
     def forward(
         self,
@@ -230,7 +256,11 @@ class ShiftedPipelinedMhcModule(PipelinedMhcModule):
         protected.update(id(parameter.grad) for parameter in self.parameters() if parameter.grad is not None)
 
         def preserve(tensor: torch.Tensor) -> torch.Tensor:
-            """Keep protected coefficients in FP32 without a lower-precision round trip."""
+            """Keep protected coefficients in FP32 without a lower-precision round trip.
+
+            Args:
+                tensor: Tensor for the sublayer.
+            """
             converted = fn(tensor)
             if id(tensor) not in protected or converted.dtype == torch.float32:
                 return converted

@@ -26,7 +26,7 @@ from hyper_parallel.components.functional.kimi_delta_attention import (
     torch_kda_state_summary,
     torch_recurrent_kda,
 )
-from hyper_parallel.models.glm5_3_flash.glm5_3_flash_spec import GlmKimiDeltaAttention
+from hyper_parallel.models.glm5_next.glm5_next_spec import GlmKimiDeltaAttention
 from tests.common.mark_utils import arg_mark
 
 
