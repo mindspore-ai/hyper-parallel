@@ -87,18 +87,6 @@ class _MegaExpertsRuntime:
             expert_weights=(gate_up, down),
         )
 
-    @staticmethod
-    def share(runtimes: list["_MegaExpertsRuntime"]) -> None:
-        """Reuse the established serial-layer workspace sharing implementation.
-
-        Args:
-            runtimes: Configured peers with compatible serial execution resources.
-        """
-        # The native package owns allocation, sharing and in-flight lifetime validation.
-        from hyper_multicore import MegaMoeExperts  # pylint: disable=C0415
-
-        MegaMoeExperts.share_execution_resources([runtime.executor for runtime in runtimes])
-
     def close(self) -> None:
         """Release native storage after its final reader has completed."""
         if self.executor is not None:
@@ -168,7 +156,7 @@ class EPMegaGroupedExperts(GroupedExpertsModule):
         )
 
     def runtime_group_key(self) -> tuple:
-        """Group only serial native executors with compatible scratch requirements."""
+        """Group serial experts with compatible executor settings."""
         config = self.config
         if not self._parallel_bound:
             raise RuntimeError("bind_parallel must run before preparing MegaKernel runtimes")
@@ -176,35 +164,37 @@ class EPMegaGroupedExperts(GroupedExpertsModule):
                 tuple(self._runtime.tuning.items()))
 
     def _bound_runtime(self) -> tuple[_MegaExpertsRuntime, Any]:
-        """Return the native holder and EP group after parallel binding."""
-        if not self._parallel_bound:
-            raise RuntimeError("bind_parallel must run before preparing MegaKernel runtimes")
+        """Return this layer's runtime holder and expert-parallel group."""
         return self._runtime, self._ep_group
+
+    def _use_runtime(self, runtime: _MegaExpertsRuntime) -> None:
+        """Share the holder without registering the executor in the module or FSDP trees."""
+        self._runtime = runtime
 
     @classmethod
     def prepare_runtime_group(cls, experts: list["EPMegaGroupedExperts"]) -> None:
-        """Configure after materialization and share scratch across compatible serial layers.
+        """Bind one executor to compatible serial experts before their first forward.
 
         Args:
-            experts: Peers with the same runtime_group_key, before their first forward.
+            experts: Peers with the same runtime_group_key.
         """
-        peers = [cls._bound_runtime(expert) for expert in experts]
-        if all(runtime.executor is not None for runtime, _ in peers):
+        if not experts:
             return
-        created = []
-        try:
-            for runtime, group in peers:
-                if runtime.executor is None:
-                    runtime.configure(group)
-                    created.append(runtime)
-            _MegaExpertsRuntime.share([runtime for runtime, _ in peers])
-        except Exception:
-            for runtime in created:
-                runtime.close()
-            raise
+        key = experts[0].runtime_group_key()
+        if any(expert.runtime_group_key() != key for expert in experts[1:]):
+            raise ValueError("MegaKernel runtime peers must have identical execution settings")
+        bindings = [cls._bound_runtime(expert) for expert in experts]
+        first_runtime, ep_group = bindings[0]
+        configured = {runtime for runtime, _ in bindings if runtime.executor is not None}
+        if len(configured) > 1:
+            raise RuntimeError("Prepare serial MegaKernel experts together before independent execution")
+        runtime = next(iter(configured)) if configured else first_runtime
+        runtime.configure(ep_group)
+        for expert in experts:
+            cls._use_runtime(expert, runtime)
 
     def close_runtime(self) -> None:
-        """Close this native executor after its final backward."""
+        """Close the group's executor after its final backward."""
         self._runtime.close()
 
     def forward(self, hidden_states: Tensor, topk_ids: Tensor | None = None,

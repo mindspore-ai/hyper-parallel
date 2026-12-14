@@ -774,7 +774,7 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
         self.post_init()
 
     def _prepare_megamoe_runtime(self) -> None:
-        """Share serial expert workspace once after EP binding and before execution."""
+        """Bind each compatible set of serial experts to one executor before execution."""
         if self._megamoe_runtime_prepared:
             return
         experts = [layer.mlp.experts for layer in self.layers

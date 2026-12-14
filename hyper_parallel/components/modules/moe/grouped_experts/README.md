@@ -297,19 +297,19 @@ MegaMoE 没有非 EP 成员；融合入口与 runtime holder 均放在 [EP Mega 
 3. 公共 binder 调用 `bind_parallel()`，借用 EP>1 的作业 EP group；直接给 Mega 成员绑定 EP=1 会报错。
    Mega 内部已融合通信，不再创建普通 `EPContext`。
 4. 模型构建器在 FSDP 包装、materialize/load、最终 dtype 转换之后，compile 之前调用
-   `prepare_module_runtimes(model)`。兼容的顺序层复用后端 `share_execution_resources()`。
-   对透明 wrapper 按实际方法 owner 去重；重复 prepare 不重复创建 executor。
+   `prepare_module_runtimes(model)`。每组兼容的串行层复用同一个 `MegaMoeExperts`，各层在每次调用时传入当前权重。
+   分组要求 EP group、专家配置、设备、dtype 和调优选项一致。透明 wrapper 按实际方法 owner 去重，重复 prepare 复用现有 executor。
 5. 所有 forward/backward 完成后，可显式调用 `close_module_runtimes(model)` 释放 native runtime。
    该方法不放在 optimizer step 中，不改变梯度缩放、裁剪或更新顺序。
 
 公共 [runtime.py](../../runtime.py) 只协调模块声明的生命周期：`_runtime_groups()` 按兼容 key 分组并对
 透明 wrapper 的真实 owner 去重；`prepare_module_runtimes()` 调用各组的准备接口；
-`close_module_runtimes()` 逐模块关闭 runtime。它不拥有专家参数、不执行 reset，也不负责 FSDP unshard/预取。
-具体 Mega executor 和共享 workspace 的实现仍在 `ep/ep_mega_grouped_experts.py`。
+`close_module_runtimes()` 调用各模块的关闭接口，每组共享 executor 只关闭一次。
+专家参数及 FSDP unshard/预取沿用各层现有流程。
 
 旧实现分散在模型和 Mega adapter 中：[compute factory](../../../../models/deepseek_v41/adapter/distributed/moe_engram_expert_parallel.py)
 调用 `DeepseekV41MegaMoeExperts.configure()`，V4.1 模型首次 forward 通过
-[`_prepare_megamoe_runtime()`](../../../../models/deepseek_v41/modeling_deepseek_v41.py) 遍历旧 Mega 类并共享 workspace；
+[`_prepare_megamoe_runtime()`](../../../../models/deepseek_v41/modeling_deepseek_v41.py) 遍历旧 Mega 类并绑定各组共用的 executor；
 [`megamoe.py`](../../../../models/deepseek_v41/adapter/distributed/megamoe.py) 原本就提供 `close_runtime()`。
 新分组逻辑去掉模型类型依赖，Trainer 构建器自动准备新族 runtime；独立组件需要在完成绑定和设备配置后准备，
 因为它没有模型构建器的生命周期入口。释放接口供最后一次 backward 后显式使用，不是每步训练的额外操作。
