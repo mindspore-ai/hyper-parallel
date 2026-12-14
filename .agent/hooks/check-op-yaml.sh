@@ -25,14 +25,14 @@ case "$FILE_PATH" in
         ;;
     */fully_shard/*.py)
         echo "REMINDER: You modified FSDP code."
-        echo "Check memory lifecycle: storage resize_(0), buffer cleanup, grad nulling."
+        echo "Check grad ownership and pending collectives before releasing shard buffers."
         ;;
     */pipeline_parallel/*.py)
         echo "REMINDER: You modified pipeline parallelism code."
-        echo "Check buffer cleanup: _clear_recv_buffer(), clear_cache() after each micro-batch."
+        echo "Release consumed recv buffers by micro-batch. Keep pending backward state until the schedule drains."
         ;;
-    */activation_memory/*.py)
+    */activation_memory/*.py|*/distributed/activation_checkpoint.py)
         echo "REMINDER: You modified activation checkpoint/swap code."
-        echo "Check swap lifecycle: wait_offload() frees device, wait_load() frees CPU."
+        echo "For swap, check transfer completion before device storage or pooled host buffers are reused."
         ;;
 esac

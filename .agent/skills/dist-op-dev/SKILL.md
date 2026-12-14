@@ -44,5 +44,5 @@ Reports (Chinese): `.agent/skills/dist-op-dev/reports/{OpName}_report.md` (gitig
 
 ## Out of scope
 
-- git commit/push → **autogit**
+- git commit/push → **autogithub**
 - CI babysitting → **gate-doctor**

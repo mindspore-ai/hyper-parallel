@@ -94,13 +94,13 @@ git diff --check
 
 已配置的钩子按文件类型选择 pylint、lizard 和 markdownlint。显式传入路径可覆盖尚未暂存的新文件，
 也可在提交后重新检查 PR，无需制造额外修改。
-修改 Markdown 必须运行目录检查；该检查只校验技能与代理目录，因此文档链接需单独检查。
+修改 Markdown 必须运行目录检查；该检查校验工作流目录和技能元数据，因此文档链接需单独检查。
 安装方式与工具覆盖见 [pre-commit 指南](scripts/pre-commit/README.md)。
 
 需要 C++／Shell lint、codespell 等额外代码检查时，在聚焦的工作区执行
-`python .agent/skills/autogit/scripts/autogit.py check`。它检查未提交修改，临时暂存已跟踪文件后重置暂存区；
+`python .agent/skills/autogithub/scripts/autogithub.py check`。它以 `HEAD` 为基准检查已跟踪文件的改动，保留暂存区。
 新增文件需先显式 `git add`。其 Markdown 依赖安装需要 `PATH` 中可用的 Node.js/npm，且可能全局安装 `markdownlint-cli2`；
-上方 pre-commit 管理的工具不会将该命令加入 `PATH`。AutoGit 的远程 PR 流程面向 GitCode，GitHub 提交使用 Git 和 GitHub 工具。
+上方 pre-commit 管理的工具不会将该命令加入 `PATH`。GitHub 鉴权和远端仓库配置见 [AutoGitHub](.agent/skills/autogithub/SKILL.md)。
 
 ## 验证修改
 

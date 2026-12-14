@@ -27,14 +27,12 @@ Hard stream/memory rules: `.agent/rules/distributed.md`.
    - `HSDPSchedulerV2` (single concrete class — no platform subclass) owns
      config, prefetch lists, scheduler context, and phase transitions, and
      registers the forward/backward hooks itself.
-   - Its `_new_cell_state()` lazily imports and constructs `TorchHSDPStateV2`.
-   - `HSDPState` (base) owns the shared shard/unshard/wait/prefetch lifecycle;
-     `TorchHSDPStateV2` adds torch-specific param discovery, mixed precision,
-     and the reduce-scatter / all-reduce staging.
+   - Its `_new_cell_state()` lazily imports and constructs `HSDPStateV2`.
+   - The state owns parameter discovery, shard/unshard, mixed precision and reduction staging.
 
 4. Parameter discovery and shared-parameter tracking
-   - `TorchHSDPStateV2._init_hsdp_params()` deduplicates parameters across all
-     managed modules and wraps each in `TorchHSDPParamV2`.
+   - `HSDPStateV2._init_hsdp_params()` deduplicates parameters across all
+     managed modules and wraps each in `HSDPParamV2`.
    - `_get_param_module_infos()` builds `ParamModuleInfo` for every parameter,
      including shared modules and shared parameter names, so parameter
      replacement updates every shared reference, not just the first owner.
@@ -52,9 +50,8 @@ Hard stream/memory rules: `.agent/rules/distributed.md`.
    - Backward pre-hook moves the scheduler into `PRE_BACKWARD`, unshards again
      when needed, and launches backward prefetch.
    - Backward hook calls `hsdp_state.post_backward()`.
-   - A root-level callback (`Variable._execution_engine.queue_callback`) plus
-     `root_bp_state` and `_root_backward_hook()` finish remaining staged gradient
-     reductions through `launch_tp_replicate_reduce_and_apply()`.
+   - `_root_backward_hook()` normally calls `_finalize_gradients()`.
+     When `scheduler_ctx.defer_grad_finalize` is set, PP owns finalization.
 
 7. Gradient reduction and application
    - `post_backward()` first calls `accumulate_unsharded_grad_if_needed()`.
@@ -62,11 +59,10 @@ Hard stream/memory rules: `.agent/rules/distributed.md`.
      data-parallel mesh.
    - Sharded params use reduce-scatter across the shard dimension, followed by
      all-reduce across the replicate dimension only in HSDP mode when required.
-   - Async outputs are staged in `pre_reduce_scatter_params` / `pre_all_reduce_groups`
-     / `pending_all_reduce_groups` and applied by `launch_tp_replicate_reduce_and_apply()`.
+   - Check `scheduler_ctx` for pending reductions and `param_group_comm_ctx` for comm fusion.
 
 8. Reshard and user-facing parameter control
-   - `HSDPState.shard()` swaps parameters back to sharded form and frees
+   - `HSDPStateV2.shard()` swaps parameters back to sharded form and frees
      unsharded storage.
    - `HSDPModule.unshard(async_op=True)` returns `_UnshardHandle`, which waits
      through `wait_for_unshard()`.
@@ -78,12 +74,13 @@ Hard stream/memory rules: `.agent/rules/distributed.md`.
 - Parameter lifecycle depends on `reshard_after_forward`, set by
   `fully_shard(..., reshard_after_forward=...)` and later changeable through
   `HSDPModule.set_reshard_after_forward(...)`.
-- `reshard_after_forward=True` (default): forward is
+- With backward resharding enabled and `reshard_after_forward=True`, forward is
   `SHARDED -> UNSHARDED -> SHARDED`, backward is
   `SHARDED -> UNSHARDED -> SHARDED`.
 - `reshard_after_forward=False`: forward is `SHARDED -> UNSHARDED`, backward is
   `UNSHARDED -> SHARDED`.
-- `HSDPState.is_shard` and each parameter wrapper's `sharded_state` must stay
+- `set_reshard_after_backward(False)` keeps the unsharded parameters through backward.
+- `HSDPStateV2.is_shard` and each parameter wrapper's `sharded_state` must stay
   aligned with actual storage ownership.
 - `wait_for_unshard()` is where async all-gather becomes a usable unsharded
   parameter.
@@ -96,10 +93,10 @@ clearing) are in `.agent/rules/distributed.md` — **Stream Synchronization** an
 
 FSDP-specific lifecycle details:
 
-- `init_all_gather_outputs()` allocates reusable communication buffers.
-- `alloc_all_gather_outputs()` restores storage capacity before communication.
-- `free_unsharded_param()` releases storage by resizing buffer storage to zero
-  instead of dropping the Python object.
+- `init_unsharded_param_buffers()` allocates reusable communication buffers.
+- `alloc_unsharded_param_buffers()` restores storage capacity before communication.
+- `free_unsharded_param()` calls the extension release hook when present
+  and resizes the unsharded buffer storage to zero.
 - A correct reshard path must leave no stale unsharded storage attached to
   active parameters.
 - `unsharded_param.grad` is the source for reduce-scatter and replicate
@@ -121,15 +118,13 @@ FSDP-specific lifecycle details:
 
 ## Torch-specific behavior
 
-- `HSDPSchedulerV2` tracks root-backward state and defers final gradient
-  application to `_root_backward_hook()`.
-- `TorchHSDPStateV2` stages async reduce-scatter and all-reduce outputs in
+- `HSDPSchedulerContext` owns the per-tree reduction queues
   `pre_reduce_scatter_params` / `pre_all_reduce_groups` / `pending_all_reduce_groups`.
-- `TorchHSDPParamV2` supports `apply_grad_on_fp32_main_grad`, explicit
+- `HSDPParamV2` supports `apply_grad_on_fp32_main_grad`, explicit
   `clear_reduce_scatter_output()` / `clear_all_reduce_output()`, and
   torch-specific `to_empty()` / `DTensor` restoration edge cases.
 - Unsharded execution relies on module parameters pointing at the existing
-  `TorchHSDPParamV2._unsharded_param` object; hook logic may inspect or use it,
+  `HSDPParamV2._unsharded_param` object; hook logic may inspect or use it,
   but must not swap it out for a new `nn.Parameter`.
 
 ## Process groups and stream handles
@@ -147,18 +142,18 @@ FSDP-specific lifecycle details:
 
 - Entry and control toggles: `core/fully_shard/api.py`
 - Hook ordering and phase transitions: `core/fully_shard/hsdp_scheduler.py`
-- Backward staging and final reduction: `core/fully_shard/state.py`
-- Parameter replacement and memory release: `core/fully_shard/param.py`
+- Backward staging and final reduction: `core/fully_shard/hsdp_state.py`
+- Parameter replacement and memory release: `core/fully_shard/hsdp_param.py`
 - Comm-fusion staging: `core/fully_shard/param_group.py`
 
 ### Common failure modes
 
-- Unshard/reshard bugs: check `HSDPState.unshard()`, `wait_for_unshard()`,
-  `shard()`, and `TorchHSDPParamV2.to_unsharded()` / `to_sharded()`.
+- Unshard/reshard bugs: check `HSDPStateV2.unshard()`, `wait_for_unshard()`,
+  `shard()`, and `HSDPParamV2.to_unsharded()` / `to_sharded()`.
 - Shared parameter pointer desync: inspect `ParamModuleInfo`,
   `_get_param_module_infos()`, and `ParameterHookMigrator`.
 - Hook-time parameter replacement: if a hook replaces
-  `TorchHSDPParamV2._unsharded_param` or rebinds the module field to another
+  `HSDPParamV2._unsharded_param` or rebinds the module field to another
   `nn.Parameter`, expect broken graph ownership, wrong gradient collection, or
   reshard inconsistencies.
 - Meta parameter failures: inspect `lazy_init()`, `_validate_no_meta_params()`,

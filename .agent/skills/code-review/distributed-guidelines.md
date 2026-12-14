@@ -107,14 +107,13 @@ swap_group.wait_load()  # event wait: copy_stream → compute stream
 output = layer(activation)
 ```
 
-### HSDP Stream Paths
+### HSDP gradient completion
 
-Two distinct code paths exist — do not confuse them:
-
-| Path | Scheduler | Stream Usage | Grad Hook Type |
-|------|-----------|-------------|----------------|
-| Legacy | `HSDPSchedulerV2` + `comm_async=True` | Uses `grad_sync_stream` | Per-parameter |
-| Current | `TorchHSDPSchedulerV2` | No `grad_sync_stream` | Module-level backward → `post_backward()` → `reduce_params()` |
+Follow [HSDPStateV2.post_backward](../../../hyper_parallel/core/fully_shard/hsdp_state.py)
+through the selected reduction path. Check the queues shared by
+[HSDPSchedulerContext](../../../hyper_parallel/core/fully_shard/hsdp_scheduler.py).
+The root backward hook normally calls `_finalize_gradients()`. When `defer_grad_finalize`
+is set, trace completion in the pipeline schedule before allowing the optimizer to step.
 
 ## Memory Lifecycle
 
@@ -123,39 +122,27 @@ Below: why it bites in review, plus Bad/Good patterns.
 
 ### The Core Problem
 
-Device memory is scarce. Tensors used as intermediate buffers (all-gather outputs, communication buffers, gradients) must be freed immediately after consumption. Failure to free causes OOM in long training loops.
+Follow ownership across streams, saved tensors and views. Release storage after its last consumer.
 
 ### Patterns
 
 | Pattern | When | How |
 |---------|------|-----|
-| Free device memory | After consuming all-gather output | `tensor.untyped_storage().resize_(0)` |
+| Free device memory | After consuming all-gather output | Follow `HSDPParamV2.to_sharded()` for owned vs shared storage |
 | Clear comm buffers | After consuming reduced gradients | `clear_reduce_scatter_output()` / `clear_all_reduce_output()` |
 | Null grad references | After gradient consumed | `param.grad = None` |
 | Reuse buffers | When buffer size is known | `resize_(expected_size)` instead of new allocation |
-| Pipeline cleanup | After each micro-batch | `_clear_recv_buffer()` + `clear_cache()` |
-| Swap cleanup | After offload/load completes | `wait_offload()` frees device; `wait_load()` frees CPU |
-| Weak references | Shared storage ownership | `weakref.WeakSet` for auto-release on GC |
+| Pipeline cleanup | On consumption | Release receive buffers by micro-batch and preserve pending backward state |
+| Swap cleanup | After reload | Pass the load event to the host pool before reusing buffers |
 
 ### Common Leaks
 
 #### 1. Missing Storage Free
 
-**Bad:**
-
-```python
-unsharded = all_gather(sharded_param)
-output = compute(unsharded)
-# BUG: unsharded stays alive, wasting device memory
-```
-
-**Good:**
-
-```python
-unsharded = all_gather(sharded_param)
-output = compute(unsharded)
-unsharded.untyped_storage().resize_(0)  # free immediately
-```
+Trace [HSDPParamV2.to_sharded](../../../hyper_parallel/core/fully_shard/hsdp_param.py).
+The sharded parameter is reinstalled on all owning modules. When the unsharded buffer aliases
+the shard, freeing it would destroy live data. Check the identity guard before
+`free_unsharded_param()` and the extension release path.
 
 #### 2. Stale Gradient Reference
 
@@ -177,40 +164,30 @@ param.grad = None  # release reference
 
 #### 3. Pipeline Buffer Accumulation
 
+[Pipeline stages](../../../hyper_parallel/core/pipeline_parallel/_stage.py) release receive buffers by
+micro-batch. `clear_cache()` also clears `_dw_cache` for every index.
+Reproduce the failure with the [split-backward case](../../../tests/ut/core/pipeline_parallel/test_stage_backward.py).
+
 **Bad:**
 
 ```python
-for micro_batch in micro_batches:
-    output = stage.forward(micro_batch)
-    stage.backward(output)
-    # BUG: recv buffers and caches accumulate across micro-batches
+stage.backward_input_one_chunk(0)
+stage.clear_cache()
+stage.backward_weight_one_chunk(0)  # pending weight state was discarded
 ```
 
 **Good:**
 
 ```python
-for micro_batch in micro_batches:
-    output = stage.forward(micro_batch)
-    stage.backward(output)
-    stage._clear_recv_buffer()
-    stage.clear_cache()
+stage.backward_input_one_chunk(0)
+stage.backward_weight_one_chunk(0)
 ```
 
-#### 4. Incomplete Activation Swap
+#### 4. Activation Swap
 
-**Bad:**
-
-```python
-swap_group.launch_offload()
-swap_group.wait_offload()
-# device storage freed ✓
-# ... later during backward ...
-swap_group.launch_load()
-swap_group.wait_load()
-# BUG: CPU storage not freed — memory grows with layer count
-```
-
-The `wait_load()` implementation should free CPU storage after loading back to device. If it doesn't, memory grows linearly with model depth.
+[SwapGroup.wait_load](../../../hyper_parallel/core/activation_memory/swap.py) clears storage references
+and calls `release_cpu_buffers(event=load_event)`. Verify that the pool respects the event before
+reuse and check `SwapManager.abort_group()` on the failure path.
 
 ## Collective Calling Conventions
 
@@ -233,15 +210,16 @@ The `wait_load()` implementation should free CPU storage after loading back to d
 | Pitfall | Example | Fix |
 |---------|---------|-----|
 | Raw collective on an autograd path | `dist.all_reduce(grad)` in a backward-reachable fn | `differentiable_all_reduce(grad, op, group)` |
-| Dropped async handle | `dist.all_gather(..., async_op=True)` never waited | `wait_async_tensor(work)` / `work.wait()` |
+| Dropped async handle | `dist.all_gather(..., async_op=True)` never waited | `work.wait()` for Work, `wait_async_tensor(tensor)` for an async tensor |
 | Rank list where a group is expected | `all_reduce(x, [0, 1])` | `create_group([0, 1])` then pass the handle |
-| Splits disagree across ranks | `input_splits` computed from local shape only | derive from the global shape, identical on all ranks |
+| Splits disagree across ranks | `input_splits` computed from local shape only | match each send count `input_splits_i[j]` to `output_splits_j[i]` |
 | Sync in a hot path | `torch.npu.synchronize()` inside the step | sync only at the boundary that needs it |
 
 ## All-Reduce / Reduce-Scatter Example
 
 **Canonical bullets:** `.agent/rules/distributed.md` § Collective Calling Conventions.
-Checklist: `review-checklist.md`. Below: one Bad/Good set for review speed.
+Compare [TensorRedistribution](../../../hyper_parallel/core/dtensor/tensor_redistribution.py) with the
+[helper signature](../../../hyper_parallel/core/utils/communication.py).
 
 **Bad:** a raw `dist.reduce_scatter_tensor` on a tensor that still needs gradients; or passing a
 rank list where the helper expects an already-resolved process group.
@@ -249,15 +227,13 @@ rank list where the helper expects an already-resolved process group.
 **Good:**
 
 ```python
-from hyper_parallel.core.dtensor._utils import create_group, differentiable_reduce_scatter
+from hyper_parallel.core.dtensor._utils import differentiable_reduce_scatter
 
 
-def _reduce_scatter_along_dev_dim_with_axis(self, x, axis, op, layout, dev_dim):
+def _reduce_scatter_along_dev_dim_with_axis(x, axis, op, layout, dev_dim):
+    dev_num = layout.mesh_shape[layout.alias_name.index(dev_dim)]
     group = layout.get_comm_group_by_axis(dev_dim)
     return differentiable_reduce_scatter(x, dev_num, axis, op, group)
-
-
-group = create_group(group_ranks)   # resolve the ranks to a group exactly once
 ```
 
 ## Review Checklist Summary
@@ -268,8 +244,8 @@ When reviewing a PR, ask these questions:
 2. **Memory lifecycle**: Is every intermediate buffer freed after consumption?
 3. **Gradient cleanup**: Are grad references nulled after use?
 4. **Collective semantics**: Is the autograd path on a `differentiable_*` helper? Is every async
-   work object waited on? Do the splits agree on every rank?
-5. **DTensor invariants**: Is `is_partial()` called correctly? Is partial state reduced before redistribution?
+   work object waited on? Does every send count match its peer's receive count?
+5. **DTensor invariants**: Is `is_partial()` called correctly? Can this redistribution reduce directly to the target layout?
 6. **Group plumbing**: Is the process group resolved once and threaded through, rather than
    re-created or passed as a rank list?
 7. If still unsure about correctness, **flag it** — silent bugs are worse than false positives.

@@ -20,12 +20,12 @@ python -c "import hyper_parallel, os; print(hyper_parallel.__file__)"
 # Unit tests (no multi-card)
 pytest -vs tests/ut
 
-# Lint / commit / PR (GitCode fork workflow)
-python3 .agent/skills/autogit/scripts/autogit.py check
-python3 .agent/skills/autogit/scripts/autogit.py commit -m "feat: ..."
-python3 .agent/skills/autogit/scripts/autogit.py pr
+# Lint / commit / PR (GitHub fork workflow)
+python3 .agent/skills/autogithub/scripts/autogithub.py check
+python3 .agent/skills/autogithub/scripts/autogithub.py commit -m "feat: ..."
+python3 .agent/skills/autogithub/scripts/autogithub.py pr
 
-# AGENTS.md Skills/Agents table vs disk (also in: autogit check / autogit commit).
+# .agent/AGENTS.md workflow catalog vs disk (also in: autogithub check / autogithub commit).
 # Non-zero exit is blocking. Run it whenever the diff touches *.md.
 # Check changed documentation links separately; this script only checks catalogs.
 python3 .agent/scripts/check_agents_catalog.py
@@ -56,7 +56,7 @@ Distributed ST helpers: `torchrun_case()` via `tests.common.distributed_launcher
 | **Tensor parallel** | `core/tensor_parallel/` | `parallelize_module()`, `ParallelStyle`, mesh context |
 | **FSDP / HSDP** | `core/fully_shard/` | Param shard/unshard; HSDP under same tree (`hsdp_*.py`) |
 | **Pipeline** | `core/pipeline_parallel/` | Torch-only stage schedule, micro-batch, P2P |
-| **Activation** | `core/activation_checkpoint/`, `core/activation_memory/` | SAC + activation swap |
+| **Activation** | `distributed/activation_checkpoint.py`, `core/activation_memory/` | SAC + activation swap |
 | **Checkpoint** | `core/distributed_checkpoint/` | Distributed save/load |
 | **Collectives** | `collectives/cc.py` | Process groups |
 | **Tests** | `tests/ut/`, `tests/torch/` | UT + distributed ST |
@@ -88,20 +88,17 @@ Distributed ST helpers: `torchrun_case()` via `tests.common.distributed_launcher
 
 > Canonical detail: `.agent/rules/distributed.md`. Review examples: `.agent/skills/code-review/distributed-guidelines.md` (not a second SoT).
 
-Highest-risk reminders (see rules for full text):
-
-1. **DTensor** — `is_partial()` is a method; `reduce_partial` before `redistribute`; YAML op registry; `SkipDTensorDispatch` in grad hooks
-2. **Memory** — `resize_(0)` after free; null consumed `grad`; clear PP recv buffers per micro-batch; swap wait_load/offload
-3. **Streams** — `handle.wait()` before reading async output; event sync across streams; sync after `non_blocking=True`
+Check DTensor placement transitions, buffer ownership and stream dependencies against the
+[distributed rules](.agent/rules/distributed.md) for the specific code path.
 
 ---
 
 ## Git Workflow
 
 - Conventional Commits (`feat:` / `fix:` / `docs:`), **~80-char** subject, imperative (see `.agent/rules/code-style.md` § Commit Convention; code line width is ~120)
-- Squash WIP before opening PR; use **autogit** for GitCode fork + upstream
+- Squash WIP before opening PR; verify the GitHub fork and upstream using the [autogithub setup](.agent/skills/autogithub/SKILL.md)
 - Keep exactly one commit per PR. Amend subsequent fixes into that commit. Back up before rewriting history and use `--force-with-lease` with the expected remote SHA when updating the PR's own source branch.
-- Optional git hook: copy `.agent/hooks/commit-msg` → `.git/hooks/commit-msg` (rejects AI attribution trailers; `autogit` also checks)
+- For manual commits, [install or refresh the optional commit-msg hook](.agent/skills/autogithub/references/pipelines.md#lint-ownership-pre-commit-git-hook) after the skill rename.
 
 ---
 
@@ -115,7 +112,7 @@ Configured in `.agent/settings.json` (Claude Code–style `PostToolUse` matchers
 | `check-op-yaml.sh` | After Write/Edit | Op YAML ↔ impl pairing checks |
 | `commit-msg` | git `commit-msg` (manual install) | Block AI attribution trailers |
 
-**Target harness today:** Claude Code–compatible agent settings consuming `.agent/settings.json`. Other IDEs may not run these hooks — treat **autogit check / pre-commit / CI** as the cross-tool fallback. Do not assume hooks fire outside that harness.
+**Target harness today:** Claude Code–compatible agent settings consuming `.agent/settings.json`. Other IDEs may not run these hooks — treat **autogithub check / pre-commit / CI** as the cross-tool fallback. Do not assume hooks fire outside that harness.
 
 ---
 
@@ -127,14 +124,14 @@ Configured in `.agent/settings.json` (Claude Code–style `PostToolUse` matchers
 
 | Skill | Description | Usage |
 |-------|-------------|-------|
-| **autogit** | GitCode fork: commit, PR, status, squash, lint/test gates | `/commit`, `/create-pr`, `/test`, … |
+| **autogithub** | GitHub fork: commit, PR, status, squash, lint/test gates | `/commit`, `/create-pr`, `/test`, … |
 | **code-review** | Full distributed review (stream/memory/DTensor/collectives) | `/code-review` |
 | **dist-op-analysis** | Operator analysis → plan (human confirm) | called before dist-op-dev |
 | **dist-op-dev** | Implement + test from confirmed plan | `/dist-op-dev` |
 | **op-select-dev** | OpSelect operator families, fused backends, module call sites and precision acceptance | `$op-select-dev` / OpSelect 算子接入与验收 |
-| **gate-doctor** | GitCode PR gate diagnose → autofix to green | 门禁 / autofix / `/retest` |
+| **gate-doctor** | GitHub PR checks, diagnosis and retest | 门禁 / autofix / `/retest` |
 | **parallel-strategy-analyzer** | DP/FSDP/TP/PP/EP/CP strategy + cost estimate | `/parallel-strategy-analyzer` |
-| **sapp-parallel-strategy** | Layout for a job on Ascend dies, every valid layout priced by ND: the pick, the next two, why | `$sapp-parallel-strategy` (Codex), `/sapp-parallel-strategy` |
+| **sapp-parallel-strategy** | Rank feasible Ascend layouts with `sapp_nd` and explain the top three estimates | `$sapp-parallel-strategy` (Codex), `/sapp-parallel-strategy` |
 | **add-unit-test** | How-to for `tests/ut` (procedures) | when adding UT / coverage |
 | **hf-model-integration** | Integrate HF-native or HF-component custom models through model-owned adapters | model onboarding / functional bring-up |
 | **hf-model-precision-validation** | Validate model precision; diagnose general Trainer baseline, data, loss/gradients, EP and performance | numerical acceptance / Trainer diagnosis |
@@ -147,9 +144,9 @@ and follow its Trainer diagnosis entry, which requires `docs/trainer_monitor_dia
 
 | Command | Description |
 | ------- | ----------- |
-| `/commit` | `autogit commit` |
-| `/test` | `autogit test` (pytest `tests/ut`) |
-| `/create-pr` | `autogit pr` → upstream |
+| `/commit` | `autogithub commit` |
+| `/test` | `autogithub test` (pytest `tests/ut`) |
+| `/create-pr` | `autogithub pr` → upstream |
 | `/code-review` | `code-review` skill (+ mandatory `code-style.md`) |
 | `/gen-commit-msg` | Message only, no commit |
 
@@ -169,7 +166,7 @@ and follow its Trainer diagnosis entry, which requires `docs/trainer_monitor_dia
 | **activation-dev** | Activation recompute/swap + LlamaFactory ordering (details in `activation-dev-guide.md`) |
 | **llamafactory-hp** | LlamaFactory integration surface (activation details → `activation-dev`) |
 | **parallel-strategy-analyzer** | Thin proxy → `skills/parallel-strategy-analyzer` |
-| **sapp-parallel-strategy** | Thin proxy → `skills/sapp-parallel-strategy` (layout advice priced by ND) |
+| **sapp-parallel-strategy** | Thin proxy → `skills/sapp-parallel-strategy` (layout estimates from `sapp_nd`) |
 
 ### Rules (auto-applied by path)
 

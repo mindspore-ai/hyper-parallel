@@ -4,6 +4,7 @@ description: Testing constraints for HyperParallel distributed operators. Covers
 paths:
   - tests/ut/core/shard/ops/**
   - tests/torch/shard/ops/**
+  - tests/shard_ops/framework/**
 ---
 
 # Distributed Operator Testing Constraints
@@ -40,7 +41,7 @@ Applies to all distributed operator tests under `tests/`. Two test layers are re
 **get_expand_impl verification:**
 
 - If the operator does NOT override `get_expand_impl` (returns `None`): verify once per test class with a comment explaining why. Use a direct assertion without variable assignment to avoid lint warnings.
-- If the operator overrides `get_expand_impl` (returns callable): verify callable in every test method.
+- If the operator overrides `get_expand_impl` (returns callable): verify each successful branch, including `None` for a direct local call where applicable.
 
 **Error assertion format:** `self.assertRaisesRegex(ValueError, "lowercase substring")` — match a substring of the three-part message, not the full string.
 
@@ -48,7 +49,7 @@ Applies to all distributed operator tests under `tests/`. Two test layers are re
 
 - Data parallel, model parallel, hybrid parallel, all replicated, negative dim index, partial input error.
 - All operator-specific error paths (sharded forbidden dim, layout inconsistency, invalid args).
-- Preprocess routing: verify keyword-only params land in `local_kwargs` and everything else in `local_args`, per the op's declared argument conventions.
+- Preprocess routing: verify keyword-only params land in `local_kwargs` and the remaining arguments follow the registered Torch signature.
 
 ---
 
@@ -91,16 +92,18 @@ from tests.shard_ops.framework import (
     CompareSpec, InputSpec, OpShardCase, register,
 )
 
-def _sort_dp(x):
+def _sort_last_dim(x):
     return torch.sort(x, dim=-1)
 
 register(OpShardCase(
-    name="sort_ops_2d_dp",
-    fn=_sort_dp,
+    name="sort_ops_2d_dp_last_dim",
+    fn=_sort_last_dim,
     inputs=[InputSpec(shape=(8, 16), init="randn", seed=42)],
     placements=[(Shard(0), Replicate())],
     compare=CompareSpec.equal(),
     tags=("cpu_level0", "npu_level0"),
+    mesh_shape=(2, 2),
+    mesh_dim_names=("dp", "tp"),
 ))
 ```
 
@@ -112,7 +115,7 @@ register(OpShardCase(
 | `placements` | One placement tuple per input. **Tuple length == mesh ndim** (see Placement Convention below) |
 | `compare` | `CompareSpec.equal()` or `CompareSpec.allclose(rtol, atol)` |
 | `tags` | `("cpu_level0", "npu_level0")` for Torch cases |
-| `mesh_shape` | No default — declare **explicitly** on every case. `(2,)` for 1D, `(2,2)` for 2D, `(2,2,2)` for 3D |
+| `mesh_shape` | Declare **explicitly** for new cases. The [case schema](../../tests/shard_ops/framework/case_spec.py) allows a suite fallback. `(2,)` for 1D, `(2,2)` for 2D, `(2,2,2)` for 3D |
 | `mesh_dim_names` | e.g. `("dp","tp")`. Match mesh_shape cardinality. For ordinary ops these are **cosmetic** (placements act by axis index; the bucketer canonicalizes them by ndim, so naming is documentation-only). For MC2 ops (`needs_mesh=True`) they are **live** — the fn resolves its comm group via `get_group(group_dim)`, so keep real names and match the `group_dim` in `kwargs` |
 | `extra_inputs` | Non-tensor args (scalars, dims, seq-lens) passed through unchanged — not distributed |
 | `compare_outputs` | For tuple outputs: indices to compare, e.g. `(0,)` to compare only output[0] |
@@ -158,9 +161,9 @@ _GROUPS_CPU_LEVEL0 = build_suite_groups(
 **Mode 1 — CLI:** Run specific cases by file or name:
 
 ```bash
-# Torch (CPU default)
-python -m tests.shard_ops.framework --case sort_ops_2d_dp --num-proc 4
-python -m tests.shard_ops.framework --device-type npu --case sort_ops_2d_dp --num-proc 4
+# Use the registered example from tests/torch/shard/ops/cases/case_sort.py
+python -m tests.shard_ops.framework --device-type cpu --case sort_ops_2d_dp_last_dim --num-proc 4
+python -m tests.shard_ops.framework --device-type npu --case sort_ops_2d_dp_last_dim --num-proc 4
 ```
 
 - `--num-proc` **must equal `math.prod(mesh_shape)`** (2 for `(2,)`, 4 for `(2,2)`, 8 for `(2,2,2)`); a mismatch makes ranks ≠ mesh size and HCCL hangs.

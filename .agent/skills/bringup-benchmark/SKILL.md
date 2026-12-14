@@ -1,3 +1,8 @@
+---
+name: bringup-benchmark
+description: Evaluate model bring-up assets at committed revisions with deterministic checks and calibrated trials.
+---
+
 # Bring-up Asset Benchmark (the agent-level ruler)
 
 Measures the *written bring-up assets* — the integration skill, checklists,

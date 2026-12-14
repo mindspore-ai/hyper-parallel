@@ -35,9 +35,7 @@ Be cautious with changes under:
 
 Only touch core code when the integration cannot be fixed at the adapter layer.
 
-**Activation recompute / swap ordering** (detect early, wrap late, SwapManager,
-FSDP2 interactions): use agent **`activation-dev`** and
-`.agent/agents/activation-dev-guide.md` — do not duplicate those details here.
+Follow [activation-dev](activation-dev.md) for the activation and FSDP2 build order.
 
 ## Main Files
 
@@ -45,12 +43,9 @@ FSDP2 interactions): use agent **`activation-dev`** and
   - public surface re-exported to the LlamaFactory side
 - `hyper_parallel/integration/llamafactory/utils.py`
   - `HyperParallelArguments` config dataclass
-  - `fsdp2_prepare_model()` — FSDP2 preparation path
+  - `parallelize_model()` — adapter entry into the shared model builder
   - config translation from Accelerate plugin to HyperParallel runtime
   - optimizer wrapping, checkpoint save/load helpers, HF export
-- `hyper_parallel/integration/llamafactory/activation.py`
-  - `find_transformer_blocks()` — discovers gc-enabled containers
-  - `setup_activation_optimization()` — installs recompute / swap wrappers
 
 > The trainer itself (`HyperParallelTrainer`) lives in the **LlamaFactory
 > repository** (`src/llamafactory/train/hyper_parallel/`), not here.  This repo
@@ -68,17 +63,14 @@ FSDP2 interactions): use agent **`activation-dev`** and
 
 ## Important Context
 
-- `cpu_ram_efficient_loading` should follow the Accelerate FSDP2 logic closely.
-  - load/retain full weights on rank 0
-  - move model to `meta`
-  - `fully_shard`
-  - distribute weights into local shards
+- Check meta tensors at entry and `pretrained_path` when tracing weight loading.
+  Follow [the builder](../../hyper_parallel/models/_transformers/model_builder.py) for materialization.
 - When debugging integration issues, first check whether the behavior differs from baseline Accelerate semantics before assuming HyperParallel needs new logic.
 
 ## Validation
 
 Use lightweight checks for local regressions, then validate with real training runs.
 
-- unit tests under `tests/torch/integration/llamafactory/`
+- [adapter unit tests](../../tests/torch/integration/llamafactory/ut/)
 - syntax/static checks when editing integration files
 - end-to-end validation with actual LlamaFactory training for correctness and performance

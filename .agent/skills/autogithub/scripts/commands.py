@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Command implementations and argparse CLI for AutoGit."""
+"""Command implementations and argparse CLI for AutoGitHub."""
 
 import argparse
 import re
@@ -26,22 +26,23 @@ from typing import Dict, Any, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # pylint: disable=C9004
 
-from models import AutoGitError, EnvConfig  # pylint: disable=wrong-import-position
+from models import AutoGitHubError, EnvConfig  # pylint: disable=wrong-import-position
 from git_utils import (  # pylint: disable=wrong-import-position
-    run_git, get_remote_url, parse_gitcode_url,
+    FORK_REMOTE, UPSTREAM_REMOTE, run_git, get_remote_url, parse_github_url,
     get_upstream_default_branch, get_current_branch,
     has_uncommitted_changes, has_staged_changes, stage_all_changes,
-    is_protected_branch, branch_exists_on_remote, parse_pr_ref,
+    is_protected_branch, parse_pr_ref,
     update_copyright_years, detect_base_ref, filter_cosmetic_changes,
     get_unpushed_commits,
 )
 from api import (  # pylint: disable=wrong-import-position
-    get_token, get_pr_info, get_pr_stats,
+    api_request, get_token, get_pr_info,
     get_pr_status_display, create_pr, add_reviewers,
     update_pr_description,
 )
 from pr_content import generate_pr_content, prepare_pr_analysis  # pylint: disable=wrong-import-position
 from lint_check import (  # pylint: disable=wrong-import-position
+    classify_test_file,
     run_agents_catalog_check,
     run_checks,
     run_pylint_review,
@@ -53,64 +54,56 @@ from commit_msg_check import validate_commit_message  # pylint: disable=wrong-im
 # Environment check
 # ============================================================================
 
+def _require_token() -> str:
+    """Use the active github.com credential for GitHub API operations."""
+    token = get_token()
+    if not token:
+        raise AutoGitHubError("Run gh auth login --hostname github.com or set GH_TOKEN or GITHUB_TOKEN.")
+    return token
+
+
+def _verify_fork(token: str, fork: Tuple[str, str], upstream: Tuple[str, str]) -> None:
+    """Confirm that GitHub sees the configured repositories as a writable fork pair."""
+    status, data = api_request("GET", f"/repos/{fork[0]}/{fork[1]}", token)
+    if status != 200:
+        raise AutoGitHubError(f"Cannot verify GitHub fork (HTTP {status}): {data}")
+    parents = {(data.get(key) or {}).get("full_name", "").casefold() for key in ("parent", "source")}
+    if "/".join(upstream).casefold() not in parents or not data.get("permissions", {}).get("push"):
+        raise AutoGitHubError(f"Expected {FORK_REMOTE} to be a writable fork of {UPSTREAM_REMOTE}.")
+
+
 def check_env(require_token: bool = True) -> EnvConfig:
-    """Check environment configuration and return validated config.
+    """Verify the remote pair and, before publication, its GitHub fork relationship.
 
     Args:
-        require_token: Whether a GitCode token is required.
-
-    Returns:
-        Validated EnvConfig instance.
+        require_token: Verify GitHub push access for publication.
     """
-    token = get_token()
-    if require_token and not token:
-        raise AutoGitError(
-            "GitCode Token not found.\n\n"
-            "Please set the environment variable:\n"
-            "  Linux/macOS: export GITCODE_TOKEN=<your-token>\n"
-            "  Windows CMD: set GITCODE_TOKEN=<your-token>\n"
-            "  Windows PowerShell: $env:GITCODE_TOKEN=\"<your-token>\"\n\n"
-            "Get token: https://gitcode.com/setting/token-classic"
-        )
+    if any(name.startswith("-") for name in (FORK_REMOTE, UPSTREAM_REMOTE)):
+        raise AutoGitHubError("Invalid Git remote name.")
+    fork = parse_github_url(get_remote_url(FORK_REMOTE) or "")
+    upstream = parse_github_url(get_remote_url(UPSTREAM_REMOTE) or "")
+    if not fork or not upstream or fork == upstream:
+        raise AutoGitHubError("Set AUTOGITHUB_FORK_REMOTE and AUTOGITHUB_UPSTREAM_REMOTE to distinct GitHub remotes.")
+    urls = run_git("remote", "get-url", "--push", "--all", FORK_REMOTE).stdout.splitlines()
+    if len(urls) != 1 or parse_github_url(urls[0]) != fork:
+        raise AutoGitHubError("The fork must have one push URL matching its fetch repository.")
 
-    origin_url = get_remote_url("origin")
-    if not origin_url:
-        raise AutoGitError(
-            "Origin remote not found.\n\n"
-            "Please fork the main repo first, then clone your fork:\n"
-            "  git clone git@gitcode.com:<your-username>/<repo-name>.git"
-        )
-    origin = parse_gitcode_url(origin_url)
-    if not origin:
-        raise AutoGitError(f"Cannot parse origin URL: {origin_url}\nOnly GitCode is supported")
-
-    upstream_url = get_remote_url("upstream")
-    if not upstream_url:
-        raise AutoGitError(
-            "Upstream remote not found.\n\n"
-            "Fork workflow requires upstream pointing to the main repo:\n"
-            "  git remote add upstream git@gitcode.com:<org>/<repo-name>.git\n\n"
-            "After configuration, your remotes should be:\n"
-            "  origin    -> your fork (writable)\n"
-            "  upstream  -> main repo (read-only)"
-        )
-    upstream = parse_gitcode_url(upstream_url)
-    if not upstream:
-        raise AutoGitError(f"Cannot parse upstream URL: {upstream_url}\nOnly GitCode is supported")
-
-    run_git("fetch", "upstream", check=False)
+    token = _require_token() if require_token else None
+    if token:
+        _verify_fork(token, fork, upstream)
     default_branch = get_upstream_default_branch()
     if not default_branch:
-        raise AutoGitError("Cannot determine upstream default branch")
+        raise AutoGitHubError("Cannot determine upstream default branch")
+    return EnvConfig(token, *fork, *upstream, default_branch)
 
-    return EnvConfig(
-        token=token,
-        origin_owner=origin[0],
-        origin_repo=origin[1],
-        upstream_owner=upstream[0],
-        upstream_repo=upstream[1],
-        default_branch=default_branch,
-    )
+
+def _upstream_pr_number(ref: str) -> int:
+    """Reject a link to a different repository before mutating any PR."""
+    parsed = parse_pr_ref(ref)
+    upstream = parse_github_url(get_remote_url(UPSTREAM_REMOTE) or "")
+    if not parsed or not upstream or "/".join(parsed[:2]).casefold() != "/".join(upstream).casefold():
+        raise AutoGitHubError(f"Expected a GitHub pull request in {UPSTREAM_REMOTE}.")
+    return parsed[2]
 
 
 # ============================================================================
@@ -142,7 +135,6 @@ def _stage_and_filter_cosmetic(base_ref: Optional[str] = None) -> None:
         for filepath, reason in cosmetic:
             print(f"   - {filepath} ({reason})")
             run_git("reset", "HEAD", "--", filepath, check=False)
-            run_git("checkout", "--", filepath, check=False)
 
 
 def _load_pre_commit_dependency_map() -> Dict[str, str]:
@@ -186,9 +178,9 @@ def _install_python_dependency(requirement: str) -> None:
             check=False,
         )
     except OSError as exc:
-        raise AutoGitError(f"Failed to invoke pip for dependency installation: {requirement}") from exc
+        raise AutoGitHubError(f"Failed to invoke pip for dependency installation: {requirement}") from exc
     if result.returncode != 0:
-        raise AutoGitError(f"Failed to install Python dependency: {requirement}")
+        raise AutoGitHubError(f"Failed to install Python dependency: {requirement}")
 
 
 def _install_node_dependency(requirement: str) -> None:
@@ -200,13 +192,13 @@ def _install_node_dependency(requirement: str) -> None:
             check=False,
         )
     except OSError as exc:
-        raise AutoGitError(f"Failed to invoke npm for dependency installation: {requirement}") from exc
+        raise AutoGitHubError(f"Failed to invoke npm for dependency installation: {requirement}") from exc
     if result.returncode != 0:
-        raise AutoGitError(f"Failed to install Node dependency: {requirement}")
+        raise AutoGitHubError(f"Failed to install Node dependency: {requirement}")
 
 
 def _ensure_check_dependencies(files: List[str]) -> None:
-    """Install required check dependencies for autogit check when missing."""
+    """Install required check dependencies for autogithub check when missing."""
     dependency_map = _load_pre_commit_dependency_map()
     needs_pylint = any(path.endswith(".py") for path in files)
     needs_lizard = any(
@@ -240,8 +232,7 @@ def cmd_pylint_review(base_ref: Optional[str] = None) -> str:
     Returns:
         Pylint report string.
     """
-    check_env(require_token=False)
-    ref = base_ref or detect_base_ref() or "upstream/master"
+    ref = base_ref or detect_base_ref() or f"{UPSTREAM_REMOTE}/master"
     diff_out = run_git("diff", "--name-only", f"{ref}...HEAD").stdout.strip()
     files = [f for f in diff_out.split("\n") if f.strip().endswith(".py")]
     if not files:
@@ -254,7 +245,6 @@ def cmd_pylint_review(base_ref: Optional[str] = None) -> str:
 
 def cmd_test() -> None:
     """Run test stage: pytest only."""
-    check_env(require_token=False)
     print("Running pytest...")
     result = subprocess.run(
         ["pytest", "tests/ut", "-v"],
@@ -263,7 +253,7 @@ def cmd_test() -> None:
         check=False,
     )
     if result.returncode != 0:
-        raise AutoGitError("pytest failed")
+        raise AutoGitHubError("pytest failed")
     print("Test stage passed (pytest).")
 
 
@@ -271,14 +261,31 @@ def cmd_test() -> None:
 # Command: commit
 # ============================================================================
 
+def _prepare_commit(base_ref: str) -> None:
+    """Apply the same staging and catalog checks to commits and PR amendments."""
+    _stage_and_filter_cosmetic(base_ref)
+
+    if not has_staged_changes():
+        raise AutoGitHubError("No changes to commit after excluding cosmetic changes")
+
+    _warn_if_pre_commit_hook_missing()
+
+    print("Running AGENTS catalog check...")
+    catalog_ok, catalog_report = run_agents_catalog_check()
+    if catalog_report.strip():
+        print(catalog_report.strip())
+    if not catalog_ok:
+        raise AutoGitHubError("AGENTS catalog check failed")
+
+
 def cmd_commit(message: Optional[str] = None) -> Dict[str, Any]:
     """Stage, preview commit message, commit, and push.
 
     Lint runs via the repo's pre-commit git hook (installed by
-    ``scripts/pre-commit/install.sh``) — autogit does not duplicate it.
+    ``scripts/pre-commit/install.sh``) — autogithub does not duplicate it.
     AGENTS.md Skills/Agents catalog sync is enforced here (and in
-    ``autogit check``) because it is cheap and catches agent-doc drift.
-    UT/ST live in ``autogit pr``, not here, because commits should be cheap.
+    ``autogithub check``) because it is cheap and catches agent-doc drift.
+    UT/ST live in ``autogithub pr``, not here, because commits should be cheap.
 
     The only interactive step is the commit-message preview (tty) or the
     ``-m`` requirement (non-tty).
@@ -290,25 +297,15 @@ def cmd_commit(message: Optional[str] = None) -> Dict[str, Any]:
     Returns:
         Dict with keys: sha, message, branch.
     """
-    check_env(require_token=False)
+    env = check_env()
+    branch = get_current_branch()
+    if branch in ("HEAD", env.default_branch) or is_protected_branch(branch):
+        raise AutoGitHubError("Check out a feature branch before committing and pushing.")
 
     if not has_uncommitted_changes():
-        raise AutoGitError("No changes to commit")
+        raise AutoGitHubError("No changes to commit")
 
-    base_ref = detect_base_ref()
-    _stage_and_filter_cosmetic(base_ref)
-
-    if not has_staged_changes():
-        raise AutoGitError("No changes to commit after excluding cosmetic changes")
-
-    _warn_if_pre_commit_hook_missing()
-
-    print("Running AGENTS catalog check...")
-    catalog_ok, catalog_report = run_agents_catalog_check()
-    if catalog_report.strip():
-        print(catalog_report.strip())
-    if not catalog_ok:
-        raise AutoGitError("AGENTS catalog check failed")
+    _prepare_commit(f"{UPSTREAM_REMOTE}/{env.default_branch}")
 
     if not message:
         changed_files = run_git("diff", "--cached", "--name-only").stdout.strip().split("\n")
@@ -323,25 +320,14 @@ def cmd_commit(message: Optional[str] = None) -> Dict[str, Any]:
 
     err = validate_commit_message(message)
     if err:
-        raise AutoGitError(err)
+        raise AutoGitHubError(err)
 
     run_git("commit", "-m", message)
     sha = run_git("rev-parse", "HEAD").stdout.strip()
     print(f"Created commit: {sha[:8]}")
     print(f"   {message}")
 
-    branch = get_current_branch()
-    print(f"Pushing to origin/{branch}...")
-    result = run_git("push", "-u", "origin", branch, check=False)
-    if result.returncode != 0:
-        if "rejected" in result.stderr or "non-fast-forward" in result.stderr:
-            raise AutoGitError(
-                f"Push failed, remote has updates.\n"
-                f"Please run: git pull --rebase origin {branch}"
-            )
-        raise AutoGitError(f"Push failed: {result.stderr}")
-
-    print(f"Pushed to origin/{branch}")
+    _push_pr_branch(branch)
 
     return {
         "sha": sha,
@@ -356,16 +342,11 @@ def cmd_commit(message: Optional[str] = None) -> Dict[str, Any]:
 
 def cmd_check() -> None:
     """Run lint checks independently (without committing)."""
-    if has_uncommitted_changes():
-        stage_all_changes()
-        staged_output = run_git("diff", "--cached", "--name-only").stdout.strip()
-        files = staged_output.split("\n") if staged_output else []
-        run_git("reset", check=False)
-    else:
-        raise AutoGitError("No changes to check")
-
+    # Read the same on-disk content the linters see without changing the caller's index.
+    paths = run_git("diff", "--name-only", "-z", "HEAD", "--").stdout
+    files = [path for path in paths.split("\0") if path]
     if not files:
-        raise AutoGitError("No files to check")
+        raise AutoGitHubError("No tracked changes to check. Stage new files before checking.")
 
     _ensure_check_dependencies(files)
     print("Running lint checks...")
@@ -373,7 +354,7 @@ def cmd_check() -> None:
     print(report)
 
     if not passed:
-        raise AutoGitError("Lint checks failed")
+        raise AutoGitHubError("Lint checks failed")
 
 
 # ============================================================================
@@ -425,7 +406,7 @@ def _cherry_pick_to_new_branch(pr_branch: str, base_ref: str,
         Final commit count.
     """
     print(f"Creating new branch: {pr_branch}")
-    backup = f"backup/{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    backup = f"backup/{datetime.now():%Y%m%d_%H%M%S_%f}"
     run_git("branch", backup)
     print(f"Backup: {backup}")
 
@@ -438,7 +419,7 @@ def _cherry_pick_to_new_branch(pr_branch: str, base_ref: str,
             run_git("cherry-pick", "--abort", check=False)
             run_git("checkout", current_branch)
             run_git("branch", "-D", pr_branch, check=False)
-            raise AutoGitError(
+            raise AutoGitHubError(
                 f"Cherry-pick {sha[:8]} failed\n"
                 f"Please resolve conflicts manually or develop on a feature branch"
             )
@@ -465,19 +446,20 @@ def _prepare_existing_branch(base_ref: str, commits: List[str],
     if upstream_head != merge_base:
         base_name = base_ref.split('/')[-1]
         print(f"Tip: current branch is behind {base_ref}")
-        print(f"   Consider running: git rebase upstream/{base_name}")
+        print(f"   Consider running: git rebase {UPSTREAM_REMOTE}/{base_name}")
 
     return _squash_if_needed(squash, commits, base_ref)
 
 
 def _squash_if_needed(squash: bool, commits: List[str],
-                      base_ref: str) -> int:
+                      base_ref: str, message: Optional[str] = None) -> int:
     """Squash commits if requested.
 
     Args:
         squash: Whether to squash.
         commits: Commit SHAs.
-        base_ref: Base ref for reset.
+        base_ref: Upstream ref for finding the merge base.
+        message: Optional replacement commit subject.
 
     Returns:
         Final commit count.
@@ -486,48 +468,49 @@ def _squash_if_needed(squash: bool, commits: List[str],
         return len(commits)
 
     print("Squashing commits...")
-    backup = f"backup/{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    backup = f"backup/{datetime.now():%Y%m%d_%H%M%S_%f}"
     run_git("branch", backup)
     print(f"Backup: {backup}")
 
-    run_git("reset", "--soft", base_ref)
-    msg = run_git("log", "-1", "--pretty=format:%s", commits[0]).stdout.strip()
+    msg = message or run_git("log", "-1", "--pretty=format:%s", commits[0]).stdout.strip()
     msg = msg or "Update code"
     err = validate_commit_message(msg)
     if err:
-        raise AutoGitError(err)
+        raise AutoGitHubError(err)
+    merge_base = run_git("merge-base", "HEAD", base_ref).stdout.strip()
+    run_git("reset", "--soft", merge_base)
     run_git("commit", "-m", msg)
+    if run_git("rev-parse", "HEAD^{tree}").stdout != run_git("rev-parse", backup + "^{tree}").stdout:
+        raise AutoGitHubError(f"Squash changed the tree. Compare with {backup} before pushing.")
     print("Squashed into a single commit")
     return 1
 
 
-def _push_pr_branch(pr_branch: str) -> None:
-    """Push the PR branch to origin.
+def _squash_lease(branch: str, commits: List[str], squash: bool) -> Optional[str]:
+    """Only replace an already-pushed branch when explicitly squashing its exact tip."""
+    if not squash or len(commits) == 1 or is_protected_branch(branch):
+        return None
+    remote = run_git("ls-remote", "--refs", FORK_REMOTE, f"refs/heads/{branch}").stdout.split()
+    if not remote:
+        return None
+    if remote[0] != run_git("rev-parse", "HEAD").stdout.strip():
+        raise AutoGitHubError(f"Review the different remote tip on {FORK_REMOTE}/{branch} before squashing.")
+    return remote[0]
 
-    Args:
-        pr_branch: Branch name to push.
-    """
-    print(f"Pushing to origin/{pr_branch}...")
 
-    if branch_exists_on_remote("origin", pr_branch):
-        result = run_git("push", "origin", pr_branch, check=False)
-        if result.returncode != 0:
-            if "non-fast-forward" in result.stderr or "rejected" in result.stderr:
-                print("Remote branch has updates, force push required")
-                print("   This may be due to a previous squash or rebase")
-                run_git("push", "-f", "origin", pr_branch)
-                print("Force push complete")
-            else:
-                raise AutoGitError(f"Push failed: {result.stderr}")
-    else:
-        run_git("push", "-u", "origin", pr_branch)
-
-    print(f"Pushed to origin/{pr_branch}")
+def _push_pr_branch(branch: str, expected_sha: Optional[str] = None) -> None:
+    """Push a single fork ref. Only explicit history rewrites accept a lease."""
+    if branch == "HEAD" or is_protected_branch(branch):
+        raise AutoGitHubError("Refusing to push a detached HEAD or protected branch")
+    ref = f"refs/heads/{branch}"
+    args = [f"--force-with-lease={ref}:{expected_sha}"] if expected_sha else ["-u"]
+    run_git("push", *args, FORK_REMOTE, f"HEAD:{ref}")
+    print(f"Pushed to {FORK_REMOTE}/{branch}")
 
 
 _GATE_LABELS = {
     "ut": "UT (pytest, default scope=changed)",
-    "st": "ST (pytest tests/{torch}/st, default scope=skip)",
+    "st": "ST (pytest tests/torch, default scope=skip)",
 }
 
 _GATE_DEFAULTS = {"ut": "changed", "st": "skip"}
@@ -539,10 +522,10 @@ def _warn_if_pre_commit_hook_missing() -> None:
 
     Lint (pylint + markdownlint) is the responsibility of the project's
     pre-commit git hook (installed via ``scripts/pre-commit/install.sh``).
-    autogit does not duplicate it — but if the hook is missing the commit
+    autogithub does not duplicate it — but if the hook is missing the commit
     will go through without lint, so we surface a non-blocking warning.
     """
-    hook = REPO_ROOT / ".git" / "hooks" / "pre-commit"
+    hook = Path(run_git("rev-parse", "--git-path", "hooks/pre-commit").stdout.strip())
     installer = REPO_ROOT / "scripts" / "pre-commit" / "install.sh"
     if hook.is_file():
         return
@@ -563,9 +546,9 @@ def _raise_pr_gates_non_interactive_error(undecided_keys: List[str]) -> None:
     lines = [
         "PR quality gates need an explicit choice (non-interactive context).",
         "",
-        "AutoGit is designed to run inside an AI coding agent.",
+        "AutoGitHub is designed to run inside an AI coding agent.",
         "Ask the user one gate at a time in chat, then re-invoke",
-        "autogit with all flags in a single call.",
+        "autogithub with all flags in a single call.",
         "",
         "Each gate accepts: skip | changed | full",
         "  changed  test files appearing in this PR's diff (fast default)",
@@ -577,8 +560,8 @@ def _raise_pr_gates_non_interactive_error(undecided_keys: List[str]) -> None:
     for key in undecided_keys:
         lines.append(f"  --{key} {{skip,changed,full}}    default: {_GATE_DEFAULTS[key]}")
         lines.append(f"      {_GATE_LABELS[key]}")
-    lines += ["", "Re-invoke example:", "  autogit pr --ut changed --st skip"]
-    raise AutoGitError("\n".join(lines))
+    lines += ["", "Re-invoke example:", "  autogithub pr --ut changed --st skip"]
+    raise AutoGitHubError("\n".join(lines))
 
 
 def _read_one_pr_gate_from_tty(key: str) -> str:
@@ -593,7 +576,7 @@ def _read_one_pr_gate_from_tty(key: str) -> str:
         try:
             raw = input(prompt).strip().lower()
         except EOFError as exc:
-            raise AutoGitError(
+            raise AutoGitHubError(
                 f"EOF reading {key} gate. Pass --{key} {{skip,changed,full}} explicitly."
             ) from exc
         if not raw:
@@ -636,7 +619,7 @@ def _collect_pr_gate_choices(ut: Optional[str],
         ``'skip'`` | ``'changed'`` | ``'full'``.
 
     Raises:
-        AutoGitError: On non-tty with undecided gates, or invalid tty input.
+        AutoGitHubError: On non-tty with undecided gates, or invalid tty input.
     """
     keys = _undecided_pr_gate_keys(ut, st)
     if not keys:
@@ -661,7 +644,7 @@ def _preview_and_confirm(label: str, content: str,
 
     Behaviour:
       * tty: render the content in a bordered block, accept ok/edit/cancel.
-      * non-tty: raise AutoGitError. AI must generate, get user approval, and
+      * non-tty: raise AutoGitHubError. AI must generate, get user approval, and
         re-invoke with the explicit flag.
 
     The script never silently accepts auto-generated content in non-tty contexts
@@ -678,14 +661,14 @@ def _preview_and_confirm(label: str, content: str,
         The approved content string.
 
     Raises:
-        AutoGitError: Non-tty without explicit flag, or user cancels/edits.
+        AutoGitHubError: Non-tty without explicit flag, or user cancels/edits.
     """
     if not sys.stdin.isatty():
         body_kind = "multi-line body" if long_text else "single-line text"
-        raise AutoGitError(
+        raise AutoGitHubError(
             f"{label} required (non-interactive context).\n"
             f"\n"
-            f"AutoGit is designed to run inside an AI coding agent.\n"
+            f"AutoGitHub is designed to run inside an AI coding agent.\n"
             f"Generating a high-quality {label} requires reading the diff\n"
             f"and producing natural-language\n"
             f"content — that is exactly what the LLM in the agent is for.\n"
@@ -693,10 +676,10 @@ def _preview_and_confirm(label: str, content: str,
             f"Recommended workflow inside an agent:\n"
             f"  1. Read the relevant diff:\n"
             f"       git diff --cached                    (for commit message)\n"
-            f"       git diff upstream/master...HEAD      (for PR title/body)\n"
+            f"       git diff {UPSTREAM_REMOTE}/master...HEAD      (for PR title/body)\n"
             f"  2. Generate the {body_kind}.\n"
             f"  3. Show it to the user in chat and wait for approval.\n"
-            f"  4. Re-invoke autogit with: {skip_flag_hint}\n"
+            f"  4. Re-invoke autogithub with: {skip_flag_hint}\n"
             f"\n"
             f"Outside an agent (script / CI):\n"
             f"  Prepare the {label} yourself and pass {skip_flag_hint}\n"
@@ -719,7 +702,7 @@ def _preview_and_confirm(label: str, content: str,
     try:
         choice = input("> ").strip().lower()
     except EOFError as exc:
-        raise AutoGitError(
+        raise AutoGitHubError(
             f"EOF while waiting for {label} confirmation. "
             f"Pass {skip_flag_hint} explicitly."
         ) from exc
@@ -727,26 +710,20 @@ def _preview_and_confirm(label: str, content: str,
     if choice in ("", "y", "yes", "ok"):
         return content
     if choice == "e":
-        raise AutoGitError(
+        raise AutoGitHubError(
             f"User requested edit of {label}. "
             f"Revise it together with the user, then re-invoke with {skip_flag_hint}."
         )
     if choice == "c":
-        raise AutoGitError(f"User cancelled at {label} preview.")
-    raise AutoGitError(f"Unknown choice '{choice}' (expected y / e / c).")
+        raise AutoGitHubError(f"User cancelled at {label} preview.")
+    raise AutoGitHubError(f"Unknown choice '{choice}' (expected y / e / c).")
 
 
 def _diff_test_files(diff_range: Optional[str], kind: str) -> List[str]:
     """Return changed test files of given ``kind`` (``'ut'`` | ``'st'``).
 
-    Filters:
-      * Only files under ``tests/`` whose path contains the ``kind`` segment
-        (e.g. ``tests/ut/core/.../test_x.py`` for ``'ut'``).
-      * Only files named ``test_*.py`` — excludes ``conftest.py``,
-        ``__init__.py``, fixtures, helpers, etc.
-      * Deleted files are excluded via ``--diff-filter=ACMR`` (Added /
-        Copied / Modified / Renamed) so pytest is not handed a path that
-        no longer exists.
+    Select pytest entry points by suite. Worker modules and deleted files
+    are excluded. A worker-only change needs its owning launcher run separately.
 
     Args:
         diff_range: Git ref range like ``upstream/master...HEAD``. If ``None``,
@@ -756,30 +733,8 @@ def _diff_test_files(diff_range: Optional[str], kind: str) -> List[str]:
     Returns:
         Sorted list of repo-relative paths suitable for direct ``pytest`` use.
     """
-    if diff_range:
-        names = run_git(
-            "diff", "--name-only", "--diff-filter=ACMR", diff_range
-        ).stdout.splitlines()
-    else:
-        unstaged = run_git(
-            "diff", "--name-only", "--diff-filter=ACMR"
-        ).stdout.splitlines()
-        staged = run_git(
-            "diff", "--name-only", "--diff-filter=ACMR", "--cached"
-        ).stdout.splitlines()
-        names = list(set(unstaged + staged))
-    files: List[str] = []
-    for raw in names:
-        line = raw.strip()
-        if not line or not line.startswith("tests/"):
-            continue
-        path = Path(line)
-        if kind not in path.parts:
-            continue
-        if not (path.name.startswith("test_") and path.name.endswith(".py")):
-            continue
-        files.append(line)
-    return sorted(set(files))
+    names = run_git("diff", "--name-only", "-z", "--diff-filter=ACMR", diff_range or "HEAD", "--").stdout
+    return sorted(path for path in names.split("\0") if path.startswith("tests/") and classify_test_file(path) == kind)
 
 
 def _run_pr_ut_gate(scope: str, diff_range: Optional[str]) -> None:
@@ -791,7 +746,7 @@ def _run_pr_ut_gate(scope: str, diff_range: Optional[str]) -> None:
         scope: ``'changed'`` runs only test files appearing in the PR's diff;
             ``'full'`` runs the entire ``tests/ut`` suite.
         diff_range: Git ref range used for ``'changed'`` scope. ``None`` means
-            scan working tree (used by ``pr --to`` / append flow).
+            scan working tree (used by ``pr --to N --amend``).
     """
     if scope == "full":
         targets = ["tests/ut"]
@@ -811,7 +766,7 @@ def _run_pr_ut_gate(scope: str, diff_range: Optional[str]) -> None:
         check=False,
     )
     if result.returncode != 0:
-        raise AutoGitError("UT gate failed.")
+        raise AutoGitHubError("UT gate failed.")
     print("UT gate passed.")
 
 
@@ -820,7 +775,7 @@ def _run_pr_st_gate(scope: str, diff_range: Optional[str]) -> None:
 
     ``scope='skip'`` is handled by the caller. Failures (missing dirs,
     missing launcher, single-card env, real test failure) surface as
-    ``AutoGitError`` so the user can re-run with ``--st skip`` instead of
+    ``AutoGitHubError`` so the user can re-run with ``--st skip`` instead of
     silently skipping.
 
     Args:
@@ -835,7 +790,7 @@ def _run_pr_st_gate(scope: str, diff_range: Optional[str]) -> None:
         targets = [d for d in ("tests/torch",)
                    if (REPO_ROOT / d).is_dir()]
         if not targets:
-            raise AutoGitError(
+            raise AutoGitHubError(
                 "ST gate (full): no ST test directories found "
                 "(looked for tests/torch).\n"
                 "Re-run with --st skip if this repo has no ST suite."
@@ -855,7 +810,7 @@ def _run_pr_st_gate(scope: str, diff_range: Optional[str]) -> None:
         check=False,
     )
     if result.returncode != 0:
-        raise AutoGitError(
+        raise AutoGitHubError(
             "ST gate failed. Common causes:\n"
             "  - missing torchrun launcher\n"
             "  - single-card env (ST typically needs multi-card)\n"
@@ -866,27 +821,30 @@ def _run_pr_st_gate(scope: str, diff_range: Optional[str]) -> None:
 
 
 def _cmd_pr_resolve_env_and_refs(
-    base: Optional[str],
+    base: Optional[str], analyze_only: bool,
 ) -> Tuple[EnvConfig, str, str, str]:
     """Load env config, target base name, ``upstream/<base>`` ref, and current branch."""
-    env = check_env()
+    env = check_env(require_token=not analyze_only)
     actual_base = base or env.default_branch
-    base_ref = f"upstream/{actual_base}"
+    run_git("check-ref-format", "--branch", actual_base)
+    base_ref = f"{UPSTREAM_REMOTE}/{actual_base}"
     current_branch = get_current_branch()
+    if not analyze_only and (current_branch == "HEAD" or
+                             (current_branch == env.default_branch and not is_protected_branch(current_branch))):
+        raise AutoGitHubError("Check out a feature branch before publishing.")
     return env, actual_base, base_ref, current_branch
 
 
 def _cmd_pr_refresh_remotes(actual_base: str) -> None:
-    """Fetch upstream target branch and origin (PR push target)."""
-    run_git("fetch", "upstream", actual_base, check=False)
-    run_git("fetch", "origin", check=False)
+    """Fetch the upstream target before computing its diff."""
+    run_git("fetch", UPSTREAM_REMOTE, f"refs/heads/{actual_base}:refs/remotes/{UPSTREAM_REMOTE}/{actual_base}")
 
 
 def _cmd_pr_run_quality_gates(
     analyze_only: bool,
     ut: Optional[str],
     st: Optional[str],
-    diff_range: str,
+    diff_range: Optional[str],
 ) -> None:
     """Run UT/ST gates according to ``analyze_only`` and user choices."""
     if analyze_only:
@@ -902,8 +860,8 @@ def _cmd_pr_require_unpushed_commits(base_ref: str, actual_base: str) -> List[st
     """Return SHAs not yet on upstream; raise if there is nothing to open a PR for."""
     commits = get_unpushed_commits(base_ref)
     if not commits:
-        raise AutoGitError(
-            f"No new commits relative to upstream/{actual_base}\n"
+        raise AutoGitHubError(
+            f"No new commits relative to {UPSTREAM_REMOTE}/{actual_base}\n"
             "Please develop and commit on the current branch first"
         )
     return commits
@@ -924,25 +882,25 @@ def _cmd_pr_invoke_create_pr(
     pr_branch: str,
     actual_base: str,
 ) -> Tuple[int, Any]:
-    """Call GitCode API to create the pull request."""
+    """Call GitHub API to create the pull request."""
     head = f"{env.origin_owner}:{pr_branch}"
     return create_pr(
         env.upstream_owner, env.upstream_repo, env.token,
         title, body, head, actual_base,
-        env.origin_owner, env.origin_repo,
+        env.origin_repo,
     )
 
 
 def _cmd_pr_raise_on_create_failure(status: int, result: Any, env: EnvConfig) -> None:
     """Raise a clear error when PR creation does not return success."""
-    if status in (200, 201):
+    if status == 201 and isinstance(result, dict) and result.get("number"):
         return
-    if "already exists" in str(result).lower() or status == 422:
-        raise AutoGitError(
+    if "already exists" in str(result).lower():
+        raise AutoGitHubError(
             f"PR creation failed (may already exist): {result}\n"
-            f"Please check: https://gitcode.com/{env.upstream_owner}/{env.upstream_repo}/pulls"
+            f"Please check: https://github.com/{env.upstream_owner}/{env.upstream_repo}/pulls"
         )
-    raise AutoGitError(f"PR creation failed: {result}")
+    raise AutoGitHubError(f"PR creation failed: {result}")
 
 
 def _cmd_pr_maybe_add_reviewers(
@@ -951,19 +909,21 @@ def _cmd_pr_maybe_add_reviewers(
     result: Any,
 ) -> None:
     """Assign reviewers when ``--reviewer`` is set and the PR number is known."""
-    pr_number = result.get("number") or result.get("iid")
+    pr_number = result.get("number")
     if not (reviewer and pr_number):
         return
     reviewer_list = [r.strip() for r in reviewer.split(",")]
     print(f"Adding reviewers: {', '.join(reviewer_list)}")
-    add_reviewers(env.upstream_owner, env.upstream_repo, pr_number, env.token, reviewer_list)
+    status, _ = add_reviewers(env.upstream_owner, env.upstream_repo, pr_number, env.token, reviewer_list)
+    if status not in (200, 201):
+        print(f"PR #{pr_number} exists, but requesting reviewers failed (HTTP {status}).")
 
 
 def _cmd_pr_maybe_checkout_original(
     need_new_branch: bool,
     current_branch: str,
 ) -> None:
-    """Return to the user's original branch when autogit created a throwaway PR branch."""
+    """Return to the user's original branch when autogithub created a throwaway PR branch."""
     if need_new_branch:
         run_git("checkout", current_branch)
         print(f"Switched back to {current_branch}")
@@ -972,14 +932,14 @@ def _cmd_pr_maybe_checkout_original(
 def _cmd_pr_success_payload(
     result: Any,
     pr_branch: str,
-    final_commits: List[str],
+    final_commits: int,
     env: EnvConfig,
 ) -> Dict[str, Any]:
     """Build the return dict after a successful ``create_pr`` call."""
-    pr_number = result.get("number") or result.get("iid")
+    pr_number = result.get("number")
     pr_url = (
         result.get("html_url")
-        or f"https://gitcode.com/{env.upstream_owner}/{env.upstream_repo}/pull/{pr_number}"
+        or f"https://github.com/{env.upstream_owner}/{env.upstream_repo}/pull/{pr_number}"
     )
     return {
         "url": pr_url,
@@ -1015,30 +975,22 @@ def cmd_pr(base: Optional[str] = None, reviewer: Optional[str] = None,
     Returns:
         Dict with keys: url, branch, commits, pr_number.
     """
-    env, actual_base, base_ref, current_branch = _cmd_pr_resolve_env_and_refs(base)
+    env, actual_base, base_ref, current_branch = _cmd_pr_resolve_env_and_refs(base, analyze_only)
 
     if has_uncommitted_changes():
-        raise AutoGitError(
-            "Uncommitted changes detected, please commit first:\n"
-            "  /autogit commit -m \"your message\"\n"
-            "Or manually: git add -A && git commit -m \"message\""
+        raise AutoGitHubError(
+            "Uncommitted changes detected, please commit first. "
+            "Review tracked edits and stage intended new files before running autogithub commit."
         )
 
-    print("Updating remote info...")
+    if not analyze_only:
+        print("Updating remote info...")
     _cmd_pr_refresh_remotes(actual_base)
 
     diff_range = f"{base_ref}...HEAD"
     _cmd_pr_run_quality_gates(analyze_only, ut, st, diff_range)
 
     commits = _cmd_pr_require_unpushed_commits(base_ref, actual_base)
-    _cmd_pr_print_submit_banner(env, commits)
-
-    pr_branch, need_new_branch, final_commits = _prepare_pr_branch(
-        current_branch, base_ref, commits, squash
-    )
-
-    _push_pr_branch(pr_branch)
-
     diff = run_git("diff", f"{base_ref}...HEAD").stdout
 
     if analyze_only:
@@ -1046,10 +998,13 @@ def cmd_pr(base: Optional[str] = None, reviewer: Optional[str] = None,
         return {
             "analysis": analysis_json,
             "base_ref": base_ref,
-            "branch": pr_branch,
+            "branch": current_branch,
             "commits": [sha[:8] for sha in commits],
         }
 
+    _cmd_pr_print_submit_banner(env, commits)
+    if len(commits) > 1 and not squash:
+        raise AutoGitHubError("Use --squash to prepare a single commit before opening the PR.")
     auto_title, auto_body = generate_pr_content(diff, commits)
     if not title:
         title = _preview_and_confirm(
@@ -1063,9 +1018,17 @@ def cmd_pr(base: Optional[str] = None, reviewer: Optional[str] = None,
             long_text=True,
         )
 
+    expected_sha = _squash_lease(current_branch, commits, squash)
+    pr_branch, need_new_branch, final_commits = _prepare_pr_branch(
+        current_branch, base_ref, commits, squash
+    )
+    _push_pr_branch(pr_branch, expected_sha)
     print("Creating PR...")
     status, result = _cmd_pr_invoke_create_pr(env, title, body, pr_branch, actual_base)
     _cmd_pr_raise_on_create_failure(status, result, env)
+    if (result["head"]["sha"] != run_git("rev-parse", "HEAD").stdout.strip()
+            or result["base"]["ref"] != actual_base):
+        raise AutoGitHubError(f"PR #{result['number']} was created with an unexpected head or base. Inspect it.")
     _cmd_pr_maybe_add_reviewers(env, reviewer, result)
     _cmd_pr_maybe_checkout_original(need_new_branch, current_branch)
 
@@ -1073,39 +1036,31 @@ def cmd_pr(base: Optional[str] = None, reviewer: Optional[str] = None,
 
 
 # ============================================================================
-# Command: pr --to (append)
+# Command: pr --to N --amend
 # ============================================================================
 
-def _validate_pr_ownership(pr_number: int, pr_data: Dict,
-                           origin_owner: str,
-                           default_branch: str) -> Tuple[str, str]:
-    """Validate PR ownership and return (source_branch, target_branch).
-
-    Args:
-        pr_number: Pull request number.
-        pr_data: PR info dict from API.
-        origin_owner: Owner of the origin fork.
-        default_branch: Default branch name.
-
-    Returns:
-        Tuple of (source_branch, target_branch).
-    """
-    head_info = pr_data.get("head", {})
-    base_info = pr_data.get("base", {})
-    source_branch = head_info.get("ref")
-    target_branch = base_info.get("ref", default_branch)
-    head_repo = head_info.get("repo", {})
-    head_owner = (head_repo.get("namespace", {}).get("path") or
-                  head_repo.get("owner", {}).get("login"))
-
-    if not source_branch:
-        raise AutoGitError(f"Cannot get source branch for PR #{pr_number}")
-
-    if head_owner and head_owner != origin_owner:
-        raise AutoGitError(
-            f"PR #{pr_number} does not belong to your fork ({head_owner} != {origin_owner})"
-        )
-    return source_branch, target_branch
+def _open_fork_pr(env: EnvConfig, number: int, *, require_checkout: bool = False) -> Dict[str, Any]:
+    """Check exact repositories and the observed PR head before using its branch."""
+    status, data = get_pr_info(env.upstream_owner, env.upstream_repo, number, env.token)
+    if status != 200 or data.get("state") != "open":
+        raise AutoGitHubError(f"Cannot find open PR #{number} (HTTP {status})")
+    head, base = data["head"], data["base"]
+    for side, expected in ((head, f"{env.origin_owner}/{env.origin_repo}"),
+                           (base, f"{env.upstream_owner}/{env.upstream_repo}")):
+        name = (side.get("repo") or {}).get("full_name", "")
+        if name.casefold() != expected.casefold():
+            raise AutoGitHubError(f"PR #{number} repository mismatch, expected {expected}")
+    branch = head["ref"]
+    if not branch or is_protected_branch(branch) or branch == env.default_branch:
+        raise AutoGitHubError("Expected a feature branch on the fork")
+    if require_checkout and (get_current_branch() != branch or
+                             run_git("rev-parse", "HEAD").stdout.strip() != head["sha"]):
+        raise AutoGitHubError(f"Check out {branch} at the current PR head before rewriting it.")
+    _cmd_pr_refresh_remotes(base["ref"])
+    run_git("fetch", FORK_REMOTE, f"refs/heads/{branch}")
+    if run_git("rev-parse", "FETCH_HEAD").stdout.strip() != head["sha"]:
+        raise AutoGitHubError(f"PR #{number} changed during fetch. Review its latest head.")
+    return data
 
 
 def _rebase_branch(target_branch: str) -> None:
@@ -1114,166 +1069,53 @@ def _rebase_branch(target_branch: str) -> None:
     Args:
         target_branch: Target branch name.
     """
-    print(f"Rebasing onto upstream/{target_branch}...")
-    result = run_git("rebase", f"upstream/{target_branch}", check=False)
+    print(f"Rebasing onto {UPSTREAM_REMOTE}/{target_branch}...")
+    result = run_git("rebase", f"{UPSTREAM_REMOTE}/{target_branch}", check=False)
     if result.returncode != 0:
         run_git("rebase", "--abort", check=False)
-        raise AutoGitError(
+        raise AutoGitHubError(
             "Rebase failed, please resolve conflicts manually and retry.\n"
             "Or use --no-rebase to skip rebase"
         )
     print("Rebase complete")
 
 
-def _commit_append(amend: bool, message: Optional[str],
-                   pr_commits: int,
-                   base_ref: Optional[str] = None) -> int:
-    """Execute the append commit operation; return the new total commit count.
-
-    Lint runs via the project's pre-commit git hook (per-commit), not here.
+def cmd_pr_amend(pr_number: int, no_rebase: bool = False, message: Optional[str] = None,
+                 ut: Optional[str] = None, st: Optional[str] = None) -> Dict[str, Any]:
+    """Amend a checked-out single-commit PR after testing the local changes.
 
     Args:
-        amend: Whether to amend the previous commit.
-        message: Optional commit message.
-        pr_commits: Current PR commit count.
-        base_ref: Optional base ref for cosmetic filtering.
+        pr_number: Number in the configured upstream repository.
+        no_rebase: Keep the current base when true.
+        message: Optional replacement for the existing commit message.
+        ut: Unit test scope, prompted when omitted.
+        st: System test scope, defaults to skip for updates.
 
     Returns:
-        New total commit count.
+        The updated PR URL, branch and number.
     """
-    if amend:
-        print("Merging into previous commit (amend)...")
-        _stage_and_filter_cosmetic(base_ref)
-        _warn_if_pre_commit_hook_missing()
-        if message:
-            err = validate_commit_message(message)
-            if err:
-                raise AutoGitError(err)
-            run_git("commit", "--amend", "-m", message)
-        else:
-            run_git("commit", "--amend", "--no-edit")
-        return pr_commits
-
-    print("Creating new commit...")
-    _stage_and_filter_cosmetic(base_ref)
-    _warn_if_pre_commit_hook_missing()
-    if not message:
-        changed = run_git("diff", "--cached", "--name-only").stdout.strip().split("\n")
-        if len(changed) > 1:
-            auto_msg = f"Update {len(changed)} files"
-        else:
-            auto_msg = f"Update {changed[0].split('/')[-1]}"
-        message = _preview_and_confirm(
-            "commit message", auto_msg,
-            skip_flag_hint='-m "<approved message>"',
-        )
-    err = validate_commit_message(message)
-    if err:
-        raise AutoGitError(err)
-    run_git("commit", "-m", message)
-    sha = run_git("rev-parse", "HEAD").stdout.strip()
-    print(f"New commit: {sha[:8]}")
-    return pr_commits + 1
-
-
-def cmd_pr_append(pr_number: int, amend: bool = False,
-                  no_rebase: bool = False, message: Optional[str] = None,
-                  ut: Optional[str] = None) -> Dict[str, Any]:
-    """Append a commit to an existing PR.
-
-    Lint runs via the project's pre-commit git hook. PR-append asks only the
-    UT gate (ST is intentionally skipped for the lighter append flow). UT
-    accepts ``'skip'`` | ``'changed'`` | ``'full'``; ``'changed'`` scope
-    derives test files from the local working tree (staged + unstaged) since
-    the gate runs before any branch operations.
-
-    Args:
-        pr_number: Pull request number.
-        amend: Whether to amend the last commit.
-        no_rebase: Skip rebase if True.
-        message: Optional commit message.
-        ut: UT gate decision. ``None`` = ask on tty, error on non-tty.
-
-    Returns:
-        Dict with keys: url, branch, pr_number, amend, commits.
-    """
-    env = check_env()
-
-    ut_decision, _ = _collect_pr_gate_choices(ut, st="skip")
-
-    if ut_decision != "skip":
-        _run_pr_ut_gate(ut_decision, diff_range=None)
-
-    print(f"Fetching PR #{pr_number} info...")
-    status, pr_data = get_pr_info(env.upstream_owner, env.upstream_repo, pr_number, env.token)
-    if status != 200:
-        raise AutoGitError(f"Cannot get PR #{pr_number} info: {pr_data}")
-
-    source_branch, target_branch = _validate_pr_ownership(
-        pr_number, pr_data, env.origin_owner, env.default_branch
-    )
-    print(f"Source branch: {source_branch} -> {target_branch}")
-
-    current_branch = get_current_branch()
-    had_uncommitted = has_uncommitted_changes()
-
-    if had_uncommitted:
-        print("Stashing local changes...")
-        run_git("stash", "push", "-m", "autogit-temp-stash")
-
-    try:
-        print("Updating remote branches...")
-        run_git("fetch", "origin", source_branch)
-        run_git("fetch", "upstream", target_branch)
-
-        run_git("checkout", source_branch)
-        run_git("reset", "--hard", f"origin/{source_branch}")
-
-        pr_commits = pr_data.get("commits") or get_pr_stats(
-            env.upstream_owner, env.upstream_repo, pr_number, env.token)["commits"]
-        print(f"PR currently has {pr_commits} commits")
-
-        do_rebase = not no_rebase
-        if do_rebase:
-            _rebase_branch(target_branch)
-
-        if had_uncommitted:
-            print("Restoring local changes...")
-            result = run_git("stash", "pop", check=False)
-            if result.returncode != 0:
-                print("Conflicts while restoring changes, please review")
-
-        if not has_uncommitted_changes() and not has_staged_changes():
-            raise AutoGitError("No changes to commit")
-
-        pr_base_ref = f"upstream/{target_branch}"
-        new_commits = _commit_append(amend, message, pr_commits,
-                                     base_ref=pr_base_ref)
-
-        print("Pushing to remote...")
-        if do_rebase or amend:
-            run_git("push", "-f", "origin", source_branch)
-        else:
-            run_git("push", "origin", source_branch)
-
-        print(f"Switching back to {current_branch}...")
-        run_git("checkout", current_branch)
-
-        pr_url = f"https://gitcode.com/{env.upstream_owner}/{env.upstream_repo}"
-        return {
-            "url": f"{pr_url}/pull/{pr_number}",
-            "branch": source_branch,
-            "pr_number": pr_number,
-            "amend": amend,
-            "commits": new_commits
-        }
-
-    except Exception:
-        run_git("rebase", "--abort", check=False)
-        run_git("checkout", current_branch, check=False)
-        if had_uncommitted:
-            run_git("stash", "pop", check=False)
-        raise
+    data = _open_fork_pr(check_env(), pr_number, require_checkout=True)
+    if data["commits"] != 1:
+        raise AutoGitHubError("Expected exactly one commit. Review and squash the PR before amending.")
+    if not has_uncommitted_changes():
+        raise AutoGitHubError("No changes to commit")
+    if message:
+        err = validate_commit_message(message)
+        if err:
+            raise AutoGitHubError(err)
+    branch = data["head"]["ref"]
+    target = data["base"]["ref"]
+    _cmd_pr_run_quality_gates(False, ut, st or "skip", None)
+    _prepare_commit(f"{UPSTREAM_REMOTE}/{target}")
+    run_git("branch", f"backup/pr-{pr_number}-{datetime.now():%Y%m%d_%H%M%S_%f}", "HEAD")
+    if message:
+        run_git("commit", "--amend", "-m", message)
+    else:
+        run_git("commit", "--amend", "--no-edit")
+    if not no_rebase:
+        _rebase_branch(target)
+    _push_pr_branch(branch, data["head"]["sha"])
+    return {"url": data["html_url"], "branch": branch, "pr_number": pr_number}
 
 
 # ============================================================================
@@ -1289,14 +1131,10 @@ def cmd_status(pr_ref: str) -> str:
     Returns:
         Formatted status string.
     """
-    env = check_env()
-
     parsed = parse_pr_ref(pr_ref)
     if not parsed:
-        raise AutoGitError(f"Cannot parse PR reference: {pr_ref}")
-
-    _, _, pr_number = parsed
-    return get_pr_status_display(env.upstream_owner, env.upstream_repo, pr_number, env.token)
+        raise AutoGitHubError("Expected a GitHub PR URL, owner/repo#N or an upstream PR number.")
+    return get_pr_status_display(*parsed, _require_token())
 
 
 # ============================================================================
@@ -1310,7 +1148,7 @@ def cmd_update(pr_ref: str,
 
     Preview gate: when ``title`` or ``body`` is omitted the auto-generated value
     is gated through :func:`_preview_and_confirm` — tty shows a bordered
-    preview with ok/edit/cancel, non-tty raises ``AutoGitError`` demanding the
+    preview with ok/edit/cancel, non-tty raises ``AutoGitHubError`` demanding the
     explicit flag. Same contract as ``commit`` / ``pr``.
 
     Args:
@@ -1323,48 +1161,13 @@ def cmd_update(pr_ref: str,
     Returns:
         Dict with keys: pr_number, title, url.
     """
+    pr_number = _upstream_pr_number(pr_ref)
     env = check_env()
-
-    parsed = parse_pr_ref(pr_ref)
-    if not parsed:
-        raise AutoGitError(f"Cannot parse PR reference: {pr_ref}")
-
-    _, _, pr_number = parsed
-
-    print(f"Fetching PR #{pr_number} info...")
-
-    status, pr_data = get_pr_info(env.upstream_owner, env.upstream_repo, pr_number, env.token)
-    if status != 200:
-        raise AutoGitError(f"Cannot get PR #{pr_number} info: {pr_data}")
-
-    head_info = pr_data.get("head", {})
-    base_info = pr_data.get("base", {})
-    source_branch = head_info.get("ref")
-    target_branch = base_info.get("ref", env.default_branch)
-
-    if not source_branch:
-        raise AutoGitError(f"Cannot get source branch for PR #{pr_number}")
-
-    print(f"Branch: {source_branch} -> {target_branch}")
-
-    print("Analyzing code changes...")
-    run_git("fetch", "origin", source_branch, check=False)
-    run_git("fetch", "upstream", target_branch, check=False)
-
-    diff_result = run_git("diff", f"upstream/{target_branch}...origin/{source_branch}", check=False)
-    if not diff_result.stdout.strip():
-        raise AutoGitError("Cannot get PR diff, please ensure branches exist")
-
-    diff = diff_result.stdout
-
-    commits_result = run_git(
-        "log", f"upstream/{target_branch}..origin/{source_branch}",
-        "--pretty=format:%H", "--reverse", check=False
-    )
-    branch_commits = (
-        commits_result.stdout.strip().split("\n")
-        if commits_result.stdout.strip() else []
-    )
+    pr_data = _open_fork_pr(env, pr_number)
+    base = f"{UPSTREAM_REMOTE}/{pr_data['base']['ref']}"
+    head = pr_data["head"]["sha"]
+    diff = run_git("diff", f"{base}...{head}").stdout
+    branch_commits = run_git("rev-list", "--reverse", f"{base}..{head}").stdout.splitlines()
 
     print("Generating PR description...")
     auto_title, auto_body = generate_pr_content(diff, branch_commits)
@@ -1385,18 +1188,22 @@ def cmd_update(pr_ref: str,
             long_text=True,
         )
 
+    # The synchronization service owns the leading link on paired pull requests.
+    first_line = (pr_data.get("body") or "").partition("\n")[0].strip()
+    if first_line.startswith("Paired: [") and not body.lstrip().startswith("Paired: ["):
+        body = f"{first_line}\n\n{body}"
     print("Updating PR description...")
     status, result = update_pr_description(
         env.upstream_owner, env.upstream_repo, pr_number, env.token, title, body
     )
 
     if status not in [200, 201]:
-        raise AutoGitError(f"PR update failed: {result}")
+        raise AutoGitHubError(f"PR update failed: {result}")
 
     return {
         "pr_number": pr_number,
         "title": title,
-        "url": f"https://gitcode.com/{env.upstream_owner}/{env.upstream_repo}/pull/{pr_number}"
+        "url": f"https://github.com/{env.upstream_owner}/{env.upstream_repo}/pull/{pr_number}"
     }
 
 
@@ -1414,107 +1221,34 @@ def cmd_squash(pr_ref: str, message: Optional[str] = None) -> Dict[str, Any]:
     Returns:
         Dict with keys: pr_number, branch, old_commits, new_commits, sha, url.
     """
+    pr_number = _upstream_pr_number(pr_ref)
+    if has_uncommitted_changes():
+        raise AutoGitHubError("Squash requires a clean worktree and index.")
     env = check_env()
+    pr_data = _open_fork_pr(env, pr_number, require_checkout=True)
+    old_commits = pr_data["commits"]
+    if old_commits <= 1:
+        raise AutoGitHubError(f"PR #{pr_number} has only {old_commits} commit(s), squash not needed")
 
-    parsed = parse_pr_ref(pr_ref)
-    if not parsed:
-        raise AutoGitError(f"Cannot parse PR reference: {pr_ref}")
-
-    _, _, pr_number = parsed
-
-    print(f"Fetching PR #{pr_number} info...")
-
-    status, pr_data = get_pr_info(env.upstream_owner, env.upstream_repo, pr_number, env.token)
-    if status != 200:
-        raise AutoGitError(f"Cannot get PR #{pr_number} info: {pr_data}")
-
-    head_info = pr_data.get("head", {})
-    base_info = pr_data.get("base", {})
-    source_branch = head_info.get("ref")
-    target_branch = base_info.get("ref", env.default_branch)
-    head_repo = head_info.get("repo", {})
-    head_owner = (head_repo.get("namespace", {}).get("path") or
-                  head_repo.get("owner", {}).get("login"))
-
-    if not source_branch:
-        raise AutoGitError(f"Cannot get source branch for PR #{pr_number}")
-
-    if head_owner and head_owner != env.origin_owner:
-        raise AutoGitError(
-            f"PR #{pr_number} does not belong to your fork ({head_owner} != {env.origin_owner})"
-        )
-
-    pr_commits = pr_data.get("commits") or get_pr_stats(
-        env.upstream_owner, env.upstream_repo, pr_number, env.token)["commits"]
-    if pr_commits <= 1:
-        raise AutoGitError(f"PR #{pr_number} has only {pr_commits} commit(s), squash not needed")
-
-    print(f"Branch: {source_branch} -> {target_branch}")
-    print(f"Currently has {pr_commits} commits, will squash into 1")
-
-    current_branch = get_current_branch()
-
-    try:
-        run_git("fetch", "origin", source_branch)
-        run_git("fetch", "upstream", target_branch)
-
-        run_git("checkout", source_branch)
-        run_git("reset", "--hard", f"origin/{source_branch}")
-
-        if not message:
-            first_commit_msg = run_git(
-                "log", "-1", "--pretty=format:%s", f"origin/{source_branch}"
-            ).stdout.strip()
-            message = first_commit_msg or f"Squash {pr_commits} commits"
-
-        print(f"Rebasing onto upstream/{target_branch}...")
-        result = run_git("rebase", f"upstream/{target_branch}", check=False)
-        if result.returncode != 0:
-            run_git("rebase", "--abort", check=False)
-            raise AutoGitError(
-                f"Rebase failed, please resolve conflicts manually and retry.\n"
-                f"  git checkout {source_branch}\n"
-                f"  git rebase upstream/{target_branch}\n"
-                f"  # Resolve conflicts, then:\n"
-                f"  git push -f origin {source_branch}"
-            )
-
-        print("Squashing commits...")
-        run_git("reset", "--soft", f"upstream/{target_branch}")
-
-        err = validate_commit_message(message)
-        if err:
-            run_git("checkout", current_branch, check=False)
-            raise AutoGitError(err)
-        run_git("commit", "-m", message)
-        sha = run_git("rev-parse", "HEAD").stdout.strip()
-        print(f"Squash complete: {sha[:8]}")
-
-        print("Pushing to remote...")
-        run_git("push", "-f", "origin", source_branch)
-
-        print(f"Switching back to {current_branch}...")
-        run_git("checkout", current_branch)
-
-        return {
-            "pr_number": pr_number,
-            "branch": source_branch,
-            "old_commits": pr_commits,
-            "new_commits": 1,
-            "sha": sha,
-            "url": f"https://gitcode.com/{env.upstream_owner}/{env.upstream_repo}/pull/{pr_number}"
-        }
-
-    except Exception:
-        run_git("checkout", current_branch, check=False)
-        raise
+    head = pr_data["head"]
+    base = f"{UPSTREAM_REMOTE}/{pr_data['base']['ref']}"
+    commits = get_unpushed_commits(base)
+    if len(commits) != old_commits:
+        raise AutoGitHubError("Local and GitHub commit counts differ. Check the fork and base.")
+    _squash_if_needed(True, commits, base, message)
+    _push_pr_branch(head["ref"], head["sha"])
+    return {
+        "pr_number": pr_number, "branch": head["ref"], "old_commits": old_commits,
+        "new_commits": 1, "sha": run_git("rev-parse", "HEAD").stdout.strip(),
+        "url": pr_data["html_url"],
+    }
 
 
 # ============================================================================
 # Help Text
 # ============================================================================
 
-HELP_TEXT = """AutoGit - Automated Git Workflow for GitCode
+HELP_TEXT = """AutoGitHub - Automated Git Workflow for GitHub
 
 Commands:
   commit [-m MSG]                    Commit and push (lint via pre-commit hook)
@@ -1523,22 +1257,22 @@ Commands:
   pylint-review [--base REF]         Run pylint on changed .py (review-PR stage)
   pr [--base B] [--reviewer R] [--ut S] [--st S]  Create a PR
                                      UT/ST scope: skip | changed | full
-  pr --to #N [--amend|--no-rebase|--ut S]  Append to existing PR
-  status #N                          View PR status
-  update #N                          Regenerate PR description
-  squash #N [-m MSG]                 Squash commits in a PR
+  pr --to N --amend [--no-rebase] [--ut S] [--st S]   Update a single-commit PR
+  status N                           View PR status
+  update N                           Regenerate PR description
+  squash N [-m MSG]                  Squash commits in a PR
 
 Examples:
-  autogit commit -m "feat: add X"
-  autogit pr --reviewer zhangsan
-  autogit pr --to #160 --amend
-  autogit squash #160
+  autogithub commit -m "feat: add X"
+  autogithub pr --reviewer zhangsan
+  autogithub pr --to 160 --amend
+  autogithub squash 160
 
 Prerequisites:
-  export GITCODE_TOKEN=<your-token>
-  git remote add upstream <main-repo-URL>
+  gh auth login --hostname github.com  (or GH_TOKEN / GITHUB_TOKEN)
+  AUTOGITHUB_FORK_REMOTE=origin and AUTOGITHUB_UPSTREAM_REMOTE=upstream by default
 
-Detailed help: autogit <command> --help
+Detailed help: autogithub <command> --help
 """
 
 
@@ -1549,7 +1283,7 @@ Detailed help: autogit <command> --help
 def main() -> None:
     """Parse arguments and dispatch to the appropriate command handler."""
     parser = argparse.ArgumentParser(
-        description="Automated Git workflow tool for GitCode",
+        description="Automated Git workflow tool for GitHub",
         formatter_class=argparse.RawDescriptionHelpFormatter
     )
     subparsers = parser.add_subparsers(dest="command", help="commands")
@@ -1576,8 +1310,8 @@ def main() -> None:
         help="Base ref to diff against (default: upstream default branch)",
     )
 
-    pr_parser = subparsers.add_parser("pr", help="Create or append to a PR")
-    pr_parser.add_argument("--to", dest="append_to", type=str, help="Append to existing PR")
+    pr_parser = subparsers.add_parser("pr", help="Create or amend a PR")
+    pr_parser.add_argument("--to", type=str, help="Update an existing PR (requires --amend)")
     pr_parser.add_argument("--amend", action="store_true", help="Amend the last commit")
     pr_parser.add_argument("--no-rebase", action="store_true", help="Skip rebase")
     pr_parser.add_argument("--squash", action="store_true", help="Squash all commits into one")
@@ -1621,7 +1355,7 @@ def main() -> None:
 
     try:
         _dispatch(args)
-    except AutoGitError as e:
+    except AutoGitHubError as e:
         print(f"Error: {e}")
         sys.exit(1)
     except subprocess.CalledProcessError as e:
@@ -1691,23 +1425,16 @@ def _dispatch_pr(args: argparse.Namespace) -> None:
     Args:
         args: Parsed argparse namespace.
     """
-    if args.append_to:
-        parsed = parse_pr_ref(args.append_to)
-        if not parsed:
-            print(f"Cannot parse: {args.append_to}")
-            sys.exit(1)
-        _, _, pr_number = parsed
-        result = cmd_pr_append(
-            pr_number,
-            amend=args.amend,
-            no_rebase=args.no_rebase,
-            message=args.message,
-            ut=args.ut,
-        )
+    if bool(args.to) != args.amend:
+        raise AutoGitHubError("Use --to N and --amend together to update a single-commit PR.")
+    if args.to:
+        if args.analyze_only:
+            raise AutoGitHubError("--analyze-only cannot be combined with --to")
+        result = cmd_pr_amend(_upstream_pr_number(args.to), no_rebase=args.no_rebase,
+                              message=args.message, ut=args.ut, st=args.st)
         print()
         print("=" * 60)
-        action = "Amended to" if result.get('amend') else "Appended to"
-        print(f"{action} PR #{result['pr_number']}!")
+        print(f"Amended PR #{result['pr_number']}!")
         print(f"   {result['url']}")
         print(f"   Branch: {result['branch']}")
         print("=" * 60)

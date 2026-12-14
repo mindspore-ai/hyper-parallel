@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Pure diff parsing and structural analysis for AutoGit."""
+"""Pure diff parsing and structural analysis for AutoGitHub."""
 
 import re
 from typing import List

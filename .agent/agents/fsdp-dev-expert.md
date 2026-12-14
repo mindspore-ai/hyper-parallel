@@ -29,8 +29,8 @@ and lives entirely under `core/fully_shard/`, using native Torch APIs directly.
 |------|--------|
 | Public API | `core/fully_shard/api.py` (`fully_shard`, `HSDPModule`, state-dict get/set, `hsdp_sync_stream`) |
 | Scheduler | `core/fully_shard/hsdp_scheduler.py` (`HSDPSchedulerV2`, `HSDPSchedulerContext`, `ParamGroupCommCtx`) |
-| State | `core/fully_shard/hsdp_state.py` (`HSDPState`) + `core/fully_shard/state.py` (`TorchHSDPStateV2`) |
-| Param | `core/fully_shard/hsdp_param.py` (`HSDPParamV2`) + `core/fully_shard/param.py` (`TorchHSDPParamV2`) |
+| State | [HSDPStateV2](../../hyper_parallel/core/fully_shard/hsdp_state.py) |
+| Param | [HSDPParamV2](../../hyper_parallel/core/fully_shard/hsdp_param.py) |
 | Comm fusion | `core/fully_shard/param_group.py` (`HSDPParamGroup`, `AllReduceParamGroup`) |
 | Autograd glue | `core/fully_shard/hook_function.py` (`PostBackwardFunction`) |
 | Shared helpers | `core/fully_shard/hsdp_utils.py`, `core/fully_shard/utils.py` (policies, mesh info, process groups, grad handle) |

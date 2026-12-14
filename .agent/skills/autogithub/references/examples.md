@@ -1,158 +1,49 @@
-# AutoGit End-to-End Examples
+# AutoGitHub examples for GitHub
 
-Real-world scenarios showing complete workflows from start to finish.
+## Create a pull request
 
----
-
-## Scenario 1: Standard Feature Development
-
-> Goal: Develop a new distributed operator, submit PR, address review feedback, squash before merge.
+Check the [remote configuration](commands.md#github-fork-workflow). In this example
+`origin` is a writable fork and `upstream` is the target. Inspect both before submitting.
 
 ```bash
-# 1. Create feature branch
-git checkout -b feat/repeat-interleave
-
-# 2. Develop iteratively — commit after each meaningful chunk
-#    (autogit runs lint checks before each commit)
-/autogit commit -m "feat(dist_op): add RepeatInterleave forward"
-/autogit commit -m "feat(dist_op): add RepeatInterleave backward"
-/autogit commit -m "test: add RepeatInterleave unit tests"
-
-# 3. Create PR — auto-generates title and description from diff
-/autogit pr --reviewer zhangsan,lisi
-
-# Output:
-#   ✅ PR 创建成功!
-#   🔗 https://gitcode.com/org/repo/pull/205
-#   分支: feat/repeat-interleave
-#   Commits: 3
-
-# 4. Reviewer requests changes — fix and append
-/autogit pr --to #205
-# or for a small typo fix:
-/autogit pr --to #205 --amend
-
-# 5. Before merge — squash 4 commits into 1 clean commit
-/autogit squash #205
-
-# 6. Check final state
-/autogit status #205
+autogithub() { python3 .agent/skills/autogithub/scripts/autogithub.py "$@"; }
+git remote -v
+git remote get-url --push --all origin
+git switch -c feat/operator upstream/master
+# Make the intended edits and explicitly stage any new files.
+git status --short
+autogithub check
+autogithub commit -m "feat(shard): support the new layout"
+autogithub pr --analyze-only
 ```
 
-**Timeline**:
-
-```text
-Day 1:  commit → commit → commit → pr          (3 commits, PR #205 created)
-Day 2:  (review feedback) → fix → pr --to #205 (4 commits)
-Day 3:  squash #205                             (1 commit, ready to merge)
-```
-
----
-
-## Scenario 2: Hotfix on Production Bug
-
-> Goal: Fix a critical bug quickly, create PR immediately.
+Write the description using [the GitHub template](../../../../.github/PULL_REQUEST_TEMPLATE.zh-CN.md).
+Include actual test results and check the staged scope. For a change with both UT and ST launchers,
+use the reviewed title and body with the intended scopes.
 
 ```bash
-# 1. Branch from latest master
-git checkout master
-git pull upstream master
-git checkout -b fix/tensor-shape-crash
-
-# 2. Fix the bug (lint runs via pre-commit hook automatically)
-/autogit commit -m "fix: handle empty tensor shape in reshape op"
-
-# 3. Create PR immediately (UT/ST defaults: changed/skip; user accepts via prompt)
-/autogit pr --base master --reviewer zhangsan
-
-# 4. After PR is merged, run lint retroactively
-git checkout master
-git pull upstream master
-/autogit check
+autogithub pr --ut changed --st changed --title "$PR_TITLE" --body "$PR_BODY"
 ```
 
----
-
-## Scenario 3: Accidental Commit on Master
-
-> Goal: You committed on master by mistake. AutoGit handles it safely.
+## Update an existing pull request
 
 ```bash
-# Oops — committed directly on master
-/autogit commit -m "feat: add new util function"
-
-# Create PR — autogit detects master, auto-creates pr/<timestamp> branch
-/autogit pr
-
-# Output:
-#   ⚠️  当前在受保护分支 'master'，将创建新的 PR 分支
-#   🌿 创建新分支: pr/20260206_143022
-#   📦 备份: backup/20260206_143022
-#   🍒 Cherry-pick 1 个 commits...
-#   ✅ PR 创建成功!
-#   ↩️  已切回 master
+autogithub status https://github.com/mindspore-ai/hyper-parallel/pull/160
+# Verify the PR author, head branch and SHA, then edit that checkout.
+autogithub pr --to 160 --amend --no-rebase --ut changed
+autogithub status 160
 ```
 
-Master stays clean. Your commit lives on `pr/20260206_143022`.
+Use `autogithub update 160 --title "$PR_TITLE" --body "$PR_BODY"` for a description-only change.
+This sends a GitHub API update without rewriting the branch.
 
----
-
-## Scenario 4: Multi-round Review with Conflict Avoidance
-
-> Goal: Reviewer asks for 3 rounds of changes. Upstream master moves fast, causing rebase conflicts.
-
-```bash
-# Round 1: Normal append (rebase works fine)
-/autogit pr --to #180
-
-# Round 2: Rebase conflicts — use --no-rebase to skip
-/autogit pr --to #180 --no-rebase
-
-# Round 3: Small fix — amend into previous commit
-/autogit pr --to #180 --amend
-
-# Final: Squash everything before merge
-/autogit squash #180 -m "feat(fully_shard): add init support"
-```
-
-**Decision tree for --to mode**:
-
-```text
-Need to append to PR?
-  ├── Normal change     → /autogit pr --to #N           (default, rebase)
-  ├── Rebase conflicts  → /autogit pr --to #N --no-rebase
-  └── Tiny fix / typo   → /autogit pr --to #N --amend
-```
-
----
-
-## Scenario 5: Update PR Description After Code Changes
-
-> Goal: PR was created early, code changed significantly. Regenerate description.
-
-```bash
-# Append more commits
-/autogit pr --to #195
-/autogit pr --to #195
-
-# Description is now stale — regenerate it
-/autogit update #195
-
-# Output:
-#   📊 分析代码变更...
-#   ✨ 生成 PR 描述...
-#   ✅ PR #195 描述已更新!
-```
-
----
-
-## Scenario 6: Check Before Commit
+## Check before committing
 
 > Goal: Run lint checks without committing, to preview issues first.
 
 ```bash
 # Make changes, then check only
-/autogit check
+/autogithub check
 
 # Output (example — some checks fail):
 #   🔍 运行代码检查...
@@ -161,7 +52,7 @@ Need to append to PR?
 #   ❌ 检查未通过
 
 # Fix the issue, then commit
-/autogit commit -m "fix: remove undefined variable reference"
+/autogithub commit -m "fix: remove undefined variable reference"
 #   🔍 运行代码检查...
 #   ✅ 所有检查通过
 #   ✅ 已创建 commit: a1b2c3d4
@@ -169,16 +60,16 @@ Need to append to PR?
 
 ---
 
-## Scenario 7: View PR Status from URL
+## Read a GitHub PR by URL
 
 > Goal: Check a colleague's PR status using URL or number.
 
 ```bash
 # By number (uses upstream from git remotes)
-/autogit status #160
+/autogithub status 160
 
 # By full URL
-/autogit status https://gitcode.com/org/repo/pull/160
+/autogithub status https://github.com/org/repo/pull/160
 
 # Output:
 #   ╔══════════════════════════════════════════════════════════════════╗
@@ -190,15 +81,15 @@ Need to append to PR?
 #   创建: 2026-01-15  更新: 2026-02-01
 #   统计: +120 -30 | 5 文件 | 3 commits
 #   审核人: lisi, wangwu
-#   🔗 https://gitcode.com/org/repo/pull/160
+#   🔗 https://github.com/org/repo/pull/160
 ```
 
 ---
 
-## Scenario 8: AI Agent — End-to-end commit → PR with tri-state UT/ST
+## Example of an interactive submission
 
 > Goal: Show the full chat-driven flow when an AI agent
-> drives `autogit` from "implement a feature" to "PR open and described".
+> drives `autogithub` from "implement a feature" to "PR open and described".
 > Demonstrates: per-step UT/ST prompts, content previews, non-tty errors as
 > teaching messages.
 
@@ -217,7 +108,7 @@ AGENT: I'll commit then open the PR. First the commit.
 
 USER: OK
 
-AGENT: $ autogit commit -m "feat(core): add foo distributed op …"
+AGENT: $ autogithub commit -m "feat(core): add foo distributed op …"
        [WARN] pre-commit hook not installed — this commit will skip lint.
               Install: bash scripts/pre-commit/install.sh
        Created commit a1b2c3d4
@@ -234,10 +125,10 @@ AGENT: ST? c=changed / f=full / n=skip — default n (需多卡环境)
 
 USER: n
 
-AGENT: $ autogit pr --analyze-only --ut skip --st skip   # for content gen
+AGENT: $ autogithub pr --analyze-only --ut skip --st skip   # for content gen
        [analysis JSON returned]
 
-       Generating PR title + body from diff + .gitcode template …
+       Generating PR title + body from diff + .github template …
 
        ┌─────────────────────── PR title ────────────────────────────┐
        │ feat(core): 新增 Foo 分布式算子（覆盖场景 X）               │
@@ -254,7 +145,7 @@ AGENT: $ autogit pr --analyze-only --ut skip --st skip   # for content gen
 
 USER: OK
 
-AGENT: $ autogit pr --ut changed --st skip \
+AGENT: $ autogithub pr --ut changed --st skip \
             --title "..." --body "..."
        Updating remote info...
        UT gate (changed, 1 files):
@@ -265,7 +156,7 @@ AGENT: $ autogit pr --ut changed --st skip \
        Submitting 1 commits to org/hyper-parallel
        Creating PR...
        PR created successfully!
-          https://gitcode.com/org/hyper-parallel/pull/567
+          https://github.com/org/hyper-parallel/pull/567
 ```
 
 **Key things this scenario shows:**
@@ -282,7 +173,7 @@ AGENT: $ autogit pr --ut changed --st skip \
 **What the AI must NOT do:**
 
 - Self-generate a commit message and pass `-m "..."` without preview.
-- Catch the non-tty `AutoGitError` listing UT/ST flags and silently retry
+- Catch the non-tty `AutoGitHubError` listing UT/ST flags and silently retry
   with `--ut skip --st skip`.
 - Chain `commit` → `pr` in one turn without surfacing both the commit
   message and the PR title/body in chat.

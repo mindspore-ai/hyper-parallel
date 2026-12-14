@@ -1,49 +1,46 @@
-# AI Orchestration (autogit)
+# AI Orchestration (autogithub)
 
-How an AI agent should drive `autogit` end-to-end. Companion to
+How an AI agent should drive `autogithub` end-to-end. Companion to
 `SKILL.md`, which only sketches the high-level pipelines.
 
-The user types **one** intent. The agent calls **one** autogit subcommand,
+The user types **one** intent. The agent calls **one** autogithub subcommand,
 then handles per-step gate questions in chat. The script enforces interaction
 at every choice and content point — AI cannot silently bypass.
 
 ---
 
-## "给我创建 commit" (or `/autogit commit`)
+## "给我创建 commit" (or `/autogithub commit`)
 
 1. Generate a Conventional Commits message from `git diff --cached`.
 2. **Show the message to the user in chat.** Wait for OK / edit / cancel.
-3. Run `autogit commit -m "<approved msg>"`.
+3. Run `autogithub commit -m "<approved msg>"`.
 4. Script stages, prints a non-blocking warning if the pre-commit hook is
    missing, runs `git commit` (the hook auto-runs lint), then pushes.
 5. **No UT/ST gate at commit time** — heavy regression checks belong to PR
    time, commits should stay cheap.
 
-## "给我提交 PR" (or `/autogit pr`)
+## "给我提交 PR" (or `/autogithub pr`)
 
-1. Run `autogit pr` (no flags).
-2. Script errors with the two undecided PR-time gates (UT, ST), each
-   accepting `skip` / `changed` / `full`. The error includes the exact
-   `--ut … --st …` flags.
-3. Ask the user **one at a time** in chat (showing the PR-diff file list):
-   - "UT? c=changed (本 PR 涉及的 UT 测试) / f=full (全量 tests/ut) / n=skip — default c"
-   - "ST? c=changed / f=full / n=skip — default n (需多卡环境)"
+1. Confirm the checked-out feature branch, GitHub fork and target branch.
+2. Choose the UT and ST scopes from `skip`, `changed` and `full` based on the diff and agreed validation.
+3. Check the commit count. Use the merge base to inspect exactly what the PR will change.
 4. Generate PR title+body from
-   `autogit pr --analyze-only --ut skip --st skip` + raw diff +
-   `.gitcode/PULL_REQUEST_TEMPLATE.zh-CN.md`.
+   `autogithub pr --analyze-only --ut skip --st skip` + raw diff +
+   `.github/PULL_REQUEST_TEMPLATE.zh-CN.md`.
    **Show to user**, get OK / edit / cancel.
-5. Run `autogit pr --ut <decision> --st <decision> --title "..." --body "..."`.
+5. Run `autogithub pr --ut <decision> --st <decision> --title "..." --body "..."`.
 6. Script runs gates (skip / scoped pytest / full pytest), then creates PR.
 
-If the working tree is dirty when AI runs `autogit pr`, the script errors
+If the working tree is dirty when AI runs `autogithub pr`, the script errors
 "Uncommitted changes detected, please commit first" — AI then runs the
-**commit** subflow above, then re-runs `autogit pr`.
+**commit** subflow above, then re-runs `autogithub pr`.
 
-## "追加 commit 到现有 PR" (or `/autogit pr --to N`)
+## "更新现有 PR" (or `/autogithub pr --to N --amend --no-rebase`)
 
-Same shape, but only the UT gate is asked (ST is skipped by design for the
-lighter append flow). For `--ut changed`, the scope is the local working-tree
-diff (staged + unstaged), since the gate runs before any branch operations.
+Use `pr --to N --amend` on the exact fork head. Specify `--ut` off-tty.
+ST defaults to `skip` for updates. Pass `--st changed` or `--st full` to run it.
+The `changed` scope reads tracked, staged and unstaged changes against HEAD.
+Stage new tests explicitly before using it. A failed catalog check blocks the amendment.
 
 ---
 
@@ -69,7 +66,7 @@ description and use it as the template — strictly do NOT modify the template
 content; only fill in the blanks.**
 
 Read JSON analysis + raw diff, fill each section of
-`.gitcode/PULL_REQUEST_TEMPLATE.zh-CN.md`:
+`.github/PULL_REQUEST_TEMPLATE.zh-CN.md`:
 
 - **What type of PR is this?** → `/kind` label inferred from commit types
   (feat→feature, fix→bug, refactor→refactor, chore/docs/test→task,
@@ -108,11 +105,11 @@ The script-level enforcement exists because of these exact past failures:
    the user first.** Same rule.
 3. **Adding `--ut skip --st skip` because "the script asks too much".** Only
    skip if the user explicitly chose to skip.
-4. **Catching a non-tty `AutoGitError` and retrying with skip flags.** The
+4. **Catching a non-tty `AutoGitHubError` and retrying with skip flags.** The
    error is asking you to ask the user — read it, then ask.
 5. **Self-looping past three failures of the same kind without checking in.**
    Repeated failures mean wrong mental model — stop.
-6. **Chaining `autogit commit` → `autogit pr` in one turn without surfacing
+6. **Chaining `autogithub commit` → `autogithub pr` in one turn without surfacing
    both the commit message and the PR description in chat.** Even with
    script enforcement, the chat must show what is about to happen.
 

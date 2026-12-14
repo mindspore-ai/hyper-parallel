@@ -12,7 +12,9 @@ paths:
 ## DTensor
 
 - `is_partial()` is a **method**, not a property — always call with parentheses
-- Call `reduce_partial` before `redistribute()` if layout is in partial state
+- [Redistribution](../../hyper_parallel/core/dtensor/tensor_redistribution.py) can reduce a partial
+  directly into the target sharding on a matching mesh shape. Resolve partial state explicitly
+  before changing mesh shape. The uneven export path has separate constraints.
 - ReduceScatter must be ordered before AllReduce (see `core/dtensor/tensor_redistribution.py`)
 - Use `SkipDTensorDispatch` context manager when operating on raw local tensors inside gradient hooks
 - Distributed ops are registered via YAML in `core/shard/ops/yaml/`; implementations in `core/shard/ops/parallel_*.py`
@@ -41,15 +43,19 @@ ordering, autograd correctness, and memory-lifetime requirements below still app
 - `async_op=True` handles must be waited via `handle.wait()` before accessing the output tensor
 - `non_blocking=True` transfers execute asynchronously — destination tensor must not be read until stream completes
 - Cross-stream dependencies require events: `event.record(stream_A)` then `event.wait(stream_B)` — CPU code order does NOT guarantee GPU execution order
-- `grad_sync_stream` is only used in legacy HSDP path (`HSDPSchedulerV2 + comm_async=True`)
+- Follow the reduction waits in [HSDPStateV2](../../hyper_parallel/core/fully_shard/hsdp_state.py)
+  before releasing or reusing communication buffers.
 - Activation Swap: `launch_offload/launch_load` run on `copy_stream`; must `wait_offload/wait_load` before compute stream access
 
 ## Memory Management
 
-- Call `tensor.untyped_storage().resize_(0)` to immediately free device memory after use
+- Use `resize_(0)` only after all views, saved tensors and asynchronous consumers have finished.
 - Clear communication buffers (`clear_reduce_scatter_output()` / `clear_all_reduce_output()`) after consuming reduced gradients
-- Set `param.grad = None` after gradient consumed to release tensor
+- Clear a consumed source gradient only after its contribution has been accumulated or transferred.
 - Prefer buffer reuse (`resize_`) over reallocation
-- `SwapGroup._storages` uses `weakref.WeakSet` — storage references auto-released on GC
-- Pipeline: call `_clear_recv_buffer()` and `clear_cache()` after each micro-batch
-- Activation swap: `wait_offload()` frees device storage, `wait_load()` frees CPU storage — missing either causes memory growth
+- [SwapGroup](../../hyper_parallel/core/activation_memory/swap.py) holds a list of storages.
+  On the normal path `wait_load()` clears it and releases CPU buffers with the load event.
+  Check `SwapManager.abort_group()` on failure.
+- [Pipeline stages](../../hyper_parallel/core/pipeline_parallel/_stage.py) clear receive buffers
+  by microbatch index. `clear_cache()` clears all indices, including deferred weight-backward state.
+  Preserve pending backward work until it is consumed.

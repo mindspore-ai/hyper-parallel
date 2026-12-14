@@ -1035,7 +1035,7 @@ These are implementation tasks and acceptance conditions; unchecked items are no
 | P1 | Merge methods/shared branches | Global settings align with rules; shared-branch protection is explicit |
 | P1 | Access/credentials | Admin list reviewed by source/responsibility; Actions/App permissions scoped |
 | P1 | Exceptions | Clear bypass access, triggers, approvals, and follow-up ownership |
-| P1 | Legacy tools | Clear autogit/gate-doctor boundaries and GitHub acceptance records |
+| P1 | Legacy tools | Clear autogithub/gate-doctor boundaries and GitHub acceptance records |
 | P2 | Auto-merge/cleanup | Evaluate and validate after basic quality rules stabilize |
 | P2 | Ongoing maintenance | Regular member, owner, branch, token, and manual reviews |
 
@@ -1168,13 +1168,14 @@ Supplement results with this table; all values come from actual execution:
 
 ### I. Legacy GitCode Tools and GitHub Alternatives
 
-At this inspection, repository `autogit` still says “Only GitCode is supported,” and the documented `gate-doctor` workflow targets GitCode. The same tool name does not prove GitHub adaptation is complete.
+See [AutoGitHub](../../.agent/skills/autogithub/SKILL.md) for GitHub fork submissions and
+[Gate Doctor](../../.agent/skills/gate-doctor/SKILL.md) for checks on the current PR head.
 
 | Legacy entry / behavior | GitHub migration procedure | Later acceptance |
 |---|---|---|
-| autogit fork/PR creation | Git/gh/pages in Chapters 2 and 4 | Account, remotes, base/head |
-| autogit commit | Local signed Git commits with applicable checks | Style, signing, hook consistency |
-| autogit local checks | Only confirmed GitCode-independent portions | Inspect remote calls/platform assumptions |
+| autogithub fork/PR creation | Git/gh/pages in Chapters 2 and 4 | Account, remotes, base/head |
+| autogithub commit | Local signed Git commits with applicable checks | Style, signing, hook consistency |
+| autogithub local checks | Run `autogithub check` or `autogithub test` locally | Inspect remote calls/platform assumptions |
 | gate-doctor / comment retests | Current GitHub CI entry points/commands | Trigger and reporting validation |
 | GitCode username/Owner | Map GitHub logins/teams | Existence and effective access |
 | Old repository links | GitHub remotes for new development | Keep needed history; label platform |

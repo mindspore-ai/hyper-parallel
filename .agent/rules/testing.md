@@ -17,14 +17,14 @@ paths:
 
 ## Markers (ST Only)
 
-`@arg_mark` marks system tests. **Do not add it to UT** — UT runs under plain pytest without
+Use `@arg_mark` on ST entry points. The [marker validator](../../tests/common/mark_utils.py) defines accepted values. **Do not add it to UT** — UT runs under plain pytest without
 platform/level/card markers.
 
 ```python
 @arg_mark(
     plat_marks=["platform_ascend910b"],
-    level_mark="level0",        # level0 (CI gate) / level1 (extended)
-    card_mark="allcards",       # allcards / 1card / 2cards
+    level_mark="level0",        # level0 through level4
+    card_mark="allcards",       # onecard / allcards / dryrun / dryrun_only
     essential_mark="essential"
 )
 ```
@@ -32,7 +32,15 @@ platform/level/card markers.
 ## Test Types
 
 - **Unit tests** (`tests/ut/`): Run without distributed setup, no GPU required for logic tests
-- **Torch distributed ST** (`tests/torch/**` launchers): Spawn workers via `torchrun`
+- **Torch distributed ST** (`tests/torch/**` launchers) spawn workers via `torchrun`. Some suites support CPU execution.
+- [LlamaFactory adapter UT](../../tests/torch/integration/llamafactory/ut/) live under the integration tree.
+  Run those explicitly when affected. The standard `tests/ut` command does not collect them.
+- For a worker-only edit, run its owning launcher. Include the backend,
+  rank count and case in the result. See the [operator example](distributed-op-testing.md)
+  for separate CPU and NPU invocations.
+- For [numerical comparisons](precision-acceptance.md), record the baseline,
+  input, precision and tolerances. For [performance measurements](../skills/perf-playbook/SKILL.md),
+  report the workload, warmup and measured steps separately.
 
 ## ST launcher import rule (mandatory)
 
@@ -76,8 +84,8 @@ load `torch` or `hyper_parallel` into `sys.modules`.
 
 - Mock distributed environments for unit tests — don't require actual multi-GPU setup
 - Use `torchrun_case(file_name=..., case_name=..., master_port=..., num_proc=N)`
-  from `tests.common.distributed_launcher` (signature as in that module)
+  from [distributed_launcher](../../tests/common/distributed_launcher.py). Omit `master_port` for automatic allocation.
 - Prefer `parallel_run([TorchCase(...), ...])` when several
-  cases share an 8-card device budget
+  cases share a device budget. See [parallel_case](../../tests/common/parallel_case.py)
 - Gracefully skip tests when required hardware is unavailable
 - Each test function should be self-contained — avoid shared mutable state between tests

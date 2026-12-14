@@ -14,27 +14,25 @@ This checklist covers areas that CI cannot check. Focus on distributed system co
 
 ### Memory Lifecycle
 
-- [ ] **Storage freed after use** — `tensor.untyped_storage().resize_(0)` called to free device memory (e.g., after all-gather consumed)
-- [ ] **Communication buffers cleared** — `clear_reduce_scatter_output()` / `clear_all_reduce_output()` after consuming reduced gradients
-- [ ] **Gradient references nulled** — `param.grad = None` and `unsharded_accumulated_grad = None` after gradient consumed
-- [ ] **Buffer reuse over reallocation** — `resize_(expected_size)` preferred over allocating new tensors
-- [ ] **Pipeline buffers cleaned** — `_clear_recv_buffer()` and `clear_cache()` after each micro-batch
-- [ ] **Activation swap lifecycle complete** — `wait_offload()` frees device storage, `wait_load()` frees CPU storage; missing either side causes memory growth
-- [ ] **WeakRef for shared resources** — `weakref.WeakSet` or similar for storage references that should auto-release
+- [ ] **Storage ownership** — release or reuse buffers only after their last consumer and outstanding transfers
+- [ ] **Gradient ownership** — clear source gradients after accumulation or transfer to their destination
+- [ ] **Pipeline buffers** — release consumed receive buffers by micro-batch and preserve pending backward state
+- [ ] **Swap buffers** — check load-event handoff for pooled host buffers and cleanup on abort
 
 ### DTensor Invariants
 
-- [ ] **`is_partial()` with parentheses** — It is a method, not a property (defined in `layout.py:473`)
-- [ ] **`reduce_partial` before redistribute** — Must reduce partial state before redistribution
+- [ ] **Partial state** — call `is_partial()` and check the mesh shape. Follow the
+      [redistribution rules](../../rules/distributed.md) for direct reduction, mesh changes and uneven export.
 - [ ] **ReduceScatter before AllReduce** — Ordering rule in `tensor_redistribution.py`
 - [ ] **`SkipDTensorDispatch` in grad hooks** — Use when operating on raw local tensors inside gradient hooks
 - [ ] **Layout consistency** — `_build_layout` called with correct `device_mesh`, `placements`, `tensor_dim`
 
 ### HSDP/FSDP Specifics
 
-- [ ] **Correct scheduler path** — `grad_sync_stream` only in legacy `HSDPSchedulerV2 + comm_async=True`; new `TorchHSDPSchedulerV2` does not use it
-- [ ] **All-gather output lifecycle** — `free_unsharded_param()` called after resharding via `resize_(0)`
-- [ ] **Init guard for buffers** — `init_all_gather_outputs()` respects `force_recreate=False`
+- [ ] **Gradient finalization** — check the root callback or deferred pipeline finalization in
+      [HSDPSchedulerV2](../../../hyper_parallel/core/fully_shard/hsdp_scheduler.py)
+- [ ] **Buffer lifetime** — trace `init_unsharded_param_buffers()` through `free_unsharded_param()` in
+      [HSDPParamV2](../../../hyper_parallel/core/fully_shard/hsdp_param.py), including extension-owned storage
 
 ## Cross-Platform Consistency
 

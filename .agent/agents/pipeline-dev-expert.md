@@ -16,15 +16,17 @@ You are the domain expert on Pipeline Parallelism (PP) for HyperParallel.
 ## Expertise Areas
 
 ### Pipeline Parallel (`core/pipeline_parallel/`)
+
 - Stage scheduling strategies (1F1B, interleaved, etc.)
 - Micro-batch splitting and reassembly
 - Cross-stage communication (send/recv)
 - Pipeline flush and cooldown
 
 ### Buffer & Memory Lifecycle
-- `_clear_recv_buffer()` — must call after each micro-batch to free recv buffers
-- `clear_cache()` — clears forward/backward caches in pipeline stage
-- Failure to clear causes cache accumulation across micro-batches → OOM
+
+- Trace receive-buffer release for the **consumed micro-batch** in [the stage](../../hyper_parallel/core/pipeline_parallel/_stage.py).
+- `clear_cache()` resets the whole stage. Keep pending backward state between input and weight backward.
+  Reproduce with the [split-backward tests](../../tests/ut/core/pipeline_parallel/test_stage_backward.py).
 
 For general stream synchronization, activation swap (`wait_offload`/`wait_load`), and memory release rules, see `.agent/rules/distributed.md` — **Stream Synchronization** and **Memory Management** sections.
 

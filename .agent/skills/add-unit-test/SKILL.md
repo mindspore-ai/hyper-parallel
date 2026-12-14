@@ -30,4 +30,4 @@ is the how-to.
 
 - Distributed ST launchers → `testing.md` / `parallel_case`
 - Op YAML ST suite cases → `distributed-op-testing`
-- Commit/PR → **autogit**
+- Commit/PR → **autogithub**
