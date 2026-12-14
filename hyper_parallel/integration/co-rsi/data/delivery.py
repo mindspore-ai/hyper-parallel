@@ -18,6 +18,14 @@
 from typing import Literal, NotRequired, TypedDict
 
 
+OPTIMIZATION_REPORT = "reports/optimization.json"
+
+
+class OptimizationReport(TypedDict):
+    change: str
+    mechanism: str
+
+
 class AgentFileChange(TypedDict):
     path: str
     operation: Literal["add", "delete", "modify"]
@@ -31,3 +39,4 @@ class AgentDelivery(TypedDict):
     files: list[AgentFileChange]
     required_outputs: list[str]
     validation_errors: list[str]
+    optimization: NotRequired[OptimizationReport]

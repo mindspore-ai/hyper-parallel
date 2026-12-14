@@ -30,10 +30,11 @@ from uuid import uuid4
 
 from corsi.adapters.workers.agentic import cli as agent_cli
 from corsi.contracts.models import validate_relative_path
+from corsi.substrate.json_io import load_json_strict
 from corsi.substrate.process.command import terminate
 from corsi.substrate.storage._archive_storage import open_regular
 
-from data.delivery import AgentDelivery, AgentFileChange
+from data.delivery import OPTIMIZATION_REPORT, AgentDelivery, AgentFileChange, OptimizationReport
 from log import log_agent_session
 
 
@@ -172,6 +173,20 @@ def _validate_outputs(
     return errors
 
 
+def _read_optimization_report(archive: Path) -> OptimizationReport:
+    with open_regular(archive, f"outputs/{OPTIMIZATION_REPORT}") as output:
+        raw = output.read(8193)
+    if len(raw) > 8192:
+        raise ValueError("optimization report exceeds 8 KiB")
+    report = load_json_strict(raw)
+    if not isinstance(report, dict) or report.keys() != {"change", "mechanism"}:
+        raise ValueError("expected exactly the change and mechanism fields")
+    for name, value in report.items():
+        if not isinstance(value, str) or not value.strip() or len(value) > 300:
+            raise ValueError(f"{name} must be nonempty text of at most 300 characters")
+    return OptimizationReport(change=report["change"].strip(), mechanism=report["mechanism"].strip())
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run one session and save its delivery record."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -188,6 +203,9 @@ def main(argv: list[str] | None = None) -> int:
         path = workspace / name
         if path.resolve() != path:
             parser.error(f"Required output must not traverse a symbolic link: {name}")
+    report_required = OPTIMIZATION_REPORT in required_outputs
+    if report_required and (workspace / OPTIMIZATION_REPORT).exists():
+        parser.error(f"Reserved optimization report already exists: {OPTIMIZATION_REPORT}")
 
     archive = args.chat_root / args.session_id
     archive.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -199,12 +217,21 @@ def main(argv: list[str] | None = None) -> int:
     after = _snapshot(workspace)
     changes = _archive_changes(workspace, archive, before, after)
     errors = _validate_outputs(workspace, required_outputs, before, after)
+    optimization = None
+    if report_required and not errors and exit_code == 0:
+        try:
+            optimization = _read_optimization_report(archive)
+            (workspace / OPTIMIZATION_REPORT).unlink()
+        except (OSError, ValueError) as error:
+            errors.append(f"{OPTIMIZATION_REPORT}: {error}")
     if errors and exit_code == 0:
         exit_code = 1
     delivery = AgentDelivery(
         session_id=args.session_id, role=args.role, exit_code=exit_code, files=changes,
         required_outputs=required_outputs, validation_errors=errors,
     )
+    if optimization is not None:
+        delivery["optimization"] = optimization
     (archive / "delivery.json").write_text(json.dumps(delivery, indent=2) + "\n", encoding="utf-8")
     return exit_code
 

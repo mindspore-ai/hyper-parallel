@@ -22,17 +22,21 @@ from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 from corsi.contracts.models import CachedRollout, Decision, OperatorContext, RolloutPlan, TrainTask, VersionSummary
 from corsi.orchestration.context import OrchestrationContext
-from corsi.contracts.validation import InvalidEvaluationResult, OperatorConfigurationError
+from corsi.contracts.validation import InvalidEvaluationResult, InvalidOperatorOutput, OperatorConfigurationError
 from corsi.kernel.execution.supervisor import ExecutionFailed
 from corsi.substrate.configuration import fields, number
+from corsi.substrate.json_io import load_json_strict
 from corsi.substrate.metering.llm_meter import BudgetExhausted
+from corsi.substrate.storage._archive_storage import read_regular
 from library.common.operators.gate.simple_hillclimb_gate import SimpleHillclimbGate
 from library.common.operators.rollout.cached_failure_sampler import CachedFailureSampler
 from library.common.orchestrators.default import DefaultOrchestrator
 
+from data.delivery import OPTIMIZATION_REPORT
 from data.evidence import AcceptanceResult
 from log import Progress, attempt_number
 from util import require
@@ -136,6 +140,8 @@ class PerformanceRuntime:
         """Reuse the parent's diagnosis and log operator calls."""
         if operator.stage == "diagnose":
             return self._diagnose(operator, stage_input, key, **options)
+        if operator.stage == "optimize":
+            options = self._with_implementation_history(stage_input["attempt"], options)
         return self.progress.call(self.runtime, operator, stage_input=stage_input, key=key, **options)
 
     def _diagnose(self, operator: Any, stage_input: dict, key: str, **options) -> Any:
@@ -146,8 +152,27 @@ class PerformanceRuntime:
             self.progress.write("diagnose", "reused", parent=parent)
             return report
 
+        options = self._with_implementation_history(stage_input["attempt"], options)
         report = self.progress.call(self.runtime, operator, stage_input=stage_input, key=key, **options)
         return self.runtime.save_state(key=cache_key, value=report)
+
+    def _with_implementation_history(self, attempt: str, options: dict) -> dict:
+        index = attempt_number(attempt)
+        history = []
+        for previous in range(max(0, index - 8), index):
+            evidence = self.runtime.load_state(f"implementation:attempt-{previous}")
+            if evidence is not None:
+                history.append(evidence)
+        if not history:
+            return options
+
+        adapt = options.get("adapt_inputs")
+
+        def add_history(inputs):
+            supplied = adapt(inputs) if adapt is not None else inputs
+            return dict(supplied, implementation_history=history)
+
+        return dict(options, adapt_inputs=add_history)
 
     def evaluate(self, key: str, snapshot_id: str, split: str, *args, **options) -> dict:
         """Check a qualifying baseline immediately after its short validation."""
@@ -172,12 +197,46 @@ class PerformanceRuntime:
     def record_experience(self, event: dict, **options):
         """Attempt full acceptance after the candidate's promotion is durable."""
         result = self.runtime.record_experience(event, **options)
+        self._record_implementation(event)
         if event["status"] == "promoted":
             snapshot_id = event["candidate"]["snapshot_id"]
             # 新执行和恢复执行都会经过此处，覆盖晋级后、验收前中断的情况。
             # 先保留 Val 的提升；验收失败、超时或预算耗尽都不会撤销这次晋级。
             self._verify_target(snapshot_id, self.runtime.validation_report(snapshot_id), event["attempt_id"])
         return result
+
+    def _record_implementation(self, event: dict) -> None:
+        attempt = event["attempt_id"]
+        key = f"implementation:{attempt}"
+        if self.runtime.load_state(key) is not None:
+            return
+        try:
+            artifact = self.runtime.artifact(f"{attempt}:optimize", "agentic-input")
+        except InvalidOperatorOutput:
+            artifact = None
+        try:
+            session = (artifact or {}).get("session_id") or self.progress.optimization_session(attempt)
+            if session is None:
+                return
+            session_id = str(UUID(session))
+            archive = self.progress.output / "chat" / session_id
+            delivery = load_json_strict(read_regular(archive, "delivery.json"))
+        except (OSError, TypeError, ValueError):
+            return
+
+        if delivery["role"] != "performance_optimize" or OPTIMIZATION_REPORT not in delivery["required_outputs"]:
+            return
+        changed_files = [item["path"] for item in delivery["files"] if item["path"] != OPTIMIZATION_REPORT]
+        evidence = dict(attempt_id=attempt, changed_files=changed_files,
+                        delivery_file=str(archive / "delivery.json"))
+        if "optimization" in delivery:
+            evidence.update(delivery["optimization"], report_file=str(archive / "outputs" / OPTIMIZATION_REPORT))
+        if changed_files and event.get("candidate"):
+            diff = self.progress.output / "performance" / "run" / "experience" / f"{attempt}-input.json"
+            evidence["diff_file"] = str(diff)
+        if delivery["validation_errors"]:
+            evidence["validation_errors"] = delivery["validation_errors"]
+        self.runtime.save_state(key=key, value=evidence)
 
     def _verify_target(self, snapshot_id: str, validation: dict, attempt_id: str | None = None) -> None:
         """Attempt full acceptance during Val and persist its outcome."""

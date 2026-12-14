@@ -37,7 +37,7 @@ def _message(error: object) -> str:
 
 
 class Progress:
-    """Append indented JSON events separated by a blank line."""
+    """Append one JSON event per line."""
 
     def __init__(self, output: Path, run_id: str | None = None):
         self.output = output
@@ -57,11 +57,32 @@ class Progress:
         }
         try:
             record = {key: value for key, value in event.items() if value is not None}
-            block = json.dumps(record, ensure_ascii=False, allow_nan=False, indent=2) + "\n\n"
+            line = json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n"
             with (self.output / "progress.jsonl").open("ab", buffering=0) as stream:
-                stream.write(block.encode("utf-8"))
+                stream.write(line.encode("utf-8"))
         except (OSError, TypeError, ValueError) as exc:
             print(f"Cannot append progress event: {exc}", file=sys.stderr)
+
+    def optimization_session(self, attempt: str) -> str | None:
+        """Find a session that exited before Co-RSI committed its artifacts."""
+        try:
+            data = (self.output / "progress.jsonl").read_text(encoding="utf-8")
+        except OSError:
+            return None
+        decoder = json.JSONDecoder()
+        session_id = None
+        index = attempt_number(attempt)
+        while data := data.lstrip():
+            try:
+                event, end = decoder.raw_decode(data)
+            except ValueError:
+                break
+            data = data[end:]
+            if (event.get("run_id"), event.get("attempt"), event.get("stage"), event.get("status")) == (
+                self.run_id, index, "optimize", "session_started",
+            ):
+                session_id = event.get("session_id")
+        return session_id
 
     @contextmanager
     def stage(self, name: str, **fields) -> Iterator[dict]:
