@@ -113,7 +113,11 @@ class PerformanceRecipe:
                         "performance_optimize", "artifact_agent", "performance_optimize.md", timeout,
                     ),
                     "filter": {"use": "resource_guard"},
-                    "gate": {"use": "simple_hillclimb_gate", "config": {"strict": True}},
+                    "gate": {
+                        "module": "orchestrator",
+                        "name": "PerformanceGate",
+                        "config": {"noise_fraction": 0.02},
+                    },
                 },
             },
             "experience": {"operator": {"use": "facts_only"}},

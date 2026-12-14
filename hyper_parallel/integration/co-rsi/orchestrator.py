@@ -16,17 +16,20 @@
 """Orchestrate performance optimization and profile reuse."""
 
 import hashlib
+import json
 from collections.abc import Iterator
 from dataclasses import replace
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from corsi.contracts.models import CachedRollout, OperatorContext, RolloutPlan, TrainTask, VersionSummary
+from corsi.contracts.models import CachedRollout, Decision, OperatorContext, RolloutPlan, TrainTask, VersionSummary
 from corsi.orchestration.context import OrchestrationContext
-from corsi.contracts.validation import InvalidEvaluationResult
+from corsi.contracts.validation import InvalidEvaluationResult, OperatorConfigurationError
 from corsi.kernel.execution.supervisor import ExecutionFailed
-from corsi.substrate.configuration import fields
+from corsi.substrate.configuration import fields, number
 from corsi.substrate.metering.llm_meter import BudgetExhausted
+from library.common.operators.gate.simple_hillclimb_gate import SimpleHillclimbGate
 from library.common.operators.rollout.cached_failure_sampler import CachedFailureSampler
 from library.common.orchestrators.default import DefaultOrchestrator
 
@@ -48,6 +51,37 @@ def normalize_config(config: dict) -> dict:
 def prepare(config: dict, **requirements) -> tuple:
     """Return the search configuration without additional artifacts."""
     return normalize_config(config), {}, False
+
+
+class PerformanceGate(SimpleHillclimbGate):
+    """Compare formal Val scores with a relative MFU improvement margin."""
+
+    def __init__(self, noise_fraction: float):
+        super().__init__(strict=True)
+        self.noise_fraction = number(noise_fraction, "noise_fraction", inclusive=True)
+
+    @classmethod
+    def normalize_config(cls, config, *, base_dir):
+        value = fields(config, {}, ("noise_fraction",))
+        return {"noise_fraction": cls(**value).noise_fraction}
+
+    def decide(self, candidate_val, parent_val, ctx):
+        if ctx.config["primary_metric"] != "mfu_percent" or ctx.config["direction"] != "maximize":
+            raise OperatorConfigurationError("Performance gate requires maximizing MFU")
+
+        comparison = super().decide(candidate_val, parent_val, ctx)
+        parent = parent_val["metrics"]["mfu_percent"]
+        candidate = candidate_val["metrics"]["mfu_percent"]
+        threshold = Decimal(str(parent)) * (1 + Decimal(str(self.noise_fraction)))
+        accepted = comparison.accepted and Decimal(str(candidate)) > threshold
+        return Decision(accepted, json.dumps({
+            "metric": "mfu_percent",
+            "parent": parent,
+            "candidate": candidate,
+            "noise_fraction": self.noise_fraction,
+            "required_mfu_exclusive": float(threshold),
+            "accepted": accepted,
+        }, sort_keys=True))
 
 
 class Orchestrator(DefaultOrchestrator):
@@ -99,8 +133,21 @@ class PerformanceRuntime:
         return self.runtime.stop_reason()
 
     def call(self, operator: Any, *, stage_input: dict, key: str, **options) -> Any:
-        """Log each operator call in the top-level progress file."""
+        """Reuse the parent's diagnosis and log operator calls."""
+        if operator.stage == "diagnose":
+            return self._diagnose(operator, stage_input, key, **options)
         return self.progress.call(self.runtime, operator, stage_input=stage_input, key=key, **options)
+
+    def _diagnose(self, operator: Any, stage_input: dict, key: str, **options) -> Any:
+        parent = stage_input["parent"]
+        cache_key = f"diagnosis:{parent}"
+        report = self.runtime.load_state(cache_key)
+        if report is not None:
+            self.progress.write("diagnose", "reused", parent=parent)
+            return report
+
+        report = self.progress.call(self.runtime, operator, stage_input=stage_input, key=key, **options)
+        return self.runtime.save_state(key=cache_key, value=report)
 
     def evaluate(self, key: str, snapshot_id: str, split: str, *args, **options) -> dict:
         """Check a qualifying baseline immediately after its short validation."""
