@@ -219,6 +219,15 @@ def build_sliding_window_indices(
     return indices.unsqueeze(0).expand(batch_size, -1, -1)
 
 
+def _symbolic_attention_matmul(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+    """Lower broadcast matmul to bmm without specializing the symbolic KV width."""
+    batch, heads, rows, inner = left.shape
+    cols = right.shape[-1]
+    right = right.expand(batch, heads, inner, cols)
+    result = torch.bmm(left.reshape(batch * heads, rows, inner), right.reshape(batch * heads, inner, cols))
+    return result.reshape(batch, heads, rows, cols)
+
+
 def reference_sparse_attention(
         query: torch.Tensor,
         key_value: torch.Tensor,
@@ -257,11 +266,15 @@ def reference_sparse_attention(
     )
     allowed_counts.scatter_add_(2, safe_indices, valid.to(torch.int32))
     allowed = allowed_counts > 0
-    logits = torch.matmul(query, key_value.transpose(-1, -2)) * scale
+    # CPU matmul can specialize the KV width during capture. Keep native NPU
+    # matmul to preserve the reduction order of broadcast KV gradients.
+    symbolic_cpu = query.device.type == "cpu" and isinstance(key_length, torch.SymInt)
+    matmul = _symbolic_attention_matmul if symbolic_cpu else torch.matmul
+    logits = matmul(query, key_value.transpose(-1, -2)) * scale
     logits = logits.masked_fill(~allowed.unsqueeze(1), float("-inf"))
     sink_logits = sinks.view(1, num_heads, 1, 1).expand(batch_size, -1, sequence_length, -1)
     probabilities = torch.cat((logits, sink_logits), dim=-1).softmax(dim=-1, dtype=torch.float32)
-    return torch.matmul(probabilities[..., :-1].to(key_value.dtype), key_value).transpose(1, 2)
+    return matmul(probabilities[..., :-1].to(key_value.dtype), key_value).transpose(1, 2)
 
 
 def _build_parameters(config: Any, layer_idx: int) -> nn.Module:

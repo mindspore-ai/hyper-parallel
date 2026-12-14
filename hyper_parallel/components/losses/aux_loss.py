@@ -27,7 +27,22 @@ import torch.distributed as dist
 from torch.nn import functional as F
 
 from hyper_parallel.core.dtensor.dtensor import DTensor, SkipDTensorDispatch
-from hyper_parallel.core.utils.communication import differentiable_all_reduce
+from hyper_parallel.core.utils.communication import _is_tracing_or_compiling, differentiable_all_reduce
+
+
+class _SequencePartitionSum(torch.autograd.Function):
+    """Trace both SUMs explicitly on Torch versions without functional all-reduce autograd."""
+
+    @staticmethod
+    def forward(ctx: Any, values: torch.Tensor, group: Any) -> torch.Tensor:
+        """Sum contributions to the replicated router loss."""
+        ctx.group = group
+        return differentiable_all_reduce(values, "sum", group)
+
+    @staticmethod
+    def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor, None]:
+        """Return the contributions from all consumers of the replicated loss."""
+        return differentiable_all_reduce(grad, "sum", ctx.group), None
 
 
 def sequence_load_balancing_loss(
@@ -78,8 +93,12 @@ def sequence_load_balancing_loss(
         0, sequence_ids, probabilities * valid.unsqueeze(-1),
     )
     for group in sequence_partition_groups:
-        dist.all_reduce(counts, group=group)
-        probability_sum = differentiable_all_reduce(probability_sum, "sum", group)
+        if _is_tracing_or_compiling():
+            counts = differentiable_all_reduce(counts, "sum", group)
+            probability_sum = _SequencePartitionSum.apply(probability_sum, group)
+        else:
+            dist.all_reduce(counts, group=group)
+            probability_sum = differentiable_all_reduce(probability_sum, "sum", group)
     assignments = counts.sum(dim=-1, keepdim=True)
     token_count = (assignments / top_k).clamp_min(1.0)
     losses = num_experts * ((counts / assignments.clamp_min(1.0)) * (probability_sum / token_count)).sum(-1)

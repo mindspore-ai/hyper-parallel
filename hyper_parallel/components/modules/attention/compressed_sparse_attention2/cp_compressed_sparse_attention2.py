@@ -104,6 +104,7 @@ class _PendingAttention:
     indexer_output: Any
     raw_offset: int
     main_offset: int
+    raw_trim: int | None = None
 
 
 class _CPIndexer(CSA2Indexer):
@@ -255,6 +256,19 @@ class _TPCompressedSparseAttention2(QuantizedCompressedSparseAttention2Module):
         return super().query_partition(sequence_length, position_ids)
 
 
+def _routing_boundaries(
+    document: CSA2DocumentInputs, main_kv_comm: str, indexer_load_balance: str
+) -> tuple[tuple[int, ...], bool]:
+    """Return the route boundaries and whether graph packing needs a fixed halo."""
+    if document.packed is None:
+        return (0, document.global_length), False
+    if not document.packed._restored_from_packing_tensors:  # pylint: disable=protected-access
+        return document.packed.document_boundaries(), False
+    if main_kv_comm != "all_gather" or indexer_load_balance != "none":
+        raise NotImplementedError("graph CP requires main_kv_comm=all_gather and indexer_load_balance=none")
+    return (0, document.global_length), True
+
+
 class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
     """Own CP preparation/exchange stages while inheriting the complete local forward."""
 
@@ -320,7 +334,13 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
         size, rank = self.cp_context.size, self.cp_context.rank
         local_length = document.global_length // size
         packed = document.packed
-        boundaries = (0, document.global_length) if packed is None else packed.document_boundaries()
+        graph_packing = packed is not None and packed._restored_from_packing_tensors  # pylint: disable=protected-access
+        if graph_packing and not packed.is_compression_aligned(self.compress_ratio):
+            raise ValueError("graph CP compression requires aligned documents")
+        # Aligned documents share one global block grid. Only ownership uses this
+        # interval; RoPE and attention bounds still come from the actual batch.
+        boundaries = ((0, document.global_length) if packed is None or graph_packing
+                      else packed.document_boundaries())
         if local_length % self.compress_ratio == 0 and all(value % self.compress_ratio == 0 for value in boundaries):
             return None, None
         if packed is None:
@@ -329,12 +349,13 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
         packed = packed.prepare(device, (self.compress_ratio,))
         plan = document_compression_plan(boundaries, self.compress_ratio, local_length, size, rank)
         source_positions = embeddings["compress"]
-        positions = packed.cached_compressed_positions(plan.ratio, source_positions)
+        positions = None if graph_packing else packed.cached_compressed_positions(plan.ratio, source_positions)
         if positions is None:
             exchanged = exchange_compression_boundary(torch.cat(source_positions, dim=-1), plan.route, self.cp_context)
             rows = plan.indices(device)[1]
             positions = exchanged.index_select(1, rows).chunk(2, dim=-1)
-            packed.cache_compressed_positions(plan.ratio, source_positions, positions)
+            if not graph_packing:
+                packed.cache_compressed_positions(plan.ratio, source_positions, positions)
         return plan, positions
 
     def launch_bank(self, tensor: torch.Tensor, sequence_dim: int) -> Any:
@@ -383,8 +404,7 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
         plan, key_positions = self.prepare_compression(document, embeddings, hidden_states.device)
         length = hidden_states.shape[1]
         context = self.cp_context
-        boundaries = ((0, document.global_length) if document.packed is None
-                      else document.packed.document_boundaries())
+        boundaries, graph_packing = _routing_boundaries(document, self.main_kv_comm, self.indexer_load_balance)
         raw_route = sliding_window_route(boundaries, length, context.size, context.rank, self.sliding_window)
         main_route = (document_prefix_route(boundaries, length, context.size, context.rank, self.compress_ratio)
                       if self.compress_ratio and self.main_kv_comm == "all_to_all_v" else None)
@@ -411,8 +431,10 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
         )
         if work is not None:
             query, compressed_handle = work.query, work.compressed_handle
+        trim = (document.packed.raw_halo_trim(raw_route.global_start)
+                if graph_packing and context.rank and not self.use_fused_ops else None)
         return _PendingAttention(query, raw_handle, compressed_handle, indexed, raw_route.global_start,
-                                  0 if main_route is None else main_route.global_start)
+                                  0 if main_route is None else main_route.global_start, trim)
 
     def exchange_attention(self, prepared: _PendingAttention,
                            shared_state: SharedCompressedAttentionState) -> CSA2AttentionInputs:
@@ -421,4 +443,11 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
         if prepared.compressed_handle is not None:
             compressed = prepared.compressed_handle.wait()
             self._publish_compressed_kv(shared_state, compressed, prepared.main_offset)
-        return CSA2AttentionInputs(prepared.query, raw, prepared.indexer_output, prepared.raw_offset)
+        offset = prepared.raw_offset
+        if prepared.raw_trim is not None:
+            # Keep the collective fixed, but match eager's compact BF16 reduction width.
+            if isinstance(raw, CSA2CacheTensor):
+                raw = CSA2CacheQuantizer.dequantize(raw)
+            raw = raw[:, :, prepared.raw_trim:]
+            offset = offset + prepared.raw_trim
+        return CSA2AttentionInputs(prepared.query, raw, prepared.indexer_output, offset)
