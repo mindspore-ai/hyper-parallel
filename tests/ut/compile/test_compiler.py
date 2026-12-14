@@ -368,6 +368,72 @@ class TestGraphCompilerForwardBackward(unittest.TestCase):
         self.assertFalse(hasattr(model, "hsdp_scheduler"))
         self.assertFalse(hasattr(model.mlp.experts, "hsdp_scheduler"))
 
+    def test_unit_bindings_preserve_hsdp_replica_reduction(self) -> None:
+        """Feature: HSDP unit policies retain both gradient communication axes.
+
+        Description: Bind a dense parameter on two replicas of two shards.
+        Expectation: The per-parameter plan reuses the dense mesh's orthogonal replica group.
+        """
+        model = nn.Sequential(_make_model())
+        mesh = init_device_mesh(
+            "cpu", (2, 2, 1), mesh_dim_names=("fsdp_replicate", "fsdp_shard", "tp"),
+            rank_list=(0, 1, 2, 3), init_backend=False,
+        )
+        context = MeshContext(fsdp_non_moe_mesh=mesh, dp_size=2, cp_size=2,
+                              dp_shard_size=2, dp_replicate_size=2)
+        compiler = GraphCompiler(
+            model, _mse_train_fn, PassConfig(fsdp_enabled=True), device="cpu",
+            trainer_config=SimpleNamespace(fsdp_config=FSDP2Config(dp_shard_size=2, wrapper_class=["Linear"])),
+            mesh_context=context,
+        )
+        with patch.object(compiler, "_register_mesh_group") as register:
+            compiler._init_device_mesh(context)
+            compiler._bind_parameter_meshes()
+            plan = compiler._build_fsdp_plan()
+        registered = {call.args[0]: call.args[1] for call in register.call_args_list}
+        for name in ("0.weight", "0.bias"):
+            spec = plan.spec(name)
+            self.assertEqual((spec.degree, spec.replicate_degree), (2, 2))
+            self.assertEqual(spec.replicate_group_name, "dp_replicate")
+            self.assertEqual(tuple(registered[spec.group_name].rank_list), (0, 1))
+            self.assertEqual(tuple(registered[spec.replicate_group_name].rank_list), (0, 2))
+        self.assertEqual(sum(call.args[0] == "dp_replicate" for call in register.call_args_list), 1)
+
+    def test_singleton_shard_reduces_only_on_replica_group(self) -> None:
+        """A singleton shard keeps full parameters and only schedules replica SUMs."""
+        mesh = init_device_mesh(
+            "cpu", (2, 1, 1), mesh_dim_names=("fsdp_replicate", "fsdp_shard", "tp"),
+            rank_list=(0, 1), init_backend=False,
+        )
+        context = MeshContext(fsdp_non_moe_mesh=mesh, dp_size=1, cp_size=2, dp_shard_size=1, dp_replicate_size=2)
+        config = SimpleNamespace(fsdp_config=FSDP2Config(dp_shard_size=1, edp_shard_size=1, wrapper_class=["Linear"]))
+        compiler = GraphCompiler(
+            nn.Sequential(_make_model()), _mse_train_fn, device="cpu", trainer_config=config,
+            mesh_context=context, source_shard_info={},
+        )
+        self.assertTrue(compiler.pass_config.fsdp_enabled)
+        override = GraphCompiler(_make_model(), _mse_train_fn, PassConfig(fsdp_enabled=False),
+                                 device="cpu", trainer_config=config, mesh_context=context)
+        self.assertFalse(override.pass_config.fsdp_enabled)
+        x, y = _fixed_batch()
+        with patch.object(compiler, "_register_mesh_group"), \
+                patch("hyper_parallel.compile.compiler.dist") as dist, \
+                patch("hyper_parallel.compile.passes.parallel.fsdp_pass.dist", dist):
+            dist.is_initialized.return_value = True
+            dist.get_world_size.return_value = 2
+            compiler.compile(x=x, y=y)
+        plan = compiler._build_fsdp_plan()
+        for name in ("0.weight", "0.bias"):
+            spec = plan.spec(name)
+            self.assertEqual((spec.mode, spec.degree), ("replicate", 1))
+            self.assertEqual((spec.replicate_group_name, spec.replicate_degree), ("dp_replicate", 2))
+        graph = compiler._joint_graph.graph_module
+        self.assertFalse(graph.fsdp_sharded_param_names)
+        self.assertNotIn("all_gather", graph.code)
+        self.assertNotIn("reduce_scatter", graph.code)
+        self.assertEqual(graph.meta["deferred_replica_gradients"],
+                         {0: ("dp_replicate", "sum"), 1: ("dp_replicate", "sum")})
+
     def test_external_parameters_rejected_before_compile_side_effects(self) -> None:
         """Reject external parameters at explicit and lazy graph entry points."""
         x, y = _fixed_batch()

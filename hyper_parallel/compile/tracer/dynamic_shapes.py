@@ -17,11 +17,13 @@
 from __future__ import annotations
 
 import struct
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any
 
 import torch
 from torch._dynamo.source import LocalSource
 from torch._subclasses import FakeTensorMode
+from torch.fx.experimental import _config as symbolic_config
 from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv, StatelessSymbolicContext
 from torch.utils import _pytree as pytree
 
@@ -88,6 +90,26 @@ def _resolve_dynamic_dims(
     return dynamic_dims
 
 
+def _marked_dynamic_dims(tensor: torch.Tensor) -> set[int]:
+    """Read dimensions marked by the input producer with torch._dynamo.mark_dynamic."""
+    return {dim % tensor.ndim for dim in getattr(tensor, "_dynamo_dynamic_indices", ())
+            if -tensor.ndim <= dim < tensor.ndim}
+
+
+def has_dynamic_marks(inputs: list[Any]) -> bool:
+    """Check flattened user inputs for explicitly marked dimensions."""
+    return any(isinstance(value, torch.Tensor) and _marked_dynamic_dims(value) for value in inputs)
+
+
+def marked_input_context() -> AbstractContextManager:
+    """Allow derived extents such as length minus one to cross the singleton case."""
+    patch_config = getattr(symbolic_config, "patch", None)
+    if callable(patch_config) and hasattr(symbolic_config, "backed_size_oblivious"):
+        # Scope this to joint capture: backward broadcasting can also specialize on one.
+        return patch_config(backed_size_oblivious=True)
+    return nullcontext()
+
+
 def build_symbolic_inputs(
     state_flat: list[Any],
     inputs: dict[str, Any],
@@ -116,7 +138,7 @@ def build_symbolic_inputs(
             continue
         if value.layout != torch.strided:
             raise ValueError("Dynamic graph inputs must use torch.strided layout")
-        dims = dynamic_dims.get(id(value), set())
+        dims = dynamic_dims.get(id(value), set()) | _marked_dynamic_dims(value)
         context = StatelessSymbolicContext(
             dynamic_sizes=[DimDynamic.DYNAMIC if dim in dims else DimDynamic.STATIC for dim in range(value.ndim)]
         )
@@ -140,8 +162,25 @@ class InputGuards:
         self.fake_tensors = [value for value in fake_inputs if isinstance(value, torch.Tensor)]
         self.leaves = [self._metadata(value) for value in inputs]
         self.aliases = self._aliases(inputs)
+        self.dynamic_ranges = [
+            (index, bound.dim, bound.min, bound.max)
+            for index, value in enumerate(inputs) if isinstance(value, torch.Tensor)
+            for bound in getattr(value, "_dynamo_dynamic_range", ())
+            if bound.min is not None or bound.max is not None
+        ]
+        self._check_ranges(inputs)
         self.expression = None
         self.refresh()
+
+    def _check_ranges(self, inputs: list[Any]) -> None:
+        """Enforce the original producer's bounds even when replay tensors are unmarked."""
+        for index, dim, minimum, maximum in self.dynamic_ranges:
+            size = inputs[index].shape[dim]
+            if (minimum is not None and size < minimum) or (maximum is not None and size > maximum):
+                raise ValueError(
+                    f"Graph input {index} dimension {dim} size {size} violates mark_dynamic "
+                    f"bounds (min={minimum}, max={maximum})"
+                )
 
     def _metadata(self, value: Any) -> tuple:
         """Describe one trace-time leaf for equality checks at replay."""
@@ -189,6 +228,7 @@ class InputGuards:
             )
         if self._aliases(inputs) != self.aliases:
             raise ValueError("Graph input tensor aliasing changed since compilation")
+        self._check_ranges(inputs)
         tensors = [value for value in inputs if isinstance(value, torch.Tensor)]
         if self.expression and not self.shape_env.evaluate_guards_expression(self.expression, tensors):
             raise ValueError(

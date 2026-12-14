@@ -21,6 +21,7 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any, Optional
 
+import pytest
 import torch
 import torch.distributed as dist
 import yaml
@@ -150,28 +151,34 @@ def _write_packing_inputs(directory: Path) -> Path:
     return data_path
 
 
-def _build_config(directory: Path, *, vision: bool = False) -> TrainerConfig:
-    """Keep the example topology and feature settings while bounding CI work."""
+def _build_config(directory: Path, cp_size: int = 1, *, vision: bool = False) -> TrainerConfig:
+    """Use the packaged recipe with a small workload for text and image training."""
     _write_model_assets(directory)
     data_path = _write_packing_inputs(directory)
     recipe = files("hyper_parallel.compile").joinpath(*_RECIPE.split("/"))
     config = yaml.safe_load(recipe.read_text(encoding="utf-8"))
     # FP32 states need the Torch formula; OpSelect does not filter backends by dtype.
     config.setdefault("ops", {})["mhc_post"] = "native"
-    config["model_init_dtype"] = "float32"
     config["model"].update(
         config_path=str(directory),
         engram_assets_path=str(directory / "engram.json"),
         num_routed_experts=8,
-        torch_dtype="float32",
-        # The optional router loss uses a c10d count reduction without a Torch 2.10 fake kernel.
-        moe_aux_loss_coeff=0.0,
     )
     config["training"]["max_steps"] = _TRAIN_STEPS
     config["dataset"]["data_path"] = str(data_path)
     config["dataset"]["model_assets"]["tokenizer"]["pretrained_model_name_or_path"] = str(directory)
     config["dataset"]["data_config"].update(max_seq_len=_SEQUENCE_LENGTH, cache_dir=str(directory / "cache"))
     config["dataloader"]["min_buffered_samples"] = 8
+    config["accelerator"]["cp_size"] = cp_size
+    if cp_size == 1:
+        # Preserve the original smoke test. CP uses the recipe's BF16 and router loss.
+        config["model_init_dtype"] = "float32"
+        config["model"].update(torch_dtype="float32", moe_aux_loss_coeff=0.0)
+    else:
+        config["training"].update(global_batch_size=1, enable_full_determinism=True)
+        if cp_size == 2:
+            config["accelerator"].update(tp_size=1, ep_size=1, sequence_parallel=False)
+            config["fsdp_config"].update(dp_shard_size=1, edp_shard_size=1)
     if vision:
         _configure_images(config, directory)
     return resolve_config(config)
@@ -191,6 +198,17 @@ class _TrainingObserver(Callback):
         assert all(boundary % 2 == 0 for boundary in boundaries), f"Unaligned compression blocks: {boundaries}"
         self.checked_batches += 1
 
+    def on_step_end(
+        self, state: TrainerState, loss: float, loss_dict: dict[str, float], grad_norm: float, **kwargs: Any
+    ) -> None:
+        """Both CP2 ranks must retain identical full weights after every update."""
+        del state, loss, loss_dict, grad_norm, kwargs
+        if self.mesh.cp_size == 2:
+            weights = torch.cat([p.detach().flatten() for p in self.trainer.model.parameters() if p.requires_grad])
+            replicas = [torch.empty_like(weights) for _ in range(2)]
+            dist.all_gather(replicas, weights)
+            torch.testing.assert_close(replicas[0], replicas[1], rtol=0, atol=0)
+
     def on_train_end(self, state: TrainerState, **kwargs: Any) -> None:
         """Check graph and optimizer state while all distributed ranks are live."""
         del state, kwargs
@@ -204,7 +222,8 @@ def _check_compiled_training(trainer: BaseTrainer) -> None:
     joint_graph = compiler._joint_graph  # pylint: disable=protected-access
     assert joint_graph is not None, "Expected a captured joint graph after training"
     graph_module = joint_graph.graph_module
-    assert graph_module.fsdp_sharded_param_names, "Expected FSDP parameter shards in the captured graph"
+    if trainer.mesh.dp_shard_size > 1:
+        assert graph_module.fsdp_sharded_param_names, "Expected FSDP parameter shards in the captured graph"
     assert any(node.meta.get("ac_recomputed") for node in graph_module.graph.nodes), (
         "Expected activation recomputation in the captured graph"
     )
@@ -228,9 +247,10 @@ def _check_compiled_training(trainer: BaseTrainer) -> None:
     assert not missing, f"Expected Muon gradient updates for the DSA modules {missing}"
 
 
-def test_deepseek_v41_graph_training(tmp_path: Path) -> None:
+@pytest.mark.parametrize("cp_size", [1, 2, 4])
+def test_deepseek_v41_graph_training(tmp_path: Path, cp_size: int) -> None:
     """Run two optimizer steps from packed text with the actual V4.1 model."""
-    trainer = TextTrainer(_build_config(tmp_path))
+    trainer = TextTrainer(_build_config(tmp_path, cp_size))
     packing = _TrainingObserver(trainer.base)
     trainer.base._callbacks.append(packing)  # pylint: disable=protected-access
     trainer.train()
@@ -361,9 +381,11 @@ class _VisionObserver(Callback):
             self.stack.close()
             assert self.replay.checked, f"Missing image insertion during replay at step {state.global_step}"
 
-    def on_step_end(self, state: TrainerState, loss: float, grad_norm: float, **kwargs: Any) -> None:
+    def on_step_end(
+        self, state: TrainerState, loss: float, loss_dict: dict[str, float], grad_norm: float, **kwargs: Any
+    ) -> None:
         """Check the captured graph and live parameters after each Muon step."""
-        del kwargs
+        del loss_dict, kwargs
         assert math.isfinite(loss) and math.isfinite(grad_norm), f"loss={loss}, grad_norm={grad_norm}"
         graph = self.trainer.graph_compiler._joint_graph.graph_module  # pylint: disable=protected-access
         assert graph.fsdp_sharded_param_names, f"Missing FSDP shards at step {state.global_step}"

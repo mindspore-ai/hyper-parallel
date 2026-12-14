@@ -29,7 +29,38 @@ from torch.nn import functional as F
 
 from hyper_parallel.core.activation_memory.recompute_state import get_recompute_state
 from hyper_parallel.core.dtensor.dtensor import DTensor, SkipDTensorDispatch
-from hyper_parallel.core.utils.communication import differentiable_all_reduce
+from hyper_parallel.core.utils.communication import _is_tracing_or_compiling, differentiable_all_reduce
+
+
+class _SequencePartitionSum(torch.autograd.Function):
+    """Trace both SUMs explicitly on Torch versions without functional all-reduce autograd."""
+
+    @staticmethod
+    def forward(ctx: Any, values: torch.Tensor, group: Any) -> torch.Tensor:
+        """Sum contributions to the replicated router loss."""
+        ctx.group = group
+        return differentiable_all_reduce(values, "sum", group)
+
+    @staticmethod
+    def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor, None]:
+        """Return the contributions from all consumers of the replicated loss."""
+        return differentiable_all_reduce(grad, "sum", ctx.group), None
+
+
+def _reduce_partition_stats(
+        counts: torch.Tensor, probability_sum: torch.Tensor, groups: tuple[Any, ...], return_local_partial: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reduce router statistics without introducing in-place collectives into the graph."""
+    for group in groups:
+        if _is_tracing_or_compiling():
+            counts = differentiable_all_reduce(counts, "sum", group)
+            if not return_local_partial:
+                probability_sum = _SequencePartitionSum.apply(probability_sum, group)
+        else:
+            dist.all_reduce(counts, group=group)
+            if not return_local_partial:
+                probability_sum = differentiable_all_reduce(probability_sum, "sum", group)
+    return counts, probability_sum
 
 
 def _normalize_scores_and_mask(
@@ -112,10 +143,9 @@ def load_balancing_loss(
         0, selected_experts.reshape(-1), valid.unsqueeze(-1).expand(-1, top_k).reshape(-1),
     )
     probability_sum = (probabilities * valid.unsqueeze(-1)).sum(dim=0)
-    for group in partition_groups:
-        dist.all_reduce(counts, group=group)
-        if not return_local_partial:
-            probability_sum = differentiable_all_reduce(probability_sum, "sum", group)
+    counts, probability_sum = _reduce_partition_stats(
+        counts, probability_sum, partition_groups, return_local_partial,
+    )
     return _switch_loss(probability_sum, counts, counts.sum() / top_k, top_k)
 
 
@@ -189,10 +219,9 @@ def sequence_load_balancing_loss(
     probability_sum = probabilities.new_zeros((num_sequences, num_experts)).index_add(
         0, sequence_ids, probabilities * valid.unsqueeze(-1),
     )
-    for group in sequence_partition_groups:
-        dist.all_reduce(counts, group=group)
-        if not return_local_partial:
-            probability_sum = differentiable_all_reduce(probability_sum, "sum", group)
+    counts, probability_sum = _reduce_partition_stats(
+        counts, probability_sum, sequence_partition_groups, return_local_partial,
+    )
     # Packed graph inputs pad the row capacity. Count represented rows before
     # masking so fully masked samples still contribute to Megatron's batch size.
     batch_size = num_sequences

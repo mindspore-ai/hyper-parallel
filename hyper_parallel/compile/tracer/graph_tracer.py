@@ -79,7 +79,7 @@ from torch.fx.traceback import preserve_node_meta
 from torch.nn.utils import stateless
 
 from ..mixed_precision import GraphMixedPrecision
-from .dynamic_shapes import InputGuards, build_symbolic_inputs
+from .dynamic_shapes import InputGuards, build_symbolic_inputs, has_dynamic_marks, marked_input_context
 
 if TYPE_CHECKING:
     from hyper_parallel.compile.graph_shard_init import GraphInitShard
@@ -624,6 +624,17 @@ def logical_parameter_shapes(model: nn.Module) -> dict[str, tuple[int, ...]]:
     }
 
 
+def _resolve_dynamic_dims(
+    dynamic: bool, dynamic_arg_dims: dict[str, int | list[int]] | None, marked: bool
+) -> dict[str, int | list[int]] | None:
+    """Select only producer-marked dimensions when the caller requested a static trace."""
+    if not isinstance(dynamic, bool):
+        raise ValueError("dynamic must be a bool")
+    if marked and not dynamic and dynamic_arg_dims is None:
+        return {}
+    return dynamic_arg_dims
+
+
 def trace_model_graph(  # pylint: disable=too-many-locals
     model: torch.nn.Module,
     train_fn: Callable,
@@ -644,6 +655,7 @@ def trace_model_graph(  # pylint: disable=too-many-locals
         dynamic: Symbolize all user tensor dimensions when no explicit mapping is supplied.
         dynamic_arg_dims: Dotted input paths to dynamic dimensions (supports negative indices).
             Providing a mapping enables selective symbolic tracing, even when dynamic is False.
+            Producer-marked input dimensions supplement this mapping.
             Parameters and buffers always remain static.
         mixed_precision: Resolved FSDP policy for capture without eager HSDP hooks.
 
@@ -674,8 +686,8 @@ def trace_model_graph(  # pylint: disable=too-many-locals
     _validate_trace_leaves([*state_flat, *user_inputs_flat])
     _reject_state_aliases(model_state, user_inputs_flat)
 
-    if not isinstance(dynamic, bool):
-        raise ValueError("dynamic must be a bool")
+    marked = has_dynamic_marks(user_inputs_flat)
+    dynamic_arg_dims = _resolve_dynamic_dims(dynamic, dynamic_arg_dims, marked)
     symbolic = dynamic or dynamic_arg_dims is not None
     if symbolic:
         fake_mode, fake_args = build_symbolic_inputs(state_flat, inputs, dynamic_arg_dims)
@@ -708,6 +720,7 @@ def trace_model_graph(  # pylint: disable=too-many-locals
         _skip_nested_compile(),
         torch.autograd.set_multithreading_enabled(False),
         _non_strict_tracing_context(),
+        marked_input_context() if marked else contextlib.nullcontext(),
         mixed_precision.module_casts() if mixed_precision is not None else contextlib.nullcontext(),
     ):
         # Native constant padding can specialize SymInt sizes (notably on

@@ -18,6 +18,9 @@ from __future__ import annotations
 from typing import Any
 import torch
 import torch.distributed as dist
+import torch.distributed._functional_collectives as funcol
+
+from hyper_parallel.core.utils.communication import _is_tracing_or_compiling
 from hyper_parallel.distributed.vocab_parallel import vocab_lookup
 from hyper_parallel.distributed.vocab_parallel.validation import communication_device
 
@@ -47,6 +50,8 @@ def local_token_mask(token_mask: torch.Tensor | None, hidden_states: torch.Tenso
 
 def _all_gather_sequence(value: torch.Tensor, group: Any, group_size: int) -> torch.Tensor:
     """Gather equal-size sequence chunks and concatenate along dimension one."""
+    if _is_tracing_or_compiling():
+        return funcol.all_gather_tensor(value.contiguous(), 1, group)
     gathered = [torch.empty_like(value) for _ in range(group_size)]
     dist.all_gather(gathered, value.contiguous(), group=group)
     return torch.cat(gathered, dim=1)
