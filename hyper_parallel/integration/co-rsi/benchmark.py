@@ -17,41 +17,92 @@
 
 import hashlib
 import json
+import os
+import time
+from dataclasses import asdict
 from pathlib import Path
 
 from corsi.adapters.targets.command import LocalCommandTarget
 from corsi.contracts.benchmark import (
-    BenchmarkContext, BenchmarkPreparationContext, ExecutionResult, PreparedBenchmark, Task, TaskScore,
+    AdapterError, BenchmarkContext, BenchmarkPreparationContext, ExecutionResult, PreparedBenchmark, Task, TaskScore,
     metric, prepared_benchmark,
 )
 from corsi.substrate.configuration import fields, number
-from corsi.substrate.json_io import load_json_strict
+from corsi.substrate.json_io import load_json_strict, write_json_atomic
 from corsi.substrate.storage._archive_storage import read_regular
 
-from data.evidence import SHA256, AdapterResponse, ExecutionEvidence, ProfileEvidence, ProfileFeedback
+from benchmark_repair import AdapterRevision, current_adapter, promote_adapter, repair_adapter
+from data.evidence import (
+    SHA256, AdapterResponse, ExecutionEvidence, PrecisionCheckFailed, ProfileEvidence, ProfileFeedback,
+)
 from data.plan import EvaluationPlan
 from data.recipe import BenchmarkConfig, BenchmarkInput
 from util import require
 
 
+class BenchmarkRejected(ValueError):
+    """A completed measurement did not meet an evaluation threshold."""
+
+
 class PerformanceTarget(LocalCommandTarget):
-    """Run the registered adapter only while its content identity matches."""
+    """Retry adapter or evidence failures for any Benchmark task."""
+
+    repaired_adapter: AdapterRevision | None = None
 
     @classmethod
     def normalize_config(cls, config, *, base_dir):
-        value = fields(config, {}, ("command", "adapter_sha256"))
+        value = fields(config, {}, ("command", "adapter_sha256", "chat_root"))
         command = super().normalize_config({"command": value["command"]}, base_dir=base_dir)
         digest = value["adapter_sha256"]
         require(isinstance(digest, str) and SHA256.fullmatch(digest) is not None, "Invalid adapter digest")
         require(len(command["command"]) == 2, "Expected Python and adapter path")
-        return dict(command, adapter_sha256=digest)
+        return dict(value, **command)
+
+    def execute_with_recovery(self, snapshot_id, task, *, timeout, previous_failures):
+        started = time.monotonic()
+        failure = next((item for item in reversed(previous_failures) if item.get("adapter")), None)
+        self.repaired_adapter = None
+        try:
+            if failure is not None:
+                self.repaired_adapter = repair_adapter(Path(self.config["chat_root"]), failure)
+            return self.execute(snapshot_id, task, timeout=timeout - (time.monotonic() - started))
+        finally:
+            self.repaired_adapter = None
 
     def run_candidate(self, candidate, snapshot_id, task, *, timeout):
-        adapter = Path(self.config["command"][1])
-        raw = read_regular(adapter.parent, adapter.name)
-        # 适配器位于候选快照之外，执行前仍需确认它与登记时的字节一致。
-        require(hashlib.sha256(raw).hexdigest() == self.config["adapter_sha256"], "Adapter content changed")
-        return super().run_candidate(candidate, snapshot_id, task, timeout=timeout)
+        python, original = self.config["command"]
+        revision = self.repaired_adapter or current_adapter(
+            self.directory, AdapterRevision(original, self.config["adapter_sha256"]),
+        )
+        revision.verify()
+        target = LocalCommandTarget(self.directory, {"command": [python, revision.path]})
+        result = target.run_candidate(candidate, snapshot_id, task, timeout=timeout)
+
+        log = self.directory / result["artifacts"][0]["path"]
+        receipt = load_json_strict(log.read_bytes())
+        receipt["adapter"] = asdict(revision)
+        write_json_atomic(log, receipt)
+        reference = result["artifacts"][0]
+        reference["sha256"] = hashlib.sha256(log.read_bytes()).hexdigest()
+        result["result_artifacts"] = {"adapter-log": reference}
+
+        try:
+            if result["status"] != "completed" and not result["output"]:
+                raise ValueError("Adapter exited unsuccessfully")
+            check_evidence(task, result["output"], snapshot_id, execution_id=os.environ.get("CORSI_EXECUTION_ID"))
+            require(result["status"] == "completed", "Adapter exited unsuccessfully")
+        except (BenchmarkRejected, PrecisionCheckFailed):
+            # Complete measurements with an unmet threshold are grade results.
+            return result
+        except (KeyError, OSError, TypeError, ValueError) as error:
+            raise AdapterError(str(error), retryable=True, facts={
+                "adapter": asdict(revision), "error": str(error), "log": str(log),
+                "snapshot_id": snapshot_id, "split": task.split, "artifacts": result["artifacts"],
+            }) from error
+
+        if self.repaired_adapter is not None:
+            promote_adapter(self.directory, revision)
+        return result
 
 
 class PerformanceBenchmark:
@@ -92,24 +143,32 @@ class PerformanceBenchmark:
 
     def grade(self, task: Task, result: ExecutionResult, *, timeout: float) -> TaskScore:
         """Check trial identity and register the score and artifact digests."""
-        adapter = Path(self.context.config["adapter_file"])
-        adapter_bytes = read_regular(adapter.parent, adapter.name)
-        require(hashlib.sha256(adapter_bytes).hexdigest() == self.context.config["adapter_sha256"],
-                "Adapter content changed during evaluation")
-        execution_id = AdapterResponse.from_payload(result["payload"]).execution_id
-        directory = Path(task.public_input["evidence_root"]) / execution_id
-        evidence = ExecutionEvidence.from_path(directory)
-        evidence.validate_identity(task.split, execution_id, result["snapshot_id"])
-        require(evidence.manifest.get("verification", False) == task.public_input.get("verification", False),
-                "Verification mode mismatch")
-        evidence.verify_artifacts()
-        evidence.validate_request(task, result["snapshot_id"])
-        evidence.validate_workload(task.public_input["task"])
-        score, feedback = _score(task, evidence)
+        receipt = load_json_strict(self.context.read_execution_artifact(result, "adapter-log"))
+        revision = AdapterRevision(**receipt["adapter"])
+        revision.verify()
+        evidence, score, feedback = check_evidence(task, result["payload"], result["snapshot_id"])
+        feedback["adapter_sha256"] = revision.sha256
         artifacts = {name: self.context.write_artifact(name, data) for name, data in evidence.documents.items()}
         if "precision.json" in artifacts:
             feedback["precision"]["report"] = artifacts["precision.json"]["path"]
         return dict(scores={"mfu_percent": score}, public_feedback=feedback, artifacts=list(artifacts.values()))
+
+
+def check_evidence(task: Task, payload, snapshot_id: str, *,
+                   execution_id: str | None = None) -> tuple[ExecutionEvidence, float, dict]:
+    """Validate the same evidence contract before retry and during grading."""
+    response_id = AdapterResponse.from_payload(payload).execution_id
+    require(execution_id is None or response_id == execution_id, "Adapter returned a different execution ID")
+    directory = Path(task.public_input["evidence_root"]) / response_id
+    evidence = ExecutionEvidence.from_path(directory)
+    evidence.validate_identity(task.split, response_id, snapshot_id)
+    require(evidence.manifest.get("verification", False) == task.public_input.get("verification", False),
+            "Verification mode mismatch")
+    evidence.verify_artifacts()
+    evidence.validate_request(task, snapshot_id)
+    evidence.validate_workload(task.public_input["task"])
+    score, feedback = _score(task, evidence)
+    return evidence, score, feedback
 
 
 def _score(task: Task, evidence: ExecutionEvidence) -> tuple[float, dict]:
@@ -128,7 +187,9 @@ def _score(task: Task, evidence: ExecutionEvidence) -> tuple[float, dict]:
         return 0.0, {"profiles": [profile]}
     else:
         status = measurement.precision_status
-        require(status == "PASS", f"Precision failed: {task.split}")
+        if status == "FAIL":
+            raise BenchmarkRejected(f"Precision failed: {task.split}")
+        require(status == "PASS", f"Incomplete precision report: {task.split}")
 
         plan = EvaluationPlan.from_dict(task.public_input["plan"])
         timing_split = "test" if task.public_input.get("verification", False) else task.split
@@ -137,5 +198,6 @@ def _score(task: Task, evidence: ExecutionEvidence) -> tuple[float, dict]:
         peak = plan.peak_flops(measurement.world_size)
         mfu = number(100 * measurement.global_model_flops / (peak * seconds), "MFU")
         target = task.public_input["task"]["target_mfu_percent"]
-        require(task.split != "test" or target is None or mfu >= target, f"Final MFU {mfu} is below target {target}")
+        if task.split == "test" and target is not None and mfu < target:
+            raise BenchmarkRejected(f"Final MFU {mfu} is below target {target}")
         return mfu, dict(mfu_percent=mfu, step_seconds=seconds, precision=dict(status=status))

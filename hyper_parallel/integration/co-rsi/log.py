@@ -37,7 +37,7 @@ def _message(error: object) -> str:
 
 
 class Progress:
-    """Write one JSON line at a time. Logging must never change a search decision."""
+    """Append indented JSON events separated by a blank line."""
 
     def __init__(self, output: Path, run_id: str | None = None):
         self.output = output
@@ -57,9 +57,9 @@ class Progress:
         }
         try:
             record = {key: value for key, value in event.items() if value is not None}
-            line = json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n"
+            block = json.dumps(record, ensure_ascii=False, allow_nan=False, indent=2) + "\n\n"
             with (self.output / "progress.jsonl").open("ab", buffering=0) as stream:
-                stream.write(line.encode("utf-8"))
+                stream.write(block.encode("utf-8"))
         except (OSError, TypeError, ValueError) as exc:
             print(f"Cannot append progress event: {exc}", file=sys.stderr)
 
@@ -144,15 +144,28 @@ class Progress:
         return fields
 
 
+def _last_event(path: Path) -> dict:
+    """Read the last event in either compact or indented logs."""
+    with path.open("rb") as stream:
+        size = stream.seek(0, os.SEEK_END)
+        window = 4096
+        while True:
+            offset = max(0, size - window)
+            stream.seek(offset)
+            tail = stream.read(size - offset)
+            # Only a top-level object starts with an unindented opening brace.
+            start = tail.rfind(b"\n{") + 1
+            if start or offset == 0:
+                return json.loads(tail[start:])
+            window *= 2
+
+
 def log_agent_session(output: Path, session_id: str) -> None:
     """Attach a newly allocated worker session to the active serial operator."""
     # The controller waits in runtime.call while the worker starts. Only the
     # immediately preceding dispatch can identify this session's attempt.
     try:
-        with (output / "progress.jsonl").open("rb") as stream:
-            size = stream.seek(0, os.SEEK_END)
-            stream.seek(max(0, size - 4096))
-            event = json.loads(stream.read().splitlines()[-1])
+        event = _last_event(output / "progress.jsonl")
         if event["stage"] in ("diagnose", "optimize") and event["status"] == "started":
             progress = Progress(output, event["run_id"])
             progress.write(event["stage"], "session_started", attempt=event["attempt"], session_id=session_id)

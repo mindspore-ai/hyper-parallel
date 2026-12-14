@@ -87,6 +87,7 @@ class PerformanceRecipe:
                     "config": {
                         "command": [os.environ.get("HF_MFU_ADAPTER_PYTHON") or "python3", adapter],
                         "adapter_sha256": adapter_sha256,
+                        "chat_root": str(self.task.output / "chat"),
                     },
                 },
             },
@@ -106,10 +107,10 @@ class PerformanceRecipe:
                         "config": {"sample_size": 1, "exploration_fraction": 0, "success_threshold": 1},
                     },
                     "diagnose": self._agent_operator(
-                        "performance_diagnose", "artifact_agent_diagnoser", "diagnose.md", timeout,
+                        "performance_diagnose", "artifact_agent_diagnoser", "performance_diagnose.md", timeout,
                     ),
                     "optimize": self._agent_operator(
-                        "performance_optimize", "artifact_agent", "optimize.md", timeout,
+                        "performance_optimize", "artifact_agent", "performance_optimize.md", timeout,
                     ),
                     "filter": {"use": "resource_guard"},
                     "gate": {"use": "simple_hillclimb_gate", "config": {"strict": True}},
@@ -123,7 +124,7 @@ class PerformanceRecipe:
                 "execution_timeout": timeout,
                 "grading_timeout": 60,
                 "total_timeout": timeout,
-                "recovery": {"max_retries": 0},
+                "recovery": {"max_retries": 3},
             },
         }
 

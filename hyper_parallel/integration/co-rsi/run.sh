@@ -11,6 +11,7 @@ source_root=${2:-/home/hzk/rsi-1130/hyper-parallel}
 source_root=$(realpath -m -- "$source_root")
 docker exec -i \
     -e HF_MFU_CONSTRAINTS_FILE -e HF_MFU_TIME_BUDGET_MINUTES -e HF_MFU_TARGET_PERCENT \
+    -e HF_MFU_GBS -e HF_MFU_MBS -e HF_MFU_SEQ \
     hzk-1201 bash --noprofile --norc -s -- "$algorithm_dir" "$output" "$source_root" <<'CONTAINER'
 set -eo pipefail
 algorithm_dir=$1
@@ -33,7 +34,7 @@ exec "$HF_MFU_ADAPTER_PYTHON" -u "$algorithm_dir/main.py" \
     --source-root "$source_root" \
     --constraints-file "${HF_MFU_CONSTRAINTS_FILE:-$experiment/constraints.md}" \
     --output "$output" \
-    --gbs 8 --mbs 1 --seq 2048 \
+    --gbs "${HF_MFU_GBS:-8}" --mbs "${HF_MFU_MBS:-1}" --seq "${HF_MFU_SEQ:-2048}" \
     --time-budget-minutes "${HF_MFU_TIME_BUDGET_MINUTES:-300}" \
     --target-mfu-percent "${HF_MFU_TARGET_PERCENT:-15}"
 CONTAINER

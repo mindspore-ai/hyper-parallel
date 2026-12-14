@@ -35,6 +35,10 @@ EXECUTION_ID = re.compile(r"evaluation:[0-9a-f]{64}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
+class PrecisionCheckFailed(ValueError):
+    """A recorded precision comparison failed."""
+
+
 class ProfileFeedback(TypedDict):
     directory: str
     summary: str | dict
@@ -253,4 +257,7 @@ class ExecutionEvidence:
         checks = report.get("checks")
         require(isinstance(checks, dict), "Missing precision checks")
         for name in ("loss", "grad_norm", "initial_state", "learning_rate", "input_hashes"):
-            require(checks.get(name) is True, f"Precision check did not pass: {name}")
+            passed = checks.get(name)
+            require(type(passed) is bool, f"Missing precision check result: {name}")
+            if not passed:
+                raise PrecisionCheckFailed(f"Precision check did not pass: {name}")

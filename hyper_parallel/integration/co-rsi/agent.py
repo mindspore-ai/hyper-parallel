@@ -41,25 +41,26 @@ RUNNER = Path(__file__).resolve()
 FileState = tuple[Literal["file"], str, int] | tuple[Literal["link"], str] | tuple[Literal["special"]]
 
 
-def run_agent(workspace: Path, prompt: str, *, chat_root: Path, role: str, timeout: float,
+def run_agent(workspace: Path, prompt: str, *, chat_root: Path, role: str, timeout: float | None,
               session_id: str | None = None) -> None:
-    """Run a standalone agent with the same archive as managed workers."""
+    """Archive an agent call. With no local timeout, Co-RSI owns its process group."""
     session_id = session_id or str(uuid4())
     archive = chat_root / session_id
-    archive.mkdir(parents=True, mode=0o700)
+    archive.mkdir(parents=True, mode=0o700, exist_ok=True)
     command = [sys.executable, str(RUNNER), str(archive.parent), session_id, role, "-"]
     chat_path = archive / "chat.jsonl"
     error_path = archive / "stderr.log"
     with (
         error_path.open("wb") as errors,
         subprocess.Popen(command, cwd=workspace, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errors,
-                         start_new_session=True) as agent,
+                         start_new_session=timeout is not None) as agent,
     ):
         try:
             agent.communicate(prompt.encode("utf-8"), timeout=timeout)
         except (subprocess.TimeoutExpired, KeyboardInterrupt):
-            terminate(agent)
-            agent.wait()
+            if timeout is not None:
+                terminate(agent)
+                agent.wait()
             raise
     if agent.returncode != 0:
         raise ValueError(f"Agent {role} failed: {chat_path}")
