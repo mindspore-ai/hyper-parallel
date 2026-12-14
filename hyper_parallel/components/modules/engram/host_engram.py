@@ -22,13 +22,10 @@ from torch import nn
 
 from .engram import EngramModule
 from .host_engram_table import HostEngramTable
-from .parallel_engram import host_sparse_lookup
 
 
 class HostEngramModule(EngramModule):
     """Reuse fusion math and stage only touched rows from an FP32 CPU table."""
-
-    _sparse_lookup = staticmethod(host_sparse_lookup)
 
     def _create_embedding(self, rows: int, width: int) -> nn.Embedding:
         """Defer the full FP32 table to the caller-owned materialization lifecycle."""

@@ -391,7 +391,7 @@ class TestBaseTrainerExternalState(unittest.TestCase):
         table = HostEngramTable(
             source_weight=torch.nn.Parameter(torch.empty((2, 1), device="meta")), logical_rows=2,
         )
-        table.bind_planned_shard(ep_rank=0, ep_size=1)
+        table.bind_planned_shard(vp_rank=0, vp_size=1)
         table.weight = torch.nn.Parameter(torch.zeros((2, 1)))
         model = torch.nn.Module()
         model.register_parameter("dense", torch.nn.Parameter(torch.zeros(1)))

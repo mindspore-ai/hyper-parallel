@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Resolve and materialize only the Host rows owned by this EP rank."""
+"""Resolve and materialize only the Host rows owned by this VP rank."""
 
 import hashlib
 import json
@@ -122,7 +122,7 @@ def _host_source_keys(model: nn.Module, checkpoint_index: Any,
 
 
 def _seed_owner_rows(fqn: str, table: HostEngramTable) -> torch.Tensor:
-    """Initialize each owner row independently of EP replica placement."""
+    """Initialize each owner row independently of vocabulary data-parallel replica placement."""
     rows = torch.empty((table.rows_per_owner, table.width), dtype=torch.float32)
     generator = torch.Generator(device="cpu")
     layer_seed = int.from_bytes(hashlib.sha256(fqn.encode()).digest()[:8], "little")

@@ -28,8 +28,10 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2 im
     SharedCompressedPackedSequence,
 )
 from hyper_parallel.components.modules.engram import EngramModule
-from hyper_parallel.distributed.expert_parallel.collectives import _EPAllToAllPadded
+from hyper_parallel.distributed.ragged_collectives import _RaggedAllToAllPadded
+from hyper_parallel.distributed.vocab_parallel import VocabPartition
 from hyper_parallel.tools.dryrun.examples import deepseek_v41
+from tests.common.engram_family import mock_vp_group
 
 
 @contextlib.contextmanager
@@ -65,23 +67,20 @@ class TestDeepSeekV41Example(unittest.TestCase):
         embedding = nn.Embedding(8, 4)
         hash_ids = torch.tensor([[0, 1, 2, 3], [4, 5, 6, 7]])
         with patch.object(
-            deepseek_v41, "ep_all_to_all", side_effect=lambda x, _s, _r, _g: x
+            deepseek_v41, "ragged_all_to_all", side_effect=lambda x, _s, _r, _g: x
         ):
             out = deepseek_v41._balanced_sparse_lookup(
                 hash_ids,
                 embedding,
-                ep_group="ep",
-                ep_rank=0,
-                ep_size=2,
-                padded_num_embeddings=16,
+                partition=VocabPartition(16, 16, vp_size=2, vp_group=mock_vp_group(2, 0)),
             )
         self.assertEqual(out.shape, (2, 4, 4))
 
         ctx = SimpleNamespace()
         x = torch.ones(4, 3)
         with (
-            patch.object(_EPAllToAllPadded, "_pad_and_exchange", return_value=x) as mock_ex,
-            patch.object(_EPAllToAllPadded, "_unpad", return_value=x) as mock_unpad,
+            patch.object(_RaggedAllToAllPadded, "_pad_and_exchange", return_value=x) as mock_ex,
+            patch.object(_RaggedAllToAllPadded, "_unpad", return_value=x) as mock_unpad,
         ):
             res = deepseek_v41._fake_padded_all_to_all(ctx, x, [2, 2], [2, 2], "ep")
         self.assertIs(res, x)
@@ -92,14 +91,14 @@ class TestDeepSeekV41Example(unittest.TestCase):
     def test_install_replay_and_csa2_patches(self):
         """Exercise install_deepseek_v41_replay and CSA2 synthetic boundary patches."""
         orig_lookup = EngramModule._sparse_lookup
-        orig_forward = _EPAllToAllPadded.forward
+        orig_forward = _RaggedAllToAllPadded.forward
         try:
             deepseek_v41.install_deepseek_v41_replay()
             self.assertIs(EngramModule._sparse_lookup, deepseek_v41._balanced_sparse_lookup)
-            self.assertIs(_EPAllToAllPadded.forward, deepseek_v41._fake_padded_all_to_all)
+            self.assertIs(_RaggedAllToAllPadded.forward, deepseek_v41._fake_padded_all_to_all)
         finally:
-            EngramModule._sparse_lookup = orig_lookup
-            _EPAllToAllPadded.forward = orig_forward
+            EngramModule._sparse_lookup = staticmethod(orig_lookup)
+            _RaggedAllToAllPadded.forward = staticmethod(orig_forward)
 
         seq = SimpleNamespace(cu_seq_lens=torch.tensor([0, 2, 5, 10]), global_sequence_length=10)
         self.assertEqual(deepseek_v41._synthetic_document_boundaries(seq), (0, 4, 7, 10))
@@ -143,7 +142,7 @@ class TestDeepSeekV41Example(unittest.TestCase):
         fake_cfg = SimpleNamespace()
         fake_setup = SimpleNamespace(mesh_context="mesh")
         orig_lookup = EngramModule._sparse_lookup
-        orig_forward = _EPAllToAllPadded.forward
+        orig_forward = _RaggedAllToAllPadded.forward
         try:
             with (
                 patch.object(deepseek_v41, "build_deepseek_v41_validation_config", return_value=fake_cfg),
@@ -161,8 +160,8 @@ class TestDeepSeekV41Example(unittest.TestCase):
                 self.assertEqual(fake_cfg.v41_model_mode, "full")
                 mock_moe.assert_called_once_with(built, "mesh", "balanced")
         finally:
-            EngramModule._sparse_lookup = orig_lookup
-            _EPAllToAllPadded.forward = orig_forward
+            EngramModule._sparse_lookup = staticmethod(orig_lookup)
+            _RaggedAllToAllPadded.forward = staticmethod(orig_forward)
 
 
 if __name__ == "__main__":

@@ -148,7 +148,7 @@ class TestBuildOptionsFields(unittest.TestCase):
         )
 
     def test_fsdp2_config_fields(self):
-        """FSDP2Config field order and defaults stay unchanged after the move."""
+        """Check the FSDP2Config fields and their topology defaults."""
         self.assertEqual(
             [name for name, _ in _field_snapshot(FSDP2Config)],
             [
@@ -157,12 +157,13 @@ class TestBuildOptionsFields(unittest.TestCase):
                 "reshard_after_backward", "requires_grad_sync",
                 "backward_prefetch_depth", "forward_prefetch_depth",
                 "comm_fusion", "comm_fusion_zero_copy",
-                "wrapper_class",
+                "wrapper_class", "vdp_shard_size",
             ],
         )
         config = FSDP2Config()
         self.assertEqual(config.dp_shard_size, 1)
         self.assertEqual(config.edp_shard_size, 1)
+        self.assertEqual(config.vdp_shard_size, 1)
         self.assertIsInstance(config.mix_precision, FSDP2MixedPrecisionConfig)
         self.assertIsNone(config.mix_precision.param_dtype)
         self.assertIsNone(config.comm_fusion_zero_copy)

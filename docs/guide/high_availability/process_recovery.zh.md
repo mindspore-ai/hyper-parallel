@@ -231,7 +231,7 @@ PRELOCK 约束优化器推进。若存活 worker 已在第 9 步等待设备计�
 
 ### DeepSeek V4.1 Host Engram
 
-Host Engram 按 EP owner 将表的行保存在 CPU，由独立的 SparseAdam 更新，不使用 HSDP 的 CPU offload policy。快恢要求存在一个存活副本，同时持有相同的 dense 分片、Host 表行区间及优化器状态。框架自动将已有 dense/Muon 副本域与 Host 表的同 owner mesh 域取交集；没有完整副本时，在注册恢复关系前报错，不增加用户配置。
+Host Engram 按 VP owner 将表的行保存在 CPU，由独立的 SparseAdam 更新，不使用 HSDP 的 CPU offload policy。快恢要求存在一个存活副本，同时持有相同的 dense 分片、Host 表行区间及优化器状态。框架自动将已有 dense/Muon 副本域与 Host 表的同 owner mesh 域取交集；没有完整副本时，在注册恢复关系前报错，不增加用户配置。
 
 替代进程在本地分配 CPU 表存储，不加载 checkpoint，也不随机初始化行内容。repair 传输供体当前的表权重、SparseAdam 的 `exp_avg`、`exp_avg_sq`、标量步数和参数组设置；尚未初始化的矩状态保持未初始化。传输时每次最多通过 worker device 暂存一个 4 MiB 块，不把整张 CPU 表或矩状态搬到设备。正常训练不增加这些大张量的每步镜像；已有优化器更新事务涵盖 dense 与 sparse 两部分更新，全部完成后才向 MindIO 提交步数。
 

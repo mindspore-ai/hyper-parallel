@@ -19,7 +19,7 @@ from __future__ import annotations
 import copy
 import fnmatch
 import inspect
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from torch import nn
@@ -168,10 +168,12 @@ def _validate_ports(module, spec):
 
 def _validate_placements(spec, context):
     """Reject unknown mesh axes and incompatible parameter placement declarations."""
-    mappings = [*spec.params.values(), *spec.in_src.values(), *spec.in_dst.values()]
-    mappings.extend((spec.out_src or {}).values())
-    mappings.extend((spec.out_dst or {}).values())
-    for named in mappings:
+    ports = [*spec.in_src.values(), *spec.in_dst.values()]
+    ports.extend((spec.out_src or {}).values())
+    ports.extend((spec.out_dst or {}).values())
+    if any("vp" in named for named in ports):
+        raise ValueError("activation layouts cannot declare the VP parameter axis")
+    for named in [*spec.params.values(), *ports]:
         for axis, placement in named.items():
             if axis not in context.axis_sizes:
                 raise ValueError(f"module layouts cannot declare storage/unknown axis {axis!r}")
@@ -263,7 +265,7 @@ def collect_owned_layouts(model: nn.Module, context: Any, spec: Any = None) -> O
         info = get_family_build_info(module)
         cached = info.layout if info is not None else None
         if parallel is not None and cached is None:
-            validate_parallel_module(module, parallel, layout, context)
+            validate_parallel_module(module, parallel, layout, replace(context, module_fqn=fqn))
         if parallel is not None:
             result.parallel[fqn] = parallel
     _assign_parameters(result, entries, model)
@@ -315,8 +317,8 @@ def validate_owned_layouts(model: nn.Module, plan: Any, owned: OwnedLayouts, con
             cached = info.layout if info is not None else None
             if cached is not None:
                 _validate_applied_layout(cached, spec, fqn)
-            elif parallel is not None:
-                validate_parallel_module(module, parallel, spec, context)
+            if parallel is not None:
+                validate_parallel_module(module, parallel, spec, replace(context, module_fqn=fqn))
     if owned.expected_ids - covered:
         raise ValueError("final layout overrides removed required module-owned parameter coverage")
 
@@ -336,7 +338,8 @@ def _prepare_family_layout(module: nn.Module, mesh: Any) -> None:
     module._hp_model_adapter_spec = None  # pylint: disable=protected-access
     planner = ShardingPlanner()
     plan = planner.plan(module, mesh.device_mesh, tp_size=mesh.tp_size, cp_size=mesh.cp_size,
-                        ep_size=mesh.ep_size, sequence_parallel=mesh.sequence_parallel,
+                        ep_size=mesh.ep_size, vp_size=getattr(mesh, "vp_size", 1),
+                        sequence_parallel=mesh.sequence_parallel,
                         loss_parallel=mesh.loss_parallel)
     for fqn, spec in plan.modules.items():
         if fqn not in plan.parallel_modules:

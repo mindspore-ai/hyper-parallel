@@ -5,6 +5,7 @@ examples/training_demo/deepseek_v41/train_deepseek_v41_online.yaml:
     tp_size: 1
     cp_size: 4
     ep_size: 8
+    vp_size: 8
     pp_size: 1
     sequence_parallel: true
     loss_parallel: false
@@ -48,6 +49,7 @@ examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_online.yaml:
     tp_size: 1
     cp_size: 4
     ep_size: 8
+    vp_size: 8
     pp_size: 1
     sequence_parallel: true
     loss_parallel: false
@@ -107,6 +109,7 @@ examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_1M online_128die.yaml
     tp_size: 1
     cp_size: 128
     ep_size: 128
+    vp_size: 128
     pp_size: 1
     sequence_parallel: true
     loss_parallel: false
@@ -166,6 +169,7 @@ hyper_parallel/models/deepseek_v41/tools/nd_train_deepseek_v41_timing.yaml:
     tp_size: 1
     cp_size: 1
     ep_size: 16
+    vp_size: 16
     pp_size: 1
     sequence_parallel: false
     loss_parallel: false
@@ -197,6 +201,7 @@ hyper_parallel/models/deepseek_v41/tools/nd_train_deepseek_v41_timing.yaml:
     tp_size: 1
     cp_size: 1
     ep_size: 16
+    vp_size: 16
     pp_size: 1
     sequence_parallel: false
     loss_parallel: false
@@ -244,11 +249,14 @@ hyper_parallel/compile/examples/dsv41_graph/train_deepseek_v41_graph_fsdp_tp_ep.
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.Engram
-  - match: model.layers.*.mlp.experts
+  - match: model.layers.*.mlp.forward
+    when: ep
     replace:
-      kind: module
+      kind: method
       implementation:
-        _target_: hyper_parallel.components.modules.GroupedExperts
+        _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.deepseek_v41_ep_compute_fn
+        use_grouped_gemm: true
+        fix_router: false
 hyper_parallel/compile/examples/dsv41_graph/train_demo_graph_muon.yaml:
   accelerator:
     tp_size: 2
@@ -270,8 +278,11 @@ hyper_parallel/compile/examples/dsv41_graph/train_demo_graph_muon.yaml:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.Engram
-  - match: model.layers.*.mlp.experts
+  - match: model.layers.*.mlp.forward
+    when: ep
     replace:
-      kind: module
+      kind: method
       implementation:
-        _target_: hyper_parallel.components.modules.GroupedExperts
+        _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.deepseek_v41_ep_compute_fn
+        use_grouped_gemm: true
+        fix_router: false

@@ -31,6 +31,7 @@ __all__ = [
     "ParallelTopologySpec",
     "infer_minimum_world_size",
     "resolve_parallel_layout",
+    "validate_vocab_degree",
 ]
 
 import inspect
@@ -55,6 +56,29 @@ def _positive_world_size(value: Any) -> int:
     return value
 
 
+def validate_vocab_degree(name: str, value: Any) -> int:
+    """Require a positive integer for a vocabulary parallel degree."""
+    # The degree must be a plain int to exclude booleans and enum members.
+    # pylint: disable-next=unidiomatic-typecheck
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return value
+
+
+def _vocab_replicate_size(stage_size: int, pp_size: int, vp_size: int, vdp_shard_size: int) -> int:
+    """Validate the vocabulary domain and return its replica count."""
+    if vp_size == 1:
+        return 1
+    vdp_size, remainder = divmod(stage_size, vp_size)
+    if remainder or vdp_size % vdp_shard_size:
+        raise ValueError(
+            f"Invalid vp_size={vp_size}, vdp_shard_size={vdp_shard_size} for "
+            f"N={stage_size}, VDP={vdp_size}, PP={pp_size}: require N % vp_size == 0 "
+            "and VDP % vdp_shard_size == 0"
+        )
+    return vdp_size // vdp_shard_size
+
+
 @dataclass(frozen=True)
 class ParallelTopologySpec:
     """Normalized parallel degrees shared by runtime and offline planning."""
@@ -67,6 +91,15 @@ class ParallelTopologySpec:
     edp_shard_size: int
     sequence_parallel: bool
     loss_parallel: bool
+    vp_size: int = 1
+    vdp_shard_size: int = 1
+
+    def __post_init__(self) -> None:
+        """Resolve vocabulary storage only while vocabulary parallelism is active."""
+        validate_vocab_degree("vp_size", self.vp_size)
+        validate_vocab_degree("vdp_shard_size", self.vdp_shard_size)
+        if self.vp_size == 1:
+            object.__setattr__(self, "vdp_shard_size", 1)
 
     @classmethod
     def from_config(cls, config: Any) -> "ParallelTopologySpec":
@@ -82,6 +115,8 @@ class ParallelTopologySpec:
             edp_shard_size=_compatible_parallel_degree(fsdp_config.edp_shard_size),
             sequence_parallel=bool(accelerator.sequence_parallel),
             loss_parallel=bool(accelerator.loss_parallel),
+            vp_size=getattr(accelerator, "vp_size", 1),
+            vdp_shard_size=getattr(fsdp_config, "vdp_shard_size", 1),
         )
 
 
@@ -99,6 +134,18 @@ class ParallelLayout:
         """Return the rank count in one pipeline stage."""
         return self.dp_size * self.spec.cp_size * self.spec.tp_size
 
+    @property
+    def vdp_size(self) -> int:
+        """Return the number of ranks that share a vocabulary owner."""
+        if self.spec.vp_size == 1:
+            return 1
+        return self.dense_world_size // self.spec.vp_size
+
+    @property
+    def vdp_replicate_size(self) -> int:
+        """Return the vocabulary FSDP replication degree."""
+        return self.vdp_size // self.spec.vdp_shard_size
+
 
 def resolve_parallel_layout(
     spec: ParallelTopologySpec, world_size: int
@@ -108,7 +155,7 @@ def resolve_parallel_layout(
     non_dp_size = spec.tp_size * spec.cp_size * spec.pp_size
     if world_size % non_dp_size != 0:
         raise ValueError(
-            f"world_size {world_size} is not divisible by non-DP size "
+            f"world_size {world_size} is not divisible by TP*CP*PP (non-DP size) "
             f"{non_dp_size}"
         )
     dp_size = world_size // non_dp_size
@@ -116,7 +163,7 @@ def resolve_parallel_layout(
     if fsdp_data_parallel_size % spec.dp_shard_size != 0:
         raise ValueError(
             "DP+CP size "
-            f"{fsdp_data_parallel_size} is not divisible by FSDP shard size "
+            f"{fsdp_data_parallel_size} is not divisible by dp_shard_size "
             f"{spec.dp_shard_size}"
         )
     dense_world_size = dp_size * spec.cp_size * spec.tp_size
@@ -131,6 +178,7 @@ def resolve_parallel_layout(
             f"expert data-parallel size ({expert_data_parallel_size}) must be "
             f"divisible by edp_shard_size ({spec.edp_shard_size})"
         )
+    _vocab_replicate_size(dense_world_size, spec.pp_size, spec.vp_size, spec.vdp_shard_size)
     return ParallelLayout(
         spec=spec,
         world_size=world_size,
@@ -146,6 +194,7 @@ def infer_minimum_world_size(spec: ParallelTopologySpec) -> int:
         spec.ep_size,
         spec.tp_size * spec.dp_shard_size,
         spec.ep_size * spec.edp_shard_size,
+        spec.vp_size * spec.vdp_shard_size,
     )
     return dense_world_size * spec.pp_size
 
@@ -225,6 +274,10 @@ class MeshContext:
     sequence_parallel: bool = False
     loss_parallel: bool = False
     pp_mesh: Any = None
+    fsdp_vocab_mesh: Any = None
+    vp_size: int = 1
+    vdp_shard_size: int = 1
+    vdp_replicate_size: int = 1
 
     @classmethod
     def from_layout(cls, layout: ParallelLayout) -> "MeshContext":
@@ -241,7 +294,34 @@ class MeshContext:
             ep_size=spec.ep_size,
             sequence_parallel=spec.sequence_parallel,
             loss_parallel=spec.loss_parallel,
+            vp_size=spec.vp_size,
+            vdp_shard_size=spec.vdp_shard_size,
+            vdp_replicate_size=layout.vdp_replicate_size,
         )
+
+    @property
+    def vp_mesh(self) -> Any:
+        """Return the prebuilt row-routing view."""
+        return self.fsdp_vocab_mesh["vp"] if self.fsdp_vocab_mesh is not None else None
+
+    @property
+    def vfsdp_mesh(self) -> Any:
+        """Return the prebuilt storage view for the current row owner."""
+        mesh = self.fsdp_vocab_mesh
+        if mesh is None:
+            return None
+        if "vdp_replicate" in mesh.mesh_dim_names:
+            return mesh[("vdp_replicate", "vdp_shard")]
+        return mesh["vdp_shard"]
+
+    def vocab_mesh_dimensions(self) -> tuple[tuple[str, ...], tuple[int, ...]]:
+        """Return the vocabulary mesh dimensions shared by runtime and offline planning."""
+        if self.vp_size == 1:
+            return (), ()
+        names, shape = ("vdp_shard", "vp"), (self.vdp_shard_size, self.vp_size)
+        if self.vdp_replicate_size > 1:
+            return ("vdp_replicate", *names), (self.vdp_replicate_size, *shape)
+        return names, shape
 
     @property
     def pp_enabled(self) -> bool:
@@ -321,6 +401,14 @@ class MeshContext:
                 f"({configured_fsdp_size} != {fsdp_data_parallel_size})"
             )
 
+        validate_vocab_degree("vp_size", self.vp_size)
+        validate_vocab_degree("vdp_shard_size", self.vdp_shard_size)
+        if self.vp_size == 1:
+            self.vdp_shard_size = 1
+        self.vdp_replicate_size = _vocab_replicate_size(
+            dense_world_size, self.pp_size, self.vp_size, self.vdp_shard_size,
+        )
+
         init_backend = dist.is_initialized()
         device_mesh_kwargs = {
             "device_type": device_type,
@@ -343,6 +431,24 @@ class MeshContext:
         self.fsdp_non_moe_mesh = self._stage_mesh(dense_mesh_kwargs)
         _validate_dense_tp_rank_layout(self.device_mesh, self.fsdp_non_moe_mesh)
         self._build_expert_parallel_mesh(device_type, init_backend)
+        self._build_vocab_parallel_mesh(device_type, init_backend)
+
+    def _build_vocab_parallel_mesh(self, device_type: str, init_backend: bool) -> None:
+        """Build the vocabulary mesh from the same stage rank order as the device mesh."""
+        names, shape = self.vocab_mesh_dimensions()
+        self.fsdp_vocab_mesh = None
+        if not names:
+            return
+        self.fsdp_vocab_mesh = self._stage_mesh({
+            "device_type": device_type,
+            "mesh_shape": shape,
+            "mesh_dim_names": names,
+            "init_backend": init_backend,
+        })
+        if (hasattr(self.fsdp_vocab_mesh, "rank_list") and hasattr(self.device_mesh, "rank_list")
+                and tuple(self.fsdp_vocab_mesh.rank_list) != tuple(self.device_mesh.rank_list)):
+            raise ValueError("fsdp_vocab_mesh and device_mesh stage rank orders differ")
+
 
     def _stage_mesh(self, kwargs: dict[str, Any]) -> Any:
         """Create every stage's group in the same order before selecting the local tile."""

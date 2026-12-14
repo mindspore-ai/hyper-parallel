@@ -55,6 +55,7 @@ from hyper_parallel.core.dtensor.placement_types import (
     Replicate,
     Shard,
 )
+from hyper_parallel.distributed.mesh import validate_vocab_degree
 from hyper_parallel.distributed.plan import ShardingPlan
 from hyper_parallel.distributed.recipe_spec import (
     DP,
@@ -363,6 +364,7 @@ class ShardingPlanner:
         tp_size: int = 1,
         cp_size: int = 1,
         ep_size: int = 1,
+        vp_size: int = 1,
         sequence_parallel: bool = True,
         loss_parallel: bool = False,
         explain: bool = False,
@@ -394,6 +396,7 @@ class ShardingPlanner:
                 - **Old-style EP** (when ``mesh_dim_names`` contains ``"ep"``):
                   *ep_size* must equal ``mesh[\"ep\"].size()``, validated
                   fail-first.
+            vp_size: Group size for explicitly declared vocabulary-parallel parameters.
             sequence_parallel: When ``True`` (default), sequence dimension is
                 sharded across TP (Shard(1) on the ``tp`` axis of activations).
             loss_parallel: When ``True``, lm_head output stays Shard(-1);
@@ -416,6 +419,7 @@ class ShardingPlanner:
                 single dp slice).
         """
         arch = _get_architecture(model)
+        validate_vocab_degree("vp_size", vp_size)
         self._check_overrides_no_dp()   # fail-first: the plan's coordinate system = a single dp slice
         mesh_dim_names = self._build_mesh_dim_names(mesh, tp_size, cp_size, ep_size)
         plan, param_roles, param_metadata = self._build_plan(
@@ -426,6 +430,7 @@ class ShardingPlanner:
             tp_size=tp_size,
             cp_size=cp_size,
             ep_size=ep_size,
+            vp_size=vp_size,
             sequence_parallel=sequence_parallel,
             loss_parallel=loss_parallel,
         )
@@ -455,6 +460,7 @@ class ShardingPlanner:
         tp_size: int,
         cp_size: int,
         ep_size: int,
+        vp_size: int,
         sequence_parallel: bool,
         loss_parallel: bool,
     ) -> Tuple[ShardingPlan, Dict[str, ParamRole], Tuple[Dict[str, int], Dict[str, Tuple[int, ...]]]]:
@@ -468,7 +474,7 @@ class ShardingPlanner:
         # are not subject to this constraint)
         # Phase 1: parameter role classification
         layout_context = FamilyShardingContext(
-            mesh_dim_names, {"tp": tp_size, "cp": cp_size, "ep": ep_size},
+            mesh_dim_names, {"tp": tp_size, "cp": cp_size, "ep": ep_size, "vp": vp_size},
             _family_parameter_shapes(model),
             sequence_parallel, loss_parallel,
         )
@@ -489,6 +495,7 @@ class ShardingPlanner:
             mesh_dim_names=mesh_dim_names,
             sequence_parallel=sequence_parallel,
             loss_parallel=loss_parallel,
+            vp_size=vp_size,
         )
         self._derive_boundary_specs(
             plan,
@@ -1527,6 +1534,7 @@ class ShardingPlanner:
                 "tp": tp_size,
                 "cp": cp_size,
                 "ep": getattr(spec, "_ep_size", 0) or ep_size,
+                "vp": plan.vp_size,
             }
             for pname, placement in (spec.params or {}).items():
                 ShardingPlanner._check_param_shard_divisibility(

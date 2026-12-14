@@ -37,6 +37,8 @@ RECIPES = (
     "examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_1M online_128die.yaml",
     "hyper_parallel/models/deepseek_v41/tools/nd_train_deepseek_v41_timing.yaml",
     ".agent/skills/sapp-parallel-strategy/templates/deepseek_v41.yaml",
+)
+GRAPH_RECIPES = (
     "hyper_parallel/compile/examples/dsv41_graph/train_deepseek_v41_graph_fsdp_tp_ep.yaml",
     "hyper_parallel/compile/examples/dsv41_graph/train_demo_graph_muon.yaml",
 )
@@ -73,7 +75,7 @@ class TestDeepseekV41Recipes(unittest.TestCase):
                     self.assertEqual(set(rule), {"match", "replace"})
                 with torch.device("meta"):
                     layer = torch.nn.Module()
-                    layer.engram = _family(engram_rule, small_config(max(16, context["ep_size"])), context)
+                    layer.engram = _family(engram_rule, small_config(max(16, context.get("vp_size", 1))), context)
                     settings = SimpleNamespace(num_stream=4, hidden_size=4, sinkhorn_iters=20,
                                                hc_eps=1e-6, norm_eps=1e-6, use_gamma=False, init_scale=1.0)
                     layer.attn_hc = _family(mhc_rule, settings, context)
@@ -86,7 +88,7 @@ class TestDeepseekV41Recipes(unittest.TestCase):
                     model.model = torch.nn.Module()
                     model.model.layers = torch.nn.ModuleList([layer])
                 sharding_context = FamilyShardingContext(
-                    ("tp", "cp", "ep"), {axis: context[f"{axis}_size"] for axis in ("tp", "cp", "ep")},
+                    ("tp", "cp", "ep"), {axis: context.get(f"{axis}_size", 1) for axis in ("tp", "cp", "ep", "vp")},
                     {name: tuple(parameter.shape) for name, parameter in model.named_parameters()},
                     context["sequence_parallel"],
                 )
@@ -119,7 +121,7 @@ class TestDeepseekV41Recipes(unittest.TestCase):
                                  f"{relative}: expected only match/replace, got {set(replacement)}")
 
     def test_training_engram_uses_complete_family_layout(self) -> None:
-        """Host Engram owns its EP table rows without an obsolete forward injection."""
+        """Host Engram owns its VP table rows without an obsolete forward injection."""
         for relative in RECIPES[:3]:
             with self.subTest(recipe=relative):
                 recipe = self._load_recipe(relative)
@@ -128,20 +130,38 @@ class TestDeepseekV41Recipes(unittest.TestCase):
                 self.assertEqual(len(rules), 1)
                 self.assertEqual(set(rules[0]), {"match", "replace"})
                 with torch.device("meta"):
-                    member = _family(rules[0], small_config(max(16, settings["ep_size"])), settings)
+                    member = _family(rules[0], small_config(max(16, settings["vp_size"])), settings)
                 context = FamilyShardingContext(
-                    ("tp", "cp", "ep"), {axis: settings[f"{axis}_size"] for axis in ("tp", "cp", "ep")},
+                    ("tp", "cp", "ep"), {axis: settings[f"{axis}_size"] for axis in ("tp", "cp", "ep", "vp")},
                     {}, settings["sequence_parallel"],
                 )
                 owned = collect_owned_layouts(torch.nn.Sequential(member), context)
                 layout = owned.specs["0"]
                 self.assertEqual(set(layout.params), set(dict(member.named_parameters())))
-                self.assertEqual(layout.params["embed.weight"]["ep"], Shard(0))
+                self.assertEqual(layout.params["embed.weight"]["vp"], Shard(0))
+
+    def test_graph_recipes_keep_expert_dispatch_and_local_engram(self) -> None:
+        """Check graph recipes with their supported size-one VP layout."""
+        for relative in GRAPH_RECIPES:
+            with self.subTest(recipe=relative):
+                recipe = self._load_recipe(relative)
+                settings = recipe["accelerator"]
+                expert = next(rule for rule in recipe["plan_overrides"] if rule["match"] == "model.layers.*.mlp.forward")
+                self.assertEqual(expert["when"], "ep")
+                self.assertEqual(expert["replace"]["kind"], "method")
+                table = next(rule for rule in recipe["plan_overrides"] if rule["match"] == "model.layers.*.engram")
+                with torch.device("meta"):
+                    member = _family(table, small_config(), settings)
+                context = FamilyShardingContext(
+                    ("tp",), {"tp": settings["tp_size"], "cp": 1, "ep": settings["ep_size"], "vp": 1}, {},
+                )
+                layout = collect_owned_layouts(torch.nn.Sequential(member), context).specs["0"]
+                self.assertEqual(layout.params["embed.weight"], {"tp": Replicate()})
 
     def _load_recipe(self, relative: str) -> dict:
         """Load packaged recipe fields and reject stale snapshots in a source checkout."""
         fixtures = yaml.safe_load(FIXTURES.read_text(encoding="utf-8"))
-        self.assertEqual(set(fixtures), set(RECIPES))
+        self.assertEqual(set(fixtures), set((*RECIPES, *GRAPH_RECIPES)))
         recipe = fixtures[relative]
         source = SOURCE_ROOT / relative
         if source.is_file():

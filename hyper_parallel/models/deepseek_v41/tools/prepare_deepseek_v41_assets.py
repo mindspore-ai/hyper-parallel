@@ -97,7 +97,7 @@ def prepare_deepseek_v41_assets(
         bucket_base: Approximate rows per n-gram/head hash bucket.
         parameter_divisor: Divisor for the Engram embedding dimension. It must
             match the text parameter divisor used by the model builder.
-        table_pad_multiple: Stable row-count multiple for EP resharding.
+        table_pad_multiple: Stable row-count multiple for VP resharding.
         released: Preserve official table rows and width for pretrained HF loading.
 
     Raises:

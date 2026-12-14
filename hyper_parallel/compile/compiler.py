@@ -130,6 +130,10 @@ class GraphCompiler:
             source_shard_info: Source placements and meshes returned by apply_sharding_plan,
                 before FSDP cuts the localized parameters.
         """
+        if (getattr(mesh_context, "vp_size", 1) > 1
+                or any("vp" in (getattr(mesh, "mesh_dim_names", ()) or ())
+                       for _, mesh in (source_shard_info or {}).values())):
+            raise ValueError("Graph compilation does not yet support vocabulary row or storage sharding")
         compile_config = getattr(trainer_config, "compile", None)
         self.dynamic = (
             getattr(compile_config, "dynamic", False) if dynamic is None else dynamic
@@ -348,7 +352,7 @@ class GraphCompiler:
             for parameter in module.parameters(recurse=False)
         }
         named = dict(self.model.named_parameters(remove_duplicate=False))
-        # EP ownership also covers public module families and row-sharded Engram tables.
+        # EP ownership also covers expert-parallel module families.
         for name, (_, mesh) in (self.source_shard_info or {}).items():
             if name in named and "ep" in (getattr(mesh, "mesh_dim_names", None) or ()):
                 parameters.add(id(named[name]))

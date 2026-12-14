@@ -27,7 +27,7 @@ _WORKER = str(Path(__file__).resolve().parent / "_test_host_engram_sparse.py")
 def test_host_engram_four_rank_gloo():
     """Check the four-rank Host owner step.
 
-    Feature: EP2 Host Engram with two same-owner replicas.
+    Feature: VP2 Host Engram with two same-owner replicas.
     Description: Compare device lookups, sparse gradients, clipping, and restore.
     Expectation: Every row, norm, and checkpoint invariant matches the fixture.
     """
@@ -48,14 +48,14 @@ def test_host_engram_four_rank_hccl():
 
 @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
           card_mark="allcards", essential_mark="essential")
-def test_host_engram_ep1_generalization_gloo():
-    """Check EP1 loss-domain generalization.
+def test_host_engram_vp1_generalization_gloo():
+    """Check VP1 loss-domain generalization.
 
-    Feature: EP1 with DP2, CP2, and TP2 loss-parallel variants.
+    Feature: VP1 with DP2, CP2, and TP2 loss-parallel variants.
     Description: Compare Host lookup and gradients to a device embedding.
     Expectation: Each topology has the expected normalized rows and norm.
     """
-    torchrun_case(_WORKER, "test_host_engram_ep1_generalization_gloo", num_proc=2)
+    torchrun_case(_WORKER, "test_host_engram_vp1_generalization_gloo", num_proc=2)
 
 
 @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",

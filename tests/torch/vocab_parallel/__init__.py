@@ -12,19 +12,3 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Launcher for the Engram EP/CP distributed precision worker."""
-
-from pathlib import Path
-
-from tests.common.distributed_launcher import torchrun_case
-from tests.common.mark_utils import arg_mark
-
-
-_WORKER = str(Path(__file__).resolve().parent / "_test_engram_parallel.py")
-
-
-@arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
-          card_mark="allcards", essential_mark="essential")
-def test_engram_ep_lookup_cp_hash_gloo():
-    """Run the four-process sparse-table and sequence-boundary precision case."""
-    torchrun_case(_WORKER, "test_engram_ep_lookup_cp_hash_gloo", num_proc=4)

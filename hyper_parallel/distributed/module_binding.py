@@ -82,8 +82,13 @@ class MeshBinding:
         """Return a prebuilt one-dimensional mesh without constructing groups.
 
         Args:
-            axis: cp or ep, in the runtime's established rank order.
+            axis: CP, EP, TP or VP, in the runtime's established rank order.
         """
+        if axis == "vp":
+            region = getattr(self.mesh_context, "vp_mesh", None)
+            if region is None:
+                raise ValueError("no prebuilt 'vp' mesh is available for parallel binding")
+            return region
         if axis == "ep":
             region = self.mesh_context.fsdp_moe_mesh
             if region is not None:

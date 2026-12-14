@@ -202,6 +202,17 @@ bash examples/training_demo/deepseek_v41/run_deepseek_v41_online.sh \
 
 ## 5. 常用配置调整
 
+### Engram 表并行
+
+`accelerator.vp_size` 控制 Engram 哈希表的行并行度，`fsdp_config.vdp_shard_size` 控制同一
+行 owner 内的设备存储分片度。两项默认都是 1。常规文本和 VLM 配方显式使用 VP8，128 die
+配方使用 VP128。调整专家并行时可以保持原 VP 配置。
+
+每个流水段的 rank 数须能被 VP 整除，所得同一 owner 的 rank 数须能被 VDP 分片度整除。
+每张表的物理行数也须能被 VP 整除。迁移旧配方时，将原先决定表布局的 EP 和 EDP 分片度分别显式
+填入这两项。Host 表在每个同 owner 的副本上保存完整 CPU 行块。当前 VP 和 VDP 分片支持 eager
+训练，联合图编译要求两项都为 1。
+
 ### 保存、恢复与 SFT
 
 - 保存 checkpoint：追加 `--checkpoint.save_ckpt=true --checkpoint.save_steps=10`。

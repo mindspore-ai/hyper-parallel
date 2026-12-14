@@ -59,6 +59,7 @@ class MeshAxisName(str, Enum):
     TP = "tp"
     CP = "cp"
     EP = "ep"
+    VP = "vp"
     PP = "pp"
     DP = "dp"
     DP_REPLICATE = "dp_replicate"
@@ -72,6 +73,7 @@ class MeshAxisName(str, Enum):
 TP = MeshAxisName.TP
 CP = MeshAxisName.CP
 EP = MeshAxisName.EP
+VP = MeshAxisName.VP
 DP = MeshAxisName.DP
 
 # NamedPlacement = {MeshAxisName: Placement}.

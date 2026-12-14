@@ -90,10 +90,10 @@ class TestShardingConfigContracts(unittest.TestCase):
         )
 
     def test_sharding_plan_fields(self):
-        """ShardingPlan field order and defaults stay unchanged.
+        """Check ShardingPlan field order and defaults.
 
         Feature: Public API contracts.
-        Description: ShardingPlan field order and defaults stay unchanged.
+        Description: The sharding plan includes the vocabulary parallel degree.
         Expectation: Public signatures, fields and exports match their snapshots.
         """
         self.assertEqual(
@@ -108,6 +108,7 @@ class TestShardingConfigContracts(unittest.TestCase):
                 ("parallel_modules", "<factory> {}"),
                 ("owned_parameter_names", "<factory> set()"),
                 ("parameter_aliases", "<factory> []"),
+                ("vp_size", "1"),
             ],
         )
 
@@ -158,10 +159,10 @@ class TestTrainerConfigContracts(unittest.TestCase):
     """Trainer-facing config dataclass field snapshots."""
 
     def test_accelerator_config_fields(self):
-        """AcceleratorConfig field order and defaults stay unchanged.
+        """Check AcceleratorConfig field order and defaults.
 
         Feature: Public API contracts.
-        Description: AcceleratorConfig field order and defaults stay unchanged.
+        Description: The accelerator config includes the vocabulary parallel degree.
         Expectation: Public signatures, fields and exports match their snapshots.
         """
         self.assertEqual(
@@ -179,6 +180,7 @@ class TestTrainerConfigContracts(unittest.TestCase):
                     "packed_attention=False, projector_mode='leader', overlap=False, "
                     "balance_cost='attention')",
                 ),
+                ("vp_size", "1"),
             ],
         )
 

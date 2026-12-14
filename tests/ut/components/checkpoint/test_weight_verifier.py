@@ -266,7 +266,7 @@ class TestWeightVerifier(unittest.TestCase):
         model.embed = HostEngramTable(
             source_weight=nn.Parameter(torch.empty((8, 2), device="meta")), logical_rows=5,
         )
-        model.embed.bind_planned_shard(ep_rank=0, ep_size=1)
+        model.embed.bind_planned_shard(vp_rank=0, vp_size=1)
         torch.utils.swap_tensors(model.embed.weight, nn.Parameter(torch.cat([source, torch.zeros((3, 2))])))
         model._hp_external_state = DeepseekV41HostState(model, {"embed": model.embed}, None)
         with tempfile.TemporaryDirectory() as directory:

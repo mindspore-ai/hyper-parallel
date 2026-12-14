@@ -26,3 +26,8 @@ def small_config(rows: int = 16) -> SimpleNamespace:
         layer_id=0, hidden_size=4, hc_mult=2, embedding_dim=2,
         eps=1e-6, clamp_value=1e-6, padded_num_embeddings=rows,
     )
+
+
+def mock_vp_group(size: int, rank: int) -> SimpleNamespace:
+    """Provide group coordinates for VP binding tests without using distributed setup."""
+    return SimpleNamespace(size=lambda: size, rank=lambda: rank)

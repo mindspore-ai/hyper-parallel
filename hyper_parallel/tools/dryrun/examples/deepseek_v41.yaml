@@ -12,11 +12,12 @@ model_init_dtype: float32
 training: {epochs: 1, max_steps: 2, global_batch_size: 16, micro_batch_size: 1,
            backend: hccl, init_device: meta, loss_aggregation: token_weighted,
            max_grad_norm: 1.0, seed: 42}
-accelerator: {tp_size: 2, cp_size: 4, ep_size: 128, pp_size: 1,
+accelerator: {tp_size: 2, cp_size: 4, ep_size: 128, vp_size: 128, pp_size: 1,
               sequence_parallel: false, loss_parallel: false}
 fsdp_config:
   dp_shard_size: 64
   edp_shard_size: 1
+  vdp_shard_size: 1
   mix_precision: {param_dtype: bfloat16, reduce_dtype: float32, cast_forward_inputs: false}
   reshard_after_forward: true
   reshard_after_backward: true
@@ -59,7 +60,7 @@ plan_overrides:
     params:
       q_weight: {tp: replicate}
       k_weight: {tp: replicate}
-      embed.weight: {ep: "shard(0)"}
+      embed.weight: {vp: "shard(0)"}
       wkv.weight: {tp: replicate}
   - match: "model.layers.*.mlp.forward"
     when: ep

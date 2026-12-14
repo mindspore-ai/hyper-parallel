@@ -573,6 +573,26 @@ class TestModelIntegrationContracts(unittest.TestCase):
                 }
             )
 
+    def test_case_generator_keeps_engram_axes_independent(self) -> None:
+        """Vary storage for active VP and deduplicate inactive storage settings."""
+        cases = generate_validation_cases({
+            "baseline": {"ep": 1, "fsdp": 8},
+            "axes": {"vp": [1, 2], "vfsdp": [1, 4]},
+            "combined": [{"vp": 1, "vfsdp": 1}, {"vp": 2, "vfsdp": 4}],
+        })
+        self.assertEqual([(case.topology.get("vp", 1), case.topology.get("vfsdp", 1)) for case in cases],
+                         [(1, 1), (2, 1), (2, 4)])
+        self.assertTrue(all(case.topology["ep"] == 1 for case in cases))
+        self.assertTrue(all(case.metadata["acceptance"] == "cross_topology" for case in cases[1:]))
+
+    def test_cross_topology_restore_requires_an_effective_vocab_change(self) -> None:
+        """An unused storage setting does not turn VP1 restore into a topology comparison."""
+        with self.assertRaisesRegex(ValueError, "cross_topology_resume must change"):
+            generate_validation_cases({
+                "baseline": {"vp": 1, "fsdp": 2},
+                "cross_topology_resume": {"vfsdp": 4},
+            })
+
     def test_validate_wraps_invalid_matrix_as_manifest_error(self) -> None:
         """Keep user configuration errors on the CLI's traceback-free path."""
         manifest = SimpleNamespace(

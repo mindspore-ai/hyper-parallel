@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Dispatch DeepSeek-V4.1 MoE experts and Engram lookups over EP."""
+"""Dispatch DeepSeek-V4.1 MoE experts over EP."""
 
 from __future__ import annotations
 

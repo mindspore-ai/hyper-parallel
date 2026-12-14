@@ -12,16 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Existing Engram CP/EP execution, sequence alignment and sparse-gradient communication."""
+"""Engram sequence alignment, Host row staging and sparse gradient synchronization."""
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import Any
 import torch
-from torch import nn
 import torch.distributed as dist
-from hyper_parallel.distributed.expert_parallel._tracing import expert_parallel_region
-from hyper_parallel.distributed.expert_parallel.collectives import ep_all_to_all, ep_exchange_counts, ep_split_sizes
+from hyper_parallel.distributed.vocab_parallel import vocab_lookup
+from hyper_parallel.distributed.vocab_parallel.validation import communication_device
+
+from .ngram_hash_mapping import NgramHashMapping
 
 
 def local_token_mask(token_mask: torch.Tensor | None, hidden_states: torch.Tensor,
@@ -53,7 +53,7 @@ def _all_gather_sequence(value: torch.Tensor, group: Any, group_size: int) -> to
 
 
 def aligned_hash_ids(
-    self: Any,
+    hash_mapping: NgramHashMapping,
     hidden_states: torch.Tensor,
     input_ids: torch.Tensor,
     segment_starts: torch.Tensor | None,
@@ -76,24 +76,21 @@ def aligned_hash_ids(
     local_sequence = hidden_states.shape[1]
     cp_sequence = cp_local_ids.shape[1]
     if cp_sequence == local_sequence:
-        sequence_parallel_parts = 1
         local_tp_rank = 0
     elif cp_sequence % local_sequence == 0 and cp_sequence // local_sequence == tp_size:
-        sequence_parallel_parts = tp_size
         local_tp_rank = tp_rank
     else:
         raise ValueError(
             "Engram input_ids length is incompatible with the local hidden sequence: "
             f"ids={cp_sequence}, hidden={local_sequence}, tp_size={tp_size}"
         )
-    del sequence_parallel_parts
     start = cp_rank * cp_sequence + local_tp_rank * local_sequence
     end = start + local_sequence
-    context_start = max(0, start - self.hash_mapping.max_ngram_size + 1)
+    context_start = max(0, start - hash_mapping.max_ngram_size + 1)
     ids_window = input_ids[:, context_start:end]
     starts_window = None if segment_starts is None else segment_starts[:, context_start:end]
     mask_window = None if token_mask is None else token_mask[:, context_start:end]
-    hashes = self.hash_mapping(ids_window, starts_window, mask_window)
+    hashes = hash_mapping(ids_window, starts_window, mask_window)
     target_offset = start - context_start
     return hashes[:, target_offset:target_offset + local_sequence]
 
@@ -131,13 +128,14 @@ class HostRowsFn(torch.autograd.Function):
 
 
 def host_lookup(table: Any, global_ids: torch.Tensor) -> torch.Tensor:
-    """Deduplicate requests, route by EP owner, and restore input order.
+    """Deduplicate requests, route by VP owner, and restore input order.
 
     Args:
         table: Owner-local Host Engram table.
         global_ids: Global Engram row IDs to look up.
     """
-    if table.rows_per_owner is None or table.global_row_start is None:
+    partition = table.partition
+    if partition is None:
         raise RuntimeError("Host Engram table is not bound")
     if table.weight.device.type != "cpu" or table.weight.dtype != torch.float32:
         raise RuntimeError("Host Engram weight must remain CPU FP32")
@@ -145,47 +143,18 @@ def host_lookup(table: Any, global_ids: torch.Tensor) -> torch.Tensor:
     unique_ids, inverse = torch.unique(flat_ids, sorted=True, return_inverse=True)
     table.lookup_requests += flat_ids.numel()
     table.lookup_unique_ids += unique_ids.numel()
-    invalid_ids = bool(unique_ids.numel() and
-                       (unique_ids.min() < 0 or unique_ids.max() >= table.logical_rows))
-    if stage_check(invalid_ids, table.mesh_context):
-        raise IndexError("Engram hash requested a row outside its logical table")
 
-    if table.ep_size == 1:
-        local_ids = unique_ids.to("cpu")
-        owner_values = HostRowsFn.apply(table.weight, local_ids, table)
+    def lookup_owner_rows(local_ids: torch.Tensor) -> torch.Tensor:
+        owner_values = HostRowsFn.apply(table.weight, local_ids.to("cpu"), table)
         transfer_values = owner_values.to(table.lookup_compute_dtype)
-        table.host_to_device_bytes += transfer_values.numel() * transfer_values.element_size()
-        unique_values = transfer_values.to(global_ids.device)
-    else:
-        owner = torch.div(unique_ids, table.rows_per_owner, rounding_mode="floor")
-        send_counts_tensor = torch.bincount(owner, minlength=table.ep_size).to(torch.long)
-        count_parts = [torch.empty_like(send_counts_tensor) for _ in range(table.ep_size)]
-        dist.all_gather(count_parts, send_counts_tensor, group=table.ep_group)
-        send_counts = send_counts_tensor.cpu().tolist()
-        recv_counts = torch.stack(count_parts)[:, table.ep_rank].cpu().tolist()
-        # Sorted global IDs already group requests by owner.
-        owned_global_ids = ep_all_to_all(unique_ids, send_counts, recv_counts, table.ep_group)
-        owned_local_ids = (owned_global_ids - table.global_row_start).to("cpu")
-        invalid_owner = bool(owned_local_ids.numel() and (
-            owned_local_ids.min() < 0 or owned_local_ids.max() >= table.rows_per_owner))
-        if stage_check(invalid_owner, table.mesh_context):
-            raise IndexError("Engram EP routing delivered a row to the wrong owner")
-        owner_values = HostRowsFn.apply(table.weight, owned_local_ids, table)
-        transfer_values = owner_values.to(table.lookup_compute_dtype)
-        table.forward_a2a_bytes += unique_ids.numel() * unique_ids.element_size()
-        table.forward_a2a_bytes += transfer_values.numel() * transfer_values.element_size()
-        table.host_to_device_bytes += transfer_values.numel() * transfer_values.element_size()
-        staged_values = transfer_values.to(global_ids.device)
-        unique_values = ep_all_to_all(staged_values, recv_counts, send_counts, table.ep_group)
+        value_bytes = transfer_values.numel() * transfer_values.element_size()
+        table.host_to_device_bytes += value_bytes
+        if partition.vp_size > 1:
+            table.forward_a2a_bytes += unique_ids.numel() * unique_ids.element_size() + value_bytes
+        return transfer_values.to(global_ids.device)
 
-    result = unique_values.index_select(0, inverse)
-    return result.view(*global_ids.shape, table.width).to(table.lookup_compute_dtype)
-
-
-def _communication_device(mesh) -> torch.device:
-    """Place control and row staging tensors on the collective backend device."""
-    device_type = getattr(mesh, "device_type", "cpu")
-    return torch.device(device_type)
+    unique_values = vocab_lookup(unique_ids, lookup_owner_rows, partition=partition, sorted_ids=True)
+    return unique_values.index_select(0, inverse).reshape(*global_ids.shape, table.width)
 
 
 def gather_sparse_along_axis(coo_cpu: torch.Tensor, axis_mesh: Any, width: int) -> torch.Tensor:
@@ -199,7 +168,7 @@ def gather_sparse_along_axis(coo_cpu: torch.Tensor, axis_mesh: Any, width: int) 
     if axis_mesh is None or axis_mesh.size() == 1:
         return coo_cpu
     group = axis_mesh.get_group()
-    device = _communication_device(axis_mesh)
+    device = communication_device(axis_mesh)
     coo_cpu = coo_cpu.coalesce()
     nnz = coo_cpu._nnz()  # pylint: disable=protected-access
     local_count = torch.tensor([nnz], dtype=torch.long, device=device)
@@ -225,7 +194,7 @@ def gather_sparse_along_axis(coo_cpu: torch.Tensor, axis_mesh: Any, width: int) 
     ).coalesce()
 
 
-def sparse_sum_same_ep(coo_cpu: torch.Tensor, mesh_context: Any, width: int) -> torch.Tensor:
+def sparse_sum_same_vp(coo_cpu: torch.Tensor, mesh_context: Any, width: int) -> torch.Tensor:
     """Sum row contributions over every existing same-owner replica axis.
 
     Args:
@@ -235,219 +204,13 @@ def sparse_sum_same_ep(coo_cpu: torch.Tensor, mesh_context: Any, width: int) -> 
     """
     if mesh_context is None or mesh_context.device_mesh is None:
         return coo_cpu
-    moe = mesh_context.fsdp_moe_mesh
-    if moe is None:
+    vocab = mesh_context.fsdp_vocab_mesh
+    if vocab is None:
         for name in ("dp", "cp", "tp"):
             if name in (mesh_context.device_mesh.mesh_dim_names or ()):
                 coo_cpu = gather_sparse_along_axis(coo_cpu, mesh_context.device_mesh[name], width)
     else:
-        for name in ("edp_shard", "edp_replicate"):
-            if name in (moe.mesh_dim_names or ()):
-                coo_cpu = gather_sparse_along_axis(coo_cpu, moe[name], width)
+        for name in ("vdp_shard", "vdp_replicate"):
+            if name in (vocab.mesh_dim_names or ()):
+                coo_cpu = gather_sparse_along_axis(coo_cpu, vocab[name], width)
     return coo_cpu
-
-
-def stage_reduce_scalar(value: torch.Tensor, mesh_context: Any,
-                        op: Any = dist.ReduceOp.SUM) -> torch.Tensor:
-    """Reduce a scalar across the current PP stage in fixed mesh-axis order.
-
-    Args:
-        value: Scalar value to reduce.
-        mesh_context: Parallel mesh and loss-domain configuration.
-        op: Distributed reduction operation.
-    """
-    if mesh_context is None or mesh_context.device_mesh is None:
-        return value
-    for name in mesh_context.device_mesh.mesh_dim_names or ():
-        axis = mesh_context.device_mesh[name]
-        if axis.size() > 1:
-            dist.all_reduce(value, op=op, group=axis.get_group())
-    return value
-
-
-def stage_check(local_bad: bool, mesh_context: Any) -> bool:
-    """Align validation failure across every rank in this PP stage.
-
-    Args:
-        local_bad: Whether this rank detected an invalid state.
-        mesh_context: Parallel mesh and loss-domain configuration.
-    """
-    mesh = mesh_context.device_mesh if mesh_context is not None else None
-    flag = torch.tensor(int(local_bad), device=_communication_device(mesh))
-    flag = stage_reduce_scalar(flag, mesh_context, dist.ReduceOp.MAX)
-    return bool(flag.item())
-
-
-def host_sparse_lookup(hash_ids: torch.Tensor, embedding: Any, *, ep_group: Any,
-                   ep_rank: int, ep_size: int, padded_num_embeddings: int) -> torch.Tensor:
-    """Use the already-bound Host row route without applying the device-table route twice."""
-    if (embedding.ep_rank != ep_rank or embedding.ep_size != ep_size or embedding.ep_group is not ep_group
-            or embedding.physical_rows != padded_num_embeddings):
-        raise ValueError("Host lookup must match the table's planned row partition")
-    return embedding(hash_ids)
-
-
-class ParallelEngram:
-    """Keep existing parallel execution separate from ordinary Engram fusion."""
-
-    # The concrete Engram module owns these parameters and local fusion math.
-    embed: nn.Embedding
-    padded_num_embeddings: int
-    _fuse: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
-
-    @staticmethod
-    @expert_parallel_region()
-    def _sparse_lookup(
-        hash_ids: torch.Tensor,
-        embedding: nn.Embedding,
-        *,
-        ep_group: Any,
-        ep_rank: int,
-        ep_size: int,
-        padded_num_embeddings: int,
-    ) -> torch.Tensor:
-        """Route requested global rows to their EP owners and restore order."""
-        if padded_num_embeddings % ep_size:
-            raise ValueError(
-                f"Engram padded rows {padded_num_embeddings} are not divisible by ep_size={ep_size}"
-            )
-        num_local_rows = padded_num_embeddings // ep_size
-        row_start = ep_rank * num_local_rows
-        flat_ids = hash_ids.reshape(-1)
-        torch._check_index(  # pylint: disable=protected-access
-            ((flat_ids >= 0) & (flat_ids < padded_num_embeddings)).all().item(),
-            lambda: "Engram hash requested a row outside the padded table",
-        )
-        owner = torch.div(flat_ids, num_local_rows, rounding_mode="floor").long()
-        # A fixed-size histogram keeps the peer counts in the graph even when
-        # an owner receives no rows. The exchange only needs one count per peer.
-        local_counts = owner.new_zeros(ep_size).scatter_add_(0, owner, torch.ones_like(owner))
-        received_counts = ep_exchange_counts(local_counts, ep_group)
-        send_counts = ep_split_sizes(local_counts, flat_ids.numel())
-        recv_counts = ep_split_sizes(received_counts)
-
-        # Ascend ArgSort executes integer inputs on AiCPU. The owner range is
-        # bounded by ep_size, so float32 preserves it exactly and stays on AiCore.
-        sort_indices = torch.argsort(owner.float(), stable=True)
-        sorted_ids = flat_ids.index_select(0, sort_indices)
-        received_ids = ep_all_to_all(sorted_ids, send_counts, recv_counts, ep_group)
-        local_ids = received_ids - row_start
-        torch._check_index(  # pylint: disable=protected-access
-            ((local_ids >= 0) & (local_ids < num_local_rows)).all().item(),
-            lambda: "Engram EP routing delivered a row to the wrong owner",
-        )
-        # Call the child module instead of reading ``embedding.weight``
-        # directly. This preserves the FSDP pre/post-forward lifecycle when
-        # the EP table is wrapped independently from the dense Engram gates.
-        values = embedding(local_ids)
-        returned = ep_all_to_all(values, recv_counts, send_counts, ep_group)
-        restored = torch.zeros_like(returned)
-        restored.scatter_add_(
-            0,
-            sort_indices.unsqueeze(1).expand(-1, returned.shape[1]),
-            returned,
-        )
-        return restored.view(*hash_ids.shape, embedding.embedding_dim)
-
-    def _aligned_hash_ids(
-        self, hidden_states: torch.Tensor, input_ids: torch.Tensor, segment_starts: torch.Tensor | None,
-        token_mask: torch.Tensor | None = None, *, cp_group: Any = None, cp_rank: int = 0, cp_size: int = 1,
-        tp_rank: int = 0, tp_size: int = 1,
-    ) -> torch.Tensor:
-        """Delegate existing sequence alignment while preserving the source method."""
-        return aligned_hash_ids(self, hidden_states, input_ids, segment_starts, token_mask,
-                                cp_group=cp_group, cp_rank=cp_rank, cp_size=cp_size,
-                                tp_rank=tp_rank, tp_size=tp_size)
-
-    def parallel_forward(
-        self,
-        hidden_states: torch.Tensor,
-        input_ids: torch.Tensor,
-        segment_starts: torch.Tensor | None = None,
-        token_mask: torch.Tensor | None = None,
-        *,
-        ep_group: Any,
-        ep_rank: int,
-        ep_size: int,
-        cp_group: Any = None,
-        cp_rank: int = 0,
-        cp_size: int = 1,
-        tp_rank: int = 0,
-        tp_size: int = 1,
-    ) -> torch.Tensor:
-        """Run CP/TP sequence alignment and sparse EP lookup.
-
-        Args:
-            hidden_states: Current decoder hidden rows.
-            input_ids: CP-local token IDs for hash construction.
-            segment_starts: Optional packed sequence boundaries.
-            token_mask: CP-local mask selecting Engram updates.
-            ep_group: Expert-parallel process group.
-            ep_rank: Local expert-parallel rank.
-            ep_size: Expert-parallel degree.
-            cp_group: Context-parallel process group.
-            cp_rank: Local context-parallel rank.
-            cp_size: Context-parallel degree.
-            tp_rank: Local tensor-parallel rank.
-            tp_size: Tensor-parallel degree.
-        """
-        hash_ids = self._aligned_hash_ids(
-            hidden_states,
-            input_ids,
-            segment_starts,
-            token_mask,
-            cp_group=cp_group,
-            cp_rank=cp_rank,
-            cp_size=cp_size,
-            tp_rank=tp_rank,
-            tp_size=tp_size,
-        )
-        embeddings = self._sparse_lookup(
-            hash_ids,
-            self.embed,
-            ep_group=ep_group,
-            ep_rank=ep_rank,
-            ep_size=ep_size,
-            padded_num_embeddings=self.padded_num_embeddings,
-        )
-        fused = self._fuse(hidden_states, embeddings)
-        token_mask = local_token_mask(token_mask, hidden_states, tp_rank=tp_rank, tp_size=tp_size)
-        if token_mask is None:
-            return fused
-        return torch.where(token_mask.to(torch.bool).unsqueeze(-1).unsqueeze(-1), fused, hidden_states)
-
-
-class ParallelHostTable:
-    """Own existing EP partition binding without placing it in local row storage."""
-
-    # The concrete host table owns storage; this base only binds its partition.
-    physical_rows: int
-    width: int
-    weight: nn.Parameter
-
-    def _init_parallel_state(self) -> None:
-        self.rows_per_owner: int | None = None
-        self.global_row_start: int | None = None
-        self.ep_rank = 0
-        self.ep_size = 1
-        self.ep_group = None
-        self.mesh_context = None
-
-    def bind_planned_shard(self, *, ep_rank: int, ep_size: int, ep_group: Any = None,
-                           compute_dtype: torch.dtype = torch.float32) -> None:
-        """Bind the planner's single EP row shard to its global row interval."""
-        if ep_size < 1 or not 0 <= ep_rank < ep_size or self.physical_rows % ep_size:
-            raise ValueError("Invalid EP row partition")
-        rows = self.physical_rows // ep_size
-        if not self.weight.is_meta or self.weight.dtype != torch.float32:
-            raise ValueError("Planner must leave a meta FP32 Host table")
-        if tuple(self.weight.shape) != (rows, self.width):
-            raise ValueError("Planner did not produce one EP row shard")
-        if ep_size > 1 and ep_group is None:
-            raise ValueError("EP routing requires an explicit process group")
-        self.rows_per_owner = rows
-        self.global_row_start = ep_rank * rows
-        self.ep_rank = ep_rank
-        self.ep_size = ep_size
-        self.ep_group = ep_group
-        self.lookup_compute_dtype = compute_dtype

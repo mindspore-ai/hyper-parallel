@@ -439,7 +439,7 @@ class TestNativeStageSource(unittest.TestCase):
                 records = replacement_records_from_snapshot(session.finish())
                 recorded = records[0]["target_config"]["context"]
                 self.assertEqual(recorded["num_layers"], nearest_depth or root_depth)
-                self.assertEqual(set(recorded), {"tp_size", "cp_size", "ep_size", "pp_size", "num_layers"})
+                self.assertEqual(set(recorded), {"tp_size", "cp_size", "ep_size", "pp_size", "vp_size", "num_layers"})
                 rules = collect_source_observations(SimpleNamespace(module_overrides=records))
                 rendered = apply_patch_set(source, build_replacement_patches(rules))
                 with TemporaryDirectory() as directory:

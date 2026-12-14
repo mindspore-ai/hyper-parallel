@@ -38,6 +38,7 @@ from hyper_parallel.models._transformers.model_builder import (
     validate_model_init_dtype,
 )
 from hyper_parallel.models.external_state import CheckpointRuntime, ExternalLoadContext
+from tests.common.engram_family import mock_vp_group
 
 
 class TestHostEngramTable(unittest.TestCase):
@@ -56,7 +57,7 @@ class TestHostEngramTable(unittest.TestCase):
             source_weight=torch.nn.Parameter(torch.empty((16, 2), device="meta")),
             logical_rows=15,
         )
-        model.embed.bind_planned_shard(ep_rank=0, ep_size=1, compute_dtype=torch.bfloat16)
+        model.embed.bind_planned_shard(vp_rank=0, vp_size=1, compute_dtype=torch.bfloat16)
         state = DeepseekV41HostState(model, {"embed": model.embed}, None)
         model._hp_external_state = state  # pylint: disable=protected-access
         torch.utils.swap_tensors(model.embed.weight, torch.nn.Parameter(torch.arange(32).float().view(16, 2)))
@@ -98,10 +99,10 @@ class TestHostEngramTable(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "float32 with fp32 main parameters"):
             _validate_external_state_build(object(), False, setup, manager, torch.bfloat16)
 
-    def test_ep_lookup_transfers_bf16_rows(self):
+    def test_vp_lookup_transfers_bf16_rows(self):
         """Send BF16 row values over the owner route.
 
-        Feature: BF16 Host Engram EP staging.
+        Feature: BF16 Host Engram VP staging.
         Description: Route two unique rows to the local owner with mocked collectives.
         Expectation: Value exchange and transfer counters use two bytes per element.
         """
@@ -110,18 +111,15 @@ class TestHostEngramTable(unittest.TestCase):
             logical_rows=15,
         )
         table.weight = torch.nn.Parameter(torch.empty((8, 2), device="meta"))
-        table.bind_planned_shard(ep_rank=0, ep_size=2, ep_group=object(), compute_dtype=torch.bfloat16)
+        table.bind_planned_shard(
+            vp_rank=0, vp_size=2, vp_group=mock_vp_group(2, 0), compute_dtype=torch.bfloat16,
+        )
         torch.utils.swap_tensors(table.weight, torch.nn.Parameter(torch.arange(16).float().view(8, 2)))
 
-        def gather_counts(parts: list, counts: torch.Tensor, group: object) -> None:
-            """Fake all_gather: rank 0 receives the counts, rank 1 stays empty."""
-            del group
-            parts[0].copy_(counts)
-            parts[1].zero_()
-
-        with (patch("hyper_parallel.components.modules.engram.parallel_engram.dist.all_gather",
-                    side_effect=gather_counts),
-              patch("hyper_parallel.components.modules.engram.parallel_engram.ep_all_to_all",
+        with (patch("hyper_parallel.distributed.vocab_parallel.validation.dist.all_reduce"),
+              patch("hyper_parallel.distributed.vocab_parallel.routing.exchange_counts",
+                    side_effect=lambda counts, _: counts),
+              patch("hyper_parallel.distributed.vocab_parallel.routing.ragged_all_to_all",
                     side_effect=lambda tensor, *_: tensor) as exchange):
             values = table(torch.tensor([2, 2, 3]))
 
@@ -160,7 +158,7 @@ class TestHostEngramTable(unittest.TestCase):
         rows = source.embed.weight.detach().clone()
         source.embed.weight = torch.nn.Parameter(torch.empty((16, 3), device="meta"))
         host = HostEngramModule(module=source)
-        host.embed.bind_planned_shard(ep_rank=0, ep_size=1, compute_dtype=torch.bfloat16)
+        host.embed.bind_planned_shard(vp_rank=0, vp_size=1, compute_dtype=torch.bfloat16)
         torch.utils.swap_tensors(host.embed.weight, torch.nn.Parameter(rows))
         host._hp_external_state = DeepseekV41HostState(  # pylint: disable=protected-access
             host, {"embed": host.embed}, None,
@@ -182,7 +180,7 @@ class TestHostEngramTable(unittest.TestCase):
     def test_ep1_repeated_rows_and_sparse_step(self):
         """Compare repeated Host rows to a dense embedding.
 
-        Feature: EP1 sparse CPU update.
+        Feature: VP1 sparse CPU update.
         Description: Gather repeated IDs and apply equal SparseAdam steps.
         Expectation: Coalesced gradients, updated weights, and optimizer moments equal the reference.
         """
@@ -190,7 +188,7 @@ class TestHostEngramTable(unittest.TestCase):
             source_weight=torch.nn.Parameter(torch.empty((16, 2), device="meta")),
             logical_rows=15,
         )
-        table.bind_planned_shard(ep_rank=0, ep_size=1)
+        table.bind_planned_shard(vp_rank=0, vp_size=1)
         reference = torch.nn.Embedding(16, 2)
         with torch.no_grad():
             reference.weight.copy_(torch.arange(32, dtype=torch.float32).view(16, 2))
@@ -239,7 +237,7 @@ class TestHostEngramTable(unittest.TestCase):
             source_weight=torch.nn.Parameter(torch.empty((16, 2), device="meta")),
             logical_rows=15,
         )
-        table.bind_planned_shard(ep_rank=0, ep_size=1)
+        table.bind_planned_shard(vp_rank=0, vp_size=1)
         torch.utils.swap_tensors(table.weight, torch.nn.Parameter(torch.zeros(16, 2)))
         self.assertEqual(tuple(table(torch.empty(0, dtype=torch.long)).shape), (0, 2))
         self.assertEqual(table.coalesce_pending()._nnz(), 0)
@@ -250,7 +248,7 @@ class TestHostEngramTable(unittest.TestCase):
         """Check mapped source slices and duplicate rejection.
 
         Feature: Owner-only pretrained materialization.
-        Description: Load a mapped safetensors table for EP rank one.
+        Description: Load a mapped safetensors table for VP rank one.
         Expectation: Only its rows load and duplicate logical sources fail.
         """
         table = HostEngramTable(
@@ -258,7 +256,7 @@ class TestHostEngramTable(unittest.TestCase):
             logical_rows=15,
         )
         table.weight = torch.nn.Parameter(torch.empty((8, 2), device="meta"))
-        table.bind_planned_shard(ep_rank=1, ep_size=2, ep_group=object())
+        table.bind_planned_shard(vp_rank=1, vp_size=2, vp_group=mock_vp_group(2, 1))
         model = torch.nn.Module()
         model.embed = table
         state = DeepseekV41HostState(model, {"embed": table}, None)
@@ -310,7 +308,7 @@ class TestHostEngramTable(unittest.TestCase):
         host_source.embed.weight = torch.nn.Parameter(torch.empty((16, 3), device="meta"))
         device = EngramModule(module=source)
         host = Engram(module=host_source, engram_storage_backend="host")
-        host.embed.bind_planned_shard(ep_rank=0, ep_size=1)
+        host.embed.bind_planned_shard(vp_rank=0, vp_size=1)
         torch.utils.swap_tensors(host.embed.weight, torch.nn.Parameter(weight))
 
         input_ids = torch.tensor([[1, 2, 3, 4]])
@@ -334,7 +332,7 @@ class TestHostEngramTable(unittest.TestCase):
         """Check physical row fragments for exact owner coverage.
 
         Feature: Pre-cut Host table source manifest.
-        Description: Materialize EP rank one from two safetensors fragments.
+        Description: Materialize VP rank one from two safetensors fragments.
         Expectation: Owner rows match and a physical row gap raises ValueError.
         """
         table = HostEngramTable(
@@ -342,7 +340,7 @@ class TestHostEngramTable(unittest.TestCase):
             logical_rows=15,
         )
         table.weight = torch.nn.Parameter(torch.empty((8, 2), device="meta"))
-        table.bind_planned_shard(ep_rank=1, ep_size=2, ep_group=object())
+        table.bind_planned_shard(vp_rank=1, vp_size=2, vp_group=mock_vp_group(2, 1))
         model = torch.nn.Module()
         model.embed = table
         state = DeepseekV41HostState(model, {"embed": table}, None)
@@ -382,7 +380,7 @@ class TestHostEngramTable(unittest.TestCase):
             source_weight=torch.nn.Parameter(torch.empty((16, 2), device="meta")),
             logical_rows=15,
         )
-        table.bind_planned_shard(ep_rank=0, ep_size=1)
+        table.bind_planned_shard(vp_rank=0, vp_size=1)
         torch.utils.swap_tensors(table.weight, torch.nn.Parameter(torch.ones((16, 2))))
         ids = torch.tensor([2, 2])
         scale = torch.ones((), requires_grad=True)
@@ -411,7 +409,7 @@ class TestHostEngramTable(unittest.TestCase):
                     source_weight=torch.nn.Parameter(torch.empty((16, 2), device="meta")),
                     logical_rows=15,
                 )
-                table.bind_planned_shard(ep_rank=0, ep_size=1)
+                table.bind_planned_shard(vp_rank=0, vp_size=1)
                 owner = torch.nn.Module()
                 owner.embed = table
                 setattr(model, layer, owner)
@@ -439,7 +437,7 @@ class TestHostEngramTable(unittest.TestCase):
             source_weight=torch.nn.Parameter(torch.empty((16, 2), device="meta")),
             logical_rows=15,
         )
-        table.bind_planned_shard(ep_rank=0, ep_size=1)
+        table.bind_planned_shard(vp_rank=0, vp_size=1)
         torch.utils.swap_tensors(table.weight, torch.nn.Parameter(torch.ones(16, 2)))
         model = torch.nn.Module()
         model.embed = table

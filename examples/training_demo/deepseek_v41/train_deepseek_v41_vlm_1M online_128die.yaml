@@ -57,6 +57,7 @@ accelerator:
   tp_size: 1  # The fused CSA2 attention path requires TP1.
   cp_size: 128
   ep_size: 128
+  vp_size: 128
   pp_size: 1
   sequence_parallel: true
   loss_parallel: false
@@ -69,6 +70,7 @@ fsdp_config:
   # Shard dense parameters across the full 128-rank DP+CP domain.
   dp_shard_size: 128
   edp_shard_size: 1
+  vdp_shard_size: 1
   replicate_params: []
   mix_precision:
     param_dtype: bfloat16

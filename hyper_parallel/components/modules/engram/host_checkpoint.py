@@ -30,7 +30,7 @@ from torch.distributed.checkpoint import FileSystemReader
 
 from hyper_parallel.models.external_state import CheckpointRuntime
 
-_VERSION = 1
+_VERSION = 2
 _DIR = "engram_host"
 
 
@@ -64,7 +64,7 @@ def _asset_digest(state) -> str:
 
 def _topology(mesh) -> dict[str, int]:
     return {name: int(getattr(mesh, f"{name}_size", 1)) for name in
-            ("dp", "cp", "tp", "ep", "pp", "edp_shard")}
+            ("dp", "cp", "tp", "ep", "pp", "dp_shard", "edp_shard", "vp", "vdp_shard")}
 
 
 def _sparse_moment_snapshot(state, table) -> dict[str, Any]:
@@ -96,10 +96,10 @@ def _initialize_sparse_moments(state, table) -> dict[str, Any]:
     return moments
 
 
-def _fingerprint(table, moments) -> str:
+def _fingerprint(weight: torch.Tensor, moments: dict[str, Any]) -> str:
     digest = hashlib.sha256()
     digest.update(str(int(moments["step"])).encode())
-    for tensor in (table.weight, moments["exp_avg"], moments["exp_avg_sq"]):
+    for tensor in (weight, moments["exp_avg"], moments["exp_avg_sq"]):
         if tensor.device.type != "cpu" or tensor.dtype != torch.float32:
             raise ValueError("Host sidecar tensors must be CPU FP32")
         digest.update(memoryview(tensor.detach().contiguous().numpy()).cast("B"))
@@ -114,15 +114,34 @@ def _all_rank_objects(value):
     return gathered
 
 
+def _validate_layer_coverage(stage: int, fqn: str, entries: list[dict[str, Any]]) -> None:
+    """Check that a layer's owner files cover its vocabulary exactly once."""
+    fields = ("vp_size", "physical_rows", "logical_rows", "width")
+    first = entries[0]
+    vp_size, physical, logical, width = (first[field] for field in fields)
+    # Checkpoint integer fields reject booleans as well.
+    # pylint: disable-next=unidiomatic-typecheck
+    invalid_types = any(type(value) is not int for value in (vp_size, physical, logical, width))
+    if (invalid_types or vp_size < 1 or width < 1 or not 0 < logical <= physical
+            or len(entries) != vp_size or physical % vp_size):
+        raise ValueError(f"Host row coverage incomplete: {stage}:{fqn}")
+    rows = physical // vp_size
+    for owner, entry in enumerate(entries):
+        if (any(entry[field] != first[field] for field in fields)
+                or entry["vp_rank"] != owner or entry["rows"] != rows or entry["start"] != owner * rows):
+            raise ValueError(f"Host row coverage gap or overlap: {stage}:{fqn}")
+
+
 def _validate_files(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Check owner replicas agree and keep one writer record per owner."""
     by_owner = {}
     for record in records:
-        key = (record["stage"], record["fqn"], record["ep_rank"])
+        key = (record["stage"], record["fqn"], record["vp_rank"])
         previous = by_owner.setdefault(key, record)
         if previous["fingerprint"] != record["fingerprint"]:
             raise ValueError(f"Host owner replicas disagree: {key}")
-        if previous["start"] != record["start"] or previous["rows"] != record["rows"]:
+        fields = ("start", "rows", "vp_size", "physical_rows", "logical_rows", "width")
+        if any(previous[field] != record[field] for field in fields):
             raise ValueError(f"Host owner replica interval mismatch: {key}")
         if record.get("file"):
             if previous.get("file") and previous is not record:
@@ -135,13 +154,7 @@ def _validate_files(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not entry.get("file"):
             raise ValueError("Host owner has no sidecar file")
     for (stage, fqn), entries in by_layer.items():
-        cursor = 0
-        for entry in entries:
-            if entry["start"] != cursor:
-                raise ValueError(f"Host row coverage gap or overlap: {stage}:{fqn}")
-            cursor += entry["rows"]
-        if cursor != entries[0]["physical_rows"]:
-            raise ValueError(f"Host row coverage incomplete: {stage}:{fqn}")
+        _validate_layer_coverage(stage, fqn, entries)
     return files
 
 
@@ -150,14 +163,14 @@ def _write_owner_record(state: Any, root: Path, stage: int,
     """Write one owner file and return its replica fingerprint and interval."""
     moments = _sparse_moment_snapshot(state, table)
     record = {
-        "stage": stage, "fqn": fqn, "ep_rank": table.ep_rank,
-        "ep_size": table.ep_size, "start": table.global_row_start,
+        "stage": stage, "fqn": fqn, "vp_rank": table.vp_rank,
+        "vp_size": table.vp_size, "start": table.global_row_start,
         "rows": table.rows_per_owner, "physical_rows": table.physical_rows,
         "logical_rows": table.logical_rows, "width": table.width,
-        "fingerprint": _fingerprint(table, moments),
+        "fingerprint": _fingerprint(table.weight, moments),
     }
     if state.is_sparse_norm_representative():
-        name = f"pp_{stage:04d}_{fqn.replace('.', '_')}_ep_{table.ep_rank:05d}.pt"
+        name = f"pp_{stage:04d}_{fqn.replace('.', '_')}_vp_{table.vp_rank:05d}.pt"
         path = root / name
         temporary = root / f".{name}.{os.getpid()}.tmp"
         torch.save({
@@ -266,6 +279,18 @@ def _validate_sparse_optimizer_hparams(state: Any, schema: dict[str, Any]) -> No
         raise ValueError("Host SparseAdam hyperparameters differ from checkpoint")
 
 
+def _read_sidecar_schema(path: Path) -> tuple[dict[str, Any], bool]:
+    """Normalize historical EP owner fields while preserving checkpoint filenames."""
+    schema = json.loads(path.read_text(encoding="utf-8"))
+    legacy = schema["format_version"] == 1
+    if legacy:
+        schema["format_version"] = _VERSION
+        for record in schema["files"]:
+            record["vp_rank"] = record.pop("ep_rank")
+            record["vp_size"] = record.pop("ep_size")
+    return schema, legacy
+
+
 def _validate_load_schema(state: Any, runtime: CheckpointRuntime,
                           schema: dict[str, Any]) -> None:
     """Validate topology, dense metadata and local owner intervals."""
@@ -274,13 +299,17 @@ def _validate_load_schema(state: Any, runtime: CheckpointRuntime,
     if schema["topology"]["pp"] != _topology(runtime.mesh_context)["pp"]:
         raise ValueError("Host sidecar pipeline topology mismatch")
     _validate_sparse_optimizer_hparams(state, schema)
+    if runtime.global_step is not None and schema["global_step"] != runtime.global_step:
+        raise ValueError("Host sidecar global step mismatch")
     files = _validate_files(schema["files"])
     _validate_dense_metadata(runtime.step_dir, schema["dense_optimizer_keys"])
     for fqn, table in state.tables.items():
         matches = [entry for entry in files if entry["fqn"] == fqn
                    and entry["stage"] == getattr(runtime.mesh_context, "pp_rank", 0)]
-        if not matches or any(entry["logical_rows"] != table.logical_rows or entry["width"] != table.width
-                              for entry in matches):
+        if not matches or any(
+            entry["logical_rows"] != table.logical_rows or entry["width"] != table.width
+            or entry["physical_rows"] != table.physical_rows for entry in matches
+        ):
             raise ValueError(f"Host sidecar table shape mismatch: {fqn}")
 
 
@@ -297,6 +326,29 @@ def _local_optimizer_keys(schema: dict[str, Any], rank: int,
     return frozenset(by_rank[rank])
 
 
+def _validate_owner_payloads(root: Path, schema: dict[str, Any], rank: int, world_size: int) -> list[tuple]:
+    """Distribute read-only payload validation before any rank changes live weights."""
+    steps = []
+    for entry in schema["files"][rank::world_size]:
+        filename = entry["file"]
+        if Path(filename).name != filename:
+            raise ValueError(f"Invalid Host sidecar filename: {filename!r}")
+        payload = torch.load(root / filename, map_location="cpu", weights_only=True, mmap=True)
+        dimensions = (entry["rows"], entry["width"])
+        for key in ("weight", "exp_avg", "exp_avg_sq"):
+            if tuple(payload[key].shape) != dimensions:
+                raise ValueError(f"Host sidecar row shape mismatch: {filename}:{key}")
+        step = payload["step"]
+        # Require an integer optimizer step and reject booleans.
+        # pylint: disable-next=unidiomatic-typecheck
+        if type(step) is not int or not 0 <= step <= schema["global_step"]:
+            raise ValueError(f"Invalid Host sidecar optimizer step: {filename}")
+        if _fingerprint(payload["weight"], payload) != entry["fingerprint"]:
+            raise ValueError(f"Host sidecar fingerprint mismatch: {filename}")
+        steps.append((entry["stage"], entry["fqn"], step))
+    return steps
+
+
 def before_checkpoint_load(state: Any, runtime: CheckpointRuntime) -> HostSidecarLoadPlan:
     """Validate sidecar coverage and model identity before repartitioning owners.
 
@@ -310,22 +362,32 @@ def before_checkpoint_load(state: Any, runtime: CheckpointRuntime) -> HostSideca
     error = None
     schema = None
     local_keys = frozenset()
+    local_steps = []
     try:
-        schema = json.loads((root / "schema.json").read_text(encoding="utf-8"))
+        schema, legacy = _read_sidecar_schema(root / "schema.json")
         _validate_load_schema(state, runtime, schema)
         rank = dist.get_rank() if dist.is_initialized() else 0
         world_size = dist.get_world_size() if dist.is_initialized() else 1
-        reshard = schema["topology"] != _topology(runtime.mesh_context)
+        reshard = legacy or schema["topology"] != _topology(runtime.mesh_context)
         if not reshard:
             local_keys = _local_optimizer_keys(schema, rank, world_size)
         else:
-            # The saved per-rank manifests refer to the old PP stages and expert owners.
+            # Per-rank optimizer manifests depend on the saved job topology.
             local_keys = frozenset(schema["dense_optimizer_keys"])
-    except (OSError, KeyError, IndexError, TypeError, ValueError) as exc:
+        local_steps = _validate_owner_payloads(root, schema, rank, world_size)
+    except (
+        EOFError, OSError, KeyError, IndexError, TypeError, ValueError, RuntimeError, pickle.UnpicklingError,
+    ) as exc:
         error = str(exc)
-    errors = [message for message in _all_rank_objects(error) if message]
+    reports = _all_rank_objects((error, local_steps))
+    errors = [message for message, _ in reports if message]
     if errors:
         raise RuntimeError(f"Host sidecar load failed: {errors[0]}")
+    steps_by_table = {}
+    for _, steps in reports:
+        for stage, fqn, step in steps:
+            if steps_by_table.setdefault((stage, fqn), step) != step:
+                raise RuntimeError(f"Host sidecar optimizer steps differ across owners: {stage}:{fqn}")
     return HostSidecarLoadPlan(runtime.step_dir, local_keys, schema, optimizer_keys_are_global=reshard)
 
 
@@ -346,18 +408,15 @@ def _restore_owner_payload(state: Any, runtime: CheckpointRuntime, root: Path,
     entries = [item for item in schema["files"] if item["fqn"] == fqn
                and item["stage"] == getattr(runtime.mesh_context, "pp_rank", 0)]
     start = table.global_row_start
-    end = min(start + table.rows_per_owner, entries[0]["physical_rows"])
+    end = start + table.rows_per_owner
     destinations = {"weight": table.weight}
     moments = None
     if runtime.include_optimizer:
         moments = _initialize_sparse_moments(state, table)
         destinations.update({name: moments[name] for name in ("exp_avg", "exp_avg_sq")})
-    covered_rows = max(0, end - start)
     copied = 0
     step = None
     with torch.no_grad():
-        for tensor in destinations.values():
-            tensor[covered_rows:].zero_()
         for entry in entries:
             left, right = max(start, entry["start"]), min(end, entry["start"] + entry["rows"])
             if left >= right:
@@ -370,7 +429,7 @@ def _restore_owner_payload(state: Any, runtime: CheckpointRuntime, root: Path,
                     raise ValueError(f"Host sidecar optimizer steps differ across owners: {fqn}")
                 step = restored_step
             copied += right - left
-        if copied != covered_rows:
+        if copied != table.rows_per_owner:
             raise ValueError(f"Host sidecar row coverage incomplete: {fqn}")
         if moments is not None:
             moments["step"] = step if step is not None else schema["global_step"]

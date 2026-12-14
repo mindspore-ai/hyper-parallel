@@ -31,9 +31,10 @@ from hyper_parallel.high_availability.replica_transport import DeviceMetadataBan
 from hyper_parallel.high_availability.validation import validate_recovery_model
 from hyper_parallel.models._transformers.model_builder import _materialize_and_load_model
 from hyper_parallel.models.deepseek_v41.adapter.engram.host_state import DeepseekV41HostState
+from tests.common.engram_family import mock_vp_group
 
 
-def _build_host_model(ep_rank=0, ep_size=1, mesh=None, materialize=True, fp32_main=False):
+def _build_host_model(vp_rank=0, vp_size=1, mesh=None, materialize=True, fp32_main=False):
     """Construct native Host storage and its normal dense/sparse optimizer coordinator."""
     model = torch.nn.Module()
     model.dense = torch.nn.Linear(4, 4, dtype=torch.float32 if fp32_main else torch.bfloat16)
@@ -41,8 +42,8 @@ def _build_host_model(ep_rank=0, ep_size=1, mesh=None, materialize=True, fp32_ma
         source_weight=torch.nn.Parameter(torch.empty(8, 4, device="meta")),
         logical_rows=7,
     )
-    model.embed.weight = torch.nn.Parameter(torch.empty(8 // ep_size, 4, device="meta"))
-    model.embed.bind_planned_shard(ep_rank=ep_rank, ep_size=ep_size, ep_group=object())
+    model.embed.weight = torch.nn.Parameter(torch.empty(8 // vp_size, 4, device="meta"))
+    model.embed.bind_planned_shard(vp_rank=vp_rank, vp_size=vp_size, vp_group=mock_vp_group(vp_size, vp_rank))
     external = DeepseekV41HostState(model, {"embed": model.embed}, mesh)
     model._hp_external_state = external
     if materialize:
@@ -108,19 +109,19 @@ class TestHostEngramRecovery(unittest.TestCase):
     def test_dense_and_host_owner_replica_domains_are_intersected(self):
         """Feature: Full replicas include CPU table owner coordinates.
 
-        Description: Combine dense replicated/sharded axes with an EP-owned Host table.
+        Description: Combine dense replicated/sharded axes with an VP-owned Host table.
         Expectation: Only ranks holding both equivalent dense shards and Host rows remain.
         """
-        moe = SimpleNamespace(
+        vocab = SimpleNamespace(
             mesh_shape=(2, 2, 2),
-            mesh_dim_names=("edp_replicate", "edp_shard", "ep"),
+            mesh_dim_names=("vdp_replicate", "vdp_shard", "vp"),
             rank_list=(4, 1, 6, 3, 0, 5, 2, 7),
         )
-        mesh = SimpleNamespace(device_mesh=moe, fsdp_moe_mesh=moe)
-        _, external, _ = _build_host_model(ep_rank=1, ep_size=2, mesh=mesh)
+        mesh = SimpleNamespace(device_mesh=vocab, fsdp_vocab_mesh=vocab)
+        _, external, _ = _build_host_model(vp_rank=1, vp_size=2, mesh=mesh)
         self.assertEqual(external.recovery_replica_ranks(1), {1, 3, 5, 7})
         dense = SimpleNamespace(
-            device_mesh=moe,
+            device_mesh=vocab,
             placements=tuple(SimpleNamespace(is_replicate=lambda value=value: value) for value in (True, False, True)),
         )
         state = SimpleNamespace(parameters={"dense": dense, **external.parameters}, external_state=external)
@@ -129,12 +130,12 @@ class TestHostEngramRecovery(unittest.TestCase):
     def test_unique_host_owners_fail_before_registration(self):
         """Feature: Recovery requires an existing complete replica.
 
-        Description: Use two EP owners without a same-owner replica axis.
+        Description: Use two VP owners without a same-owner replica axis.
         Expectation: Reject enabling recovery rather than pair different row intervals.
         """
-        moe = SimpleNamespace(mesh_shape=(1, 2), mesh_dim_names=("edp_shard", "ep"), rank_list=(0, 1))
-        mesh = SimpleNamespace(device_mesh=moe, fsdp_moe_mesh=moe)
-        model, _, optimizer = _build_host_model(ep_rank=1, ep_size=2, mesh=mesh)
+        vocab = SimpleNamespace(mesh_shape=(1, 2), mesh_dim_names=("vdp_shard", "vp"), rank_list=(0, 1))
+        mesh = SimpleNamespace(device_mesh=vocab, fsdp_vocab_mesh=vocab)
+        model, _, optimizer = _build_host_model(vp_rank=1, vp_size=2, mesh=mesh)
         state = ModelOptimizerState(model, optimizer)
         with self.assertRaisesRegex(ValueError, "no equivalent device replica"):
             ReplicaTopology.discover(state, 1, 2, reboot=True)
@@ -142,11 +143,11 @@ class TestHostEngramRecovery(unittest.TestCase):
     def test_same_shape_different_host_row_intervals_cannot_repair(self):
         """Feature: Repair headers validate global row ownership.
 
-        Description: Bind identically shaped tables from different EP owners.
+        Description: Bind identically shaped tables from different VP owners.
         Expectation: Reject the donor schema before writing any tensors.
         """
-        first, _, first_optimizer = _build_host_model(ep_size=2)
-        second, _, second_optimizer = _build_host_model(ep_rank=1, ep_size=2)
+        first, _, first_optimizer = _build_host_model(vp_size=2)
+        second, _, second_optimizer = _build_host_model(vp_rank=1, vp_size=2)
         donor = ModelOptimizerState(first, first_optimizer)
         receiver = ModelOptimizerState(second, second_optimizer)
         with self.assertRaisesRegex(RuntimeError, "schema/layout mismatch"):
