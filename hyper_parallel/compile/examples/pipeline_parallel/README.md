@@ -111,8 +111,10 @@ dataflow to every stage that consumes them (no arity constraint)
 ## Constraints
 
 - **Pure PP by default**: `fsdp_config.dp_shard_size: 1`. The PP+DP hybrid
-  needs the compiler's 2-D `(pp, DP)` mesh with
-  `pp_size * dp_degree == world_size`; PP+HSDP is not supported yet.
+  reuses the Trainer's eager `MeshContext.pp_mesh` (which also enables PP+HSDP
+  and PP+TP/CP); without a context it falls back to the compiler's 2-D
+  `(pp, DP)` mesh, which requires `pp_size * dp_degree == world_size` and
+  supports FSDP/DDP only.
 - **Graph PP is eager-adapter aligned for explicit cuts**:
   `pipeline.split_points` requires the model adapter's `layers_fqn`. The toy
   model registers a minimal adapter in `model.py`; without an adapter, omit

@@ -96,14 +96,18 @@ from tests.ut.compile.inductor_stub import install_regional_inductor_stub
 # the executable test double so the numeric Inductor check still runs.
 install_regional_inductor_stub()
 
-from hyper_parallel.compile.pass_config import PP_SCHEDULES, PassConfig  # pylint: disable=C0413
+from hyper_parallel.compile.pass_config import PP_SCHEDULES, GradientReduction, PassConfig  # pylint: disable=C0413
 from hyper_parallel.compile.passes.inductor_pass import InductorPass  # pylint: disable=C0413
+from hyper_parallel.compile.passes.parallel.fsdp_pass import (  # pylint: disable=C0413
+    SourceGradientReductionPass,
+)
 from hyper_parallel.compile.passes.parallel.pp_pass import (  # pylint: disable=C0413
     PpPass,
     _BWD,
     _FWD,
     _auto_stage_split,
     _container_stage_plan,
+    _is_fsdp_grad_machinery,
 )
 from hyper_parallel.compile.passes.parallel.pp_schedule import (  # pylint: disable=C0413
     SCHEDULE_REGISTRY,
@@ -554,12 +558,16 @@ class TestPpPassFsdpHybrid(unittest.TestCase):
             with patch(_PP_RESOLVE_PG_PATH, return_value=MagicMock()) as resolve:
                 yield mock_dist, resolve
 
-    def _run(self, gm, model, group_rank=0, cfg=None):
+    def _run(self, gm, model, group_rank=0, cfg=None, from_context=False):
         """Run ``PpPass`` as pp group rank ``group_rank``; return dist + group."""
         cfg = cfg or self._hybrid_cfg()
         with self._hybrid_dist(group_rank) as (mock_dist, resolve):
             PpPass().run(
-                gm, cfg, model=model, pp_group_name="pp"
+                gm,
+                cfg,
+                model=model,
+                pp_group_name="pp",
+                pp_from_context=from_context,
             )
         return mock_dist, resolve.return_value
 
@@ -601,6 +609,26 @@ class TestPpPassFsdpHybrid(unittest.TestCase):
                         MiniLLM(),
                         cfg=self._hybrid_cfg(**overrides),
                     )
+
+    def test_context_topology_allows_hsdp_and_untiled_degrees(self):
+        """A MeshContext-derived pp group trusts the already-validated topology.
+
+        The eager ``MeshContext.build_meshs`` validates the full
+        ``(pp, dp, cp, tp)`` topology, so ``PpPass`` must neither reject HSDP
+        nor require ``pp_degree * dp_degree == world_size`` for this path.
+        """
+        for overrides in ({"dp_mode": "hsdp"}, {"fsdp_degree": 3}):
+            with self.subTest(overrides=overrides):
+                gm = _mini_llm_joint_graph()
+                self._run(
+                    gm,
+                    MiniLLM(),
+                    group_rank=1,
+                    cfg=self._hybrid_cfg(**overrides),
+                    from_context=True,
+                )
+                self.assertEqual(gm.pp_schedule.stage_idx, 1)
+                self.assertEqual(gm.pp_schedule.pp_degree, 2)
 
 
 class TestPpPassStage0(unittest.TestCase):
@@ -1069,6 +1097,236 @@ class TestPropagateAnchorStages(unittest.TestCase):
         self.assertEqual(node_stage[a1], 2, "direct arg pulled up")
         self.assertEqual(node_stage[a0], 2, "transitive arg pulled up too")
         self.assertEqual(node_stage[x], 0, "fwd-phase arg untouched")
+
+
+class TestFsdpGradReductionBoundary(unittest.TestCase):
+    """FSDP grad-reduction chains stay on the parameter's stage, never P2P."""
+
+    def test_pins_chain_and_excludes_from_crossing(self):
+        """Test a reduce_scatter chain is pinned to its parameter stage.
+
+        Mirrors the PP+FSDP cut bug: the autograd gradient is classified on the
+        downstream stage, so the reduce_scatter/wait chain (which has no
+        FakeTensor ``val``) would otherwise be shipped as a boundary gradient
+        — running the collective on the wrong per-stage DP group and failing to
+        size the P2P receive buffer.
+        """
+        g = fx.Graph()
+        x = g.placeholder("x")
+        y = g.placeholder("y")
+        grad = g.call_function(torch.ops.aten.add.Tensor, (x, y))
+        grad.meta["val"] = torch.zeros(4)
+        contig = g.call_function(torch.ops.aten.contiguous.default, (grad,))
+        rs = g.call_function(
+            torch.ops._c10d_functional.reduce_scatter_tensor,  # pylint: disable=protected-access
+            (contig, "sum", 2, "fsdp"),
+        )
+        rs.meta["comm_type"] = "fsdp_reduce_scatter"
+        contig.meta["fsdp_reduce_scatter_prepare"] = rs.name
+        wait = g.call_function(
+            torch.ops._c10d_functional.wait_tensor, (rs,)  # pylint: disable=protected-access
+        )
+        wait.meta["wait_for"] = rs.name
+        wait.meta["fsdp_grad_reduction_wait"] = True
+        use_wait = g.call_function(torch.ops.aten.add.Tensor, (wait, x))
+        use_contig = g.call_function(torch.ops.aten.add.Tensor, (contig, x))
+        use_rs = g.call_function(torch.ops.aten.add.Tensor, (rs, x))
+        g.output([use_wait, use_contig, use_rs])
+        gm = fx.GraphModule({}, g)
+        nodes = [n for n in gm.graph.nodes if n.op not in ("placeholder", "output")]
+
+        stages = {x: 0, y: 1, grad: 1, contig: 1, rs: 1, wait: 1}
+        for use in (use_wait, use_contig, use_rs):
+            stages[use] = 0
+        phase = {n: _BWD for n in stages}
+
+        # Exclusion alone: even with each machinery node having a stage-0 user,
+        # none may be shipped as a boundary value.
+        crossing_before = PpPass._crossing_values(  # pylint: disable=protected-access
+            nodes, dict(stages), phase, 1, 0, None
+        )
+        for machinery in (contig, rs, wait):
+            self.assertNotIn(machinery, crossing_before)
+
+        # Pinning puts the whole reduction chain on the parameter's stage; the
+        # untagged autograd gradient above it stays downstream and crosses.
+        PpPass._pin_grad_reduction_chain(wait, 0, stages)  # pylint: disable=protected-access
+        self.assertEqual(stages[wait], 0)
+        self.assertEqual(stages[rs], 0)
+        self.assertEqual(stages[contig], 0)
+        self.assertEqual(stages[grad], 1, "autograd grad still crosses as P2P")
+
+        crossing_after = PpPass._crossing_values(  # pylint: disable=protected-access
+            nodes, stages, phase, 1, 0, None
+        )
+        self.assertIn(grad, crossing_after)
+        for machinery in (contig, rs, wait):
+            self.assertNotIn(machinery, crossing_after)
+
+    def test_all_gather_wait_is_not_grad_machinery(self):
+        """An FSDP AllGather wait (shares ``wait_for``) is still a legal crossing.
+
+        AllGather waits set the generic ``wait_for`` field too, so keying the
+        gradient-machinery predicate on ``wait_for`` would wrongly drop a
+        legitimate inter-stage activation boundary. Only the dedicated
+        ``fsdp_grad_reduction_wait`` marker (set by the reduction producers)
+        identifies gradient reductions.
+        """
+        g = fx.Graph()
+        x = g.placeholder("x")
+        ag = g.call_function(
+            torch.ops._c10d_functional.all_gather_into_tensor,  # pylint: disable=protected-access
+            (x, 2, "fsdp"),
+        )
+        ag.meta["comm_type"] = "fsdp_all_gather"
+        wait = g.call_function(
+            torch.ops._c10d_functional.wait_tensor, (ag,)  # pylint: disable=protected-access
+        )
+        wait.meta["wait_for"] = ag.name
+        use = g.call_function(torch.ops.aten.add.Tensor, (wait, x))
+        g.output([use])
+        nodes = [n for n in g.nodes if n.op not in ("placeholder", "output")]
+        stages = {x: 0, ag: 0, wait: 0, use: 1}
+        phase = {n: _FWD for n in stages}
+
+        self.assertFalse(_is_fsdp_grad_machinery(wait))
+        crossing = PpPass._crossing_values(  # pylint: disable=protected-access
+            nodes, stages, phase, 0, 1, _FWD
+        )
+        self.assertIn(wait, crossing, "AllGather wait must remain a boundary value")
+
+        # Pinning must not drag the AllGather wait onto another stage.
+        PpPass._pin_grad_reduction_chain(wait, 1, stages)  # pylint: disable=protected-access
+        self.assertEqual(stages[wait], 0)
+
+    def test_pins_replicated_scale_chain(self):
+        """A replicated-branch scale ``mul`` is pinned through its prep tag.
+
+        The all_reduce branch has no reduce_scatter node to own the
+        ``fsdp_reduce_scatter_prepare`` tag, so the generic
+        ``fsdp_grad_reduction_prepare`` marker keeps the walk going instead of
+        stopping at the scale node.
+        """
+        g = fx.Graph()
+        x = g.placeholder("x")
+        y = g.placeholder("y")
+        grad = g.call_function(torch.ops.aten.add.Tensor, (x, y))
+        mul = g.call_function(torch.ops.aten.mul.Tensor, (grad, 0.5))
+        mul.meta["fsdp_grad_reduction_prepare"] = True
+        ar = g.call_function(
+            torch.ops._c10d_functional.all_reduce,  # pylint: disable=protected-access
+            (mul, "sum", "fsdp"),
+        )
+        ar.meta["comm_type"] = "fsdp_all_reduce"
+        wait = g.call_function(
+            torch.ops._c10d_functional.wait_tensor, (ar,)  # pylint: disable=protected-access
+        )
+        wait.meta["wait_for"] = ar.name
+        wait.meta["fsdp_grad_reduction_wait"] = True
+        use = g.call_function(torch.ops.aten.add.Tensor, (wait, x))
+        g.output([use])
+        stages = {x: 0, y: 1, grad: 1, mul: 1, ar: 1, wait: 1, use: 0}
+
+        PpPass._pin_grad_reduction_chain(wait, 0, stages)  # pylint: disable=protected-access
+        self.assertEqual(stages[wait], 0)
+        self.assertEqual(stages[ar], 0)
+        self.assertEqual(stages[mul], 0)
+        self.assertEqual(stages[grad], 1, "untagged autograd grad still crosses")
+
+    def test_source_only_chain_pins_and_slices(self):
+        """A source-only PP+TP gradient chain slices cleanly into both stages."""
+        for rank in (0, 1):
+            with self.subTest(rank=rank):
+                gm = _mini_llm_joint_graph()
+                model = MiniLLM()
+                source_dist = MagicMock()
+                source_dist.is_initialized.return_value = True
+                source_dist.get_world_size.return_value = 4
+                with patch(
+                    "hyper_parallel.compile.passes.parallel.fsdp_pass.dist",
+                    source_dist,
+                ):
+                    SourceGradientReductionPass().run(
+                        gm,
+                        PassConfig(fsdp_enabled=False),
+                        model=model,
+                        gradient_reductions=dict.fromkeys(
+                            ("embed.bias", "lin1.bias"), GradientReduction("sum", 2)
+                        ),
+                        source_gradient_groups={"embed.bias": "tp"},
+                    )
+                with _patch_dist(world_size=2, rank=rank):
+                    PpPass().run(
+                        gm,
+                        PassConfig(
+                            fsdp_enabled=False,
+                            pp_enabled=True,
+                            pp_degree=2,
+                            pp_microbatch_size=1,
+                        ),
+                        model=model,
+                    )
+                expected = (
+                    {"embed.weight", "embed.bias", "lin0.weight", "lin0.bias"}
+                    if rank == 0
+                    else {"lin1.weight", "lin1.bias", "head.weight", "head.bias"}
+                )
+                self.assertEqual({name for name, _ in model.named_parameters()}, expected)
+
+    def test_pins_through_source_reduction_bridge(self):
+        """The source-reduction ``contiguous`` bridge keeps the primary chain.
+
+        ``_insert_source_gradient_reduction`` wraps the primary reduction in a
+        ``contiguous``; tagging it as preparation lets the walk reach the inner
+        reduce_scatter instead of stopping at the bridge.
+        """
+        g = fx.Graph()
+        x = g.placeholder("x")
+        y = g.placeholder("y")
+        grad = g.call_function(torch.ops.aten.add.Tensor, (x, y))
+        contig = g.call_function(torch.ops.aten.contiguous.default, (grad,))
+        rs = g.call_function(
+            torch.ops._c10d_functional.reduce_scatter_tensor,  # pylint: disable=protected-access
+            (contig, "sum", 2, "fsdp"),
+        )
+        rs.meta["comm_type"] = "fsdp_reduce_scatter"
+        contig.meta["fsdp_reduce_scatter_prepare"] = rs.name
+        primary_wait = g.call_function(
+            torch.ops._c10d_functional.wait_tensor, (rs,)  # pylint: disable=protected-access
+        )
+        primary_wait.meta["wait_for"] = rs.name
+        primary_wait.meta["fsdp_grad_reduction_wait"] = True
+        bridge = g.call_function(torch.ops.aten.contiguous.default, (primary_wait,))
+        bridge.meta["fsdp_grad_reduction_prepare"] = True
+        src_ar = g.call_function(
+            torch.ops._c10d_functional.all_reduce,  # pylint: disable=protected-access
+            (bridge, "sum", "fsdp_source_0"),
+        )
+        src_ar.meta["comm_type"] = "source_all_reduce"
+        src_wait = g.call_function(
+            torch.ops._c10d_functional.wait_tensor, (src_ar,)  # pylint: disable=protected-access
+        )
+        src_wait.meta["wait_for"] = src_ar.name
+        src_wait.meta["fsdp_grad_reduction_wait"] = True
+        use = g.call_function(torch.ops.aten.add.Tensor, (src_wait, x))
+        g.output([use])
+        stages = {
+            x: 0,
+            y: 1,
+            grad: 1,
+            contig: 1,
+            rs: 1,
+            primary_wait: 1,
+            bridge: 1,
+            src_ar: 1,
+            src_wait: 1,
+            use: 0,
+        }
+
+        PpPass._pin_grad_reduction_chain(src_wait, 0, stages)  # pylint: disable=protected-access
+        for node in (src_wait, src_ar, bridge, primary_wait, rs, contig):
+            self.assertEqual(stages[node], 0)
+        self.assertEqual(stages[grad], 1, "untagged autograd grad still crosses")
 
 
 @contextmanager

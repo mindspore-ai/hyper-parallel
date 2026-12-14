@@ -212,11 +212,12 @@ class PassConfig:
             initialized or ``world_size == 1``.
         pp_degree: Number of pipeline-parallel ranks (physical stages).
             ``None`` means "resolve at runtime": pure-PP resolves it from
-            ``world_size``; the PP+DP hybrid resolves it from the 2-D
-            ``(pp, DP)`` mesh built by ``GraphCompiler._init_pp_dp_mesh``
-            (which also back-fills ``fsdp_degree`` /
-            ``dp_replicate_degree``), subject to
-            ``pp_degree * dp_degree == world_size``.
+            ``world_size``; the PP+DP hybrid resolves it from the eager
+            ``MeshContext.pp_mesh`` when one is supplied (its topology was
+            already validated, so HSDP / TP / CP compose), or from the
+            self-built 2-D ``(pp, DP)`` mesh otherwise (which also back-fills
+            ``fsdp_degree`` / ``dp_replicate_degree`` and requires
+            ``pp_degree * dp_degree == world_size``).
         pp_chunks: Number of virtual pipeline stages per physical rank.
             ``1`` (default) is the classic single-stage-per-rank layout used
             by ``"gpipe"`` / ``"1f1b"``. Values ``> 1`` enable VPP

@@ -57,7 +57,7 @@ pipeline:
   split_points: [1, 2, 3]
 
 fsdp_config:
-  dp_shard_size: 1    # pure PP; the PP+DP hybrid needs a 2-D (pp, DP) mesh
+  dp_shard_size: 1    # pure PP; the PP+DP hybrid reuses MeshContext.pp_mesh
 
 compile:
   enabled: true

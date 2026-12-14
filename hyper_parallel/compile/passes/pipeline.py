@@ -66,7 +66,7 @@ from .aclgraph_pass import ACLGraphPass
 from .bucketing.bucketing_pass import FsdpBucketingPass
 from .inductor_pass import InductorPass
 from .overlap.schedule import AutoOverlapPass, FsdpOverlapPass
-from .parallel.fsdp_pass import FSDPPass
+from .parallel.fsdp_pass import FSDPPass, SourceGradientReductionPass
 from .parallel.pp_pass import PpPass
 
 if TYPE_CHECKING:
@@ -106,6 +106,10 @@ class PassPipeline:
             self.passes.append(FSDPPass())
             # Bound FSDP units select eager communication fusion at run time.
             self.passes.append(FsdpBucketingPass())
+        else:
+            # Without dense DP, TP/CP source layouts still need scaling and
+            # replicated-axis gradient all-reduce before the PP split.
+            self.passes.append(SourceGradientReductionPass())
 
         # 4. Communication-compute overlap optimization
         if getattr(self.config, "enable_overlap", False):

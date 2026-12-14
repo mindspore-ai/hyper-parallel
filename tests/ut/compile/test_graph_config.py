@@ -484,13 +484,15 @@ class TestGraphModeIntegration(unittest.TestCase):
 
         self.assertTrue(config.compile.selects_graph_compiler())
 
-    def test_graph_pipeline_rejects_hf_export_and_fsdp_hybrid(self):
-        """Graph PP cannot export HF weights or combine with FSDP/EDP sharding.
+    def test_graph_pipeline_rejects_hf_export_but_allows_fsdp_hybrid(self):
+        """Graph PP cannot export HF weights but now composes with dense FSDP.
 
-        Both stages own disjoint submodules (the graph pass prunes the live
-        model in place) and the Trainer always attaches an automodel mesh
-        context, so the PP+FSDP hybrid cannot build its (pp, DP) mesh. Reject
-        both at config time instead of failing inside compile/prune.
+        Stages own disjoint submodules (the graph pass prunes the live model),
+        and HF export cannot gather them — reject it at config time. Dense FSDP
+        sharding is accepted: the compiler reuses the Trainer's
+        ``MeshContext.pp_mesh`` and shards only inside the per-stage tile. EDP
+        stays gated by the EP ``pp_size=1`` check (EP/EDP requires no PP), so
+        only the dense ``dp_shard_size`` axis composes here.
         """
         base = {
             "model": Target(
@@ -510,10 +512,16 @@ class TestGraphModeIntegration(unittest.TestCase):
             TrainerConfig(
                 checkpoint=CheckpointingConfig(save_hf_weights=True), **base
             )
-        with self.assertRaisesRegex(ValueError, "FSDP/EDP"):
-            TrainerConfig(
-                fsdp_config=FSDP2Config(dp_shard_size=2), **base
-            )
+        config = TrainerConfig(
+            fsdp_config=FSDP2Config(dp_shard_size=2), **base
+        )
+        self.assertTrue(config.compile.selects_graph_compiler())
+        self.assertEqual(config.fsdp_config.dp_shard_size, 2)
+
+        # Dense FSDP is allowed, but EDP (which needs EP) still requires PP=1.
+        ep_base = {**base, "accelerator": AcceleratorConfig(pp_size=2, ep_size=2)}
+        with self.assertRaisesRegex(ValueError, "expert parallelism"):
+            TrainerConfig(**ep_base)
 
     def test_pipeline_example_config_drives_graph_pp(self):
         """The shipped PP example projects its YAML and adapter container.
