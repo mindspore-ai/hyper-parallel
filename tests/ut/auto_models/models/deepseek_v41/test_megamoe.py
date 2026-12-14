@@ -449,14 +449,16 @@ class TestDeepseekV41MegaMoe(unittest.TestCase):
 
     def test_dispatch_transports_and_capacity_options(self) -> None:
         """Feature: DSV4.1 automatic-token integration.
-        Description: Preserve push growth settings and reject push-only factors for pull.
-        Expectation: Keep push growth settings and reject explicit push-only factors for pull.
+        Description: Configure push and pull with default and explicit capacity factors.
+        Expectation: Preserve overrides, use mode-specific defaults and reject factors below one.
         """
         cases = (
             ({}, ("push", 1.25, 1.25)),
             ({"dispatch_mode": "push", "initial_capacity_factor": 2.0,
               "capacity_growth_factor": 1.5}, ("push", 2.0, 1.5)),
-            ({"dispatch_mode": "pull"}, ("pull", None, None)),
+            ({"dispatch_mode": "pull"}, ("pull", 1.0, 1.25)),
+            ({"dispatch_mode": "pull", "initial_capacity_factor": 1.5}, ("pull", 1.5, 1.25)),
+            ({"dispatch_mode": "pull", "capacity_growth_factor": 1.5}, ("pull", 1.0, 1.5)),
         )
         for options, expected in cases:
             with self.subTest(options=options):
@@ -471,9 +473,8 @@ class TestDeepseekV41MegaMoe(unittest.TestCase):
                 self.assertFalse(executor.apply_probs_before_fc2)
                 self.assertEqual(set(experts.state_dict()), {"gate_up_proj", "down_proj"})
         for option in ("initial_capacity_factor", "capacity_growth_factor"):
-            with self.subTest(option=option), self.assertRaisesRegex(ValueError, "only supported for push"):
-                experts = DeepseekV41MegaMoeExperts(module=_source(),
-                                                   dispatch_mode="pull", **{option: 1.5})
+            with self.subTest(option=option), self.assertRaisesRegex(ValueError, option):
+                experts = DeepseekV41MegaMoeExperts(module=_source(), dispatch_mode="pull", **{option: 0.5})
                 experts.configure(None, 2)
 
     def test_meta_topology_and_incorrect_pairing(self) -> None:
