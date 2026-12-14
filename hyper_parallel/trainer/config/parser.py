@@ -38,6 +38,15 @@ from hyper_parallel.trainer.config.trainer import TrainerConfig
 class _TrainingConfigLoader(yaml.SafeLoader):
     """Reject duplicate keys in the YAML ops mapping."""
 
+    @classmethod
+    def parse(cls, text: str) -> object:
+        """Use SafeLoader with the training-specific duplicate key checks."""
+        loader = cls(text)
+        try:
+            return loader.get_single_data()
+        finally:
+            loader.dispose()
+
     def get_single_data(self) -> object:
         """Construct one configuration document after checking for duplicate ops keys."""
         root = self.get_single_node()
@@ -109,7 +118,7 @@ def _load_training_config(
     """Load a YAML configuration and apply CLI overrides."""
     config_path = Path(config_file)
     try:
-        raw = yaml.load(config_path.read_text(encoding="utf-8"), Loader=_TrainingConfigLoader)
+        raw = _TrainingConfigLoader.parse(config_path.read_text(encoding="utf-8"))
     except OSError as exc:
         raise ConfigResolutionError(config_path, f"could not read config file: {exc}") from exc
     except yaml.YAMLError as exc:

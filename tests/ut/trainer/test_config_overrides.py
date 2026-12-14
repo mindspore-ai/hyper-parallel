@@ -113,6 +113,7 @@ class TestConfigOverrides(unittest.TestCase):
         self.assertTrue(config.high_availability.worker_recovery.enable)
         self.assertFalse(config.high_availability.worker_recovery.mirror_metadata)
         self.assertEqual(config.high_availability.worker_recovery.controller_port, 8000)
+
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_interleaved_pipeline_checkpoint_options(self) -> None:
         """Feature: Checkpoint policy for an interleaved text Trainer.
@@ -422,6 +423,15 @@ class TestConfigOverrides(unittest.TestCase):
             key = token.split("=", 1)[0][2:]
             with self.subTest(token=token), self.assertRaisesRegex(ConfigResolutionError, f"CLI.{key}"):
                 self._parse(token)
+
+    def test_unsafe_and_multiple_yaml_documents_are_rejected(self) -> None:
+        """Constructor tags and extra documents must fail before config resolution."""
+        for suffix in ("extra: !!python/tuple [1, 2]\n", "---\nops: {}\n"):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as tmpdir:
+                path = Path(tmpdir) / "train.yaml"
+                path.write_text(_SAMPLE_YAML.format(module=__name__) + suffix, encoding="utf-8")
+                with self.assertRaisesRegex(ConfigResolutionError, "invalid YAML"):
+                    parse_training_args([str(path)])
 
     def test_duplicate_ops_yaml_keys_are_rejected(self) -> None:
         """Reject duplicate root ops mappings and repeated family keys before resolution."""

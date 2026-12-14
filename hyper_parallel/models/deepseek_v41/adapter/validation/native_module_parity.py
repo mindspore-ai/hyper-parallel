@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import shutil
 import subprocess
 import sys
 import time
@@ -112,6 +113,19 @@ def _unsupported_kernel(*_args: Any, **_kwargs: Any) -> torch.Tensor:
     raise NotImplementedError("the parity validator does not emulate native FP8/FP4 GEMMs")
 
 
+def _load_native_file(name: str, path: Path, *, lazy: bool = False) -> types.ModuleType:
+    """Load a sibling by filename, registering it before its decorators run."""
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot create an import spec for {path}")
+    if lazy:
+        spec.loader = importlib.util.LazyLoader(spec.loader)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def _load_native_modules(native_repo: Path) -> tuple[Any, Any]:
     """Load the released Python implementation with high-precision kernel stubs."""
     inference_dir = native_repo / "inference"
@@ -126,18 +140,23 @@ def _load_native_modules(native_repo: Path) -> tuple[Any, Any]:
     kernel.fp8_gemm = _unsupported_kernel
     kernel.hc_split_sinkhorn = _unsupported_kernel
     kernel.sparse_attn = _eager_sparse_attention
-    sys.modules["kernel"] = kernel
-    # The released files use sibling absolute imports; they cannot be imported as a package.
-    sys.path.insert(0, str(inference_dir))  # pylint: disable=sys-path-mutation
+    # The release uses absolute imports for these siblings. Bind just those
+    # names while loading the model, without changing the import search path.
+    model_name = "deepseek_v41_native_model"
+    names = ("kernel", "engram", "image_processor", "vision", model_name)
+    previous = {name: sys.modules[name] for name in names if name in sys.modules}
     try:
-        model_spec = importlib.util.spec_from_file_location("deepseek_v41_native_model", model_path)
-        if model_spec is None or model_spec.loader is None:
-            raise ImportError(f"cannot create an import spec for {model_path}")
-        native_model = importlib.util.module_from_spec(model_spec)
-        model_spec.loader.exec_module(native_model)
-        native_engram = sys.modules["engram"]
+        sys.modules["kernel"] = kernel
+        native_engram = _load_native_file("engram", inference_dir / "engram.py")
+        for name in ("image_processor", "vision"):
+            path = inference_dir / f"{name}.py"
+            if path.is_file():
+                _load_native_file(name, path, lazy=True)
+        native_model = _load_native_file(model_name, model_path)
     finally:
-        sys.path.remove(str(inference_dir))
+        for name in names:
+            sys.modules.pop(name, None)
+        sys.modules.update(previous)
     native_model.world_size = 1
     native_model.rank = 0
     native_model.default_dtype = torch.float32
@@ -873,13 +892,17 @@ def _run_attention(
 
 def _probe_native_kernel_import(native_repo: Path) -> dict[str, Any]:
     """Probe the unmodified released CUDA/TileLang import in a clean process."""
-    command = [
-        sys.executable,
-        "-c",
-        f"import sys; sys.path.insert(0, {str(native_repo / 'inference')!r}); import kernel",
-    ]
+    # A bare import can select an unrelated kernel when Python omits the working directory.
+    kernel_path = native_repo / "inference" / "kernel.py"
+    probe = "import runpy, sys; runpy.run_path(sys.argv[1], run_name='kernel')"
     try:
-        process = subprocess.run(command, capture_output=True, text=True, timeout=30, check=False)
+        process = subprocess.run(
+            [sys.executable, "-c", probe, str(kernel_path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
     except subprocess.TimeoutExpired as error:
         return {"name": "native.kernel_import", "status": "unsupported", "reason": str(error)}
     output = (process.stderr or process.stdout).strip()
@@ -991,17 +1014,21 @@ def main() -> int:
     dtype_name = args.dtype or ("bfloat16" if target_device.type == "npu" else "float32")
     dtype = {"float32": torch.float32, "bfloat16": torch.bfloat16}[dtype_name]
     tolerance = Tolerance(2.0e-5, 2.0e-4) if dtype == torch.float32 else Tolerance(5.0e-2, 5.0e-2)
+    git_path = shutil.which("git")
+    if git_path is None:
+        raise FileNotFoundError("git is required to record the parity report revisions")
+    git = str(Path(git_path).absolute())
     native_model, native_engram = _load_native_modules(args.native_repo.resolve())
     report: dict[str, Any] = {
         "native_repo": str(args.native_repo.resolve()),
         "native_commit": subprocess.run(
-            ["git", "-C", str(args.native_repo), "rev-parse", "HEAD"],
+            [git, "-C", str(args.native_repo), "rev-parse", "HEAD"],
             capture_output=True,
             text=True,
             check=True,
         ).stdout.strip(),
         "hyper_parallel_commit": subprocess.run(
-            ["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            [git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
         ).stdout.strip(),
         "device": str(target_device),
         "dtype": dtype_name,

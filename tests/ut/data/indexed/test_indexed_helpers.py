@@ -120,6 +120,7 @@ class TestIndexedHelperCompilation(unittest.TestCase):
 
         with patch.dict(os.environ, {"LOCAL_RANK": "0"}), \
                 patch("sysconfig.get_config_var", return_value=".test.so"), \
+                patch("shutil.which", return_value="toolchain/link/../bin/make"), \
                 patch("subprocess.run") as mock_run, \
                 patch("os.replace") as mock_replace, \
                 patch("time.monotonic", side_effect=[10.0, 12.5]), \
@@ -128,7 +129,7 @@ class TestIndexedHelperCompilation(unittest.TestCase):
 
         mock_run.assert_called_once_with(
             [
-                "make",
+                str(Path.cwd() / "toolchain/link/../bin/make"),
                 "-B",
                 "-C",
                 str(_HELPER_SOURCE.parent / "csrc"),
@@ -141,6 +142,14 @@ class TestIndexedHelperCompilation(unittest.TestCase):
         mock_invalidate.assert_called_once_with()
         self.assertEqual(importer.calls, 2)
         self.assertIs(getattr(module, "build_sample_index_int32"), getattr(cpp_module, "build_sample_index_int32"))
+
+    def test_missing_make_does_not_launch_build(self) -> None:
+        """Report an absent build tool before trying to publish a library."""
+        importer = _MissingThenAvailableImporter(_make_cpp_module())
+        with patch.dict(os.environ, {"LOCAL_RANK": "0"}), patch("shutil.which", return_value=None), \
+                patch("subprocess.run") as run, self.assertRaisesRegex(FileNotFoundError, "make"):
+            _execute_helper_module(importer)
+        run.assert_not_called()
 
     def test_nonzero_rank_waits_for_rank_zero_output(self):
         """Verify nonzero ranks wait for the rank-zero helper output.

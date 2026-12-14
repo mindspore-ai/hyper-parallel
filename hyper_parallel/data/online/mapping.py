@@ -19,8 +19,10 @@ from __future__ import annotations
 import glob
 import json
 import os
+import weakref
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -159,7 +161,7 @@ class _JsonlMappingSource:
         self._record_start = 0
         self._record_end = 0
         self._file_handles: dict[str, Any] = {}
-        self._file_stack = ExitStack()
+        self._file_stack: ExitStack | None = None
         self._reader_process_id = os.getpid()
 
         for data_file in data_files:
@@ -183,10 +185,14 @@ class _JsonlMappingSource:
 
         record_index = self._record_start + index
         data_file, byte_offset = self._record_locations[record_index]
-        file_handle = self._get_file_handle(data_file)
-        file_handle.seek(byte_offset)
-        raw_record = file_handle.readline()
-        source_record = self._parse_record(raw_record, data_file)
+        try:
+            file_handle = self._get_file_handle(data_file)
+            file_handle.seek(byte_offset)
+            source_record = self._parse_record(file_handle.readline(), data_file)
+        except (OSError, ValueError):
+            # A retained traceback can keep the source alive after a failed read.
+            self._close_file_handles()
+            raise
         source_record[ONLINE_SOURCE_PATH_KEY] = data_file
         return source_record
 
@@ -217,7 +223,7 @@ class _JsonlMappingSource:
         """Exclude process-local file handles when DataLoader workers pickle the source."""
         source_state = dict(self.__dict__)
         source_state["_file_handles"] = {}
-        source_state["_file_stack"] = ExitStack()
+        source_state["_file_stack"] = None
         source_state["_reader_process_id"] = None
         return source_state
 
@@ -251,7 +257,7 @@ class _JsonlMappingSource:
         split_source._record_start = start
         split_source._record_end = end
         split_source._file_handles = {}
-        split_source._file_stack = ExitStack()
+        split_source._file_stack = None
         split_source._reader_process_id = os.getpid()
         return split_source
 
@@ -264,14 +270,19 @@ class _JsonlMappingSource:
 
         file_handle = self._file_handles.get(data_file)
         if file_handle is None:
-            file_handle = self._file_stack.enter_context(open(data_file, "rb"))
+            if self._file_stack is None:
+                # Register the stack only in the process that actually reads this view.
+                self._file_stack = ExitStack()
+                weakref.finalize(self, self._file_stack.close)
+            file_handle = self._file_stack.enter_context(Path(data_file).open("rb"))
             self._file_handles[data_file] = file_handle
         return file_handle
 
     def _close_file_handles(self) -> None:
         """Close readers inherited from another process or opened locally."""
-        self._file_stack.close()
-        self._file_stack = ExitStack()
+        if self._file_stack is not None:
+            # Reuse the drained stack so retries do not register additional finalizers.
+            self._file_stack.close()
         self._file_handles = {}
 
     @staticmethod

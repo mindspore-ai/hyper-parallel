@@ -16,14 +16,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 import importlib
 import os
-from pathlib import Path
+import shutil
 import subprocess
 import sys
 import sysconfig
 import time
+from collections.abc import Sequence
+from pathlib import Path
 
 import numpy as np
 
@@ -41,9 +42,15 @@ except ImportError as error:
 
     # Config resolution imports this module before the process group is initialized.
     if int(os.environ.get("LOCAL_RANK", "0")) == 0:
+        make_path = shutil.which("make")
+        if make_path is None:
+            raise FileNotFoundError("make is required to build the dataset index helpers") from error
         print("> compiling dataset index builder ...", flush=True)
         subprocess.run(
-            ["make", "-B", "-C", str(source_dir), f"PYTHON={sys.executable}", f"OUTPUT={library_path}.tmp"],
+            [
+                str(Path(make_path).absolute()), "-B", "-C", str(source_dir),
+                f"PYTHON={sys.executable}", f"OUTPUT={library_path}.tmp",
+            ],
             check=True,
         )
         # Other ranks must only see the library once compilation has completed.
