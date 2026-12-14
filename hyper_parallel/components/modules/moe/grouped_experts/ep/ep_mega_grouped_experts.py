@@ -33,9 +33,10 @@ from hyper_parallel.distributed.module_binding import ParallelBinding, ParallelM
 class _MegaExpertsRuntime:
     """Keep native scratch resources without registering a second parameter owner."""
 
-    def __init__(self, config: Any, *, dispatch_mode: str = "push",
+    def __init__(self, config: Any, *, dispatch_mode: str | None = "push",
                  initial_capacity_factor: float | None = None,
-                 capacity_growth_factor: float | None = None) -> None:
+                 capacity_growth_factor: float | None = None,
+                 dispatch_split: int | None = None, combine_split: int | None = None) -> None:
         """Record algorithm facts and the existing Mega transport options."""
         if config.top_k is None:
             raise ValueError("MegaKernel requires config.top_k from the model or explicit standalone config")
@@ -43,11 +44,17 @@ class _MegaExpertsRuntime:
             raise ValueError(
                 "MegaKernel supports SwiGLU with optional swiglu_limit, not arbitrary activation callables"
             )
-        if dispatch_mode not in ("push", "pull"):
-            raise ValueError("Mega dispatch_mode must be push or pull")
+        if dispatch_mode not in (None, "push", "pull"):
+            raise ValueError("Mega dispatch_mode must be push, pull or None")
         self.config = config
-        self.tuning = {"dispatch_mode": dispatch_mode, "initial_capacity_factor": initial_capacity_factor,
-                       "capacity_growth_factor": capacity_growth_factor}
+        options = {
+            "dispatch_mode": dispatch_mode,
+            "initial_capacity_factor": initial_capacity_factor,
+            "capacity_growth_factor": capacity_growth_factor,
+            "dispatch_split": dispatch_split,
+            "combine_split": combine_split,
+        }
+        self.tuning = {name: value for name, value in options.items() if value is not None}
         self.executor = None
 
     def configure(self, group: Any) -> None:
@@ -119,8 +126,9 @@ class EPMegaGroupedExperts(GroupedExpertsModule):
 
     def __init__(self, *, config: GroupedExpertsConfig | None = None, module: nn.Module | None = None,
                  module_fqn: str = "", context: Mapping[str, Any] | None = None,
-                 dispatch_mode: str = "push", initial_capacity_factor: float | None = None,
-                 capacity_growth_factor: float | None = None) -> None:
+                 dispatch_mode: str | None = "push", initial_capacity_factor: float | None = None,
+                 capacity_growth_factor: float | None = None,
+                 dispatch_split: int | None = None, combine_split: int | None = None) -> None:
         """Adopt canonical state and record a parameterless native runtime holder.
 
         Args:
@@ -128,14 +136,16 @@ class EPMegaGroupedExperts(GroupedExpertsModule):
             module: Unsharded packed source, exclusive with config.
             module_fqn: Expert checkpoint scope.
             context: Model configuration and parallel topology facts.
-            dispatch_mode: Existing Mega push or pull transport policy.
+            dispatch_mode: Push or pull transport. None uses the installed backend default.
             initial_capacity_factor: Optional push receive-capacity factor.
-            capacity_growth_factor: Optional push growth factor.
+            capacity_growth_factor: Optional capacity growth factor.
+            dispatch_split: Rows per dispatch tile. None uses the backend default.
+            combine_split: Rows per combine tile. None uses the backend default.
         """
         super().__init__(config=config, module=module, module_fqn=module_fqn, context=context)
         self._runtime = _MegaExpertsRuntime(
             self.config, dispatch_mode=dispatch_mode, initial_capacity_factor=initial_capacity_factor,
-            capacity_growth_factor=capacity_growth_factor,
+            capacity_growth_factor=capacity_growth_factor, dispatch_split=dispatch_split, combine_split=combine_split,
         )
         self._ep_group: Any = None
         self._parallel_bound = False

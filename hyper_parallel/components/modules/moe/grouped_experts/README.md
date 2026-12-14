@@ -277,9 +277,13 @@ MegaMoE 没有非 EP 成员；融合入口与 runtime holder 均放在 [EP Mega 
 - `swiglu_limit` 传给 `SwiGLUParameters.clamp_limit`。`None` 使用普通 SwiGLU，正值表示 FP32 pre-SiLU clamp：
   gate 仅截断上界、up 截断到正负 limit。有限 `<=0` 会提醒并关闭 clamp，EP>1 仍使用 Mega 后端。
   Mega 不接收任意 Python activation callable。
-- `dispatch_mode`、`initial_capacity_factor`、`capacity_growth_factor` 继续转发给
-  `MegaMoeTuningOptions`；默认 push 和后端默认容量策略。EP=1 回退时忽略这些选项；
-  未开启 Mega 的普通 local/EP 请求只接受默认值。
+- `dispatch_mode` 在 HyperParallel 默认是 `push`，可显式选择 `push` 或 `pull`。
+  设为 Python 的 `None` 或 YAML 的 `null` 时，沿用所安装的 HyperMulticore 的传输策略。
+- `dispatch_split` 和 `combine_split` 按行设置通信分片，接受 128 的正整数倍。
+  省略时由 HyperMulticore 决定。升级后如需复测旧配置，可显式将两者设为 `128`。
+- `initial_capacity_factor` 和 `capacity_growth_factor` 沿用 HyperMulticore 的默认容量策略，
+  也可按作业需要显式设置。较早的 integration 制品只在 Push 下接受显式容量系数。
+  EP=1 回退时忽略这些 Mega 选项。
 
 注册表直接指向各成员类。通用构建器先校验公共参数名和模块族约束，再按具体成员签名传参；
 普通 local/EP 构造函数无需声明 Mega 调优参数，也无需增加兼容包装函数。
@@ -368,7 +372,7 @@ DeepSeek-V4.1 也直接使用上面的公共 target，无需模型专用 Mega re
 新专家族保留父 MoE 的原生 forward，由专家成员执行自身的通信和计算；
 不同时配置旧 `deepseek_v41_ep_compute_fn` 或 `deepseek_v41_megamoe_compute_fn`。
 旧 recipe 继续使用原生专家与普通 EP compute 的组合，或旧 `DeepseekV41MegaMoeExperts` 与 Mega compute 的组合。
-`megamoe.py` 和 `moe_engram_expert_parallel.py` 的旧实现保持不变。
+旧 Mega replacement 同样接受上述传输和分片选项。
 
 ### 精度与验证边界
 
