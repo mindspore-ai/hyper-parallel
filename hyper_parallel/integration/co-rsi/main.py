@@ -45,7 +45,7 @@ def optimize_precision(task: OptimizationTask, started: float) -> PrecisionDeliv
         "precision.md", **task.input_paths, evidence_contract=ROOT / "README.md",
         plan_draft=json.dumps(EvaluationPlan.draft(), ensure_ascii=False, indent=2),
     )
-    run_agent(directory, prompt, chat_root=task.output / "chat", role="prepare", timeout=timeout)
+    run_agent(directory, prompt, chat_root=task.output / "chat", role="precision", timeout=timeout)
     return PrecisionDelivery.from_path(directory)
 
 

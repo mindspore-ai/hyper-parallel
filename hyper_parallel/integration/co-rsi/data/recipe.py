@@ -105,8 +105,12 @@ class PerformanceRecipe:
                         "name": "ProfileRollout",
                         "config": {"sample_size": 1, "exploration_fraction": 0, "success_threshold": 1},
                     },
-                    "diagnose": self._agent_operator("diagnose", "artifact_agent_diagnoser", timeout),
-                    "optimize": self._agent_operator("optimize", "artifact_agent", timeout),
+                    "diagnose": self._agent_operator(
+                        "performance_diagnose", "artifact_agent_diagnoser", "diagnose.md", timeout,
+                    ),
+                    "optimize": self._agent_operator(
+                        "performance_optimize", "artifact_agent", "optimize.md", timeout,
+                    ),
                     "filter": {"use": "resource_guard"},
                     "gate": {"use": "simple_hillclimb_gate", "config": {"strict": True}},
                 },
@@ -123,7 +127,7 @@ class PerformanceRecipe:
             },
         }
 
-    def _agent_operator(self, role: str, operator: str, timeout: float) -> dict:
+    def _agent_operator(self, role: str, operator: str, template: str, timeout: float) -> dict:
         return {
             "use": operator,
             "config": {
@@ -136,7 +140,7 @@ class PerformanceRecipe:
                 },
                 "max_product_bytes": 268435456,
                 "timeout": timeout,
-                "objective": render_prompt(f"{role}.md", **self.task.input_paths, plan_file=self.precision.plan_path),
+                "objective": render_prompt(template, **self.task.input_paths, plan_file=self.precision.plan_path),
             },
         }
 

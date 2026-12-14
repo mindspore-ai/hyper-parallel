@@ -29,11 +29,17 @@
 $plan_draft
 ```
 
+## 必需产物
+
+```json
+["adapter.py", "plan.json", "stages.json"]
+```
+
 ## 阶段交付
 
 提交精度对齐结果，由控制器校验后进入性能优化。
 
-- 当前工作目录需包含 `adapter.py`、`plan.json` 和 `stages.json`，报告和原始证据写入 `evidence/`。
+- 必需产物写入当前工作目录，报告和原始证据写入 `evidence/`。
 - `stages.json` 以 S0、S1、S2、S3 为键，每项包含 `status` 和 `artifacts`。
 - 证据路径相对于当前工作目录，每个阶段的首项是该阶段独有的主报告。
 - 仅在实测通过时填写 PASS。质量门未通过时，交付 `BLOCKED.md` 并说明原因。

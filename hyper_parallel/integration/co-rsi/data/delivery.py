@@ -29,3 +29,5 @@ class AgentDelivery(TypedDict):
     role: str
     exit_code: int
     files: list[AgentFileChange]
+    required_outputs: list[str]
+    validation_errors: list[str]

@@ -1,6 +1,12 @@
 ## 输入
 任务 $task_file 和本轮诊断报告。
 
+## 必需产物
+
+```json
+[]
+```
+
 ## 参考与交付
 参考 mfu-riser 的 Iteration workflow 和 perf-playbook 中对应的瓶颈章节。
 

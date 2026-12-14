@@ -16,9 +16,11 @@
 
 """Run agents and archive their prompts, events and deliveries."""
 
+import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -27,7 +29,9 @@ from typing import Literal
 from uuid import uuid4
 
 from corsi.adapters.workers.agentic import cli as agent_cli
+from corsi.contracts.models import validate_relative_path
 from corsi.substrate.process.command import terminate
+from corsi.substrate.storage._archive_storage import open_regular
 
 from data.delivery import AgentDelivery, AgentFileChange
 
@@ -132,23 +136,71 @@ def _archive_changes(workspace: Path, archive: Path, before: dict[str, FileState
     return changes
 
 
+def _required_outputs(prompt: str) -> list[str]:
+    sections = re.split(r"^## 必需产物[ \t]*\r?$", prompt, flags=re.MULTILINE)
+    if len(sections) != 2:
+        raise ValueError("Prompt must contain exactly one '## 必需产物' section")
+    block = re.match(r"\s*```json[ \t]*\r?\n(.*?)\r?\n```[ \t]*(?:\r?\n|$)", sections[1], re.DOTALL)
+    if block is None:
+        raise ValueError("Required outputs must be declared in a fenced JSON block")
+    paths = json.loads(block[1])
+    if not isinstance(paths, list) or any(not isinstance(path, str) for path in paths):
+        raise ValueError("Required outputs must be a JSON array of relative file paths")
+    for path in paths:
+        validate_relative_path(path)
+    return paths
+
+
+def _validate_outputs(
+    workspace: Path, required_outputs: list[str], before: dict[str, FileState], after: dict[str, FileState],
+) -> list[str]:
+    errors = []
+    for name in required_outputs:
+        try:
+            with open_regular(workspace, name) as output:
+                if not output.read(1):
+                    errors.append(f"{name}: empty file")
+                elif name not in after or after[name] == before.get(name):
+                    errors.append(f"{name}: not created or modified by this call")
+        except FileNotFoundError:
+            errors.append(f"{name}: missing file")
+        except (OSError, ValueError) as error:
+            errors.append(f"{name}: {error}")
+    return errors
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run one session and save its delivery record."""
-    chat_root, session_id, role, prompt_source = sys.argv[1:] if argv is None else argv
-    archive = Path(chat_root) / session_id
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("chat_root", type=Path)
+    parser.add_argument("session_id")
+    parser.add_argument("role")
+    parser.add_argument("prompt_source")
+    args = parser.parse_args(argv)
+    content = sys.stdin.buffer.read() if args.prompt_source == "-" else Path(args.prompt_source).read_bytes()
+    required_outputs = _required_outputs(content.decode("utf-8"))
+    workspace = Path.cwd()
+    for name in required_outputs:
+        path = workspace / name
+        if path.resolve() != path:
+            parser.error(f"Required output must not traverse a symbolic link: {name}")
+
+    archive = args.chat_root / args.session_id
     archive.mkdir(parents=True, mode=0o700, exist_ok=True)
     prompt = archive / "prompt.md"
-    content = sys.stdin.buffer.read() if prompt_source == "-" else Path(prompt_source).read_bytes()
     prompt.write_bytes(content)
 
-    workspace = Path.cwd()
     before = _snapshot(workspace)
     exit_code = _run_and_log(workspace, archive, prompt)
     after = _snapshot(workspace)
     changes = _archive_changes(workspace, archive, before, after)
-    if exit_code == 0 and role == "diagnose" and not (workspace / ".diagnosis/REPORT.md").is_file():
+    errors = _validate_outputs(workspace, required_outputs, before, after)
+    if errors and exit_code == 0:
         exit_code = 1
-    delivery = AgentDelivery(session_id=session_id, role=role, exit_code=exit_code, files=changes)
+    delivery = AgentDelivery(
+        session_id=args.session_id, role=args.role, exit_code=exit_code, files=changes,
+        required_outputs=required_outputs, validation_errors=errors,
+    )
     (archive / "delivery.json").write_text(json.dumps(delivery, indent=2) + "\n", encoding="utf-8")
     return exit_code
 

@@ -1,6 +1,12 @@
 ## 输入
 任务 $task_file、计划 $plan_file 和本轮 Train profile。
 
+## 必需产物
+
+```json
+[".diagnosis/REPORT.md"]
+```
+
 ## 诊断
 
 参考 mfu-riser 的 Decision process、profiling 的 Report 和 perf-playbook 的证据要求。
