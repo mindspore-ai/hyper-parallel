@@ -166,9 +166,10 @@ class TestAdditionalFamilies(unittest.TestCase):
             torch.testing.assert_close(value.grad, ref_value.grad, atol=3e-5, rtol=3e-5)
         adopted = MegaMhc(module=member)
         self.assertIs(adopted.phi, member.phi)
+        fused_config = SimpleNamespace(**vars(MegaMhcConfig(128)), optimized_modules={"mega_mhc": {"backend": "fused"}})
         with self.assertRaises(ValueError):
-            MegaMhc(module=member, backend="fused")
-        fused = MegaMhc(config=MegaMhcConfig(128), backend="fused")
+            MegaMhc(module=member, context={"module_configs": (fused_config,)})
+        fused = MegaMhc(config=fused_config)
         self.assertIsInstance(fused, FusedMegaMhcModule)
         restored = MegaMhc(config=MegaMhcConfig(8, num_iters=3))
         restored.load_state_dict(member.state_dict())
@@ -183,8 +184,7 @@ class TestAdditionalFamilies(unittest.TestCase):
         Description: A Torch kernel stand-in verifies norm dtype and gradients alongside native clamped MLPs.
         Expectation: Normalization contracts and clamped MLP/shared components match independent formulas.
         """
-        for factory in (RMSNorm, OffsetRMSNorm):
-            member = factory(hidden_size=8, eps=1e-5)
+        for member in (RMSNorm(hidden_size=8, eps=1e-5), OffsetRMSNorm(dim=8, eps=1e-5)):
             x = torch.randn(2, 8, dtype=torch.bfloat16, requires_grad=True)
             expected = (x.float() / (x.float().square().mean(-1, keepdim=True) + 1e-5).sqrt()).to(x.dtype)
             with patch("hyper_parallel.components.modules.common.rms_norm._rms_norm",
@@ -283,11 +283,11 @@ class TestAdditionalFamilies(unittest.TestCase):
                   "token_map": list(range(6)), "pad_token_id": 0,
                   "primes": [[[5, 7]]], "multipliers": [[1, 3]]}
         config = EngramConfig(assets, 0, 4, 1, 3, padded_num_embeddings=16)
-        host = Engram(config=config, engram_storage_backend="host")
+        host = Engram(SimpleNamespace(**vars(config), engram_storage_backend="host"), 0)
         self.assertTrue(host.embed.weight.is_meta)
         self.assertEqual(host.embed.weight.dtype, torch.float32)
         self.assertEqual(host.wkv.weight.device.type, "cpu")
-        source = Engram(module=host, engram_storage_backend="host")
+        source = Engram(module=host)
         self.assertIs(source.embed, host.embed)
         self.assertFalse(getattr(type(host), "_hp_module_replacement", False))
         host.embed.bind_planned_shard(vp_rank=0, vp_size=1)

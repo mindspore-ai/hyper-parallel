@@ -26,31 +26,28 @@ from torch import nn
 class MegaMhcModule(nn.Module):
     """Own predictors and input normalization; advance the complete shifted boundary."""
 
-    def __init__(self, *, config: Any = None, module: nn.Module | None = None) -> None:
-        """Initialize logical settings or retain compatible source Parameters."""
+    def __init__(self, config: Any) -> None:
+        """Initialize the predictor and projection from logical settings."""
         super().__init__()
-        if (config is None) == (module is None):
-            raise ValueError("provide exactly one of config or module")
-        source = config if config is not None else module
-        self._set_settings(source)
+        self._set_settings(config)
         shapes = {"phi": (24, 4 * self.hidden_size), "alpha": (3,), "bias": (24,),
                   "norm_weight": (self.hidden_size,)}
         for name, shape in shapes.items():
             dtype = torch.bfloat16 if name == "norm_weight" else torch.float32
-            if module is None:
-                parameter = nn.Parameter(torch.empty(shape, dtype=dtype))
-            else:
-                parameter = getattr(module, name, None)
-                if (not isinstance(parameter, nn.Parameter) or tuple(parameter.shape) != shape
-                        or parameter.dtype != dtype):
-                    raise ValueError(f"source {name} must have shape {shape} and dtype {dtype}")
+            setattr(self, name, nn.Parameter(torch.empty(shape, dtype=dtype)))
+        self.reset_parameters()
+
+    def _adopt_source(self, module: nn.Module) -> None:
+        """Install source Parameters with the constructor's validated shapes and dtypes."""
+        for name, placeholder in self.named_parameters(recurse=False):
+            parameter = getattr(module, name, None)
+            shape, dtype = tuple(placeholder.shape), placeholder.dtype
+            if not isinstance(parameter, nn.Parameter) or tuple(parameter.shape) != shape or parameter.dtype != dtype:
+                raise ValueError(f"source {name} must have shape {shape} and dtype {dtype}")
             setattr(self, name, parameter)
         if len({parameter.device for parameter in self.parameters()}) != 1:
             raise ValueError("MegaMhc parameters must share a device")
-        if module is None:
-            self.reset_parameters()
-        else:
-            self.train(module.training)
+        self.train(module.training)
 
     def _set_settings(self, source: Any) -> None:
         """Validate and retain dimensions, normalization and tiling settings."""
@@ -134,18 +131,16 @@ class MegaMhcModule(nn.Module):
 class FusedMegaMhcModule(MegaMhcModule):
     """Execute the existing multicore kernel with its unchanged native contract."""
 
-    def __init__(self, *, config: Any = None, module: nn.Module | None = None) -> None:
+    def __init__(self, config: Any) -> None:
         """Validate native training dimensions and fixed Sinkhorn iterations before execution."""
-        source = config if config is not None else module
-        if source is not None:
-            # The optional native package owns its supported training dimensions.
-            from hyper_multicore.modules.mega_mhc_common import (  # pylint: disable=import-outside-toplevel
-                validate_mega_mhc_hidden_size,
-            )
-            validate_mega_mhc_hidden_size(source.hidden_size, need_backward=True)
-            if source.num_iters != 20:
-                raise ValueError("fused MegaMhc requires num_iters=20")
-        super().__init__(config=config, module=module)
+        # The optional native package owns its supported training dimensions.
+        from hyper_multicore.modules.mega_mhc_common import (  # pylint: disable=import-outside-toplevel
+            validate_mega_mhc_hidden_size,
+        )
+        validate_mega_mhc_hidden_size(config.hidden_size, need_backward=True)
+        if config.num_iters != 20:
+            raise ValueError("fused MegaMhc requires num_iters=20")
+        super().__init__(config)
 
     def forward(self, previous_output: torch.Tensor, residual: torch.Tensor,
                 previous_pre_mix: torch.Tensor, previous_post_mix: torch.Tensor,

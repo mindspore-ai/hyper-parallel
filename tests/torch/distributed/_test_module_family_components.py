@@ -69,7 +69,8 @@ def test_mega_mhc_family_npu() -> None:
     """The tracked fused boundary preserves existing multicore outputs, input and parameter gradients."""
     torch.npu.set_device(int(os.environ.get("LOCAL_RANK", "0")))
     device = torch.device("npu", torch.npu.current_device())
-    tracked = MegaMhc(config=MegaMhcConfig(128), backend="fused").to(device)
+    config = SimpleNamespace(**vars(MegaMhcConfig(128)), optimized_modules={"mega_mhc": {"backend": "fused"}})
+    tracked = MegaMhc(config=config).to(device)
     native = NativeMegaMhc(128, device=device)
     native.load_state_dict(tracked.state_dict())
     state = (torch.randn(64, 128, device=device, dtype=torch.bfloat16),
@@ -163,9 +164,12 @@ def test_source_contracts_npu() -> None:
     for limit in (0.0, 0.3):
         config = SimpleNamespace(hidden_size=128, intermediate_size=256,
                                  hidden_act="silu", mlp_bias=False, swiglu_limit=0.3)
+        config.optimized_modules = {
+            "shared_expert": {"preserve_source_layout": True, "swiglu_limit": limit,
+                              "activation_dtype": "float32"},
+        }
         source = DeepseekV4MLP(config).to(device=device, dtype=torch.bfloat16)
-        member = SharedExpert(module=deepcopy(source), preserve_source_layout=True,
-                              activation_dtype="float32", swiglu_limit=limit)
+        member = SharedExpert(module=deepcopy(source))
         left = torch.randn(4, 128, device=device, dtype=torch.bfloat16).requires_grad_()
         right = left.detach().clone().requires_grad_()
         gate, up = source.gate_proj(left).float(), source.up_proj(left).float()
@@ -226,7 +230,8 @@ def test_mega_gate_family_npu() -> None:
     torch.manual_seed(73)
     for dtype, top_k, vision in product((torch.float32, torch.bfloat16), (1, 6), (False, True)):
         config = MegaGateConfig(128, 16, top_k, routed_scaling_factor=1.5, vision_enabled=vision)
-        candidate = Gate(config=config, implementation="mega").to(device=device, dtype=dtype)
+        config = SimpleNamespace(**vars(config), optimized_modules={"gate": {"implementation": "mega"}})
+        candidate = Gate(config=config).to(device=device, dtype=dtype)
         original = SourceMegaGate(hidden_size=128, num_experts=16, top_k=top_k,
                                   scoring_func="sqrtsoftplus", routed_scaling_factor=1.5,
                                   vision_enabled=vision).to(device=device, dtype=dtype)

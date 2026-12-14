@@ -74,6 +74,10 @@ model:
 
     v41_vision_enabled: false
     v41_indexer_loss_coeff: 0.001
+    optimized_modules:
+      shared_expert:
+        preserve_source_layout: true
+        activation_dtype: float32
   torch_dtype: bfloat16
   validate_placement: false
 model_init_dtype: float32

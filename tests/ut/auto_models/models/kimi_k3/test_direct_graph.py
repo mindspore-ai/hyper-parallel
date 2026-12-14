@@ -326,10 +326,9 @@ def test_direct_checkpoint_roundtrip(k3_config, tmp_path, ep, loader):
 ])
 def test_registry_prepares_experts_after_construction(k3_config, monkeypatch, ep, moonep, variant, mode):
     """Resolve the registered K3 model and preserve its packed weights when selecting the final EP member."""
-    k3_config.text_config.moonep = moonep
     if mode is not None:
         k3_config.text_config.routing_weight_mode = mode
-    setup = SimpleNamespace(mesh_context=SimpleNamespace(ep_size=ep))
+    setup = SimpleNamespace(mesh_context=SimpleNamespace(ep_size=ep), ep_config=SimpleNamespace(moonep=moonep))
 
     def prepare(model, **_kwargs):
         moe = model.language_model.model.layers[1].block_sparse_moe

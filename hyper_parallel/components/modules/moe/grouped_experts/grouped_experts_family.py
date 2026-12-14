@@ -17,8 +17,10 @@
 from __future__ import annotations
 
 import warnings
+from collections.abc import Mapping
 from typing import Any
 
+import torch
 from torch import nn
 
 from hyper_parallel.components.modules.module_family import (
@@ -33,7 +35,13 @@ from hyper_parallel.components.modules.module_family import (
 from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import (
     GroupedExpertsConfig,
     GroupedExpertsModule,
+    _source_expert_config,
 )
+from hyper_parallel.components.modules.moe.grouped_experts.ep.ep_grouped_experts import EPGroupedExperts
+from hyper_parallel.components.modules.moe.grouped_experts.ep.ep_mega_grouped_experts import (
+    EPMegaGroupedExperts, _MegaExpertsRuntime,
+)
+from hyper_parallel.components.modules.moe.grouped_experts.ep.moonep_grouped_experts import MoonEPGroupedExperts
 from hyper_parallel.core.dtensor.placement_types import Shard
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.replacement import module_replacement
@@ -62,6 +70,66 @@ _LOW_PRECISION_SELECTOR_MODES: tuple[tuple[dict[str, Any], str], ...] = (
     (_low_precision_rule(weight_format="mxfp4", act_format="mxfp8", is_fake_quantize=True), "fake_w4a8"),
     (_low_precision_rule(weight_format="hif8", act_format="hif8"), "hif8"),
 )
+
+
+def _map_grouped_experts_options(
+    *, config: Any, module: nn.Module | None, context: Any, arguments: Mapping, optimized_modules: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Resolve ordinary EP defaults while keeping low-precision requests on their existing path."""
+    del config, module
+    if any(arguments.get(name, default) != default for name, default in _DEFAULT_LOW_PRECISION_SELECTORS.items()):
+        return {}
+    policy = context.get("ep_config")
+    defaults = {
+        "megakernel": False,
+        "moonep": False,
+        "overlap_shared_expert": True,
+        "dispatch_mode": "push",
+        "initial_capacity_factor": None,
+        "capacity_growth_factor": None,
+        "moonep_replica_capacity": None,
+    }
+    result = {
+        name: policy.get(name, default) if isinstance(policy, Mapping) else getattr(policy, name, default)
+        for name, default in defaults.items()
+    }
+    if arguments.get("megakernel") is False and result["megakernel"]:
+        # A member such as the DSpark drafter can opt out of the job's fused transport.
+        for name in ("dispatch_mode", "initial_capacity_factor", "capacity_growth_factor"):
+            result[name] = defaults[name]
+    dtype = optimized_modules["grouped_experts"]["activation_dtype"]
+    if dtype is not None:
+        result["activation_dtype"] = dtype
+    return result
+
+
+def _build_grouped_experts(
+    member: type[GroupedExpertsModule], *, config: Any, module: nn.Module | None, context: Mapping[str, Any],
+    **options: Any,
+) -> GroupedExpertsModule:
+    """Construct ordinary experts and apply transport policy before runtime binding."""
+    if module is not None:
+        config = _source_expert_config(
+            module, context.get("module_fqn", ""), context,
+            activation_dtype=options.get("activation_dtype", GroupedExpertsConfig.activation_dtype),
+            swiglu_limit=options.get("swiglu_limit"),
+        )
+        with torch.device("meta"):
+            result = member(config)
+        result._adopt_source(module)  # pylint: disable=protected-access
+    else:
+        result = member(config)
+    if isinstance(result, (EPGroupedExperts, MoonEPGroupedExperts)):
+        result.overlap_shared_expert = options["overlap_shared_expert"]
+    if isinstance(result, MoonEPGroupedExperts):
+        result.moonep_replica_capacity = options["moonep_replica_capacity"]
+    if isinstance(result, EPMegaGroupedExperts):
+        result._runtime = _MegaExpertsRuntime(  # pylint: disable=protected-access
+            result.config, dispatch_mode=options["dispatch_mode"],
+            initial_capacity_factor=options["initial_capacity_factor"],
+            capacity_growth_factor=options["capacity_growth_factor"],
+        )
+    return result
 
 
 def validate_grouped_experts(
@@ -115,12 +183,11 @@ def grouped_experts_sharding(
 
 @module_replacement
 def GroupedExperts(  # pylint: disable=invalid-name
-    *, config: GroupedExpertsConfig | None = None, module: nn.Module | None = None,
+    config: Any = None, *, module: nn.Module | None = None,
     module_fqn: str = "", context: Any = None, mesh: Any = None,
-    megakernel: bool = False, moonep: bool = False, overlap_shared_expert: bool = True,
-    activation_dtype: str = "input", swiglu_limit: float | None = None,
-    dispatch_mode: str = "push", initial_capacity_factor: float | None = None,
-    capacity_growth_factor: float | None = None, moonep_replica_capacity: int | None = None,
+    megakernel: bool | None = None, moonep: bool | None = None, overlap_shared_expert: bool | None = None,
+    activation_dtype: str | None = None, swiglu_limit: float | None = None,
+    moonep_replica_capacity: int | None = None,
     use_mxfp8: bool = False, fused: bool = False,
     weight_format: str = "", act_format: str = "", is_fake_quantize: bool = False,
 ) -> nn.Module:
@@ -137,9 +204,6 @@ def GroupedExperts(  # pylint: disable=invalid-name
         overlap_shared_expert: Let ordinary/Moon EP schedule a bound shared family member.
         activation_dtype: SwiGLU precision for packed source adoption by non-fused members.
         swiglu_limit: Clamp override for packed source adoption; None reads the source.
-        dispatch_mode: Mega transport policy, push or pull.
-        initial_capacity_factor: Mega push receive-capacity factor; None uses the backend default.
-        capacity_growth_factor: Mega push growth factor; None uses the backend default.
         moonep_replica_capacity: Maximum remote expert rows per rank; None means E/EP.
         use_mxfp8: Explicit MXFP8 selector when not using a named dtype scheme.
         fused: Select fused MXFP8 SwiGLU dual-axis quantization when paired with MXFP8.
@@ -147,12 +211,13 @@ def GroupedExperts(  # pylint: disable=invalid-name
         act_format: Quantized activation format selector injected from a dtype scheme.
         is_fake_quantize: Fake-quantization selector injected from a dtype scheme.
     """
+    options = {name: value for name, value in (
+        ("megakernel", megakernel), ("moonep", moonep), ("overlap_shared_expert", overlap_shared_expert),
+        ("activation_dtype", activation_dtype), ("swiglu_limit", swiglu_limit),
+        ("moonep_replica_capacity", moonep_replica_capacity),
+    ) if value is not None}
     return build_family(GroupedExperts, config=config, module=module, module_fqn=module_fqn,
-                        context=context, mesh=mesh, megakernel=megakernel, moonep=moonep,
-                        overlap_shared_expert=overlap_shared_expert,
-                        activation_dtype=activation_dtype, swiglu_limit=swiglu_limit,
-                        dispatch_mode=dispatch_mode, initial_capacity_factor=initial_capacity_factor,
-                        capacity_growth_factor=capacity_growth_factor, moonep_replica_capacity=moonep_replica_capacity,
+                        context=context, mesh=mesh, **options,
                         use_mxfp8=use_mxfp8, fused=fused, weight_format=weight_format,
                         act_format=act_format, is_fake_quantize=is_fake_quantize)
 
@@ -210,4 +275,5 @@ register_module_family(ModuleFamily(
         ),
     ),
     sharding=grouped_experts_sharding, validate=validate_grouped_experts,
+    member_builder=_build_grouped_experts, option_mapper=_map_grouped_experts_options,
 ))

@@ -67,7 +67,12 @@ def replacement_records_from_snapshot(snapshot: Any) -> tuple[dict[str, Any], ..
             record["replacement_target"] = record["factory"]
             record["target_config"] = {**family["kwargs"], "context": family["context"]}
         if application.get("construction"):
-            record["construction"] = application["construction"]
+            record["construction"] = dict(application["construction"])
+            context = family["context"] if family is not None else {}
+            if "ep_config" in context or any(config.get("optimized_modules")
+                                             for config in context.get("module_configs", ())):
+                # Family settings can affect member selection and source-state adoption.
+                record["construction"]["use_family"] = True
         records.append(record)
     return tuple(records)
 

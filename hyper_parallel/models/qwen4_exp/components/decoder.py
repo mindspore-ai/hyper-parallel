@@ -40,7 +40,7 @@ from hyper_parallel.components.modules.attention.qwen_sparse_attention.qsa_index
 from hyper_parallel.components.modules.attention.qwen_sparse_attention.qwen_sparse_attention import (
     QwenSparseAttentionModule,
 )
-from hyper_parallel.components.modules.common.gated_residual import GatedResidualModule
+from hyper_parallel.components.modules.common.gated_residual import GatedResidual, GatedResidualModule
 from hyper_parallel.components.modules.common.rms_norm import OffsetRMSNormModule
 from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import (
     GroupedExpertsModule,
@@ -57,7 +57,7 @@ from .sequence import local_slice
 def build_residual(config: hf.Qwen4ExpTextConfig, *, use_combine: bool = True) -> GatedResidualModule:
     """Keep HF's zero-offset gamma initialization during meta materialization."""
     source = hf.Qwen4ExpTextGatedResidual(config, use_combine=use_combine)
-    return GatedResidualModule(module=source)
+    return GatedResidual(module=source)
 
 
 class DecoderInitialization:
@@ -238,6 +238,14 @@ class _MaskedIndexer(QSAIndexer):
         return result.unsqueeze(1)
 
 
+def _adopt_norm(source: nn.Module) -> OffsetRMSNormModule:
+    """Reuse the HF offset weight under the attention's native sequence binding."""
+    norm = OffsetRMSNormModule(source.weight.numel(), source.eps)
+    norm.weight = source.weight
+    norm.train(source.training)
+    return norm
+
+
 class _SparseAttention(_HistoryAttention, CPQwenSparseAttentionModule):
     """Run shared QSA only where its causal mask exactly matches the caller."""
 
@@ -245,10 +253,10 @@ class _SparseAttention(_HistoryAttention, CPQwenSparseAttentionModule):
         # The native sequence binding owns this whole subtree. Adopt the HF
         # weights without registering nested sharding families for the norms.
         source = hf.Qwen4ExpTextAttention(config, layer_idx)
-        source.q_norm = OffsetRMSNormModule(module=source.q_norm)
-        source.k_norm = OffsetRMSNormModule(module=source.k_norm)
-        source.indexer.q_layernorm = OffsetRMSNormModule(module=source.indexer.q_layernorm)
-        source.indexer.k_layernorm = OffsetRMSNormModule(module=source.indexer.k_layernorm)
+        source.q_norm = _adopt_norm(source.q_norm)
+        source.k_norm = _adopt_norm(source.k_norm)
+        source.indexer.q_layernorm = _adopt_norm(source.indexer.q_layernorm)
+        source.indexer.k_layernorm = _adopt_norm(source.indexer.k_layernorm)
         super().__init__(module=source, indexer_loss_coeff=getattr(config, "indexer_loss_coeff", 0.0))
         self.indexer = _MaskedIndexer(module=self.indexer)
         self.num_key_value_groups = self.num_heads // self.num_kv_heads

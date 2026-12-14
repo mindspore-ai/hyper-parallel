@@ -22,6 +22,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, mock_open, patch
 
 import torch
+import yaml
 
 from torch.nn import functional
 
@@ -36,7 +37,6 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.do
     SharedCompressedPackedSequence,
 )
 from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import deepseek_v41_ep_compute_fn
-from hyper_parallel.models.deepseek_v41.configuration_deepseek_v41 import DeepseekV41BuildOptions
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
     DeepseekV41Model,
     DeepseekV41MoE,
@@ -44,14 +44,14 @@ from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
 from tests.common.rms_norm_reference import rms_norm_reference
 
 
-def _config() -> DeepseekV4Config:
+def _config(*, swiglu_limit: float = 1.5) -> DeepseekV4Config:
     """Build a tiny real backbone without Engram assets or compressed attention."""
     config = DeepseekV4Config(  # pylint: disable=unexpected-keyword-arg
         vocab_size=32, hidden_size=16, moe_intermediate_size=24, num_hidden_layers=1,
         num_attention_heads=4, num_key_value_heads=1, head_dim=8, q_lora_rank=8,
         n_routed_experts=4, n_shared_experts=1, num_experts_per_tok=2,
         layer_types=["sliding_attention"], mlp_layer_types=["moe"],
-        swiglu_limit=1.5, sliding_window=4, o_groups=2, o_lora_rank=4,
+        swiglu_limit=swiglu_limit, sliding_window=4, o_groups=2, o_lora_rank=4,
         index_n_heads=2, index_head_dim=4, index_topk=2, partial_rotary_factor=0.5,
     )
     config.v41_compress_ratios = [0]
@@ -70,7 +70,7 @@ def _config() -> DeepseekV4Config:
 
 def _shared_expert(config: DeepseekV4Config) -> torch.nn.Module:
     """Construct shared projections with the same family options as the decoder."""
-    return DeepseekV41MoE(config, context=None, options=DeepseekV41BuildOptions()).shared_experts
+    return DeepseekV41MoE(config, context=None).shared_experts
 
 
 def _native_shared_oracle(module: torch.nn.Module, states: torch.Tensor) -> torch.Tensor:
@@ -240,11 +240,17 @@ class TestV41SharedExpert(unittest.TestCase):
 
     def test_model_constructor_binds_text_and_multimodal_shared_experts(self) -> None:
         """The real backbone installs the math before any EP recipe runs."""
+        optimized_modules = yaml.safe_load("""
+            shared_expert:
+              preserve_source_layout: true
+              activation_dtype: float32
+              swiglu_limit: -1.0
+        """)
         for vision_enabled in (False, True):
             with self.subTest(vision_enabled=vision_enabled):
-                config = _config()
+                config = _config(swiglu_limit=-1.0)
+                config.optimized_modules = optimized_modules
                 config.v41_vision_enabled = vision_enabled
-                config.swiglu_limit = -1.0
                 with patch(
                         "hyper_parallel.models.deepseek_v41.modeling_deepseek_v41.Path.open",
                         mock_open(read_data='{"layer_ids": []}')):
@@ -261,7 +267,7 @@ class TestV41SharedExpert(unittest.TestCase):
             with self.subTest(grouped=grouped):
                 config = _config()
                 config.swiglu_limit = -1.0
-                module = DeepseekV41MoE(config, context=None, options=DeepseekV41BuildOptions())
+                module = DeepseekV41MoE(config, context=None)
                 module.to(dtype=torch.bfloat16)
                 reference = DeepseekV4MLP(config).to(dtype=torch.bfloat16)
                 reference.load_state_dict(module.shared_experts.state_dict())

@@ -114,10 +114,11 @@ def test_public_router_parity() -> None:
     _, local_rank = init_dist()
     device = torch.device("npu", local_rank)
     torch.manual_seed(173)
+    context = {"module_configs": ({"optimized_modules": {"gate": {"implementation": "mega"}}},)}
     for vision in (False, True):
         golden = _router(device, vision)
         golden.aux_loss_coeff = 0.03
-        candidate = Gate(module=deepcopy(golden), megakernel=True)
+        candidate = Gate(module=deepcopy(golden), context=context)
         hidden = torch.randn(1, 257, 128, device=device, dtype=torch.bfloat16)
         mask = ((torch.arange(257, device=device).remainder(4) == 0).view(1, 257)
                 if vision else None)

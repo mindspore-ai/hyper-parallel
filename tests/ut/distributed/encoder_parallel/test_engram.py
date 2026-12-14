@@ -45,7 +45,7 @@ class TestEngramSPAlignment(unittest.TestCase):
             calls.append(kwargs)
             return torch.zeros(hidden.shape[:2], dtype=torch.long)
 
-        module = Engram(config=small_config())
+        module = Engram(small_config(), 0)
         module.embed.forward = Mock(side_effect=lambda ids: torch.ones((*ids.shape, 1, 1)))
         module._fuse = lambda hidden, embeddings: hidden + embeddings
         self._bind(module, cp_size=1, cp_rank=0, cp_group=None, tp_size=4, tp_rank=2)
@@ -93,7 +93,7 @@ class TestEngramSPAlignment(unittest.TestCase):
                     table.bind_planned_shard(vp_rank=0, vp_size=1)
                     table.weight = torch.nn.Parameter(torch.full((4, 1), 3.0))
                     hidden = full_hidden.chunk(tp_size, dim=1)[tp_rank].clone().requires_grad_(True)
-                    module = Engram(config=small_config(), engram_storage_backend="host")
+                    module = Engram(small_config(storage_backend="host"), 0)
                     module.embed = table
                     module._fuse = lambda states, embeddings: 2 * states + embeddings.unsqueeze(-1)
                     cp_group = object() if cp_size > 1 else None

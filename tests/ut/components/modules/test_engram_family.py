@@ -56,8 +56,8 @@ def independent_fusion(member, hidden, ids, starts=None, mask=None):
 
 def check_device(device="cpu", dtype=torch.float32):
     """Compare actual replacement math, gradients, update and reconstruction."""
-    source = EngramModule(config=config()).to(device=device, dtype=dtype)
-    reference = EngramModule(config=config()).to(device=device, dtype=dtype)
+    source = EngramModule(config(), 0).to(device=device, dtype=dtype)
+    reference = EngramModule(config(), 0).to(device=device, dtype=dtype)
     reference.load_state_dict(source.state_dict())
     container = torch.nn.Module()
     container.engram = source
@@ -84,7 +84,7 @@ def check_device(device="cpu", dtype=torch.float32):
         torch.optim.SGD(model.parameters(), lr=0.001, foreach=False).step()
     torch.testing.assert_close(member(hidden.detach(), ids, starts, mask),
                                independent_fusion(reference, other.detach(), ids, starts, mask), **tolerance)
-    restored = Engram(config=config()).to(device=device, dtype=dtype)
+    restored = Engram(config(), 0).to(device=device, dtype=dtype)
     restored.load_state_dict(member.state_dict())
     torch.testing.assert_close(restored(hidden.detach(), ids, starts, mask),
                                member(hidden.detach(), ids, starts, mask), **tolerance)
@@ -102,13 +102,13 @@ class TestEngramFamily(unittest.TestCase):
         """Model configs need attributes, without inheriting an example config."""
         settings = {"assets": assets(), "layer_id": 0, "hidden_size": 8, "hc_mult": 2, "embedding_dim": 4,
                     "padded_num_embeddings": None, "eps": 1e-6, "clamp_value": 1e-6}
-        member = Engram(config=SimpleNamespace(**settings))
+        member = Engram(SimpleNamespace(**settings), 0)
         self.assertEqual(member.padded_num_embeddings, member.logical_num_embeddings)
         replacement = Engram(module=member)
         self.assertIs(replacement.embed, member.embed)
         for change in ({"hidden_size": 0}, {"eps": float("nan")}, {"padded_num_embeddings": 1}):
             with self.subTest(change=change), self.assertRaises(ValueError):
-                Engram(config=SimpleNamespace(**{**settings, **change}))
+                Engram(SimpleNamespace(**{**settings, **change}), 0)
 
     def test_math_and_replacement(self):
         """Preserve the supported source contract and actual gradients."""
@@ -135,7 +135,7 @@ class TestEngramFamily(unittest.TestCase):
     def test_meta_assets_and_restore(self):
         """Non-persistent hash buffers rebuild from assets after to_empty."""
         with torch.device("meta"):
-            member = Engram(config=config())
+            member = Engram(config(), 0)
         member.to_empty(device="cpu")
         member.reset_parameters()
         rebuild_materialized_state(member, MaterializationContext("random_init", torch.device("cpu")))
@@ -151,7 +151,7 @@ class TestEngramFamily(unittest.TestCase):
         cfg = EngramConfig(original_assets, 0, 8, 2, 4)
         original_assets["token_map"][1] = 9
         self.assertEqual(cfg.assets["token_map"][1], 1)
-        member = Engram(config=cfg)
+        member = Engram(cfg, 0)
         member.embed.requires_grad_(False)
         ids = torch.tensor([[1,2,3]])
         x = torch.randn(1,3,2,8,requires_grad=True)

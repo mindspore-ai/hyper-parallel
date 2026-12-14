@@ -14,7 +14,6 @@ model:
     text_config:
       quantization_config: null
       use_cache: false
-      moonep: false
       num_nextn_predict_layers: 0  # Set to 1 for joint MTP training.
       mtp_loss_scaling_factor: 0.3
     vision_config:
@@ -42,6 +41,8 @@ accelerator:
   tp_size: 4
   cp_size: 2
   ep_size: 64
+  ep_config:
+    moonep: false
   pp_size: 4
   sequence_parallel: true
   loss_parallel: false

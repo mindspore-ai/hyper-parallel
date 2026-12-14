@@ -43,7 +43,7 @@ def _model(backend: str = "device") -> torch.nn.Module:
     with torch.device("meta"):
         model = torch.nn.Module()
         model.config = config
-        model.engram = Engram(config=_engram_config(config, 0, assets), engram_storage_backend=backend)
+        model.engram = Engram(_engram_config(config, 0, assets), 0)
     return model
 
 

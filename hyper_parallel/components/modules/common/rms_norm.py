@@ -41,52 +41,16 @@ class RMSNormModule(torch.nn.Module):
         if not isfinite(eps) or eps <= 0:
             raise ValueError("RMSNorm eps must be finite and positive")
 
-    def __init__(
-        self,
-        *,
-        hidden_size: int | None = None,
-        eps: float = 1e-6,
-        module: torch.nn.Module | None = None,
-        module_fqn: str = "",
-        context: Mapping[str, Any] | None = None,
-    ) -> None:
-        """Build a direct-scale RMSNorm or replace an existing module.
+    def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
+        """Initialize a direct-scale RMSNorm with the Transformers call signature.
 
         Args:
             hidden_size: Normalized width for direct construction.
             eps: Normalization epsilon for direct construction.
-            module: Optional source module whose parameter layout is preserved.
-            module_fqn: Fully qualified source-module name supplied by replacement.
-            context: Replacement context supplied by Trainer.
-
-        Raises:
-            TypeError: If the source module does not expose a supported RMSNorm contract.
-            ValueError: If the resolved width or epsilon is invalid.
         """
         super().__init__()
         self.eps = eps
         self.hidden_size = hidden_size
-        del module_fqn, context
-        if module is not None:
-            if not isinstance(getattr(module, "weight", None), torch.nn.Parameter):
-                raise TypeError("RMSNorm source module must expose an nn.Parameter weight")
-            source_eps = getattr(module, "eps", None)
-            if source_eps is None:
-                source_eps = getattr(module, "variance_epsilon", None)
-            if source_eps is None:
-                raise TypeError(
-                    "RMSNorm source module must expose eps or variance_epsilon"
-                )
-            self.eps = float(source_eps)
-            self.hidden_size = getattr(module, "hidden_size", module.weight.numel())
-            if module.weight.ndim != 1:
-                raise ValueError("RMSNorm source weight must be one-dimensional")
-            self._validate_settings(self.hidden_size, self.eps)
-            if self.hidden_size != module.weight.numel():
-                raise ValueError("RMSNorm source hidden_size must match its weight size")
-            self.weight = module.weight
-            self.train(module.training)
-            return
         self._validate_settings(self.hidden_size, self.eps)
         self.weight = torch.nn.Parameter(torch.ones(self.hidden_size))
 
@@ -118,37 +82,18 @@ class RMSNormModule(torch.nn.Module):
 class OffsetRMSNormModule(torch.nn.Module):
     """Selectable RMSNorm retaining offset parameters and using ``1 + weight`` in FP32."""
 
-    def __init__(
-        self,
-        *,
-        hidden_size: int | None = None,
-        eps: float = 1e-6,
-        module: torch.nn.Module | None = None,
-        module_fqn: str = "",
-        context: Mapping[str, Any] | None = None,
-    ) -> None:
-        """Initialize zero offsets or reuse a unit-offset source module's parameter."""
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        """Initialize zero offsets with the Transformers call signature.
+
+        Args:
+            dim: Width of the normalized dimension.
+            eps: Normalization epsilon.
+        """
         super().__init__()
         self.eps = eps
-        self.hidden_size = hidden_size
-        del module_fqn, context
-        if module is None:
-            RMSNormModule._validate_settings(self.hidden_size, self.eps)
-            self.weight = torch.nn.Parameter(torch.zeros(self.hidden_size))
-            return
-        if not isinstance(getattr(module, "weight", None), torch.nn.Parameter) or not hasattr(module, "eps"):
-            raise TypeError(
-                "OffsetRMSNorm source module must expose weight and eps"
-            )
-        self.eps = module.eps
-        self.hidden_size = getattr(module, "hidden_size", module.weight.numel())
-        if module.weight.ndim != 1:
-            raise ValueError("OffsetRMSNorm source weight must be one-dimensional")
+        self.hidden_size = dim
         RMSNormModule._validate_settings(self.hidden_size, self.eps)
-        if self.hidden_size != module.weight.numel():
-            raise ValueError("OffsetRMSNorm source hidden_size must match its weight size")
-        self.weight = module.weight
-        self.train(module.training)
+        self.weight = torch.nn.Parameter(torch.zeros(self.hidden_size))
 
     def reset_parameters(self) -> None:
         """Restore zero offsets after meta materialization."""
@@ -177,12 +122,47 @@ class OffsetRMSNormModule(torch.nn.Module):
         return rms_norm_fp32_affine(x, scale, self.eps)
 
 
+def _build_rms_norm(
+    member: type[RMSNormModule], *, config: Any, module: torch.nn.Module | None,
+    context: Mapping[str, Any], hidden_size: int | None = None, eps: float = 1e-6,
+) -> RMSNormModule:
+    """Construct the selected member or adopt a source layer's parameters."""
+    del config, context
+    if module is None:
+        if hidden_size is None:
+            raise ValueError("RMSNorm hidden_size must be a positive integer")
+        return member(hidden_size, eps)
+    if hidden_size is not None or eps != 1e-6:
+        raise TypeError("RMSNorm hidden_size and eps are only used to construct a new layer")
+
+    weight = getattr(module, "weight", None)
+    if not isinstance(weight, torch.nn.Parameter):
+        raise TypeError("RMSNorm source module must expose an nn.Parameter weight")
+    source_eps = getattr(module, "eps", None)
+    if source_eps is None:
+        source_eps = getattr(module, "variance_epsilon", None)
+    if source_eps is None:
+        raise TypeError("RMSNorm source module must expose eps or variance_epsilon")
+    eps = float(source_eps)
+    hidden_size = getattr(module, "hidden_size", weight.numel())
+    if weight.ndim != 1:
+        raise ValueError("RMSNorm source weight must be one-dimensional")
+    member._validate_settings(hidden_size, eps)
+    if hidden_size != weight.numel():
+        raise ValueError("RMSNorm source hidden_size must match its weight size")
+
+    result = member(hidden_size, eps)
+    result.weight = weight
+    result.train(module.training)
+    return result
+
+
 @module_replacement
 def RMSNorm(  # pylint: disable=invalid-name
-    *, hidden_size: int | None = None, eps: float = 1e-6, module: torch.nn.Module | None = None,
+    hidden_size: int | None = None, eps: float = 1e-6, *, module: torch.nn.Module | None = None,
     module_fqn: str = "", context: Mapping[str, Any] | None = None, mesh: Any = None,
 ) -> torch.nn.Module:
-    """Build selectable RMSNorm from explicit dimensions or a source module."""
+    """Build selectable RMSNorm from a width and epsilon or from a source layer."""
     return build_family(RMSNorm, hidden_size=hidden_size, eps=eps, module=module,
                         module_fqn=module_fqn, context=context, mesh=mesh)
 
@@ -190,22 +170,52 @@ def RMSNorm(  # pylint: disable=invalid-name
 register_module_family(ModuleFamily(
     name="rms_norm", baseline=RMSNorm,
     variants={"base": "hyper_parallel.components.modules.common.rms_norm.RMSNormModule"},
-    default_variant="base",
+    default_variant="base", member_builder=_build_rms_norm,
 ))
+
+
+def _build_offset_rms_norm(
+    member: type[OffsetRMSNormModule], *, config: Any, module: torch.nn.Module | None,
+    context: Mapping[str, Any], dim: int | None = None, eps: float = 1e-6,
+) -> OffsetRMSNormModule:
+    """Construct the selected class and reuse the original offset weight on replacement."""
+    del config, context
+    if module is None:
+        if dim is None:
+            raise ValueError("OffsetRMSNorm dim must be a positive integer")
+        return member(dim, eps)
+    if dim is not None or eps != 1e-6:
+        raise TypeError("OffsetRMSNorm dim and eps are only used to construct a new layer")
+
+    weight = getattr(module, "weight", None)
+    if not isinstance(weight, torch.nn.Parameter) or not hasattr(module, "eps"):
+        raise TypeError("OffsetRMSNorm source module must expose weight and eps")
+    eps = module.eps
+    hidden_size = getattr(module, "hidden_size", weight.numel())
+    if weight.ndim != 1:
+        raise ValueError("OffsetRMSNorm source weight must be one-dimensional")
+    RMSNormModule._validate_settings(hidden_size, eps)
+    if hidden_size != weight.numel():
+        raise ValueError("OffsetRMSNorm source hidden_size must match its weight size")
+
+    result = member(hidden_size, eps)
+    result.weight = weight
+    result.train(module.training)
+    return result
 
 
 @module_replacement
 def OffsetRMSNorm(  # pylint: disable=invalid-name
-    *, hidden_size: int | None = None, eps: float = 1e-6, module: torch.nn.Module | None = None,
+    dim: int | None = None, eps: float = 1e-6, *, module: torch.nn.Module | None = None,
     module_fqn: str = "", context: Mapping[str, Any] | None = None, mesh: Any = None,
 ) -> torch.nn.Module:
     """Build selectable RMSNorm while retaining the source's offset parameters and state."""
-    return build_family(OffsetRMSNorm, hidden_size=hidden_size, eps=eps, module=module,
+    return build_family(OffsetRMSNorm, dim=dim, eps=eps, module=module,
                         module_fqn=module_fqn, context=context, mesh=mesh)
 
 
 register_module_family(ModuleFamily(
     name="offset_rms_norm", baseline=OffsetRMSNorm,
     variants={"base": "hyper_parallel.components.modules.common.rms_norm.OffsetRMSNormModule"},
-    default_variant="base",
+    default_variant="base", member_builder=_build_offset_rms_norm,
 ))

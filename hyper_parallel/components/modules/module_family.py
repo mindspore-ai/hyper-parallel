@@ -17,13 +17,17 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from importlib import import_module
 from math import isfinite
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Callable, Optional
+
+from hyper_parallel.components.modules.config import resolve_optimized_modules
 
 if TYPE_CHECKING:
     from torch import nn
@@ -74,12 +78,28 @@ class ModuleFamily:
     topology_axes: tuple[str, ...] = ()
     # Model semantics may derive selectors without exposing extra factory arguments.
     derive_selectors: Callable | None = None
+    # Optional member_builder(member, *, config, module, context, **options) for a selected class.
+    member_builder: Callable | None = None
+    # Map model and job settings to family arguments; explicit requests take precedence.
+    # The hook receives optimized_modules separately from the job context.
+    option_mapper: Callable | None = None
+
+    @property
+    def replacement_signature(self) -> inspect.Signature:
+        """Return the keyword-only options exposed by a deferred replacement."""
+        signature = inspect.signature(self.baseline)
+        return signature.replace(parameters=[
+            parameter for parameter in signature.parameters.values()
+            if parameter.kind is inspect.Parameter.KEYWORD_ONLY and parameter.name not in _REPLACEMENT_RESOURCES
+        ])
 
 
 # Keep the baseline in the value so its identity cannot be reused while registered.
 _FAMILIES: dict[int, ModuleFamily] = {}
+_FAMILY_MODEL_CONFIGS: ContextVar[tuple[Any, ...]] = ContextVar("family_model_configs", default=())
 _SELECTOR_TYPES = (bool, int, float, str)
-_RESERVED_SELECTORS = frozenset({"_target_", "target_path", "module", "module_fqn", "context", "mesh"})
+_REPLACEMENT_RESOURCES = frozenset({"module", "module_fqn", "context", "mesh"})
+_RESERVED_SELECTORS = _REPLACEMENT_RESOURCES | {"_target_", "target_path"}
 
 
 def _validate_selector_value(family: ModuleFamily, name: str, value: Any) -> None:
@@ -195,6 +215,10 @@ def register_module_family(family: ModuleFamily) -> None:
         raise TypeError("ModuleFamily parallel_spec must be callable")
     if family.derive_selectors is not None and not callable(family.derive_selectors):
         raise TypeError("ModuleFamily derive_selectors must be callable")
+    if family.member_builder is not None and not callable(family.member_builder):
+        raise TypeError("ModuleFamily member_builder must be callable")
+    if family.option_mapper is not None and not callable(family.option_mapper):
+        raise TypeError("ModuleFamily option_mapper must be callable")
     snapshot = replace(
         family,
         variants=MappingProxyType(dict(family.variants)),
@@ -309,7 +333,7 @@ def resolve_module_family_target(target: Callable, arguments: Mapping) -> tuple[
     if family is None:
         return target, args
     if family.default_variant is not None:
-        _validate_deferred_arguments(family, args)
+        _validate_deferred_arguments(family, args, replacement=True)
         return target, args
     target, _, _ = _select_variant(family, args)
     target_signature = inspect.signature(target)
@@ -325,9 +349,12 @@ def resolve_module_family_target(target: Callable, arguments: Mapping) -> tuple[
     return target, args
 
 
-def _validate_deferred_arguments(family: ModuleFamily, args: Mapping[str, Any]) -> None:
+def _validate_deferred_arguments(
+    family: ModuleFamily, args: Mapping[str, Any], *, replacement: bool = False,
+) -> None:
     """Validate a new-family request without choosing a topology-dependent member."""
-    allowed = set(inspect.signature(family.baseline).parameters) - {"module", "module_fqn", "context", "mesh"}
+    signature = family.replacement_signature if replacement else inspect.signature(family.baseline)
+    allowed = set(signature.parameters) - _REPLACEMENT_RESOURCES
     unknown = set(args) - allowed
     if unknown:
         raise TypeError(f"ModuleFamily {family.name}: unknown replacement arguments: {sorted(unknown)}")
@@ -484,6 +511,16 @@ def _context_from_mesh(mesh: Any, context: Mapping[str, Any] | None) -> Mapping[
     return result
 
 
+@contextmanager
+def _family_model_config_scope(model_configs: tuple[Any, ...]) -> Iterator[None]:
+    """Provide the model config to direct family calls while constructing a model."""
+    token = _FAMILY_MODEL_CONFIGS.set(model_configs)
+    try:
+        yield
+    finally:
+        _FAMILY_MODEL_CONFIGS.reset(token)
+
+
 def resolve_family(
     request: FamilyRequest, *, context: Mapping[str, Any] | None = None,
     config: Any = None, module: nn.Module | None = None,
@@ -503,6 +540,16 @@ def resolve_family(
     context = context or {}
     axes = _axis_sizes(context)
     args = deepcopy(dict(request.kwargs))
+    if family.option_mapper is not None:
+        source_config = config if module is None else getattr(module, "config", None)
+        model_configs = context.get("module_configs", ())
+        if module is None:
+            model_configs = (*model_configs, *_FAMILY_MODEL_CONFIGS.get())
+        optimized_modules = resolve_optimized_modules(source_config, *model_configs)
+        config_options = family.option_mapper(
+            config=config, module=module, context=context, arguments=args, optimized_modules=optimized_modules,
+        )
+        args = {**config_options, **args}
     if family.derive_selectors is not None:
         derived = family.derive_selectors(config=config if config is not None else args.get("config"), module=module)
         if not isinstance(derived, Mapping) or set(derived) - set(family.selector_specs):
@@ -594,7 +641,15 @@ def _build_family_member(
     if member.family.validate is not None:
         member.family.validate(config=config, module=module, context=context, member=member)
     config = deepcopy(config)
-    result = member.constructor(**_constructor_arguments(member, config, module, module_fqn, context))
+    if member.family.member_builder is None or not isinstance(member.constructor, type):
+        result = member.constructor(**_constructor_arguments(member, config, module, module_fqn, context))
+    else:
+        options = (dict(member.arguments) if member.family.option_mapper is not None
+                   else {name: member.arguments[name] for name in request.kwargs})
+        builder_context = MappingProxyType({**context, "module_fqn": module_fqn})
+        result = member.family.member_builder(
+            member.constructor, config=config, module=module, context=builder_context, **options,
+        )
     if not isinstance(result, torch_nn.Module):
         raise TypeError("a family constructor must return nn.Module")
     requires_reset = _validate_initialization_contract(result)
@@ -632,8 +687,9 @@ def build_family(
         The concrete member with construction provenance. Logical/meta builds finish physical work at runtime.
 
     Note:
-        The family validator receives all public options. Each concrete constructor receives
-        only the options it explicitly declares; unknown public argument names still raise.
+        The family validator receives all public options. By default, concrete constructors receive
+        only the options they explicitly declare. A member builder receives the request's options
+        and any defaults resolved from the model or job. Unknown public argument names still raise.
         Families without a config argument may construct directly from explicit keyword arguments.
     """
     request = _normalize_family_request(target, kwargs)

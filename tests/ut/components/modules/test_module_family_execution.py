@@ -37,7 +37,7 @@ class TestModuleFamilyExecution(unittest.TestCase):
         """
         modules = (
             RMSNorm(hidden_size=8, eps=1e-5),
-            OffsetRMSNorm(hidden_size=8, eps=1e-5),
+            OffsetRMSNorm(dim=8, eps=1e-5),
             MLP(config=SwiGLUMLPConfig(8, 12)),
             SharedExpert(config=SharedExpertConfig(8, 12, swiglu_limit=0.3)),
             SharedExpert(config=SharedExpertConfig(8, 12, swiglu_limit=0.3, activation_dtype="input")),

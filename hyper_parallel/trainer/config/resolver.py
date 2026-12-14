@@ -372,7 +372,9 @@ def _replace_target_path(
     if selector_spec is not None:
         return _replace_family_selector(config, parts, value, path=full_path)
 
-    signature = inspect.signature(config.callable)
+    family = get_module_family(config.requested_target) if isinstance(config, ReplacementTarget) else None
+    signature = (family.replacement_signature if family is not None and family.default_variant is not None
+                 else inspect.signature(config.callable))
     parameter = signature.parameters.get(name)
     has_var_kwargs = any(
         item.kind is inspect.Parameter.VAR_KEYWORD
@@ -666,7 +668,8 @@ def _resolve_replacement_target(node: object, *, path: str) -> Target[Any]:
         raise ConfigResolutionError(path, "replacement requires a mapping with _target_")
     target_path = node["_target_"]
     requested = import_target(target_path, location=f"{path}._target_")
-    if get_module_family(requested) is None:
+    family = get_module_family(requested)
+    if family is None:
         return _resolve_target(node, path=path)
     try:
         selected = ReplacementTarget(
@@ -675,14 +678,8 @@ def _resolve_replacement_target(node: object, *, path: str) -> Target[Any]:
         )
         if selected.low_precision_dtype_scheme is not None:
             return selected
-        selected_signature = inspect.signature(selected.callable)
-        if get_module_family(requested).default_variant is not None:
-            # The build pipeline supplies these resources after topology selection.
-            # Do not turn their Python defaults into user family arguments.
-            selected_signature = selected_signature.replace(parameters=[
-                parameter for name, parameter in selected_signature.parameters.items()
-                if name not in {"module", "module_fqn", "context", "mesh"}
-            ])
+        selected_signature = (family.replacement_signature if family.default_variant is not None
+                              else inspect.signature(selected.callable))
         for parameter in selected_signature.parameters.values():
             if parameter.kind is inspect.Parameter.POSITIONAL_ONLY and parameter.default is inspect.Parameter.empty:
                 raise TypeError(f"replacement parameter {parameter.name!r} must be callable by keyword")
@@ -691,11 +688,9 @@ def _resolve_replacement_target(node: object, *, path: str) -> Target[Any]:
             selected._kwargs, selected_signature,
             _target_hints(selected.callable, path=path), path=path,
         )
-        if get_module_family(requested).default_variant is not None:
-            # Deferred family factories receive these resources from model preparation.
-            # Constructor defaults must not become serialized user request arguments.
-            normalized = {name: value for name, value in normalized.items()
-                          if name not in {"module", "module_fqn", "context", "mesh"}}
+        if family.option_mapper is not None:
+            # Model and parallel defaults are only known when the family is built.
+            normalized = {name: normalized[name] for name in selected._kwargs}
         return selected.replace(**normalized)
     except (ValueError, TypeError, ImportError, AttributeError) as exc:
         raise ConfigResolutionError(path, str(exc)) from exc
