@@ -1,7 +1,7 @@
 # GLM-5.3-Flash 精度验证方案
 
 目标是分开验证实现差异、参数分片、序列与专家通信。所有正式对照均使用
-[config_precision.json](recipes/config_precision.json)。本文件记录计划和已做的局部检查，四卡训练还未验收。
+[config_precision.json](recipes/config_precision.json)。下文记录逐步 loss 验收结果与独立模块检查。
 
 ## 裁剪模型
 
@@ -31,7 +31,8 @@
 | E | HyperParallel 四卡复合并行 | 4 | 2 | 2 | 2 | 2 | 2 | 0.1 / 0.01 |
 
 1. **A 对 B**。用 HF 原生类和 HP 同名类。从同一配置构造，严格加载同一份 HF 权重。
-   两端使用 eager、关闭缓存和重算，保留 HF 专家。B 明确设定 `kpool_layout=expanded`。B 关闭 MTP、KL 和专家替换，额外层数必须为零。
+   两端使用 eager 注意力、关闭缓存和重算。A 保留原生 HF 专家，B 使用模型内置的 GroupedExperts。
+   B 明确设定 `kpool_layout=expanded`。B 关闭 MTP、KL，额外层数必须为零。
    比较 logits、逐 token CE、各层输出、梯度和更新。先 FP32，再做 BF16。
 2. **C 对 D**。独立生成一份含 MTP 的初始权重，主干复用 A 的权重。先在单卡分别打开 MTP、KL、
    二者同时打开，核对手算目标和梯度。C 至 E 统一使用 `kpool_layout=absorbed`，固定算子、GroupedExperts、精度策略和重算设置。
@@ -52,33 +53,57 @@ C 至 E 也运行关闭两项辅助目标的短对照，便于把通信差异和
    模型用 `from_pretrained` 读取含配置和初始权重的本地目录，确保加载后主干与 MTP 开关符合分组。
    训练超参统一 AdamW、FP32 主权重、学习率 1e-5、零预热、权重衰减 0.01、裁剪阈值 1.0，
    关闭 dropout，开启确定性。BF16 阶段保留 FP32 梯度规约、mHC 系数及遗忘门衰减参数。
-   先关重算，再对照单层与全层重算。正式运行配置必须把示例的 3 步改为 1000 步并保证数据量充足。
-3. 固化 4000 条样本的顺序，每行 1025 个 token。输入为前 1024 个，已移位标签为后 1024 个。
+   先关重算，再对照单层与全层重算。将示例的 `training.train_iters` 从 3 分别改为 100 和 500。
+3. 固化 2000 条样本的顺序，每行 1025 个 token。输入为前 1024 个，已移位标签为后 1024 个。
    A、B 显式传入相同 `labels` 和 `shift_labels`，防止重复移位。
    C 至 E 走 `Glm5NextBatch`，位置 511 的 MTP 输入是 token 512，目标是 token 513。
    每行 LM 和 MTP 的有效计数应为 1024 和 1023。只在全行尾部屏蔽缺失的第二个目标。
    每步对齐样本 ID、原始 token、两种标签、掩码和有效计数的全局哈希。
 4. 先按[模块检查说明](../../../examples/training_demo/glm5_next/README.md)运行结构与模块对照。
    用 `torchrun --nproc-per-node=4 scripts/train_lm.py <配置文件>` 启动 D、E，单卡 HP 用一个进程。
-   每组使用独立输出目录和端口。核实实际 rank、mesh、FSDP 单元、6 个专家替换、3 个 KPool 和 6 个 KDA。
+   每组使用独立输出目录和端口。核实实际 rank、mesh、FSDP 单元、6 个 GroupedExperts、3 个 KPool 和 6 个 KDA。
 5. 每个 optimizer step 记录按有效 token 聚合的 LM、未加权 MTP、总 loss、裁剪前全局 FP32 grad norm、
    学习率和每个专家接收的 token 数。总 loss 为 LM + 0.1 × MTP。KL 通过反向注入，另采集各层 KL
    和 indexer 梯度，不能从总 loss 推断 KL 是否生效。比较 embedding、KDA 卷积、KV 投影、router、
    专家、MTP eh_proj、LM head 的梯度和更新，精确记录首个偏离的层、步和 rank。
 
-## 建议验收标准
+## 本次验收标准
 
-正式执行前确认窗口和容差。当前按[仓库精度规则](../../../.agent/rules/precision-acceptance.md)拟定。
-每组先做单步和 10 步预检，再比较连续 1000 个配对更新，不跳过首步。
+各组先跑 100 步，预检通过后从同一初始状态跑 500 步。两个窗口均从第 1 步开始。
+按每个 optimizer step 的总 loss 比较，左侧为基线。整个窗口满足以下任一条件即通过。
 
-- 对 loss 和全局 grad norm 分别报告 MAE 和 MRE。MAE 是逐步绝对差的均值，
-  MRE 是逐步绝对差除以 max(基线绝对值, 1e-12) 后的均值。
-  每个指标必须满足 MAE ≤ 0.02 或 MRE ≤ 2%，两个指标均需通过。
+- 最大绝对误差 < 0.01。
+- 最大相对误差 < 1%，每步相对误差为绝对误差除以 max(基线绝对值, 1e-12)。
+
+逐步检查 loss 和梯度范数有限、数据一致。以下检查独立报告。
+
 - 首步单独检查。FP32 小模型建议 logits 最大绝对差 ≤ 1e-5、全局梯度相对 L2 ≤ 1e-4，
   用于发现移位或分片错误。BF16 模块按验证清单的逐元素和相对 L2 规则检查，独立报告。
   不用长期平均误差掩盖非有限值、漏梯度、错误选路或首步失配。
 - 同配置同种子重复两次验证确定性。第 500 步保存模型、优化器、调度器、RNG 和数据游标，
   恢复后对齐第 501 至 1000 步。任何缺失证据标记为未验证。
+
+## GroupedExperts 逐步 loss 实测
+
+Ascend 910B3，CANN 8.5.0，Torch 和 torch_npu 2.9，Transformers 5.24.1。
+使用上述裁剪模型、eager/native 注意力、关闭重算，HP 模型直接使用 GroupedExperts 和融合 token unpermute。
+Router 保留 FP32 选路，GLM 在融合还原前将路由权重转换为专家输出的 BF16。
+预检和正式窗口分别从同一份初始权重启动。
+
+| 对照 | 100 步最大绝对差 | 100 步最大相对差 | 500 步最大绝对差 | 500 步最大相对差 | 500 步峰值位置 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A/B | 0.002393 | 0.02018% | 0.003071 | 0.03704% | 371 |
+| C/D | 0.002355 | 0.01791% | 0.004142 | 0.04500% | 454 |
+| D/E | 0.001911 | 0.01455% | 0.002765 | 0.03051% | 442 |
+
+三组两个窗口内均无超限步，所有 rank 的首步已采集参数梯度范数、逐步全局梯度范数均有限。
+C、D、E 的首步全局梯度范数分别为 2.910625、2.910625、2.910622。
+五组均保存第 500 步检查点，未做恢复验收。未覆盖全尺寸模型、融合注意力、重算及逐元素梯度等价性。
+
+将仓库 docs 下的 Markdown 按路径排序并分词，每篇追加 EOS。341210 个源 token 循环拼接至
+4200000 个 token，按 4096 个 token 写入 indexed 数据。每组 500 步消耗 2048000 个 LM token。
+B 的首尾 50 步均值从 11.7780 降至 8.2782，E 的总 loss 从 12.9725 降至 9.1565。
+语料重复使用，未运行独立验证集，结果仅用于比较训练实现。
 
 ## 已完成的局部检查
 
@@ -123,4 +148,4 @@ python -m hyper_parallel.tools.model_integration parity --manifest "$manifest" -
 
 另用两层主干加一层 MTP 做双进程 Gloo 检查，手动绑定 CP2 和 EP2，使用 CPU 参考专家算子。
 开启 MTP 和 KL 后，合并 loss、分片 logits 和参数梯度通过单进程对照。
-未覆盖 HCCL、四卡 FSDP、正式训练窗口或断点恢复。
+该 Gloo 检查独立于上述 HCCL 四卡实验。

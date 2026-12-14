@@ -12,8 +12,7 @@ model:
   attn_implementation: eager
   freeze_config: model.visual*
 training:
-  epochs: 1
-  max_steps: 3
+  train_iters: 3
   eval_iters: 0
   global_batch_size: 4
   micro_batch_size: 1
@@ -38,14 +37,6 @@ fsdp_config:
       "model.language_model.layers.*.self_attn.forget_gate.dt_bias": {param_dtype: float32}
 activation_checkpoint:
   mode: full
-plan_overrides:
-  - match: "model.language_model.layers.*.mlp.experts"
-    replace:
-      kind: module
-      source_type: transformers.models.glm5_next.modeling_glm5_next.Glm5NextTextExperts
-      exact_type: true
-      implementation:
-        _target_: hyper_parallel.components.modules.GroupedExperts
 dataset:
   model_assets:
     chat_template: null

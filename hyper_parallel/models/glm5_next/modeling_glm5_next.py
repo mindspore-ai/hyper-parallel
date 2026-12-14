@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from functools import wraps
 from inspect import signature
 import math
@@ -28,13 +29,15 @@ from transformers.models.glm5_next.configuration_glm5_next import Glm5NextConfig
 from transformers.models.glm5_next.modeling_glm5_next import (
     Glm5NextForConditionalGeneration as HFGlm5NextForConditionalGeneration,
     Glm5NextModel as HFGlm5NextModel, Glm5NextPreTrainedModel,
-    Glm5NextTextModel as HFGlm5NextTextModel, Glm5NextTextForgetGate, Glm5NextVisionModel,
+    Glm5NextTextModel as HFGlm5NextTextModel, Glm5NextTextForgetGate, Glm5NextTextMoE, Glm5NextVisionModel,
 )
 
 from hyper_parallel.components.losses.chunked_cross_entropy import chunked_cross_entropy
-from hyper_parallel.components.modules import KPoolSparseAttention
+from hyper_parallel.components.modules import GroupedExperts, KPoolSparseAttention
 from hyper_parallel.components.modules.attention.kpool_sparse_attention.kpool_indexer import KPoolIndexer
-from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import GroupedExpertsModule
+from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import (
+    GroupedExpertsModule, moe_token_unpermute,
+)
 from hyper_parallel.models.materialization import register_rebuildable_buffer
 
 from . import TRAINING_ARCHITECTURE
@@ -69,6 +72,11 @@ def load_config(pretrained_model_name_or_path: str, *, linear_attention_backend:
     return config
 
 
+def _restore_expert_tokens(values: torch.Tensor, indices: torch.Tensor, probs: torch.Tensor) -> torch.Tensor:
+    """Keep FP32 routing decisions and match the fused backward's input dtypes."""
+    return moe_token_unpermute(values.contiguous(), indices.int(), probs.to(values.dtype).contiguous())
+
+
 class Glm5NextTextModel(HFGlm5NextTextModel):
     """Keep the HF decoder and forward document boundaries to the attention family."""
 
@@ -96,6 +104,13 @@ class Glm5NextTextModel(HFGlm5NextTextModel):
                 raise ValueError("GLM MTP requires exactly one next-token prediction layer")
             self.layers.append(Glm5NextMTP(config))
             self.post_init()
+
+        if getattr(config, "use_grouped_experts", True):
+            for layer in self.layers:
+                if isinstance(layer.mlp, Glm5NextTextMoE):
+                    experts = GroupedExperts(module=layer.mlp.experts, context={"num_layers": config.num_hidden_layers})
+                    experts.config = replace(experts.config, token_restore=_restore_expert_tokens)
+                    layer.mlp.experts = experts
 
     @torch.no_grad()
     def _init_weights(self, module: nn.Module) -> None:

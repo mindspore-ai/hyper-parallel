@@ -19,6 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -34,6 +35,7 @@ from hyper_parallel.components.modules.attention.kpool_sparse_attention.cp_kpool
     CPKPoolSparseAttentionModule,
 )
 from hyper_parallel.components.modules.moe.grouped_experts.ep.ep_grouped_experts import EPGroupedExperts
+from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import GroupedExpertsModule
 from hyper_parallel.components.ops import ops
 from hyper_parallel.data.parallel import DataLoaderParallelContext
 from hyper_parallel.models._transformers.model_builder import _initialize_model_weights
@@ -48,7 +50,6 @@ from hyper_parallel.tools.model_integration.evidence_store import EvidenceStore
 from hyper_parallel.tools.model_integration.glm5_next_validation import get_validation_spec
 from hyper_parallel.tools.model_integration.manifest import load_manifest
 from hyper_parallel.tools.model_integration.module_parity import ParityContext, run_module_parity
-from hyper_parallel.trainer.config.parallelism import entries_to_module_replacement_requests
 from hyper_parallel.trainer.config.resolver import resolve_config
 
 _ROOT = Path(__file__).resolve().parents[5]
@@ -71,6 +72,7 @@ class TestGlmFlash(unittest.TestCase):
         self.config = load_config(str(_CONFIG))
         self.config.vision_config.depth = 1
         text = self.config.text_config
+        text.use_grouped_experts = False  # CPU reference uses HF experts.
         text.num_hidden_layers = 2
         for name in ("layer_types", "mlp_layer_types", "indexer_types"):
             setattr(text, name, getattr(text, name)[2:4])
@@ -187,6 +189,39 @@ class TestGlmFlash(unittest.TestCase):
         indexer = model.model.language_model.layers[1].self_attn.indexer
         self.assertGreater(indexer.wq_b.weight.grad.abs().sum(), 0)
 
+    def test_grouped_expert_restore(self) -> None:
+        """Feature: GLM routed expert construction.
+        Description: Exercise the model's restore callback with a stand-in for the fused NPU kernel.
+        Expectation: Both the trunk and MTP preserve FP32 router gradients and match the expert output dtype.
+        """
+        text = self.config.text_config
+        del text.use_grouped_experts
+        text.mtp_weight = 0.1
+        model = Glm5NextForConditionalGeneration.from_config(self.config, attn_implementation="eager")
+        layers = model.model.language_model.layers
+        self.assertIsInstance(layers[0].mlp, hf.Glm5NextTextMLP)
+        indices = torch.tensor([1, 3, 2, 0], dtype=torch.int32)
+
+        def restore(values, order, weights):
+            self.assertEqual(order.dtype, torch.int32)
+            self.assertEqual(weights.dtype, values.dtype)
+            return (values.index_select(0, order).view(2, 2, -1) * weights.unsqueeze(-1)).sum(dim=1)
+
+        with patch("hyper_parallel.models.glm5_next.modeling_glm5_next.moe_token_unpermute", restore):
+            for layer in layers[1:]:
+                experts = layer.mlp.experts
+                self.assertIsInstance(experts, GroupedExpertsModule)
+                self.assertEqual(experts.config.routing_weight_mode, "output")
+                for dtype in (torch.float32, torch.bfloat16):
+                    values = torch.ones(4, text.hidden_size, dtype=dtype, requires_grad=True)
+                    weights = torch.tensor([[0.25, 0.75], [0.5, 0.5]], requires_grad=True)
+                    result = experts.unpermute(values, indices, weights, (2, text.hidden_size))
+                    torch.testing.assert_close(result, torch.ones_like(values[:2]))
+                    result.sum().backward()
+                    torch.testing.assert_close(weights.grad, torch.full_like(weights, text.hidden_size))
+                    expected = values.new_tensor([0.5, 0.25, 0.5, 0.75])
+                    torch.testing.assert_close(values.grad, expected[:, None].expand_as(values))
+
     def test_recipe_ownership(self) -> None:
         """Feature: Hybrid recipe.
         Description: Resolve real recipe actions and verify CP/EP adoption before physical sharding.
@@ -194,25 +229,31 @@ class TestGlmFlash(unittest.TestCase):
         """
         raw = yaml.safe_load(_RECIPE.read_text(encoding="utf-8"))
         # Dataset resolution compiles a platform-specific C++ extension.
-        fields = ("model", "accelerator", "plan_overrides", "fsdp_config", "optimizer")
+        self.assertNotIn("plan_overrides", raw)
+        fields = ("model", "accelerator", "fsdp_config", "optimizer")
         recipe = resolve_config({key: raw[key] for key in fields})
         config = recipe.model.config.build(pretrained_model_name_or_path=str(_CONFIG))
         self.assertEqual(config.text_config.linear_attention_backend, "ascendc")
         self.assertEqual(config.text_config.mhc_backend, "cann")
-        setup = SimpleNamespace(mesh_context=recipe.accelerator, module_replacement_requests=(
-            entries_to_module_replacement_requests(recipe.plan_overrides)))
+        setup = SimpleNamespace(mesh_context=recipe.accelerator, module_replacement_requests=())
         context = build_module_context(setup, config=config, model_spec=MODEL_SPEC)
         layout = SimpleNamespace(axis_sizes={"cp": 2, "ep": 2})
         with torch.device("meta"):
             model = Glm5NextForConditionalGeneration.from_config(config, attn_implementation="eager")
             original = dict(model.named_parameters())
+            routed = [m for m in model.modules() if isinstance(m, GroupedExpertsModule)]
+            self.assertEqual(len(routed), 43)
+            restore = routed[0].config.token_restore
+            self.assertIsNotNone(restore)
             with self.assertRaisesRegex(ValueError, "GroupedExperts"):
                 MODEL_SPEC.sharding(model=model, context=layout)
             model, _ = prepare_model_components(model, context)
         layers = model.model.language_model.layers
         self.assertEqual(sum(isinstance(layer.self_attn, CPGlmKimiDeltaAttentionModule) for layer in layers), 34)
         self.assertEqual(sum(isinstance(layer.self_attn, CPKPoolSparseAttentionModule) for layer in layers), 12)
-        self.assertEqual(sum(isinstance(module, EPGroupedExperts) for module in model.modules()), 43)
+        parallel = [m for m in model.modules() if isinstance(m, EPGroupedExperts)]
+        self.assertEqual(len(parallel), 43)
+        self.assertTrue(all(m.config.token_restore is restore for m in parallel))
         self.assertEqual(layers[3].self_attn.indexer_loss_coeff, 0.01)
         self.assertTrue(layers[3].self_attn.absorb_kv)
         self.assertTrue(layers[-1].self_attn.absorb_kv)

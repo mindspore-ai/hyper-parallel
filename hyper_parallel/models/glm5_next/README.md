@@ -12,8 +12,10 @@
 - Trainer 在分片前根据 mesh 选择 CP 模块。KPool 保留本地 Q 并收集 KV，
   KDA 按头执行 Ulysses，要求线性注意力头数能被 CP 整除。
   `components/` 负责 GLM 合并卷积、嵌套遗忘门、融合 mHC 和 MTP。
-- 单卡参考路径保留 HF 专家。训练配方将主干和 MTP 的 `mlp.experts` 替换为公共
-  `GroupedExperts`，沿专家维切分两组三维投影，保持 SwiGLU 截断和输出加权。
+- 模型构造时将主干和 MTP 的路由专家接入公共 `GroupedExperts`，复用 HF 的两组三维投影参数，
+  保持 SwiGLU 截断和输出加权。路由打分、选路和归一化保留 FP32。仅在 GLM 的
+  `token_restore` 中将权重转成专家输出的 dtype，避免 NPU 融合还原算子反向产生 NaN。
+  CPU 参考测试可显式设置 `config.text_config.use_grouped_experts = False` 以保留 HF 专家。
   EP 大于 1 时检查每层专家边界。路由器和共享专家由普通 FSDP 管理。
 
 ## MTP 与离线数据
