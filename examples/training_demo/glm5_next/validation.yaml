@@ -1,11 +1,11 @@
-# A5 structure and BF16 module parity. Run from the repository root.
+# GLM structure and BF16 module parity. Run from the repository root.
 schema_version: 2
 
 model:
-  adapter: Glm5NextTrainingForConditionalGeneration
+  adapter: Glm5NextForConditionalGeneration
   builder:
-    _target_: hyper_parallel.models.glm5_next.modeling_glm5_next.load_model
-    config_path: examples/training_demo/glm5_next/config_a5.json
+    _target_: hyper_parallel.tools.model_integration.glm5_next_validation.build_model
+    config_path: hyper_parallel/models/glm5_next/recipes/config_precision.json
 
 reference:
   revision: transformers-5.24.1

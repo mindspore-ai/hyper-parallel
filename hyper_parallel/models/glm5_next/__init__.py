@@ -12,6 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""GLM5 Next native training model."""
+"""GLM-5.3-Flash training model with optional Transformers dependencies."""
 
-TRAINING_ARCHITECTURE = "Glm5NextTrainingForConditionalGeneration"
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .modeling_glm5_next import Glm5NextForConditionalGeneration
+
+TRAINING_ARCHITECTURE = "Glm5NextForConditionalGeneration"
+__all__ = ["Glm5NextForConditionalGeneration"]
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve the HF model only when explicitly requested."""
+    if name == TRAINING_ARCHITECTURE:
+        return getattr(import_module(".modeling_glm5_next", __name__), name)
+    raise AttributeError(name)
