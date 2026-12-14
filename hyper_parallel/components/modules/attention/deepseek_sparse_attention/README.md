@@ -13,6 +13,9 @@ accelerator:
   tp_size: 1
   cp_size: 2
   sequence_parallel: false
+  cp_config:
+    dsa_kv_cp_strategy: allgather
+    dsa_comm_overlap: true
 
 plan_overrides:
   - match: "*.self_attn"
@@ -20,22 +23,20 @@ plan_overrides:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.DeepseekSparseAttention
-        kv_cp_size: 2
-        kv_cp_strategy: allgather
-        cp_comm_overlap: true
 ```
 
-CP 的三个配置参数写在 `replace.implementation` 下：
+CP 度数由 `accelerator.cp_size` 设置，通信选项写在 `accelerator.cp_config` 下。
 
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
-| `kv_cp_size` | `1` | 上下文并行大小，与 `accelerator.cp_size` 保持一致；1 表示不开启 CP。 |
-| `kv_cp_strategy` | `allgather` | KV 通信策略，当前仅支持 `allgather`。 |
-| `cp_comm_overlap` | `false` | 是否启用异步 KV 收集。 |
+| `dsa_kv_cp_strategy` | `allgather` | KV 通信策略，当前仅支持 `allgather`。 |
+| `dsa_comm_overlap` | `false` | 是否启用异步 KV 收集。 |
 
-TP 度和总 CP 度仍写在 `accelerator` 中，改 `accelerator.cp_size` 时须同步改 `kv_cp_size`。
 `*.self_attn` 匹配完整的注意力模块，框架自动选择本地或上下文并行实现；
 通用规则见 [Attention YAML 配置通用规则](../README.MD#yaml-配置通用规则)。
+
+`model.config_overrides.optimized_modules.dsa_dense_warm_up` 的 `true` 和 `false` 固定计算阶段，
+`null` 或省略时跟随模型的 `dsa_dense_warm_up` 状态。
 
 ## 参数切分：sparse_attention_sharding
 
@@ -88,10 +89,10 @@ Attention 初始化时根据模型配置和全局层号确定本层的 Full/Shar
 Shared 层返回同一个状态。
 
 ```python
-from hyper_parallel.components.modules import DeepseekSparseAttention
+from hyper_parallel.components.modules import DeepseekSparseAttentionModule
 
 attentions = [
-    DeepseekSparseAttention(config=config, layer_idx=layer_idx)
+    DeepseekSparseAttentionModule(config, layer_idx)
     for layer_idx in range(config.num_hidden_layers)
 ]
 ```

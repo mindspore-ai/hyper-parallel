@@ -1,10 +1,8 @@
 # DeepSeek-V3.2 single-device Trainer recipe.
 #
 # The model configuration, tokenizer, and weights come from the official
-# Hugging Face checkpoint. Parallel topology sections are intentionally
-# omitted, so Trainer defaults keep TP/CP/EP/PP and FSDP degrees at 1. The
-# DSA family selects its CP member when accelerator.cp_size is greater than 1;
-# set the attention's kv_cp_size to the same value when enabling CP.
+# Hugging Face checkpoint. The DSA family selects its CP member when
+# accelerator.cp_size is greater than 1.
 #
 # DeepSeek-V3.2 is a very large model; running this recipe requires a device
 # with enough memory for the selected checkpoint and optimizer states. Local
@@ -19,6 +17,10 @@ model:
   torch_dtype: bfloat16
   attn_implementation: eager
   force_hf: true
+  config_overrides:
+    optimized_modules:
+      # null follows the mutable model stage.
+      dsa_dense_warm_up: null
 
 training:
   epochs: 1
@@ -32,6 +34,12 @@ training:
   max_grad_norm: 1.0
   seed: 42
   enable_full_determinism: true
+
+accelerator:
+  cp_size: 1
+  cp_config:
+    dsa_kv_cp_strategy: allgather
+    dsa_comm_overlap: true
 
 plan_overrides:
   - match:
@@ -49,11 +57,6 @@ plan_overrides:
       implementation:
         _target_: >-
           hyper_parallel.components.modules.DeepseekSparseAttention
-        kv_cp_size: 1
-        kv_cp_strategy: allgather
-        cp_comm_overlap: true
-        # null follows dsa_dense_warm_up; true/false fixes the stage.
-        dense_warmup: null
   - match: "*.mlp.experts"
     replace:
       kind: module

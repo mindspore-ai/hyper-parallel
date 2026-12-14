@@ -108,7 +108,7 @@ class Stack(nn.Module):
         options = {} if roles is None else {"dsa_indexer_types": roles, "num_hidden_layers": len(roles)}
         model_config = config(dsa_index_share_loss=mode, dsa_dense_warm_up=warmup, **options)
         self.layers = nn.ModuleList([
-            DeepseekSparseAttention(config=model_config, layer_idx=i)
+            impl.DeepseekSparseAttentionModule(model_config, i)
             for i in range(model_config.num_hidden_layers)
         ])
         self.recompute = recompute
@@ -146,7 +146,7 @@ class TestIndexerShare(unittest.TestCase):
         )
         for model_config, expected in cases:
             with self.subTest(expected=expected):
-                layers = [DeepseekSparseAttention(config=model_config, layer_idx=i) for i in range(len(expected))]
+                layers = [impl.DeepseekSparseAttentionModule(model_config, i) for i in range(len(expected))]
                 self.assertEqual(tuple(layer._index_share_leader for layer in layers), expected)
                 self.assertEqual([layer.indexer is not None for layer in layers], [
                     i == leader for i, leader in enumerate(expected)
@@ -160,7 +160,7 @@ class TestIndexerShare(unittest.TestCase):
                 model_config = config(num_hidden_layers=2, dsa_indexer_types=roles)
                 hidden = torch.randn(1, 4, 16)
                 for i in range(2):
-                    layer = DeepseekSparseAttention(config=model_config, layer_idx=i)
+                    layer = impl.DeepseekSparseAttentionModule(model_config, i)
                     hidden, _ = layer(hidden)
                 self.assertEqual(index.call_count, 2)
                 self.assertEqual(loss.call_count, 2)
@@ -169,13 +169,13 @@ class TestIndexerShare(unittest.TestCase):
         """Invalid global layer IDs fail before allocating shared parameters."""
         for layer_idx in (None, -1, 3):
             with self.subTest(layer_idx=layer_idx), self.assertRaisesRegex(ValueError, "global layer_idx"):
-                DeepseekSparseAttention(config=config(), layer_idx=layer_idx)
+                impl.DeepseekSparseAttentionModule(config(), layer_idx)
 
     def test_conversion_uses_source_layer_idx(self) -> None:
         """Conversion retains both source layer identity and the owned projection weights."""
         source = nn.Module()
         source.config = config(layer_idx=2)
-        template = DeepseekSparseAttention(config=source.config, layer_idx=0)
+        template = impl.DeepseekSparseAttentionModule(source.config, 0)
         source.q_a_proj = nn.Linear(16, 8, bias=False)
         source.kv_a_proj_with_mqa = nn.Linear(16, 12, bias=False)
         for name in ("q_a_layernorm", "kv_a_layernorm", "q_b_proj", "kv_b_proj", "o_proj", "indexer"):
@@ -185,7 +185,12 @@ class TestIndexerShare(unittest.TestCase):
             with self.subTest(layer_idx=expected):
                 if removed is not None:
                     delattr(source, removed)
-                converted = DeepseekSparseAttention(module=source, layer_idx=0)
+                with patch.object(
+                    impl.DeepseekSparseAttentionModule, "__init__", autospec=True,
+                    side_effect=impl.DeepseekSparseAttentionModule.__init__,
+                ) as initialize:
+                    converted = DeepseekSparseAttention(module=source)
+                initialize.assert_called_once()
                 self.assertEqual(converted.layer_idx, expected)
                 self.assertIs(converted.q_b_proj.weight, source.q_b_proj.weight)
                 self.assertIs(converted.indexer, source.indexer if expected == 0 else None)
@@ -265,7 +270,7 @@ class TestIndexerShare(unittest.TestCase):
         """Deferred promotion retains Full and Shared parameter ownership and KL scales."""
         for layer_idx in (0, 1):
             with self.subTest(layer_idx=layer_idx):
-                source = DeepseekSparseAttention(config=config(), layer_idx=layer_idx, kv_cp_size=2)
+                source = DeepseekSparseAttention(config=config(layer_idx=layer_idx))
                 promoted, _ = prepare_model_components(source, {"cp_size": 2})
                 self.assertIsInstance(promoted, CPDeepseekSparseAttentionModule)
                 self.assertEqual(promoted.layer_idx, layer_idx)

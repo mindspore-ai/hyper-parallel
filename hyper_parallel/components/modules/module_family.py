@@ -74,6 +74,8 @@ class ModuleFamily:
     topology_axes: tuple[str, ...] = ()
     # Model semantics may derive selectors without exposing extra factory arguments.
     derive_selectors: Callable | None = None
+    # Optional member_builder(constructor, *, config, module, context) for the selected member.
+    member_builder: Callable | None = None
 
 
 # Keep the baseline in the value so its identity cannot be reused while registered.
@@ -195,6 +197,8 @@ def register_module_family(family: ModuleFamily) -> None:
         raise TypeError("ModuleFamily parallel_spec must be callable")
     if family.derive_selectors is not None and not callable(family.derive_selectors):
         raise TypeError("ModuleFamily derive_selectors must be callable")
+    if family.member_builder is not None and not callable(family.member_builder):
+        raise TypeError("ModuleFamily member_builder must be callable")
     snapshot = replace(
         family,
         variants=MappingProxyType(dict(family.variants)),
@@ -590,7 +594,10 @@ def _build_family_member(
     if member.family.validate is not None:
         member.family.validate(config=config, module=module, context=context, member=member)
     config = deepcopy(config)
-    result = member.constructor(**_constructor_arguments(member, config, module, module_fqn, context))
+    if member.family.member_builder is None:
+        result = member.constructor(**_constructor_arguments(member, config, module, module_fqn, context))
+    else:
+        result = member.family.member_builder(member.constructor, config=config, module=module, context=context)
     if not isinstance(result, torch_nn.Module):
         raise TypeError("a family constructor must return nn.Module")
     requires_reset = _validate_initialization_contract(result)
@@ -628,8 +635,8 @@ def build_family(
         The concrete member with construction provenance. Logical/meta builds finish physical work at runtime.
 
     Note:
-        The family validator receives all public options. Each concrete constructor receives
-        only the options it explicitly declares; unknown public argument names still raise.
+        The family validator receives all public options. By default, concrete constructors receive
+        only the options they explicitly declare. Unknown public argument names still raise.
         Families without a config argument may construct directly from explicit keyword arguments.
     """
     request = _normalize_family_request(target, kwargs)

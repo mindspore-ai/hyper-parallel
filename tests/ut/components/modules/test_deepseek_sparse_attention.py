@@ -15,8 +15,9 @@
 """CPU tests for sparse-attention construction, metadata and indexer scaling."""
 
 import unittest
+from inspect import signature
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -32,9 +33,11 @@ from hyper_parallel.components.modules.attention.deepseek_sparse_attention.cp_de
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention.deepseek_sparse_attention import (
     SparseAttentionSequenceMetadata,
 )
-from hyper_parallel.components.modules.module_family import FamilyRequest, build_family
-from hyper_parallel.distributed.module_binding import ParallelBinding
+from hyper_parallel.components.modules.module_family import FamilyRequest, build_family, get_family_build_info
+from hyper_parallel.distributed.mesh import DistributedSetup, MeshContext
+from hyper_parallel.distributed.module_binding import MeshBinding, ParallelBinding
 from hyper_parallel.models.module_build import prepare_model_components
+from hyper_parallel.trainer.config.parallelism import ContextParallelConfig, normalize_distributed_setup_overrides
 from tests.common.mark_utils import arg_mark
 
 
@@ -98,11 +101,14 @@ class TestDeepseekSparseAttention(unittest.TestCase):
         """
         for cp_size, expected_type in ((1, DeepseekSparseAttentionModule), (2, CPDeepseekSparseAttentionModule)):
             with self.subTest(cp_size=cp_size):
-                module = DeepseekSparseAttention(
-                    config=_config(), context={"cp_size": cp_size}, kv_cp_size=cp_size,
-                )
+                module = DeepseekSparseAttention(config=_config(), context={"cp_size": cp_size})
 
                 self.assertIs(type(module), expected_type)
+                selected_class = get_family_build_info(module).resolved.constructor
+                self.assertIs(selected_class, expected_type,
+                              f"CP size {cp_size} selected {selected_class}, expected {expected_type}")
+                parameters = tuple(signature(expected_type).parameters)
+                self.assertEqual(parameters, ("config", "layer_idx"), f"Unexpected DSA signature: {parameters}")
                 self.assertEqual(module.linear_qkv.weight.shape, (20, 16))
                 self.assertEqual(module.index_topk, 1024)
                 self.assertEqual({parameter.device.type for parameter in module.parameters()}, {"cpu"})
@@ -114,17 +120,28 @@ class TestDeepseekSparseAttention(unittest.TestCase):
         Description: Construct immediate and deferred requests without optional CP arguments.
         Expectation: Both paths retain the documented KV transport and overlap defaults.
         """
-        expected = {
-            "kv_cp_size": 1, "kv_cp_strategy": "allgather", "cp_comm_overlap": False,
-        }
+        context = {"cp_size": 2}
+        binding = ParallelBinding(MeshBinding(MeshContext(cp_size=2)), cp_context=Mock(size=2))
         for deferred in (False, True):
             with self.subTest(deferred=deferred):
                 if deferred:
-                    module = build_family(FamilyRequest(DeepseekSparseAttention, {}), config=_config())
+                    module = build_family(FamilyRequest(DeepseekSparseAttention, {}), config=_config(), context=context)
                 else:
-                    module = DeepseekSparseAttention(config=_config())
-                self.assertIs(type(module), DeepseekSparseAttentionModule)
-                self.assertEqual({name: getattr(module, name) for name in expected}, expected)
+                    module = DeepseekSparseAttention(config=_config(), context=context)
+                self.assertIs(type(module), CPDeepseekSparseAttentionModule)
+                module.bind_parallel(binding)
+                self.assertFalse(module.cp_comm_overlap, f"Unexpected default overlap: {module.cp_comm_overlap}")
+
+    def test_dense_stage_follows_model_config(self) -> None:
+        """The optimized model flag pins the stage or follows the layer's mutable state."""
+        for override, stage in ((None, False), (None, True), (True, False), (False, True)):
+            config = _config()
+            config.optimized_modules = {"dsa_dense_warm_up": override}
+            member = DeepseekSparseAttention(config=config)
+            member.dsa_dense_warm_up = stage
+            expected = stage if override is None else override
+            self.assertIs(member.use_dense_attention(), expected,
+                          f"Unexpected stage for override={override}, mutable stage={stage}")
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_cp_promotion_preserves_parameters_and_eval_mode(self) -> None:
@@ -137,8 +154,13 @@ class TestDeepseekSparseAttention(unittest.TestCase):
         parameters = dict(source.named_parameters())
         values = {name: parameter.detach().clone() for name, parameter in parameters.items()}
 
-        promoted = DeepseekSparseAttention(module=source, context={"cp_size": 2}, kv_cp_size=2)
+        with patch.object(
+            CPDeepseekSparseAttentionModule, "__init__", autospec=True,
+            side_effect=CPDeepseekSparseAttentionModule.__init__,
+        ) as initialize:
+            promoted = DeepseekSparseAttention(module=source, context={"cp_size": 2})
 
+        initialize.assert_called_once()
         self.assertIs(type(promoted), CPDeepseekSparseAttentionModule)
         self.assertFalse(promoted.training)
         self.assertEqual(set(dict(promoted.named_parameters())), set(parameters))
@@ -147,27 +169,22 @@ class TestDeepseekSparseAttention(unittest.TestCase):
             torch.testing.assert_close(parameter, values[name], rtol=0, atol=0)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
-    def test_deferred_cp_preparation_preserves_parameters_and_options(self) -> None:
+    def test_deferred_cp_preparation_preserves_parameters(self) -> None:
         """Feature: Deferred DSA topology preparation.
 
-        Description: Record CP options during CPU or meta construction and bind them later.
-        Expectation: Promotion preserves parameters, options and module mode.
+        Description: Construct on CPU or meta before the job CP size is known.
+        Expectation: Promotion preserves parameters and module mode.
         """
         for device in ("cpu", "meta"):
             with self.subTest(device=device):
                 config = _config()
                 config.device = device
-                source = DeepseekSparseAttention(config=config, kv_cp_size=2, cp_comm_overlap=True).eval()
+                source = DeepseekSparseAttention(config=config).eval()
                 parameters = dict(source.named_parameters())
                 self.assertIs(type(source), DeepseekSparseAttentionModule)
-                with self.assertRaises(ValueError):
-                    prepare_model_components(source, {"cp_size": 1})
-
                 promoted, _ = prepare_model_components(source, {"cp_size": 2})
 
                 self.assertIs(type(promoted), CPDeepseekSparseAttentionModule)
-                self.assertEqual(promoted.kv_cp_size, 2)
-                self.assertTrue(promoted.cp_comm_overlap)
                 self.assertFalse(promoted.training)
                 for name, parameter in promoted.named_parameters():
                     self.assertIs(parameter, parameters[name])
@@ -177,25 +194,12 @@ class TestDeepseekSparseAttention(unittest.TestCase):
     def test_cp_rejects_inconsistent_topology_and_unsupported_options(self) -> None:
         """Feature: DSA CP topology validation.
 
-        Description: Pass mismatched CP degrees, invalid KV sizes and removed options.
+        Description: Pass invalid CP degrees and removed options.
         Expectation: Unsupported requests fail during construction or deferred preparation.
         """
-        for cp_size, options in ((2, {}), (1, {"kv_cp_size": 2}), (4, {"kv_cp_size": 2})):
-            for deferred in (False, True):
-                with self.subTest(cp_size=cp_size, options=options, deferred=deferred), self.assertRaises(ValueError):
-                    if deferred:
-                        build_family(
-                            FamilyRequest(DeepseekSparseAttention, options), config=_config(),
-                            context={"cp_size": cp_size},
-                        )
-                    else:
-                        DeepseekSparseAttention(config=_config(), context={"cp_size": cp_size}, **options)
-        for value in (0, -1, True, 2.0):
-            with self.subTest(kv_cp_size=value), self.assertRaises(ValueError):
-                DeepseekSparseAttention(config=_config(), kv_cp_size=value)
-        with self.assertRaises(ValueError):
-            DeepseekSparseAttention(config=_config(), kv_cp_strategy="p2p")
-        for name, value in (("ulysses_cp_size", 2), ("kv_cp_load_balance", False)):
+        with self.assertRaisesRegex(ValueError, "cp_size"):
+            DeepseekSparseAttention(config=_config(), context={"cp_size": 0})
+        for name, value in (("kv_cp_size", 2), ("ulysses_cp_size", 2), ("kv_cp_load_balance", False)):
             with self.subTest(removed_argument=name):
                 with self.assertRaises(TypeError):
                     DeepseekSparseAttention(config=_config(), **{name: value})
@@ -209,10 +213,10 @@ class TestDeepseekSparseAttention(unittest.TestCase):
         Description: Bind a CP member to a runtime group with a different degree.
         Expectation: The incompatible CP context is rejected before attention execution.
         """
-        module = CPDeepseekSparseAttentionModule(config=_config(), kv_cp_size=2)
+        module = CPDeepseekSparseAttentionModule(_config(), 0)
         context = Mock(size=4, mesh=object())
         with self.assertRaises(ValueError):
-            module.bind_parallel(ParallelBinding(mesh_binding=Mock(), cp_context=context))
+            module.bind_parallel(ParallelBinding(MeshBinding(MeshContext(cp_size=2)), cp_context=context))
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_attention_mask_does_not_gate_local_or_cp_preflight(self) -> None:
@@ -227,7 +231,7 @@ class TestDeepseekSparseAttention(unittest.TestCase):
         module._validate_forward_inputs(hidden_states, local_mask, None, None, {})
 
         cp_module = DeepseekSparseAttention(
-            config=_config(), context={"tp_size": 2, "cp_size": 2}, kv_cp_size=2,
+            config=_config(), context={"tp_size": 2, "cp_size": 2},
         )
         cp_module._cp_context = SimpleNamespace(size=2, rank=1)
         metadata = cp_module.preflight_attention(
@@ -250,14 +254,18 @@ class TestDeepseekSparseAttention(unittest.TestCase):
         for overlap in (False, True):
             with self.subTest(cp_comm_overlap=overlap):
                 module = DeepseekSparseAttention(
-                    config=_config(), context={"cp_size": 2}, kv_cp_size=2, cp_comm_overlap=overlap,
+                    config=_config(), context={"cp_size": 2},
                 )
                 context = Mock(size=2, mesh=object())
                 context.gather_sequence.return_value = (bank, None)
                 receipt = Mock()
                 receipt.wait.return_value = (bank, None)
                 context.launch_gather_sequence.return_value = receipt
-                module.bind_parallel(ParallelBinding(mesh_binding=Mock(), cp_context=context))
+                mesh = MeshContext(cp_size=2)
+                cp_config = ContextParallelConfig(dsa_comm_overlap=overlap)
+                trainer_config = SimpleNamespace(accelerator=SimpleNamespace(cp_config=cp_config))
+                normalize_distributed_setup_overrides(DistributedSetup(mesh_context=mesh), trainer_config)
+                module.bind_parallel(ParallelBinding(MeshBinding(mesh), cp_context=context))
 
                 index, attention = module.prepare_key_bank(
                     (local, local, local.squeeze(-1)), (local, local, local, local), metadata,

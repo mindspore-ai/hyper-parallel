@@ -225,6 +225,7 @@ class MeshContext:
     sequence_parallel: bool = False
     loss_parallel: bool = False
     pp_mesh: Any = None
+    cp_config: Any = None
 
     @classmethod
     def from_layout(cls, layout: ParallelLayout) -> "MeshContext":

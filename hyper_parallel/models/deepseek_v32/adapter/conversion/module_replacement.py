@@ -45,9 +45,7 @@ def replace_deepseek_v32_sparse_attention(
     """Preserve the legacy replacement entry point through the sparse attention family."""
     from hyper_parallel.components.modules import DeepseekSparseAttention  # pylint: disable=C0415
 
-    return DeepseekSparseAttention(
-        module=module, module_fqn=module_fqn, context=context, kv_cp_size=context.get("cp_size", 1),
-    )
+    return DeepseekSparseAttention(module=module, module_fqn=module_fqn, context=context)
 
 
 @module_replacement

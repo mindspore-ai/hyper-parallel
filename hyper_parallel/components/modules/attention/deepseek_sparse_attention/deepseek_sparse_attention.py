@@ -464,39 +464,31 @@ class DeepseekSparseAttentionModule(nn.Module):
             raise ValueError("position_ids must have BS layout")
         return self._align_tokens(position_ids, -1, hidden_states.shape[1])
 
-    def _initialize_dimensions(self, module: nn.Module | None) -> None:
-        """Read main-attention and indexer dimensions from a source or config."""
+    def _initialize_dimensions(self) -> None:
+        """Read main-attention and indexer dimensions from the prepared config."""
         config = self.config
-        indexer = getattr(module, "indexer", None)
-        self.layer_idx = getattr(
-            module, "layer_idx", getattr(module, "layer_number", getattr(config, "layer_idx", None)),
-        )
-        self.num_heads = getattr(module, "num_heads", config.num_attention_heads)
-        self.q_lora_rank = getattr(module, "q_lora_rank", config.q_lora_rank)
-        self.kv_lora_rank = getattr(module, "kv_lora_rank", config.kv_lora_rank)
-        self.qk_rope_head_dim = getattr(module, "qk_rope_head_dim", config.qk_rope_head_dim)
-        self.qk_nope_head_dim = getattr(module, "qk_nope_head_dim", config.qk_nope_head_dim)
-        self.v_head_dim = getattr(module, "v_head_dim", config.v_head_dim)
+        self.num_heads = config.num_attention_heads
+        self.q_lora_rank = config.q_lora_rank
+        self.kv_lora_rank = config.kv_lora_rank
+        self.qk_rope_head_dim = config.qk_rope_head_dim
+        self.qk_nope_head_dim = config.qk_nope_head_dim
+        self.v_head_dim = config.v_head_dim
         self.qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
         if self.q_lora_rank is None:
             raise ValueError("DeepseekSparseAttention requires the Q-LoRA projection path")
-        self.index_head_dim = getattr(indexer, "head_dim", config.index_head_dim)
-        self.num_index_heads = getattr(
-            indexer,
-            "n_heads",
-            getattr(config, "index_n_heads", getattr(config, "index_num_attention_heads", None)),
-        )
+        self.index_head_dim = config.index_head_dim
+        self.num_index_heads = getattr(config, "index_n_heads", getattr(config, "index_num_attention_heads", None))
         if self.num_index_heads is None:
             raise ValueError("DeepseekSparseAttention requires the number of indexer heads")
-        self.index_topk = getattr(indexer, "index_topk", config.index_topk)
+        self.index_topk = config.index_topk
 
-    def _initialize_options(self, module: nn.Module | None) -> None:
-        """Read sparse attention options while preserving source scaling and RoPE conventions."""
+    def _initialize_options(self) -> None:
+        """Read sparse attention options from the prepared config."""
         config = self.config
-        self.scaling = getattr(module, "scaling", None)
+        self.scaling = getattr(config, "scaling", None)
         if self.scaling is None:
             self.scaling = self._config_scaling(config)
-        attention_dropout = getattr(module, "attention_dropout", getattr(config, "attention_dropout", 0.0))
+        attention_dropout = getattr(config, "attention_dropout", 0.0)
         if isinstance(attention_dropout, nn.Dropout):
             attention_dropout = attention_dropout.p
         if attention_dropout != 0.0:
@@ -504,24 +496,22 @@ class DeepseekSparseAttentionModule(nn.Module):
                 "DeepseekSparseAttention requires attention_dropout=0 because "
                 "the sparse-attention operator does not apply dropout"
             )
-        source_rotary_interleaved = getattr(module, "rotary_interleaved", getattr(config, "rotary_interleaved", None))
+        source_rotary_interleaved = getattr(config, "rotary_interleaved", None)
         if source_rotary_interleaved is None:
             source_rotary_interleaved = getattr(config, "rope_interleave", None)
         if source_rotary_interleaved is None:
             source_rotary_interleaved = getattr(config, "rope_interleaved", None)
         self.rotary_interleaved = bool(True if source_rotary_interleaved is None else source_rotary_interleaved)
-        self.index_rotary_interleaved = bool(
-            getattr(
-                getattr(module, "indexer", None), "rotary_interleaved",
-                getattr(config, "index_rope_interleaved", False),
-            )
-        )
+        self.index_rotary_interleaved = bool(getattr(config, "index_rope_interleaved", False))
         self.dsa_loss_coeff = getattr(config, "dsa_loss_coeff", 0.0)
         self.freeze_dsa = bool(getattr(config, "freeze_DSA", getattr(config, "freeze_dsa", False)))
-        self.dsa_dense_warm_up = bool(
-            getattr(module, "dsa_dense_warm_up", getattr(config, "dsa_dense_warm_up", False))
-        )
-        if getattr(module, "param_sink_number", getattr(config, "param_sink_number", 0)) > 0:
+        self.dsa_dense_warm_up = bool(getattr(config, "dsa_dense_warm_up", False))
+        options = getattr(config, "optimized_modules", None)
+        self._dense_warmup_override = (options.get("dsa_dense_warm_up") if isinstance(options, Mapping)
+                                       else getattr(options, "dsa_dense_warm_up", None))
+        if self._dense_warmup_override is not None and not isinstance(self._dense_warmup_override, bool):
+            raise ValueError("optimized_modules.dsa_dense_warm_up must be bool or null")
+        if getattr(config, "param_sink_number", 0) > 0:
             raise ValueError("DeepseekSparseAttention does not support the parameter-sink path")
 
     def _config_scaling(self, config: Any) -> float:
@@ -617,7 +607,7 @@ class DeepseekSparseAttentionModule(nn.Module):
             "config", "layer_idx", "num_heads", "q_lora_rank", "kv_lora_rank",
             "qk_rope_head_dim", "qk_nope_head_dim", "v_head_dim", "qk_head_dim", "index_head_dim",
             "num_index_heads", "index_topk", "scaling", "rotary_interleaved", "index_rotary_interleaved",
-            "dsa_loss_coeff", "aux_loss_coefficient", "freeze_dsa", "dsa_dense_warm_up",
+            "dsa_loss_coeff", "aux_loss_coefficient", "freeze_dsa", "dsa_dense_warm_up", "_dense_warmup_override",
             "_index_share_leader", "_retain_indexer_projections",
             "_q_latent_output_size", "_kv_latent_output_size", "_tp_size", "_tp_group",
         )
@@ -641,63 +631,22 @@ class DeepseekSparseAttentionModule(nn.Module):
         elif leader is not None and leader != self.layer_idx:
             self.aux_loss_coefficient = 0.0
 
-    def _initialize_layers(self, config: Any, module: nn.Module | None, layer_idx: int | None) -> None:
-        """Initialize a native layer or adopt its Transformer source parameters."""
-        self.config = config if module is None else module.config
-        if module is not None and getattr(self.config, "model_type", None) == "glm_moe_dsa":
-            raise TypeError("DeepSeek-V3.2 sparse attention does not support GLM's three-value output contract")
-        self._initialize_dimensions(module)
-        if module is None and layer_idx is not None:
-            self.layer_idx = layer_idx
-        self._initialize_options(module)
-        self._configure_indexer()
-        if module is None:
-            self._initialize_config_layers(config)
-        else:
-            self._initialize_source_layers(module)
-
-    def __init__(
-        self, *, config: Any = None, module: nn.Module | None = None,
-        layer_idx: int | None = None,
-        module_fqn: str = "", context: Mapping[str, Any] | None = None,
-        kv_cp_size: int = 1, kv_cp_strategy: str = "allgather",
-        cp_comm_overlap: bool = False, dense_warmup: bool | None = None,
-    ) -> None:
-        """Construct native sparse attention parameters, convert a source, or promote a local member.
+    def __init__(self, config: Any, layer_idx: int | None) -> None:
+        """Construct a DeepSeek-V3.2 sparse attention layer.
 
         Args:
-            config: Native dimensions/options, exclusive with module; optional dtype/device
-                select parameter placement. Otherwise the active Torch defaults apply.
-            module: Source attention or an unbound concrete family member.
-            layer_idx: Zero-based global layer index for direct construction; defaults to config.layer_idx if omitted.
-                Conversion and promotion retain the source module's layer index.
-            module_fqn: Source path supplied by replacement.
-            context: Logical construction context, without execution resources.
-            kv_cp_size: KV domain size retained for deferred family promotion.
-            kv_cp_strategy: KV transport, currently allgather.
-            cp_comm_overlap: Submit key-bank gathers asynchronously when enabled.
-            dense_warmup: None follows the mutable training stage; bool pins it.
+            config: Model dimensions and options, with optional parameter dtype and device.
+            layer_idx: Zero-based global layer index, required for index sharing.
         """
         super().__init__()
-        del module_fqn
-        if (config is None) == (module is None):
-            raise ValueError("DeepSeek-V3.2 sparse attention requires exactly one of config or module")
-        if not isinstance(kv_cp_size, int) or isinstance(kv_cp_size, bool) or kv_cp_size < 1:
-            raise ValueError("kv_cp_size must be a positive integer")
-        if kv_cp_strategy != "allgather":
-            raise ValueError("DeepSeek sparse attention supports only kv_cp_strategy='allgather'")
-        self._config_initialization = module is None or getattr(module, "_config_initialization", False)
-        self._tp_size = (context or {}).get("tp_size", 1)
+        self.config, self.layer_idx = config, layer_idx
+        self._config_initialization = True
+        self._tp_size = 1
         self._tp_group = None
-        self.kv_cp_size, self.kv_cp_strategy = kv_cp_size, kv_cp_strategy
-        self.cp_comm_overlap = cp_comm_overlap
-        self._dense_warmup_override = dense_warmup
-        if isinstance(module, DeepseekSparseAttentionModule):
-            self._reuse_local_member(module)
-        else:
-            self._initialize_layers(config, module, layer_idx)
-        if module is not None:
-            self.train(module.training)
+        self._initialize_dimensions()
+        self._initialize_options()
+        self._configure_indexer()
+        self._initialize_config_layers(config)
 
     def reset_parameters(self) -> None:
         """Initialize native/meta parameters without resetting converted source weights."""

@@ -556,19 +556,17 @@ def kernel(module, value, *, enabled=None, **kwargs):
     assert not calls
 
 
-@pytest.mark.parametrize("override", [None, False, True])
-def test_dsa_constructor_keeps_dense_stage_override(override):
-    """The current native family constructor retains an explicit stage override."""
+def test_dsa_observation_uses_family_for_source_replacement():
+    """A native-signature DSA member is constructed through the source-aware factory."""
     owner = "hyper_parallel.components.modules.attention.deepseek_sparse_attention"
     rule = SourceObservation(
         match=("model.attn",), module_type="demo.Attention",
-        construction_kwargs=(f"dense_warmup={override!r}",),
+        replace_target=owner + ":DeepseekSparseAttention",
         construction={"implementation": owner + ":CPDeepseekSparseAttentionModule"},
     )
     spec = observed_constructor_spec(rule)
-    assert spec.new_ctor == "CPDeepseekSparseAttentionModule"
-    expected = () if override is None else (f"dense_warmup={override!r}",)
-    assert spec.keyword_args == expected
+    assert spec.new_ctor == "DeepseekSparseAttention", f"Unexpected DSA source replacement: {spec}"
+    assert spec.mode == "wrap_source", f"Unexpected DSA source construction mode: {spec.mode}"
 
 
 def test_wrapper_override_survives_observation_and_strategy_cache(monkeypatch):

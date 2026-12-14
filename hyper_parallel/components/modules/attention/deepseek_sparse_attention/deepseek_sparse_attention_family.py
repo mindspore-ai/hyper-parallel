@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from copy import copy
 from typing import Any
 
 from torch import nn
@@ -29,13 +30,12 @@ from hyper_parallel.distributed.module_binding import ParallelModuleSpec
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.replacement import module_replacement
 
+from .deepseek_sparse_attention import DeepseekSparseAttentionModule
+
 
 def validate_sparse_attention_family(*, config: Any, module: nn.Module | None, context: Any, member: Any) -> None:
     """Check logical topology before allocating native or replacement parameters."""
-    # Local/meta construction can retain a CP request before the job topology exists.
-    cp_size = context.get("cp_size")
-    if cp_size is not None and member.arguments.get("kv_cp_size", 1) != cp_size:
-        raise ValueError("kv_cp_size must equal the job cp_size")
+    del context
     config = config if module is None else module.config
     if member.axis_sizes["pp"] > 1:
         raise ValueError("DeepSeek sparse attention does not support pipeline parallelism")
@@ -115,37 +115,83 @@ def sparse_attention_parallel_spec(*, module: nn.Module, member: Any) -> Paralle
     )
 
 
+def _source_attention_config(module: nn.Module) -> Any:
+    """Keep the source layer's overrides while building temporary parameters on meta."""
+    config = copy(module.config)
+    config.device = "meta"
+    if isinstance(module, DeepseekSparseAttentionModule):
+        return config
+    if getattr(config, "model_type", None) == "glm_moe_dsa":
+        raise TypeError("DeepSeek-V3.2 sparse attention does not support GLM's three-value output contract")
+
+    q_a_proj = getattr(module, "q_a_proj", None)
+    if q_a_proj is not None:
+        config.hidden_size = q_a_proj.in_features
+    config.num_attention_heads = getattr(module, "num_heads", config.num_attention_heads)
+    for name in ("q_lora_rank", "kv_lora_rank", "qk_rope_head_dim", "qk_nope_head_dim", "v_head_dim"):
+        setattr(config, name, getattr(module, name, getattr(config, name)))
+    indexer = getattr(module, "indexer", None)
+    config.index_head_dim = getattr(indexer, "head_dim", config.index_head_dim)
+    config.index_n_heads = getattr(
+        indexer, "n_heads", getattr(config, "index_n_heads", getattr(config, "index_num_attention_heads", None)),
+    )
+    config.index_topk = getattr(indexer, "index_topk", config.index_topk)
+    config.index_rope_interleaved = getattr(
+        indexer, "rotary_interleaved", getattr(config, "index_rope_interleaved", False),
+    )
+    for name in ("attention_dropout", "rotary_interleaved", "dsa_dense_warm_up", "param_sink_number"):
+        if hasattr(module, name):
+            setattr(config, name, getattr(module, name))
+    scaling = getattr(module, "scaling", None)
+    if scaling is not None:
+        config.scaling = scaling
+    return config
+
+
+def _build_deepseek_sparse_attention(
+    member: type[DeepseekSparseAttentionModule], *, config: Any, module: nn.Module | None, context: Any,
+) -> DeepseekSparseAttentionModule:
+    """Build the selected implementation or take over the original layer."""
+    if module is None:
+        result = member(config, getattr(config, "layer_idx", None))
+    else:
+        layer_idx = getattr(
+            module, "layer_idx", getattr(module, "layer_number", getattr(module.config, "layer_idx", None)),
+        )
+        result = member(_source_attention_config(module), layer_idx)
+        if isinstance(module, DeepseekSparseAttentionModule):
+            result._reuse_local_member(module)  # pylint: disable=protected-access
+        else:
+            result.config = module.config
+            result._initialize_source_layers(module)  # pylint: disable=protected-access
+        result._config_initialization = getattr(  # pylint: disable=protected-access
+            module, "_config_initialization", False,
+        )
+        result.train(module.training)
+    if "tp_size" in context:
+        result._tp_size = context["tp_size"]  # pylint: disable=protected-access
+    return result
+
+
 @module_replacement
 def DeepseekSparseAttention(  # pylint: disable=invalid-name
-    *, config: Any = None, module: nn.Module | None = None, layer_idx: int | None = None,
-    module_fqn: str = "",
+    *, config: Any = None, module: nn.Module | None = None, module_fqn: str = "",
     context: Any = None, mesh: Any = None,
-    kv_cp_size: int = 1, kv_cp_strategy: str = "allgather",
-    cp_comm_overlap: bool = False, dense_warmup: bool | None = None,
 ) -> nn.Module:
     """Build a local or CP member while retaining V3.2 source and checkpoint contracts.
 
     Args:
         config: Native attention dimensions and options; mutually exclusive with module.
         module: HF attention source or an already loaded unbound local member.
-        layer_idx: Zero-based global layer index for direct construction; defaults to config.layer_idx if omitted.
-            Conversion and promotion retain the source module's layer index.
         module_fqn: Source path supplied by the replacement executor.
         context: Logical job topology used for family selection.
         mesh: Optional existing MeshContext for shared layout planning and binding.
-        kv_cp_size: KV domain size; must equal the job CP size for this implementation.
-        kv_cp_strategy: KV transport; currently only allgather is supported.
-        cp_comm_overlap: Submit all key-bank gathers before waiting when true; defaults to False.
-        dense_warmup: None follows the mutable model stage; bool pins the stage.
 
     Returns:
         Concrete member retaining the requested family and parameter layout.
     """
     return build_family(
-        DeepseekSparseAttention, config=config, module=module, layer_idx=layer_idx,
-        module_fqn=module_fqn, context=context,
-        mesh=mesh, kv_cp_size=kv_cp_size, kv_cp_strategy=kv_cp_strategy,
-        cp_comm_overlap=cp_comm_overlap, dense_warmup=dense_warmup,
+        DeepseekSparseAttention, config=config, module=module, module_fqn=module_fqn, context=context, mesh=mesh,
     )
 
 
@@ -164,5 +210,5 @@ register_module_family(ModuleFamily(
     default_variant="local", parallel_axis="cp",
     variant_rules=(VariantRule({"parallel": True}, "cp"),),
     sharding=sparse_attention_sharding, validate=validate_sparse_attention_family,
-    parallel_spec=sparse_attention_parallel_spec,
+    parallel_spec=sparse_attention_parallel_spec, member_builder=_build_deepseek_sparse_attention,
 ))

@@ -216,12 +216,20 @@ class CPDeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
         context = binding.cp_context
         if context is None or context.size <= 1:
             raise ValueError("DeepSeek sparse-attention CP member requires an active CPContext")
-        if self.kv_cp_size != context.size:
-            raise ValueError("kv_cp_size must equal the bound CPContext size")
+        mesh = binding.mesh_binding.mesh_context
+        if mesh.cp_size != context.size:
+            raise ValueError("Job cp_size must equal the bound CPContext size")
         if self._cp_context is not None and self._cp_context.mesh is not context.mesh:
             raise ValueError("DeepSeek sparse-attention CP member already belongs to another mesh")
+        options = getattr(mesh, "cp_config", None)
+        if getattr(options, "dsa_kv_cp_strategy", "allgather") != "allgather":
+            raise ValueError("DeepSeek sparse attention supports only dsa_kv_cp_strategy='allgather'")
+        overlap = getattr(options, "dsa_comm_overlap", False)
+        if not isinstance(overlap, bool):
+            raise ValueError("dsa_comm_overlap must be bool")
         super().bind_parallel(binding)
         self._cp_context = context
+        self.cp_comm_overlap = overlap
 
     def prepare_key_bank(
         self, index_states: tuple[torch.Tensor, ...], attention_states: tuple[torch.Tensor, ...],
