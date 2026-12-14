@@ -178,11 +178,12 @@ Scan the QR code below to follow HyperParallel on REDnote (account: `hyperparall
 ## 📄 Technical Reports
 
 1. W. Xue et al., “HyperInfraRSI: Evidence-Guided Optimization of Distributed Model Training,” [arXiv:2612.05885](https://arxiv.org/abs/2612.05885), 2026.
-2. M. Sun et al., “HyperParallel-FSDP: Topology-Aware Fully Sharded Training with Layout-Driven Muon on Ascend SuperPods,” [arXiv:2609.21594](https://arxiv.org/abs/2609.21594), 2026.
-3. C. Li et al., “HyperParallel-Mpipe: A Composable Algebra System for Optimizing MLLM Training over Supernode Clusters,” [arXiv:2607.03229](https://arxiv.org/abs/2607.03229), 2026.
-4. Z. Jin et al., “HyperParallel-MoE: Multi-Core Interleaved Scheduling for Fast MoE Training on Ascend NPUs,” [arXiv:2605.23764](https://arxiv.org/abs/2605.23764), 2026.
-5. X. Zhang et al., “HyperParallel: A Supernode-Affinity AI Framework,” [arXiv:2603.03731](https://arxiv.org/abs/2603.03731), 2026.
-6. F. Liu et al., “HyperOffload: Graph-Driven Hierarchical Memory Management for Large Language Models on SuperNode Architectures,” [arXiv:2602.00748](https://arxiv.org/abs/2602.00748), 2026.
+2. Rubén Coll Sánchez et al., “AMAI: Algebraic Modelling of Distributed AI Computations for Symbolic Performance Analysis,” [SC26-W](https://www.computer.org/csdl/proceedings-article/sc-w/2026/122100c690/2lkuGIXkQh2), 2026.
+3. M. Sun et al., “HyperParallel-FSDP: Topology-Aware Fully Sharded Training with Layout-Driven Muon on Ascend SuperPods,” [arXiv:2609.21594](https://arxiv.org/abs/2609.21594), 2026.
+4. C. Li et al., “HyperParallel-Mpipe: A Composable Algebra System for Optimizing MLLM Training over Supernode Clusters,” [arXiv:2607.03229](https://arxiv.org/abs/2607.03229), 2026.
+5. Z. Jin et al., “HyperParallel-MoE: Multi-Core Interleaved Scheduling for Fast MoE Training on Ascend NPUs,” [arXiv:2605.23764](https://arxiv.org/abs/2605.23764), 2026.
+6. X. Zhang et al., “HyperParallel: A Supernode-Affinity AI Framework,” [arXiv:2603.03731](https://arxiv.org/abs/2603.03731), 2026.
+7. F. Liu et al., “HyperOffload: Graph-Driven Hierarchical Memory Management for Large Language Models on SuperNode Architectures,” [arXiv:2602.00748](https://arxiv.org/abs/2602.00748), 2026.
 
 ---
 
