@@ -48,15 +48,29 @@ def _validate_gdn_protocol(cp, degree, backend, arguments):
         raise NotImplementedError("GDN state CP requires Triton or Ascend C")
 
 
+def _validate_ulysses_degree(degree, cp):
+    """Validate the head exchange factor before computing shard dimensions."""
+    if (not isinstance(degree, int) or isinstance(degree, bool)) or degree < 1 or (cp > 1 and cp % degree):
+        raise ValueError("ulysses_degree must be a positive divisor of CP size")
+
+
 def validate_gdn_family(*, config: Any, module: nn.Module | None, context: Any, member: Any) -> None:
-    """Check this family's supported algorithms before constructing parameters or groups."""
+    """Check this family's supported algorithms before constructing parameters or groups.
+
+    Args:
+        config: Model architecture configuration.
+        module: Module whose execution or layout is being configured.
+        context: Model construction or numerical-validation context.
+        member: Member used by this operation.
+    """
     del context
     backend = validate_backend_options(member.arguments)
+    if member.arguments.get("qk_norm_in_fp32", False) and backend != "eager":
+        raise ValueError("FP32 Q/K normalization requires the eager GDN backend")
     cp = member.axis_sizes["cp"]
     degree = member.arguments.get("ulysses_degree", 1)
     degree = cp if degree is None else degree
-    if (not isinstance(degree, int) or isinstance(degree, bool)) or degree < 1 or (cp > 1 and cp % degree):
-        raise ValueError("ulysses_degree must be a positive divisor of CP size")
+    _validate_ulysses_degree(degree, cp)
     source = config if module is None else module
     kh = getattr(source, "num_k_heads", None) if module is not None else source.linear_num_key_heads
     vh = getattr(source, "num_v_heads", None) if module is not None else source.linear_num_value_heads
@@ -92,12 +106,13 @@ def _build_local(
     input_layout: str = "BSH", ulysses_degree: int | None = 1,
     state_cp_method: str = "p2p", allgather_group_size: int = 1,
     p2p_head_chunks: int = 1, reuse_cp_state_on_recompute: bool = False,
+    qk_norm_in_fp32: bool = False,
 ) -> nn.Module:
     """Keep CP selection in the family request, outside the standalone algorithm."""
     del module_fqn, context, ulysses_degree, state_cp_method, allgather_group_size
     del p2p_head_chunks, reuse_cp_state_on_recompute
     return GatedDeltaNetModule(config=config, module=module, backend=backend, conv_backend=conv_backend,
-                                     chunk_size=chunk_size, input_layout=input_layout)
+                               chunk_size=chunk_size, input_layout=input_layout, qk_norm_in_fp32=qk_norm_in_fp32)
 
 
 # Public factories follow the ModuleFamily class-style naming convention.
@@ -108,6 +123,7 @@ def GatedDeltaNet(  # pylint: disable=invalid-name
     chunk_size: int = 64, input_layout: str = "BSH", ulysses_degree: int | None = 1,
     state_cp_method: str = "p2p", allgather_group_size: int = 1,
     p2p_head_chunks: int = 1, reuse_cp_state_on_recompute: bool = False,
+    qk_norm_in_fp32: bool = False,
 ) -> nn.Module:
     """Build the complete local or CP training member with source checkpoint names.
 
@@ -127,12 +143,14 @@ def GatedDeltaNet(  # pylint: disable=invalid-name
         allgather_group_size: Consecutive state ranks per group for grouped_allgather_p2p.
         p2p_head_chunks: Number of native state packets, independent of local Prepare.
         reuse_cp_state_on_recompute: Retain the CP entry across outer checkpoint replay; default False.
+        qk_norm_in_fp32: Use FP32 Q/K normalization for eager recurrence.
     """
     return build_family(GatedDeltaNet, config=config, module=module, module_fqn=module_fqn,
                         context=context, mesh=mesh, backend=backend, conv_backend=conv_backend,
                         chunk_size=chunk_size, input_layout=input_layout, ulysses_degree=ulysses_degree,
                         state_cp_method=state_cp_method, allgather_group_size=allgather_group_size,
-                        p2p_head_chunks=p2p_head_chunks, reuse_cp_state_on_recompute=reuse_cp_state_on_recompute)
+                        p2p_head_chunks=p2p_head_chunks, reuse_cp_state_on_recompute=reuse_cp_state_on_recompute,
+                        qk_norm_in_fp32=qk_norm_in_fp32)
 
 
 register_module_family(ModuleFamily(

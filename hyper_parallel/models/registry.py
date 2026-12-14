@@ -123,7 +123,6 @@ _FAMILY_DIR_ALIASES = {
     "deepseekv4": "deepseek_v41",
     "qwen35text": "qwen3_5",
     # Published model names differ from the HF configuration identities.
-    "qwen4exp": "qwen3_8_flash_next",
     "qwen4exptext": "qwen3_8_flash_next",
     "glm5next": "glm5_3_flash",
     # Kimi-K2.6: the K2.6 checkpoint keeps the native Transformers
@@ -220,6 +219,9 @@ _ARCH_SUFFIXES = (
     "forsequenceclassification", "forimagetexttotext",
 )
 
+# The text and multimodal Qwen4 architectures share a prefix but use distinct providers.
+_ARCH_FAMILY_KEYS = {"qwen4expforcausallm": "qwen4exptext"}
+
 
 def _normalize_family_key(name: str) -> str:
     """Canonical lookup key: lowercase, separators removed, HF task suffix
@@ -227,6 +229,8 @@ def _normalize_family_key(name: str) -> str:
     spelling (``deepseek_v3``) and the class spelling
     (``DeepseekV3ForCausalLM``) all resolve to the same family."""
     key = name.lower().replace("_", "").replace("-", "")
+    if key in _ARCH_FAMILY_KEYS:
+        return _ARCH_FAMILY_KEYS[key]
     for suffix in _ARCH_SUFFIXES:
         if key.endswith(suffix):
             key = key[: -len(suffix)]

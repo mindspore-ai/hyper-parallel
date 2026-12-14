@@ -38,9 +38,6 @@ from hyper_parallel.models.replacement import (
 )
 from hyper_parallel.trainer.config.parallelism import entries_to_module_replacements
 from hyper_parallel.trainer.config.resolver import resolve_config
-from tests.common.grouped_experts_family import (
-    cpu_grouped_matmul, cpu_swiglu, cpu_token_permute, cpu_token_unpermute,
-)
 from tests.common.mark_utils import arg_mark
 
 
@@ -125,6 +122,18 @@ class TestRoutedGroupedExperts(unittest.TestCase):
         """Use deterministic FP64 inputs so exact semantic errors are visible."""
         torch.manual_seed(17)
 
+    @arg_mark(plat_marks=["cpu_linux", "cpu_macos", "cpu_windows"],
+              level_mark="level0", card_mark="onecard", essential_mark="essential")
+    def test_portable_path_rejects_out_of_range_routes(self) -> None:
+        """Feature: Reject invalid routes instead of silently dropping their contributions.
+        Description: Exercise the stated contract with independent inputs or reference outputs.
+        Expectation: All numerical and structural assertions pass.
+        """
+        module = GroupedExpertsModule(config=GroupedExpertsConfig(4, 6, 5, num_layers=1))
+        for expert_id in (-1, 4):
+            with self.subTest(expert_id=expert_id), self.assertRaises(RuntimeError):
+                module(torch.ones(1, 6), torch.tensor([[expert_id]]), torch.ones(1, 1))
+
     @arg_mark(
         plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",
         card_mark="onecard", essential_mark="essential",
@@ -186,21 +195,7 @@ class TestRoutedGroupedExperts(unittest.TestCase):
                 reference_gate_up = candidate.gate_up_proj.detach().clone().requires_grad_()
                 reference_down = candidate.down_proj.detach().clone().requires_grad_()
 
-                with patch(
-                    "hyper_parallel.components.modules.moe.grouped_experts.grouped_experts.moe_token_permute",
-                    side_effect=cpu_token_permute,
-                ) as permute, patch(
-                    "hyper_parallel.components.modules.moe.grouped_experts.grouped_experts.moe_token_unpermute",
-                    side_effect=cpu_token_unpermute,
-                ), patch(
-                    "hyper_parallel.components.modules.moe.grouped_experts.grouped_experts.grouped_matmul",
-                    side_effect=cpu_grouped_matmul,
-                ), patch(
-                    "hyper_parallel.components.modules.moe.grouped_experts.grouped_experts.npu_swiglu",
-                    side_effect=cpu_swiglu,
-                ) as activation:
-                    actual = candidate(hidden, expert_ids, probabilities)
-                activation.assert_called_once()
+                actual = candidate(hidden, expert_ids, probabilities)
                 expected = _reference_forward(
                     reference_hidden,
                     expert_ids,
@@ -221,7 +216,6 @@ class TestRoutedGroupedExperts(unittest.TestCase):
                 torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
                 for actual_grad, expected_grad in zip(actual_grads, expected_grads):
                     torch.testing.assert_close(actual_grad, expected_grad, rtol=1e-11, atol=1e-11)
-                self.assertEqual(permute.call_count, 1)
 
     @arg_mark(
         plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",

@@ -66,7 +66,8 @@ class CPGatedDeltaNetModule(GatedDeltaNetModule):
                  conv_backend: str | None = None, chunk_size: int = 64,
                  input_layout: str = "BSH", ulysses_degree: int | None = 1,
                  state_cp_method: str = "p2p", allgather_group_size: int = 1,
-                 p2p_head_chunks: int = 1, reuse_cp_state_on_recompute: bool = False) -> None:
+                 p2p_head_chunks: int = 1, reuse_cp_state_on_recompute: bool = False,
+                 qk_norm_in_fp32: bool = False) -> None:
         """Retain the explicitly requested algorithm and deferred CP resources."""
         del module_fqn, context
         self.ulysses_degree = ulysses_degree
@@ -80,7 +81,8 @@ class CPGatedDeltaNetModule(GatedDeltaNetModule):
         if conv_backend is None and ulysses_degree == 1:
             conv_backend = "eager"
         super().__init__(config=config, module=module,
-                         backend=backend, conv_backend=conv_backend, chunk_size=chunk_size, input_layout=input_layout)
+                         backend=backend, conv_backend=conv_backend, chunk_size=chunk_size,
+                         input_layout=input_layout, qk_norm_in_fp32=qk_norm_in_fp32)
         self.cp_rank, self.cp_size = 0, 1
         self.ulysses_size, self.state_size = 1, 1
         self.ulysses_mesh = self.state_mesh = None
