@@ -176,6 +176,7 @@ HyperParallel 采用语义化版本，计划每月发布一个 Beta 版、每季
 
 ## 📄 技术报告
 
+- AMAI: Algebraic Modelling of Distributed AI Computations for Symbolic Performance Analysis [[paper](https://www.computer.org/csdl/proceedings-article/sc-w/2026/122100c690/2lkuGIXkQh2)]
 - HyperParallel-FSDP: Topology-Aware Fully Sharded Training with Layout-Driven Muon on Ascend SuperPods [[paper](https://arxiv.org/abs/2609.21594)]
 - HyperParallel-Mpipe: A Composable Algebra System for Optimizing MLLM Training over Supernode Clusters [[paper](https://arxiv.org/abs/2607.03229)]
 - HyperParallel-MoE: Multi-Core Interleaved Scheduling for Fast MoE Training on Ascend NPUs [[paper](https://arxiv.org/abs/2605.23764)]
