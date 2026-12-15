@@ -25,6 +25,8 @@
 
 按 HF 模型嵌入技能的实现要求，在 `source/` 中适配模型、生成训练 recipe 和评测入口。先用静态检查验证接线，再运行 released-layout pin。
 
+将可优化的模型和训练代码放在 `source/hyper_parallel/` 或 `source/recipes/` 下。若在 `source/` 根目录拆分入口，使用 `model_candidate.py`、`train_candidate.py` 和 `recipe.json`，确保诊断和优化 Agent 可以访问这些文件。协议副本 `adapter_contract.py` 在性能搜索时只读。
+
 每次评测的执行目录仅保留以下产物。
 
 - `input.json` 保存完整原始请求。
