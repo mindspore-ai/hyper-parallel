@@ -26,6 +26,30 @@ from hyper_parallel.components.functional import sparse_flash_mla as attention
 class TestSparseFlashMlaHeadDispatch(unittest.TestCase):
     """Check the 96-head contract with mocked native kernels."""
 
+    def test_native_96_preserves_all_heads_and_gradients(self) -> None:
+        """One dispatch keeps Q, sinks and both shared KV banks intact."""
+        query = torch.ones(1, 96, 2, 512, requires_grad=True)
+        raw = torch.ones(1, 1, 3, 512, requires_grad=True)
+        main = torch.ones(1, 3, 512, requires_grad=True)
+        sinks = torch.arange(96, dtype=torch.float32, requires_grad=True)
+        args = (query, raw, main, None, sinks, 1.0, 1, 128, 2, ((0, 2, 0, 3, 0),))
+
+        def stub(q, raw_bank, main_bank, _indices, bias, *_options):
+            return q.transpose(1, 2) + bias.view(1, 1, -1, 1) + raw_bank.sum() + main_bank.sum()
+
+        with patch.object(attention, "_bsnd_sparse_flash_mla", side_effect=stub) as dispatch:
+            actual = attention.sparse_flash_mla(*args, native_96_heads=True)
+            dispatch.assert_called_once()
+            self.assertIs(dispatch.call_args.args[0], query)
+            self.assertIs(dispatch.call_args.args[4], sinks)
+            reference = attention.sparse_flash_mla(*args)
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+        inputs = (query, raw, main, sinks)
+        torch.testing.assert_close(torch.autograd.grad(actual.sum(), inputs),
+                                   torch.autograd.grad(reference.sum(), inputs), rtol=0, atol=0)
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            attention.sparse_flash_mla(*args, native_96_heads=True, pad_96_heads=True)
+
     def test_bsnd_head_split_preserves_order_and_shared_kv_gradients(self) -> None:
         """Dispatch 64+32 heads, then accumulate both gradients into the original KV banks."""
         contract = SimpleNamespace(

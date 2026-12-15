@@ -342,6 +342,11 @@ class CompressedSparseAttention2Module(nn.Module):
         self.pad_fused_attention_heads = getattr(self.config, "csa2_pad_fused_attention_heads", False)
         if not isinstance(self.pad_fused_attention_heads, bool):
             raise TypeError("csa2_pad_fused_attention_heads must be a bool")
+        self.native_96_heads = getattr(self.config, "csa2_native_96_heads", False)
+        if not isinstance(self.native_96_heads, bool):
+            raise TypeError("csa2_native_96_heads must be a bool")
+        if self.native_96_heads and self.pad_fused_attention_heads:
+            raise ValueError("csa2_native_96_heads and csa2_pad_fused_attention_heads are mutually exclusive")
         self.native_indexer_kl_top1024 = native_indexer_kl_top1024
         if self.is_index_source:
             self.indexer.use_fused = use_fused_ops
@@ -717,6 +722,8 @@ class CompressedSparseAttention2Module(nn.Module):
                          else compressed_kv)
         if self.use_fused_ops:
             head_options = {"pad_96_heads": True} if self.pad_fused_attention_heads else {}
+            if self.native_96_heads:
+                head_options["native_96_heads"] = True
             output = sparse_flash_mla(
                 query, key_value, compressed_kv, topk_indices, self.sinks, self.scaling,
                 self.compress_ratio, self.sliding_window, query_offset, query_segments, raw_key_offset, main_key_offset,
