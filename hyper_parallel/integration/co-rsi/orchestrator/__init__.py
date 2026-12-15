@@ -15,6 +15,7 @@
 
 """Bind the single-run preparation and search flow."""
 
+import dataclasses
 import json
 import shutil
 import subprocess
@@ -33,6 +34,7 @@ from library.common.orchestrators.default import DefaultOrchestrator
 
 from agent import run_agent
 from log import Progress, attempt_number
+from prompts.adapter_protocol import AdapterHardware
 from recipe import performance_recipe
 from task import OptimizationTask
 from util import json_object, passed
@@ -138,7 +140,10 @@ class Preparation:
         """正式评测沿用分布式对齐阶段的设备数和分配器配置。"""
         directory = self.progress.output / "prepare_model_analysis"
         parallel = load_record(directory, "parallel.json")
-        return dict(hardware=load_record(directory, "hardware.json"),
+        # 调研报告可包含额外证据，适配器请求只接收协议声明的字段。
+        report = load_record(directory, "hardware.json")
+        hardware = {item.name: report[item.name] for item in dataclasses.fields(AdapterHardware)}
+        return dict(hardware=hardware,
                     allocator_conf=parallel.get("allocator_conf", ""), world_size=parallel["world_size"])
 
     def _stage(self, name, *, retry=False):
