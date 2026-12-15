@@ -32,6 +32,6 @@
 - `input.json` 保存完整原始请求。
 - `output.json` 汇总全部 rank 的结果、精度和计时数据，按执行模式填写协议字段。不要另存 rank 或精度报告。
 - `run.log` 保存本次运行的原始日志，包括 worker 的 stdout、stderr 和失败信息。启动前创建，计算文件摘要前完成写入。
-- 仅当 `public_input.execution.profile` 为 true 时创建 `profile/`，全部采集文件放在该目录下。使用相对执行目录的 `profile/...` 路径填写 `profile_artifacts`。
+- 仅当 `public_input.execution.profile` 为 true 时创建 `profile/`，全部采集文件放在该目录下。先预热 `steps - profiled_steps` 步，再只采集最后 `profiled_steps` 步，按训练全局步号（从 1 开始）记录实际采集窗口。使用相对执行目录的 `profile/...` 路径填写 `profile_artifacts`。
 
 在 `output.json` 的 `artifacts` 中登记 `input.json`、`run.log` 和采集文件的 SHA256。中间文件放在独立临时目录，汇总后清理。执行失败时保留真实日志并按协议报告错误，禁止伪造结果。
