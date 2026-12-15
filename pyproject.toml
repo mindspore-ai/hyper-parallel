@@ -11,6 +11,9 @@ dynamic = [
     "classifiers", "urls", "dependencies",
 ]
 
+[project.entry-points."vllm.general_plugins"]
+hyper_parallel = "_hyper_parallel_vllm_plugin:register_models"
+
 [project.optional-dependencies]
 gpu = ["torch==2.9.1"]
 "torch-npu-2.9" = [
@@ -88,6 +91,9 @@ smoke-test-deps = [
     "flask-cors==4.0.0",
     "pytest-timeout==2.2.0",
 ]
+
+[tool.setuptools]
+py-modules = ["_hyper_parallel_vllm_plugin"]
 
 [tool.uv]
 required-version = ">=0.11.16,<=0.13.10"
