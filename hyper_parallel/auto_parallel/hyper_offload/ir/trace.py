@@ -64,3 +64,4 @@ class ActivationTrace:
     h2d_bandwidth_gbps: float = 16.0
     preferred_eviction_gaps: list[tuple[int, int, int]] = field(default_factory=list)
     framework_allocation_bytes: int = 0
+    backward_start_op: int | None = None

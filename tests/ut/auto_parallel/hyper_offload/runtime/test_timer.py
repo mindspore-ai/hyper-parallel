@@ -42,7 +42,7 @@ class TestDeviceTimer(unittest.TestCase):
         """stop() raises RuntimeError when accelerator disappears between
         start() and stop()."""
         timer = DeviceTimer()
-        timer._start_event = MagicMock()
+        timer._events().append(MagicMock())
 
         # Accelerator now unavailable
         with patch("torch.accelerator.is_available", return_value=False):

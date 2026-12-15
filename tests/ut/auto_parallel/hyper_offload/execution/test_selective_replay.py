@@ -44,6 +44,13 @@ from hyper_parallel.auto_parallel.hyper_offload.ir.trace import (
 )
 
 
+@pytest.fixture(autouse=True)
+def single_lane_optimization():
+    """Exercise selective linear replay with the caller's single-lane policy."""
+    with torch.autograd.set_multithreading_enabled(False):
+        yield
+
+
 class BytePool:
     """Use real CPU byte copies with mocked accelerator queues."""
 

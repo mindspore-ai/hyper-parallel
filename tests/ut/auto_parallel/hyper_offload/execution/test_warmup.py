@@ -62,6 +62,9 @@ class _FakeResidencyManager:
         self._resident[sid] = tensor.untyped_storage().size()
         return buf
 
+    def record_access(self, storage_ids: set[int]) -> None:
+        """CPU fake has no asynchronous device kernels."""
+
     def clear_runtime(self) -> None:
         self._resident.clear()
         self.calls.clear()
@@ -88,6 +91,7 @@ class TestWarmupExecutor(unittest.TestCase):
     def tearDown(self) -> None:
         self._timer_patch.stop()
 
+
     def test_initial_state(self) -> None:
         self.assertEqual(self.executor.op_idx, -1)
         self.assertEqual(len(self.executor._ops), 0)  # pylint: disable=protected-access
@@ -103,6 +107,7 @@ class TestWarmupExecutor(unittest.TestCase):
         self.assertEqual(self.manager.resident_bytes, 16)
         self.assertEqual(self.manager.calls, ["release_device(2)", "release_host(2)"])
         self.assertEqual(live.storage_id, 1)
+
 
     def test_raw_input_protects_a_dead_shadow_storage(self) -> None:
         """A raw view in the current operator still protects its tracked storage."""
@@ -207,8 +212,8 @@ class TestWarmupExecutor(unittest.TestCase):
         self.assertLessEqual(manager.resident_bytes, 16)
         self.assertEqual([shadow.storage_id for shadow in live_shadows], [1, 2])
 
-    def test_enforce_budget_protects_sids_raises_when_over_budget(self) -> None:
-        """When all SIDs are protected and over budget, should raise RuntimeError."""
+    def test_enforce_budget_warns_when_all_sids_are_protected(self) -> None:
+        """When all SIDs are protected and over target, warmup should continue."""
         manager = _FakeResidencyManager()
         executor = WarmupExecutor(
             residency_manager=manager,
@@ -220,10 +225,11 @@ class TestWarmupExecutor(unittest.TestCase):
         executor._sid_produced_at_op[1] = 0  # pylint: disable=protected-access
 
         self.assertGreater(manager.resident_bytes, 16)
-        with self.assertRaises(RuntimeError):
+        with self.assertLogs(
+            "hyper_parallel.auto_parallel.hyper_offload.execution.warmup.executor", level="WARNING",
+        ):
             executor._enforce_budget(protected_sids={1})  # pylint: disable=protected-access
 
-        # Sid 1 should still be on device (not evicted, but budget violation surfaced)
         self.assertIsNotNone(manager.device_resident_size(1))
 
     def test_enforce_budget_prefers_oldest_first(self) -> None:
@@ -266,8 +272,8 @@ class TestWarmupExecutor(unittest.TestCase):
         op = self.executor._ops[0]  # pylint: disable=protected-access
         self.assertGreaterEqual(op.duration_ms, 0.0)
 
-    def test_enforce_budget_raises_when_all_protected(self) -> None:
-        """_enforce_budget should raise RuntimeError when all sids are protected."""
+    def test_enforce_budget_warns_when_all_protected(self) -> None:
+        """_enforce_budget should warn and continue when all sids are protected."""
         manager = _FakeResidencyManager()
         executor = WarmupExecutor(
             residency_manager=manager,
@@ -278,8 +284,11 @@ class TestWarmupExecutor(unittest.TestCase):
         executor._sid_produced_at_op[1] = 0  # pylint: disable=protected-access
 
         self.assertGreater(manager.resident_bytes, 16)
-        with self.assertRaisesRegex(RuntimeError, "no evictable activation"):
+        with self.assertLogs(
+            "hyper_parallel.auto_parallel.hyper_offload.execution.warmup.executor", level="WARNING",
+        ):
             executor._enforce_budget(protected_sids={1})  # pylint: disable=protected-access
+        self.assertIsNotNone(manager.device_resident_size(1))
 
     def test_mutated_input_detected_as_write(self) -> None:
         """An in-place op (add_) should mark its mutated input as WRITE access."""

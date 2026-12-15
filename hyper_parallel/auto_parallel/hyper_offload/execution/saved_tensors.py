@@ -21,11 +21,12 @@ from bisect import bisect_left
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Protocol
+from threading import RLock, get_ident
 
 import torch
 
 from hyper_parallel.auto_parallel.hyper_offload.execution.tensor import ShadowTensor
-from hyper_parallel.auto_parallel.hyper_offload.ir.schedule import ResidencyActionType as Action
+from hyper_parallel.auto_parallel.hyper_offload.ir.schedule import ResidencyActionType as Action, copy_actions
 from hyper_parallel.auto_parallel.hyper_offload.ir.trace import AccessKind
 
 
@@ -58,9 +59,13 @@ class SavedTensorRecorder:
             executor: Warmup executor recording the same step.
         """
         self.executor = executor
+        self._lock = RLock()
         self.slots: list[SavedSlot] = []
         self.unpacks: list[tuple[int, int]] = []
+        self.unpack_threads: list[int] = []
         self.save_unpack_counts: list[int] = []
+        self.unpack_workers: set[int] = set()
+        self.pack_workers: set[int] = set()
 
     def pack(self, tensor: torch.Tensor) -> tuple:
         """Record a save without retaining a tensor in the persistent guide.
@@ -68,12 +73,14 @@ class SavedTensorRecorder:
         Args:
             tensor: Tensor being saved by autograd.
         """
-        sid = (tensor.storage_id if isinstance(tensor, ShadowTensor)
-               else self.executor._tracker.get_activation_sid(tensor))  # pylint: disable=protected-access
-        index = len(self.slots)
-        self.slots.append(SavedSlot(sid, tensor_metadata(tensor), self.executor.op_idx))
-        self.save_unpack_counts.append(len(self.unpacks))
-        return index, tensor.detach(), tensor._version  # pylint: disable=protected-access
+        with self._lock:
+            self.pack_workers.add(get_ident())
+            sid = (tensor.storage_id if isinstance(tensor, ShadowTensor)
+                   else self.executor._tracker.get_activation_sid(tensor))  # pylint: disable=protected-access
+            index = len(self.slots)
+            self.slots.append(SavedSlot(sid, tensor_metadata(tensor), self.executor.sequence_counter))
+            self.save_unpack_counts.append(len(self.unpacks))
+            return index, tensor.detach(), tensor._version  # pylint: disable=protected-access
 
     def unpack(self, packed: tuple) -> torch.Tensor:
         """Record the backward access anchor and restore the saved tensor.
@@ -84,7 +91,11 @@ class SavedTensorRecorder:
         index, tensor, version = packed
         if tensor._version != version:  # pylint: disable=protected-access
             raise RuntimeError("a tensor saved for backward was modified in place")
-        self.unpacks.append((index, self.executor.op_idx))
+        with self._lock:
+            worker = get_ident()
+            self.unpack_workers.add(worker)
+            self.unpack_threads.append(worker)
+            self.unpacks.append((index, self.executor.sequence_counter))
         return tensor
 
 
@@ -168,6 +179,7 @@ class SavedTensorReplay:
         if not recorder.unpacks:
             return
         backward = recorder.unpacks[0][1]
+        trace.backward_start_op = backward
         used = {recorder.slots[index].storage_id for index, _ in recorder.unpacks}
         first_saves = {}
         for slot in recorder.slots:
@@ -178,7 +190,10 @@ class SavedTensorReplay:
             boundary = bisect_left(accesses, backward)
             if not 0 < boundary < len(accesses) or sid in trace.retained_sids:
                 continue
-            if not SavedTensorReplay._writes_are_immutable(first_saves[sid], writes.get(sid, []), trace):
+            first_save = first_saves.get(sid)
+            if first_save is None:
+                continue
+            if not SavedTensorReplay._writes_are_immutable(first_save, writes.get(sid, []), trace):
                 continue
             start, end = accesses[boundary - 1], accesses[boundary]
             if end > start + 1:
@@ -227,14 +242,6 @@ class SavedTensorReplay:
         # Later writes must only create aliases of the saved bytes.
         return all(op_id < first_save or trace.ops[op_id].name in aliases for op_id in writes[1:])
 
-    @staticmethod
-    def _copy_actions(schedule: Any) -> list:
-        copies = []
-        for phase in (schedule.pre, schedule.post):
-            for actions in phase.values():
-                copies.extend(action for action in actions if action.kind in (Action.COPY_D2H, Action.COPY_H2D))
-        return copies
-
     @classmethod
     def from_trace(
         cls, manager: Any, recorder: SavedTensorRecorder, trace: Any, schedule: Any,
@@ -247,36 +254,71 @@ class SavedTensorReplay:
             trace: Warmup trace passed to the planner.
             schedule: Schedule returned by the planner.
         """
-        copies = cls._copy_actions(schedule)
+        copies = copy_actions(schedule)
         selected = {action.storage_id for action in copies}
         if not cls._can_replay(copies, selected, recorder, trace):
             return None
-        replay = cls(manager, recorder.slots, selected)
-        replay.save_unpack_counts = getattr(recorder, "save_unpack_counts", None)
-        replay.unpack_slots = [index for index, _ in recorder.unpacks]
-        replay._forward_slot_count = (
-            replay.save_unpack_counts.count(0) if replay.save_unpack_counts is not None
+        concurrent = len(getattr(recorder, "unpack_workers", ())) > 1
+        replay_type = ConcurrentSavedTensorReplay if concurrent else cls
+        replay = replay_type(manager, recorder.slots, selected)
+        replay.configure_transfers(copies, schedule, recorder)
+        if concurrent:
+            replay.configure_unpacks(recorder)
+        return replay
+
+    def configure_transfers(self, copies: list, schedule: Any, recorder: SavedTensorRecorder) -> None:
+        """Anchor planned transfers and storage lifetimes to the recorded save and read slots."""
+        self.save_unpack_counts = getattr(recorder, "save_unpack_counts", None)
+        self.unpack_slots = [index for index, _ in recorder.unpacks]
+        self._forward_slot_count = (
+            self.save_unpack_counts.count(0) if self.save_unpack_counts is not None
             else sum(slot.op_id < recorder.unpacks[0][1] for slot in recorder.slots)
         )
-        replay._use_counts = dict(Counter(
-            recorder.slots[index].storage_id for index, _ in recorder.unpacks if index in replay.slots
+        self._use_counts = dict(Counter(
+            recorder.slots[index].storage_id for index, _ in recorder.unpacks if index in self.slots
         ))
-        replay._remaining_uses = dict(replay._use_counts)
-        replay._compile_prefetch(copies, recorder)
-        replay._compile_releases(schedule, recorder)
-        return replay
+        self._remaining_uses = dict(self._use_counts)
+        self._compile_prefetch(copies, recorder)
+        self._compile_releases(schedule, recorder)
 
     @classmethod
     def _can_replay(cls, copies: list, selected: set[int], recorder: SavedTensorRecorder, trace: Any) -> bool:
         """Require complete immutable forward-save/backward-use transfers."""
+        return cls.rejection_reason(copies, selected, recorder, trace) is None
+
+    @classmethod
+    def rejection_reason(
+        cls,
+        copies: list,
+        selected: set[int],
+        recorder: SavedTensorRecorder,
+        trace: Any,
+    ) -> str | None:
+        """Explain why a plan requires operator replay without weakening eligibility."""
+        if len(getattr(recorder, "pack_workers", ())) > 1:
+            return "multiple_pack_workers"
+        if len(getattr(recorder, "unpack_workers", ())) > 1 and recorder.unpacks:
+            if any(slot.op_id >= recorder.unpacks[0][1] for slot in recorder.slots):
+                return "concurrent_backward_saves"
+        if not selected:
+            return "no_transfers"
+        if not recorder.unpacks:
+            return "no_saved_tensor_reads"
+        if selected & trace.retained_sids:
+            return "selected_storage_retained"
+        if not cls._has_single_intervals(copies, selected):
+            return "multiple_storage_intervals"
+        if not cls._forward_intervals(copies, recorder):
+            return "transfers_outside_forward_save_backward_read"
+        if not all(cls._immutable_save_slots(sid, recorder, trace) for sid in selected):
+            return "selected_storage_mutable_or_unsaved"
+        return None
+
+    @staticmethod
+    def _has_single_intervals(copies: list, selected: set[int]) -> bool:
+        """Require exactly one offload and one restore per selected storage."""
         counts = Counter((action.storage_id, action.kind) for action in copies)
-        if not selected or not recorder.unpacks or selected & trace.retained_sids:
-            return False
-        if any(counts[sid, kind] != 1 for sid in selected for kind in (Action.COPY_D2H, Action.COPY_H2D)):
-            return False
-        return cls._forward_intervals(copies, recorder) and all(
-            cls._immutable_save_slots(sid, recorder, trace) for sid in selected
-        )
+        return all(counts[sid, kind] == 1 for sid in selected for kind in (Action.COPY_D2H, Action.COPY_H2D))
 
     @staticmethod
     def _forward_intervals(copies: list, recorder: SavedTensorRecorder) -> bool:
@@ -428,8 +470,12 @@ class SavedTensorReplay:
         storage = self.manager.device_storage(packed.storage_id)
         result = torch.empty(0, dtype=dtype, device=device)
         result.set_(storage, offset, shape, stride)
-        self._remaining_uses[packed.storage_id] -= 1
-        if self._remaining_uses[packed.storage_id] == 0:
+        remaining_uses = self._remaining_uses.get(packed.storage_id)
+        if remaining_uses is None:
+            raise RuntimeError("saved-tensor replay unpack storage differs from warmup")
+        remaining_uses -= 1
+        self._remaining_uses[packed.storage_id] = remaining_uses
+        if remaining_uses == 0:
             # The returned native view owns its storage until its backward
             # consumer finishes; the manager must not retain it afterwards.
             self.manager.release_device(packed.storage_id)
@@ -443,3 +489,73 @@ class SavedTensorReplay:
             raise RuntimeError("saved-tensor replay backward use count differs from warmup")
         for sid in self.selected:
             self.manager.release_device(sid)
+
+
+class ConcurrentSavedTensorReplay(SavedTensorReplay):
+    """Resolve immutable forward saves independently of worker arrival order.
+
+    Schedule speculative copies from unique reads on the consumer's own
+    backward lane. Other worker interleavings and unanchored reads use demand
+    restore. Actual use counts control the lifetime of each destination.
+    """
+
+    def __init__(self, manager: Any, slots: list[SavedSlot], selected: set[int]) -> None:
+        """Initialize order-independent saved-tensor replay state.
+
+        Args:
+            manager: Residency manager used to restore saved storage.
+            slots: Saved tensor slots recorded during warmup.
+            selected: Storage IDs managed by the offload plan.
+        """
+        super().__init__(manager, slots, selected)
+        self._unpack_lock = RLock()
+        self._slot_uses: Counter = Counter()
+        self._remaining_slot_uses: Counter = Counter()
+        self._prefetch_by_slot: dict[int, list[int]] = {}
+
+    def configure_unpacks(self, recorder: SavedTensorRecorder) -> None:
+        """Compile per-slot use counts without imposing a cross-worker order."""
+        self._slot_uses = Counter(index for index, _ in recorder.unpacks)
+        self._remaining_slot_uses = self._slot_uses.copy()
+        self.unpack_slots = None
+        # A global unpack ordinal is ambiguous when workers race. Map each
+        # planned restore to a preceding unique slot on its first user's lane.
+        # A short lookahead limits speculative residency when a lane stalls.
+        first_read = {}
+        for pos, (slot, _) in enumerate(recorder.unpacks):
+            if slot in self.slots:
+                first_read.setdefault(self.slots[slot].storage_id, pos)
+        for earliest, storages in self.prefetch_at.items():
+            for sid in storages:
+                use = first_read.get(sid)
+                if use is None:
+                    raise RuntimeError(f"saved-tensor replay has no recorded backward read for storage={sid}")
+                for pos in range(max(earliest, use - 24), use):
+                    slot, _ = recorder.unpacks[pos]
+                    if (recorder.unpack_threads[pos] == recorder.unpack_threads[use]
+                            and self._slot_uses[slot] == 1):
+                        self._prefetch_by_slot.setdefault(slot, []).append(sid)
+                        break
+        self.prefetch_at.clear()
+
+    def reset(self) -> None:
+        """Start another pass with independent slot-use counters."""
+        super().reset()
+        self._remaining_slot_uses = self._slot_uses.copy()
+
+    def unpack(self, packed: NativeSavedValue | SavedActivation) -> torch.Tensor:
+        """Restore the requested storage once while protecting shared metadata."""
+        with self._unpack_lock:
+            index = packed.slot_index
+            if self._remaining_slot_uses.get(index, 0) <= 0:
+                raise RuntimeError("concurrent saved-tensor replay slot use differs from warmup")
+            if not self._prefetched:
+                self._validate_forward()
+            if isinstance(packed, SavedActivation) and packed.storage_id not in self._restored:
+                self._prefetch(packed.storage_id)
+            for sid in self._prefetch_by_slot.get(index, ()):
+                if sid not in self._restored:
+                    self._prefetch(sid)
+            result = super().unpack(packed)
+            self._remaining_slot_uses[index] -= 1
+            return result

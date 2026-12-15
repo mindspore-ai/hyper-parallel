@@ -76,6 +76,11 @@ class ShadowTensor(torch.Tensor):
     # ------------------------------------------------------------------
 
     @property
+    def physical_buffer(self) -> PhysicalBuffer:
+        """Return the shared storage backing this view."""
+        return self._buffer
+
+    @property
     def storage_id(self) -> int:
         """Storage ID of the underlying physical block."""
         return self._storage_id
@@ -96,6 +101,15 @@ class ShadowTensor(torch.Tensor):
         result = torch.empty(0, dtype=self.dtype, device=self.device)
         result.set_(storage, self.storage_offset(), self.size(), self.stride())
         return result
+
+    def tolist(self) -> Any:
+        """Return current managed values as nested Python lists or a scalar.
+
+        Returns:
+            Python values read from a temporary device-resident tensor view.
+        """
+        with torch._C._DisableTorchDispatch():  # pylint: disable=protected-access
+            return self.resolve().tolist()
 
     # ------------------------------------------------------------------
     # PyTorch dispatch
