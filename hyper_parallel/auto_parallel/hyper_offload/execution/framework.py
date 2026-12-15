@@ -51,11 +51,11 @@ def dispatch_framework_read(executor: Any, func: Any, args: tuple, kwargs: dict,
                 if isinstance(value, torch.Tensor)
             }
             allocated = {
-                value.untyped_storage()._cdata: value.untyped_storage().nbytes()  # pylint: disable=protected-access
+                value.untyped_storage()._cdata: value.untyped_storage()  # pylint: disable=protected-access
                 for value in tree_iter(output) if isinstance(value, torch.Tensor)
                 and value.untyped_storage()._cdata not in input_storages  # pylint: disable=protected-access
             }
-            recorder(sum(allocated.values()))
+            recorder(sum(storage.nbytes() for storage in allocated.values()), storages=tuple(allocated.values()))
         return ()
 
     framework_read.__name__ = "framework_read:" + func.__name__

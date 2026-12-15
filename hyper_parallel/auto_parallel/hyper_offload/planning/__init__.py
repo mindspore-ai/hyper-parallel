@@ -14,8 +14,7 @@
 # ============================================================================
 """Planning algorithms for activation residency."""
 
-from .base import ResidencyPlanner
-from .greedy import GreedyResidencyPlanner
-from .peak import PeakResidencyPlanner
+__all__ = ["PeakResidencyPlanner", "ResidencyPlanner"]
 
-__all__ = ["GreedyResidencyPlanner", "PeakResidencyPlanner", "ResidencyPlanner"]
+from .base import ResidencyPlanner
+from .peak import PeakResidencyPlanner

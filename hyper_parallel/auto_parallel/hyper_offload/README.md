@@ -8,7 +8,7 @@ Unlike manual swap or recomputation, HyperOffload is:
 
 - **Zero-invasion**: Wrap your training step with `with OffloadSession(config):` — no model code modification needed.
 - **Fine-grained**: Tracks individual tensor storage, not whole modules.
-- **Auto-scheduled**: A greedy planner decides *which* activations to offload and *when* based on a peak memory budget.
+- **Auto-scheduled**: A peak residency planner decides *which* activations to offload and *when* based on a peak memory budget.
 - **Async & overlapped**: D2H copies, device releases, H2D prefetches, and host releases execute on a dedicated copy stream overlapping with computation.
 
 ![HyperOffload architecture](https://via.placeholder.com/800x400?text=HyperOffload+Architecture+Diagram)
@@ -38,7 +38,7 @@ HyperOffload follows a **trace → plan → replay** two-phase execution model:
 | **API** | `api/` | `OffloadConfig`, `OffloadSession`, `skip_offload` |
 | **IR** | `ir/` | `ActivationTrace`, `ResidencySchedule`, `OpGuide` |
 | **Execution** | `execution/` | `WarmupExecutor`, `ReplayExecutor`, `ShadowTensor` |
-| **Planning** | `planning/` | `GreedyResidencyPlanner` |
+| **Planning** | `planning/` | `PeakResidencyPlanner` |
 | **Runtime** | `runtime/` | `ResidencyManager`, `PinnedMemoryPool`, `BandwidthEstimator` |
 
 ## 3. Quick Start
@@ -66,9 +66,10 @@ session.close()
 
 ## 4. Key Features
 
-- **Activation residency budget** — `max_resident_activation_mb` budgets managed activations;
-  parameters, optimizer state, collective buffers and allocator fragmentation also consume device memory.
-- **Greedy offline planner** — Selects eviction candidates by access distance and tensor size.
+- **Activation residency target** — `max_resident_activation_mb` guides managed-activation eviction;
+  if the active working set cannot fit, HyperOffload logs a warning and continues. Parameters,
+  optimizer state, collective buffers and allocator fragmentation also consume device memory.
+- **Peak residency planner** — Selects safe eviction gaps to reduce memory peaks and schedules transfers with communication masking.
 - **Asynchronous copy streams** — D2H / H2D transfers overlap with computation on a dedicated stream.
 - **ShadowTensor** — A `torch.Tensor` subclass that lazily resolves from device or host storage.
 - **Opaque region support** — `@skip_offload` decorator for dynamic control flow or third-party ops.
@@ -79,7 +80,7 @@ session.close()
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `max_resident_activation_mb` | `int` | `1024` | Device-side activation memory budget (MiB). |
+| `max_resident_activation_mb` | `int` | `1024` | Target device-side activation residency (MiB); a protected working set may exceed it with a warning. |
 | `max_offload_activation_mb` | `int` | `65536` | Pinned host memory pool size (MiB). |
 | `planner` | `ResidencyPlanner \| None` | `None` | Pluggable planner; defaults to `PeakResidencyPlanner`. |
 
@@ -154,7 +155,9 @@ hyper_offload/
 ├── planning/
 │   ├── __init__.py
 │   ├── base.py            # ResidencyPlanner (abstract)
-│   └── greedy.py          # GreedyResidencyPlanner
+│   ├── _peak_model.py     # Storage lifetimes and safe eviction gaps
+│   ├── communication_mask.py  # Communication-aware transfer scheduling
+│   └── peak.py            # PeakResidencyPlanner
 └── runtime/
     ├── __init__.py
     ├── timer.py           # DeviceTimer
