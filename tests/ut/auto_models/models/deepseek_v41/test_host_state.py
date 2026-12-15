@@ -72,6 +72,53 @@ class TestHostState(unittest.TestCase):
         self.assertIsInstance(state, DeepseekV41HostState)
         self.assertIs(state.tables["engram.embed"], model.engram.embed)
 
+    @patch("hyper_parallel.components.modules.engram.host_state.stage_check", side_effect=lambda bad, mesh: bad)
+    @patch("hyper_parallel.components.modules.engram.host_state.sparse_sum_same_ep")
+    @patch("hyper_parallel.components.modules.engram.host_state.dist")
+    def test_global_owners_route_once_and_scale_sparse_rows(self, dist, same_ep, _check) -> None:
+        """Cover padding, owner identity, duplicate gradients and single-owner norm accounting."""
+        model = _model()
+        model.config.engram_storage_backend = "host"
+        model.config.engram_global_sharding = True
+        model.engram = HostEngramModule(module=model.engram)
+        weight = model.engram.embed.weight
+        mesh = SimpleNamespace(ep_size=1, dp_size=5, cp_size=1, pp_size=1, tp_size=1, loss_parallel=False)
+        context = ExternalBuildContext(mesh, {}, torch.device("meta"), torch.bfloat16, False)
+        dist.get_rank.return_value = 3
+        dist.get_world_size.return_value = 5
+        state = MODEL_SPEC.external_state(model, context)
+        table = state.tables["engram.embed"]
+        self.assertIs(weight, table.weight)
+        self.assertEqual((table.physical_rows, table.rows_per_owner, table.global_row_start), (15, 3, 9))
+        self.assertEqual(table.ep_size, 5)
+        self.assertIs(table.ep_group, dist.group.WORLD)
+        self.assertTrue(state.is_sparse_norm_representative())
+        self.assertEqual(state.recovery_replica_ranks(3), {3})
+        local = torch.sparse_coo_tensor([[1, 1]], torch.ones(2, table.width), (3, table.width))
+        with patch.object(table, "coalesce_pending", return_value=local):
+            state._prepare_sparse_rows(gradient_divisor=2.0)
+        same_ep.assert_not_called()
+        torch.testing.assert_close(table.pending.values(), torch.full((1, table.width), 0.2))
+
+    @patch("hyper_parallel.components.modules.engram.host_state.dist")
+    def test_global_sharding_rejects_incompatible_layout(self, dist) -> None:
+        """Reject ambiguous flags, non-Host models and meshes with other parallel axes."""
+        model = _model()
+        model.config.engram_global_sharding = "false"
+        with self.assertRaisesRegex(ValueError, "boolean"):
+            MODEL_SPEC.external_state(model, self.context)
+        model.config.engram_global_sharding = True
+        with self.assertRaisesRegex(ValueError, "requires engram_storage_backend"):
+            MODEL_SPEC.external_state(model, self.context)
+        model.config.engram_storage_backend = "host"
+        model.engram = HostEngramModule(module=model.engram)
+        dist.get_world_size.return_value = 4
+        for pp, tp, dp in ((2, 1, 2), (1, 2, 2), (1, 1, 3)):
+            mesh = SimpleNamespace(ep_size=1, pp_size=pp, tp_size=tp, dp_size=dp, cp_size=1)
+            context = ExternalBuildContext(mesh, {}, torch.device("meta"), torch.float32, False)
+            with self.assertRaisesRegex(ValueError, "PP1"):
+                MODEL_SPEC.external_state(model, context)
+
     def test_device_backend_keeps_native_module(self) -> None:
         """Device-only construction continues without external Host ownership."""
         self.assertIsNone(build_deepseek_v41_external_state(_model(), self.context))
