@@ -86,7 +86,7 @@ class PerformanceDiagnoser(DiagnoseOperator):
                 "Diagnosis requires this parent's Train feedback")
         ctx = merge_history(ctx)
         archive = self.archive_root / str(uuid4())
-        files = {name: parent.read_bytes(name) for name in parent.list_paths()}
+        files = dict(parent.files)
         # 临时工作区仅提供源码阅读，诊断报告直接交付到独立会话目录。
         with staging(files, self.max_product_bytes) as (_, workspace, _):
             evidence = json.dumps(encode(dict(rollout=rollout, inputs=dict(ctx.inputs))), ensure_ascii=False)
