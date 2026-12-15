@@ -15,6 +15,7 @@
 """Unit tests for exact dense-shard norm accounting in clip_grad."""
 
 import unittest
+from contextlib import ExitStack
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -26,6 +27,7 @@ from torch import nn
 from hyper_parallel.core.utils.clip_grad import (
     NormShardPlan,
     _check_dense_grad_presence,
+    _check_planned_presence,
     _effective_dense_grads,
     _norm_coverage,
     _norm_representative,
@@ -141,6 +143,7 @@ class TestBuildNormShardPlan(unittest.TestCase):
         self.assertEqual(set(plan.representatives), {"dense"})
         self.assertEqual(plan.representatives, {"dense": True})
         self.assertEqual(plan.replica_ranks, {"dense": (0,)})
+        self.assertEqual(plan.presence_bytes, 0)
 
     def test_distributed_plan_gathers_stage_members(self):
         """All-gathered coverage elects one representative across ranks."""
@@ -158,6 +161,19 @@ class TestBuildNormShardPlan(unittest.TestCase):
             plan = build_norm_shard_plan(model, [], SimpleNamespace(device_mesh=mesh))
         self.assertEqual(plan.replica_ranks, {"dense": (0, 1)})
         self.assertEqual(plan.representatives, {"dense": True})
+        self.assertEqual(plan.presence_bytes, 2)
+
+    def test_empty_stage_uses_world_bitmap_width(self):
+        """An empty PP stage must send as many bytes as the largest stage."""
+        other = {f"p{i}": ((1,), ((0, 1),)) for i in range(9)}
+        mesh = SimpleNamespace(rank_list=[0])
+        with patch.object(dist, "is_initialized", return_value=True), \
+                patch.object(dist, "get_world_size", return_value=2), \
+                patch.object(dist, "get_rank", return_value=0), \
+                patch.object(dist, "all_gather_object", side_effect=_fake_gather({1: other})):
+            plan = build_norm_shard_plan(nn.Module(), [], SimpleNamespace(device_mesh=mesh))
+        self.assertEqual(plan.presence_bytes, 3)
+        self.assertEqual(plan.replica_ranks, {})
 
     def test_different_stage_fqns_are_rejected(self):
         """Members of one PP stage must share identical dense FQNs."""
@@ -230,6 +246,96 @@ class TestCheckDenseGradPresence(unittest.TestCase):
                 _check_dense_grad_presence({"w": True}, {"w": (0, 1)})
 
 
+class TestPlannedPresence(unittest.TestCase):
+    """Check the byte layout, replica scope and collective ordering of the steady-state path."""
+
+    def setUp(self):
+        """Set up a CPU process group stub without initializing a real backend."""
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(dist, "is_initialized", return_value=True))
+        stack.enter_context(patch.object(dist, "get_backend", return_value="gloo"))
+        stack.enter_context(patch.object(dist, "get_world_size", return_value=3))
+        self.objects = stack.enter_context(patch.object(dist, "all_gather_object"))
+        self.gather = stack.enter_context(patch.object(dist, "all_gather_into_tensor"))
+        self.context = SimpleNamespace(device_mesh=None)
+
+    def _supply_rows(self, local, replica, other):
+        """Return rows in global rank order, including an unrelated rank."""
+        def gather(output, mask, group, async_op):
+            self.assertIsNone(group)
+            self.assertTrue(async_op)
+            self.assertEqual(mask.device.type, "cpu")
+            self.assertEqual(mask.dtype, torch.uint8)
+            self.assertEqual(mask.tolist(), local)
+            output.copy_(torch.tensor(local + other + replica, dtype=torch.uint8))
+            return None
+
+        self.gather.side_effect = gather
+
+    def test_presence_spans_bytes_in_plan_order_and_preserves_gradients(self):
+        """Zero tensors and main_grad count as present, unlike missing gradients."""
+        model = nn.Module()
+        for index in reversed(range(9)):
+            model.register_parameter(f"p{index}", nn.Parameter(torch.zeros(1)))
+        model.p0.grad = torch.zeros(1)
+        model.p7.grad = torch.tensor([3.0])
+        model.p8.main_grad = torch.tensor([4.0])
+        model.external = nn.Parameter(torch.ones(1))
+        model.external.grad = torch.ones(1)
+        names = [f"p{i}" for i in range(9)]
+        plan = NormShardPlan(dict.fromkeys(names, True), dict.fromkeys(names, (0, 2)), 3)
+        self._supply_rows([0, 129, 1], [0, 129, 1], [0, 0, 0])
+        norm, refs = dense_grad_norm_sq_and_refs(model, [model.external], plan, self.context)
+        self.gather.assert_called_once()
+        self.objects.assert_not_called()
+        torch.testing.assert_close(norm, torch.tensor(25.0))
+        self.assertEqual(len(refs), 3)
+        self.assertIs(refs[0], model.p8.main_grad)
+        self.assertIs(refs[1], model.p7.grad)
+        self.assertIs(refs[2], model.p0.grad)
+
+    def test_mismatch_reports_the_exact_replicated_parameter(self):
+        """Ignore differences on a distinct shard, then identify a mismatch beyond bit seven."""
+        names = [f"p{i}" for i in range(9)]
+        ranks = dict.fromkeys(names, (0,))
+        ranks["p8"] = (0, 2)
+        plan = NormShardPlan(dict.fromkeys(names, True), ranks, 3)
+        self._supply_rows([0, 255, 1], [0, 0, 0], [0, 255, 1])
+        with self.assertRaisesRegex(ValueError, "presence differs across replicas: p8"):
+            _check_planned_presence(dict.fromkeys(names, True), plan, torch.device("cuda"))
+        self.objects.assert_not_called()
+
+    def test_empty_stage_participates_and_reports_remote_stale_plan(self):
+        """A stage without any dense parameters must not skip the WORLD collective."""
+        plan = NormShardPlan({}, {}, 3)
+        self._supply_rows([0, 0, 0], [0, 1, 1], [1, 0, 0])
+        with self.assertRaisesRegex(ValueError, "parameter names changed"):
+            dense_grad_norm_sq_and_refs(nn.Module(), [], plan, self.context)
+        self.gather.assert_called_once()
+
+    def test_name_change_is_signalled_before_reductions(self):
+        """Changing a name without changing parameter count still invalidates the plan."""
+        model = nn.Module()
+        model.new = nn.Parameter(torch.ones(1))
+        model.new.grad = torch.ones(1)
+        plan = NormShardPlan({"old": True}, {"old": (0, 2)}, 2)
+        self._supply_rows([1, 0], [0, 1], [0, 0])
+        with patch("hyper_parallel.core.utils.clip_grad._coalesce_partial_reduce") as reduce, \
+                self.assertRaisesRegex(ValueError, "parameter names changed"):
+            dense_grad_norm_sq_and_refs(model, [], plan, self.context)
+        reduce.assert_not_called()
+        self.gather.assert_called_once()
+
+    def test_legacy_plan_keeps_object_exchange(self):
+        """Existing two-argument plans have no safe cross-stage width."""
+        plan = NormShardPlan({"w": True}, {"w": (0, 2)})
+        self.objects.side_effect = _fake_gather({1: {}})
+        _check_planned_presence({"w": True}, plan, torch.device("cpu"))
+        self.objects.assert_called_once()
+        self.gather.assert_not_called()
+
+
 class TestDenseGradNormSqAndRefs(unittest.TestCase):
     """Exact dense norm summation and gradient reference collection."""
 
@@ -291,8 +397,9 @@ class TestDenseGradNormSqAndRefs(unittest.TestCase):
             patch.object(dist, "all_gather_object",
                          side_effect=_fake_gather({})),
             patch.object(dist, "all_reduce", side_effect=all_reduce),
+            patch.object(dist, "get_backend", return_value="gloo"),
         )
-        with patches[0], patches[1], patches[2], patches[3]:
+        with patches[0], patches[1], patches[2], patches[3], patches[4]:
             local_sq, _ = dense_grad_norm_sq_and_refs(model, [], plan, SimpleNamespace(device_mesh=_Mesh()))
         torch.testing.assert_close(local_sq, torch.tensor(4.0))
 
