@@ -52,6 +52,14 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass
+class ContextParallelConfig:
+    """Communication options for context-parallel modules."""
+
+    dsa_kv_cp_strategy: Literal["allgather"] = "allgather"
+    dsa_comm_overlap: bool = False
+
+
+@dataclass
 class AcceleratorConfig:
     """Parallel topology and target-selected strategy configurations."""
 
@@ -62,6 +70,7 @@ class AcceleratorConfig:
     sequence_parallel: bool = False
     loss_parallel: bool = False
     encoder_parallel: EncoderParallelConfig = field(default_factory=EncoderParallelConfig)
+    cp_config: ContextParallelConfig = field(default_factory=ContextParallelConfig)
 
 
 _LAYER_RANGE_PATTERN = re.compile(r"^(\d+)-(\d+)$")
@@ -1224,6 +1233,8 @@ def normalize_distributed_setup_overrides(
     """
     entries = list(getattr(config, "plan_overrides", None) or [])
     mesh_context = getattr(distributed_setup, "mesh_context", None)
+    if mesh_context is not None:
+        mesh_context.cp_config = getattr(getattr(config, "accelerator", None), "cp_config", None)
     low_precision_enabled = bool(
         getattr(
             getattr(distributed_setup, "low_precision_config", None),

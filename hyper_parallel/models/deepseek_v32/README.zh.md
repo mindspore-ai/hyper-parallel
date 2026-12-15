@@ -73,21 +73,24 @@ torchrun --standalone --nproc_per_node=1 \
 ### 多卡
 
 用命令行覆盖设置并行拓扑。recipe 将整个 `*.self_attn` 模块替换为 `DeepseekSparseAttention`，在 `cp_size > 1`
-时自动选择 CP 成员。`kv_cp_size` 须与 `accelerator.cp_size` 一致；示例使用 `allgather` 并开启通信重叠。
+时自动选择 CP 成员。示例在 `accelerator.cp_config` 中设置 `allgather` 并开启通信重叠。
 参数含义见 [稀疏注意力说明](../../components/modules/attention/deepseek_sparse_attention/README.md)。
 保留 recipe 的其他模块替换；CP2 的 attention 条目如下。专家模块族根据作业 mesh 选择 local/EP 执行，保留原生
 MoE 的路由和共享专家逻辑，不要再叠加旧的 `deepseekv3_ep_compute_fn` 方法替换。
 
 ```yaml
+accelerator:
+  cp_size: 2
+  cp_config:
+    dsa_kv_cp_strategy: allgather
+    dsa_comm_overlap: true
+
 plan_overrides:
   - match: "*.self_attn"
     replace:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.DeepseekSparseAttention
-        kv_cp_size: 2
-        kv_cp_strategy: allgather
-        cp_comm_overlap: true
   - match: "*.mlp.experts"
     replace:
       kind: module

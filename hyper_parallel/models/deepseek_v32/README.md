@@ -77,23 +77,26 @@ Trailing arguments override YAML fields, for example `--training.train_iters=200
 ### Multiple devices
 
 Set the topology with command-line overrides. The recipe replaces the whole `*.self_attn` module with
-`DeepseekSparseAttention`, which selects its CP member when `cp_size > 1`. Set `kv_cp_size` to the same value as
-`accelerator.cp_size`; the example uses `allgather` with communication overlap. See the
+`DeepseekSparseAttention`, which selects its CP member when `accelerator.cp_size > 1`.
+The example configures `allgather` with communication overlap under `accelerator.cp_config`. See the
 [sparse-attention guide](../../components/modules/attention/deepseek_sparse_attention/README.md) for parameter meanings.
 Keep the recipe's other module replacements. For CP2, update the attention entry as below. The expert family selects
 local or EP execution from the job mesh; keep native MoE routing and shared experts rather than adding the legacy
 `deepseekv3_ep_compute_fn` method replacement.
 
 ```yaml
+accelerator:
+  cp_size: 2
+  cp_config:
+    dsa_kv_cp_strategy: allgather
+    dsa_comm_overlap: true
+
 plan_overrides:
   - match: "*.self_attn"
     replace:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.DeepseekSparseAttention
-        kv_cp_size: 2
-        kv_cp_strategy: allgather
-        cp_comm_overlap: true
   - match: "*.mlp.experts"
     replace:
       kind: module
