@@ -603,7 +603,7 @@ class TestReduceBuckets(unittest.TestCase):
             [bucket.shard_group for bucket in param_group.reduce_scatter_buckets],
             [shard_group_a, shard_group_b, shard_group_a],
         )
-        self.assertIs(param_group.comm_ctx.pre_param_group, param_group)
+        self.assertTrue(all(bucket.handle is not None for bucket in param_group.reduce_scatter_buckets))
 
     @arg_mark(
         plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",
@@ -763,7 +763,7 @@ class TestReduceBuckets(unittest.TestCase):
         param_group.foreach_reducescatter(dist.ReduceOp.SUM)
         param_group.wait_reduce_scatter_and_issue_all_reduce()
         all_reduce_bucket = param_group.all_reduce_buckets[0]
-        param_group.wait_all_reduce_and_save_grad()
+        param_group.wait_and_split_grads()
 
         torch.testing.assert_close(
             hsdp_param.all_reduce_comm_ctx.all_reduce_output,
@@ -841,7 +841,7 @@ class TestReduceBuckets(unittest.TestCase):
             [[param_a], [param_b], [param_c]],
         )
         self.assertEqual(mock_all_reduce.call_count, 3)
-        param_group.wait_all_reduce_and_save_grad()
+        param_group.wait_and_split_grads()
 
     @patch("hyper_parallel.core.fully_shard.param_group.dist.all_reduce")
     @patch("hyper_parallel.core.fully_shard.param_group.dist.reduce_scatter_tensor")
@@ -953,7 +953,7 @@ class TestReduceBuckets(unittest.TestCase):
 
         param_group.foreach_reducescatter(dist.ReduceOp.SUM)
         param_group.wait_reduce_scatter_and_issue_all_reduce()
-        param_group.wait_all_reduce_and_save_grad()
+        param_group.wait_and_split_grads()
 
         mock_reduce_scatter.assert_not_called()
         mock_all_reduce.assert_called_once()
@@ -997,7 +997,7 @@ class TestReduceBuckets(unittest.TestCase):
         mock_reduce_scatter.assert_not_called()
         mock_all_reduce.assert_called_once()
 
-        param_group.wait_all_reduce_and_save_grad()
+        param_group.wait_and_split_grads()
         torch.testing.assert_close(param_a.all_reduce_comm_ctx.all_reduce_output, torch.tensor([1.0, 2.0]))
         torch.testing.assert_close(param_b.all_reduce_comm_ctx.all_reduce_output, torch.tensor([3.0, 4.0]))
 
@@ -1058,7 +1058,7 @@ class TestReduceBuckets(unittest.TestCase):
         mock_reduce_scatter.assert_called_once()
         self.assertEqual(mock_all_reduce.call_count, 2)
 
-        param_group.wait_all_reduce_and_save_grad()
+        param_group.wait_and_split_grads()
         torch.testing.assert_close(
             sharded_param.all_reduce_comm_ctx.all_reduce_output,
             torch.tensor([4.0, 6.0]),
@@ -1099,7 +1099,7 @@ class TestReduceBuckets(unittest.TestCase):
         self.assertIsNone(hsdp_param.reduce_scatter_comm_ctx.reduce_scatter_output)
         mock_all_reduce.assert_not_called()
 
-        param_group.wait_all_reduce_and_save_grad()
+        param_group.wait_and_split_grads()
         torch.testing.assert_close(
             hsdp_param.all_reduce_comm_ctx.all_reduce_output,
             torch.tensor([4.0, 6.0]),
@@ -1142,7 +1142,7 @@ class TestReduceBuckets(unittest.TestCase):
         group = HSDPParamGroup(params, device=torch.device("cpu"))
         group.foreach_reducescatter(dist.ReduceOp.AVG)
         group.wait_reduce_scatter_and_issue_all_reduce()
-        group.wait_all_reduce_and_save_grad()
+        group.wait_and_split_grads()
 
         self.assertEqual(events, ["rs_wait", "tp_sum", "replica_sum"])
         for param, expected in zip(params, (2.0, 2.0, 1.0)):
@@ -1188,7 +1188,7 @@ class TestReduceBuckets(unittest.TestCase):
 
                 param_group.foreach_reducescatter(reduce_op)
                 param_group.wait_reduce_scatter_and_issue_all_reduce()
-                param_group.wait_all_reduce_and_save_grad()
+                param_group.wait_and_split_grads()
 
                 torch.testing.assert_close(
                     hsdp_param.all_reduce_comm_ctx.all_reduce_output,
@@ -1243,8 +1243,6 @@ class TestParamGroupReset(unittest.TestCase):
         )
         param_group.reduce_scatter_buckets = [reduce_scatter_bucket]
         param_group.all_reduce_buckets = [all_reduce_bucket]
-        param_group.comm_ctx.pre_param_group = param_group
-        param_group.comm_ctx.all_reduce_param_group = param_group
 
         param_group.reset_iter_state()
 
@@ -1260,5 +1258,3 @@ class TestParamGroupReset(unittest.TestCase):
         self.assertIsNone(all_reduce_bucket.handle)
         self.assertEqual(param_group.reduce_scatter_buckets, [])
         self.assertEqual(param_group.all_reduce_buckets, [])
-        self.assertIsNone(param_group.comm_ctx.pre_param_group)
-        self.assertIsNone(param_group.comm_ctx.all_reduce_param_group)

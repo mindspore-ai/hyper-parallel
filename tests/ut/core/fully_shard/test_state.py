@@ -34,6 +34,7 @@ from hyper_parallel.core.fully_shard.api import HSDPModule, _extend_module_with_
 from hyper_parallel.core.fully_shard import hsdp_state as state_mod
 from hyper_parallel.core.fully_shard.hsdp_param import HSDPParamV2
 from hyper_parallel.core.fully_shard.param_group import AllReduceParamGroup
+from hyper_parallel.core.fully_shard.reduction import ReduceScatterBatch
 from hyper_parallel.core.fully_shard.hsdp_state import HSDPStateV2, _to_dtype_if_needed
 
 
@@ -94,13 +95,14 @@ class _FakeHSDPParam:
         self.accumulate_unsharded_grad_if_needed = MagicMock()
         self.to_accumulated_grad_if_needed = MagicMock()
         self.to_sharded = MagicMock()
-        self.reduce_scatter_grad = MagicMock()
+        self.reduce_scatter_grad = MagicMock(side_effect=self._issue_reduce_scatter)
         self.all_reduce_grad = MagicMock()
-        self.reduce_scatter_output = MagicMock(return_value=torch.ones(2))
+        self.wait_reduce_scatter = MagicMock()
         self.all_reduce_output = MagicMock(return_value=torch.ones(2))
         self.clear_reduce_scatter_output = MagicMock(side_effect=self._clear_reduce_scatter_output)
         self.clear_all_reduce_output = MagicMock(side_effect=self._clear_all_reduce_output)
-        self.apply_reduced_grad = MagicMock(return_value=False)
+        self.offload_to_cpu = False
+        self.apply_reduced_grad = MagicMock()
         self.all_reduce_source_replicate_grad_inplace = MagicMock()
         self.allgather_comm_ctx = SimpleNamespace(
             allgather_output=None,
@@ -131,6 +133,12 @@ class _FakeHSDPParam:
         if self.unsharded_accumulated_grad is not None:
             return self.unsharded_accumulated_grad_data.dtype
         return self.unsharded_grad_data.dtype
+
+    def _issue_reduce_scatter(self, *, reduce_op, output_buffer=None) -> None:
+        """Populate the same output slot consumed by the real wait path."""
+        self.reduce_scatter_comm_ctx.reduce_scatter_output = (
+            torch.ones(2) if output_buffer is None else output_buffer.fill_(1)
+        )
 
     def _clear_reduce_scatter_output(self) -> None:
         """Clear the fake reduce-scatter output like the production parameter."""
@@ -401,16 +409,17 @@ class TestHSDPStateV2(unittest.TestCase):
         """No-sync micro-steps should accumulate RS outputs without touching parameter grads."""
         sharded_grad = torch.tensor([100.0, 100.0], dtype=torch.bfloat16)
         param = _FakeHSDPParam(dp_size=2, grad=sharded_grad.clone())
-        param.reduce_scatter_output.side_effect = [
+        outputs = [
             torch.tensor([1.0, 2.0], dtype=torch.float32),
             torch.tensor([3.0, 4.0], dtype=torch.float32),
         ]
         state = _new_state([param])
         state.requires_all_reduce = False
 
-        for _ in range(2):
-            state.scheduler_ctx.pre_reduce_scatter_params.append([param])
-            state._wait_prev_reduce_scatter_without_all_reduce()
+        for output in outputs:
+            param.reduce_scatter_comm_ctx.reduce_scatter_output = output
+            state.scheduler_ctx.reduce_ctx.enqueue(ReduceScatterBatch(0, [param]))
+            state.scheduler_ctx.reduce_ctx.wait_shard_batches()
 
         torch.testing.assert_close(
             param.reduce_partial_output,
@@ -428,19 +437,17 @@ class TestHSDPStateV2(unittest.TestCase):
                 param = _FakeHSDPParam(dp_size=1)
                 partial_output = torch.tensor([1.0, 2.0], dtype=torch.float32)
                 param.reduce_partial_output = partial_output
-                param.reduce_scatter_output.return_value = current_output
                 param.reduce_scatter_comm_ctx.reduce_scatter_output = current_output
                 state = _new_state([param])
 
-                state.scheduler_ctx.pre_reduce_scatter_params.append([param])
-                state._wait_prev_reduce_scatter_without_all_reduce()
+                state.scheduler_ctx.reduce_ctx.enqueue(ReduceScatterBatch(0, [param]))
+                state.scheduler_ctx.reduce_ctx.wait_shard_batches()
 
                 self.assertIsNone(param.reduce_partial_output)
                 torch.testing.assert_close(partial_output, torch.tensor([4.0, 6.0]))
                 torch.testing.assert_close(current_output, torch.tensor([3.0, 4.0]))
                 scheduler = _new_root_scheduler(state)
-                scheduler._finalize_comm_fusion_reductions()
-                scheduler.apply_reduced_gradients()
+                scheduler._finalize_gradients()
 
                 param.all_reduce_source_replicate_grad_inplace.assert_called_once_with(
                     current_output,
@@ -465,23 +472,24 @@ class TestHSDPStateV2(unittest.TestCase):
                 consumer.scheduler_ctx = producer.scheduler_ctx
 
                 producer.post_backward()
-                consumer._wait_prev_reduce_scatter_without_all_reduce()
+                output = param.reduce_scatter_comm_ctx.reduce_scatter_output
+                consumer.scheduler_ctx.reduce_ctx.wait_shard_batches()
 
                 if replica_size > 1 and requires_all_reduce:
-                    self.assertEqual(len(producer.scheduler_ctx.pre_all_reduce_groups), 1)
-                    param.reduce_scatter_output.assert_not_called()
+                    self.assertEqual(len(producer.scheduler_ctx.reduce_ctx.ready_for_all_reduce), 1)
+                    param.wait_reduce_scatter.assert_called_once()
                     param.apply_reduced_grad.assert_not_called()
                     continue
                 param.reduce_scatter_grad.assert_called_once_with(reduce_op=torch.distributed.ReduceOp.AVG)
                 param.all_reduce_source_replicate_grad_inplace.assert_called_once_with(
-                    param.reduce_scatter_output.return_value, torch.distributed.ReduceOp.SUM
+                    output, torch.distributed.ReduceOp.SUM
                 )
                 if replica_size == 1:
-                    param.apply_reduced_grad.assert_called_once_with(param.reduce_scatter_output.return_value)
+                    param.apply_reduced_grad.assert_called_once_with(output)
                     self.assertIsNone(param.reduce_partial_output)
                 else:
                     param.apply_reduced_grad.assert_not_called()
-                    self.assertIs(param.reduce_partial_output, param.reduce_scatter_output.return_value)
+                    self.assertIs(param.reduce_partial_output, output)
 
     def test_all_reduce_group_consumes_partial_output_in_reduce_dtype(self):
         """The final HSDP AR buffer should consume partial RS output, not parameter grad."""
@@ -511,24 +519,21 @@ class TestHSDPStateV2(unittest.TestCase):
         param = _FakeHSDPParam(dp_size=1, grad=torch.tensor([10.0, 10.0]))
         partial_output = torch.tensor([1.0, 2.0])
         param.reduce_partial_output = partial_output
-        param.reduce_scatter_output.return_value = current_output
         param.reduce_scatter_comm_ctx.reduce_scatter_output = current_output
 
         def apply_reduced_grad(grad):
             self.assertIs(grad, param.reduce_partial_output)
             self.assertIsNone(param.reduce_scatter_comm_ctx.reduce_scatter_output)
             param.sharded_param.grad.add_(grad)
-            return False
 
         param.apply_reduced_grad.side_effect = apply_reduced_grad
         state = _new_state([param])
 
-        state.scheduler_ctx.pre_reduce_scatter_params.append([param])
-        state._wait_prev_reduce_scatter_without_all_reduce()
+        state.scheduler_ctx.reduce_ctx.enqueue(ReduceScatterBatch(0, [param]))
+        state.scheduler_ctx.reduce_ctx.wait_shard_batches()
         scheduler = _new_root_scheduler(state)
         for _ in range(2):
-            scheduler._finalize_comm_fusion_reductions()
-            scheduler.apply_reduced_gradients()
+            scheduler._finalize_gradients()
 
         torch.testing.assert_close(param.sharded_param.grad, torch.tensor([14.0, 16.0]))
         param.apply_reduced_grad.assert_called_once_with(partial_output)
@@ -536,10 +541,9 @@ class TestHSDPStateV2(unittest.TestCase):
 
         for output, expected in (([5.0, 6.0], [19.0, 22.0]), ([7.0, 8.0], [26.0, 30.0])):
             next_output = torch.tensor(output)
-            param.reduce_scatter_output.return_value = next_output
             param.reduce_scatter_comm_ctx.reduce_scatter_output = next_output
-            state.scheduler_ctx.pre_reduce_scatter_params.append([param])
-            state._wait_prev_reduce_scatter_without_all_reduce()
+            state.scheduler_ctx.reduce_ctx.enqueue(ReduceScatterBatch(0, [param]))
+            state.scheduler_ctx.reduce_ctx.wait_shard_batches()
             for _ in range(2):
                 scheduler.apply_reduced_gradients()
             torch.testing.assert_close(param.sharded_param.grad, torch.tensor(expected))
@@ -582,11 +586,11 @@ class TestHSDPStateV2(unittest.TestCase):
         sharded.reduce_scatter_grad.assert_called_once()
         replicated.reduce_scatter_grad.assert_called_once()
         accumulated.reduce_scatter_grad.assert_called_once()
-        self.assertEqual(len(state.scheduler_ctx.pre_all_reduce_groups[0]), 2)
+        self.assertEqual(len(state.scheduler_ctx.reduce_ctx.shard_batches[0].replica_groups), 2)
         self.assertIsNotNone(uninitialized.allgather_comm_ctx.allgather_handle)
         state.shard.assert_called_once()
 
-    def test_reduce_interval_preserves_fifo_empty_slots_and_root_drain(self):
+    def test_reduce_interval_counts_empty_units_and_drains_in_order(self):
         """Delay RS/TP by module distance, then finish replica AR before delivery."""
         for interval in (1, 2, 1024):
             for replicas in (1, 2):
@@ -606,7 +610,7 @@ class TestHSDPStateV2(unittest.TestCase):
                                 if output_buffer is not None:
                                     output_buffer.copy_(output)
                                     output = output_buffer
-                                param.reduce_scatter_output.return_value = output
+                                param.reduce_scatter_comm_ctx.reduce_scatter_output = output
 
                             param.reduce_scatter_grad.side_effect = issue_rs
                             param.all_reduce_source_replicate_grad_inplace.side_effect = (
@@ -627,53 +631,197 @@ class TestHSDPStateV2(unittest.TestCase):
                         for index, state in enumerate(states):
                             state.post_backward()
                             for unit, param in params:
-                                self.assertEqual(param.reduce_scatter_output.call_count, int(unit <= index - interval))
-                            self.assertEqual(len(ctx.pre_reduce_scatter_params), min(index + 1, interval))
-                            self.assertEqual(len(ctx.pre_all_reduce_groups), min(index + 1, interval))
+                                self.assertEqual(param.wait_reduce_scatter.call_count, int(unit <= index - interval))
+                            self.assertEqual(
+                                [batch.unit_index for batch in ctx.reduce_ctx.shard_batches],
+                                [unit + 1 for unit, _ in params if index - interval < unit <= index],
+                            )
                         scheduler = _new_root_scheduler(states[0])
                         ctx.all_hsdp_schedulers.extend(SimpleNamespace(hsdp_state=state) for state in states[1:])
-                        scheduler._finalize_per_param_reductions()
-                        scheduler.apply_reduced_gradients()
+                        scheduler._finalize_gradients()
                         scheduler.apply_reduced_gradients()
 
-                    self.assertFalse(ctx.pre_reduce_scatter_params)
-                    self.assertFalse(ctx.pre_all_reduce_groups)
-                    self.assertFalse(ctx.pending_all_reduce_groups)
+                    self.assertFalse(ctx.reduce_ctx.has_work())
                     for unit, param in params:
                         param.apply_reduced_grad.assert_called_once()
                         param.all_reduce_source_replicate_grad_inplace.assert_called_once_with(
-                            param.reduce_scatter_output.return_value, torch.distributed.ReduceOp.SUM
+                            ANY, torch.distributed.ReduceOp.SUM
                         )
                         torch.testing.assert_close(
                             param.apply_reduced_grad.call_args.args[0], torch.full((2,), (unit + 1) * 3.0 * replicas)
                         )
                         self.assertIsNone(param.reduce_partial_output)
 
-    def test_post_backward_for_comm_fusion_drains_context_and_launches_param_group(self):
-        """Comm-fusion post-backward should drain prior groups before launching this group."""
+    def test_fused_backward_drains_context_and_launches_param_group(self) -> None:
+        """Feature: Fused reduction overlap.
+        Description: Run a fused unit with both pipeline stages occupied.
+        Expectation: Prior work completes before this unit submits its buckets.
+        """
         replicate = _FakeHSDPParam(unsharded_grad=torch.ones(2), shard_size=1)
-        param_group = SimpleNamespace(foreach_reducescatter=MagicMock())
+        param_group = SimpleNamespace(foreach_reducescatter=MagicMock(), reduce_scatter_buckets=[object()])
         state = _new_state([replicate], comm_fusion=True)
         state.param_group = param_group
-        previous_all_reduce = SimpleNamespace(wait_all_reduce_and_save_grad=MagicMock())
-        previous_reduce_scatter = SimpleNamespace(wait_reduce_scatter_and_issue_all_reduce=MagicMock())
-        comm_ctx = SimpleNamespace(
-            all_reduce_param_group=previous_all_reduce,
-            pre_param_group=previous_reduce_scatter,
+        previous_all_reduce = SimpleNamespace(wait_and_split_grads=MagicMock())
+        previous_reduce_scatter = SimpleNamespace(
+            wait_reduce_scatter_and_issue_all_reduce=MagicMock(), all_reduce_buckets=[]
         )
-        state.scheduler_ctx.param_group_comm_ctx = comm_ctx
+        state.scheduler_ctx.reduce_ctx.wait_replicas_per_unit = True
+        state.scheduler_ctx.reduce_ctx.all_reduce_groups.append(previous_all_reduce)
+        state.scheduler_ctx.reduce_ctx.fused_group = previous_reduce_scatter
 
-        HSDPStateV2.post_backward_for_comm_fusion(state)
+        state.post_backward()
 
-        previous_all_reduce.wait_all_reduce_and_save_grad.assert_called_once()
+        previous_all_reduce.wait_and_split_grads.assert_called_once()
         previous_reduce_scatter.wait_reduce_scatter_and_issue_all_reduce.assert_called_once()
         param_group.foreach_reducescatter.assert_called_once_with(
             reduce_scatter_reduce_op=torch.distributed.ReduceOp.AVG
         )
         replicate.reduce_scatter_grad.assert_not_called()
         replicate.all_reduce_grad.assert_not_called()
-        self.assertIsNone(comm_ctx.all_reduce_param_group)
-        self.assertIsNone(comm_ctx.pre_param_group)
+        self.assertFalse(state.scheduler_ctx.reduce_ctx.all_reduce_groups)
+        self.assertIs(state.scheduler_ctx.reduce_ctx.fused_group, param_group)
+
+    def test_fused_units_advance_the_per_param_window(self) -> None:
+        """Feature: Mixed reduction intervals.
+        Description: Follow a per-parameter reduction with a run of empty fused units.
+        Expectation: The first input is released exactly at the configured distance.
+        """
+        for interval in (1, 2, 3):
+            with self.subTest(interval=interval):
+                param = _FakeHSDPParam(dp_size=1, unsharded_grad=torch.ones(2))
+                producer = _new_state([param])
+                context = producer.scheduler_ctx
+                context.reduce_interval = interval
+                consumer = _new_state(comm_fusion=True)
+                consumer.scheduler_ctx = context
+
+                producer.post_backward()
+                output = param.reduce_scatter_comm_ctx.reduce_scatter_output
+                for _ in range(interval - 1):
+                    consumer.post_backward()
+                    param.wait_reduce_scatter.assert_not_called()
+                consumer.post_backward()
+
+                param.wait_reduce_scatter.assert_called_once()
+                param.apply_reduced_grad.assert_called_once_with(output)
+                _new_root_scheduler(producer)._finalize_gradients()
+                param.apply_reduced_grad.assert_called_once()
+                self.assertFalse(context.reduce_ctx.has_work())
+
+    def test_mixed_hsdp_completes_each_replica_stage_once(self) -> None:
+        """Feature: Mixed HSDP replica reductions.
+        Description: Cross both fusion boundaries with pending replica work.
+        Expectation: Both results are written back once before the root callback.
+        """
+        param = _FakeHSDPParam(dp_size=2, unsharded_grad=torch.ones(2))
+        producer = _new_state([param])
+        context = producer.scheduler_ctx
+        context.reduce_ctx.wait_replicas_per_unit = True
+        context.reduce_ctx.writeback_per_unit = True
+        replica = _FakeHSDPParam(dp_size=2)
+        group = MagicMock(hsdp_params=[replica])
+        result = torch.tensor([2.0, 4.0])
+
+        def finish_fused_all_reduce() -> None:
+            """Expose the replica gradient only after its wait."""
+            replica.all_reduce_comm_ctx.all_reduce_output = result
+
+        group.wait_and_split_grads.side_effect = finish_fused_all_reduce
+        context.reduce_ctx.all_reduce_groups.append(group)
+        previous = MagicMock(all_reduce_buckets=[])
+        context.reduce_ctx.fused_group = previous
+        consumer = _new_state(comm_fusion=True)
+        consumer.scheduler_ctx = context
+        with patch("hyper_parallel.core.fully_shard.param_group.dist.all_reduce") as all_reduce:
+            producer.post_backward()
+            group.wait_and_split_grads.assert_called_once()
+            replica.apply_reduced_grad.assert_called_once_with(result)
+            self.assertIsNone(replica.all_reduce_comm_ctx.all_reduce_output)
+            previous.wait_reduce_scatter_and_issue_all_reduce.assert_called_once()
+
+            consumer.post_backward()
+            param.wait_reduce_scatter.assert_called_once()
+            all_reduce.assert_called_once()
+            all_reduce.return_value.wait.assert_not_called()
+            consumer.post_backward()
+            param.apply_reduced_grad.assert_called_once()
+            self.assertIsNone(param.all_reduce_comm_ctx.all_reduce_output)
+            self.assertFalse(context.reduce_ctx.has_work())
+
+            _new_root_scheduler(producer)._finalize_gradients()
+            all_reduce.return_value.wait.assert_called_once()
+            param.apply_reduced_grad.assert_called_once()
+            group.wait_and_split_grads.assert_called_once()
+
+    def test_two_replica_producers_become_ready_at_the_same_boundary(self) -> None:
+        """A delayed per-parameter batch and the preceding fused unit can finish together."""
+        param = _FakeHSDPParam(unsharded_grad=torch.ones(2))
+        producer = _new_state([param])
+        context = producer.scheduler_ctx
+        context.reduce_interval = 2
+        context.reduce_ctx.wait_replicas_per_unit = True
+        context.reduce_ctx.writeback_per_unit = True
+        fused_param = _FakeHSDPParam()
+        fused = _new_state([fused_param], comm_fusion=True)
+        fused.scheduler_ctx = context
+        fused.param_group = MagicMock(
+            hsdp_params=[fused_param], reduce_scatter_buckets=[object()], all_reduce_buckets=[object()]
+        )
+        consumer = _new_state()
+        consumer.scheduler_ctx = context
+
+        def publish_fused_gradient() -> None:
+            fused_param.all_reduce_comm_ctx.all_reduce_output = torch.full((2,), 3.0)
+
+        fused.param_group.wait_and_split_grads.side_effect = publish_fused_gradient
+        with patch("hyper_parallel.core.fully_shard.param_group.dist.all_reduce") as all_reduce:
+            producer.post_backward()
+            fused.post_backward()
+            param.wait_reduce_scatter.assert_not_called()
+            consumer.post_backward()
+            param.wait_reduce_scatter.assert_called_once()
+            fused.param_group.wait_reduce_scatter_and_issue_all_reduce.assert_called_once()
+            all_reduce.return_value.wait.assert_not_called()
+            fused.param_group.wait_and_split_grads.assert_not_called()
+
+            consumer.post_backward()
+            fused.param_group.wait_and_split_grads.assert_called_once()
+            all_reduce.return_value.wait.assert_called_once()
+            param.apply_reduced_grad.assert_called_once()
+            fused_param.apply_reduced_grad.assert_called_once()
+            torch.testing.assert_close(fused_param.apply_reduced_grad.call_args.args[0], torch.full((2,), 3.0))
+            self.assertFalse(context.reduce_ctx.has_work())
+
+    def test_tail_launches_each_replica_group_before_waiting_for_the_next_batch(self) -> None:
+        """A long interval must preserve all-reduce overlap during root finalization."""
+        events = []
+        state = _new_state()
+        for unit in (1, 2):
+            group = MagicMock()
+            group.issue_async_allreduce.side_effect = lambda unit=unit: events.append(("issue", unit))
+            batch = MagicMock(unit_index=unit, replica_groups=[group])
+            batch.wait.side_effect = lambda unit=unit: events.append(("wait", unit))
+            state.scheduler_ctx.reduce_ctx.enqueue(batch)
+
+        _new_root_scheduler(state)._finalize_gradients()
+
+        self.assertEqual(events, [("wait", 1), ("issue", 1), ("wait", 2), ("issue", 2)])
+        self.assertFalse(state.scheduler_ctx.reduce_ctx.has_work())
+
+    def test_offloaded_replica_gradients_share_one_stream_wait(self) -> None:
+        """Fence all host copies in the unit before a later backward can accumulate."""
+        params = [_FakeHSDPParam(), _FakeHSDPParam()]
+        for param in params:
+            param.offload_to_cpu = True
+            param.all_reduce_comm_ctx.all_reduce_output = torch.ones(2)
+        state = _new_state(params)
+        with patch.object(torch, "get_device_module") as backend:
+            state.apply_reduced_gradients()
+            state.apply_reduced_gradients()
+            backend.return_value.current_stream.return_value.synchronize.assert_called_once()
+        for param in params:
+            param.apply_reduced_grad.assert_called_once()
+            self.assertIsNone(param.all_reduce_comm_ctx.all_reduce_output)
 
     def test_root_comm_fusion_drain_finalizes_last_replicate_param(self):
         """Root backward should apply the replicate result saved by the parameter group."""
@@ -682,8 +830,7 @@ class TestHSDPStateV2(unittest.TestCase):
         param.all_reduce_comm_ctx.all_reduce_output = reduced_grad
         state = _new_state([param], comm_fusion=True)
         scheduler = _new_root_scheduler(state)
-        scheduler._finalize_comm_fusion_reductions()
-        scheduler.apply_reduced_gradients()
+        scheduler._finalize_gradients()
 
         param.all_reduce_source_replicate_grad_inplace.assert_not_called()
         param.apply_reduced_grad.assert_called_once_with(reduced_grad)
@@ -695,14 +842,8 @@ class TestHSDPStateV2(unittest.TestCase):
         param = _FakeHSDPParam(grad=existing_grad)
         param.all_reduce_comm_ctx.all_reduce_output = reduced_grad
         state = _new_state([param], comm_fusion=False)
-        state._wait_prev_reduce_scatter = MagicMock(return_value=[])
-        state._wait_prev_reduce_scatter_without_all_reduce = MagicMock()
-        state.issue_prev_fused_all_reduce = MagicMock()
         scheduler = _new_root_scheduler(state)
-
-        with patch.object(state, "wait_and_split_all_reduce_work_groups"):
-            scheduler._finalize_per_param_reductions()
-            scheduler.apply_reduced_gradients()
+        scheduler._finalize_gradients()
 
         param.all_reduce_source_replicate_grad_inplace.assert_not_called()
         param.apply_reduced_grad.assert_called_once_with(reduced_grad)
@@ -716,8 +857,7 @@ class TestHSDPStateV2(unittest.TestCase):
         param.all_reduce_comm_ctx.all_reduce_output = completed_gradient
         param.reduce_scatter_comm_ctx.reduce_scatter_output = queued_gradient
         state = _new_state([param])
-        state.scheduler_ctx.pre_reduce_scatter_params.append([param])
-        state.scheduler_ctx.pre_all_reduce_groups.append([])
+        state.scheduler_ctx.reduce_ctx.enqueue(ReduceScatterBatch(0, [param]))
         scheduler = _new_root_scheduler(state)
 
         scheduler.apply_reduced_gradients()
@@ -727,7 +867,7 @@ class TestHSDPStateV2(unittest.TestCase):
         param.clear_reduce_scatter_output.assert_not_called()
         self.assertIs(param.reduce_scatter_comm_ctx.reduce_scatter_output, queued_gradient)
 
-    def test_pending_launch_reuses_replica_reduce_scatter_queue(self):
+    def test_blocked_gradients_include_replica_groups(self):
         """A queued HSDP group can identify blocked work even with no direct RS parameters."""
         param = _FakeHSDPParam(dp_size=2, unsharded_grad=torch.ones(2))
         state = _new_state([param])
@@ -735,16 +875,15 @@ class TestHSDPStateV2(unittest.TestCase):
         completed_group = MagicMock(spec=AllReduceParamGroup)
         completed_group.hsdp_params = [param]
         context = state.scheduler_ctx
-        context.pre_reduce_scatter_params.append([])
-        context.pre_all_reduce_groups.append([completed_group])
+        context.reduce_ctx.enqueue(ReduceScatterBatch(0, replica_groups=[completed_group]))
 
-        scheduler.launch_pending_reduce_scatter()
+        scheduler.launch_blocked_gradients()
 
         completed_group.issue_async_allreduce.assert_called_once_with()
         param.reduce_scatter_grad.assert_called_once()
-        self.assertEqual(list(context.pre_reduce_scatter_params), [[]])
-        self.assertEqual(len(context.pre_all_reduce_groups), 1)
-        self.assertEqual([group.hsdp_params for group in context.pre_all_reduce_groups[0]], [[param]])
+        batch, = context.reduce_ctx.shard_batches
+        self.assertFalse(batch.direct_params)
+        self.assertEqual([group.hsdp_params for group in batch.replica_groups], [[param]])
 
     def test_mixed_comm_fusion_root_waits_non_fused_reduce_scatter_before_apply(self):
         """A fused root must drain a non-fused child's RS before applying its output."""
@@ -763,7 +902,6 @@ class TestHSDPStateV2(unittest.TestCase):
             handle.wait()
             param.reduce_scatter_comm_ctx.reduce_scatter_handle = None
             param._grad = None
-            return reduced_grad
 
         def launch_tp_reduce(grad, reduce_op):
             self.assertIs(grad, reduced_grad)
@@ -774,9 +912,8 @@ class TestHSDPStateV2(unittest.TestCase):
             self.assertIsNone(param.reduce_scatter_comm_ctx.reduce_scatter_handle)
             self.assertIs(grad, reduced_grad)
             events.append("apply")
-            return False
 
-        param.reduce_scatter_output.side_effect = wait_reduce_scatter
+        param.wait_reduce_scatter.side_effect = wait_reduce_scatter
         param.all_reduce_source_replicate_grad_inplace.side_effect = launch_tp_reduce
         param.apply_reduced_grad.side_effect = apply_reduced_grad
         non_fused_state = _new_state([param], comm_fusion=False)
@@ -789,8 +926,7 @@ class TestHSDPStateV2(unittest.TestCase):
 
         def launch_child_reduce_scatter():
             events.append("launch_rs")
-            fused_root_state.scheduler_ctx.pre_reduce_scatter_params.append([param])
-            fused_root_state.scheduler_ctx.pre_all_reduce_groups.append([])
+            fused_root_state.scheduler_ctx.reduce_ctx.enqueue(ReduceScatterBatch(0, [param]))
 
         child_backward_hook = MagicMock(side_effect=launch_child_reduce_scatter)
         child_scheduler = object.__new__(HSDPSchedulerV2)
@@ -828,20 +964,15 @@ class TestHSDPStateV2(unittest.TestCase):
         state = _new_state([param], comm_fusion=True)
         state.param_group = MagicMock()
 
-        pre_group = SimpleNamespace()
-        work_group = SimpleNamespace()
-        state.scheduler_ctx.pre_reduce_scatter_params.append([param])
-        state.scheduler_ctx.pre_all_reduce_params.append(param)
-        state.scheduler_ctx.pre_all_reduce_groups.append([pre_group])
-        state.scheduler_ctx.pending_all_reduce_groups.append(work_group)
+        state.scheduler_ctx.reduce_ctx.enqueue(ReduceScatterBatch(0, [param], [MagicMock()]))
+        state.scheduler_ctx.reduce_ctx.fused_group = state.param_group
+        state.scheduler_ctx.reduce_ctx.ready_for_all_reduce.append(MagicMock())
+        state.scheduler_ctx.reduce_ctx.all_reduce_groups.append(MagicMock())
 
         state.reset_iter_state()
 
         state.param_group.reset_iter_state.assert_called_once_with()
-        self.assertFalse(state.scheduler_ctx.pre_reduce_scatter_params)
-        self.assertEqual(state.scheduler_ctx.pre_all_reduce_params, [])
-        self.assertFalse(state.scheduler_ctx.pre_all_reduce_groups)
-        self.assertEqual(state.scheduler_ctx.pending_all_reduce_groups, [])
+        self.assertFalse(state.scheduler_ctx.reduce_ctx.has_work())
         self.assertIsNone(param.allgather_comm_ctx.allgather_output)
         self.assertIsNone(param.allgather_comm_ctx.allgather_handle)
         self.assertIsNone(param.reduce_scatter_comm_ctx.reduce_scatter_output)
@@ -878,17 +1009,14 @@ class TestHSDPStateV2(unittest.TestCase):
         other_state = _new_state([other_param])
         other_state.param_group = MagicMock()
 
-        current_state.scheduler_ctx.pre_reduce_scatter_params.append([current_param])
-        current_state.scheduler_ctx.pre_all_reduce_params.append(current_param)
-        other_state.scheduler_ctx.pre_reduce_scatter_params.append([other_param])
-        other_state.scheduler_ctx.pre_all_reduce_params.append(other_param)
+        current_state.scheduler_ctx.reduce_ctx.enqueue(ReduceScatterBatch(0, [current_param]))
+        other_state.scheduler_ctx.reduce_ctx.enqueue(ReduceScatterBatch(0, [other_param]))
 
         current_state.reset_iter_state()
 
-        self.assertFalse(current_state.scheduler_ctx.pre_reduce_scatter_params)
-        self.assertEqual(current_state.scheduler_ctx.pre_all_reduce_params, [])
-        self.assertEqual(list(other_state.scheduler_ctx.pre_reduce_scatter_params), [[other_param]])
-        self.assertEqual(other_state.scheduler_ctx.pre_all_reduce_params, [other_param])
+        self.assertFalse(current_state.scheduler_ctx.reduce_ctx.has_work())
+        other_batch, = other_state.scheduler_ctx.reduce_ctx.shard_batches
+        self.assertEqual(other_batch.direct_params, [other_param])
         self.assertIsNone(current_param.reduce_scatter_comm_ctx.reduce_scatter_output)
         self.assertIs(other_param.reduce_scatter_comm_ctx.reduce_scatter_output, other_reduce_scatter_output)
         self.assertIs(other_param.all_reduce_comm_ctx.all_reduce_output, other_all_reduce_output)
@@ -907,10 +1035,6 @@ class TestHSDPStateV2(unittest.TestCase):
         scheduler.forward_prefetch_cells = []
         scheduler.hsdp_state = MagicMock()
         scheduler.scheduler_ctx = HSDPSchedulerContext()
-        comm_ctx = scheduler.scheduler_ctx.param_group_comm_ctx
-        comm_ctx.pre_param_group = object()
-        comm_ctx.all_reduce_param_group = object()
-        comm_ctx.comm_handle = object()
         scheduler.scheduler_ctx.root_bp_state = True
         scheduler.scheduler_ctx.post_backward_final_callback_queued = True
 
@@ -922,9 +1046,6 @@ class TestHSDPStateV2(unittest.TestCase):
         self.assertEqual(scheduler._fsdp_group_post_pending, set())
         self.assertEqual(scheduler.forward_prefetch_cells, ["prefetch"])
         self.assertIsNone(scheduler._backup_forward_fetch)
-        self.assertIsNone(comm_ctx.pre_param_group)
-        self.assertIsNone(comm_ctx.all_reduce_param_group)
-        self.assertIsNone(comm_ctx.comm_handle)
         scheduler.hsdp_state.reset_iter_state.assert_called_once_with()
 
     def test_module_reset_iter_state_respects_recursive_scope(self):
@@ -969,14 +1090,15 @@ class TestHSDPStateV2(unittest.TestCase):
         param.reduce_partial_output = torch.tensor([3.0, 4.0])
         state = _new_state([param])
 
-        state.issue_reduce_scatter_for_current_module()
+        state.issue_reduce_scatter()
 
         param.reduce_scatter_grad.assert_called_once_with(
             reduce_op=state.reduce_op_type,
             output_buffer=ANY,
         )
-        self.assertEqual(list(state.scheduler_ctx.pre_reduce_scatter_params), [[]])
-        (group,) = list(state.scheduler_ctx.pre_all_reduce_groups)[0]
+        batch, = state.scheduler_ctx.reduce_ctx.shard_batches
+        self.assertFalse(batch.direct_params)
+        group, = batch.replica_groups
         self.assertIs(group.hsdp_params[0], param)
 
 

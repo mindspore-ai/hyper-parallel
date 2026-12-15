@@ -71,8 +71,8 @@ def _make_prefetch_scheduler(hsdp_params=(), all_gather_buckets=None, scheduler_
         is_shard=True,
     )
     scheduler._backward_hook = MagicMock()
-    scheduler._finalize_comm_fusion_reductions = MagicMock()
-    scheduler._finalize_per_param_reductions = MagicMock()
+    scheduler.flush_reduce_scatter = MagicMock()
+    scheduler.wait_all_reduce = MagicMock()
 
     scheduler.apply_reduced_gradients = MagicMock()
     return scheduler
@@ -540,8 +540,8 @@ class TestRootBackwardCallback(unittest.TestCase):
                     child._backward_hook.assert_called_once_with()
                     self.assertIsNone(scheduler.scheduler_state)
                     self.assertEqual(child.scheduler_state, FSDPSchedulerState.BACKWARD)
-                    scheduler._finalize_comm_fusion_reductions.assert_not_called()
-                    scheduler._finalize_per_param_reductions.assert_not_called()
+                    scheduler.flush_reduce_scatter.assert_not_called()
+                    scheduler.wait_all_reduce.assert_not_called()
 
                 handles[0].wait.side_effect = wait_root
                 handles[1].wait.side_effect = wait_child
@@ -562,8 +562,8 @@ class TestRootBackwardCallback(unittest.TestCase):
                         param.free_unsharded_param.assert_called_once_with()
                 scheduler._backward_hook.assert_called_once_with()
                 child._backward_hook.assert_called_once_with()
-                scheduler._finalize_comm_fusion_reductions.assert_called_once_with()
-                scheduler._finalize_per_param_reductions.assert_called_once_with()
+                scheduler.flush_reduce_scatter.assert_called_once_with()
+                scheduler.wait_all_reduce.assert_called_once_with()
                 scheduler.apply_reduced_gradients.assert_called_once_with()
 
     def test_unused_prefetch_wait_failure_preserves_work(self) -> None:
@@ -636,8 +636,8 @@ class TestRootBackwardCallback(unittest.TestCase):
         self.assertIs(child_param.unsharded_accumulated_grad, accumulated_grad)
         scheduler._backward_hook.assert_called_once_with()
         child._backward_hook.assert_called_once_with()
-        scheduler._finalize_comm_fusion_reductions.assert_called_once_with()
-        scheduler._finalize_per_param_reductions.assert_called_once_with()
+        scheduler.flush_reduce_scatter.assert_called_once_with()
+        scheduler.wait_all_reduce.assert_called_once_with()
         scheduler.apply_reduced_gradients.assert_called_once_with()
 
 
@@ -839,7 +839,7 @@ class TestTorchSchedulerSetup(unittest.TestCase):
                 hook_name,
             )
 
-    @patch("hyper_parallel.core.fully_shard.hsdp_state.HSDPStateV2")
+    @patch("hyper_parallel.core.fully_shard.hsdp_scheduler.HSDPStateV2")
     def test_new_cell_state_forwards_scheduler_configuration(self, mock_state_ctor):
         """Scheduler state construction should forward the refactored per-state configuration."""
         scheduler = self._make_scheduler(mesh=MagicMock())

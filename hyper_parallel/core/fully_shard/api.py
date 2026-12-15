@@ -331,13 +331,14 @@ class HSDPModule:
     def set_reduce_comm_interval(self, interval: int = 1) -> None:
         """Set the non-fused reduction interval for the entire FSDP module tree.
 
-        Call on the root module before its first forward. A unit's reduce-scatter
-        is waited after the next ``interval`` non-fused units finish backward;
-        units without gradients still count. Larger intervals retain more
-        communication buffers. Root backward always drains the remaining work.
+        Call on the root module before its first forward. A non-fused unit waits
+        for its reduce-scatter after ``interval`` subsequent backward units, including
+        fused units and units without gradients. Fused reductions always wait at
+        the next unit. Larger intervals retain more communication buffers.
+        Root backward drains the remaining work.
 
         Args:
-            interval: Positive number of subsequent non-fused units to overlap.
+            interval: Positive number of subsequent backward units to overlap.
 
         Raises:
             ValueError: If the interval is invalid, fully_shard has not initialized

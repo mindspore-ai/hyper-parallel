@@ -13,12 +13,13 @@
 # limitations under the License.
 # ============================================================================
 """Own pipeline synchronization boundaries for deferred HSDP work."""
-from collections import defaultdict, deque
+from collections import defaultdict
 from collections.abc import Sequence
 
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.fully_shard.hsdp_state import HSDPStateV2
 from hyper_parallel.core.fully_shard.param_group import AllReduceParamGroup
+from hyper_parallel.core.fully_shard.reduction import HSDPReduceContext
 from hyper_parallel.core.pipeline_parallel._stage import PipelineStageBase
 
 
@@ -113,28 +114,21 @@ class FSDPCommController:
             return
         context = self.stage_contexts[stage_index]
         self.reduction_tail_stage = None
-        if not (context.pre_reduce_scatter_params or context.pending_all_reduce_groups):
+        if not context.reduce_ctx.has_work():
             return
-        # This step cannot reuse the owner's parameter slots. Transfer only the queues.
-        self._handed_off_tail = (
-            stage_index, context.pre_reduce_scatter_params, context.pre_all_reduce_groups,
-            context.pending_all_reduce_groups,
-        )
-        context.pre_reduce_scatter_params = deque()
-        context.pre_all_reduce_groups = deque()
-        context.pending_all_reduce_groups = []
+        # This stage cannot issue new gradients while the other step runs.
+        self._handed_off_tail = stage_index, context.reduce_ctx
+        context.reduce_ctx = HSDPReduceContext()
 
     def finish_handed_off_tail(self) -> None:
         """Wait and apply the previous tail after the overlapping step returns."""
         if self._handed_off_tail is None:
             return
-        stage_index, params, groups, all_reduce = self._handed_off_tail
+        stage_index, reductions = self._handed_off_tail
         context = self.stage_contexts[stage_index]
-        if context.pre_reduce_scatter_params or context.pre_all_reduce_groups or context.pending_all_reduce_groups:
+        if context.reduce_ctx.has_work():
             raise RuntimeError("The stage submitted gradients while its previous tail was handed off")
-        context.pre_reduce_scatter_params = params
-        context.pre_all_reduce_groups = groups
-        context.pending_all_reduce_groups = all_reduce
+        context.reduce_ctx = reductions
         self._handed_off_tail = None
         self.flush_reduce_scatter(stage_index)
         self.wait_all_reduce(stage_index)
@@ -144,7 +138,7 @@ class FSDPCommController:
         """Launch any blocked root gradients after the chunk's backward returns."""
         if self.reduction_tail_stage is not None and self.reduction_tail_stage != stage_index:
             self.flush_reduce_scatter(self.reduction_tail_stage)
-        self.stage_schedulers[stage_index][0].launch_pending_reduce_scatter()
+        self.stage_schedulers[stage_index][0].launch_blocked_gradients()
         self.reduction_tail_stage = stage_index
         self.completed_microbatches[stage_index].add(micro_index)
 
@@ -163,25 +157,25 @@ class FSDPCommController:
         if not schedulers:
             return
 
-        old_groups = []
-        for old_stage_index in dict.fromkeys((self.reduction_tail_stage, stage_index)):
-            old_schedulers = self.stage_schedulers.get(old_stage_index)
-            if old_schedulers:
-                state = old_schedulers[0].hsdp_state
-                old_groups.append((state, state.wait_reduce_scatter()))
+        # The previous tail and the current stage may refer to the same tree.
+        reductions = [
+            self.stage_contexts[index].reduce_ctx
+            for index in dict.fromkeys((self.reduction_tail_stage, stage_index))
+            if index in self.stage_contexts
+        ]
+        for reduce_ctx in reductions:
+            reduce_ctx.wait_shard_batches()
         for scheduler in schedulers:
             state = scheduler.hsdp_state
             self.accumulate_grad_for_all_params_if_needed(state)
             if state.reshard_after_backward:
                 state.shard()
-        context = self.stage_contexts[stage_index]
         for scheduler in schedulers:
             state = scheduler.hsdp_state
             if state.reduce_grads and state.hsdp_params:
-                state.issue_reduce_scatter_for_current_module()
-                context.merge_reduce_scatter_tail()
-        for state, groups in old_groups:
-            state.issue_prev_fused_all_reduce(groups)
+                state.issue_reduce_scatter()
+        for reduce_ctx in reductions:
+            reduce_ctx.issue_all_reduce()
         self.reduction_tail_stage = stage_index
 
     def flush_reduce_scatter(self, stage_index: int) -> None:
@@ -213,7 +207,8 @@ class FSDPCommController:
             for (replica_group, _), params in params_by_group_dtype.items():
                 group = AllReduceParamGroup(replica_group, params, state.reduce_op_type)
                 group.allocate_fused_buffer(state.device)
-                state.issue_prev_fused_all_reduce([group])
+                state.scheduler_ctx.reduce_ctx.ready_for_all_reduce.append(group)
+        self.stage_contexts[stage_index].reduce_ctx.issue_all_reduce()
 
     def finalize(self) -> None:
         """Finish a successful run, restore user settings, and preserve optimizer gradients.
@@ -237,7 +232,7 @@ class FSDPCommController:
             for scheduler in schedulers:
                 state = scheduler.hsdp_state
                 self.accumulate_grad_for_all_params_if_needed(state)
-                state.issue_reduce_scatter_for_current_module()
+                state.issue_reduce_scatter()
         for stage_index in self.stage_contexts:
             self.flush_reduce_scatter(stage_index)
             self._reduce_remaining_replica_grads(stage_index)
