@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Lint check module - runs CI gate checks on staged files.
+"""Lint check module - checks tracked changes relative to HEAD.
 
 Covers: pylint, lizard, codespell, markdownlint, cpplint, cmakelint,
 clang-format, shellcheck, docstring conventions, dt_design, arg_mark,
@@ -103,16 +103,16 @@ _FRAMEWORK_RE = re.compile(
 # Diff-aware helpers
 # ============================================================================
 
-def get_staged_diff_added_lines() -> Dict[str, Set[int]]:
-    """Return the set of added line numbers per file from staged changes.
+def get_worktree_diff_added_lines() -> Dict[str, Set[int]]:
+    """Return the set of added line numbers per file from tracked changes relative to HEAD.
 
-    Parses ``git diff --cached -U0`` to find which lines were added in
+    Parses ``git diff HEAD -U0`` to find which lines were added in
     each file. This allows AST-based checks to only validate functions
     that were actually added or modified, not pre-existing code.
     """
     try:
         result = subprocess.run(
-            ["git", "diff", "--cached", "-U0", "--no-color"],
+            ["git", "diff", "HEAD", "-U0", "--no-color", "--"],
             capture_output=True, text=True, check=False, timeout=30,
         )
     except (subprocess.TimeoutExpired, OSError):
@@ -161,9 +161,10 @@ def _is_node_in_changed_lines(
     """
     if changed_lines is None:
         return True
-    start = getattr(node, "lineno", 0)
+    decorators = getattr(node, "decorator_list", ())
+    start = decorators[0].lineno if decorators else getattr(node, "lineno", 0)
     end = getattr(node, "end_lineno", start)
-    return bool(changed_lines & set(range(start, end + 1)))
+    return any(line in changed_lines for line in range(start, end + 1))
 
 
 # ============================================================================
@@ -373,7 +374,7 @@ def run_markdownlint(files: List[str]) -> Tuple[bool, str]:
     for rule in MARKDOWNLINT_DISABLE:
         config[rule] = False
 
-    config_dir = tempfile.mkdtemp(prefix="autogit-mdlint-")
+    config_dir = tempfile.mkdtemp(prefix="autogithub-mdlint-")
     config_path = os.path.join(config_dir, ".markdownlint.jsonc")
     with open(config_path, "w", encoding="utf-8") as fp:
         json.dump(config, fp)
@@ -609,22 +610,30 @@ def _check_single_test_docstring(
     )
 
 
-def _has_arg_mark_decorator(node: ast.FunctionDef) -> bool:
-    """Check whether a function node has an ``@arg_mark`` decorator.
+def classify_test_file(path: str) -> Optional[str]:
+    """Identify the test gate for a pytest entry point.
 
     Args:
-        node: AST function definition node to inspect.
+        path: Repository-relative or absolute file path.
+
+    Returns:
+        The gate name, or None for helpers, workers and unrelated files.
     """
+    match = re.search(r"(?:^|/)tests/(ut|torch)/(.*/)?test_[^/]+\.py$", path.replace("\\", "/"))
+    if not match:
+        return None
+    # Some adapters keep unit tests under tests/torch/<integration>/ut/.
+    if match.group(1) == "ut" or "ut" in (match.group(2) or "").split("/"):
+        return "ut"
+    return "st"
+
+
+def _has_arg_mark_decorator(node: ast.FunctionDef, changed_lines: Optional[Set[int]]) -> bool:
+    """Check for a marker, optionally restricted to changed decorator lines."""
     for decorator in node.decorator_list:
-        name = None
-        if isinstance(decorator, ast.Call):
-            if isinstance(decorator.func, ast.Name):
-                name = decorator.func.id
-            elif isinstance(decorator.func, ast.Attribute):
-                name = decorator.func.attr
-        elif isinstance(decorator, ast.Name):
-            name = decorator.id
-        if name == "arg_mark":
+        target = decorator.func if isinstance(decorator, ast.Call) else decorator
+        name = getattr(target, "id", None) or getattr(target, "attr", None)
+        if name == "arg_mark" and _is_node_in_changed_lines(decorator, changed_lines):
             return True
     return False
 
@@ -633,25 +642,17 @@ def run_arg_mark_check(
     files: List[str],
     changed_lines: Optional[Dict[str, Set[int]]] = None,
 ) -> Tuple[bool, str]:
-    """Check that test functions have an ``@arg_mark`` decorator.
-
-    Only validates ``test_*`` functions whose definition overlaps with
-    changed lines. If ``changed_lines`` is None, checks all test
-    functions (fallback for non-git contexts).
+    """Require ST markers and flag new uses of them in UT.
 
     Args:
         files: Python file paths to check.
-        changed_lines: Per-file sets of added line numbers from diff.
+        changed_lines: Per-file sets of added line numbers from the diff.
     """
-    test_files = [
-        f for f in files
-        if os.path.basename(f).startswith("test_") and f.endswith(".py")
-    ]
-    if not test_files:
-        return True, ""
-
-    missing: List[str] = []
-    for fpath in test_files:
+    issues = []
+    for fpath in files:
+        kind = classify_test_file(fpath)
+        if kind is None:
+            continue
         file_changed = _resolve_changed_lines(fpath, changed_lines)
         try:
             with open(fpath, "r", encoding="utf-8") as fp:
@@ -659,21 +660,17 @@ def run_arg_mark_check(
         except SyntaxError:
             continue
         for node in ast.walk(tree):
-            if not isinstance(node, ast.FunctionDef):
-                continue
-            if not node.name.startswith("test_"):
+            if not isinstance(node, ast.FunctionDef) or not node.name.startswith("test_"):
                 continue
             if not _is_node_in_changed_lines(node, file_changed):
                 continue
-            if not _has_arg_mark_decorator(node):
-                missing.append(
-                    f"  {fpath}:{node.lineno}: {node.name}() "
-                    "missing @arg_mark decorator"
-                )
-
-    if missing:
-        report = "[arg_mark]\n" + "\n".join(missing) + "\n"
-        return False, report
+            # An unrelated edit to a legacy UT must not force marker cleanup.
+            marked = _has_arg_mark_decorator(node, file_changed if kind == "ut" else None)
+            if marked != (kind == "st"):
+                issue = "unexpected @arg_mark on UT" if marked else "missing @arg_mark on ST"
+                issues.append(f"  {fpath}:{node.lineno}: {node.name}() {issue}")
+    if issues:
+        return False, "[arg_mark]\n" + "\n".join(issues) + "\n"
     return True, ""
 
 
@@ -927,7 +924,7 @@ def run_test_coverage_check(
 # ============================================================================
 
 def _classify_files(files: List[str]) -> dict:
-    """Group existing files by type, excluding deletions from the staged diff.
+    """Group existing files by type, excluding deleted paths.
 
     Args:
         files: List of all file paths to classify.
@@ -1018,7 +1015,7 @@ def run_code_style_guard(files: List[str]) -> Tuple[bool, str]:
 
 
 def run_agents_catalog_check(files: Optional[List[str]] = None) -> Tuple[bool, str]:
-    """Fail if AGENTS.md Skills/Agents tables drift from on-disk .agent entries.
+    """Check the workflow catalog against its entry points.
 
     Always scans the full tree (cheap). ``files`` is accepted for plan
     compatibility but ignored.
@@ -1055,7 +1052,7 @@ def run_agents_catalog_check(files: Optional[List[str]] = None) -> Tuple[bool, s
 def run_checks(files: List[str], include_pylint: bool = True) -> Tuple[bool, str]:
     """Run all checks on the given file list.
 
-    Automatically computes diff-aware line ranges from staged changes
+    Automatically computes diff-aware line ranges from tracked changes relative to HEAD
     so that AST-based checks (docstring, dt_design) only validate
     functions that were actually added or modified.
 
@@ -1069,7 +1066,7 @@ def run_checks(files: List[str], include_pylint: bool = True) -> Tuple[bool, str
 
     by_type = _classify_files(files)
     filter_file = _find_pylint_filter()
-    changed_lines = get_staged_diff_added_lines()
+    changed_lines = get_worktree_diff_added_lines()
     plan = _build_check_plan(
         by_type, filter_file, changed_lines or None, include_pylint=include_pylint
     )

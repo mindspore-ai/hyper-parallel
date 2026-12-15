@@ -15,7 +15,7 @@ This skill is the entry point of the full workflow. The complete chain is:
 2. /dist-op-dev        Read plan → implement → write tests → run tests → fix until all pass
                        Verification report saved to dist-op-dev/reports/
          ↓
-3. /commit  (autogit)  Lint check → commit → push to fork branch
+3. /commit  (autogithub)  Lint check → commit → push to fork branch
          ↓
 4. /gate-doctor        Monitor CI gate → retest flakes → fix failures → gate turns green
 ```

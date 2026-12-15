@@ -12,10 +12,10 @@ configured as a full development workflow assistant that can:
 - understand the project architecture and high-risk distributed areas
 - apply repository rules automatically based on file scope
 - guide specialized development workflows for distributed operators and
-  platform abstraction changes
+  distributed test coverage
 - auto-check and auto-fix style issues during editing
 - run lint, pylint, and test workflows before commit
-- automate commit, push, PR creation, and PR append workflows
+- automate commit, push, PR creation, and PR updates
 - perform distributed-first code review with mandatory style compliance
 
 The configuration is centered around these entry points:
@@ -49,7 +49,6 @@ Before implementation, the AI agent can use:
 - `.agent/rules/project-overview.md`
 - `.agent/rules/code-style.md`
 - `.agent/rules/distributed.md`
-- `.agent/rules/platform.md`
 - `.agent/rules/testing.md`
 
 This lets it understand:
@@ -58,7 +57,7 @@ This lets it understand:
 - distributed correctness risks
 - coding style requirements
 - test conventions
-- cross-platform constraints
+- distributed test boundaries
 
 ### 1.2 Provide Specialized Development Skills
 
@@ -66,28 +65,27 @@ For common development work, the main available skills are:
 
 - `dist-op-dev`
   for distributed operator development
-- `platform-dev`
-  for platform abstraction and backend feature development
-- `autogit`
+- `add-unit-test`
+  for unit test development
+- `autogithub`
   for Git workflow operations
 
 Typical usage value:
 
 - help identify which files need to change
 - remind developers about DTensor, stream sync, memory lifecycle, and
-  backend parity risks
+  collective ordering risks
 - guide implementation, test, and follow-up Git actions in one workflow
 
 ### 1.3 Auto-Guard During Editing
 
-When the AI agent writes or edits files, repository hooks are triggered
-from `.agent/settings.json`:
+In tools that load `.agent/settings.json`, edits can trigger these hooks:
 
 - `enforce-code-style.sh`
   auto-fixes lightweight style issues
 - `check-op-yaml.sh`
-  reminds developers to check related YAML, opposite backend changes,
-  buffer cleanup, and other coupling points
+  reminds developers to check operator registration, buffer ownership and
+  asynchronous transfers
 
 This means the AI agent can reduce missed follow-up work during coding,
 not only after coding.
@@ -101,19 +99,19 @@ commit.
 
 - `/test`
 
-This command delegates to `autogit test` and runs the test stage:
+This command delegates to `autogithub test` and runs the test stage:
 
 - `pytest` on `tests/ut`
 
 Lint checks (`code-style`, `pylint`, Markdown lint) are handled separately
-through `autogit check` or the `pre-commit` git hook, not by `/test`. It is
+through `autogithub check` or the `pre-commit` git hook, not by `/test`. It is
 the most direct repository-level test entry for a normal developer.
 
 ### 2.2 Supporting Capabilities
 
 The AI agent can also use:
 
-- `autogit check`
+- `autogithub check`
   for lint-only checking (skill subcommand)
 - `code-verifier`
   for lint and test verification assistance (specialized agent, not a skill)
@@ -141,22 +139,22 @@ safer and more standardized Git workflow.
 
 ### 3.2 What `/commit` Provides
 
-`/commit` delegates to `autogit commit` and can help with:
+`/commit` delegates to `autogithub commit` and can help with:
 
 - loading `code-style.md` first
 - auto-fixing style issues before commit
-- running commit-stage lint checks
+- running commit-stage lint checks when pre-commit is installed
 - validating commit message format
-- committing and pushing to origin
+- committing and pushing to the configured fork
 
 ### 3.3 What `/create-pr` Provides
 
-`/create-pr` delegates to `autogit pr` and can help with:
+`/create-pr` delegates to `autogithub pr` and can help with:
 
 - verifying branch and remote prerequisites
 - pushing branch updates
 - generating PR content
-- creating a new PR or appending to an existing PR
+- creating a new PR or amending its single commit with `--to N --amend`
 
 ### 3.4 Submission Safety Features
 
@@ -191,7 +189,7 @@ agent review focuses on:
 - stream synchronization correctness
 - memory lifecycle
 - DTensor and layout correctness
-- cross-platform consistency
+- collective ordering
 - code quality
 - style compliance
 - testing adequacy
@@ -217,18 +215,18 @@ For most team members, the most practical AI agent entry points are:
   create or update a PR
 - `/code-review`
   review local branch or PR
-- `autogit check`
+- `autogithub check`
   run lint-only checking
-- `autogit test`
+- `autogithub test`
   run repository test-stage checks
-- `autogit commit`
+- `autogithub commit`
   commit and push through the Git automation workflow
-- `autogit pr`
-  create or append PRs through the Git automation workflow
+- `autogithub pr`
+  create or amend a PR on GitHub
 - `dist-op-dev`
   use when developing distributed operators
-- `platform-dev`
-  use when changing platform abstraction or backend features
+- `add-unit-test`
+  use when adding unit tests
 
 ## Suggested Team Usage
 
@@ -236,9 +234,9 @@ For daily work, a simple and efficient usage pattern is:
 
 1. Use the AI agent to implement or modify code with repository rules
    loaded.
-2. Use `pre-commit` and `/test` or `autogit test` to check changes.
-3. Run `/commit` or `autogit commit` to complete guarded commit and push.
-4. Run `/create-pr` or `autogit pr` when the branch is ready.
+2. Use `pre-commit` and `/test` or `autogithub test` to check changes.
+3. Run `/commit` or `autogithub commit` to complete guarded commit and push.
+4. Run `/create-pr` or `autogithub pr` when the branch is ready.
 5. Use `/code-review` for self-review or PR review.
 
 ## Workflow Diagram
@@ -250,17 +248,17 @@ flowchart LR
     C --> D["Code Review"]
 
     A1["Project context<br/>AGENTS.md + rules"] --> A
-    A2["Skills<br/>dist-op-dev / platform-dev / autogit"] --> A
+    A2["Skills<br/>dist-op-dev / add-unit-test / autogithub"] --> A
     A3["Auto hooks<br/>style fix + coupling reminders"] --> A
 
     B1["pre-commit<br/>pylint + markdownlint"] --> B
     B2["/test"] --> B
-    B3["autogit check / autogit test"] --> B
+    B3["autogithub check / autogithub test"] --> B
     B4["Checks<br/>code-style / pylint / lint / pytest"] --> B
 
     C1["/commit"] --> C
-    C2["autogit commit"] --> C
-    C3["/create-pr / autogit pr"] --> C
+    C2["autogithub commit"] --> C
+    C3["/create-pr / autogithub pr"] --> C
     C4["Capabilities<br/>lint gate / commit message check / push / PR"] --> C
 
     D1["/code-review"] --> D

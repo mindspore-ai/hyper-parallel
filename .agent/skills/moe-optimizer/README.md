@@ -5,6 +5,7 @@
 ## Overview
 
 The `moe-optimizer` skill automates the complete MoE optimization workflow:
+
 1. Profile baseline training (via `moe-profiler`)
 2. Diagnose problems (load imbalance, communication, stragglers)
 3. Generate strategy candidates (via `parallel-strategy-analyzer`)
@@ -13,6 +14,7 @@ The `moe-optimizer` skill automates the complete MoE optimization workflow:
 6. Deploy optimal configuration
 
 **Key Features:**
+
 - **Orchestration-only**: Combines existing skills, doesn't do analysis itself
 - **Closed-loop**: Iterative refinement based on validation feedback
 - **Dual validation**: Both performance and correctness checks
@@ -47,7 +49,7 @@ user_input = {
 
 ## Workflow Overview
 
-```
+```text
 Input: Baseline logs + Target
   ↓
 Phase 1: Baseline Profiling (moe-profiler)
@@ -95,16 +97,19 @@ Phase 5: Report
 ### Example: Qwen3-30B-A3B Optimization
 
 **Input:**
+
 - Baseline: 94K tokens/s
 - Target: 113K tokens/s (+20%)
 
 **Output (after 2 iterations):**
+
 - Achieved: 119K tokens/s (+26.6%)
 - Config: TP=2, EP=4, DP=8, capacity=1.5, expert_bias=true
 - Correctness: PASS (all checks)
 - Time: 1.5 hours
 
 **Key Changes:**
+
 - Reduced EP: 8 → 4 (lower communication)
 - Increased capacity: 1.0 → 1.5 (better load balance)
 - Enabled expert_bias (dynamic load correction)
@@ -180,6 +185,7 @@ Phase 5: Report
 **Cause:** Target too ambitious or correctness issues
 
 **Solution:**
+
 - Check if target is realistic (< 50% improvement)
 - Verify baseline correctness first
 - May need code-level optimization
@@ -189,6 +195,7 @@ Phase 5: Report
 **Cause:** 3 iterations × 3 candidates × 10 min = 90 min
 
 **Solution:**
+
 - Set `max_iterations: 2` to reduce time
 - Run validation in parallel if hardware allows
 - Use shorter validation runs (30 steps instead of 50)
@@ -198,6 +205,7 @@ Phase 5: Report
 **Cause:** Candidates have insufficient sharding
 
 **Solution:**
+
 - Enable FSDP in constraints
 - Increase TP size minimum
 - Reduce batch size
@@ -215,7 +223,7 @@ Phase 5: Report
 
 - **Before moe-optimizer**: Run `hf-model-integration` if model not integrated
 - **Before moe-optimizer**: Run `hf-model-precision-validation` for baseline correctness
-- **After moe-optimizer**: Use `autogit` to commit optimized config
+- **After moe-optimizer**: Use `autogithub` to commit optimized config
 
 ### With Commands
 
@@ -224,7 +232,7 @@ Phase 5: Report
 /integrate-model Qwen3-30B-A3B      # hf-model-integration
 /validate-precision                 # hf-model-precision-validation
 /optimize-moe                       # This skill
-/commit                            # autogit
+/commit                            # autogithub
 ```
 
 ## Development

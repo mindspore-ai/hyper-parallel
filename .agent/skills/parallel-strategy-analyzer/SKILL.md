@@ -3,8 +3,7 @@ name: parallel-strategy-analyzer
 description: >
   Recommend DP/FSDP/TP/PP/EP/CP strategy mixes from model + hardware constraints,
   with memory/comm/compute/bubble estimates. Use for strategy planning, scale-out,
-  OOM, or comparing configs. Not for implementing platform/op code (platform-dev /
-  dist-op-dev) or running training jobs.
+  OOM, or comparing configs. For operator implementation, use dist-op-dev. This skill does not launch training.
 ---
 
 # Parallel Strategy Analyzer

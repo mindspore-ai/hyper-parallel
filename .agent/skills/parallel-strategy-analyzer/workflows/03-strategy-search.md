@@ -1,6 +1,7 @@
 # Phase 3: Strategy Space Search
 
 **Load references before starting:**
+
 - [references/strategy-rules.md](../references/strategy-rules.md) — Base rules
 - [references/moe-strategy-rules.md](../references/moe-strategy-rules.md) — **MoE-specific** (if `is_moe=True`)
 - [references/known-models.md](../references/known-models.md)
@@ -27,6 +28,12 @@ else:                       # MHA: n_kv == n_h, full KV comm
 
 ## 3.2 Enumerate Candidates
 
+For Trainer, validate the final candidate and both shard sizes with
+[`resolve_parallel_layout`](../../../../hyper_parallel/distributed/mesh.py).
+EP partitions each pipeline stage. The separate Cartesian EP examples in the MoE
+reference model a different mesh. Use the [batching rule](../../../../hyper_parallel/data/batching/build_dataloader.py)
+with global batch `B` and micro-batch `b`.
+
 ```python
 candidates = []
 cp_values = [1] if not long_sequence else [1, 2, 4, 8, 16]
@@ -41,14 +48,13 @@ for tp in [1, 2, 4, 8]:                          # TP: power of 2, ≤ n_dev
         for cp in cp_values:
             if cp > cp_max: continue               # attention-type-aware limit
             if cp > 1 and not long_sequence: continue
-            if s % (cp * 2) != 0: continue
+            if cp > 1 and s % (cp * 2): continue   # paired CP chunks
+            if N % (tp * pp * cp): continue
+            dp = N // (tp * pp * cp)
+            if B % (b * dp): continue
 
             for ep in (divisors(num_experts) if moe else [1]):
-                dp = N // (tp * pp * cp * ep)
-                if dp < 1: continue
-                if dp * tp * pp * cp * ep != N: continue
-                if B // dp < 1: continue            # at least 1 sample per DP rank
-
+                if (N // pp) % ep: continue
                 candidates.append((dp, tp, pp, cp, ep))
 ```
 
@@ -59,6 +65,6 @@ Skip obviously bad configs early:
 - If Phase 2 says DP-only is enough → only keep configs with tp=1, pp=1
 - If model is not MoE → ep=1 always
 - If not `long_sequence` → cp=1 always
-- Prefer `tp × ep ≤ n_dev` (keep bandwidth-hungry dims intra-node)
+- Check TP and EP group locality separately against the actual rank mapping
 - **MLA/GQA long-seq**: prefer configs with `cp > 1, tp=1` over `cp=1, tp > 1` (CP comm is cheap)
 - **MHA long-seq**: prefer configs with `tp > 1` first, then `cp > 1` (CP comm is expensive)

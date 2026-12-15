@@ -1,18 +1,15 @@
 ---
-name: autogit
+name: autogithub
 description: >
-  GitCode fork workflow: commit, push, create/append PR, status, squash,
+  GitHub fork workflow: commit, push, create or amend a PR, status, squash,
   lint/test. Triggers: 帮我提交, create PR, PR 状态, /commit, /create-pr, etc.
-  Origin=fork, upstream=main. Details in references/.
+  Use for GitHub PR updates and local checks.
 ---
 
-# AutoGit
-
-Safe GitCode fork workflow. Principle: **never overwrite without explicit
-request; always back up before danger**.
+# AutoGitHub
 
 Load `.agent/rules/code-style.md` before generate/modify/commit.
-Announce: `Running AutoGit `<command>` …`
+Verify the source and target before publishing.
 
 ## When to Activate
 
@@ -20,6 +17,8 @@ Announce: `Running AutoGit `<command>` …`
 |---|---|
 | 提交 / push | `commit` |
 | 创建 PR | `pr` |
+| 修改 PR 代码 | `pr --to N --amend` |
+| 修改标题或描述 | `update` |
 | PR 状态 | `status` |
 | squash | `squash` |
 | lint only | `check` |
@@ -27,13 +26,16 @@ Announce: `Running AutoGit `<command>` …`
 
 ## Tool Requirements
 
-- Python 3.8+ (`yaml`), `git` with `origin` + `upstream`, `GITCODE_TOKEN`
-- `pylint`, `markdownlint` (auto-install on first `check` if missing)
+- `git` and Python. Local `check` and `test` need no GitHub authentication.
+- For publishing, sign in to github.com with `gh auth login` or provide `GH_TOKEN` or `GITHUB_TOKEN`.
+  Verify the API account and Git push access separately.
+- Check both fetch and push URLs. Defaults are `origin` for your fork and `upstream` for the target.
+  For other names set `AUTOGITHUB_FORK_REMOTE` and `AUTOGITHUB_UPSTREAM_REMOTE`.
 
 ## Execution
 
 ```bash
-python3 {skill_dir}/scripts/autogit.py <command> [options]
+python3 .agent/skills/autogithub/scripts/autogithub.py --help
 ```
 
 Quick command table + full flags: [references/commands.md](references/commands.md).
@@ -41,7 +43,7 @@ Quick command table + full flags: [references/commands.md](references/commands.m
 ## Core flow (standard)
 
 ```text
-feature branch → autogit commit … → autogit pr → (review) pr --to #N → optional squash
+feature branch → one commit → autogithub pr → review → autogithub pr --to N --amend --no-rebase
 ```
 
 Pipelines (commit vs PR gates), lint hook ownership, interactive UT/ST and
@@ -54,7 +56,7 @@ AI orchestration + anti-patterns: [references/orchestration.md](references/orche
 
 - Show user commit msg / PR title / body before re-invoke with `-m`/`--title`/`--body`
 - Ask UT/ST one at a time; never `--ut skip --st skip` unless user chose skip
-- No silent force-push; squash/rebase create `backup/<timestamp>`
+- Back up before rewriting. Pin the lease to the verified fork head.
 - No AI attribution trailers in commits
 - STOP and ask before: force-push shared branches, delete others' remote branches, squash/amend others' PRs
 
@@ -62,10 +64,9 @@ AI orchestration + anti-patterns: [references/orchestration.md](references/orche
 
 | Error | Fix |
 |-------|-----|
-| Token not found | `export GITCODE_TOKEN=<token>` |
-| No upstream | `git remote add upstream <URL>` |
-| Uncommitted changes | `autogit commit` first |
-| Push rejected | `git pull --rebase origin <branch>` |
+| Missing credentials | Verify `gh auth status --hostname github.com` or the process token |
+| Missing or reversed remotes | Inspect `git remote -v` and configure the names above |
+| Push rejected | Fetch and compare the current fork head before deciding how to integrate it |
 
 ## References
 

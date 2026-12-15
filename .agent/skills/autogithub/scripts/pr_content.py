@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""PR title and body generation from diff analysis for AutoGit."""
+"""PR title and body generation from diff analysis for AutoGitHub."""
 
 import os
 import re
@@ -31,7 +31,7 @@ from diff_analysis import analyze_diff
 # ============================================================================
 
 # Relative path to the PR template inside the repo
-_PR_TEMPLATE_REL = os.path.join(".gitcode", "PULL_REQUEST_TEMPLATE.zh-CN.md")
+_PR_TEMPLATE_REL = os.path.join(".github", "PULL_REQUEST_TEMPLATE.zh-CN.md")
 
 
 def _get_repo_root() -> str:
@@ -40,7 +40,7 @@ def _get_repo_root() -> str:
 
 
 def _load_pr_template() -> Optional[str]:
-    """Load the PR template from the repo's .gitcode directory.
+    """Load the PR template from the repo's .github directory.
 
     Returns:
         Template content string, or None if not found.
@@ -61,7 +61,7 @@ _HR_LINE_RE = re.compile(r"^[ \t]*-{3,}[ \t]*$", re.MULTILINE)
 def _fill_template(template: str, fill: Dict[str, str]) -> str:
     """Fill the PR template in-place, preserving its original structure.
 
-    The template file at ``.gitcode/PULL_REQUEST_TEMPLATE.zh-CN.md`` is
+    The template file at ``.github/PULL_REQUEST_TEMPLATE.zh-CN.md`` is
     the single source of truth. This function does **targeted string
     replacement** on the raw template — it never rebuilds the body from
     scratch. Concretely, for each ``(header_substring, replacement)``
@@ -85,10 +85,10 @@ def _fill_template(template: str, fill: Dict[str, str]) -> str:
       - Fill keys whose headers aren't found are silently skipped —
         the rest of the template still ships. Worst case (no key
         matches anything) the raw template is returned verbatim, which
-        is exactly what GitCode shows in the PR web editor anyway.
+        is exactly what GitHub shows in the PR web editor anyway.
 
     Args:
-        template: Raw template markdown (contents of the .gitcode file).
+        template: Raw template markdown (contents of the .github file).
         fill: Mapping of header-substring → replacement body text.
 
     Returns:
@@ -836,7 +836,7 @@ def _build_semantic_summary(  # pylint: disable=W0613
 # ============================================================================
 
 # Mapping from conventional commit types to /kind labels used by the
-# GitCode PR template.
+# GitHub PR template.
 _COMMIT_TYPE_TO_KIND: Dict[str, str] = {
     'feat': 'feature',
     'feature': 'feature',
@@ -1062,6 +1062,22 @@ def _build_architecture_overview(analysis: DiffAnalysis) -> List[str]:
     return desc_parts
 
 
+def _summarize_test_changes(analysis: DiffAnalysis, group_files: List[str]) -> List[str]:
+    """Summarize a test-only group without enumerating every method."""
+    group_changes: List[str] = []
+    entries = [analysis.file_changes.get(path, FileChanges()) for path in group_files]
+    total_test_classes = sum(len(entry.added_classes) for entry in entries)
+    total_test_funcs = sum(len(entry.added_funcs) for entry in entries)
+    parts = []
+    if total_test_classes:
+        parts.append(f"{total_test_classes} 个测试类")
+    if total_test_funcs:
+        parts.append(f"{total_test_funcs} 个测试方法")
+    if parts:
+        group_changes.append(f"新增 {', '.join(parts)}")
+    return group_changes
+
+
 def _extract_group_changes(analysis: DiffAnalysis,
                            group_files: List[str]) -> List[str]:
     """Extract key changes for a file group.
@@ -1080,22 +1096,7 @@ def _extract_group_changes(analysis: DiffAnalysis,
     is_test_group = all('test' in f.lower() for f in group_files)
 
     if is_test_group:
-        total_test_funcs = 0
-        total_test_classes = 0
-        for f in group_files:
-            changes = analysis.file_changes.get(f, FileChanges())
-            for cls in changes.added_classes:
-                total_test_classes += 1
-            for func in changes.added_funcs:
-                total_test_funcs += 1
-        parts = []
-        if total_test_classes:
-            parts.append(f"{total_test_classes} 个测试类")
-        if total_test_funcs:
-            parts.append(f"{total_test_funcs} 个测试方法")
-        if parts:
-            group_changes.append(f"新增 {', '.join(parts)}")
-        return group_changes
+        return _summarize_test_changes(analysis, group_files)
 
     for f in group_files:
         changes = analysis.file_changes.get(f, FileChanges())
@@ -1242,23 +1243,24 @@ def _infer_title_type(commit_data: List[Dict[str, str]],
         return commit_data[0]["type"]
     if commit_data:
         subject = commit_data[0].get("subject", "").strip().lower()
-        if subject.startswith(("refactor", "rework", "cleanup")):
-            return "refactor"
-        if subject.startswith(("fix", "resolve")):
-            return "fix"
-        if subject.startswith(("add", "support", "implement")):
-            return "feat"
-        if subject.startswith(("doc", "docs", "readme")):
-            return "docs"
-        if subject.startswith(("test", "tests")):
-            return "test"
+        prefixes = {
+            "refactor": ("refactor", "rework", "cleanup"),
+            "fix": ("fix", "resolve"),
+            "feat": ("add", "support", "implement"),
+            "docs": ("doc", "readme"),
+            "test": ("test",),
+        }
+        for kind, starts in prefixes.items():
+            if subject.startswith(starts):
+                return kind
     if analysis.added_classes or analysis.added_funcs:
         return "feat"
     if analysis.modified_classes or analysis.modified_funcs:
         return "refactor"
-    if analysis.files and all(_classify_file_bucket(f) == "tests" for f in analysis.files):
+    buckets = {_classify_file_bucket(path) for path in analysis.files}
+    if buckets == {"tests"}:
         return "test"
-    if analysis.files and all(_classify_file_bucket(f) == "docs" for f in analysis.files):
+    if buckets == {"docs"}:
         return "docs"
     return "refactor"
 
@@ -1281,12 +1283,7 @@ def generate_pr_content(diff: str, commits: List[str],
                         pr_info: Optional[Dict] = None) -> Tuple[str, str]:
     """Produce a FACTUAL draft (title, body) from git metadata only.
 
-    Autogit's contract with callers in an AI agent is: Python supplies
-    mechanical facts, the AI supplies the narrative. This function
-    therefore does NOT try to synthesize a
-    "why we need this PR" paragraph, summarize architecture, classify
-    changes into "Skill 创作规范", or build a file-stats table.
-    Everything it emits is traceable to a concrete git fact:
+    AutoGitHub supplies the commit metadata. The caller adds context and verification results.
 
       - ``/kind <label>``: inferred from the conventional-commit type
         of the first commit subject.

@@ -42,7 +42,7 @@ entry here before editing.
 
 **Fix**
 
-1. Compare the PR body against `.gitcode/PULL_REQUEST_TEMPLATE.zh-CN.md`
+1. Compare the PR body against `.github/PULL_REQUEST_TEMPLATE.zh-CN.md`
    in the active repo. Every `**Section**` header must be present.
 2. For each missing/empty section the bot named, write a substantive
    paragraph. **Empty placeholder text counts as missing.**
@@ -55,7 +55,7 @@ entry here before editing.
 5. Push the updated body via
 
    ```bash
-   python3 .agent/skills/autogit/scripts/autogit.py update <pr> \
+   python3 .agent/skills/autogithub/scripts/autogithub.py update <pr> \
        --title "<unchanged>" --body "$(cat /tmp/new_body.md)"
    ```
 

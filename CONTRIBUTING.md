@@ -116,11 +116,11 @@ The catalog check is required whenever Markdown changes; it checks the agent cat
 separately. See the [pre-commit guide](scripts/pre-commit/README.md) for installation and tool coverage.
 
 For additional code checks such as C++/shell lint and codespell, use
-`python .agent/skills/autogit/scripts/autogit.py check` in a focused working tree. It inspects uncommitted changes,
-temporarily stages tracked files, and resets staging afterward; add new files explicitly before running it.
+`python .agent/skills/autogithub/scripts/autogithub.py check` in a focused working tree. It checks tracked changes
+against `HEAD` and preserves your staging. Add new files explicitly before running it.
 Its Markdown dependency setup requires Node.js/npm on `PATH` and may install `markdownlint-cli2` globally;
-the pre-commit-managed tools above do not put that executable on `PATH`. AutoGit's remote PR workflow targets GitCode;
-use Git and GitHub tooling for GitHub submissions.
+the pre-commit-managed tools above do not put that executable on `PATH`. See [AutoGitHub](.agent/skills/autogithub/SKILL.md)
+for GitHub authentication and the fork and upstream remote names.
 
 ## Validate the change
 

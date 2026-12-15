@@ -7,7 +7,7 @@ to land, what's forbidden, when to stop and ask for human guidance.
 
 - [TL;DR](#tldr)
 - [The hard rule: fix production for PR-INDUCED failures](#the-hard-rule-fix-production-for-pr-induced-failures)
-- [The two PR-INDUCED exceptions](#the-two-pr-induced-exceptions)
+- [Intentional contract changes](#intentional-contract-changes)
 - [Complexity classification: trivial vs deep](#complexity-classification-trivial-vs-deep)
 - [Locating the production cause](#locating-the-production-cause)
 - [After the patch](#after-the-patch)
@@ -17,29 +17,12 @@ to land, what's forbidden, when to stop and ask for human guidance.
 
 | The failure is | Verdict | Action |
 |---|---|---|
-| Trivial, recipe in [common-failures.md](common-failures.md) | PR-INDUCED | Patch the file the linter named; pass repository pylint checks; `autogit commit`; `/retest`. |
+| Trivial, recipe in [common-failures.md](common-failures.md) | PR-INDUCED | Fix the reported violation and follow [the update procedure](workflow.md). |
 | Smoke/UT assertion, shape/dispatch/numerical, multi-file, or no canonical recipe | PR-INDUCED | **Stop before patching.** Set `terminal_state = "needs-human-guidance"`, emit the final report with the diagnose JSON, and ask the user to describe the production fix or hand over the specific production file to edit. |
-| Test contract genuinely changed by PR (rare, needs user authorization) | PR-INDUCED | Update the test in a follow-up commit per the user's confirmation. |
-| Confirmed unrelated, sticky across ≥2 builds, PR-author authorized | UNRELATED | Path C temp comment-out on the test in the PR branch, with revert-before-merge marker. See [flake-policy.md](flake-policy.md) § "Path C". |
-| Confirmed unrelated, sticky, NOT PR-author authorized | UNRELATED | Path B PR comment + escalation. |
-| Unrelated, different test each build (random) | UNRELATED | Just `/retest`; cap at 5. |
-
-The gate fails because either the PR broke something (PR-INDUCED →
-fix the breakage in production code, with human guidance for deep
-ones) or upstream is flaky (UNRELATED → retest, comment-and-escalate,
-or — only with PR-author authorization — diagnostic temp-skip on the
-test). Anything that makes a PR-INDUCED test pass without fixing the
-breakage is a regression masquerading as a green gate.
+| Intentional change in the tested contract | PR-INDUCED | Align the test with the reviewed contract. |
+| Failure outside the PR or cause uncertain | Unconfirmed or unrelated | Follow [failure triage](flake-policy.md). |
 
 ## The hard rule: fix production for PR-INDUCED failures
-
-The rule below applies when the 3-question triage from
-[flake-policy.md](flake-policy.md) verdicts a failure as
-**PR-INDUCED**. The handling for UNRELATED failures (random,
-sticky-with-author-authorization, sticky-without-authorization) is
-covered separately in flake-policy.md — do **not** apply Path C
-(temp comment-out) to a PR-INDUCED failure under any circumstance,
-even if the test is tedious to fix.
 
 When the failure is PR-INDUCED, the fix **must** land in production
 code — the code the PR touched, or the production code the PR's
@@ -71,13 +54,7 @@ violation. Disabling the test ships the violation. The reviewer can't
 catch it on diff alone because the assertion still exists in the
 code — it just doesn't run.
 
-## The two PR-INDUCED exceptions
-
-There are exactly two cases where touching a test is acceptable as
-part of the autofix loop. Both are narrow; if you find yourself
-arguing the case for a third exception, escalate to the caller.
-
-### Exception 1 — PR intentionally changes a contract
+## Intentional contract changes
 
 The PR *intentionally* changes a contract that the test encodes, and
 the PR description (or a maintainer comment on the PR) already
@@ -88,48 +65,8 @@ Example: a PR changes an op's return shape from `(B, S, H)` to
 asserting `(B, S, H)`. The test must be updated to match the new
 shape.
 
-Even here, the right move is usually:
-
-1. The PR description has already explained the contract change and
-   listed the tests that need updating.
-2. The caller has explicitly authorized "you may update test X to
-   match the new contract in commit Y".
-3. The test update lands in a separate commit with a message like
-   `test(...): align with new <op> contract from <commit>`.
-
-Without all three, escalate to the caller. Don't decide unilaterally.
-
-### Exception 2 — UNRELATED-and-sticky temp comment-out (Path C)
-
-Strictly speaking this is **not** an exception to the PR-INDUCED
-rule — by construction Path C never fires for a PR-INDUCED
-verdict. It is listed here because the surface action (an edit
-in a test file) looks the same to a casual reader, and the
-distinction matters.
-
-Path C requires:
-
-1. **3-question triage verdicts UNRELATED** (Q1=no, Q2=no, Q3 says
-   the test passes on a recent master build, or no Q3 datapoint
-   plus Q1+Q2 both clearly no with cited evidence).
-2. **Sticky across ≥2 consecutive builds** in the same loop.
-3. **PR-author authorization** (default-on when running on the
-   author's own fork branch; opt-out via `--no-temp-skip`).
-4. **The marker syntax + ledger entry + revert-before-merge
-   clause in the final report** as specified in
-   [flake-policy.md §Path C](flake-policy.md).
-
-If any of (1)-(4) is missing, this is **not** Path C, and the
-underlying failure must take one of the other paths (production
-fix for PR-INDUCED, /retest for random flake, PR comment for
-sticky-flake-without-authorization).
-
-The distinguishing question to ask before applying any test edit
-is: "Is the failing test pointing at code the PR touches (or
-broke), or is it flaky on master regardless of this PR?" If the
-answer is "PR's code", you're in PR-INDUCED land — never touch
-the test. If the answer is "flaky on master", you may be in Path
-C — verify all four bullets above before editing.
+Document the contract, verify the expected shape with the owner and include the updated test
+in the same PR. Explain how the assertion checks the new behavior.
 
 ## Complexity classification: trivial vs deep
 
@@ -248,8 +185,8 @@ Before committing any production-code fix:
    modified, no decorators added, no tolerances loosened, no
    parametrize entries removed.
 
-Then `autogit commit -m "fix(<area>): <one-line root cause>"` and
-/retest.
+For an authorized update, follow [the single-commit PR workflow](workflow.md).
+Verify the new head before requesting a rerun.
 
 ## Counter-example: do not do this
 

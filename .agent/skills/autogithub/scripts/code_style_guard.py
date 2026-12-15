@@ -80,14 +80,10 @@ def _public_python_issues(path: Path, tree: ast.AST) -> List[str]:
     for node in ast.walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
-        if node.name.startswith("_") or node.name.startswith("test_"):
+        if node.name.startswith(("_", "test_")):
             continue
 
-        is_method = False
-        parent = getattr(node, "parent", None)
-        if isinstance(parent, ast.ClassDef):
-            is_method = True
-
+        is_method = isinstance(getattr(node, "parent", None), ast.ClassDef)
         missing_args = []
         for arg in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
             if is_method and arg.arg in {"self", "cls"}:

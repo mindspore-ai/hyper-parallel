@@ -2,8 +2,20 @@
 
 The [repository guide](../AGENTS.md) defines the training framework's conventions.
 This catalog describes the agent workflows, standalone tooling, and examples
-in this directory. Model bring-up and performance experiments use the
-training interfaces available in the selected checkout.
+in this directory. Start with the actual diff, error log, configuration or
+operator. Use the [source and test map](skills/knowledge-retrieval/references/source-map.md)
+to confirm the implementation in this checkout. Read the relevant entry
+first and load its references as needed.
+
+## Choose a workflow
+
+| Starting evidence | First step | Check the result |
+|---|---|---|
+| Operator name and input placements | [Analyze layout](skills/dist-op-analysis/SKILL.md), then [implement](skills/dist-op-dev/SKILL.md) after plan confirmation | [Layout UT and distributed cases](rules/distributed-op-testing.md) |
+| Trainer config and failing step | [Model and Trainer diagnosis](skills/hf-model-precision-validation/SKILL.md) with [monitor diagnostics](../docs/trainer_monitor_diagnostics.md) | Reproduce the first divergence on the same input |
+| Rank logs or a hang | [Cluster diagnosis](skills/cluster-debug/SKILL.md) | Compare the first failing rank and collective order across peers |
+| Model shape and device allocation | [Estimate layouts](skills/parallel-strategy-analyzer/SKILL.md) and check the [Trainer mesh](../hyper_parallel/distributed/mesh.py) | [Benchmark candidates](skills/strategy-validator/SKILL.md) before claiming speedup |
+| Commit or pull request | Check remote URLs and the [contribution guide](../CONTRIBUTING.md) | Check the [GitHub fork and upstream](skills/autogithub/SKILL.md), then verify the published PR head and checks. |
 
 ## Workflow catalog
 
@@ -13,7 +25,7 @@ training interfaces available in the selected checkout.
 |---|---|
 | **add-unit-test** | [Unit test authoring](skills/add-unit-test/SKILL.md) |
 | **ascend-profiling-timeline** | [Interactive Ascend timelines and layer SVG reports](skills/ascend-profiling-timeline/SKILL.md) |
-| **autogit** | [Commit and review workflow](skills/autogit/SKILL.md) |
+| **autogithub** | [GitHub fork workflow](skills/autogithub/SKILL.md) |
 | **autoresearch** | [Bounded experiment loop and experience consolidation](skills/autoresearch/SKILL.md) |
 | **bringup-benchmark** | [Bring-up asset evaluation](skills/bringup-benchmark/SKILL.md) |
 | **cluster-debug** | [Multi-rank failure diagnosis](skills/cluster-debug/SKILL.md) |
@@ -23,8 +35,7 @@ training interfaces available in the selected checkout.
 | **dist-op-dev** | [Distributed operator development](skills/dist-op-dev/SKILL.md) |
 | **feature-doc** | [Feature and model documentation](skills/feature-doc/SKILL.md) |
 | **formal-verification** | [Training contracts and formal verification](skills/formal-verification/SKILL.md) |
-| **gate-doctor** | [CI gate diagnosis](skills/gate-doctor/SKILL.md) |
-| **op-select-dev** | [OpSelect operator family development](skills/op-select-dev/SKILL.md) |
+| **gate-doctor** | [GitHub CI gate diagnosis](skills/gate-doctor/SKILL.md) |
 | **hf-model-integration** | [Model adaptation and migration](skills/hf-model-integration/SKILL.md) |
 | **hf-model-precision-validation** | [Model parity and numerical acceptance](skills/hf-model-precision-validation/SKILL.md) |
 | **knowledge-retrieval** | [Repository evidence retrieval](skills/knowledge-retrieval/SKILL.md) |
@@ -47,6 +58,17 @@ training interfaces available in the selected checkout.
 [Command definitions](commands/) map slash commands to skill entry points.
 For shell and Python usage, follow each skill's own instructions.
 
+| Command | Entry point |
+|---|---|
+| **code-review** | [Review a branch or PR](commands/code-review.md) |
+| **commit** | [Check and publish a commit](commands/commit.md) |
+| **create-pr** | [Create or update a pull request](commands/create-pr.md) |
+| **formal-verify** | [Inspect a plan and run formal verification](commands/formal-verify.md) |
+| **gen-commit-msg** | [Draft a message from staged changes](commands/gen-commit-msg.md) |
+| **optimize-strategy** | [Search and measure candidate layouts](commands/optimize-strategy.md) |
+| **test** | [Run the unit test stage](commands/test.md) |
+| **validate-strategy** | [Benchmark specified strategies](commands/validate-strategy.md) |
+
 ### Agents
 
 | Agent | Scope |
@@ -63,15 +85,36 @@ For shell and Python usage, follow each skill's own instructions.
 | **parallel-strategy-analyzer** | [Parallel layout analysis](agents/parallel-strategy-analyzer.md) |
 | **pipeline-dev-expert** | [Pipeline schedules and microbatches](agents/pipeline-dev-expert.md) |
 | **planner** | [Implementation planning](agents/planner.md) |
-| **sapp-parallel-strategy** | [SAPP ND search](agents/sapp-parallel-strategy.md) |
+| **sapp-parallel-strategy** | [SAPP layout search](agents/sapp-parallel-strategy.md) |
 | **simple-code-reviewer** | [Quick code review](agents/simple-code-reviewer.md) |
 | **tensor-dev-expert** | [Tensor parallelism and mesh](agents/tensor-dev-expert.md) |
 
-### Rules and local validation
+### Rules
 
-Refer to the [scope-specific rules](rules/) when editing agent tooling.
-Run the existing catalog and Markdown link checks from the repository root.
-Both checks use the Python standard library.
+Load global rules first. For scoped rules match the repository paths in each
+file's `paths` field. Several rules can apply to one change.
+
+| Rule | Scope |
+|---|---|
+| **project-overview** | [Project-wide implementation constraints](rules/project-overview.md) |
+| **code-style** | [Coding and commit conventions](rules/code-style.md) |
+| **distributed** | [Core execution, collective and distributed strategy code](rules/distributed.md) |
+| **multi-platform-features** | [Core list and collection APIs](rules/multi-platform-features.md) |
+| **distributed-op-dev** | [DTensor operator implementation and YAML](rules/distributed-op-dev.md) |
+| **distributed-op-testing** | [Operator unit and system tests](rules/distributed-op-testing.md) |
+| **dynamic-static-unification** | [Graph compilation, components, models and distributed assembly](rules/dynamic-static-unification.md) |
+| **nd-cost-model** | [Auto-parallel code and tests, golden comparisons and measured figures](rules/nd-cost-model.md) |
+| **precision-acceptance** | [Numerical acceptance criteria and reporting](rules/precision-acceptance.md) |
+| **testing** | [Test conventions and system-test launchers](rules/testing.md) |
+| **unit-test** | [CPU unit test requirements](rules/unit-test.md) |
+| **test-assertion-style** | [Test assertions and diagnostics](rules/test-assertion-style.md) |
+
+## Local validation
+
+Follow the [skill maintenance guide](skills/README.md) for metadata and examples.
+Keep one bold name and one relative link per catalog row. The checker compares
+all four tables with disk and checks skill names and descriptions.
+Run these two standard-library checks from the repository root.
 
 ```bash
 python .agent/scripts/check_agents_catalog.py

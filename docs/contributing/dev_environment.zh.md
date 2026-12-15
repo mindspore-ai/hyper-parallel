@@ -93,6 +93,6 @@ bash scripts/pre-commit/install.sh
 
 | Skill | 用途 |
 |-------|------|
-| `autogit` | GitCode fork 工作流自动化（commit、PR、status、squash） |
+| `autogithub` | GitHub fork 工作流自动化（commit、PR、status、squash） |
 | `code-review` | 分布式正确性、stream sync、内存安全审查 |
 | `dist-op-dev` | 分布式算子开发流程 |

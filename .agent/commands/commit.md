@@ -1,18 +1,16 @@
 # /commit — Stage, Check, Commit, Push
 
-Delegates to the `autogit` skill's `commit` command.
+Use [autogithub](../skills/autogithub/SKILL.md) for a GitHub fork. Verify the fetch and push URLs first.
 The workflow must load `.agent/rules/code-style.md` first and must not commit code that still violates it.
 
 ## Usage
 
 ```bash
-/commit                     # auto-generate message
-/commit -m "feat: add X"    # explicit message
-/commit --no-check          # skip lint checks
+/commit                     # interactive preview
+/commit -m "feat: add X"    # required without a TTY
 ```
 
 ## What It Does
 
-Invokes `autogit commit` with any provided arguments. See `.agent/skills/autogit/SKILL.md` for full workflow details.
-
-The workflow covers: load `code-style.md` -> stage changes -> auto-fix style issues -> generate/confirm commit message -> commit -> auto-fix pre-commit issues -> push to origin.
+Review all tracked changes and stage intended new files. `autogithub commit` stages tracked edits, checks the catalog,
+commits and pushes to the configured fork. Lint depends on the installed pre-commit hook. Run `autogithub check` for a separate preflight.
