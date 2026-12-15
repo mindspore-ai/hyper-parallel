@@ -77,6 +77,8 @@ class ModelAdapterSpec:
             selected child-unit FQN, then returning their first-forward
             execution order. This lets conditional multimodal models override
             module-registration order for FSDP communication prefetching.
+        fsdp_prefetch_group: optional provider returning a prefetch chain name for
+            a selected child-unit FQN. Use separate chains for conditional branches.
         activation_checkpointing: optional post-install provider for model-specific
             replay invariants. It receives the built model after activation checkpoint
             wrappers have been installed and must return ``None``.
@@ -118,6 +120,7 @@ class ModelAdapterSpec:
     fsdp_wrap_modules: Optional[Callable[..., Any]] = None
     fsdp_excluded_subtrees: Optional[Callable[..., Any]] = None
     fsdp_execution_order: Optional[Callable[..., Any]] = None
+    fsdp_prefetch_group: Optional[Callable[[str], str]] = None
     activation_checkpointing: Optional[Callable[[Any], None]] = None
     validation: Optional[Callable[..., Any]] = None
     loss: Optional[Callable[..., Any]] = None

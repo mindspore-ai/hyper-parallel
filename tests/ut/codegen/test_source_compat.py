@@ -16,7 +16,8 @@
 
 from transformers.utils import generic
 
-from hyper_parallel.models.kimi_k3.adapter.codegen import prepare_model_import
+from hyper_parallel.models.kimi_k26.codegen import prepare_model_import
+from hyper_parallel.models.registry import get_model_adapter
 
 
 def test_kimi_output_recorder_compat_installs_only_when_missing():
@@ -40,3 +41,13 @@ def test_kimi_output_recorder_compat_installs_only_when_missing():
             delattr(generic, "OutputRecorder")
         else:
             generic.OutputRecorder = original
+
+
+def test_kimi_k26_codegen_preserves_existing_descriptor(monkeypatch):
+    """The registered K2.6 hook must preserve a descriptor supplied by Transformers."""
+    sentinel = object()
+    monkeypatch.setattr(generic, "OutputRecorder", sentinel, raising=False)
+    provider = get_model_adapter("kimi_k26").codegen()
+    assert provider.prepare_model_import is prepare_model_import
+    provider.prepare_model_import()
+    assert generic.OutputRecorder is sentinel

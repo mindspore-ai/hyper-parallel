@@ -12,4 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Adapters for the Kimi K3 model family."""
+"""K3-owned component families whose temporal contracts are not yet shared."""

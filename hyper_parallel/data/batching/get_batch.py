@@ -136,12 +136,14 @@ class OmniParallelBatch:
             report_statistics("dataset", self, batch=normalized_batch)
             adapter = self.runtime_input_adapter
             if (adapter is not None and adapter.requires_flattened_packed_batch
-                    and normalized_batch["input_ids"].shape[0] > 1):
-                normalized_batch = flatten_packed_batch(
-                    adapter.prepare_packed_batch(normalized_batch), normalized_batch["cu_seq_lens"],
-                    reset_position_ids=False, labels_are_shifted=False, token_fields=OMNI_CP_TOKEN_FIELDS,
-                    generate_position_ids="position_ids" not in adapter.runtime_input_fields(),
-                )
+                    and (normalized_batch["input_ids"].shape[0] > 1 or "shift_labels" not in normalized_batch)):
+                normalized_batch = adapter.prepare_packed_batch(normalized_batch)
+                if normalized_batch["input_ids"].shape[0] > 1:
+                    normalized_batch = flatten_packed_batch(
+                        normalized_batch, normalized_batch["cu_seq_lens"],
+                        reset_position_ids=False, labels_are_shifted=False, token_fields=OMNI_CP_TOKEN_FIELDS,
+                        generate_position_ids="position_ids" not in adapter.runtime_input_fields(),
+                    )
             local_batch = self.cp_sharder.shard(normalized_batch)
             logger.debug(
                 "Omni get_batch: batch=%d source_ready global_shape=%s local_shape=%s tp=%d cp=%d cp_rank=%d",
@@ -186,7 +188,7 @@ class OmniParallelBatch:
             raise ValueError("Omni batch must contain labels")
 
         if "loss_mask" not in batch:
-            batch["loss_mask"] = batch["labels"] >= 0
+            batch["loss_mask"] = batch.get("shift_labels", batch["labels"]) >= 0
         if "cu_seq_lens" in batch:
             batch["cu_seq_lens"] = batch["cu_seq_lens"].reshape(-1)
         return batch
@@ -380,15 +382,24 @@ class TextParallelBatch:
                 eod_mask_loss=self.eod_mask_loss, eod_token_id=getattr(self.tokenizer, "eod", None),
             )
         cp_input = canonical_batch
-        if (canonical_batch is not None and self.runtime_input_adapter is not None
-                and self.runtime_input_adapter.requires_flattened_packed_batch
-                and canonical_batch["input_ids"].shape[0] > 1):
-            if not self.labels_are_shifted and "shift_labels" not in canonical_batch:
-                cp_input = {**canonical_batch, "loss_mask": self._build_loss_mask(canonical_batch)}
-            cp_input = flatten_packed_batch(
-                self.runtime_input_adapter.prepare_packed_batch(cp_input), cu_seq_lens,
-                reset_position_ids=self.reset_position_ids, labels_are_shifted=self.labels_are_shifted,
-            )
+        adapter = self.runtime_input_adapter
+        if (canonical_batch is not None and adapter is not None and adapter.requires_flattened_packed_batch
+                and (canonical_batch["input_ids"].shape[0] > 1 or not self.labels_are_shifted)):
+            cp_input = {**canonical_batch, "cu_seq_lens": cu_seq_lens}
+            if "shift_labels" not in cp_input:
+                if self.labels_are_shifted:
+                    cp_input["shift_labels"] = cp_input["labels"]
+                else:
+                    cp_input["loss_mask"] = self._build_loss_mask(canonical_batch)
+            cp_input = adapter.prepare_packed_batch(cp_input)
+            # Pre-shifted text uses the same tensor for both fields. Transport it once.
+            if self.labels_are_shifted and cp_input.get("shift_labels") is cp_input["labels"]:
+                del cp_input["shift_labels"]
+            if canonical_batch["input_ids"].shape[0] > 1:
+                cp_input = flatten_packed_batch(
+                    cp_input, cu_seq_lens,
+                    reset_position_ids=self.reset_position_ids, labels_are_shifted=self.labels_are_shifted,
+                )
         cp_local_batch = self.cp_sharder.shard(cp_input)
         parallel_batch = self.tp_broadcaster.broadcast(
             cp_local_batch,

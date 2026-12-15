@@ -108,8 +108,6 @@ def validate_mla_layout(*, module: nn.Module, sharding: Any, context: Any) -> No
     """Reject incompatible parameter overrides before any collectives can be bound."""
     expected = mla_sharding(module=module, module_fqn="", member=None, context=context)
     validate_tp_boundary(sharding, expected, name="MLA")
-    if context.axis_sizes["tp"] > 1 and getattr(module, "use_nope", False):
-        raise ValueError("Gated MLA currently supports TP1 only")
 
 
 def mla_local_parallel_spec(*, module: nn.Module, member: Any) -> ParallelModuleSpec:
