@@ -1,0 +1,89 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""Exercise B77 master-weight lifetimes with real CPU storage and mocked NPU barriers."""
+# pylint: disable=protected-access
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import pytest
+import torch
+
+from examples.training_demo.deepseek_v41.b77_expert_offload import ExpertMasterOffload
+from hyper_parallel.core.fully_shard.hsdp_param import HSDPParamV2
+
+
+def _plan():
+    """Substitute CPU buffers for the hardware-specific constructor."""
+    plan = ExpertMasterOffload.__new__(ExpertMasterOffload)
+    plan._verified = False
+    plan._buffers = []
+    for i in range(5):
+        tensor = torch.arange(16, dtype=torch.float32) / 13 + i
+        owner = SimpleNamespace(shard_world_size=2, offload_to_cpu=False, param_dtype=torch.bfloat16,
+                                _assert_in_states=Mock(), _bf16_gather_shadow=None, _sharded_param_data=tensor,
+                                sharded_param=SimpleNamespace(_local_tensor=tensor.view(2, 8)))
+        plan._buffers.append((owner, tensor, torch.empty_like(tensor)))
+    return plan
+
+
+@pytest.mark.parametrize("micro,pp", [(2, 1), (1, 2)])
+def test_reject_unsupported_mesh(micro, pp):
+    """Enforce the single-stage, single-microbatch contract."""
+    with pytest.raises(ValueError, match="MBN1"):
+        ExpertMasterOffload(None, [], micro_batches=micro, pp_size=pp)
+
+
+@patch.object(torch, "npu", create=True)
+def test_expert_shadow_round_trip(_npu):
+    """Check real gather dispatch, exception cleanup, bit equality and subsequent updates."""
+    plan = _plan()
+    for step in range(2):
+        original = [x.clone() for _, x, _ in plan._buffers]
+        with pytest.raises(RuntimeError, match="simulated"):
+            with plan.forward_backward():
+                for (owner, tensor, _), saved in zip(plan._buffers, original):
+                    assert tensor.untyped_storage().nbytes() == 0
+                    assert torch.equal(HSDPParamV2.all_gather_inputs.fget(owner)[0], saved.bfloat16())
+                raise RuntimeError("simulated training failure")
+        for (owner, tensor, _), saved in zip(plan._buffers, original):
+            assert torch.equal(tensor, saved)
+            assert owner._bf16_gather_shadow is None
+            assert torch.equal(HSDPParamV2.all_gather_inputs.fget(owner)[0], saved.bfloat16())
+            tensor.add_(step + 1)
+    assert plan._verified
+
+
+@patch.object(torch, "npu", create=True)
+def test_partial_staging_failure(npu):
+    """Restore the first batch if the second batch cannot be staged."""
+    plan = _plan()
+    npu.current_stream.return_value.synchronize.side_effect = [None, RuntimeError("copy failed")]
+    saved = [x.clone() for _, x, _ in plan._buffers]
+    with pytest.raises(RuntimeError, match="copy failed"):
+        with plan.forward_backward():
+            pytest.fail("unreachable")
+    for (owner, tensor, _), before in zip(plan._buffers, saved):
+        assert torch.equal(tensor, before)
+        assert owner._bf16_gather_shadow is None
+    assert not plan._verified
+
+
+def test_reject_flat_storage_before_staging():
+    """Refuse to shrink the storage of another parameter."""
+    plan = _plan()
+    plan._buffers[-1][1].untyped_storage().resize_(128)
+    with pytest.raises(ValueError, match="dedicated"):
+        with plan.forward_backward():
+            pytest.fail("unreachable")

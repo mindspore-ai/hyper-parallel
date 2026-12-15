@@ -186,6 +186,7 @@ class HSDPParamV2:
         self.device = device
         self.orig_dtype = None
         self.param_dtype = None
+        self._bf16_gather_shadow = None
         self.reduce_dtype = None
         self.apply_grad_on_fp32_main_grad = mp_policy.apply_grad_on_fp32_main_grad
         self.offload_to_cpu: bool = isinstance(offload_policy, CPUOffloadPolicy)
@@ -871,6 +872,8 @@ class HSDPParamV2:
     def all_gather_inputs(self) -> list[torch.Tensor]:
         """Return the local sharded tensor to use as input for all-gather, applying dtype cast if needed."""
         self._assert_in_states(ShardedState.SHARDED)
+        if self._bf16_gather_shadow is not None:
+            return [self._bf16_gather_shadow]
         sharded_param_data = self._sharded_param_data
         if self.offload_to_cpu:
             sharded_param_data = sharded_param_data.to(
