@@ -702,7 +702,7 @@ def _apply_module_replacement_actions(
         weights_mapping = get_model_conversion_mapping(model)
     context = context or {}
     active_model_parallel_axes = [
-        axis for axis in ("tp", "cp", "ep", "pp") if context.get(axis)
+        axis for axis in ("tp", "cp", "ep", "pp", "vp") if context.get(axis)
     ]
     low_precision = context.get("low_precision")
     if low_precision is not None and low_precision.enabled and active_model_parallel_axes:

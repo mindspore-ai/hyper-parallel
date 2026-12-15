@@ -314,6 +314,7 @@ class FSDP2Config:
     comm_fusion_zero_copy: Optional[bool] = None
     # Exact runtime class names; empty preserves automatic decoder discovery.
     wrapper_class: list[str] = field(default_factory=list)
+    vdp_shard_size: int = 1
 
     def __post_init__(self) -> None:
         """Validate topology sizes and prefetch depths."""
@@ -321,6 +322,10 @@ class FSDP2Config:
             not isinstance(name, str) or not name.isidentifier() for name in self.wrapper_class
         ):
             raise ValueError("wrapper_class must be a list of module class names")
+        # Mesh construction requires a plain int, excluding bool and enum members.
+        # pylint: disable-next=unidiomatic-typecheck
+        if type(self.vdp_shard_size) is not int or self.vdp_shard_size < 1:
+            raise ValueError(f"vdp_shard_size must be a positive integer, got {self.vdp_shard_size!r}")
         if self.dp_shard_size < 1:
             raise ValueError("dp_shard_size must be greater than or equal to 1")
         if self.edp_shard_size < 1:

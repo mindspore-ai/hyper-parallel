@@ -15,6 +15,7 @@
 """Engram parameter ownership, device lookup and local fusion."""
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from math import isfinite
 from typing import Any
@@ -27,34 +28,43 @@ from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.distributed.module_binding import ParallelBinding, ParallelModuleSpec
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
+from hyper_parallel.distributed.vocab_parallel import VocabPartition, vocab_lookup
 
 from .host_engram_table import HostEngramTable
 from .ngram_hash_mapping import NgramHashMapping
-from .parallel_engram import ParallelEngram, local_token_mask
+from .parallel_engram import aligned_hash_ids, local_token_mask
+
+logger = logging.getLogger(__name__)
 
 
 def engram_sharding(*, module: nn.Module, module_fqn: str, member: Any, context: Any) -> ModuleShardingSpec:
-    """Own replicated fusion weights and EP rows without splitting the fusion projection."""
+    """Own replicated fusion weights and VP rows without splitting the fusion projection."""
     del module_fqn, member
     replicated = {axis: Replicate() for axis in context.mesh_dim_names if axis in context.axis_sizes}
     params = {name: dict(replicated) for name, _ in module.named_parameters()}
-    if context.axis_sizes["ep"] > 1:
-        params["embed.weight"]["ep"] = Shard(0)
+    if context.axis_sizes.get("vp", 1) > 1:
+        params["embed.weight"]["vp"] = Shard(0)
     return ModuleShardingSpec(params=params, in_src={}, in_dst={}, is_boundary=False)
 
 
 def validate_engram_layout(*, module: nn.Module, sharding: Any, context: Any) -> None:
     """Reject unsupported row partitions and fusion layouts before binding communication."""
     expected = engram_sharding(module=module, module_fqn="", member=None, context=context)
+    target = getattr(context, "module_fqn", "") or type(module).__name__
+    if not isinstance(getattr(context, "sequence_parallel", False), bool):
+        raise ValueError(f"{target}: Engram requires a boolean sequence_parallel setting")
     if set(sharding.params) != set(expected.params):
-        raise ValueError("Engram requires replicated fusion weights and contiguous EP table rows")
+        raise ValueError(f"{target}: Engram parameters {set(sharding.params)} must match {set(expected.params)}")
     for name, required in expected.params.items():
         actual = sharding.params[name]
         if any(actual.get(axis, Replicate()) != required.get(axis, Replicate())
                for axis in set(actual) | set(required)):
-            raise ValueError(f"Engram requires replicated fusion weights and contiguous EP table rows: {name}")
-    if module.padded_num_embeddings % context.axis_sizes["ep"]:
-        raise ValueError("Engram physical table rows must be padded to an EP-size multiple")
+            raise ValueError(f"{target}.{name}: Engram layout {actual!r} must match {required!r}")
+    rows, logical = module.padded_num_embeddings, module.logical_num_embeddings
+    vp_size = context.axis_sizes.get("vp", 1)
+    if not 0 < logical <= rows or rows % vp_size:
+        raise ValueError(f"{target}: Engram requires 0 < logical rows ({logical}) <= physical rows ({rows}) "
+                         f"and physical rows divisible by vp_size={vp_size}")
 
 
 class _LocalRowEmbedding(nn.Embedding):
@@ -80,8 +90,36 @@ class _LocalRowEmbedding(nn.Embedding):
         return F.embedding(input, weight)
 
 
-class EngramModule(ParallelEngram, nn.Module):
-    """Ordinary Engram parameter ownership and local fusion with separate parallel execution."""
+class _ReplicatedProjection(nn.Linear):
+    """Consume local lookup results while retaining the projection's FSDP hooks."""
+
+    @classmethod
+    def adopt(cls, source: nn.Module) -> nn.Module:
+        """Preserve existing projection parameters without allocating a second weight."""
+        # Preserve custom Linear subclasses with their own forward implementations.
+        # pylint: disable-next=unidiomatic-typecheck
+        if type(source) is not nn.Linear:
+            return source
+        result = cls(
+            source.in_features, source.out_features, bias=source.bias is not None,
+            dtype=source.weight.dtype, device="meta",
+        )
+        result.weight = source.weight
+        result.bias = source.bias
+        result.train(source.training)
+        return result
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:  # pylint: disable=redefined-builtin
+        """Use the restored replicated parameter after the child pre-forward hook."""
+        weight = self.weight.to_local() if isinstance(self.weight, DTensor) else self.weight
+        bias = self.bias.to_local() if isinstance(self.bias, DTensor) else self.bias
+        return F.linear(input, weight, bias)  # pylint: disable=not-callable
+
+
+class EngramModule(nn.Module):
+    """Own Engram hash alignment, embedding lookup and residual fusion."""
+
+    _sparse_lookup = staticmethod(vocab_lookup)
 
     def __init__(
         self,
@@ -105,7 +143,7 @@ class EngramModule(ParallelEngram, nn.Module):
             raise TypeError(f"Engram source is missing required attributes: {missing}")
         self.hash_mapping = module.hash_mapping
         self.embed = _LocalRowEmbedding.adopt(module.embed) if isinstance(module.embed, nn.Embedding) else module.embed
-        self.wkv = module.wkv
+        self.wkv = _ReplicatedProjection.adopt(module.wkv)
         self.q_weight = module.q_weight
         self.k_weight = module.k_weight
         self.layer_id = int(module.layer_id)
@@ -123,28 +161,45 @@ class EngramModule(ParallelEngram, nn.Module):
             "engram.rows",
             "mesh",
             {"forward": ("hidden_states", "input_ids", "segment_starts", "token_mask")},
+            options={"parameter_axes": {"embed.weight": "vp"}},
             validate=validate_engram_layout,
         )
 
     def bind_parallel(self, binding: ParallelBinding) -> None:
-        """Record job-owned EP/CP/TP resources without constructing additional groups."""
+        """Record job-owned VP/CP/TP resources without constructing additional groups."""
         mesh = binding.mesh_binding.mesh_context
-        sizes = {axis: int(getattr(mesh, f"{axis}_size", 1)) for axis in ("ep", "cp", "tp")}
-        state = {}
-        for axis in ("ep", "cp"):
-            axis_mesh = binding.mesh_binding.axis_mesh(axis) if sizes[axis] > 1 else None
-            state.update(
-                {
-                    f"{axis}_size": sizes[axis],
-                    f"{axis}_rank": axis_mesh.get_local_rank() if axis_mesh is not None else 0,
-                    f"{axis}_group": axis_mesh.get_group() if axis_mesh is not None else None,
-                }
-            )
-        state.update(
-            tp_size=sizes["tp"] if getattr(mesh, "sequence_parallel", False) else 1,
-            tp_rank=int(getattr(mesh, "tp_rank", 0)),
+        partition = VocabPartition.from_mesh(mesh, self.logical_num_embeddings, self.padded_num_embeddings)
+        cp_size = int(getattr(mesh, "cp_size", 1))
+        cp_mesh = binding.mesh_binding.axis_mesh("cp") if cp_size > 1 else None
+        self._parallel_state = {
+            "partition": partition,
+            "cp_size": cp_size,
+            "cp_rank": cp_mesh.get_local_rank() if cp_mesh is not None else 0,
+            "cp_group": cp_mesh.get_group() if cp_mesh is not None else None,
+            "tp_size": int(getattr(mesh, "tp_size", 1)) if getattr(mesh, "sequence_parallel", False) else 1,
+            "tp_rank": int(getattr(mesh, "tp_rank", 0)),
+        }
+        self._log_table_layout(mesh, partition)
+
+    def _log_table_layout(self, mesh: Any, partition: VocabPartition) -> None:
+        """Report physical rows and owner-local storage before materialization."""
+        if not logger.isEnabledFor(logging.INFO) or partition.vp_rank != 0:
+            return
+        host = isinstance(self.embed, HostEngramTable)
+        shard_size = getattr(mesh, "vdp_shard_size", 1)
+        storage_shards = 1 if host else (
+            shard_size if getattr(mesh, "fsdp_vocab_mesh", None) is not None else getattr(mesh, "dp_shard_size", 1)
         )
-        self._parallel_state = state
+        owner_rows = partition.rows_per_owner
+        storage_rows = (owner_rows + storage_shards - 1) // storage_shards
+        upper_bytes = storage_rows * self.embed.weight.shape[1] * self.embed.weight.dtype.itemsize
+        logger.info(
+            "Engram layer=%d logical_rows=%d physical_rows=%d owner_rows=%d VP=%d VDP_shard=%d "
+            "VDP_replicate=%d backend=%s max_parameter_bytes_per_rank=%d",
+            self.layer_id, self.logical_num_embeddings, self.padded_num_embeddings,
+            owner_rows, partition.vp_size, shard_size, getattr(mesh, "vdp_replicate_size", 1),
+            "host" if host else "device", upper_bytes,
+        )
 
     def _init_from_config(self, config: Any) -> None:
         """Validate hash assets and allocate local fusion parameters for direct construction."""
@@ -174,7 +229,9 @@ class EngramModule(ParallelEngram, nn.Module):
         self.padded_num_embeddings = rows
         columns = (self.hash_mapping.max_ngram_size - 1) * self.hash_mapping.num_heads
         self.embed = self._create_embedding(self.padded_num_embeddings, config.embedding_dim)
-        self.wkv = nn.Linear(columns * config.embedding_dim, (config.hc_mult + 1) * config.hidden_size, bias=False)
+        self.wkv = _ReplicatedProjection(
+            columns * config.embedding_dim, (config.hc_mult + 1) * config.hidden_size, bias=False,
+        )
         self.q_weight = nn.Parameter(torch.ones(config.hc_mult, config.hidden_size))
         self.k_weight = nn.Parameter(torch.ones(config.hc_mult, config.hidden_size))
 
@@ -203,7 +260,9 @@ class EngramModule(ParallelEngram, nn.Module):
         )
         key = key.float().unflatten(-1, (self.hc_mult, self.hidden_size))
         hidden_fp32 = hidden_states.float()
-        weight = self.q_weight.float() * self.k_weight.float()
+        query_weight = self.q_weight.to_local() if isinstance(self.q_weight, DTensor) else self.q_weight
+        key_weight = self.k_weight.to_local() if isinstance(self.k_weight, DTensor) else self.k_weight
+        weight = query_weight.float() * key_weight.float()
         reciprocal_std = torch.rsqrt(hidden_fp32.square().mean(-1) + self.eps)
         reciprocal_std = reciprocal_std * torch.rsqrt(key.square().mean(-1) + self.eps)
         dot = (hidden_fp32 * weight * key).sum(-1)
@@ -214,7 +273,6 @@ class EngramModule(ParallelEngram, nn.Module):
         return (
             hidden_fp32 + gate.unsqueeze(-1) * value.float().unsqueeze(-2)
         ).to(hidden_states.dtype)
-
 
     def forward(
         self,
@@ -231,19 +289,83 @@ class EngramModule(ParallelEngram, nn.Module):
             segment_starts: Optional packed sequence boundaries.
             token_mask: Optional mask selecting Engram updates.
         """
-        state = getattr(self, "_parallel_state", {})
-        if state.get("ep_size", 1) > 1 and not isinstance(self.embed, HostEngramTable):
-            return self.parallel_forward(
-                hidden_states, input_ids, segment_starts, token_mask,
-                ep_group=state["ep_group"], ep_rank=state["ep_rank"], ep_size=state["ep_size"],
-                **{key: value for key, value in state.items() if not key.startswith("ep_")},
-            )
-        sequence = {key: value for key, value in state.items() if not key.startswith("ep_")}
-        hash_ids = self._aligned_hash_ids(hidden_states, input_ids, segment_starts, token_mask, **sequence)
-        fused = self._fuse(hidden_states, self.embed(hash_ids))
-        token_mask = local_token_mask(
-            token_mask, hidden_states, tp_rank=state.get("tp_rank", 0), tp_size=state.get("tp_size", 1)
+        return self._forward_with_mesh(
+            hidden_states, input_ids, segment_starts, token_mask, **getattr(self, "_parallel_state", {}),
         )
+
+    def parallel_forward(
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor,
+        segment_starts: torch.Tensor | None = None,
+        token_mask: torch.Tensor | None = None,
+        *,
+        vp_group: Any,
+        vp_rank: int,
+        vp_size: int,
+        cp_group: Any = None,
+        cp_rank: int = 0,
+        cp_size: int = 1,
+        tp_rank: int = 0,
+        tp_size: int = 1,
+        vp_mesh_context: Any = None,
+    ) -> torch.Tensor:
+        """Run CP/TP sequence alignment and sparse VP lookup.
+
+        Args:
+            hidden_states: Current decoder hidden rows.
+            input_ids: CP-local token IDs for hash construction.
+            segment_starts: Optional packed sequence boundaries.
+            token_mask: CP-local mask selecting Engram updates.
+            vp_group: Vocabulary-parallel process group.
+            vp_rank: Local vocabulary-parallel rank.
+            vp_size: Vocabulary-parallel degree.
+            cp_group: Context-parallel process group.
+            cp_rank: Local context-parallel rank.
+            cp_size: Context-parallel degree.
+            tp_rank: Local tensor-parallel rank.
+            tp_size: Tensor-parallel degree.
+            vp_mesh_context: Borrowed stage views for synchronized row validation.
+        """
+        partition = VocabPartition(
+            self.logical_num_embeddings, self.padded_num_embeddings, vp_size, vp_rank, vp_group, vp_mesh_context,
+        )
+        if isinstance(self.embed, HostEngramTable):
+            bound = self.embed.partition
+            if (bound is None or bound.vp_rank != vp_rank or bound.vp_size != vp_size or bound.vp_group is not vp_group
+                    or bound.physical_rows != partition.physical_rows or bound.logical_rows != partition.logical_rows):
+                raise ValueError("Host lookup must match the table's planned row partition")
+        return self._forward_with_mesh(
+            hidden_states, input_ids, segment_starts, token_mask, partition=partition,
+            cp_group=cp_group, cp_rank=cp_rank, cp_size=cp_size, tp_rank=tp_rank, tp_size=tp_size,
+        )
+
+    def _forward_with_mesh(
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor,
+        segment_starts: torch.Tensor | None,
+        token_mask: torch.Tensor | None,
+        *,
+        partition: VocabPartition | None = None,
+        cp_group: Any = None,
+        cp_rank: int = 0,
+        cp_size: int = 1,
+        tp_rank: int = 0,
+        tp_size: int = 1,
+    ) -> torch.Tensor:
+        """Align and fuse tokens once for local, device VP and Host lookup."""
+        hash_ids = aligned_hash_ids(
+            self.hash_mapping, hidden_states, input_ids, segment_starts, token_mask,
+            cp_group=cp_group, cp_rank=cp_rank, cp_size=cp_size, tp_rank=tp_rank, tp_size=tp_size,
+        )
+        if isinstance(self.embed, HostEngramTable) or partition is None or partition.vp_size == 1:
+            embeddings = self.embed(hash_ids)
+        else:
+            # Use the child forward to trigger the table's FSDP hooks.
+            embeddings = self._sparse_lookup(hash_ids, self.embed, partition=partition)
+        fused = self._fuse(hidden_states, embeddings)
+        token_mask = local_token_mask(token_mask, hidden_states, tp_rank=tp_rank, tp_size=tp_size)
         if token_mask is None:
             return fused
         return torch.where(token_mask.to(torch.bool).unsqueeze(-1).unsqueeze(-1), fused, hidden_states)

@@ -32,7 +32,9 @@ from hyper_parallel.core.dtensor.placement_types import Shard
 from hyper_parallel.components.functional import sparse_flash_mla as attention_ops
 from hyper_parallel.distributed.context_parallel.compressed_document import document_compression_plan
 from hyper_parallel.components.modules import CompressedSparseAttention2
-from hyper_parallel.components.modules.module_family import FamilyShardingContext, get_family_build_info
+from hyper_parallel.components.modules.module_family import (
+    FamilyShardingContext, get_family_build_info, validate_family_context,
+)
 from hyper_parallel.distributed.module_binding import MeshBinding, ParallelBinding, validate_parallel_module
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2 import indexer as attention
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2 import indexer_kl_loss as loss_impl
@@ -817,6 +819,17 @@ class TestSharedCompressedCPPlans(unittest.TestCase):
 
 class TestCSA2Family(unittest.TestCase):
     """Check selection, identity, layouts and single communication ownership on CPU."""
+
+    def test_context_requires_matching_cp_and_tp(self) -> None:
+        """Both the communication axis and declared topology axes must match the job."""
+        for built_cp, job_cp in ((1, 2), (2, 1), (2, 4)):
+            with self.subTest(built_cp=built_cp, job_cp=job_cp):
+                module = CompressedSparseAttention2(module=_source(True), context={"cp_size": built_cp})
+                validate_family_context(module, {"cp_size": built_cp})
+                with self.assertRaisesRegex(ValueError, rf"cp={built_cp}, job requires {job_cp}"):
+                    validate_family_context(module, {"cp_size": job_cp})
+                with self.assertRaisesRegex(ValueError, "tp=1, job requires 2"):
+                    validate_family_context(module, {"cp_size": built_cp, "tp_size": 2})
 
     def test_rejects_obsolete_or_incomplete_source_without_mutation(self) -> None:
         """Regression case.

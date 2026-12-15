@@ -23,6 +23,7 @@ storage, no cross-rank shard broadcast).
 
 import logging
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any, Dict, List, Tuple
 
 import torch
@@ -32,14 +33,13 @@ from hyper_parallel.components.modules.module_family import (
     _family_source_shard_info, get_family_build_info, _validate_applied_layout,
 )
 from hyper_parallel.core.dtensor.dtensor import DTensor, distribute_tensor
-from hyper_parallel.core.dtensor.placement_types import Shard
 from hyper_parallel.distributed.recipe_spec import (
-    EP,
+    VP,
     PlacementMismatchError,
     resolve_placements,
 )
 from hyper_parallel.distributed._builder.source_shard import (
-    build_source_shard_info,
+    build_source_shard_info, parameter_source_domain,
 )
 from hyper_parallel.distributed.tensor_parallel.head_count import (
     maybe_update_head_counts,
@@ -204,8 +204,18 @@ def _stack_moe_experts(module: nn.Module, ep_stack: Dict[str, List[str]]) -> Non
 # Source-mesh resolution + Phase A parameter sharding (05 §4.2)
 # ────────────────────────────────────────────────────────────────────────────
 
+@dataclass(frozen=True)
+class ParameterSourceMeshes:
+    """Source mesh views used by parameter sharding and metadata construction."""
+
+    expert: Any
+    dense_source: Any
+    expert_source: Any
+    vocab_source: Any
+
+
 def _resolve_parameter_source_meshes(plan, mesh_context, full_mesh, tp_mesh):
-    """Resolve dense TP and virtual-EP source meshes for one sharding plan."""
+    """Resolve dense, expert and vocabulary source meshes for one sharding plan."""
     # Lazy import: applier imports parameter_sharding (_resolve_module) at
     # module level — importing applier here at module level would cycle.
     from hyper_parallel.distributed._builder.applier import (  # pylint: disable=C0415,R0401
@@ -249,11 +259,16 @@ def _resolve_parameter_source_meshes(plan, mesh_context, full_mesh, tp_mesh):
         if expert_mesh is not None and "ep" in expert_mesh.mesh_dim_names
         else None
     )
-    return expert_mesh, dense_source_mesh, expert_source_mesh
+    vocab_mesh = getattr(mesh_context, "vp_mesh", None) if plan.vp_size > 1 else None
+    if (plan.vp_size != getattr(mesh_context, "vp_size", 1)
+            or (plan.vp_size > 1 and vocab_mesh is None)
+            or (vocab_mesh is not None and vocab_mesh.size() != plan.vp_size)):
+        raise ValueError(f"vp_size={plan.vp_size} requires a matching MeshContext.vp_mesh")
+    return ParameterSourceMeshes(expert_mesh, dense_source_mesh, expert_source_mesh, vocab_mesh)
 
 
-def _shard_planned_parameters(models, plan, mesh, expert_mesh, validate_mode):
-    """Shard dense and virtual-EP parameters, then update local metadata."""
+def _shard_planned_parameters(models, plan, mesh, sources, validate_mode):
+    """Shard parameters on their source meshes and update local metadata."""
     for model in models:
         for module_fqn, spec in plan.modules.items():
             module = _resolve_module(model, module_fqn)
@@ -267,36 +282,15 @@ def _shard_planned_parameters(models, plan, mesh, expert_mesh, validate_mode):
                     module,
                     spec._ep_stack,  # pylint: disable=protected-access
                 )
-            if spec._ep_size > 0:  # pylint: disable=protected-access
-                expert_params = {
-                    name: placement
-                    for name, placement in spec.params.items()
-                    if isinstance((placement or {}).get(EP), Shard)
-                }
-                dense_params = {
-                    name: placement
-                    for name, placement in spec.params.items()
-                    if not isinstance((placement or {}).get(EP), Shard)
-                }
-                _shard_module_params(
-                    module,
-                    expert_params,
-                    expert_mesh,
-                    expert_mesh.mesh_dim_names,
-                )
-                _shard_module_params(
-                    module,
-                    dense_params,
-                    mesh,
-                    plan.mesh_dim_names,
-                )
-            else:
-                _shard_module_params(
-                    module,
-                    spec.params,
-                    mesh,
-                    plan.mesh_dim_names,
-                )
+            by_domain = {"dense": {}, "expert": {}, "vocab": {}}
+            for name, placement in spec.params.items():
+                domain = parameter_source_domain(spec, placement)
+                by_domain[domain][name] = placement
+            _shard_module_params(module, by_domain["dense"], mesh, plan.mesh_dim_names)
+            if by_domain["expert"]:
+                _shard_module_params(module, by_domain["expert"], sources.expert, sources.expert.mesh_dim_names)
+            if by_domain["vocab"]:
+                _shard_module_params(module, by_domain["vocab"], sources.vocab_source, (VP,))
             if not validate_mode:
                 maybe_update_head_counts(
                     module,
@@ -310,8 +304,7 @@ def _shard_planned_parameters(models, plan, mesh, expert_mesh, validate_mode):
 def _build_runtime_source_shard_info(
     models,
     plan,
-    dense_source_mesh,
-    expert_source_mesh,
+    sources,
     validate_mode,
 ):
     """Unwrap production parameters and build FSDP source-layout metadata."""
@@ -324,12 +317,13 @@ def _build_runtime_source_shard_info(
         existing.update(_family_source_shard_info(model))
     if not source_shard_records and not existing:
         return None
-    if dense_source_mesh is None and expert_source_mesh is None:
+    if sources.dense_source is None and sources.expert_source is None and sources.vocab_source is None:
         return existing or None
     result = build_source_shard_info(
         plan,
-        dense_source_mesh,
-        expert_source_mesh=expert_source_mesh,
+        sources.dense_source,
+        expert_source_mesh=sources.expert_source,
+        vocab_source_mesh=sources.vocab_source,
     )
     result.update(existing)
     return result
@@ -355,6 +349,11 @@ def _shard_module_params(module, param_specs, mesh, mesh_dim_names):
                     f"{type(module).__name__}.{param_path}",
                     placements, tuple(param.placements), "params",
                 )
+            if VP in mesh_dim_names and (
+                tuple(param.device_mesh.mesh_dim_names) != tuple(mesh.mesh_dim_names)
+                or tuple(param.device_mesh.rank_list) != tuple(mesh.rank_list)
+            ):
+                raise ValueError(f"{type(module).__name__}.{param_path}: vocabulary DTensor source mesh differs")
             continue
 
         src = param.data if hasattr(param, "data") else param

@@ -29,6 +29,7 @@ accelerator:
   tp_size: 1
   cp_size: 1
   ep_size: 8
+  vp_size: 8
   pp_size: 1
   sequence_parallel: false
   loss_parallel: false
@@ -36,6 +37,7 @@ accelerator:
 fsdp_config:
   dp_shard_size: 8
   edp_shard_size: 1
+  vdp_shard_size: 1
   mix_precision: {param_dtype: bfloat16, reduce_dtype: float32, cast_forward_inputs: false}
   reshard_after_forward: true
   reshard_after_backward: true
@@ -93,7 +95,7 @@ plan_overrides:
     params:
       q_weight: {tp: replicate}
       k_weight: {tp: replicate}
-      embed.weight: {ep: "shard(0)"}
+      embed.weight: {vp: "shard(0)"}
       wkv.weight: {tp: replicate}
   - match: "model.layers.*.mlp.forward"
     when: ep

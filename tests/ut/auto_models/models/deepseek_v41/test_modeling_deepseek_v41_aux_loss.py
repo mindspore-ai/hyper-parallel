@@ -37,6 +37,7 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.do
     SharedCompressedPackedSequence,
 )
 from hyper_parallel.distributed.apply import apply_sharding_plan
+from hyper_parallel.distributed._builder.parameter_sharding import ParameterSourceMeshes
 from hyper_parallel.distributed.plan import ShardingPlan
 from hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel import (
     deepseek_v41_ep_compute_fn,
@@ -451,7 +452,7 @@ class TestV41NativeAuxLoss(unittest.TestCase):
                     prefix = "hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel"
                     with (
                         patch("hyper_parallel.distributed.apply._resolve_parameter_source_meshes",
-                              return_value=(expert_mesh, None, None)),
+                              return_value=ParameterSourceMeshes(expert_mesh, None, None, None)),
                         patch(f"{prefix}.bind_local_expert_forward"),
                         patch(f"{prefix}.ep_routed_forward", side_effect=dispatch),
                     ):

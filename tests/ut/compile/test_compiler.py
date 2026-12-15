@@ -1186,7 +1186,8 @@ class TestGraphCompilerDeviceMesh(unittest.TestCase):
 
     def test_build_pass_kwargs_hands_gradient_policy_to_fsdp_pass(self):
         """Forward the DP loss domain independently of the expert group size."""
-        context = MagicMock(dp_size=8, cp_size=1, tp_size=1, loss_parallel=False, ep_size=4, edp_shard_size=2)
+        context = MagicMock(dp_size=8, cp_size=1, tp_size=1, loss_parallel=False, ep_size=4,
+                            edp_shard_size=2, vp_size=1, vdp_shard_size=2)
         comp = GraphCompiler(
             model=_make_model(), train_fn=_mse_train_fn,
             pass_config=PassConfig(fsdp_degree=4), device=torch.device("cpu"), mesh_context=context,
@@ -1216,7 +1217,7 @@ class TestGraphCompilerDeviceMesh(unittest.TestCase):
         tp.__getitem__.return_value = tp
         tp.flatten.return_value = tp
         source = {"weight": ((shard,), tp), "bias": ((replica,), tp)}
-        context = MagicMock(dp_size=4, cp_size=1, tp_size=2, loss_parallel=False)
+        context = MagicMock(dp_size=4, cp_size=1, tp_size=2, loss_parallel=False, vp_size=1)
         comp = GraphCompiler(model, _mse_train_fn, PassConfig(fsdp_degree=4),
                              mesh_context=context, source_shard_info=source)
         with patch.object(comp, "_register_mesh_group") as register:
@@ -1230,7 +1231,7 @@ class TestGraphCompilerDeviceMesh(unittest.TestCase):
 
     def test_tp_requires_source_layout_before_capture(self):
         """Localized TP parameters cannot silently lose their gradient-sync semantics."""
-        context = MagicMock(tp_size=2, ep_size=1)
+        context = MagicMock(tp_size=2, ep_size=1, vp_size=1)
         for source in (None, {}):
             comp = GraphCompiler(_make_model(), _mse_train_fn, mesh_context=context, source_shard_info=source)
             with self.subTest(source=source), self.assertRaisesRegex(ValueError, "Graph TP requires source_shard_info"):

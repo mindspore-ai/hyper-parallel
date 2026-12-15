@@ -29,6 +29,7 @@ from hyper_parallel.components.modules.engram import host_state
 from hyper_parallel.components.modules.engram.host_source import materialize_owner_rows
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
 from hyper_parallel.models.external_state import ExternalLoadContext
+from tests.common.engram_family import mock_vp_group
 
 
 def _owner_table(rank: int) -> HostEngramTable:
@@ -37,7 +38,7 @@ def _owner_table(rank: int) -> HostEngramTable:
         source_weight=torch.nn.Parameter(torch.empty((16, 2), device="meta")), logical_rows=5,
     )
     table.weight = torch.nn.Parameter(torch.empty((4, 2), device="meta"))
-    table.bind_planned_shard(ep_rank=rank, ep_size=4, ep_group=object())
+    table.bind_planned_shard(vp_rank=rank, vp_size=4, vp_group=mock_vp_group(4, rank))
     return table
 
 

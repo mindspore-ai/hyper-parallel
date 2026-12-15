@@ -16,6 +16,7 @@
 
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2 import CompressedSparseAttention2
+from hyper_parallel.components.modules.engram import Engram
 from hyper_parallel.models.replacement import ModuleReplacementRequest
 from hyper_parallel.models.registry import register_custom_model
 from hyper_parallel.models.deepseek_v41.adapter.conversion.checkpoint_mapping import (
@@ -75,17 +76,27 @@ def _load_pipeline():
 
 
 def _replacements(model, context):
-    """Declare the complete CSA2 family; user options override this default."""
+    """Provide CSA2 and requested Engram layouts unless overridden by the recipe."""
     # Resolve the canonical class after model construction to avoid a spec/model import cycle.
     from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (  # pylint: disable=import-outside-toplevel
-        DeepseekV41Attention,
+        DeepseekV41Attention, DeepseekV41Engram,
     )
 
-    del model, context
-    return (ModuleReplacementRequest(
+    requests = [ModuleReplacementRequest(
         match=("model.layers.*.self_attn",), target=CompressedSparseAttention2,
         module_type=DeepseekV41Attention,
-    ),)
+    )]
+    backend = getattr(getattr(model, "config", None), "engram_storage_backend", "device")
+    needs_engram_binding = (
+        context.get("vp") or context.get("cp")
+        or (context.get("tp") and context.get("sequence_parallel")) or backend == "host"
+    )
+    if needs_engram_binding and any(isinstance(module, DeepseekV41Engram) for module in model.modules()):
+        requests.append(ModuleReplacementRequest(
+            match=("model.layers.*.engram",), target=Engram, module_type=DeepseekV41Engram,
+            kwargs={"engram_storage_backend": backend},
+        ))
+    return tuple(requests)
 
 
 MODEL_SPEC = ModelAdapterSpec(

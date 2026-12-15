@@ -59,6 +59,7 @@ accelerator:
   tp_size: 1  # The fused CSA2 attention path requires TP1.
   cp_size: 4
   ep_size: 8
+  vp_size: 8
   pp_size: 1
   sequence_parallel: true
   loss_parallel: false
@@ -71,6 +72,7 @@ fsdp_config:
   # The DP+CP domain has 16 ranks: two replicas of each eight-rank shard group.
   dp_shard_size: 8
   edp_shard_size: 1
+  vdp_shard_size: 1
   replicate_params: []
   mix_precision:
     param_dtype: bfloat16

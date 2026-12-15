@@ -207,6 +207,15 @@ class FSDP2Manager:
             return dense_mesh
         return self._build_compatibility_fsdp_mesh()
 
+    def _fsdp_mesh_for_domain(self, domain: str) -> DeviceMesh:
+        """Select the storage mesh for one homogeneous FSDP unit."""
+        if domain == "vocab":
+            mesh = getattr(self.mesh_context, "vfsdp_mesh", None)
+            if mesh is None:
+                raise ValueError("Vocabulary FSDP units require MeshContext.vfsdp_mesh")
+            return mesh
+        return self._build_fsdp_actual_mesh(domain == "expert")
+
     def parameter_mesh_bindings(
         self, model: ModuleClass, source_shard_info: SourceShardInfoByFQN | None,
         ignored_params: set[ParameterClass] | None = None,
@@ -235,15 +244,13 @@ class FSDP2Manager:
         """Yield each fully_shard unit's mesh and ordered parameters before flattening bindings."""
         metadata = _build_source_shard_info_by_param(self, model, source_shard_info)
         units = self._find_wrap_modules(model, metadata)
-        units = [unit.module for unit in sorted(units, key=lambda unit: unit.fqn.count("."), reverse=True)]
+        units = sorted(units, key=lambda unit: unit.fqn.count("."), reverse=True)
         claimed = set(ignored_params or ())
-        for owner in [*units, model]:
-            parameters = get_managed_modules_parameters((owner,), claimed)
-            source = _build_managed_source_shard_info(self, owner, metadata, claimed)
-            expert = self._uses_expert_mesh(source)
-            if owner is model and expert:
-                raise ValueError("Routed expert parameters must belong to a nested experts FSDP unit")
-            mesh = self._build_fsdp_actual_mesh(expert)
+        for unit in [*units, _WrapModuleInfo("", model)]:
+            parameters = get_managed_modules_parameters((unit.module,), claimed)
+            source = _build_managed_source_shard_info(self, unit.module, metadata, claimed)
+            domain = self._source_domain(unit.module, unit.fqn, source)
+            mesh = self._fsdp_mesh_for_domain(domain)
             claimed.update(parameters)
             yield mesh, parameters
 
@@ -618,14 +625,35 @@ class FSDP2Manager:
         return owner_by_parameter
 
 
-    def _uses_expert_mesh(self, metadata_by_parameter: SourceShardInfoByParam | None) -> bool:
-        """Return whether one FSDP unit owns routed-expert source metadata."""
-        if metadata_by_parameter is None or self.mesh_context.fsdp_moe_mesh is None:
-            return False
-        return any(
-            _is_expert_source_mesh(source_shard_info.mesh)
-            for source_shard_info in metadata_by_parameter.values()
-        )
+    def _source_domain(
+        self, owner: ModuleClass, fqn: str, metadata: SourceShardInfoByParam | None,
+    ) -> str:
+        """Require one source domain for the parameters managed by an FSDP unit."""
+        if not metadata:
+            return "dense"
+        domains = {}
+        for parameter, source in metadata.items():
+            axes = source.mesh.mesh_dim_names if source.mesh is not None else ()
+            if "vp" in (axes or ()):
+                domains[parameter] = "vocab"
+            elif _is_expert_source_mesh(source.mesh):
+                domains[parameter] = "expert"
+            else:
+                domains[parameter] = "dense"
+        unique = set(domains.values())
+        domain = next(iter(unique)) if len(unique) == 1 else None
+        if domain == "dense" or (
+                fqn and (domain == "vocab" or (domain == "expert" and self.mesh_context.fsdp_moe_mesh is not None))):
+            return domain
+        description = {
+            f"{fqn}.{name}" if fqn else name: domains[parameter]
+            for name, parameter in owner.named_parameters() if parameter in domains
+        }
+        if domain is None:
+            raise ValueError(f"FSDP unit {fqn or '<root>'} mixes parameter source domains: {description}")
+        if not fqn:
+            raise ValueError(f"{domain} parameters require a dedicated nested FSDP unit: {description}")
+        raise ValueError(f"Expert FSDP unit {fqn} requires MeshContext.fsdp_moe_mesh: {description}")
 
 
     @staticmethod
@@ -769,12 +797,9 @@ class FSDP2Manager:
                 ignored_params,
             )
             fsdp_sublayer_kwargs = dense_fsdp_kwargs
-            if self._uses_expert_mesh(managed_source_info):
-                if self.mesh_context.fsdp_moe_mesh is None:
-                    raise ValueError("Expert TP metadata requires MeshContext.fsdp_moe_mesh")
-                fsdp_sublayer_kwargs, _ = self._build_fully_shard_kwargs(
-                    self._build_fsdp_actual_mesh(expert=True)
-                )
+            domain = self._source_domain(wrap_module.module, wrap_module.fqn, managed_source_info)
+            if domain != "dense":
+                fsdp_sublayer_kwargs, _ = self._build_fully_shard_kwargs(self._fsdp_mesh_for_domain(domain))
             if placement_factory is not None:
                 fsdp_sublayer_kwargs = dict(fsdp_sublayer_kwargs, shard_placement_fn=placement_factory(
                     wrap_module.module, fsdp_sublayer_kwargs["mesh"].size(-1),
@@ -809,8 +834,7 @@ class FSDP2Manager:
             metadata_by_parameter,
             ignored_params,
         )
-        if self._uses_expert_mesh(root_source_info):
-            raise ValueError("Routed expert parameters must belong to a nested experts FSDP unit")
+        self._source_domain(model, "", root_source_info)
         if placement_factory is not None:
             dense_root_kwargs = dict(dense_root_kwargs, shard_placement_fn=placement_factory(
                 model, dense_root_kwargs["mesh"].size(-1),

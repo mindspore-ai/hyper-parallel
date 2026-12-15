@@ -130,7 +130,7 @@ def _validate_topology_axes(family: ModuleFamily) -> None:
     """Keep derived axis conditions distinct from public selection options."""
     if (not isinstance(family.topology_axes, tuple)
             or len(set(family.topology_axes)) != len(family.topology_axes)
-            or any(axis not in ("tp", "cp", "ep", "pp") for axis in family.topology_axes)):
+            or any(axis not in ("tp", "cp", "ep", "pp", "vp") for axis in family.topology_axes)):
         raise ValueError("topology_axes must contain unique parallel axis names")
     if family.topology_axes and family.default_variant is None:
         raise ValueError("topology_axes requires a concrete default_variant")
@@ -345,6 +345,7 @@ class FamilyShardingContext:
     parameter_shapes: Mapping[str, tuple[int, ...]]
     sequence_parallel: bool = False
     loss_parallel: bool = False
+    module_fqn: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "axis_sizes", MappingProxyType(dict(self.axis_sizes)))
@@ -423,7 +424,7 @@ class FamilyBoundary:
 def _axis_sizes(context: Mapping[str, Any]) -> Mapping[str, int]:
     """Read and validate logical parallel degrees from the construction context."""
     result = {}
-    for axis in ("tp", "cp", "ep", "pp"):
+    for axis in ("tp", "cp", "ep", "pp", "vp"):
         size = context.get(f"{axis}_size")
         if size is None:
             if context.get(axis):
@@ -439,8 +440,11 @@ def _axis_sizes(context: Mapping[str, Any]) -> Mapping[str, int]:
 def _mesh_axis_size(mesh: Any, axis: str) -> int:
     """Validate declared sizes against the actual borrowed axis views."""
     device_mesh = mesh.device_mesh
-    region = getattr(mesh, "fsdp_moe_mesh", None) if axis == "ep" else None
-    if region is None:
+    if axis == "vp":
+        region = getattr(mesh, "fsdp_vocab_mesh", None)
+    elif axis == "ep":
+        region = getattr(mesh, "fsdp_moe_mesh", None) or device_mesh
+    else:
         region = device_mesh
     names = tuple(getattr(region, "mesh_dim_names", ()) or ())
     actual = region[axis].size() if axis in names else 1
@@ -468,7 +472,7 @@ def _context_from_mesh(mesh: Any, context: Mapping[str, Any] | None) -> Mapping[
     previous = result.get("mesh")
     if previous is not None and not _same_mesh(previous, mesh):
         raise ValueError("context and mesh belong to different jobs")
-    for axis in ("tp", "cp", "ep", "pp"):
+    for axis in ("tp", "cp", "ep", "pp", "vp"):
         size = _mesh_axis_size(mesh, axis)
         if f"{axis}_size" in result and result[f"{axis}_size"] != size:
             raise ValueError(f"context and mesh disagree on {axis}_size")
@@ -711,7 +715,11 @@ def validate_family_context(model: nn.Module, context: Mapping[str, Any]) -> Non
         if boundary.info.layout is not None and boundary.info.layout.applied:
             _context_from_mesh(boundary.info.layout.mesh, context)
         member = boundary.info.resolved
-        for axis in ("cp", "ep"):
+        dependencies = member.family.topology_axes or ("cp", "ep")
+        parallel_axis = member.family.parallel_axis
+        if parallel_axis is not None and parallel_axis not in dependencies:
+            dependencies = (*dependencies, parallel_axis)
+        for axis in dependencies:
             if member.axis_sizes[axis] != axes[axis]:
                 raise ValueError(
                     f"family at {boundary.fqns} was constructed with {axis}={member.axis_sizes[axis]}, "
@@ -763,7 +771,8 @@ def _family_source_shard_info(model: nn.Module) -> dict[str, Any]:
 def _same_mesh(first: Any, second: Any) -> bool:
     """Compare borrowed job views without copying or reconstructing their groups."""
     return (getattr(first, "device_mesh", first) is getattr(second, "device_mesh", second)
-            and getattr(first, "fsdp_moe_mesh", None) is getattr(second, "fsdp_moe_mesh", None))
+            and getattr(first, "fsdp_moe_mesh", None) is getattr(second, "fsdp_moe_mesh", None)
+            and getattr(first, "fsdp_vocab_mesh", None) is getattr(second, "fsdp_vocab_mesh", None))
 
 
 def _family_mesh(model: nn.Module, mesh: Any) -> Any:

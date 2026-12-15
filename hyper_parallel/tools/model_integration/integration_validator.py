@@ -116,6 +116,8 @@ def _source_layout(hsdp_param: Any) -> tuple[tuple[str, ...], tuple[str, ...]]:
 
 def _gradient_domain(hsdp_param: Any) -> str:
     names, placements = _source_layout(hsdp_param)
+    if "vp" in names:
+        return "VOCAB"
     expert_axis = any(name in ("ep", "expert") or name.startswith("ep_") for name in names)
     expert_shard = any("Shard" in placement for placement in placements)
     if expert_axis and expert_shard:
@@ -128,6 +130,7 @@ def collect_parameter_ownership(model: Any) -> tuple[list[ParameterOwnership], d
     ownership = []
     units = {}
     seen_parameters = set()
+    names_by_identity = {id(parameter): name for name, parameter in model.named_parameters()}
     for module_fqn, module in model.named_modules():
         scheduler = getattr(module, "hsdp_scheduler", None)
         state = getattr(scheduler, "hsdp_state", None)
@@ -138,15 +141,15 @@ def collect_parameter_ownership(model: Any) -> tuple[list[ParameterOwnership], d
         unit_domains = defaultdict(list)
         for parameter_index, hsdp_param in enumerate(hsdp_params):
             parameter = getattr(hsdp_param, "sharded_param", None)
-            parameter_fqn = getattr(hsdp_param, "_param_fqn", None) or (
-                f"{owner_fqn}.param[{parameter_index}]"
+            parameter_fqn = (
+                getattr(hsdp_param, "_param_fqn", None)
+                or names_by_identity.get(id(parameter))
+                or f"{owner_fqn}.param[{parameter_index}]"
             )
             names, placements = _source_layout(hsdp_param)
             domain = _gradient_domain(hsdp_param)
             unit_domains[domain].append(parameter_fqn)
-            global_shape = tuple(
-                int(size) for size in getattr(hsdp_param, "_orig_size", getattr(parameter, "shape", ()))
-            )
+            global_shape = tuple(int(size) for size in getattr(parameter, "shape", ()))
             ownership.append(
                 ParameterOwnership(
                     parameter_fqn=parameter_fqn,
@@ -253,10 +256,7 @@ def _validate_gradient_domains(
                     severity=FindingSeverity.ERROR,
                     message="FSDP unit has incompatible gradient domains",
                     facts=facts,
-                    why_unsafe=(
-                        "one FSDP unit selects one collective mesh, so dense and expert "
-                        "parameters cannot both receive their required gradient reduction"
-                    ),
+                    why_unsafe="one FSDP unit selects one collective mesh for gradient reduction",
                     remediation=(
                         "declare homogeneous child FSDP units and keep dense gates/norms "
                         "in a dense owner"
@@ -264,20 +264,21 @@ def _validate_gradient_domains(
                     related_config=("model adapter fsdp_wrap_modules", "plan_overrides"),
                 )
             )
-        if owner_fqn == "<root>" and "EXPERT" in domains:
+        root_domains = domains & {"EXPERT", "VOCAB"} if owner_fqn == "<root>" else ()
+        for domain in sorted(root_domains):
             findings.append(
                 ModelIntegrationFinding(
                     phase="D3",
                     owner_fqn=owner_fqn,
                     severity=FindingSeverity.ERROR,
-                    message="expert-domain parameter remains in the dense root FSDP unit",
+                    message=f"{domain.lower()}-domain parameter remains in the dense root FSDP unit",
                     facts={
-                        "expert_parameters": [
-                            entry.parameter_fqn for entry in domain_entries["EXPERT"]
+                        f"{domain.lower()}_parameters": [
+                            entry.parameter_fqn for entry in domain_entries[domain]
                         ]
                     },
-                    why_unsafe="the dense root does not own the expert reduction domain",
-                    remediation="declare a homogeneous nested expert FSDP unit",
+                    why_unsafe=f"the dense root lacks the {domain.lower()} reduction mesh",
+                    remediation=f"declare a homogeneous nested {domain.lower()} FSDP unit",
                     related_config=("model adapter fsdp_wrap_modules",),
                 )
             )

@@ -28,8 +28,9 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
-from hyper_parallel.components.modules.engram import EngramModule, host_state
+from hyper_parallel.components.modules.engram import host_state
 from hyper_parallel.distributed.mesh import MeshContext
+from hyper_parallel.distributed.vocab_parallel import VocabPartition, vocab_lookup
 from hyper_parallel.models.deepseek_v41.adapter.engram.host_state import DeepseekV41HostState
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
 from hyper_parallel.components.modules.engram.host_optimizer import HostSparseOptimizerCoordinator
@@ -41,7 +42,7 @@ class _DenseOptimizer:
 
     def __init__(self, parameter: nn.Parameter) -> None:
         """Build the minimal SGD leaf used by the sparse coordinator."""
-        self.leaf = torch.optim.SGD([parameter], lr=0.01)
+        self.leaf = torch.optim.SGD([parameter], lr=0.01, foreach=False, fused=False)
         self.optimizers_dict = {"dense": self.leaf}
 
     def step(self, closure: Any = None) -> Any:
@@ -130,6 +131,30 @@ def _assert_aligned_failures(state, table, rank, device, runtime):
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
     assert all("sha256" not in entry for entry in schema["files"])
     state.before_checkpoint_load(runtime)
+    if rank == 0:
+        schema["format_version"] = 1
+        schema["topology"].pop("vp")
+        schema["topology"].pop("vdp_shard")
+        for record in schema["files"]:
+            record["ep_rank"] = record.pop("vp_rank")
+            record["ep_size"] = record.pop("vp_size")
+        schema_path.write_text(json.dumps(schema), encoding="utf-8")
+    dist.barrier()
+    legacy_plan = state.before_checkpoint_load(runtime)
+    assert legacy_plan.optimizer_keys_are_global
+    state.after_checkpoint_load(runtime, legacy_plan)
+    assert moments["step"] == runtime.global_step
+
+    if rank == 0:
+        schema["files"][0]["fingerprint"] = "invalid"
+        schema_path.write_text(json.dumps(schema), encoding="utf-8")
+    dist.barrier()
+    try:
+        state.before_checkpoint_load(runtime)
+    except RuntimeError as exc:
+        assert "fingerprint mismatch" in str(exc)
+    else:
+        raise AssertionError("Every rank must reject the corrupted owner payload")
 
 
 def _run_host_engram(backend, device_type):
@@ -140,20 +165,20 @@ def _run_host_engram(backend, device_type):
     try:
         rank = dist.get_rank()
         device = torch.device(device_type)
-        mesh = MeshContext(dp_size=2, cp_size=1, tp_size=2, ep_size=2,
+        mesh = MeshContext(dp_size=2, cp_size=1, tp_size=2, vp_size=2,
                            dp_replicate_size=1, dp_shard_size=2,
-                           edp_shard_size=2, loss_parallel=True)
+                           vdp_shard_size=2, ep_size=4 if device_type == "npu" else 1, loss_parallel=True)
         mesh.build_meshs(device_type, 4)
-        ep_mesh = mesh.fsdp_moe_mesh["ep"]
-        ep_rank = ep_mesh.get_local_rank()
+        vp_mesh = mesh.vp_mesh
+        vp_rank = vp_mesh.get_local_rank()
         table = HostEngramTable(
             source_weight=nn.Parameter(torch.empty((16, 2), device="meta")),
             logical_rows=15,
         )
         table.weight = nn.Parameter(torch.empty((8, 2), device="meta"))
-        table.bind_planned_shard(ep_rank=ep_rank, ep_size=2, ep_group=ep_mesh.get_group())
+        table.bind_planned_shard(vp_rank=vp_rank, vp_size=2, vp_group=vp_mesh.get_group(), mesh_context=mesh)
         initial = torch.zeros((8, 2), dtype=torch.float32)
-        initial[2] = torch.tensor([1.0, 1.0] if ep_rank == 0 else [2.0, 2.0])
+        initial[2] = torch.tensor([1.0, 1.0] if vp_rank == 0 else [2.0, 2.0])
         torch.utils.swap_tensors(table.weight, nn.Parameter(initial))
         model = _Model(table, device)
         state = DeepseekV41HostState(model, {"embed": table}, mesh)
@@ -172,10 +197,7 @@ def _run_host_engram(backend, device_type):
         device_table = nn.Embedding(8, 2, device=device)
         with torch.no_grad():
             device_table.weight.copy_(table.weight.to(device))
-        device_output = EngramModule._sparse_lookup(  # pylint: disable=protected-access
-            ids, device_table, ep_group=ep_mesh.get_group(), ep_rank=ep_rank,
-            ep_size=2, padded_num_embeddings=16,
-        )
+        device_output = vocab_lookup(ids, device_table, partition=VocabPartition.from_mesh(mesh, 15, 16))
         device_output.backward(torch.tensor(upstream, device=device))
         output = table(ids)
         torch.testing.assert_close(output, device_output)
@@ -190,12 +212,12 @@ def _run_host_engram(backend, device_type):
         torch.testing.assert_close(local.values()[0], torch.tensor(expected_local))
         prepared = state.prepare_optimizer_step(max_norm=2.0)
         torch.testing.assert_close(prepared.global_norm, torch.tensor(math.sqrt(33.0), device=device))
-        expected_synced = [2.0, 2.0] if ep_rank == 0 else [0.0, 4.0]
+        expected_synced = [2.0, 2.0] if vp_rank == 0 else [0.0, 4.0]
         coefficient = 2.0 / (math.sqrt(33.0) + 1.0e-6)
         torch.testing.assert_close(table.pending.values()[0],
                                    torch.tensor(expected_synced) * coefficient)
         coordinator.step()
-        expected_weight = [0.9, 0.9] if ep_rank == 0 else [2.0, 1.9]
+        expected_weight = [0.9, 0.9] if vp_rank == 0 else [2.0, 1.9]
         torch.testing.assert_close(table.weight[2], torch.tensor(expected_weight), atol=1.0e-5, rtol=1.0e-5)
         coordinator.zero_grad()
 
@@ -239,8 +261,8 @@ def test_host_engram_four_rank_hccl():
     _run_host_engram("hccl", "npu")
 
 
-def test_host_engram_ep1_generalization_gloo():
-    """Check EP1 DP/CP/TP loss-domain variants against device lookups."""
+def test_host_engram_vp1_generalization_gloo():
+    """Check VP1 DP/CP/TP loss-domain variants against device lookups."""
     dist.init_process_group("gloo")
     try:
         rank = dist.get_rank()
@@ -250,16 +272,17 @@ def test_host_engram_ep1_generalization_gloo():
         for dp_size, cp_size, tp_size, loss_parallel in variants:
             mesh = MeshContext(
                 dp_size=dp_size, cp_size=cp_size, tp_size=tp_size,
-                ep_size=1, dp_replicate_size=1,
+                vp_size=1, dp_replicate_size=1, vdp_shard_size=3,
                 dp_shard_size=dp_size * cp_size,
                 loss_parallel=loss_parallel,
             )
             mesh.build_meshs("cpu", 2)
+            assert mesh.fsdp_vocab_mesh is None
             table = HostEngramTable(
                 source_weight=nn.Parameter(torch.empty((16, 2), device="meta")),
                 logical_rows=15,
             )
-            table.bind_planned_shard(ep_rank=0, ep_size=1)
+            table.bind_planned_shard(vp_rank=0, vp_size=1, mesh_context=mesh)
             initial = torch.zeros((16, 2), dtype=torch.float32)
             initial[2] = torch.tensor([1.0, 1.0])
             initial[10] = torch.tensor([2.0, 2.0])
@@ -315,7 +338,7 @@ def test_host_engram_pp_empty_stage_gloo():
                 source_weight=nn.Parameter(torch.empty((16, 2), device="meta")),
                 logical_rows=15,
             )
-            table.bind_planned_shard(ep_rank=0, ep_size=1)
+            table.bind_planned_shard(vp_rank=0, vp_size=1, mesh_context=mesh)
             torch.utils.swap_tensors(table.weight, nn.Parameter(torch.ones((16, 2))))
             model = _Model(table, torch.device("cpu"))
             tables = {"embed": table}

@@ -131,6 +131,8 @@ def instantiate_infrastructure(
     mesh = distributed_setup.mesh_context if distributed_setup is not None else None
     strategy_cfg = distributed_setup.strategy_config if distributed_setup is not None else None
     if graph_mode_requested:
+        if getattr(mesh, "vp_size", 1) > 1:
+            raise ValueError("Graph compilation does not yet support vp_size > 1")
         strategy_cfg = None
     if strategy_cfg is not None:
         fsdp2_manager = _instantiate_fsdp2(
@@ -276,7 +278,10 @@ def _plan_and_apply_sharding(
     """Plan parameter layouts and apply dual-mode sharding when requested."""
     model_sharding_requested = (
         mesh is not None
-        and any(size > 1 for size in (mesh.tp_size, mesh.cp_size, mesh.ep_size))
+        and any(size > 1 for size in (
+            mesh.tp_size, mesh.cp_size, mesh.ep_size,
+            getattr(mesh, "vp_size", 1),
+        ))
     )
     if (
         sharding_planner is None
@@ -289,11 +294,12 @@ def _plan_and_apply_sharding(
         return model, None
 
     logger.info(
-        "Running ShardingPlanner.plan(tp=%d, cp=%d, ep=%d, "
+        "Running ShardingPlanner.plan(tp=%d, cp=%d, ep=%d, vp=%d, "
         "sequence_parallel=%s, loss_parallel=%s)",
         mesh.tp_size,
         mesh.cp_size,
         mesh.ep_size,
+        getattr(mesh, "vp_size", 1),
         mesh.sequence_parallel,
         mesh.loss_parallel,
     )
@@ -303,6 +309,7 @@ def _plan_and_apply_sharding(
         tp_size=mesh.tp_size,
         cp_size=mesh.cp_size,
         ep_size=mesh.ep_size,
+        vp_size=getattr(mesh, "vp_size", 1),
         sequence_parallel=mesh.sequence_parallel,
         loss_parallel=mesh.loss_parallel,
     )

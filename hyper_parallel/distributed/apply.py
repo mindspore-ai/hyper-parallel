@@ -50,6 +50,7 @@ from hyper_parallel.distributed._builder.applier import (
     _preflight_compute_injection,
 )
 from hyper_parallel.distributed._builder.parameter_sharding import (
+    ParameterSourceMeshes,
     _build_runtime_source_shard_info,
     _replicate_tied_weights,
     _resolve_parameter_source_meshes,
@@ -57,13 +58,14 @@ from hyper_parallel.distributed._builder.parameter_sharding import (
     _set_param_by_path,
     detect_tied_weights,
 )
+from hyper_parallel.distributed._builder.source_shard import _validate_parameter_source_layouts
 
 
 def _prepare_sharding_meshes(
     model: Any,
     plan: ShardingPlan,
     mesh: Any,
-) -> Tuple[Any, Any, Any, Any, Any]:
+) -> Tuple[Any, Any, ParameterSourceMeshes]:
     """Resolve active and parameter source meshes before plan application."""
     mesh_context = mesh if hasattr(mesh, "device_mesh") else None
     if mesh_context is None:
@@ -87,10 +89,9 @@ def _prepare_sharding_meshes(
     # injection fails fast here, BEFORE any parameter is touched
     _preflight_compute_injection(plan, active_mesh, model=models[0])
 
-    expert_mesh, dense_source_mesh, expert_source_mesh = (
-        _resolve_parameter_source_meshes(plan, mesh_context, full_mesh, tp_mesh)
-    )
-    return active_mesh, models, expert_mesh, dense_source_mesh, expert_source_mesh
+    sources = _resolve_parameter_source_meshes(plan, mesh_context, full_mesh, tp_mesh)
+    _validate_parameter_source_layouts(plan, models, sources.vocab_source)
+    return active_mesh, models, sources
 
 
 def apply_sharding_plan(
@@ -117,7 +118,7 @@ def apply_sharding_plan(
       for fully_shard to use. Entries record the complete source layout:
       ``{param_fqn: (placements_tuple, source_sub_mesh)}`` with one placement per
       non-FSDP source axis (dense entries derive from the dense-FSDP mesh, routed
-      experts from the expert mesh);
+      experts from the expert mesh and vocabulary rows from the VP mesh);
     - validate: no unwrap (parameters remain DTensors); source_shard_info is None.
     """
     original_mesh = mesh
@@ -126,16 +127,14 @@ def apply_sharding_plan(
     mesh = original_mesh
     shapes = {id(part): _family_parameter_shapes(part)
               for part in (model if isinstance(model, list) else [model])}
-    mesh, models, expert_mesh, dense_source_mesh, expert_source_mesh = (
-        _prepare_sharding_meshes(model, plan, mesh)
-    )
+    mesh, models, sources = _prepare_sharding_meshes(model, plan, mesh)
 
     # ====== Phase 0: normalize out_src/out_dst scalar shorthand (idempotent, covers user-injected paths) ======
     for spec in plan.modules.values():
         _normalize_out_fields(spec)
 
     # ====== Phase A: parameter sharding ======
-    _shard_planned_parameters(models, plan, mesh, expert_mesh, validate_mode)
+    _shard_planned_parameters(models, plan, mesh, sources, validate_mode)
 
     # ====== Phase B: special handlers ======
     _apply_plan_special_handlers(models, plan, mesh)
@@ -144,8 +143,7 @@ def apply_sharding_plan(
     source_shard_info = _build_runtime_source_shard_info(
         models,
         plan,
-        dense_source_mesh,
-        expert_source_mesh,
+        sources,
         validate_mode,
     )
     for part in models:
@@ -154,7 +152,7 @@ def apply_sharding_plan(
 
     # ====== Phase C: wrap forward ======
     for part in models:
-        _apply_phase_c(part, plan, mesh, validate_mode, expert_mesh=expert_mesh)
+        _apply_phase_c(part, plan, mesh, validate_mode, expert_mesh=sources.expert)
 
     # ====== Phase D: tied weights ======
     tied_pairs = list(plan.tied_pairs) or detect_tied_weights(models[0])
@@ -162,7 +160,7 @@ def apply_sharding_plan(
         _replicate_tied_weights(part, tied_pairs)
 
     runtime_mesh = original_mesh if hasattr(original_mesh, "device_mesh") else SimpleNamespace(
-        device_mesh=original_mesh, fsdp_moe_mesh=expert_mesh,
+        device_mesh=original_mesh, fsdp_moe_mesh=sources.expert,
     )
     if plan.parallel_modules:
         for part in models:

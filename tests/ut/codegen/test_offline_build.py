@@ -70,6 +70,16 @@ class TestOfflineBuild(unittest.TestCase):
                 )
                 self.assertIs(setup.strategy_config, config.fsdp_config)
 
+    def test_offline_vp1_uses_dense_topology_with_inactive_vdp_degree(self) -> None:
+        """An unused VDP degree does not inflate the offline planning world size."""
+        config = self._config(tp_size=1, cp_size=1, ep_size=1, dp_shard_size=2, edp_shard_size=1)
+        config.accelerator.vp_size = 1
+        config.fsdp_config.vdp_shard_size = 5
+        mesh = create_offline_distributed_setup(config).mesh_context
+        self.assertEqual(mesh.device_mesh.size(), 2)
+        self.assertIsNone(mesh.fsdp_vocab_mesh)
+        self.assertEqual(mesh.vdp_shard_size, 1)
+
     def test_model_build_policies_match_runtime_setup(self):
         """Both entry points assemble the same non-runtime policy objects."""
         config = self._config(

@@ -38,6 +38,7 @@ from hyper_parallel.models._transformers.auto_model import HyperAutoModelForImag
 from hyper_parallel.components.modules.engram.host_source import materialize_owner_rows
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
 from hyper_parallel.models.external_state import ExternalLoadContext
+from tests.common.engram_family import mock_vp_group
 
 
 _QUANTIZATION = {"quant_method": "fp8", "weight_block_size": [32, 32],
@@ -294,7 +295,7 @@ class TestQuantizedReader(unittest.TestCase):
             model.layers[1].engram = nn.Module()
             table = HostEngramTable(source_weight=nn.Parameter(torch.empty((35, 64), device="meta")),
                                     logical_rows=35)
-            table.bind_planned_shard(ep_rank=0, ep_size=1)
+            table.bind_planned_shard(vp_rank=0, vp_size=1)
             model.layers[1].engram.embed = table
             sources = materialize_owner_rows(model, {"layers.1.engram.embed": table},
                                               ExternalLoadContext(True, str(root), []))
@@ -320,7 +321,7 @@ class TestQuantizedReader(unittest.TestCase):
                 table = HostEngramTable(source_weight=nn.Parameter(torch.empty((8, 4), device="meta")),
                                         logical_rows=8)
                 table.weight = nn.Parameter(torch.empty((4, 4), device="meta"))
-                table.bind_planned_shard(ep_rank=1, ep_size=2, ep_group=object())
+                table.bind_planned_shard(vp_rank=1, vp_size=2, vp_group=mock_vp_group(2, 1))
                 model.layers[1].engram.embed = table
                 identity = id(table.weight)
                 if dtype == torch.int8:
@@ -348,7 +349,7 @@ class TestQuantizedReader(unittest.TestCase):
             model.layers[1].engram = nn.Module()
             table = HostEngramTable(source_weight=nn.Parameter(torch.empty((34, 64), device="meta")),
                                     logical_rows=34)
-            table.bind_planned_shard(ep_rank=0, ep_size=1)
+            table.bind_planned_shard(vp_rank=0, vp_size=1)
             model.layers[1].engram.embed = table
             with self.assertRaisesRegex(ValueError, "source shape mismatch"):
                 materialize_owner_rows(model, {"layers.1.engram.embed": table},

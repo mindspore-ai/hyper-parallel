@@ -32,12 +32,14 @@ accelerator:
   tp_size: 1
   cp_size: 1
   ep_size: 16
+  vp_size: 16
   pp_size: 1
   sequence_parallel: false
   loss_parallel: false
 fsdp_config:
   dp_shard_size: 16
   edp_shard_size: 1
+  vdp_shard_size: 1
   replicate_params: []
   mix_precision:
     param_dtype: bfloat16

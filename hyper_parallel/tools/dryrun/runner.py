@@ -23,7 +23,9 @@ import torch
 from torch import nn
 from torch._subclasses.fake_tensor import FakeTensorMode, unset_fake_temporarily
 
-from hyper_parallel.distributed.mesh import DistributedSetup, MeshContext
+from hyper_parallel.distributed.mesh import (
+    DistributedSetup, MeshContext, ParallelTopologySpec, resolve_parallel_layout,
+)
 from hyper_parallel.tools.dryrun.config import DryRunConfig, resolve_dryrun_config
 from hyper_parallel.tools.dryrun.data_adapter import DryRunDataAdapter, collect_tensor_leaves
 from hyper_parallel.tools.dryrun.memory_tracker import LogicalMemoryTracker, write_memory_snapshot
@@ -130,6 +132,8 @@ class HyperModelsDryRunRunner:
             "cp_size": accelerator.cp_size,
             "ep_size": accelerator.ep_size,
             "pp_size": accelerator.pp_size,
+            "vp_size": getattr(accelerator, "vp_size", 1),
+            "vdp_shard_size": getattr(self.config.fsdp_config, "vdp_shard_size", 1),
             "dp_shard_size": self.config.fsdp_config.dp_shard_size,
             "edp_shard_size": self.config.fsdp_config.edp_shard_size,
         }
@@ -140,29 +144,7 @@ class HyperModelsDryRunRunner:
         }
         if invalid_sizes:
             raise ValueError(f"Dry-run parallel sizes must be positive integers, got {invalid_sizes}")
-        non_dp_size = accelerator.tp_size * accelerator.cp_size * accelerator.pp_size
-        if runtime.world_size % non_dp_size:
-            raise ValueError(
-                f"WORLD_SIZE {runtime.world_size} is not divisible by TP*CP*PP size {non_dp_size}"
-            )
-        dp_size = runtime.world_size // non_dp_size
-        fsdp_domain_size = dp_size * max(1, accelerator.cp_size)
-        if fsdp_domain_size % self.config.fsdp_config.dp_shard_size:
-            raise ValueError(
-                f"DP+CP size {fsdp_domain_size} is not divisible by "
-                f"dp_shard_size {self.config.fsdp_config.dp_shard_size}"
-            )
-        expert_domain_size = dp_size * accelerator.cp_size * accelerator.tp_size
-        if expert_domain_size % accelerator.ep_size:
-            raise ValueError(
-                f"expert domain size {expert_domain_size} is not divisible by ep_size {accelerator.ep_size}"
-            )
-        expert_dp_size = expert_domain_size // accelerator.ep_size
-        if expert_dp_size % self.config.fsdp_config.edp_shard_size:
-            raise ValueError(
-                f"expert DP size {expert_dp_size} is not divisible by "
-                f"edp_shard_size {self.config.fsdp_config.edp_shard_size}"
-            )
+        resolve_parallel_layout(ParallelTopologySpec.from_config(self.config), runtime.world_size)
 
     @staticmethod
     def _snapshot_path(dry_run: DryRunConfig, runtime: DryRunRuntime) -> Optional[str]:
@@ -202,6 +184,8 @@ class HyperModelsDryRunRunner:
             if "edp_replicate" in mesh_context.fsdp_moe_mesh.mesh_dim_names:
                 expert_selector = ("edp_replicate", "edp_shard")
             meshes.append(mesh_context.fsdp_moe_mesh[expert_selector])
+        if mesh_context.fsdp_vocab_mesh is not None:
+            meshes.extend((mesh_context.fsdp_vocab_mesh, mesh_context.vp_mesh, mesh_context.vfsdp_mesh))
         for mesh in meshes:
             for mesh_dim in range(mesh.ndim):
                 mesh.get_group(mesh_dim)
@@ -212,24 +196,8 @@ class HyperModelsDryRunRunner:
             device_type: str,
     ) -> DistributedSetup:
         """Build the standard non-pipeline mesh and sharding setup."""
-        accelerator = self.config.accelerator
-        tp_size = accelerator.tp_size
-        cp_size = accelerator.cp_size
-        dp_size = runtime.world_size // (tp_size * cp_size)
-        dp_shard_size = self.config.fsdp_config.dp_shard_size
-        dp_replicate_size = dp_size * cp_size // dp_shard_size
-        mesh_context = MeshContext(
-            dp_size=dp_size,
-            dp_replicate_size=dp_replicate_size,
-            dp_shard_size=dp_shard_size,
-            edp_shard_size=self.config.fsdp_config.edp_shard_size,
-            tp_size=tp_size,
-            cp_size=cp_size,
-            pp_size=1,
-            ep_size=accelerator.ep_size,
-            sequence_parallel=bool(accelerator.sequence_parallel),
-            loss_parallel=bool(accelerator.loss_parallel),
-        )
+        layout = resolve_parallel_layout(ParallelTopologySpec.from_config(self.config), runtime.world_size)
+        mesh_context = MeshContext.from_layout(layout)
         mesh_context.build_meshs(device_type, runtime.world_size)
         mesh_context.dp_rank = mesh_context.device_mesh.get_local_rank("dp")
         mesh_context.tp_rank = mesh_context.device_mesh.get_local_rank("tp")
@@ -242,9 +210,10 @@ class HyperModelsDryRunRunner:
         mesh_context.pp_rank = 0
         self._prewarm_standard_meshes(mesh_context)
         fsdp_enabled = (
-            dp_shard_size > 1
-            or dp_replicate_size > 1
-            or self.config.fsdp_config.edp_shard_size > 1
+            layout.spec.dp_shard_size > 1
+            or layout.dp_replicate_size > 1
+            or layout.spec.edp_shard_size > 1
+            or layout.spec.vp_size > 1
         )
         return DistributedSetup(
             mesh_context=mesh_context,
@@ -334,8 +303,7 @@ class HyperModelsDryRunRunner:
             self.config.training.seed,
             self.config.training.enable_full_determinism,
         )
-        base.model = model
-        base._finalize_model_build()
+        base._finalize_model_build(build=lambda **_: model)
         base._build_loss()
 
         trainer = TextTrainer.__new__(TextTrainer)
@@ -451,6 +419,9 @@ class HyperModelsDryRunRunner:
                 "tp": base.mesh.tp_size,
                 "cp": base.mesh.cp_size,
                 "ep": base.mesh.ep_size,
+                "vp": getattr(base.mesh, "vp_size", 1),
+                "vdp_shard": getattr(base.mesh, "vdp_shard_size", 1),
+                "vdp_replicate": getattr(base.mesh, "vdp_replicate_size", 1),
                 "pp": base.mesh.pp_size,
             },
             "reshard_after_forward": self.config.fsdp_config.reshard_after_forward,

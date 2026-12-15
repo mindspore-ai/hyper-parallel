@@ -704,7 +704,7 @@ def build_layer_cropped_config(
         text_layers: Number of original decoder prefix layers to retain.
         vision_layers: Number of original vision prefix layers; zero disables vision.
         engram_assets_path: Released-size hashing assets required by retained Engram layers.
-        engram_storage_backend: Keep Engram tables on the device or their EP owners' hosts.
+        engram_storage_backend: Keep Engram tables on the device or their VP owners' hosts.
 
     Returns:
         Translated configuration accepted by the production model class.

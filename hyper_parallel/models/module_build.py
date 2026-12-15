@@ -94,7 +94,7 @@ def build_module_context(
     """
     mesh = getattr(distributed_setup, "mesh_context", None)
     result = {}
-    for axis in ("tp", "cp", "ep", "pp"):
+    for axis in ("tp", "cp", "ep", "pp", "vp"):
         size = getattr(mesh, f"{axis}_size", 1)
         actual_type = type(size)
         if actual_type is not int or size < 1:

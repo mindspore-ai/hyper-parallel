@@ -108,6 +108,8 @@ class TrainerConfig:
     def _validate_pipeline(self) -> None:
         """Validate pipeline schedules, topology, and checkpoint export."""
         graph_mode = self.compile.selects_graph_compiler()
+        if graph_mode and self.accelerator.vp_size > 1:
+            raise ValueError("Graph compilation does not yet support vp_size > 1")
         pipeline_parallel = self.accelerator.pp_size > 1
         if self.compile.enabled and not graph_mode and pipeline_parallel:
             raise ValueError("compile is not supported together with pipeline parallelism")

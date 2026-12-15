@@ -42,7 +42,7 @@ from hyper_parallel.components.modules.module_family import _family_source_shard
 from hyper_parallel.core.dtensor.placement_types import Partial, Placement, Shard
 from hyper_parallel.core.fully_shard.hsdp_utils import get_managed_modules_parameters
 from hyper_parallel.distributed.plan import ShardingPlan
-from hyper_parallel.distributed.recipe_spec import EP, resolve_placements
+from hyper_parallel.distributed.recipe_spec import EP, VP, ModuleShardingSpec, NamedPlacement, resolve_placements
 
 # Mesh dimensions whose sharding semantics belong to FSDP (or to other
 # parallelism concerns), never to the source layout recorded here:
@@ -59,6 +59,7 @@ FSDP_OWNED_DIMS = frozenset({
     "dp", "dp_replicate", "dp_shard", "cp", "pp",
     "fsdp_replicate", "fsdp_shard",
     "edp", "edp_replicate", "edp_shard",
+    "vdp", "vdp_replicate", "vdp_shard",
 })
 
 
@@ -116,14 +117,77 @@ def _normalize_tied_pair_placements(info, tied_pairs):
                 info[b] = (norm, info[b][1])
 
 
+def parameter_source_domain(spec: ModuleShardingSpec, placement: NamedPlacement) -> str:
+    """Select the source domain shared by physical partitioning and FSDP metadata."""
+    if isinstance(placement.get(VP), Shard):
+        return "vocab"
+    if spec._ep_size > 0 and isinstance(placement.get(EP), Shard):  # pylint: disable=protected-access
+        return "expert"
+    return "dense"
+
+
+def _validate_module_source_layouts(
+    fqn: str, spec: ModuleShardingSpec, axes: dict[str, str], vocab_active: bool,
+) -> set[str]:
+    """Validate a module's source layouts and collect its VP-sharded weights."""
+    vocab_names = set()
+    for name, placement in spec.params.items():
+        full_name = f"{fqn}.{name}" if fqn else name
+        _check_fsdp_owned_axes(full_name, placement)
+        if not isinstance(placement.get(VP), Shard):
+            continue
+        if not vocab_active or axes.get(name) != VP:
+            raise ValueError(f"{full_name}: a VP shard requires an active mesh and a declared vocabulary parameter")
+        if placement[VP] != Shard(0) or any(
+            axis != VP and not place.is_replicate() for axis, place in placement.items()
+        ):
+            raise ValueError(f"{full_name}: expected VP Shard(0) with replicated remaining axes, got {placement!r}")
+        vocab_names.add(full_name)
+    for ports in (spec.in_src, spec.in_dst, spec.out_src, spec.out_dst):
+        if isinstance(ports, dict) and (
+            hasattr(ports.get(VP), "is_shard")
+            or any(isinstance(named, dict) and VP in named for named in ports.values())
+        ):
+            raise ValueError(f"{fqn}: activation layouts cannot declare VP")
+    return vocab_names
+
+
+def _validate_parameter_source_layouts(plan: ShardingPlan, models: list[ModuleClass], vocab_mesh: Any) -> None:
+    """Validate source placements and shared weights before sharding the model."""
+    vocab_names = set()
+    vocab_active = vocab_mesh is not None
+    for fqn, spec in plan.modules.items():
+        parallel = plan.parallel_modules.get(fqn)
+        axes = parallel.options.get("parameter_axes", {}) if parallel is not None else {}
+        vocab_names.update(_validate_module_source_layouts(fqn, spec, axes, vocab_active))
+    if vocab_active:
+        for fqn, parallel in plan.parallel_modules.items():
+            for name, axis in parallel.options.get("parameter_axes", {}).items():
+                full_name = f"{fqn}.{name}" if fqn else name
+                if axis == VP and full_name not in vocab_names:
+                    raise ValueError(f"{full_name}: an active vocabulary parameter requires VP Shard(0)")
+    if not vocab_names:
+        return
+    for model in models:
+        domains = {}
+        for name, parameter in model.named_parameters(remove_duplicate=False):
+            is_vocab = name in vocab_names
+            if domains.setdefault(id(parameter), is_vocab) != is_vocab:
+                raise ValueError(f"{name}: aliases cannot span vocabulary and other parameter domains")
+    for canonical, alias in (*plan.tied_pairs, *plan.parameter_aliases):
+        if (canonical in vocab_names) != (alias in vocab_names):
+            raise ValueError(f"{canonical} and {alias}: aliases cannot span vocabulary and other parameter domains")
+
+
 def build_source_shard_info(
     plan: ShardingPlan,
     dense_source_mesh: Any,
     *,
     expert_source_mesh: Any = None,
+    vocab_source_mesh: Any = None,
     tied_pairs: Optional[List[Tuple[str, str]]] = None,
 ) -> Dict[str, Tuple[Tuple[Placement, ...], Any]]:
-    """Build complete source-layout metadata for dense and routed-expert parameters.
+    """Build complete source layouts for dense, expert and vocabulary parameters.
 
     Args:
         plan: The finalized ShardingPlan.
@@ -132,6 +196,7 @@ def build_source_shard_info(
             axes are stripped; or a plain TP child mesh (used as-is).
         expert_source_mesh: Full expert mesh (e.g. ``(edp_shard, ep)``) or the
             EP child mesh; required when any spec marks routed experts.
+        vocab_source_mesh: One-dimensional VP mesh for vocabulary shards.
         tied_pairs: parameter pairs with shared storage (defaults to
             plan.tied_pairs). Both ends of a tied pair must map to the same
             placements — axis by axis, the finer sharding wins (Shard takes
@@ -153,8 +218,12 @@ def build_source_shard_info(
         for param_name, named_placement in spec.params.items():
             full_fqn = f"{fqn}.{param_name}" if fqn else param_name
             _check_fsdp_owned_axes(full_fqn, named_placement)
-            if (spec._ep_size > 0  # pylint: disable=protected-access
-                    and isinstance((named_placement or {}).get(EP), Shard)):
+            domain = parameter_source_domain(spec, named_placement)
+            if domain == "vocab":
+                if vocab_source_mesh is None:
+                    raise ValueError("VP parameter metadata requires a vocabulary source mesh")
+                info[full_fqn] = ((named_placement[VP],), vocab_source_mesh)
+            elif domain == "expert":
                 if expert_source_mesh is None:
                     raise ValueError(
                         "Virtual-EP parameter metadata requires an EP source mesh"
@@ -193,14 +262,14 @@ def _build_dtensor_source_shard_info(
     manager,
     model: ModuleClass,
 ) -> SourceShardInfoByParam | None:
-    """Build source metadata from DTensor parameters when TP is active."""
-    if manager.mesh_context.tp_size <= 1:
+    """Build source metadata from native DTensors for TP and vocabulary layouts."""
+    tp_enabled = manager.mesh_context.tp_size > 1
+    vocab_enabled = getattr(manager.mesh_context, "fsdp_vocab_mesh", None) is not None
+    if not (tp_enabled or vocab_enabled):
         return None
 
     parameters = list(model.parameters())
-    if not parameters or not all(
-        isinstance(parameter, DTensor) for parameter in parameters
-    ):
+    if tp_enabled and (not parameters or not all(isinstance(parameter, DTensor) for parameter in parameters)):
         raise ValueError(
             "TP is enabled but source_shard_info is missing and "
             "not all model parameters are DTensors"
@@ -212,7 +281,8 @@ def _build_dtensor_source_shard_info(
             origin_is_dtensor=True,
         )
         for parameter in parameters
-    }
+        if isinstance(parameter, DTensor)
+    } or None
 
 
 def _build_parameter_source_shard_info(
