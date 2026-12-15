@@ -401,7 +401,7 @@ class TestGraphModeIntegration(unittest.TestCase):
         ) as mock_instantiate:
             sharding_planner, fsdp_manager = instantiate_infrastructure(
                 distributed_setup=distributed_setup,
-                compile_config=CompileConfig(enabled=True, use_joint_graph=True),
+                compile_config={"use_joint_graph": True},
             )
 
         self.assertIsNotNone(sharding_planner)
@@ -432,6 +432,16 @@ class TestGraphModeIntegration(unittest.TestCase):
             mesh_context=distributed_setup.mesh_context,
             fp32_main_params=False,
         )
+
+    def test_resolver_keeps_implicit_compile_for_empty_dict(self):
+        """A direct resolver call with empty options still enables decoder-layer compile."""
+        compile_config, compile_for_execution = _resolve_compile_config(
+            {}, validate_placement=False, fsdp2_manager=None,
+        )
+
+        self.assertTrue(compile_config.enabled)
+        self.assertFalse(compile_config.selects_graph_compiler())
+        self.assertTrue(compile_for_execution)
 
     def test_use_joint_graph_skips_eager_decoder_compile(self):
         """Graph-mode compile selection should not trigger eager layer compile."""

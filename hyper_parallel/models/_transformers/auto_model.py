@@ -58,6 +58,7 @@ from hyper_parallel.models._transformers.config_resolver import (
 from hyper_parallel.models.module_build import (
     attach_build_context, build_module_context, construct_family_model, resolve_effective_model_spec,
 )
+from hyper_parallel.distributed.compile import _normalize_compile_config
 from hyper_parallel.distributed.mesh import DistributedSetup
 from hyper_parallel.models.build_options import (  # pylint: disable=syntax-error
     CompileConfig,
@@ -68,6 +69,7 @@ from hyper_parallel.components.checkpoint.quantized_hf_storage import supports_h
 from hyper_parallel.models.registry import get_model_adapter
 
 logger = logging.getLogger(__name__)
+
 
 def _current_device() -> torch.device:
     """Return the current accelerator device, or CPU when no accelerator exists."""
@@ -191,7 +193,7 @@ def _validate_weight_check_options(verify_hf_weights: Optional[str], load_base_m
 
 def _prepare_pretrained_build(
         distributed_setup: DistributedSetup,
-        compile_config: Optional[Union[CompileConfig, dict]],
+        compile_config: Optional[CompileConfig],
         pretrained_model_name_or_path: str,
         attn_implementation: str,
         torch_dtype: Union[str, torch.dtype],
@@ -304,6 +306,7 @@ class _BaseHyperAutoModelClass:
         """
         _reject_removed_activation_options(kwargs)
         _validate_weight_check_options(verify_hf_weights, load_base_model)
+        compile_config = _normalize_compile_config(compile_config, empty_dict_as_none=True)
         if distributed_setup is None:
             distributed_setup = DistributedSetup()
         mesh = distributed_setup.mesh_context
@@ -393,6 +396,7 @@ class _BaseHyperAutoModelClass:
             Materialized model with the requested infrastructure applied.
         """
         _reject_removed_activation_options(kwargs)
+        compile_config = _normalize_compile_config(compile_config, empty_dict_as_none=True)
         if distributed_setup is None:
             distributed_setup = DistributedSetup()
         mesh = distributed_setup.mesh_context
@@ -445,7 +449,7 @@ class _BaseHyperAutoModelClass:
         distributed_setup=None,
         qat_config=None,
         fp8_config=None,
-        compile_config=None,
+        compile_config: Optional[CompileConfig] = None,
         freeze_config=None,
         activation_checkpoint: Optional[Any] = None,
         model_init_dtype: Optional[Literal["float16", "bfloat16", "float32"]] = None,
@@ -606,6 +610,7 @@ class HyperAutoModelForDiT(_BaseHyperAutoModelClass):
     ) -> torch.nn.Module:
         """Resolve a provider and run the common DiT construction pipeline."""
         _reject_removed_activation_options(kwargs)
+        compile_config = _normalize_compile_config(compile_config, empty_dict_as_none=True)
         provider = _resolve_dit_provider(model_provider, model_type)
         if distributed_setup is None:
             raise ValueError("DiT AutoModel requires distributed_setup from BaseTrainer")
@@ -677,6 +682,7 @@ class HyperAutoModelForDiT(_BaseHyperAutoModelClass):
     ) -> torch.nn.Module:
         """Build a DiT model from a provider-owned config."""
         _reject_removed_activation_options(kwargs)
+        compile_config = _normalize_compile_config(compile_config, empty_dict_as_none=True)
         provider = _resolve_dit_provider(model_provider, model_type)
         if distributed_setup is None:
             raise ValueError("DiT AutoModel requires distributed_setup from BaseTrainer")
