@@ -394,23 +394,24 @@ def configure_fsdp_gradient_sync(
     dp_replicate_size: int,
     micro_step: int,
     num_micro_steps: int,
-) -> None:
-    """Configure FSDP gradient synchronization for one micro step."""
-    if (
-            fsdp_config.dp_shard_size > 1
-            and num_micro_steps > 1
-    ):
-        is_last_micro_batch = micro_step == num_micro_steps - 1
-        requires_gradient_sync = (
-            fsdp_config.requires_grad_sync
-            or is_last_micro_batch
-        )
-        is_hsdp = dp_replicate_size > 1
-        for model_part in hsdp_model_parts:
-            model_part.set_requires_gradient_sync(requires_gradient_sync)
-            model_part.set_is_last_backward(is_last_micro_batch)
-            if is_hsdp:
-                model_part.set_requires_all_reduce(is_last_micro_batch)
+) -> Optional[bool]:
+    """Configure eager gradient sync and return the replica sync flag for this microstep.
+
+    Returns:
+        None if replica sync is not configured, otherwise whether to reduce replicas now.
+    """
+    if fsdp_config.dp_shard_size <= 1 or num_micro_steps <= 1:
+        return None
+
+    is_last_micro_batch = micro_step == num_micro_steps - 1
+    requires_gradient_sync = fsdp_config.requires_grad_sync or is_last_micro_batch
+    replica_sync = is_last_micro_batch if dp_replicate_size > 1 else None
+    for model_part in hsdp_model_parts:
+        model_part.set_requires_gradient_sync(requires_gradient_sync)
+        model_part.set_is_last_backward(is_last_micro_batch)
+        if replica_sync is not None:
+            model_part.set_requires_all_reduce(replica_sync)
+    return replica_sync
 
 
 __all__ = [

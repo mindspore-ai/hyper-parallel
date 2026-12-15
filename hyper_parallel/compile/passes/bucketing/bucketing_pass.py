@@ -31,7 +31,7 @@ from ..base import GraphPass
 from ..overlap.utils import is_view, rs_layout_preparation
 from .planner import (
     Bucket, BucketPlan, Candidate, build_module_bucket_plans, graph_signature, plan_fsdp_buckets,
-    validate_group_plans,
+    plan_unit_reduce_scatters, validate_group_plans,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -60,10 +60,26 @@ def _prepare_rs_layouts(members: tuple, bucket: Bucket) -> None:
                                fsdp_bucket_id=bucket.bucket_id, fsdp_reduce_scatter_prepare=member.launch.name)
 
 
+def _move_rs_preparation(member: Candidate, launch: fx.Node, order: dict) -> None:
+    """Only move the private scale/pad/contiguous chain emitted by FSDPPass."""
+    before, source = launch, member.source
+    while order[source] > order[launch]:
+        if source.meta.get("fsdp_reduce_scatter_prepare") != member.launch.name or len(source.users) != 1:
+            raise ValueError(f"Cannot move shared input of {member.param_name} before a shard consumer")
+        before.prepend(source)
+        before, source = source, source.args[0]
+
+
 def _bucket_anchor(order: dict, members: tuple) -> tuple:
     """Return (insertion anchor, first launch) placing the bucket after all inputs."""
     first_launch = min((member.launch for member in members), key=order.get)
     latest_input = max((member.launch.args[0] for member in members), key=order.get)
+    if max(member.ready for member in members) >= min(member.first_use for member in members):
+        # A TP source AllReduce can consume an early shard. Keep its position
+        # and prepare the rest of the unit before the first ReduceScatter.
+        for member in members:
+            _move_rs_preparation(member, first_launch, order)
+        return first_launch, first_launch
     anchor = first_launch if order[latest_input] < order[first_launch] else latest_input.next
     return anchor, first_launch
 
@@ -252,6 +268,16 @@ def apply_rs_buckets(graph_module: fx.GraphModule, plan: BucketPlan) -> fx.Graph
     return _apply_buckets(graph_module, plan, gather=False)
 
 
+def _validate_groups(plan: BucketPlan, groups: dict) -> None:
+    """Check the same collective layout on every participant before rewriting."""
+    for name, group in groups.items():
+        ranks = plan.group_ranks[name]
+        report = {"group_ranks": {name: ranks}, "group_digests": {name: plan.group_digest(name)}}
+        reports = [None] * len(ranks)
+        dist.all_gather_object(reports, report, group=group)
+        validate_group_plans(dict(zip(ranks, reports)), name)
+
+
 class FsdpBucketingPass(GraphPass):
     """Plan and fuse FSDP communication after partitioning and before overlap."""
 
@@ -268,14 +294,13 @@ class FsdpBucketingPass(GraphPass):
         Returns:
             Graph with fused AG/RS, or unchanged graph when disabled/unsupported.
         """
-        if not pass_config.fsdp_bucketing or not pass_config.fsdp_enabled or not dist.is_initialized():
+        unit_order = kwargs.get("fsdp_unit_order")
+        optimize = pass_config.fsdp_bucketing and pass_config.dp_mode == "fsdp"
+        if not pass_config.fsdp_enabled or not (optimize or unit_order):
             return graph_module
-        if dist.get_world_size() == 1:
+        if not dist.is_initialized() or dist.get_world_size() == 1:
             return graph_module
-        if pass_config.dp_mode != "fsdp":
-            _LOG.info("Skipped FSDP bucketing: requires dp_mode=fsdp")
-            return graph_module
-        modules = pass_config.fsdp_bucket_modules
+        modules = pass_config.fsdp_bucket_modules if optimize else None
         if modules is not None:
             modules = build_module_bucket_plans(kwargs["model"], module_bucket_plans=modules)
         names = {kwargs.get("fsdp_group_name", "fsdp")}
@@ -285,12 +310,14 @@ class FsdpBucketingPass(GraphPass):
         names = sorted(names)
         groups = {name: _resolve_process_group(name) for name in names}
         ranks = {name: tuple(dist.get_process_group_ranks(group)) for name, group in groups.items()}
-        for apply in (apply_ag_buckets, apply_rs_buckets):
+        if optimize:
             plan = plan_fsdp_buckets(graph_module, group_ranks=ranks, module_bucket_plans=modules)
-            for name, group in groups.items():
-                report = {"group_ranks": {name: ranks[name]}, "group_digests": {name: plan.group_digest(name)}}
-                reports = [None] * len(ranks[name])
-                dist.all_gather_object(reports, report, group=group)
-                validate_group_plans(dict(zip(ranks[name], reports)), name)
-            apply(graph_module, plan)
+            _validate_groups(plan, groups)
+            apply_ag_buckets(graph_module, plan)
+        if unit_order:
+            plan = plan_unit_reduce_scatters(graph_module, ranks, unit_order)
+        else:
+            plan = plan_fsdp_buckets(graph_module, group_ranks=ranks, module_bucket_plans=modules)
+        _validate_groups(plan, groups)
+        apply_rs_buckets(graph_module, plan)
         return graph_module

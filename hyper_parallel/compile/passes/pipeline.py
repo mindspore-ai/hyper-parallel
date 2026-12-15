@@ -104,7 +104,7 @@ class PassPipeline:
         # 3. Execution layer: Parallel dimension partitioning
         if getattr(self.config, "fsdp_enabled", False):
             self.passes.append(FSDPPass())
-        if self.config.fsdp_bucketing:
+            # Bound FSDP units select eager communication fusion at run time.
             self.passes.append(FsdpBucketingPass())
 
         # 4. Communication-compute overlap optimization

@@ -1347,13 +1347,16 @@ class BaseTrainer(Stateful, ABC):
 
     def _configure_fsdp_gradient_sync(self, micro_step: int, num_micro_steps: int):
         """Configure FSDP gradient synchronization; policy lives in ``runtime/fsdp.py``."""
-        fsdp_runtime.configure_fsdp_gradient_sync(
+        replica_sync = fsdp_runtime.configure_fsdp_gradient_sync(
             self.hsdp_model_parts,
             self.config.fsdp_config,
             self.mesh.dp_replicate_size,
             micro_step,
             num_micro_steps,
         )
+        compiler = getattr(self, "graph_compiler", None)
+        if compiler is not None:
+            compiler.set_requires_replica_sync(replica_sync, new_step=micro_step == 0)
 
     def configure_fsdp_gradient_sync(self, micro_step: int, num_micro_steps: int) -> None:
         """Configure FSDP gradient synchronization for an external training loop.
