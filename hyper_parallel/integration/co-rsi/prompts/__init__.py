@@ -13,7 +13,7 @@
 # limitations under the License.
 # ============================================================================
 
-"""Render stage prompts with required artifact descriptions and destinations."""
+"""渲染角色交付要求，并按来源组装 Agent 的完整提示词。"""
 
 import json
 from dataclasses import asdict
@@ -28,7 +28,7 @@ PROMPTS = Path(__file__).resolve().parent
 
 
 def render_role_prompt(role: str, workspace: Path, archive: Path) -> str:
-    """Keep artifact requirements and absolute destinations in the output section."""
+    """渲染角色模板，在每项交付说明中标明目标文件的绝对路径。"""
     template = (PROMPTS / f"{role}.md").read_text(encoding="utf-8")
     prompt = Template(template).substitute(vars(config))
     declarations = []
@@ -41,3 +41,24 @@ def render_role_prompt(role: str, workspace: Path, archive: Path) -> str:
     _, requirements = remainder.split("## 要求", 1)
     outputs = json.dumps(declarations, ensure_ascii=False, indent=2) + "\n\n" if declarations else ""
     return inputs + "## 输出\n\n" + outputs + "## 要求" + requirements
+
+
+def render_prompt(*, user: str, role: str, context: str, archive: Path) -> str:
+    """按优先顺序拼接四类提示词，保留各来源内部的格式。"""
+    template = (PROMPTS / "common.md").read_text(encoding="utf-8")
+    common = Template(template).substitute(archive=archive)
+    sections = (
+        ("USER", "用户目标与约束", user),
+        ("ROLE", "当前任务、职责与交付要求", role),
+        ("COMMON", "通用执行规范", common),
+        ("CONTEXT", "框架提供的任务上下文", context),
+    )
+    blocks = ["第一个 Prompt 优先级最高，后续依次降低。要求冲突时，优先遵循排在前面的 Prompt。"]
+    for name, purpose, content in sections:
+        if not content.strip():
+            continue
+        # 中文说明按每字两列计算，使起止标记在等宽字体下均占 64 列。
+        begin = f" BEGIN {name} PROMPT | {purpose} ".center(64 - len(purpose), "=")
+        end = f" END {name} PROMPT ".center(64, "=")
+        blocks.append(f"{begin}\n\n{content.strip()}\n\n{end}")
+    return "\n\n\n".join(blocks) + "\n"

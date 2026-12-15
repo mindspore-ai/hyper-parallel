@@ -13,7 +13,7 @@
 # limitations under the License.
 # ============================================================================
 
-"""Define adapter input/output artifacts required by the integration prompt."""
+"""定义适配器输入、输出和评测证据的校验协议。"""
 
 import json
 import math
@@ -109,6 +109,7 @@ class AdapterInput:
     })
 
     def __post_init__(self) -> None:
+        """将请求中的嵌套字典解析为对应的协议对象。"""
         _normalize_record(self)
 
 
@@ -130,6 +131,7 @@ class DeviceMemory:
     allocator_conf: str = field(metadata={"description": "实际分配器配置，与 evaluation.allocator_conf 一致"})
 
     def __post_init__(self) -> None:
+        """确保已分配显存为正，且没有超过预留显存。"""
         require(self.peak_allocated_bytes > 0, "Invalid peak allocated memory")
         require(self.peak_reserved_bytes >= self.peak_allocated_bytes, "Invalid peak reserved memory")
 
@@ -144,21 +146,21 @@ class RankOutput:
         "description": "步号字符串到非空微批 SHA256 列表；哈希为 64 位小写十六进制，覆盖全部采样或计时步",
     })
     memory: DeviceMemory = field(metadata={"description": "第一步前重置峰值，最后一步同步设备后读取实际设备内存峰值"})
-    peak_host_rss_bytes: int | None = field(default=None, metadata={
-        "description": "worker 的主机 RSS 峰值，正整数字节数；Linux ru_maxrss 乘 1024；全 rank 提供后才汇总",
+    peak_host_rss_bytes: int = field(metadata={
+        "description": "必测的 worker 主机 RSS 峰值，正整数字节数；Linux ru_maxrss 乘 1024；所有 rank 都必须提供",
     })
     step_seconds: dict[str, float] | None = field(default=None, metadata={
         "description": "非 profile 必需：计时步号字符串到正数秒数，覆盖 execution.timed_steps",
     })
 
     def __post_init__(self) -> None:
+        """核对进程执行状态、微批输入摘要和主机内存峰值。"""
         require(self.rank >= 0 and self.completed, f"Incomplete rank: {self.rank}")
         require(bool(self.microbatch_hashes), f"Missing input hashes for rank {self.rank}")
         for step, values in self.microbatch_hashes.items():
             require(values and all(_SHA256.fullmatch(value) for value in values),
                     f"Invalid input hashes for rank {self.rank}, step {step}")
-        if self.peak_host_rss_bytes is not None:
-            require(self.peak_host_rss_bytes > 0, f"Invalid host RSS for rank {self.rank}")
+        require(self.peak_host_rss_bytes > 0, f"Invalid host RSS for rank {self.rank}")
 
 
 @dataclass(frozen=True)
@@ -169,6 +171,7 @@ class Artifact:
     sha256: str = field(metadata={"description": "实际文件字节的 SHA256，64 位小写十六进制"})
 
     def __post_init__(self) -> None:
+        """检查产物的相对路径和 SHA256 摘要格式。"""
         validate_relative_path(self.path)
         require(bool(_SHA256.fullmatch(self.sha256)), f"Invalid artifact digest: {self.path}")
 
@@ -181,6 +184,7 @@ class PrecisionTolerances:
     grad_norm_rtol: float = field(metadata={"description": f"与请求 precision_rtol 一致，当前为 {PRECISION_RTOL}"})
 
     def __post_init__(self) -> None:
+        """确保损失和梯度范数使用实验规定的相对容差。"""
         require(self.loss_rtol == PRECISION_RTOL and self.grad_norm_rtol == PRECISION_RTOL,
                 "Precision tolerance differs from config")
 
@@ -206,7 +210,9 @@ class PrecisionReport:
     checks: PrecisionChecks = field(metadata={"description": "实际检查结果，禁止用预设值代替检查"})
 
     def __post_init__(self) -> None:
+        """检查精度结论是否为协议允许的状态。"""
         require(self.status in ("PASS", "FAIL"), "Invalid precision status")
+
 
 @dataclass(frozen=True)
 class IndependentWork:
@@ -219,6 +225,7 @@ class IndependentWork:
     derived_from_reported_mfu: bool = field(metadata={"description": "必须为 false，禁止从目标或上报 MFU 反推"})
 
     def __post_init__(self) -> None:
+        """确保有效训练量独立推导，且全局词元数和计算量均为正。"""
         require(self.convention == "causal_useful_training" and self.derived_from_reported_mfu is False,
                 "Useful FLOPs must be independently derived")
         require(bool(self.derivation.strip()), "Missing work derivation")
@@ -280,18 +287,35 @@ class AdapterOutput:
         精度报告覆盖全部请求检查步，容差与请求一致，并提供独立推导的有效训练 FLOPs。
         """
         _normalize_record(self)
-        # 构造完成即核对输出内部一致性，保留 FAIL 精度证据供评分器归档。
+        self._validate_ranks()
+        profile_files = self._validate_artifacts()
+        self._validate_request(request, expected_execution_id)
+
+        inputs = request.public_input
+        if inputs.execution.profile:
+            self._validate_profile(inputs.execution, profile_files)
+        else:
+            self._validate_timing(inputs, profile_files)
+
+    def _validate_ranks(self) -> None:
+        """确保每个参与训练的设备恰好提交一份结果。"""
         require(self.world_size > 0 and self.engaged and len(self.ranks) == self.world_size,
                 "Missing rank participation records")
         require({rank.rank for rank in self.ranks} == set(range(self.world_size)),
                 "Invalid or duplicate rank")
+
+    def _validate_artifacts(self) -> set[str]:
+        """校验必需文件和清单路径，返回登记的 Profile 文件集合。"""
         names = [artifact.path for artifact in self.artifacts]
         require(len(names) == len(set(names)) and self.filename not in names, "Invalid artifact manifest")
         required = {AdapterInput.filename, "run.log"}
         require(required <= set(names), "Missing input.json or run.log in manifest")
         profile_files = set(names) - required
         require(all(name.startswith("profile/") for name in profile_files), "Unexpected benchmark artifact")
+        return profile_files
 
+    def _validate_request(self, request: AdapterInput, expected_execution_id: str) -> None:
+        """核对执行身份、负载、分配器和采样步的输入哈希。"""
         inputs = request.public_input
         require((self.split, self.execution_id, self.snapshot_id, self.verification)
                 == (inputs.split, expected_execution_id, request.snapshot_id, inputs.verification),
@@ -306,16 +330,23 @@ class AdapterOutput:
             require(rank.memory.allocator_conf == inputs.evaluation.allocator_conf, "Wrong allocator configuration")
             require({str(step) for step in steps} <= rank.microbatch_hashes.keys(),
                     f"Missing input hashes for rank {rank.rank}")
-        if execution.profile:
-            require(execution.profiled_steps is not None
-                    and len(steps) >= execution.profiled_steps and min(steps, default=0) > 0
-                    and len(steps) == len(set(steps)), "Missing profiled steps")
-            require(self.profile_summary and
-                    len(json.dumps(self.profile_summary, ensure_ascii=False).encode()) <= MAX_PROFILE_SUMMARY_BYTES,
-                    "Invalid profile summary")
-            require(self.profile_artifacts and set(self.profile_artifacts) <= profile_files,
-                    "Expected registered files under profile/")
-            return
+
+    def _validate_profile(self, execution: AdapterExecution, profile_files: set[str]) -> None:
+        """确认采集步数充足，摘要大小和采集文件符合要求。"""
+        steps = self.profiled_steps
+        require(execution.profiled_steps is not None
+                and len(steps) >= execution.profiled_steps and min(steps, default=0) > 0
+                and len(steps) == len(set(steps)), "Missing profiled steps")
+        require(self.profile_summary and
+                len(json.dumps(self.profile_summary, ensure_ascii=False).encode()) <= MAX_PROFILE_SUMMARY_BYTES,
+                "Invalid profile summary")
+        require(self.profile_artifacts and set(self.profile_artifacts) <= profile_files,
+                "Expected registered files under profile/")
+
+    def _validate_timing(self, inputs: AdapterPublicInput, profile_files: set[str]) -> None:
+        """核对计时窗口和精度检查范围，保留精度失败报告供评分器归档。"""
+        execution = inputs.execution
+        steps = self.timed_steps
         require(not profile_files and not self.profile_artifacts, "Unexpected profile files in timed execution")
         require(steps and steps == execution.timed_steps and self.profiler_during_timing is False,
                 "Invalid timing window")
@@ -326,6 +357,7 @@ class AdapterOutput:
                 "Precision tolerance differs from request")
         require(self.independent_work is not None, "Missing independent work")
         require(self.step_seconds is not None and len(self.step_seconds) == len(steps), "Invalid timing window")
+        # 全局步时必须等于同一步最慢设备的耗时，避免按设备平均而高估吞吐。
         for step, seconds in zip(steps, self.step_seconds):
             require(seconds > 0, f"Invalid step time: {step}")
             rank_times = []
@@ -338,14 +370,14 @@ class AdapterOutput:
 
 
 def _normalize_record(record: object) -> None:
-    """Validate field types and construct nested records for frozen adapter objects."""
+    """按字段类型构造嵌套记录，并写回冻结的数据对象。"""
     for item in fields(record):
         value = _parse_value(item.type, getattr(record, item.name), f"{type(record).__name__}.{item.name}")
         object.__setattr__(record, item.name, value)
 
 
 def _parse_record(record_type: type[Record], value: object, path: str = "record") -> Record:
-    """Parse JSON fields into nested dataclasses without coercing their types."""
+    """检查字段集合并构造嵌套对象，拒绝未声明的字段。"""
     if not isinstance(value, dict):
         raise ValueError(f"Expected object at {path}")
     declarations = {item.name: item for item in fields(record_type)}
@@ -361,6 +393,7 @@ def _parse_record(record_type: type[Record], value: object, path: str = "record"
 
 
 def _parse_value(expected, value, path):
+    """递归检查联合类型、容器与基础类型，不隐式转换输入值。"""
     origin, arguments = get_origin(expected), get_args(expected)
     if origin is types.UnionType:
         for option in arguments:

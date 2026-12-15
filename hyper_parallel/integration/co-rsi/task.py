@@ -13,7 +13,7 @@
 # limitations under the License.
 # ============================================================================
 
-"""Task inputs, archive and shared time budget."""
+"""解析实验输入并管理精度准备与性能搜索共享的时间预算。"""
 
 import argparse
 import time
@@ -75,8 +75,13 @@ class OptimizationTask:
 
     @cached_property
     def inputs(self) -> dict:
-        """Collect task inputs once for the prompt and persisted recipe."""
+        """将路径转换为字符串，供任务归档和评测配置复用。"""
         return {key: str(value) if isinstance(value, Path) else value for key, value in asdict(self).items()}
+
+    @property
+    def context(self) -> dict:
+        """用户约束通过 USER 单独传递，其余实验参数作为任务上下文。"""
+        return {key: value for key, value in self.inputs.items() if key != "constraints"}
 
     def remaining(self, started: float) -> float | None:
         """从同一起点扣除已用时间，避免性能阶段重新计时。"""

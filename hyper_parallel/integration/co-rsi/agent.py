@@ -14,30 +14,27 @@
 # limitations under the License.
 # ============================================================================
 
-"""Run agents and archive their prompts, events and deliveries."""
+"""调用 Agent 并归档完整提示词、会话事件及必需产物。"""
 
-import json
 import os
 import subprocess
 import sys
 import time
 from pathlib import Path
-from string import Template
 
 from corsi.adapters.workers.agentic import cli as agent_cli
-from corsi.substrate.json_io import write_json_atomic
 from corsi.substrate.process.command import terminate
 from corsi.substrate.storage._archive_storage import checked_path, read_regular
 
-from prompts import PROMPTS, render_role_prompt
+from prompts import render_prompt, render_role_prompt
 from prompts.checks import RequiredOutput, parse_required_outputs
 from util import require
 
 
-def _run_codex(workspace, archive, system_prompt, combined_prompt, timeout):
+def _run_codex(workspace, archive, prompt, timeout):
+    """启动 Codex 并检查事件流，只有正常退出且收到回合完成事件才算成功。"""
     command = [
         "codex", "exec", "--json", "--dangerously-bypass-approvals-and-sandbox",
-        "--config", "developer_instructions=" + json.dumps(system_prompt, ensure_ascii=False),
         "--skip-git-repo-check", "--output-last-message", str(archive / "last-message.txt"), "-",
     ]
     chat_path = archive / "chat.jsonl"
@@ -52,8 +49,7 @@ def _run_codex(workspace, archive, system_prompt, combined_prompt, timeout):
         ) as agent,
     ):
         try:
-            # CLI 的末尾参数为 -，标准输入承载完整 user prompt。
-            agent.communicate(combined_prompt.encode("utf-8"), timeout=timeout)
+            agent.communicate(prompt.encode("utf-8"), timeout=timeout)
         except (subprocess.TimeoutExpired, KeyboardInterrupt):
             if timeout is not None:
                 terminate(agent)
@@ -75,6 +71,7 @@ def _run_codex(workspace, archive, system_prompt, combined_prompt, timeout):
 
 def _existing_output(workspace: Path, name: str) -> bytes | None:
     # 必需产物可能位于尚未生成的目录。Co-RSI 同时校验相对路径和符号链接。
+    """读取调用前的文件内容，供交付时确认产物确实发生了变化。"""
     checked_path(workspace, name, create_parents=True)
     try:
         return read_regular(workspace, name)
@@ -84,9 +81,9 @@ def _existing_output(workspace: Path, name: str) -> bytes | None:
 
 def _archive_outputs(
     workspace: Path, archive: Path, before: list[tuple[RequiredOutput, bytes | None]],
-) -> tuple[list, list]:
-    """Archive all declared outputs and collect delivery errors."""
-    files, errors = [], []
+) -> list[str]:
+    """校验并归档全部必需产物，汇总各文件的错误以便一次修复。"""
+    errors = []
     for output, previous in before:
         name = output.path
         root, relative = (archive, output.artifact) if output.scope == "session" else (workspace, name)
@@ -99,23 +96,20 @@ def _archive_outputs(
         try:
             if output.scope == "workspace":
                 checked_path(archive, output.artifact, create_parents=True).write_bytes(content)
-            operation = "add" if previous is None else "modify"
-            files.append(dict(path=name, operation=operation, artifact=output.artifact))
             output.validate(content, workspace)
         except (OSError, SyntaxError, ValueError) as error:
             errors.append(f"{name}: {error}")
-    return files, errors
+    return errors
 
 
 def run_agent(
     workspace: Path, context_prompt: str, *, archive: Path, role: str,
     user_prompt: str = "", timeout: float | None = None,
 ) -> int:
-    """Run Codex and archive one preparation or search session."""
+    """组装提示词、运行一次会话，并按角色声明校验本轮交付。"""
     started = time.monotonic()
     archive = archive.absolute()
     archive.mkdir(parents=True, mode=0o700, exist_ok=True)
-    system_prompt = Template((PROMPTS / "system.md").read_text(encoding="utf-8")).substitute(archive=archive)
     role_prompt = render_role_prompt(role, workspace, archive)
     outputs = parse_required_outputs(role_prompt)
     before = []
@@ -126,22 +120,20 @@ def run_agent(
         else:
             previous = _existing_output(workspace, output.path)
         before.append((output, previous))
-    # 模板已完成渲染，这里只拼接用户约束、本轮上下文和角色任务。
-    combined_prompt = "\n\n".join((user_prompt, context_prompt, role_prompt))
-    (archive / "prompt.md").write_text(system_prompt + "\n\n" + combined_prompt, encoding="utf-8")
+    prompt = render_prompt(user=user_prompt, role=role_prompt, context=context_prompt, archive=archive)
+    (archive / "prompt.md").write_text(prompt, encoding="utf-8")
     if timeout is not None:
         timeout = max(0, timeout - (time.monotonic() - started))
-    exit_code = _run_codex(workspace, archive, system_prompt, combined_prompt, timeout)
-    files, errors = _archive_outputs(workspace, archive, before)
-    delivery = dict(session_id=archive.name, role=role, files=files,
-                    required_outputs=[output.path for output in outputs], validation_errors=errors)
-    delivery["exit_code"] = exit_code or int(bool(errors))
-    write_json_atomic(archive / "delivery.json", delivery)
-    return delivery["exit_code"]
+    exit_code = _run_codex(workspace, archive, prompt, timeout)
+    errors = _archive_outputs(workspace, archive, before)
+    if errors:
+        with (archive / "stderr.log").open("a", encoding="utf-8") as log:
+            log.write("\n".join(errors) + "\n")
+    return exit_code or int(bool(errors))
 
 
 def main() -> int:
-    """Run the command declared by the performance recipe."""
+    """读取 Co-RSI 传入的任务文件，在候选工作区执行优化。"""
     archive, role, prompt_file, user_prompt = sys.argv[1:]
     print(f"Agent archive: {archive}", flush=True)
     context_prompt = Path(prompt_file).read_text(encoding="utf-8")

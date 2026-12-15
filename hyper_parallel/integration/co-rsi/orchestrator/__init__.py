@@ -13,7 +13,7 @@
 # limitations under the License.
 # ============================================================================
 
-"""Bind the single-run preparation and search flow."""
+"""串联精度准备、性能搜索和最终审计。"""
 
 import dataclasses
 import json
@@ -48,26 +48,27 @@ NORMAL_SEARCH_ENDINGS = {VERIFIED, "deadline", "attempt_limit"}
 
 
 def normalize_config(config):
+    """解析编排器配置，未指定 MFU 目标时仅按时间预算运行。"""
     return fields(config, {"target_mfu_percent": None})
 
 
 def prepare(config, **requirements):
+    """按 Co-RSI 接口返回编排配置，本流程无需额外准备资源。"""
     return normalize_config(config), {}, False
 
 
 class Orchestrator(DefaultOrchestrator):
-    """Require a usable baseline before starting candidate search."""
+    """在精度准备和基线评测通过后执行串行搜索。"""
 
     def run_experiment(self, task: OptimizationTask) -> int:
-        """Prepare evaluation settings and start the search."""
+        """创建独立的实验目录，按同一时间预算完成准备和搜索。"""
         started = time.monotonic()
         try:
             progress = Progress.create(task.output)
         except FileExistsError:
             print(f"请指定新的或空的实验目录：{task.output}", flush=True)
             return 1
-        task_context = json.dumps({k: v for k, v in task.inputs.items() if k != "constraints"}, ensure_ascii=False, indent=2)
-        preparation = Preparation(task_context, progress, partial(task.remaining, started), task.inputs["constraints"])
+        preparation = Preparation(task.context, progress, partial(task.remaining, started), task.constraints)
 
         try:
             with progress.stage("task", task=task.inputs) as outcome:
@@ -86,6 +87,7 @@ class Orchestrator(DefaultOrchestrator):
 
     @staticmethod
     def _search(run, progress, outcome):
+        """搜索正常结束后对选中的快照执行最终 Test，按审计结果确定退出码。"""
         result = run.run()
         reason = result.get("reason")
         outcome["reason"] = reason
@@ -108,6 +110,7 @@ class Orchestrator(DefaultOrchestrator):
 
     @staticmethod
     def attempt(policy, attempt, versions, history):
+        """执行一轮原生搜索，并将父快照和晋级结果写入进度日志。"""
         with policy.progress.stage("attempt", attempt=attempt_number(attempt)) as result:
             DefaultOrchestrator.attempt(policy, attempt, versions, history)
             event = policy.terminal(attempt)
@@ -117,7 +120,9 @@ class Orchestrator(DefaultOrchestrator):
 
 @dataclass(frozen=True)
 class Preparation:
-    task_context: str
+    """共享各准备阶段的任务参数、进度记录与剩余时间。"""
+
+    task_context: dict
     progress: Progress
     remaining: Callable[[], float | None]
     user_prompt: str
@@ -147,6 +152,7 @@ class Preparation:
                     allocator_conf=parallel.get("allocator_conf", ""), world_size=parallel["world_size"])
 
     def _stage(self, name, *, retry=False):
+        """执行一次准备任务，允许重试时将上次失败信息交给新会话。"""
         failure = "无"
         output = self.progress.output
         while True:
@@ -154,7 +160,7 @@ class Preparation:
             if remaining == 0:
                 raise TimeoutError(f"Time budget exhausted during {name}")
             prompt = json.dumps(
-                dict(task=json.loads(self.task_context), failure=failure),
+                dict(task=self.task_context, failure=failure),
                 ensure_ascii=False, indent=2,
             )
             session_id = str(uuid4())
@@ -173,5 +179,5 @@ class Preparation:
 
 
 def load_record(directory: Path, name: str) -> dict:
-    """Read a required structured artifact."""
+    """从指定目录读取必需的 JSON 对象，并在解析错误中标明路径。"""
     return json_object(read_regular(directory, name), str(directory / name))

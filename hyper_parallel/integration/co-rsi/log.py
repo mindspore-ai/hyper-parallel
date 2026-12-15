@@ -13,7 +13,7 @@
 # limitations under the License.
 # ============================================================================
 
-"""Append a human-readable progress event per stage transition."""
+"""以追加方式记录实验阶段和评测结果。"""
 
 import json
 import sys
@@ -23,22 +23,24 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
-from util import passed
+from util import evaluation_failure, passed
 
 
 def attempt_number(attempt_id: str | None) -> int | None:
-    """Use the same numeric index for search and subsequent full verification."""
+    """从尝试标识提取轮次编号，基线和最终审计没有轮次。"""
     return int(attempt_id.removeprefix("attempt-")) if attempt_id else None
 
 
 def _message(error: object) -> str:
+    """将多行错误压缩为简短的单行摘要，完整堆栈留在运行日志中。"""
     return " ".join(str(error).split())[:400] or type(error).__name__
 
 
 class Progress:
-    """Append one JSON event per line."""
+    """每行追加一条独立的 JSON 事件。"""
 
     def __init__(self, output: Path, run_id: str | None = None):
+        """绑定实验目录，准备阶段允许暂时没有运行 ID。"""
         self.output = output
         self.run_id = run_id
 
@@ -54,10 +56,11 @@ class Progress:
 
     @property
     def path(self) -> Path:
+        """返回实验根目录下的进度日志路径。"""
         return self.output / "progress.jsonl"
 
     def write(self, stage: str, status: str, **fields) -> None:
-        """Append a single event without reading or rewriting previous records."""
+        """仅追加本次事件，写入失败时向标准错误报告并保留已有记录。"""
         event = dict(
             time=datetime.now().astimezone().isoformat(timespec="milliseconds"),
             stage=stage, status=status, run_id=self.run_id, **fields,
@@ -72,7 +75,7 @@ class Progress:
 
     @contextmanager
     def stage(self, name: str, **fields) -> Iterator[dict]:
-        """Pair a start with its outcome, including exceptions and Ctrl-C."""
+        """成对记录阶段开始和结束，区分正常完成、异常失败及人工中止。"""
         started = time.monotonic()
         self.write(name, "started", **fields)
         result = {key: fields[key] for key in ("attempt", "session_id", "snapshot_id") if key in fields}
@@ -94,7 +97,7 @@ class Progress:
 
 
 def evaluation_fields(report: dict) -> dict:
-    """Extract the single-task result, never interpreting a failure score as MFU."""
+    """提取本次任务的执行信息和有效指标，忽略失败评分的占位值。"""
     item = next(iter(report.get("items") or ()), {})
     calls = reversed(item.get("calls") or ())
     executions = (call.get("execution") or {} for call in calls)
@@ -104,29 +107,32 @@ def evaluation_fields(report: dict) -> dict:
     valid = passed(report)
     metrics = report.get("metrics", {}) if valid else {}
     if not valid:
-        reason = item.get("reason") or report.get("warning") or report.get("reason") or "Evaluation failed"
-        fields.update(status="failed", error=_message(reason))
-    elif report.get("split") != "train":
-        fields.update(mfu=metrics.get("mfu_percent"), step_s=metrics.get("step_seconds", measurements.get("step_seconds")),
-                      precision=measurements.get("precision_status"))
-    # 旧版报告和被拒绝的评分可从原始测量中恢复实际峰值。
-    for field, metric, raw in (
-        ("peak_memory_gib", "peak_device_memory_gib", "peak_device_allocated_bytes"),
-        ("peak_host_memory_gib", "peak_host_memory_gib", "peak_rank_host_rss_bytes"),
-    ):
-        if metrics.get(metric):
-            fields[field] = metrics[metric]
-        elif measurements.get(raw):
-            fields[field] = measurements[raw] / 2**30
+        fields.update(status="failed", error=_message(evaluation_failure(report)))
+    elif report["split"] != "train":
+        fields.update(
+            mfu=metrics["mfu_percent"],
+            step_s=metrics["step_seconds"],
+            precision=measurements.get("precision_status"),
+        )
+
+    # 评分被拒时框架会将指标置零，仍可从原始测量中读取真实峰值。
+    if valid:
+        fields["peak_memory_gib"] = metrics["peak_device_memory_gib"]
+        fields["peak_host_memory_gib"] = metrics["peak_host_memory_gib"]
+    else:
+        if measurements.get("peak_device_allocated_bytes"):
+            fields["peak_memory_gib"] = measurements["peak_device_allocated_bytes"] / 2**30
+        if measurements.get("peak_rank_host_rss_bytes"):
+            fields["peak_host_memory_gib"] = measurements["peak_rank_host_rss_bytes"] / 2**30
     return fields
 
 
 def session_id(runtime, key: str, *, allow_rejected: bool = False) -> str | None:
-    """Read Co-RSI's session ID once the operator has archived its inputs."""
+    """从框架归档的算子输入中读取 Agent 会话 ID。"""
     try:
         artifact = runtime.artifact(key, "agentic-input", allow_rejected=allow_rejected)
         return artifact.get("session_id") if artifact else None
     except Exception as exc:
-        # Failed operators can exit before committing their artifacts.
+        # 算子可能在产物归档前失败，缺少会话 ID 时仍需保留原始错误。
         print(f"Cannot read session for {key}: {exc}", file=sys.stderr)
         return None

@@ -13,32 +13,35 @@
 # limitations under the License.
 # ============================================================================
 
-"""Helpers shared by the integration's data models and scoring."""
-
-from pathlib import Path
+"""提供协议数据校验、JSON 解析和评测结果判断。"""
 
 from corsi.substrate.json_io import load_json_strict
 
-ROOT = Path(__file__).resolve().parent
-
 
 def require(condition: bool, message: str) -> None:
-    """Reject invalid input or evidence."""
+    """条件不成立时报告具体的输入或证据错误。"""
     if not condition:
         raise ValueError(message)
 
 
 def checked_type(value, expected: type, label: str):
-    """Reject values of the wrong type at a protocol boundary."""
+    """校验协议字段的类型，并返回原始值。"""
     require(isinstance(value, expected), f"Invalid {label}")
     return value
 
 
 def json_object(data: bytes, name: str = "output") -> dict:
-    """Read the JSON object at a protocol boundary."""
+    """解析严格 JSON，要求顶层为对象。"""
     return checked_type(load_json_strict(data), dict, f"JSON object in {name}")
 
 
 def passed(report: dict) -> bool:
-    """Require a complete report with every planned result valid."""
+    """仅当评测完整且全部计划任务有效时返回真。"""
     return bool(report.get("complete")) and report["valid"] == report["planned"]
+
+
+def evaluation_failure(report: dict) -> str:
+    """优先使用子任务的失败原因，缺失时回退到整次评测的说明。"""
+    item = next(iter(report.get("items") or ()), {})
+    reason = item.get("reason") or report.get("warning") or report.get("reason")
+    return str(reason or "Evaluation failed")

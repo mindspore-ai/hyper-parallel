@@ -13,14 +13,14 @@
 # limitations under the License.
 # ============================================================================
 
-"""Command-line entry point for the HF MFU workflow."""
+"""启动基于 HF 精度参考的 MFU 优化实验。"""
 
 from orchestrator import Orchestrator
 from task import OptimizationTask
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Parse the experiment and pass ownership to the orchestrator."""
+    """解析命令行参数并返回实验编排器的退出码。"""
     return Orchestrator().run_experiment(OptimizationTask.parse(argv))
 
 

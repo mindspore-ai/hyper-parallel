@@ -13,7 +13,7 @@
 # limitations under the License.
 # ============================================================================
 
-"""Fixed evaluation and execution settings shared by the integration."""
+"""集中定义精度检查、性能评测、晋级和资源限制参数。"""
 
 from threading import TIMEOUT_MAX
 
@@ -27,7 +27,9 @@ PROFILE_WARMUP_STEPS = 2
 EVALUATION_SEED = 42
 
 # 晋级与最终审计预算。
-GATE_MIN_RELATIVE_IMPROVEMENT = 0.02
+GATE_MFU_TOLERANCE = 0.03
+GATE_DEVICE_MEMORY_TOLERANCE = 0.005
+GATE_HOST_MEMORY_TOLERANCE = 0.01
 AUDIT_RESERVE_SECONDS = 300
 AUDIT_RESERVE_FRACTION = 0.1
 GRADING_TIMEOUT_SECONDS = 60

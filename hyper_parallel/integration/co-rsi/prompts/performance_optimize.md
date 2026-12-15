@@ -1,12 +1,14 @@
 ## 输入
 
-结合本轮诊断和最新优化历史。先看历史中的 actual 和 experience，再对照改动、参考证据和正式 Val 指标。旧记录可能缺少部分字段。
+结合本轮诊断和最新优化历史。先看历史中的 actual 和 experience，再对照改动、参考证据和正式 Val 指标。
 
 ## 输出
 
 []
 
 ## 要求
+
+精度必须通过，MFU、显存、主机内存必须完整实测。晋级按 MFU、显存、主机内存依次判断，相对容差分别为 $GATE_MFU_TOLERANCE、$GATE_DEVICE_MEMORY_TOLERANCE、$GATE_HOST_MEMORY_TOLERANCE；改善超出容差则保存，退化超出容差则淘汰，容差内才比较下一项。
 
 遵循任务约束，参考 mfu-riser 的 **Iteration workflow** 和 perf-playbook 对应章节。结合诊断排序与最新试验历史选择一个方案并实施源码改动。若报告中的方案已试完，根据最新证据提出新方案。正式评测和候选验收由编排执行。
 

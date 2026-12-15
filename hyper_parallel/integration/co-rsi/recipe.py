@@ -13,7 +13,7 @@
 # limitations under the License.
 # ============================================================================
 
-"""Configure the Co-RSI run after precision preparation."""
+"""根据精度准备结果配置 Co-RSI 性能搜索。"""
 
 import json
 import os
@@ -29,59 +29,85 @@ from config import (
 
 
 def performance_recipe(task, evaluation, remaining):
+    """把精度准备结果、搜索算子和时间预算组装为一次实验的配置。"""
     output = task.output
-    task_context = json.dumps({k: v for k, v in task.inputs.items() if k != "constraints"}, ensure_ascii=False, indent=2)
-    if remaining is None:
-        # 仅框架强制限时的字段使用平台上限，任务总时限和诊断 Agent 保留 None。
-        stage_timeout = grading_timeout = CORSI_MAX_TIMEOUT_SECONDS
-        search_time = None
-    else:
-        stage_timeout = remaining
-        grading_timeout = GRADING_TIMEOUT_SECONDS
-        # 搜索结束后为最终 Test 预留时间。
-        search_time = remaining - min(AUDIT_RESERVE_SECONDS, remaining * AUDIT_RESERVE_FRACTION)
-
-    def agent(role):
-        return dict(module="orchestrator.operators", name="PerformanceOptimizer", config=dict(
-            agent=dict(backend="command", command=sys.executable,
-                       env=["CODEX_HOME", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "PYTHONPATH"],
-                       args=["-m", "agent", str(output / "chat" / "{session_id}"),
-                             role, "{prompt_file}", task.inputs["constraints"]]),
-            max_product_bytes=MAX_PRODUCT_BYTES, timeout=stage_timeout,
-            objective=task_context,
-        ))
-
-    operators = dict(
-        select={"use": "greedy_best"}, filter={"use": "resource_guard"},
-        rollout=dict(module="orchestrator.operators", name="ProfileRollout",
-                     config=dict(sample_size=1, exploration_fraction=0, success_threshold=1)),
-        diagnose=dict(module="orchestrator.operators", name="PerformanceDiagnoser",
-                      config=dict(objective=task_context,
-                                  archive_root=str(output / "chat"),
-                                  user_prompt=task.inputs["constraints"], timeout=remaining)),
-        optimize=agent("performance_optimize"),
-        gate=dict(module="orchestrator.operators", name="PerformanceGate", config=dict(strict=True)),
+    stage_timeout, grading_timeout, search_time = resolve_time_budget(remaining)
+    adapter_python = os.environ.get("HF_MFU_ADAPTER_PYTHON") or "python3"
+    target = dict(
+        source=str(output / "source"),
+        include=["**"],
+        exclude=["**/.git", "**/.git/**", "**/__pycache__/**", "**/*.pyc"],
+        adapter=dict(module="benchmark", name="PerformanceTarget", config=dict(command=[adapter_python, "adapter.py"])),
     )
-    benchmark = dict(task=task.inputs, evaluation=evaluation,
-                     hf_reference=str(output / "baseline_hf" / "reference.json"),
-                     evidence_root=str(output / "benchmark"))
+    scope = dict(
+        editable=["adapter.py", "train_candidate.py", "model_candidate.py", "recipe.json",
+                  "hyper_parallel/**", "recipes/**"],
+        readonly=["adapter_contract.py", "context/**", ".agent/**"],
+        no_access=[],
+    )
+    orchestrator = dict(
+        use="hf_mfu_performance",
+        config=dict(target_mfu_percent=task.target_mfu_percent),
+        operators=_search_operators(task, remaining, stage_timeout),
+    )
+    benchmark = dict(
+        task=task.inputs,
+        evaluation=evaluation,
+        hf_reference=str(output / "baseline_hf" / "reference.json"),
+        evidence_root=str(output / "benchmark"),
+    )
+    evaluation_config = dict(
+        benchmark=dict(module="benchmark", name="PerformanceBenchmark", config=benchmark),
+        primary_metric="mfu_percent",
+        execution_timeout=stage_timeout,
+        grading_timeout=grading_timeout,
+        total_timeout=remaining,
+        recovery=dict(max_retries=0),
+    )
     recipe = dict(
-        schema_version=1, name="hf-mfu-performance",
-        target=dict(source=str(output / "source"), include=["**"],
-                    exclude=["**/.git", "**/.git/**", "**/__pycache__/**", "**/*.pyc"],
-                    adapter=dict(module="benchmark", name="PerformanceTarget",
-                                 config=dict(command=[os.environ.get("HF_MFU_ADAPTER_PYTHON") or "python3", "adapter.py"]))),
-        scope=dict(editable=["adapter.py", "train_candidate.py", "model_candidate.py", "recipe.json",
-                             "hyper_parallel/**", "recipes/**"],
-                   readonly=["adapter_contract.py", "context/**", ".agent/**"], no_access=[]),
-        orchestrator=dict(use="hf_mfu_performance", config=dict(target_mfu_percent=task.target_mfu_percent),
-                          operators=operators),
+        schema_version=1,
+        name="hf-mfu-performance",
+        target=target,
+        scope=scope,
+        orchestrator=orchestrator,
         experience=dict(operator={"use": "facts_only"}),
         loop=dict(max_retries=0, stage_timeout=stage_timeout, total_timeout=search_time),
-        evaluation=dict(benchmark=dict(module="benchmark", name="PerformanceBenchmark", config=benchmark),
-                        primary_metric="mfu_percent", execution_timeout=stage_timeout,
-                        grading_timeout=grading_timeout,
-                        total_timeout=remaining, recovery=dict(max_retries=0)),
+        evaluation=evaluation_config,
     )
     BUILTINS.setdefault("hf_mfu_performance", "orchestrator")
     return normalize_recipe(recipe, base_dir=output, components=False)
+
+
+def resolve_time_budget(remaining: float | None) -> tuple[float, float, float | None]:
+    """分别计算单次执行、评分和搜索的时限，单位为秒。"""
+    if remaining is None:
+        # 只有框架要求有限超时的字段使用平台上限，搜索总时长仍然不限。
+        return CORSI_MAX_TIMEOUT_SECONDS, CORSI_MAX_TIMEOUT_SECONDS, None
+
+    # 最终 Test 与搜索共用实验预算，短实验按比例预留审计时间。
+    audit_reserve = min(AUDIT_RESERVE_SECONDS, remaining * AUDIT_RESERVE_FRACTION)
+    return remaining, GRADING_TIMEOUT_SECONDS, remaining - audit_reserve
+
+
+def _search_operators(task, remaining, stage_timeout):
+    """为诊断和优化提供同一份任务上下文，分别配置执行入口。"""
+    objective = json.dumps(task.context, ensure_ascii=False, indent=2)
+    chat = task.output / "chat"
+    agent = dict(
+        backend="command",
+        command=sys.executable,
+        env=["CODEX_HOME", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "PYTHONPATH"],
+        args=["-m", "agent", str(chat / "{session_id}"), "performance_optimize", "{prompt_file}", task.constraints],
+    )
+    diagnosis = dict(objective=objective, archive_root=str(chat), user_prompt=task.constraints, timeout=remaining)
+    optimization = dict(agent=agent, max_product_bytes=MAX_PRODUCT_BYTES, timeout=stage_timeout, objective=objective)
+    rollout = dict(sample_size=1, exploration_fraction=0, success_threshold=1)
+    module = "orchestrator.operators"
+    return dict(
+        select={"use": "latest_accepted"},
+        filter={"use": "resource_guard"},
+        rollout=dict(module=module, name="ProfileRollout", config=rollout),
+        diagnose=dict(module=module, name="PerformanceDiagnoser", config=diagnosis),
+        optimize=dict(module=module, name="PerformanceOptimizer", config=optimization),
+        gate=dict(module=module, name="PerformanceGate", config={}),
+    )

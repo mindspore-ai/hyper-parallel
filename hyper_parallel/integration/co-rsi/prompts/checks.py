@@ -14,7 +14,7 @@
 # limitations under the License.
 # ============================================================================
 
-"""Share output checks between prompt generation and delivery validation."""
+"""统一解析角色交付声明并校验实际产物。"""
 
 import math
 import re
@@ -31,11 +31,12 @@ from util import checked_type, json_object, require
 
 
 def _finite(value):
+    """只接受有限整数或浮点数，排除布尔值。"""
     return type(value) in (int, float) and math.isfinite(value)
 
 
 def validate_reference(record: dict, steps: int, reference: dict | None = None) -> dict:
-    """Validate contiguous reference records and optional HF precision parity."""
+    """检查逐步训练记录，提供原生参考时逐步对照输入和精度。"""
     initial = record.get("initial_state")
     require(isinstance(initial, str) and bool(initial), "Missing initial state digest")
     records = record.get("steps")
@@ -58,7 +59,7 @@ def validate_reference(record: dict, steps: int, reference: dict | None = None) 
 
 
 def validate_single_device(record: dict) -> dict:
-    """Validate forward parity and smoke loss, or a documented OOM."""
+    """检查单卡前向精度和训练损失，显存不足时要求提供失败原因。"""
     if record.get("status") == "OUT_OF_MEMORY":
         reason = record.get("reason")
         require(isinstance(reason, str) and bool(reason.strip()), "Missing single-card OOM evidence")
@@ -96,7 +97,7 @@ def hardware_info(content, workspace):
 
 
 def validate_hardware(record: dict) -> None:
-    """Validate the hardware fields consumed by MFU scoring."""
+    """核对 MFU 计算所需的设备峰值、单位和来源。"""
     for key in ("device", "source", "source_quote"):
         require(isinstance(record.get(key), str) and bool(record[key].strip()), f"Missing {key}")
     require(record.get("unit") == "dense_tflops_per_die", "Invalid hardware unit")
@@ -105,7 +106,7 @@ def validate_hardware(record: dict) -> None:
 
 
 def validate_evaluation(settings: dict) -> None:
-    """Validate the grading configuration before scoring any snapshots."""
+    """在评分前校验硬件、分配器与参与设备数。"""
     validate_hardware(settings["hardware"])
     require(isinstance(settings["allocator_conf"], str), "Expected an allocator configuration string")
     integer(settings.get("world_size"), "world_size", 1)
@@ -139,16 +140,16 @@ def distributed_replay(content, workspace):
 
 
 def validate_replay(record: dict, parallel: dict, reference: dict, steps: int) -> dict:
-    """Validate recommended layout and per-step HF parity together."""
+    """核对分布式回放的并行配置和逐步精度。"""
     require(record.get("parallel") == parallel, "Replay differs from recommended layout")
     return validate_reference(record, steps, reference)
 
 
-EXPERIENCE_FIELDS = ("what", "reference", "change", "expectation", "actual", "experience")
+EXPERIENCE_FIELDS = ("reference", "change", "expectation", "actual", "experience")
 
 
 def experience_summary(content, workspace):
-    """经验记录的六个字段均为非空白文本，允许用自然语言说明信息缺失。"""
+    """经验记录的五个字段均为非空白文本，允许用自然语言说明信息缺失。"""
     record = json_object(content)
     for key in EXPERIENCE_FIELDS:
         value = record.get(key)
@@ -162,14 +163,14 @@ CHECKS = {check.__name__: check for check in (
 
 
 def check_output(content: bytes, *, checks: list | tuple, workspace) -> None:
-    """Validate any declared output through the same named check functions."""
+    """按声明的检查名称校验产物内容。"""
     require(bool(content.strip()), "Empty output file")
     for name in checks:
         CHECKS[name](content, workspace)
 
 
 def parse_output_declarations(prompt: str) -> list[dict]:
-    """Read output declarations directly from the role prompt."""
+    """从角色模板的输出段读取 JSON 声明，空段表示没有必需文件。"""
     sections = re.split(r"^## 输出[ \t]*\r?$", prompt, flags=re.MULTILINE)
     require(len(sections) == 2, "Expected one required output section")
     output_sections = re.split(r"^## 要求[ \t]*\r?$", sections[1], flags=re.MULTILINE)
@@ -183,7 +184,7 @@ def parse_output_declarations(prompt: str) -> list[dict]:
 
 @dataclass(frozen=True)
 class RequiredOutput:
-    """One file declared by the prompt, with its destination and content rules."""
+    """描述一个必需产物的路径、归属范围和校验方式。"""
 
     path: str
     scope: str
@@ -192,16 +193,16 @@ class RequiredOutput:
 
     @property
     def artifact(self) -> str:
-        """Return the file's path relative to the session archive."""
+        """返回产物相对于当前会话归档目录的路径。"""
         return f"outputs/{self.path}"
 
     def validate(self, content: bytes, workspace: Path) -> None:
-        """Run the checks described in the rendered prompt."""
+        """按模板声明的顺序执行该文件的全部检查。"""
         check_output(content, checks=self.checks, workspace=workspace)
 
 
 def parse_required_outputs(prompt: str) -> list[RequiredOutput]:
-    """Validate file declarations before rendering or agent execution."""
+    """校验文件声明、检查名称和路径唯一性。"""
     declarations = parse_output_declarations(prompt)
     outputs = []
     for item in declarations:
