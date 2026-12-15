@@ -1215,6 +1215,26 @@ class TestAllReduceParamGroup(unittest.TestCase):
         self.assertIsNone(group.fused_buffer)
 
 
+    def test_all_reduce_adopts_only_the_matching_grouped_reduce_scatter_output(self):
+        """Reuse an aligned output with matching view offsets and reject shifted views."""
+        parameters = [_fake_param(torch.ones(64)) for _ in range(2)]
+        output = torch.arange(128, dtype=torch.float32)
+        shared = SimpleNamespace(output=output)
+        for index, parameter in enumerate(parameters):
+            parameter.reduce_scatter_comm_ctx.shared = shared
+            parameter.reduce_scatter_comm_ctx.reduce_scatter_output = output.narrow(0, index * 64, 64)
+
+        group = AllReduceParamGroup(_FakeGroup(size=2), parameters, dist.ReduceOp.AVG)
+        group.allocate_fused_buffer(torch.device("cpu"))
+        self.assertTrue(group.uses_reduce_scatter_output)
+        self.assertIs(group.fused_buffer, output)
+
+        parameters[1].reduce_scatter_comm_ctx.reduce_scatter_output = output.narrow(0, 63, 64)
+        group.allocate_fused_buffer(torch.device("cpu"))
+        self.assertFalse(group.uses_reduce_scatter_output)
+        torch.testing.assert_close(group.fused_buffer, torch.zeros_like(output))
+
+
 class TestParamGroupReset(unittest.TestCase):
     """Cover iteration reset ownership and persistent AllGather storage."""
 
