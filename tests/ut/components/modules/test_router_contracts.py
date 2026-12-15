@@ -28,13 +28,11 @@ from hyper_multicore.modules.mega_gate import MegaGate as CoreMegaGate
 
 from examples.torch.module_family.config import GateConfig, MegaGateConfig
 from hyper_parallel.components.modules import get_family_build_info
+from hyper_parallel.components.modules.module_family import get_module_family
 from hyper_parallel.components.modules.moe.router import (
     Gate, GateModule, MegaGateModule, routing_scores, select_topk_scores,
 )
-from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41TopKRouter
-from hyper_parallel.models.module_build import prepare_model_components
-from hyper_parallel.models.replacement import ModuleReplacementRequest
-from hyper_parallel.components.modules.module_family import get_module_family
+from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import deepseek_v41_gate
 from tests.common.mark_utils import arg_mark
 
 
@@ -142,7 +140,7 @@ class TestRouterContracts(unittest.TestCase):
         config = SimpleNamespace(hidden_size=4, num_local_experts=6, num_experts_per_tok=2,
                                  scoring_func="sigmoid", routed_scaling_factor=1.5,
                                  v41_vision_enabled=True, router_aux_loss_coef=0.0, router_bias_update_rate=0.0)
-        model = DeepseekV41TopKRouter(config).eval()
+        model = deepseek_v41_gate(config=config).eval()
         nn.init.normal_(model.weight, std=0.2)
         model.bias.data.copy_(torch.arange(6).float() * 0.1)
         model.bias_vl.data.copy_(-torch.arange(6).float() * 0.1)
@@ -182,21 +180,14 @@ class TestRouterContracts(unittest.TestCase):
                         scoring_func="sqrtsoftplus", routed_scaling_factor=1.5,
                         v41_vision_enabled=vision, router_aux_loss_coef=0.03, router_bias_update_rate=0.01,
                     )
-                    reference = DeepseekV41TopKRouter(config)
+                    reference = deepseek_v41_gate(config=config)
                     nn.init.normal_(reference.weight, std=0.2)
                     reference.bias.data.copy_(torch.linspace(-0.3, 0.3, 6))
                     if vision:
                         reference.bias_vl.data.copy_(-reference.bias)
                     source = deepcopy(reference)
                     rng = torch.random.get_rng_state()
-                    model, _ = prepare_model_components(nn.Sequential(source), {
-                        "module_replacement_requests": (
-                            ModuleReplacementRequest(("0",), Gate, kwargs={
-                                "megakernel": megakernel,
-                            }),
-                        ),
-                    })
-                    member = model[0]
+                    member = Gate(module=source, megakernel=megakernel)
                     torch.testing.assert_close(torch.random.get_rng_state(), rng, atol=0, rtol=0)
                     self.assertIs(member.weight, source.weight,
                                   f"Projection identity changed: expected {id(source.weight)}, got {id(member.weight)}")

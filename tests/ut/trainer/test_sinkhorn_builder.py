@@ -26,7 +26,7 @@ from hyper_parallel.components.optim.mixed_precision_optimizer import Float16Opt
 from hyper_parallel.core.optimizer import get_hyper_optimizer
 from hyper_parallel.core.optimizer.muon import Muon
 from hyper_parallel.core.optimizer.sinkhorn import Sinkhorn
-from hyper_parallel.models.deepseek_v41.adapter.optim.headwise_muon import build_reshape_fn
+from hyper_parallel.models.deepseek_v41.components.headwise_muon import build_reshape_fn
 from hyper_parallel.trainer.config.target import Target
 
 

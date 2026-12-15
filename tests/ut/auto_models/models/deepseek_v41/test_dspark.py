@@ -16,8 +16,6 @@
 
 from __future__ import annotations
 
-import functools
-import json
 import re
 import tempfile
 import unittest
@@ -29,9 +27,10 @@ import torch
 from torch import nn
 
 from hyper_parallel import init_empty_weights
+from hyper_parallel.components.modules.module_family import get_family_build_info
 from hyper_parallel.data.constants import IGNORE_INDEX
-from hyper_parallel.models.deepseek_v41.adapter.validation.cropped_model import build_layer_cropped_config
-from hyper_parallel.models.deepseek_v41.dspark import DeepseekV41DSpark
+from hyper_parallel.models.deepseek_v41.configuration_deepseek_v41 import build_config
+from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41DSpark
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41ForCausalLM
 
 
@@ -182,7 +181,7 @@ class DSparkComponentTest(unittest.TestCase):
             captured.append(target.detach().clone())
             return original(logits, target, **kwargs)
 
-        with patch("hyper_parallel.models.deepseek_v41.dspark.functional.cross_entropy",
+        with patch("hyper_parallel.models.deepseek_v41.modeling_deepseek_v41.functional.cross_entropy",
                    side_effect=_spy):
             _, metrics = dspark(hiddens, input_ids, labels, embeds, head)
         got = torch.cat(captured).view(batch, seq, 2)
@@ -223,122 +222,6 @@ class DSparkComponentTest(unittest.TestCase):
         config.v41_dspark_block_size = 0
         with self.assertRaises(ValueError):
             DeepseekV41DSpark(config, mlp_factory=lambda: _TinyMlp(config.hidden_size))
-
-
-def _write_engram_assets(
-        directory: str,
-        num_hidden_layers: int = 4,
-        layer_ids: tuple[int, ...] = (1,),
-        head_dim: int = 4,
-) -> Path:
-    """Write a minimal but internally consistent scaled Engram asset."""
-    available_primes = (
-        [[17, 19], [23, 29]],
-        [[31, 37], [41, 43]],
-    )
-    if len(layer_ids) > len(available_primes):
-        raise ValueError("the test asset helper supports at most two Engram layers")
-    primes = list(available_primes[:len(layer_ids)])
-    assets = {
-        "source_model_type": "deepseek_v41",
-        "num_hidden_layers": num_hidden_layers,
-        "layer_ids": list(layer_ids),
-        "bucket_base": 16,
-        "max_ngram_size": 3,
-        "num_heads": 2,
-        "head_dim": head_dim,
-        "primes": primes,
-        "num_embeddings": [
-            sum(value for row in layer_primes for value in row)
-            for layer_primes in primes
-        ],
-        "multipliers": [[101, 103, 107] for _ in layer_ids],
-        "token_map": list(range(64)),
-        "pad_token_id": 0,
-    }
-    path = Path(directory) / "engram.json"
-    path.write_text(json.dumps(assets), encoding="utf-8")
-    return path
-
-
-def _write_released_config(directory: str) -> Path:
-    """Write a release-shaped config whose dimensions have exact crop ratios."""
-    text_config = {
-        "vocab_size": 64,
-        "hidden_size": 256,
-        "moe_intermediate_size": 128,
-        "num_hidden_layers": 40,
-        # Drafter hyper-parameters as published in DeepSeek-V4.1-Flash.
-        "num_nextn_predict_layers": 3,
-        "dspark_block_size": 5,
-        "dspark_noise_token_id": 63,
-        "dspark_target_layer_ids": [37, 38, 39],
-        "dspark_markov_rank": 256,
-        "dspark_n_routed_experts": 128,
-        "dspark_num_experts_per_tok": 3,
-        "num_attention_heads": 32,
-        "num_key_value_heads": 1,
-        "head_dim": 64,
-        "qk_rope_head_dim": 32,
-        "q_lora_rank": 128,
-        "o_lora_rank": 128,
-        "o_groups": 8,
-        "hidden_act": "silu",
-        "swiglu_limit": 10.0,
-        "rms_norm_eps": 1.0e-6,
-        "attention_bias": False,
-        "attention_dropout": 0.0,
-        "initializer_range": 0.02,
-        "tie_word_embeddings": False,
-        "max_position_embeddings": 4096,
-        "rope_theta": 10000.0,
-        "rope_scaling": None,
-        "n_routed_experts": 384,
-        "n_shared_experts": 1,
-        "num_experts_per_tok": 6,
-        "scoring_func": "sqrtsoftplus",
-        "norm_topk_prob": True,
-        "routed_scaling_factor": 1.5,
-        "sliding_window": 128,
-        "compress_ratios": [0, 0] + [2] * 18 + [1] * 20 + [0] * 3,
-        "compress_rope_theta": 160000.0,
-        "kv_source_layer_ids": [2, 8, 14, 20],
-        "index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36],
-        "index_n_heads": 32,
-        "index_head_dim": 64,
-        "index_topk": 512,
-        "candidate_source_layer_id": 20,
-        "candidate_topk_blocks": 2048,
-        "candidate_block_size": 8,
-        "hc_mult": 4,
-        "hc_sinkhorn_iters": 20,
-        "hc_eps": 1.0e-6,
-        "engram_layer_ids": [1, 14],
-        "engram_head_dim": 32,
-    }
-    source = {
-        "model_type": "deepseek_v41",
-        "pad_token_id": 0,
-        "bos_token_id": 1,
-        "eos_token_id": 2,
-        "image_token_id": 3,
-        "text_config": text_config,
-        "vision_config": {
-            "num_hidden_layers": 32,
-            "hidden_size": 128,
-            "num_attention_heads": 16,
-            "intermediate_size": 192,
-            "patch_size": 14,
-            "rope_theta": 10000.0,
-            "downsample_ratio": 3,
-            "max_image_tokens": 1024,
-            "min_pixels": 295936,
-            "max_wh_ratio": None,
-        },
-    }
-    path = Path(directory) / "config.json"
-    path.write_text(json.dumps(source), encoding="utf-8")
-    return path
 
 
 # Leaf parameter names of the released DeepSeek-V4.1-Flash drafter, taken from
@@ -423,20 +306,30 @@ class TestDrafterMatchesReleasedLayout(unittest.TestCase):
     """
 
     @staticmethod
-    def _drafter_leaves() -> set:
-        """Build the drafter on meta and collapse index positions to "N"."""
-        from hyper_parallel.models.deepseek_v41.adapter.validation.cropped_model import (  # pylint: disable=C0415
-            build_deepseek_v41_validation_config,
+    def _model(depth: int) -> DeepseekV41ForCausalLM:
+        """Use a small explicit backbone and the real drafter MoE on meta."""
+        fields = vars(_small_config())
+        fields.update(
+            num_hidden_layers=4, n_routed_experts=8, num_experts_per_tok=2, moe_intermediate_size=32,
+            v41_compress_ratios=[0, 0, 2, 2], v41_kv_source_layer_ids=[2], v41_index_source_layer_ids=[2],
+            v41_vision_enabled=True, v41_vision_num_hidden_layers=1, v41_vision_hidden_size=32,
+            v41_vision_num_attention_heads=4, v41_vision_intermediate_size=64, v41_vision_patch_size=14,
+            v41_vision_rope_theta=10000.0, v41_vision_downsample_ratio=3,
+            v41_engram_layer_ids=[], v41_engram_head_dim=8, v41_dspark_depth=depth, v41_dspark_top_k=2,
+            v41_dspark_n_routed_experts=4, v41_dspark_target_layer_ids=[1, 2, 3] if depth else [],
         )
         with tempfile.TemporaryDirectory() as directory:
-            config_path = _write_released_config(directory)
-            assets = _write_engram_assets(directory, num_hidden_layers=40, head_dim=8)
-            config = build_deepseek_v41_validation_config(
-                str(config_path.parent), str(assets), dspark_depth=3, enable_vision=True)
+            path = Path(directory) / "engram.json"
+            path.write_text('{"source_model_type":"deepseek_v41","head_dim":8,"layer_ids":[],'
+                            '"num_embeddings":[],"bucket_base":16}', encoding="utf-8")
+            config = build_config(fields, str(path))
             with init_empty_weights():
-                model = DeepseekV41ForCausalLM(config)
-            return {re.sub(r"\.\d+\.", ".N.", name)
-                    for name, _ in model.dspark.named_parameters()}
+                return DeepseekV41ForCausalLM(config)
+
+    def _drafter_leaves(self) -> set:
+        """Collapse stage and expert indices in drafter checkpoint names."""
+        model = self._model(3)
+        return {re.sub(r"\.\d+\.", ".N.", name) for name, _ in model.dspark.named_parameters()}
 
     def test_every_released_name_is_accounted_for(self):
         """No released parameter family is silently missing."""
@@ -453,155 +346,22 @@ class TestDrafterMatchesReleasedLayout(unittest.TestCase):
         mapped = set(_DRAFTER_RENAMES.values())
         self.assertEqual(sorted(ours - mapped - _OURS_ONLY), [])
 
-    def test_hyperparameters_match_the_release(self):
-        """Depth, block width, expert counts and the noise token come from the release."""
-        with tempfile.TemporaryDirectory() as directory:
-            config_path = _write_released_config(directory)
-            released = json.loads(config_path.read_text(encoding="utf-8"))["text_config"]
-            assets = _write_engram_assets(directory, num_hidden_layers=40, head_dim=8)
-            from hyper_parallel.models.deepseek_v41.adapter.validation.cropped_model import (  # pylint: disable=C0415
-                build_deepseek_v41_validation_config,
-            )
-            config = build_deepseek_v41_validation_config(
-                str(config_path.parent), str(assets), dspark_depth=3)
-        self.assertEqual(config.v41_dspark_block_size, released["dspark_block_size"])
-        self.assertEqual(config.v41_dspark_markov_rank, released["dspark_markov_rank"])
-        self.assertEqual(config.v41_dspark_noise_token_id, released["dspark_noise_token_id"])
-        self.assertEqual(config.v41_dspark_target_layer_ids, released["dspark_target_layer_ids"])
-        self.assertEqual(config.v41_dspark_n_routed_experts,
-                         min(released["dspark_n_routed_experts"], 16))
-
-
-class TestDSparkCropSwitches(unittest.TestCase):
-    """The crop entry carries the DSpark drafter switches into the config."""
-
-    @staticmethod
-    def _build(**kwargs):
-        """Build a validation config from the release-shaped fixtures."""
-        with tempfile.TemporaryDirectory() as directory:
-            config_path = _write_released_config(directory)
-            assets = _write_engram_assets(directory, num_hidden_layers=40, head_dim=8)
-            from hyper_parallel.models.deepseek_v41.adapter.validation.cropped_model import (  # pylint: disable=C0415
-                build_deepseek_v41_validation_config,
-            )
-            return build_deepseek_v41_validation_config(
-                str(config_path.parent), str(assets), **kwargs)
-
-    def test_drafter_is_off_by_default(self):
-        """No drafter parameters are requested unless depth is positive."""
-        config = self._build()
-        self.assertEqual(config.v41_dspark_depth, 0)
-        self.assertEqual(config.v41_dspark_target_layer_ids, [])
-
-    def test_depth_populates_the_released_layout(self):
-        """A positive depth targets the last three layers, as released."""
-        config = self._build(dspark_depth=1)
-        self.assertEqual(config.v41_dspark_depth, 1)
-        self.assertEqual(config.v41_dspark_target_layer_ids, [37, 38, 39])
-        self.assertEqual(config.v41_dspark_window, 128)
-        self.assertLessEqual(config.v41_dspark_top_k, config.v41_dspark_n_routed_experts)
-
     def test_model_builds_the_drafter_only_when_depth_is_positive(self):
-        """The config field must actually reach the model, not just the config.
-
-        A run with the drafter silently absent looks like a run with the
-        drafter present but ineffective, so assert the object exists.
+        """Feature: DSpark construction with the V4.1 gate family.
+        Description: Build the real backbone with and without a draft stage.
+        Expectation: Each gate uses its own expert count and receives one model initialization.
         """
-        from hyper_parallel.models.deepseek_v41.adapter.validation.cropped_model import (  # pylint: disable=C0415
-            build_deepseek_v41_validation_config,
-        )
-        with tempfile.TemporaryDirectory() as directory:
-            config_path = _write_released_config(directory)
-            assets = _write_engram_assets(directory, num_hidden_layers=40, head_dim=8)
-            build = functools.partial(
-                build_deepseek_v41_validation_config, str(config_path.parent), str(assets))
-            with init_empty_weights():
-                off = DeepseekV41ForCausalLM(build())
-                on = DeepseekV41ForCausalLM(build(dspark_depth=1))
-        self.assertIsNone(off.dspark)
+        self.assertIsNone(self._model(0).dspark)
+        on = self._model(1)
         self.assertIsInstance(on.dspark, DeepseekV41DSpark)
+        self.assertEqual(on.config.v41_dspark_target_layer_ids, [1, 2, 3])
         self.assertGreater(on.dspark_loss_coeff, 0.0)
-
-    def test_explicit_targets_override_the_default(self):
-        """Callers can point the drafter at other backbone layers."""
-        config = self._build(dspark_depth=1, dspark_target_layer_ids=[10, 11])
-        self.assertEqual(config.v41_dspark_target_layer_ids, [10, 11])
+        for gate, experts in ((on.model.layers[0].mlp.gate, 8), (on.dspark.stages[0].mlp.gate, 4)):
+            info = get_family_build_info(gate)
+            self.assertEqual((info.origin, info.resolved.variant), ("direct", "local"))
+            self.assertEqual(gate.tokens_per_expert.shape, (2, experts))
+            self.assertFalse(getattr(gate, "_hp_reset_after_materialization", False))
 
 
 if __name__ == "__main__":
     unittest.main()
-
-
-
-class TestHFLayerCropConfig(unittest.TestCase):
-    """Exercise the real config helpers after upstream crop API changes."""
-
-    def test_released_engram_assets_preserve_table_shapes(self) -> None:
-        """Feature: HF prefix crop with Engram.
-
-        Description: Retain an Engram layer with released-size Host hashing assets.
-        Expectation: Keep the original table shape and reject scaled assets.
-        """
-        with tempfile.TemporaryDirectory() as directory:
-            source = json.loads(_write_released_config(directory).read_text(encoding="utf-8"))
-            text = source["text_config"]
-            text.update(engram_num_embeddings=[100000, 101000], engram_vocab_size=4096)
-            assets = {
-                "source_model_type": source["model_type"], "num_hidden_layers": text["num_hidden_layers"],
-                "layer_ids": text["engram_layer_ids"], "num_embeddings": text["engram_num_embeddings"],
-                "head_dim": text["engram_head_dim"], "bucket_base": text["engram_vocab_size"],
-                "table_pad_multiple": 1,
-            }
-            path = Path(directory) / "released_engram.json"
-            path.write_text(json.dumps(assets), encoding="utf-8")
-            destination = Path(directory) / "crop"
-            config = build_layer_cropped_config(
-                source, destination, text_layers=2, vision_layers=2,
-                engram_assets_path=str(path), engram_storage_backend="host",
-            )
-            self.assertEqual(config.v41_engram_layer_ids, [1], "The crop must retain the first Engram layer")
-            self.assertEqual(config.v41_engram_num_embeddings, [text["engram_num_embeddings"][0]],
-                             "HF loading must not resize the retained table")
-            self.assertEqual(config.engram_storage_backend, "host", "Host storage must reach the model config")
-            for field, value in (("head_dim", 1), ("bucket_base", 2), ("padded_num_embeddings", [1, 2])):
-                with self.subTest(field=field):
-                    path.write_text(json.dumps(dict(assets, **{field: value})), encoding="utf-8")
-                    with self.assertRaisesRegex(ValueError, "Released Engram assets"):
-                        build_layer_cropped_config(source, destination, text_layers=2, engram_assets_path=str(path))
-
-    def test_retained_engram_requires_released_assets(self) -> None:
-        """Feature: HF prefix crop with Engram.
-
-        Description: Request two decoder layers without released hashing metadata.
-        Expectation: Fail before constructing or reading a differently sized table.
-        """
-        with tempfile.TemporaryDirectory() as directory:
-            source = json.loads(_write_released_config(directory).read_text(encoding="utf-8"))
-            with self.assertRaisesRegex(ValueError, "released hashing assets"):
-                build_layer_cropped_config(source, Path(directory) / "crop", text_layers=2)
-
-    def test_vision_depth_and_original_dimensions(self) -> None:
-        """
-        Feature: Runtime HF prefix-layer crop configuration.
-        Description: Build real configs with zero, two or three vision layers using current upstream helpers.
-        Expectation: Requested depths are applied without resizing text, vision or expert dimensions.
-        """
-        with tempfile.TemporaryDirectory() as directory:
-            source = json.loads(_write_released_config(directory).read_text(encoding="utf-8"))
-            source["text_config"]["engram_vocab_size"] = 1024
-            for depth in (0, 2, 3):
-                with self.subTest(vision_layers=depth):
-                    destination = Path(directory) / f"crop_{depth}"
-                    config = build_layer_cropped_config(source, destination, text_layers=1, vision_layers=depth)
-                    self.assertEqual(config.num_hidden_layers, 1,
-                                     f"text depth={config.num_hidden_layers}, expected=1")
-                    self.assertEqual(config.hidden_size, 256,
-                                     f"hidden size={config.hidden_size}, expected=256")
-                    self.assertEqual(config.num_local_experts, 384,
-                                     f"experts={config.num_local_experts}, expected=384")
-                    self.assertEqual(config.v41_vision_enabled, depth > 0,
-                                     f"vision enabled={config.v41_vision_enabled}, expected={depth > 0}")
-                    self.assertEqual(config.v41_vision_num_hidden_layers, depth,
-                                     f"vision depth={config.v41_vision_num_hidden_layers}, expected={depth}")
-                    self.assertEqual(config.v41_vision_hidden_size, 128,
-                                     f"vision width={config.v41_vision_hidden_size}, expected=128")

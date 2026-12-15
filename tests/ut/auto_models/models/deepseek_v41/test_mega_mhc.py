@@ -20,10 +20,8 @@ import torch
 from torch import nn
 
 from hyper_parallel.components.modules.mhc import pipelined_mhc_post
-from hyper_parallel.models.deepseek_v41.adapter.distributed.mega_mhc import (
-    DeepseekV41HyperMegaMhc,
-)
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
+    DeepseekV41HyperMegaMhc,
     DeepseekV41PipelinedHyperConnection,
 )
 from hyper_parallel.models.replacement import (
@@ -135,7 +133,7 @@ class TestDeepseekV41HyperMegaMhc(unittest.TestCase):
     def test_yaml_target_resolves_declarative_replacement(self):
         """Resolve the HyperMegaMhc adapter through the generic YAML target channel."""
         target = (
-            "hyper_parallel.models.deepseek_v41.adapter.distributed.mega_mhc."
+            "hyper_parallel.models.deepseek_v41.modeling_deepseek_v41."
             "DeepseekV41HyperMegaMhc"
         )
 

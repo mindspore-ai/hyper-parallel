@@ -66,24 +66,11 @@ _CONFIG_KWARG_NAMES = (
 # checkpoint, so it carries no pretrained path.
 _MODEL_PATH_ALIASES = ("pretrained_model_name_or_path", "config_path")
 
-# The config a recipe's own factory builds, for the factories whose model
-# ``AutoConfig`` cannot resolve: the path beside ``_target_`` is then a
-# directory Transformers refuses, and the shape the run really trains is the
-# one this function returns.  DeepSeek-V4.1 is the case that forced it:
-# Transformers 5.14.1 has no ``deepseek_v41``, and the factory's arguments are
-# a recipe for deriving the shape (a divisor and an expert count) rather than
-# the canonical fields :func:`_explicit_overrides` can harvest, so nothing
-# short of calling it knows what the run builds.  A factory is consulted
-# BEFORE ``AutoConfig``, because where both answer they answer differently and
-# the factory is the one that says what the run trains: V4.1's crops the
-# released model eightfold, and the released config would price a model nobody
-# runs.  One line a family, and the entry is the declaration that the two are
-# a pair.
+# Model-owned factories resolve custom architectures that AutoConfig cannot
+# identify. Use the same explicit recipe fields and Engram metadata as training.
 _CONFIG_FACTORIES = {
-    "hyper_parallel.models.deepseek_v41.adapter.validation.cropped_model."
-    "build_cropped_deepseek_v41":
-        "hyper_parallel.models.deepseek_v41.adapter.validation.cropped_model."
-        "build_deepseek_v41_validation_config",
+    "hyper_parallel.models.deepseek_v41.modeling_deepseek_v41.load_model":
+        "hyper_parallel.models.deepseek_v41.modeling_deepseek_v41.build_config",
 }
 
 # Canonical text-tower fields, with the Transformers aliases that carry them.

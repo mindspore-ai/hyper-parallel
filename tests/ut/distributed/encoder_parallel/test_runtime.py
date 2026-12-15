@@ -25,12 +25,12 @@ from hyper_parallel.core.dtensor.device_mesh import _DEVICE_MESH_MAP, init_devic
 from hyper_parallel.distributed.encoder_parallel.batch_input import EncoderParallelInputAdapter
 from hyper_parallel.distributed.encoder_parallel.config import EncoderParallelConfig
 from hyper_parallel.distributed.encoder_parallel.runtime import EncoderParallelRuntime
-from hyper_parallel.models.deepseek_v41.adapter.data.image_processor import image_token_types
-from hyper_parallel.models.deepseek_v41.adapter.data.runtime import DeepseekV41Runtime
-from hyper_parallel.models.deepseek_v41.adapter.distributed.encoder_parallel import (
+from hyper_parallel.models.deepseek_v41.data.image_processor import image_token_types
+from hyper_parallel.models.deepseek_v41.data.processor import DeepseekV41Runtime
+from hyper_parallel.models.deepseek_v41.components.vision_attention import (
     get_deepseek_v41_encoder_parallel_spec,
 )
-from hyper_parallel.models.deepseek_v41.vision import (
+from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
     DeepseekV41VisionAligner,
     DeepseekV41VisionTower,
 )
@@ -43,14 +43,14 @@ _VISUAL_RECIPE_RULE = """
 match: "model.vision.blocks.*.attn"
 replace:
   kind: module
-  source_type: hyper_parallel.models.deepseek_v41.vision.DeepseekV41VisionAttention
+  source_type: hyper_parallel.models.deepseek_v41.components.vision_attention.DeepseekV41VisionAttention
   implementation:
     _target_: >-
-      hyper_parallel.models.deepseek_v41.adapter.distributed.encoder_parallel.replace_vision_attention
+      hyper_parallel.models.deepseek_v41.components.vision_attention.replace_vision_attention
 """
 
 
-def _make_model(*, apply_recipe: bool = True, vision_depth: int = 2):
+def _make_model(*, apply_recipe: bool = True, vision_depth: int = 2, direct: bool = False):
     """Build a minimal DeepSeek-V4.1 facade with a real vision tower."""
     config = SimpleNamespace(v41_vision_hidden_size=8, v41_vision_patch_size=2,
                              v41_vision_num_attention_heads=2, v41_vision_rope_theta=10000.0,
@@ -59,12 +59,12 @@ def _make_model(*, apply_recipe: bool = True, vision_depth: int = 2):
     facade = nn.Module()
     facade.config = SimpleNamespace(model_type="deepseek_v41", architectures=["DeepseekV41ForCausalLM"])
     facade.model = nn.Module()
-    facade.model.vision = DeepseekV41VisionTower(config)
+    facade.model.vision = DeepseekV41VisionTower(config, direct=direct)
     facade.model.aligner = DeepseekV41VisionAligner(config)
     facade.model.image_start = nn.Parameter(torch.zeros(8))
     facade.model.image_end = nn.Parameter(torch.zeros(8))
     facade.model.image_newline = nn.Parameter(torch.zeros(8))
-    if not apply_recipe:
+    if direct or not apply_recipe:
         return facade
     entry = resolve_component(yaml.safe_load(_VISUAL_RECIPE_RULE), annotation=PlanOverride,
                               path="$.plan_overrides[0]")
@@ -81,8 +81,8 @@ class TestEncoderRuntime(unittest.TestCase):
     """Check a complete local encode/route path and its inactive mode."""
 
     def setUp(self) -> None:
-        """Build an unsharded local runtime with replaced attention blocks."""
-        self.model = _make_model()
+        """Build an unsharded local runtime with directly constructed attention blocks."""
+        self.model = _make_model(direct=True)
         mesh = init_device_mesh("cpu", (1, 1, 1), mesh_dim_names=("dp", "cp", "tp"),
                                 rank_list=(0,), init_backend=False)
         context = SimpleNamespace(device_mesh=mesh, cp_size=1, tp_size=1, cp_rank=0, tp_rank=0,
@@ -99,10 +99,10 @@ class TestEncoderRuntime(unittest.TestCase):
         """Evict backend-less cached sub-meshes so later suites rebuild real groups."""
         _DEVICE_MESH_MAP.clear()
 
-    def test_recipe_wrapper_keeps_native_forward_and_backward(self):
-        """Feature: recipe-selected ViT wrapper preserves the native path.
+    def test_direct_family_keeps_native_forward_and_backward(self):
+        """Feature: directly constructed ViT attention preserves the native path.
 
-        Description: Compare the real recipe replacement with no recipe action.
+        Description: Compare the direct family with the native tower.
         Expectation: Inactive-context outputs and patch gradients match exactly.
         """
         native = _make_model(apply_recipe=False)
@@ -238,6 +238,7 @@ class TestEncoderRuntime(unittest.TestCase):
         Description: Clear the replacement record after installing ViT blocks.
         Expectation: Runtime initialization identifies the missing block FQN.
         """
+        self.model = _make_model()
         self.model._hp_replaced_module_fqns = ()  # pylint: disable=protected-access
         with self.assertRaisesRegex(RuntimeError, "incomplete vision attention replacement.*blocks.0.attn"):
             EncoderParallelRuntime(

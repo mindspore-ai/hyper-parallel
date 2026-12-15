@@ -218,10 +218,6 @@ if __name__ == '__main__':
             'hyper_parallel.models.qwen3_moe': [
                 'recipes/*.yaml', 'generated/*.json', 'generated/*.diff',
             ],
-            'hyper_parallel.models.deepseek_v41': [
-                'generated/*.json', 'generated/*.diff',
-            ],
-            'hyper_parallel.models.deepseek_v41.tools': ['*.sh', '*.yaml', '*.md'],
             'hyper_parallel.tools.dryrun': ['README.md'],
             'hyper_parallel.tools.dryrun.examples': ['*.yaml'],
             'hyper_parallel.auto_parallel': ['op_profiles/*.yaml', 'op_records.yaml'],

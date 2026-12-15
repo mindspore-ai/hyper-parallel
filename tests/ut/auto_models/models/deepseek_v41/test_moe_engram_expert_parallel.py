@@ -32,7 +32,7 @@ except ImportError as exc:
     raise unittest.SkipTest(f"DeepSeek-V4 Transformers dependency unavailable: {exc}") from exc
 
 from hyper_parallel.distributed._builder.rule_resolver import _resolve_local_compute_fn
-from hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel import (
+from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import (
     _deepseek_v41_grouped_expert_forward,
     deepseek_v41_ep_compute_fn,
 )
@@ -50,7 +50,7 @@ replace:
   kind: method
   implementation:
     _target_: >-
-      hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.deepseek_v41_ep_compute_fn
+      hyper_parallel.models.deepseek_v41.deepseek_v41_spec.deepseek_v41_ep_compute_fn
     use_grouped_gemm: {use_grouped_gemm}
 """
 
@@ -143,7 +143,7 @@ class TestV41ClampedGroupedGemm(unittest.TestCase):
         inputs = torch.randn(counts.sum(), experts.hidden_dim, dtype=dtype, requires_grad=True)
         expected_inputs = inputs.detach().clone().requires_grad_()
         grouped = Mock(side_effect=self._cpu_grouped_matmul)
-        with patch("hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.grouped_matmul",
+        with patch("hyper_parallel.models.deepseek_v41.deepseek_v41_spec.grouped_matmul",
                    grouped):
             output = _deepseek_v41_grouped_expert_forward(experts, inputs, counts)
         self.assertEqual(grouped.call_count, 2)
@@ -218,7 +218,7 @@ class TestV41ClampedGroupedGemm(unittest.TestCase):
         inputs = torch.randn(len(indices), config.hidden_size, dtype=dtype, requires_grad=True)
         reference_inputs = inputs.detach().clone().requires_grad_()
         matmul = Mock(side_effect=self._cpu_grouped_matmul)
-        with patch("hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.grouped_matmul",
+        with patch("hyper_parallel.models.deepseek_v41.deepseek_v41_spec.grouped_matmul",
                    matmul):
             actual = experts(inputs, indices)
         self.assertEqual(matmul.call_count, 2 if grouped else 0)
@@ -255,7 +255,7 @@ class TestV41ClampedGroupedGemm(unittest.TestCase):
             experts.gate_up_proj.copy_(torch.tensor([[[2.421875], [-4.40625]]]))
             experts.down_proj.fill_(1.0)
         grouped = Mock(side_effect=self._cpu_grouped_matmul)
-        with patch("hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.grouped_matmul",
+        with patch("hyper_parallel.models.deepseek_v41.deepseek_v41_spec.grouped_matmul",
                    grouped):
             actual = _deepseek_v41_grouped_expert_forward(
                 experts, torch.ones(1, 1, dtype=torch.bfloat16), torch.tensor([1]),
@@ -279,7 +279,7 @@ class TestV41ClampedGroupedGemm(unittest.TestCase):
         )
         ep_mesh = Mock()
         ep_mesh.__getitem__ = Mock(return_value=SimpleNamespace(size=lambda: 2))
-        prefix = "hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel"
+        prefix = "hyper_parallel.models.deepseek_v41.deepseek_v41_spec"
         with patch(f"{prefix}.bind_local_expert_forward") as bind:
             compute = deepseek_v41_ep_compute_fn(
                 module=module, mesh=None, tp_mesh=None, cp_mesh=None,
@@ -311,7 +311,7 @@ class TestV41ClampedGroupedGemm(unittest.TestCase):
                     module.forward = lambda hidden_states, input_ids=None, image_mask=None: hidden_states
                 ep_mesh = Mock()
                 ep_mesh.__getitem__ = Mock(return_value=SimpleNamespace(size=lambda: 2))
-                prefix = "hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel"
+                prefix = "hyper_parallel.models.deepseek_v41.deepseek_v41_spec"
                 with patch(f"{prefix}.bind_local_expert_forward") as bind:
                     compute = _resolve_local_compute_fn(
                         module, spec, mesh=None, mesh_dim_names=(), expert_mesh=ep_mesh,
@@ -353,7 +353,7 @@ class TestV41ClampedGroupedGemm(unittest.TestCase):
         )
         ep_mesh = Mock()
         ep_mesh.__getitem__ = Mock(return_value=SimpleNamespace(size=lambda: 2))
-        prefix = "hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel"
+        prefix = "hyper_parallel.models.deepseek_v41.deepseek_v41_spec"
         with patch(f"{prefix}.bind_local_expert_forward") as bind:
             deepseek_v41_ep_compute_fn(
                 module=module, mesh=None, tp_mesh=None, cp_mesh=None,

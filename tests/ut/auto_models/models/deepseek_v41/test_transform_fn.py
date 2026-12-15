@@ -16,18 +16,13 @@
 
 import unittest
 
-from hyper_parallel.models.deepseek_v41.adapter.data.processor import (
-    DeepseekV41Processor,
-)
-from hyper_parallel.models.deepseek_v41.adapter.data.transform_fn import (
+from hyper_parallel.models.deepseek_v41.data.processor import (
     DeepseekV41PretrainTransform,
+    DeepseekV41Processor,
     build_deepseek_v41_omni_transform,
 )
-from hyper_parallel.models.deepseek_v41.adapter.policies.sharding import (
+from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import (
     build_parameter_sharding_rules,
-)
-from hyper_parallel.models.deepseek_v41.adapter.validation.model_validation_spec import (
-    get_validation_spec,
 )
 
 
@@ -70,23 +65,6 @@ class TestDeepseekV41OmniTransform(unittest.TestCase):
                         max_seq_len=16,
                         sample_alignment_size=sample_alignment_size,
                     )
-
-    def test_validation_replicates_complete_image_fields_across_cp(self) -> None:
-        """Deduplicate complete image tensors while retaining sharded token types."""
-        replicated_fields = set(
-            get_validation_spec().data.cp_replicated_forward_fields
-        )
-        expected_fields = {
-            "pixel_values",
-            "image_patch_offsets",
-            "image_vit_grid_hw",
-            "image_llm_grid_hw",
-            "image_batch_indices",
-            "image_token_starts",
-        }
-
-        self.assertTrue(expected_fields.issubset(replicated_fields))
-        self.assertNotIn("token_types", replicated_fields)
 
     def test_sharding_policy_keeps_aligner_replicated(self) -> None:
         """Keep both visual aligner linears out of CP attention inference."""

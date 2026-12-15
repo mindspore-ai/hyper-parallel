@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import importlib.util
-import json
 import os
 import subprocess
 from collections.abc import Iterator
@@ -25,10 +24,6 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
-
-from tests.common.distributed_launcher import torchrun_case
-
-EXTENDED_LEVEL1 = os.getenv("HP_MEGA_MOE_LEVEL1_EXTENDED", "0") == "1"
 
 
 def activate_multicore_environment(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -57,23 +52,3 @@ def without_inherited_rank_environment() -> Iterator[None]:
         yield
     finally:
         os.environ.update(previous)
-
-
-def run_acceptance_worker(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str, cards: int, worker: str,
-    variant: str | None = None,
-) -> dict:
-    """Run a model worker and require fresh numerical evidence from every rank."""
-    mode = os.getenv("HP_MEGA_MOE_DISPATCH_MODE", "push")
-    result_dir = Path(os.getenv("HP_MEGA_MOE_EVIDENCE_DIR", str(tmp_path))) / case / mode / (variant or "default")
-    result_path = result_dir / f"{case}.json"
-    result_path.unlink(missing_ok=True)
-    monkeypatch.setenv("HP_DYNAMIC_DISPATCH", mode)
-    monkeypatch.setenv("HP_MEGA_MOE_LEVEL1_RESULT", str(result_path))
-    monkeypatch.delenv("HYPER_MULTICORE_SHMEM_HEAP_SIZE", raising=False)
-    activate_multicore_environment(monkeypatch)
-    with without_inherited_rank_environment():
-        torchrun_case(str(Path(__file__).with_name(worker)), case, num_proc=cards)
-    result = json.loads(result_path.read_text(encoding="utf-8"))
-    assert len(result["ranks"]) == cards, f"expected {cards} rank records, got {len(result['ranks'])}."
-    return result

@@ -32,13 +32,13 @@ from hyper_parallel.data.batching.get_batch import OmniParallelBatch
 from hyper_parallel.distributed.encoder_parallel.config import EncoderParallelConfig
 from hyper_parallel.distributed.encoder_parallel.runtime import EncoderParallelRuntime
 from hyper_parallel.distributed.encoder_parallel.transport import EncoderParallelBatchTransport
-from hyper_parallel.models.deepseek_v41.adapter.distributed.encoder_parallel import (
+from hyper_parallel.models.deepseek_v41.components.vision_attention import (
+    DeepseekV41VisionAttention,
     get_deepseek_v41_encoder_parallel_spec,
     replace_vision_attention,
 )
-from hyper_parallel.models.deepseek_v41.vision import (
+from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
     DeepseekV41VisionAligner,
-    DeepseekV41VisionAttention,
     DeepseekV41VisionTower,
 )
 from hyper_parallel.models.replacement import (

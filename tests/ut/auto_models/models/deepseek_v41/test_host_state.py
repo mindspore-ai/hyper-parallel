@@ -22,7 +22,7 @@ import torch
 
 from hyper_parallel.components.modules.engram.host_engram import HostEngramModule
 from hyper_parallel.components.modules.engram.host_state import HostEngramState
-from hyper_parallel.models.deepseek_v41.adapter.engram.host_state import (
+from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import (
     DeepseekV41HostState,
     build_deepseek_v41_external_state,
 )

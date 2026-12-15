@@ -26,8 +26,7 @@ from hyper_parallel.models._transformers.model_builder import (
     _prune_pipeline_parameter_contracts,
     apply_model_infrastructure,
 )
-from hyper_parallel.models.deepseek_v41.adapter.distributed.mega_mhc import DeepseekV41HyperMegaMhc
-from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41ForCausalLM
+from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41ForCausalLM, DeepseekV41HyperMegaMhc
 from hyper_parallel.distributed.mesh import MeshContext
 from tests.common.deepseek_v41_pipeline import make_config
 from tests.common.mark_utils import arg_mark
@@ -69,6 +68,8 @@ class TestPipelinePartition(unittest.TestCase):
             for rank, model in enumerate(stages):
                 mesh = SimpleNamespace(pp_size=4, pp_rank=rank)
                 partition_model(model, mesh, PipelineConfig(split_points=[10, 22, 30]))
+                self.assertIs(model.forward.__func__, type(reference).forward)
+                self.assertIs(model.model.forward.__func__, type(reference.model).forward)
             tokens = torch.randint(1, 64, (1, 8))
             media = {}
             if vision:
