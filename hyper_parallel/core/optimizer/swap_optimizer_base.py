@@ -470,8 +470,8 @@ class PipelineSwapRuntime:
         batch_lists = [list(batch) for batch in batches]
         if not batch_lists:
             return
-        if self._packed_enabled:
-            raise RuntimeError("Delayed per-tensor pipeline requires packed_swap=False.")
+        if self._packed_enabled and any(slot.packed for slot in self._swappable_pipeline_slots(batch_lists)):
+            raise RuntimeError("Delayed per-tensor pipeline cannot consume packed views.")
         if not self.supports_delayed_pipeline(batch_lists):
             raise RuntimeError("Delayed per-tensor pipeline does not support this swap schedule.")
 
@@ -534,7 +534,7 @@ class PipelineSwapRuntime:
             finish_pipeline: Callable[[Any, Callable[[int], None]], None],
     ) -> None:
         """Dispatch delayed compute to the configured transfer backend."""
-        if self._packed_enabled:
+        if self._packed_enabled and (not batches or self._supports_delayed_packed_pipeline(batches)):
             self.run_delayed_packed_pipeline(batches, step_context, consume_batch, finish_pipeline)
             return
         self.run_delayed_per_tensor_pipeline(batches, step_context, consume_batch, finish_pipeline)
@@ -759,6 +759,13 @@ class PipelineSwapRuntime:
         slot.device = storage_tensor.device
         slot.numel = int(storage_tensor.numel())
         slot.storage_nbytes = slot.numel * int(storage_tensor.element_size())
+
+    def allows_packing(self, key: str, tensor: Any) -> bool:
+        """Check the local momentum cap independently of eligibility for swap."""
+        limit = getattr(self.config, "packed_max_numel", None)
+        return self._packed_enabled and (
+            key != "momentum_buffer" or limit is None or self._storage_tensor(tensor).numel() <= limit
+        )
 
     def is_packable_template(self, tensor: Any, min_numel: int) -> bool:
         """Return whether a state shaped like ``tensor`` can use packed staging."""
@@ -1069,9 +1076,9 @@ class PipelineSwapRuntime:
         slot_ids = [id(slot) for slot in swappable_slots]
         if len(slot_ids) != len(set(slot_ids)):
             raise RuntimeError("Delayed optimizer batches contain a duplicate state slot.")
-        if not self._packed_enabled:
+        if not self._packed_enabled or not any(slot.packed for slot in swappable_slots):
             return True
-        return not swappable_slots or self._supports_packed_slots(swappable_slots)
+        return self._supports_packed_slots(swappable_slots)
 
     def _supports_delayed_packed_pipeline(self, batches: Sequence[Sequence[UpdateUnit]]) -> bool:
         """Return whether packed delayed compute can run, including without local transfers."""
@@ -1088,14 +1095,16 @@ class PipelineSwapRuntime:
         return [slot for slot in slots if slot.swappable]
 
     def _supports_packed_slots(self, swappable_slots: Sequence[SwapSlot]) -> bool:
-        """Validate that every swappable slot can use one packed device layout."""
+        """Validate packed views and any direct momentum transfers sharing the step."""
         if len({id(slot) for slot in swappable_slots}) != len(swappable_slots):
             raise RuntimeError("Packed optimizer batches contain a duplicate state slot.")
         devices = {slot.device for slot in swappable_slots}
+        if not any(slot.packed for slot in swappable_slots):
+            return False
         eligible = len(devices) == 1 and None not in devices and all(
-            slot.packed
-            and slot.cpu_tensor is not None
-            and slot.dtype in self._host_buffers
+            slot.cpu_tensor is not None and (
+                slot.dtype in self._host_buffers if slot.packed else not self.allows_packing(slot.name, slot.tensor)
+            )
             for slot in swappable_slots
         )
         # A packed slot always carries a host mirror and a host-buffer dtype once
@@ -1171,6 +1180,12 @@ class PipelineSwapRuntime:
         if ready_event is None:
             raise RuntimeError(f"Packed optimizer batch {batch_index} has no ready event.")
         self.wait_event(ready_event, self.current_stream())
+        # Restore large states only on demand. Prefetching both parity windows
+        # would keep two extra batches of expert momentum on the device.
+        direct = self._packed_batch_plans[batch_index].direct
+        if direct:
+            self.prefetch(direct)
+            self.wait_prefetch(direct)
 
     def activate_packed_batch(self, batch_index: int, staging_index: int) -> None:
         """Bind each swap slot to its slice of one staging arena."""
@@ -1222,6 +1237,10 @@ class PipelineSwapRuntime:
         self._packed_tail_event = chain_event
         if next_index is not None:
             self._packed_ready_events[next_index] = chain_event
+        direct = self._packed_batch_plans[batch_index].direct
+        if direct:
+            self.offload(direct)
+            self.wait_offload(direct)
 
     def wait_packed_offload(self, batch_index: int) -> None:
         """Order the compute stream after a packed transfer chain."""
@@ -1249,6 +1268,10 @@ class PipelineSwapRuntime:
             self.wait_event(self._packed_tail_event, None)
         active_slots: Dict[int, Any] = {}
         for batch_plan in self._packed_batch_plans:
+            if batch_plan.direct:
+                self.wait_prefetch(batch_plan.direct)
+                self.offload(batch_plan.direct)
+                self.wait_offload(batch_plan.direct)
             for region in batch_plan.regions.values():
                 for slot in region.slots:
                     if slot.state in ("device", "d2h"):
@@ -1305,7 +1328,9 @@ class PipelineSwapRuntime:
                     )
                 expected_offset += slot.numel
             regions[dtype] = _PackedBatchRegion(dtype, host_offset, expected_offset - host_offset, slots)
-        return _PackedBatchPlan(regions)
+        direct_slots = [slot for slot in _iter_unique_slots(batch) if slot.swappable and not slot.packed]
+        direct = [UpdateUnit(0, None, None, direct_slots)] if direct_slots else []
+        return _PackedBatchPlan(regions, direct)
 
     def _materialize_staging_arena(self, staging_index: int, total_bytes: int, device: Any) -> _StagingArena:
         """Allocate or resize one packed device staging arena for the requested layout."""
@@ -1395,6 +1420,7 @@ class _PackedBatchPlan:
     """Packed transfer regions for one optimizer pipeline batch."""
 
     regions: Dict[Any, _PackedBatchRegion] = field(default_factory=dict)
+    direct: List[UpdateUnit] = field(default_factory=list)
 
 
 @dataclass
@@ -2121,7 +2147,7 @@ class StateSwapAdapter:
         """Restore one removed checkpoint buffer as a host or device-resident slot."""
         state = self.optimizer.state[param]
         cpu_tensor = self._cast_swappable_tensor_to_cpu(param, saved_tensor)
-        if self.runtime.packed_enabled and self.runtime.is_packable_template(param, self.config.min_numel):
+        if self.runtime.allows_packing(key, param) and self.runtime.is_packable_template(param, self.config.min_numel):
             if self.runtime.is_distributed_tensor(param):
                 logical_tensor = self.runtime.make_empty_state_like(param)
                 slot = self._make_slot(key, logical_tensor)
@@ -2219,7 +2245,7 @@ class StateSwapAdapter:
             swappable = self.runtime.is_packable_template(metadata_tensor, self.config.min_numel)
         else:
             swappable = self.runtime.is_swappable_tensor(tensor, self.config.min_numel)
-        packed = bool(self.runtime.packed_enabled and swappable)
+        packed = swappable and self.runtime.allows_packing(key, metadata_tensor)
         slot = SwapSlot(
             name=key,
             tensor=tensor,

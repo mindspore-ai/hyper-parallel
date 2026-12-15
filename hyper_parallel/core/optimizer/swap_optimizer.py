@@ -37,16 +37,23 @@ class SwapOptimizerConfig:
         packed_swap: Whether to use two packed A/B staging buffers. Defaults to
             ``True``; when ``False``, optimizer states are swapped tensor by
             tensor.
+        packed_max_numel: Largest local Muon momentum eligible for packed
+            staging, in elements. None preserves the default, zero routes all
+            swappable momentum through individual transfers.
     """
 
     swap_times: int = 16
     state_keys: Optional[Sequence[str]] = None
     min_numel: int = 1024
     packed_swap: bool = True
+    packed_max_numel: Optional[int] = None
 
     def __post_init__(self) -> None:
         if self.swap_times <= 0:
             raise ValueError("SwapOptimizerConfig.swap_times must be positive.")
+        if self.packed_max_numel is not None and (
+                type(self.packed_max_numel) is not int or self.packed_max_numel < 0):
+            raise ValueError("SwapOptimizerConfig.packed_max_numel must be a non-negative integer.")
         if self.min_numel < 0:
             raise ValueError("SwapOptimizerConfig.min_numel must be non-negative.")
         object.__setattr__(self, "state_keys", validate_state_keys(self.state_keys))

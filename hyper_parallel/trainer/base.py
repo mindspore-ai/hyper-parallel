@@ -156,6 +156,7 @@ def _to_swap_optimizer_config(config: OptimizerSwapConfig) -> SwapOptimizerConfi
         # config declares ``packed_swap: bool = True``, so pass that default
         # through rather than letting ``None`` read as a hard False.
         packed_swap=True if config.packed_swap is None else config.packed_swap,
+        packed_max_numel=config.packed_max_numel,
     )
 
 
