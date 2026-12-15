@@ -17,6 +17,7 @@
 """Run agents and archive their prompts, events and deliveries."""
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -45,6 +46,8 @@ def _run_codex(workspace, archive, system_prompt, combined_prompt, timeout):
         (archive / "stderr.log").open("wb") as errors,
         subprocess.Popen(
             command, cwd=workspace, stdin=subprocess.PIPE, stdout=chat, stderr=errors,
+            # 候选目录的全部变更都会被检查，避免本地探针导入源码时写入字节码。
+            env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
             start_new_session=timeout is not None,
         ) as agent,
     ):
