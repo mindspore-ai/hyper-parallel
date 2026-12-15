@@ -24,7 +24,7 @@ from typing import ClassVar, TypeVar, get_args, get_origin
 
 from corsi.contracts.models import validate_relative_path
 
-from config import MAX_PROFILE_SUMMARY_BYTES, PRECISION_RTOL
+from config import MAX_PROFILE_SUMMARY_BYTES
 from util import require
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -69,9 +69,9 @@ class AdapterEvaluation:
 
 @dataclass(frozen=True)
 class AdapterExecution:
-    """按本配置执行，不能仅由 split 判断短测、长测或 profile。"""
+    """按本配置执行 Profile 采集或统一 Val。"""
 
-    name: str = field(metadata={"description": "capture_profile、measure_candidate 或 verify_performance"})
+    name: str = field(metadata={"description": "capture_profile 或 measure_candidate"})
     steps: int = field(metadata={"description": "本次训练总步数，使用请求值"})
     profile: bool = field(metadata={"description": "是否采集 profile"})
     checked_steps: list[int] = field(metadata={"description": "精度检查步号，使用请求值"})
@@ -81,16 +81,13 @@ class AdapterExecution:
 
 @dataclass(frozen=True)
 class AdapterPublicInput:
-    """Benchmark 下发的公开输入；完整验收可使用 val 身份和长测配置。"""
+    """Benchmark 下发的公开输入，基线和候选共用同一 Val 配置。"""
 
     task: AdapterTask = field(metadata={"description": "模型、训练负载及用户约束"})
     evaluation: AdapterEvaluation = field(metadata={"description": "硬件与分配器配置"})
-    hf_reference: str = field(metadata={"description": "原生 HF 参考文件路径，非 profile 运行必须用它检查精度"})
     evidence_root: str = field(metadata={"description": "证据根目录；本次产物写入其 execution_hash 子目录"})
-    split: str = field(metadata={"description": "train、val 或 test；仅关联搜索角色，执行方式由 execution 决定"})
+    split: str = field(metadata={"description": "train 或 val；仅关联搜索角色，执行方式由 execution 决定"})
     execution: AdapterExecution = field(metadata={"description": "本次实际执行配置"})
-    precision_rtol: float = field(metadata={"description": f"精度相对容差，当前为 {PRECISION_RTOL}"})
-    verification: bool = field(default=False, metadata={"description": "完整长测验收为 true，其余默认 false"})
 
 
 @dataclass(frozen=True)
@@ -177,41 +174,22 @@ class Artifact:
 
 
 @dataclass(frozen=True)
-class PrecisionTolerances:
-    """精度检查使用的相对容差。"""
+class PrecisionStep:
+    """一个全局训练步的实测数据，统计口径与 S3 一致。"""
 
-    loss_rtol: float = field(metadata={"description": f"与请求 precision_rtol 一致，当前为 {PRECISION_RTOL}"})
-    grad_norm_rtol: float = field(metadata={"description": f"与请求 precision_rtol 一致，当前为 {PRECISION_RTOL}"})
-
-    def __post_init__(self) -> None:
-        """确保损失和梯度范数使用实验规定的相对容差。"""
-        require(self.loss_rtol == PRECISION_RTOL and self.grad_norm_rtol == PRECISION_RTOL,
-                "Precision tolerance differs from config")
+    step: int = field(metadata={"description": "从 1 开始的全局步号"})
+    input_hash: str = field(metadata={"description": "按全局样本顺序计算的输入摘要"})
+    learning_rate: float = field(metadata={"description": "该步实际使用的学习率"})
+    loss: float = field(metadata={"description": "全局损失，保留原始精度"})
+    grad_norm: float = field(metadata={"description": "全局梯度范数，保留原始精度"})
 
 
 @dataclass(frozen=True)
-class PrecisionChecks:
-    """各项与原生 HF 参考的实际对齐结果。"""
+class PrecisionMeasurements:
+    """适配器只上报实测值，精度结论由评分器计算。"""
 
-    loss: bool = field(metadata={"description": "loss 是否通过"})
-    grad_norm: bool = field(metadata={"description": "梯度范数是否通过"})
-    initial_state: bool = field(metadata={"description": "初始状态是否一致"})
-    learning_rate: bool = field(metadata={"description": "学习率是否一致"})
-    input_hashes: bool = field(metadata={"description": "输入哈希是否一致"})
-
-
-@dataclass(frozen=True)
-class PrecisionReport:
-    """嵌入 output.json 的精度报告，非 profile 运行必需。"""
-
-    status: str = field(metadata={"description": "PASS 或 FAIL，全部检查通过才能报告 PASS"})
-    checked_steps: list[int] = field(metadata={"description": "与 execution.checked_steps 完全一致"})
-    tolerances: PrecisionTolerances = field(metadata={"description": "实际精度相对容差"})
-    checks: PrecisionChecks = field(metadata={"description": "实际检查结果，禁止用预设值代替检查"})
-
-    def __post_init__(self) -> None:
-        """检查精度结论是否为协议允许的状态。"""
-        require(self.status in ("PASS", "FAIL"), "Invalid precision status")
+    initial_state: str = field(metadata={"description": "训练开始前的初始状态摘要"})
+    steps: list[PrecisionStep] = field(metadata={"description": "按 execution.checked_steps 顺序逐步上报"})
 
 
 @dataclass(frozen=True)
@@ -248,11 +226,10 @@ class AdapterOutput:
     engaged: bool = field(metadata={"description": "所有 rank 实际参与训练后为 true"})
     ranks: list[RankOutput] = field(metadata={"description": "长度为 world_size，覆盖每个 rank，无重复"})
     artifacts: list[Artifact] = field(metadata={
-        "description": "登记 input.json、run.log 和采集时 profile/ 下的文件；不登记 output.json 自身",
+        "description": "登记 input.json、run.log 和采集文件，允许登记额外产物；不登记 output.json 自身",
     })
-    verification: bool = field(default=False, metadata={"description": "与请求一致，未指定时为 false"})
-    precision: PrecisionReport | None = field(default=None, metadata={
-        "description": "非 profile 必需；与 hf_reference 对齐；profile 允许省略或为 null，不另写精度文件",
+    precision: PrecisionMeasurements | None = field(default=None, metadata={
+        "description": "非 profile 必需；记录实际初始状态和逐步数据；profile 允许省略或为 null，不另写精度文件",
     })
     timed_steps: list[int] | None = field(default=None, metadata={
         "description": "非 profile 必需：与 execution.timed_steps 完全一致",
@@ -280,11 +257,11 @@ class AdapterOutput:
     expected_execution_id: InitVar[str] = field(kw_only=True)
 
     def __post_init__(self, request: AdapterInput, expected_execution_id: str) -> None:
-        """核对 split、execution_id、snapshot_id、verification 与本次请求一致。
+        """核对 split、execution_id、snapshot_id 与本次请求一致。
         负载、设备数和各 rank 分配器必须匹配请求，输入哈希覆盖全部测量步。
         Profile 步号唯一且为正数，数量满足请求，摘要大小合规，采集文件均登记到 artifacts。
         非 Profile 的计时窗口与请求一致，禁用 profiler，每步耗时为最慢 rank 的实际正数耗时。
-        精度报告覆盖全部请求检查步，容差与请求一致，并提供独立推导的有效训练 FLOPs。
+        精度实测数据覆盖全部请求检查步，并提供独立推导的有效训练 FLOPs。
         """
         _normalize_record(self)
         self._validate_ranks()
@@ -310,15 +287,13 @@ class AdapterOutput:
         require(len(names) == len(set(names)) and self.filename not in names, "Invalid artifact manifest")
         required = {AdapterInput.filename, "run.log"}
         require(required <= set(names), "Missing input.json or run.log in manifest")
-        profile_files = set(names) - required
-        require(all(name.startswith("profile/") for name in profile_files), "Unexpected benchmark artifact")
-        return profile_files
+        return {name for name in names if name.startswith("profile/")}
 
     def _validate_request(self, request: AdapterInput, expected_execution_id: str) -> None:
         """核对执行身份、负载、分配器和采样步的输入哈希。"""
         inputs = request.public_input
-        require((self.split, self.execution_id, self.snapshot_id, self.verification)
-                == (inputs.split, expected_execution_id, request.snapshot_id, inputs.verification),
+        require((self.split, self.execution_id, self.snapshot_id)
+                == (inputs.split, expected_execution_id, request.snapshot_id),
                 "Trial identity mismatch")
         require(all(getattr(self.workload, name) == getattr(inputs.task, name)
                     for name in ("gbs", "mbs", "seq")), "Workload differs from request")
@@ -344,17 +319,16 @@ class AdapterOutput:
                 "Expected registered files under profile/")
 
     def _validate_timing(self, inputs: AdapterPublicInput, profile_files: set[str]) -> None:
-        """核对计时窗口和精度检查范围，保留精度失败报告供评分器归档。"""
+        """核对计时窗口和精度检查范围，精度数值交由评分器比较。"""
         execution = inputs.execution
         steps = self.timed_steps
         require(not profile_files and not self.profile_artifacts, "Unexpected profile files in timed execution")
         require(steps and steps == execution.timed_steps and self.profiler_during_timing is False,
                 "Invalid timing window")
-        require(self.precision is not None and self.precision.checked_steps == execution.checked_steps,
+        require(self.precision is not None and self.precision.initial_state.strip(), "Missing initial state")
+        require([item.step for item in self.precision.steps] == execution.checked_steps,
                 "Incomplete precision step coverage")
-        require(self.precision.tolerances.loss_rtol == inputs.precision_rtol
-                and self.precision.tolerances.grad_norm_rtol == inputs.precision_rtol,
-                "Precision tolerance differs from request")
+        require(all(item.input_hash.strip() for item in self.precision.steps), "Missing input hash")
         require(self.independent_work is not None, "Missing independent work")
         require(self.step_seconds is not None and len(self.step_seconds) == len(steps), "Invalid timing window")
         # 全局步时必须等于同一步最慢设备的耗时，避免按设备平均而高估吞吐。

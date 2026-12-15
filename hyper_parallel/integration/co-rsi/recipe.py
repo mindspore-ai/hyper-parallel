@@ -18,13 +18,13 @@
 import json
 import os
 import sys
+import time
 
 from corsi.kernel.recipe import normalize_recipe
 from library.common.orchestrators import BUILTINS
 
 from config import (
-    AUDIT_RESERVE_FRACTION, AUDIT_RESERVE_SECONDS, GRADING_TIMEOUT_SECONDS,
-    CORSI_MAX_TIMEOUT_SECONDS, MAX_PRODUCT_BYTES,
+    CORSI_MAX_TIMEOUT_SECONDS, GRADING_TIMEOUT_SECONDS, MAX_PRODUCT_BYTES,
 )
 
 
@@ -53,7 +53,7 @@ def performance_recipe(task, evaluation, remaining):
     benchmark = dict(
         task=task.inputs,
         evaluation=evaluation,
-        hf_reference=str(output / "baseline_hf" / "reference.json"),
+        precision_reference=str(output / "prepare_distributed_check" / "replay.json"),
         evidence_root=str(output / "benchmark"),
     )
     evaluation_config = dict(
@@ -84,20 +84,21 @@ def resolve_time_budget(remaining: float | None) -> tuple[float, float, float | 
         # 只有框架要求有限超时的字段使用平台上限，搜索总时长仍然不限。
         return CORSI_MAX_TIMEOUT_SECONDS, CORSI_MAX_TIMEOUT_SECONDS, None
 
-    # 最终 Test 与搜索共用实验预算，短实验按比例预留审计时间。
-    audit_reserve = min(AUDIT_RESERVE_SECONDS, remaining * AUDIT_RESERVE_FRACTION)
-    return remaining, GRADING_TIMEOUT_SECONDS, remaining - audit_reserve
+    return remaining, GRADING_TIMEOUT_SECONDS, remaining
 
 
 def _search_operators(task, remaining, stage_timeout):
     """为诊断和优化提供同一份任务上下文，分别配置执行入口。"""
-    objective = json.dumps(task.context, ensure_ascii=False, indent=2)
+    objective = json.dumps(dict(
+        task.context, deadline_epoch=None if remaining is None else time.time() + remaining,
+    ), ensure_ascii=False, indent=2)
     chat = task.output / "chat"
     agent = dict(
         backend="command",
         command=sys.executable,
         env=["CODEX_HOME", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "PYTHONPATH"],
-        args=["-m", "agent", str(chat / "{session_id}"), "performance_optimize", "{prompt_file}", task.constraints],
+        args=["-m", "agent", str(chat / "{session_id}"), "performance_optimize", "{prompt_file}",
+              task.constraints, objective],
     )
     diagnosis = dict(objective=objective, archive_root=str(chat), user_prompt=task.constraints, timeout=remaining)
     optimization = dict(agent=agent, max_product_bytes=MAX_PRODUCT_BYTES, timeout=stage_timeout, objective=objective)

@@ -13,12 +13,11 @@
 # limitations under the License.
 # ============================================================================
 
-"""串联精度准备、性能搜索和最终审计。"""
+"""串联精度准备、性能搜索和统一 Val 验收。"""
 
 import dataclasses
 import json
 import shutil
-import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -69,10 +68,13 @@ class Orchestrator(DefaultOrchestrator):
             print(f"请指定新的或空的实验目录：{task.output}", flush=True)
             return 1
         write_readable_json(task.output / "experience.json", [])
-        preparation = Preparation(task.context, progress, partial(task.remaining, started), task.constraints)
+        # 准备阶段只负责模型适配和精度，性能目标留给后续搜索。
+        context = task.context
+        context.pop("target_mfu_percent")
+        preparation = Preparation(context, progress, partial(task.remaining, started), task.constraints)
 
         try:
-            with progress.stage("task", task=task.inputs) as outcome:
+            with progress.stage("task", task=task.inputs, runtime=context["runtime"]) as outcome:
                 evaluation = preparation.prepare_evaluation_settings(task.source_root)
                 remaining = preparation.remaining()
                 if remaining == 0:
@@ -81,14 +83,14 @@ class Orchestrator(DefaultOrchestrator):
                 with create_run(recipe, run_dir=task.output / "run",
                                 cancelled=lambda: preparation.remaining() == 0) as run:
                     progress.run_id = run.run_id
-                    return self._search(run, progress, outcome)
+                    return self._search(run, outcome)
         except (InterruptedError, TimeoutError, ValueError) as error:
             print(str(error), flush=True)
             return 1
 
     @staticmethod
-    def _search(run, progress, outcome):
-        """搜索正常结束后对选中的快照执行最终 Test，按审计结果确定退出码。"""
+    def _search(run, outcome):
+        """使用选中快照已有的 Val 结果确定退出码。"""
         result = run.run()
         reason = result.get("reason")
         outcome["reason"] = reason
@@ -97,17 +99,20 @@ class Orchestrator(DefaultOrchestrator):
             outcome["status"] = "failed"
             return 1
 
-        # 搜索结束原因决定何时审计，最终 Test 报告决定退出码。
-        with progress.stage("verification", snapshot_id=selected) as verification:
-            report = run.audit(selected)
-            verification["report"] = report
-        audit_passed = passed(report)
-        outcome["status"] = "completed" if audit_passed else "failed"
-        return 0 if audit_passed else 1
+        accepted = result["acceptance_passed"]
+        outcome.update(
+            status="completed" if accepted else "failed", snapshot_id=selected,
+            evaluation_id=result["selected_evaluation"]["evaluation_id"], mfu=result["metrics"]["mfu_percent"],
+        )
+        return 0 if accepted else 1
 
     def run(self, ctx: OrchestrationContext) -> dict:
         """用 Co-RSI 的串行搜索，注入性能评测和验收策略。"""
-        return super().run(replace(ctx, runtime=PerformanceRuntime(ctx)))
+        runtime = PerformanceRuntime(ctx)
+        baseline = runtime.establish_baseline(ctx.root)
+        if not passed(baseline):
+            return runtime.finish(runtime.stop_reason() or "baseline_failed", [])
+        return super().run(replace(ctx, runtime=runtime, root=baseline["snapshot_id"]))
 
     @staticmethod
     def attempt(policy, attempt, versions, history):
@@ -129,17 +134,15 @@ class Preparation:
     user_prompt: str
 
     def prepare_evaluation_settings(self, source_root: Path) -> dict:
-        """获取原生 HF 参考数据并交付通过精度对齐的候选源码。"""
+        """按 S0 至 S3 完成模型适配和精度验证，交付候选源码。"""
         shutil.copytree(
             source_root, self.progress.output / "source", symlinks=True,
             ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", "hf_mfu_artifacts"),
         )
-        # 原生 HF 只生成一次有效参考。后续分布式循环只训练适配版，直接对照这份证据。
-        self._stage("baseline_hf", retry=True)
         self._stage("prepare_model_analysis")
         self._stage("prepare_model_integration")
-        self._stage(SINGLE_DEVICE, retry=True)
-        self._stage(DISTRIBUTED, retry=True)
+        self._stage(SINGLE_DEVICE)
+        self._stage(DISTRIBUTED)
         return self.evaluation_settings()
 
     def evaluation_settings(self) -> dict:
@@ -152,31 +155,22 @@ class Preparation:
         return dict(hardware=hardware,
                     allocator_conf=parallel.get("allocator_conf", ""), world_size=parallel["world_size"])
 
-    def _stage(self, name, *, retry=False):
-        """执行一次准备任务，允许重试时将上次失败信息交给新会话。"""
-        failure = "无"
+    def _stage(self, name):
+        """调用准备角色并记录结果，失败重试统一由 run_agent 负责。"""
+        prompt = json.dumps(dict(task=self.task_context), ensure_ascii=False, indent=2)
         output = self.progress.output
-        while True:
-            remaining = self.remaining()
-            if remaining == 0:
-                raise TimeoutError(f"Time budget exhausted during {name}")
-            prompt = json.dumps(
-                dict(task=self.task_context, failure=failure),
-                ensure_ascii=False, indent=2,
+        remaining = self.remaining()
+        if remaining == 0:
+            raise TimeoutError(f"Time budget exhausted during {name}")
+        session_id = str(uuid4())
+        archive = output / "chat" / session_id
+        with self.progress.stage(name, session_id=session_id) as result:
+            exit_code, reason = run_agent(
+                output, prompt, archive=archive, role=name, user_prompt=self.user_prompt, timeout=remaining,
             )
-            session_id = str(uuid4())
-            archive = output / "chat" / session_id
-            try:
-                with self.progress.stage(name, session_id=session_id) as result:
-                    if run_agent(output, prompt, archive=archive, role=name,
-                                 user_prompt=self.user_prompt, timeout=remaining):
-                        raise ValueError(f"Agent {name} failed: {archive / 'chat.jsonl'}")
-                    result["artifact_dir"] = str(output / name)
-                    return
-            except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-                if not retry:
-                    raise
-                failure = f"{error}. 失败会话：{session_id}"
+            if exit_code:
+                raise ValueError(reason)
+            result["artifact_dir"] = str(output / name)
 
 
 def load_record(directory: Path, name: str) -> dict:

@@ -1,6 +1,8 @@
 ## 输入
 
-参考 `baseline_hf/reference.json` 和 `source/.agent/skills/hf-model-integration/SKILL.md` 的模型调研要求。
+- CONTEXT 中的 `task` 提供本地模型路径、训练负载和运行环境。候选源码位于 `source/`。
+- `source/.agent/skills/hf-model-integration/SKILL.md` 的 S0 和 `source/.agent/skills/hf-model-integration/references/bringup-field-checklist.md` 第 1 至 3 节提供模型调研依据。
+- `source/.agent/skills/parallel-strategy-analyzer/SKILL.md` 提供并行布局分析方法。
 
 ## 输出
 
@@ -30,4 +32,4 @@
 
 ## 要求
 
-结合模型结构和硬件条件选择可行的并行布局。分布式对齐与正式评测共用该配置。
+按 S0 调研模型结构和适配范围，结合训练负载、硬件条件选择可行的并行布局。分布式对齐与正式评测共用该配置。

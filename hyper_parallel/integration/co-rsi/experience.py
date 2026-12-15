@@ -27,7 +27,7 @@ from corsi.substrate.storage._archive_storage import open_regular, read_regular
 
 from agent import run_agent
 from log import Progress, attempt_number, session_id
-from prompts.checks import EXPERIENCE_FIELDS, experience_history
+from prompts.checks import EXPERIENCE_FIELDS, load_experience
 from prompts.adapter_protocol import AdapterOutput
 from util import json_object, passed, require, write_readable_json
 
@@ -61,7 +61,7 @@ class ExperienceManager:
             write_readable_json(self.path, [])
 
     def record(self, event):
-        """父版本短测通常直接复用，将其评测 ID 交给框架一起归档。"""
+        """父版本 Val 直接复用，将其评测 ID 交给框架一起归档。"""
         parent = (event.get("parent") or {}).get("snapshot_id")
         parent_val = self.runtime.validation_report(parent)["evaluation_id"] if parent else None
         self.runtime.record_experience(event, parent_val_evaluation=parent_val)
@@ -71,7 +71,7 @@ class ExperienceManager:
         attempt = event["attempt_id"]
         number = attempt_number(attempt)
         try:
-            history = experience_history(read_regular(self.output, self.path.name), self.output)
+            history = load_experience(self.output)
             existing = next((row for row in history
                              if (row["run_id"], row["attempt_id"]) == (self.runtime.run_id, attempt)), None)
             if existing is not None:
@@ -114,11 +114,13 @@ class ExperienceManager:
             raise TimeoutError("Search time budget exhausted")
 
         try:
-            exit_code = run_agent(self.output, prompt, archive=archive, role="performance_experience",
-                                  user_prompt=user_prompt, timeout=timeout, archive_outputs=False)
+            exit_code, _ = run_agent(
+                self.output, prompt, archive=archive, role="performance_experience",
+                user_prompt=user_prompt, timeout=timeout, archive_outputs=False, variables={"experience": history},
+            )
             if exit_code:
                 raise ValueError(f"Experience update failed: {archive}")
-            updated = experience_history(read_regular(self.output, self.path.name), self.output)
+            updated = load_experience(self.output)
             require(len(updated) == len(history) + 1 and updated[:-1] == history,
                     "Experience must append one record without changing history")
             current = updated[-1]
@@ -143,13 +145,9 @@ class ExperienceManager:
                 refs["profile"] = key
             elif entry["split"] == "val":
                 refs["candidate" if key == f"{attempt}:candidate-val" else "parent"] = key
-        verification = self.runtime.load_state(f"verification:{attempt}")
-        if verification:
-            refs["verification"] = verification
-
         evaluations = {
             role: self._evaluation_info(refs[role], include_metrics=role != "profile")
-            for role in ("parent", "candidate", "verification", "profile") if role in refs
+            for role in ("parent", "candidate", "profile") if role in refs
         }
         return ExperienceInput(
             run_id=self.runtime.run_id, attempt_id=attempt, parent_id=evidence["parent_id"],

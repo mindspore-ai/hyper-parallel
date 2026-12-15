@@ -26,7 +26,7 @@ from corsi.substrate.configuration import integer
 from corsi.substrate.json_io import load_json_strict
 from corsi.substrate.storage._archive_storage import read_regular
 
-from config import LONG_VAL_STEPS, PRECISION_RTOL
+from config import PRECISION_RTOL, VAL_STEPS
 from util import checked_type, json_object, require
 
 
@@ -35,27 +35,12 @@ def _finite(value):
     return type(value) in (int, float) and math.isfinite(value)
 
 
-def validate_reference(record: dict, steps: int, reference: dict | None = None) -> dict:
-    """检查逐步训练记录，提供原生参考时逐步对照输入和精度。"""
-    initial = record.get("initial_state")
-    require(isinstance(initial, str) and bool(initial), "Missing initial state digest")
-    records = record.get("steps")
-    require(isinstance(records, list) and len(records) == steps, f"Expected {steps} reference steps")
-    if reference is not None:
-        require(initial == reference["initial_state"], "Initial state differs from HF")
-    for index, step in enumerate(records):
-        require(isinstance(step, dict) and isinstance(step.get("input_hash"), str)
-                 and bool(step["input_hash"]), f"Missing step {index + 1} input hash")
-        require(all(_finite(step.get(key)) for key in ("loss", "grad_norm", "learning_rate")),
-                 f"Invalid step {index + 1} metrics")
-        if reference is not None:
-            expected = reference["steps"][index]
-            for key in ("input_hash", "learning_rate"):
-                require(step[key] == expected[key], f"Step {index + 1}: {key} differs from HF")
-            for key in ("loss", "grad_norm"):
-                require(abs(step[key] - expected[key]) <= PRECISION_RTOL * abs(expected[key]),
-                         f"Step {index + 1}: {key} differs from HF beyond {PRECISION_RTOL:.0%}")
-    return record
+def _check_first_loss(record: dict, actual: float) -> None:
+    """对照同批次的原生 HF 首次损失，参考值为零时要求相等。"""
+    reference = record.get("hf_first_loss")
+    require(_finite(reference), "Missing HF first loss")
+    require(abs(actual - reference) <= PRECISION_RTOL * abs(reference),
+            "First loss differs from HF beyond tolerance")
 
 
 def validate_single_device(record: dict) -> dict:
@@ -68,6 +53,7 @@ def validate_single_device(record: dict) -> dict:
     losses = record.get("smoke_loss")
     require(isinstance(losses, list) and len(losses) >= 2 and all(_finite(v) for v in losses)
              and losses[-1] < losses[0], "Single-device smoke loss did not decrease")
+    _check_first_loss(record, losses[0])
     return record
 
 
@@ -112,40 +98,45 @@ def validate_evaluation(settings: dict) -> None:
     integer(settings.get("world_size"), "world_size", 1)
 
 
-def hf_reference(content, workspace):
-    """JSON 对象包含非空 initial_state 和 配置指定数量的连续 steps 记录。
-    每步包含非空 input_hash，以及有限数值 learning_rate、loss、grad_norm。
-    """
-    validate_reference(json_object(content), LONG_VAL_STEPS)
-
-
 def single_device(content, workspace):
-    """JSON 对象的 forward_parity 为 true，smoke_loss 至少包含两个有限数值且末值小于首值。
-    实跑 OOM 时，可改为 status=OUT_OF_MEMORY，并提供非空 reason 和实际运行证据。
-    """
+    """检查 S2 的前向对齐、首次损失和训练冒烟结果。"""
     validate_single_device(json_object(content))
 
 
 def distributed_replay(content, workspace):
-    """JSON 对象包含非空 initial_state 和 配置指定数量的逐步 steps 记录，
-    每步包含非空 input_hash 和有限数值 learning_rate、loss、grad_norm。
-    parallel 等于 prepare_model_analysis/parallel.json 的推荐配置。
-    对照 baseline_hf/reference.json，initial_state、逐步 input_hash 和 learning_rate 相同，
-    每步 loss 和 grad_norm 相对误差不超过 {PRECISION_RTOL:.0%}，参考值为零时要求相等。
-    """
+    """校验 S3 等价性判定和正式评测将复用的逐步训练记录。"""
     record = json_object(content)
     parallel = json_object(read_regular(workspace, "prepare_model_analysis/parallel.json"))
-    reference = json_object(read_regular(workspace, "baseline_hf/reference.json"))
-    validate_replay(record, parallel, reference, LONG_VAL_STEPS)
-
-
-def validate_replay(record: dict, parallel: dict, reference: dict, steps: int) -> dict:
-    """核对分布式回放的并行配置和逐步精度。"""
     require(record.get("parallel") == parallel, "Replay differs from recommended layout")
-    return validate_reference(record, steps, reference)
+    verdicts = record.get("equivalence")
+    require(isinstance(verdicts, list) and verdicts, "Missing distributed equivalence results")
+    for verdict in verdicts:
+        require(isinstance(verdict, str) and verdict.startswith("[judge] PASS | "),
+                "Distributed equivalence check did not pass")
+
+    initial = record.get("initial_state")
+    require(isinstance(initial, str) and bool(initial.strip()), "Missing initial state digest")
+    steps = record.get("steps")
+    require(isinstance(steps, list) and len(steps) == VAL_STEPS,
+            f"Expected {VAL_STEPS} replay steps")
+    for index, step in enumerate(steps, start=1):
+        require(isinstance(step, dict) and isinstance(step.get("input_hash"), str)
+                and bool(step["input_hash"].strip()), f"Missing step {index} input hash")
+        require(all(_finite(step.get(key)) for key in ("loss", "grad_norm", "learning_rate")),
+                f"Invalid step {index} metrics")
+
+    # 单卡无法完成对比时，在分布式布局补验首次损失。
+    single = json_object(read_regular(workspace, "prepare_single_device_check/precision.json"))
+    if single.get("status") == "OUT_OF_MEMORY":
+        _check_first_loss(record, steps[0]["loss"])
 
 
 EXPERIENCE_FIELDS = ("reference", "change", "expectation", "actual", "experience")
+
+
+def load_experience(output: Path) -> list[dict]:
+    """从实验目录读取已校验的优化历史。"""
+    return experience_history(read_regular(output, "experience.json"), output)
 
 
 def experience_history(content: bytes, workspace: Path) -> list[dict]:
@@ -167,7 +158,7 @@ def experience_history(content: bytes, workspace: Path) -> list[dict]:
 
 
 CHECKS = {check.__name__: check for check in (
-    python_compile, layout_pass, parallel_config, hardware_info, hf_reference,
+    python_compile, layout_pass, parallel_config, hardware_info,
     single_device, distributed_replay, experience_history,
 )}
 

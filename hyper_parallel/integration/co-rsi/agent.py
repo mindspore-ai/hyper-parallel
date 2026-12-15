@@ -16,6 +16,7 @@
 
 """调用 Agent 并归档完整提示词、会话事件及必需产物。"""
 
+import json
 import os
 import subprocess
 import sys
@@ -26,15 +27,17 @@ from corsi.adapters.workers.agentic import cli as agent_cli
 from corsi.substrate.process.command import terminate
 from corsi.substrate.storage._archive_storage import checked_path, read_regular
 
-from prompts import render_prompt, render_role_prompt
-from prompts.checks import RequiredOutput, experience_history, parse_required_outputs
-from util import require
+from config import AGENT_MAX_ATTEMPTS
+from prompts import render_prompt
+from prompts.checks import RequiredOutput, load_experience
+from util import write_readable_json
 
 
 def _run_codex(workspace, archive, prompt, timeout):
     """启动 Codex 并检查事件流，只有正常退出且收到回合完成事件才算成功。"""
     command = [
         "codex", "exec", "--json", "--dangerously-bypass-approvals-and-sandbox",
+        "--model", "gpt-6.1-sol", "--config", 'model_reasoning_effort="low"',
         "--skip-git-repo-check", "--output-last-message", str(archive / "last-message.txt"), "-",
     ]
     chat_path = archive / "chat.jsonl"
@@ -69,27 +72,16 @@ def _run_codex(workspace, archive, prompt, timeout):
     return int(not completed)
 
 
-def _existing_output(workspace: Path, name: str) -> bytes | None:
-    # 必需产物可能位于尚未生成的目录。Co-RSI 同时校验相对路径和符号链接。
-    """读取调用前的文件内容，供交付时确认产物确实发生了变化。"""
-    checked_path(workspace, name, create_parents=True)
-    try:
-        return read_regular(workspace, name)
-    except FileNotFoundError:
-        return None
-
-
 def _archive_outputs(
-    workspace: Path, archive: Path, before: list[tuple[RequiredOutput, bytes | None]], *, archive_outputs: bool = True,
+    workspace: Path, archive: Path, outputs: list[RequiredOutput], *, archive_outputs: bool = True,
 ) -> list[str]:
-    """校验并归档全部必需产物，汇总各文件的错误以便一次修复。"""
+    """仅校验和归档声明的必需产物，允许额外文件及已满足要求的产物。"""
     errors = []
-    for output, previous in before:
+    for output in outputs:
         name = output.path
         root, relative = (archive, output.artifact) if output.scope == "session" else (workspace, name)
         try:
             content = read_regular(root, relative)
-            require(content != previous, "not created or modified by this call")
         except (OSError, ValueError) as error:
             errors.append(f"{name}: {error}")
             continue
@@ -102,49 +94,91 @@ def _archive_outputs(
     return errors
 
 
+def _archive_failed_attempt(archive: Path, attempt: int, outputs: list[RequiredOutput]) -> Path:
+    """保留失败会话的日志与声明产物，根目录留给下一次尝试。"""
+    destination = archive / "attempts" / f"attempt-{attempt}"
+    destination.mkdir(parents=True, exist_ok=True)
+    for name in ("prompt.md", "chat.jsonl", "stderr.log", "last-message.txt"):
+        path = archive / name
+        if path.exists():
+            path.replace(destination / name)
+    # 声明产物仍留在原路径供下一次修复，额外文件不参与失败快照。
+    for output in outputs:
+        try:
+            content = read_regular(archive, output.artifact)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as error:
+            with (destination / "stderr.log").open("a", encoding="utf-8") as log:
+                log.write(f"Cannot archive {output.artifact}: {error}\n")
+            continue
+        checked_path(destination, output.artifact, create_parents=True).write_bytes(content)
+    return destination
+
+
 def run_agent(
     workspace: Path, context_prompt: str, *, archive: Path, role: str,
     user_prompt: str = "", timeout: float | None = None, archive_outputs: bool = True,
-) -> int:
-    """组装提示词、运行一次会话，并按角色声明校验本轮交付。"""
+    variables: dict | None = None,
+) -> tuple[int, str]:
+    """默认重试失败调用和产物验收，共用时间预算并注入本次调用的全部失败记录。"""
     started = time.monotonic()
     archive = archive.absolute()
     archive.mkdir(parents=True, mode=0o700, exist_ok=True)
-    role_prompt = render_role_prompt(role, workspace, archive)
-    outputs = parse_required_outputs(role_prompt)
-    before = []
-    for output in outputs:
-        if output.scope == "session":
-            # 会话文件直接写入快照外的归档，避免被计入候选源码改动。
-            previous = _existing_output(archive, output.artifact)
-        else:
-            previous = _existing_output(workspace, output.path)
-        before.append((output, previous))
-    # 所有会话归档均为 <experiment>/chat/<session_id>，程序统一读取经验内容。
-    history_file = archive.parent.parent / "experience.json"
-    history = []
-    if history_file.exists():
-        history = experience_history(read_regular(history_file.parent, history_file.name), history_file.parent)
-    prompt = render_prompt(
-        user=user_prompt, role=role_prompt, context=context_prompt, archive=archive, experience=history,
-    )
-    (archive / "prompt.md").write_text(prompt, encoding="utf-8")
-    if timeout is not None:
-        timeout = max(0, timeout - (time.monotonic() - started))
-    exit_code = _run_codex(workspace, archive, prompt, timeout)
-    errors = _archive_outputs(workspace, archive, before, archive_outputs=archive_outputs)
-    if errors:
+    failures = []
+    exit_code = 1
+    for attempt in range(1, AGENT_MAX_ATTEMPTS + 1):
+        remaining = None if timeout is None else max(0, timeout - (time.monotonic() - started))
+        if remaining == 0:
+            break
+        prompt_variables = dict(variables or {}, failure=failures or "无")
+        prompt, outputs = render_prompt(
+            user=user_prompt, role=role, context=context_prompt, workspace=workspace,
+            archive=archive, variables=prompt_variables,
+        )
+        (archive / "prompt.md").write_text(prompt, encoding="utf-8")
+        errors = []
+        try:
+            remaining = None if timeout is None else max(0, timeout - (time.monotonic() - started))
+            if remaining == 0:
+                break
+            exit_code = _run_codex(workspace, archive, prompt, remaining)
+            errors = _archive_outputs(workspace, archive, outputs, archive_outputs=archive_outputs)
+            if exit_code:
+                errors.insert(0, f"Agent 执行失败，退出码 {exit_code}")
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            exit_code = 1
+            errors.append(str(error))
+        if not errors:
+            return 0, ""
         with (archive / "stderr.log").open("a", encoding="utf-8") as log:
             log.write("\n".join(errors) + "\n")
-    return exit_code or int(bool(errors))
+        try:
+            message = read_regular(archive, "last-message.txt").decode("utf-8", errors="replace").strip()
+        except (OSError, ValueError):
+            message = ""
+        retry = attempt < AGENT_MAX_ATTEMPTS and (timeout is None or time.monotonic() - started < timeout)
+        failure_archive = _archive_failed_attempt(archive, attempt, outputs) if retry else archive
+        failures.append(dict(stage=role, attempt=attempt, archive=str(failure_archive),
+                             errors=errors, last_message=message))
+        write_readable_json(archive / "failures.json", failures)
+        if not retry:
+            break
+    reason = json.dumps(failures, ensure_ascii=False, indent=2) if failures else "Agent 时间预算已耗尽"
+    return exit_code or 1, reason
 
 
 def main() -> int:
     """读取 Co-RSI 传入的任务文件，在候选工作区执行优化。"""
-    archive, role, prompt_file, user_prompt = sys.argv[1:]
+    archive, role, prompt_file, user_prompt, objective = sys.argv[1:]
     print(f"Agent archive: {archive}", flush=True)
     context_prompt = Path(prompt_file).read_text(encoding="utf-8")
-    return run_agent(Path.cwd(), context_prompt, archive=Path(archive), role=role, user_prompt=user_prompt)
+    archive = Path(archive)
+    exit_code, _ = run_agent(
+        Path.cwd(), context_prompt, archive=archive, role=role, user_prompt=user_prompt,
+        variables={"experience": load_experience(archive.parent.parent), "optimization": json.loads(objective)},
+    )
+    return exit_code
 
 
 if __name__ == "__main__":

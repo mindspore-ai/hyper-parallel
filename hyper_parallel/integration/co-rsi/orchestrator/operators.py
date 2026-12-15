@@ -17,6 +17,7 @@
 
 import json
 import math
+from copy import copy
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -36,6 +37,7 @@ from config import (
     GATE_DEVICE_MEMORY_TOLERANCE, GATE_HOST_MEMORY_TOLERANCE, GATE_MFU_TOLERANCE, MAX_PRODUCT_BYTES,
 )
 from agent import run_agent
+from prompts.checks import load_experience
 from util import passed, require
 
 
@@ -104,8 +106,12 @@ class PerformanceDiagnoser(DiagnoseOperator):
                 f"## 本轮证据\n\n{evidence}\n\n"
             )
             ctx.record("agentic-input", dict(session_id=archive.name, prompt=prompt, backend="codex"))
-            exit_code = run_agent(workspace, prompt, archive=archive,
-                                  role="performance_diagnose", user_prompt=self.user_prompt, timeout=self.timeout)
+            exit_code, _ = run_agent(
+                workspace, prompt, archive=archive, role="performance_diagnose",
+                user_prompt=self.user_prompt, timeout=self.timeout,
+                variables={"experience": load_experience(self.archive_root.parent),
+                           "optimization": json.loads(self.objective)},
+            )
             if exit_code:
                 raise InvalidOperatorOutput(f"Diagnosis failed: {archive}; see stderr.log")
             require(scan(workspace, self.max_product_bytes) == files, "Diagnosis modified source files")
@@ -115,6 +121,18 @@ class PerformanceDiagnoser(DiagnoseOperator):
 
 class PerformanceOptimizer(AgenticMutator):
     """将诊断和历史经验交给优化 Agent，沿用框架的源码交付流程。"""
+
+    def optimize(self, candidate, diagnosis, ctx):
+        """基线修复复用候选交付流程，只替换本次调用的角色模板。"""
+        if not ctx.call_id.startswith("repair-"):
+            return super().optimize(candidate, diagnosis, ctx)
+
+        repair = copy(self)
+        agent = self.config["agent"]
+        args = list(agent["args"])
+        args[args.index("performance_optimize")] = "prepare_baseline_repair"
+        repair.config = dict(self.config, agent=dict(agent, args=args))
+        return AgenticMutator.optimize(repair, candidate, diagnosis, ctx)
 
     def history_prompt(self, ctx, state):
         """历史由程序填入 COMMON 的经验小节，不重复拼接框架历史。"""
@@ -167,7 +185,7 @@ class PerformanceGate(GateOperator):
         return fields(config, {})
 
     def decide(self, candidate_val, parent_val, ctx):
-        """校验两份正式短测结果，保留全部指标的对比供事后分析。"""
+        """校验两份正式 Val 结果，保留全部指标的对比供事后分析。"""
         if ctx.config["primary_metric"] != "mfu_percent" or ctx.config["direction"] != "maximize":
             raise OperatorConfigurationError("Performance gate requires maximizing MFU")
 

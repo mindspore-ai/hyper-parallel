@@ -15,17 +15,17 @@
 
 """为 Co-RSI 串行搜索增加性能评测和目标验收逻辑。"""
 
-import hashlib
-from dataclasses import replace
+import json
 from pathlib import Path
 
-from corsi.contracts.validation import InvalidEvaluationResult
+from corsi.contracts.models import DiagnosisReport
+from corsi.contracts.validation import InvalidEvaluationResult, InvalidOperatorOutput
 from corsi.kernel.execution.supervisor import ExecutionFailed
 from corsi.substrate.metering.llm_meter import BudgetExhausted
+from corsi.substrate.storage.snapshot_store import ScopeViolation
 
-from benchmark import execution_profiles
 from experience import ExperienceManager
-from log import Progress, attempt_number
+from log import Progress, attempt_number, evaluation_fields
 from util import evaluation_failure, passed, require
 
 VERIFIED = "mfu_target_verified"
@@ -35,19 +35,11 @@ class PerformanceRuntime:
     """代理框架运行时，管理各阶段的日志、经验和验收状态。"""
 
     def __init__(self, ctx):
-        """根据短测任务构造目标验收所需的长测任务，并绑定本轮实验目录。"""
+        """绑定统一 Val 的实验目录、目标和经验记录。"""
         self.runtime = ctx.runtime
         self.target = ctx.config["target_mfu_percent"]
-        self.verification_task = None
+        self.baseline = None
         val_task = next(task for task in self.runtime.tasks if task.split == "val")
-        if self.target is not None:
-            # 搜索运行时只暴露 Train 和 Val。验收沿用 Val 身份，直接从已冻结的策略构造长测。
-            execution = execution_profiles()["test"]
-            content_id = hashlib.sha256(f"{val_task.content_id}:full-verification".encode()).hexdigest()
-            self.verification_task = replace(
-                val_task, task_id=execution["name"], content_id=content_id,
-                public_input=dict(val_task.public_input, verification=True, execution=execution),
-            )
         self.progress = Progress(Path(val_task.public_input["task"]["output"]), self.runtime.run_id)
         self.experience = ExperienceManager(self.runtime, self.progress.output)
         self.user_prompt = val_task.public_input["task"]["constraints"]
@@ -73,28 +65,111 @@ class PerformanceRuntime:
         return VERIFIED if self.load_record("acceptance") else self.runtime.stop_reason()
 
     def finish(self, reason, versions):
-        """选取最近晋级的版本，尚未晋级时使用基线，达标时附上长测证据。"""
+        """选取最近晋级的版本，使用其已有 Val 报告确定最终结果。"""
         if not versions:
             return self.runtime.finish(reason, versions)
         snapshot = versions[-1]
-        fields = dict(selected_evaluation=self.validation_report(snapshot)["evaluation_id"])
+        report = self.validation_report(snapshot)
+        fields = dict(
+            selected_evaluation=report["evaluation_id"], metrics=report["metrics"],
+            acceptance_passed=passed(report) and (
+                self.target is None or report["metrics"]["mfu_percent"] >= self.target
+            ),
+        )
         if reason == VERIFIED:
             acceptance = self.load_record("acceptance")
             require(acceptance["snapshot_id"] == snapshot, "Verified version differs from latest accepted version")
             fields.update(acceptance_passed=True, acceptance_evaluation=acceptance["evaluation_id"])
         return self.finish_selected(reason, versions, snapshot, **fields)
 
+    def establish_baseline(self, root):
+        """正式 Val 失败后在同一 Run 中修复，保留原快照和每次失败证据。"""
+        report = self._baseline_val("baseline", root)
+        index = 0
+        while not passed(report) and not self.stop_reason():
+            attempt = f"repair-{index}"
+            previous = f"repair-{index - 1}" if index else None
+            index += 1
+            parent = report["snapshot_id"]
+            self.runtime.start(attempt, parent=parent)
+            try:
+                candidate = self._repair_baseline(attempt, report, previous)
+            except BudgetExhausted as error:
+                self.runtime.fail(attempt, str(error))
+                break
+            except (ExecutionFailed, InvalidOperatorOutput, InvalidEvaluationResult, ScopeViolation) as error:
+                self.runtime.fail(attempt, str(error))
+                continue
+            if not candidate:
+                continue
+
+            report = self._baseline_val(f"{attempt}:val", candidate)
+            if passed(report):
+                self.runtime.retain_update(attempt, parent, candidate, "Baseline Val passed")
+            else:
+                self.runtime.finish_attempt(attempt, "rejected_gate", evaluation_failure(report), candidate=candidate)
+
+        self.baseline = report
+        self._accept_target(report)
+        return report
+
+    def _baseline_val(self, key, snapshot):
+        """每个新快照使用独立的评测 ID，执行正式 Val。"""
+        with self.progress.stage("baseline", snapshot_id=snapshot, evaluation_id=key) as outcome:
+            report = self.runtime.evaluate(key, snapshot, "val")
+            outcome["report"] = report
+            return report
+
+    def _repair_baseline(self, attempt, report, previous):
+        """将失败证据交给修复角色，沿用框架的快照、编辑范围和源码检查。"""
+        parent = report["snapshot_id"]
+        failure = evaluation_fields(report)
+        failure.update(error=evaluation_failure(report), evaluation_id=report["evaluation_id"])
+        execution_id = failure["execution_id"]
+        if execution_id:
+            failure["directory"] = str(self.progress.output / "benchmark" / execution_id.split(":")[-1])
+        if previous:
+            # 未交付改动或源码检查未通过时没有新 Val，需另附上次修复的失败原因。
+            failure["previous_repair"] = dict(
+                session_id=self.experience.operator_session(f"{previous}:optimize"),
+                reason=self.runtime.terminal(previous)["reason"],
+            )
+        diagnosis = DiagnosisReport(parent, json.dumps(failure, ensure_ascii=False, indent=2))
+        common = dict(attempt=attempt, parent=parent, ctx=self.runtime.context(attempt), history=())
+        key = f"{attempt}:optimize"
+        with self.progress.stage("baseline_repair", parent=parent, repair_id=attempt) as outcome:
+            try:
+                mutation = self.runtime.call(self.operators.optimize, key=key,
+                                             stage_input=dict(common, diagnosis=diagnosis))
+            finally:
+                outcome["session_id"] = self.experience.operator_session(key)
+            candidate = mutation["snapshot_id"]
+            if not candidate:
+                outcome.update(status="failed", error="No source changes")
+                self.runtime.finish_attempt(attempt, "no_change", "No source changes")
+                return None
+            outcome["snapshot_id"] = candidate
+            self.runtime.record_candidate(attempt, parent, mutation, report)
+            check = self.runtime.call(self.operators.filter, key=f"{attempt}:filter",
+                                      stage_input=dict(common, mutation=mutation, report=report))
+            if not check.accepted:
+                outcome.update(status="failed", error=check.reason)
+                self.runtime.finish_attempt(attempt, "rejected_filter", check.reason, candidate=candidate)
+                return None
+            return candidate
+
     def evaluate(self, key, snapshot, split):
-        """评测基线，短测达到目标时立即进行长测验收。"""
-        with self.progress.stage(key, snapshot_id=snapshot) as result:
-            report = self.runtime.evaluate(key, snapshot, split)
-            result["report"] = report
-        self.verify_target(snapshot, report)
-        # 默认搜索只读取 complete，基线还要求所有子任务都有效。
-        return report if passed(report) else dict(report, complete=False)
+        """默认搜索会再次请求基线，直接复用已通过的正式报告。"""
+        if key == "baseline" and split == "val" and snapshot == self.baseline["snapshot_id"]:
+            return self.baseline
+        return self.runtime.evaluate(key, snapshot, split)
+
+    def commit_round(self, method, index, state, snapshots):
+        """检查点引用实际通过的基线，避免恢复时引用首次失败的评测。"""
+        return self.runtime.commit_round(method, index, state, snapshots, baseline=self.baseline["evaluation_id"])
 
     def gate_reports(self, attempt, parent, candidate):
-        """复用父版本评测，记录当前候选的正式短测结果。"""
+        """复用父版本评测，记录当前候选的正式 Val 结果。"""
         with self.progress.stage("val", snapshot_id=candidate, attempt=attempt_number(attempt)) as result:
             reports = self.runtime.gate_reports(
                 attempt, parent, candidate, parent_report=self.validation_report(parent),
@@ -103,50 +178,23 @@ class PerformanceRuntime:
             return reports
 
     def record_experience(self, event):
-        """先归档本轮事实，再验收晋级版本，让反思 Agent 能看到长测结果。"""
+        """归档本轮事实，按晋级版本的 Val 标记达标状态并总结经验。"""
         self.experience.record(event)
         if event["status"] == "promoted":
             snapshot = event["candidate"]["snapshot_id"]
-            # 晋级先落盘，长测失败仅影响验收。同一快照恢复后沿用已有结论。
-            self.verify_target(snapshot, self.validation_report(snapshot), event["attempt_id"])
+            self._accept_target(self.validation_report(snapshot))
         self.experience.summarize(event, self.user_prompt)
 
-    def verify_target(self, snapshot, validation, attempt_id=None):
-        """仅对短测达标且尚未验收的快照执行长测，按快照记录失败结论。"""
+    def _accept_target(self, validation):
+        """Val 有效且 MFU 达标时直接记录验收，不再重复执行候选。"""
         if self.target is None or not passed(validation) or validation["metrics"]["mfu_percent"] < self.target:
             return
-        failure_key = f"acceptance:{snapshot}"
-        if self.load_record("acceptance") is not None or self.load_record(failure_key) is not None:
+        if self.load_record("acceptance") is not None:
             return
-        evaluation_id = f"full-verification:{snapshot}"
-        try:
-            with self.progress.stage(
-                "verification", snapshot_id=snapshot, attempt=attempt_number(attempt_id),
-            ) as outcome:
-                report = self.runtime.evaluate(
-                    evaluation_id, snapshot, "val", tasks_override=[self.verification_task],
-                )
-                if attempt_id is not None:
-                    self.save_state(key=f"verification:{attempt_id}", value=report["evaluation_id"])
-                reason = self._verification_failure(report)
-                accepted = reason is None
-                outcome.update(report=report, accepted=accepted)
-        except (ExecutionFailed, InvalidEvaluationResult, TimeoutError, BudgetExhausted) as error:
-            accepted, reason = False, str(error)
-        # 验收成功只需一个可恢复的标记；失败按快照记录以免恢复时重复长测。
         self.record(
-            "acceptance" if accepted else failure_key,
-            dict(snapshot_id=snapshot, evaluation_id=evaluation_id, reason=reason),
+            "acceptance", dict(snapshot_id=validation["snapshot_id"],
+                               evaluation_id=validation["evaluation_id"], reason=None),
         )
-
-    def _verification_failure(self, report: dict) -> str | None:
-        """先确认长测有效，再检查 MFU 是否达标。判定独立于进度日志。"""
-        if not passed(report):
-            return evaluation_failure(report)
-        mfu = report["metrics"]["mfu_percent"]
-        if mfu < self.target:
-            return f"Full verification MFU {mfu} is below target {self.target}"
-        return None
 
     def call(self, operator, *, stage_input, key):
         """为采集、诊断和优化添加实验逻辑，其余算子交给框架执行。"""
