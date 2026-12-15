@@ -253,6 +253,8 @@ def _load_npu() -> GroupedMatmulFn:
 
     def run(x: torch.Tensor, weight: torch.Tensor, group_list: torch.Tensor) -> torch.Tensor:
         """Translate cumulative row boundaries for the selected grouped matmul kernel."""
+        if not torch.compiler.is_compiling() and isinstance(x.shape[0], int) and x.shape[0] == 0:
+            return x @ weight.sum(dim=0)
         return npu_grouped_matmul(
             x, weight, bias=None, group_list=group_list.to(torch.int64), group_type=0, group_list_type=0,
         )

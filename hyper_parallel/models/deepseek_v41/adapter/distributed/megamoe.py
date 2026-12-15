@@ -54,8 +54,10 @@ class DeepseekV41MegaMoeExperts(nn.Module):
             module_fqn: Checkpoint scope assigned by the replacement executor.
             context: Active parallel axes and sequence_parallel; TP requires SP and EP>1, and PP must be 1.
             dispatch_mode: MegaMoe dispatch transport, either push or pull.
-            initial_capacity_factor: Push initial receive capacity; None uses the executor default.
-            capacity_growth_factor: Push capacity growth multiplier; omit for pull.
+            initial_capacity_factor: Initial reservation multiplier for push receive rows or pull source tokens.
+                None selects 1.25 for push and 1.0 for pull.
+            capacity_growth_factor: Growth multiplier for source tokens and the push receive reservation.
+                None selects 1.25. Both capacity factors must be finite numbers at least 1.0, excluding bool.
             initializer_range: Standard deviation used for meta-model random initialization.
         """
         super().__init__()

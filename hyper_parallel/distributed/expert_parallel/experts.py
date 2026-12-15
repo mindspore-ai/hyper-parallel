@@ -38,8 +38,8 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-from hyper_parallel.components.functional.npu_grouped_swiglu import (
-    npu_grouped_swiglu,
+from hyper_parallel.components.ops import (
+    grouped_matmul, grouped_swiglu, moe_token_permute, moe_token_unpermute, swiglu,
 )
 from hyper_parallel.distributed.expert_parallel._tracing import expert_parallel_region
 from hyper_parallel.distributed._builder.forward_rewriter import (
@@ -157,16 +157,14 @@ def _local_swiglu_expert_forward(experts, dispatched_states, local_expert_indice
             sorted_output = grouped_forward(sorted_states, local_expert_counts)
         else:
             gate_weight, up_weight, down_weight = resolve_swiglu_weights(experts)
-            if up_weight is not None:
-                raise ValueError(
-                    "EP grouped GEMM currently requires packed gate_up_proj weights"
+            if up_weight is None:
+                boundaries = local_expert_counts.cumsum(0)
+                packed = grouped_matmul(sorted_states, gate_weight.transpose(1, 2), boundaries)
+                sorted_output = grouped_matmul(swiglu(packed), down_weight.transpose(1, 2), boundaries)
+            else:
+                sorted_output = grouped_swiglu(
+                    sorted_states, gate_weight, down_weight, up_weight, local_expert_counts,
                 )
-            sorted_output = npu_grouped_swiglu(
-                sorted_states,
-                gate_weight,
-                down_weight,
-                local_expert_counts,
-            )
         output = torch.empty_like(sorted_output)
         output[token_order] = sorted_output
         return output
@@ -329,7 +327,6 @@ def _prepare_ep_dispatch(
     ep_size: int,
     ep_group: Any,
     keep: Optional[torch.Tensor] = None,
-    use_fused_moe_token_permute_and_unpermute: bool = False,
 ) -> _EPDispatch:
     """Sort routed tokens and exchange per-rank dispatch counts.
 
@@ -355,24 +352,10 @@ def _prepare_ep_dispatch(
         expert_weights = topk_weights.reshape(-1)[flat_keep].to(dtype=flattened_states.dtype)
         source_indices = _routed_slot_token_ids(
             token_count, experts_per_token, flattened_states.device)[flat_keep]
-    use_fused_moe_token_permute_and_unpermute = (
-        use_fused_moe_token_permute_and_unpermute
-        and flattened_states.device.type == "npu" and keep is None
-    )
     unpermute_indices = None
-    if use_fused_moe_token_permute_and_unpermute:
-        # Keep optional NPU dependencies out of the generic dispatch path.
-        from hyper_parallel.components.functional.moe_token_permute import (  # pylint: disable=C0415
-            moe_token_permute,
-        )
-
-        dispatched_states, unpermute_indices = moe_token_permute(
-            flattened_states, topk_indices.to(torch.int32),
-        )
-        dispatch_order = torch.empty_like(unpermute_indices, dtype=torch.int64)
-        dispatch_order.scatter_(
-            0, unpermute_indices.to(torch.int64),
-            torch.arange(unpermute_indices.numel(), device=unpermute_indices.device),
+    if keep is None:
+        dispatched_states, dispatch_order, unpermute_indices = moe_token_permute(
+            flattened_states, topk_indices,
         )
     else:
         # Global IDs are contiguous across destination ranks.
@@ -393,7 +376,7 @@ def _prepare_ep_dispatch(
         send_counts=send_counts,
         receive_counts=receive_counts,
         unpermute_indices=unpermute_indices,
-        routing_weights=topk_weights if use_fused_moe_token_permute_and_unpermute else None,
+        routing_weights=topk_weights if keep is None else None,
     )
 
 
@@ -426,11 +409,6 @@ def _aggregate_ep_outputs(
 ) -> torch.Tensor:
     """Undo expert-major routing and aggregate weighted top-k outputs."""
     if unpermute_indices is not None:
-        # Keep optional NPU dependencies out of the generic aggregation path.
-        from hyper_parallel.components.functional.moe_token_unpermute import (  # pylint: disable=C0415
-            moe_token_unpermute,
-        )
-
         return moe_token_unpermute(combined_outputs, unpermute_indices, routing_weights).view(*output_shape)
     weighted_outputs = combined_outputs * expert_weights[dispatch_order].unsqueeze(-1)
     output = torch.zeros(
@@ -449,7 +427,6 @@ def ep_routed_forward(
     *,
     router_fn: Callable,
     ep_group: Any,
-    use_fused_moe_token_permute_and_unpermute: bool = True,
 ) -> torch.Tensor:
     """Routed-experts pipeline: SP-in (local chunk) -> all communication
     inside -> SP-out. **Routed branch only.**
@@ -478,10 +455,7 @@ def ep_routed_forward(
     ``router_fn`` is supplied BY THE CALLER (explicit choice, e.g. an entry
     of MOE_ROUTER_ADAPTERS picked by name in the factory code).
 
-    ``use_fused_moe_token_permute_and_unpermute`` replaces the generic sort/index-add routing
-    with NPU token permute/unpermute. It defaults to enabled on NPU and does
-    not require grouped GEMM. CPU/GPU and capacity-limited dispatch use the
-    generic permutation path.
+    Local permutation and restoration use the configured ops backends.
 
     Extended EP group = the ep axis of the derived expert mesh (flatten
     ep_size consecutive ranks: first span the TP group, then extend to
@@ -497,7 +471,6 @@ def ep_routed_forward(
     output_shape = tuple(hidden_states.shape)
     dispatch = _plan_routed_slots(
         module, hidden_states, router_fn, ep_size, ep_group,
-        fused_permute=use_fused_moe_token_permute_and_unpermute,
     )
     with expert_parallel_region():
         combined_expert_outputs = _run_ep_local_experts(
@@ -544,7 +517,6 @@ def _plan_routed_slots(
     router_fn: Callable,
     ep_size: int,
     ep_group: Any,
-    fused_permute: bool = False,
 ) -> _EPDispatch:
     """Route once and compact the same capacity-limited slots for all schedules."""
     local_expert_count = module.experts.local_expert_count
@@ -564,7 +536,6 @@ def _plan_routed_slots(
             ep_size=ep_size,
             ep_group=ep_group,
             keep=keep,
-            use_fused_moe_token_permute_and_unpermute=fused_permute,
         )
         if not torch.compiler.is_compiling():
             callback = getattr(module, "statistics_callback", None)

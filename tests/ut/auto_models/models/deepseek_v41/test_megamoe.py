@@ -449,16 +449,25 @@ class TestDeepseekV41MegaMoe(unittest.TestCase):
 
     def test_dispatch_transports_and_capacity_options(self) -> None:
         """Feature: DSV4.1 automatic-token integration.
-        Description: Configure push and pull with default and explicit capacity factors.
-        Expectation: Preserve overrides, use mode-specific defaults and reject factors below one.
+        Description: Forward capacity settings for push and pull to the native executor.
+        Expectation: Preserve mode-specific defaults, explicit factors and the valid lower bound.
         """
         cases = (
             ({}, ("push", 1.25, 1.25)),
             ({"dispatch_mode": "push", "initial_capacity_factor": 2.0,
               "capacity_growth_factor": 1.5}, ("push", 2.0, 1.5)),
+            ({"dispatch_mode": "push", "initial_capacity_factor": 2.0}, ("push", 2.0, 1.25)),
+            ({"dispatch_mode": "push", "capacity_growth_factor": 1.5}, ("push", 1.25, 1.5)),
             ({"dispatch_mode": "pull"}, ("pull", 1.0, 1.25)),
+            ({"dispatch_mode": "pull", "initial_capacity_factor": 2.0,
+              "capacity_growth_factor": 1.5}, ("pull", 2.0, 1.5)),
             ({"dispatch_mode": "pull", "initial_capacity_factor": 1.5}, ("pull", 1.5, 1.25)),
+            ({"dispatch_mode": "pull", "initial_capacity_factor": 2.0}, ("pull", 2.0, 1.25)),
             ({"dispatch_mode": "pull", "capacity_growth_factor": 1.5}, ("pull", 1.0, 1.5)),
+            ({"dispatch_mode": "push", "initial_capacity_factor": 1.0,
+              "capacity_growth_factor": 1.0}, ("push", 1.0, 1.0)),
+            ({"dispatch_mode": "pull", "initial_capacity_factor": 1.0,
+              "capacity_growth_factor": 1.0}, ("pull", 1.0, 1.0)),
         )
         for options, expected in cases:
             with self.subTest(options=options):
@@ -472,10 +481,19 @@ class TestDeepseekV41MegaMoe(unittest.TestCase):
                 self.assertEqual(executor.activation, SwiGLUParameters(clamp_limit=10.0))
                 self.assertFalse(executor.apply_probs_before_fc2)
                 self.assertEqual(set(experts.state_dict()), {"gate_up_proj", "down_proj"})
-        for option in ("initial_capacity_factor", "capacity_growth_factor"):
-            with self.subTest(option=option), self.assertRaisesRegex(ValueError, option):
-                experts = DeepseekV41MegaMoeExperts(module=_source(), dispatch_mode="pull", **{option: 0.5})
-                experts.configure(None, 2)
+
+    def test_dispatch_capacity_options_reject_invalid_factors(self) -> None:
+        """Both transports reject invalid capacity factors during executor configuration."""
+        invalid_values = (-1.0, 0.0, 0.5, 0.99, float("nan"), float("inf"), float("-inf"), True, False, "1.5")
+        for dispatch_mode in ("push", "pull"):
+            for option in ("initial_capacity_factor", "capacity_growth_factor"):
+                for value in invalid_values:
+                    with self.subTest(dispatch_mode=dispatch_mode, option=option, value=value):
+                        experts = DeepseekV41MegaMoeExperts(module=_source(), dispatch_mode=dispatch_mode,
+                                                          **{option: value})
+                        self.addCleanup(experts.close_runtime)
+                        with self.assertRaisesRegex(ValueError, option):
+                            experts.configure(None, 2)
 
     def test_meta_topology_and_incorrect_pairing(self) -> None:
         """Feature: DSV4.1 automatic-token integration.

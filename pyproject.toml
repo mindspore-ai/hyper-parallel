@@ -54,6 +54,7 @@ gpu = ["torch==2.9.1"]
 [dependency-groups]
 dev = [{ include-group = "test" }, { include-group = "lint" }, { include-group = "build" }]
 test = [
+    "accelerate>=1.1.0",
     "pytest",
     "pytest-xdist",
     "coverage==7.13.1",
