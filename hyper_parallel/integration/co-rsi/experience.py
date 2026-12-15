@@ -15,6 +15,7 @@
 
 """管理当前实验的优化历史和父版本诊断缓存。"""
 
+import hashlib
 import json
 import re
 import time
@@ -23,7 +24,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from corsi.substrate.storage._archive_storage import read_regular
+from corsi.substrate.storage._archive_storage import open_regular, read_regular
 
 from agent import run_agent
 from log import Progress, attempt_number, session_id
@@ -89,6 +90,44 @@ class ExperienceManager:
         self.output = output
         self.progress = Progress(output, runtime.run_id)
         self.history = {}
+
+    def operator_session(self, key: str) -> str | None:
+        """失败调用没有已提交的候选，只从本次执行的归档恢复会话和差异证据。"""
+        # recipe 禁用算子重试，因此调用序号固定为 0。
+        execution = self.runtime.load_record(f"{key}:execution:0") or {}
+        if execution.get("status") != "failed" or not execution.get("execution_id"):
+            return session_id(self.runtime, key, allow_rejected=True)
+        try:
+            artifacts = self._failed_artifacts(key, execution["execution_id"])
+            if artifacts.get("diff"):
+                self.runtime.save_state(key=f"failed-diff:{key}", value=artifacts["diff"])
+            return artifacts.get("session")
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print(f"Cannot recover session for {key}: {error}", flush=True)
+            return None
+
+    def _failed_artifacts(self, key: str, execution_id: str) -> dict:
+        """框架的 artifact 接口只支持已提交调用和部分被拒诊断，失败优化按归档摘要核验。"""
+        root = self.output / "run"
+        result = {}
+        with open_regular(root, "archive.jsonl") as records:
+            for line in records:
+                event = json_object(line)["event"]
+                if (event.get("run_id") != self.runtime.run_id or event.get("call_id") != key
+                        or event.get("metadata", {}).get("execution_id") != execution_id):
+                    continue
+                for ref in event.get("artifacts", ()):
+                    name = Path(ref["path"]).name
+                    if name not in ("agentic-input.json", "agentic-diff.json"):
+                        continue
+                    raw = read_regular(root, ref["path"])
+                    if hashlib.sha256(raw).hexdigest() != ref["sha256"]:
+                        raise ValueError(f"Invalid digest for {name}")
+                    if name == "agentic-input.json":
+                        result["session"] = str(UUID(json_object(raw)["session_id"]))
+                    else:
+                        result["diff"] = ref["path"]
+        return result
 
     def _summary(self, attempt: str) -> dict | None:
         ref = self.runtime.load_state(f"reflection:{attempt}")
@@ -194,6 +233,10 @@ class ExperienceManager:
         for role, session in (("diagnose", inputs.diagnose_session_id), ("optimize", inputs.optimize_session_id)):
             if session:
                 paths[role] = str(self.output / "chat" / str(UUID(session)))
+        if inputs.failed_stage in ("optimize", "diagnose"):
+            diff = self.runtime.load_state(f"failed-diff:{inputs.attempt_id}:{inputs.failed_stage}")
+            if diff:
+                paths["rejected_diff"] = str(self.output / "run" / diff)
         for role, evaluation in inputs.evaluations.items():
             paths[role] = [str(self.output / "benchmark" / key.split(":")[1])
                            for key in evaluation["execution_ids"] if re.fullmatch(r"evaluation:[0-9a-f]{64}", key)]

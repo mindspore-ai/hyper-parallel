@@ -25,7 +25,7 @@ from corsi.substrate.metering.llm_meter import BudgetExhausted
 
 from benchmark import execution_profiles
 from experience import ExperienceManager
-from log import Progress, attempt_number, session_id
+from log import Progress, attempt_number
 from util import passed
 
 # 兼容旧实验 recipe 中记录的算子模块路径。
@@ -150,7 +150,7 @@ class PerformanceRuntime:
                 value = self.runtime.call(operator, stage_input=stage_input, key=key, adapt_inputs=adapt)
             finally:
                 if stage != "rollout":
-                    session = session_id(self.runtime, key, allow_rejected=True)
+                    session = self.experience.operator_session(key)
                     outcome["session_id"] = session
                     if session:
                         self.save_state(key=f"session:{key}", value=session)
