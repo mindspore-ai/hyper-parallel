@@ -22,11 +22,13 @@ function die() {
 }
 
 if [[ $# -eq 1 && ( "$1" == -h || "$1" == --help ) ]]; then
-    echo "Usage: bash build.sh [-h|--help]"
-    echo "Build the indexed Dataset C++ helper and package HyperParallel."
+    echo "Usage: bash build.sh [--moonep-plan|-h|--help]"
+    echo "Build the indexed Dataset helper and optionally the A3 MoonEP routing extension."
     exit 0
 fi
-[[ $# -eq 0 ]] || die "Unknown option '$1'. Run bash build.sh --help."
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --moonep-plan ) ]]; then
+    die "Unknown options '$*'. Run bash build.sh --help."
+fi
 PYTHON_BIN=$(command -v python) || die "Python is unavailable in the active PATH."
 UV_BIN=$(command -v uv) || die "Install uv and make it available on PATH to build the wheel."
 cd "${PROJECT_ROOT}"
@@ -34,6 +36,10 @@ mkdir -p "${PAYLOAD_STAGING_ROOT}" "${NATIVE_ROOT}/logs"
 trap 'rm -rf "${PAYLOAD_STAGING_ROOT}"' EXIT
 bash hyper_parallel/data/offline/build.sh --stage-only 2>&1 | tee "${NATIVE_ROOT}/logs/offline.log"
 cp -a "${NATIVE_ROOT}/components/offline/hyper_parallel/." "${PAYLOAD_STAGING_ROOT}/"
+if [[ ${1:-} == --moonep-plan ]]; then
+    "${PYTHON_BIN}" hyper_parallel/distributed/expert_parallel/moonep/routing/build_plan.py \
+        "${PAYLOAD_STAGING_ROOT}" 2>&1 | tee "${NATIVE_ROOT}/logs/moonep-plan.log"
+fi
 
 rm -rf "${PAYLOAD_ROOT}"
 mkdir -p "$(dirname "${PAYLOAD_ROOT}")"

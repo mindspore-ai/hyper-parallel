@@ -2,13 +2,15 @@
 
 `MoonEPGroupedExperts` owns the Parameters and calls `MoonEPContext.execute_experts`
 with original tokens and router outputs. `execution_backend` selects the
-`collective_autograd` default or `collective_managed`. Both route per Top-K choice.
+`collective_autograd` default, `collective_managed`, or `megamoe_managed`.
+VeOmni exposes `nonfused` and `megamoe`. Both route per top-k choice. The
+`megamoe` variant uses the upstream BF16 push executor with an HP-owned replica plan.
 
 ## Read the execution path
 
 The managed path enters through `MoonEPExecutionService.execute_experts`. It
 retains one plan per invocation. The EP configuration handshake admits the
-collective execution.
+collective execution or loads the upstream MegaMoE executor.
 
 | Location | Responsibility |
 | --- | --- |
@@ -16,6 +18,7 @@ collective execution.
 | `fsdp.py` | Gradient delivery to the module's FSDP hooks |
 | `moonep_collective.py` | Dense managed NF and its collective forward and backward |
 | `expert_parameters.py` | Shared collective prepare-W, lease, gradient-return and home accumulation |
+| `megamoe_execution.py` | Upstream MegaMoE physical slot mapping and HP W/G binding |
 
 NF dispatches token selections, waits for W at the first expert compute, saves
 activations, releases the original-forward lease and returns choice outputs.
@@ -54,16 +57,19 @@ module lifecycle hooks through weak references; applications do not register the
 | `fsdp_pre_forward(state, args, kwargs)` | Scheduler, after input casting: capture this invocation before home restoration |
 | `fsdp_prefetch_submitted(state, direction)` | Target scheduler, after native backward prefetch submission: record a candidate for the active backward window |
 | `fsdp_post_unshard(state)` | Whole-unit completion: prepare replicas using ready home parameters |
-| `fsdp_reduce_gradients(state)` | At FSDP's reduction boundary: return and merge replica gradients over EP, then submit the expert ReduceScatter over EFS |
+| `fsdp_reduce_gradients(state)` | Consume the pending gradient delivery and issue the selected expert gradient exchange |
 
-For the non-pipeline GLM schedule, the true backward EP exit may install the
-immediate successor's already-prefetched home parameters on the same compute
-stream. The post-unshard hook copies the data needed by replica preparation
-before the replica stream can read it. Other invocations prepare their replicas
-at their demand boundary. The first replica reader joins the weight-ready event.
+Backward replica prefetch is enabled by default for managed NF and MegaMoE.
+For layers A then B, configure FSDP to prefetch A during B's backward with
+`B.set_modules_to_backward_prefetch([A])`. After FSDP submits A's parameter
+AllGather, A's hook records a candidate. On B's true backward exit, MoonEP
+joins that prefetch and starts preparing A's replica table if A is next in
+reverse order, the stream and version match, and A has no live lease.
+A's first reader waits on the ready event. Without a matching prefetch or
+when gradient finalization is deferred, preparation remains demand-driven.
 
-Managed NF publishes the local and replica weight gradients and the
-forward routing plan. The FSDP hook packs both replica matrices into one
+Managed NF and MegaMoE publish the local and replica weight gradients and the
+forward routing plan. On the two-stage fallback, the FSDP hook packs both replica matrices into one
 AllToAllV over the existing EP group. For FP32 accumulation with evenly sized
 EFS shards that preserve the expert axis, it packs local gradients while EP
 communication is in flight. After waiting, it adds the received rows directly
@@ -110,15 +116,50 @@ The returned `allocation[expert, compute_rank]` counts rows that rank will execu
 The tensor planner returns two flags for placement validity and replica presence.
 Both flags are consumed at the existing host control boundary.
 
-NF uses the tensor planner on the routing device. The default
-collective-autograd planner keeps its original policy. Managed execution
-options control prefetch and gradient accumulation.
+NF uses the tensor planner on the routing device. On supported A3 devices,
+the optional HyperParallel extension builds the MegaMoE device route and
+collective splits. MegaMoE receives the device count table and host capacity
+summary. The Host Plan uses the same placement policy when the extension
+is unavailable or does not support the geometry. The default
+collective-autograd planner keeps its original policy.
+
+NF uses collective token transport. Only `megamoe_managed` loads the
+upstream HyperMulticore MegaMoE executor.
+
+`execution_options` configures managed prefetch and gradient accumulation.
+For managed MegaMoE, `initial_token_capacity` and `initial_receive_capacity`
+reserve physical workspace during the first resource bind. The EP group uses
+the same capacities on all its ranks. With the VeOmni GLM trainer, set
+`VEOMNI_MOONEP_INITIAL_TOKEN_CAPACITY` and `VEOMNI_MOONEP_INITIAL_RECEIVE_CAPACITY`.
 
 The FSDP root's `set_reduce_comm_interval()` controls when the non-fused
 scheduler consumes RS results. VeOmni exposes this as
 `VEOMNI_FSDP_REDUCE_INTERVAL`. The interval is measured in FSDP units, and a
 larger value keeps more RS buffers outstanding and can defer HSDP replica
 AllReduce.
+
+For `megamoe_managed`, HP uses the same placement for collective W/G and for the
+virtual expert IDs supplied to MegaMoE. Its FSDP post-unshard can submit the W
+lease before native execution. The native backward consumes that lease and
+delivers physical dW to HP when its fused kernel has been submitted. The FSDP
+hook waits for dW readiness before submitting the gradient exchange. This
+exchange does not rely on spare compute time inside the MegaMoE kernel.
+
+## Expert gradient exchange
+
+Both managed backends default to one EP × EFS AllToAllV per synchronized
+expert unit when EP > 1, replica capacity is positive and EFS = 2. Both
+parameters must be trainable, reduce in FP32 and shard evenly along a
+non-expert axis. The direct path accumulates home gradients in FP32, sends
+replicas and home slices to their final shards, and sums locally. FSDP still
+handles averaging and HSDP replica AllReduce.
+
+Set `execution_options={"direct_gradient_exchange": False}` on every rank to
+keep separate EP replica return and EFS ReduceScatter. Explicitly disabling
+`gradient_accumulation_fusion` or using an unsupported layout also keeps the
+previous path. No-sync microsteps return replicas within EP and defer EFS
+reduction. An explicitly supplied exchange takes precedence over automatic
+selection.
 
 ## Control communication
 
@@ -127,8 +168,10 @@ startup, backward-entry or W-slot validation collectives. Local shape, ownership
 provider and execution-order checks remain; rank-local failure requires terminating
 the distributed job rather than converging diagnostic results before each phase.
 
-Routing counts and token/W/G payloads still use the EP device group. Host placement
-also consumes local D2H metadata; that copy is not inter-rank CPU communication.
+Direct exchange checks the EP and EFS rank lists with two device AllGathers
+once per group pair per service. Layers share the plane group and exchange
+stream. Forward routing counts use the full plane to prepare backward splits.
+Tokens and replica weights stay within EP. Host placement consumes local D2H metadata.
 SHMEM bootstrap IDs and final lifecycle results remain necessary, and use device
 tensor control frames on HCCL. Symmetric window initialization/free barriers retain
 their HCCL device transport and host completion requirement.

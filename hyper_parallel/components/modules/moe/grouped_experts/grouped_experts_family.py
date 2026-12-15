@@ -146,7 +146,7 @@ def GroupedExperts(  # pylint: disable=invalid-name
         initial_capacity_factor: Mega push receive-capacity factor; None uses the backend default.
         capacity_growth_factor: Mega push growth factor; None uses the backend default.
         moonep_replica_capacity: Maximum remote expert rows per rank; None means E/EP.
-        execution_backend: MoonEP collective strategy.
+        execution_backend: MoonEP collective strategy or upstream MegaMoE.
         execution_options: Explicit MoonEP policy and transport options.
         use_mxfp8: Explicit MXFP8 selector when not using a named dtype scheme.
         fused: Select fused MXFP8 SwiGLU dual-axis quantization when paired with MXFP8.

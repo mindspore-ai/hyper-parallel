@@ -1,0 +1,364 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""Connect upstream BF16 MegaMoE to the HP-owned replica lifecycle."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+from weakref import ref
+
+import numpy as np
+import torch
+
+from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, PreparedExpertInvocation, SwiGLUParameters
+from hyper_multicore.experimental import MegaMoeTuningOptions
+
+from .checkpoint_replay import is_replaying
+from .expert_parameters import return_home_gradients
+from .routing.device_routing_tables import HostControl
+from .routing.native_plan import native_plan_for
+from .routing.placement import RoutingPlacement, plan_host_placement
+from .routing.plan import ExecutionPlan
+
+if TYPE_CHECKING:
+    from .gradient_exchange import AllToAllExpertGradientExchange
+    from .runtime import CollectiveExpertBinding
+
+
+@dataclass(frozen=True, kw_only=True)
+class MegaMoeExecutionPlan(ExecutionPlan):
+    """The shared W/G plan and the admitted physical MegaMoE layout."""
+
+    prepared: PreparedExpertInvocation
+
+
+def _check_route_votes(rows: list, reference: list, error: Exception | None = None) -> None:
+    """Admit a peer EP group and the shared plane invocation."""
+    if (not rows or any(row[-1] or row[:-1] != rows[0][:-1] for row in rows)
+            or rows[0][:6] != reference[:6]):
+        raise RuntimeError(f"MoonEP route admission failed across the gradient plane: {rows}") from error
+
+
+def _compile_native_route(
+    executor: CollectiveExpertBinding, ids: torch.Tensor, gathered: torch.Tensor, order: torch.Tensor,
+    allocator, ub_bytes: int, guest_capacity: int, error: Exception | None,
+    routing: AllToAllExpertGradientExchange | None = None,
+) -> MegaMoeExecutionPlan:
+    """Build physical routing and W/G controls from the same device allocation."""
+    ranks, experts = executor.ranks, executor.experts
+    if routing is not None:
+        gathered, peer_votes = routing.split_forward_votes(gathered)
+        gathered = gathered.contiguous()
+    counts = gathered[:, :experts].to(torch.int32).contiguous()
+    ends, copies, status = allocator.moonep_allocate(counts, guest_capacity, ub_bytes)
+    table, repeats, labels, control = allocator.moonep_render(
+        gathered, counts, ends, copies, status, executor.rank, guest_capacity,
+        executor.top_k, order.numel(), ub_bytes,
+    )
+    packet_values = control
+    if routing is not None:
+        peer_counts = peer_votes[:, :experts].to(torch.int32).contiguous()
+        _, peer_copies, peer_status = allocator.moonep_allocate(peer_counts, guest_capacity, ub_bytes)
+        packet_values = torch.cat((
+            control, peer_status[:1], peer_copies.flatten(), gathered[0, experts:],
+            peer_votes[:, experts:].flatten(),
+        ))
+    packet = HostControl(packet_values)
+    offset = 8 + 4 * ranks
+    sorted_ids = torch.repeat_interleave(labels, repeats, output_size=order.numel())
+    virtual = torch.empty_like(order, dtype=torch.int32)
+    virtual.scatter_(0, order, sorted_ids)
+    send_ids = control[offset:offset + experts].long()
+    host = packet.tolist()
+    if not host[7]:
+        raise RuntimeError("MoonEP device route admission failed") from error
+    token_send, token_recv, weight_send, weight_recv = (
+        host[8 + i * ranks:8 + (i + 1) * ranks] for i in range(4)
+    )
+    sent = sum(weight_send)
+    send_slots = tuple(host[offset:offset + sent])
+    offset += experts
+    rows = [host[offset + i * 7:offset + (i + 1) * 7] for i in range(ranks)]
+    receive_rows = None
+    if routing is not None:
+        extra = offset + 7 * ranks
+        if not host[extra]:
+            raise RuntimeError("MoonEP could not allocate the other EP coordinate in the gradient plane")
+        copies_begin = extra + 1
+        vote_begin = copies_begin + experts
+        home_count = executor.home_count
+        peer_slots = tuple(
+            tuple(expert % home_count for expert in host[start:start + home_count]
+                  if expert >= 0 and expert // home_count == executor.rank)
+            for start in range(copies_begin, vote_begin, home_count)
+        )
+        peer_rows = [host[start:start + 8] for start in range(vote_begin + 8, len(host), 8)]
+        _check_route_votes(peer_rows, host[vote_begin:vote_begin + 8], error)
+        receive_rows = routing.receive_rows(weight_send, send_slots, peer_slots)
+    return MegaMoeExecutionPlan(
+        token_send=token_send, token_recv=token_recv, weight_send=weight_send, weight_recv=weight_recv,
+        send_ids=send_ids[:sent], home_count=executor.home_count, any_migration=bool(host[3]),
+        send_slots=send_slots,
+        prepared=PreparedExpertInvocation(virtual.view_as(ids), table, None, host_summary_rows=rows),
+        direct_gradient_receive_rows=receive_rows,
+    )
+
+
+def _compile_host_route(
+    placement: RoutingPlacement,
+    ids: torch.Tensor,
+    order: torch.Tensor,
+    rank: int,
+    guest_capacity: int,
+    routing: AllToAllExpertGradientExchange | None = None,
+    peer_placement: RoutingPlacement | None = None,
+) -> MegaMoeExecutionPlan:
+    """Build both layouts from the already admitted CPU tables in one pass."""
+    counts, allocation = placement.counts.numpy(), placement.allocation.numpy()
+    ranks, experts = counts.shape
+    home = experts // ranks
+    width = home + guest_capacity
+    peers = np.arange(ranks)
+    logical = np.arange(experts)
+    is_home = logical[:, None] // home == peers
+    guests = ~is_home & (allocation > 0)
+    home_begin, home_end = rank * home, (rank + 1) * home
+    home_guests = guests[home_begin:home_end]
+
+    source_ends = counts.cumsum(axis=0)
+    source_starts = source_ends - counts
+    target_ends = allocation.cumsum(axis=1)
+    overlap = np.minimum(source_ends[:, :, None], target_ends[None])
+    overlap -= np.maximum(source_starts[:, :, None], (target_ends - allocation)[None])
+    overlap.clip(0, None, out=overlap)
+    # Project the same intersections used by W/G onto home followed by guest slots.
+    physical = peers * width + np.where(is_home, logical[:, None] % home, home + guests.cumsum(axis=0) - 1)
+    table = np.zeros((ranks, ranks * width), dtype=np.int32)
+    present = is_home | guests
+    table[:, physical[present]] = overlap[:, present]
+
+    local = counts[rank]
+    offsets = source_starts[rank] - (local.cumsum() - local)
+    controls = np.column_stack((offsets, target_ends, physical))
+    send_slots = np.flatnonzero(home_guests.T) % home
+    packed = torch.from_numpy(np.concatenate((controls.ravel(), send_slots)))
+    if ids.device.type != "cpu":
+        packed = packed.pin_memory().to(ids.device, non_blocking=True)
+    controls_device, send_ids = packed.split((controls.size, send_slots.size))
+    controls_device = controls_device.view(controls.shape)
+
+    sorted_ids = ids.reshape(-1).index_select(0, order).long()
+    source = controls_device.index_select(0, sorted_ids)
+    ordinal = torch.arange(order.numel(), device=ids.device) + source[:, 0]
+    peer = (ordinal[:, None] >= source[:, 1:ranks + 1]).sum(1)
+    physical_ids = source[:, ranks + 1:].gather(1, peer[:, None]).squeeze(1)
+    virtual = torch.empty_like(order, dtype=torch.int32)
+    virtual.scatter_(0, order, physical_ids.int())
+
+    weight_send = home_guests.sum(axis=0).tolist()
+    receive_rows = None
+    if routing is not None:
+        remote = peer_placement.allocation.numpy()[home_begin:home_end]
+        peer_slots = tuple(tuple(np.flatnonzero(remote[:, peer]).tolist()) if peer != rank else ()
+                           for peer in range(ranks))
+        receive_rows = routing.receive_rows(weight_send, tuple(send_slots.tolist()), peer_slots)
+    return MegaMoeExecutionPlan(
+        token_send=overlap[rank].sum(axis=0).tolist(),
+        token_recv=overlap[:, :, rank].sum(axis=1).tolist(),
+        weight_send=weight_send,
+        weight_recv=guests[:, rank].reshape(ranks, home).sum(axis=1).tolist(),
+        send_ids=send_ids,
+        home_count=home,
+        any_migration=placement.any_migration,
+        send_slots=tuple(send_slots.tolist()),
+        prepared=PreparedExpertInvocation(virtual.view_as(ids), torch.from_numpy(table), None),
+        direct_gradient_receive_rows=receive_rows,
+    )
+
+
+class MegaMoeExecution:
+    """Own one upstream executor for a compatible MoonEP runtime group."""
+
+    def __init__(self, executor):
+        self.guest_capacity = min(executor.replica_capacity, executor.experts - executor.home_count)
+        config = executor.owner.config
+        capacity_options = {
+            name: value for name, value in (
+                ("initial_token_capacity", executor.initial_token_capacity),
+                ("initial_receive_capacity", executor.initial_receive_capacity),
+            ) if value is not None
+        }
+        self.engine = MegaMoeExperts(
+            hidden_size=config.hidden_size,
+            intermediate_size=config.intermediate_size,
+            num_experts=executor.ranks * (executor.home_count + self.guest_capacity),
+            top_k=executor.top_k, ep_group=executor.group,
+            activation=SwiGLUParameters(clamp_limit=config.swiglu_limit or None),
+            numerics_options=MegaMoeNumericsOptions(partial_weight_grad_dtype="float32"),
+            tuning_options=MegaMoeTuningOptions(dispatch_mode="push", **capacity_options),
+        )
+
+    def validate_inputs(self, hidden, ids, scores, home, executor):
+        """Check local inputs before the shared fixed-shape route vote."""
+        local = executor.home_count
+        width, inner = self.engine.hidden_size, self.engine.intermediate_size
+        if (hidden.device.type != "npu" or hidden.dtype != torch.bfloat16 or hidden.shape[-1] != width
+                or tuple(value.shape for value in home) != ((local, width, 2 * inner), (local, inner, width))
+                or any(value.dtype != hidden.dtype or value.device != hidden.device for value in home)
+                or ids.shape != scores.shape or ids.shape != (hidden.numel() // width, executor.top_k)
+                or ids.dtype not in (torch.int32, torch.int64) or ids.device != hidden.device
+                or scores.device != hidden.device or not scores.is_floating_point()):
+            raise ValueError("Managed MegaMoE requires aligned BF16 NPU weights, tokens and top-k routing")
+
+    def build_token_plan(
+        self,
+        executor: CollectiveExpertBinding,
+        ids: torch.Tensor,
+        gathered: torch.Tensor,
+        work: torch.distributed.Work | None,
+        error: Exception | None,
+    ) -> MegaMoeExecutionPlan:
+        """Admit the shared count vote and build the original MegaMoE route."""
+        routing = getattr(executor.owner, "expert_gradient_forward_routing", None)
+        backend = native_plan_for(ids.device, executor.ranks, executor.experts, self.guest_capacity)
+        if backend is not None:
+            order = (torch.argsort(ids.flatten().float(), stable=True) if error is None
+                     else ids.new_empty(0, dtype=torch.long))
+            if work is not None:
+                work.wait()
+            allocator, ub_bytes = backend
+            return _compile_native_route(
+                executor, ids, gathered, order, allocator, ub_bytes, self.guest_capacity, error, routing,
+            )
+
+        order = None
+        if work is not None:
+            work.wait()
+            snapshot = HostControl(gathered)
+            if error is None:
+                order = torch.argsort(ids.flatten().float(), stable=True)
+            host = snapshot.wait()
+        else:
+            host = gathered.cpu()
+        peer_placement = None
+        if routing is not None:
+            host, peer_host = routing.split_forward_votes(host)
+            _check_route_votes(peer_host[:, executor.experts:].tolist(), host[0, executor.experts:].tolist(), error)
+            peer_placement = plan_host_placement(peer_host[:, :executor.experts], executor.replica_capacity)
+        rows = host[:, executor.experts:].tolist()
+        if not rows or any(row[-1] or row[:-1] != rows[0][:-1] for row in rows):
+            raise RuntimeError(f"MoonEP route admission failed across the EP group: {rows}") from error
+        if order is None:
+            order = torch.argsort(ids.flatten().float(), stable=True)
+        placement = plan_host_placement(host[:, :executor.experts], executor.replica_capacity)
+        return _compile_host_route(placement, ids, order, executor.rank, self.guest_capacity, routing, peer_placement)
+
+    def run_forward(self, runtime, key, hidden, scores, weights):
+        """Use the upstream forward and autograd without a second expert graph."""
+        executor, plan = runtime.executions[key]
+        if plan.prepared.weight_binding is None:
+            plan.prepared.weight_binding = _ManagedWeights(runtime, key, executor.home_count)
+        try:
+            return self.engine(hidden, plan.prepared.virtual_ids, scores,
+                               expert_weights=weights, prepared=plan.prepared)
+        except BaseException:
+            plan.prepared.weight_binding.fail()
+            raise
+
+    def close(self):
+        """Release the upstream token workspace after all invocations retire."""
+        self.engine.close()
+
+
+class _ManagedWeights:
+    """Per-invocation adapter from physical MegaMoE slots to HP owner gradients."""
+
+    def __init__(self, runtime, key, home_experts):
+        self._runtime = ref(runtime)
+        self.key = key
+        self.home_experts = home_experts
+        self.backward = False
+
+    def acquire(self, _owner_weights):
+        """Wait for the existing W producer on the consuming native stream."""
+        runtime = self._runtime()
+        if self.backward and not is_replaying():
+            executor, _ = runtime.executions[self.key]
+            runtime.prepare_backward_weight_access(executor, self.key)
+        lease = runtime.require_weight_lease(self.key)
+        weights = runtime.acquire_expert_weight_views(self.key)
+        self.device = weights[0].device
+        # Slots are allocated to configured capacity. Trailing guests have
+        # empty groups and no native compute or G readers.
+        width = runtime.megamoe.guest_capacity + self.home_experts
+        return lease.slot.gate_up[:width], lease.slot.down[:width]
+
+    def release(self):
+        """Retire the read at the existing F/R/B lease boundary."""
+        # Saved-tensor unpack can enter replay after begin_backward has fired.
+        # The replay tape still owns the replay lease until the next consumer.
+        if not is_replaying():
+            self._runtime().release_expert_weight_lease(self.key)
+
+    def finish_forward(self, requires_backward):
+        """Handles inference and score-only graph termination before combine."""
+        if not requires_backward:
+            self._runtime().complete_expert_execution(self.key)
+
+    def begin_backward(self):
+        """Admit the true B before reading checkpoint saved tensors."""
+        runtime = self._runtime()
+        runtime.admit_backward(self.key)
+        self.backward = True
+
+    @torch.no_grad()
+    def gradients(self, gradients, _owner_weights):
+        """Publish MegaMoE gradients for the shared FSDP reduction hook."""
+        runtime = self._runtime()
+        executor, plan = runtime.executions[self.key]
+        active = plan.active_experts
+        gradients = tuple(value[:active] for value in gradients)
+        owner = executor.gradient_owner
+        if owner is None:
+            weights = executor.read_weights()
+            owner_gradients = return_home_gradients(*gradients, plan, executor.group)
+            return tuple(value.to(weight.dtype) for value, weight in zip(owner_gradients, weights))
+
+        state = executor.owner.hsdp_scheduler.hsdp_state
+        dtype = runtime.require_weight_lease(self.key).gate_up.dtype
+        guest = tuple(value[self.home_experts:] for value in gradients)
+        home = tuple(value[:self.home_experts] for value in gradients)
+        if owner.uses_accumulated_grad(state):
+            for target, (_, transposed), contribution in zip(
+                owner.accumulation_buffers(state), owner._layouts(state), home
+            ):
+                target.add_(contribution.mT if transposed else contribution)
+            home = None
+        else:
+            home = tuple(value.to(dtype).contiguous() for value in home)
+        owner.publish_expert_gradients(home, guest, plan)
+        return None, None
+
+    def finish_backward(self):
+        """Retire true B before letting HP join the next already submitted home AG."""
+        runtime = self._runtime()
+        runtime.complete_expert_execution(self.key)
+        runtime.prepare_next_weights_after_backward(self.key, self.device)
+
+    def fail(self):
+        """Poison the runtime after partially submitted native work."""
+        runtime = self._runtime()
+        runtime.policy.poisoned = True
+        runtime.fsdp_prefetch_candidates.clear()

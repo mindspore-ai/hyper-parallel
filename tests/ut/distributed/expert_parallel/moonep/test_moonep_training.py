@@ -434,6 +434,26 @@ class _RecordedLifecycle(MoonEPExecutionLifecycle):
 class TestRestoredWeightOrder(unittest.TestCase):
     """Exercise early, late, absent and deep prefetch notifications."""
 
+    def test_default_backward_prefetch_prepares_successor_before_demand(self) -> None:
+        """A target notification arms prefetch, and the current backward exit issues it once."""
+        for enabled, deferred in ((True, False), (False, False), (True, True)):
+            with self.subTest(enabled=enabled, deferred=deferred):
+                service = _RecordedLifecycle(2)
+                service.policy = runtime.ExpertExecutionPolicy(False)
+                if not enabled:
+                    service.fsdp_backward_prefetch_enabled = False
+                future, current = service.keys
+                state = SimpleNamespace(device=torch.device("cpu"),
+                                        scheduler_ctx=SimpleNamespace(defer_grad_finalize=deferred))
+                owner = nn.Module()
+                owner.unshard = lambda: service.prepare_restored_weights(future)
+                MoonEPExecutionService.notify_fsdp_prefetch(service, service.executors[0], owner, state, "backward")
+                self.assertFalse(service.submissions)
+                service.retire_backward(current)
+                self.assertEqual(future in service.weight_leases, enabled and not deferred)
+                service.prepare_restored_weights(future)
+                self.assertEqual(service.submissions, [(future, ())])
+
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
     def test_prefetch_joins_home_and_previous_expert_fences(self) -> None:
         """Join both dependencies whether restoration or the previous backward finishes first."""
@@ -499,7 +519,7 @@ class TestRoutingAdmission(unittest.TestCase):
     def test_execution_preparation_failure_uses_startup_admission(self):
         """Report a failed local stage to peers before sending payloads."""
         executor = SimpleNamespace(top_k=2, experts=4, replica_capacity=2, ranks=2, group=object())
-        service = SimpleNamespace(executors=(executor,), resources=object(),
+        service = SimpleNamespace(executors=(executor,), use_megamoe=False, resources=object(),
                                   policy=SimpleNamespace(poisoned=False))
         records = []
 

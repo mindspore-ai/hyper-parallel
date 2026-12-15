@@ -78,14 +78,14 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
             overlap_shared_expert: Enable context-owned shared FC1/FC2 scheduling.
             activation_dtype: SwiGLU precision when adopting a packed source without a canonical config.
             swiglu_limit: Clamp override when adopting a packed source without a canonical config.
-            execution_backend: Differentiable or managed collective execution.
+            execution_backend: Differentiable collective, managed collective or upstream MegaMoE.
             execution_options: Managed prefetch, gradient accumulation and direct exchange settings.
         """
         super().__init__(
             config=config, module=module, module_fqn=module_fqn, context=context,
             activation_dtype=activation_dtype, swiglu_limit=swiglu_limit,
         )
-        if execution_backend not in ("collective_autograd", "collective_managed"):
+        if execution_backend not in ("collective_autograd", "collective_managed", "megamoe_managed"):
             raise ValueError(f"Unknown MoonEP execution_backend: {execution_backend}")
         self.execution_backend = execution_backend
         self.fsdp_lifecycle_hooks_enabled = execution_backend != "collective_autograd"
@@ -103,6 +103,8 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
         allowed_options = {
             "prefetch_depth", "gradient_accumulation_fusion", "direct_gradient_exchange", "activation", "swiglu_limit",
         }
+        if execution_backend == "megamoe_managed":
+            allowed_options.update(("initial_token_capacity", "initial_receive_capacity"))
         unsupported_options = self.execution_options.keys() - allowed_options
         if unsupported_options:
             raise ValueError(f"Unsupported managed MoonEP options: {sorted(unsupported_options)}")
@@ -224,6 +226,7 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
         )
         service = MoonEPExecutionService(
             bindings, standalone_prefetch=standalone_prefetch,
+            use_megamoe=self.execution_backend == "megamoe_managed",
         )
         for module, binding in zip(modules, bindings):
             module.execution_binding = binding

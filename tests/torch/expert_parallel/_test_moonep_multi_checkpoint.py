@@ -64,15 +64,18 @@ def run_layout(args, layout, rank, device, ep, efs, reference=None):
     experts, regions, branches = [], [], []
     step_rows = (64, 95)
     options = {
-        'gradient_accumulation_fusion': False,
         'prefetch_depth': args.depth,
     }
+    if layout == 'two_stage':
+        options.update(direct_gradient_exchange=False, gradient_accumulation_fusion=True)
     for _ in range(2):
         gate = torch.randn(6, 256, 128, generator=generator) * 0.025
         down = torch.randn(6, 128, 128, generator=generator) * 0.025
         expert = MoonEPGroupedExperts(
             config=GroupedExpertsConfig(6, 128, 128, top_k=2, num_layers=2, routing_weight_mode='output'),
-            execution_backend='collective_managed',
+            execution_backend=(
+                'megamoe_managed' if args.variant == 'megamoe' else 'collective_managed'
+            ),
             execution_options=options,
             overlap_shared_expert=False,
         )
@@ -82,7 +85,7 @@ def run_layout(args, layout, rank, device, ep, efs, reference=None):
         experts.append(expert)
         branch = Branch(expert)
         regions.append(branch)
-        branches.append(wrap_moonep_checkpoint(branch) if layout == 'split' else branch)
+        branches.append(wrap_moonep_checkpoint(branch) if layout != 'whole' else branch)
     model = TwoStreams(branches)
     if layout == 'whole':
         model = wrap_moonep_checkpoint(model)
@@ -109,6 +112,17 @@ def run_layout(args, layout, rank, device, ep, efs, reference=None):
         assert len(service.weight_leases) <= len(experts)
         return lease
 
+    prepare_next = service.prepare_next_weights_after_backward
+    prefetched = []
+
+    def check_successor(key, device):
+        successor = service.trace[-1] if service.trace else None
+        already_prepared = successor in service.weight_leases
+        prepare_next(key, device)
+        if not already_prepared and successor in service.weight_leases:
+            prefetched.append(successor.layer)
+
+    service.prepare_next_weights_after_backward = check_successor
     service.prepare_expert_weights = check_weight_leases
     used_replicas = False
     optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
@@ -125,9 +139,18 @@ def run_layout(args, layout, rank, device, ep, efs, reference=None):
         for region in regions:
             region.replayed = False
         y = model(x, ids.to(device), scores)
+        routing = experts[0].expert_gradient_forward_routing
+        assert experts[1].expert_gradient_forward_routing is routing
+        if layout == 'two_stage':
+            assert routing is None
+        else:
+            assert routing is not None and routing.ranks == ((0, 2), (1, 3))
         used_replicas |= any(plan.any_migration for _, plan in service.executions.values())
         loss = (y.float() * dy).sum()
+        prefetched.clear()
         loss.backward()
+        if layout == "split":
+            assert prefetched == ([0] if args.depth else []), (rank, step, prefetched)
         service.finish_step()
         assert not service.replay_released and not service.weight_leases
         assert all(region.replayed for region in regions)
@@ -186,13 +209,14 @@ def run(args):
         ep, efs = mesh["ep"], mesh["efs"]
         reference = run_layout(args, "split", rank, device, ep, efs)
         run_layout(args, "whole", rank, device, ep, efs, reference)
+        run_layout(args, "two_stage", rank, device, ep, efs, reference)
     finally:
         dist.destroy_process_group()
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('--variant', choices=('nf',), required=True)
+    parser.add_argument('--variant', choices=('nf', 'megamoe'), required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--depth', type=int, choices=(0, 1), default=1)
     run(parser.parse_args())

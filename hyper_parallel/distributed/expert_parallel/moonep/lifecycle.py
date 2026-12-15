@@ -53,7 +53,7 @@ class MoonEPExecutionLifecycle(ABC):
         self.replay_released: set[ExecutionKey] = set()
         self.forward_inputs: dict[int, tuple[ExecutionKey, tuple]] = {}
         self.fsdp_layers: set[int] = set()
-        self.fsdp_backward_prefetch_enabled = False
+        self.fsdp_backward_prefetch_enabled = True
         self.fsdp_prefetch_candidates: dict[ExecutionKey, tuple[Any, Any]] = {}
         self.backward_weight_ready: Optional[tuple[ExecutionKey, Any]] = None
         for layer, executor in enumerate(executors):

@@ -27,7 +27,7 @@ from .gradient_exchange import ExpertGradientExchange
 from .moonep_collective import MoonEPCollectiveExecution
 from .checkpoint_replay import bind_execution
 from .lifecycle import ExecutionKey, ExpertExecutionPolicy, MoonEPExecutionLifecycle
-from .routing.device_routing_tables import HostControl, gather_route_counts
+from .routing.device_routing_tables import HostControl, gather_route_counts, route_histogram
 
 
 class CollectiveExpertBinding:
@@ -47,11 +47,15 @@ class CollectiveExpertBinding:
         swiglu_limit: float = 0.0,
         prefetch_depth: int = 1,
         gradient_accumulation_fusion: bool | None = None,
+        initial_token_capacity: int | None = None,
+        initial_receive_capacity: int | None = None,
     ) -> None:
         """绑定布局读取器；例如 EP=4 时按规划同步分发并回传 token。"""
         if ep_size < 1 or num_experts < 1 or num_experts % ep_size or not 0 < top_k <= num_experts:
             raise ValueError("非法EP、专家数或top-k")
         self.gradient_accumulation_fusion = gradient_accumulation_fusion
+        self.initial_token_capacity = initial_token_capacity
+        self.initial_receive_capacity = initial_receive_capacity
         self.owner, self.read_weights = owner, read_weights
         self.group, self.ranks, self.experts, self.top_k = ep_group, ep_size, num_experts, top_k
         self.rank = dist.get_rank(ep_group) if ep_size > 1 else 0
@@ -81,12 +85,15 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
         executors: list,
         *,
         standalone_prefetch: bool = False,
+        use_megamoe: bool = False,
     ) -> None:
         """Bind common owners and construct optional physical resources lazily."""
         super().__init__(executors)
         self._gradient_exchanges: dict[tuple, ExpertGradientExchange | None] = {}
         self.policy = ExpertExecutionPolicy(standalone_prefetch)
         self._routing_admitted = False
+        self.use_megamoe = use_megamoe
+        self.megamoe = None
         self._configure_groups()
         self.resources = CollectiveExpertParameterResources(executors)
         self.stages = ()
@@ -140,6 +147,8 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
         if self.policy.closed:
             return
         self.policy.validate_parameter_version_end(self)
+        if self.megamoe is not None:
+            self.megamoe.close()
         self.fsdp_prefetch_candidates.clear()
         self._gradient_exchanges.clear()
         self.policy.closed = True
@@ -176,12 +185,19 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
         """Agree on the execution mode and geometry before routing tokens."""
         error = None
         layers = ()
+        megamoe = None
         try:
             layers = tuple((item.top_k, item.experts, item.replica_capacity) for item in self.executors)
-            self.stages = tuple(MoonEPCollectiveExecution(item, self.resources) for item in self.executors)
+            if self.use_megamoe:
+                # HyperMulticore is optional for collective-only installations.
+                from .megamoe_execution import MegaMoeExecution
+
+                megamoe = MegaMoeExecution(executor)
+            else:
+                self.stages = tuple(MoonEPCollectiveExecution(item, self.resources) for item in self.executors)
         except Exception as exc:
             error = exc
-        digest = hashlib.sha256(repr((6, layers)).encode()).digest()
+        digest = hashlib.sha256(repr((6, layers, self.use_megamoe)).encode()).digest()
         record = torch.tensor((len(layers), *digest, int(error is not None)),
                               dtype=torch.int32, device="cpu")
         if device.type != "cpu":
@@ -194,6 +210,7 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
             self.policy.poisoned = True
             raise RuntimeError("MoonEP EP ranks disagreed on the backend, routing geometry or ABI"
                                + (f": {error}" if error is not None else "")) from error
+        self.megamoe = megamoe
         self._routing_admitted = True
 
     def execute_experts(
@@ -238,6 +255,8 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
     ) -> torch.Tensor:
         """Preserve graph-external weighting and inference retirement for each ABI."""
         weights = expert_weights if expert_weights is not None else executor.read_weights()
+        if self.megamoe is not None:
+            return self.megamoe.run_forward(self, key, hidden, scores, weights)
         return self.stages[key.layer].run_forward(self, key, hidden, scores, weights)
 
     def finish_raw(self, key, raw):
@@ -310,10 +329,58 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
         """
         if key in self.executions:
             return
-        plan = self.stages[key.layer].build_token_plan(
-            hidden, ids, scores, graphs=self.resources.planning_graphs,
+        try:
+            if self.megamoe is not None:
+                home = executor.read_weights()
+                gathered, work, error = self._exchange_route_counts(executor, key, hidden, ids, scores, home)
+                plan = self.megamoe.build_token_plan(executor, ids, gathered, work, error)
+            else:
+                plan = self.stages[key.layer].build_token_plan(
+                    hidden, ids, scores, graphs=self.resources.planning_graphs,
+                )
+            self.executions[key] = executor, plan
+        except BaseException:
+            if self.megamoe is not None:
+                self.policy.poisoned = True
+            raise
+
+    def _exchange_route_counts(
+        self, executor: Any, key: ExecutionKey, hidden: torch.Tensor, ids: torch.Tensor,
+        scores: torch.Tensor, home: tuple,
+    ) -> tuple[torch.Tensor, dist.Work | None, Exception | None]:
+        """Exchange extent and execution identity together before replica or token payloads."""
+        error = None
+        flat = ids.reshape(-1)
+        try:
+            self.megamoe.validate_inputs(hidden, ids, scores, home, executor)
+            if ids.numel() > 2**20 or not 1 <= executor.experts <= 2**20:
+                raise ValueError("expert counts exceed the exact histogram extent")
+            local = route_histogram(flat, executor.experts)
+        except Exception as exc:
+            error = exc
+            local = torch.zeros(executor.experts, dtype=torch.int64, device=ids.device)
+        expected = (key.invocation - 1) % len(self.executors)
+        invalid = (
+            error is not None or self.policy.poisoned or self.policy.closed
+            or key.version != self.version or key.invocation != self.sequence or key.layer != executor.layer
+            or not self.trace or self.trace[-1] != key
         )
-        self.executions[key] = executor, plan
+        mask = sum(int(value.requires_grad) << i for i, value in enumerate((hidden, scores, *home)))
+        identity = (key.layer, key.invocation, key.version, len(self.executors), expected, int(torch.is_grad_enabled()), mask)
+        duplicate = None
+        if error is None and ids.shape[1] > 1:
+            sorted_choices = ids.float().sort(dim=1).values
+            duplicate = (sorted_choices[:, 1:] == sorted_choices[:, :-1]).any()
+        header = torch.tensor((*identity, int(invalid)), dtype=torch.int64)
+        payload = torch.cat((local, header.pin_memory(device=ids.device).to(ids.device, non_blocking=True)))
+        payload[-1].bitwise_or_((local.sum() != ids.numel()).long())
+        if duplicate is not None:
+            payload[-1].bitwise_or_(duplicate.long())
+        routing = getattr(executor.owner, "expert_gradient_forward_routing", None)
+        group = executor.group if routing is None else routing.group
+        size = executor.ranks if routing is None else len(routing.peers)
+        gathered, work = gather_route_counts(payload, size, group, async_op=True)
+        return gathered, work, error
 
     def begin_checkpoint_replay(self, backward_key: ExecutionKey, *, error: Any = None) -> None:
         """Allow replay before the output gradient hook without consuming the true B key."""
