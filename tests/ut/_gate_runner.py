@@ -40,7 +40,7 @@ SUITE = Path(__file__).resolve().parent
 SERIAL_PATHS = (
     "auto_models",
     "auto_parallel/hyper_offload/runtime/test_residency.py",
-    "models/deepseek_v41/adapter/validation/test_cropped_model.py",
+    "models/deepseek_v41/test_configuration.py",
 )
 PHASE = "HYPER_PARALLEL_UT_PHASE"
 

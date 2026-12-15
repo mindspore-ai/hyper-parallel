@@ -26,19 +26,19 @@ from torch.utils.checkpoint import DefaultDeviceType, checkpoint
 from hyper_parallel.trainer.callbacks.moe_monitor_callback import MoEMonitorCallback
 from hyper_parallel.components.modules.moe.moe_utils import sync_and_update_expert_bias
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
-from hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel import (
+from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import (
     _configure_router_statistics,
     deepseek_v41_ep_compute_fn,
 )
-from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41TopKRouter
+from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41GateModule, deepseek_v41_gate
 from hyper_parallel.models.materialization import MaterializationContext, rebuild_materialized_state
 from hyper_parallel.trainer.base import BaseTrainer
 from tests.common.mark_utils import arg_mark
 
 
-def make_router(rate: float = 0.001, coefficient: float = 0.0001) -> DeepseekV41TopKRouter:
+def make_router(rate: float = 0.001, coefficient: float = 0.0001) -> DeepseekV41GateModule:
     """Make deterministic opposite routing preferences for text and images."""
-    router = DeepseekV41TopKRouter(SimpleNamespace(
+    router = deepseek_v41_gate(config=SimpleNamespace(
         hidden_size=4, num_local_experts=3, num_experts_per_tok=1,
         scoring_func="sigmoid", routed_scaling_factor=1.0, router_aux_loss_coef=coefficient,
         router_bias_update_rate=rate, v41_vision_enabled=True,
@@ -88,7 +88,7 @@ class TestModalityRouterBalance(unittest.TestCase):
             _, weights = router_fn(target, states)
             return weights.sum(-1).reshape(*states.shape[:-1], 1).expand_as(states)
 
-        prefix = "hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel"
+        prefix = "hyper_parallel.models.deepseek_v41.deepseek_v41_spec"
         for coefficient, rate in ((0.0, 0.0), (0.0001, 0.0), (0.0, 0.001), (0.0001, 0.001)):
             with self.subTest(aux=coefficient, bias=rate):
                 router = make_router(rate, coefficient)
@@ -100,7 +100,7 @@ class TestModalityRouterBalance(unittest.TestCase):
                 with (
                     patch(f"{prefix}.bind_local_expert_forward"),
                     patch(f"{prefix}.ep_routed_forward", side_effect=dispatch) as routed,
-                    patch("hyper_parallel.models.deepseek_v41.modeling_deepseek_v41.sequence_load_balancing_loss",
+                    patch("hyper_parallel.components.modules.moe.router.sequence_load_balancing_loss",
                           return_value=router.weight.sum() * 0 + 1) as seq_loss,
                 ):
                     compute = deepseek_v41_ep_compute_fn(
@@ -134,7 +134,7 @@ class TestModalityRouterBalance(unittest.TestCase):
                 valid = torch.tensor([[True, True, False, True]])
 
                 def forward(
-                        hidden: torch.Tensor, router: DeepseekV41TopKRouter = router,
+                        hidden: torch.Tensor, router: DeepseekV41GateModule = router,
                         image_mask: torch.Tensor = images, token_mask: torch.Tensor = valid,
                 ) -> torch.Tensor:
                     """Return the routing-weight carrier to the checkpoint wrapper.
@@ -145,7 +145,7 @@ class TestModalityRouterBalance(unittest.TestCase):
                         image_mask: Image token metadata.
                         token_mask: Valid token metadata.
                     """
-                    return router(hidden, image_mask, token_mask)[1]
+                    return router(hidden, image_mask=image_mask, token_mask=token_mask)[1]
 
                 for _ in range(2):
                     hidden = torch.ones(1, 4, 4, requires_grad=True)
@@ -324,7 +324,7 @@ class TestModalityRouterBalance(unittest.TestCase):
             router_fn(target, states)
             return torch.zeros_like(states)
 
-        prefix = "hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel"
+        prefix = "hyper_parallel.models.deepseek_v41.deepseek_v41_spec"
         expert_mesh = Mock()
         expert_mesh.__getitem__ = Mock(return_value=SimpleNamespace(size=lambda: 2))
         with patch(f"{prefix}.bind_local_expert_forward"), patch(f"{prefix}.ep_routed_forward", side_effect=dispatch):

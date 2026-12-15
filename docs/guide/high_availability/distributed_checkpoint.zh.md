@@ -221,8 +221,8 @@ HF Engram 来源只包含逻辑行，目标视图描述全局逻辑 shape 和 ow
 由普通 shape 校验及 DCP 区域规划完成加载，不增加来源 padding 的特殊处理。
 存在 owner 本地视图时，即使选择 legacy HF loader，也使用 DCP。
 
-HF reader 还支持由 `hyper_parallel/models/deepseek_v41/tools/prepare_engram_host_rows.py` 生成的
-可选 `engram_host_rows.json`。它将表的来源 metadata 替换为 FP32 行片段，以及对应文件和 Tensor key，
+HF reader 还支持可选的 `engram_host_rows.json` 清单。
+它将表的来源 metadata 替换为 FP32 行片段，以及对应文件和 Tensor key，
 dense 和 Host 行片段仍共用 reader、一次 DCP 加载。Remap 按来源 chunk 边界切分轴映射，
 读取 offset 转为片段文件内坐标，目标 owner 行区间及 padding 处理不变。
 第一版不支持多片段来源的 deferred 完整转换，以及将多个目标轴混合到同一来源轴的映射，遇到会明确报错。

@@ -32,19 +32,12 @@ from hyper_parallel.data.batching.get_batch import OmniParallelBatch
 from hyper_parallel.distributed.encoder_parallel.config import EncoderParallelConfig
 from hyper_parallel.distributed.encoder_parallel.runtime import EncoderParallelRuntime
 from hyper_parallel.distributed.encoder_parallel.transport import EncoderParallelBatchTransport
-from hyper_parallel.models.deepseek_v41.adapter.distributed.encoder_parallel import (
+from hyper_parallel.models.deepseek_v41.components.vision_attention import (
     get_deepseek_v41_encoder_parallel_spec,
-    replace_vision_attention,
 )
-from hyper_parallel.models.deepseek_v41.vision import (
+from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
     DeepseekV41VisionAligner,
-    DeepseekV41VisionAttention,
     DeepseekV41VisionTower,
-)
-from hyper_parallel.models.replacement import (
-    ModuleReplacementSpec,
-    apply_module_replacements,
-    compile_module_replacements,
 )
 
 
@@ -76,9 +69,6 @@ def _make_runtime(device, cp_size, tp_size, patch_size=2):
     model.model = nn.Module()
     model.model.vision = DeepseekV41VisionTower(config)
     model.model.aligner = DeepseekV41VisionAligner(config)
-    rule = ModuleReplacementSpec(match=("model.vision.blocks.*.attn",), factory=replace_vision_attention,
-                                 module_type=DeepseekV41VisionAttention)
-    apply_module_replacements(model, compile_module_replacements(model, (rule,)), weights_mapping=[])
     model.to(device)
     world_size = dist.get_world_size()
     mesh = init_device_mesh(device.type, (world_size // (cp_size * tp_size), cp_size, tp_size),

@@ -26,8 +26,10 @@ from hyper_parallel.distributed.encoder_parallel.attention import (
     encoder_attention_checkpoint_contexts,
 )
 from hyper_parallel.distributed.encoder_parallel.contracts import EncoderSegment, EncoderWorkItem
-from hyper_parallel.models.deepseek_v41.adapter.distributed.encoder_parallel import DeepseekV41EncoderParallelAttention
-from hyper_parallel.models.deepseek_v41.vision import DeepseekV41VisionAttention
+from hyper_parallel.models.deepseek_v41.components.vision_attention import (
+    deepseek_v41_vision_attention,
+    DeepseekV41VisionAttention,
+)
 
 
 class _OneRankMesh:
@@ -41,22 +43,23 @@ class TestEncoderAttention(unittest.TestCase):
     """Compare fallback and active attention with a one-rank Ulysses oracle."""
 
     def test_fallback_preserves_forward_and_gradient(self):
-        """Feature: inactive DeepSeek vision attention replacement.
+        """Feature: inactive DeepSeek vision attention candidate.
 
-        Description: Compare source and replacement on the same hidden input.
+        Description: Compare source and candidate on the same hidden input.
         Expectation: Output and input gradients are equal.
         """
         torch.manual_seed(2)
         original = DeepseekV41VisionAttention(8, 2)
-        replacement = DeepseekV41EncoderParallelAttention.from_source(original, module_fqn="vision.attn")
-        self.assertEqual(original.state_dict().keys(), replacement.state_dict().keys())
-        self.assertIs(original.wqkv.weight, replacement.wqkv.weight)
+        candidate = deepseek_v41_vision_attention(
+            hidden_size=8, num_attention_heads=2, module_fqn="vision.attn")
+        candidate.load_state_dict(original.state_dict())
+        self.assertEqual(original.state_dict().keys(), candidate.state_dict().keys())
         source = torch.randn(4, 8, requires_grad=True)
         target = source.detach().clone().requires_grad_(True)
         cosine = torch.ones(4, 1, 2)
         sine = torch.zeros_like(cosine)
         expected = original(source, cosine, sine)
-        actual = replacement(target, cosine, sine)
+        actual = candidate(target, cosine, sine)
         self.assertTrue(torch.allclose(expected, actual))
         expected.sum().backward()
         expected_grad = source.grad.clone()
@@ -64,19 +67,21 @@ class TestEncoderAttention(unittest.TestCase):
         actual.sum().backward()
         self.assertTrue(torch.allclose(expected_grad, target.grad))
 
-    @patch("hyper_parallel.models.deepseek_v41.adapter.distributed.encoder_parallel.ulysses_seq_to_head",
+    @patch("hyper_parallel.models.deepseek_v41.components.vision_attention.ulysses_seq_to_head",
            side_effect=lambda tensor, **kwargs: tensor)
-    @patch("hyper_parallel.models.deepseek_v41.adapter.distributed.encoder_parallel.ulysses_head_to_seq",
+    @patch("hyper_parallel.models.deepseek_v41.components.vision_attention.ulysses_head_to_seq",
            side_effect=lambda tensor, **kwargs: tensor)
     def test_segments_do_not_cross_attend(self, unused_head_to_seq, unused_seq_to_head):
         """Feature: segmented Encoder-CP attention.
 
-        Description: Attend two packed images through the active replacement.
+        Description: Attend two packed images through the active candidate.
         Expectation: Each segment matches an independent native attention call.
         """
         torch.manual_seed(3)
         source = DeepseekV41VisionAttention(8, 2)
-        replacement = DeepseekV41EncoderParallelAttention.from_source(source, module_fqn="vision.attn")
+        candidate = deepseek_v41_vision_attention(
+            hidden_size=8, num_attention_heads=2, module_fqn="vision.attn")
+        candidate.load_state_dict(source.state_dict())
         items = (EncoderWorkItem(0, 0, 2, 1, 0, 2, 0, 2, {}),
                  EncoderWorkItem(1, 0, 2, 1, 2, 2, 2, 4, {}))
         segments = (EncoderSegment(items[0], 0, 2, 2, 0),
@@ -91,7 +96,7 @@ class TestEncoderAttention(unittest.TestCase):
             frozenset({"vision.attn"}),
         )
         with activate_encoder_attention(context):
-            actual = replacement(hidden, cosine, sine)
+            actual = candidate(hidden, cosine, sine)
         context.assert_exactly_once()
         self.assertIsNone(current_encoder_attention_context())
         self.assertTrue(torch.allclose(expected, actual, atol=1e-6))

@@ -19,19 +19,17 @@ from itertools import product
 from types import MethodType, SimpleNamespace
 from typing import Callable
 import unittest
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, patch
 
 import torch
-from torch import nn
-from torch.nn import functional
 import yaml
 
+from hyper_parallel.components.modules.moe.router import balanced_expert_indices
 from hyper_parallel.distributed._builder.rule_resolver import _resolve_local_compute_fn
-from hyper_parallel.models.deepseek_v41.adapter.distributed import moe_engram_expert_parallel as ep_adapter
-from hyper_parallel.models.deepseek_v41.adapter.distributed.megamoe import DeepseekV41MegaMoeExperts
+from hyper_parallel.models.deepseek_v41 import deepseek_v41_spec as ep_adapter
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
-    DeepseekV41TopKRouter,
-    _v41_sparse_moe_forward,
+    deepseek_v41_gate,
+    DeepseekV41MoE,
 )
 from hyper_parallel.trainer.config.parallelism import PlanOverride, entries_to_plan_overrides
 from hyper_parallel.trainer.config.resolver import resolve_component
@@ -39,7 +37,7 @@ from hyper_parallel.trainer.config.resolver import resolve_component
 
 def _make_module(scoring: str, dtype: torch.dtype, multimodal: bool) -> SimpleNamespace:
     """Keep the real gate and replace only expert transport with CPU stand-ins."""
-    gate = DeepseekV41TopKRouter(SimpleNamespace(
+    gate = deepseek_v41_gate(config=SimpleNamespace(
         hidden_size=4, num_local_experts=8, num_experts_per_tok=2,
         scoring_func=scoring, routed_scaling_factor=1.25, v41_vision_enabled=multimodal,
     )).to(dtype=dtype)
@@ -93,144 +91,6 @@ class TestDeepseekV41FixedRouter(unittest.TestCase):
             with self.subTest(dtype=dtype, multimodal=multimodal, fixed=fixed):
                 self._check_forward_backward("sqrtsoftplus", dtype, multimodal, fixed, training_contract=True)
 
-    def test_megamoe_keeps_fixed_destinations_and_auxiliary_gradients(self) -> None:
-        """
-        Feature: MegaMoe benchmark routing with the real auxiliary-aware gate.
-        Description: Exercise learned/fixed FP32/BF16 text and VLM routing on a four-rank EP layout.
-        Expectation: Indices balance while outputs, input/router gradients and learned load statistics match.
-        """
-        for dtype, multimodal, fixed in product((torch.float32, torch.bfloat16), (False, True), (False, True)):
-            with self.subTest(dtype=dtype, multimodal=multimodal, fixed=fixed):
-                self._check_forward_backward(
-                    "sqrtsoftplus", dtype, multimodal, fixed, training_contract=True, megamoe=True,
-                )
-
-    def test_megamoe_yaml_override_transports_switch(self) -> None:
-        """
-        Feature: Typed MegaMoe fixed-router configuration.
-        Description: Resolve both switch values through the real YAML Target and local-compute builder.
-        Expectation: The built training callable changes destinations only when fixed routing is enabled.
-        """
-        for fixed in (False, True):
-            with self.subTest(fixed=fixed):
-                entry = resolve_component(yaml.safe_load(f"""
-match: '*.mlp.forward'
-when: ep
-region_dispatch: false
-replace:
-  kind: method
-  implementation:
-    _target_: {ep_adapter.__name__}.deepseek_v41_megamoe_compute_fn
-    fix_router: {str(fixed).lower()}
-"""), annotation=PlanOverride, path="$.plan_overrides[0]")
-                spec = entries_to_plan_overrides([entry], ep_size=4)["*.mlp"]
-                module = _make_module("sqrtsoftplus", torch.float32, True)
-                module.forward = MethodType(_v41_sparse_moe_forward, module)
-                module.experts = Mock(
-                    spec=DeepseekV41MegaMoeExperts, global_experts=8, swiglu_limit=1.5,
-                    side_effect=lambda states, indices, weights: states,
-                )
-                module.shared_experts = Mock(limit=1.5, side_effect=torch.zeros_like)
-                ep_mesh = MagicMock()
-                ep_mesh.__getitem__.return_value.size.return_value = 4
-                compute = _resolve_local_compute_fn(module, spec, mesh=None, mesh_dim_names=(), expert_mesh=ep_mesh)
-                states = torch.ones(1, 4, 4)
-                _, expected_weights, expected_indices = module.gate(states)
-                self.assertIs(spec.local_compute_fn.fix_router, fixed)
-                torch.testing.assert_close(compute(states), states)
-                expected_indices = torch.tensor([[0, 2], [4, 6], [1, 3], [5, 7]]) if fixed else expected_indices
-                torch.testing.assert_close(module.experts.call_args.args[1], expected_indices)
-                torch.testing.assert_close(module.experts.call_args.args[2], expected_weights)
-                module.experts.configure.assert_called_once_with(ep_mesh.get_group.return_value, 2)
-
-    def test_megamoe_preserves_expert_shared_and_auxiliary_gradients(self) -> None:
-        """
-        Feature: MegaMoe fixed routing around real model-owned parameters.
-        Description: Compare empty/partial/full text and VLM inputs with an independent expert oracle.
-        Expectation: Outputs and every input/router/expert/shared gradient match in either routing mode.
-        """
-        for tokens, multimodal, fixed in product((0, 5, 8), (False, True), (False, True)):
-            with self.subTest(tokens=tokens, multimodal=multimodal, fixed=fixed):
-                self._check_megamoe_parameter_gradients(tokens, multimodal, fixed)
-
-    def _check_megamoe_parameter_gradients(self, tokens: int, multimodal: bool, fixed: bool) -> None:
-        """Retain the real parameter adapter and replace only its NPU executor."""
-        torch.manual_seed(103)
-        source = nn.Module()
-        source.num_experts, source.hidden_dim, source.intermediate_dim = 4, 4, 3
-        source.limit, source.act_fn = 1.5, nn.SiLU()
-        source.gate_up_proj = nn.Parameter(torch.randn(4, 6, 4))
-        source.down_proj = nn.Parameter(torch.randn(4, 4, 3))
-        module = nn.Module()
-        module.gate = DeepseekV41TopKRouter(SimpleNamespace(
-            hidden_size=4, num_local_experts=4, num_experts_per_tok=2,
-            scoring_func="sigmoid", routed_scaling_factor=1.25, v41_vision_enabled=multimodal,
-            router_aux_loss_coef=0.1, router_bias_update_rate=0.001,
-        ))
-        with torch.no_grad():
-            module.gate.weight.normal_(std=0.1)
-            module.gate.bias.copy_(torch.tensor([2., 2., 0., 0.]))
-            if multimodal:
-                module.gate.bias_vl.copy_(torch.tensor([0., 0., 2., 2.]))
-        reference_gate = copy.deepcopy(module.gate)
-        module.experts = DeepseekV41MegaMoeExperts(module=source)
-        module.shared_experts = nn.Linear(4, 4)
-        module.shared_experts.limit = 1.5
-        module.is_hash = False
-        module.forward = MethodType(_v41_sparse_moe_forward, module)
-        checkpoint_keys = set(module.state_dict())
-        hidden = torch.randn(1, tokens, 4, requires_grad=True)
-        reference_states = hidden.detach().clone().requires_grad_()
-        images = torch.arange(tokens).view(1, -1) % 3 == 0 if multimodal else None
-        with patch.object(module.experts, "configure") as configure, patch.object(
-            module.experts, "_executor", Mock(side_effect=self._execute_mega_experts),
-        ):
-            compute = ep_adapter.deepseek_v41_megamoe_compute_fn(
-                module=module, mesh=None, tp_mesh=None, cp_mesh=None, ep_mesh=None, fix_router=fixed,
-            )
-            actual = compute(module, hidden, image_mask=images)
-        configure.assert_called_once_with(None, 2)
-        _, weights, indices = reference_gate(reference_states, image_mask=images)
-        if fixed:
-            indices = torch.arange(tokens * 2).view(tokens, 2) % 4
-        expected = torch.zeros_like(reference_states.reshape(-1, 4))
-        for expert in range(4):
-            gate, up = (reference_states.reshape(-1, 4) @ source.gate_up_proj[expert].t()).chunk(2, -1)
-            activated = functional.silu(gate.clamp(max=1.5)) * up.clamp(-1.5, 1.5)
-            projected = activated @ source.down_proj[expert].t()
-            expected = expected + projected * ((indices == expert) * weights).sum(-1, keepdim=True)
-        expected = expected.view_as(reference_states) + module.shared_experts(reference_states)
-        torch.testing.assert_close(actual, expected)
-        targets = (hidden, module.gate.weight, module.experts.gate_up_proj, module.experts.down_proj,
-                   *module.shared_experts.parameters())
-        reference_targets = (reference_states, reference_gate.weight, source.gate_up_proj, source.down_proj,
-                             *module.shared_experts.parameters())
-        upstream = torch.randn_like(actual)
-        actual_grads = torch.autograd.grad(actual, targets, upstream)
-        expected_grads = torch.autograd.grad(expected, reference_targets, upstream)
-        for index, (left, right) in enumerate(zip(actual_grads, expected_grads)):
-            torch.testing.assert_close(left, right.transpose(1, 2) if index in (2, 3) else right)
-        torch.testing.assert_close(module.gate.last_aux_loss, reference_gate.last_aux_loss)
-        torch.testing.assert_close(module.gate.tokens_per_expert, reference_gate.tokens_per_expert)
-        self.assertEqual(set(module.state_dict()), checkpoint_keys)
-        self.assertFalse(hasattr(module.experts, "local_expert_count"))
-
-    @staticmethod
-    def _execute_mega_experts(
-            inputs: torch.Tensor, indices: torch.Tensor, weights: torch.Tensor,
-            *, expert_weights: tuple[torch.Tensor, torch.Tensor],
-    ) -> torch.Tensor:
-        """Execute the native packed parameter layout using CPU differentiable math."""
-        gate_up, down = expert_weights
-        states = inputs.reshape(-1, inputs.shape[-1])
-        output = torch.zeros_like(states)
-        for slot in range(indices.shape[1]):
-            gate, up = torch.bmm(states.unsqueeze(1), gate_up[indices[:, slot]]).squeeze(1).chunk(2, -1)
-            activated = functional.silu(gate.clamp(max=1.5)) * up.clamp(-1.5, 1.5)
-            projected = torch.bmm(activated.unsqueeze(1), down[indices[:, slot]]).squeeze(1)
-            output = output + projected * weights[:, slot, None]
-        return output.view_as(inputs)
-
     def test_training_signature_transports_flags_and_partitioned_metadata(self) -> None:
         """
         Feature: Training-aware fixed-router metadata and statistics groups.
@@ -244,7 +104,7 @@ replace:
     def _check_training_metadata(self, grouped: bool, fixed: bool, tp_rank: int) -> None:
         """Exercise the factory using the model's real auxiliary-aware signature."""
         module = _make_module("sqrtsoftplus", torch.float32, True)
-        module.forward = MethodType(_v41_sparse_moe_forward, module)
+        module.forward = MethodType(DeepseekV41MoE.forward, module)
         states = torch.ones(1, 4, 4)
         metadata = {
             "image_mask": torch.tensor([[False, True, False, True, True, False, True, False]]),
@@ -372,12 +232,12 @@ replace:
 
     def _check_forward_backward(
             self, scoring: str, dtype: torch.dtype, multimodal: bool, fixed: bool,
-            training_contract: bool = False, megamoe: bool = False,
+            training_contract: bool = False,
     ) -> None:
         """Mock expert transport while exercising the real factory and gate."""
         module = _make_module(scoring, dtype, multimodal)
         if training_contract:
-            module.forward = MethodType(_v41_sparse_moe_forward, module)
+            module.forward = MethodType(DeepseekV41MoE.forward, module)
             module.gate.aux_loss_coeff = 0.1
         reference = copy.deepcopy(module.gate)
         parameters = dict(module.gate.named_parameters())
@@ -388,12 +248,6 @@ replace:
         local_mask = image_mask
         captured = {}
 
-        def execute(inputs: torch.Tensor, indices: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
-            """Keep expert identities and differentiable weights observable on CPU."""
-            captured.update(indices=indices, weights=weights)
-            factors = (weights * (indices + 1)).sum(-1).reshape(1, 10, 1)
-            return inputs * factors
-
         def dispatch(
                 target: SimpleNamespace,
                 inputs: torch.Tensor,
@@ -402,23 +256,19 @@ replace:
                 ep_group: object,
         ) -> torch.Tensor:
             """Make routed output depend on both expert identities and gate weights."""
-            del ep_group
+            self.assertEqual(ep_group, "ep-group")
             indices, weights = router_fn(target, inputs)
-            return execute(inputs, indices, weights)
+            captured.update(indices=indices, weights=weights)
+            factors = (weights * (indices + 1)).sum(-1).reshape(1, 10, 1)
+            return inputs * factors
 
-        factory = ep_adapter.deepseek_v41_ep_compute_fn
-        if megamoe:
-            module.experts = Mock(spec=DeepseekV41MegaMoeExperts, global_experts=8,
-                                  swiglu_limit=1.5, side_effect=execute)
-            module.shared_experts = Mock(limit=1.5, side_effect=module.shared_experts)
-            factory = ep_adapter.deepseek_v41_megamoe_compute_fn
         ep_mesh = MagicMock()
         ep_mesh.__getitem__.return_value.size.return_value = 4
         ep_mesh.get_group.return_value = "ep-group"
         with patch.object(ep_adapter, "bind_local_expert_forward"), patch.object(
             ep_adapter, "ep_routed_forward", side_effect=dispatch,
         ), patch.object(module.gate, "forward", wraps=module.gate.forward) as gate_forward:
-            compute = factory(
+            compute = ep_adapter.deepseek_v41_ep_compute_fn(
                 module=module, mesh=None, tp_mesh=None, cp_mesh=None, ep_mesh=ep_mesh, fix_router=fixed,
             )
             actual = compute(module, states, image_mask=image_mask) if multimodal else compute(module, states)
@@ -447,7 +297,7 @@ replace:
         torch.testing.assert_close(module.gate.tokens_per_expert, reference.tokens_per_expert)
         self.assertGreater(actual_gradients[1].abs().sum().item(), 0)
         self.assertEqual(set(module.gate.state_dict()), checkpoint_keys)
-        self.assertFalse(hasattr(module.gate, "fix_router"))
+        self.assertFalse(module.gate.fix_router)
         for name, parameter in module.gate.named_parameters():
             self.assertIs(parameter, parameters[name])
         if fixed:
@@ -464,23 +314,12 @@ replace:
                                             (384, 128, 6, 31), (4, 1, 1, 3)):
             with self.subTest(experts=experts, peers=peers, top_k=top_k, tokens=tokens):
                 local_count = experts // peers
-                module = SimpleNamespace(
-                    gate=SimpleNamespace(num_experts=experts),
-                    experts=SimpleNamespace(local_expert_count=local_count),
-                )
-                weights = torch.rand(tokens, top_k, requires_grad=True)
-                real_router = MagicMock(return_value=(torch.zeros(tokens, top_k, dtype=torch.int32), weights))
-                states = torch.zeros(tokens, 4)
-                indices, actual_weights = ep_adapter._resolve_router(real_router, ep_size=peers, fix_router=True)(
-                    module, states,
-                )
+                indices = balanced_expert_indices(torch.zeros(tokens, top_k, dtype=torch.int32), experts, peers)
                 cycle = [rank * local_count + offset for offset in range(local_count) for rank in range(peers)]
                 expected = torch.tensor(
                     [cycle[slot % experts] for slot in range(tokens * top_k)], dtype=torch.int32,
                 ).view(tokens, top_k)
                 torch.testing.assert_close(indices, expected)
-                self.assertIs(actual_weights, weights)
-                real_router.assert_called_once_with(module, states)
                 counts = torch.bincount(indices.flatten().long() // local_count, minlength=peers)
                 self.assertLessEqual((counts.max() - counts.min()).item(), 1)
 
@@ -492,11 +331,7 @@ replace:
         """
         for expert_count, ep_size in ((0, 1), (8, 0), (8, 3)):
             with self.subTest(experts=expert_count, ep_size=ep_size), self.assertRaisesRegex(ValueError, "divisible"):
-                module = _make_module("sqrtsoftplus", torch.float32, False)
-                module.gate.num_experts = expert_count
-                ep_adapter._resolve_router(ep_adapter._router, fix_router=True, ep_size=ep_size)(
-                    module, torch.ones(1, 5, 4),
-                )
+                balanced_expert_indices(torch.zeros(5, 2, dtype=torch.long), expert_count, ep_size)
 
     def test_invalid_switch_fails_at_factory_boundary(self) -> None:
         """
@@ -505,9 +340,8 @@ replace:
         Expectation: Invalid configuration fails before binding or dispatch.
         """
         for flag in (None, 1, "true"):
-            for factory in (ep_adapter.deepseek_v41_ep_compute_fn, ep_adapter.deepseek_v41_megamoe_compute_fn):
-                with self.subTest(flag=flag, factory=factory.__name__), self.assertRaisesRegex(ValueError, "boolean"):
-                    factory(
-                        module=_make_module("sqrtsoftplus", torch.float32, False),
-                        mesh=None, tp_mesh=None, cp_mesh=None, ep_mesh=MagicMock(), fix_router=flag,
-                    )
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "boolean"):
+                ep_adapter.deepseek_v41_ep_compute_fn(
+                    module=_make_module("sqrtsoftplus", torch.float32, False),
+                    mesh=None, tp_mesh=None, cp_mesh=None, ep_mesh=MagicMock(), fix_router=flag,
+                )

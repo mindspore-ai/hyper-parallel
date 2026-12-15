@@ -30,7 +30,7 @@ from hyper_parallel import DTensor, SkipDTensorDispatch, distribute_tensor, init
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.components.optim import Sinkhorn as SinkhornBuilder
 from hyper_parallel.components.optim.mixed_precision_optimizer import Float16OptimizerWithFloat16Params
-from hyper_parallel.models.deepseek_v41.adapter.optim.headwise_muon import build_reshape_fn
+from hyper_parallel.models.deepseek_v41.components.headwise_muon import build_reshape_fn
 from hyper_parallel.core.optimizer.sinkhorn import Sinkhorn
 from hyper_parallel.core.optimizer.dtensor_compat import to_local_if_dtensor
 

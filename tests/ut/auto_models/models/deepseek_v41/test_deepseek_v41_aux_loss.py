@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -28,13 +29,12 @@ from hyper_parallel.components.losses.aux_loss import (
     aux_loss_auto_scale,
     aux_loss_scale_context,
     bind_aux_loss_scale,
+    sequence_load_balancing_loss,
 )
 from hyper_parallel.components.ops import dsa_indexer_kl
 from hyper_parallel.components.modules.moe.moe_utils import update_router_bias
 from hyper_parallel.core.activation_memory import checkpoint as hp_checkpoint
-from hyper_parallel.models.deepseek_v41.adapter.aux_loss import (
-    accumulate_router_load, sequence_load_balancing_loss, update_modality_bias,
-)
+from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import deepseek_v41_gate
 from tests.common.mark_utils import arg_mark
 
 
@@ -193,32 +193,49 @@ class TestModalityLoad(unittest.TestCase):
         Description: Count masked text/image routes over two backwards with either checkpoint mode.
         Expectation: Counts match a dense reference exactly and routing weights/gradients are unchanged.
         """
-        indices = torch.tensor([[0, 2], [1, 3], [0, 1]], dtype=torch.int32)
-        assignments = functional.one_hot(indices.long(), 4).sum(1)  # pylint: disable=not-callable
+        gate = deepseek_v41_gate(config=SimpleNamespace(
+            hidden_size=4, num_local_experts=4, num_experts_per_tok=2, v41_vision_enabled=True,
+            scoring_func="sigmoid", routed_scaling_factor=1.0, router_bias_update_rate=0.001,
+        ))
+        with torch.no_grad():
+            gate.weight.copy_(torch.eye(4))
+        inputs = torch.tensor([[[4., 0., 3., 0.], [0., 4., 0., 3.], [4., 3., 0., 0.]]])
         for image_mask in (None, torch.tensor([[False, True, True]])):
             for valid in (torch.tensor([[True, True, False]]), torch.zeros(1, 3, dtype=torch.bool)):
                 for replay in (None, False, True):
                     with self.subTest(image_mask=image_mask, valid=valid, replay=replay):
-                        counts = torch.zeros(2, 4, dtype=torch.int64)
+                        gate.tokens_per_expert.zero_()
+                        gate.zero_grad(set_to_none=True)
 
-                        def forward(weights: torch.Tensor, modality_mask=image_mask, token_mask=valid,
-                                    load_counts=counts) -> torch.Tensor:
-                            """Attach model-owned modality masks to the common backward accountant."""
-                            return accumulate_router_load(weights, indices, modality_mask, token_mask, load_counts)
+                        def forward(
+                                hidden: torch.Tensor, images: torch.Tensor | None = image_mask,
+                                mask: torch.Tensor = valid,
+                        ) -> torch.Tensor:
+                            """Return weights from the actual gate on both forward and replay.
+
+                            Args:
+                                hidden: Local token activations.
+                                images: Image token indicators.
+                                mask: Tokens counted for balancing.
+                            """
+                            return gate(hidden, image_mask=images, token_mask=mask)[1]
 
                         for _ in range(2):
-                            weights = torch.randn(3, 2, requires_grad=True)
-                            upstream = torch.randn_like(weights)
-                            output = forward(weights) if replay is None else checkpoint(
-                                forward, weights, use_reentrant=replay,
+                            hidden = inputs.clone().requires_grad_()
+                            weights = forward(hidden) if replay is None else checkpoint(
+                                forward, hidden, use_reentrant=replay,
                             )
-                            torch.testing.assert_close(output, weights, rtol=0, atol=0)
-                            (output * upstream).sum().backward()
-                            torch.testing.assert_close(weights.grad, upstream, rtol=0, atol=0)
-                        image = torch.zeros(3, dtype=torch.bool) if image_mask is None else image_mask.flatten()
-                        text = assignments[valid.flatten() & ~image].sum(0)
-                        vision = assignments[valid.flatten() & image].sum(0)
-                        torch.testing.assert_close(counts, 2 * torch.stack((text, vision)), rtol=0, atol=0)
+                            scores = hidden.reshape(-1, 4).sigmoid().topk(2, sorted=False).values
+                            expected = scores / scores.sum(dim=-1, keepdim=True)
+                            torch.testing.assert_close(weights, expected)
+                            weights[:, 0].sum().backward()
+                            gradient, = torch.autograd.grad(expected[:, 0].sum(), hidden)
+                            torch.testing.assert_close(hidden.grad, gradient)
+                        counts = torch.zeros(2, 4, dtype=torch.long)
+                        if valid.any():
+                            counts[0, [0, 2]] = 2
+                            counts[int(image_mask is not None), [1, 3]] = 2
+                        torch.testing.assert_close(gate.tokens_per_expert, counts)
 
 
 class TestModalityBias(unittest.TestCase):
@@ -254,21 +271,22 @@ class TestModalityBias(unittest.TestCase):
     def test_modality_bias_uses_independent_loads(self) -> None:
         """Feature: V4.1 modality-specific expert-bias updates.
         Description: Text and image prefer opposite experts, including absent image state or loads.
-        Expectation: Each bias uses its own load mean; absent modalities stay unchanged and counts are retained.
+        Expectation: Each bias uses its own load mean; absent modalities stay unchanged and counts reset.
         """
         for image_load in ([0, 8], [0, 0]):
             for vision_enabled in (False, True):
                 with self.subTest(image_load=image_load, vision_enabled=vision_enabled):
-                    bias = torch.zeros(2)
-                    vision_bias = torch.zeros(2) if vision_enabled else None
-                    counts = torch.tensor([[8, 0], image_load], dtype=torch.int64)
-                    original_counts = counts.clone()
-                    update_modality_bias(bias, counts, .001, vision_bias=vision_bias)
-                    torch.testing.assert_close(bias, torch.tensor([-.001, .001]), rtol=0, atol=0)
-                    if vision_bias is not None:
+                    gate = deepseek_v41_gate(config=SimpleNamespace(
+                        hidden_size=4, num_local_experts=2, num_experts_per_tok=1, scoring_func="sigmoid",
+                        routed_scaling_factor=1.0, v41_vision_enabled=vision_enabled, router_bias_update_rate=0.001,
+                    ))
+                    gate.tokens_per_expert.copy_(torch.tensor([[8, 0], image_load]))
+                    gate.update_expert_bias()
+                    torch.testing.assert_close(gate.bias, torch.tensor([-.001, .001]), rtol=0, atol=0)
+                    if vision_enabled:
                         expected = torch.tensor([.001, -.001]) if image_load[1] else torch.zeros(2)
-                        torch.testing.assert_close(vision_bias, expected, rtol=0, atol=0)
-                    torch.testing.assert_close(counts, original_counts, rtol=0, atol=0)
+                        torch.testing.assert_close(gate.bias_vl, expected, rtol=0, atol=0)
+                    self.assertEqual(gate.tokens_per_expert.count_nonzero().item(), 0)
 
 
 class TestV41IndexerAuxLossScaling(unittest.TestCase):

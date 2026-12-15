@@ -23,7 +23,6 @@ from unittest.mock import Mock, patch
 import torch
 from torch import nn
 from torch.utils.checkpoint import DefaultDeviceType
-from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4HyperConnection
 
 from hyper_parallel.components.ops.impl import attention as attention_ops
 from hyper_parallel.core.activation_memory.wrapper import CheckpointWrapper
@@ -38,14 +37,12 @@ from hyper_parallel.models._transformers.model_builder import (
     _apply_activation_features,
     validate_model_init_dtype,
 )
-from hyper_parallel.models.deepseek_v41.adapter.distributed.encoder_parallel import DeepseekV41VisionBridge
-from hyper_parallel.models.deepseek_v41.adapter.distributed.mega_gate import DeepseekV41MegaGate
-from hyper_parallel.models.deepseek_v41.adapter.distributed.mega_mhc import DeepseekV41HyperMegaMhc
+from hyper_parallel.models.deepseek_v41.components.vision_attention import DeepseekV41VisionBridge, _vision_attention
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
-    DeepseekV41PipelinedHyperConnection,
-    DeepseekV41TopKRouter,
+    _build_mhc,
+    deepseek_v41_gate,
+    DeepseekV41VisionTower,
 )
-from hyper_parallel.models.deepseek_v41.vision import DeepseekV41VisionTower, _vision_attention
 from hyper_parallel.trainer.config.parallelism import (
     ActivationCheckpointConfig,
     FullCheckpointConfig,
@@ -263,16 +260,11 @@ class TestFusedModulePrecision(unittest.TestCase):
             initializer_range=0.02, hc_mult=4, hc_sinkhorn_iters=20,
             hc_eps=1.0e-6, rms_norm_eps=1.0e-6,
         )
-        model.gate = DeepseekV41MegaGate(
-            module=DeepseekV41TopKRouter(config), module_fqn="gate", context={},
-        )
-        source_mhc = DeepseekV41PipelinedHyperConnection(DeepseekV4HyperConnection(config))
-        for parameter in source_mhc.parameters():
+        model.gate = deepseek_v41_gate(config=config, megakernel=True)
+        model.mhc = _build_mhc(config, {}, megakernel=True)
+        for parameter in model.mhc.parameters():
             nn.init.normal_(parameter, std=0.02)
             parameter.grad = torch.randn_like(parameter)
-        model.mhc = DeepseekV41HyperMegaMhc(module=source_mhc, module_fqn="mhc", context={})
-        for name, parameter in source_mhc.named_parameters():
-            self.assertIs(dict(model.mhc.named_parameters())[name], parameter)
         values = {name: parameter.detach().clone() for name, parameter in model.mhc.named_parameters()}
         gradients = {name: parameter.grad.clone() for name, parameter in model.mhc.named_parameters()}
         identities = {name: id(parameter) for name, parameter in model.named_parameters()}

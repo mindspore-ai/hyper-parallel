@@ -12,68 +12,47 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Unit tests for the DeepSeek-V4.1 Chunk Loss adapter."""
+"""Compare native DeepSeek-V4.1 chunked loss with ordinary full logits."""
 
-import os
-from types import SimpleNamespace
+import copy
+import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
-os.environ.setdefault("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
+import torch
+from torch.nn import functional
 
-import torch  # pylint: disable=wrong-import-position
-from torch import nn  # pylint: disable=wrong-import-position
-from torch.nn import functional  # pylint: disable=wrong-import-position
-
-from hyper_parallel.components.losses import ChunkedCausalLMLoss  # pylint: disable=wrong-import-position
-from hyper_parallel.data.constants import IGNORE_INDEX  # pylint: disable=wrong-import-position
-from hyper_parallel.models.deepseek_v41.adapter.chunk_loss import (  # pylint: disable=wrong-import-position
-    bind_chunk_loss,
-)
+from hyper_parallel.components.losses import ChunkedCausalLMLoss
+from hyper_parallel.data.constants import IGNORE_INDEX
+from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41ForCausalLM
+from tests.common.deepseek_v41_pipeline import make_config
 
 
-class _Backbone(nn.Module):
-    """Small decoder that exposes the V4.1 last-hidden-state contract."""
-
-    def __init__(self) -> None:
-        """Create the tiny decoder embedding."""
-        super().__init__()
-        self.embed_tokens = nn.Embedding(17, 8)
-
-    def forward(self, input_ids: torch.Tensor, **kwargs: object) -> SimpleNamespace:
-        """Return local hidden states without using the LM head."""
-        if kwargs.get("use_cache"):
-            raise AssertionError("the Chunk Loss path requested a KV cache")
-        return SimpleNamespace(last_hidden_state=self.embed_tokens(input_ids))
-
-
-class _CausalLM(nn.Module):
-    """Small facade with the V4.1 architecture and V4 config identity."""
-
-    def __init__(self) -> None:
-        """Create a V4.1-shaped causal LM for CPU tests."""
-        super().__init__()
-        self.config = SimpleNamespace(
-            model_type="deepseek_v4", architectures=["DeepseekV41ForCausalLM"]
-        )
-        self.model = _Backbone()
-        self.lm_head = nn.Linear(8, 17, bias=False)
-
-    def forward(self, input_ids: torch.Tensor) -> SimpleNamespace:
-        """Return ordinary full logits for the reference and passthrough test."""
-        hidden = self.model(input_ids).last_hidden_state
-        return SimpleNamespace(logits=self.lm_head(hidden))
+def _tiny_model() -> DeepseekV41ForCausalLM:
+    """Use one sliding-attention layer with no Engram table."""
+    with tempfile.TemporaryDirectory() as directory:
+        config = make_config(directory)
+        config.num_hidden_layers = 1
+        config.v41_compress_ratios = [0]
+        config.v41_engram_layer_ids = []
+        config.v41_kv_source_layer_ids = []
+        config.v41_index_source_layer_ids = []
+        config.use_cache = False
+        return DeepseekV41ForCausalLM(config)
 
 
 class TestDeepseekV41ChunkLoss(unittest.TestCase):
-    """Check adapter lookup, loss parity, and unchanged ordinary forwards."""
+    """Check native binding, loss parity, and unchanged ordinary forwards."""
 
     def test_chunk_loss_matches_full_logits_and_gradients(self) -> None:
-        """Pre-shifted masked targets give the eager CE loss and gradients."""
+        """Feature: Native chunked loss.
+        Description: Mask aligned labels and run the same model with and without chunking.
+        Expectation: Loss and gradients match full logits, with no logits in the chunked output.
+        """
         torch.manual_seed(31)
-        model = _CausalLM()
-        reference = _CausalLM()
-        reference.load_state_dict(model.state_dict())
+        model = _tiny_model()
+        reference = copy.deepcopy(model)
         input_ids = torch.randint(0, 17, (1, 7))
         targets = torch.randint(0, 17, (1, 7))
         targets[0, -1] = IGNORE_INDEX
@@ -98,8 +77,9 @@ class TestDeepseekV41ChunkLoss(unittest.TestCase):
             {"input_ids": input_ids, "labels": targets},
             {"shift_labels": targets, "loss_mask": loss_mask},
         )
-        with patch.object(model.lm_head, "forward", side_effect=AssertionError("full logits")):
+        with patch.object(model.lm_head, "forward", wraps=model.lm_head.forward) as head:
             output = model(**prepared)
+        self.assertIs(head.call_args.kwargs["targets"], targets)
         self.assertIsNone(output.logits)
         chunk_loss = loss_fn(model_output=output, labels=targets)
         chunk_loss.backward()
@@ -112,25 +92,25 @@ class TestDeepseekV41ChunkLoss(unittest.TestCase):
         )
 
     def test_binding_preserves_ordinary_forward(self) -> None:
-        """Without Chunk Loss targets the original logits path still runs."""
-        model = _CausalLM()
+        """Feature: Native loss binding.
+        Description: Bind twice and invoke the model without chunked targets.
+        Expectation: The forward method and ordinary logits are unchanged.
+        """
+        model = _tiny_model()
         input_ids = torch.tensor([[1, 2, 3]])
         expected = model(input_ids=input_ids).logits
-
-        bind_chunk_loss(model)
-        bound_forward = model.forward
-        bind_chunk_loss(model)
-
-        self.assertIs(model.forward, bound_forward)
+        loss_fn = ChunkedCausalLMLoss(chunk_size=2)
+        loss_fn.bind_model(model)
+        loss_fn.bind_model(model)
+        self.assertNotIn("forward", vars(model))
         torch.testing.assert_close(model(input_ids=input_ids).logits, expected)
 
-    def test_binding_rejects_other_architecture(self) -> None:
-        """A native V4 facade cannot receive V4.1's training override."""
-        model = _CausalLM()
-        model.config.architectures = ["DeepseekV4ForCausalLM"]
-        with self.assertRaises(TypeError):
-            bind_chunk_loss(model)
-
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_binding_rejects_incompatible_head(self) -> None:
+        """Feature: Chunked loss head validation.
+        Description: Replace the vocabulary projection with a plain linear layer.
+        Expectation: Binding rejects the incompatible head before training.
+        """
+        model = _tiny_model()
+        model.lm_head = torch.nn.Linear(32, 64, bias=False)
+        with self.assertRaisesRegex(TypeError, "compatible terminal head"):
+            ChunkedCausalLMLoss(chunk_size=2).bind_model(model)

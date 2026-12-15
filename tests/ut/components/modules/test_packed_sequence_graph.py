@@ -34,8 +34,8 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.do
     SharedCompressedPackedSequence,
 )
 from hyper_parallel.distributed.context_parallel import compressed_document
-from hyper_parallel.models.deepseek_v41.adapter.data.runtime import DeepseekV41Runtime
-from hyper_parallel.models.deepseek_v41.adapter.aux_loss import sequence_load_balancing_loss
+from hyper_parallel.models.deepseek_v41.data.processor import DeepseekV41Runtime
+from hyper_parallel.components.losses.aux_loss import sequence_load_balancing_loss
 from hyper_parallel.core.fully_shard.hsdp_scheduler import HSDPSchedulerV2
 from hyper_parallel.trainer.base import BaseTrainer
 from hyper_parallel.trainer.runtime.model_integration import DisabledModelIntegrationSession
@@ -622,7 +622,8 @@ class TestCompressionGraphInputs(unittest.TestCase):
         small_key = torch.ones(1, 4, 4)
         small_weights = torch.ones(1, 8, 1)
         from_segments = dsa_indexer(
-            small_query, small_key, small_weights, layout=DsaQueryLayout(segments=small.indexer_segments(2), **small_shared),
+            small_query, small_key, small_weights,
+            layout=DsaQueryLayout(segments=small.indexer_segments(2), **small_shared),
             query_chunk_size=3, sparse_count=2,
         )
         from_tensors = dsa_indexer(
@@ -651,7 +652,8 @@ class TestCompressionGraphInputs(unittest.TestCase):
             sparse_count=3,
         )
         from_tensors = dsa_indexer(
-            query, key, weights, layout=DsaQueryLayout(causal_upper=prepared.causal_key_upper_bounds(device, ratio), **shared),
+            query, key, weights,
+            layout=DsaQueryLayout(causal_upper=prepared.causal_key_upper_bounds(device, ratio), **shared),
             sparse_count=3,
         )
         torch.testing.assert_close(from_tensors, from_segments)

@@ -84,17 +84,7 @@ global step、RNG 和 dataloader cursor 继续 N 步；两条路径必须使用�
 用户没有提供数据时，Agent 应先制作可重复的小数据集，不要求用户理解 Dataset、collator
 或 label shift 的细节。
 
-文本模型默认生成本地 JSONL。此前 DeepSeek V4.1 验证使用了 128 条带唯一编号的长文本，
-重复固定句子使 Online tokenizer 和 packing 能稳定形成 4K 序列：
-
-```bash
-python -m hyper_parallel.models.deepseek_v41.tools.prepare_deepseek_v41_online_data \
-  --output output/training_demo/deepseek_v41/online_4k.jsonl \
-  --num-samples 128 \
-  --sequence-length 4096
-```
-
-每行只有一个通用字段，例如 `{"text": "..."}`。模型自己的 transform 负责 tokenize、
+文本模型默认使用本地 JSONL，每行只有一个通用字段，例如 `{"text": "..."}`。模型自己的 transform 负责 tokenize、
 packing 和 labels；固定文件、随机种子和 sampler 后，各并行 case 必须得到相同的
 `global_input_sha256`。
 
@@ -415,7 +405,7 @@ case = ModuleParityCase(
 )
 ```
 
-当参考仓与生产环境存在模块名冲突或只能在独立解释器中导入时，使用 `execution="isolated_process"` 和 `isolated_runner`。DeepSeek-V4.1 的 Engram、MoE 和 CSA2 就采用这一方式。
+当参考仓与生产环境存在模块名冲突或只能在独立解释器中导入时，使用 `execution="isolated_process"` 和 `isolated_runner`。
 
 ### 3.4 显式声明激活内存区域
 
@@ -741,37 +731,7 @@ checkpoint continuation 失败仍决定核心精度状态；吞吐不会改变�
 的 replacement、CP 或 EP，另行使用预声明的同拓扑成对实验作性能门禁，其结果只决定该
 优化目标的 `PERFORMANCE_PASS/FAIL/INCONCLUSIVE`，不能掩盖精度失败。
 
-## 8. DeepSeek-V4.1 示例
-
-可从 [DeepSeek-V4.1 validation manifest](../../../hyper_parallel/models/deepseek_v41/tools/deepseek_v41_validation.yaml) 开始。模型结构、Online 数据、4K 序列和 dtype 仍由 `examples/training_demo/deepseek_v41/` 中的 Trainer recipe 定义，清单使用相对路径引用它；shell 环境和本地资产由用户指定。
-
-DeepSeek adapter 的验证声明包括：
-
-- Engram `q_weight`、`k_weight`、`wkv.weight` 参数生命周期探针；
-- CSA2 sinks 与 MoE gate bias 探针；
-- 正式模型直接构造可执行的 Attention、Engram、mHC 和 Router，不依赖 mandatory replacement；
-- 直接 wrapper 覆盖的 attention sinks、mHC base/scale 等特殊初始化必须正确且梯度有限；
-- scratch crop 的 Engram q/k 必须完成官方初始化；
-- `compressed_kv`、`index_key`、`topk_indices`、`candidate_blocks` 跨层 publish/consume 检查；
-- packed runtime 字段、视觉输入字段及 vision/aligner 梯度检查；
-- 独立进程中的原生 Engram/MoE/CSA2 前向与反向比较；
-- CSA2 重算边界必须把 Full/Reindex 的 indexer 模块排除在 replay 外；状态写入只在正向执行（`is_recomputing()` 判定），跨层条目由 autograd 图持有到反向结束。
-
-DeepSeek-V4.1 的模型主体和优化路径是一一对应、但彼此不互相替代的：
-
-| 模型语义 | 正式 reference 模块 | recipe 可选 candidate | 选择方式 |
-|---|---|---|---|
-| pipelined mHC | `DeepseekV41PipelinedHyperConnection` | `hyper_parallel.components.modules.PipelinedMhc` | `replace.kind: module` + `implementation` |
-| Engram | `DeepseekV41Engram` | `hyper_parallel.components.modules.Engram` | `replace.kind: module` + `implementation` |
-| CSA2 Attention | `DeepseekV41Attention` | `CompressedSparseAttention2` | `replace.kind: module` + `implementation` |
-
-`CompressedSparseAttention2` 模块族拥有完整 attention 算法、参数布局及 CP/TP 阶段。
-模型 spec 默认选择该族。通信策略在模块上配置，算子由顶层 `ops` 选择。
-将 `dsa_indexer`、`deepseek_sparse_attention` 和 `dsa_indexer_kl` 设为 `native` 建立基线，再逐项切换到 `cann`。
-
-示例 `recompute_topology` 使用 EP16，而 baseline 使用 EP1，因此重计算组刻意按跨拓扑阈值比较。如果目标是单独验证重计算开关，应让 `recompute_topology` 的并行字段与 baseline 相同。
-
-## 9. 常见失败与处理
+## 8. 常见失败与处理
 
 | 现象 | 含义 | 处理方式 |
 |---|---|---|
@@ -787,7 +747,7 @@ DeepSeek-V4.1 的模型主体和优化路径是一一对应、但彼此不互相
 
 如果两个 case 的 `global_input_sha256` 不同，应先修复数据重放，再判断 loss/norm。若聚合 loss/norm 通过但参数探针失败，应以参数探针为准，它用于发现小参数、专家局部参数和 optimizer state 的局部错误。
 
-## 10. 新模型接入完成条件
+## 9. 新模型接入完成条件
 
 一个接入只有同时满足以下条件才可判定完成：
 

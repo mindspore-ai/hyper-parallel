@@ -30,7 +30,7 @@ from hyper_parallel.high_availability.replica_topology import ReplicaTopology, m
 from hyper_parallel.high_availability.replica_transport import DeviceMetadataBank, ReplicaTransport
 from hyper_parallel.high_availability.validation import validate_recovery_model
 from hyper_parallel.models._transformers.model_builder import _materialize_and_load_model
-from hyper_parallel.models.deepseek_v41.adapter.engram.host_state import DeepseekV41HostState
+from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import DeepseekV41HostState
 from tests.common.engram_family import mock_vp_group
 
 

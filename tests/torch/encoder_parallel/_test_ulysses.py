@@ -23,8 +23,10 @@ from hyper_parallel.distributed.encoder_parallel.attention import (
     EncoderAttentionContext, activate_encoder_attention, encoder_attention_checkpoint_contexts,
 )
 from hyper_parallel.distributed.encoder_parallel.contracts import EncoderSegment, EncoderWorkItem
-from hyper_parallel.models.deepseek_v41.adapter.distributed.encoder_parallel import DeepseekV41EncoderParallelAttention
-from hyper_parallel.models.deepseek_v41.vision import DeepseekV41VisionAttention
+from hyper_parallel.models.deepseek_v41.components.vision_attention import (
+    deepseek_v41_vision_attention,
+    DeepseekV41VisionAttention,
+)
 
 
 class Mesh:
@@ -53,7 +55,9 @@ def test_odd_patch_ulysses():
     rank = dist.get_rank()
     torch.manual_seed(123)
     native = DeepseekV41VisionAttention(16, 4)
-    replacement = DeepseekV41EncoderParallelAttention.from_source(native, module_fqn="vision.attn")
+    candidate = deepseek_v41_vision_attention(
+        hidden_size=16, num_attention_heads=4, module_fqn="vision.attn")
+    candidate.load_state_dict(native.state_dict())
     full_hidden = torch.randn(6, 16, requires_grad=True)
     local_hidden = full_hidden.detach()[rank * 3:(rank + 1) * 3].clone().requires_grad_(True)
     cosine = torch.ones(3, 1, 2)
@@ -64,7 +68,7 @@ def test_odd_patch_ulysses():
                                       {name: 4 for name in ("query", "key", "value")},
                                       frozenset({"vision.attn"}))
     with activate_encoder_attention(context):
-        out = replacement(local_hidden, cosine, sine)
+        out = candidate(local_hidden, cosine, sine)
     context.assert_exactly_once()
     out[:segment.local_valid_length].sum().backward()
     query, key, value = (tensor.view(6, 4, 4) for tensor in native.wqkv(full_hidden).chunk(3, dim=-1))
@@ -97,8 +101,8 @@ def test_packed_input_overlap():
     try:
         rank = dist.get_rank()
         torch.manual_seed(35)
-        module = DeepseekV41EncoderParallelAttention.from_source(
-            DeepseekV41VisionAttention(32, 4), module_fqn="vision.attn",
+        module = deepseek_v41_vision_attention(
+            hidden_size=32, num_attention_heads=4, module_fqn="vision.attn",
         )
         hidden = torch.randn(24, 32)[rank * 12:(rank + 1) * 12].clone()
         angles = torch.randn(24, 1, 4)[rank * 12:(rank + 1) * 12]

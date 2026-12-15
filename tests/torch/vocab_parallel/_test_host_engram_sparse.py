@@ -30,7 +30,7 @@ from torch import nn
 from hyper_parallel.components.modules.engram import host_state
 from hyper_parallel.distributed.mesh import MeshContext
 from hyper_parallel.distributed.vocab_parallel import VocabPartition, vocab_lookup
-from hyper_parallel.models.deepseek_v41.adapter.engram.host_state import DeepseekV41HostState
+from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import DeepseekV41HostState
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
 from hyper_parallel.components.modules.engram.host_optimizer import HostSparseOptimizerCoordinator
 from hyper_parallel.models.external_state import CheckpointRuntime

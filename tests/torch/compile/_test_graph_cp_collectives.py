@@ -48,7 +48,7 @@ from hyper_parallel.distributed.context_parallel.sequence_dispatch import (
 )
 from hyper_parallel.distributed.mesh import MeshContext, ParallelTopologySpec, resolve_parallel_layout
 from hyper_parallel.models.build_options import CompileConfig, FSDP2Config
-from hyper_parallel.models.deepseek_v41.adapter.data.runtime import DeepseekV41Runtime
+from hyper_parallel.models.deepseek_v41.data.processor import DeepseekV41Runtime
 from hyper_parallel.trainer.base import BaseTrainer
 from hyper_parallel.trainer.config import AcceleratorConfig, OptimizerConfig, Target, TrainerConfig
 # pylint: enable=wrong-import-position

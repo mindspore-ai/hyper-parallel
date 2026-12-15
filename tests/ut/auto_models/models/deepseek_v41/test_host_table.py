@@ -29,7 +29,7 @@ from hyper_parallel.components.modules.engram import EngramModule, NgramHashMapp
 from hyper_parallel.components.checkpoint.weight_conversion import WeightRenaming
 from hyper_parallel.components.checkpoint.huggingface_checkpointer import HuggingFaceCheckpointer
 from hyper_parallel.components.modules.engram.host_engram import HostEngramModule
-from hyper_parallel.models.deepseek_v41.adapter.engram.host_state import DeepseekV41HostState
+from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import DeepseekV41HostState
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
 from hyper_parallel.models._transformers.model_builder import (
     _validate_external_state_build,

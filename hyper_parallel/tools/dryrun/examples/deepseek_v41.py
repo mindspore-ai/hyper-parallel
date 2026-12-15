@@ -28,8 +28,7 @@ from hyper_parallel.tools.dryrun.patches.models.moe import install_moe_replay
 from hyper_parallel.tools.dryrun.patches.registry import register_model_patch
 from hyper_parallel.distributed.ragged_collectives import _RaggedAllToAllPadded, ragged_all_to_all
 from hyper_parallel.distributed.vocab_parallel import VocabPartition
-from hyper_parallel.models import HyperAutoModelForCausalLM
-from hyper_parallel.models.deepseek_v41.adapter.validation.cropped_model import build_deepseek_v41_validation_config
+from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import load_model
 
 
 def _balanced_sparse_lookup(
@@ -180,38 +179,23 @@ def _bind_chunk_loss(model: Any, chunks: int) -> None:
 
 
 def build_text_model(
-        config_path: str,
+        config: dict[str, Any],
         engram_assets_path: str,
         *,
-        num_hidden_layers: Optional[int] = None,
-        text_parameter_divisor: int = 1,
-        num_routed_experts: int = 384,
+        config_path: Optional[str] = None,
         loss_chunks: int = 8,
         **kwargs: Any,
 ) -> Any:
-    """Build a released-size (or explicitly cropped) text model with chunk loss.
+    """Build the explicit text layout with chunk loss and model-owned replay.
 
     Args:
-        config_path: Directory containing the released config.json.
-        engram_assets_path: Engram validation asset generated for that config.
-        num_hidden_layers: Optional decoder crop depth; ``None`` keeps all layers.
-        text_parameter_divisor: 1 retains released text widths.
-        num_routed_experts: 384 retains all released routed experts.
+        config: Final model fields in the dry-run recipe.
+        engram_assets_path: Engram metadata matching the configured layers.
+        config_path: Optional model source path for code generation.
         loss_chunks: Number of CP-local loss chunks.
-        **kwargs: Normal HyperAutoModel build settings supplied by Trainer.
-
-    Returns:
-        Config-only model parallelized through the usual AutoModel path.
+        **kwargs: HyperAutoModel settings supplied by Trainer.
     """
-    config = build_deepseek_v41_validation_config(
-        config_path, engram_assets_path,
-        num_hidden_layers=num_hidden_layers,
-        text_parameter_divisor=text_parameter_divisor,
-        num_routed_experts=num_routed_experts,
-        exercise_post_training_indexer=False,
-    )
-    config.v41_model_mode = "full"
-    model = HyperAutoModelForCausalLM.from_config(config, **kwargs)
+    model = load_model(config, engram_assets_path, config_path, **kwargs)
     _bind_chunk_loss(model, loss_chunks)
     # Model-owned instance replay: class-level patches (Engram, CSA2) are
     # registered via register_model_patch at import time; MoE routing binds to

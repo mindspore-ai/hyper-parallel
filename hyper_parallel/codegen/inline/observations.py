@@ -20,6 +20,7 @@ import ast
 from typing import Any, Iterable
 
 from hyper_parallel.codegen.inline.ir import SourceObservation
+from hyper_parallel.codegen.inline.recognition import adapter_path_parts
 from hyper_parallel.codegen.inline.targets import projected_target_path
 
 
@@ -77,8 +78,7 @@ def _construction_kwargs(record: dict[str, Any]) -> tuple[str, ...]:
 def _replacement_target(record: dict[str, Any]) -> Any:
     """Prefer model-owned declarations and otherwise use the observed factory."""
     declared = record.get("replacement_target")
-    parts = str(declared or "").split(".")
-    if len(parts) >= 4 and parts[:2] == ["hyper_parallel", "models"] and parts[3] == "adapter":
+    if adapter_path_parts(str(declared or "")):
         return declared
     return record.get("factory")
 

@@ -20,20 +20,20 @@ from unittest.mock import patch
 
 import torch
 
-from hyper_parallel.components.modules.engram.host_engram import HostEngramModule
+from hyper_parallel.components.modules.engram import Engram
 from hyper_parallel.components.modules.engram.host_state import HostEngramState
-from hyper_parallel.models.deepseek_v41.adapter.engram.host_state import (
+from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import (
     DeepseekV41HostState,
     build_deepseek_v41_external_state,
 )
 from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import MODEL_SPEC
-from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41Engram
+from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import _engram_config
 from hyper_parallel.models.external_state import ExternalBuildContext
 
 
-def _model() -> torch.nn.Module:
-    """Construct the actual legacy Engram architecture with tiny hash assets."""
-    config = SimpleNamespace(engram_storage_backend="device", hidden_size=4, hc_mult=2, rms_norm_eps=1e-6)
+def _model(backend: str = "device") -> torch.nn.Module:
+    """Construct a direct Engram family member with tiny hash assets."""
+    config = SimpleNamespace(engram_storage_backend=backend, hidden_size=4, hc_mult=2, rms_norm_eps=1e-6)
     assets = {
         "layer_ids": [0], "max_ngram_size": 2, "num_heads": 2,
         "token_map": list(range(6)), "pad_token_id": 0,
@@ -43,30 +43,28 @@ def _model() -> torch.nn.Module:
     with torch.device("meta"):
         model = torch.nn.Module()
         model.config = config
-        model.engram = DeepseekV41Engram(config, 0, assets)
+        model.engram = Engram(config=_engram_config(config, 0, assets), engram_storage_backend=backend)
     return model
 
 
 class TestHostState(unittest.TestCase):
-    """Exercise mixed old/new module detection through the registered provider."""
+    """Exercise mixed backend detection through the registered provider."""
 
     def setUp(self) -> None:
         """Use the production meta build policy without process groups."""
         self.context = ExternalBuildContext(None, {}, torch.device("meta"), torch.float32, False)
 
-    def test_legacy_device_module_rejected_in_host_model(self) -> None:
-        """An unreplaced native device table cannot escape Host mode validation."""
+    def test_device_module_rejected_in_host_model(self) -> None:
+        """A device table cannot escape Host mode validation."""
         model = _model()
         model.config.engram_storage_backend = "host"
-        model.host = HostEngramModule(module=model.engram)
-        with self.assertRaisesRegex(ValueError, "still contains a device replacement"):
+        model.host = _model("host").engram
+        with self.assertRaisesRegex(ValueError, "contains a device table"):
             MODEL_SPEC.external_state(model, self.context)
 
     def test_host_module_uses_shared_state_and_preserves_alias(self) -> None:
-        """A fully replaced model builds the same state class used by recovery code."""
-        model = _model()
-        model.config.engram_storage_backend = "host"
-        model.engram = HostEngramModule(module=model.engram)
+        """A host model builds the same state class used by recovery code."""
+        model = _model("host")
         state = MODEL_SPEC.external_state(model, self.context)
         self.assertIs(DeepseekV41HostState, HostEngramState)
         self.assertIsInstance(state, DeepseekV41HostState)

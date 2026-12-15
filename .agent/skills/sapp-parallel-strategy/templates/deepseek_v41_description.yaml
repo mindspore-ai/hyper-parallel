@@ -11,14 +11,10 @@
 #
 # Transformers does not know the deepseek_v41 model type, so ND cannot resolve
 # the released checkpoint and every fact it prices is stated here by hand. The
-# model section is what nd_describe_deepseek_v41.py emits from the released
-# config.json at text_parameter_divisor 8 and num_routed_experts 16; the rest
-# mirrors train_deepseek_v41_online.yaml, so ND prices the run that launches.
+# model section describes the timed crop
+# with 16 routed experts and hidden size 640.
 #
 # Run from the repository root:
-#   describe:  python hyper_parallel/models/deepseek_v41/tools/nd_describe_deepseek_v41.py spec <model dir>
-#   check:     python hyper_parallel/models/deepseek_v41/tools/nd_describe_deepseek_v41.py verify <model dir> \
-#                  --assets <engram assets> --spec-yaml <this file>
 #   rank:      python -m hyper_parallel.auto_parallel.sapp_nd.nd.run_nd \
 #                  -y <this file> -f hyper_v2 -d 16 -A A3 -b 16 -t 8 -mppb
 #

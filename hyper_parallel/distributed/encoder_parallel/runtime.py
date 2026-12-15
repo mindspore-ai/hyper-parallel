@@ -25,6 +25,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
+from hyper_parallel.components.modules.module_family import get_family_build_info
 from hyper_parallel.core.dtensor._utils import differentiable_variable_all_gather
 from hyper_parallel.distributed.encoder_parallel.attention import (
     EncoderAttentionContext,
@@ -86,8 +87,14 @@ def validate_ulysses_head_divisibility(*, encoder_cp_size: int, head_counts: Map
         )
 
 
+def _direct_attention_at(module: nn.Module, name: str) -> bool:
+    """Require the same path used for the per-batch execution audit."""
+    info = get_family_build_info(module)
+    return info is not None and info.origin == "direct" and getattr(module, "module_fqn", None) == name
+
+
 def validate_attention_replacement(model: nn.Module, spec: EncoderParallelAdapterSpec) -> frozenset[str]:
-    """Require an exact structural replacement for every visual attention.
+    """Verify every visual attention was replaced or built directly at its declared path.
 
     Args:
         model: Final model after module replacements.
@@ -97,7 +104,8 @@ def validate_attention_replacement(model: nn.Module, spec: EncoderParallelAdapte
                          if fnmatch.fnmatchcase(name, spec.attention_pattern))
     recorded = set(getattr(model, "_hp_replaced_module_fqns", ()) or ())
     recorded_visual = {name for name in recorded if fnmatch.fnmatchcase(name, spec.attention_pattern)}
-    missing = sorted(expected - recorded_visual)
+    missing = sorted(name for name in expected - recorded_visual
+                     if not _direct_attention_at(model.get_submodule(name), name))
     unexpected = sorted(recorded_visual - expected)
     wrong_type = sorted(name for name in expected
                         if not isinstance(model.get_submodule(name), spec.replacement_attention_type))

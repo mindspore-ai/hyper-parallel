@@ -35,7 +35,7 @@ from hyper_parallel.components.modules import (
 from hyper_parallel.components.modules.moe.router import GateModule
 from hyper_parallel.components.modules.mhc.mega_mhc import MegaMhcModule, FusedMegaMhcModule
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
-from hyper_parallel.models.deepseek_v41.vision import DeepseekV41VisionAligner
+from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41VisionAligner
 from hyper_parallel.models.module_build import prepare_model_components
 from hyper_parallel.models.replacement import ModuleReplacementSpec
 from hyper_parallel.models.materialization import MaterializationContext, rebuild_materialized_state
