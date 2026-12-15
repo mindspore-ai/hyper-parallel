@@ -253,6 +253,31 @@ class TestDeepseekV41MegaMoe(unittest.TestCase):
                     experts.gate_up_proj.copy_(source.gate_up_proj.transpose(1, 2))
         self.assertEqual(len(experts.make_transforms()), 2)
 
+    def test_fx_uses_pre_fc2_weights_and_current_expert_parameters(self) -> None:
+        """Pass current expert parameters and router probabilities to the official FX API."""
+        experts = DeepseekV41MegaMoeExperts(module=_source(), context={"graph_compiler": True})
+        self.addCleanup(experts.close_runtime)
+        hidden = torch.zeros(8, 8, dtype=torch.bfloat16)
+        ids = torch.zeros(8, 2, dtype=torch.int32)
+        probs = torch.ones(8, 2, dtype=torch.float32)
+        with patch.object(MegaMoeExperts, "forward_fx", return_value=hidden, create=True) as forward_fx:
+            experts.configure(None, 2)
+            # The FSDP path supplies new weight views rather than binding them to the executor.
+            experts.gate_up_proj = nn.Parameter(experts.gate_up_proj.detach().clone())
+            actual = experts(hidden, ids, probs)
+        self.assertTrue(experts._executor.apply_probs_before_fc2)
+        self.assertIs(actual, hidden)
+        forward_fx.assert_called_once_with(hidden, ids, probs, expert_weights=(experts.gate_up_proj, experts.down_proj))
+
+    def test_fx_requires_push_and_a_compatible_executor(self) -> None:
+        """Report unsupported FX transport and dependency at setup time."""
+        with self.assertRaisesRegex(ValueError, "GraphCompiler requires BF16 push"):
+            DeepseekV41MegaMoeExperts(module=_source(), context={"graph_compiler": True}, dispatch_mode="pull")
+        experts = DeepseekV41MegaMoeExperts(module=_source(), context={"graph_compiler": True})
+        with patch.object(MegaMoeExperts, "forward_fx", None, create=True):
+            with self.assertRaisesRegex(RuntimeError, "MegaMoeExperts.forward_fx"):
+                experts.configure(None, 2)
+
     def test_exception_does_not_retain_external_parameters(self) -> None:
         """Feature: DSV4.1 automatic-token integration.
         Description: An execution failure must not retain FSDP unsharded tensor views.

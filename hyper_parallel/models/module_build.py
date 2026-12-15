@@ -76,6 +76,7 @@ def build_module_context(
     dtype: Any = None,
     model_spec: ModelAdapterSpec | None = None,
     config: Any = None,
+    graph_compiler: bool = False,
 ) -> Mapping[str, Any]:
     """Create the read-only logical context for family selection and model preparation.
 
@@ -86,6 +87,7 @@ def build_module_context(
         dtype: Target model dtype, if already known.
         model_spec: Already resolved per-build model facts.
         config: Full model configuration, before pipeline partitioning.
+        graph_compiler: Whether the model will use the joint GraphCompiler path.
 
     Returns:
         Logical axes and target constraints, without creating groups or workspaces.
@@ -107,6 +109,7 @@ def build_module_context(
                                                           "_hp_legacy_low_precision_targets", False))
     result["sequence_parallel"] = bool(getattr(mesh, "sequence_parallel", False))
     result["loss_parallel"] = bool(getattr(mesh, "loss_parallel", False))
+    result["graph_compiler"] = graph_compiler
     result["mesh_dim_names"] = tuple(getattr(getattr(mesh, "device_mesh", None), "mesh_dim_names", ()) or ())
     result["mesh"] = mesh
     result["model_spec"] = model_spec

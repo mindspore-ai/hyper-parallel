@@ -682,6 +682,8 @@ def _maybe_apply_module_replacements(
     distributed_setup: Optional[Any],
     low_precision_config: Optional[Any],
     load_base_model: bool,
+    *,
+    graph_compiler: bool = False,
 ) -> tuple:
     """Prepare source and directly composed components through the same entry point."""
     context = getattr(model, "_hp_module_build_context", None)
@@ -689,7 +691,7 @@ def _maybe_apply_module_replacements(
         spec = resolve_effective_model_spec(getattr(model, "config", None))
         context = build_module_context(
             distributed_setup, low_precision_config=low_precision_config, model_spec=spec,
-            config=getattr(model, "config", None),
+            config=getattr(model, "config", None), graph_compiler=graph_compiler,
         )
         attach_build_context(model, context)
     return prepare_model_components(model, context, capture_checkpoint_metadata=load_base_model)
@@ -850,6 +852,7 @@ def apply_model_infrastructure(
 
     model, weights_mapping = _maybe_apply_module_replacements(
         model, distributed_setup, low_precision_config, load_base_model,
+        graph_compiler=compile_config is not None and compile_config.selects_graph_compiler(),
     )
     if is_meta_device:
         _apply_materialization_adapter(model)

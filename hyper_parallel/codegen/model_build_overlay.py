@@ -291,11 +291,10 @@ def _codegen_build_model(
         del (
             fsdp2_manager,
             validate_placement,
-            compile_config,
             activation_checkpoint,
         )
         factory, context = auto_model._resolve_module_construction(  # pylint: disable=protected-access
-            kwargs, hf_config, distributed_setup, model_init_dtype or torch_dtype,
+            kwargs, hf_config, distributed_setup, model_init_dtype or torch_dtype, compile_config,
         )
         init_kwargs = auto_model._model_init_kwargs(  # pylint: disable=protected-access
             dict(kwargs),

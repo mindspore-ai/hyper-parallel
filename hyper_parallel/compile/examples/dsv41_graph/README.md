@@ -60,7 +60,7 @@ bash hyper_parallel/compile/examples/dsv41_graph/run_deepseek_v41_graph.sh
 
 `CONFIG=/path/to/job.yaml` selects another AutoModel-style YAML; `OUTPUT_LOG` changes the default
 `output/dsv41_graph/train.log`. Append CLI overrides such as
-`--training.train_iters=10`. For eager mode, append
+`--training.max_steps=10`. For eager mode, append
 `--compile.enabled=false --compile.use_joint_graph=false`.
 
 The script requires the model, tokenizer, and WikiText environment variables and
@@ -128,6 +128,49 @@ keys and Indexer metadata.
      --module examples.training_demo.train_text \
      hyper_parallel/compile/examples/dsv41_graph/train_demo_graph_muon.yaml
    ```
+
+## Experimental MegaMoe Training
+
+Install and activate a HyperMulticore wheel that provides
+`MegaMoeExperts.forward_fx()`, such as the 0.5.0 wheel built from
+[`7aebef6`](https://github.com/mindspore-ai/hyper-multicore/commit/7aebef68b24d936100b2bd17e27538683aa96033).
+Use a wheel compatible with the active CANN, Torch and torch_npu builds. Copy the training-demo YAML and use two NPU ranks
+with dense FSDP2, EP2, EDP1, TP1, CP1 and PP1. Set the global batch size to 2,
+disable sequence parallelism, and use BF16 for the model and expert weights.
+Start with activation checkpointing and FSDP overlap disabled.
+
+In `plan_overrides`, replace the ordinary EP method rule and add the expert
+module rule below. Keep the other model, data and layout rules from the demo.
+
+```yaml
+- match: model.layers.*.mlp.forward
+  when: ep
+  replace:
+    kind: method
+    implementation:
+      _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.deepseek_v41_megamoe_compute_fn
+- match: model.layers.*.mlp.experts
+  replace:
+    kind: module
+    implementation:
+      _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.megamoe.DeepseekV41MegaMoeExperts
+      dispatch_mode: push
+```
+
+Set `compile.enabled: true` and `compile.use_joint_graph: true` for
+GraphCompiler. The MegaMoe replacement selects HyperMulticore's
+`forward_fx()` automatically. Its forward saves activation and routing state
+for the official backward operator, which receives the expert weights
+re-gathered by FSDP. This path requires BF16 push with expert placement disabled
+and applies router weights before FC2. Eager training still applies router
+weights after FC2. Remove `use_fx` or `recompute_in_backward` from existing
+replacement configs and account for the router weighting when comparing
+eager and graph loss or resuming training.
+
+For an eight-rank smoke test, keep FSDP4, TP2, EP2, EDP4 and sequence
+parallelism with a global batch size of 8. Set `model.num_routed_experts: 16`
+and `dataset.data_config.max_seq_len: 512` in the demo YAML. Use the default FX
+backend and keep FSDP overlap disabled.
 
 ## Muon with Graph Training
 

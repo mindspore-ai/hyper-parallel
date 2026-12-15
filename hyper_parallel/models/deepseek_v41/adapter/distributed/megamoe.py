@@ -52,7 +52,7 @@ class DeepseekV41MegaMoeExperts(nn.Module):
         Args:
             module: HF DeepSeek routed experts with a supported SwiGLU limit.
             module_fqn: Checkpoint scope assigned by the replacement executor.
-            context: Active parallel axes and sequence_parallel; TP requires SP and EP>1, and PP must be 1.
+            context: Active parallel axes, sequence parallelism, and GraphCompiler mode.
             dispatch_mode: MegaMoe dispatch transport, either push or pull.
             initial_capacity_factor: Initial reservation multiplier for push receive rows or pull source tokens.
                 None selects 1.25 for push and 1.0 for pull.
@@ -70,6 +70,9 @@ class DeepseekV41MegaMoeExperts(nn.Module):
         self.sequence_parallel = bool(context.get("sequence_parallel", False))
         if context.get("tp", False) and not self.sequence_parallel:
             raise ValueError("DSV4.1 MegaMoe with TP>1 requires sequence_parallel=true")
+        self._graph_compiler = bool(context.get("graph_compiler", False))
+        if self._graph_compiler and dispatch_mode != "push":
+            raise ValueError("MegaMoe with GraphCompiler requires BF16 push dispatch")
         self.dispatch_mode = dispatch_mode
         self.initial_capacity_factor = initial_capacity_factor
         self.capacity_growth_factor = capacity_growth_factor
@@ -113,6 +116,15 @@ class DeepseekV41MegaMoeExperts(nn.Module):
         from hyper_multicore import MegaMoeExperts, SwiGLUParameters  # pylint: disable=C0415
         from hyper_multicore.experimental import MegaMoeTuningOptions  # pylint: disable=C0415
 
+        expert_options: dict[str, Any] = {}
+        if self._graph_compiler:
+            if not callable(getattr(MegaMoeExperts, "forward_fx", None)):
+                raise RuntimeError(
+                    "MegaMoe with GraphCompiler requires MegaMoeExperts.forward_fx (available in HyperMulticore 0.5.0)"
+                )
+            from hyper_multicore import MegaMoeNumericsOptions  # pylint: disable=C0415
+
+            expert_options["numerics_options"] = MegaMoeNumericsOptions(apply_probs_before_fc2=True)
         self._executor = MegaMoeExperts(
             hidden_size=self.hidden_size,
             intermediate_size=self.intermediate_size, num_experts=self.global_experts,
@@ -122,6 +134,7 @@ class DeepseekV41MegaMoeExperts(nn.Module):
                 dispatch_mode=self.dispatch_mode, initial_capacity_factor=self.initial_capacity_factor,
                 capacity_growth_factor=self.capacity_growth_factor,
             ),
+            **expert_options,
         )
 
     def forward(self, hidden_states: torch.Tensor, top_k_index: torch.Tensor,
@@ -140,6 +153,8 @@ class DeepseekV41MegaMoeExperts(nn.Module):
             raise RuntimeError("Configure MegaMoe EP execution before forward")
         weights = tuple(parameter.to_local() if isinstance(parameter, DTensor) else parameter
                         for parameter in (self.gate_up_proj, self.down_proj))
+        if self._graph_compiler:
+            return self._executor.forward_fx(hidden_states, top_k_index, top_k_weights, expert_weights=weights)
         return self._executor(hidden_states, top_k_index, top_k_weights, expert_weights=weights)
 
     @staticmethod
