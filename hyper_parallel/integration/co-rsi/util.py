@@ -16,16 +16,10 @@
 """Helpers shared by the integration's data models and scoring."""
 
 from pathlib import Path
-from string import Template
 
 from corsi.substrate.json_io import load_json_strict
 
 ROOT = Path(__file__).resolve().parent
-PROMPTS = ROOT / "prompts"
-
-
-def render_prompt(name: str, **values: str | Path) -> str:
-    return Template((PROMPTS / name).read_text(encoding="utf-8")).substitute(values)
 
 
 def require(condition: bool, message: str) -> None:
@@ -40,7 +34,7 @@ def checked_type(value, expected: type, label: str):
     return value
 
 
-def json_object(data: bytes, name: str) -> dict:
+def json_object(data: bytes, name: str = "output") -> dict:
     """Read the JSON object at a protocol boundary."""
     return checked_type(load_json_strict(data), dict, f"JSON object in {name}")
 

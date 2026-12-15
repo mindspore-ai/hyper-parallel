@@ -22,8 +22,6 @@ from functools import cached_property
 from math import isfinite
 from pathlib import Path
 
-DEFAULT_TIMEOUT = 7 * 24 * 60 * 60
-
 
 @dataclass(frozen=True)
 class OptimizationTask:
@@ -31,7 +29,7 @@ class OptimizationTask:
 
     model_dir: Path
     source_root: Path
-    constraints_file: Path | None
+    constraints: str
     output: Path
     gbs: int
     mbs: int
@@ -45,12 +43,21 @@ class OptimizationTask:
         parser = argparse.ArgumentParser(description="Optimize model MFU")
         for name in ("model-dir", "source-root", "output"):
             parser.add_argument(f"--{name}", type=lambda value: Path(value).resolve(), required=True)
-        parser.add_argument("--constraints-file", type=lambda value: Path(value).resolve())
+        constraints = parser.add_mutually_exclusive_group()
+        constraints.add_argument("--constraints", default="")
+        constraints.add_argument("--constraints-file", type=Path)
         for name in ("gbs", "mbs", "seq"):
             parser.add_argument(f"--{name}", type=int, required=True)
         parser.add_argument("--time-budget-minutes", type=float)
         parser.add_argument("--target-mfu-percent", type=float)
-        task = cls(**vars(parser.parse_args(argv)))
+        args = vars(parser.parse_args(argv))
+        constraints_file = args.pop("constraints_file")
+        if constraints_file is not None:
+            try:
+                args["constraints"] = constraints_file.read_text(encoding="utf-8")
+            except (OSError, UnicodeError) as error:
+                parser.error(f"Cannot read constraints file {constraints_file}: {error}")
+        task = cls(**args)
         budget, target = task.time_budget_minutes, task.target_mfu_percent
         if budget is None and target is None:
             parser.error("Provide a time budget, an MFU target, or both")
@@ -69,9 +76,7 @@ class OptimizationTask:
     @cached_property
     def inputs(self) -> dict:
         """Collect task inputs once for the prompt and persisted recipe."""
-        record = {key: str(value) if isinstance(value, Path) else value for key, value in asdict(self).items()}
-        constraints = self.constraints_file.read_text(encoding="utf-8") if self.constraints_file else ""
-        return dict(record, constraints=constraints)
+        return {key: str(value) if isinstance(value, Path) else value for key, value in asdict(self).items()}
 
     def remaining(self, started: float) -> float | None:
         """从同一起点扣除已用时间，避免性能阶段重新计时。"""
