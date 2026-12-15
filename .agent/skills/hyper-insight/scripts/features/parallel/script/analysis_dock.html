@@ -1,0 +1,157 @@
+<style>
+:root{--pp-dock-share:.94}
+.analysis-dock{--accent:#087f75;--line:#dce5eb;position:fixed;right:0;inset-block:0;z-index:2147483001;width:calc((100% - 1552px)*var(--pp-dock-share));max-width:calc(100% - 40px);pointer-events:none;font:14px/1.65 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;color:#172538;text-align:left}
+.analysis-dock *{box-sizing:border-box}
+.analysis-dock [hidden]{display:none!important}
+.analysis-dock button,.analysis-dock select,.analysis-dock textarea{font:inherit;color:inherit;background:white;border:1px solid #cad6e0;border-radius:6px;padding:5px 9px;max-width:100%}
+.analysis-dock button{cursor:pointer;white-space:nowrap}
+.analysis-dock button.primary{background:var(--accent);border-color:var(--accent);color:white}
+.analysis-dock button:disabled{cursor:default;opacity:.55}
+.analysis-dock>section{pointer-events:auto;width:100%;height:100%;display:flex;flex-direction:column;overflow:auto;overscroll-behavior:contain;background:white;border-left:1px solid #cbd9df;padding:16px 14px}
+.analysis-dock header{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.analysis-dock .rail-tabs{padding-bottom:12px;border-bottom:1px solid var(--line)}
+.analysis-dock [data-pp=clear-issues],.analysis-dock [data-pp=archive]{margin-left:auto}
+.analysis-dock [data-pp=assistant-open]{pointer-events:auto;position:absolute;right:0;top:50%;transform:translateY(-50%);width:max-content;border-radius:7px 0 0 7px;display:flex;align-items:center;justify-content:center;gap:1px;padding:12px 4px 12px 1px;line-height:1.35;font-weight:600;box-shadow:0 2px 6px #12293b24}
+.analysis-dock [data-pp=assistant-open] span{display:grid;justify-items:center;gap:3px}
+.analysis-dock [data-pp=assistant-open] b{font-weight:inherit}
+.analysis-dock [data-pp=assistant-open] svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.analysis-dock [data-pp=assistant-open][aria-expanded=true]{right:100%;padding:14px 3px}
+.analysis-dock [aria-expanded=true] span{display:none}
+.analysis-dock [aria-expanded=true] svg{transform:rotate(180deg)}
+@media(min-width:1860px){
+ html.pp-docked :is(.rst,.pps:not(.is-fullscreen),.operator-report){margin-inline:calc((100% - 1552px)*.03 - 24px) auto}
+ html.pp-docked .pps.is-fullscreen :is(.stats,.filter-toolbar,.title-bar){margin-right:calc((100vw - 1552px)*var(--pp-dock-share))}
+ html.pp-docked :is(.rst,.pps) .filter-hint{visibility:hidden}
+ .analysis-dock [data-pp=assistant-open][aria-expanded=true]{top:20px;right:12px;transform:none;border-radius:5px;padding:5px}
+ .analysis-dock .rail-tabs{padding-right:32px}
+}
+@media(max-width:1859px){
+ .analysis-dock{width:min(380px,100% - 40px)}
+ .analysis-dock>section{box-shadow:-4px 0 18px #11293920}
+}
+.analysis-dock h4{margin:16px 0 6px;font-size:14px;color:#42576b;font-weight:650}
+.analysis-dock [data-direction]{width:100%;display:flex;align-items:center;gap:8px;justify-content:space-between;border:0;text-align:left;white-space:normal;padding:8px 10px;font-size:15px;line-height:1.6;font-weight:500;color:#182e40}
+.analysis-dock [data-direction]:enabled:hover,.analysis-dock [data-direction][aria-pressed=true]{background:#e4f4f1;color:#075e56}
+.analysis-dock [data-direction][aria-pressed=true]{font-weight:650}
+.analysis-dock [data-direction][data-count]::after{content:'候选 ' attr(data-candidates);flex:none;font-size:13px;font-weight:500;color:#405c6b;font-variant-numeric:tabular-nums}
+.analysis-dock :is([data-pp=balance-kind],[data-pp=issue-view]){width:100%;padding:6px;border:1px solid var(--line);background:white;color:#182e40;margin-top:4px}
+.analysis-dock small{display:block;font-size:13px;color:#50647a;margin:6px 0}
+.analysis-dock [data-pp=issue-count]:not(:empty){border-top:1px solid var(--line);margin-top:10px;padding-top:8px;white-space:pre-line;line-height:1.6}
+.analysis-dock [data-pp=guide]{margin:10px 0 0;padding:12px;background:#f1f8f7;border-left:3px solid var(--accent);line-height:1.55;overflow-wrap:anywhere}
+.analysis-dock [data-pp=guide] dt{color:#09655f;font-weight:650}
+.analysis-dock [data-pp=guide] dd{margin:2px 0 0;color:#182e40;font-size:15px;text-wrap:balance}
+.analysis-dock [data-pp=guide] dd+dt{margin-top:10px}
+@media(max-height:850px){
+ .analysis-dock [data-direction]{padding-block:4px}
+ .analysis-dock h4{margin-block:8px 3px}
+}
+.analysis-dock [data-pp=insight]{font-size:15px;line-height:1.75;white-space:pre-wrap;overflow-wrap:anywhere}
+.analysis-dock [data-pp=insight] strong{display:block;font-size:14px;color:#09655f;margin-top:10px}
+.analysis-dock [data-pp=chat]{display:flex;flex:1;flex-direction:column;min-height:0;padding-top:8px}
+.analysis-dock [data-pp=chat]>*{flex-shrink:0}
+.analysis-dock [data-pp=chat] [data-pp=turns]{flex:1;min-height:110px;overflow:auto;overscroll-behavior:contain;user-select:text;line-height:1.7}
+.analysis-dock textarea,.analysis-dock select{width:100%;margin:6px 0;resize:vertical}
+.analysis-dock textarea{min-height:80px;max-height:35vh}
+.analysis-dock article{width:fit-content;max-width:91%;white-space:pre-wrap;overflow-wrap:anywhere;margin:14px 0;padding:10px 12px;border-radius:3px 8px 8px;background:#f0f4f7}
+.analysis-dock article[data-role=user]{margin-left:auto;background:#ddf3ef;color:#153f3e;border-radius:8px 3px 8px 8px}
+.analysis-dock article::before{content:attr(aria-label);display:block;font-size:13px;font-weight:650;margin-bottom:4px;color:#415a70}
+.analysis-dock article[data-role=user]::before{text-align:right;color:#07685f}
+.analysis-dock details{font-size:13px;color:#50697c;white-space:normal;margin-bottom:6px}
+.analysis-dock summary{cursor:pointer;color:var(--accent)}
+.analysis-dock ol{margin:6px 0 0;padding-left:22px;white-space:pre-wrap}
+.analysis-dock li{margin:4px 0}
+</style>
+<aside class="analysis-dock" data-pp="assistant">
+ <section data-pp="assistant-body" id="pp-assistant-panel" aria-label="AI 辅助分析" hidden>
+  <header class="rail-tabs"><button class="primary" data-pp="points-tab" disabled>优化点</button><button data-pp="chat-tab">AI分析</button><button data-pp="clear-issues" disabled>清除标注</button></header>
+  <div data-pp="points"><small data-pp="point-status" role="status">功能 2 · 时间线加载中</small><div data-pp="directions"></div>
+   <select data-pp="issue-view" aria-label="候选展示范围" hidden><option value="priority">优先查看 · 同类代表区间</option><option value="all">全部候选与标注</option></select>
+   <select data-pp="balance-kind" aria-label="负载均衡证据" hidden><option value="">全部标注</option><option value="compute">规则 · 计算忙时差</option><option value="arrival">规则 · 通信到达差</option></select>
+   <small data-pp="issue-count"></small>
+   <dl data-pp="guide" aria-live="polite" aria-atomic="true" hidden>
+    <dt>计划解决的问题</dt><dd></dd>
+    <dt>问题区间特点</dt><dd></dd>
+    <dt>常用优化方案</dt><dd></dd>
+   </dl>
+   <div data-pp="insight" hidden></div></div>
+  <div data-pp="chat" hidden><small data-pp="connection"></small><select aria-label="历史会话" data-pp="history"></select><div data-pp="turns" aria-live="polite"></div>
+   <textarea data-pp="question" rows="3" aria-label="提问" placeholder="输入问题" hidden></textarea>
+   <header><button data-pp="ask" class="primary" hidden>发送</button><button data-pp="stop-task" hidden>停止</button><button data-pp="archive" hidden>导出报告</button></header><small data-pp="chat-error" role="alert"></small>
+  </div>
+ </section>
+ <button data-pp="assistant-open" class="primary" aria-controls="pp-assistant-panel" aria-expanded="false" aria-label="AI 辅助分析" title="展开 AI 辅助分析"><svg class="lucide lucide-chevron-left" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg><span><b>AI</b><b>辅</b><b>助</b><b>分</b><b>析</b></span></button>
+</aside>
+<script>
+(()=>{
+'use strict';
+const dock = document.querySelector('[data-pp=assistant]');
+const get = name => dock.querySelector('[data-pp="'+name+'"]');
+const directions = {
+    S1: ['复用现有融合算子', '核对算子库支持的形状、精度和布局。'],
+    S2: ['开发新增融合算子', '检查连续短算子的中间读写和融合边界。'],
+    S3: ['消除无效计算', '核对有效位置与实际参与计算的行数。'],
+    S4: ['消除冗余计算', '对照重算和前向的输入与依赖。'],
+    S5: ['缓存可复用变量', '核对输入是否不变及缓存失效条件。'],
+    S6: ['Host Free 优化', '对照主机下发、同步和依赖，空闲不一定由 Host 引起。'],
+    M1: ['消除冗余计算', '核对跨卡输入和分片范围是否相同。'],
+    M2: ['负载均衡（DP、TP、CP、EP、PP）', '核对组内工作量、到达时间及等待。'],
+    M3: ['通算掩盖', '核对依赖关系及其他流的可并发计算。'],
+};
+dock.directions = directions;
+const guides = {
+    S1: ['小算子反复启动，中间结果多次读写。','相同的短算子序列成组出现。','核对形状、精度和布局，复用已有融合算子。'],
+    S2: ['现有算子无法覆盖整段连续计算。','短算子密集相连，前一步输出紧接着被读取。','划清输入输出边界，开发新的融合算子。'],
+    S3: ['部分计算结果没有被后续步骤使用。','大块计算后紧跟筛选、掩码或丢弃操作。','将筛选提前，只计算有效位置。'],
+    S4: ['同一张卡重复计算了相同的结果。','前向和重算阶段出现相似的算子序列。','确认输入一致后，保存并复用前向结果。'],
+    S5: ['不变的变量在每次调用时都重新生成。','多次调用前都出现相同的准备步骤。','预先计算并缓存，参数变化时更新。'],
+    S6: ['主机下发或同步不及时，设备可能空等。','计算出现间断，同一时段有较长的 Free 条。','核对主机记录，合并回读，减少同步。'],
+    M1: ['多张卡重复处理同一份数据。','多卡出现相似计算，输入范围可能重叠。','核对数据范围，按卡分片或共享结果。'],
+    M2: ['组内工作量不均，先完成的卡可能等待。','同组计算收尾不齐，或到达通信的时间相差大。','按实际耗时重新分配层、数据或专家。'],
+    M3: ['相互独立的通信和计算串行执行。','通信和计算前后错开，很少重叠。','核对依赖，异步通信与计算并行，合并前同步。'],
+};
+dock.showGuide = key => {
+    const guide = get('guide');
+    guide.hidden = !key;
+    if (!key) return;
+    guide.querySelectorAll('dd').forEach((field, index) => { field.textContent = guides[key][index]; });
+};
+for (const [key, [label]] of Object.entries(directions)) {
+    if (key.endsWith('1')) {
+        const title = document.createElement('h4');
+        title.textContent = key === 'S1' ? '单卡计算优化' : '多卡并行优化';
+        get('directions').append(title);
+    }
+    const button = document.createElement('button');
+    button.disabled = true;
+    button.dataset.direction = key;
+    button.textContent = label;
+    get('directions').append(button);
+}
+const toggle = get('assistant-open'), panel = get('assistant-body');
+dock.expand = expanded => {
+    panel.hidden = !expanded;
+    toggle.setAttribute('aria-expanded',String(expanded));
+    toggle.title = expanded ? '收起 AI 辅助分析' : '展开 AI 辅助分析';
+    document.documentElement.classList.toggle('pp-docked',expanded);
+};
+toggle.onclick = () => dock.expand(panel.hidden);
+get('chat-tab').onclick = () => {
+    get('points').hidden = true;
+    get('chat').hidden = false;
+    get('chat-tab').classList.add('primary');
+    get('points-tab').classList.remove('primary');
+    get('connection').textContent = '离线解析不支持 Agent。请在保存 Profiling 的机器上开启包含时间线的服务，该机器须能安装 Agent，并由你提供模型服务。';
+    get('history').hidden = true;
+    get('points-tab').disabled = false;
+    get('points-tab').onclick = () => {
+        get('points').hidden = false;
+        get('chat').hidden = true;
+        get('chat-tab').classList.remove('primary');
+        get('points-tab').classList.add('primary');
+    };
+};
+document.addEventListener('DOMContentLoaded',()=>{
+    if (!document.getElementById('pp-schedule')) get('point-status').textContent = '本报告未包含功能 2 时间线';
+},{once:true});
+})();
+</script>

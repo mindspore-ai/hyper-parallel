@@ -24,6 +24,7 @@ training interfaces available in the selected checkout.
 | **feature-doc** | [Feature and model documentation](skills/feature-doc/SKILL.md) |
 | **formal-verification** | [Training contracts and formal verification](skills/formal-verification/SKILL.md) |
 | **gate-doctor** | [CI gate diagnosis](skills/gate-doctor/SKILL.md) |
+| **hyper-insight** | [HyperInsight offline profiling reports, parallel timelines and operator analysis](skills/hyper-insight/SKILL.md) |
 | **op-select-dev** | [OpSelect operator family development](skills/op-select-dev/SKILL.md) |
 | **hf-model-integration** | [Model adaptation and migration](skills/hf-model-integration/SKILL.md) |
 | **hf-model-precision-validation** | [Model parity and numerical acceptance](skills/hf-model-precision-validation/SKILL.md) |
