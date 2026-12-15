@@ -82,7 +82,9 @@ def layout_pass(content, workspace):
 
 def parallel_config(content, workspace):
     """文件为 JSON 对象，world_size 必须为大于等于 1 的整数，记录推荐并行配置。"""
-    size = json_object(content).get("world_size")
+    parallel = json_object(content)
+    require(isinstance(parallel.get("allocator_conf", ""), str), "Invalid allocator_conf")
+    size = parallel.get("world_size")
     require(type(size) is int and size >= 1, "Invalid world_size")
 
 

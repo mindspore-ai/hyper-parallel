@@ -11,7 +11,7 @@
   {
     "path": "prepare_model_analysis/parallel.json",
     "scope": "workspace",
-    "description": "推荐并行配置，供分布式对齐和正式评测使用。JSON 对象包含实际参与的设备数 world_size，必须为大于等于 1 的整数，并记录推荐布局。",
+    "description": "推荐并行配置，供分布式对齐和正式评测使用。JSON 对象包含实际参与的设备数 world_size，必须为大于等于 1 的整数，并记录推荐布局。allocator_conf 填写分布式对齐和正式评测统一使用的分配器配置字符串，使用默认配置时填空字符串。",
     "checks": [
       "parallel_config"
     ]

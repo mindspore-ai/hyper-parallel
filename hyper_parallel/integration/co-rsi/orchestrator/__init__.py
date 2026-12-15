@@ -132,11 +132,14 @@ class Preparation:
         self._stage("prepare_model_integration")
         self._stage(SINGLE_DEVICE, retry=True)
         self._stage(DISTRIBUTED, retry=True)
-        # 交付已由各阶段声明的 checks 验证，此处只组装评测配置。
+        return self.evaluation_settings()
+
+    def evaluation_settings(self) -> dict:
+        """正式评测沿用分布式对齐阶段的设备数和分配器配置。"""
         directory = self.progress.output / "prepare_model_analysis"
         parallel = load_record(directory, "parallel.json")
         return dict(hardware=load_record(directory, "hardware.json"),
-                    allocator_conf="", world_size=parallel["world_size"])
+                    allocator_conf=parallel.get("allocator_conf", ""), world_size=parallel["world_size"])
 
     def _stage(self, name, *, retry=False):
         failure = "无"
