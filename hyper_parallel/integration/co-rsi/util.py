@@ -15,6 +15,11 @@
 
 """提供协议数据校验、JSON 解析和评测结果判断。"""
 
+import json
+import os
+import tempfile
+from pathlib import Path
+
 from corsi.substrate.json_io import load_json_strict
 
 
@@ -33,6 +38,24 @@ def checked_type(value, expected: type, label: str):
 def json_object(data: bytes, name: str = "output") -> dict:
     """解析严格 JSON，要求顶层为对象。"""
     return checked_type(load_json_strict(data), dict, f"JSON object in {name}")
+
+
+def write_readable_json(path: Path, value: object) -> None:
+    """以 UTF-8、两空格缩进和末尾换行原子保存 JSON，失败时保留旧文件。"""
+    content = json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def passed(report: dict) -> bool:

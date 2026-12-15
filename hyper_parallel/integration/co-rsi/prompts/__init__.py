@@ -43,10 +43,13 @@ def render_role_prompt(role: str, workspace: Path, archive: Path) -> str:
     return inputs + "## 输出\n\n" + outputs + "## 要求" + requirements
 
 
-def render_prompt(*, user: str, role: str, context: str, archive: Path) -> str:
+def render_prompt(
+    *, user: str, role: str, context: str, archive: Path, experience: list[dict] | None = None,
+) -> str:
     """按优先顺序拼接四类提示词，保留各来源内部的格式。"""
     template = (PROMPTS / "common.md").read_text(encoding="utf-8")
-    common = Template(template).substitute(archive=archive)
+    history = json.dumps(experience if experience is not None else [], ensure_ascii=False, indent=2, allow_nan=False)
+    common = Template(template).substitute(archive=archive, experience=history)
     sections = (
         ("USER", "用户目标与约束", user),
         ("ROLE", "当前任务、职责与交付要求", role),

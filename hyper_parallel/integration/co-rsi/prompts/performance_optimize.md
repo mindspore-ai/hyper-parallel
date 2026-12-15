@@ -1,6 +1,6 @@
 ## 输入
 
-结合本轮诊断和最新优化历史。先看历史中的 actual 和 experience，再对照改动、参考证据和正式 Val 指标。
+结合本轮诊断和 COMMON 经验小节中的历史内容。先看 actual 和 experience，再对照 change、reference 及 evaluations 中的正式 Val。历史由程序提供，无需自行读取经验文件。
 
 ## 输出
 

@@ -185,9 +185,8 @@ class PerformanceRuntime:
         number = attempt_number(stage_input["attempt"])
         parent = stage_input.get("parent")
         with self.progress.stage(operator.stage, parent=parent, attempt=number) as outcome:
-            adapt_inputs = self.experience.adapt_inputs(number)
             try:
-                result = self.runtime.call(operator, stage_input=stage_input, key=key, adapt_inputs=adapt_inputs)
+                result = self.runtime.call(operator, stage_input=stage_input, key=key)
             finally:
                 # 被拒的候选也需要会话证据，供反思 Agent 定位失败原因。
                 session = self.experience.operator_session(key)

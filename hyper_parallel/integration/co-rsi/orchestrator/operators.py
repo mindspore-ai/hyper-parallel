@@ -36,7 +36,6 @@ from config import (
     GATE_DEVICE_MEMORY_TOLERANCE, GATE_HOST_MEMORY_TOLERANCE, GATE_MFU_TOLERANCE, MAX_PRODUCT_BYTES,
 )
 from agent import run_agent
-from experience import merge_history, render_history
 from util import passed, require
 
 
@@ -95,16 +94,14 @@ class PerformanceDiagnoser(DiagnoseOperator):
         """在临时目录中读取父快照，将诊断报告交付到独立会话目录。"""
         require(rollout["split"] == "train" and rollout["snapshot_id"] == parent.snapshot_id,
                 "Diagnosis requires this parent's Train feedback")
-        ctx = merge_history(ctx)
         archive = self.archive_root / str(uuid4())
         files = dict(parent.files)
         # 临时工作区仅提供源码阅读，诊断报告直接交付到独立会话目录。
         with staging(files, self.max_product_bytes) as (_, workspace, _):
-            evidence = json.dumps(encode(dict(rollout=rollout, inputs=dict(ctx.inputs))), ensure_ascii=False)
+            evidence = json.dumps(encode(dict(rollout=rollout, inputs=dict(ctx.inputs))), ensure_ascii=False, indent=2)
             prompt = (
                 f"{self.objective}\n\n## 源码目录\n\n{workspace}\n\n"
                 f"## 本轮证据\n\n{evidence}\n\n"
-                + render_history(ctx.experiences)
             )
             ctx.record("agentic-input", dict(session_id=archive.name, prompt=prompt, backend="codex"))
             exit_code = run_agent(workspace, prompt, archive=archive,
@@ -119,13 +116,9 @@ class PerformanceDiagnoser(DiagnoseOperator):
 class PerformanceOptimizer(AgenticMutator):
     """将诊断和历史经验交给优化 Agent，沿用框架的源码交付流程。"""
 
-    def optimize(self, candidate, diagnosis, ctx):
-        """将本轮之前的正式指标与反思经验合并后交给优化算子。"""
-        return super().optimize(candidate, diagnosis, merge_history(ctx, ctx.history))
-
     def history_prompt(self, ctx, state):
-        """沿用诊断阶段的历史格式，避免重复注入框架记录。"""
-        return render_history(ctx.experiences)
+        """历史由程序填入 COMMON 的经验小节，不重复拼接框架历史。"""
+        return ""
 
     def platform_instructions(self) -> str:
         """通用执行规范由公共模板提供，此处不再追加指令。"""

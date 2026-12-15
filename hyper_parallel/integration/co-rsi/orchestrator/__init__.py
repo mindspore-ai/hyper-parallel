@@ -37,7 +37,7 @@ from log import Progress, attempt_number
 from prompts.adapter_protocol import AdapterHardware
 from recipe import performance_recipe
 from task import OptimizationTask
-from util import json_object, passed
+from util import json_object, passed, write_readable_json
 
 from .runtime import VERIFIED, PerformanceRuntime
 
@@ -68,6 +68,7 @@ class Orchestrator(DefaultOrchestrator):
         except FileExistsError:
             print(f"请指定新的或空的实验目录：{task.output}", flush=True)
             return 1
+        write_readable_json(task.output / "experience.json", [])
         preparation = Preparation(task.context, progress, partial(task.remaining, started), task.constraints)
 
         try:

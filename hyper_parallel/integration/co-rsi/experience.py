@@ -19,8 +19,7 @@ import hashlib
 import json
 import re
 import time
-from collections.abc import Callable
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -28,41 +27,9 @@ from corsi.substrate.storage._archive_storage import open_regular, read_regular
 
 from agent import run_agent
 from log import Progress, attempt_number, session_id
-from prompts.checks import EXPERIENCE_FIELDS, experience_summary
+from prompts.checks import EXPERIENCE_FIELDS, experience_history
 from prompts.adapter_protocol import AdapterOutput
-from util import json_object, passed
-
-
-@dataclass(frozen=True)
-class Experience:
-    """一次尝试的实施说明和正式测量。历史记录及失败尝试可能缺少部分字段。"""
-
-    run_id: str
-    attempt_id: str
-    parent_id: str | None
-    candidate_id: str | None
-    status: str
-    parent_metrics: dict | None
-    candidate_metrics: dict | None
-    failed_stage: str | None = None
-    reference: str | None = None
-    change: str | None = None
-    expectation: str | None = None
-    actual: str | None = None
-    experience: str | None = None
-    experience_session_id: str | None = None
-
-    def to_record(self) -> dict:
-        """保留框架的字典接口，只有可比较的测量才计算相对提升。"""
-        row = asdict(self)
-        for key in ("failed_stage", "experience_session_id", *EXPERIENCE_FIELDS):
-            if row[key] is None:
-                del row[key]
-        parent = (self.parent_metrics or {}).get("mfu_percent")
-        candidate = (self.candidate_metrics or {}).get("mfu_percent")
-        if parent and candidate is not None:
-            row["improvement_percent"] = round((candidate / parent - 1) * 100, 4)
-        return row
+from util import json_object, passed, require, write_readable_json
 
 
 @dataclass(frozen=True)
@@ -85,11 +52,13 @@ class ExperienceManager:
     """归档本轮证据引用，调度经验 Agent，并为后续迭代读取已交付的记录。"""
 
     def __init__(self, runtime, output: Path):
-        """绑定当前实验的运行时和归档目录，初始化经验缓存。"""
+        """绑定实验顶层的经验文件及框架运行状态。"""
         self.runtime = runtime
         self.output = output
         self.progress = Progress(output, runtime.run_id)
-        self.history = {}
+        self.path = (output / "experience.json").resolve()
+        if not self.path.exists():
+            write_readable_json(self.path, [])
 
     def record(self, event):
         """父版本短测通常直接复用，将其评测 ID 交给框架一起归档。"""
@@ -98,40 +67,68 @@ class ExperienceManager:
         self.runtime.record_experience(event, parent_val_evaluation=parent_val)
 
     def summarize(self, event: dict, user_prompt: str) -> None:
-        """每轮调用一次反思 Agent。反思失败只记录错误，不改变正式评测和晋级结果。"""
+        """让反思 Agent 追加本轮经验；交付失败不改变正式评测和晋级结果。"""
         attempt = event["attempt_id"]
         number = attempt_number(attempt)
-        key = f"reflection:{attempt}"
-        previous = self.runtime.load_state(key)
-        if previous and self._summary(attempt):
-            self.progress.write("experience", "reused", attempt=number, session_id=previous["session_id"])
-            return
-        reason = self.runtime.stop_reason()
-        if reason:
-            self.progress.write("experience", "skipped", attempt=number, reason=reason)
-            return
-
-        session = previous["session_id"] if previous else str(uuid4())
-        archive = self.output / "chat" / session
         try:
+            history = experience_history(read_regular(self.output, self.path.name), self.output)
+            existing = next((row for row in history
+                             if (row["run_id"], row["attempt_id"]) == (self.runtime.run_id, attempt)), None)
+            if existing is not None:
+                self.progress.write("experience", "reused", attempt=number,
+                                    session_id=existing["experience_session_id"])
+                return
+            reason = self.runtime.stop_reason()
+            if reason:
+                self.progress.write("experience", "skipped", attempt=number, reason=reason)
+                return
+
+            key = f"reflection:{attempt}"
+            previous = self.runtime.load_state(key)
+            session = previous["session_id"] if previous else str(uuid4())
             with self.progress.stage("experience", attempt=number, session_id=session):
                 inputs = self.collect_inputs(event)
-                attempt_info = asdict(inputs)
                 if not previous:
-                    self.runtime.save_state(key=key, value=dict(session_id=session, inputs=attempt_info))
-                prompt = json.dumps(dict(attempt=attempt_info, paths=self.resolve_evidence(inputs)),
-                                    ensure_ascii=False, indent=2)
-                deadline = self.runtime.load_record("run").get("deadline")
-                timeout = None if deadline is None else deadline - time.time()
-                if timeout is not None and timeout <= 0:
-                    raise TimeoutError("Search time budget exhausted")
-                if run_agent(archive, prompt, archive=archive, role="performance_experience",
-                             user_prompt=user_prompt, timeout=timeout):
-                    raise ValueError(f"Experience delivery failed: {archive}")
-                self.history.pop(attempt, None)
+                    self.runtime.save_state(key=key, value=dict(session_id=session))
+                self._append_experience(inputs, session, history, user_prompt)
         except Exception as error:
-            # Progress.stage 已将失败写入进度日志，下一轮仍能读取原生经验。
+            self.progress.write("experience", "unavailable", attempt=number, error=str(error))
             print(f"Experience unavailable for {attempt}: {error}", flush=True)
+
+    def _append_experience(self, inputs: ExperienceInput, session: str, history: list[dict], user_prompt: str) -> None:
+        """校验只新增本轮记录，失败时恢复旧内容，成功后统一保存为可读 JSON。"""
+        archive = self.output / "chat" / session
+        facts = dict(asdict(inputs), experience_session_id=session, evidence=self.resolve_evidence(inputs))
+        # Gate 的原因是 JSON 字符串，展开后可直接阅读三项指标及决定晋级的那一项。
+        if isinstance(inputs.reason, str):
+            try:
+                decision = json.loads(inputs.reason)
+            except ValueError:
+                decision = None
+            if isinstance(decision, dict):
+                facts["reason"] = decision
+        prompt = json.dumps(dict(experience_file=str(self.path), record=facts), ensure_ascii=False, indent=2)
+        deadline = self.runtime.load_record("run").get("deadline")
+        timeout = None if deadline is None else deadline - time.time()
+        if timeout is not None and timeout <= 0:
+            raise TimeoutError("Search time budget exhausted")
+
+        try:
+            exit_code = run_agent(self.output, prompt, archive=archive, role="performance_experience",
+                                  user_prompt=user_prompt, timeout=timeout, archive_outputs=False)
+            if exit_code:
+                raise ValueError(f"Experience update failed: {archive}")
+            updated = experience_history(read_regular(self.output, self.path.name), self.output)
+            require(len(updated) == len(history) + 1 and updated[:-1] == history,
+                    "Experience must append one record without changing history")
+            current = updated[-1]
+            require(current.keys() == facts.keys() | set(EXPERIENCE_FIELDS), "Unexpected experience fields")
+            require(all(current[key] == value for key, value in facts.items()),
+                    "Experience identities, measurements or evidence differ from this attempt")
+            write_readable_json(self.path, updated)
+        except BaseException:
+            write_readable_json(self.path, history)
+            raise
 
     def collect_inputs(self, event: dict) -> ExperienceInput:
         """按框架记录的实际评测 ID 查询执行，覆盖复用的 Train 和父版本 Val。"""
@@ -151,8 +148,8 @@ class ExperienceManager:
             refs["verification"] = verification
 
         evaluations = {
-            role: self._evaluation_info(evaluation_id, include_metrics=role != "profile")
-            for role, evaluation_id in refs.items()
+            role: self._evaluation_info(refs[role], include_metrics=role != "profile")
+            for role in ("parent", "candidate", "verification", "profile") if role in refs
         }
         return ExperienceInput(
             run_id=self.runtime.run_id, attempt_id=attempt, parent_id=evidence["parent_id"],
@@ -235,48 +232,6 @@ class ExperienceManager:
                         result["diff"] = ref["path"]
         return result
 
-    def implementation_history(self, index: int) -> list[dict]:
-        """按迭代顺序收集已交付的经验，避免重复读取历史文件。"""
-        history = []
-        for number in range(index):
-            attempt = f"attempt-{number}"
-            if attempt not in self.history:
-                self.history[attempt] = self._summary(attempt)
-            summary = self.history[attempt]
-            if summary:
-                history.append(summary)
-        return history
-
-    def _summary(self, attempt: str) -> dict | None:
-        """按反思会话读取已验证的五个字段，未交付时仍保留框架的评测历史。"""
-        reflection = self.runtime.load_state(f"reflection:{attempt}")
-        if not reflection:
-            return None
-
-        session = reflection["session_id"]
-        try:
-            archive = self.output / "chat" / str(UUID(session))
-            content = read_regular(archive, "outputs/reports/experience.json")
-            experience_summary(content, archive)
-            summary = json_object(content)
-        except (OSError, TypeError, ValueError):
-            return None
-
-        fields = {key: summary[key] for key in EXPERIENCE_FIELDS}
-        return dict(attempt_id=attempt, experience_session_id=session, **fields)
-
-    def adapt_inputs(self, index: int) -> Callable[[dict], dict] | None:
-        """有历史摘要时，为诊断和优化追加相同的上下文字段。"""
-        history = self.implementation_history(index)
-        if not history:
-            return None
-
-        def inject(inputs):
-            """保留当前调用的其他输入，追加已交付的历史经验。"""
-            return dict(inputs, implementation_history=history)
-
-        return inject
-
     def load_diagnosis(self, parent):
         """按父快照复用诊断结果。"""
         return self.runtime.load_state(f"diagnosis:{parent}")
@@ -285,60 +240,6 @@ class ExperienceManager:
         """返回 Co-RSI 持久化后的诊断结果。"""
         return self.runtime.save_state(key=f"diagnosis:{parent}", value=diagnosis)
 
-
-def merge_history(ctx, attempts=()):
-    """在算子进程内合并本次运行的实现说明和框架评测，保留其他输入。"""
-    inputs = dict(ctx.inputs)
-    summaries = {item["attempt_id"]: item for item in inputs.pop("implementation_history", ())}
-    failed_stages = {item.attempt_id: item.failed_stage for item in attempts if item.failed_stage}
-    run_id = ctx.config["run_id"]
-    rows = []
-    for record in ctx.experiences:
-        attempt = record["attempt_id"]
-        current_run = record["run_id"] == run_id
-        # 不同实验可能具有相同的轮次编号，不能只按编号匹配反思记录。
-        summary = summaries.get(attempt, {}) if current_run else {}
-
-        # 只关联本轮归档的短测，未生成候选或评测失败时保留空值。
-        parent, candidate = _validation_metrics(record)
-        experience = Experience(
-            run_id=record["run_id"], attempt_id=attempt, status=record["status"],
-            parent_id=record["parent_id"], candidate_id=record["candidate_id"],
-            parent_metrics=parent, candidate_metrics=candidate,
-            failed_stage=failed_stages.get(attempt) if current_run else None,
-            reference=summary.get("reference"),
-            change=summary.get("change"), expectation=summary.get("expectation"),
-            actual=summary.get("actual"), experience=summary.get("experience"),
-            experience_session_id=summary.get("experience_session_id"),
-        )
-        rows.append(experience.to_record())
-    return replace(ctx, inputs=inputs, experiences=tuple(rows))
-
-
-def _validation_metrics(record: dict) -> tuple[dict | None, dict | None]:
-    """区分父版本复用的评测和本轮新执行的候选短测。"""
-    candidate_id = f"{record['attempt_id']}:candidate-val"
-    parent = candidate = None
-    for evaluation in record["evaluations"]:
-        if evaluation["split"] != "val" or not evaluation["complete"] or evaluation["coverage"] != 1:
-            continue
-        if evaluation["evaluation_id"] == candidate_id:
-            candidate = evaluation["metrics"]
-        else:
-            parent = evaluation["metrics"]
-    return parent, candidate
-
-
-def render_history(records) -> str:
-    """诊断和优化共用按迭代顺序缩进的历史记录。"""
-    if not records:
-        return ""
-    description = (
-        "历史记录仅供参考。parent_metrics 和 candidate_metrics 来自正式 Val。"
-        "improvement_percent 只计算 MFU 相对提升，null 表示无有效测量。"
-    )
-    history = json.dumps(records, ensure_ascii=False, indent=2)
-    return f"## 优化历史\n\n{description}\n\n{history}"
 
 
 def public_feedback(execution: dict, execution_info: dict, output: AdapterOutput, directory: Path) -> dict:

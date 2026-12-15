@@ -27,7 +27,7 @@ from corsi.substrate.process.command import terminate
 from corsi.substrate.storage._archive_storage import checked_path, read_regular
 
 from prompts import render_prompt, render_role_prompt
-from prompts.checks import RequiredOutput, parse_required_outputs
+from prompts.checks import RequiredOutput, experience_history, parse_required_outputs
 from util import require
 
 
@@ -80,7 +80,7 @@ def _existing_output(workspace: Path, name: str) -> bytes | None:
 
 
 def _archive_outputs(
-    workspace: Path, archive: Path, before: list[tuple[RequiredOutput, bytes | None]],
+    workspace: Path, archive: Path, before: list[tuple[RequiredOutput, bytes | None]], *, archive_outputs: bool = True,
 ) -> list[str]:
     """校验并归档全部必需产物，汇总各文件的错误以便一次修复。"""
     errors = []
@@ -94,7 +94,7 @@ def _archive_outputs(
             errors.append(f"{name}: {error}")
             continue
         try:
-            if output.scope == "workspace":
+            if output.scope == "workspace" and archive_outputs:
                 checked_path(archive, output.artifact, create_parents=True).write_bytes(content)
             output.validate(content, workspace)
         except (OSError, SyntaxError, ValueError) as error:
@@ -104,7 +104,7 @@ def _archive_outputs(
 
 def run_agent(
     workspace: Path, context_prompt: str, *, archive: Path, role: str,
-    user_prompt: str = "", timeout: float | None = None,
+    user_prompt: str = "", timeout: float | None = None, archive_outputs: bool = True,
 ) -> int:
     """组装提示词、运行一次会话，并按角色声明校验本轮交付。"""
     started = time.monotonic()
@@ -120,12 +120,19 @@ def run_agent(
         else:
             previous = _existing_output(workspace, output.path)
         before.append((output, previous))
-    prompt = render_prompt(user=user_prompt, role=role_prompt, context=context_prompt, archive=archive)
+    # 所有会话归档均为 <experiment>/chat/<session_id>，程序统一读取经验内容。
+    history_file = archive.parent.parent / "experience.json"
+    history = []
+    if history_file.exists():
+        history = experience_history(read_regular(history_file.parent, history_file.name), history_file.parent)
+    prompt = render_prompt(
+        user=user_prompt, role=role_prompt, context=context_prompt, archive=archive, experience=history,
+    )
     (archive / "prompt.md").write_text(prompt, encoding="utf-8")
     if timeout is not None:
         timeout = max(0, timeout - (time.monotonic() - started))
     exit_code = _run_codex(workspace, archive, prompt, timeout)
-    errors = _archive_outputs(workspace, archive, before)
+    errors = _archive_outputs(workspace, archive, before, archive_outputs=archive_outputs)
     if errors:
         with (archive / "stderr.log").open("a", encoding="utf-8") as log:
             log.write("\n".join(errors) + "\n")

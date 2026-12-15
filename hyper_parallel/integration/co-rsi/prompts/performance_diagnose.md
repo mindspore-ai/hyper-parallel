@@ -1,6 +1,6 @@
 ## 输入
 
-结合本轮 Profile、正式短测基线与历史候选测量。Train Profile 的 MFU 和步耗时为占位值，仅用正式 Val 的 parent_metrics 和 candidate_metrics 比较性能。显存取各卡已分配峰值的最大值，主机内存取各进程 RSS 峰值的最大值。正式评测必须完整测量 MFU、显存和主机内存，缺测视为无效。精度通过后按 MFU、显存、主机内存依次比较；改善超出容差则晋级，退化超出容差则淘汰，容差内才比较下一项。三项相对容差依次为 $GATE_MFU_TOLERANCE、$GATE_DEVICE_MEMORY_TOLERANCE、$GATE_HOST_MEMORY_TOLERANCE。
+COMMON 的经验小节已由程序提供历史内容，结合本轮 Profile 和正式短测基线分析。各轮正式指标位于 evaluations，按 parent 和 candidate 对照。Train Profile 的 MFU 和步耗时为占位值，仅用 evaluations.parent.metrics 和 evaluations.candidate.metrics 中的正式 Val 比较性能。显存取各卡已分配峰值的最大值，主机内存取各进程 RSS 峰值的最大值。正式评测必须完整测量 MFU、显存和主机内存，缺测视为无效。精度通过后按 MFU、显存、主机内存依次比较；改善超出容差则晋级，退化超出容差则淘汰，容差内才比较下一项。三项相对容差依次为 $GATE_MFU_TOLERANCE、$GATE_DEVICE_MEMORY_TOLERANCE、$GATE_HOST_MEMORY_TOLERANCE。
 
 ## 输出
 

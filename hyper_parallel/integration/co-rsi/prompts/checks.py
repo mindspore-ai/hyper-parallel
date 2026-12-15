@@ -148,17 +148,27 @@ def validate_replay(record: dict, parallel: dict, reference: dict, steps: int) -
 EXPERIENCE_FIELDS = ("reference", "change", "expectation", "actual", "experience")
 
 
-def experience_summary(content, workspace):
-    """经验记录的五个字段均为非空白文本，允许用自然语言说明信息缺失。"""
-    record = json_object(content)
-    for key in EXPERIENCE_FIELDS:
-        value = record.get(key)
-        require(isinstance(value, str) and bool(value.strip()), f"Invalid {key}: expected nonblank text")
+def experience_history(content: bytes, workspace: Path) -> list[dict]:
+    """顶层经验文件为 JSON 数组，每轮 ID 唯一，五个经验字段均为非空文本。"""
+    records = checked_type(load_json_strict(content), list, "experience history")
+    identities = set()
+    for record in records:
+        checked_type(record, dict, "experience record")
+        for key in ("run_id", "attempt_id", "status", "experience_session_id", *EXPERIENCE_FIELDS):
+            value = record.get(key)
+            require(isinstance(value, str) and bool(value.strip()), f"Invalid experience field: {key}")
+        require(re.fullmatch(r"attempt-[0-9]+", record["attempt_id"]) is not None, "Invalid experience attempt_id")
+        identity = (record["run_id"], record["attempt_id"])
+        require(identity not in identities, f"Duplicate experience: {identity}")
+        identities.add(identity)
+        checked_type(record.get("evaluations"), dict, "experience evaluations")
+        checked_type(record.get("evidence"), dict, "experience evidence")
+    return records
 
 
 CHECKS = {check.__name__: check for check in (
     python_compile, layout_pass, parallel_config, hardware_info, hf_reference,
-    single_device, distributed_replay, experience_summary,
+    single_device, distributed_replay, experience_history,
 )}
 
 
