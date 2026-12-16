@@ -221,21 +221,28 @@ __all__ = [
 ]
 
 
+def _normalize_compile_config(
+    compile_config: Optional[Union[CompileConfig, dict]],
+    *,
+    empty_dict_as_none: bool = False,
+) -> Optional[CompileConfig]:
+    """Normalize compile options, optionally treating an empty dict as omitted."""
+    if isinstance(compile_config, dict):
+        if empty_dict_as_none and not compile_config:
+            return None
+        return CompileConfig(**{"enabled": True, **compile_config})
+    if compile_config is not None and not isinstance(compile_config, CompileConfig):
+        raise TypeError("compile_config must be a CompileConfig, dict, or None")
+    return compile_config
+
+
 def _resolve_compile_config(
     compile_config: Optional[Union[CompileConfig, dict]],
     validate_placement: bool,
     fsdp2_manager: Optional[FSDP2Manager],
 ) -> tuple[Optional[CompileConfig], bool]:
-    """Normalize compile configuration and validate its FSDP interaction.
-
-    Moved from ``_transformers/infrastructure.py`` (05 §15.2.1): compile
-    option normalization and the fullgraph/FSDP conflict check follow the
-    compile feature.
-    """
-    if isinstance(compile_config, dict):
-        compile_config = CompileConfig(enabled=True, **compile_config)
-    if compile_config is not None and not isinstance(compile_config, CompileConfig):
-        raise TypeError("compile_config must be a CompileConfig, mapping, or None")
+    """Resolve decoder-layer compilation and validate its FSDP interaction."""
+    compile_config = _normalize_compile_config(compile_config)
     graph_mode_requested = bool(
         compile_config is not None and compile_config.selects_graph_compiler()
     )

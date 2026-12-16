@@ -26,6 +26,7 @@ from hyper_parallel.models._transformers.auto_model import (
     HyperAutoModelForCausalLM, HyperAutoModelForImageTextToText,
     HyperAutoModelForSequenceClassification,
 )
+from hyper_parallel.models.build_options import CompileConfig
 
 
 _TARGET = "hyper_parallel.models._transformers.auto_model"
@@ -69,6 +70,44 @@ class TestDeferredPretrained(unittest.TestCase):
 
         self.assertIs(result, model)
         parent.assert_called_once_with(config, trust_remote_code=True)
+
+    def test_public_entry_points_normalize_compile_config_before_build(self):
+        """Use one normalized config for graph selection in both AutoModel entry points."""
+        config = BertConfig()
+        model = torch.nn.Linear(2, 2)
+        auto_model = HyperAutoModelForSequenceClassification
+        entry_points = (
+            (auto_model.from_config, config),
+            (auto_model.from_pretrained, "/weights"),
+        )
+
+        for entry_point, source in entry_points:
+            for compile_config, expected in (
+                ({}, None),
+                ({"use_joint_graph": True}, True),
+                ({"use_joint_graph": True, "enabled": True}, True),
+                ({"use_joint_graph": True, "enabled": False}, False),
+            ):
+                original = compile_config.copy()
+                with self.subTest(entry_point=entry_point.__name__, compile_config=compile_config), \
+                        patch(_TARGET + "._load_pretrained_config", return_value=config), \
+                        patch(_TARGET + ".get_is_hf_model", return_value=True), \
+                        patch(_TARGET + "._current_device", return_value=torch.device("cpu")), \
+                        patch(_TARGET + "._init_model", return_value=(None, model)), \
+                        patch(_TARGET + ".build_module_context") as build_context, \
+                        patch(_TARGET + ".instantiate_infrastructure", return_value=(None, None)) as instantiate, \
+                        patch(_TARGET + ".apply_model_infrastructure", return_value=model) as apply:
+                    result = entry_point(source, compile_config=compile_config)
+
+                    self.assertIs(result, model)
+                    normalized = instantiate.call_args.kwargs["compile_config"]
+                    self.assertIs(apply.call_args.kwargs["compile_config"], normalized)
+                    if expected is None:
+                        self.assertIsNone(normalized)
+                    else:
+                        self.assertIsInstance(normalized, CompileConfig)
+                    self.assertIs(build_context.call_args.kwargs["graph_compiler"], bool(expected))
+                    self.assertEqual(compile_config, original)
 
     def test_removed_activation_options_are_rejected_by_public_entry_points(self):
         """Legacy activation options must fail before public model construction begins."""
