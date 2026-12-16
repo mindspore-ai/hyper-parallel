@@ -30,6 +30,7 @@ from hyper_parallel.data.batching.runtime_input import (
     RuntimeInputAdapter,
     RuntimeInputContext,
 )
+from hyper_parallel.models.deepseek_v41.adapter.data.image_layout import IMAGE_FIELDS, build_image_layout
 
 
 class DeepseekV41Runtime(RuntimeInputAdapter):
@@ -104,6 +105,13 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
         boundaries. Only the compiler receives this prepared metadata copy.
         """
         inputs = dict(model_inputs)
+        if inputs.get("encoder_parallel_plan") is not None:
+            raise ValueError("Graph images do not support encoder parallelism")
+        if inputs.get("pixel_values") is not None:
+            if inputs.get("image_layout") is None:
+                raise ValueError("Graph images require a complete decoder sequence and prepared image layout")
+            for key in IMAGE_FIELDS:
+                inputs.pop(key, None)
         source = inputs["packed_seq_params"]
         device = inputs["input_ids"].device
         packed = GraphPackedSequence(
@@ -131,7 +139,7 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
 
     def runtime_input_fields(self) -> tuple[str, ...]:
         """Declare the stable set of model inputs produced by this instance."""
-        fields = ["packed_seq_params"]
+        fields = ["packed_seq_params", "image_layout"]
         if self.include_position_ids:
             fields.append("position_ids")
         if self.include_image_sequence_start:
@@ -192,6 +200,17 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
                 )
             else:
                 runtime_inputs["image_sequence_start"] = cp_start
+        # Sharded decoder intervals and routed features acquire their local
+        # coordinates at the merge boundary. MPipe still consumes the raw fields.
+        sequence_sharded = context.options.get("sequence_parallel", False) and context.parallel_sizes.get("tp", 1) > 1
+        pixels = batch.get("pixel_values")
+        if pixels is not None and cp_size == 1 and not sequence_sharded:
+            types = batch.get("token_types")
+            if types is None or types.shape != batch["input_ids"].shape:
+                raise ValueError("Image token_types must match the batched input_ids")
+            runtime_inputs["image_layout"] = build_image_layout(
+                types, pixels, *(batch.get(key) for key in IMAGE_FIELDS)
+            )
         return runtime_inputs
 
 

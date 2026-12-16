@@ -23,6 +23,7 @@ import torch
 from hyper_parallel.data.batching.get_batch import OmniParallelBatch, TextParallelBatch
 from hyper_parallel.data.parallel.dataloader_parallel import DataLoaderParallelContext
 from hyper_parallel.distributed.encoder_parallel.batch_input import EncoderParallelInputAdapter
+from hyper_parallel.models.deepseek_v41.adapter.data.image_processor import image_token_types
 from hyper_parallel.models.deepseek_v41.adapter.data.runtime import DeepseekV41Runtime
 from hyper_parallel.models.deepseek_v41.adapter.distributed.encoder_parallel import build_deepseek_v41_work_items
 
@@ -130,10 +131,12 @@ class TestPackedOmniBatch(unittest.TestCase):
     @staticmethod
     def _batch(batch_size):
         tokens = torch.arange(batch_size * 16).reshape(batch_size, 16)
+        types = torch.full_like(tokens, -1)
+        types[0, :8] = types[-1, 8:] = image_token_types(2, 2)
         return {
             "input_ids": tokens, "labels": tokens.clone(),
             "cu_seq_lens": torch.arange(batch_size * 2 + 1, dtype=torch.int32) * 8,
-            "token_types": torch.zeros_like(tokens), "loss_mask": torch.ones_like(tokens, dtype=torch.float),
+            "token_types": types, "loss_mask": torch.ones_like(tokens, dtype=torch.float),
             "stream_loss_mask": torch.ones_like(tokens), "token_valid_mask": torch.ones_like(tokens, dtype=torch.bool),
             "pixel_values": torch.randn(8, 3, 2, 2), "image_patch_offsets": torch.tensor([0, 4, 8]),
             "image_vit_grid_hw": torch.tensor([[2, 2], [2, 2]]),

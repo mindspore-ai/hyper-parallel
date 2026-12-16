@@ -15,16 +15,20 @@
 """Train a small DeepSeek-V4.1 model through the packaged graph-mode recipe."""
 
 import json
+import math
+from contextlib import ExitStack
 from importlib.resources import files
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import torch
 import torch.distributed as dist
 import yaml
+from PIL import Image
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import WhitespaceSplit
+from torch.utils._python_dispatch import TorchDispatchMode
 from transformers import PreTrainedTokenizerFast
 
 from hyper_parallel.core.optimizer.muon import Muon
@@ -34,6 +38,7 @@ from hyper_parallel.trainer.callbacks import Callback, TrainerState
 from hyper_parallel.trainer.config import TrainerConfig
 from hyper_parallel.trainer.config.resolver import resolve_config
 from hyper_parallel.trainer.text_trainer import TextTrainer
+from hyper_parallel.trainer.vlm_trainer import VLMTrainer
 
 
 _TRAIN_STEPS = 2
@@ -145,7 +150,7 @@ def _write_packing_inputs(directory: Path) -> Path:
     return data_path
 
 
-def _build_config(directory: Path) -> TrainerConfig:
+def _build_config(directory: Path, *, vision: bool = False) -> TrainerConfig:
     """Keep the example topology and feature settings while bounding CI work."""
     _write_model_assets(directory)
     data_path = _write_packing_inputs(directory)
@@ -167,6 +172,8 @@ def _build_config(directory: Path) -> TrainerConfig:
     config["dataset"]["model_assets"]["tokenizer"]["pretrained_model_name_or_path"] = str(directory)
     config["dataset"]["data_config"].update(max_seq_len=_SEQUENCE_LENGTH, cache_dir=str(directory / "cache"))
     config["dataloader"]["min_buffered_samples"] = 8
+    if vision:
+        _configure_images(config, directory)
     return resolve_config(config)
 
 
@@ -236,3 +243,147 @@ def test_deepseek_v41_graph_training(tmp_path: Path) -> None:
     assert packing.checked_batches == expected_batches, (
         f"Checked {packing.checked_batches} of {expected_batches} batches"
     )
+
+
+def _configure_images(config: dict, directory: Path) -> None:
+    """Use the Omni training path with two images per sample and a moving first image."""
+    metadata = {
+        "vision_n_layers": 1, "vision_patch_size": 14, "vision_min_pixels": 196,
+        "vision_downsample_ratio": 3, "vision_max_n_token": 16, "image_token_id": 3,
+    }
+    (directory / "inference").mkdir()
+    (directory / "inference/config.json").write_text(json.dumps(metadata), encoding="utf-8")
+    data = directory / "images.jsonl"
+    with data.open("w", encoding="utf-8") as stream:
+        for row in range(32):
+            image = directory / f"{row}.png"
+            Image.new("RGB", (84, 84), (row * 7, 160, 210)).save(image)
+            other = directory / f"{row}-second.png"
+            Image.new("RGB", (84, 84), (240, 100, row * 7)).save(other)
+            words = [f"word{4 + row + i}" for i in range(32)]
+            split = 2 + row % 12
+            second = 16 + row // 12
+            texts = [" ".join(words[:split]), None, " ".join(words[split:second]), None, " ".join(words[second:])]
+            record = {"texts": texts, "images": [None, str(image), None, str(other), None]}
+            stream.write(json.dumps(record) + "\n")
+    config["model"].update(enable_vision=True, vision_parameter_divisor=1)
+    config["training"]["global_batch_size"] = 2
+    # Keep the recipe's EP route. Torch 2.10 requires BF16 for the default grouped_mm expert path.
+    config["accelerator"].update(tp_size=1, ep_size=2, sequence_parallel=False)
+    config["fsdp_config"].update(dp_shard_size=2, edp_shard_size=1)
+    config["plan_overrides"].append({
+        "match": "model",
+        "params": {name: {"tp": "replicate"} for name in ("image_start", "image_end", "image_newline")},
+    })
+    # Distributed test bundles include the installed graph recipe but omit repository-level demos.
+    adapter = "hyper_parallel.models.deepseek_v41.adapter.data"
+    config["dataset"] = {
+        "_target_": "hyper_parallel.data.omni.build_dataset.build_online_omni_mapping_dataset",
+        "training_mode": "pretrain",
+        "data_path": str(data),
+        "data_config": {"max_seq_len": _SEQUENCE_LENGTH},
+        "model_assets": {
+            "_target_": f"{adapter}.processor.build_deepseek_v41_processor",
+            "config_path": str(directory),
+        },
+        "data_transform": {
+            "_target_": f"{adapter}.transform_fn.build_deepseek_v41_omni_transform",
+            "sample_format": "interleaved",
+            "sample_alignment_size": 2,
+        },
+    }
+    config["dataloader"] = {
+        "_target_": "hyper_parallel.data.batching.OmniPackingLoader",
+        "collate_fn": {"_target_": "hyper_parallel.data.batching.build_omni_collate_fn"},
+        "get_batch": {
+            "_target_": "hyper_parallel.data.batching.OmniParallelBatch",
+            "runtime_input_adapter": {
+                "_target_": f"{adapter}.runtime.DeepseekV41Runtime",
+                "compress_ratios": [2],
+            },
+        },
+        "sampler_type": "single",
+        "min_buffered_samples": 20,
+    }
+
+
+class _ReplayInsertion(TorchDispatchMode):
+    """Check the actual joint graph write against the current batch's raw spans."""
+
+    def __init__(self, starts: list[int], grids: list[list[int]]) -> None:
+        super().__init__()
+        self.starts = starts
+        self.lengths = [height * (width + 1) + 2 for height, width in grids]
+        self.checked = False
+
+    def __torch_dispatch__(self, func: Any, types: Any, args: tuple = (), kwargs: Optional[dict] = None) -> Any:
+        del types
+        output = func(*args, **(kwargs or {}))
+        if func is torch.ops.aten.index_copy.default and args[0].shape[0] == _SEQUENCE_LENGTH:
+            # Ignore the graph's destination indices. Reassemble both image blocks
+            # and the intervening text using only the uncompiled batch coordinates.
+            text, _, _, blocks = args
+            left, right = blocks.split(self.lengths)
+            first, second = self.starts
+            assert not torch.equal(left, right), f"Expected different image blocks at {first} and {second}"
+            expected = torch.cat((text[:first], left, text[first + len(left):second], right,
+                                  text[second + len(right):]))
+            torch.testing.assert_close(output, expected, rtol=0, atol=0)
+            self.checked = True
+        return output
+
+
+class _VisionObserver(Callback):
+    """Verify loop reuse and updates on both sides of the image insertion."""
+
+    def __init__(self, trainer: BaseTrainer, stack: ExitStack) -> None:
+        super().__init__(trainer)
+        self.graph = None
+        self.previous = {}
+        self.stack = stack
+        self.starts = None
+        self.replay = None
+
+    def on_micro_step_begin(self, state: TrainerState, micro_batch: dict[str, Any], **kwargs: Any) -> None:
+        """Observe only replay so the initial graph capture remains uninstrumented."""
+        del state, kwargs
+        starts = micro_batch["image_token_starts"].tolist()
+        if self.graph is not None:
+            assert starts != self.starts, f"Expected image positions to move from {self.starts}, got {starts}"
+            grids = micro_batch["image_llm_grid_hw"].tolist()
+            self.replay = self.stack.enter_context(_ReplayInsertion(starts, grids))
+        self.starts = starts
+
+    def on_micro_step_end(self, state: TrainerState, loss_dict: dict[str, Any], **kwargs: Any) -> None:
+        """Require the replayed graph to execute the checked image insertion."""
+        del loss_dict, kwargs
+        if self.graph is not None:
+            self.stack.close()
+            assert self.replay.checked, f"Missing image insertion during replay at step {state.global_step}"
+
+    def on_step_end(self, state: TrainerState, loss: float, grad_norm: float, **kwargs: Any) -> None:
+        """Check the captured graph and live parameters after each Muon step."""
+        del kwargs
+        assert math.isfinite(loss) and math.isfinite(grad_norm), f"loss={loss}, grad_norm={grad_norm}"
+        graph = self.trainer.graph_compiler._joint_graph.graph_module  # pylint: disable=protected-access
+        assert graph.fsdp_sharded_param_names, f"Missing FSDP shards at step {state.global_step}"
+        params = dict(self.trainer.model.named_parameters())
+        keys = ("model.vision.patch_embed.proj.weight", "model.aligner.w1.weight", "lm_head.weight")
+        if self.graph is not None:
+            assert graph is self.graph, f"Expected graph reuse at step {state.global_step}"
+            for name in keys:
+                delta = (params[name].detach() - self.previous[name]).abs().max().item()
+                assert math.isfinite(delta) and delta > 0, f"Expected a finite update for {name}, got {delta}"
+        self.graph = graph
+        self.previous = {name: params[name].detach().clone() for name in keys}
+
+
+def test_deepseek_v41_vlm_graph_training(tmp_path: Path) -> None:
+    """Run two FSDP optimizer steps through native VLMTrainer and GraphCompiler."""
+    trainer = VLMTrainer(_build_config(tmp_path, vision=True))
+    with ExitStack() as stack:
+        observer = _VisionObserver(trainer.base, stack)
+        trainer.base._callbacks.append(observer)  # pylint: disable=protected-access
+        trainer.train()
+    step = trainer.base.state.global_step
+    assert step == _TRAIN_STEPS and observer.graph is not None, f"Expected {_TRAIN_STEPS} graph steps, got {step}"

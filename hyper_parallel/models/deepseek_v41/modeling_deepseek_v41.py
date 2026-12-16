@@ -71,6 +71,9 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.in
     CSA2Indexer,
 )
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.compressor import CSA2Compressor
+from hyper_parallel.models.deepseek_v41.adapter.data.image_layout import (
+    ImageGrid, ImageLayout, image_geometry,
+)
 from hyper_parallel.models.deepseek_v41.adapter.data.image_processor import (
     IMAGE,
     IMAGE_END,
@@ -95,6 +98,33 @@ except ModuleNotFoundError as error:
 
 _FULL_MODEL_MODE = "full"
 _VALIDATION_CROP_MODE = "validation_crop"
+
+
+def _validate_full_image_inputs(
+        input_ids: torch.Tensor, token_types: torch.Tensor | None, image_sequence_start: int,
+) -> None:
+    """Check that image destinations refer to the complete decoder sequence."""
+    if token_types is None or token_types.shape != input_ids.shape or image_sequence_start:
+        raise ValueError("A complete image layout requires matching full-sequence token types")
+
+
+def _insert_image_rows(
+        model: nn.Module, embeddings: torch.Tensor, features: list[torch.Tensor], layout: ImageLayout,
+) -> torch.Tensor:
+    """Assemble each complete image in token order before writing the batch."""
+    if not features:
+        return embeddings
+    blocks = []
+    for feature, (_, _, height, width) in zip(features, layout.grids, strict=True):
+        # Reduce the broadcast gradient within each image before accumulating
+        # into the shared marker, as in the original per-image assignment.
+        newline = model.image_newline.to(embeddings.dtype).expand(height, 1, -1)
+        rows = feature.to(embeddings.dtype).reshape(height, width, -1)
+        body = torch.cat((rows, newline), dim=1).flatten(0, 1)
+        blocks.extend((model.image_start.to(embeddings.dtype).unsqueeze(0), body,
+                       model.image_end.to(embeddings.dtype).unsqueeze(0)))
+    merged = embeddings.flatten(0, 1).index_copy(0, layout.positions, torch.cat(blocks))
+    return merged.view_as(embeddings)
 
 
 def _unpack_encoder_features(
@@ -798,51 +828,22 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
             nn.init.normal_(module.image_newline, mean=0.0, std=self.config.initializer_range)
 
     def _encode_image_features(
-            self,
-            pixel_values: torch.Tensor,
-            image_patch_offsets: torch.Tensor,
-            image_vit_grid_hw: torch.Tensor,
-            image_llm_grid_hw: torch.Tensor,
-            image_batch_indices: torch.Tensor,
-            image_token_starts: torch.Tensor,
-    ) -> list[tuple[int, int, int, int, torch.Tensor]]:
-        """Run complete ViT and aligner computation before LLM embedding.
-
-        The dataset supplies image metadata in global image order. Vision
-        executes per image because V4.1 applies bidirectional attention only
-        inside a single image grid; no image may attend to another image.
-        """
+            self, pixel_values: torch.Tensor, grids: tuple[ImageGrid, ...],
+    ) -> list[torch.Tensor]:
+        """Keep attention independent for each grid and preserve image order."""
         if self.vision is None or self.aligner is None:
             raise ValueError("received image inputs but V4.1 vision is disabled")
-        image_count = image_vit_grid_hw.shape[0]
-        required_shapes = {
-            "image_patch_offsets": image_patch_offsets.numel() == image_count + 1,
-            "image_llm_grid_hw": image_llm_grid_hw.shape == image_vit_grid_hw.shape,
-            "image_batch_indices": image_batch_indices.numel() == image_count,
-            "image_token_starts": image_token_starts.numel() == image_count,
-        }
-        invalid = [name for name, valid in required_shapes.items() if not valid]
-        if invalid:
-            raise ValueError(f"inconsistent V4.1 image metadata: {', '.join(invalid)}")
-        if pixel_values.ndim != 4:
-            raise ValueError("pixel_values must have shape [total_patches, 3, patch, patch]")
-        image_records = []
-        for image_index in range(image_count):
-            patch_start = int(image_patch_offsets[image_index])
-            patch_end = int(image_patch_offsets[image_index + 1])
-            vit_height, vit_width = (int(value) for value in image_vit_grid_hw[image_index])
-            llm_height, llm_width = (int(value) for value in image_llm_grid_hw[image_index])
-            batch_index = int(image_batch_indices[image_index])
-            token_start = int(image_token_starts[image_index])
-            vision_features = self.vision(pixel_values[patch_start:patch_end], vit_height, vit_width)
-            image_features = self.aligner(vision_features, vit_height, vit_width)
-            if image_features.shape[0] != llm_height * llm_width:
-                raise ValueError(
-                    f"aligner/image-token count mismatch for image {image_index}: "
-                    f"{image_features.shape[0]} versus {llm_height * llm_width}"
-                )
-            image_records.append((batch_index, token_start, llm_height, llm_width, image_features))
-        return image_records
+        ratio = self.aligner.downsample_ratio
+        features = []
+        offset = 0
+        for height, width, rows, cols in grids:
+            if (rows, cols) != ((height + ratio - 1) // ratio, (width + ratio - 1) // ratio):
+                raise ValueError("Image token grid does not match the aligner downsample ratio")
+            end = offset + height * width
+            encoded = self.vision(pixel_values[offset:end], height, width)
+            features.append(self.aligner(encoded, height, width))
+            offset = end
+        return features
 
     def _merge_image_embeddings(
             self,
@@ -928,12 +929,10 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
             return []
         if token_types is None:
             raise ValueError("token_types are required with V4.1 image inputs")
-        if any(value is None for value in image_inputs):
-            raise ValueError("all V4.1 image metadata fields are required with pixel_values")
-        return self._encode_image_features(
-            pixel_values, image_patch_offsets, image_vit_grid_hw, image_llm_grid_hw,
-            image_batch_indices, image_token_starts,
-        )
+        grids, coordinates = image_geometry(*image_inputs)
+        features = self._encode_image_features(pixel_values, grids)
+        return [(row, start, height, width, feature)
+                for (row, start), (_, _, height, width), feature in zip(coordinates, grids, features, strict=True)]
 
     @staticmethod
     def _build_segment_start_mask(
@@ -955,8 +954,16 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
             token_types: torch.LongTensor | None, image_inputs: dict[str, Any],
             image_sequence_start: int, encoder_parallel_plan: Any | None,
             encoder_parallel_inputs: Any | None = None,
+            image_layout: ImageLayout | None = None,
     ) -> torch.Tensor:
         """Encode images and merge only records owned by this decoder rank."""
+        if image_layout is not None and encoder_parallel_plan is None:
+            _validate_full_image_inputs(input_ids, token_types, image_sequence_start)
+            features = self._encode_image_features(image_inputs["pixel_values"], image_layout.grids)
+            embeddings = self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
+            if embeddings.shape[:2] != input_ids.shape:
+                raise ValueError("A complete image layout requires unsharded decoder embeddings")
+            return _insert_image_rows(self, embeddings, features, image_layout)
         feature_row_starts = None
         if encoder_parallel_plan is None:
             image_records = self._collect_image_records(
@@ -1138,6 +1145,7 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
             image_sequence_start: int = 0,
             encoder_parallel_plan: Any | None = None,
             encoder_parallel_inputs: Any | None = None,
+            image_layout: ImageLayout | None = None,
             **kwargs: Any,
     ) -> MoeModelOutputWithPast:
         """Execute image injection, Engram, shared attention, and pipelined mHC.
@@ -1159,6 +1167,7 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
             image_sequence_start: Global start of this decoder hidden shard.
             encoder_parallel_plan: Derived visual work and feature route for this batch.
             encoder_parallel_inputs: Device patches already packed for this encoder rank.
+            image_layout: Prepared grid geometry and row indices for a complete decoder sequence.
             **kwargs: Additional decoder-layer keyword arguments.
 
         Returns:
@@ -1182,7 +1191,7 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
                 "image_token_starts": image_token_starts,
             },
             image_sequence_start=image_sequence_start, encoder_parallel_plan=encoder_parallel_plan,
-            encoder_parallel_inputs=encoder_parallel_inputs,
+            encoder_parallel_inputs=encoder_parallel_inputs, image_layout=image_layout,
         )
         image_mask = None if token_types is None else token_types >= 0
         engram_token_mask = None if image_mask is None else ~image_mask
