@@ -35,28 +35,36 @@ __all__ = [
 
 
 class SyntheticTextDataset(Dataset):
-    """A single constant next-token-prediction batch without on-disk data."""
+    """Deterministic per-index next-token-prediction batches without on-disk data.
+
+    Each logical index yields its own reproducible sample (``seed + index``) so a
+    data-parallel run sees *different* data on each replica. A single constant
+    sample would let every DP replica compute identical gradients, so a missing
+    gradient reduction would go undetected; distinct per-index data makes DP
+    gradient synchronization observable in multi-card tests.
+    """
 
     def __init__(
         self, vocab_size: int, seq_length: int, num_samples: int, seed: int = 42
     ) -> None:
-        """Record the synthetic sample layout."""
+        """Record the synthetic sample layout and per-index seed base."""
         super().__init__()
-        generator = torch.Generator().manual_seed(seed)
-        self.input_ids = torch.randint(
-            0, vocab_size, (seq_length,), generator=generator
-        )
-        self.labels = self.input_ids.clone()
+        self.vocab_size = vocab_size
+        self.seq_length = seq_length
         self.num_samples = num_samples
+        self.seed = seed
 
     def __len__(self) -> int:
         """Return the number of synthetic samples."""
         return self.num_samples
 
     def __getitem__(self, index: int) -> dict:
-        """Return the same constant ``input_ids``/``labels`` pair."""
-        del index
-        return {"input_ids": self.input_ids.clone(), "labels": self.labels.clone()}
+        """Return the deterministic sample for ``index``."""
+        generator = torch.Generator().manual_seed(self.seed + int(index))
+        input_ids = torch.randint(
+            0, self.vocab_size, (self.seq_length,), generator=generator
+        )
+        return {"input_ids": input_ids, "labels": input_ids.clone()}
 
 
 def build_dataset(

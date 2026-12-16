@@ -41,7 +41,10 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import torch
 import torch.distributed as dist
 from torch._prims_common import make_contiguous_strides_for
-from torch.distributed.distributed_c10d import _register_process_group
+from torch.distributed.distributed_c10d import (
+    _register_process_group,
+    _resolve_process_group,
+)
 from torch.utils._pytree import tree_flatten
 
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh, init_device_mesh
@@ -222,6 +225,13 @@ class GraphCompiler:
         # Set when the PP hybrid mesh registered a "pp" process group; makes
         # ``_build_pass_kwargs`` hand the group name to ``PpPass``.
         self._pp_group_name: Optional[str] = None
+        # Logical name -> process-unique registered name (collisions across
+        # GraphCompiler instances get a deterministic suffix).
+        self._mesh_group_names: Dict[str, str] = {}
+        # True when the "pp" group came from an eager ``MeshContext.pp_mesh``
+        # rather than the self-built 2-D ``(pp, DP)`` fallback. ``PpPass`` uses
+        # it to trust the already-validated topology (HSDP, TP/CP tiles).
+        self._pp_from_context = False
 
     @staticmethod
     def _resolve_pass_config(
@@ -383,9 +393,10 @@ class GraphCompiler:
         precision = config.mix_precision
         if not any((precision.param_dtype, precision.reduce_dtype, precision.output_dtype, precision.custom_params)):
             return None
+        multi_rank = dist.is_initialized() and dist.get_world_size() > 1
         if not self.pass_config.fsdp_enabled:
             # A one-rank trainer can apply the dtype policy without enabling FSDP passes.
-            if self._explicit_pass_config or (dist.is_initialized() and dist.get_world_size() > 1):
+            if self._explicit_pass_config or multi_rank:
                 return None
         mesh = self._mesh_context or MeshContext()
         manager = FSDP2Manager(config, mesh, self._fp32_main_params)
@@ -394,6 +405,8 @@ class GraphCompiler:
         # Module I/O casts can still apply with the existing communication schedule.
         if not mixed_precision.has_param_or_grad_casts:
             return mixed_precision
+        # FSDP/HSDP replica axes are supported (replica mixed precision); only CP
+        # still needs a different sync schedule.
         if mesh.cp_size > 1:
             raise ValueError("Graph FSDP mixed precision requires CP=1")
         if self.pass_config.pp_enabled or not config.requires_grad_sync or config.replicate_params:
@@ -446,7 +459,11 @@ class GraphCompiler:
         self._validate_ep_topology()
         self._validate_tp_topology()
 
-        if self.pass_config.fsdp_enabled and dist.is_initialized() and dist.get_world_size() > 1:
+        if (
+            self._needs_mesh_init()
+            and dist.is_initialized()
+            and dist.get_world_size() > 1
+        ):
             self._init_device_mesh(self._mesh_context)
 
         # Activation checkpointing must resolve its scope BEFORE tracing so
@@ -585,8 +602,14 @@ class GraphCompiler:
             new_step: Whether to discard partial gradients from a previous step.
 
         Raises:
-            RuntimeError: If a policy is requested after compiling an inline-only graph.
+            ValueError: If PP is asked to defer stage-local replica synchronization.
+            RuntimeError: If a policy is requested after compiling a non-PP inline-only graph.
         """
+        if self.pass_config.pp_enabled:
+            # PP prunes foreign parameters after FSDP records global gradient indices.
+            if required is False:
+                raise ValueError("Graph PP does not support deferred replica synchronization")
+            return
         if required is not None and self.is_compiled and not self._replica_sync_prepared:
             raise RuntimeError("Call set_requires_replica_sync before compiling the graph")
         self._requires_replica_sync = required
@@ -1200,12 +1223,107 @@ class GraphCompiler:
             if ranks not in registered:
                 group = f"fsdp_unit_{len(registered)}"
                 self._register_mesh_group(group, shard)
-                registered[ranks] = group
+                registered[ranks] = self._registered_group_name(group)
             self._parameter_groups[name] = (registered[ranks], shard.size())
 
     def _mesh_device_type(self) -> str:
         """Return the backend of the self-built mesh, honoring ``device``."""
         return torch.device(self.device).type
+
+    def _needs_mesh_init(self) -> bool:
+        """Whether ``compile`` must register process groups before tracing.
+
+        FSDP always needs its DP group. A PP hybrid reuses the eager
+        ``MeshContext.pp_mesh`` even when FSDP is off (pure PP + TP/CP). A
+        non-PP shard-less replicate mesh is promoted to effective DDP (see
+        ``_promote_replica_only_dp``), so it must register ``dp_replicate``
+        too instead of silently leaving replicas unsynchronized. A non-PP
+        sharding mesh with FSDP off also initialises, so the conflict check in
+        ``_init_device_mesh`` rejects it rather than silently skipping.
+
+        A PP-enabled run always initialises when a mesh context is supplied, so
+        ``_init_pp_from_context`` can validate the topology (``pp_size>1`` and
+        ``pp_degree`` agreement) and ``_reject_shard_without_fsdp`` can run. A
+        ``pp_size==1`` context is then rejected there instead of silently
+        skipping init and letting ``PpPass`` treat the world (DP) ranks as PP
+        stages on its fallback group.
+        """
+        context = self._mesh_context
+        if context is None:
+            return self.pass_config.fsdp_enabled
+        if self.pass_config.fsdp_enabled:
+            return True
+        if self.pass_config.pp_enabled:
+            return True
+        shard = getattr(context, "dp_shard_size", None)
+        replicate = getattr(context, "dp_replicate_size", None)
+        # A sharding mesh reaches the conflict check in ``_init_device_mesh``;
+        # a shard-less replicate mesh gets promoted to effective DDP.
+        return isinstance(shard, int) and shard >= 1 and (
+            shard > 1 or (isinstance(replicate, int) and replicate > 1)
+        )
+
+    def _reject_shard_without_fsdp(self, mesh_context: Any) -> None:
+        """Reject a sharding mesh while the FSDP passes are disabled.
+
+        Respecting an explicit ``fsdp_enabled=False`` on a mesh whose DP axis
+        shards (``dp_shard_size>1``) would leave each shard rank with full,
+        unsynchronized parameters, so surface the conflict instead of producing
+        a silently divergent graph. Shared by the PP and non-PP context paths.
+        """
+        if self.pass_config.fsdp_enabled:
+            return
+        shard = getattr(mesh_context, "dp_shard_size", None)
+        if isinstance(shard, int) and shard > 1:
+            raise ValueError(
+                "Graph mode with a MeshContext whose dp_shard_size="
+                f"{shard} > 1 needs sharded DP, but "
+                "pass_config.fsdp_enabled=False. Set fsdp_enabled=True (or "
+                "use dp_shard_size=1 for pure DDP) so FSDPPass shards and "
+                "reduces the parameters"
+            )
+
+    @staticmethod
+    def _is_replica_only_dp(mesh_context: Any) -> bool:
+        """Return whether the dense mesh needs DDP without parameter sharding."""
+        shard = getattr(mesh_context, "dp_shard_size", None)
+        replicate = getattr(mesh_context, "dp_replicate_size", None)
+        return (
+            isinstance(shard, int)
+            and shard == 1
+            and isinstance(replicate, int)
+            and replicate > 1
+        )
+
+    def _promote_replica_only_dp(self, mesh_context: Any, dp_mode: str) -> str:
+        """Promote a shard-less replicate mesh to effective DDP.
+
+        A ``MeshContext`` with a data-parallel replicate axis but sharding off
+        (``dp_shard_size==1``) is plain DDP: parameters stay whole and their
+        gradients must be all-reduced over the replicate axis. The trainer
+        derives FSDP intent only from the shard size, so without this promotion
+        ``FSDPPass`` never runs and replicas silently diverge. Mirrors eager
+        ``fully_shard``.
+
+        Args:
+            mesh_context: Eager-automodel ``MeshContext`` with a replicate axis.
+            dp_mode: Currently requested normalized DP mode.
+
+        Returns:
+            ``"ddp"`` when promoted, else ``dp_mode`` unchanged.
+        """
+        if self.pass_config.fsdp_enabled:
+            return dp_mode
+        if self._is_replica_only_dp(mesh_context):
+            _LOG.info(
+                "MeshContext: dp_shard_size==1 with dp_replicate_size=%d; "
+                "promoting to DDP gradient reduction",
+                mesh_context.dp_replicate_size,
+            )
+            self.pass_config.fsdp_enabled = True
+            self.pass_config.dp_mode = "ddp"
+            return "ddp"
+        return dp_mode
 
     def _init_device_mesh(self, mesh_context: Optional[Any] = None):
         """Initialize the DP process group(s) for the configured ``dp_mode``.
@@ -1219,9 +1337,11 @@ class GraphCompiler:
           ``"dp_replicate"`` (no parameter sharding, grads all-reduced).
         * ``"hsdp"``: a 2-D ``("fsdp_replicate", "fsdp_shard")`` mesh
           (replicate, shard); both groups registered.
-        * PP hybrid (``pp_enabled``): a 2-D ``(pp, DP)`` mesh — see
-          ``_init_pp_dp_mesh``; the intra-stage DP group and the cross-stage
-          ``"pp"`` group are both registered.
+        * PP hybrid (``pp_enabled``): reused from an eager ``MeshContext``
+          (``pp_mesh`` + per-stage DP/expert tiles) when one is supplied, or a
+          self-built 2-D ``(pp, DP)`` mesh otherwise — see
+          ``_init_pp_from_context`` / ``_init_pp_dp_mesh``; the intra-stage DP
+          group and the cross-stage ``"pp"`` group are both registered.
 
         An external automodel ``MeshContext`` is reused when provided — its
         ``fsdp_replicate`` / ``fsdp_shard`` sub-meshes are registered under the
@@ -1232,10 +1352,15 @@ class GraphCompiler:
         """
         dp_mode = normalize_dp_mode(self.pass_config.dp_mode)
         if self.pass_config.pp_enabled:
-            self._init_pp_dp_mesh(dp_mode, mesh_context)
+            if mesh_context is not None:
+                self._init_pp_from_context(dp_mode, mesh_context)
+            else:
+                self._init_pp_dp_mesh(dp_mode, None)
             return
 
         if mesh_context is not None:
+            self._reject_shard_without_fsdp(mesh_context)
+            dp_mode = self._promote_replica_only_dp(mesh_context, dp_mode)
             self._init_mesh_from_context(mesh_context, dp_mode)
             self._init_expert_dp(mesh_context)
             return
@@ -1293,7 +1418,10 @@ class GraphCompiler:
         context = self._mesh_context
         if context is None or getattr(context, "ep_size", 1) <= 1:
             return
-        if not self.pass_config.fsdp_enabled:
+        # Mesh initialization promotes replica-only dense DP to DDP after topology validation.
+        if not self.pass_config.fsdp_enabled and not (
+            self._is_replica_only_dp(context) and dist.is_initialized() and dist.get_world_size() > 1
+        ):
             raise ValueError(
                 "Graph EP requires fsdp_enabled=True so expert parameters can "
                 "be sharded over the EDP mesh"
@@ -1325,9 +1453,11 @@ class GraphCompiler:
         self._register_mesh_group("fsdp_expert", shard_mesh)
         if "edp_replicate" in names:
             replicate_mesh = mesh["edp_replicate"]
-            self._expert_replicate_group_name = "fsdp_expert_replicate"
             self._expert_replicate_degree = replicate_mesh.size()
-            self._register_mesh_group(self._expert_replicate_group_name, replicate_mesh)
+            self._register_mesh_group("fsdp_expert_replicate", replicate_mesh)
+            self._expert_replicate_group_name = self._registered_group_name(
+                "fsdp_expert_replicate"
+            )
             expert_dims = tuple(
                 name for name in names if name in ("edp_replicate", "edp_shard")
             )
@@ -1337,19 +1467,89 @@ class GraphCompiler:
             self._expert_replicate_degree = 1
             self._expert_fsdp_mesh = shard_mesh
 
+    def _init_pp_from_context(self, dp_mode: str, mesh_context: Any) -> None:
+        """Wire PP up to the eager ``MeshContext`` mesh instead of a private one.
+
+        The eager ``MeshContext.build_meshs`` already builds the root
+        ``(pp, dp, cp, tp)`` mesh and exposes ``pp_mesh`` — the 1-D cross-stage
+        group at this DP/CP/TP coordinate — alongside the per-stage
+        ``fsdp_non_moe_mesh`` / ``fsdp_moe_mesh`` tiles. Reusing those keeps the
+        graph PP hybrid on exactly the same device mesh as eager:
+
+        * the cross-stage ``"pp"`` group is ``mesh_context.pp_mesh`` (so PP
+          pipelines each DP replica with the same replica of its neighbours);
+        * FSDP/HSDP shards only inside the per-stage tile (never across stage
+          boundaries), and TP/CP keep the mesh they were built with (EP is
+          rejected with PP by ``_validate_ep_topology``).
+
+        Args:
+            dp_mode: Normalized DP mode (``"fsdp"``, ``"hsdp"`` or ``"ddp"``).
+            mesh_context: Eager-automodel ``MeshContext`` carrying ``pp_mesh``.
+        """
+        pp_size = int(getattr(mesh_context, "pp_size", 1) or 1)
+        if pp_size < 2:
+            raise ValueError(
+                "pass_config.pp_enabled=True requires a MeshContext with "
+                f"pp_size>1, but the supplied context has pp_size={pp_size}. "
+                "Set pp_enabled=False or rebuild the topology with "
+                "accelerator.pp_size>1; a pp_size==1 mesh cannot host PP "
+                "stages and would otherwise split the DP ranks as pipeline "
+                "stages"
+            )
+        pp_mesh = getattr(mesh_context, "pp_mesh", None)
+        if pp_mesh is None:
+            raise ValueError(
+                "PP composed with a MeshContext requires mesh_context.pp_mesh; "
+                "build the topology with MeshContext.build_meshs() so the "
+                "cross-stage 'pp' group is available"
+            )
+        # Validate the configured degree against the mesh before mutating any
+        # pass-config state, so a mismatch cannot leave a promoted/partially
+        # initialised config behind for a retry to trip over.
+        pp_degree = pp_mesh.size()
+        configured = self.pass_config.pp_degree
+        if configured is not None and configured != pp_degree:
+            raise ValueError(
+                f"pass_config.pp_degree={configured} does not match the eager "
+                f"MeshContext pp_mesh size ({pp_degree})"
+            )
+        self._reject_shard_without_fsdp(mesh_context)
+        # A shard-less replicate mesh is plain DDP (see the helper): promote it
+        # so FSDPPass all-reduces the full gradient over the replicate axis
+        # instead of leaving replicas unsynchronized.
+        dp_mode = self._promote_replica_only_dp(mesh_context, dp_mode)
+        self._register_mesh_group("pp", pp_mesh)
+        self._pp_group_name = self._registered_group_name("pp")
+        self._pp_from_context = True
+        self.pass_config.pp_degree = pp_degree
+        # Register the intra-stage DP/EDP groups from the same mesh. FSDP-off
+        # pure PP + TP/CP only needs the pp group above; the source-layout
+        # handling already reads TP/CP straight from the MeshContext.
+        if self.pass_config.fsdp_enabled:
+            self._init_mesh_from_context(mesh_context, dp_mode)
+            self._init_expert_dp(mesh_context)
+        _LOG.info(
+            "PP+MeshContext mesh: pp_group=%s pp_degree=%s dp_mode=%s",
+            "pp",
+            self.pass_config.pp_degree,
+            dp_mode,
+        )
+
     def _init_pp_dp_mesh(
         self, dp_mode: str, mesh_context: Optional[Any] = None
     ) -> None:
-        """Initialize the 2-D ``(pp, DP)`` mesh for the PP+FSDP/DDP hybrid.
+        """Build the fallback 2-D ``(pp, DP)`` mesh for PP+FSDP/DDP.
 
-        Builds the mesh over the identity rank list (``rank = pp_idx *
-        dp_size + dp_idx``, PP-outer) and registers the intra-stage DP group
-        plus the cross-stage ``"pp"`` group that ``PpPass`` pipelines over.
+        Used only when no eager ``MeshContext`` is supplied; a context-backed
+        run goes through ``_init_pp_from_context`` instead. Builds the mesh over
+        the identity rank list (``rank = pp_idx * dp_size + dp_idx``, PP-outer)
+        and registers the intra-stage DP group plus the cross-stage ``"pp"``
+        group that ``PpPass`` pipelines over.
 
         Args:
             dp_mode: Normalized DP mode (``"fsdp"`` or ``"ddp"``).
-            mesh_context: Must be ``None``; an external automodel
-                ``MeshContext`` composed with PP is not supported yet.
+            mesh_context: Must be ``None``; a context is handled by
+                ``_init_pp_from_context``.
 
         Raises:
             ValueError: On a ``mesh_context``, ``"hsdp"``, missing degrees, or
@@ -1357,10 +1557,9 @@ class GraphCompiler:
         """
         if mesh_context is not None:
             raise ValueError(
-                "PP composed with an external automodel MeshContext is not "
-                "supported yet; run the PP hybrid with the self-built mesh "
-                "(omit mesh_context and set pp_degree plus fsdp_degree / "
-                "dp_replicate_degree)"
+                "PP composed with an external automodel MeshContext is handled "
+                "by _init_pp_from_context; the 2-D fallback builder only runs "
+                "without a mesh_context"
             )
         if dp_mode == "hsdp":
             raise ValueError(
@@ -1433,7 +1632,7 @@ class GraphCompiler:
             "fsdp" if dp_mesh_name == "fsdp_shard" else "dp_replicate",
             mesh[dp_mesh_name],
         )
-        self._pp_group_name = "pp"
+        self._pp_group_name = self._registered_group_name("pp")
         self.pass_config.pp_degree = pp_degree
         if dp_mode == "ddp":
             self.pass_config.dp_replicate_degree = dp_degree
@@ -1560,10 +1759,27 @@ class GraphCompiler:
                 return cand
         return None
 
-    @staticmethod
-    def _register_mesh_group(name: str, sub_mesh: Any) -> None:
-        """Register ``sub_mesh``'s process group under ``name``."""
-        _register_process_group(name, sub_mesh.get_group())
+    def _register_mesh_group(self, name: str, sub_mesh: Any) -> str:
+        """Register ``sub_mesh``'s process group under a process-unique name."""
+        group = sub_mesh.get_group()
+        candidate = name
+        suffix = 0
+        while True:
+            try:
+                existing = _resolve_process_group(candidate)
+            except (RuntimeError, ValueError):
+                _register_process_group(candidate, group)
+                break
+            if existing is group:
+                break
+            suffix += 1
+            candidate = f"{name}_{suffix}"
+        self._mesh_group_names[name] = candidate
+        return candidate
+
+    def _registered_group_name(self, logical_name: str) -> str:
+        """Return the process-unique name registered for ``logical_name``."""
+        return self._mesh_group_names.get(logical_name, logical_name)
 
     def _resolve_hsdp_degrees(self, world_size: int) -> Tuple[int, int]:
         """Resolve ``(shard, replicate)`` for a fallback 2-D HSDP mesh.
@@ -1602,47 +1818,141 @@ class GraphCompiler:
             )
         return shard, replicate
 
-    def _build_fsdp_plan(self) -> Optional[FsdpPlan]:
-        """Build per-parameter shard policies for the FSDP pass."""
-        specs = {}
+    def _dp_replicate_plan_degree(self) -> Optional[int]:
+        """Resolve the replicate degree for the dense FSDP plan."""
+        degree = self.pass_config.dp_replicate_degree
+        if degree is None and self._mesh_context is not None:
+            size = getattr(self._mesh_context, "dp_replicate_size", None)
+            if isinstance(size, int) and size > 1:
+                degree = size
+        return degree
+
+    def _ddp_fsdp_specs(self) -> dict[str, FsdpParamSpec]:
+        """Build dense DDP specs while preserving the expert bindings.
+
+        Experts keep their EDP shard/replicate axes (dense DDP only replicates
+        the full gradient); the expert override reads their bound shard group
+        and reuses it.
+        """
+        replicate_degree = self._dp_replicate_plan_degree()
+        specs = {
+            name: FsdpParamSpec(group, degree)
+            for name, (group, degree) in self._parameter_groups.items()
+            if name in self._expert_param_names
+        }
+        if replicate_degree is not None:
+            specs.update({
+                name: FsdpParamSpec(
+                    self._registered_group_name("dp_replicate"),
+                    replicate_degree,
+                    mode="replicate",
+                )
+                for name in self._parameter_groups
+                if name not in self._expert_param_names
+            })
+        return specs
+
+    def _replica_degree_for_param(
+        self, name: str, fallback_degree: Optional[int]
+    ) -> int:
+        """Resolve one parameter's replica-axis degree from its mesh binding."""
+        mesh = self._parameter_meshes.get(name)
+        if mesh is None:
+            return fallback_degree or 1
+        replicas = self._first_dim(
+            mesh.mesh_dim_names, ("fsdp_replicate", "dp_replicate")
+        )
+        return mesh.size(mesh.mesh_dim_names.index(replicas)) if replicas else 1
+
+    def _sharded_fsdp_specs(self) -> dict[str, FsdpParamSpec]:
+        """Build FSDP/HSDP specs, re-attaching each unit's replica axis.
+
+        FSDP/HSDP read the per-parameter mesh's replica axis so a unit that
+        omits it stays shard-only; fall back to the dense replicate degree when
+        a binding is unavailable (e.g. the self-built fallback mesh).
+        """
+        fallback_degree = self._dp_replicate_plan_degree()
+        specs: dict[str, FsdpParamSpec] = {}
         for name, (group, degree) in self._parameter_groups.items():
-            mesh = self._parameter_meshes[name]
-            replicas = self._first_dim(mesh.mesh_dim_names, ("fsdp_replicate", "dp_replicate"))
-            replicate_degree = mesh.size(mesh.mesh_dim_names.index(replicas)) if replicas else 1
+            replicate_degree = self._replica_degree_for_param(name, fallback_degree)
             if replicate_degree > 1 and replicate_degree != self.pass_config.dp_replicate_degree:
-                raise ValueError(f"FSDP parameter {name!r} has a replica axis incompatible with the dense mesh")
+                raise ValueError(
+                    f"FSDP parameter {name!r} has a replica axis incompatible with the dense mesh"
+                )
             specs[name] = FsdpParamSpec(
                 group, degree,
-                replicate_group_name="dp_replicate" if replicate_degree > 1 else None,
+                replicate_group_name=(
+                    self._registered_group_name("dp_replicate")
+                    if replicate_degree > 1 else None
+                ),
                 replicate_degree=replicate_degree,
             )
-        if self._expert_param_names:
-            if self._expert_fsdp_mesh is None or self._expert_shard_degree is None:
-                raise ValueError("Expert parameters require fsdp_moe_mesh['edp_shard']")
-            for name in self._expert_param_names:
-                bound = specs.get(name)
-                group = bound.group_name if bound is not None else "fsdp_expert"
-                degree = bound.degree if bound is not None else self._expert_shard_degree
-                specs[name] = FsdpParamSpec(
-                    group,
-                    degree,
-                    mode="replicate" if degree == 1 else "shard",
-                    pad_policy="pad",
-                    replicate_group_name=self._expert_replicate_group_name,
-                    replicate_degree=self._expert_replicate_degree,
-                )
+        return specs
+
+    def _apply_expert_fsdp_specs(self, specs: dict[str, FsdpParamSpec]) -> None:
+        """Override expert entries with their EDP shard/replicate policy."""
+        if not self._expert_param_names:
+            return
+        if self._expert_fsdp_mesh is None or self._expert_shard_degree is None:
+            raise ValueError("Expert parameters require fsdp_moe_mesh['edp_shard']")
+        for name in self._expert_param_names:
+            bound = specs.get(name)
+            group = (
+                bound.group_name if bound is not None
+                else self._registered_group_name("fsdp_expert")
+            )
+            degree = bound.degree if bound is not None else self._expert_shard_degree
+            specs[name] = FsdpParamSpec(
+                group,
+                degree,
+                mode="replicate" if degree == 1 else "shard",
+                pad_policy="pad",
+                replicate_group_name=self._expert_replicate_group_name,
+                replicate_degree=self._expert_replicate_degree,
+            )
+
+    def _build_fsdp_plan(self) -> Optional[FsdpPlan]:
+        """Build per-parameter shard policies for the FSDP pass.
+
+        ``_parameter_groups`` records the primary (shard-unit) axis; the second
+        data-parallel axis is re-attached here: HSDP all-reduces the shard on
+        ``dp_replicate`` after the reduce_scatter, and DDP keeps dense parameters
+        whole and all-reduces their full gradient on ``dp_replicate``. Dropping
+        it would leave replicas unsynchronized (the live model is still
+        partitioned, but no collective bridges the replicate axis).
+        """
+        dp_mode = normalize_dp_mode(self.pass_config.dp_mode)
+        if dp_mode == "ddp":
+            specs = self._ddp_fsdp_specs()
+        else:
+            specs = self._sharded_fsdp_specs()
+        self._apply_expert_fsdp_specs(specs)
         return FsdpPlan(specs) if specs else None
 
     def _should_defer_replica_all_reduce(self) -> bool:
         """Prepare replica writeback before the optimizer step sizes are known."""
-        if self._requires_replica_sync is not None:
-            return True
         if self.pass_config.pp_enabled:
             return False
+        if self._requires_replica_sync is not None:
+            return True
         return self._expert_replicate_degree > 1 or (
             normalize_dp_mode(self.pass_config.dp_mode) == "hsdp"
             and (self.pass_config.dp_replicate_degree or 1) > 1
         )
+
+    def _needs_source_reduction_policy(self) -> bool:
+        """Whether source-layout gradient reduction policies must be prepared."""
+        if self.pass_config.fsdp_enabled:
+            return True
+        if not self.source_shard_info:
+            return False
+        if self._mesh_context is not None:
+            return True
+        for _, (_, mesh) in self.source_shard_info.items():
+            shape = getattr(mesh, "mesh_shape", None)
+            if isinstance(shape, tuple) and any(dim > 1 for dim in shape):
+                return True
+        return False
 
     def _build_pass_kwargs(self) -> dict:
         """
@@ -1655,7 +1965,7 @@ class GraphCompiler:
         kwargs["model"] = self.model
 
         if self.pass_config.fsdp_enabled:
-            kwargs["fsdp_group_name"] = "fsdp"
+            kwargs["fsdp_group_name"] = self._registered_group_name("fsdp")
             if self._should_defer_replica_all_reduce():
                 kwargs["defer_replica_all_reduce"] = True
                 kwargs["comm_fusion"] = getattr(self._fsdp_config, "comm_fusion", False)
@@ -1664,10 +1974,15 @@ class GraphCompiler:
             fsdp_plan = self._build_fsdp_plan()
             if fsdp_plan is not None:
                 kwargs["fsdp_plan"] = fsdp_plan
-            kwargs.update(self._source_reduction_kwargs())
             # DDP / HSDP also reduce gradients on the replicate axis.
             if normalize_dp_mode(self.pass_config.dp_mode) in ("ddp", "hsdp"):
-                kwargs["dp_replicate_group_name"] = "dp_replicate"
+                kwargs["dp_replicate_group_name"] = self._registered_group_name(
+                    "dp_replicate"
+                )
+        if self._needs_source_reduction_policy():
+            # With dense DP disabled, SourceGradientReductionPass consumes
+            # these to normalize and sum TP/CP source-layout gradients.
+            kwargs.update(self._source_reduction_kwargs())
 
         # The PP hybrid mesh registered the cross-stage "pp" group; PpPass
         # resolves its stage index from it and runs boundary P2P over it.
@@ -1675,6 +1990,7 @@ class GraphCompiler:
         # its world-sized group itself.
         if self.pass_config.pp_enabled and self._pp_group_name is not None:
             kwargs["pp_group_name"] = self._pp_group_name
+            kwargs["pp_from_context"] = self._pp_from_context
 
         # The whole-step entry pipelines an optimizer step per graph call and
         # accumulates token-weighted numerators, so the schedule must sum its
@@ -1727,7 +2043,7 @@ class GraphCompiler:
             if ranks not in registered:
                 group_name = f"fsdp_source_{len(registered)}"
                 self._register_mesh_group(group_name, replica_mesh)
-                registered[ranks] = group_name
+                registered[ranks] = self._registered_group_name(group_name)
             groups[name] = registered[ranks]
         result["source_gradient_groups"] = groups
         return result

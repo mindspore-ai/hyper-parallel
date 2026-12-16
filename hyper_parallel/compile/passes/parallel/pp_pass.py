@@ -57,11 +57,13 @@ reduce_scatter nodes land inside its slices untouched, while foreign
 stages' collectives are simply never copied. Splitting first (PP before
 FSDP) would instead hand ``FSDPPass`` two subgraphs and a loss-less output
 list, breaking its grad-index contract. This ordering is also what makes
-the PP+DP hybrid work with no extra machinery: with the 2-D ``(pp, DP)``
-mesh (``GraphCompiler._init_pp_dp_mesh``), ``FSDPPass`` shards parameters
-over the intra-stage DP group and ``PpPass`` pipelines each DP replica with
-the same DP replica of the neighbouring stages over the cross-stage
-``"pp"`` group. FSDP's backward re-gather / remat nodes are tagged
+the PP+DP hybrid work with no extra machinery: with the eager
+``MeshContext.pp_mesh`` (reused by ``GraphCompiler._init_pp_from_context``)
+or the self-built 2-D ``(pp, DP)`` fallback
+(``GraphCompiler._init_pp_dp_mesh``), ``FSDPPass`` shards parameters over the
+intra-stage DP group and ``PpPass`` pipelines each DP replica with the same DP
+replica of the neighbouring stages over the cross-stage ``"pp"`` group.
+FSDP's backward re-gather / remat nodes are tagged
 ``autograd_backward`` by ``FSDPPass`` precisely so this pass classifies
 them into the backward slice (lazy re-gather), and forward-phase reshard
 nodes stay in the forward slice.
@@ -92,6 +94,41 @@ _LOG = logging.getLogger(__name__)
 
 _FWD = "fwd"
 _BWD = "bwd"
+
+# FSDP/EDP gradient-reduction machinery inserted by ``FSDPPass`` (and refined by
+# the overlap passes). These nodes are always stage-local: they reduce a
+# parameter gradient over the *per-stage* DP group and are never the inter-stage
+# activation/gradient payload. ``PpPass`` must pin them to the owning parameter's
+# stage and never treat them as P2P boundary values — a reduce_scatter mis-placed
+# on a neighbouring stage would run on the wrong DP group, and its c10d output
+# carries no FakeTensor ``val`` meta to size a receive buffer in the first
+# place. ``fsdp_grad_reduction_prepare`` tags the scale/pad/contiguous nodes that
+# feed either reduction branch so the walk crosses them too.
+#
+# The wait node is identified by the dedicated ``fsdp_grad_reduction_wait``
+# marker, NOT the generic ``wait_for`` field: FSDP forward/backward AllGather
+# waits set ``wait_for`` too (see ``fsdp_pass._insert_all_gather_for_params`` /
+# ``_insert_backward_gather`` and the bucketing pass), so keying on ``wait_for``
+# would wrongly exclude legitimate inter-stage AllGather boundaries from the P2P
+# crossing set. Only the gradient-reduction producers set the dedicated marker.
+_FSDP_GRAD_COMM_TYPES = frozenset((
+    "fsdp_reduce_scatter",
+    "fsdp_all_reduce",
+    "dp_all_reduce",
+    "source_all_reduce",
+    "fsdp_grad_pad",
+))
+
+
+def _is_fsdp_grad_machinery(node: fx.Node) -> bool:
+    """Whether ``node`` is part of an FSDP gradient-reduction chain."""
+    meta = node.meta
+    return (
+        meta.get("comm_type") in _FSDP_GRAD_COMM_TYPES
+        or meta.get("fsdp_grad_reduction_wait") is True
+        or meta.get("fsdp_reduce_scatter_prepare") is not None
+        or meta.get("fsdp_grad_reduction_prepare") is not None
+    )
 
 
 def _sanitize(name: str) -> str:
@@ -967,17 +1004,20 @@ class PpPass(GraphPass):
 
         Two layouts are supported:
 
-        - **PP+DP hybrid** (``pp_group_name`` kwarg, registered by
-          ``GraphCompiler._init_pp_dp_mesh``): the group spans one rank per
-          stage at this rank's DP position, so the stage index is simply this
-          rank's position within the group and every DP replica of a stage
-          pipelines with the same DP replica of its neighbours. Requires
-          ``pp_degree * dp_degree == world_size`` (validated here).
+        - **PP+DP hybrid** (``pp_group_name`` kwarg): the group spans one rank
+          per stage at this rank's DP position, so the stage index is simply
+          this rank's position within the group and every DP replica of a stage
+          pipelines with the same DP replica of its neighbours. Registered
+          either from the eager ``MeshContext.pp_mesh``
+          (``GraphCompiler._init_pp_from_context``, ``pp_from_context=True`` —
+          already validated, so HSDP/TP/CP are allowed) or from the self-built
+          2-D ``(pp, DP)`` mesh (``_init_pp_dp_mesh``, which requires
+          ``pp_degree * dp_degree == world_size`` and rejects HSDP).
         - **Pure PP** (no ``pp_group_name``): the group is the whole world and
           each rank owns one or more virtual stages. ``fsdp_enabled`` is
           rejected here — a 1-D fallback FSDP mesh spans the whole world and
           would shard parameters across stage boundaries; the hybrid must go
-          through the 2-D mesh path.
+          through a pp group (eager mesh or the 2-D fallback).
 
         A single PP process group carries both forward activations and
         backward gradients; the schedule keeps the two ends of every
@@ -986,7 +1026,11 @@ class PpPass(GraphPass):
         """
         pp_group_name = kwargs.get("pp_group_name")
         if pp_group_name is not None:
-            return self._resolve_from_pp_group(pass_config, pp_group_name)
+            return self._resolve_from_pp_group(
+                pass_config,
+                pp_group_name,
+                from_context=bool(kwargs.get("pp_from_context", False)),
+            )
 
         world_size = dist.get_world_size()
         rank = dist.get_rank()
@@ -997,14 +1041,16 @@ class PpPass(GraphPass):
                 f"Without a pp process group only pure-PP is supported: "
                 f"pp_degree={pp_degree} must equal world_size={world_size} "
                 f"(or be 1 to disable PP). For the PP+DP hybrid pass "
-                f"pp_group_name (registered by GraphCompiler's 2-D pp mesh)."
+                f"pp_group_name: GraphCompiler registers the cross-stage 'pp' "
+                f"group from MeshContext.pp_mesh or a self-built 2-D "
+                f"(pp, DP) mesh."
             )
         if pass_config.fsdp_enabled:
             raise ValueError(
-                "PP+FSDP hybrid requires a 2-D (pp, DP) mesh expressing both "
-                "dimensions: let GraphCompiler build it (fsdp_enabled=True + "
-                "pp_enabled=True, which registers the cross-stage 'pp' group "
-                "and passes pp_group_name to this pass). The 1-D fallback "
+                "PP+FSDP hybrid requires a cross-stage 'pp' group expressing "
+                "both dimensions: let GraphCompiler register it "
+                "(fsdp_enabled=True + pp_enabled=True, which passes "
+                "pp_group_name to this pass). The 1-D fallback "
                 "FSDP mesh spans the whole world and cannot host PP — FSDP "
                 "would shard parameters across stage boundaries. Run pure-PP "
                 "(fsdp_enabled=False, pp_degree == world_size) or the mesh "
@@ -1020,14 +1066,23 @@ class PpPass(GraphPass):
         return pp_degree, group, stage_idx
 
     def _resolve_from_pp_group(
-        self, pass_config: PassConfig, group_name: str
+        self,
+        pass_config: PassConfig,
+        group_name: str,
+        *,
+        from_context: bool = False,
     ) -> Tuple[int, Any, int]:
         """Resolve stage/pp-degree from the registered ``"pp"`` group.
 
-        Validates the hybrid topology: the configured ``pp_degree`` (when
-        set) must match the group size, and with the DP axis enabled
-        ``pp_degree * dp_degree`` must tile the world. HSDP needs a 3-D mesh
-        and is rejected outright.
+        The configured ``pp_degree`` (when set) must always match the group
+        size. When the group came from an eager ``MeshContext`` (``from_context``
+        — its ``pp_mesh``), the DP/HSDP/TP/CP topology was already validated by
+        ``MeshContext.build_meshs``, so HSDP is allowed and the ``pp_degree *
+        dp_degree == world_size`` cross-check is skipped (it only holds for the
+        self-built 2-D fallback where the DP degree defines the world tiling).
+
+        Without a context (the isolated 2-D fallback), HSDP needs a 3-D mesh and
+        is rejected outright, and ``pp_degree * dp_degree`` must tile the world.
         """
         group = _resolve_process_group(group_name)
         pp_degree = dist.get_world_size(group)
@@ -1040,13 +1095,13 @@ class PpPass(GraphPass):
                 f"registered pp group size ({pp_degree})"
             )
 
-        if pass_config.fsdp_enabled:
+        if pass_config.fsdp_enabled and not from_context:
             dp_mode = normalize_dp_mode(pass_config.dp_mode)
             if dp_mode == "hsdp":
                 raise ValueError(
                     "PP + HSDP requires a 3-D (pp, dp_replicate, fsdp_shard) "
-                    "mesh, which is not supported yet; run PP with "
-                    "dp_mode='fsdp' or 'ddp'"
+                    "mesh; supply an eager MeshContext (pp_mesh) or run PP "
+                    "with dp_mode='fsdp' or 'ddp'"
                 )
             dp_degree = (
                 pass_config.fsdp_degree
@@ -1708,6 +1763,80 @@ class PpPass(GraphPass):
             pstage = self._state_stage(state_fqns[trainable[i]], stage_of_fqn)
             if pstage is not None:
                 node_stage[grad_node] = pstage
+                self._pin_grad_reduction_chain(grad_node, pstage, node_stage)
+
+    @staticmethod
+    def _pin_grad_reduction_chain(
+        grad_node: fx.Node, stage: int, node_stage: Dict[fx.Node, int]
+    ) -> None:
+        """Pin an FSDP gradient-reduction chain to its parameter's stage.
+
+        ``FSDPPass._build_grad_reduction_nodes`` emits ``mul``/pad ->
+        ``reduce_scatter`` (or replicated ``all_reduce``) -> ``wait`` after the
+        autograd gradient and tags each node with ``comm_type`` /
+        ``fsdp_reduce_scatter_prepare`` / ``fsdp_grad_reduction_prepare`` /
+        ``wait_for``. The autograd node's ``nn_module_stack`` reflects the
+        forward op that produced the *output* gradient, so at a stage cut the
+        whole reduction chain can be classified onto the downstream stage while
+        the parameter it shards lives upstream. Pinning every tagged node in the
+        chain to the parameter's stage keeps the collective on the correct
+        (per-stage) DP group; the untagged autograd values feeding the chain
+        stay where they are and cross as ordinary boundary gradients.
+
+        Args:
+            grad_node: The gradient-output node (after FSDP reduction).
+            stage: The stage owning the parameter this gradient belongs to.
+            node_stage: Per-node stage map updated in place.
+        """
+        stack = [grad_node]
+        while stack:
+            node = stack.pop()
+            if not _is_fsdp_grad_machinery(node):
+                continue
+            if node_stage.get(node) != stage:
+                node_stage[node] = stage
+            for arg in node.args:
+                if isinstance(arg, fx.Node):
+                    stack.append(arg)
+
+    @staticmethod
+    def _crossing_values(
+        nodes: List[fx.Node],
+        node_stage: Dict[fx.Node, int],
+        node_phase: Dict[fx.Node, str],
+        producer: int,
+        consumer: int,
+        phase: Optional[str],
+    ) -> List[fx.Node]:
+        """Values produced by ``producer`` and consumed by ``consumer``.
+
+        FSDP/EDP gradient-reduction machinery is skipped: it is stage-local and
+        must never be shipped as an inter-stage boundary value.
+
+        Args:
+            nodes: Candidate graph nodes (placeholders/outputs excluded).
+            node_stage: Per-node stage map.
+            node_phase: Per-node ``fwd``/``bwd`` phase map.
+            producer: Stage that produces the value.
+            consumer: Stage that consumes it.
+            phase: ``"fwd"``/``"bwd"`` filter, or ``None`` to match either
+                (backward crossings may carry gradients as well as
+                functionalized forward views).
+
+        Returns:
+            Crossing nodes in graph topological order.
+        """
+        found: List[fx.Node] = []
+        for node in nodes:
+            if node_stage.get(node) != producer:
+                continue
+            if _is_fsdp_grad_machinery(node):
+                continue
+            if phase is not None and node_phase.get(node) != phase:
+                continue
+            if any(node_stage.get(user) == consumer for user in node.users):
+                found.append(node)
+        return found
 
     def _find_boundaries(  # pylint: disable=too-many-locals
         self,
@@ -1737,18 +1866,14 @@ class PpPass(GraphPass):
         ) -> List[fx.Node]:
             """Values produced by one stage and consumed by another.
 
-            ``phase=None`` matches any phase (backward crossings may carry
-            gradients as well as functionalized fwd views).
+            Args:
+                producer: Stage that produces the value.
+                consumer: Stage that consumes it.
+                phase: Optional phase filter (``"fwd"``/``"bwd"``).
             """
-            found = []
-            for v in nodes:
-                if node_stage[v] != producer:
-                    continue
-                if phase is not None and node_phase[v] != phase:
-                    continue
-                if any(node_stage.get(u) == consumer for u in v.users):
-                    found.append(v)
-            return found
+            return self._crossing_values(
+                nodes, node_stage, node_phase, producer, consumer, phase
+            )
 
         # FWD-phase only: values born in this stage's forward sweep and
         # consumed downstream. Bwd-phase values cannot ship forward (they

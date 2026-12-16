@@ -437,6 +437,27 @@ class TestGraphCompilerForwardBackward(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "set_requires_replica_sync before compiling"):
                     compiler.set_requires_replica_sync(required)
 
+    def test_pp_hsdp_only_accepts_inline_replica_sync(self) -> None:
+        """PP must never pass global gradient indices to stage-local writeback or unit fusion."""
+        config = PassConfig(
+            pp_enabled=True, pp_degree=2, fsdp_enabled=True, dp_mode="hsdp",
+            fsdp_degree=2, dp_replicate_degree=2,
+        )
+        compiler = GraphCompiler(_make_model(), _mse_train_fn, config, device=torch.device("cpu"))
+        compiler._fsdp_config = FSDP2Config(dp_shard_size=2, comm_fusion=True)
+        compiler._parameter_order = {"weight": (0, 0)}
+        for compiled in (False, True):
+            with self.subTest(compiled=compiled):
+                compiler._joint_graph = MagicMock() if compiled else None
+                with self.assertRaisesRegex(ValueError, "PP.*deferred"):
+                    compiler.set_requires_replica_sync(False)
+                for required in (True, None):
+                    compiler.set_requires_replica_sync(required)
+                    kwargs = compiler._build_pass_kwargs()
+                    self.assertNotIn("defer_replica_all_reduce", kwargs)
+                    self.assertNotIn("fsdp_unit_order", kwargs)
+                    self.assertEqual(kwargs["dp_replicate_group_name"], "dp_replicate")
+
     def test_trainer_switches_replica_sync_after_compile(self):
         """An explicitly compiled HSDP graph accepts changing microbatch counts."""
         model = _make_model()
@@ -733,6 +754,57 @@ class TestGraphCompilerForwardBackward(unittest.TestCase):
         self.assertFalse(compiler.pass_config.fsdp_enabled)
         for parameter, gradient in zip(model.parameters(), expected):
             torch.testing.assert_close(parameter.grad, gradient, rtol=0, atol=0)
+
+    def test_ddp_keeps_param_grad_mixed_precision(self):
+        """Multi-rank DDP keeps whole params but still applies compute precision."""
+        config = FSDP2Config(
+            wrapper_class=["Linear"],
+            mix_precision=FSDP2MixedPrecisionConfig(param_dtype="bfloat16"),
+        )
+        compiler = GraphCompiler(
+            model=nn.Sequential(_make_model()),
+            train_fn=_mse_train_fn,
+            pass_config=PassConfig(
+                fsdp_enabled=True, dp_mode="ddp", dp_replicate_degree=2
+            ),
+            device=torch.device("cpu"),
+            trainer_config=SimpleNamespace(fsdp_config=config),
+        )
+        mesh = init_device_mesh(
+            "cpu",
+            (2,),
+            mesh_dim_names=("fsdp_replicate",),
+            rank_list=(0, 1),
+            init_backend=False,
+        )
+        x, y = _fixed_batch()
+        with (
+            patch("hyper_parallel.compile.compiler.dist") as dist,
+            patch(
+                "hyper_parallel.compile.compiler.init_device_mesh",
+                return_value=mesh,
+            ),
+            patch.object(compiler, "_register_mesh_group"),
+        ):
+            dist.is_initialized.return_value = True
+            dist.get_world_size.return_value = 2
+            compiler.compile(x=x, y=y)
+        precision = compiler._mixed_precision
+        self.assertIsNotNone(precision)
+        self.assertTrue(precision.has_param_or_grad_casts)
+        gm = compiler._joint_graph.graph_module
+        placeholders = [node for node in gm.graph.nodes if node.op == "placeholder"]
+        self.assertEqual(placeholders[0].meta["fsdp_compute_dtype"], torch.bfloat16)
+        compute_dtypes = {
+            node.meta["val"].dtype
+            for node in gm.graph.nodes
+            if node.op == "call_function"
+            and node.target in (
+                torch.ops.aten.mm.default,
+                torch.ops.aten.addmm.default,
+            )
+        }
+        self.assertIn(torch.bfloat16, compute_dtypes)
 
     def test_tp_precision_uses_live_storage_dtype(self):
         """TP supports FP32 computation with either FP32 or BF16 parameter storage."""
@@ -1184,6 +1256,579 @@ class TestGraphCompilerDeviceMesh(unittest.TestCase):
         comp._pp_group_name = "pp"
         self.assertEqual(comp._build_pass_kwargs()["pp_group_name"], "pp")
 
+    def test_init_device_mesh_pp_reuses_context_pp_mesh(self):
+        """Test PP with a MeshContext reuses ``pp_mesh`` and the stage DP tile."""
+        comp = GraphCompiler(
+            model=_make_model(),
+            train_fn=_mse_train_fn,
+            pass_config=PassConfig(
+                fsdp_enabled=True, pp_enabled=True, pp_degree=2, fsdp_degree=2
+            ),
+            device=torch.device("cpu"),
+        )
+        pp_mesh = MagicMock()
+        pp_mesh.size.return_value = 2
+        pp_mesh.get_group.return_value = "PP_PG"
+        shard_sub = MagicMock()
+        shard_sub.size.return_value = 2
+        shard_sub.get_group.return_value = "SHARD_PG"
+        mock_non_moe = MagicMock()
+        mock_non_moe.mesh_dim_names = ("fsdp_replicate", "fsdp_shard", "tp")
+        mock_non_moe.__getitem__.side_effect = {"fsdp_shard": shard_sub}.__getitem__
+        mesh_context = MagicMock()
+        mesh_context.pp_mesh = pp_mesh
+        mesh_context.pp_size = 2
+        mesh_context.ep_size = 1
+        mesh_context.fsdp_non_moe_mesh = mock_non_moe
+        mesh_context.device_mesh = None
+        mesh_context.dp_replicate_size = 1
+        mesh_context.dp_shard_size = 2
+
+        mock_register = MagicMock()
+        with patch(
+            "hyper_parallel.compile.compiler._register_process_group", mock_register
+        ):
+            comp._init_device_mesh(mesh_context)
+
+        registered = {c.args[0]: c.args[1] for c in mock_register.call_args_list}
+        self.assertEqual(registered, {"pp": "PP_PG", "fsdp": "SHARD_PG"})
+        self.assertEqual(comp._pp_group_name, "pp")
+        self.assertTrue(comp._pp_from_context)
+        self.assertEqual(comp.pass_config.pp_degree, 2)
+        self.assertEqual(comp.pass_config.fsdp_degree, 2)
+        self.assertTrue(comp._build_pass_kwargs()["pp_from_context"])
+
+    def test_init_device_mesh_pp_context_allows_hsdp(self):
+        """Test a context-backed PP hybrid accepts HSDP (per-stage 3-D tile)."""
+        comp = GraphCompiler(
+            model=_make_model(),
+            train_fn=_mse_train_fn,
+            pass_config=PassConfig(
+                fsdp_enabled=True, pp_enabled=True, pp_degree=2, dp_mode="hsdp"
+            ),
+            device=torch.device("cpu"),
+        )
+        pp_mesh = MagicMock()
+        pp_mesh.size.return_value = 2
+        pp_mesh.get_group.return_value = "PP_PG"
+        repl_sub = MagicMock()
+        repl_sub.size.return_value = 2
+        repl_sub.get_group.return_value = "REPL_PG"
+        shard_sub = MagicMock()
+        shard_sub.size.return_value = 2
+        shard_sub.get_group.return_value = "SHARD_PG"
+        mock_non_moe = MagicMock()
+        mock_non_moe.mesh_dim_names = ("fsdp_replicate", "fsdp_shard", "tp")
+        mock_non_moe.__getitem__.side_effect = {
+            "fsdp_replicate": repl_sub,
+            "fsdp_shard": shard_sub,
+            ("fsdp_replicate", "fsdp_shard"): MagicMock(),
+        }.__getitem__
+        mesh_context = MagicMock()
+        mesh_context.pp_mesh = pp_mesh
+        mesh_context.pp_size = 2
+        mesh_context.ep_size = 1
+        mesh_context.fsdp_non_moe_mesh = mock_non_moe
+        mesh_context.device_mesh = None
+        mesh_context.dp_replicate_size = 2
+        mesh_context.dp_shard_size = 2
+
+        mock_register = MagicMock()
+        with patch(
+            "hyper_parallel.compile.compiler._register_process_group", mock_register
+        ):
+            comp._init_device_mesh(mesh_context)
+
+        registered = {c.args[0]: c.args[1] for c in mock_register.call_args_list}
+        self.assertEqual(
+            registered,
+            {"pp": "PP_PG", "dp_replicate": "REPL_PG", "fsdp": "SHARD_PG"},
+        )
+        self.assertEqual(comp.pass_config.dp_mode, "hsdp")
+        self.assertEqual(comp.pass_config.fsdp_degree, 2)
+        self.assertEqual(comp.pass_config.dp_replicate_degree, 2)
+
+    def test_register_mesh_group_idempotent_and_unique(self):
+        """Same PG is idempotent; a different PG gets a unique group name."""
+        registry = {}
+        first_pg, second_pg = object(), object()
+
+        def resolve(name):
+            if name not in registry:
+                raise RuntimeError(f"no group {name}")
+            return registry[name]
+
+        def register(name, group):
+            if name in registry:
+                raise RuntimeError(f"already registered: {name}")
+            registry[name] = group
+
+        first_mesh = MagicMock()
+        first_mesh.get_group.return_value = first_pg
+        second_mesh = MagicMock()
+        second_mesh.get_group.return_value = second_pg
+        comp = GraphCompiler(
+            _make_model(),
+            _mse_train_fn,
+            PassConfig(fsdp_enabled=False),
+            device=torch.device("cpu"),
+        )
+        with (
+            patch(
+                "hyper_parallel.compile.compiler._resolve_process_group",
+                side_effect=resolve,
+            ),
+            patch(
+                "hyper_parallel.compile.compiler._register_process_group",
+                side_effect=register,
+            ),
+        ):
+            self.assertEqual(comp._register_mesh_group("pp", first_mesh), "pp")
+            self.assertEqual(comp._register_mesh_group("pp", first_mesh), "pp")
+            self.assertEqual(comp._register_mesh_group("pp", second_mesh), "pp_1")
+            self.assertEqual(comp._register_mesh_group("pp", second_mesh), "pp_1")
+        self.assertEqual(registry, {"pp": first_pg, "pp_1": second_pg})
+
+    def test_pp_group_name_survives_process_group_collision(self):
+        """Second compiler with a distinct pp PG passes its unique name on."""
+        registry = {}
+        first_pg, second_pg = object(), object()
+
+        def resolve(name):
+            if name not in registry:
+                raise RuntimeError(f"no group {name}")
+            return registry[name]
+
+        def register(name, group):
+            if name in registry:
+                raise RuntimeError(f"already registered: {name}")
+            registry[name] = group
+
+        def make_context(group):
+            pp_mesh = MagicMock()
+            pp_mesh.size.return_value = 2
+            pp_mesh.get_group.return_value = group
+            context = MagicMock()
+            context.pp_mesh = pp_mesh
+            context.pp_size = 2
+            context.ep_size = 1
+            context.tp_size = 1
+            context.cp_size = 1
+            context.dp_replicate_size = 1
+            context.dp_shard_size = 1
+            return context
+
+        def make_compiler():
+            return GraphCompiler(
+                _make_model(),
+                _mse_train_fn,
+                PassConfig(
+                    fsdp_enabled=False, pp_enabled=True, pp_degree=2
+                ),
+                device=torch.device("cpu"),
+            )
+
+        with (
+            patch(
+                "hyper_parallel.compile.compiler._resolve_process_group",
+                side_effect=resolve,
+            ),
+            patch(
+                "hyper_parallel.compile.compiler._register_process_group",
+                side_effect=register,
+            ),
+        ):
+            first = make_compiler()
+            first._init_device_mesh(make_context(first_pg))
+            same = make_compiler()
+            same._init_device_mesh(make_context(first_pg))
+            different = make_compiler()
+            different._init_device_mesh(make_context(second_pg))
+        self.assertEqual(first._pp_group_name, "pp")
+        self.assertEqual(same._pp_group_name, "pp")
+        self.assertEqual(different._pp_group_name, "pp_1")
+        self.assertEqual(
+            different._build_pass_kwargs()["pp_group_name"], "pp_1"
+        )
+
+    def test_source_group_name_is_unique_across_compilers(self):
+        """Source reduction groups avoid colliding with other compilers' groups."""
+        registry = {}
+        first_pg, second_pg = object(), object()
+
+        def resolve(name):
+            if name not in registry:
+                raise RuntimeError(f"no group {name}")
+            return registry[name]
+
+        def register(name, group):
+            if name in registry:
+                raise RuntimeError(f"already registered: {name}")
+            registry[name] = group
+
+        def make_compiler(group):
+            tp = MagicMock(mesh_dim_names=("tp",), rank_list=(0, 1))
+            tp.size.return_value = 2
+            tp.__getitem__.return_value = tp
+            tp.flatten.return_value = tp
+            tp.get_group.return_value = group
+            replica = MagicMock()
+            replica.is_replicate.return_value = True
+            context = MagicMock(
+                dp_size=1, cp_size=1, tp_size=2, loss_parallel=False, vp_size=1
+            )
+            return GraphCompiler(
+                _make_model(),
+                _mse_train_fn,
+                PassConfig(fsdp_enabled=False),
+                device=torch.device("cpu"),
+                mesh_context=context,
+                source_shard_info={"bias": ((replica,), tp)},
+            )
+
+        with (
+            patch(
+                "hyper_parallel.compile.compiler._resolve_process_group",
+                side_effect=resolve,
+            ),
+            patch(
+                "hyper_parallel.compile.compiler._register_process_group",
+                side_effect=register,
+            ),
+        ):
+            first = make_compiler(first_pg)._source_reduction_kwargs()
+            second = make_compiler(second_pg)._source_reduction_kwargs()
+        self.assertEqual(first["source_gradient_groups"], {"bias": "fsdp_source_0"})
+        self.assertEqual(second["source_gradient_groups"], {"bias": "fsdp_source_0_1"})
+
+    def test_init_device_mesh_pp_context_without_fsdp_registers_only_pp_group(self):
+        """Pure PP + TP/CP reuses ``pp_mesh`` without wiring any DP group.
+
+        With ``fsdp_enabled=False`` the compiler still initialises the mesh so
+        the cross-stage ``"pp"`` group exists; TP/CP are read straight from the
+        ``MeshContext`` by the source-layout path, so no FSDP/HSDP tile is bound.
+        """
+        comp = GraphCompiler(
+            model=_make_model(),
+            train_fn=_mse_train_fn,
+            pass_config=PassConfig(
+                fsdp_enabled=False, pp_enabled=True, pp_degree=2
+            ),
+            device=torch.device("cpu"),
+        )
+        pp_mesh = MagicMock()
+        pp_mesh.size.return_value = 2
+        pp_mesh.get_group.return_value = "PP_PG"
+        mesh_context = MagicMock()
+        mesh_context.pp_mesh = pp_mesh
+        mesh_context.pp_size = 2
+        mesh_context.ep_size = 1
+        mesh_context.tp_size = 2
+        mesh_context.cp_size = 1
+        mesh_context.dp_replicate_size = 1
+        mesh_context.dp_shard_size = 1
+
+        mock_register = MagicMock()
+        with patch(
+            "hyper_parallel.compile.compiler._register_process_group", mock_register
+        ):
+            comp._init_device_mesh(mesh_context)
+
+        registered = {c.args[0]: c.args[1] for c in mock_register.call_args_list}
+        self.assertEqual(registered, {"pp": "PP_PG"})
+        self.assertEqual(comp._pp_group_name, "pp")
+        self.assertTrue(comp._pp_from_context)
+        self.assertEqual(comp.pass_config.pp_degree, 2)
+        self.assertIsNone(comp._fsdp_mesh)
+        self.assertIsNone(comp._build_fsdp_plan())
+
+    def test_init_device_mesh_pp_context_promotes_pure_dp_to_ddp(self):
+        """PP + pure DP replica (shard=1) is promoted to effective DDP.
+
+        With ``dp_shard_size=1`` the sharded-DP intent is off, so a
+        ``dp_replicate_size>1`` topology has no pass to reduce the replicate
+        axis. The compiler must promote it to ``dp_mode="ddp"`` and register the
+        ``dp_replicate`` group so ``FSDPPass`` all-reduces gradients (matching
+        eager ``fully_shard``) instead of leaving replicas unsynchronized.
+        """
+        comp = GraphCompiler(
+            model=_make_model(),
+            train_fn=_mse_train_fn,
+            pass_config=PassConfig(
+                fsdp_enabled=False, pp_enabled=True, pp_degree=2
+            ),
+            device=torch.device("cpu"),
+        )
+        pp_mesh = MagicMock()
+        pp_mesh.size.return_value = 2
+        pp_mesh.get_group.return_value = "PP_PG"
+        repl_sub = MagicMock()
+        repl_sub.size.return_value = 2
+        repl_sub.get_group.return_value = "REPL_PG"
+        mock_non_moe = MagicMock()
+        mock_non_moe.mesh_dim_names = ("fsdp_replicate", "fsdp_shard", "tp")
+        mock_non_moe.__getitem__.side_effect = {"fsdp_replicate": repl_sub}.__getitem__
+        mesh_context = MagicMock()
+        mesh_context.pp_mesh = pp_mesh
+        mesh_context.pp_size = 2
+        mesh_context.ep_size = 1
+        mesh_context.fsdp_non_moe_mesh = mock_non_moe
+        mesh_context.device_mesh = None
+        mesh_context.tp_size = 1
+        mesh_context.cp_size = 1
+        mesh_context.dp_replicate_size = 2
+        mesh_context.dp_shard_size = 1
+
+        mock_register = MagicMock()
+        with patch(
+            "hyper_parallel.compile.compiler._register_process_group", mock_register
+        ):
+            comp._init_device_mesh(mesh_context)
+
+        registered = {c.args[0]: c.args[1] for c in mock_register.call_args_list}
+        self.assertEqual(registered, {"pp": "PP_PG", "dp_replicate": "REPL_PG"})
+        self.assertTrue(comp.pass_config.fsdp_enabled)
+        self.assertEqual(comp.pass_config.dp_mode, "ddp")
+        self.assertEqual(comp.pass_config.dp_replicate_degree, 2)
+        self.assertEqual(comp._pp_group_name, "pp")
+
+    def test_needs_mesh_init_true_for_pp_enabled_context(self):
+        """A PP-enabled context must initialise even when ``pp_size==1``.
+
+        Returning False here would skip ``_init_pp_from_context`` (and thus the
+        ``pp_size`` / ``pp_degree`` validation and ``_reject_shard_without_fsdp``)
+        and let ``PpPass`` split the world (DP) ranks into pipeline stages on
+        its fallback group. The gate must let the init flow reject the mismatch.
+        """
+        mesh_context = MagicMock(vp_size=1)
+        mesh_context.pp_size = 1
+        mesh_context.dp_shard_size = 1
+        mesh_context.dp_replicate_size = 1
+        comp = GraphCompiler(
+            model=_make_model(),
+            train_fn=_mse_train_fn,
+            pass_config=PassConfig(fsdp_enabled=False, pp_enabled=True),
+            device=torch.device("cpu"),
+            mesh_context=mesh_context,
+        )
+        self.assertTrue(comp._needs_mesh_init())
+
+    def test_init_device_mesh_pp_context_rejects_pp_size_one(self):
+        """``pp_enabled=True`` against a ``pp_size==1`` context fails loudly.
+
+        A context with no PP axis cannot host pipeline stages; the compiler must
+        reject it instead of silently treating the DP ranks as PP stages.
+        """
+        comp = GraphCompiler(
+            model=_make_model(),
+            train_fn=_mse_train_fn,
+            pass_config=PassConfig(fsdp_enabled=False, pp_enabled=True, pp_degree=4),
+            device=torch.device("cpu"),
+        )
+        mesh_context = MagicMock()
+        mesh_context.pp_size = 1
+        mesh_context.ep_size = 1
+        mesh_context.tp_size = 1
+        mesh_context.cp_size = 1
+        mesh_context.dp_replicate_size = 1
+        mesh_context.dp_shard_size = 4
+
+        mock_register = MagicMock()
+        with patch(
+            "hyper_parallel.compile.compiler._register_process_group", mock_register
+        ):
+            with self.assertRaisesRegex(ValueError, "pp_size>1"):
+                comp._init_device_mesh(mesh_context)
+        mock_register.assert_not_called()
+
+    def test_needs_mesh_init_promotes_non_pp_replica_only_dp(self):
+        """A non-PP shard-less replicate mesh must initialise ``dp_replicate``.
+
+        Without PP, ``_resolve_fsdp_intent`` disables FSDP because it keys on
+        the shard size, so a pure-DP mesh (shard=1, replicate>1) would otherwise
+        never register a group or all-reduce gradients. The compile gate must
+        still initialise the mesh so the promotion below can happen.
+        """
+        mesh_context = MagicMock(vp_size=1)
+        mesh_context.ep_size = 1
+        mesh_context.dp_replicate_size = 2
+        mesh_context.dp_shard_size = 1
+        comp = GraphCompiler(
+            model=_make_model(),
+            train_fn=_mse_train_fn,
+            pass_config=PassConfig(fsdp_enabled=False),
+            device=torch.device("cpu"),
+            mesh_context=mesh_context,
+        )
+        self.assertTrue(comp._needs_mesh_init())
+
+        mesh_context.dp_replicate_size = 1
+        self.assertFalse(comp._needs_mesh_init())
+
+        # A sharding mesh must still reach the conflict check (and be rejected),
+        # not silently skip mesh init and leave its shards unsynchronized.
+        mesh_context.dp_shard_size = 2
+        self.assertTrue(comp._needs_mesh_init())
+
+    def test_init_device_mesh_rejects_non_pp_shard_without_fsdp(self):
+        """A non-PP sharding mesh with fsdp_enabled=False is a conflict."""
+        comp = GraphCompiler(
+            model=_make_model(),
+            train_fn=_mse_train_fn,
+            pass_config=PassConfig(fsdp_enabled=False),
+            device=torch.device("cpu"),
+        )
+        mesh_context = MagicMock()
+        mesh_context.ep_size = 1
+        mesh_context.dp_replicate_size = 2
+        mesh_context.dp_shard_size = 2
+
+        mock_register = MagicMock()
+        with patch(
+            "hyper_parallel.compile.compiler._register_process_group", mock_register
+        ):
+            with self.assertRaisesRegex(ValueError, "needs sharded DP"):
+                comp._init_device_mesh(mesh_context)
+        mock_register.assert_not_called()
+        self.assertFalse(comp.pass_config.fsdp_enabled)
+
+    def test_init_device_mesh_promotes_non_pp_pure_dp_to_ddp(self):
+        """A non-PP ``dp_shard_size==1`` replicate mesh runs as effective DDP."""
+        comp = GraphCompiler(
+            model=_make_model(),
+            train_fn=_mse_train_fn,
+            pass_config=PassConfig(fsdp_enabled=False),
+            device=torch.device("cpu"),
+        )
+        repl_sub = MagicMock()
+        repl_sub.size.return_value = 2
+        repl_sub.get_group.return_value = "REPL_PG"
+        mock_non_moe = MagicMock()
+        mock_non_moe.mesh_dim_names = ("fsdp_replicate", "fsdp_shard", "tp")
+        mock_non_moe.__getitem__.side_effect = {"fsdp_replicate": repl_sub}.__getitem__
+        mesh_context = MagicMock()
+        mesh_context.ep_size = 1
+        mesh_context.fsdp_non_moe_mesh = mock_non_moe
+        mesh_context.device_mesh = None
+        mesh_context.dp_replicate_size = 2
+        mesh_context.dp_shard_size = 1
+
+        mock_register = MagicMock()
+        with patch(
+            "hyper_parallel.compile.compiler._register_process_group", mock_register
+        ):
+            comp._init_device_mesh(mesh_context)
+
+        registered = {c.args[0]: c.args[1] for c in mock_register.call_args_list}
+        self.assertEqual(registered, {"dp_replicate": "REPL_PG"})
+        self.assertTrue(comp.pass_config.fsdp_enabled)
+        self.assertEqual(comp.pass_config.dp_mode, "ddp")
+        self.assertEqual(comp.pass_config.dp_replicate_degree, 2)
+        self.assertEqual(
+            comp._build_pass_kwargs()["dp_replicate_group_name"], "dp_replicate"
+        )
+
+    def test_compile_promotes_replica_only_dp_with_ep(self) -> None:
+        """Dense DDP and replicated experts use distinct groups even with both shard sizes one."""
+        dense = MagicMock(mesh_dim_names=("fsdp_replicate", "fsdp_shard", "tp"))
+        dense["fsdp_replicate"].size.return_value = 4
+        expert = MagicMock(mesh_dim_names=("edp_replicate", "edp_shard", "ep"))
+        axes = {name: MagicMock() for name in ("edp_shard", "edp_replicate", ("edp_replicate", "edp_shard"))}
+        axes["edp_shard"].size.return_value = 1
+        axes["edp_replicate"].size.return_value = 2
+        expert.__getitem__.side_effect = axes.__getitem__
+        context = MeshContext(
+            dp_size=4, dp_replicate_size=4, dp_shard_size=1, ep_size=2, edp_shard_size=1,
+            fsdp_non_moe_mesh=dense, fsdp_moe_mesh=expert,
+        )
+        model = nn.Sequential(_make_model(), _make_model())
+        model[1].local_expert_count = 1
+        compiler = GraphCompiler(
+            model, _mse_train_fn, PassConfig(fsdp_enabled=False), device=torch.device("cpu"), mesh_context=context,
+        )
+        x, y = _fixed_batch()
+        with (
+            patch("hyper_parallel.compile.compiler.dist.is_initialized", return_value=True),
+            patch("hyper_parallel.compile.compiler.dist.get_world_size", return_value=4),
+            patch("hyper_parallel.compile.compiler._register_process_group"),
+            patch("hyper_parallel.compile.compiler.PassPipeline.run", side_effect=lambda graph, **kwargs: graph) as run,
+        ):
+            compiler.compile(x=x, y=y)
+
+        self.assertTrue(compiler.pass_config.fsdp_enabled)
+        self.assertEqual(compiler.pass_config.dp_mode, "ddp")
+        self.assertEqual(compiler.pass_config.dp_replicate_degree, 4)
+        kwargs = run.call_args.kwargs
+        self.assertEqual(kwargs["dp_replicate_group_name"], "dp_replicate")
+        spec = kwargs["fsdp_plan"].spec("1.weight")
+        self.assertEqual((spec.mode, spec.degree), ("replicate", 1))
+        self.assertEqual((spec.replicate_group_name, spec.replicate_degree), ("fsdp_expert_replicate", 2))
+
+    def test_build_fsdp_plan_hsdp_carries_replicate_axis(self):
+        """HSDP shard-unit specs must also all-reduce on ``dp_replicate``."""
+        comp = GraphCompiler(
+            model=_make_model(),
+            train_fn=_mse_train_fn,
+            pass_config=PassConfig(
+                fsdp_enabled=True, dp_mode="hsdp", fsdp_degree=2, dp_replicate_degree=2
+            ),
+            device=torch.device("cpu"),
+        )
+        comp._parameter_groups = {"weight": ("fsdp_unit_0", 2)}
+        spec = comp._build_fsdp_plan().spec("weight")
+        self.assertEqual((spec.group_name, spec.degree), ("fsdp_unit_0", 2))
+        self.assertEqual(
+            (spec.replicate_group_name, spec.replicate_degree), ("dp_replicate", 2)
+        )
+        self.assertEqual(spec.mode, "shard")
+
+    def test_build_fsdp_plan_ddp_replicates_on_dp_replicate(self):
+        """DDP must reduce the full gradient on ``dp_replicate``, not shard."""
+        comp = GraphCompiler(
+            model=_make_model(),
+            train_fn=_mse_train_fn,
+            pass_config=PassConfig(
+                fsdp_enabled=True, dp_mode="ddp", dp_replicate_degree=4
+            ),
+            device=torch.device("cpu"),
+        )
+        comp._parameter_groups = {"weight": ("fsdp_unit_0", 1)}
+        spec = comp._build_fsdp_plan().spec("weight")
+        self.assertEqual(
+            (spec.group_name, spec.degree, spec.mode),
+            ("dp_replicate", 4, "replicate"),
+        )
+        self.assertIsNone(spec.replicate_group_name)
+
+    def test_build_fsdp_plan_ddp_keeps_expert_edp_axes(self):
+        """DDP must not collapse expert params onto the dense replicate group."""
+        comp = GraphCompiler(
+            model=_make_model(),
+            train_fn=_mse_train_fn,
+            pass_config=PassConfig(
+                fsdp_enabled=True, dp_mode="ddp", dp_replicate_degree=4
+            ),
+            device=torch.device("cpu"),
+        )
+        comp._parameter_groups = {
+            "dense": ("fsdp_unit_0", 1),
+            "expert": ("fsdp_unit_1", 2),
+        }
+        comp._expert_param_names = {"expert"}
+        comp._expert_fsdp_mesh = MagicMock()
+        comp._expert_shard_degree = 2
+        comp._expert_replicate_group_name = "fsdp_expert_replicate"
+        comp._expert_replicate_degree = 2
+        plan = comp._build_fsdp_plan()
+        dense = plan.spec("dense")
+        self.assertEqual((dense.group_name, dense.degree, dense.mode), ("dp_replicate", 4, "replicate"))
+        expert = plan.spec("expert")
+        self.assertEqual((expert.group_name, expert.degree), ("fsdp_unit_1", 2))
+        self.assertEqual(
+            (expert.replicate_group_name, expert.replicate_degree),
+            ("fsdp_expert_replicate", 2),
+        )
+
     def test_build_pass_kwargs_hands_gradient_policy_to_fsdp_pass(self):
         """Forward the DP loss domain independently of the expert group size."""
         context = MagicMock(dp_size=8, cp_size=1, tp_size=1, loss_parallel=False, ep_size=4,
@@ -1228,6 +1873,37 @@ class TestGraphCompilerDeviceMesh(unittest.TestCase):
         self.assertEqual(kwargs["source_gradient_groups"], {"bias": "fsdp_source_0"})
         register.assert_called_once_with("fsdp_source_0", tp)
         self.assertIs(comp.source_layout_for_parameter("alias"), source["weight"])
+
+    def test_tp_source_policies_without_fsdp_are_forwarded(self):
+        """PP+TP with DP disabled still forwards source scaling and TP all-reduce."""
+        model = _make_model()
+        replica, shard = MagicMock(), MagicMock()
+        replica.is_replicate.return_value = True
+        shard.is_replicate.return_value = False
+        tp = MagicMock(mesh_dim_names=("tp",), rank_list=(0, 1))
+        tp.size.return_value = 2
+        tp.__getitem__.return_value = tp
+        tp.flatten.return_value = tp
+        source = {"weight": ((shard,), tp), "bias": ((replica,), tp)}
+        context = MagicMock(
+            dp_size=1, cp_size=1, tp_size=2, pp_size=2, loss_parallel=False, vp_size=1
+        )
+        comp = GraphCompiler(
+            model,
+            _mse_train_fn,
+            PassConfig(fsdp_enabled=False, pp_enabled=True, pp_degree=2),
+            mesh_context=context,
+            source_shard_info=source,
+        )
+        with patch.object(comp, "_register_mesh_group") as register:
+            kwargs = comp._build_pass_kwargs()
+        self.assertEqual(set(kwargs["gradient_reductions"]), {"weight", "bias"})
+        self.assertTrue(all(
+            policy.reduce_op == "sum" and policy.divisor == 2
+            for policy in kwargs["gradient_reductions"].values()
+        ))
+        self.assertEqual(kwargs["source_gradient_groups"], {"bias": "fsdp_source_0"})
+        register.assert_called_once_with("fsdp_source_0", tp)
 
     def test_tp_requires_source_layout_before_capture(self):
         """Localized TP parameters cannot silently lose their gradient-sync semantics."""

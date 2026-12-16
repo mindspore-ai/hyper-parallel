@@ -90,6 +90,7 @@ class TestPassPipelineBuild(unittest.TestCase):
             names,
             (f"FSDPPass should be skipped when fsdp_enabled=False, got passes {names}"),
         )
+        self.assertIn("SourceGradientReductionPass", names)
         self.assertIn("AutoOverlapPass", names)
 
     def test_overlap_disabled_skips_auto_overlap_pass(self):
