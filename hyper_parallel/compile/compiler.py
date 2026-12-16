@@ -159,6 +159,7 @@ class GraphCompiler:
         self.source_shard_info = source_shard_info
         self._fsdp_mesh = None
         self._expert_fsdp_mesh = None
+        self._external_params = {}
         self._expert_shard_degree: Optional[int] = None
         self._expert_replicate_group_name: Optional[str] = None
         self._expert_replicate_degree: int = 1
@@ -362,7 +363,12 @@ class GraphCompiler:
         """Reject unsupported ownership and dynamic pipeline combinations."""
         external = get_model_external_state(self.model)
         if external is not None and external.parameters:
-            raise ValueError("GraphCompiler does not support externally managed parameters yet")
+            if not callable(getattr(external, "capture_graph_gradients", None)):
+                raise ValueError("GraphCompiler does not support externally managed parameters yet")
+            if self.pass_config.pp_enabled or getattr(self._mesh_context, "vp_size", 1) > 1:
+                raise ValueError("Graph Host Engram requires VP=1 and PP=1")
+            external.check_identities()
+            self._external_params = {param: name for name, param in external.parameters.items()}
 
         # Validate the terminal backend before tracing / partitioning mutates
         # the live model, so a missing DVM backend fails on a retry-safe state.
@@ -391,6 +397,8 @@ class GraphCompiler:
         manager = FSDP2Manager(config, mesh, self._fp32_main_params)
         policy, modules = manager.mixed_precision_bindings(self.model, self.source_shard_info)
         mixed_precision = GraphMixedPrecision(self.model, policy, modules)
+        for name in self._external_params.values():
+            mixed_precision.parameter_dtypes.pop(name, None)
         # Module I/O casts can still apply with the existing communication schedule.
         if not mixed_precision.has_param_or_grad_casts:
             return mixed_precision
@@ -482,6 +490,9 @@ class GraphCompiler:
         if joint_graph.input_guards is not None:
             joint_graph.input_guards.refresh()
         self._joint_graph = joint_graph
+        if self._external_params:
+            external = get_model_external_state(self.model)
+            external.bind_graph_layouts(self.parameter_layouts, joint_graph.graph_module)
         hooks, self._post_compile_hooks = self._post_compile_hooks, []
         self._run_post_compile_hooks([self._init_replica_gradients, *hooks])
 
@@ -1102,6 +1113,8 @@ class GraphCompiler:
             self._init_mesh_from_context(context, self.pass_config.dp_mode, register_groups=False)
         layouts = {}
         for name, parameter in parameters.items():
+            if parameter in self._external_params:
+                continue
             # Frozen parameters still need a layout: they carry no gradient, but
             # checkpoint export/DCP still gather and chop their weights, so they
             # cannot be skipped here (grad clipping filters them separately).
@@ -1631,6 +1644,8 @@ class GraphCompiler:
                     replicate_group_name=self._expert_replicate_group_name,
                     replicate_degree=self._expert_replicate_degree,
                 )
+        for name in self._external_params.values():
+            specs[name] = FsdpParamSpec("external", 1, mode="skip")
         return FsdpPlan(specs) if specs else None
 
     def _should_defer_replica_all_reduce(self) -> bool:
@@ -1799,6 +1814,10 @@ class GraphCompiler:
         grads.reverse()
         for param in trainable:
             grad = grads.pop()
+            if param in self._external_params:
+                external = get_model_external_state(self.model)
+                external.accumulate_graph_gradient(self._external_params[param], grad)
+                continue
             if grad is None:
                 continue
             if precision is not None and not use_main:

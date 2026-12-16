@@ -50,6 +50,7 @@ class HostEngramTable(nn.Module):
         self.max_sparse_rows_per_step = max_sparse_rows_per_step
         self.partition: VocabPartition | None = None
         self.lookup_compute_dtype = torch.float32
+        self.graph_rows = None
         self.pending_chunks: list[tuple[torch.Tensor, torch.Tensor]] = []
         self.pending: torch.Tensor | None = None
         self.pending_error: str | None = None

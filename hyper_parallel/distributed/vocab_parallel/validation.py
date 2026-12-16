@@ -19,6 +19,7 @@ from __future__ import annotations
 import torch
 import torch.distributed as dist
 
+from hyper_parallel.core.utils.communication import differentiable_all_reduce
 from hyper_parallel.distributed.mesh import MeshContext
 from .partition import VocabPartition
 
@@ -30,14 +31,19 @@ def communication_device(mesh: object) -> torch.device:
 
 def stage_reduce_scalar(
     value: torch.Tensor, mesh_context: MeshContext | None, op: dist.ReduceOp = dist.ReduceOp.SUM,
+    *, functional: bool = False,
 ) -> torch.Tensor:
-    """Reduce a scalar across the current PP stage in mesh-axis order."""
+    """Reduce a scalar in mesh-axis order, returning the result for functional graph capture."""
     mesh = getattr(mesh_context, "device_mesh", None)
     if mesh is None:
         return value
     for name in mesh.mesh_dim_names or ():
         axis = mesh[name]
-        if axis.size() > 1:
+        if axis.size() <= 1:
+            continue
+        if functional:
+            value = differentiable_all_reduce(value, op, axis.get_group())
+        else:
             dist.all_reduce(value, op=op, group=axis.get_group())
     return value
 

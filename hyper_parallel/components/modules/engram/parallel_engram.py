@@ -18,8 +18,10 @@ from __future__ import annotations
 from typing import Any
 import torch
 import torch.distributed as dist
+from torch import _assert_async
+from hyper_parallel.distributed.parallel_tracing import parallel_region
 from hyper_parallel.distributed.vocab_parallel import vocab_lookup
-from hyper_parallel.distributed.vocab_parallel.validation import communication_device
+from hyper_parallel.distributed.vocab_parallel.validation import communication_device, stage_reduce_scalar
 
 from .ngram_hash_mapping import NgramHashMapping
 
@@ -123,7 +125,11 @@ class HostRowsFn(torch.autograd.Function):
             grad_rows: Gradient values for requested rows.
         """
         (local_ids,) = ctx.saved_tensors
-        ctx.table.append_rows(local_ids, grad_rows.float().contiguous())
+        rows = (local_ids, grad_rows.float().contiguous())
+        if ctx.table.graph_rows is None:
+            ctx.table.append_rows(*rows)
+        else:
+            ctx.table.graph_rows.gradients.append(rows)
         return None, None, None
 
 
@@ -141,19 +147,31 @@ def host_lookup(table: Any, global_ids: torch.Tensor) -> torch.Tensor:
         raise RuntimeError("Host Engram weight must remain CPU FP32")
     flat_ids = global_ids.reshape(-1).long()
     unique_ids, inverse = torch.unique(flat_ids, sorted=True, return_inverse=True)
-    table.lookup_requests += flat_ids.numel()
-    table.lookup_unique_ids += unique_ids.numel()
+    capture = table.graph_rows
 
     def lookup_owner_rows(local_ids: torch.Tensor) -> torch.Tensor:
         owner_values = HostRowsFn.apply(table.weight, local_ids.to("cpu"), table)
         transfer_values = owner_values.to(table.lookup_compute_dtype)
         value_bytes = transfer_values.numel() * transfer_values.element_size()
-        table.host_to_device_bytes += value_bytes
+        if capture is None:
+            table.host_to_device_bytes += value_bytes
         if partition.vp_size > 1:
             table.forward_a2a_bytes += unique_ids.numel() * unique_ids.element_size() + value_bytes
         return transfer_values.to(global_ids.device)
 
-    unique_values = vocab_lookup(unique_ids, lookup_owner_rows, partition=partition, sorted_ids=True)
+    if capture is not None:
+        # VP=1: keep the stage-wide bounds check in the graph without reading
+        # a data-dependent scalar in Python during tracing.
+        invalid = ((flat_ids < 0) | (flat_ids >= partition.logical_rows)).any().int()
+        invalid = stage_reduce_scalar(invalid, partition.mesh_context, dist.ReduceOp.MAX, functional=True)
+        _assert_async(invalid.cpu() == 0, "Host Engram row outside the logical table")
+        with parallel_region("host_lookup", (capture.name, len(capture.lookups))):
+            unique_values = lookup_owner_rows(unique_ids)
+        capture.lookups.append((flat_ids.numel(), unique_ids.numel()))
+    else:
+        table.lookup_requests += flat_ids.numel()
+        table.lookup_unique_ids += unique_ids.numel()
+        unique_values = vocab_lookup(unique_ids, lookup_owner_rows, partition=partition, sorted_ids=True)
     return unique_values.index_select(0, inverse).reshape(*global_ids.shape, table.width)
 
 

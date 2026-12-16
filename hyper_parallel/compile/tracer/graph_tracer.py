@@ -78,6 +78,8 @@ from torch.fx.passes.runtime_assert import insert_deferred_runtime_asserts
 from torch.fx.traceback import preserve_node_meta
 from torch.nn.utils import stateless
 
+from hyper_parallel.models.external_state import get_model_external_state
+
 from ..mixed_precision import GraphMixedPrecision
 from .dynamic_shapes import InputGuards, build_symbolic_inputs
 
@@ -530,6 +532,8 @@ def _make_fwd_bwd_fn(
     # enclosing scope through this box (plain closure writes cannot escape
     # the nested ``def``); the keys are attached to the GraphModule below.
     loss_dict_keys_box: list[str] = []
+    external = get_model_external_state(model)
+    capture = getattr(external, "capture_graph_gradients", None)
 
     def _fwd_bwd_fn(*plain_args):
         state_wrapped = plain_args[:num_state_inputs]
@@ -545,6 +549,7 @@ def _make_fwd_bwd_fn(
         with (
             _reparametrize_train_state(model, model_state),
             _patch_engine_backward(),
+            (capture() if capture else contextlib.nullcontext({})) as sparse_grads,
         ):
             out = train_fn(model, **user_args)
 
@@ -575,6 +580,9 @@ def _make_fwd_bwd_fn(
         # Replace None grads with zeros so the output arity is stable.
         processed_grads = []
         for (name, param), grad in zip(params.items(), grads):
+            if name in sparse_grads:
+                processed_grads.append(sparse_grads[name])
+                continue
             if grad is None:
                 grad = torch.zeros_like(param)
             if mixed_precision is not None:

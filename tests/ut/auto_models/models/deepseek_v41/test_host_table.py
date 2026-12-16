@@ -20,12 +20,13 @@ from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 from torch.utils.checkpoint import DefaultDeviceType, checkpoint
 from safetensors.torch import save_file
 
+from hyper_parallel.compile.compiler import GraphCompiler, PassConfig
 from hyper_parallel.components.modules.engram import EngramModule, NgramHashMapping, Engram
 from hyper_parallel.components.checkpoint.weight_conversion import WeightRenaming
 from hyper_parallel.components.modules.engram.host_engram import HostEngramModule
@@ -76,6 +77,99 @@ class TestHostEngramTable(unittest.TestCase):
         self.assertEqual(pending.dtype, torch.float32)
         torch.testing.assert_close(pending.to_dense()[2], torch.tensor([2.0, 2.0]))
 
+    @staticmethod
+    def _graph_table(mesh_context=None):
+        table = HostEngramTable(
+            source_weight=torch.nn.Parameter(torch.empty((16, 2), device="meta")), logical_rows=15,
+        )
+        table.bind_planned_shard(vp_rank=0, vp_size=1, compute_dtype=torch.bfloat16, mesh_context=mesh_context)
+        torch.utils.swap_tensors(table.weight, torch.nn.Parameter(torch.arange(32).float().view(16, 2)))
+        return table
+
+    def _graph_lookup(self, mesh_context=None):
+        table = self._graph_table(mesh_context)
+        model = torch.nn.Module()
+        model.embed = table
+        model._hp_external_state = DeepseekV41HostState(model, {"embed": table}, None)
+        config = PassConfig(fsdp_enabled=False)
+        compiler = GraphCompiler(model, lambda module, ids: module.embed(ids).float().sum(),
+                                 pass_config=config, device=torch.device("cpu"))
+        return model, compiler
+
+    def test_graph_returns_only_touched_rows(self):
+        """Feature: Joint graph Host Engram.
+        Description: Replay the graph with repeated IDs and a different number of unique rows.
+        Expectation: No dense table gradient or trace-time updates, exact sparse accumulation.
+        """
+        model, compiler = self._graph_lookup()
+        ids = torch.tensor([2, 10, 2])
+        compiler.compile(ids=ids)
+        self.assertFalse(model.embed.pending_chunks)
+        compiler.forward_backward(ids=ids)
+        compiler.forward_backward(ids=torch.tensor([2, 2, 2]))
+        self.assertIsNone(model.embed.weight.grad)
+        # Row 15 is physically allocated for padding but outside the logical table.
+        with self.assertRaisesRegex(RuntimeError, "outside the logical table"):
+            compiler.forward_backward(ids=torch.tensor([2, 15, 2]))
+        self.assertEqual(model.embed.lookup_requests, 6)
+        self.assertEqual(model.embed.lookup_unique_ids, 3)
+        pending = model.embed.coalesce_pending()
+        self.assertEqual(pending.dtype, torch.float32)
+        torch.testing.assert_close(pending.indices(), torch.tensor([[2, 10]]))
+        torch.testing.assert_close(pending.values(), torch.tensor([[5., 5.], [1., 1.]]))
+
+    def test_graph_rejects_remote_invalid_row(self):
+        """Feature: Joint graph Host Engram.
+        Description: A peer reports a bad row while the local input is valid.
+        Expectation: The functional MAX result rejects this rank before sparse accumulation.
+        """
+        mesh = MagicMock(mesh_dim_names=("dp",))
+        mesh["dp"].size.return_value = 2
+        model, compiler = self._graph_lookup(SimpleNamespace(device_mesh=mesh))
+        with patch("hyper_parallel.distributed.vocab_parallel.validation.differentiable_all_reduce",
+                   side_effect=lambda value, op, group: torch.ones_like(value)) as reduce:
+            with self.assertRaisesRegex(RuntimeError, "outside the logical table"):
+                compiler.forward_backward(ids=torch.tensor([2, 2, 3]))
+        self.assertEqual(reduce.call_args.args[1], torch.distributed.ReduceOp.MAX)
+        self.assertFalse(model.embed.pending_chunks)
+        self.assertEqual(model.embed.lookup_requests, 0)
+
+    def test_graph_recomputes_only_requested_rows(self):
+        """Feature: Host Engram activation checkpointing.
+        Description: Recompute a table lookup used in a nonlinear block.
+        Expectation: Count both forward reads and append each row gradient only once.
+        """
+        table = self._graph_table()
+        config = PassConfig(fsdp_enabled=False, ac_mode="selective", ac_selective_recompute_modules=["block"])
+        model = torch.nn.Module()
+        model.block = torch.nn.Sequential(table, torch.nn.SiLU())
+        model._hp_external_state = DeepseekV41HostState(model, {"block.0": table}, None)
+        compiler = GraphCompiler(model, lambda module, ids: module.block(ids).sum(), pass_config=config,
+                                 device=torch.device("cpu"))
+        compiler.forward_backward(ids=torch.tensor([2, 2, 3]))
+        self.assertEqual(table.lookup_requests, 6)
+        self.assertEqual(table.lookup_unique_ids, 4)
+        self.assertEqual(len(table.pending_chunks), 1)
+
+    def test_graph_rejects_sharded_host_table_without_mesh(self):
+        """Feature: Joint graph Host Engram.
+        Description: Compile a VP2 table directly without a compiler mesh context.
+        Expectation: Reject the table before treating global row IDs as local offsets.
+        """
+        model = torch.nn.Module()
+        table = model.embed = HostEngramTable(
+            source_weight=torch.nn.Parameter(torch.empty((16, 2), device="meta")), logical_rows=16,
+        )
+        table.weight = torch.nn.Parameter(torch.empty((8, 2), device="meta"))
+        table.bind_planned_shard(vp_rank=1, vp_size=2, vp_group=mock_vp_group(2, 1))
+        torch.utils.swap_tensors(table.weight, torch.nn.Parameter(torch.arange(16, 32).float().view(8, 2)))
+        model._hp_external_state = DeepseekV41HostState(model, {"embed": table}, None)
+        compiler = GraphCompiler(model, lambda module, ids: module.embed(ids).sum(), device=torch.device("cpu"))
+        with self.assertRaisesRegex(ValueError, "Graph Host Engram requires VP=1"):
+            compiler.compile(ids=torch.tensor([2, 2, 3]))
+        self.assertIsNone(table.graph_rows)
+        self.assertFalse(table.pending_chunks)
+
     def test_host_precision_modes_require_matching_reduction(self):
         """Accept the two supported dense precision policies.
 
@@ -88,7 +182,8 @@ class TestHostEngramTable(unittest.TestCase):
             cast_forward_inputs=False, output_dtype=None,
         )
         manager = SimpleNamespace(config=SimpleNamespace(mix_precision=precision))
-        setup = SimpleNamespace(fp32_main_params=False)
+        setup = SimpleNamespace(fp32_main_params=False, strategy_config=manager.config)
+        _validate_external_state_build(object(), False, setup, None, torch.bfloat16)
         _validate_external_state_build(object(), False, setup, manager, torch.bfloat16)
         with self.assertRaisesRegex(ValueError, "bfloat16 reduction policy"):
             precision.reduce_dtype = "float32"

@@ -16,18 +16,21 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 import hashlib
 import logging
 import os
 import time
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 import torch
 import torch.distributed as dist
 from torch import nn
 
+from hyper_parallel.core.dtensor.layout import Layout
 from hyper_parallel.core.dtensor.placement_types import Shard
 from hyper_parallel.core.utils.clip_grad import (
     build_norm_shard_plan,
@@ -61,6 +64,15 @@ logger = logging.getLogger(__name__)
 
 _BYTES_PER_GIB = 1 << 30
 _HOST_WEIGHT_WARNING_GIB = 500
+_GraphOutput = tuple[list[tuple[int, int]], list[tuple[torch.Tensor, torch.Tensor]]]
+
+
+class _GraphRows(NamedTuple):
+    """Keep lookup sizes in forward order, independent of backward gradient chunks."""
+
+    name: str
+    lookups: list[tuple[int, int]]
+    gradients: list[tuple[torch.Tensor, torch.Tensor]]
 
 
 class HostEngramState:
@@ -77,6 +89,60 @@ class HostEngramState:
         self.optimizer = None
         self.sparse_optimizer = None
         self.norm_shard_plan = None
+        self._lookup_replays = Counter()
+        self._transfer_replays = Counter()
+
+    def bind_graph_layouts(
+        self, layouts: Mapping[nn.Parameter, Layout] | None, graph_module: torch.fx.GraphModule,
+    ) -> None:
+        """Bind dense shard coverage and count lookup work replayed by checkpointing."""
+        # Recomputed reads and transfers need not coincide under selective checkpointing.
+        self._lookup_replays.clear()
+        self._transfer_replays.clear()
+        for node in graph_module.graph.nodes:
+            if not node.meta.get("ac_recomputed"):
+                continue
+            key = node.meta.get("custom", {}).get("host_lookup")
+            if key is None:
+                continue
+            if node.target == torch.ops.aten.index_select.default:
+                self._lookup_replays[key] += 1
+            device = node.kwargs.get("device")
+            if device is not None and torch.device(device).type != "cpu":
+                self._transfer_replays[key] += 1
+        self.norm_shard_plan = build_norm_shard_plan(
+            self.model, self.parameters.values(), self.mesh_context, layouts,
+        )
+
+    def accumulate_graph_gradient(self, name: str, output: _GraphOutput) -> None:
+        """Account for forward work, then accumulate each row gradient exactly once."""
+        table = self.tables[name.removesuffix(".weight")]
+        lookups, gradients = output
+        for index, (requests, unique) in enumerate(lookups):
+            key = (name, index)
+            reads = 1 + self._lookup_replays[key]
+            transfers = 1 + self._transfer_replays[key]
+            table.lookup_requests += requests * reads
+            table.lookup_unique_ids += unique * reads
+            table.host_to_device_bytes += unique * table.width * table.lookup_compute_dtype.itemsize * transfers
+        for ids, rows in gradients:
+            table.append_rows(ids, rows)
+
+    @contextmanager
+    def capture_graph_gradients(self) -> Iterator[dict[str, _GraphOutput]]:
+        """Capture lookup sizes and row gradients without mutating live counters or buffers."""
+        if any(table.vp_size != 1 for table in self.tables.values()):
+            raise ValueError("Graph Host Engram requires VP=1")
+        rows = {}
+        try:
+            for name, table in self.tables.items():
+                key = f"{name}.weight"
+                table.graph_rows = _GraphRows(key, [], [])
+                rows[key] = (table.graph_rows.lookups, table.graph_rows.gradients)
+            yield rows
+        finally:
+            for table in self.tables.values():
+                table.graph_rows = None
 
     def check_identities(self) -> None:
         """Reject FSDP, loading or dtype conversion that replaced a Host parameter."""

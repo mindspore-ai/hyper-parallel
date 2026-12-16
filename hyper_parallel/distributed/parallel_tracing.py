@@ -21,11 +21,11 @@ from torch.fx.traceback import get_current_meta
 
 
 @contextmanager
-def parallel_region(region: str) -> Iterator[None]:
+def parallel_region(region: str, value: object = True) -> Iterator[None]:
     """Annotate a dynamic parallel region without requiring newer Torch annotation APIs."""
     metadata = get_current_meta()
     previous = metadata.get("custom")
-    metadata["custom"] = {**(previous or {}), region: True}
+    metadata["custom"] = {**(previous or {}), region: value}
     try:
         yield
     finally:
