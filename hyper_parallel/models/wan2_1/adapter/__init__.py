@@ -14,8 +14,8 @@
 # ============================================================================
 """Wan model-family adapter declarations."""
 
-from hyper_parallel.models.wan.adapter.registration import WAN_ADAPTER_SPEC
-from hyper_parallel.models.wan.adapter.replacements import replace_wan_attention_backend
+from hyper_parallel.models.wan2_1.adapter.registration import WAN_ADAPTER_SPEC
+from hyper_parallel.models.wan2_1.adapter.replacements import replace_wan_attention_backend
 
 __all__ = [
     "WAN_ADAPTER_SPEC",

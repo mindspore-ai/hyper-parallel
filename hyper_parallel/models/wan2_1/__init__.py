@@ -20,9 +20,9 @@ from typing import Any
 
 
 _LAZY_EXPORTS = {
-    "WanConditionModel": ("hyper_parallel.models.wan.condition", "WanConditionModel"),
+    "WanConditionModel": ("hyper_parallel.models.wan2_1.condition", "WanConditionModel"),
     "build_wan_condition_model": (
-        "hyper_parallel.models.wan.condition",
+        "hyper_parallel.models.wan2_1.condition",
         "build_wan_condition_model",
     ),
 }

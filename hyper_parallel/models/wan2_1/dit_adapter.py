@@ -22,8 +22,8 @@ from typing import Any
 from diffusers import WanTransformer3DModel
 
 from hyper_parallel.models._diffusers import DiffusersDiTModelProvider
-from hyper_parallel.models.wan.condition import build_wan_condition_model
-from hyper_parallel.models.wan.configuration import load_wan_transformer_config
+from hyper_parallel.models.wan2_1.condition import build_wan_condition_model
+from hyper_parallel.models.wan2_1.configuration import load_wan_transformer_config
 
 logger = logging.getLogger(__name__)
 
