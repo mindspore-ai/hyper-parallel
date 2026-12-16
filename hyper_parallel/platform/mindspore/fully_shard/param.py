@@ -448,6 +448,13 @@ class MindSporeHSDPParamV2(HSDPParamV2):
             self.shard_world_size if self.is_sharded else 1,
         )
         unsharded_param = unpack_from_all_gather(unsharded_tensor, plan)
+        if plan.pack_kind == "chunk_cat_non_dim0":
+            # Unpacking by concatenation materializes a separate full tensor.
+            # Keep the persistent parameter on the managed gather storage so
+            # reshard releases it and backward reuses the same storage identity.
+            view = unsharded_tensor.view(plan.unpacked_shape)
+            copy_without_bumping_version(view, unsharded_param)
+            unsharded_param = view
         if getattr(self, "_orig_param_is_dtensor", False):
             unsharded_param = DTensor.from_local(
                 unsharded_param,
