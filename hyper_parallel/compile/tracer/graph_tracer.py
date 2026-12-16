@@ -288,26 +288,10 @@ def _iter_node_args(node: torch.fx.Node):
                     yield x
 
 
-def _output_args(fx_g: torch.fx.GraphModule) -> List[torch.fx.Node]:
-    """Return the flattened forward arg list of the graph's ``output`` node."""
-    out_node = next((n for n in fx_g.graph.nodes if n.op == "output"), None)
-    if out_node is None:
-        return []
-    args: List[torch.fx.Node] = []
-    for a in out_node.args:
-        if isinstance(a, torch.fx.Node):
-            args.append(a)
-        elif isinstance(a, (tuple, list)):
-            for x in a:
-                if isinstance(x, torch.fx.Node):
-                    args.append(x)
-    return args
-
-
-def _ancestors_of(node: torch.fx.Node) -> set:
-    """Return the transitive producers of ``node`` (excluding ``node``)."""
-    ancestors = set()
-    dq = deque([node])
+def _loss_producers(outputs) -> set:
+    """Collect the forward losses and their transitive producers once."""
+    ancestors = {node for node in outputs if isinstance(node, torch.fx.Node)}
+    dq = deque(ancestors)
     while dq:
         cur = dq.popleft()
         for a in _iter_node_args(cur):
@@ -328,7 +312,7 @@ def _has_module_stack(node: torch.fx.Node) -> bool:
     return bool(node.meta.get("nn_module_stack"))
 
 
-def _annotate_autograd_backward(fx_g: torch.fx.GraphModule) -> None:
+def _annotate_autograd_backward(fx_g: torch.fx.GraphModule, num_named_losses: int = 0) -> None:
     """Tag backward nodes with ``meta['autograd_backward'] = True``.
 
     Stock torch's make_fx (without the torchtitan ``_patch_engine_backward``
@@ -336,36 +320,20 @@ def _annotate_autograd_backward(fx_g: torch.fx.GraphModule) -> None:
     passes that split the joint graph into fwd/bwd halves get nothing to key
     on. This reconstructs the tag structurally.
 
-    The joint graph's ``output`` returns ``[loss, grad_0, ... grad_n]``. The
-    loss and the nodes feeding it (logits, loss reduction, ``getitem`` of the
-    loss value) are forward even though they live outside any module and so
-    carry no ``nn_module_stack``. Every other output is a parameter gradient
-    produced by ``torch.autograd.grad``.
-
-    Two pre-computed sets separate the halves:
-
-    - ``fwd_loss_nodes``: the transitive producers of ``loss`` — the logits,
-      the shift/reshape that makes the loss target, and the loss reduction
-      itself. These are forward (they are the loss *source*); backward is
-      computed *from* them.
-    - ``bwd_nodes``: ``call_function`` nodes reachable from the parameter
-      gradients (``output[1:]``) that carry no ``nn_module_stack`` and are
-      not in ``fwd_loss_nodes``. The module stack is only recorded while a
-      traced module ``forward`` runs, so autograd-engine nodes have none.
-      Walking backward and stopping at forward boundaries (stack-bearing
-      nodes or the loss source) spans exactly the backward half.
+    The joint output is ``[loss, *grads, *named_losses]``. Named losses
+    can aggregate activations across modules outside any module stack.
+    Treating these reductions as backward consumers causes activation
+    checkpointing to rematerialize all those modules at once.
     """
-    output = _output_args(fx_g)
-    if not output:
+    out_node = next((n for n in fx_g.graph.nodes if n.op == "output"), None)
+    if out_node is None:
         return
-    loss_node = output[0]
-    grad_seeds = output[1:]
-
-    # Forward loss chain: everything that flows INTO the loss. Backward is
-    # computed from the loss, so these are forward regardless of whether any
-    # module recorded them (they may sit in ``train_fn``, outside modules).
-    fwd_loss_nodes = _ancestors_of(loss_node)
-    fwd_loss_nodes.add(loss_node)
+    output = out_node.args[0]
+    if not isinstance(output, (tuple, list)) or not output:
+        return
+    grad_end = len(output) - num_named_losses
+    grad_seeds = torch.utils._pytree.tree_leaves(output[1:grad_end])
+    fwd_loss_nodes = _loss_producers([output[0], *output[grad_end:]])
 
     # BFS backward over dataflow from the gradient outputs, marking every
     # stack-less, non-loss-source node as backward. Stack-bearing nodes are
@@ -375,7 +343,8 @@ def _annotate_autograd_backward(fx_g: torch.fx.GraphModule) -> None:
     dq = deque()
     for seed in grad_seeds:
         if (
-            not _has_module_stack(seed)
+            isinstance(seed, torch.fx.Node)
+            and not _has_module_stack(seed)
             and seed.op != "placeholder"
             and seed not in fwd_loss_nodes
         ):
@@ -734,7 +703,7 @@ def trace_model_graph(  # pylint: disable=too-many-locals
     # fwd/bwd halves with no ``autograd_backward`` meta to key on.
     # ``_annotate_autograd_backward`` reconstructs the tag structurally so
     # ``PpPass`` can classify both halves.
-    _annotate_autograd_backward(traced_graph)
+    _annotate_autograd_backward(traced_graph, len(loss_dict_keys_box))
 
     # Copy forward metadata (nn_module_stack/stack_trace) to backward nodes so
     # passes can match nodes by module FQN on both halves of the joint graph.
