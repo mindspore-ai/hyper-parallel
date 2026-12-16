@@ -17,6 +17,7 @@
 import torch
 
 from hyper_parallel.components import ops as operators
+from hyper_parallel.components.functional.sparse_flash_mla import causal_prefix_plan
 from tests.common.op_precision import PrecisionCase, Tolerance
 
 
@@ -64,6 +65,26 @@ def _pooled_mla_reference(query, key_value, indices, *, block_size, scale):
     return _pooled_attention_reference(query, bank, bank, indices, block_size=block_size, scale=scale)
 
 
+@torch.no_grad()
+def _teacher_reference(query, key, lse, indices, *, pool_size, scale, sequence_layout):
+    """Integrate each listed block independently using the supplied main-attention LSE."""
+    lengths = [(query.size(1), key.size(1))] if sequence_layout is None else zip(
+        sequence_layout.q_lengths, sequence_layout.k_lengths)
+    result = torch.zeros_like(indices, dtype=torch.float32)
+    q_start = k_start = 0
+    for q_len, k_len in lengths:
+        for row in range(q_len):
+            pos = q_start + row
+            for slot, block in enumerate(indices[0, pos].tolist()):
+                if 0 <= block < (k_len - q_len + row + 1) // pool_size:
+                    start = k_start + block * pool_size
+                    scores = query[0, pos].double() @ key[0, start:start+pool_size, 0].double().T
+                    result[0, pos, slot] = (scores * scale - lse[0, pos, :, None]).exp().sum(-1).mean()
+        q_start += q_len
+        k_start += k_len
+    return result / result.sum(-1, keepdim=True).clamp_min(torch.finfo(torch.float32).tiny)
+
+
 def _pooled_kl_reference(query, key, weights, indices, teacher, *, pool_size):
     """Evaluate sparse student KL independently of the fused implementation."""
     del pool_size
@@ -78,8 +99,42 @@ def _pooled_kl_reference(query, key, weights, indices, teacher, *, pool_size):
     return (target * (target.clamp_min(1e-30).log() - log_prob)).sum()
 
 
+def _teacher_cases(_tensor, mla_heads, mla_dim, pool):
+    """Build both layouts with a reference LSE that includes the incomplete tail."""
+    scale = 256**-0.5
+    cases = []
+    for name, layout in (("bsnd", None), ("packed_cp", causal_prefix_plan((3, 14), (3, 21)))):
+        lengths = [(17, 17)] if layout is None else zip(layout.q_lengths, layout.k_lengths)
+        queries, keys, normalizers, routes = [], [], [], []
+        for q_len, k_len in lengths:
+            q = _tensor((1, q_len, mla_heads, mla_dim))
+            k = _tensor((1, k_len, 1, mla_dim))
+            # Every complete block fits, with reversed slots, holes and an out-of-range ID.
+            visible = torch.arange(k_len - q_len + 1, k_len + 1)
+            ids = torch.arange(7, -1, -1, dtype=torch.int32).expand(q_len, -1).clone()
+            ids[ids >= visible[:, None] // pool] = -1
+            ids[:, 0] = ids[:, 4].clone()
+            ids[:, 4] = 9
+            dots = torch.einsum("bqhd,bkd->bqhk", q.float(), k[:, :, 0].float()) * scale
+            masked = dots.masked_fill(torch.arange(k_len) >= visible[:, None, None], float("-inf"))
+            queries.append(q)
+            keys.append(k)
+            normalizers.append(masked.logsumexp(-1))
+            routes.append(ids[None])
+        cases.append(PrecisionCase(
+            "sparse_block_teacher", "standard", name, operators.sparse_block_teacher, _teacher_reference,
+            tuple(torch.cat(parts, 1) for parts in (queries, keys, normalizers, routes)),
+            {"pool_size": pool, "scale": scale, "sequence_layout": layout}, precision_dtype=torch.float32))
+    return cases
+
+
 def pooled_cases(dtype: torch.dtype, hardware: bool = False) -> list[PrecisionCase]:
-    """One independent fixture per pooled-routing, sparse-core and KL contract."""
+    """Build independent fixtures for pooled routing, sparse attention, teacher and KL.
+
+    Args:
+        dtype: Floating point input type.
+        hardware: Use fused-compatible dimensions for real-device checks.
+    """
     generator = torch.Generator().manual_seed(493)
     pool, heads = 4, 4
     length, dim, budget = (2305, 128, 2048) if hardware else (17, 8, 8)
@@ -119,4 +174,5 @@ def pooled_cases(dtype: torch.dtype, hardware: bool = False) -> list[PrecisionCa
                               torch.ones(1, length, heads, dtype=torch.float32, requires_grad=True),
                               indices, teacher.requires_grad_()),
         {"pool_size": pool}, precision_dtype=dtype))
+    cases.extend(_teacher_cases(_tensor, mla_heads, mla_dim, pool))
     return cases

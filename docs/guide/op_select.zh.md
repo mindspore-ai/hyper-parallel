@@ -69,6 +69,7 @@ swiglu    standard     native
 | `pooled_indexer` | `standard` | 完整池化块评分／TopK 与原始 token 路由 | `native`；`cann` 显式选择 | `native` | `native` |
 | `block_sparse_attention` | `standard` | QSA 独立 Q/K/V 的块稀疏 attention | `native`；`cann` 显式选择 | `native` | `native` |
 | `block_sparse_mla` | `standard` | GLM 共享 latent KV 的块稀疏 MLA | `native`；`cann` 显式选择 | `native` | `native` |
+| `sparse_block_teacher` | `standard` | 根据主 attention 的 LSE 汇总完整块概率 | `native`，可显式选 `cann` | `native` | `native` |
 | `pooled_indexer_kl` | `standard` | 外部块级 teacher 的 student KL sum | `native`；`cann` 显式选择 | `native` | `native` |
 | `mhc_post` | `standard` | 变换输出与残差流混合 | `cann`, `omni`, `native` | `native` | `native` |
 | `sinkhorn` | `standard` | mHC 混合矩阵归一化 | `omni`, `native` | `native` | `native` |
@@ -239,6 +240,7 @@ IDE 补全、参数提示、跳转和文档直接来自公共函数源码及 `op
 GR 复用公共 `GatedResidual` 模块及其 `gated_residual_backend` 配置。`pooled_indexer`、
 `block_sparse_attention` / `block_sparse_mla`、`pooled_indexer_kl` 分别负责池化选路、主 attention 和 student KL。
 GLM 的共享 D512 KV 使用 `block_sparse_mla`；QSA 的独立 K/V 使用 `block_sparse_attention`。两者均保留 `native` 参考。
+`sparse_block_teacher` 独立选择 teacher 后端。GLM KPool 配方显式使用 `cann`，QSA 沿用 `native`。
 这些新增族的 `auto` 默认选择 `native`，安装配套官方算子后可显式选择 `cann`。
 
 混合模型配置显式选择 GR、KDA/GDN 与 mHC 的融合后端；单独配置 sparse attention 不会自动切换这些模块。

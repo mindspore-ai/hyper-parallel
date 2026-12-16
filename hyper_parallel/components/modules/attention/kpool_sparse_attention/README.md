@@ -16,10 +16,11 @@ KPool 使用 NoPE MLA；indexer 用 gate 和位置参数池化路由 K。full �
 ops:
   pooled_indexer: native
   block_sparse_mla: native
+  sparse_block_teacher: native
   pooled_indexer_kl: native
 ```
 
-上述三个后端可分别切换为 `cann`，依赖对应的 ops-transformer 扩展。
+上述后端可分别切换为 `cann`，依赖对应的 ops-transformer 扩展。
 显式选中融合后端时，缺少算子或不支持的输入会报错，不会静默回退。
 `native` 提供直接 PyTorch 参考，`cann` 用于融合训练；设备、dtype 和维度支持范围由实际算子报告。
 
@@ -49,6 +50,10 @@ CP 与 TP 使用各自的通信组；SP 通过 `sequence_parallel` 开启。
   路由张量中的 `-1` 表示未使用的选中项，不是输入 token padding。
 - 主 attention 返回输出和 LSE。teacher 依据实际 attention Q/K 与 LSE，把 token 概率汇总到块并停止梯度。
   KL 只训练 indexer；通过公共 `aux_loss_auto_scale` 注入反向，不改变前向 LM loss 数值。
+- GLM 稀疏训练配方设置 `sparse_block_teacher: cann`，要求 `SparseFlashMlaSoftmaxL1Norm` 和对应的 metadata 算子。
+  Q/K 使用相同的 FP16 或 BF16 类型，头维 512，Q 头数为 1 至 128，KV 头数为 1，LSE 为 FP32。
+  每次对全部本地 Q 调用一次稀疏 L1Norm。普通输入使用 BSND，变长或 CP 前缀使用 TND 和文档内索引。
+  临时 token 索引和概率的大小与本地 Q 行数及 TopK 的乘积成正比。省略此项时使用 `native`。
 - KL 与 CSA2 一样按本地 query 数取均值，通过已有辅助损失机制训练 indexer。
   LM loss、标签及监督 mask 沿用原模型和公共 Trainer，不新增专用处理。
 

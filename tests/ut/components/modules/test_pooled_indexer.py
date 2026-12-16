@@ -30,8 +30,8 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.do
 )
 from hyper_parallel.components.ops import (
     pooled_attention_kl, ops, block_sparse_attention, block_sparse_mla, pooled_indexer, pooled_indexer_kl, rope,
+    sparse_block_teacher,
 )
-from hyper_parallel.components.ops.impl.pooled_indexer_kl import sparse_block_teacher
 from hyper_parallel.components.ops.impl.block_sparse_attention import sort_routing_indices
 from hyper_parallel.data.batching.runtime_input import PackedAttentionRuntime
 from hyper_parallel.models.glm5_3_flash.glm5_3_flash_spec import model_sharding as glm_model_sharding
@@ -176,7 +176,8 @@ class TestPooledSparseTraining(unittest.TestCase):
     def test_native_operator_contracts(self) -> None:
         """Cover routing, independent/shared KV and KL with the common formula oracles."""
         for dtype in (torch.float32, torch.float16, torch.bfloat16):
-            for family in ("pooled_indexer", "block_sparse_attention", "block_sparse_mla", "pooled_indexer_kl"):
+            for family in ("pooled_indexer", "block_sparse_attention", "block_sparse_mla",
+                           "sparse_block_teacher", "pooled_indexer_kl"):
                 for case in precision_cases(family, dtype):
                     with self.subTest(family=family, variant=case.variant, dtype=dtype):
                         check_case(case)
@@ -328,6 +329,34 @@ class TestCompletePooledAttention(unittest.TestCase):
         config.qk_nope_head_dim, config.kv_lora_rank, config.v_head_dim = 8, 16, 8
         config.attention_dropout, config.attention_bias, config.initializer_range = 0.0, False, 0.02
         return config
+
+    def test_kpool_teacher_auto_matches_explicit_native(self) -> None:
+        """Check portable KPool teacher selection.
+
+        Feature: Detached teacher for full KPool layers.
+        Description: Train on two packed documents with automatic and explicit native selection.
+        Expectation: Output, gradients and state after the first update match exactly.
+        """
+        model = KPoolSparseAttention(config=self.config(), indexer_loss_coeff=0.01)
+        explicit = KPoolSparseAttention(config=self.config(), indexer_loss_coeff=0.01)
+        explicit.load_state_dict(model.state_dict())
+        x = torch.randn(1, 17, 16)
+        grad = torch.randn_like(x)
+        backends = ops.get_backends()
+        results = []
+        for layer, setting in ((model, {}), (explicit, {"sparse_block_teacher": "native"})):
+            ops.set_backends({**backends, **setting})
+            hidden = x.clone().requires_grad_()
+            optim = torch.optim.SGD(layer.parameters(), lr=0.01, foreach=False)
+            with aux_loss_scale_context():
+                out = layer(hidden, actual_seq_len=(3, 17))[0]
+                loss = (out * grad).sum()
+                bind_aux_loss_scale(loss)
+                loss.backward()
+            self.assertIn(("sparse_block_teacher", "standard", "native"), ops.used_backends())
+            optim.step()
+            results.append((out.detach(), hidden.grad, [p.grad for p in layer.parameters()], layer.state_dict()))
+        torch.testing.assert_close(results[0], results[1], atol=0, rtol=0)
 
     @staticmethod
     def positions(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

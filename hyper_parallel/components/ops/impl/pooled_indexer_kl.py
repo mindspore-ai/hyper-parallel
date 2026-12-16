@@ -21,13 +21,13 @@ import torch
 from torch.autograd.function import once_differentiable
 
 from hyper_parallel.components.functional.sparse_flash_mla import CSATNDPlan, causal_prefix_plan
-from hyper_parallel.components.functional.sparse_lightning_indexer_kl_loss_grad import gather_selected_keys
 
 from .._dependency import require_package, require_symbol
 from ..factory import _select_for_call
 from ..registry import OpRegistry
 from ..spec import OpSpec
 from .pooled_indexer import PooledIndexerInputs
+from .sparse_block_teacher import sparse_block_teacher
 
 
 class PooledIndexerKlFn(Protocol):
@@ -216,104 +216,6 @@ def block_indexer_kl(logits: torch.Tensor, teacher_mass: torch.Tensor, valid: to
     log_probs = values.log_softmax(-1).masked_fill(~valid, 0)
     terms = target * (target.clamp_min(torch.finfo(torch.float32).tiny).log() - log_probs)
     return terms.sum(-1)
-
-
-def _validate_teacher_inputs(query, key, lse, indices, sequence_layout):
-    """Validate original-token teacher shapes before document-local tiling."""
-    if query.ndim != 4 or key.ndim != 4 or (sequence_layout is None and query.shape[:2] != key.shape[:2]):
-        raise ValueError("teacher Q/K must be BSHD with matching batch and sequence")
-    batch, length, heads, dim = query.shape
-    if heads % key.shape[2] or key.shape[-1] != dim or lse.shape != (batch, length, heads):
-        raise ValueError("teacher head dimensions or LSE shape do not match main attention")
-    if indices.ndim != 3 or indices.shape[:2] != (batch, length):
-        raise ValueError("teacher complete block indices must have shape [B,S,K]")
-    if sequence_layout is not None:
-        sequence_layout.validate_shape(query, key)
-
-
-@torch.no_grad()
-def sparse_block_teacher(
-    query: torch.Tensor, key: torch.Tensor, lse: torch.Tensor, indices: torch.Tensor, *,
-    pool_size: int, scale: float, sequence_layout: CSATNDPlan | None = None,
-    head_reduce: Callable[[torch.Tensor], torch.Tensor] | None = None,
-) -> torch.Tensor:
-    """Aggregate original-token sparse attention probabilities into selected blocks.
-
-    Args:
-        query: Main query [B,S,Hq,D], including its actual model Norm/RoPE.
-        key: Original main key [B,S,Hkv,D], not the indexer's pooled key.
-        lse: Detached main attention logsumexp [B,S,Hq], including the forced tail.
-        indices: Complete block IDs [B,S,K] in the student's order; -1 is padding.
-        pool_size: Original token count per complete block.
-        scale: The main attention scale, unchanged by latent absorption.
-        head_reduce: Optional SUM of unnormalized head contributions in the same block order.
-
-    Returns:
-        Detached FP32 teacher [B,S,K], normalized over complete blocks after
-        averaging heads. Rows without complete blocks are zero. The LSE must
-        come from the identical routing, Q/K, scale, mask and implicit tail.
-    """
-    _validate_teacher_inputs(query, key, lse, indices, sequence_layout)
-    batch, length, heads, dim = query.shape
-    result = torch.zeros_like(indices, dtype=torch.float32)
-    offsets = torch.arange(pool_size, device=query.device)
-    positions = (torch.arange(length, device=query.device) if sequence_layout is None
-                 else sequence_layout.query_positions(query.device))
-    q_lengths = (length,) if sequence_layout is None else sequence_layout.q_lengths
-    k_lengths = (key.shape[1],) if sequence_layout is None else sequence_layout.k_lengths
-    bank = key.flatten(2)
-    kv_heads, groups = key.shape[2], heads // key.shape[2]
-    capacity = indices.shape[-1]
-    # Short banks can reuse one GEMM even after TopK saturates. Limit the
-    # extra arithmetic to twice the selected budget; long banks remain sparse.
-    score_budget = 64 * 1024**2 // (batch * heads * 12)
-    query_start = key_start = 0
-    for q_length, k_length in zip(q_lengths, k_lengths):
-        query_offset = k_length - q_length
-        reuse_bank = k_length <= 2 * capacity * pool_size
-        prefix_length = q_length if reuse_bank else min(q_length, max(0, capacity * pool_size - query_offset))
-        score_keys = k_length if reuse_bank else capacity * pool_size
-        prefix_tile = max(1, min(64, score_budget // score_keys))
-        for first, last, use_prefix in _teacher_query_tiles(q_length, prefix_length, prefix_tile):
-            start, end = query_start + first, query_start + last
-            ids = indices[:, start:end]
-            complete = (positions[start:end] + 1) // pool_size
-            valid = (ids >= 0) & (ids < complete[None, :, None])
-            q = query[:, start:end].float().reshape(batch, end-start, kv_heads, groups, dim)
-            normalizer = lse[:, start:end].float().reshape(batch, end-start, kv_heads, groups, 1, 1)
-            if use_prefix:
-                blocks = (query_offset + last) // pool_size
-                if blocks == 0:
-                    continue
-                # Gather block masses only after the shared-key GEMM. Unselected
-                # blocks never enter the teacher or its normalization.
-                prefix = key[:, key_start:key_start + blocks * pool_size].float()
-                scores = torch.einsum("bqhgd,bthd->bqhgt", q, prefix) * scale
-                scores = scores.reshape(batch, end-start, kv_heads, groups, blocks, pool_size)
-                mass = (scores - normalizer).exp().sum(-1).mean((2, 3))
-                mass = mass.gather(-1, ids.clamp(0, blocks-1).long())
-                result[:, start:end] = torch.where(valid, mass, 0)
-            else:
-                token_ids = ids.clamp_min(0)[..., None] * pool_size + offsets + key_start
-                token_ids = token_ids.clamp_max(key.shape[1]-1).reshape(batch, end-start, -1).long()
-                selected = gather_selected_keys(bank, token_ids).reshape(
-                    batch, end-start, capacity, pool_size, kv_heads, dim).float()
-                scores = torch.einsum("bqhgd,bqkphd->bqhgkp", q, selected) * scale
-                log_prob = (scores - normalizer).masked_fill(~valid[:, :, None, None, :, None], float("-inf"))
-                result[:, start:end] = log_prob.exp().sum(-1).mean((2, 3))
-        query_start += q_length
-        key_start += k_length
-    if head_reduce is not None:
-        result = head_reduce(result)
-    return result / result.sum(-1, keepdim=True).clamp_min(torch.finfo(torch.float32).tiny)
-
-
-def _teacher_query_tiles(length: int, prefix_length: int, prefix_tile: int) -> list[tuple[int, int, bool]]:
-    """Keep prefix reuse within a document and tile saturated rows independently."""
-    tiles = [(start, min(start + prefix_tile, prefix_length), True)
-             for start in range(0, prefix_length, prefix_tile)]
-    tiles.extend((start, min(start + 16, length), False) for start in range(prefix_length, length, 16))
-    return tiles
 
 
 def pooled_indexer_kl(

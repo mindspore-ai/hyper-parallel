@@ -125,6 +125,7 @@ ops:
   mhc_post: cann
   pooled_indexer: cann
   block_sparse_mla: cann
+  sparse_block_teacher: cann
   pooled_indexer_kl: cann
   rope: native
   rms_norm: native

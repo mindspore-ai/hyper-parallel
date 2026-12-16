@@ -26,6 +26,7 @@ from .impl.block_sparse_attention import BLOCK_SPARSE_ATTENTION
 from .impl.block_sparse_mla import BLOCK_SPARSE_MLA
 from .impl.pooled_indexer import POOLED_INDEXER
 from .impl.pooled_indexer_kl import POOLED_INDEXER_KL
+from .impl.sparse_block_teacher import SPARSE_BLOCK_TEACHER
 from .impl.grouped_matmul import GROUPED_MATMUL
 from .impl.grouped_swiglu import GROUPED_SWIGLU
 from .impl.kda import KDA
@@ -41,8 +42,12 @@ from .registry import OpRegistry
 
 
 def apply_auto_policy(registry: OpRegistry) -> None:
-    """Set device-specific priorities independently of implementation registration."""
-    for spec in (BLOCK_SPARSE_ATTENTION, BLOCK_SPARSE_MLA, POOLED_INDEXER_KL, POOLED_INDEXER):
+    """Set device-specific priorities independently of implementation registration.
+
+    Args:
+        registry: Registry with the implementations available for each device.
+    """
+    for spec in (BLOCK_SPARSE_ATTENTION, BLOCK_SPARSE_MLA, POOLED_INDEXER_KL, POOLED_INDEXER, SPARSE_BLOCK_TEACHER):
         for device in ("cpu", "cuda", "npu"):
             registry.set_auto_order(spec, device=device, candidates=("native",))
     for spec in (RMS_NORM, RMS_NORM_FP32_AFFINE, SWIGLU, SWIGLU_CLAMPED):
