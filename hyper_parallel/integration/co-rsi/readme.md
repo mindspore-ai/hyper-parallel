@@ -21,14 +21,14 @@ python main.py \
 
 ## 流程
 
-调用agent完成 hp rsi对应的s0到s3，其中s3要按照 /home/hzk/rsi-1130/hyper-co/hyper_parallel/integration/co-rsi/prompts/adapter_protocol.py 生成adapter文件，这个文件供co rsi路程使用，有规定的输入和输出
+调用agent完成 hp rsi对应的s0到s3，其中s3要按照 hyper-parallel/hyper_parallel/integration/co-rsi/prompts/adapter_protocol.py 生成adapter文件，这个文件供co rsi路程使用，有规定的输入和输出
 
 后续启动co rsi run，先跑baseline，然后多轮迭代，每一个迭代中进行
-- select 复用，选择最近通过gate的一个代码版本
+- select 复用co rsi原生，选择最近通过gate的一个代码版本
 - rollout 按照adapter协议从代码版本中得到profile。这个有cache功能，因为有时候可能一个代码版本gate失败，需要反复优化
 - diagnose 参考mfu riser，找一些优化点
 - optimize 参考mfu riser，进行方案验证和实际方法修改
-- filter 复用，检查修改范围是否合理，修改内容是否可以通过python compile
+- filter 复用co rsi原生，检查修改范围是否合理，修改内容是否可以通过python compile
 - gate 按照adapter协议产生性能、显存、内存相关指标
 - experience 生成当前迭代的经验
 
@@ -63,16 +63,15 @@ prepare s3中按照adapter协议生成满足特定输入进行不同功能的验
 
 common prompt有占位符，将experience json内容填入
 
-## agent 优化阶段
-
-
 ## 输出目录结构
 
-- chat
-- prepare_xxx
-- source
-- run
-
+- benchmark 下面是execute id，记录了每次adapter执行的信息
+- chat 下面是session id，记录了每个session的信息
+- prepare_xxx 每个prepare阶段自己的产物目录
+- source 归档的源码
+- run co rsi自己生成的目录
+- experience.json
+- progresss.jsonl 阶段进展一般看这个
 
 
 # 现在hp rsi不足
@@ -80,6 +79,5 @@ common prompt有占位符，将experience json内容填入
 - s3 阶段分布式矩阵检查感觉冗余，s3只需要检查好前面的推荐并行就好，这些多余并行可能并不会用到。如果s4有使用其他并行，可以在s4中单独检查
 - mfu统计测量口径没有统一。有时候使用skill中保存的理论峰值，有时候是agent自己算的实际峰值
 - 精度要求太严格。agent实际跑的时候，要求完全对齐，导致大部分优化都过不了
-- 优化方向有问题
-- 显存受限场景
-- skill太复杂，流程太多，产物太多，关键描述不清晰
+- 优化方向好像有问题，有一些步提交的改进太小通过不了gate，好像优化时候需要预估收益按照收益排序没有实际生效
+- skill太复杂，流程太多，产物太多，关键内容描述步清晰

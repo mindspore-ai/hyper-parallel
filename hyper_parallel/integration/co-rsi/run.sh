@@ -41,20 +41,26 @@ algorithm_dir=$1
 workspace_root=$2
 shift 2
 
-python_bin=/tmp/hf-mfu-python313/bin/python3.13
+python_env="$workspace_root/envs/co-rsi-py312"
+python_bin="$python_env/bin/python"
 framework_dir="$workspace_root/co/co-rsi"
-dependency_dir="$framework_dir/.venv/lib/python3.13/site-packages"
 
-# Agent 使用本地 Codex 和代理；保留容器已有的设备运行环境。
-export PATH="$workspace_root:$PATH"
-export CODEX_HOME="${CODEX_HOME:-$workspace_root/codex-home}"
-export http_proxy=http://127.0.0.1:4780
-export https_proxy="$http_proxy" HTTP_PROXY="$http_proxy" HTTPS_PROXY="$http_proxy"
-export no_proxy=localhost,127.0.0.1,::1
-export NO_PROXY="$no_proxy"
+# CANN 环境脚本会读取可选变量，加载期间暂时关闭未定义变量检查。
+set +u
+source /usr/local/Ascend/cann-9.0.0/set_env.sh
+set -u
+
+# Agent 与训练共用 Python 环境；Codex 和代理沿用本地配置。
+export VIRTUAL_ENV="$python_env"
+export PATH="$python_env/bin:$workspace_root:$PATH"
+export PYTHONNOUSERSITE=1
+unset PYTHONHOME
+# 复用工作区的 Codex 环境脚本，统一配置 CODEX_HOME 和网络代理。
+# 必须 source，使配置在当前进程及后续 Agent 子进程中生效。
+source "$workspace_root/env_codex.sh"
 
 # 编排代码与依赖使用同一 Python 版本，防止 Adapter 启动时混用标准库。
-export PYTHONPATH="$algorithm_dir:$framework_dir:$framework_dir/src:$dependency_dir${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$algorithm_dir:$framework_dir:$framework_dir/src"
 export PYTHONDONTWRITEBYTECODE=1
 
 exec "$python_bin" -u "$algorithm_dir/main.py" "$@"

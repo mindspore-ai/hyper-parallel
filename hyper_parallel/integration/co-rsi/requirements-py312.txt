@@ -1,0 +1,21 @@
+# Shared Python 3.12 environment for orchestration, agents and NPU training.
+openjiuwen==0.1.20.post1
+openai==3.45.0
+PyYAML>=6,<7
+python-dotenv>=1,<2
+filelock>=3.30,<4
+torch==2.9.0
+torch-npu==2.9.0.post2
+numpy==1.26.4
+pandas==2.3.3
+contourpy>=1.3,<1.4
+transformers==5.13.0
+peft==0.21.2
+torchdata==0.11.0
+accelerate==1.12.0
+datasets==4.4.1
+einops==0.8.1
+psutil>=5.9.6
+pybind11>=2.11.1
+setuptools
+pytest>=8,<10
