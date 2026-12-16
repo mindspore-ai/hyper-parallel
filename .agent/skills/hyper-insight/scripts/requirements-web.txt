@@ -1,0 +1,4 @@
+-r requirements.txt
+aiohttp
+cryptography
+psutil>=5.9; sys_platform=="win32"
