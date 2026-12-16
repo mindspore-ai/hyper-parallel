@@ -17,7 +17,7 @@
 
 import argparse
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from functools import cached_property
 from math import isfinite
 from pathlib import Path
@@ -38,7 +38,6 @@ class OptimizationTask:
     seq: int
     time_budget_minutes: float | None
     target_mfu_percent: float | None
-    runtime: dict = field(default_factory=dict)
 
     @classmethod
     def parse(cls, argv: list[str] | None) -> "OptimizationTask":
@@ -53,24 +52,7 @@ class OptimizationTask:
             parser.add_argument(f"--{name}", type=int, required=True)
         parser.add_argument("--time-budget-minutes", type=float)
         parser.add_argument("--target-mfu-percent", type=float)
-        runtime = parser.add_argument_group("训练环境和硬件参考")
-        runtime.add_argument("--training-python")
-        runtime.add_argument("--training-env")
-        runtime.add_argument("--preferred-fsdp-size", type=int)
-        runtime.add_argument("--device")
-        runtime.add_argument("--peak-tflops-per-device", type=float)
-        runtime.add_argument("--peak-source")
         args = vars(parser.parse_args(argv))
-        settings = {key: args.pop(key) for key in (
-            "training_python", "training_env", "preferred_fsdp_size", "device", "peak_tflops_per_device", "peak_source",
-        )}
-        size = settings["preferred_fsdp_size"]
-        peak = settings["peak_tflops_per_device"]
-        if size is not None and size <= 0:
-            parser.error("Preferred FSDP size must be positive")
-        if peak is not None and (not isfinite(peak) or peak <= 0):
-            parser.error("Peak TFLOPS must be finite and positive")
-        args["runtime"] = {key: value for key, value in settings.items() if value is not None}
         constraints_file = args.pop("constraints_file")
         if constraints_file is not None:
             try:
@@ -96,17 +78,17 @@ class OptimizationTask:
     @cached_property
     def inputs(self) -> dict:
         """将路径转换为字符串，供任务归档和评测配置复用。"""
-        # 启动环境只供编排和 Agent 使用，保持 AdapterTask 的输入协议不变。
         inputs = asdict(self)
-        inputs.pop("runtime")
         return {key: str(value) if isinstance(value, Path) else value for key, value in inputs.items()}
 
     @property
     def context(self) -> dict:
         """用户约束通过 USER 单独传递，其余实验参数作为任务上下文。"""
         context = {key: value for key, value in self.inputs.items() if key != "constraints"}
-        context["runtime"] = dict(self.runtime, precision_rtol=PRECISION_RTOL,
-                                  adapter_protocol=str(Path(__file__).parent / "prompts" / "adapter_protocol.py"))
+        context["runtime"] = dict(
+            precision_rtol=PRECISION_RTOL,
+            adapter_protocol=str(Path(__file__).parent / "prompts" / "adapter_protocol.py"),
+        )
         return context
 
     def remaining(self, started: float) -> float | None:

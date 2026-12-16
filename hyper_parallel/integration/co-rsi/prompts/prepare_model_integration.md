@@ -1,10 +1,12 @@
-## 输入
+## 要求
 
-- `source/` 为候选源码。`prepare_model_analysis/migration.md` 和 `prepare_model_analysis/parallel.json` 提供迁移规格和推荐布局。
-- CONTEXT 中的 `task` 提供运行参数；`task.runtime.adapter_protocol` 指向 `hyper-co/hyper_parallel/integration/co-rsi/prompts/adapter_protocol.py`。
-- `source/.agent/skills/hf-model-integration/SKILL.md` 的 S1 和 `source/.agent/skills/hf-model-integration/references/bringup-field-checklist.md` 第 5 节提供适配与布局检查方法。
+依据 `prepare_model_analysis/migration.md` 和 `prepare_model_analysis/parallel.json` 在 `source/` 适配模型。按 `source/.agent/skills/hf-model-integration/SKILL.md` 的 S1 和 `source/.agent/skills/hf-model-integration/references/bringup-field-checklist.md` 第 5 节先检查接线，再运行 released-layout pin。
 
-## 输出
+读取 `task.runtime.adapter_protocol` 指向的 `hyper-co/hyper_parallel/integration/co-rsi/prompts/adapter_protocol.py`。S3 与 Adapter 共用摘要算法和全局统计逻辑，精度结论由 Benchmark 计算。
+
+实现放在 `source/hyper_parallel/` 或 `source/recipes/`。拆分入口使用 `model_candidate.py`、`train_candidate.py` 和 `recipe.json`；协议副本 `adapter_contract.py` 在性能搜索时只读。
+
+## 产物
 
 [
   {
@@ -24,9 +26,3 @@
     ]
   }
 ]
-
-## 要求
-
-按 S1 在 `source/` 中适配模型，先静态检查接线，再运行 released-layout pin。S3 与 Adapter 共用相同的摘要算法和全局统计逻辑；精度结论由 Benchmark 计算。
-
-实现放在 `source/hyper_parallel/` 或 `source/recipes/`。拆分入口使用 `model_candidate.py`、`train_candidate.py` 和 `recipe.json`；协议副本 `adapter_contract.py` 在性能搜索时只读。

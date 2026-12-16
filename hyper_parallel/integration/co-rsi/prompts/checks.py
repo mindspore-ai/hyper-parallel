@@ -171,12 +171,11 @@ def check_output(content: bytes, *, checks: list | tuple, workspace) -> None:
 
 
 def parse_output_declarations(prompt: str) -> list[dict]:
-    """从角色模板的输出段读取 JSON 声明，空段表示没有必需文件。"""
-    sections = re.split(r"^## 输出[ \t]*\r?$", prompt, flags=re.MULTILINE)
-    require(len(sections) == 2, "Expected one required output section")
-    output_sections = re.split(r"^## 要求[ \t]*\r?$", sections[1], flags=re.MULTILINE)
-    require(len(output_sections) == 2, "Expected requirements after outputs")
-    content = output_sections[0].strip()
+    """从两段式角色模板的产物段读取 JSON 声明，空段表示没有必需文件。"""
+    headings = re.findall(r"^## [^\r\n]+", prompt, flags=re.MULTILINE)
+    require([heading.rstrip() for heading in headings] == ["## 要求", "## 产物"],
+            "Expected requirements followed by products")
+    content = re.split(r"^## 产物[ \t]*\r?$", prompt, flags=re.MULTILINE)[1].strip()
     outputs = load_json_strict(content) if content else []
     require(isinstance(outputs, list) and all(isinstance(item, dict) for item in outputs),
              "Expected a list of output declarations")

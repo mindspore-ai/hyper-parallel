@@ -1,52 +1,61 @@
 #!/usr/bin/env bash
 
 set -euo pipefail
-if [[ $# < 1 || $# > 2 ]]; then
-    echo "用法：$0 <实验目录> [源码目录]" >&2
-    exit 2
-fi
+set -x
+
 algorithm_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-output=$(realpath -m -- "$1")
-source_root=${2:-/home/hzk/rsi-1130/hyper-parallel}
-source_root=$(realpath -m -- "$source_root")
-docker exec -i \
-    -e HF_MFU_TIME_BUDGET_MINUTES -e HF_MFU_TARGET_PERCENT \
-    -e HF_MFU_GBS -e HF_MFU_MBS -e HF_MFU_SEQ \
-    hzk-1201 bash --noprofile --norc -s -- "$algorithm_dir" "$output" "$source_root" <<'CONTAINER'
-set -eo pipefail
+workspace_root=$(realpath -- "$algorithm_dir/../../../..")
+model_dir="$workspace_root/data/SmolLM2-360M"
+source_root="$workspace_root/hyper-parallel"
+output_dir="$workspace_root/exp/my-$(date +%Y%m%d-%H%M%S)"
+
+# 直接运行使用以下默认参数；额外的 main.py 参数可覆盖默认值。
+experiment_args=(
+    --model-dir "$model_dir"
+    --source-root "$source_root"
+    --output "$output_dir"
+    --gbs 36
+    --mbs 9
+    --seq 4096
+    --target-mfu-percent 20
+    "$@"
+)
+
+# 提示使用最终的输出目录，包括命令行覆盖的 --output。
+for ((i = 0; i < ${#experiment_args[@]}; i++)); do
+    case "${experiment_args[i]}" in
+        --output) output_dir="${experiment_args[i + 1]}" ;;
+        --output=*) output_dir="${experiment_args[i]#--output=}" ;;
+    esac
+done
+printf '\n实验日志与产物目录：%s\n' "$output_dir"
+printf '请另开终端观察进展：tail -f "%s/progress.jsonl"\n' "$output_dir"
+printf 'Agent 详细日志位于：%s/chat/<会话 ID>/chat.jsonl\n\n' "$output_dir"
+
+# 以下环境和 Python 均属于容器，避免读取宿主机的 Python 配置。
+exec docker exec -i --workdir "$workspace_root/co/co-rsi" hzk-1201 \
+    bash --noprofile --norc -s -- "$algorithm_dir" "$workspace_root" "${experiment_args[@]}" <<'CONTAINER_SCRIPT'
+set -euo pipefail
+
 algorithm_dir=$1
-output=$2
-source_root=$3
-root=/home/hzk/rsi-1130
-corsi_dir=$root/co/co-rsi
-# CANN 运行时需要加载真实驱动库。
-export LD_LIBRARY_PATH=$(printf '%s' "${LD_LIBRARY_PATH:-}" | tr ':' '\n' | sed '/devlib/d; /^$/d' | paste -sd:)
-export PATH="$root:$root/env/bin:$PATH"
-export CODEX_HOME="$root/codex-home"
-export HTTP_PROXY=http://127.0.0.1:4780 HTTPS_PROXY=http://127.0.0.1:4780
-export NO_PROXY=localhost,127.0.0.1,::1
-export PYTHONPATH="$algorithm_dir:$corsi_dir:$corsi_dir/src:$corsi_dir/.venv/lib/python3.13/site-packages:$root/hyper-parallel:$root/env"
-# 编排器使用 Python 3.13，训练进程单独使用现有的 Python 3.10 环境。
-export HF_MFU_ADAPTER_PYTHON=/tmp/hf-mfu-python313/bin/python3.13
-export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1
-export PIP_NO_INDEX=1
-training_python=/usr/local/python3.10.20/bin/python
-test -x "$training_python" || { echo "训练解释器不可用：$training_python" >&2; exit 1; }
-cd "$corsi_dir"
-options=()
-if [[ -n ${HF_MFU_TIME_BUDGET_MINUTES:-} ]]; then
-    options+=(--time-budget-minutes "$HF_MFU_TIME_BUDGET_MINUTES")
-fi
-exec "$HF_MFU_ADAPTER_PYTHON" -u "$algorithm_dir/main.py" \
-    --training-python "$training_python" \
-    --training-env "$root/env" \
-    --preferred-fsdp-size 4 \
-    --device "Ascend 910B4" --peak-tflops-per-device 280 \
-    --peak-source "Atlas 300I A2 的 FP16 规格为 280 TFLOPS，按 910B4 同 Cube 估算 BF16，仅作实验参考" \
-    --model-dir "$root/data/SmolLM2-360M" \
-    --source-root "$source_root" \
-    "${options[@]}" \
-    --output "$output" \
-    --gbs "${HF_MFU_GBS:-36}" --mbs "${HF_MFU_MBS:-9}" --seq "${HF_MFU_SEQ:-4096}" \
-    --target-mfu-percent "${HF_MFU_TARGET_PERCENT:-20}"
-CONTAINER
+workspace_root=$2
+shift 2
+
+python_bin=/tmp/hf-mfu-python313/bin/python3.13
+framework_dir="$workspace_root/co/co-rsi"
+dependency_dir="$framework_dir/.venv/lib/python3.13/site-packages"
+
+# Agent 使用本地 Codex 和代理；保留容器已有的设备运行环境。
+export PATH="$workspace_root:$PATH"
+export CODEX_HOME="${CODEX_HOME:-$workspace_root/codex-home}"
+export http_proxy=http://127.0.0.1:4780
+export https_proxy="$http_proxy" HTTP_PROXY="$http_proxy" HTTPS_PROXY="$http_proxy"
+export no_proxy=localhost,127.0.0.1,::1
+export NO_PROXY="$no_proxy"
+
+# 编排代码与依赖使用同一 Python 版本，防止 Adapter 启动时混用标准库。
+export PYTHONPATH="$algorithm_dir:$framework_dir:$framework_dir/src:$dependency_dir${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONDONTWRITEBYTECODE=1
+
+exec "$python_bin" -u "$algorithm_dir/main.py" "$@"
+CONTAINER_SCRIPT

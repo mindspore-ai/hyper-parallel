@@ -19,19 +19,22 @@ import dataclasses
 import json
 import shutil
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
+from unittest.mock import patch
 from uuid import uuid4
 
 from corsi.orchestration.context import OrchestrationContext
 from corsi.run.run_format import create_run
 from corsi.substrate.configuration import fields
+from corsi.substrate.evaluation.evaluator import Evaluator
 from corsi.substrate.storage._archive_storage import read_regular
 from library.common.orchestrators.default import DefaultOrchestrator
 
 from agent import run_agent
+from config import EVALUATION_SEED
 from log import Progress, attempt_number
 from prompts.adapter_protocol import AdapterHardware
 from recipe import performance_recipe
@@ -44,6 +47,18 @@ from .runtime import VERIFIED, PerformanceRuntime
 SINGLE_DEVICE = "prepare_single_device_check"
 DISTRIBUTED = "prepare_distributed_check"
 NORMAL_SEARCH_ENDINGS = {VERIFIED, "deadline", "attempt_limit"}
+
+
+class PerformanceEvaluator(Evaluator):
+    """为正式评测和评分条件提供相同的默认种子，避免覆盖 Benchmark 的固定种子。"""
+
+    def conditions(self, split: str, *, seed: int | None = None, **options) -> dict:
+        """评分条件记录实际执行使用的种子。"""
+        return super().conditions(split, seed=EVALUATION_SEED if seed is None else seed, **options)
+
+    def iterate(self, *, seed: int | None = None, **options) -> Iterator:
+        """未指定评测级种子时沿用集成配置，显式传入的种子优先。"""
+        return super().iterate(seed=EVALUATION_SEED if seed is None else seed, **options)
 
 
 def normalize_config(config):
@@ -108,11 +123,13 @@ class Orchestrator(DefaultOrchestrator):
 
     def run(self, ctx: OrchestrationContext) -> dict:
         """用 Co-RSI 的串行搜索，注入性能评测和验收策略。"""
-        runtime = PerformanceRuntime(ctx)
-        baseline = runtime.establish_baseline(ctx.root)
-        if not passed(baseline):
-            return runtime.finish(runtime.stop_reason() or "baseline_failed", [])
-        return super().run(replace(ctx, runtime=runtime, root=baseline["snapshot_id"]))
+        # Recipe 不接受 evaluation.seed，在本次编排内同时补齐执行与评分条件的默认值。
+        with patch("corsi.kernel.runtime.Evaluator", PerformanceEvaluator):
+            runtime = PerformanceRuntime(ctx)
+            baseline = runtime.establish_baseline(ctx.root)
+            if not passed(baseline):
+                return runtime.finish(runtime.stop_reason() or "baseline_failed", [])
+            return super().run(replace(ctx, runtime=runtime, root=baseline["snapshot_id"]))
 
     @staticmethod
     def attempt(policy, attempt, versions, history):

@@ -16,7 +16,6 @@
 """根据精度准备结果配置 Co-RSI 性能搜索。"""
 
 import json
-import os
 import sys
 import time
 
@@ -32,12 +31,11 @@ def performance_recipe(task, evaluation, remaining):
     """把精度准备结果、搜索算子和时间预算组装为一次实验的配置。"""
     output = task.output
     stage_timeout, grading_timeout, search_time = resolve_time_budget(remaining)
-    adapter_python = os.environ.get("HF_MFU_ADAPTER_PYTHON") or "python3"
     target = dict(
         source=str(output / "source"),
         include=["**"],
         exclude=["**/.git", "**/.git/**", "**/__pycache__/**", "**/*.pyc"],
-        adapter=dict(module="benchmark", name="PerformanceTarget", config=dict(command=[adapter_python, "adapter.py"])),
+        adapter=dict(module="benchmark", name="PerformanceTarget", config=dict(command=[sys.executable, "adapter.py"])),
     )
     scope = dict(
         editable=["adapter.py", "train_candidate.py", "model_candidate.py", "recipe.json",

@@ -13,7 +13,7 @@
 # limitations under the License.
 # ============================================================================
 
-"""管理当前实验的优化历史和父版本诊断缓存。"""
+"""管理当前实验的优化历史和证据引用。"""
 
 import hashlib
 import json
@@ -229,15 +229,6 @@ class ExperienceManager:
                     else:
                         result["diff"] = ref["path"]
         return result
-
-    def load_diagnosis(self, parent):
-        """按父快照复用诊断结果。"""
-        return self.runtime.load_state(f"diagnosis:{parent}")
-
-    def save_diagnosis(self, parent, diagnosis):
-        """返回 Co-RSI 持久化后的诊断结果。"""
-        return self.runtime.save_state(key=f"diagnosis:{parent}", value=diagnosis)
-
 
 
 def public_feedback(execution: dict, execution_info: dict, output: AdapterOutput, directory: Path) -> dict:

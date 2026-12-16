@@ -200,9 +200,7 @@ class PerformanceRuntime:
         """为采集、诊断和优化添加实验逻辑，其余算子交给框架执行。"""
         if operator.stage == "rollout":
             return self._run_profile(operator, stage_input, key)
-        if operator.stage == "diagnose":
-            return self._run_diagnosis(operator, stage_input, key)
-        if operator.stage == "optimize":
+        if operator.stage in ("diagnose", "optimize"):
             return self._run_agent(operator, stage_input, key)
         return self.runtime.call(operator, stage_input=stage_input, key=key)
 
@@ -213,20 +211,6 @@ class PerformanceRuntime:
             report = self.runtime.call(operator, stage_input=stage_input, key=key)
             outcome.update(report=report, profile_reused=report.get("evaluation_id") != f"{attempt}:train")
             return report
-
-    def _run_diagnosis(self, operator, stage_input, key):
-        """父快照不变时复用诊断结果，将原会话关联到本轮经验。"""
-        parent = stage_input["parent"]
-        cached = self.experience.load_diagnosis(parent)
-        if cached is None:
-            return self._run_agent(operator, stage_input, key)
-
-        session = self.load_state(f"diagnosis-session:{parent}")
-        if session:
-            self.save_state(key=f"session:{key}", value=session)
-        self.progress.write("diagnose", "reused", parent=parent,
-                            attempt=attempt_number(stage_input["attempt"]), session_id=session)
-        return cached
 
     def _run_agent(self, operator, stage_input, key):
         """为诊断和优化注入历史经验，无论成败都记录可用的会话 ID。"""
@@ -242,10 +226,6 @@ class PerformanceRuntime:
                     outcome["session_id"] = session
                     self.save_state(key=f"session:{key}", value=session)
 
-            if operator.stage == "diagnose":
-                if session:
-                    self.save_state(key=f"diagnosis-session:{parent}", value=session)
-                return self.experience.save_diagnosis(parent, result)
-
-            outcome["snapshot_id"] = result.get("snapshot_id")
+            if operator.stage == "optimize":
+                outcome["snapshot_id"] = result.get("snapshot_id")
             return result
