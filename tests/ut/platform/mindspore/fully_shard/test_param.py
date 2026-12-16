@@ -497,6 +497,39 @@ class TestMindSporeParam(unittest.TestCase):
         self.assertEqual(mock_from_local.call_args.args[1:], ("orig-mesh", (Shard(0),)))
         self.assertEqual(unsharded_param, "wrapped-dtensor")
 
+    def test_nonzero_shard_uses_releasable_gather_storage(self) -> None:
+        """Validate packed column reconstruction, aliasing, release and reuse."""
+        param = _new_hsdp_param_v2()
+        param.mesh_info = object.__new__(FSDPMeshInfo)
+        param.mesh_info.shard_mesh_size = 2
+        param.is_sharded = True
+        param.hsdp_placement = Shard(1)
+        param._orig_size = (3, 4, 2)
+        param._orig_param_is_dtensor = False
+        param.sharded_param = SimpleNamespace(
+            _local_tensor=ms.Tensor(np.arange(12, dtype=np.float32).reshape(3, 2, 2))
+        )
+        packed = ms.Tensor(np.arange(24, dtype=np.float32))
+        param.all_gather_outputs = [packed]
+        saved_view = None
+        for offset in (0, 100):
+            param.alloc_all_gather_outputs()
+            source = np.arange(24, dtype=np.float32) + offset
+            copy_without_bumping_version(packed, ms.Tensor(source))
+            version = packed._version
+            view = param._get_unsharded_param_from_all_gather_output()
+            self.assertEqual(packed._version, version)
+            expected = np.concatenate(source.reshape(2, 3, 2, 2), axis=1)
+            np.testing.assert_array_equal(view.asnumpy(), expected)
+            self.assertEqual(view.untyped_storage().data_ptr(), packed.untyped_storage().data_ptr())
+            if saved_view is None:
+                saved_view = view
+            else:
+                np.testing.assert_array_equal(saved_view.asnumpy(), expected)
+            param.free_unsharded_param()
+            self.assertEqual(view.untyped_storage().size(), 0)
+            self.assertEqual(param._sharded_local_tensor.untyped_storage().size(), 12 * 4)
+
     def test_get_unsharded_param_from_all_gather_output_requires_single_output(self):
         """Per-param all-gather reconstruction expects one fused output buffer."""
         hsdp_param = _new_hsdp_param_v2()
