@@ -265,15 +265,27 @@ class TestMirroredExpertTransport(unittest.TestCase):
         with self.assertRaises(ValueError):
             ep_all_to_all(torch.randn(6, 4), [4, 2], [6, 2], self._group)
 
-    def test_mirrored_ids_stay_inside_local_expert_range(self):
-        from hyper_parallel.distributed.expert_parallel.collectives import mirror_expert_ids
+    def test_local_experts_fold_global_ids_onto_local_range(self):
+        from hyper_parallel.distributed.expert_parallel import experts as ep_experts
 
+        class _Experts:
+            local_expert_count = 4
+
+            def __call__(self, states, indices):
+                self.seen = indices
+                return states
+
+        class _Module:
+            experts = _Experts()
+
+        rows = torch.randn(6, 4)
         ids = torch.tensor([0, 2, 3, 5, 6, 7], dtype=torch.int64)
-        for ep_rank in range(self.EP_SIZE):
-            local = mirror_expert_ids(ids, 4, ep_rank)
-            self.assertEqual(int(local.min()), ep_rank * 4)
-            self.assertEqual(int(local.max()), ep_rank * 4 + 3)
-            self.assertTrue(torch.equal(local % 4, ids % 4))
+        module = _Module()
+        out = ep_experts._run_local_experts(  # pylint: disable=protected-access
+            module, rows, ids, expert_offset=4)
+        self.assertTrue(torch.equal(out, rows))
+        self.assertTrue(torch.equal(
+            module.experts.seen, torch.tensor([0, 2, 3, 1, 2, 3], dtype=torch.int64)))
 
     def test_dispatch_and_combine_keep_every_slot(self):
         from hyper_parallel.distributed.expert_parallel.ep_context import EPContext

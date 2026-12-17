@@ -26,9 +26,9 @@ from torch.distributed import _functional_collectives
 
 from hyper_parallel.distributed.expert_parallel.collectives import (
     ep_all_to_all, ep_all_to_all_async, ep_exchange_counts, ep_split_sizes,
-    mirror_expert_ids, mirrors_peers,
 )
 from hyper_parallel.core.activation_memory.recompute_state import get_recompute_state
+from hyper_parallel.process_role import is_dry_run
 
 
 def _validate_slot_inputs(hidden: Tensor, ids: Tensor, weights: Tensor | None) -> None:
@@ -68,13 +68,7 @@ class EPContext:
         self.num_experts = num_experts
         self.local_experts = num_experts // mesh.size()
         self.rank = mesh.get_local_rank()
-        self._peers_mirror: bool | None = None
-
-    def _mirrored_transport(self) -> bool:
-        """Whether rows come back from peers unchanged (single-process fake backend)."""
-        if self._peers_mirror is None:
-            self._peers_mirror = mirrors_peers(self.mesh.get_group())
-        return self._peers_mirror
+        self._dry_run = is_dry_run()
 
     def _exchange(self, tensor: Tensor, send: list[int], receive: list[int], *, async_op: bool = False) -> Tensor:
         """Share one synchronous/lazy exchange entry between dispatch and combine."""
@@ -225,6 +219,10 @@ class EPContext:
 
     def _slot_split_sizes(self, counts: Tensor, weighted: bool) -> tuple[list[int], list[int]]:
         """Exchange counts and verify optional probability transport agrees across peers."""
+        if self._dry_run:
+            # Dry run: no peers to ask, every rank sends back the same counts.
+            sizes = ep_split_sizes(counts)
+            return sizes, sizes
         metadata = torch.stack((counts, torch.full_like(counts, int(weighted))), dim=1)
         received = (ep_exchange_counts(metadata, self.mesh.get_group())
                     if self.mesh.size() > 1 else metadata)
@@ -258,10 +256,6 @@ class EPContext:
         asynchronous = self._overlap_ready("fc1")
         hidden = self._exchange(hidden_states.contiguous(), send, receive, async_op=asynchronous)
         global_ids = self._exchange(ids[:, None].contiguous(), send, receive, async_op=asynchronous).reshape(-1)
-        if self.mesh.size() > 1 and self._mirrored_transport():
-            # Nothing arrives from peers, so slots keep naming experts this rank
-            # does not own; the local expert at the same offset stands in.
-            global_ids = mirror_expert_ids(global_ids, self.local_experts, self.rank)
         weights = None
         if routing_weights is not None:
             weights = self._exchange(routing_weights[:, None].contiguous(), send, receive,
@@ -270,6 +264,10 @@ class EPContext:
             self._run_overlap("fc1", hidden, global_ids, weights)
         # AsyncCollectiveTensor inserts the wait at these first non-view consumers.
         local_ids = global_ids - self.rank * self.local_experts
+        if self._dry_run:
+            # No rows moved: every slot is already local, so fold each global ID
+            # onto the local expert at the same offset.
+            local_ids = global_ids % self.local_experts
         local_counts = local_ids.new_zeros(self.local_experts).scatter_add_(
             0, local_ids, torch.ones_like(local_ids),
         )
