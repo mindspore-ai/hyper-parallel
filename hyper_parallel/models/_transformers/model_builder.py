@@ -575,17 +575,9 @@ def _materialize_and_load_model(
         timers("pretrained_weights_load").start()
         HuggingFaceCheckpointer(weights_mapping=weights_mapping).load(
             pretrained_path, state, strict_model=False,
-            external_target_fqns=(external_result.target_fqns if external_result else frozenset()),
-            claimed_source_keys=(external_result.source_keys if external_result else frozenset()),
         )
         timers("pretrained_weights_load").stop()
         load_report = state["load_report"]
-        if external_result is not None:
-            load_report = type(load_report)(
-                loaded_keys=tuple(sorted(set(load_report.loaded_keys) | external_result.target_fqns)),
-                missing_keys=load_report.missing_keys,
-                unexpected_keys=load_report.unexpected_keys,
-            )
         load_report = _finalize_model_loading(model, load_report, strict=True)
         model._hp_checkpoint_load_report = load_report  # pylint: disable=protected-access
         reason = "checkpoint_load"

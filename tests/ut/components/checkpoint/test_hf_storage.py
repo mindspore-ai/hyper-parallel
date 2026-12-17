@@ -14,6 +14,7 @@
 # ============================================================================
 """UT for :mod:`hyper_parallel.components.checkpoint.hf_storage`."""
 import json
+from copy import deepcopy
 import shutil
 import struct
 import tempfile
@@ -40,10 +41,118 @@ from hyper_parallel.core.distributed_checkpoint.metadata import (
     MetadataIndex,
 )
 from hyper_parallel.core.distributed_checkpoint.standard_planner import StandardLoadPlanner
+from hyper_parallel.components.checkpoint.remap_planner import RemapBlock, RemapLoadPlanner
 
 # The names torch's HuggingFaceStorageWriter gives the shard files of the first two ranks.
 _SHARD_1 = "shard-00001-model-00001-of-00001.safetensors"
 _SHARD_2 = "shard-00002-model-00001-of-00001.safetensors"
+
+
+class TestHFRowFragments(unittest.TestCase):
+    """Load manifest row fragments through shared metadata and generic read plans."""
+
+    def _checkpoint(self):
+        """Create a checkpoint with a full table and optional row fragments."""
+        directory = _temporary_directory(self)
+        source = torch.arange(36, dtype=torch.float32).reshape(12, 3)
+        _save(directory / "model.safetensors", {"table": torch.full_like(source, -1), "dense": torch.ones(2)})
+        fragments = []
+        cuts = (0, 3, 9, 12)
+        for index, (start, stop) in enumerate(zip(cuts, cuts[1:])):
+            file_name = f"part{index}.safetensors"
+            _save(directory / file_name, {"rows": source[start:stop].clone()})
+            fragments.append({"start": start, "rows": stop - start, "file": file_name, "key": "rows"})
+        manifest = {"format_version": 1, "tables": {"table": {"shape": [12, 3], "fragments": fragments}}}
+        (directory / "engram_host_rows.json").write_text(json.dumps(manifest), encoding="utf-8")
+        return directory, source, manifest
+
+    def test_metadata_replaces_whole_tensor_with_fragment_storage(self):
+        """Describe each source interval and its physical key without reading the old table."""
+        directory, _, _ = self._checkpoint()
+        metadata = HuggingFaceStorageReader(directory).load_metadata()
+        table = metadata.state_dict_metadata["table"]
+        self.assertEqual(table.size, (12, 3))
+        self.assertEqual([chunk.offsets for chunk in table.chunks], [(0, 0), (3, 0), (9, 0)])
+        self.assertEqual([chunk.sizes for chunk in table.chunks], [(3, 3), (6, 3), (3, 3)])
+        for index, chunk in enumerate(table.chunks):
+            storage = metadata.storage_data[MetadataIndex("table", chunk.offsets)]
+            self.assertEqual(storage.relative_path, f"part{index}.safetensors")
+            self.assertEqual(storage.tensor_key, "rows")
+        self.assertEqual(metadata.storage_data[MetadataIndex("dense", (0,))].relative_path, "model.safetensors")
+
+    def test_standard_load_and_remap_read_across_three_files(self):
+        """Fill an owner interval using multiple source chunks with file-local read offsets."""
+        directory, source, _ = self._checkpoint()
+        block = RemapBlock((0, 0), (12, 3), "table", (0, 0), ((1, 0), (0, 1)))
+        for planner in (StandardLoadPlanner(), RemapLoadPlanner({"table": [block]})):
+            with self.subTest(planner=type(planner).__name__):
+                target = torch.zeros((8, 3))
+                setattr(target, CHUNK_INFO, ChunkInfo(ChunkStorageMetadata((2, 0), (8, 3)), (12, 3)))
+                load({"table": target}, storage_reader=HuggingFaceStorageReader(directory),
+                     planner=planner, no_dist=True)
+                torch.testing.assert_close(target, source[2:10], rtol=0, atol=0)
+                items = planner.build_local_plan().items
+                self.assertEqual([item.storage_offsets for item in items], [(2, 0), (0, 0), (0, 0)])
+                self.assertEqual([item.dest_offsets for item in items], [(0, 0), (1, 0), (7, 0)])
+                self.assertEqual([item.lengths for item in items], [(1, 3), (6, 3), (1, 3)])
+                self.assertEqual(planner.acquire_tensor(items[0]).data_ptr(), target.data_ptr())
+
+    def test_remap_reads_only_the_intersecting_fragment_and_skips_empty_owners(self):
+        """Plan a middle owner from one fragment and no data reads for an empty owner."""
+        directory, source, _ = self._checkpoint()
+        block = RemapBlock((0, 0), (12, 3), "table", (0, 0), ((1, 0), (0, 1)))
+        for start, rows in ((4, 2), (12, 0)):
+            with self.subTest(start=start, rows=rows):
+                target = torch.zeros((rows, 3))
+                setattr(target, CHUNK_INFO, ChunkInfo(ChunkStorageMetadata((start, 0), (rows, 3)), (12, 3)))
+                planner = RemapLoadPlanner({"table": [block]})
+                load({"table": target}, storage_reader=HuggingFaceStorageReader(directory),
+                     planner=planner, no_dist=True)
+                torch.testing.assert_close(target, source[start:start + rows], rtol=0, atol=0)
+                items = planner.build_local_plan().items
+                self.assertEqual(len(items), 1 if rows else 0)
+                if items:
+                    self.assertEqual(items[0].storage_index.offset, (3, 0))
+                    self.assertEqual(items[0].storage_offsets, (1, 0))
+
+    def test_fragmented_sources_support_transpose_stride_and_post_operations(self):
+        """Keep generic axis-mapped conversions valid when they cross source file boundaries."""
+        directory, source, _ = self._checkpoint()
+        transpose = RemapBlock((0, 0), (3, 12), "table", (0, 0), ((0, 1), (1, 0)))
+        stride = RemapBlock((0, 0), (4, 3), "table", (1, 0), ((3, 0), (0, 1)), (lambda value: value + 2,))
+        for block, expected in ((transpose, source.t()), (stride, source[1::3] + 2)):
+            with self.subTest(coeff=block.coeff):
+                target = torch.zeros_like(expected, dtype=torch.bfloat16)
+                planner = RemapLoadPlanner({"result": [block]})
+                load({"result": target}, storage_reader=HuggingFaceStorageReader(directory),
+                     planner=planner, no_dist=True)
+                torch.testing.assert_close(target, expected.bfloat16(), rtol=0, atol=0)
+
+    def test_invalid_manifest_layout_headers_and_paths_fail(self):
+        """Reject gaps, overlaps, wrong shapes, nonintegral rows and paths outside the checkpoint."""
+        directory, _, valid = self._checkpoint()
+        variants = []
+        for field, value in (("start", 4), ("start", 2), ("rows", 5), ("rows", 1.5),
+                             ("file", "../outside.safetensors")):
+            variant = deepcopy(valid)
+            variant["tables"]["table"]["fragments"][1][field] = value
+            variants.append(variant)
+        variant = deepcopy(valid)
+        variant["tables"]["table"]["shape"] = [13, 3]
+        variants.append(variant)
+        for variant in variants:
+            with self.subTest(table=variant["tables"]["table"]):
+                (directory / "engram_host_rows.json").write_text(json.dumps(variant), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    HuggingFaceStorageReader(directory).load_metadata()
+
+    def test_out_of_bounds_remap_block_is_not_silently_clipped(self):
+        """Preserve source bounds checks instead of leaving part of the target uninitialized."""
+        directory, _, _ = self._checkpoint()
+        block = RemapBlock((0, 0), (13, 3), "table", (0, 0), ((1, 0), (0, 1)))
+        with self.assertRaisesRegex(ValueError, "outside checkpoint tensor 'table'"):
+            load({"result": torch.zeros(13, 3)}, storage_reader=HuggingFaceStorageReader(directory),
+                 planner=RemapLoadPlanner({"result": [block]}), no_dist=True)
 
 
 def _temporary_directory(test_case: unittest.TestCase) -> Path:
@@ -138,8 +247,8 @@ class TestHuggingFaceStorageReader(unittest.TestCase):
         """
         Feature: dcp load with HuggingFaceStorageReader as its storage reader.
         Description: Write two shard files and an index the way save_pretrained does, then load a state
-            dict holding a float32 matrix stored as bfloat16, a vector and an int64 scalar.
-        Expectation: Every entry holds the stored values, in the dtype of the state dict.
+            dict holding a bfloat16 matrix, a float32 vector and an int64 scalar.
+        Expectation: Every entry holds the stored values with matching dtype.
         """
         del mock_rank, mock_world_size
         checkpoint_dir = _temporary_directory(self)
@@ -152,11 +261,11 @@ class TestHuggingFaceStorageReader(unittest.TestCase):
             "norm.weight": "model-00002-of-00002.safetensors",
             "step": "model-00002-of-00002.safetensors",
         })
-        state_dict = {"embed.weight": torch.zeros(4, 3), "norm.weight": torch.zeros(3), "step": torch.tensor(0)}
+        state_dict = {"embed.weight": torch.zeros_like(embed), "norm.weight": torch.zeros(3), "step": torch.tensor(0)}
 
         load(state_dict, storage_reader=HuggingFaceStorageReader(checkpoint_dir))
 
-        expected = {"embed.weight": embed.float(), "norm.weight": norm, "step": torch.tensor(7)}
+        expected = {"embed.weight": embed, "norm.weight": norm, "step": torch.tensor(7)}
         for key, value in expected.items():
             self.assertTrue(torch.equal(state_dict[key], value),
                             f"{key} mismatch: expected={value}, got={state_dict[key]}")

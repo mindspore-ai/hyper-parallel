@@ -54,6 +54,7 @@ from hyper_parallel.components.checkpoint.load_groups import (
     copy_into_target,
     checkpoint_logical_shapes,
     make_tensor_loader,
+    mark_loaded_tensors_initialized,
     resolve_checkpoint_index,
     validate_load_result,
 )
@@ -63,6 +64,7 @@ from hyper_parallel.components.checkpoint.weight_conversion import (
     dot_natural_key,
     get_model_conversion_mapping,
 )
+from hyper_parallel.core.distributed_checkpoint.metadata import CHUNK_INFO
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +103,12 @@ def resolve_hf_loader(loader: Optional[str] = None) -> str:
             f"(set through the loader argument or {HF_LOADER_ENV})"
         )
     return choice
+
+
+def _has_checkpoint_shard_views(model: nn.Module) -> bool:
+    """Explicit owner-local views require the DCP planner rather than whole-tensor loading."""
+    targets = build_load_targets(model)
+    return any(hasattr(value, CHUNK_INFO) for key, value in model.state_dict().items() if key in targets)
 
 
 class HuggingFaceCheckpointer(CheckpointerBase):
@@ -205,6 +213,7 @@ class HuggingFaceCheckpointer(CheckpointerBase):
             model, path, strict=strict_model, external_target_fqns=external_target_fqns,
             claimed_source_keys=claimed_source_keys,
         )
+        mark_loaded_tensors_initialized(model, state[_LOAD_REPORT_KEY].loaded_keys)
         return state
 
     def _load_model(
@@ -212,7 +221,7 @@ class HuggingFaceCheckpointer(CheckpointerBase):
         external_target_fqns: frozenset[str] = frozenset(), claimed_source_keys: frozenset[str] = frozenset(),
     ) -> LoadReport:
         """Dispatch one model to the configured loader and the conversions it needs."""
-        if self.loader == "dcp":
+        if self.loader == "dcp" or _has_checkpoint_shard_views(model):
             return load_hf_checkpoint(
                 model, pretrained_path, planner=HFLoadPlanner(
                     model, weights_mapping=self.weights_mapping, strict=strict,

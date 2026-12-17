@@ -14,14 +14,13 @@
 # ============================================================================
 """Four-rank Host Engram toy fixture from the design document."""
 
-import json
 import math
 import os
+import pickle
 import shutil
 import tempfile
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
 from unittest.mock import patch
 
 import torch
@@ -35,35 +34,32 @@ from hyper_parallel.models.deepseek_v41.adapter.engram.host_state import Deepsee
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
 from hyper_parallel.components.modules.engram.host_optimizer import HostSparseOptimizerCoordinator
 from hyper_parallel.models.external_state import CheckpointRuntime
+from hyper_parallel.core.distributed_checkpoint.api import load, save
+from hyper_parallel.core.distributed_checkpoint.filesystem_storage import FileSystemReader
+from hyper_parallel.core.distributed_checkpoint.standard_planner import StandardSavePlanner
+from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
 
 
-class _DenseOptimizer:
-    """Expose a single SGD leaf to the Host coordinator."""
+class _DenseOptimizer(ChainedOptimizer):
+    """Use the ordinary named optimizer interface for the dense fixture leaf."""
 
     def __init__(self, parameter: nn.Parameter) -> None:
-        """Build the minimal SGD leaf used by the sparse coordinator."""
-        self.leaf = torch.optim.SGD([parameter], lr=0.01, foreach=False, fused=False)
-        self.optimizers_dict = {"dense": self.leaf}
+        """Bind SGD to its model FQN for native checkpoint save and restore."""
+        model = nn.Module()
+        model.register_parameter("dense", parameter)
+        super().__init__(model, {"dense": torch.optim.SGD([parameter], lr=0.01, foreach=False, fused=False)})
 
-    def step(self, closure: Any = None) -> Any:
-        """Update the dense fixture parameter.
 
-        Args:
-            closure: Optional optimizer closure.
-        """
-        return self.leaf.step(closure)
+def _save_checkpoint(state, runtime):
+    payload = {"model": state.model.state_dict(), "optimizer": state.optimizer.state_dict()}
+    save(payload, checkpoint_id=runtime.step_dir, planner=StandardSavePlanner(), enable_consistency_check=True)
 
-    def zero_grad(self, set_to_none: bool = True) -> None:
-        """Clear the dense fixture gradient.
 
-        Args:
-            set_to_none: Clear gradients by assigning None when true.
-        """
-        self.leaf.zero_grad(set_to_none=set_to_none)
-
-    def state_dict(self) -> dict[str, Any]:
-        """Return SGD state for the coordinator's dense branch."""
-        return self.leaf.state_dict()
+def _restore_checkpoint(state, runtime):
+    payload = {"model": state.model.state_dict(), "optimizer": state.optimizer.state_dict()}
+    load(payload, checkpoint_id=runtime.step_dir, enable_consistency_check=True)
+    state.model.load_state_dict(payload["model"])
+    state.optimizer.load_state_dict(payload["optimizer"])
 
 
 class _Model(nn.Module):
@@ -108,53 +104,33 @@ def _assert_aligned_failures(state, table, rank, device, runtime):
         raise AssertionError("Every stage rank must reject a non-finite Host gradient")
     table.clear_step()
 
-    load_plan = state.before_checkpoint_load(runtime)
     moments = state.sparse_optimizer.state[table.weight]
     with torch.no_grad():
         table.weight.fill_(rank + 11)
         moments["exp_avg"].fill_(rank + 21)
         moments["exp_avg_sq"].fill_(rank + 31)
     moments["step"] = rank + 5
-    current_runtime = replace(runtime, step_dir=runtime.step_dir + ".wrong") if rank == 0 else runtime
+    current_runtime = replace(runtime, step_dir=str(Path(runtime.step_dir) / "invalid_metadata"))
+    if rank == 0:
+        metadata = FileSystemReader(Path(runtime.step_dir)).load_metadata()
+        metadata.state_dict_metadata["model.embed.weight"].chunks.clear()
+        bad_root = Path(current_runtime.step_dir)
+        bad_root.mkdir()
+        (bad_root / ".metadata").write_bytes(pickle.dumps(metadata))
+    dist.barrier()
     try:
-        state.after_checkpoint_load(current_runtime, load_plan)
-    except RuntimeError as exc:
-        assert "different checkpoint" in str(exc)
+        _restore_checkpoint(state, current_runtime)
+    except ValueError as exc:
+        assert "coverage incomplete" in str(exc)
     else:
-        raise AssertionError("Every stage rank must reject a mismatched Host load plan")
+        raise AssertionError("Every stage rank must reject incomplete checkpoint chunks")
     assert torch.equal(table.weight, torch.full_like(table.weight, rank + 11))
     assert moments["step"] == rank + 5
     assert torch.equal(moments["exp_avg"], torch.full_like(moments["exp_avg"], rank + 21))
     assert torch.equal(moments["exp_avg_sq"], torch.full_like(moments["exp_avg_sq"], rank + 31))
 
-    schema_path = Path(runtime.step_dir) / "engram_host" / "schema.json"
-    schema = json.loads(schema_path.read_text(encoding="utf-8"))
-    assert all("sha256" not in entry for entry in schema["files"])
-    state.before_checkpoint_load(runtime)
-    if rank == 0:
-        schema["format_version"] = 1
-        schema["topology"].pop("vp")
-        schema["topology"].pop("vdp_shard")
-        for record in schema["files"]:
-            record["ep_rank"] = record.pop("vp_rank")
-            record["ep_size"] = record.pop("vp_size")
-        schema_path.write_text(json.dumps(schema), encoding="utf-8")
-    dist.barrier()
-    legacy_plan = state.before_checkpoint_load(runtime)
-    assert legacy_plan.optimizer_keys_are_global
-    state.after_checkpoint_load(runtime, legacy_plan)
-    assert moments["step"] == runtime.global_step
-
-    if rank == 0:
-        schema["files"][0]["fingerprint"] = "invalid"
-        schema_path.write_text(json.dumps(schema), encoding="utf-8")
-    dist.barrier()
-    try:
-        state.before_checkpoint_load(runtime)
-    except RuntimeError as exc:
-        assert "fingerprint mismatch" in str(exc)
-    else:
-        raise AssertionError("Every rank must reject the corrupted owner payload")
+    metadata = FileSystemReader(Path(runtime.step_dir)).load_metadata()
+    assert "model.embed._extra_state.assets_digest" in metadata.state_dict_metadata
 
 
 def _run_host_engram(backend, device_type):
@@ -227,11 +203,10 @@ def _run_host_engram(backend, device_type):
             step_dir=checkpoint_dir[0], global_step=1, mesh_context=mesh,
             include_optimizer=True, include_train_state=True,
         )
-        state.before_checkpoint_save(runtime)
-        load_plan = state.before_checkpoint_load(runtime)
+        _save_checkpoint(state, runtime)
         with torch.no_grad():
             table.weight.zero_()
-        state.after_checkpoint_load(runtime, load_plan)
+        _restore_checkpoint(state, runtime)
         torch.testing.assert_close(table.weight[2], torch.tensor(expected_weight), atol=1.0e-5, rtol=1.0e-5)
         _assert_aligned_failures(state, table, rank, device, runtime)
         dist.barrier()
@@ -360,14 +335,14 @@ def test_host_engram_pp_empty_stage_gloo():
             step_dir=checkpoint_dir[0], global_step=0, mesh_context=mesh,
             include_optimizer=True, include_train_state=True,
         )
-        state.before_checkpoint_save(runtime)
-        load_plan = state.before_checkpoint_load(runtime)
+        _save_checkpoint(state, runtime)
         if rank == 0:
             with torch.no_grad():
                 table.weight.zero_()
-        state.after_checkpoint_load(runtime, load_plan)
+        _restore_checkpoint(state, runtime)
         if rank == 0:
-            torch.testing.assert_close(table.weight, torch.ones_like(table.weight))
+            torch.testing.assert_close(table.weight[:table.logical_rows], torch.ones((15, 2)))
+            torch.testing.assert_close(table.weight[table.logical_rows:], torch.zeros((1, 2)))
         dist.barrier()
         if rank == 0:
             shutil.rmtree(checkpoint_dir[0])

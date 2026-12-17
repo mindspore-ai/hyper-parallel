@@ -137,7 +137,7 @@ class TestGraphShardInit(unittest.TestCase):
         with patch("hyper_parallel.compile.checkpoint_metadata.dist") as mocked_dist:
             mocked_dist.is_initialized.return_value = True
             mocked_dist.get_rank.return_value = 2
-            payload, _ = callback._build_restore_skeleton("checkpoint", None)
+            payload, _ = callback._build_restore_skeleton("checkpoint")
             save_state = callback._optimizer_state_dict([optimizer])
         moments = payload["optimizer"]["state"]["weight"]
         saved_moments = save_state["state"]["weight"]

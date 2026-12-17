@@ -48,6 +48,10 @@ class CheckpointingConfig:
     # None or a non-positive value disables checkpoint rotation.
     save_total_limit: Optional[int] = None
     is_async: bool = False
+    # Async cross-rank coordination: True uses Gloo; False uses shared storage.
+    use_gloo: bool = False
+    # Extra replica payload and shard coverage checks; scan data on every save.
+    dcp_consistency_check: bool = False
     is_peft: bool = False  # persist trainable (adapter) weights only
     save_optimizer: bool = True
     save_train_state: bool = True
@@ -68,6 +72,8 @@ class CheckpointingConfig:
 
     restore_from: Optional[str] = None  # "LATEST" or specific path
     restore_optimizer: bool = True
+    # Which requested checkpoint namespaces may have missing entries during restore.
+    partial_load_mode: Literal["none", "model", "optimizer", "all"] = "none"
     restore_train_state: bool = True  # step/epoch, lr_scheduler, dataloader, RNG
     # Restore progress/scheduler/RNG while deliberately replaying data from the
     # loader's configured start. This is useful for a validation warm start in

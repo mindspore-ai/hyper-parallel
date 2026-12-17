@@ -28,8 +28,8 @@ from unittest.mock import MagicMock, patch
 import torch
 
 
-
 import hyper_parallel.core.distributed_checkpoint.async_persist as staging_mod
+from hyper_parallel.core.distributed_checkpoint import shared_storage_comm as storage_exchange
 
 importlib.reload(staging_mod)
 
@@ -37,7 +37,6 @@ importlib.reload(staging_mod)
 # which rebinds its enums, so everything compared against them is reached through the module.
 from hyper_parallel.core.distributed_checkpoint.async_persist import build_staged_state_dict
 from hyper_parallel.core.distributed_checkpoint.metadata import Metadata
-from hyper_parallel.core.distributed_checkpoint.planner import SavePlan
 from hyper_parallel.core.dtensor.device_mesh import _DEVICE_MESH_MAP
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.layout import Layout
@@ -161,123 +160,6 @@ class _FinishedProc:
     def join(self) -> None:
         """Record that the join thread waited for the child."""
         self.joined = True
-
-
-class TestFileExchange(unittest.TestCase):
-    """Tests for the files ranks exchange when async save communicates through storage."""
-
-    def setUp(self) -> None:
-        """Rebuild the module under test so its enums match the ones these tests pass in."""
-        importlib.reload(staging_mod)
-
-    @staticmethod
-    def _plan(fqn: str) -> SavePlan:
-        """Build a payload that survives a pickle round trip and compares by value."""
-        return SavePlan(items=[], planner_data=fqn)
-
-    def test_construct_file_batches_covers_every_file_once(self):
-        """
-        Feature: construct_file_batches splitting.
-        Description: Ten files across at most four reader threads.
-        Expectation: Four batches, together holding every file id exactly once.
-        """
-        batches, max_workers = staging_mod.construct_file_batches(tuple(range(10)), 4)
-        self.assertEqual(max_workers, 4)
-        self.assertEqual(len(batches), 4)
-        self.assertEqual(sorted(f for batch in batches for f in batch), list(range(10)))
-
-    def test_construct_file_batches_clamps_workers_to_file_count(self):
-        """
-        Feature: construct_file_batches worker clamping.
-        Description: Two files, but room for thirty-two threads.
-        Expectation: Two single-file batches and a clamped worker count.
-        """
-        batches, max_workers = staging_mod.construct_file_batches((0, 1), 32)
-        self.assertEqual(max_workers, 2)
-        self.assertEqual(batches, [(0,), (1,)])
-
-    def test_construct_file_batches_without_files_raises(self):
-        """
-        Feature: construct_file_batches input validation.
-        Description: An empty file list would clamp the worker count to zero.
-        Expectation: ValueError instead of a division by zero later on.
-        """
-        with self.assertRaises(ValueError):
-            staging_mod.construct_file_batches((), 8)
-
-    def test_write_then_load_file_round_trip(self):
-        """
-        Feature: write_file / load_file round trip.
-        Description: Write one rank's local plan, then read it back.
-        Expectation: The loaded payload equals the written one.
-        """
-        with tempfile.TemporaryDirectory() as tmpdir:
-            staging_mod.write_file(tmpdir, staging_mod.FileType.LOCAL_PLAN, 3, self._plan("rank3"))
-            self.assertEqual(staging_mod.load_file(tmpdir, staging_mod.FileType.LOCAL_PLAN, 3), self._plan("rank3"))
-
-    def test_load_file_skips_a_file_without_the_complete_flag(self):
-        """
-        Feature: load_file completion flag.
-        Description: Truncate the trailing flag, as a crash mid-write would leave it - readers
-            poll for files other ranks are still writing, so a partial file must not be read.
-        Expectation: load_file reports the file as not ready instead of unpickling it.
-        """
-        with tempfile.TemporaryDirectory() as tmpdir:
-            staging_mod.write_file(tmpdir, staging_mod.FileType.LOCAL_PLAN, 0, self._plan("rank0"))
-            path = Path(tmpdir) / f"{staging_mod.FileType.LOCAL_PLAN.name}_0.pkl"
-            path.write_bytes(path.read_bytes()[: -len(staging_mod._COMPLETE_FLAG)])
-            self.assertIsNone(staging_mod.load_file(tmpdir, staging_mod.FileType.LOCAL_PLAN, 0))
-
-    def test_load_file_ignores_a_file_shorter_than_the_flag(self):
-        """
-        Feature: load_file completion flag on a barely started file.
-        Description: A file whose length is below the flag length.
-        Expectation: load_file reports it as not ready rather than seeking past the start.
-        """
-        with tempfile.TemporaryDirectory() as tmpdir:
-            (Path(tmpdir) / f"{staging_mod.FileType.LOCAL_PLAN.name}_1.pkl").write_bytes(b"ab")
-            self.assertIsNone(staging_mod.load_file(tmpdir, staging_mod.FileType.LOCAL_PLAN, 1))
-
-    def test_load_file_consumes_storage_data_but_keeps_local_plans(self):
-        """
-        Feature: load_file cleanup.
-        Description: Read back one file of each type.
-        Expectation: The storage data file is deleted once read; the local plan file stays,
-            because every rank reads it while only the coordinator reads storage data.
-        """
-        with tempfile.TemporaryDirectory() as tmpdir:
-            staging_mod.write_file(tmpdir, staging_mod.FileType.STORAGE_DATA, 0, self._plan("storage"))
-            staging_mod.write_file(tmpdir, staging_mod.FileType.LOCAL_PLAN, 0, self._plan("plan"))
-            staging_mod.load_file(tmpdir, staging_mod.FileType.STORAGE_DATA, 0)
-            staging_mod.load_file(tmpdir, staging_mod.FileType.LOCAL_PLAN, 0)
-            self.assertFalse((Path(tmpdir) / f"{staging_mod.FileType.STORAGE_DATA.name}_0.pkl").exists())
-            self.assertTrue((Path(tmpdir) / f"{staging_mod.FileType.LOCAL_PLAN.name}_0.pkl").exists())
-
-    def test_a_file_someone_else_deleted_still_counts_as_read(self):
-        """
-        Feature: load_file cleanup racing another deleter.
-        Description: The file is gone by the time the delete runs, which is the state the
-            delete wanted. It is not the same as the file never having been written, and
-            the two used to be told apart by nothing, the delete having sat inside the
-            block whose FileNotFoundError means "not written yet".
-        Expectation: What was read comes back. Reporting this as not ready would send the
-            caller round for a file it already holds, until its own timeout.
-        """
-        with tempfile.TemporaryDirectory() as tmpdir:
-            staging_mod.write_file(tmpdir, staging_mod.FileType.STORAGE_DATA, 0, self._plan("storage"))
-            with patch.object(staging_mod.os, "remove", side_effect=FileNotFoundError(2, "gone")):
-                loaded = staging_mod.load_file(tmpdir, staging_mod.FileType.STORAGE_DATA, 0)
-
-            self.assertEqual(loaded, self._plan("storage"))
-
-    def test_load_file_returns_none_for_a_file_that_does_not_exist(self):
-        """
-        Feature: load_file on a rank that has not written yet.
-        Description: Read a file id nobody wrote.
-        Expectation: None, so the reader keeps polling instead of raising.
-        """
-        with tempfile.TemporaryDirectory() as tmpdir:
-            self.assertIsNone(staging_mod.load_file(tmpdir, staging_mod.FileType.LOCAL_PLAN, 7))
 
 
 class TestResolveAsyncPersistResult(unittest.TestCase):
@@ -551,30 +433,6 @@ class TestWaitsForTheChildProcess(unittest.TestCase):
         self.assertIs(future.result(timeout=0), metadata)
         self.assertTrue(all(t is not None and t > 0 for t in timeouts), f"expected timeouts, got {timeouts}")
 
-    def test_the_file_wait_retries_the_next_round_without_sleeping(self):
-        """
-        Feature: batch_read_worker waiting for the ranks still writing.
-        Description: A file that is not readable on the first round and readable on the second.
-        Expectation: The worker picks it up on the next round and never sleeps in between -
-            the round-robin exists to read every file the moment it lands.
-        """
-        reads = []
-        sleeps = []
-
-        # pylint: disable=W0613
-        def fake_load_file(checkpoint_id: str, file_type: Any, file_id: int) -> Optional[str]:
-            """Report the file as not ready the first time it is asked for."""
-            reads.append(file_id)
-            return None if len(reads) == 1 else "plan"
-
-        with patch.object(staging_mod, "load_file", fake_load_file), \
-                patch.object(staging_mod.time, "sleep", sleeps.append):
-            results = staging_mod.batch_read_worker((0,), "ckpt", staging_mod.FileType.LOCAL_PLAN)
-
-        self.assertEqual(results, ["plan"])
-        self.assertEqual(reads, [0, 0])
-        self.assertEqual(sleeps, [])
-
 
 class TestAsyncRecoveryCancellation(unittest.TestCase):
     """Cancellation must fence both checkpoint publication and plan-cache updates."""
@@ -697,6 +555,30 @@ class TestAsyncRecoveryCancellation(unittest.TestCase):
 class TestCompletedAsyncSaveFiles(unittest.TestCase):
     """Completed saves must not sweep shared coordination files again."""
 
+    def test_persist_workers_forward_consistency_switch_to_save(self):
+        """Both child entry points preserve the explicit consistency option."""
+        for use_gloo in (False, True):
+            for enabled in (False, True):
+                with self.subTest(use_gloo=use_gloo, enabled=enabled), \
+                        patch("hyper_parallel.core.distributed_checkpoint.api._save_impl",
+                              return_value="metadata") as persist, \
+                        patch.object(staging_mod, "_start_parent_monitor"), \
+                        patch.object(staging_mod, "cleanup_and_reinit_process_group"), \
+                        patch.object(staging_mod.dist, "is_initialized", return_value=False):
+                    result_queue = queue.Queue()
+                    if use_gloo:
+                        staging_mod.execute_async_persist_with_gloo(
+                            result_queue, {}, "unused", None, None, 0, 1, "localhost", 12345,
+                            enable_consistency_check=enabled,
+                        )
+                    else:
+                        staging_mod.execute_async_persist(
+                            result_queue, {}, "unused", None, None, True, False, False,
+                            enable_consistency_check=enabled,
+                        )
+                    self.assertEqual(result_queue.get_nowait()[0], staging_mod.AsyncPersistStatus.SUCCESS)
+                    self.assertEqual(persist.call_args.kwargs["enable_consistency_check"], enabled)
+
     def test_success_does_not_sweep_exchange_files_again(self) -> None:
         """Feature: Completed save overhead. Description: Return from persistence
         with exchange files still present. Expectation: No additional deletion;
@@ -705,7 +587,7 @@ class TestCompletedAsyncSaveFiles(unittest.TestCase):
         for rank, storage_comm in ((0, True), (1, True), (0, False)):
             with self.subTest(rank=rank, storage_comm=storage_comm), tempfile.TemporaryDirectory() as directory:
                 files = [Path(directory) / f"{kind.name}_{owner}.pkl"
-                         for owner in range(2) for kind in staging_mod.FileType]
+                         for owner in range(2) for kind in storage_exchange.FileType]
                 payload = Path(directory) / "__0.distcp"
                 metadata = Path(directory) / ".metadata"
                 for filename in files + [payload, metadata]:

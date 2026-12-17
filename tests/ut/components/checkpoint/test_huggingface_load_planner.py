@@ -39,6 +39,7 @@ from hyper_parallel.components.checkpoint.huggingface_load_planner import (
     HFLoadPlanner,
     load_hf_checkpoint,
 )
+from hyper_parallel.components.checkpoint import huggingface_load_planner as hf_loader
 
 from hyper_parallel.components.checkpoint.load_groups import select_unique_converter
 
@@ -205,6 +206,20 @@ class TestHFLoadPlanner(unittest.TestCase):
         self.assertIn("unused.bias", dcp_report.unexpected_keys, f"unused tensor not reported: {dcp_report}")
         used = [len(model._weight_conversions) for model in (legacy, dcp)]  # pylint: disable=protected-access
         self.assertEqual(used, [2, 2], f"expected both rules recorded by both loaders, got {used}")
+
+    def test_single_process_load_uses_dcp_api_and_forwards_load_options(self):
+        """Use the same DCP entry without a process group, including optional metadata checks."""
+        path = str(self._checkpoint_dir(_checkpoint_tensors()))
+        model = _TinyModel()
+        with patch.object(hf_loader, "load", wraps=hf_loader.load) as operation:
+            report = load_hf_checkpoint(model, path, weights_mapping=_mapping(),
+                                        enable_consistency_check=True, broadcast_batch_bytes=0)
+        self.assertEqual(operation.call_count, 1)
+        self.assertTrue(operation.call_args.kwargs["no_dist"])
+        self.assertTrue(operation.call_args.kwargs["enable_consistency_check"])
+        self.assertEqual(operation.call_args.kwargs["broadcast_batch_bytes"], 0)
+        self.assertIn("embed.weight", report.loaded_keys)
+        self.assertTrue(model.embed.weight._is_hf_initialized)
 
     def test_replacement_conversions_load_in_two_stages(self):
         """

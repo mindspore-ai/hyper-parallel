@@ -48,7 +48,7 @@ from hyper_parallel.components.checkpoint.weight_conversion import (
 )
 from hyper_parallel.core.distributed_checkpoint.api import load
 from hyper_parallel.components.checkpoint.hf_storage import HuggingFaceStorageReader
-from hyper_parallel.core.distributed_checkpoint.metadata import Metadata, TensorStorageMetadata
+from hyper_parallel.core.distributed_checkpoint.metadata import CHUNK_INFO, Metadata, TensorStorageMetadata
 from hyper_parallel.components.checkpoint.remap_planner import DeferredRead, RemapBlock, RemapLoadPlanner
 from hyper_parallel.core.distributed_checkpoint.utils import (
     all_gather_object,
@@ -69,6 +69,7 @@ from hyper_parallel.components.checkpoint.load_groups import (
     copy_into_target,
     first_tensor,
     local_target_tensor,
+    mark_loaded_tensors_initialized,
     checkpoint_logical_shapes,
     checkpoint_padding_boxes,
     reject_partial_layout,
@@ -216,6 +217,12 @@ def _dcp_view(target: torch.Tensor) -> Any:
     return target
 
 
+def _dcp_shape(view: Any) -> tuple[int, ...]:
+    """Global shape of a normal tensor, DTensor or explicitly annotated shard view."""
+    info = getattr(view, CHUNK_INFO, None)
+    return tuple(info.global_shape if info is not None else view.shape)
+
+
 @dataclass
 class _Plan:
     """
@@ -311,7 +318,6 @@ class HFLoadPlanner(RemapLoadPlanner):
         for name, target in self._targets.items():
             self._state_keys.setdefault(id(target), name)
         self._load_state = {key: _dcp_view(self._targets[key]) for key in self._state_keys.values()}
-        self._loaded_ids: set[int] = set()
         self._used: tuple[list[Transform], Optional[list[Transform]]] = ([], None)
 
     def default_weights_mapping(self, model: nn.Module) -> list[Transform]:
@@ -426,8 +432,7 @@ class HFLoadPlanner(RemapLoadPlanner):
             padded = self._padded_targets.get(id(target))
             if padded is not None:
                 self._zero_padding(padded[0], target, padded[1])
-            if id(target) in self._loaded_ids:
-                target._is_hf_initialized = True  # pylint: disable=protected-access
+        mark_loaded_tensors_initialized(self.model, self.report.loaded_keys)
         self.apply_used_conversions(self.model)
         validate_load_result(self.report.missing_keys, self.report.unexpected_keys, strict=False)
         logger.info("Loaded %d model tensors from %s", len(self.report.loaded_keys), pretrained_path)
@@ -613,7 +618,7 @@ class HFLoadPlanner(RemapLoadPlanner):
             logical_shape = self._logical_shapes.get(name)
             self._check_target(name, target, self._load_state[key], value, logical_shape)
             if logical_shape is not None and tuple(value.shape) == logical_shape:
-                if tuple(self._load_state[key].shape) != logical_shape:
+                if _dcp_shape(self._load_state[key]) != logical_shape:
                     self._padded_targets[target_id] = (name, logical_shape)
             if isinstance(value, RegionTensor):
                 plan.table[key] = value.remap_blocks()
@@ -633,7 +638,7 @@ class HFLoadPlanner(RemapLoadPlanner):
         layout = target_layout(target)
         if layout is not None:
             reject_partial_layout(name, layout)
-        target_shape = tuple(view.shape)
+        target_shape = _dcp_shape(view)
         value_shape = tuple(value.shape)
         if value_shape != target_shape and not (
                 logical_shape is not None
@@ -660,7 +665,6 @@ class HFLoadPlanner(RemapLoadPlanner):
                 complete({})
         self.table = {key: tuple(blocks) for key, blocks in plan.table.items()}
         self.deferred = tuple(deferred)
-        self._loaded_ids = set(plan.loaded_ids)
         self.report = LoadReport(
             loaded_keys=tuple(sorted(plan.loaded_keys, key=dot_natural_key)),
             missing_keys=missing,
@@ -716,14 +720,6 @@ class _SingleFileReader(HuggingFaceStorageReader):
         return [self._file_name]
 
 
-def _load_in_process(state_dict: dict[str, Any], reader: HuggingFaceStorageReader, planner: HFLoadPlanner) -> None:
-    """Plan and execute a load in a process with no process group, which has nobody to share reads with."""
-    metadata = reader.load_metadata()
-    planner.configure_planner(state_dict, metadata, is_coordinator=True, rank=0, use_collectives=False)
-    reader.configure_reader(metadata, is_coordinator=True, rank=0)
-    reader.execute_read(planner.build_local_plan(), planner)
-
-
 def load_hf_checkpoint(
         model: nn.Module,
         pretrained_path: str,
@@ -760,8 +756,7 @@ def load_hf_checkpoint(
     if planner is None:
         planner = HFLoadPlanner(model, weights_mapping=weights_mapping, strict=strict)
     state_dict = planner.state_dict_for_load()
-    if dist.is_available() and dist.is_initialized():
-        load(state_dict, storage_reader=reader, planner=planner, **load_kwargs)
-    else:
-        _load_in_process(state_dict, reader, planner)
+    if not (dist.is_available() and dist.is_initialized()):
+        load_kwargs["no_dist"] = True
+    load(state_dict, storage_reader=reader, planner=planner, **load_kwargs)
     return planner.finish(pretrained_path)

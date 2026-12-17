@@ -240,6 +240,7 @@ class TestAdditionalFamilies(unittest.TestCase):
         Expectation: Host table sparse step and restore.
         """
         initial = torch.randn(12, 3)
+        initial[11:].zero_()
         table = HostEngramTable(source_weight=nn.Parameter(torch.empty(12, 3, device="meta")), logical_rows=11)
         table.bind_planned_shard(vp_rank=0, vp_size=1)
         torch.utils.swap_tensors(table.weight, nn.Parameter(initial.clone()))
@@ -255,10 +256,12 @@ class TestAdditionalFamilies(unittest.TestCase):
         ref_optimizer.step()
         torch.testing.assert_close(table.weight, reference.weight)
         saved_model, saved_optimizer = deepcopy(table.state_dict()), deepcopy(optimizer.state_dict())
+        self.assertEqual(saved_model["weight"].shape, (11, 3))
         restored = HostEngramTable(source_weight=nn.Parameter(torch.empty(12, 3, device="meta")), logical_rows=11)
         restored.bind_planned_shard(vp_rank=0, vp_size=1)
         torch.utils.swap_tensors(restored.weight, nn.Parameter(torch.zeros_like(initial)))
         restored.load_state_dict(saved_model)
+        torch.testing.assert_close(restored.weight[11:], torch.zeros_like(initial[11:]), rtol=0, atol=0)
         resumed = torch.optim.SGD(restored.parameters(), lr=0.1, momentum=0.9, foreach=False)
         resumed.load_state_dict(saved_optimizer)
         for current, opt in ((table, optimizer), (restored, resumed)):

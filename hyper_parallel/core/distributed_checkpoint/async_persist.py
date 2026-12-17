@@ -20,10 +20,8 @@ run persistence (plan + I/O) on a copy while training continues on the original 
 
 import os
 import copy
-import pickle
 import dataclasses
 import queue
-import time
 import threading
 import traceback
 import multiprocessing as mp
@@ -33,7 +31,7 @@ from enum import Enum, auto
 from argparse import Namespace
 from collections.abc import Callable
 from typing import Any, Optional, Union
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 
 import numpy as np
 import torch
@@ -46,12 +44,10 @@ from hyper_parallel.core.distributed_checkpoint.metadata import (
     CHUNK_INFO,
 )
 from hyper_parallel.core.distributed_checkpoint.planner import (
-    SavePlan,
     SavePlanner,
 )
 from hyper_parallel.core.distributed_checkpoint.storage import (
     StorageWriter,
-    WriteResult,
 )
 from hyper_parallel.core.distributed_checkpoint.standard_planner import (
     StandardSavePlanner,
@@ -60,8 +56,6 @@ from hyper_parallel.core.distributed_checkpoint.utils import (
     dcp_timer_decorator,
     logger,
 )
-
-_COMPLETE_FLAG = b"\x00__PICKLE_WRITE_COMPLETE__\x00"
 
 # The join wait sits in the *training* process for as long as the child persists,
 # so it blocks on the queue with a timeout rather than spinning.
@@ -231,12 +225,6 @@ class AsyncPersistStatus(Enum):
 
     SUCCESS = auto()
     FAILURE = auto()
-
-
-class FileType(Enum):
-
-    LOCAL_PLAN = auto()
-    STORAGE_DATA = auto()
 
 
 @dataclasses.dataclass
@@ -444,6 +432,7 @@ def execute_async_persist_with_gloo(
     world_size: int,
     master_addr: str,
     master_port: int,
+    enable_consistency_check: bool = False,
 ) -> None:
     """Child-process entry for gloo-based async save.
     Reinitialises a **CPU-only gloo process group** on a dedicated port so that
@@ -475,6 +464,7 @@ def execute_async_persist_with_gloo(
         world_size: Total world size (inherited from parent).
         master_addr: TCP rendezvous address for the gloo store.
         master_port: Training master port; the child connects to that store as a client.
+        enable_consistency_check: Check staged payload consistency on every save.
     """
     # ``api`` imports this module at load time, so this import stays function local: that is
     # what keeps the two from importing each other at load time.
@@ -493,6 +483,7 @@ def execute_async_persist_with_gloo(
             checkpoint_id=checkpoint_id,
             storage_writer=storage_writer,
             planner=planner,
+            enable_consistency_check=enable_consistency_check,
         )
         # The plan cache is also returned and can be reused for the next dcp async save.
         result_queue.put((AsyncPersistStatus.SUCCESS, (meta, StandardSavePlanner.cached_save_result)))
@@ -514,6 +505,7 @@ def execute_async_persist(
     no_dist: bool,
     use_collectives: bool,
     use_storage_comm: bool,
+    enable_consistency_check: bool = False,
 ) -> None:
     """
     Perform asynchronous flushing to disk,
@@ -529,6 +521,7 @@ def execute_async_persist(
         no_dist: Whether it is a distributed scenario or a standalone scenario.
         use_collectives: Total world size (inherited from parent).
         use_storage_comm: TCP rendezvous address for the gloo store.
+        enable_consistency_check: Check staged payload consistency on every save.
     """
     # ``api`` imports this module at load time, so this import has to stay function local.
     from hyper_parallel.core.distributed_checkpoint.api import _save_impl  # pylint: disable=import-outside-toplevel
@@ -541,7 +534,8 @@ def execute_async_persist(
             planner=planner,
             no_dist=no_dist,
             use_collectives=use_collectives,
-            use_storage_comm=use_storage_comm
+            use_storage_comm=use_storage_comm,
+            enable_consistency_check=enable_consistency_check,
         )
         # The plan cache is also returned and can be reused for the next dcp async save.
         result_queue.put((AsyncPersistStatus.SUCCESS, (meta, StandardSavePlanner.cached_save_result)))
@@ -596,235 +590,3 @@ def resolve_async_persist_result(
     # Abort may race a result already received above. Keep the Future check,
     # publication and cache update under the same lock as cancellation.
     response.finalize(result, async_callback, proc.exitcode)
-
-
-def batch_read_worker(file_batch: tuple[int], checkpoint_id: str, file_type: FileType) -> list:
-    """
-    Read one batch of files, waiting for the files that the other ranks have not written yet.
-
-    Args:
-        file_batch (tuple[int]): Contiguous file ids this worker is responsible for.
-        checkpoint_id (str): Checkpoint directory holding the files.
-        file_type (FileType): Which kind of file to read, local plan or storage data.
-
-    Returns:
-        list: Content of every file of ``file_batch``, in the order of the batch.
-
-    Raises:
-        TimeoutError: If some files are still unreadable after 1800 seconds.
-    """
-    results = [None] * len(file_batch)
-    file_to_read = file_batch
-    first_file_id = file_batch[0]
-
-    # Read files in a round-robin manner,
-    # If a file has not been generated yet, skip it and proceed to the next file.
-    # Until all files have been read.
-    timeout = 1800
-    deadline = time.monotonic() + timeout
-    while True:
-        if not file_to_read:
-            break
-        if time.monotonic() > deadline:
-            raise TimeoutError(
-                f"After waiting for 1800 seconds, "
-                f"the {file_type.name} files: {file_to_read} still have not been read completely."
-            )
-        file_not_read = []
-        for file_id in file_to_read:
-            ret = load_file(checkpoint_id, file_type, file_id)
-            if ret is None:
-                file_not_read.append(file_id)
-            else:
-                results[file_id - first_file_id] = ret
-        file_to_read = tuple(file_not_read)
-
-    return results
-
-
-@dcp_timer_decorator
-def parallel_read_files(
-    file_list: tuple[int],
-    checkpoint_id: str,
-    file_type: FileType,
-    max_workers: int = 32
-) -> list:
-    """
-    Split the total file list into multiple batches
-    based on the number of parallel threads,
-    then perform multi-threaded parallel reading to improve read efficiency.
-    """
-    if not file_list:
-        return []
-
-    batches, max_workers = construct_file_batches(file_list, max_workers)
-    logger.info(
-        "parallel read files, file type: %s, file count: %d, max read workers: %d",
-        file_type.name, len(file_list), max_workers
-    )
-
-    # Use the thread pool to read data concurrently, improving the read efficiency.
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        all_results = tuple(
-            executor.map(lambda b: batch_read_worker(b, checkpoint_id, file_type), batches)
-        )
-    return [result for batch_results in all_results for result in batch_results]
-
-
-def construct_file_batches(file_list: tuple[int], max_workers: int) -> (list[tuple[int]], int):
-    """
-    Split the total file list into multiple batches
-    based on the number of parallel threads
-    """
-    n = len(file_list)
-    max_workers = min(max_workers, n)
-    if max_workers == 0:
-        raise ValueError("Max workers number for parallel read batch file is 0!")
-    batch_size = (n + max_workers - 1) // max_workers
-    # Split the file list into max_workers sublists.
-    batches = [
-        file_list[i * batch_size: (i + 1) * batch_size]
-        for i in range(max_workers)
-    ]
-    batches = [b for b in batches if b]
-    return batches, max_workers
-
-
-@dcp_timer_decorator
-def gather_all_results_from_storage(
-    checkpoint_id: str,
-    is_coordinator: bool,
-    world_size: int,
-    results: Union[SavePlan, WriteResult],
-    file_type: FileType,
-    file_id: int
-) -> list:
-    """
-    All node data is collected from the storage,
-    which is classified into local plan and storage data.
-    In the first step, each rank writes its own data.
-    In the second step, for local plan, each rank reads the file written by all ranks.
-    For storage data, only rank 0 reads the file written by all ranks.
-    """
-    logger.info("gather all results from storage, file type: %s", file_type.name)
-    write_file(checkpoint_id, file_type, file_id, results)
-    if not is_coordinator and file_type != FileType.LOCAL_PLAN:
-        return []
-
-    # For LOCAL_PLAN, each node has 16 rank processes reading simultaneously.
-    if file_type == FileType.LOCAL_PLAN:
-        max_workers = min(16, max(os.cpu_count() // 32, 1))
-    else:
-        max_workers = min(64, max(os.cpu_count() // 2, 1))
-    file_list = tuple(range(0, world_size))
-    gathered = parallel_read_files(file_list,
-                                   checkpoint_id,
-                                   file_type,
-                                   max_workers=max_workers)
-    return gathered
-
-
-def assemble_file_path(checkpoint_id: str, file_type: FileType, file_id: int) -> str:
-    """
-    Assemble file path to exchanges its results through.
-
-    Args:
-        checkpoint_id (str): Checkpoint directory holding the exchange files.
-        file_type (FileType): Which kind of file, local plan or storage data.
-        file_id (int): Rank that owns the file.
-
-    Returns:
-        str: Path of that rank's file.
-    """
-    return f"{checkpoint_id}/{file_type.name}_{file_id}.pkl"
-
-
-def _safe_remove_file(file_path: str) -> None:
-    """
-    Delete a file that has been read, without letting the delete fail the load.
-
-    What it held has already been read, so a file that will not go is a leftover worth a
-    warning rather than a reason to fail a save that has its data. One attempt is enough:
-    what refuses here - a read-only mount, a directory this rank may not write in - does
-    not clear by asking again.
-
-    Args:
-        file_path (str): File to delete.
-    """
-    try:
-        os.remove(file_path)
-    except FileNotFoundError:
-        pass
-    except Exception as e:  # pylint: disable=broad-except
-        logger.warning(
-            "Could not remove the checkpoint exchange file %s, because the error: %s", file_path, e
-        )
-
-
-def load_file(checkpoint_id: str, file_type: FileType, file_id: int) -> Any:
-    """
-    Reads files from the storage.
-    Currently, this function is mainly used to
-    asynchronously save local plan and storage data files.
-
-    Args:
-        checkpoint_id (str): Checkpoint directory holding the file.
-        file_type (FileType): Which kind of file to read, local plan or storage data.
-        file_id (int): Id of the file within that kind.
-
-    Returns:
-        Any: The unpickled content of the file.
-    """
-    file_path = assemble_file_path(checkpoint_id, file_type, file_id)
-
-    try:
-        with open(file_path, "rb") as f:
-            flag_len = len(_COMPLETE_FLAG)
-            f.seek(0, os.SEEK_END)
-            size = f.tell()
-            # determining whether the file length is greater than the flag length
-            if size < flag_len:
-                return None
-            f.seek(size - flag_len)
-            # determining whether the file has a write complete flag
-            if f.read(flag_len) != _COMPLETE_FLAG:
-                return None
-            f.seek(0)
-            result = pickle.load(f)
-    except FileNotFoundError:
-        # The rank that owns this file has not written it yet; the caller comes back round.
-        return None
-
-    # Other ranks may still be reading LOCAL_PLAN, so only delete STORAGE_DATA here.
-    if file_type == FileType.STORAGE_DATA:
-        _safe_remove_file(file_path)
-    return result
-
-
-@dcp_timer_decorator
-def write_file(
-    checkpoint_id: str,
-    file_type: FileType,
-    file_id: int,
-    content: Union[SavePlan, WriteResult],
-) -> None:
-    """
-    Write files to the storage.
-    Currently, this function is mainly used to
-    asynchronously save local plan and storage data files.
-
-    Args:
-        checkpoint_id (str): Checkpoint directory to write into.
-        file_type (FileType): Which kind of file to write, local plan or storage data.
-        file_id (int): Id of the file within that kind.
-        content (Union[SavePlan, WriteResult]): What to pickle into it.
-    """
-    final_path = assemble_file_path(checkpoint_id, file_type, file_id)
-
-    # To avoid read-write conflicts, the completion flag is appended last: a reader that
-    # opens the file mid-write finds no flag at the end and retries on its next round.
-    with open(final_path, "wb") as f:
-        pickle.dump(content, f, protocol=pickle.HIGHEST_PROTOCOL)
-        f.write(_COMPLETE_FLAG)
-
-    logger.info("write file type: %s, file path: %s", file_type.name, final_path)

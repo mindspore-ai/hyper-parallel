@@ -26,6 +26,9 @@ from typing import Any, Optional, Union
 import torch
 from torch import Tensor
 
+from hyper_parallel.core.distributed_checkpoint.consistency_check import (
+    ConsistencyReport, build_consistency_report,
+)
 from hyper_parallel.core.distributed_checkpoint.metadata import (
     CHUNK_INFO,
     Metadata,
@@ -212,6 +215,22 @@ class StandardSavePlanner(SavePlanner):
         Returns:
             SavePlan: Local save plan containing WriteItems for this rank.
         """
+        return SavePlan(
+            items=self._create_write_items(),
+            planner_data=self.name_mapping if self.flatten_state_dict else None,
+        )
+
+    def build_consistency_report(self) -> ConsistencyReport:
+        """Describe and hash this save's local data without rebuilding the write plan."""
+        try:
+            items = self._create_write_items()
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            return ConsistencyReport(error=f"{type(exc).__name__}: {exc}", rank=self.rank)
+        report = build_consistency_report(items, self.get_data, self.rank)
+        return report
+
+    def _create_write_items(self) -> list[WriteItem]:
+        """Describe the current local layout for planning or consistency checks."""
         if self.state_dict is None:
             raise RuntimeError("Planner not set up")
 
@@ -256,8 +275,14 @@ class StandardSavePlanner(SavePlanner):
                 # handle Tensor with shard information
                 if hasattr(obj, CHUNK_INFO):
                     if not isinstance(getattr(obj, CHUNK_INFO), ChunkInfo):
-                        raise ValueError("The attr CHUNK_INFO should be a ChunkInfo instance")
+                        raise ValueError(f"The attr CHUNK_INFO should be a ChunkInfo instance: fqn={fqn}, "
+                                         f"type=tensor, actual_type={type(getattr(obj, CHUNK_INFO)).__name__}")
                     chunk = getattr(obj, CHUNK_INFO).chunk
+                    if tuple(obj.shape) != tuple(chunk.sizes):
+                        raise ValueError(f"Local tensor shape differs from chunk: fqn={fqn}, "
+                                         f"type=tensor, offsets={tuple(chunk.offsets)}, "
+                                         f"actual_shape={tuple(obj.shape)}, "
+                                         f"expected_sizes={tuple(chunk.sizes)}")
                 # Single chunk covering the whole tensor (offsets=0, sizes=shape)
                 else:
                     chunk = ChunkStorageMetadata(
@@ -280,15 +305,12 @@ class StandardSavePlanner(SavePlanner):
                 index = MetadataIndex(fqn=fqn)
                 write_item = WriteItem(
                     index=index,
-                    type=WriteItemType.BYTE_IO,
+                    type=WriteItemType.BYTES,
                     bytes_io_data=None
                 )
                 items.append(write_item)
 
-        return SavePlan(
-            items=items,
-            planner_data=self.name_mapping if self.flatten_state_dict else None,
-        )
+        return items
 
     @dcp_timer_decorator
     def build_global_plan(self, all_plans: list[SavePlan]) -> tuple[SavePlan, Metadata]:
@@ -342,7 +364,7 @@ class StandardSavePlanner(SavePlanner):
                         own_items.append(dataclasses.replace(item, index=new_index))
                     chunks.append(tensor_data['chunk'])
 
-                elif item.type == WriteItemType.BYTE_IO:
+                elif item.type == WriteItemType.BYTES:
                     if is_own_plan:
                         own_items.append(item)
                     state_dict_metadata[item.index.fqn] = BytesStorageMetadata()
@@ -390,7 +412,7 @@ class StandardSavePlanner(SavePlanner):
         known_properties, known_size, chunks = info
         if known_properties != properties or known_size != size:
             raise ValueError(f"The {fqn} in different rank has different properties and size, "
-                             f"properties: {known_properties} != {properties}, "
+                             f"type=tensor, properties: {known_properties} != {properties}, "
                              f"size: or {known_size} != {size}.")
         return chunks
 
@@ -448,7 +470,7 @@ class StandardSavePlanner(SavePlanner):
             if isinstance(obj, Tensor):
                 return obj.detach().to("cpu")
             raise TypeError(f"Write item {fqn} expected tensor-like object, got {type(obj)}")
-        if item.type == WriteItemType.BYTE_IO:
+        if item.type == WriteItemType.BYTES:
             return obj
         raise TypeError(f"Unsupported write item type: {item.type}")
 
@@ -543,6 +565,9 @@ class StandardLoadPlanner(LoadPlanner):
     Standard implementation of LoadPlanner.
 
     Iterate state_dict and creates load plans via chunk list for resharding support.
+
+    Optional consistency checks validate persisted chunk bounds, overlap and
+    complete global tensor coverage in shared metadata.
     """
 
     def __init__(self, allow_partial_load: bool = False, broadcast_replicated_tensors: bool = False) -> None:
@@ -609,6 +634,14 @@ class StandardLoadPlanner(LoadPlanner):
             return True
         return self.rank in rank_list
 
+    def _validate_missing_keys(self, missing_keys: list[str]) -> None:
+        """Apply partial-load and optional optimizer-field rules to missing entries."""
+        if self.allow_partial_load:
+            return
+        for fqn in missing_keys:
+            if not fqn.endswith(('matched_adamw_rms', 'step')):
+                raise RuntimeError(f"Missing key in checkpoint state_dict: {fqn}.")
+
     @dcp_timer_decorator
     def build_local_plan(self) -> LoadPlan:
         """
@@ -623,13 +656,10 @@ class StandardLoadPlanner(LoadPlanner):
             raise RuntimeError("Planner not configured")
 
         requests: list[ReadItem] = []
-        strict = not self.allow_partial_load
+        missing = []
         for fqn, obj in self.state_dict.items():
             if fqn not in self.metadata.state_dict_metadata:
-                if fqn.endswith(('matched_adamw_rms', 'step')):
-                    continue
-                if strict:
-                    raise RuntimeError(f"Missing key in checkpoint state_dict: {fqn}.")
+                missing.append(fqn)
                 continue
             md = self.metadata.state_dict_metadata[fqn]
             if isinstance(md, TensorStorageMetadata):
@@ -638,6 +668,13 @@ class StandardLoadPlanner(LoadPlanner):
                 if obj_size is None or md.size != tuple(obj_size):
                     raise ValueError(
                         f"Size mismatch between saved {md.size} and current: {obj_size} for {fqn}",
+                    )
+                saved_dtype = md.properties.dtype
+                target_dtype = str(getattr(obj, "dtype", None))
+                if saved_dtype != target_dtype:
+                    raise ValueError(
+                        f"Checkpoint dtype mismatch: {fqn}, type=tensor, "
+                        f"saved_dtype={md.properties.dtype}, target_dtype={getattr(obj, 'dtype', None)}"
                     )
                 if not self._rank_owns_dtensor_shard(obj):
                     continue
@@ -649,7 +686,7 @@ class StandardLoadPlanner(LoadPlanner):
             else:
                 requests.append(
                     ReadItem(
-                        type=LoadItemType.BYTE_IO,
+                        type=LoadItemType.BYTES,
                         dest_index=MetadataIndex(fqn=fqn),
                         dest_offsets=(0,),
                         storage_index=MetadataIndex(fqn=fqn),
@@ -657,6 +694,7 @@ class StandardLoadPlanner(LoadPlanner):
                         lengths=(0,),
                     )
                 )
+        self._validate_missing_keys(missing)
         return LoadPlan(items=requests)
 
     @dcp_timer_decorator
@@ -691,7 +729,7 @@ class StandardLoadPlanner(LoadPlanner):
         # Which ranks hold each shard, and how many elements reading it moves. dest_index
         # names the shard -- which local chunk of which tensor -- and ranks naming the same
         # one hold the same buffer, since a chunk and the checkpoint layout together settle
-        # what has to be read for it. BYTE_IO items are left out: each rank rebuilds its
+        # what has to be read for it. BYTES items are left out: each rank rebuilds its
         # own pickled object, not storage a collective could write into.
         #
         # A shard some rank reported as not worth sending is left out for much the same
