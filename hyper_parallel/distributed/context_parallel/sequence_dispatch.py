@@ -16,14 +16,18 @@
 
 from __future__ import annotations
 
-from bisect import bisect_right
-from dataclasses import dataclass
+from bisect import bisect_left, bisect_right
+from collections import OrderedDict
+from dataclasses import dataclass, field
 from functools import lru_cache
+from threading import RLock
 from typing import Any
 
+import numpy as np
 import torch
 import torch.distributed as dist
 
+from hyper_parallel.core.utils.communication import differentiable_all_to_all_single_async
 from hyper_parallel.distributed.context_parallel.compressed_document import (
     compressed_document_offsets, compressed_owner_offsets,
 )
@@ -47,10 +51,25 @@ class SequenceDispatchRoute:
     input_splits: tuple[int, ...]
     output_splits: tuple[int, ...]
     needs_exchange: bool
+    send_ranges: tuple[tuple[int, int], ...] = ()
+    accumulate_fp32: bool = False
+    _cached_hash: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        """Keep complete route equality while hashing immutable intervals only once."""
+        object.__setattr__(self, "_cached_hash", hash((
+            self.local_length, self.global_start, self.global_end, self.local_output_start,
+            self.send_offsets, self.input_splits, self.output_splits, self.needs_exchange,
+            self.send_ranges, self.accumulate_fp32,
+        )))
+
+    def __hash__(self) -> int:
+        """Return a stable hash without revisiting fragmented document demands."""
+        return self._cached_hash
 
     def owner_ranges(self) -> tuple[tuple[int, int], ...]:
-        """Return send slices in destination-rank order, excluding self rows."""
-        return tuple(zip(self.send_offsets, self.input_splits))
+        """Return send slices in destination-rank order, including multi-range peers."""
+        return self.send_ranges or tuple(zip(self.send_offsets, self.input_splits))
 
 
 def _validate_interval_owners(owners: tuple[int, ...], rank: int, intervals: tuple) -> None:
@@ -99,23 +118,131 @@ def interval_route(
                                  tuple(offsets), tuple(sends), tuple(receives), needs_exchange)
 
 
+def _intersect_ranges(ranges: tuple, start: int, length: int) -> tuple:
+    """Intersect sorted global ranges with one source shard, retaining row order."""
+    first = bisect_right(ranges, start, key=lambda item: item[1])
+    last = bisect_left(ranges, start + length, key=lambda item: item[0])
+    return tuple((max(begin, start) - start, min(end, start + length) - max(begin, start))
+                 for begin, end in ranges[first:last])
+
+
+def _validate_dispatch_intervals(owner_offsets: tuple, rank: int, intervals: tuple) -> None:
+    """Validate variable owner coverage before any rank enters a collective."""
+    size = len(intervals)
+    if (len(owner_offsets) != size+1 or owner_offsets[0] != 0 or not 0 <= rank < size
+            or any(end < start for start, end in zip(owner_offsets, owner_offsets[1:]))):
+        raise ValueError("Dispatch requires ordered owner offsets and a valid rank")
+    for peer, ranges in enumerate(intervals):
+        start, end = owner_offsets[peer:peer+2]
+        if (any(first < 0 or last <= first or last > owner_offsets[-1] for first, last in ranges)
+                or any(left[1] > right[0] for left, right in zip(ranges, ranges[1:]))
+                or sum(count for _, count in _intersect_ranges(ranges, start, end-start)) != end-start):
+            raise ValueError("Dispatch ranges must be sorted, disjoint, in bounds, and cover the complete local shard")
+
+
+def _receive_counts(intervals: tuple, owners: tuple, rank: int) -> tuple[int, ...]:
+    """Count requested rows by source, excluding the local bypass."""
+    return tuple(sum(count for _, count in _intersect_ranges(intervals[rank], owners[peer],
+                                                                owners[peer+1]-owners[peer]))
+                     if peer != rank else 0 for peer in range(len(intervals)))
+
+
+def multi_interval_route(local_length: int, rank: int, intervals: tuple[tuple, ...],
+                         *, accumulate_fp32: bool = False,
+                         owner_offsets: tuple[int, ...] | None = None) -> SequenceDispatchRoute:
+    """Plan compact demands, retaining each owner's complete, possibly empty shard.
+
+    Args:
+        local_length: Physical K rows on this source rank.
+        rank: Local rank in the sequence-ordered group.
+        intervals: Sorted, disjoint global ranges required by each destination.
+        accumulate_fp32: Sum half-precision consumer gradients in FP32 at owners.
+        owner_offsets: Canonical source boundaries; omitted for equal-sized shards.
+    """
+    size = len(intervals)
+    owners = tuple(peer*local_length for peer in range(size+1)) if owner_offsets is None else owner_offsets
+    _validate_dispatch_intervals(owners, rank, intervals)
+    if owners[rank+1]-owners[rank] != local_length:
+        raise ValueError("Local K length differs from the supplied owner offsets")
+    local_start = owners[rank]
+    sends = tuple(_intersect_ranges(ranges, local_start, local_length) if peer != rank else ()
+                  for peer, ranges in enumerate(intervals))
+    receives = _receive_counts(intervals, owners, rank)
+    needs_exchange = any(sum(end-start for start, end in ranges) > owners[peer+1]-owners[peer]
+                         for peer, ranges in enumerate(intervals))
+    requested = intervals[rank]
+    return SequenceDispatchRoute(
+        local_length, requested[0][0] if requested else local_start,
+        requested[-1][1] if requested else local_start, sum(receives[:rank]),
+        (0,) * size, tuple(sum(count for _, count in ranges) for ranges in sends), receives,
+        needs_exchange, tuple(item for ranges in sends for item in ranges), accumulate_fp32,
+    )
+
+
+@dataclass(frozen=True)
+class SequenceDispatchGradient:
+    """Reverse route for a contiguous differentiable slice of a dispatched bank.
+
+    Rows outside this slice must only be used without gradients. This permits
+    Indexer selection to request more K rows than the original owner's KL needs.
+    The selected route still covers the source rank's complete local K shard.
+    """
+
+    route: SequenceDispatchRoute
+    start: int
+
+    @property
+    def length(self) -> int:
+        """Number of differentiable rows, including the local bypass."""
+        return self.route.local_length + sum(self.route.output_splits)
+
+
+def _dispatch_gradient(grad: torch.Tensor, route: SequenceDispatchRoute, group: Any) -> torch.Tensor:
+    """Reverse a demand route and merge owner gradients at the configured precision."""
+    first, last = route.local_output_start, route.local_output_start + route.local_length
+    if not route.needs_exchange:
+        return grad[first:last].clone(memory_format=torch.contiguous_format)
+    send = torch.cat((grad[:first], grad[last:]), dim=0)
+    received = grad.new_empty((sum(route.input_splits), *grad.shape[1:]))
+    handle = dist.all_to_all_single(
+        received, send, output_split_sizes=list(route.input_splits),
+        input_split_sizes=list(route.output_splits), group=group, async_op=True,
+    )
+    accumulation_dtype = (torch.float32 if route.accumulate_fp32 and grad.dtype in (torch.float16, torch.bfloat16)
+                          else grad.dtype)
+    # Explicit clone protects same-dtype gradients on NPU; widening already allocates.
+    local_grad = grad[first:last]
+    local = (local_grad.clone(memory_format=torch.contiguous_format)
+             if accumulation_dtype == local_grad.dtype
+             else local_grad.to(dtype=accumulation_dtype, memory_format=torch.contiguous_format))
+    handle.wait()
+    cursor = 0
+    for offset, count in route.owner_ranges():
+        if count:
+            local.narrow(0, offset, count).add_(received.narrow(0, cursor, count))
+            cursor += count
+    return local.to(grad.dtype)
+
+
 class _SequenceDispatchWait(torch.autograd.Function):
     """Attach remote bank rows to their owners without retaining send buffers."""
 
     @staticmethod
     def forward(ctx: Any, local: torch.Tensor, received: torch.Tensor, handle: Any,
-                route: SequenceDispatchRoute, group: Any) -> torch.Tensor:
+                route: SequenceDispatchRoute, group: Any, gradient: SequenceDispatchGradient | None) -> torch.Tensor:
         """Wait before exposing received data and insert the uncommunicated local rows.
 
         Args:
-            ctx: Autograd context retaining the route and process group.
-            local: Owner shard with its sequence dimension moved to axis zero.
-            received: Remote rows whose writes finish when handle completes.
-            handle: Outstanding all-to-all-v work handle.
-            route: Per-peer splits and local placement for this bank.
-            group: Framework-owned CP process group.
+            ctx: Autograd context retaining the explicit gradient bridge.
+            local: Local source rows participating in this communication route.
+            received: Remote rows in peer order, ready after waiting on the handle.
+            handle: Asynchronous communication handle owning the remote transfer.
+            route: Immutable source intervals and peer splits for this dispatch.
+            group: Process group shared by all ranks participating in the exchange.
+            gradient: Optional restricted reverse route for owner-side learning.
         """
         ctx.route = route
+        ctx.gradient = gradient
         ctx.group = group
         handle.wait()
         before = route.local_output_start
@@ -123,28 +250,59 @@ class _SequenceDispatchWait(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, grad: torch.Tensor) -> tuple:
-        """Reverse dispatch, SUMming consumers in rank order, including empty ranks.
+        """Reverse dispatch, summing local contributions then remote peers in rank order.
 
         Args:
-            ctx: Saved dispatch route and CP process group.
-            grad: Consumer gradient in the assembled bank's row order.
+            ctx: Autograd context retaining the explicit gradient bridge.
+            grad: Incoming gradient in the consumer layout.
         """
         route = ctx.route
-        first, last = route.local_output_start, route.local_output_start + route.local_length
-        send = torch.cat((grad[:first], grad[last:]), dim=0)
-        received = grad.new_empty((sum(route.input_splits), *grad.shape[1:]))
-        handle = dist.all_to_all_single(
-            received, send, output_split_sizes=list(route.input_splits),
-            input_split_sizes=list(route.output_splits), group=ctx.group, async_op=True,
-        )
-        local = grad[first:last].clone(memory_format=torch.contiguous_format)
-        handle.wait()
-        cursor = 0
-        for offset, count in route.owner_ranges():
-            if count:
-                local.narrow(0, offset, count).add_(received.narrow(0, cursor, count))
-                cursor += count
-        return local, None, None, None, None
+        if ctx.gradient is not None:
+            route = ctx.gradient.route
+            grad = grad.narrow(0, ctx.gradient.start, ctx.gradient.length)
+        return _dispatch_gradient(grad, route, ctx.group), None, None, None, None, None
+
+
+class _SequenceDispatchOwnerWait(torch.autograd.Function):
+    """Expose selection storage separately from the original owner's KL autograd edge."""
+
+    @staticmethod
+    def forward(ctx: Any, local: torch.Tensor, received: torch.Tensor | None, handle: Any,
+                route: SequenceDispatchRoute, group: Any, gradient: SequenceDispatchGradient) -> tuple:
+        """Share forward storage without expanding a KL gradient to worker-only rows.
+
+        Args:
+            ctx: Autograd context retaining the explicit gradient bridge.
+            local: Local source rows participating in this communication route.
+            received: Remote rows in peer order, ready after waiting on the handle.
+            handle: Asynchronous communication handle owning the remote transfer.
+            route: Immutable source intervals and peer splits for this dispatch.
+            group: Process group shared by all ranks participating in the exchange.
+            gradient: Optional restricted reverse route for owner-side learning.
+        """
+        ctx.route = gradient.route
+        ctx.group = group
+        if received is None:
+            bank = local.detach()
+        else:
+            handle.wait()
+            before = route.local_output_start
+            bank = torch.cat((received[:before], local, received[before:]), dim=0)
+        owner = bank.narrow(0, gradient.start, gradient.length)
+        ctx.mark_non_differentiable(bank)
+        ctx.set_materialize_grads(False)
+        return bank, owner
+
+    @staticmethod
+    def backward(ctx: Any, _selection_grad: None, owner_grad: torch.Tensor) -> tuple:
+        """Shared KL consumers accumulate on the same owner edge before exchange.
+
+        Args:
+            ctx: Autograd context retaining the explicit gradient bridge.
+            _selection_grad: Unused gradient for the detached selection bank.
+            owner_grad: Gradient from original-owner KL consumers.
+        """
+        return _dispatch_gradient(owner_grad, ctx.route, ctx.group), None, None, None, None, None
 
 
 @dataclass
@@ -158,6 +316,7 @@ class AsyncSequenceDispatch:
     route: SequenceDispatchRoute
     group: Any
     sequence_dim: int
+    gradient: SequenceDispatchGradient | None = None
     waited: bool = False
 
     def wait(self) -> torch.Tensor:
@@ -167,16 +326,43 @@ class AsyncSequenceDispatch:
         self.waited = True
         output = self.local
         if self.received is not None:
-            output = _SequenceDispatchWait.apply(
-                self.local, self.received, self.handle, self.route, self.group,
-            )
+            if self.handle is None:
+                # Tensor consumption waits for the public collective while retaining its autograd edge.
+                before = self.route.local_output_start
+                prefix, suffix = self.received.split((before, self.received.shape[0] - before), dim=0)
+                output = torch.cat((prefix, self.local, suffix), dim=0)
+            else:
+                output = _SequenceDispatchWait.apply(
+                    self.local, self.received, self.handle, self.route, self.group, self.gradient,
+                )
         self.send = None
         self.received = None
         return output.movedim(0, self.sequence_dim).contiguous()
 
+    def wait_with_gradient(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return a detached selection bank and a differentiable owner prefix.
+
+        Requires an explicit restricted gradient route. Full/Reindex layers must
+        share the second output for KL; only no-grad selection uses the first.
+        This avoids allocating a zero gradient for worker-only selection rows.
+        """
+        if self.waited:
+            raise RuntimeError("a sequence dispatch handle cannot be waited twice")
+        if self.gradient is None:
+            raise ValueError("separate selection and KL outputs require a dispatch gradient route")
+        self.waited = True
+        bank, owner = _SequenceDispatchOwnerWait.apply(
+            self.local, self.received, self.handle, self.route, self.group, self.gradient,
+        )
+        self.send = None
+        self.received = None
+        return (bank.movedim(0, self.sequence_dim).contiguous(),
+                owner.movedim(0, self.sequence_dim).contiguous())
+
 
 def async_sequence_dispatch(tensor: torch.Tensor, sequence_dim: int,
-                            route: SequenceDispatchRoute, group: Any) -> AsyncSequenceDispatch:
+                            route: SequenceDispatchRoute, group: Any, *,
+                            gradient: SequenceDispatchGradient | None = None) -> AsyncSequenceDispatch:
     """Launch variable row exchange with an autograd edge attached at wait.
 
     Args:
@@ -184,6 +370,49 @@ def async_sequence_dispatch(tensor: torch.Tensor, sequence_dim: int,
         sequence_dim: Sequence dimension; feature dimensions are transported unchanged.
         route: Immutable per-batch routing agreed by every member of the CP group.
         group: Existing framework-owned CP process group, in sequence-shard rank order.
+        gradient: Optional restricted reverse route; all other output rows must have zero gradient.
+    """
+    if not -tensor.ndim <= sequence_dim < tensor.ndim:
+        raise ValueError("sequence dispatch dimension is outside the input tensor dimensions")
+    sequence_dim %= tensor.ndim
+    if tensor.shape[sequence_dim] != route.local_length:
+        raise ValueError("sequence dispatch owner length does not match the bank's physical layout")
+    if gradient is not None:
+        total = route.local_length + sum(route.output_splits)
+        if (gradient.route.local_length != route.local_length or gradient.start < 0
+                or gradient.start + gradient.length > total
+                or (route.local_length and
+                    gradient.start + gradient.route.local_output_start != route.local_output_start)):
+            raise ValueError("Dispatch gradient slice must retain the complete local shard in its original position")
+    local = tensor.movedim(sequence_dim, 0).contiguous()
+    if not route.needs_exchange:
+        return AsyncSequenceDispatch(local, None, None, None, route, group, sequence_dim, gradient)
+    send = pack_sequence_rows(local.detach(), route)
+    received = local.new_empty((sum(route.output_splits), *local.shape[1:]))
+    handle = dist.all_to_all_single(
+        received, send, output_split_sizes=list(route.output_splits),
+        input_split_sizes=list(route.input_splits), group=group, async_op=True,
+    )
+    return AsyncSequenceDispatch(local, send, received, handle, route, group, sequence_dim, gradient)
+
+
+def launch_differentiable_sequence_dispatch(tensor: torch.Tensor, sequence_dim: int,
+                                            route: SequenceDispatchRoute, group: Any) -> AsyncSequenceDispatch:
+    """Launch a fully differentiable exchange for banks whose remote rows require gradients.
+
+    Packing, local bypass and assembly retain ordinary autograd edges. The public
+    collective reverses its splits in backward. Both transport and ordinary
+    packing gradients keep the input dtype; no explicit FP32 owner buffer is
+    introduced. The route's accumulate_fp32 flag applies only to custom dispatch.
+
+    Args:
+        tensor: Floating-point owner shard of main KV or Index K without query redistribution.
+        sequence_dim: Sequence dimension; feature dimensions are transported unchanged.
+        route: Immutable per-batch routing agreed by every member of the CP group.
+        group: Existing framework-owned CP process group, in sequence-shard rank order.
+
+    Returns:
+        Single-use handle; wait consumes the asynchronous tensor and assembles the bank.
     """
     if not -tensor.ndim <= sequence_dim < tensor.ndim:
         raise ValueError("sequence dispatch dimension is outside the input tensor dimensions")
@@ -193,15 +422,11 @@ def async_sequence_dispatch(tensor: torch.Tensor, sequence_dim: int,
     local = tensor.movedim(sequence_dim, 0).contiguous()
     if not route.needs_exchange:
         return AsyncSequenceDispatch(local, None, None, None, route, group, sequence_dim)
-    parts = [local.detach().narrow(0, offset, count)
-             for offset, count in route.owner_ranges() if count]
-    send = torch.cat(parts, dim=0) if parts else local.detach()[:0]
-    received = local.new_empty((sum(route.output_splits), *local.shape[1:]))
-    handle = dist.all_to_all_single(
-        received, send, output_split_sizes=list(route.output_splits),
-        input_split_sizes=list(route.input_splits), group=group, async_op=True,
+    send = pack_sequence_rows(local, route)
+    received = differentiable_all_to_all_single_async(
+        send, list(route.input_splits), list(route.output_splits), group,
     )
-    return AsyncSequenceDispatch(local, send, received, handle, route, group, sequence_dim)
+    return AsyncSequenceDispatch(local, send, received, None, route, group, sequence_dim)
 
 
 @lru_cache(maxsize=128)
@@ -224,7 +449,7 @@ def sliding_window_route(boundaries: tuple[int, ...], local_length: int, size: i
 @lru_cache(maxsize=128)
 def document_prefix_route(boundaries: tuple[int, ...], local_length: int, size: int,
                           rank: int, ratio: int) -> SequenceDispatchRoute:
-    """Route natural-document main KV prefixes using complete-block ownership."""
+    """Route main KV prefixes with complete-block ownership."""
     if ratio not in (1, 2) or local_length <= 0 or size <= 0 or not 0 <= rank < size:
         raise ValueError("Main KV dispatch requires a supported ratio and equal positive raw CP shards")
     if (len(boundaries) < 2 or boundaries[0] != 0 or boundaries[-1] != local_length * size
@@ -302,3 +527,119 @@ class QueryPrefixPartition:
     def key(self, gathered: torch.Tensor) -> torch.Tensor:
         """Select this rank's document prefixes from an already gathered [B,S,...] bank."""
         return gathered.flatten(0, 1).index_select(0, self.key_rows).unsqueeze(0)
+
+
+@dataclass(frozen=True)
+class SequencePackPlan:
+    """Host-only source intervals in peer order; never retain bank values."""
+
+    source_rows: int
+    ranges: tuple[tuple[int, int], ...]
+    output_rows: int
+    _cached_hash: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        """Hash fragmented intervals once while preserving complete equality."""
+        object.__setattr__(self, "_cached_hash", hash((self.source_rows, self.ranges, self.output_rows)))
+
+    def __hash__(self) -> int:
+        """Return the immutable plan hash."""
+        return self._cached_hash
+
+
+@lru_cache(maxsize=128)
+def prepare_sequence_pack(route: SequenceDispatchRoute) -> SequencePackPlan:
+    """Prepare coalesced addresses once without changing peer splits or row order.
+
+    Args:
+        route: Immutable source intervals and peer splits for this dispatch.
+    """
+    ranges = []
+    for start, count in route.owner_ranges():
+        if count < 0 or (count and (start < 0 or start + count > route.local_length)):
+            raise ValueError("Sequence pack ranges must lie within the local source bank")
+        if count:
+            if ranges and ranges[-1][0] + ranges[-1][1] == start:
+                previous, length = ranges[-1]
+                ranges[-1] = (previous, length + count)
+            else:
+                ranges.append((start, count))
+    output_rows = sum(count for _, count in ranges)
+    if output_rows != sum(route.input_splits):
+        raise ValueError("Sequence pack ranges do not match collective input splits")
+    return SequencePackPlan(route.local_length, tuple(ranges), output_rows)
+
+
+def _create_row_indices(plan: SequencePackPlan, device: torch.device) -> torch.Tensor:
+    """Expand addresses in bulk; synchronous transfer completes before cache publication."""
+    if not plan.ranges:
+        return torch.empty(0, device=device, dtype=torch.long)
+    intervals = np.asarray(plan.ranges, dtype=np.int64)
+    starts, counts = intervals[:, 0], intervals[:, 1]
+    offsets = np.cumsum(counts) - counts
+    rows = np.repeat(starts - offsets, counts)
+    rows += np.arange(plan.output_rows, dtype=np.int64)
+    return torch.from_numpy(rows).to(device=device)
+
+
+class _PackRowsCache:
+    """Bound immutable row-address storage and isolate producer streams."""
+
+    def __init__(self, maximum_bytes: int) -> None:
+        """Create a byte-bounded cache of immutable address vectors."""
+        self.maximum_bytes = maximum_bytes
+        self.retained_bytes = 0
+        self.entries = OrderedDict()
+        self.lock = RLock()
+
+    @torch.inference_mode(False)
+    def get(self, plan: SequencePackPlan, device: torch.device) -> torch.Tensor:
+        """Return a ready address vector; oversized vectors remain uncached.
+
+        Args:
+            plan: Immutable row-address or document packing plan.
+            device: Device on which immutable metadata will be consumed.
+        """
+        stream = None if device.type == "cpu" else torch.get_device_module(device).current_stream(device)
+        key = (plan, device, stream)
+        with self.lock:
+            cached = self.entries.get(key)
+            if cached is not None:
+                self.entries.move_to_end(key)
+                return cached
+            value = _create_row_indices(plan, device)
+            size = value.untyped_storage().nbytes()
+            if size <= self.maximum_bytes:
+                while self.entries and (self.retained_bytes + size > self.maximum_bytes or len(self.entries) >= 32):
+                    _, removed = self.entries.popitem(last=False)
+                    self.retained_bytes -= removed.untyped_storage().nbytes()
+                self.entries[key] = value
+                self.retained_bytes += size
+            return value
+
+    def clear(self) -> None:
+        """Release cached addresses without invalidating in-flight tensor references."""
+        with self.lock:
+            self.entries.clear()
+            self.retained_bytes = 0
+
+
+_PACK_ROWS = _PackRowsCache(64 * 1024 * 1024)
+
+
+def pack_sequence_rows(local: torch.Tensor, route: SequenceDispatchRoute) -> torch.Tensor:
+    """Gather a fresh contiguous send buffer without per-interval tensor operations.
+
+    Only immutable addresses are cached. The dispatch caller retains the returned
+    buffer until the collective finishes. Differentiable callers retain the gather edge.
+
+    Args:
+        local: Local source rows participating in this communication route.
+        route: Immutable source intervals and peer splits for this dispatch.
+    """
+    plan = prepare_sequence_pack(route)
+    if local.shape[0] != plan.source_rows:
+        raise ValueError("Sequence pack source length differs from its prepared route")
+    if not plan.output_rows:
+        return local[:0]
+    return local.index_select(0, _PACK_ROWS.get(plan, local.device))

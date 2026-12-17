@@ -36,18 +36,51 @@ The boolean selects the existing Lightning Indexer V2, Sparse Flash MLA and spar
 ```yaml
 plan_overrides:
   - match: "model.layers.*.self_attn"
-    module_type: hyper_parallel.models.deepseek_v41.modeling_deepseek_v41.DeepseekV41Attention
     replace:
       kind: module
+      source_type: hyper_parallel.models.deepseek_v41.modeling_deepseek_v41.DeepseekV41Attention
       implementation:
         _target_: hyper_parallel.components.modules.attention.compressed_sparse_attention2.CompressedSparseAttention2
         use_fused_ops: true
         main_kv_comm: all_to_all_v
+        index_k_comm: all_to_all_v
+        indexer_paged_k: true
         indexer_load_balance: greedy
         indexer_balance_block_size: 2048
 ```
 
-`main_kv_comm` accepts `all_gather` (default) and document-prefix `all_to_all_v`. SWA raw KV uses the existing document-aware halo A2AV path. Index K uses the existing gather path. `indexer_load_balance` accepts `none`, `zigzag`, `greedy` and `hybrid`. Greedy/hybrid accept `indexer_balance_block_size`; hybrid also requires `indexer_zigzag_min_length`. These options preserve the current task planning, low-rank `qr` transport and owner-side KL semantics.
+`main_kv_comm` and `index_k_comm` independently accept `all_gather` (default) and
+document-prefix `all_to_all_v`. SWA raw KV uses the document-aware halo A2AV path.
+Index K dispatch covers both worker selection and original-owner KL demand;
+only the latter contributes gradients. Balanced selection retains a restricted
+reverse route with FP32 owner accumulation for half-precision gradients. Without
+balancing, Index K uses public differentiable A2AV and ordinary packing autograd
+in the input dtype, as does floating-point main KV. Full/Reindex consumers must use matching
+dispatch settings. Prefix dispatch rejects candidate pools and quantized Index K
+caches; the existing quantized AG transport is retained. `indexer_paged_k` defaults to false and enables LI V2 shared
+physical pages for repeated logical prefixes, independently of transport. It
+requires fused selection and a native LI V2 with `PA_BBND` support.
+
+Ordinary TND selection packs disjoint or repeated prefixes with one indexed
+read using cached row addresses. Consecutive prefixes still use a view. Ordinary
+TND retains duplicate key rows; paged selection shares them through a block
+table and uses a separate valid length for each logical sequence. The packing
+address and page metadata caches share a 64 MiB per-process budget. They retain
+no projected key values: each layer or replay reads the current bank.
+
+Paging does not reduce the logical QK computation or change owner-side KL and
+its gradient route. Its memory benefit depends on repeated prefix rows minus
+page-tail overhead, and whether page-aligned origins permit a view of the
+existing bank. Many short documents may save little or require more physical
+rows after page alignment. Include cold preparation and repeated use of the
+same geometry when comparing it with ordinary TND.
+
+`indexer_load_balance` accepts `none`, `zigzag`, `greedy` and `hybrid`.
+Greedy/hybrid accept `indexer_balance_block_size`; hybrid also requires
+`indexer_zigzag_min_length`. These options preserve low-rank `qr` transport and
+owner-side KL semantics. See the [CP guide](../../../../../docs/guide/deepseek_v41_indexer_cp.md)
+for complete configuration and optional immutable host batch plans. Trainer
+prefetch is not part of this interface.
 
 For a family target, remove the old `*.self_attn.forward` replacement and `tp_divide_attrs: [num_groups]` rules. The family layout and CP stage binding own these responsibilities; the former model-owned attention wrapper is no longer an importable entry.
 
@@ -321,4 +354,10 @@ Execution uses class-defined stages rather than assigning a CP wrapper to `forwa
 Old checked-in codegen output is removed with the obsolete wrapper; generate a fresh
 bundle from the current training YAML instead of importing the old artifact.
 
-The native operator adapters, teacher formula, Q chunk size and candidate-pool restrictions retain their existing behavior. CP row addresses are derived from the CP rank and local sequence length; RoPE position IDs may reset within a document and are not used as communication addresses. Packed local/global bounds are still validated. This refactor does not add fused TP, paged Index K or new communication scheduling policies.
+The teacher formula, Q chunk size and candidate-pool restrictions retain their
+existing behavior. CP row addresses are derived from the CP rank and local
+sequence length; RoPE position IDs may reset within a document and are not used
+as communication addresses. Packed local/global bounds are still validated.
+An optional `cp_batch_plan` is validated and carried by the current call, never
+stored as mutable module state. Index K dispatch, shared-page selection and AG
+de-padding do not change the existing collective submission order or add fused TP.

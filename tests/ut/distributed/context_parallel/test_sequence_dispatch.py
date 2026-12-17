@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from typing import Any
 import unittest
 from unittest.mock import patch
 
@@ -68,6 +69,33 @@ class TestSequenceDispatch(unittest.TestCase):
         ((0, 4, 16), 4, 2),
     )
 
+    def test_pack_cache_reuses_addresses_without_reusing_bank_values(self):
+        """Merged peer ranges keep row order and duplicates across successive banks."""
+        route = sequence_dispatch.SequenceDispatchRoute(
+            local_length=6, global_start=0, global_end=6, local_output_start=0,
+            send_offsets=(0, 0, 0), input_splits=(0, 3, 3), output_splits=(0, 0, 0),
+            needs_exchange=True, send_ranges=((0, 1), (1, 2), (1, 1), (4, 2)),
+        )
+        cache = sequence_dispatch._PackRowsCache(64)
+        with patch.object(sequence_dispatch, "_PACK_ROWS", cache):
+            try:
+                for offset in (0, 100):
+                    source = (torch.arange(24).reshape(6, 4) + offset)[:, ::2]
+                    expected = torch.cat([source[start:start + count] for start, count in route.owner_ranges()])
+                    actual = sequence_dispatch.pack_sequence_rows(source, route)
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                    self.assertTrue(actual.is_contiguous())
+                    self.assertEqual(len(cache.entries), 1)
+                self.assertLessEqual(cache.retained_bytes, cache.maximum_bytes)
+                plan = sequence_dispatch.prepare_sequence_pack(route)
+                self.assertEqual(plan.ranges, ((0, 3), (1, 1), (4, 2)))
+                with torch.inference_mode():
+                    addresses = cache.get(plan, torch.device("cpu"))
+                self.assertFalse(addresses.is_inference())
+            finally:
+                cache.clear()
+                sequence_dispatch.prepare_sequence_pack.cache_clear()
+
     def test_prefix_routes_match_complete_raw_blocks(self):
         """Prefix rows and peer splits agree with document-local completed raw blocks."""
         for boundaries, local_length, ratio in self.CASES:
@@ -91,7 +119,7 @@ class TestSequenceDispatch(unittest.TestCase):
                     expected_exchange = any(set(demand) - set(owner) for demand, owner in zip(demands, owned))
                     self.assertEqual(route.needs_exchange, expected_exchange)
 
-    def _check_dispatch_gradients(self, boundaries, local_length, ratio, rank):
+    def _check_dispatch_gradients(self, boundaries, local_length, ratio, rank, public=False):
         """Check one rank against all consumers' independent loss gradients."""
         owned, demands, length = _document_oracle(boundaries, local_length, ratio)
         size = len(owned)
@@ -127,12 +155,45 @@ class TestSequenceDispatch(unittest.TestCase):
             calls.append(backward)
             return _CopyOnWait(output, torch.cat(incoming))
 
-        with patch.object(sequence_dispatch.dist, "all_to_all_single", side_effect=exchange) as collective:
-            handle = sequence_dispatch.async_sequence_dispatch(local, 1, route, None)
+        class DifferentiableExchange(torch.autograd.Function):
+            """Supply oracle receive values and inverse gradients without a process group."""
+
+            @staticmethod
+            def forward(ctx: Any, send: torch.Tensor) -> torch.Tensor:
+                """Validate forward payloads using the shared raw-block oracle."""
+                del ctx
+                result = send.new_empty((sum(route.output_splits), *send.shape[1:]))
+                exchange(result, send, list(route.output_splits), list(route.input_splits), None, True).wait()
+                return result
+
+            @staticmethod
+            def backward(ctx: Any, grad: torch.Tensor) -> torch.Tensor:
+                """Return each consumer's contribution in the original send order."""
+                del ctx
+                result = grad.new_empty((sum(route.input_splits), *grad.shape[1:]))
+                exchange(result, grad, list(route.input_splits), list(route.output_splits), None, True).wait()
+                return result
+
+        def public_exchange(send: torch.Tensor, input_splits: list[int],
+                            output_splits: list[int], group: Any) -> torch.Tensor:
+            """Check the public wrapper arguments before supplying the differentiable mock."""
+            self.assertEqual(input_splits, list(route.input_splits))
+            self.assertEqual(output_splits, list(route.output_splits))
+            self.assertIsNone(group)
+            return DifferentiableExchange.apply(send)
+
+        target = sequence_dispatch if public else sequence_dispatch.dist
+        name = "differentiable_all_to_all_single_async" if public else "all_to_all_single"
+        operation = public_exchange if public else exchange
+        launch = (sequence_dispatch.launch_differentiable_sequence_dispatch if public
+                  else sequence_dispatch.async_sequence_dispatch)
+        with patch.object(target, name, side_effect=operation) as collective:
+            handle = launch(local, 1, route, None)
             output = handle.wait()
             torch.testing.assert_close(output, bank[list(demands[rank])].movedim(0, 1), rtol=0, atol=0)
             (output * gradients[rank].movedim(0, 1)).sum().backward()
-            self.assertEqual(collective.call_count, 2 if route.needs_exchange else 0)
+            self.assertEqual(collective.call_count, (1 if public else 2) if route.needs_exchange else 0)
+            self.assertEqual(calls, [False, True] if route.needs_exchange else [])
             with self.assertRaisesRegex(RuntimeError, "cannot be waited twice"):
                 handle.wait()
         expected = bank.new_zeros((len(owned[rank]), 1, 2))
@@ -148,6 +209,17 @@ class TestSequenceDispatch(unittest.TestCase):
             for rank in range(boundaries[-1] // local_length):
                 with self.subTest(boundaries=boundaries, local_length=local_length, ratio=ratio, rank=rank):
                     self._check_dispatch_gradients(boundaries, local_length, ratio, rank)
+
+    def test_public_dispatch_sums_remote_and_local_gradients(self):
+        """Feature: Differentiable document-prefix dispatch.
+
+        Description: Check ordinary packing with nonuniform and empty owner splits.
+        Expectation: Forward rows and summed owner gradients match an independent oracle.
+        """
+        for boundaries, local_length, ratio in self.CASES:
+            for rank in range(boundaries[-1] // local_length):
+                with self.subTest(boundaries=boundaries, local_length=local_length, ratio=ratio, rank=rank):
+                    self._check_dispatch_gradients(boundaries, local_length, ratio, rank, public=True)
 
     def test_raw_halo_uses_raw_document_boundaries(self):
         """A raw halo remains distinct from compact key IDs for odd-length documents."""
