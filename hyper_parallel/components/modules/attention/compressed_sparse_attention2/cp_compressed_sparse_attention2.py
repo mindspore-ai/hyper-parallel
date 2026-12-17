@@ -333,9 +333,13 @@ class _TPCompressedSparseAttention2(QuantizedCompressedSparseAttention2Module):
         """Borrow the existing TP group without installing another TP executor."""
         if self._parallel_bound:
             raise ValueError("CSA2 parallel resources are already bound")
-        if getattr(binding.mesh_binding.mesh_context, "tp_size", 1) > 1:
+        context = binding.mesh_binding.mesh_context
+        if getattr(context, "tp_size", 1) > 1:
             mesh = binding.mesh_binding.axis_mesh("tp")
             self._head_sum = partial(sum_head_scores, group=mesh.get_group())
+            # Non-loss-parallel training already averages the replicated gradients.
+            if self.replicate_indexer and getattr(context, "loss_parallel", True):
+                self.indexer_gradient_divisor = context.tp_size
         self._parallel_bound = True
 
     def head_reducer(self) -> Callable | None:
@@ -355,7 +359,7 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
     cp_context = None
 
     def __init__(self, module: torch.nn.Module | None = None, *, config: Any = None, layer_idx: int = 0,
-                 replace_indexer: bool = True,
+                 replace_indexer: bool = True, replicate_indexer: bool = False,
                  indexer_load_balance: str = "none", main_kv_comm: str = "all_gather",
                  indexer_balance_block_size: int | None = None, indexer_zigzag_min_length: int | None = None,
                  index_k_comm: str = "all_gather",
@@ -370,7 +374,7 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
         if index_k_comm not in ("all_gather", "all_to_all_v"):
             raise ValueError("index_k_comm must be all_gather or all_to_all_v")
         super().__init__(module, config=config, layer_idx=layer_idx,
-                         replace_indexer=replace_indexer,
+                         replace_indexer=replace_indexer, replicate_indexer=replicate_indexer,
                          low_precision=low_precision, context=context)
         if (index_k_comm == "all_to_all_v" and self.is_index_source
                 and self.indexer._qk_policy is not None):  # pylint: disable=protected-access

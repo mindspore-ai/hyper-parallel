@@ -89,6 +89,7 @@ swiglu    standard     native
 | `deepseek_sparse_attention` | `compressed_banks` | V4.1 压缩 KV 稀疏注意力 | `cann`, `native` | `native` | `native` |
 |  | `absorbed_with_stats` | V3.2 稀疏 MLA 与统计量 | `cann`, `native` | `native` | `native` |
 |  | `absorbed_with_parameter_sink` | 带 parameter sink 的稀疏 MLA | `omni`, `native` | `native` | `native` |
+| `compressed_sparse_teacher` | `standard` | V4.1 本卡主头的选中键概率之和 | `native`，可显式选 `cann` | `native` | `native` |
 | `dsa_indexer_kl` | `compressed_teacher` | V4.1 压缩 teacher 的 Indexer KL | `cann`, `native` | `native` | `native` |
 |  | `packed_sparse_teacher` | V3.2 packed 稀疏 teacher 的 Indexer KL | `cann`, `native` | `native` | `native` |
 |  | `packed_dense_teacher` | V3.2 packed dense warm-up teacher 的 Indexer KL | `cann`, `native` | `native` | `native` |
@@ -99,7 +100,7 @@ swiglu    standard     native
 
 GQA、MLA、V3.2 dense warm-up 以及 V4.1 视觉注意力共用 `ops.attention`。视觉 packed 输入按图调用，避免跨图访问，每张图会单独发起一次计算。文本 packed 输入传累积文档终点。显式传入的自定义 attention 回调仍由调用方管理。
 
-V3.2 和 V4.1 共用下列三个选项。删除 CSA2 模块的 `use_fused_ops`。原值为 `true` 时可使用下例，原值为 `false` 时将三项都设为 `native`。省略配置会启用 `auto`。V4.1 的候选池仍在模块内计算。TP、候选池及硬件不支持的压缩率请使用 `native`。
+V3.2 和 V4.1 共用下列三个选项。删除 CSA2 模块的 `use_fused_ops`。原值为 `true` 时可使用下例，原值为 `false` 时将三项都设为 `native`。省略配置会启用 `auto`。V4.1 的候选池仍在模块内计算。候选池及硬件不支持的压缩率请使用 `native`。TP 下使用 CANN LI 和 KL 时，需在 CSA2 模块设置 `replicate_indexer: true`。[选中键 teacher](../../hyper_parallel/components/modules/attention/compressed_sparse_attention2/README.md#selected-key-teacher) 的后端由 `ops.compressed_sparse_teacher` 独立控制。
 
 ```yaml
 ops:

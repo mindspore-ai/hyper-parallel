@@ -188,16 +188,24 @@ class TestSharedCompressedFusionPolicy(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "deepseek_sparse_attention=.*cpu"):
             module._run_sparse_attention(query, query, None, None, 0, 2, None, layout.segments)
 
-    def test_cann_rejects_partial_heads_and_hierarchical_selection(self):
-        """A matching physical shape cannot make these logical layouts ordinary TopK."""
-        segments = ((0, 2, 0, 2, 0),)
-        for options in ({"head_sharded": True}, {"candidate_pool": True}):
-            with self.subTest(options=options):
-                layout = DsaQueryLayout(segments=segments, **options)
-                with patch.object(sparse_ops, "supports_fused_attention_inputs", return_value=True):
-                    with self.assertRaisesRegex(ValueError, "ordinary TopK"):
-                        sparse_ops._cann_attention(self.query, self.key, None, None, torch.zeros(8), scale=1.,
-                                                   window=128, layout=layout, global_sequence_length=2)
+    def test_cann_accepts_main_head_shards_and_rejects_candidate_pool(self):
+        """Feature: Independent main attention heads under TP.
+        Description: Exercise sharded heads with a local sink vector and both selection layouts.
+        Expectation: Ordinary selection calls the kernel, hierarchical selection remains unsupported.
+        """
+        layout = DsaQueryLayout(segments=((0, 2, 0, 2, 0),), head_sharded=True)
+        query = torch.ones(1, 8, 2, 512, dtype=torch.bfloat16)
+        with patch.object(sparse_ops, "supports_fused_attention_inputs", return_value=True), \
+                patch.object(sparse_ops, "sparse_flash_mla", return_value=query) as kernel:
+            output = sparse_ops._cann_attention(query, self.key, None, None, torch.zeros(8), scale=1.,
+                                                window=128, layout=layout, global_sequence_length=2)
+            self.assertIs(output, query)
+            for sharded in (False, True):
+                candidate = replace(layout, head_sharded=sharded, candidate_pool=True)
+                with self.assertRaisesRegex(ValueError, "ordinary TopK"):
+                    sparse_ops._cann_attention(query, self.key, None, None, torch.zeros(8), scale=1.,
+                                               window=128, layout=candidate, global_sequence_length=2)
+            kernel.assert_called_once()
 
     def test_cpu_baseline_never_loads_optional_operators(self):
         """The eager baseline produces gradients without querying optional packages."""
@@ -1105,6 +1113,45 @@ class TestCSA2Family(unittest.TestCase):
         layout.params["sinks"] = {"cp": Shard(0)}
         with self.assertRaisesRegex(ValueError, "CSA2"):
             validate_parallel_module(module, family._parallel_spec(module=module, member=None), layout, context)
+
+    def test_fused_tp_keeps_complete_indexer_heads(self):
+        """Feature: Fused Indexer TP
+        Description: Bind a sharded main attention and a replicated Indexer with both loss layouts.
+        Expectation: The loss value stays fixed and only the SUM layout divides replica gradients.
+        """
+        for loss_parallel, divisor in ((True, 2), (False, 1)):
+            source = _projection_source()
+            source.num_heads = source.config.o_groups = 2
+            source.sinks = nn.Parameter(torch.zeros(2))
+            source.indexer.global_num_heads = 1
+            module = CompressedSparseAttention2(
+                module=source, context={"tp_size": 2}, replicate_indexer=True,
+            )
+            context = FamilyShardingContext(("tp", "cp"), {"tp": 2, "cp": 1}, {})
+            layout = family._sharding(module=module, module_fqn="", member=None, context=context)
+            family._validate_layout(module=module, sharding=layout, context=context)
+            for name in ("indexer.q_b_proj.weight", "indexer.weights_proj.weight"):
+                self.assertTrue(layout.params[name]["tp"].is_replicate())
+            self.assertEqual(layout.params["sinks"]["tp"], Shard(0))
+            self.assertEqual(layout.params["q_b_proj.weight"]["tp"], Shard(0))
+            module.bind_parallel(SimpleNamespace(mesh_binding=SimpleNamespace(
+                mesh_context=SimpleNamespace(tp_size=2, loss_parallel=loss_parallel),
+                axis_mesh=lambda _axis: SimpleNamespace(get_group=lambda: None),
+            )))
+            loss = torch.tensor(1.5, requires_grad=True)
+            query = torch.zeros(1, 1, 2, 512)
+            student = CSA2IndexerOutput(
+                index_query=query.transpose(1, 2), index_key=query[:, 0], merge_weight=torch.ones(1, 2, 1),
+                topk_indices=torch.tensor([[[0], [1]]]), candidate_blocks=None,
+            )
+            with patch.object(attention_impl, "dsa_indexer_kl", return_value=loss) as adapter, \
+                    patch.object(attention_impl, "aux_loss_auto_scale", side_effect=lambda _, aux: aux):
+                actual = module._apply_indexer_loss(student, query, query[:, 0], ((0, 2, 0, 2, 0),))
+            self.assertIsNone(adapter.call_args.kwargs["reduce_sum"])
+            self.assertIs(adapter.call_args.kwargs["teacher_reduce_sum"], module.head_reducer())
+            torch.testing.assert_close(actual, loss)
+            actual.backward()
+            torch.testing.assert_close(loss.grad, torch.tensor(1. / divisor))
 
     def test_binding_keeps_class_forward_and_rejects_duplicate_owner(self):
         """Binding must not monkeypatch forward or permit a second communication owner."""

@@ -25,7 +25,6 @@ import torch
 from hyper_parallel.components.ops.impl.dsa._dsa_dense import dsa_dense_indexer_kl_loss, dsa_dense_indexer_lse
 from hyper_parallel.components.ops.impl.dsa._dsa_kl_loss import dsa_kl_loss as fused_packed_kl
 from hyper_parallel.components.ops.impl.dsa._sparse_lightning_indexer_kl_loss_grad import (
-    _MAX_FP32_BANK_BYTES, gather_selected_keys,
     sparse_lightning_indexer_kl_loss,
     validate_fused_kl_inputs,
 )
@@ -37,7 +36,10 @@ from ..._dependency import load_cann, require_package, require_symbol
 from ...factory import _select_for_call
 from ...registry import OpRegistry
 from ...spec import OpSpec
-from ._utils import ReduceSum, packed_segments, selected_packed_keys, selected_packed_scores
+from ._utils import (
+    _MAX_FP32_BANK_BYTES, ReduceSum, gather_selected_keys, packed_segments,
+    selected_packed_keys, selected_packed_scores,
+)
 from .indexer import _indexer_input_error
 from .layout import DsaQueryLayout
 
@@ -57,6 +59,7 @@ class DsaIndexerKlFn(Protocol):
         attention_query: torch.Tensor, compressed_key: torch.Tensor, topk_indices: torch.Tensor,
         sinks: torch.Tensor, *, attention_scale: float, loss_coeff: float, query_chunk_size: int = 256,
         reduce_sum: ReduceSum | None = None, layout: DsaQueryLayout | None = None,
+        teacher_reduce_sum: ReduceSum | None = None,
     ) -> torch.Tensor:
         """Return the coefficient-scaled loss across all local query rows.
 
@@ -73,6 +76,7 @@ class DsaIndexerKlFn(Protocol):
             query_chunk_size: Query rows per native score chunk.
             reduce_sum: Optional callback combining partial student scores.
             layout: Optional logical document and compressed-key visibility metadata.
+            teacher_reduce_sum: Sum local teacher mass across TP when student heads are replicated.
 
         Returns:
             A scalar coefficient-scaled KL loss with gradients only on the three student inputs.
@@ -93,6 +97,7 @@ def dsa_indexer_kl(
     query_chunk_size: int = 256,
     reduce_sum: ReduceSum | None = None,
     layout: DsaQueryLayout | None = None,
+    teacher_reduce_sum: ReduceSum | None = None,
 ) -> torch.Tensor:
     """Compute the scalar Indexer KL loss, with gradients restricted to the student.
 
@@ -109,6 +114,7 @@ def dsa_indexer_kl(
         query_chunk_size: Query rows per native score chunk.
         reduce_sum: Optional callback combining partial student scores.
         layout: Optional logical document and compressed-key visibility metadata.
+        teacher_reduce_sum: Sum local teacher mass across TP when student heads are replicated.
 
     Returns:
         A scalar coefficient-scaled KL loss with gradients only on the three student inputs.
@@ -136,6 +142,7 @@ def dsa_indexer_kl(
         query_chunk_size=query_chunk_size,
         reduce_sum=reduce_sum,
         layout=layout,
+        teacher_reduce_sum=teacher_reduce_sum,
     )
 
 
@@ -510,6 +517,7 @@ class _SharedCompressedIndexerKLLoss(torch.autograd.Function):
             loss_coeff: float,
             query_chunk_size: int,
             reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None,
+            teacher_reduce_sum: ReduceSum | None,
     ) -> torch.Tensor:
         """Compute sparse KL and save only the three Indexer gradients."""
         batch_size, sequence_length, _, _ = index_query.shape
@@ -565,8 +573,8 @@ class _SharedCompressedIndexerKLLoss(torch.autograd.Function):
                 )
                 target = torch.cat((attention_scores, sink_logits), dim=-1).softmax(dim=-1)
                 target = target[..., :-1].masked_fill(~valid.unsqueeze(1), 0.0).sum(dim=1)
-                if reduce_sum is not None:
-                    target = reduce_sum(target)
+                if teacher_reduce_sum is not None:
+                    target = teacher_reduce_sum(target)
                 target = target / target.sum(dim=-1, keepdim=True).clamp_min(
                     torch.finfo(torch.float32).tiny
                 )
@@ -618,7 +626,7 @@ class _SharedCompressedIndexerKLLoss(torch.autograd.Function):
             grad_index_query * grad_loss,
             grad_index_key * grad_loss,
             grad_merge_weight * grad_loss,
-            *((None,) * 8),
+            *((None,) * 9),
         )
 
 
@@ -627,6 +635,7 @@ def native_dsa_indexer_kl(
     attention_query: torch.Tensor, compressed_key: torch.Tensor, topk_indices: torch.Tensor,
     sinks: torch.Tensor, *, attention_scale: float, loss_coeff: float, query_chunk_size: int = 256,
     reduce_sum: ReduceSum | None = None, layout: DsaQueryLayout | None = None,
+    teacher_reduce_sum: ReduceSum | None = None,
 ) -> torch.Tensor:
     """Compute the reference KL loss and propagate only the student gradients."""
     index_query = x
@@ -645,6 +654,7 @@ def native_dsa_indexer_kl(
     return _SharedCompressedIndexerKLLoss.apply(
         x, index_key, merge_weight, attention_query.detach(), compressed_key.detach(),
         topk_indices, sinks.detach(), attention_scale, loss_coeff, query_chunk_size, reduce_sum,
+        teacher_reduce_sum if teacher_reduce_sum is not None else reduce_sum,
     )
 
 
@@ -664,7 +674,7 @@ def _indexer_kl_input_error(
 ) -> str | None:
     """Explain why the CANN KL candidate cannot represent this call."""
     if layout is None or _indexer_input_error(x, layout, reduce_sum) is not None:
-        return "fused KL requires BF16 D=128, ordinary TopK512, document segments and no TP reduction"
+        return "fused KL requires BF16 D=128, ordinary TopK512, document segments and complete student heads"
     if x.shape[2] not in (8, 16, 32, 64) or not min(512, index_key.shape[1]) <= topk_indices.shape[-1] <= 512:
         return "fused KL requires supported head counts and ordinary TopK512 indices"
     return None
@@ -675,6 +685,7 @@ def _cann_kl(
     attention_query: torch.Tensor, compressed_key: torch.Tensor, topk_indices: torch.Tensor,
     sinks: torch.Tensor, *, attention_scale: float, loss_coeff: float, query_chunk_size: int = 256,
     reduce_sum: ReduceSum | None = None, layout: DsaQueryLayout | None = None,
+    teacher_reduce_sum: ReduceSum | None = None,
 ) -> torch.Tensor:
     """Validate compressed selections and invoke the fused CANN KL adapter."""
     reason = _indexer_kl_input_error(x, index_key, topk_indices, layout, reduce_sum)
@@ -690,6 +701,7 @@ def _cann_kl(
     return sparse_lightning_indexer_kl_loss(
         x, index_key, merge_weight, attention_query.detach(), compressed_key.detach(),
         indices, sinks.detach(), attention_scale, loss_coeff, query_chunk_size, layout.compress_ratio, layout.segments,
+        teacher_reduce_sum,
     )
 
 

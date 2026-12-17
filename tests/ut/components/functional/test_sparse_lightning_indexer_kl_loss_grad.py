@@ -33,15 +33,26 @@ from hyper_parallel.components.ops.impl.dsa._sparse_flash_mla import (
 )
 from hyper_parallel.components.csa_layout import _device_lengths, csa_tnd_plan, pack_ranges, causal_prefix_plan
 from hyper_parallel.components.ops.impl.dsa._sparse_lightning_indexer_kl_loss_grad import (
-    _SparseLightningIndexerKLLoss, _load_kl_ops, _stable_prediction_log, _teacher_bank, causal_attention_teacher,
-    compressed_attention_teacher, gather_selected_keys, gather_selected_keys_fp32,
+    _SparseLightningIndexerKLLoss, _load_kl_ops, _stable_prediction_log, causal_attention_teacher,
+    compressed_attention_teacher,
 )
 from hyper_parallel.core.activation_memory import CheckpointPolicy, checkpoint
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.document_layout import (
     SharedCompressedPackedSequence,
 )
-from hyper_parallel.components.ops import dsa_indexer_kl
+from hyper_parallel.components.ops import dsa_indexer_kl, compressed_sparse_teacher
+from hyper_parallel.components.ops.impl import compressed_sparse_teacher as teacher_ops
+from hyper_parallel.components.ops.impl.dsa import _utils as sparse_utils
+from hyper_parallel.components.ops.impl.dsa._utils import gather_selected_keys, gather_selected_keys_fp32, teacher_bank
 from hyper_parallel.components.ops import DsaQueryLayout, dsa_indexer
+
+
+def _emulate_cann(lse, norm):
+    """Use CPU test doubles for the CANN kernels at the dispatcher boundary."""
+    def run(query, key, indices, sinks, **kwargs):
+        kernels = (lse, unittest.mock.Mock(), norm, unittest.mock.Mock())
+        return teacher_ops._cann_mass(query, key, indices, sinks, kwargs["scale"], kwargs["sequence_layout"], kernels)
+    return patch.object(teacher_ops, "_select_for_call", return_value=run)
 
 
 def _scalar_reference(query, key, weights, attention_query, main_key, indices, sinks):
@@ -342,6 +353,190 @@ class TestSparseLightningIndexerKL(unittest.TestCase):
                 )
                 torch.testing.assert_close(actual, expected)
 
+    def test_tp_teacher_reduces_once_before_normalizing(self):
+        """Feature: TP teacher normalization
+        Description: Split two heads with very different sink probabilities.
+        Expectation: One SUM of unnormalized mass matches the full teacher.
+        """
+        indices = torch.tensor([[[-1, -1], [0, -1], [0, -1], [0, 1], [0, 1], [1, 2]]])
+        key = torch.tensor([[[1.], [-1.], [0.]]])
+        query = torch.tensor([2., -2.]).view(1, 2, 1, 1).expand(1, 2, 6, 1)
+        sinks = torch.tensor([5., -5.])
+        expected = compressed_attention_teacher(query, key, indices, sinks, 1.)
+        remote_mass = unittest.mock.Mock(side_effect=lambda mass: mass)
+        compressed_attention_teacher(query[:, 1:], key, indices, sinks[1:], 1., remote_mass)
+        reduce = unittest.mock.Mock(side_effect=lambda mass: mass + remote_mass.call_args.args[0])
+        actual = causal_attention_teacher(query[:, :1], key, indices, sinks[:1], 1., 2, 0, 1, reduce)
+        reduce.assert_called_once()
+        torch.testing.assert_close(actual, expected)
+
+    def test_fused_teacher_uses_only_selected_keys_and_sinks(self):
+        """Feature: Selected-key teacher
+        Description: Emulate LSE and L1Norm with a short bank, an empty row and multiple Q blocks.
+        Expectation: The detached target matches explicit selected-key attention.
+        """
+        query = torch.randn(2, 3, 5, 4, requires_grad=True)
+        key = torch.randn(2, 2, 4, requires_grad=True)
+        sinks = torch.tensor([-2., 1., 4.], requires_grad=True)
+        indices = torch.tensor([[[-1, -1], [0, -1], [0, -1], [0, 1], [0, 1]]]).expand(2, 5, 2)
+        expected = compressed_attention_teacher(query, key, indices, sinks, .5)
+
+        def _scores(q, k, slots, lengths, scale):
+            selected = gather_selected_keys(k.squeeze(2), slots.squeeze(2).long())
+            logits = torch.einsum("bqhd,bqkd->bqhk", q, selected) * scale
+            mask = torch.arange(slots.shape[-1]) >= lengths.unsqueeze(-1)
+            return logits.masked_fill(mask, float("-inf"))
+
+        def _lse(q, *, ori_kv, ori_sparse_indices, ori_topk_length, softmax_scale, **kwargs):
+            self.assertGreaterEqual(ori_kv.shape[1], q.shape[1])
+            self.assertEqual(kwargs["ori_mask_mode"], 0)
+            self.assertNotIn("cmp_kv", kwargs)
+            logits = _scores(q, ori_kv, ori_sparse_indices, ori_topk_length, softmax_scale)
+            sink = kwargs["sinks"].view(1, 1, -1, 1).expand(*logits.shape[:-1], 1)
+            return None, torch.cat((logits, sink), -1).logsumexp(-1).unsqueeze(1)
+
+        def _norm(q, k, normalizer, *, sparse_indices, topk_length, softmax_scale, **kwargs):
+            self.assertEqual(k.shape[1], key.shape[1])
+            self.assertEqual(kwargs["mask_mode"], 0)
+            logits = _scores(q, k, sparse_indices, topk_length, softmax_scale)
+            return (logits - normalizer.squeeze(1).unsqueeze(-1)).exp().mean(2, keepdim=True)
+
+        with patch.object(teacher_ops, "_LSE_QUERY_BLOCK", 3), \
+                _emulate_cann(_lse, _norm):
+            actual = causal_attention_teacher(query, key, indices, sinks, .5, 2, 1, 1)
+        torch.testing.assert_close(actual, expected)
+        self.assertFalse(actual.requires_grad)
+
+    def test_teacher_uses_compact_strides_for_owner_prefix(self):
+        """Feature: Fused teacher with an Index K owner prefix
+        Description: Narrow the main bank at a nonzero offset for a singleton batch.
+        Expectation: Both native kernels see the compact BSND strides and share the sliced storage.
+        """
+        bank = torch.randn(1, 16, 4)
+        key = bank[:, 3:9]
+        query = torch.randn(1, 2, 2, 4)
+        ids = torch.tensor([[[0, 1], [1, 5]]], dtype=torch.int32)
+        lse = unittest.mock.Mock(return_value=(None, torch.zeros(1, 1, 2, 2)))
+        norm = unittest.mock.Mock(return_value=torch.ones(1, 2, 1, 2))
+        with _emulate_cann(lse, norm):
+            causal_attention_teacher(query, key, ids, torch.zeros(2), .5, 1, 0, 2)
+        for native_key in (lse.call_args.kwargs["ori_kv"], norm.call_args.args[1]):
+            self.assertEqual(native_key.stride(), (24, 4, 4, 1))
+            self.assertEqual(native_key.data_ptr(), key.data_ptr())
+
+    def test_teacher_validates_causal_prefix_before_dispatch(self):
+        """Feature: Compressed sparse teacher input checks
+        Description: Supply invalid routing metadata and an impossible compressed prefix.
+        Expectation: Reject mismatched inputs before any implementation runs.
+        """
+        query = torch.ones(1, 1, 3, 2)
+        key = torch.ones(1, 1, 2)
+        ids = torch.zeros(1, 3, 1, dtype=torch.int32)
+        sinks = torch.zeros(1)
+        with patch.object(teacher_ops, "_select_for_call") as dispatch:
+            with self.assertRaisesRegex(ValueError, "exceeds its causal prefix"):
+                compressed_sparse_teacher(query, key, ids, sinks, scale=.5, ratio=2)
+            with self.assertRaisesRegex(ValueError, "int32 or int64"):
+                compressed_sparse_teacher(query, key, ids.float(), sinks, scale=.5, ratio=2, residual=1)
+            plan = csa_tnd_plan(((0, 3, 0, 1, 0),), 2)
+            with self.assertRaisesRegex(ValueError, "exceeds its causal prefix"):
+                compressed_sparse_teacher(query, key, ids, sinks, scale=.5, ratio=2, sequence_layout=plan)
+        dispatch.assert_not_called()
+
+    def test_missing_teacher_op_only_fails_when_requested(self):
+        """Feature: Optional teacher dependencies
+        Description: Load a native package without L1Norm.
+        Expectation: The default teacher runs and explicit fusion raises a clear error.
+        """
+        module = ModuleType("cann_ops_transformer")
+        module.sparse_flash_mla = module.sparse_flash_mla_metadata = unittest.mock.Mock()
+        with patch.dict(sys.modules, {"cann_ops_transformer": module}):
+            args = (torch.ones(1, 1, 1, 1), torch.ones(1, 1, 1), torch.zeros(1, 1, 1, dtype=torch.long),
+                    torch.zeros(1), 1., 1, 0, 1)
+            torch.testing.assert_close(causal_attention_teacher(*args), torch.ones(1, 1, 1))
+            with self.assertRaisesRegex(RuntimeError, "missing operator sparse_flash_mla_softmax_l1_norm"):
+                teacher_ops._load_cann()
+
+    def test_packed_kl_batches_teacher_reduction(self):
+        """Feature: Packed KL
+        Description: Pass two nonempty documents and a document with no compressed key.
+        Expectation: Both nonempty documents share a single TP SUM and keep their own padding.
+        """
+        segments = ((0, 1, 0, 0, 1), (1, 3, 0, 1, 0), (3, 5, 1, 2, 0))
+        indices = torch.tensor([[[-1], [-1], [0], [-1], [1]]])
+        query = torch.randn(1, 5, 2, 4)
+        key = torch.randn(1, 2, 4)
+        reduce = unittest.mock.Mock(side_effect=lambda mass: mass * 2)
+        with patch.object(kl_ops._SparseLightningIndexerKLLossTND, "apply", return_value=torch.tensor(5.)) as native:
+            actual = kl_ops.sparse_lightning_indexer_kl_loss(
+                query, key, torch.ones(1, 5, 2), query.transpose(1, 2), key, indices, torch.zeros(2),
+                .5, .1, 1, 2, segments, teacher_reduce_sum=reduce,
+            )
+        reduce.assert_called_once()
+        target = native.call_args.args[4]
+        self.assertEqual(target.shape, (4, 512))
+        torch.testing.assert_close(target.sum(-1), torch.tensor([0., 1., 0., 1.]))
+        torch.testing.assert_close(actual, torch.tensor(.1))
+
+    def test_fused_teacher_batches_packed_documents(self):
+        """Feature: TND selected teacher
+        Description: Mix a CP tail, an empty prefix and a short bank with an odd residual.
+        Expectation: One LSE, L1Norm and TP SUM preserve local IDs and the original loss divisor.
+        """
+        segments = ((0, 2, 1, 4, 0), (2, 3, 4, 4, 1), (3, 8, 5, 7, 1), (8, 12, 7, 9, 0))
+        ids = torch.tensor([[[1, 2], [2, 3], [-1, -1], [-1, -1], [5, -1], [5, -1], [5, 6], [5, 6],
+                             [-1, -1], [7, -1], [7, -1], [7, 8]]])
+        query = torch.randn(1, 12, 2, 4, requires_grad=True)
+        key = torch.randn(1, 9, 4, requires_grad=True)
+        sinks = torch.tensor([-2., 3.])
+        active = [0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        expected = compressed_attention_teacher(query.transpose(1, 2), key, ids, sinks, .5)[0, active]
+        boundaries = torch.tensor([0, 2, 7, 11], dtype=torch.int32)
+
+        def _scores(q, k, slots, lengths, offsets):
+            base = torch.tensor(offsets).repeat_interleave(boundaries.diff().long())
+            picked = k[base[:, None] + slots[:, 0].long(), 0]
+            scores = torch.einsum("thd,tkd->thk", q, picked) * .5
+            return scores.masked_fill(torch.arange(512) >= lengths.unsqueeze(-1), -torch.inf)
+
+        def _lse(q, *, ori_kv, ori_sparse_indices, ori_topk_length, **kwargs):
+            self.assertEqual(kwargs["layout_q"], "TND")
+            torch.testing.assert_close(kwargs["cu_seqlens_q"], torch.tensor([0, 11], dtype=torch.int32))
+            torch.testing.assert_close(kwargs["cu_seqlens_ori_kv"], torch.tensor([0, 11], dtype=torch.int32))
+            self.assertEqual(ori_kv.shape[0], 11)
+            torch.testing.assert_close(q, query[0, active])
+            torch.testing.assert_close(kwargs["sinks"], sinks)
+            scores = _scores(q, ori_kv, ori_sparse_indices, ori_topk_length, [0, 0, 0])
+            sink = sinks.view(1, 2, 1).expand(q.shape[0], -1, -1)
+            return None, torch.cat((scores, sink), -1).logsumexp(-1).unsqueeze(0)
+
+        def _norm(q, k, lse, *, sparse_indices, topk_length, **kwargs):
+            self.assertEqual(kwargs["layout_k"], "TND")
+            torch.testing.assert_close(kwargs["cu_seqlens_q"], boundaries)
+            torch.testing.assert_close(kwargs["cu_seqlens_k"], torch.tensor([0, 3, 5, 7], dtype=torch.int32))
+            torch.testing.assert_close(k[:, 0], key[0, [1, 2, 3, 5, 6, 7, 8]])
+            scores = _scores(q, k, sparse_indices, topk_length, [0, 3, 5])
+            return (scores - lse[0].unsqueeze(-1)).exp().mean(1, keepdim=True)
+
+        lse, norm = unittest.mock.Mock(side_effect=_lse), unittest.mock.Mock(side_effect=_norm)
+        native = unittest.mock.Mock(return_value=torch.tensor(12.))
+        reduce = unittest.mock.Mock(side_effect=lambda mass: mass * 2)
+        with patch.object(teacher_ops, "_LSE_QUERY_BLOCK", 1), \
+                _emulate_cann(lse, norm), \
+                patch.object(kl_ops._SparseLightningIndexerKLLossTND, "apply", native):
+            loss = kl_ops.sparse_lightning_indexer_kl_loss(
+                query, key, torch.ones(1, 12, 2), query.transpose(1, 2), key, ids, sinks,
+                .5, .1, 1, 2, segments, teacher_reduce_sum=reduce,
+            )
+        lse.assert_called_once()
+        norm.assert_called_once()
+        native.assert_called_once()
+        reduce.assert_called_once()
+        target = native.call_args.args[4]
+        self.assertFalse(target.requires_grad)
+        torch.testing.assert_close(target, torch.nn.functional.pad(expected, (0, 510)))
+        torch.testing.assert_close(loss, torch.tensor(.1))
+
     def test_indexer_keeps_whole_document_query_segment(self):
         """Long and short documents share one TND call without a Python Q-length cap."""
         segments = ((0, 8193, 0, 8193, 0), (8193, 8196, 8193, 8196, 0))
@@ -391,8 +586,7 @@ class TestSparseLightningIndexerKL(unittest.TestCase):
                     kernel[0].return_value = (query, bank[:, 3:3+prefix].unsqueeze(2), weights,
                                               torch.ones(batch, length, 1, 512))
                     _SparseLightningIndexerKLLoss.apply(
-                        query, bank[:, 3:3+prefix], weights, torch.zeros(batch, 2, length, 512),
-                        torch.zeros(batch, prefix, 512), selected, torch.zeros(2), 1., 1., 4, 1, 0,
+                        query, bank[:, 3:3+prefix], weights, selected, torch.zeros(batch, length, 512), 1., 4, 1, 0,
                     )
                     kl_key = kernel[0].call_args.args[1]
                 for native_key in (indexer_key, kl_key):
@@ -473,8 +667,8 @@ class TestBoundedIndexerTemporaries(unittest.TestCase):
         for keys in (4, 128):
             bank = torch.arange(keys*8).reshape(1, keys, 8).bfloat16()
             indices = torch.tensor([[[0, 1, 1, 2]*8]])
-            with patch.object(kl_ops, "_MAX_FP32_BANK_BYTES", 512):
-                prepared = _teacher_bank(bank, indices.numel())
+            with patch.object(sparse_utils, "_MAX_FP32_BANK_BYTES", 512):
+                prepared = teacher_bank(bank, indices.numel())
                 self.assertEqual(prepared.dtype, torch.float32 if keys == 4 else torch.bfloat16)
                 actual = gather_selected_keys_fp32(bank, indices)
             torch.testing.assert_close(actual, gather_selected_keys(bank, indices).float(), rtol=0, atol=0)

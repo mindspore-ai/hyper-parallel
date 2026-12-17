@@ -43,9 +43,14 @@ def _sharding(*, module: nn.Module, module_fqn: str, member: Any, context: Any) 
     """Declare parameter roles and let the framework execute the TP/SP boundary."""
     del module_fqn, member
     axes = {axis: Replicate() for axis in context.mesh_dim_names if axis in context.axis_sizes}
-    columns = ("q_b_proj", "indexer.q_b_proj", "indexer.weights_proj", "o_a_proj")
+    columns = ("q_b_proj", "o_a_proj")
     replicated = ("q_a_proj", "q_a_norm", "kv_proj", "kv_norm", "compressor.wkv", "compressor.wgate",
                   "compressor.norm", "indexer.wk", "indexer.k_norm")
+    indexer_columns = ("indexer.q_b_proj", "indexer.weights_proj")
+    if module.replicate_indexer:
+        replicated += indexer_columns
+    else:
+        columns += indexer_columns
     roles = {f"{name}.{suffix}": Shard(0) for name in columns for suffix in ("weight", "bias")}
     roles.update({f"{name}.{suffix}": Replicate() for name in replicated for suffix in ("weight", "bias")})
     roles.update({"sinks": Shard(0), "o_b_proj.weight": Shard(1), "o_b_proj.bias": Replicate()})
@@ -77,8 +82,8 @@ def _validate_layout(*, module: nn.Module, sharding: Any, context: Any) -> None:
     validate_tp_boundary(sharding, expected, name="CSA2")
     tp_size = context.axis_sizes["tp"]
     if (module.config.o_groups % tp_size or module.num_heads % tp_size
-            or (module.is_index_source and module.indexer.global_num_heads % tp_size)):
-        raise ValueError("CSA2 main heads, Indexer heads and output groups must be divisible by TP")
+            or (module.is_index_source and not module.replicate_indexer and module.indexer.global_num_heads % tp_size)):
+        raise ValueError("CSA2 sharded heads and output groups must be divisible by TP")
 
 
 def _parallel_spec(*, module: nn.Module, member: Any) -> ParallelModuleSpec:
@@ -122,6 +127,8 @@ def _validate(*, config: Any, module: nn.Module | None, context: Any, member: An
         if any(not hasattr(config, name) for name in required):
             raise ValueError("CSA2 config must include compression ratios and Full/Reindex source layers")
     arguments = member.arguments
+    if not isinstance(arguments.get("replicate_indexer", False), bool):
+        raise ValueError("replicate_indexer must be a bool")
     mode = arguments.get("indexer_load_balance", "none")
     resolve_indexer_balance_block_size(mode, arguments.get("indexer_balance_block_size"))
     validate_indexer_hybrid_threshold(mode, arguments.get("indexer_zigzag_min_length"))
@@ -135,7 +142,7 @@ def _validate(*, config: Any, module: nn.Module | None, context: Any, member: An
 
 def _build_local(*, config: Any = None, module: nn.Module | None = None, layer_idx: int = 0,
                  module_fqn: str = "", context: Any = None,
-                 indexer_load_balance: str = "none", main_kv_comm: str = "all_gather",
+                 replicate_indexer: bool = False, indexer_load_balance: str = "none", main_kv_comm: str = "all_gather",
                  indexer_balance_block_size: int | None = None,
                  indexer_zigzag_min_length: int | None = None, index_k_comm: str = "all_gather") -> nn.Module:
     """Retain CP options in family provenance without adding them to local math."""
@@ -143,19 +150,19 @@ def _build_local(*, config: Any = None, module: nn.Module | None = None, layer_i
     del indexer_balance_block_size, indexer_zigzag_min_length
     implementation = (_TPCompressedSparseAttention2 if context is not None and context.get("tp_size", 1) > 1
                       else QuantizedCompressedSparseAttention2Module)
-    return implementation(module, config=config, layer_idx=layer_idx,
+    return implementation(module, config=config, layer_idx=layer_idx, replicate_indexer=replicate_indexer,
                           low_precision=_active_quantization_config(context))
 
 
 def _build_cp(*, config: Any = None, module: nn.Module | None = None, layer_idx: int = 0,
               module_fqn: str = "", context: Any = None,
-              indexer_load_balance: str = "none", main_kv_comm: str = "all_gather",
+              replicate_indexer: bool = False, indexer_load_balance: str = "none", main_kv_comm: str = "all_gather",
               indexer_balance_block_size: int | None = None,
               indexer_zigzag_min_length: int | None = None, index_k_comm: str = "all_gather") -> nn.Module:
     """Build the CP variant with the active cache quantization policy."""
     del module_fqn
     return CPCompressedSparseAttention2(
-        module, config=config, layer_idx=layer_idx,
+        module, config=config, layer_idx=layer_idx, replicate_indexer=replicate_indexer,
         indexer_load_balance=indexer_load_balance, main_kv_comm=main_kv_comm,
         indexer_balance_block_size=indexer_balance_block_size,
         indexer_zigzag_min_length=indexer_zigzag_min_length,
@@ -213,14 +220,15 @@ def _build_quantized_module(*, linear_format: str, config: Any = None,
                             module: nn.Module | None = None, layer_idx: int = 0,
                             module_fqn: str = "", context: Any = None,
                             quantized_linears: tuple[str, ...] | None = None,
-                            indexer_load_balance: str = "none", main_kv_comm: str = "all_gather",
+                            replicate_indexer: bool = False, indexer_load_balance: str = "none",
+                            main_kv_comm: str = "all_gather",
                             indexer_balance_block_size: int | None = None,
                             indexer_zigzag_min_length: int | None = None,
                             index_k_comm: str = "all_gather") -> nn.Module:
     """Convert Linear modules only after local/CP child adaptation is complete."""
     scheme = LowPrecisionDtypeScheme(weight_format=linear_format, act_format=linear_format)
     options = {"config": config, "module": module, "layer_idx": layer_idx,
-               "indexer_load_balance": indexer_load_balance,
+               "indexer_load_balance": indexer_load_balance, "replicate_indexer": replicate_indexer,
                "main_kv_comm": main_kv_comm, "indexer_balance_block_size": indexer_balance_block_size,
                "indexer_zigzag_min_length": indexer_zigzag_min_length,
                "index_k_comm": index_k_comm}
@@ -240,7 +248,7 @@ def CompressedSparseAttention2(  # pylint: disable=invalid-name
         module_fqn: str = "", context: Any = None, mesh: Any = None,
         linear_format: str = "",
         quantized_linears: tuple[str, ...] | None = None,
-        indexer_load_balance: str = "none",
+        replicate_indexer: bool = False, indexer_load_balance: str = "none",
         main_kv_comm: str = "all_gather", indexer_balance_block_size: int | None = None,
         indexer_zigzag_min_length: int | None = None, index_k_comm: str = "all_gather",
 ) -> nn.Module:
@@ -257,6 +265,7 @@ def CompressedSparseAttention2(  # pylint: disable=invalid-name
         quantized_linears: Relative paths of native Linear modules; o_a_proj is unsupported.
             A non-empty explicit list is required when linear_format is selected.
             No linears are selected by default.
+        replicate_indexer: Keep complete student heads on each TP rank for local TopK and KLGrad.
         indexer_load_balance: none, zigzag, greedy or hybrid; only selection tasks move.
         main_kv_comm: all_gather or document-prefix all_to_all_v.
         index_k_comm: Independent Index K all_gather or document-prefix all_to_all_v.
@@ -266,7 +275,7 @@ def CompressedSparseAttention2(  # pylint: disable=invalid-name
     return build_family(
         CompressedSparseAttention2, config=config, module=module, layer_idx=layer_idx,
         module_fqn=module_fqn, context=context, mesh=mesh,
-        linear_format=linear_format,
+        linear_format=linear_format, replicate_indexer=replicate_indexer,
         quantized_linears=quantized_linears,
         indexer_load_balance=indexer_load_balance, main_kv_comm=main_kv_comm,
         indexer_balance_block_size=indexer_balance_block_size,
