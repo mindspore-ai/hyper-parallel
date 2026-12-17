@@ -149,6 +149,7 @@ class GraphLanes(TorchFunctionMode):
                     self._register(node, root_key + (index,))
             self._bind_opaque_regions()
 
+    # TorchFunctionMode requires this protocol method to intercept backward entry.
     def __torch_function__(self, func, types, args=(), kwargs=None):
         """Observe engine entry without changing native threading settings."""
         del types  # TorchFunctionMode supplies the participating tensor types.
