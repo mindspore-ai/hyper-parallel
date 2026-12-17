@@ -17,6 +17,7 @@
 import torch
 
 from hyper_parallel.components import ops as operators
+from hyper_parallel.components.functional.sparse_flash_mla import csa_tnd_plan
 from tests.common.op_precision import PrecisionCase, Tolerance
 
 
@@ -119,4 +120,46 @@ def pooled_cases(dtype: torch.dtype, hardware: bool = False) -> list[PrecisionCa
                               torch.ones(1, length, heads, dtype=torch.float32, requires_grad=True),
                               indices, teacher.requires_grad_()),
         {"pool_size": pool}, precision_dtype=dtype))
+    return cases
+
+
+@torch.no_grad()
+def _teacher_reference(query, key, indices, sinks, *, scale, sequence_layout, **kwargs):
+    """Dense QK before routing, with an extra sink column in each head."""
+    del kwargs
+    scores = query.float() @ key.float().transpose(1, 2).unsqueeze(1) * scale
+    addresses = indices.long().clamp_min(0)
+    if sequence_layout is not None:
+        for start, end, base, _, _ in sequence_layout.segments:
+            addresses[:, start:end] += base
+    scores = scores.gather(-1, addresses[:, None].expand(-1, query.shape[1], -1, -1))
+    scores = scores.masked_fill(indices[:, None] < 0, -torch.inf)
+    sink = sinks.float().view(1, -1, 1, 1).expand(*scores.shape[:-1], 1)
+    return torch.cat((scores, sink), -1).softmax(-1)[..., :-1].sum(1)
+
+
+def teacher_cases(dtype: torch.dtype, hardware: bool = False) -> list[PrecisionCase]:
+    """Check detached local head sums, partial prefixes and document-local routes."""
+    heads, dim, width = (16, 512, 512) if hardware else (3, 8, 4)
+    generator = torch.Generator().manual_seed(2038)
+    cases = []
+    for name, segments in (
+        ("prefix", ((0, 8, 0, 7, 0),)),
+        ("packed", ((0, 2, 0, 3, 0), (2, 7, 3, 5, 1), (7, 11, 5, 7, 0))),
+    ):
+        length, keys = segments[-1][1], segments[-1][3]
+        query = torch.randn(1, heads, length, dim, generator=generator).to(dtype).requires_grad_()
+        key = torch.randn(1, keys, dim, generator=generator).to(dtype).requires_grad_()
+        sinks = torch.linspace(-2., 3., heads, requires_grad=True)
+        ids = torch.full((1, length, width), -1, dtype=torch.int32)
+        for start, end, low, high, tail in segments:
+            for i in range(start, end):
+                count = (2*(high-low) + tail - (end-i) + 1) // 2
+                ids[0, i, :count] = torch.arange(max(0, count-width), count)
+        plan = csa_tnd_plan(segments, 2) if len(segments) > 1 else None
+        cases.append(PrecisionCase(
+            "compressed_sparse_teacher", "standard", name, operators.compressed_sparse_teacher,
+            _teacher_reference, (query, key, ids, sinks),
+            {"scale": dim ** -.5, "ratio": 2, "sequence_layout": plan}, precision_dtype=dtype,
+        ))
     return cases

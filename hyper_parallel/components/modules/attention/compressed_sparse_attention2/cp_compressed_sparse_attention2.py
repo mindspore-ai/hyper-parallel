@@ -328,12 +328,20 @@ class _TPCompressedSparseAttention2(QuantizedCompressedSparseAttention2Module):
     _head_sum = None
 
     def bind_parallel(self, binding: Any) -> None:
-        """Borrow the existing TP group without installing another TP executor."""
+        """Bind the existing TP group and the replica gradient reduction policy.
+
+        Args:
+            binding: Family resources with the job mesh and loss parallelism settings.
+        """
         if self._parallel_bound:
             raise ValueError("CSA2 parallel resources are already bound")
-        if getattr(binding.mesh_binding.mesh_context, "tp_size", 1) > 1:
+        context = binding.mesh_binding.mesh_context
+        if getattr(context, "tp_size", 1) > 1:
             mesh = binding.mesh_binding.axis_mesh("tp")
             self._head_sum = partial(sum_head_scores, group=mesh.get_group())
+            # Non-loss-parallel training already averages the replicated gradients.
+            if self.use_fused_ops and getattr(context, "loss_parallel", True):
+                self.indexer_gradient_divisor = context.tp_size
         self._parallel_bound = True
 
     def head_reducer(self) -> Callable | None:

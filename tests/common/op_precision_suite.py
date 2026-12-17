@@ -25,9 +25,10 @@ from tests.common.op_precision_basic import pointwise_cases
 from tests.common.op_precision_experts import expert_cases
 from tests.common.op_precision_sequence import attention_cases, linear_attention_cases
 from tests.common.op_precision_dsa import dsa_cases
-from tests.common.op_precision_pooled import pooled_cases
+from tests.common.op_precision_pooled import pooled_cases, teacher_cases
 
 FAMILY_BUILDERS: dict[str, Callable[..., list[PrecisionCase]]] = {
+    "compressed_sparse_teacher": teacher_cases,
     "pooled_indexer": pooled_cases,
     "block_sparse_attention": pooled_cases,
     "block_sparse_mla": pooled_cases,

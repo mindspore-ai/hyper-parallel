@@ -40,6 +40,7 @@ Registries:
 """
 
 import copy
+import inspect
 import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
@@ -266,7 +267,25 @@ class ShardingPlanner:
                     spec, group, boundary_fqn, self._templates.get(boundary_type), mesh_dim_names, arch,
                     ep_extend=ep_extend, mesh=mesh, model=model, param_ndims=param_ndims,
                 )
+            if boundary_type == "moe_mlp_routed" and model is not None and TP in mesh_dim_names:
+                self._declare_router_metadata(spec, model.get_submodule(boundary_fqn))
             plan.modules[boundary_fqn] = spec
+
+    @staticmethod
+    def _declare_router_metadata(spec: ModuleShardingSpec, module: nn.Module) -> None:
+        """Align CP-local router metadata with a routed MoE's actual token layout."""
+        destination = spec.in_dst.get("hidden_states", {})
+        if not isinstance(destination.get(TP), Shard):
+            return
+        parameters = inspect.signature(module.forward).parameters
+        if "router_sequence_ids" not in parameters:
+            return
+        # V4.1 provides CP-local metadata replicated across TP. SP and TP-extended
+        # expert parallelism route disjoint token shards without an input gather.
+        for field in ("router_token_mask", "router_sequence_ids", "image_mask"):
+            if field in parameters:
+                spec.in_src[field] = {**destination, TP: Replicate()}
+                spec.in_dst[field] = dict(destination)
 
     def _finalize_boundary_specs(
         self,

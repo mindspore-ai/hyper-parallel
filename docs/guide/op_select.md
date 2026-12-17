@@ -85,9 +85,12 @@ Configuration remains family-scoped. The public function determines the variant,
 | `deepseek_sparse_attention` | `compressed_banks` | V4.1 sparse attention with compressed KV banks | `cann`, `native` | `native` | `native` |
 |  | `absorbed_with_stats` | V3.2 sparse MLA with statistics | `cann`, `native` | `native` | `native` |
 |  | `absorbed_with_parameter_sink` | Sparse MLA with a parameter sink | `omni`, `native` | `native` | `native` |
+| `compressed_sparse_teacher` | `standard` | Detached V4.1 selected-key mass per TP rank | `native` (`cann` opt-in) | `native` | `native` |
 | `dsa_indexer_kl` | `compressed_teacher` | Indexer KL with a V4.1 compressed teacher | `cann`, `native` | `native` | `native` |
 |  | `packed_sparse_teacher` | Indexer KL with a V3.2 packed sparse teacher | `cann`, `native` | `native` | `native` |
 |  | `packed_dense_teacher` | Indexer KL with a V3.2 packed dense warm-up teacher | `cann`, `native` | `native` | `native` |
+
+The `compressed_sparse_teacher` family defaults to `native` on all devices. To enable the optional NPU implementation, set `ops.compressed_sparse_teacher` to `cann` in the [fused CSA2 path](../../hyper_parallel/components/modules/attention/compressed_sparse_attention2/README.md#selected-key-teacher). The teacher includes each head’s sink and excludes the raw window. TP reduction and final normalization remain outside the operator.
 
 `moe_token_permute` and `moe_token_unpermute` are independent families, each with a `standard` variant and its own backend setting. Split the former `ops.moe_token_reorder` setting into these two keys, and replace the public `moe_token_reorder` / `moe_token_restore` calls with `moe_token_permute` / `moe_token_unpermute`. Their shared slot mapping permits mixing native and torch_npu backends.
 

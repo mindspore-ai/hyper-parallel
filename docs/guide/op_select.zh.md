@@ -89,9 +89,12 @@ swiglu    standard     native
 | `deepseek_sparse_attention` | `compressed_banks` | V4.1 压缩 KV 稀疏注意力 | `cann`, `native` | `native` | `native` |
 |  | `absorbed_with_stats` | V3.2 稀疏 MLA 与统计量 | `cann`, `native` | `native` | `native` |
 |  | `absorbed_with_parameter_sink` | 带 parameter sink 的稀疏 MLA | `omni`, `native` | `native` | `native` |
+| `compressed_sparse_teacher` | `standard` | V4.1 选中压缩键的局部多头概率和，无梯度 | `native` （`cann` 显式选择） | `native` | `native` |
 | `dsa_indexer_kl` | `compressed_teacher` | V4.1 压缩 teacher 的 Indexer KL | `cann`, `native` | `native` | `native` |
 |  | `packed_sparse_teacher` | V3.2 packed 稀疏 teacher 的 Indexer KL | `cann`, `native` | `native` | `native` |
 |  | `packed_dense_teacher` | V3.2 packed dense warm-up teacher 的 Indexer KL | `cann`, `native` | `native` | `native` |
+
+`compressed_sparse_teacher` 在所有设备上默认选择 `native`。在 [CSA2 融合路径](../../hyper_parallel/components/modules/attention/compressed_sparse_attention2/README.md#selected-key-teacher) 中，显式设置 `ops.compressed_sparse_teacher: cann` 可以启用 NPU 实现。teacher 计算包含每个头的 sink，排除原始滑窗。TP 求和与最终归一化仍由调用方完成。
 
 `moe_token_permute` 和 `moe_token_unpermute` 是两个独立算子族，均使用 `standard` variant，可分别配置后端。原 `ops.moe_token_reorder` 配置需拆为这两个键；原公共接口 `moe_token_reorder` / `moe_token_restore` 分别改为 `moe_token_permute` / `moe_token_unpermute`。两者共享槽位映射契约，可以混用 native 与 torch_npu 后端。
 

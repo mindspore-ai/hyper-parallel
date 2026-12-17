@@ -24,6 +24,7 @@ import logging
 import pytest
 import torch
 from torch import nn
+from hyper_parallel.distributed.plan import ShardingPlan
 from hyper_parallel.distributed.recipe_spec import (
     CP,
     EP,
@@ -178,6 +179,35 @@ def test_get_architecture():
 
 def _spec(**params):
     return ModuleShardingSpec(params=params)
+
+
+@pytest.mark.parametrize("sp,ep", [(True, 1), (False, 2), (False, 1)])
+def test_routed_moe_token_metadata_follows_hidden_states(sp, ep):
+    """Feature: Routed MoE token layouts
+    Description: Derive boundaries with and without SP and TP-extended expert parallelism.
+    Expectation: Metadata follows the token shard only for modules declaring router sequence IDs.
+    """
+    model = nn.Module()
+    model.mlp = nn.Module()
+    model.mlp.forward = lambda hidden_states, router_sequence_ids, router_token_mask, image_mask: hidden_states
+    model.other = nn.Identity()
+    plan = ShardingPlan()
+    groups = {name: [(f"{name}.gate.weight", ParamRole.MOE_GATE)] for name in ("mlp", "other")}
+    ShardingPlanner()._derive_boundary_specs(
+        plan, groups, sequence_parallel=sp, loss_parallel=False, mesh_dim_names=(TP, CP, EP),
+        arch="", ep_extend=ep, mesh=None, model=model, param_ndims={},
+        boundary_types={name: "moe_mlp_routed" for name in groups},
+    )
+    spec = plan.modules["mlp"]
+    for name in ("router_sequence_ids", "router_token_mask", "image_mask"):
+        assert name not in plan.modules["other"].in_src
+        if sp or ep > 1:
+            assert spec.in_src[name][TP] == Replicate()
+            assert spec.in_src[name][CP] == Shard(1)
+            assert spec.in_dst[name] == spec.in_dst["hidden_states"]
+            assert spec.in_dst[name][TP] == Shard(1)
+        else:
+            assert name not in spec.in_src
 
 
 def test_is_head_sharded():

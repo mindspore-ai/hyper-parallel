@@ -910,8 +910,6 @@ class TestCSA2Family(unittest.TestCase):
     def test_source_identity_and_local_tp_cp_class_entries(self) -> None:
         """Source state survives local, TP and CP class selection."""
         for cp_size, tp_size, fused in product((1, 2), (1, 2), (False, True)):
-            if tp_size > 1 and fused:
-                continue
             with self.subTest(cp=cp_size, tp=tp_size, fused=fused):
                 source = CompressedSparseAttention2(module=_source(True))
                 source.register_buffer("calibration", torch.ones(1), persistent=False)
@@ -1133,6 +1131,45 @@ class TestCSA2Family(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "CSA2"):
             validate_parallel_module(module, family._parallel_spec(module=module, member=None), layout, context)
 
+    def test_fused_tp_keeps_complete_indexer_heads(self):
+        """Feature: Fused Indexer TP
+        Description: Bind a sharded main attention and a replicated Indexer with both loss layouts.
+        Expectation: The loss value stays fixed and only the SUM layout divides replica gradients.
+        """
+        for loss_parallel, divisor in ((True, 2), (False, 1)):
+            source = _projection_source()
+            source.num_heads = source.config.o_groups = 2
+            source.sinks = nn.Parameter(torch.zeros(2))
+            source.indexer.global_num_heads = 1
+            module = CompressedSparseAttention2(
+                module=source, context={"tp_size": 2}, use_fused_ops=True,
+            )
+            context = FamilyShardingContext(("tp", "cp"), {"tp": 2, "cp": 1}, {})
+            layout = family._sharding(module=module, module_fqn="", member=None, context=context)
+            family._validate_layout(module=module, sharding=layout, context=context)
+            for name in ("indexer.q_b_proj.weight", "indexer.weights_proj.weight"):
+                self.assertTrue(layout.params[name]["tp"].is_replicate())
+            self.assertEqual(layout.params["sinks"]["tp"], Shard(0))
+            self.assertEqual(layout.params["q_b_proj.weight"]["tp"], Shard(0))
+            module.bind_parallel(SimpleNamespace(mesh_binding=SimpleNamespace(
+                mesh_context=SimpleNamespace(tp_size=2, loss_parallel=loss_parallel),
+                axis_mesh=lambda _axis: SimpleNamespace(get_group=lambda: None),
+            )))
+            loss = torch.tensor(1.5, requires_grad=True)
+            query = torch.zeros(1, 1, 2, 512)
+            student = attention.CSA2IndexerOutput(
+                index_query=query.transpose(1, 2), index_key=query[:, 0], merge_weight=torch.ones(1, 2, 1),
+                topk_indices=torch.tensor([[[0], [1]]]), candidate_blocks=None,
+            )
+            with patch.object(attention_impl, "shared_compressed_indexer_kl_loss", return_value=loss) as adapter, \
+                    patch.object(attention_impl, "aux_loss_auto_scale", side_effect=lambda _, aux: aux):
+                actual = module._apply_indexer_loss(student, query, query[:, 0], ((0, 2, 0, 2, 0),))
+            self.assertIsNone(adapter.call_args.kwargs["reduce_sum"])
+            self.assertIs(adapter.call_args.kwargs["teacher_reduce_sum"], module.head_reducer())
+            torch.testing.assert_close(actual, loss)
+            actual.backward()
+            torch.testing.assert_close(loss.grad, torch.tensor(1. / divisor))
+
     def test_binding_keeps_class_forward_and_rejects_duplicate_owner(self):
         """Binding must not monkeypatch forward or permit a second communication owner."""
         module = CompressedSparseAttention2(module=_source(), context={"cp_size": 2})
@@ -1148,12 +1185,16 @@ class TestCSA2Family(unittest.TestCase):
             module.bind_parallel(binding)
 
     def test_unsupported_selectors_and_unbound_cp_fail(self):
-        """Reject unsupported topology/kernel combinations before any collective runs."""
+        """Feature: CSA2 configuration validation
+        Description: Construct invalid fusion, TP balancing and unbound CP configurations.
+        Expectation: Each unsupported configuration fails before a collective runs.
+        """
         source = CompressedSparseAttention2(module=_source())
         with self.assertRaises((ValueError, TypeError)):
             CompressedSparseAttention2(module=source, use_fused_ops="true")
         with self.assertRaisesRegex(NotImplementedError, "TP=1"):
-            CompressedSparseAttention2(module=source, context={"tp_size": 2}, use_fused_ops=True)
+            CompressedSparseAttention2(module=source, context={"tp_size": 2, "cp_size": 2}, use_fused_ops=True,
+                                       indexer_load_balance="zigzag")
         cp = CompressedSparseAttention2(module=source, context={"cp_size": 2})
         with self.assertRaisesRegex(RuntimeError, "must be bound"):
             cp.query_partition(2, torch.arange(2).unsqueeze(0))
