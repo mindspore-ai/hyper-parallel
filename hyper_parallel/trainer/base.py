@@ -173,13 +173,12 @@ def _to_swap_optimizer_config(config: OptimizerSwapConfig) -> SwapOptimizerConfi
 
 
 def _attach_optimizer_swap(optimizer: Any, config: OptimizerSwapConfig) -> Any:
-    """Attach optimizer-state swap to every Adam/AdamW leaf of ``optimizer``.
+    """Attach optimizer-state swap to the Adam, AdamW and Muon leaves of ``optimizer``.
 
     Every YAML optimizer target returns a ``ChainedOptimizer`` of leaf
     optimizers -- also for a single AdamW -- and the fp32 main-parameter wrapper
-    keeps the same leaf containers. The swap runtime wraps one concrete
-    Adam/AdamW and delegates everything else, so it is attached to the leaves
-    and the outer object keeps dispatching.
+    keeps the same leaf containers. Wrap the concrete leaves in place so the
+    outer optimizer and scheduler retain their parameter groups.
 
     Args:
         optimizer: Optimizer built by the configured target, optionally already
@@ -742,6 +741,7 @@ class BaseTrainer(Stateful, ABC):
         """Build the configured optimizer with the runtime model context."""
         config: TrainerConfig = self.config
         self._optimizer_needs_layouts = False
+        self._pending_optimizer_swap: Optional[OptimizerSwapConfig] = None
         monitor = getattr(self, "monitor", None)
         persistent_quantized_weights = _uses_quantized_weights(config)
         external = get_model_external_state(self.model)
@@ -778,8 +778,6 @@ class BaseTrainer(Stateful, ABC):
         if config.compile.selects_graph_compiler() and (
                 config.optimizer.fp32_main_params
                 or any(getattr(leaf, "is_muon", False) for leaf in optimizer.chained_optimizers)):
-            if config.optimizer.swap.enabled:
-                raise ValueError("optimizer.swap.enabled is unsupported with deferred graph optimizer binding")
             optimizer.defer_parameter_binding()
             self._optimizer_needs_layouts = True
         self.optimizer = (
@@ -788,11 +786,12 @@ class BaseTrainer(Stateful, ABC):
         )
         if persistent_quantized_weights:
             prepare_quantized_parameters(self.model)
-        # Swap is attached after the fp32 main-parameter wrap so leaf optimizers
-        # already reference their final parameters, and the lr scheduler built
-        # right after reads the wrapped ``self.optimizer.param_groups``.
         if config.optimizer.swap.enabled:
-            self.optimizer = _attach_optimizer_swap(self.optimizer, config.optimizer.swap)
+            if self._optimizer_needs_layouts:
+                # Swap slots must refer to the final parameter views and any restored state.
+                self._pending_optimizer_swap = config.optimizer.swap
+            else:
+                self.optimizer = _attach_optimizer_swap(self.optimizer, config.optimizer.swap)
 
     def _build_lr_scheduler(self) -> None:
         """Build the learning rate scheduler with the configured iteration budget."""
@@ -1450,6 +1449,10 @@ class BaseTrainer(Stateful, ABC):
         """
         if self._optimizer_needs_layouts:
             self.optimizer.bind_parameter_layouts(self.graph_compiler.optimizer_parameter_layouts)
+            # The post-compile restore hook may already have bound and loaded the raw leaves.
+            if self._pending_optimizer_swap is not None:
+                self.optimizer = _attach_optimizer_swap(self.optimizer, self._pending_optimizer_swap)
+                self._pending_optimizer_swap = None
         denominator = self._loss_denominator()
         loss = self.loss_normalize(loss, loss_dict, denominator=denominator)
         return loss, self.clip_grad_norm(gradient_divisor=denominator)

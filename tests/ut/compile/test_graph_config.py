@@ -29,6 +29,8 @@ import torch
 
 from hyper_parallel.compile.compiler import GraphCompiler
 from hyper_parallel.compile.pass_config import PassConfig, build_pass_config_from_trainer_config
+from hyper_parallel.components.checkpoint.config import CheckpointingConfig
+from hyper_parallel.components.checkpoint.dcp_checkpointer import initialize_optimizer_state
 from hyper_parallel.components.optim.mixed_precision_optimizer import Float16OptimizerWithFloat16Params
 from hyper_parallel.core.dtensor.device_mesh import clear_device_mesh_cache, init_device_mesh
 from hyper_parallel.core.dtensor.dtensor import DTensor
@@ -39,6 +41,7 @@ from hyper_parallel.core.fully_shard.utils import FSDPMeshInfo
 from hyper_parallel.core.optimizer.adamw import AdamW
 from hyper_parallel.core.optimizer.muon import Muon
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
+from hyper_parallel.core.optimizer.swap_optimizer import is_swap_optimizer
 from hyper_parallel.distributed._builder.fsdp_adapter import FSDP2Manager
 from hyper_parallel.distributed.compile import _resolve_compile_config
 from hyper_parallel.distributed.mesh import MeshContext
@@ -48,12 +51,12 @@ from hyper_parallel.models._transformers.model_builder import (
 )
 from hyper_parallel.models.build_options import CompileConfig, FSDP2Config
 from hyper_parallel.models.pipeline import PipelineConfig
-from hyper_parallel.components.checkpoint.config import CheckpointingConfig
 from hyper_parallel.trainer.base import BaseTrainer
 from hyper_parallel.trainer.config import (
     AcceleratorConfig,
     ActivationCheckpointConfig,
     OptimizerConfig,
+    OptimizerSwapConfig,
     Target,
     TrainerConfig,
     TrainingConfig,
@@ -183,27 +186,64 @@ class TestGraphModeIntegration(unittest.TestCase):
                 self.assertFalse(chain.parameter_views.bound)
                 self.assertEqual(base.optimizer.optimizer_param_by_model_param, {})
 
-    def test_deferred_graph_optimizer_rejects_swap(self):
-        """Reject swap before creating graph optimizer views, including when restoring."""
+    def test_deferred_graph_optimizer_attaches_swap_once(self) -> None:
+        """Bind before attaching swap, including when checkpoint restore binds first."""
         for is_muon, fp32_main in ((True, False), (False, True), (True, True)):
             for restore in (False, True):
                 with self.subTest(muon=is_muon, fp32_main=fp32_main, restore=restore):
-                    chain = Mock(chained_optimizers=[SimpleNamespace(is_muon=is_muon)])
-                    target = Mock()
-                    target.build.return_value.get_optimizer.return_value = chain
-                    base = BaseTrainer.__new__(BaseTrainer)
-                    base.model = torch.nn.Linear(2, 2)
-                    base.config = SimpleNamespace(
-                        compile=CompileConfig(enabled=True, use_joint_graph=True),
-                        training=TrainingConfig(),
-                        optimizer=SimpleNamespace(
-                            target=target, fp32_main_params=fp32_main, swap=SimpleNamespace(enabled=True),
-                        ),
-                        checkpoint=SimpleNamespace(restore_from="LATEST", restore_optimizer=restore),
-                    )
-                    with self.assertRaisesRegex(ValueError, "optimizer.swap.enabled"):
-                        base._build_optimizer()
-                    chain.defer_parameter_binding.assert_not_called()
+                    self._check_deferred_swap(is_muon, fp32_main, restore)
+
+    def _check_deferred_swap(self, is_muon: bool, fp32_main: bool, restore: bool) -> None:
+        """Exercise real leaf wrappers and preserve scheduler groups and loaded moments."""
+        base = BaseTrainer.__new__(BaseTrainer)
+        base.model = torch.nn.Linear(4, 4).to(torch.bfloat16)
+        leaves = {"adamw": AdamW([base.model.bias] if is_muon else list(base.model.parameters()), lr=0.01)}
+        if is_muon:
+            leaves["muon"] = Muon([base.model.weight], lr=0.01)
+        chain = ChainedOptimizer(base.model, leaves.copy(), flatten=True)
+        target = Mock()
+        target.build.return_value.get_optimizer.return_value = chain
+        base.config = SimpleNamespace(
+            compile=CompileConfig(enabled=True, use_joint_graph=True),
+            training=TrainingConfig(),
+            optimizer=SimpleNamespace(
+                target=target, fp32_main_params=fp32_main, swap=OptimizerSwapConfig(enabled=True),
+            ),
+        )
+        base.graph_compiler = SimpleNamespace(optimizer_parameter_layouts=None)
+        base._loss_denominator = Mock(return_value=1)
+        base.loss_names = []
+        base.clip_grad_norm = Mock(return_value=0.0)
+        base._build_optimizer()
+        groups = base.optimizer.param_groups
+        self.assertFalse(chain.parameter_views.bound)
+        self.assertEqual(chain.optimizers_dict, leaves)
+        if restore:
+            base.optimizer.bind_parameter_layouts(None)
+            self.assertTrue(initialize_optimizer_state(base.optimizer))
+            state = base.optimizer.state_dict()
+            state["state.bias.exp_avg"].fill_(3)
+            base.optimizer.load_state_dict(state)
+            self.assertEqual(chain.optimizers_dict, leaves)
+            groups = base.optimizer.param_groups
+
+        base.prepare_optimizer_step(1.0, {})
+        self.assertTrue(chain.parameter_views.bound)
+        wrapped = list(base.optimizer.chained_optimizers)
+        self.assertEqual(len(wrapped), len(leaves))
+        for (name, original), leaf in zip(leaves.items(), wrapped):
+            self.assertTrue(is_swap_optimizer(leaf))
+            self.assertIs(leaf.optimizer, original)
+            self.assertIs(base.optimizer.optimizers_dict[name], leaf)
+        for before, after in zip(groups, base.optimizer.param_groups):
+            self.assertIs(before, after)
+        bias = chain.optimizer_param_by_model_param[base.model.bias]
+        self.assertEqual(bias.dtype, torch.float32 if fp32_main else torch.bfloat16)
+        if restore:
+            torch.testing.assert_close(leaves["adamw"].state[bias]["exp_avg"], torch.full_like(bias, 3))
+            self.assertEqual(leaves["adamw"].param_groups[0]["step"], 0)
+        base.prepare_optimizer_step(1.0, {})
+        self.assertEqual(base.optimizer.chained_optimizers, wrapped)
 
     def test_basetrainer_graph_train_fn_uses_postforward(self):
         """The graph wrapper should return postforward's (loss, loss_dict)."""
