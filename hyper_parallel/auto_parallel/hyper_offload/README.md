@@ -1,5 +1,28 @@
 # HyperOffload: Asynchronous Activation Offloading
 
+## Experimental `torch.compile` support
+
+HyperOffload can apply the shared residency planner to AOTAutograd forward and
+backward FX graphs. This path is experimental and runs as a separate execution
+mode; do not wrap compiled execution in `OffloadSession`.
+
+```python
+import torch
+from hyper_parallel.auto_parallel.hyper_offload import OffloadBackend, OffloadConfig
+
+backend = OffloadBackend(
+    OffloadConfig(max_resident_activation_mb=256),
+    min_offload_bytes=1024 * 1024,
+)
+model = torch.compile(model, backend=backend, dynamic=False)
+```
+
+The FX pass plans from graph metadata and the configured planner. It does not
+use eager session traces to calibrate the schedule. Use `compiler="aot_eager"`
+for correctness bring-up or the default Inductor compiler where accelerator
+support is available. FX planning decisions are available from
+`backend.plans`.
+
 ## 1. Overview
 
 HyperOffload reduces device memory (e.g., HBM) pressure during large-scale model training by **offloading intermediate activations** to pinned CPU memory asynchronously and prefetching them back on demand before backward computation.

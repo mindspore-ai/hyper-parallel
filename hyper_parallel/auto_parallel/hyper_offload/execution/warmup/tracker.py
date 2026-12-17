@@ -30,6 +30,7 @@ import logging
 import weakref
 
 import torch
+from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
 from hyper_parallel.auto_parallel.hyper_offload.execution.tensor import ShadowTensor
 
@@ -51,6 +52,7 @@ class ActivationTracker:
     """
 
     def __init__(self) -> None:
+        """Initialize weak storage identities and the trace's activation inventory."""
         self._storage_tracker: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
         self._next_storage_id = 1
         self._storage_sizes: dict[int, int] = {}
@@ -70,6 +72,11 @@ class ActivationTracker:
         (e.g. meta / quantized tensors that do not support
         :meth:`torch.Tensor.untyped_storage`).
         """
+        # Traceable wrappers own metadata, not the payload's storage. Replacing
+        # one with a ShadowTensor also loses its dispatch semantics (for example,
+        # AsyncCollectiveTensor's wait before the first non-view consumer).
+        if is_traceable_wrapper_subclass(tensor):
+            return None
         try:
             s = tensor.untyped_storage()
         except (AttributeError, RuntimeError):
@@ -108,6 +115,8 @@ class ActivationTracker:
         if tensor.device.type == "cpu":
             return None
         if not hasattr(tensor, "untyped_storage"):
+            return None
+        if is_traceable_wrapper_subclass(tensor):
             return None
         try:
             s = tensor.untyped_storage()

@@ -161,32 +161,46 @@ class WarmupExecutor(BaseExecutor):
     def on_op_end(self, result: Any) -> Any:
         """After op: record trace, residency metadata, and return shadowed result."""
         op_duration_ms = self._timer.stop()
-
         func, args, kwargs = self._last_func, self._last_args, self._last_kwargs
-
         self._tracker.register_op_activations(iter_tensors((args, kwargs)), iter_tensors(result))
-
         op = TraceOp(name=func.__name__, duration_ms=op_duration_ms)
+        seen = self._record_input_accesses(op, func, args, kwargs)
+        leaves, output_spec, output_bindings = self._record_output_accesses(op, result, seen)
+        guide = OpGuide(
+            name=func.__name__,
+            output_leaf_count=len(leaves),
+            output_bindings=output_bindings,
+            input_bindings=self._thread_state.input_bindings,
+            execution_lane=self._thread_state.current_lane,
+            output_metadata=tuple(self._output_metadata(value) for value in leaves),
+        )
+        self._ops[self.op_idx] = op
+        self._guide[self.op_idx] = guide
+        return self.apply_shadows(result, output_bindings, flattened=(leaves, output_spec))
 
+    def _record_input_accesses(
+        self, op: TraceOp, func: Callable, args: tuple, kwargs: dict,
+    ) -> set[tuple[int, AccessKind]]:
+        """Add reads and writes for the tensors passed to one operator."""
         mutated_tensor_ids = self._mutated_tensor_ids(func, args)
-
         seen: set[tuple[int, AccessKind]] = set()
-
-        # --- Input accesses ---
-        for t in iter_tensors((args, kwargs)):
-            sid = self._tracker.get_activation_sid(t)
+        for tensor in iter_tensors((args, kwargs)):
+            sid = self._tracker.get_activation_sid(tensor)
             if sid is None:
                 continue
-            is_mutated = id(t) in mutated_tensor_ids
+            is_mutated = id(tensor) in mutated_tensor_ids
             kind = AccessKind.WRITE if is_mutated else AccessKind.READ
             if (sid, kind) not in seen:
                 seen.add((sid, kind))
                 op.accesses.append(StorageAccess(self.op_idx, sid, kind))
+        return seen
 
-        # --- Output accesses + bindings ---
+    def _record_output_accesses(
+        self, op: TraceOp, result: Any, seen: set[tuple[int, AccessKind]],
+    ) -> tuple[list[Any], Any, dict[int, int]]:
+        """Add output writes and return pytree leaves with their activation bindings."""
         leaves, output_spec = tree_flatten(result)
         output_bindings: dict[int, int] = {}
-
         for leaf_index, t in enumerate(leaves):
             if not isinstance(t, torch.Tensor):
                 continue
@@ -204,23 +218,14 @@ class WarmupExecutor(BaseExecutor):
                 self._sid_produced_at_op[sid] = self.op_idx
 
             output_bindings[leaf_index] = sid
+        return leaves, output_spec, output_bindings
 
-        guide = OpGuide(
-            name=func.__name__,
-            output_leaf_count=len(leaves),
-            output_bindings=output_bindings,
-            input_bindings=self._thread_state.input_bindings,
-            execution_lane=self._thread_state.current_lane,
-            output_metadata=tuple(
-                (tuple(value.shape), tuple(value.stride()), value.storage_offset(), value.dtype, value.device)
-                if isinstance(value, torch.Tensor) else None for value in leaves
-            ),
-        )
-
-        self._ops[self.op_idx] = op
-        self._guide[self.op_idx] = guide
-
-        return self.apply_shadows(result, output_bindings, flattened=(leaves, output_spec))
+    @staticmethod
+    def _output_metadata(value: Any) -> tuple | None:
+        """Describe one tensor output for deterministic replay validation."""
+        if not isinstance(value, torch.Tensor):
+            return None
+        return tuple(value.shape), tuple(value.stride()), value.storage_offset(), value.dtype, value.device
 
     @staticmethod
     def _mutated_tensor_ids(func: Callable, args: tuple) -> set[int]:

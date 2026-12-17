@@ -25,6 +25,8 @@ import functools
 from collections.abc import Callable
 from typing import Any, TypeVar
 
+import torch
+
 from hyper_parallel.auto_parallel.hyper_offload.api.session import OffloadSession
 
 F = TypeVar("F", bound=Callable[..., Any])
@@ -40,9 +42,15 @@ def skip_offload(fn: F) -> F:
     if not callable(fn):
         raise TypeError("skip_offload only supports decorator usage")
 
+    # Keep excluded regions outside segmented FX graphs, matching the eager
+    # opaque-region contract. Fullgraph compilation cannot honor this boundary.
+    compiled_exclusion = torch.compiler.disable(fn)
+
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         """Wrap the function to skip offloading."""
+        if torch.compiler.is_compiling():
+            return compiled_exclusion(*args, **kwargs)
         session: OffloadSession | None = OffloadSession.get_active()
         if session is None:
             return fn(*args, **kwargs)
