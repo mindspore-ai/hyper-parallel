@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import accumulate
 from typing import Any, Callable
@@ -56,6 +56,19 @@ class CSATNDPlan:
     q_lengths: tuple[int, ...]
     k_lengths: tuple[int, ...]
     residuals: tuple[int, ...]
+    _cached_hash: int = field(init=False, repr=False, compare=False)
+    _full_query_length: int | None = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        """Scan long packed partitions once for all queries, weights and cache lookups."""
+        contiguous = self.q_ranges[0][0] == 0 and all(
+            left[1] == right[0] for left, right in zip(self.q_ranges, self.q_ranges[1:]))
+        object.__setattr__(self, "_full_query_length", self.q_ranges[-1][1] if contiguous else None)
+        object.__setattr__(self, "_cached_hash", hash(self.segments))
+
+    def __hash__(self) -> int:
+        """The original segments determine all derived ranges and lengths."""
+        return self._cached_hash
 
     @property
     def query_offsets(self) -> tuple[int, ...]:
@@ -96,6 +109,8 @@ class CSATNDPlan:
 
     def query(self, tensor: torch.Tensor) -> torch.Tensor:
         """Pack a [1,Q,...] tensor in the plan's document order."""
+        if self.covers_queries(tensor.shape[1]):
+            return tensor.squeeze(0).contiguous()
         return pack_ranges(tensor.squeeze(0), self.q_ranges)
 
     def key(self, tensor: torch.Tensor, key_offset: int = 0) -> torch.Tensor:
@@ -126,8 +141,7 @@ class CSATNDPlan:
 
     def covers_queries(self, length: int) -> bool:
         """Return whether packed rows already follow the complete original Q order."""
-        return (self.q_ranges[0][0] == 0 and self.q_ranges[-1][1] == length
-                and all(left[1] == right[0] for left, right in zip(self.q_ranges, self.q_ranges[1:])))
+        return self._full_query_length == length
 
     def restore(self, part: torch.Tensor, output: torch.Tensor) -> None:
         """Write packed query rows into their original positions, preserving autograd."""

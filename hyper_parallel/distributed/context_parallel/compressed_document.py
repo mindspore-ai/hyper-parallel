@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import accumulate
@@ -118,7 +118,6 @@ class DocumentCompressionPlan:
         return _compression_indices(self, device)
 
 
-
 @dataclass
 class CompactBankGather:
     """Complete one bank gather with at most one compacting index selection."""
@@ -126,6 +125,7 @@ class CompactBankGather:
     handle: Any
     tensor: torch.Tensor
     slots: torch.Tensor | None
+    counts: tuple[int, ...]
 
     def wait(self) -> torch.Tensor:
         """Keep compaction in autograd so all consumers return gradients to owners.
@@ -134,7 +134,35 @@ class CompactBankGather:
             Complete compressed bank in canonical document order, without padding.
         """
         output = self.tensor if self.handle is None else self.handle.wait()
-        return output if self.slots is None else output.index_select(1, self.slots)
+        return output if self.slots is None else _CompactBank.apply(output, self.slots, self.counts)
+
+
+class _CompactBank(torch.autograd.Function):
+    """Remove owner padding with a disjoint, copy-only gradient inverse."""
+
+    @staticmethod
+    def forward(ctx: Any, tensor: torch.Tensor, slots: torch.Tensor, counts: tuple[int, ...]) -> torch.Tensor:
+        """Select only the unique valid rows of each owner container."""
+        ctx.input_shape = tensor.shape
+        ctx.counts = counts
+        return tensor.index_select(1, slots)
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple:
+        """Copy each owner gradient into its padded range without reduction."""
+        # Each compact row occurs once: index_add would perform an unnecessary
+        # reduction and may allocate full-bank FP32 workspaces for BF16 inputs.
+        grad_input = grad_output.new_empty(ctx.input_shape)
+        capacity = max(ctx.counts)
+        cursor = 0
+        for owner, count in enumerate(ctx.counts):
+            start = owner * capacity
+            if count:
+                grad_input[:, start:start + count].copy_(grad_output[:, cursor:cursor + count])
+            if count < capacity:
+                grad_input[:, start + count:start + capacity].zero_()
+            cursor += count
+        return grad_input, None, None
 
 
 @lru_cache(maxsize=128)
@@ -161,24 +189,26 @@ def document_compression_plan(boundaries: tuple[int, ...], ratio: int, local_len
         raise ValueError("document boundaries must cover the complete contiguous CP sequence")
     owners = compressed_owner_offsets(boundaries, ratio, local_length)
     counts = tuple(end-start for start, end in zip(owners, owners[1:]))
-    first_rows = [peer * local_length for peer in range(size)]
+    intervals = []
+    for position in range(0, boundaries[-1], local_length):
+        # Only the block containing the shard's first token can begin on an
+        # earlier owner. Incomplete document tails never produce a row.
+        document = bisect_right(boundaries, position) - 1
+        first = position - (position - boundaries[document]) % ratio
+        if first + ratio > min(boundaries[document + 1], position + local_length):
+            first = position
+        intervals.append((first, position + local_length))
+
+    local_start, local_end = rank * local_length, (rank + 1) * local_length
     local_blocks = []
-    for start, end in zip(boundaries, boundaries[1:]):
-        blocks = (end - start) // ratio
-        if not blocks:
-            continue
-        first_owner = (start + ratio - 1) // local_length
-        last_owner = (start + blocks * ratio - 1) // local_length
-        for peer in range(first_owner, last_owner + 1):
-            first = max(0, (peer * local_length - start) // ratio)
-            last = min(blocks, ((peer + 1) * local_length - start) // ratio)
-            if last > first:
-                first_rows[peer] = min(first_rows[peer], start + first * ratio)
-                if peer == rank:
-                    local_blocks.append((start + first * ratio, last - first))
-    intervals = tuple((first, (peer + 1) * local_length) for peer, first in enumerate(first_rows))
+    for document in range(bisect_right(boundaries, local_start) - 1, bisect_left(boundaries, local_end)):
+        start = boundaries[document]
+        first = max(0, (local_start - start) // ratio)
+        last = (min(boundaries[document + 1], local_end) - start) // ratio
+        if last > first:
+            local_blocks.append((start + first * ratio, last - first))
     return DocumentCompressionPlan(ratio, local_length, rank, tuple(counts), tuple(local_blocks),
-                                   _boundary_route(local_length, rank, intervals))
+                                   _boundary_route(local_length, rank, tuple(intervals)))
 
 
 @lru_cache(maxsize=8)
@@ -214,11 +244,11 @@ def launch_compressed_bank(tensor: torch.Tensor, counts: tuple[int, ...], launch
     """
     capacity = max(counts)
     if not capacity:
-        return CompactBankGather(None, tensor, None)
+        return CompactBankGather(None, tensor, None, counts)
     padded = tensor if tensor.shape[1] == capacity else functional.pad(
         tensor, (0, 0, 0, capacity - tensor.shape[1]),
     )
-    return CompactBankGather(launch(padded, 1), tensor, _bank_slots(counts, tensor.device))
+    return CompactBankGather(launch(padded, 1), tensor, _bank_slots(counts, tensor.device), counts)
 
 
 def exchange_compression_boundary(tensor: torch.Tensor, route: CompressionBoundaryRoute,

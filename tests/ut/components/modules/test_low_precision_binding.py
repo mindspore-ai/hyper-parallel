@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
+import pytest
 import torch
 from torch import nn
 from torch.utils.checkpoint import DefaultDeviceType
@@ -153,31 +154,26 @@ def test_cp_packed_main_kv_recompute_matches_plain_with_producer_pack():
         _assert_packed_recompute_matches_plain(use_cp=use_cp)
 
 
-def test_worker_chunked_query_applies_indexer_qk_qdq():
-    """CP balance worker queries get the same indexer QK QDQ as the owner path.
-
-    ``_project_worker_index_query`` must QDQ the chunked branch as well as the
-    aligned one, because worker ranks run TopK selection on these rows; a gap
-    here silently exempted part of the scoring queries from the indexer QK QAT.
-    """
-    calls = {"count": 0}
-
-    class _RecordingPolicy:
-        def quantize_query(self, query):
-            calls["count"] += 1
-            return query
-
+def test_worker_query_requires_equal_rows_and_applies_indexer_qk_qdq_once():
+    """A worker projects and quantizes exactly one owner-sized batch of real rows."""
     indexer = CSA2Indexer(_IndexerSource(), apply_rope=_apply_v41_rope)
-    indexer.set_qk_policy(_RecordingPolicy())
     torch.manual_seed(5)
     query_residual = torch.randn(1, 5, HIDDEN)
     cos = torch.randn(1, 5, 2)
     sin = torch.randn(1, 5, 2)
-    # Both redistributed and aligned queries must use QDQ.
-    indexer._project_worker_index_query(query_residual, cos, sin, owner_query_length=3)
-    assert calls["count"] == 1
-    indexer._project_worker_index_query(query_residual, cos, sin, owner_query_length=5)
-    assert calls["count"] == 2
+    expected = indexer._project_index_query(query_residual, cos, sin, sequence_major=True)
+    policy = mock.Mock()
+    policy.quantize_query.side_effect = torch.neg
+    indexer.set_qk_policy(policy)
+    with mock.patch.object(indexer.q_b_proj, "forward", wraps=indexer.q_b_proj.forward) as project:
+        for owner_rows in (3, 7):
+            with pytest.raises(ValueError, match="owner"):
+                indexer._project_worker_index_query(query_residual, cos, sin, owner_rows)
+        actual = indexer._project_worker_index_query(query_residual, cos, sin, owner_query_length=5)
+    project.assert_called_once()
+    policy.quantize_query.assert_called_once()
+    assert not actual.requires_grad
+    torch.testing.assert_close(actual, -expected, rtol=0, atol=0)
 
 
 class _Compressor(nn.Module):
