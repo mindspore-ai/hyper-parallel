@@ -182,8 +182,14 @@ views share model storage; optional FP32 main weights own only the local shard.
 Muon and FP32 main weights require compiler layouts to restore optimizer state.
 For a fresh GraphCompiler run that loads only model weights, set
 `checkpoint.restore_optimizer: false`, `checkpoint.restore_train_state: false`,
-and `checkpoint.restore_dataloader_state: false`. Set
-`optimizer.swap.enabled: false` when using Muon or FP32 main weights in this mode.
+and `checkpoint.restore_dataloader_state: false`.
+
+Set `optimizer.swap.enabled: true` to offload optimizer state between updates.
+For Muon or FP32 main weights, the Trainer wraps the optimizer leaves once the
+graph has bound the final shards and any deferred optimizer restore has finished.
+Leave `optimizer.swap.state_keys` unset to swap Muon momentum and both AdamW
+moments. FP32 main weights stay on device. When enabling
+`optimizer.fp32_main_params`, set `fsdp_config.mix_precision.reduce_dtype: float32`.
 
 All participating ranks bind at the first optimizer step in the same order.
 Binding validates local parameters and shapes before Muon builds metadata using

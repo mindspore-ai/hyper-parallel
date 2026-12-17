@@ -90,7 +90,7 @@ class OptimizerParameterViews:
 
         leaves = optimizer.chained_optimizers
         if any(is_swap_optimizer(leaf) for leaf in leaves):
-            raise ValueError("optimizer.swap.enabled is unsupported with deferred graph optimizer binding")
+            raise ValueError("Bind graph optimizer parameter views before attaching optimizer state swap")
         if any(leaf.state for leaf in leaves):
             raise RuntimeError("Graph optimizer must bind final shards before initializing optimizer state")
 
