@@ -28,13 +28,16 @@ from torch.utils.checkpoint import checkpoint
 from transformers.models.glm5_next.modeling_glm5_next import (
     Glm5NextForConditionalGeneration as HFGlm5NextForConditionalGeneration,
     Glm5NextModel as HFGlm5NextModel, Glm5NextPreTrainedModel,
-    Glm5NextTextModel as HFGlm5NextTextModel, Glm5NextTextForgetGate, Glm5NextTextMoE, Glm5NextVisionModel,
+    Glm5NextTextModel as HFGlm5NextTextModel, Glm5NextTextForgetGate, Glm5NextTextMoE,
+    Glm5NextVisionModel as HFGlm5NextVisionModel,
 )
 
 from hyper_parallel.components.losses.chunked_cross_entropy import chunked_cross_entropy
 from hyper_parallel.components.modules.attention.kpool_sparse_attention.kpool_indexer import KPoolIndexer
 from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import GroupedExpertsModule
 from hyper_parallel.core.utils.communication import differentiable_all_reduce
+from hyper_parallel.distributed.encoder_parallel.contracts import EncoderLocalInputs
+from hyper_parallel.distributed.encoder_parallel.runtime import EncoderParallelPlan
 from hyper_parallel.models.materialization import register_rebuildable_buffer
 
 from .components.kpool_attention import build_kpool_attention
@@ -42,7 +45,9 @@ from .components.linear_attention import GlmKimiDeltaAttention
 from .components.mhc import Glm5NextFusedDecoderLayer
 from .components.moe import Glm5NextTrainingMoE
 from .components.mtp import Glm5NextMTP
+from .components.vision_parallel import Glm5NextVisionParallelMixin
 
+_HF_MODEL_FORWARD = signature(HFGlm5NextModel.forward)
 _HF_FORWARD = signature(HFGlm5NextForConditionalGeneration.forward)
 
 
@@ -112,6 +117,28 @@ def _mtp_loss(head: nn.Linear, prediction: torch.Tensor, targets: torch.Tensor, 
         weights = [part.flatten(1) for part in row_weights.reshape_as(by_rank).split(width, dim=2)]
     return sum(checkpoint(chunk_loss, hidden, labels.flatten(1), weight, use_reentrant=False)
                for hidden, labels, weight in zip(prediction.split(width, dim=1), chunks, weights))
+
+
+def _merge_vision_rows(embeddings: torch.Tensor, plan: EncoderParallelPlan,
+                       image_inputs: EncoderLocalInputs) -> torch.Tensor:
+    """Inject features into the decoder interval selected by the shared routing plan."""
+    layout = plan.decoder_layout
+    start, stop = layout.global_start, layout.global_stop
+    layout.validate_hidden(embeddings)
+    if layout.tp_size > 1 or layout.sequence_parallel:
+        # TP embeddings and SP slices may alias tensors needed by autograd.
+        embeddings = embeddings.clone()
+    records, anchor = plan.encode_and_route(image_inputs)
+    # Route records use global positions, while the decoder consumes only its local CP/SP interval.
+    for item, feature in records:
+        feature_start = item.decoder_token_start + item.feature_row_start
+        lo = max(feature_start, start)
+        hi = min(feature_start + feature.shape[0], stop)
+        if lo < hi:
+            source = feature[lo - feature_start:hi - feature_start]
+            embeddings[item.batch_index, lo - start:hi - start] = source.to(embeddings)
+    # Keep the encoder's backward collectives live on ranks with no routed rows.
+    return embeddings + anchor.to(embeddings)
 
 
 class Glm5NextTextModel(HFGlm5NextTextModel):
@@ -202,11 +229,26 @@ class Glm5NextTextModel(HFGlm5NextTextModel):
         capture = kwargs.pop("mtp_states", None)
         embeddings = kwargs.get("inputs_embeds")
         if embeddings is not None:
-            kwargs["inputs_embeds"] = self.sequence_input(embeddings)
+            local = self.sequence_input(embeddings)
+            # SP destinations are local to this TP rank. Slice once at the
+            # standard decoder boundary before writing the routed rows.
+            routed = kwargs.pop("glm_sp_vision", None)
+            if routed is not None:
+                local = _merge_vision_rows(local, *routed)
+            kwargs["inputs_embeds"] = local
         outputs = super().forward(*args, attention_mask=attention_mask, **kwargs)
         if capture is not None:
             capture.update(hidden=outputs[0], embeddings=embeddings)
         return outputs
+
+
+class Glm5NextVisionModel(Glm5NextVisionParallelMixin, HFGlm5NextVisionModel):
+    """HF vision tower plus the Encoder Parallel bridge surface.
+
+    The mixin is applied at class-definition time, so every submodule name and
+    ``state_dict`` key stays identical to the HF tower; Encoder-CP only adds
+    methods and never rewrites the forward path.
+    """
 
 
 class Glm5NextModel(HFGlm5NextModel):
@@ -224,6 +266,51 @@ class Glm5NextModel(HFGlm5NextModel):
             register_rebuildable_buffer(rotary, name, value=frequencies)
         self.language_model = Glm5NextTextModel._from_config(config.text_config)
         self.post_init()
+
+    def _encoder_parallel_embeddings(
+        self, input_ids: torch.Tensor, plan: EncoderParallelPlan, image_inputs: EncoderLocalInputs,
+    ) -> torch.Tensor:
+        """Merge this rank's image rows into its decoder embeddings.
+
+        Args:
+            input_ids: Token IDs already partitioned by the decoder CP rank.
+            plan: Encoder Parallel plan for this microbatch.
+            image_inputs: Image patches prepared for the current encoder rank.
+
+        Returns:
+            CP-local decoder embeddings with routed vision features in the image slots.
+        """
+        return _merge_vision_rows(self.get_input_embeddings()(input_ids), plan, image_inputs)
+
+    @wraps(HFGlm5NextModel.forward)
+    def forward(self, *args: Any, **kwargs: Any) -> Any:
+        """Inject Encoder-CP embeddings and hand every other call to HF.
+
+        Args:
+            *args: Positional arguments of the HF model forward.
+            **kwargs: HF model keyword arguments plus the two encoder fields.
+        """
+        plan = kwargs.pop("encoder_parallel_plan", None)
+        image_inputs = kwargs.pop("encoder_parallel_inputs", None)
+        if plan is None or not plan.active:
+            if image_inputs is not None:
+                raise ValueError("encoder_parallel_inputs requires an active encoder plan")
+            return super().forward(*args, **kwargs)
+        bound = _HF_MODEL_FORWARD.bind(self, *args, **kwargs)
+        arguments = bound.arguments
+        input_ids = arguments.get("input_ids")
+        if input_ids is None or image_inputs is None:
+            raise ValueError("active GLM Encoder Parallel requires token IDs and local image patches")
+        if (arguments.get("pixel_values") is not None or arguments.get("pixel_values_videos") is not None
+                or arguments.get("mm_encoder_outputs") is not None):
+            raise ValueError("GLM Encoder Parallel expects image patches from the encoder transport only")
+        if plan.decoder_layout.sequence_parallel:
+            # HF embeds the full CP row. Only the text model sees the SP-local
+            # tensor, so transfer the plan without prematurely slicing the row.
+            return super().forward(*args, glm_sp_vision=(plan, image_inputs), **kwargs)
+        arguments["input_ids"] = None
+        arguments["inputs_embeds"] = self._encoder_parallel_embeddings(input_ids, plan, image_inputs)
+        return HFGlm5NextModel.forward(*bound.args, **bound.kwargs)
 
 
 class Glm5NextForConditionalGeneration(HFGlm5NextForConditionalGeneration):
@@ -260,6 +347,9 @@ class Glm5NextForConditionalGeneration(HFGlm5NextForConditionalGeneration):
     def _prepare_omni_inputs(self, kwargs: dict[str, Any], empty_shard: bool) -> None:
         """Select local features while preserving the HF placeholder check and loss API."""
         indices = kwargs.pop("image_feature_indices", None)
+        plan = kwargs.get("encoder_parallel_plan")
+        if indices is not None and plan is not None:
+            raise ValueError("Native image indices cannot be combined with an encoder plan")
         if indices is not None:
             images = self.model.get_image_features(
                 kwargs.pop("pixel_values"), kwargs.pop("image_grid_thw"), return_dict=True,
@@ -267,10 +357,18 @@ class Glm5NextForConditionalGeneration(HFGlm5NextForConditionalGeneration):
             features = torch.cat(images.pooler_output, dim=0)
             images.pooler_output = (features.index_select(0, indices),)
             kwargs["mm_encoder_outputs"] = {"image": images}
-        if indices is not None or empty_shard:
+        routed_cp = plan is not None and plan.active and plan.decoder_layout.cp_size > 1
+        if indices is not None or empty_shard or (routed_cp and "shift_labels" in kwargs):
             if "num_items_in_batch" in kwargs:
                 raise ValueError("GLM Omni CP requires token-weighted local loss")
             kwargs["num_items_in_batch"] = kwargs["shift_labels"].ne(-100).sum().clamp_min(1)
+
+    def _validate_local_mtp(self, plan: EncoderParallelPlan | None) -> None:
+        """Require globally prepared MTP targets when the sequence is split."""
+        if plan is not None and plan.active and plan.decoder_layout.sequence_parallel:
+            raise ValueError("GLM SP vision training with MTP requires Glm5NextOmniBatch(mtp=True)")
+        if getattr(self.model.language_model.layers[-1].self_attn, "cp_context", None) is not None:
+            raise ValueError("GLM MTP under CP requires globally aligned Glm5NextBatch inputs")
 
     @wraps(HFGlm5NextForConditionalGeneration.forward)
     def forward(self, *args: Any, **kwargs: Any) -> Any:
@@ -300,8 +398,7 @@ class Glm5NextForConditionalGeneration(HFGlm5NextForConditionalGeneration):
         shifted = kwargs.get("shift_labels")
         row_weights = None
         if all(value is None for value in (targets, next_ids, counts)):
-            if getattr(language.layers[-1].self_attn, "cp_context", None) is not None:
-                raise ValueError("GLM MTP under CP requires globally aligned Glm5NextBatch inputs")
+            self._validate_local_mtp(kwargs.get("encoder_parallel_plan"))
             source, offset = (labels, 2) if shifted is None else (shifted, 1)
             targets = F.pad(source, (0, offset), value=-100)[:, offset:]
             next_embedding = F.pad(states["embeddings"][:, 1:], (0, 0, 0, 1))

@@ -16,13 +16,15 @@ hyper_parallel/models/glm5_next/
 ├── components/
 │   ├── __init__.py
 │   ├── batch.py                      # 构造 LM 和 MTP 标签
+│   ├── encoder_parallel.py           # 视觉注意力替换和 Encoder-CP 注册
 │   ├── image_metadata.py             # 图像网格和占位符校验
 │   ├── linear_attention.py           # KDA 线性注意力
 │   ├── kpool_attention.py            # KPool 稀疏注意力
 │   ├── mhc.py                        # mHC 残差连接
 │   ├── moe.py                        # 路由和分组专家
 │   ├── mtp.py                        # 多 token 预测
-│   └── packed.py                     # TND 文档边界和监督权重
+│   ├── packed.py                     # TND 文档边界和监督权重
+│   └── vision_parallel.py            # 图像分配、分片编码和特征回传
 └── recipes/
     └── train.yaml                    # 单卡和四卡训练
 ```
@@ -128,6 +130,29 @@ runtime_input_adapter:
   例如两段各 512 个 token 的图文输入使用 `[0, 512, 1024]`。每张图片的占位符必须在同一文档内。
 - 展平前保留各行的边界，展平后按连续区间切分 CP。总长度需满足 CP 和 TP 对齐要求。
   同一文档可以跨卡。LM 与 MTP 在文档末尾分别屏蔽最后一个和两个预测位置。
+
+### 开启 Encoder-CP
+
+复制上面的 `E100.yaml`，在已有的 `accelerator` 下增加 `encoder_parallel`，在顶层增加 `plan_overrides`。
+保存为 `E100-enc2.yaml`，使用相同的四卡命令启动。也可对 N、M 组使用相同配置。
+
+```yaml
+accelerator:
+  encoder_parallel:
+    enabled: true
+    encoder_cp_size: 2
+    packed_attention: true
+plan_overrides:
+  - match: "model.visual.blocks.*.attn"
+    replace:
+      kind: module
+      implementation:
+        _target_: hyper_parallel.models.glm5_next.components.encoder_parallel.replace_vision_attention
+```
+
+`encoder_cp_size` 必须同时整除解码器 CP × TP 和视觉注意力头数。下文裁剪模型支持 1 或 2。
+设为 1 可对照整图编码，`packed_attention: false` 可对照逐图计算。默认冻结视觉塔，
+删除 `model.freeze_config` 可联合训练。当前只支持图片。
 
 ## 5. 验证
 
@@ -701,6 +726,45 @@ done
 梯度范数仅供诊断。
 
 CC12M 的两个窗口分别从 800 对和 4000 对图文构建索引，采样顺序不同，500 步的前 100 步不能代替独立预检。
+
+<details>
+<summary>独立视觉塔对照</summary>
+
+使用上面的 CC12M 行文件和裁剪配置，取前 40 张图片，固定回归目标。以下命令分别运行原生 HF、单卡替换、
+双卡 Encoder-CP 和重复实验。每次使用新的输出目录。
+
+```bash
+export HYPER_PARALLEL_PRECISION_DIR="$root/vision500"
+export HYPER_PARALLEL_PRECISION_CONFIG="$root/config.json"
+export HYPER_PARALLEL_PRECISION_DATA="$root/vision500.safetensors"
+export HYPER_PARALLEL_PRECISION_STEPS=500 PRECISION_GBS=1
+export ASCEND_RT_VISIBLE_DEVICES=0,1
+python - "$root/cc100/manifest.json" <<'PYTHON'
+import json, os, sys
+import torch
+from safetensors.torch import load_file, save_file
+
+generator = torch.Generator().manual_seed(42)
+tensors = {}
+for i, row in enumerate(json.load(open(sys.argv[1]))[:20]):
+    features = load_file(row["features"])
+    pixels = features["pixel_values"].reshape(2, 1600, 1176)
+    grids = features["image_grid_thw"].reshape(2, 1, 3)
+    for j in range(2):
+        n = 2 * i + j
+        tensors[f"{n}/pixel_values"] = pixels[j].clone()
+        tensors[f"{n}/image_grid_thw"] = grids[j].clone()
+        tensors[f"{n}/target"] = torch.randn(400, 512, generator=generator)
+        tensors[f"{n}/source_index"] = torch.tensor([n])
+save_file(tensors, os.environ["HYPER_PARALLEL_PRECISION_DATA"],
+          metadata=dict(format="glm5-vision-replay-v1", records="40", merge_size="2", out_hidden_size="512"))
+PYTHON
+suite=tests/torch/encoder_parallel
+pytest -s "$suite/test_glm5_next_precision_500.py" -k 'not calibration'
+python "$suite/_precision_500_compare.py" --root "$HYPER_PARALLEL_PRECISION_DIR" --steps 500
+```
+
+</details>
 
 ## 6. 限制与后续计划
 

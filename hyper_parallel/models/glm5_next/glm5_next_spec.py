@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from importlib import import_module
 from typing import Any
 
 from torch import Tensor, nn
@@ -25,6 +26,8 @@ from hyper_parallel.components.modules.attention.kpool_sparse_attention.kpool_in
 from hyper_parallel.components.modules.module_family import FamilyShardingContext, collect_family_modules
 from hyper_parallel.core.activation_memory.wrapper import CheckpointExcludeWrapper, CheckpointWrapper
 from hyper_parallel.core.dtensor.placement_types import Partial, Replicate, Shard
+from hyper_parallel.distributed.encoder_parallel.attention import encoder_attention_checkpoint_contexts
+from hyper_parallel.distributed.encoder_parallel.contracts import EncoderParallelAdapterSpec
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.registry import register_custom_model
@@ -172,11 +175,24 @@ def configure_activation_checkpointing(model: nn.Module) -> None:
             configure(child, checkpointed)
 
     configure(model)
+    for name, blocks in model.named_modules():
+        if not name.endswith("visual.blocks"):
+            continue
+        for block in blocks.children():
+            if isinstance(block, CheckpointWrapper) and block.checkpoint_kwargs.get("context_fn") is None:
+                # All Encoder-CP ranks must replay the same collectives for this microbatch.
+                block.checkpoint_kwargs.update(context_fn=encoder_attention_checkpoint_contexts, early_stop=False)
+
+
+def _encoder_parallel() -> EncoderParallelAdapterSpec:
+    """Load optional Transformers vision classes only when the encoder is requested."""
+    return import_module(".components.encoder_parallel", __package__).get_encoder_parallel_spec()
 
 
 MODEL_SPEC = ModelAdapterSpec(
     architecture="Glm5NextForConditionalGeneration",
     model_type="glm5_next",
+    encoder_parallel=_encoder_parallel,
     sharding=model_sharding,
     activation_checkpointing=configure_activation_checkpointing,
 )
