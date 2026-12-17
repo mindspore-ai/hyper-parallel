@@ -62,7 +62,7 @@ from hyper_parallel.trainer.config import (
 )
 from hyper_parallel.data.dataset_logging import enable_dataset_logging
 from hyper_parallel.data.batching import (
-    OmniPackingLoader, OmniParallelBatch, RepeatingDataLoader, TokenBatchLoader, build_dataloader,
+    OmniPackingLoader, OmniParallelBatch, RepeatingDataLoader, RuntimeInputAdapter, TokenBatchLoader, build_dataloader,
 )
 from hyper_parallel.data.parallel import DataLoaderParallelContext, create_dataloader_parallel_context
 from hyper_parallel.trainer.runtime.distributed import (
@@ -838,6 +838,16 @@ class BaseTrainer(Stateful, ABC):
             mesh_context=self.mesh,
             source_shard_info=getattr(self.model, "_source_shard_info", None),
         )
+        batch_runtime = getattr(self, "get_batch", None)
+        runtime_adapter = getattr(batch_runtime, "runtime_input_adapter", None)
+        if isinstance(runtime_adapter, RuntimeInputAdapter):
+            self.graph_compiler.dynamic_arg_dims = runtime_adapter.configure_graph_inputs(
+                self.graph_compiler.dynamic_arg_dims,
+                dynamic=self.graph_compiler.dynamic,
+                model=self.model,
+                batch_runtime=batch_runtime,
+            )
+
         # PpPass removes foreign-stage modules from the live model. Align the
         # pre-compile optimizer before any update or checkpoint save so its
         # parameter groups only name parameters the pruned model still owns.

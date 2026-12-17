@@ -33,7 +33,7 @@ from hyper_parallel.components.quantization.tensor.csa2_cache_tensor import CSA2
 from hyper_parallel.core.activation_memory.recompute_state import is_recomputing
 from .compressor import CSA2Compressor
 from .document_layout import SharedCompressedPackedSequence
-from .indexer import CSA2Indexer
+from .indexer import CSA2Indexer, batched_matmul, needs_torch_210_workaround
 from .indexer_kl_loss import shared_compressed_indexer_kl_loss
 
 
@@ -269,11 +269,18 @@ def reference_sparse_attention(
     )
     allowed_counts.scatter_add_(2, safe_indices, valid.to(torch.int32))
     allowed = allowed_counts > 0
-    logits = torch.matmul(query, key_value.transpose(-1, -2)) * scale
+    matmul = torch.matmul
+    # Ascend's native matmul supports the symbolic key length and accumulates
+    # the shared bank gradient before rounding. The fallback keeps older ATen
+    # tracing paths from specializing the key length during broadcast.
+    if needs_torch_210_workaround(key_length) and query.device.type != "npu":
+        matmul = batched_matmul
+    logits = matmul(query, key_value.transpose(-1, -2)) * scale
     logits = logits.masked_fill(~allowed.unsqueeze(1), float("-inf"))
     sink_logits = sinks.view(1, num_heads, 1, 1).expand(batch_size, -1, sequence_length, -1)
     probabilities = torch.cat((logits, sink_logits), dim=-1).softmax(dim=-1, dtype=torch.float32)
-    return torch.matmul(probabilities[..., :-1].to(key_value.dtype), key_value).transpose(1, 2)
+    values = probabilities[..., :-1].to(key_value.dtype)
+    return matmul(values, key_value).transpose(1, 2)
 
 
 def _build_parameters(config: Any, layer_idx: int) -> nn.Module:

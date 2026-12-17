@@ -28,6 +28,7 @@ from hyper_parallel.compile import GraphCompiler, PassConfig
 from hyper_parallel.compile.passes.parallel.fsdp_pass import FSDPPass
 from hyper_parallel.compile.tracer.dynamic_shapes import normalize_dynamic_arg_dims
 from hyper_parallel.compile.tracer.graph_tracer import run_traced_graph, trace_model_graph
+from hyper_parallel.data.batching import RuntimeInputAdapter
 from hyper_parallel.models.build_options import CompileConfig
 from hyper_parallel.trainer.base import BaseTrainer
 
@@ -309,6 +310,10 @@ class TestDynamicShapes(unittest.TestCase):
 
         base = BaseTrainer.__new__(BaseTrainer)
         base.model_integration = Mock(spec=["record_batch"])
+        runtime_adapter = Mock(spec=RuntimeInputAdapter)
+        runtime_adapter.configure_graph_inputs.side_effect = lambda dims, **_kwargs: dims
+        runtime_adapter.prepare_graph_inputs.side_effect = lambda inputs: inputs
+        base.get_batch = SimpleNamespace(runtime_input_adapter=runtime_adapter)
         base.config = SimpleNamespace(
             compile=CompileConfig(enabled=True, use_joint_graph=True,
                                   dynamic_arg_dims={"model_inputs.input_ids": [0, 1], "labels": [0, 1]}),
@@ -332,6 +337,9 @@ class TestDynamicShapes(unittest.TestCase):
 
         base.postforward = postforward
         base._build_graph_compiler()
+        runtime_adapter.configure_graph_inputs.assert_called_once_with(
+            base.graph_compiler.dynamic_arg_dims, dynamic=False, model=base.model, batch_runtime=base.get_batch,
+        )
         with patch.object(base.graph_compiler, "compile", wraps=base.graph_compiler.compile) as compile_spy:
             for batch, sequence in [(2, 5), (3, 7)]:
                 x, y = torch.randn(batch, sequence, 4), torch.randn(batch, sequence, 3)
