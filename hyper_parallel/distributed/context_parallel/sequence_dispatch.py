@@ -23,7 +23,9 @@ from typing import Any
 
 import torch
 import torch.distributed as dist
+import torch.distributed._functional_collectives as funcol
 
+from hyper_parallel.core.utils.communication import _is_tracing_or_compiling
 from hyper_parallel.distributed.context_parallel.compressed_document import (
     compressed_document_offsets, compressed_owner_offsets,
 )
@@ -167,9 +169,15 @@ class AsyncSequenceDispatch:
         self.waited = True
         output = self.local
         if self.received is not None:
-            output = _SequenceDispatchWait.apply(
-                self.local, self.received, self.handle, self.route, self.group,
-            )
+            if self.handle is None:
+                # Let cat trigger the wait so the async tensor retains its inverse A2A gradient.
+                received = self.received
+                before = self.route.local_output_start
+                output = torch.cat((received[:before], self.local, received[before:]), dim=0)
+            else:
+                output = _SequenceDispatchWait.apply(
+                    self.local, self.received, self.handle, self.route, self.group,
+                )
         self.send = None
         self.received = None
         return output.movedim(0, self.sequence_dim).contiguous()
@@ -193,6 +201,14 @@ def async_sequence_dispatch(tensor: torch.Tensor, sequence_dim: int,
     local = tensor.movedim(sequence_dim, 0).contiguous()
     if not route.needs_exchange:
         return AsyncSequenceDispatch(local, None, None, None, route, group, sequence_dim)
+    if _is_tracing_or_compiling():
+        # Keep both transport readiness and overlapping slice gradients in FX.
+        parts = [local.narrow(0, offset, count) for offset, count in route.owner_ranges() if count]
+        send = torch.cat(parts, dim=0) if parts else local[:0]
+        received = funcol.all_to_all_single_autograd(
+            send, list(route.output_splits), list(route.input_splits), group,
+        )
+        return AsyncSequenceDispatch(local, send, received, None, route, group, sequence_dim)
     parts = [local.detach().narrow(0, offset, count)
              for offset, count in route.owner_ranges() if count]
     send = torch.cat(parts, dim=0) if parts else local.detach()[:0]

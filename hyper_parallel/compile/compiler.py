@@ -69,7 +69,7 @@ from .passes.inductor_pass import validate_inductor_backend
 from .passes.parallel.fsdp_pass import FsdpParamSpec, FsdpPlan
 from .passes.activation_checkpoint import prepare_activation_checkpoint
 from .passes.aclgraph_runtime import teardown_aclgraph
-from .tracer.dynamic_shapes import normalize_dynamic_arg_dims
+from .tracer.dynamic_shapes import has_dynamic_marks, normalize_dynamic_arg_dims
 from .tracer.graph_tracer import logical_parameter_shapes, run_traced_graph, trace_model_graph
 
 _LOG = logging.getLogger(__name__)
@@ -157,6 +157,7 @@ class GraphCompiler:
         self.pass_config = self._resolve_pass_config(
             pass_config=pass_config,
             trainer_config=trainer_config,
+            mesh_context=mesh_context,
         )
         self._mesh_context = mesh_context
         self.source_shard_info = source_shard_info
@@ -238,12 +239,22 @@ class GraphCompiler:
         *,
         pass_config: Optional[PassConfig],
         trainer_config: Optional[Any],
+        mesh_context: Optional[Any],
     ) -> PassConfig:
         """Resolve pass configuration from explicit or trainer-level input."""
         if pass_config is not None:
             return pass_config
         if trainer_config is not None:
-            return build_pass_config_from_trainer_config(trainer_config)
+            # Keep CP gradients on the deferred replica axis even with one shard.
+            # Ordinary replica-only meshes use the DDP promotion during mesh init.
+            replica_sync = (
+                GraphCompiler._is_replica_only_dp(mesh_context)
+                and getattr(mesh_context, "cp_size", 1) > 1
+                and getattr(mesh_context, "pp_size", 1) == 1
+            )
+            return build_pass_config_from_trainer_config(
+                trainer_config, fsdp_enabled=True if replica_sync else None,
+            )
         return PassConfig()
 
     @property
@@ -455,6 +466,8 @@ class GraphCompiler:
         self._validate_compile_mode()
         if self._pytree_pre_hook is not None:
             self._pytree_pre_hook()
+        if self.pass_config.pp_enabled and has_dynamic_marks(tree_flatten(inputs)[0]):
+            raise ValueError("Dynamic input marks are incompatible with pipeline parallel tracing")
 
         self._validate_ep_topology()
         self._validate_tp_topology()
@@ -1881,6 +1894,7 @@ class GraphCompiler:
                 )
             specs[name] = FsdpParamSpec(
                 group, degree,
+                mode="replicate" if degree == 1 else "shard",
                 replicate_group_name=(
                     self._registered_group_name("dp_replicate")
                     if replicate_degree > 1 else None

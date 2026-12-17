@@ -42,6 +42,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional
 import torch
 import torch.distributed as dist
+import torch.distributed._functional_collectives as funcol
 from torch import Tensor
 from torch.distributed.nn.functional import all_gather as differentiable_all_gather
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
@@ -52,6 +53,11 @@ _ULYSSES_WRAPPED_FLAG = "_hyper_ulysses_wrapped"
 
 
 _HYBRID_MESH_CACHE = {}
+
+
+def resolve_functional_result(tensor: Tensor) -> Tensor:
+    """Wait only for a deferred collective, preserving an already traced wait's backward edge."""
+    return tensor.wait() if isinstance(tensor, funcol.AsyncCollectiveTensor) else tensor
 
 
 class _SeqAllToAll(torch.autograd.Function):
@@ -398,6 +404,8 @@ class AsyncCPCollective:
         if self.waited:
             raise RuntimeError("an async CP collective handle cannot be waited twice")
         self.waited = True
+        if self.kind == "functional_allgather":
+            return _move_dim_from_front(resolve_functional_result(self.output), self.seq_dim)
         if self.work is None:
             return self.tensor
         if self.kind == "allgather":
@@ -443,6 +451,12 @@ def async_cp_allgather_launch(
             tensor, None, tensor, None, world_size, "allgather", gather_dim
         )
     gather_dim = _normalize_dim(gather_dim, tensor.dim())
+    if communication._is_tracing_or_compiling():  # pylint: disable=protected-access
+        # Python Work.wait is not an FX node; functional waits retain the
+        # readiness edge and the SUM reduce-scatter in the joint graph.
+        group = cp_mesh.get_group()
+        output = funcol.all_gather_tensor_autograd(_move_dim_to_front(tensor, gather_dim), 0, group)
+        return AsyncCPCollective(tensor, None, output, group, world_size, "functional_allgather", gather_dim)
     send = _move_dim_to_front(tensor.detach(), gather_dim)
     output_shape = list(send.shape)
     output_shape[0] *= world_size

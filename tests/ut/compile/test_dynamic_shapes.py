@@ -167,6 +167,32 @@ class TestDynamicShapes(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "shape guards"):
             self._assert_step(compiler, 3, 7)
 
+    def test_producer_marks_only_symbolize_selected_input_dims(self):
+        """A marked leaf must not freeze or make unrelated dimensions dynamic."""
+        for mapping in (None, {}, {"y": 0}):
+            with self.subTest(mapping=mapping):
+                compiler = self._compiler(dynamic_arg_dims=mapping)
+                x, y = torch.randn(2, 5, 4), torch.randn(2, 5, 3)
+                torch._dynamo.mark_dynamic(x, 0)
+                if not mapping:
+                    torch._dynamo.mark_dynamic(y, 0)
+                compiler.compile(x=x, y=y)
+                self._assert_step(compiler, 3, 5)
+                with self.assertRaisesRegex(ValueError, "shape guards"):
+                    self._assert_step(compiler, 3, 7)
+
+    def test_mark_dynamic_range_survives_unmarked_replay(self):
+        """Both explicit bounds remain effective for unmarked inputs after tracing."""
+        compiler = self._compiler(dynamic_arg_dims={"y": 0})
+        x, y = torch.randn(3, 5, 4), torch.randn(3, 5, 3)
+        torch._dynamo.mark_dynamic(x, 0, min=2, max=4)
+        compiler.compile(x=x, y=y)
+        for batch in (2, 4):
+            self._assert_step(compiler, batch, 5)
+        for batch in (1, 8):
+            with self.assertRaisesRegex(ValueError, "mark_dynamic bounds"):
+                compiler.forward_backward(x=torch.randn(batch, 5, 4), y=torch.randn(batch, 5, 3))
+
     def test_related_sizes_are_guarded(self):
         """Broadcast-incompatible label sizes fail before graph execution."""
         compiler = self._compiler(dynamic=True)
@@ -254,6 +280,16 @@ class TestDynamicShapes(unittest.TestCase):
         with patch("hyper_parallel.compile.compiler.trace_model_graph") as tracer:
             with self.assertRaisesRegex(ValueError, "pipeline parallel"):
                 compiler.compile(x=torch.randn(2, 4), y=torch.randn(2, 3))
+            tracer.assert_not_called()
+
+    def test_pp_rejects_marked_inputs_before_tracing(self):
+        """A producer mark cannot bypass the dynamic pipeline restriction."""
+        compiler = GraphCompiler(self.model, _loss, pass_config=PassConfig(pp_enabled=True))
+        x = torch.randn(2, 4)
+        torch._dynamo.mark_dynamic(x, 0)
+        with patch("hyper_parallel.compile.compiler.trace_model_graph") as tracer:
+            with self.assertRaisesRegex(ValueError, "pipeline parallel"):
+                compiler.compile(x=x, y=torch.randn(2, 3))
             tracer.assert_not_called()
 
     def test_buffer_shapes_stay_static(self):
