@@ -23,10 +23,10 @@ import pytest
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from hyper_parallel.components.functional.lightning_indexer import lightning_indexer
+from hyper_parallel.components.ops.impl.dsa._lightning_indexer import lightning_indexer
 from hyper_parallel.components.functional.mhc_post import mhc_post
 from hyper_parallel.components.functional.mhc_pre import mhc_pre
-from hyper_parallel.components.functional.sparse_flash_mla import sparse_flash_mla
+from hyper_parallel.components.ops.impl.dsa._sparse_flash_mla import sparse_flash_mla
 from hyper_parallel.components.ops import ops
 from hyper_parallel.components.ops.impl.mhc_post import _load_cann
 from hyper_parallel.tools.dryrun.ops import (
@@ -159,10 +159,15 @@ def test_builtin_fake_kernels_invoked_directly():
 
     meta = dryrun_kernels.cann_sparse_mla_metadata_fake(2, 2, 64)
     assert meta.shape == (1,)
-    mla_out, mla_lse = dryrun_kernels.cann_sparse_mla_forward_fake(q, layout_q="BSND")
-    assert mla_out.shape == q.shape and mla_lse.shape == (2, 2, 4)
-    mla_tnd, lse_tnd = dryrun_kernels.cann_sparse_mla_forward_fake(torch.empty(8, 2, 16), layout_q="TND")
-    assert mla_tnd.shape == (8, 2, 16) and lse_tnd.shape == (2, 8)
+    mla_out, mla_lse = dryrun_kernels.cann_sparse_mla_forward_fake(
+        q, ori_kv=k, layout_q="BSND", return_softmax_lse=True,
+    )
+    assert mla_out.shape == q.shape and mla_lse.shape == (2, k.shape[2], 4, 2 // k.shape[2])
+    mla_tnd, lse_tnd = dryrun_kernels.cann_sparse_mla_forward_fake(
+        torch.empty(8, 2, 16), ori_kv=torch.empty(8, 1, 16), layout_q="TND", return_softmax_lse=True,
+    )
+    assert mla_tnd.shape == (8, 2, 16) and lse_tnd.shape == (1, 8, 2)
+    assert dryrun_kernels.cann_sparse_mla_forward_fake(q, ori_kv=k)[1].shape == ()
     bwd = dryrun_kernels.cann_sparse_mla_backward_fake(q, q, mla_out, mla_lse, ori_kv=k)
     assert bwd[0].shape == q.shape and bwd[1].shape == k.shape
 

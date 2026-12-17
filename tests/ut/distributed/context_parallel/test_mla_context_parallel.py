@@ -33,9 +33,8 @@ from hyper_parallel.components.modules import (
 from hyper_parallel.components.modules.module_family import get_family_build_info
 from hyper_parallel.components import functional
 from hyper_parallel.components.checkpoint.weight_conversion import revert_weight_conversion
-from hyper_parallel.components.functional.npu_fusion_attention import (
-    _prepare_fusion_attention_context, resolve_packed_sequence_lengths,
-)
+from hyper_parallel.components.attention_layout import resolve_packed_sequence_lengths
+from hyper_parallel.components.ops.impl._fusion_attention import _prepare_fusion_attention_context
 from hyper_parallel.components.modules.attention.multi_latent_attention.cp_multi_latent_attention import (
     MLADimensions, MLACPPlan, _causal_partition, _kv_exchange_ranges,
 )
@@ -361,7 +360,6 @@ class TestMLAContextParallel(unittest.TestCase):
                 actual_grads = torch.autograd.grad(actual, (query, key, value), upstream, retain_graph=True)
                 for actual_grad, expected_grad in zip(actual_grads, expected_grads):
                     torch.testing.assert_close(actual_grad, expected_grad)
-
 
     def test_selective_kv_routes_preserve_batch_and_sum_consumers(self) -> None:
         """Feature: Selective causal KV distribution with repeated consumers.

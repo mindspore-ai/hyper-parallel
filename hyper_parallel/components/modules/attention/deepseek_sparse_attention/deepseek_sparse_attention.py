@@ -31,10 +31,11 @@ from hyper_parallel.components import ops
 from hyper_parallel.components.checkpoint import ConcatenateWithSections
 from hyper_parallel.components.checkpoint.weight_conversion import WeightConverter
 from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale
-from hyper_parallel.components.functional.dsa_indexer import dsa_indexer
-from hyper_parallel.components.functional.dsa_kl_loss import dsa_kl_loss
-from hyper_parallel.components.functional.dsa_sparse_attention import dsa_sparse_attention
-from hyper_parallel.components.functional.npu_fusion_attention import resolve_packed_sequence_lengths
+from hyper_parallel.components.ops import (
+    deepseek_sparse_attention_absorbed, dsa_indexer_kl_dense, dsa_indexer_kl_packed,
+    dsa_indexer_packed, multi_latent_attention_with_stats,
+)
+from hyper_parallel.components.attention_layout import resolve_packed_sequence_lengths
 from hyper_parallel.core.activation_memory.api import checkpoint_exclude_wrapper
 from hyper_parallel.distributed.context_parallel.batch_plan import CPBatchPlanConfig
 from hyper_parallel.distributed.module_binding import ParallelBinding
@@ -325,50 +326,6 @@ class SparseAttentionInputs:
     selected: torch.Tensor | None = None
 
 
-def _dense_flash_attention(
-    module: nn.Module,
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    sequence_lengths: tuple[torch.Tensor, torch.Tensor],
-    *,
-    need_stats: bool,
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    """Run one TND FA and return dense-indexer statistics."""
-    query_ends, key_ends = (lengths.tolist() if isinstance(lengths, torch.Tensor) else lengths
-                            for lengths in sequence_lengths)
-    q_flat, k_flat, v_flat = (tensor.flatten(0, 1) for tensor in (query, key, value))
-    num_heads = q_flat.shape[1]
-    causal_mask = torch.ones((2048, 2048), dtype=torch.bool, device=query.device).triu(diagonal=1)
-    import torch_npu  # pylint: disable=import-outside-toplevel
-
-    result = torch_npu.npu_fusion_attention(
-        q_flat.contiguous(), k_flat.contiguous(), v_flat.contiguous(), num_heads, "TND",
-        pse=None, padding_mask=None, atten_mask=causal_mask, scale=module.scaling,
-        pre_tockens=getattr(module, "pre_tockens", 1048576),
-        next_tockens=getattr(module, "next_tockens", 0), keep_prob=1.0, inner_precise=0,
-        actual_seq_qlen=query_ends, actual_seq_kvlen=key_ends, sparse_mode=3,
-    )
-    output = result[0].reshape(*query.shape[:3], value.shape[-1])
-    if not need_stats:
-        return output, None, None
-
-    # TND FA stores each packed segment as [head, token, 8], while exposing a
-    # physical [token, head, 8] shape. Dense KL consumes [head, token, 1].
-    statistics = []
-    starts = [0, *query_ends[:-1]]
-    for statistic in result[1:3]:
-        rows = statistic.reshape(-1, statistic.shape[-1])
-        segments = [
-            rows[start * num_heads : end * num_heads].reshape(
-                num_heads, end - start, statistic.shape[-1]
-            )[..., :1]
-            for start, end in zip(starts, query_ends)
-        ]
-        statistics.append(torch.cat(segments, dim=1).detach())
-    return output, statistics[0], statistics[1]
-
-
 def _deepseek_v32_dense_attention(
     module: nn.Module,
     index_states: tuple[torch.Tensor, ...],
@@ -384,29 +341,23 @@ def _deepseek_v32_dense_attention(
     key, value = projected_kv.split((module.qk_nope_head_dim, module.v_head_dim), dim=-1)
     key_rope = key_rope.expand(-1, -1, query.shape[2], -1)
     compute_aux_loss = aux_loss_coefficient != 0.0
-    output, maximum, total = _dense_flash_attention(
-        module, torch.cat((query, query_rope), dim=-1), torch.cat((key, key_rope), dim=-1),
-        value, sequence_lengths, need_stats=compute_aux_loss,
+    output, maximum, total = multi_latent_attention_with_stats(
+        torch.cat((query, query_rope), dim=-1), torch.cat((key, key_rope), dim=-1),
+        value, *sequence_lengths, scale=module.scaling, need_stats=compute_aux_loss,
     )
     if compute_aux_loss:
-        # Dense CANN operators are optional for sparse and Omni execution.
-        from hyper_parallel.components.functional.dsa_dense import dsa_dense_indexer_kl_loss  # pylint: disable=C0415
-
         query_lengths, key_lengths = sequence_lengths
         index_query, index_key, weights = (tensor.flatten(0, 1) for tensor in index_states)
-        indexer_stats = module.compute_student_lse(
-            index_query, index_key, weights, query_lengths, key_lengths,
-        )
         teacher_query, teacher_key, teacher_qrope, teacher_krope, maximum, total = module.prepare_teacher(
             query.flatten(0, 1), key.flatten(0, 1),
             query_rope.flatten(0, 1), key_rope.flatten(0, 1), maximum, total,
             dense=True,
         )
-        loss = dsa_dense_indexer_kl_loss(
-            index_query, index_key, weights, teacher_query, teacher_key,
-            maximum, total, indexer_stats, scale=module.scaling,
-            query_rope=teacher_qrope, key_rope=teacher_krope,
-            query_lengths=query_lengths, key_lengths=key_lengths, loss_coefficient=aux_loss_coefficient,
+        loss = dsa_indexer_kl_dense(
+            index_query, index_key, weights, teacher_query, teacher_key, maximum, total,
+            teacher_qrope, teacher_krope, query_lengths, key_lengths,
+            scale=module.scaling, loss_coeff=aux_loss_coefficient,
+            student_lse=module.compute_student_lse if module.exclude_indexer_recompute else None,
         )
         output = aux_loss_auto_scale(output, loss)
     return output
@@ -942,11 +893,10 @@ class DeepseekSparseAttentionModule(nn.Module):
             query_tnd, key_tnd, q_rot_tnd, k_rot_tnd, *softmax_stats,
             dense=False,
         )
-        aux_loss = dsa_kl_loss(
+        aux_loss = dsa_indexer_kl_packed(
             *index_states, query_tnd, key_tnd,
             topk_indices, maximum, total, q_rot_tnd, k_rot_tnd,
             actual_q_len, actual_kv_len, self.scaling, aux_loss_coefficient,
-            backend="cann",
         )
         return aux_loss_auto_scale(attn_output, aux_loss)
 
@@ -1043,8 +993,8 @@ class DeepseekSparseAttentionModule(nn.Module):
     def _owner_topk(query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor,
                     metadata: SparseAttentionSequenceMetadata, topk: int) -> torch.Tensor:
         """Keep the ID tensor alone. KL consumes the differentiable projections separately."""
-        return dsa_indexer(
-            query, key, weights, *metadata.sequence_lengths, topk, host_lengths=metadata.host_lengths,
+        return dsa_indexer_packed(
+            query, key, weights, *(metadata.host_lengths or metadata.sequence_lengths), topk,
         )[0]
 
     @staticmethod
@@ -1062,7 +1012,7 @@ class DeepseekSparseAttentionModule(nn.Module):
             key_lengths: Cumulative key endpoints.
         """
         # Dense operators are optional for sparse execution.
-        from hyper_parallel.components.functional.dsa_dense import dsa_dense_indexer_lse  # pylint: disable=C0415
+        from hyper_parallel.components.ops.impl.dsa._dsa_dense import dsa_dense_indexer_lse  # pylint: disable=C0415
 
         return dsa_dense_indexer_lse(
             query, key, weights, query_lengths=query_lengths, key_lengths=key_lengths,
@@ -1121,8 +1071,8 @@ class DeepseekSparseAttentionModule(nn.Module):
         query, key, query_rope, key_rope = attention_states
         attention_states = (query.contiguous(), key, query_rope.contiguous(), key_rope)
         flattened = tuple(tensor.flatten(0, 1) for tensor in index_states)
-        output, maximum, total = dsa_sparse_attention(
-            *attention_states, topk, self.scaling, *sequence_lengths, backend="cann", pad_output=False,
+        output, maximum, total = deepseek_sparse_attention_absorbed(
+            *attention_states, topk, self.scaling, *sequence_lengths, pad_output=False,
         )
         output = self._apply_auxiliary_loss(
             output, flattened, attention_states, topk, (maximum, total), *(host_lengths or sequence_lengths),

@@ -22,7 +22,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from hyper_parallel.components.functional.dsa_sparse_attention import (
+from hyper_parallel.components.ops.impl.dsa._dsa_sparse_attention import (
     _cann_sparse_attention, _load_sparse_attention_grad, dsa_sparse_attention,
 )
 
@@ -61,12 +61,16 @@ class TestSparseAttentionAutograd(unittest.TestCase):
         native = Mock(return_value=(query, key * 2, key * 3, None, None))
         native.default._schema = torch._C.parse_schema("test(Tensor value) -> Tensor")
         backend.npu_sparse_flash_attention_grad = native
-        with patch.dict(sys.modules, {"torch_npu": backend, "cann_ops_transformer.ops": None}):
-            gradient = _load_sparse_attention_grad()
-            result = gradient(query, key, None, 42, layout="TND")
-        native.assert_called_once_with(query, key, key, 42, layout="TND")
-        torch.testing.assert_close(result[1], key * 5)
-        self.assertIsNone(result[2])
+        for extension in (None, ModuleType("cann_ops_transformer.ops")):
+            with self.subTest(extension=extension), patch.dict(
+                sys.modules, {"torch_npu": backend, "cann_ops_transformer.ops": extension},
+            ):
+                native.reset_mock()
+                gradient = _load_sparse_attention_grad()
+                result = gradient(query, key, None, 42, layout="TND")
+                native.assert_called_once_with(query, key, key, 42, layout="TND")
+                torch.testing.assert_close(result[1], key * 5)
+                self.assertIsNone(result[2])
 
     def test_legacy_gradient_api_retains_its_sinks_argument(self):
         """Older torch-npu builds use the six-result extension without changing callers."""

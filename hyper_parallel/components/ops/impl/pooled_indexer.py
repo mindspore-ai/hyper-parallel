@@ -20,7 +20,7 @@ from typing import Callable, Protocol
 
 import torch
 
-from hyper_parallel.components.functional.sparse_flash_mla import CSATNDPlan, causal_prefix_plan
+from hyper_parallel.components.csa_layout import CSATNDPlan, causal_prefix_plan
 
 from .._dependency import require_package, require_symbol
 from ..factory import _select_for_call

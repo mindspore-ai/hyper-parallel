@@ -22,10 +22,7 @@ from typing import Tuple
 import torch
 from einops import rearrange
 
-from hyper_parallel.components.functional.lightning_indexer import packed_lightning_indexer
-from hyper_parallel.tools.logging import get_logger
-
-logger = get_logger()
+from ._lightning_indexer import packed_lightning_indexer
 
 
 def _cann_lightning_indexer(
@@ -75,12 +72,10 @@ def dsa_indexer(
     index_query: torch.Tensor,
     index_key: torch.Tensor,
     merge_weight: torch.Tensor,
-    actual_seq_qlen: torch.Tensor,
-    actual_seq_kvlen: torch.Tensor,
+    actual_seq_qlen: torch.Tensor | tuple[int, ...] | None,
+    actual_seq_kvlen: torch.Tensor | tuple[int, ...] | None,
     sparse_count: int,
-    *,
-    backend: str = "cann",
-    host_lengths: tuple | None = None,
+    *, segments: tuple | None = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Generate top-k token indices for DSA sparse attention.
 
@@ -91,9 +86,7 @@ def dsa_indexer(
         actual_seq_qlen: Cumulative query lengths as an int32 NPU tensor.
         actual_seq_kvlen: Cumulative key lengths as an int32 NPU tensor.
         sparse_count: Number of token indices selected for each query.
-        backend: ``"cann"`` (default) or the legacy ``"omni"`` backend.
-        host_lengths: Optional matching host Q/K cumulative ends. CP passes its
-            immutable document plan to cache metadata without device reductions.
+        segments: Optional CP query ranges and document key prefixes.
 
     Returns:
         Top-k indices in ``[T, N_kv, K]`` int32 layout, followed by the query,
@@ -101,64 +94,18 @@ def dsa_indexer(
         without enough causal candidates are filled with ``-1``. The flattened
         tensors can be passed directly to :func:`dsa_kl_loss`.
     """
-    if backend not in ("cann", "omni"):
-        raise ValueError(f"backend must be 'cann' or 'omni', got {backend!r}")
     index_query_tnd = rearrange(index_query, "b s n d -> (b s) n d")
     index_key_tnd = rearrange(index_key, "b s n d -> (b s) n d")
     merge_weight_tnd = rearrange(merge_weight, "b s n -> (b s) n")
-    # Load only the selected optional backend so either can be used independently.
-    # pylint: disable=import-outside-toplevel
-    if backend == "cann" and host_lengths is not None:
-        q_ends, k_ends = host_lengths
-        segments = _host_segments(tuple(q_ends), tuple(k_ends), index_query_tnd.shape[0], index_key_tnd.shape[0])
-        topk_indices = dsa_indexer_select(
-            index_query_tnd.unsqueeze(0), index_key_tnd.unsqueeze(0), merge_weight_tnd.unsqueeze(0),
-            segments, sparse_count,
-        )
-    elif backend == "cann":
-        # Tensor-only callers already supply device endpoints. Both CANN paths use TND.
-        topk_indices = _cann_lightning_indexer(
-            index_query_tnd,
-            index_key_tnd,
-            merge_weight_tnd,
-            actual_seq_qlen,
-            actual_seq_kvlen,
-            sparse_count,
+    if segments is None and isinstance(actual_seq_qlen, tuple):
+        segments = _host_segments(actual_seq_qlen, actual_seq_kvlen, index_query_tnd.shape[0], index_key_tnd.shape[0])
+    if segments is not None:
+        topk_indices = packed_lightning_indexer(
+            index_query_tnd.unsqueeze(0), index_key_tnd.squeeze(1).unsqueeze(0),
+            merge_weight_tnd.unsqueeze(0), segments, sparse_count,
         )
     else:
-        logger.warning(
-            "dsa_indexer backend='omni' is deprecated and will be removed in a future release; "
-            "use backend='cann'."
+        topk_indices = _cann_lightning_indexer(
+            index_query_tnd, index_key_tnd, merge_weight_tnd, actual_seq_qlen, actual_seq_kvlen, sparse_count,
         )
-        import omni_training_custom_ops  # noqa: F401  # pylint: disable=unused-import
-
-        topk_indices, _ = torch.ops.custom.npu_lightning_indexer_enhance(
-            index_query_tnd,
-            index_key_tnd,
-            merge_weight_tnd,
-            actual_seq_lengths_query=actual_seq_qlen,
-            actual_seq_lengths_key=actual_seq_kvlen,
-            block_table=None,
-            layout_query="TND",
-            layout_key="TND",
-            sparse_count=sparse_count,
-            sparse_mode=3,
-            return_value=False,
-        )
-    # pylint: enable=import-outside-toplevel
     return topk_indices, index_query_tnd, index_key_tnd, merge_weight_tnd
-
-
-@torch.no_grad()
-def dsa_indexer_select(query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor,
-                       segments: tuple, topk: int) -> torch.Tensor:
-    """Select worker queries with document-local IDs and the shared LI packing backend.
-
-    Args:
-        query: Worker queries [1,Q,H,D].
-        key: Unpacked key bank [1,K,1,D].
-        weights: Worker weights [1,Q,H].
-        segments: Worker query ranges and matching document causal key prefixes.
-        topk: Number of selected slots.
-    """
-    return packed_lightning_indexer(query, key.squeeze(2), weights, segments, topk)

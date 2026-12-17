@@ -32,7 +32,6 @@ def causal_convolutions_with_halo(
     cp_rank: int,
     cp_size: int,
     sequence_info: Optional[PackedSequenceInfo] = None,
-    backend: str = "eager",
 ) -> tuple[torch.Tensor, ...]:
     """Run causal depthwise convolutions with one packed halo exchange.
 
@@ -43,7 +42,6 @@ def causal_convolutions_with_halo(
         cp_rank: Rank index within the CP mesh.
         cp_size: Number of ranks in the CP mesh.
         sequence_info: Immutable document metadata for this local token interval.
-        backend: Explicit local operator implementation to dispatch.
     """
     halo_widths = {
         (conv.kernel_size[0] - 1) * conv.dilation[0] for conv in convolutions
@@ -53,7 +51,7 @@ def causal_convolutions_with_halo(
     halo_width = halo_widths.pop()
     if halo_width == 0 or cp_size == 1:
         return tuple(
-            run_causal_short_conv(tensor, convolution, sequence_info=sequence_info, backend=backend)
+            run_causal_short_conv(tensor, convolution, sequence_info=sequence_info)
             for tensor, convolution in zip(projected, convolutions)
         )
     if projected[0].shape[1] < halo_width:
@@ -75,7 +73,7 @@ def causal_convolutions_with_halo(
     )
     halos = torch.split(packed_halo, channel_sizes, dim=-1)
     return tuple(
-        run_causal_short_conv(tensor, convolution, halo, sequence_info=sequence_info, backend=backend)
+        run_causal_short_conv(tensor, convolution, halo, sequence_info=sequence_info)
         for tensor, halo, convolution in zip(projected, halos, convolutions)
     )
 

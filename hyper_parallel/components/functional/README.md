@@ -22,9 +22,7 @@ attention calls the interleaved variant.
 
 ## MoE functions
 
-MoE atomic operators are exposed by `hyper_parallel.components.ops`. The old functional
-GMM, NPU grouped SwiGLU and token permutation/restoration wrappers have been removed.
-The reusable interfaces include:
+Import the following MoE operators from `hyper_parallel.components.ops`.
 
 - `grouped_matmul` and `grouped_swiglu`: selectable expert computations exposed by `components.ops`.
 - `moe_token_permute`: reorder routed tokens into expert-major order.
@@ -57,12 +55,13 @@ Import auxiliary-loss gradient scaling from [`hyper_parallel.components.losses.a
 
 ## DeepSeek V3.2 DSA
 
-The DSA interfaces are `dsa_indexer`, `dsa_sparse_attention`, `dsa_kl_loss`, and
-`dsa_dense`. The CANN backend targets CANN 9.2.0 and requires its matching
-`cann_ops_transformer` extension and native operators. Sparse/Dense KL use
-the fused `torch_npu.npu_{sparse,dense}_lightning_indexer_grad_kl_loss` APIs;
-teacher probabilities and scalar loss are computed inside CANN. Dense indexer
-LSE returns the native max/sum pair. Indexer uses `cann_ops_transformer`.
+Import `dsa_indexer_packed`, `deepseek_sparse_attention_absorbed` and
+`dsa_indexer_kl_packed` from `hyper_parallel.components.ops`. Dense warm-up uses
+`multi_latent_attention_with_stats` and `dsa_indexer_kl_dense`. The parameter
+sink variant uses `deepseek_sparse_attention_with_sink`. The packed KL path computes
+the scalar in FP32 and uses CANN gradients when explicitly selected.
+
+The CANN backend requires matching CANN 9.2.0 and `cann_ops_transformer` packages.
 Attention forward uses `torch_npu.npu_sparse_flash_attention`. For shared K/V,
 backward prefers the native optional-value API, then the extension. Standalone
 attention on TorchNPU with a required value and no extension passes K twice
@@ -95,41 +94,24 @@ Both the native kernels and the Python extension are required. Load the CANN and
 custom-operator environment as described in the guides before training.
 HyperParallel imports the standard `cann_ops_transformer` package; use the
 standard wheel build (`bash build.sh --torch_extension`), without `--ops` or
-`--vendor_name`, which can change the Python package name at the tested revision.
-
-### Tested versions
-
-| Dependency | Tested configuration |
-| --- | --- |
-| CANN Toolkit | 9.0.0 |
-| Python / PyTorch / torch-npu | 3.11 / 2.10.0 / 2.10.0 |
-| ops-transformer source | `0b08075141913daeaf1e856faf7480ed393c8949` |
-| Python extension | `cann_ops_transformer` 1.0.0, built from the source revision above |
-
-The source revision identifies the tested operator interfaces; the wheel version
-alone does not identify them.
+`--vendor_name`, which can change the Python package name.
+Check that the extension exports the required operators and matches the
+installed CANN, PyTorch and torch-npu versions. Source builds can expose
+different operator interfaces under the same wheel version.
 
 ### Configuration
 
-Enable the three adapters together through the V4.1 replacement:
+Choose each adapter under the top-level Trainer configuration.
 
 ```yaml
-plan_overrides:
-  - match: "model.layers.*.self_attn"
-    replace:
-      kind: module
-      source_type: hyper_parallel.models.deepseek_v41.modeling_deepseek_v41.DeepseekV41Attention
-      implementation:
-        _target_: >-
-          hyper_parallel.components.modules.CompressedSparseAttention2
-        use_fused_ops: true
+ops:
+  dsa_indexer: cann
+  deepseek_sparse_attention: cann
+  dsa_indexer_kl: cann
 ```
 
-`false` (default) uses the Torch reference implementation without this extension.
-`true` requires the fused entry points used by the model's execution path and
-raises on missing entries or unsupported inputs, without automatic fallback.
-The fused path supports ordinary causal CSA with compression ratio 1 or 2;
-candidate-pool selection is not supported.
+Explicit selections require compatible inputs and installed kernels. Use `native`
+for the reference path, including ratio 2 on A2/A3 and candidate-pool configurations.
 
 ### Optional Index K prefix communication
 
@@ -265,26 +247,16 @@ FP16/BF16 inputs; missing packages or native kernels raise instead of falling
 back to eager. `backend="torch"` and `backend="cann"` are aliases for the two
 backend choices.
 
-### Evaluated versions
-
-The standalone operators were built with CANN `9.1.0-beta.3` and
-PyTorch/torch-npu `2.10.0` at these source revisions:
-
-| Upstream | Source revision |
-| --- | --- |
-| ops-nn | `b7af75e68cc07c0912f9e020bce639e53de60700` |
-| ops-transformer | `a041b05638a5a3f94b79c97ce196a331738a56a1` |
-
 ## Linear attention backends
+
+The public `gdn`, `kda` and `causal_conv1d` functions live in `hyper_parallel.components.ops`.
+They run local zero-state math. The CP module owns recurrent state exchange and convolution history.
 
 ### Triton / FLA
 
-KDA and GDN use the unmodified official
-[FLA v0.6.0 release](https://github.com/fla-org/flash-linear-attention/releases/tag/v0.6.0),
-source `413ad2c655ece57b94bc9ddc51fdbd43cf09d984`. Some development commits report
-`0.6.0` as well; install the release tag rather than identifying it only by `__version__`.
-The evaluated NPU runtime is Torch `2.10.0`, torch-npu `2.10.0.post7`,
-Triton-Ascend `3.6.0`, and CANN `9.1.0-beta.3`. Follow Triton-Ascend's installation
+Install the official [FLA v0.6.0 release](https://github.com/fla-org/flash-linear-attention/releases/tag/v0.6.0)
+and Triton-Ascend 3.6.0 or later. Use the release tag because development
+builds may report the same version. Follow Triton-Ascend's installation
 instructions for the platform plugin and its matching Triton package.
 
 ```bash
@@ -302,10 +274,9 @@ Compact GVA Q/K are passed directly. Dense batches become independent token
 windows for state execution; batch is never folded into heads. The released
 G/N primitive handles one window, so backward summaries are invoked per sample.
 The adapter preserves FLA's log2 cumulative-gate convention across all stages.
-The copied GDN kernel directory is no longer required. On the fixed NPU
-K=V=128 state path, the adapter launches FLA's original summary kernels with
-BV128 when the BV64 grid would require multiple core waves; small grids retain
-FLA's default. Matrix arithmetic and accumulation order remain unchanged.
+For K=V=128 on NPU, GDN uses 64-column tiles for large summary grids to
+keep the packed state computation within the on-chip buffer capacity.
+Small grids use FLA's default launch configuration.
 The WY backward adapter reuses FLA's six kernels, bounds compiler buffering,
 reuses a consumed dA buffer and releases its temporary before the final stages.
 Both paths release recomputed h/v_new and other consumed private work before WY.
@@ -318,9 +289,8 @@ No dependency files or global FLA callbacks are modified.
 KDA retains its Ascend h/dhu-paired S/G, explicit-M and protocol-specific merge
 kernels. FLA's generic CP S/G have different finite-precision feedback, and its
 G/N primitive also generates a backward transition that cached-M protocols do
-not need. Thus the release migration does not automatically substitute every
-KDA summary with a generic CP operation. ShortConv and normalization imports
-follow the release's `fla.modules.causal_conv1d` and `fla.modules.norm` layout.
+not need. The adapters import ShortConv and normalization from
+`fla.modules.causal_conv1d` and `fla.modules.norm`.
 
 The FLA GDN backward rebuilds W/U and h/v_new from saved inputs, A and the actual
 entry state. These local computations do not replay state communication.
@@ -347,15 +317,13 @@ local core; measure its time and memory separately from the local core.
 
 ### Ascend C / FLA-NPU
 
-`backend="ascendc"` for KDA/GDN local, Ulysses and supported state CP requires
+Selecting `ascendc` for local ops or the module’s `state_backend` requires
 [fla-npu](https://github.com/flashserve/flash-linear-attention-npu), installed with
 matching Python bindings, stable launcher and native operator libraries.
 KDA and GDN use the same package and public `fla_npu.ops.ascendc` namespace.
 Use the unmodified official
 [`v26.10.0-feature` release (`26.10.0+feature`)](https://github.com/flashserve/flash-linear-attention-npu/releases/tag/v26.10.0-feature),
 with the wheel matching the target hardware (`a2`, `a3` or `a5`) and host architecture.
-The evaluated release source is `ccaed06323db64bb635ab90c8c95db473587592e`;
-the source identifier records validation and is not an installation requirement.
 Install the Python bindings, stable launcher and bundled operator libraries together;
 do not combine source-commit builds, overlay patches or libraries from another release.
 For example, after downloading the A2/aarch64 asset into an environment with the
@@ -387,11 +355,10 @@ completed numerical or performance qualification.
 GDN requires `chunk_gated_delta_rule_fwd` and `chunk_gated_delta_rule_bwd` with
 `layout`, `cu_seqlens`, `chunk_indices`, and the native normalization/sigmoid
 backward auxiliaries. The GDN module passes compact grouped Q/K heads and
-activated beta. Native prepare/finalize own Q/K normalization; the module keeps
-the sigmoid outside because the fused variant increased saved memory without
-a measured speed benefit on the validated release. The scalar decay transform remains outside because the public
-composite API does not implement gate fusion. The functional entry still accepts
-effective beta by default; `use_beta_sigmoid_in_kernel=True` selects raw logits.
+activated beta. Native prepare/finalize handle Q/K normalization. The module
+computes sigmoid and scalar decay outside the fused operator. The low-level
+adapter accepts effective beta by default. Use `use_beta_sigmoid_in_kernel=True`
+for raw logits.
 GDN retains
 `g_cumsum` and `A` with `disable_recompute=True`; it does not request the optional
 per-chunk `h` output. Turning that flag off requires a paired recomputation path.
@@ -418,19 +385,17 @@ The Ulysses degree must divide both compact Q/K and value heads after TP.
 Real document intervals are rebuilt after AllToAll; convolution retains the
 original token halo before hybrid exchange. Grouped AllGather and RD are not
 exposed for GDN.
-Convolution is selected independently with `conv_backend`; `conv_backend="ascendc"`
-requires `causal_conv1d` and `causal_conv1d_bwd` with the SiLU derivative included.
+Convolution is selected independently with `ops.causal_conv1d`. Selecting `ascendc`
+requires `causal_conv1d_fn` and `causal_conv1d_bwd` with the SiLU derivative included.
 
 KDA state P2P, AllGather, sparse TND AllToAllV, grouped AllGather/P2P and recursive doubling
 additionally require native CP summary/merge APIs. RD shares the existing
 transport and reset planner while scanning native S/M forward and native G/N
-in reverse, without the Triton forward-transfer cache. The validated native
-package is the same official release above, which exports these staged and CP
-interfaces. No locally patched native package is required.
+in reverse, without the Triton forward-transfer cache.
 The adapter converts backward-summary `gk` and local `dHT` to model dtype as
 required by its public ABI. Communication and summary apply remain FP32.
-These conversions introduce rounding relative to FP32-input extensions;
-no local native patches are required. Older releases without the independent
+These conversions introduce rounding relative to FP32-input extensions.
+Older releases without the independent
 stages or CP summary exports are not compatible with this path.
 These protocols share the same local KDA stages and can be combined with Ulysses.
 `state_cp_method="alltoallv"` collects only the current packed documents'

@@ -910,7 +910,6 @@ def chunk_kda(
             "head_k_dim=head_v_dim=128, chunk_size=64, and a supported safe gate."
         )
 
-
     output = fused_chunk_kda(
         query, key, value, gate, beta,
         a_log=triton_a_log,
@@ -918,7 +917,9 @@ def chunk_kda(
         scale=scale,
         lower_bound=lower_bound,
         chunk_size=chunk_size,
-        safe_gate=True,
+        # FLA 0.6 still applies the bounded sigmoid via lower_bound. Its fast
+        # diagonal-block path produces incorrect dQ and gate gradients on Ascend.
+        safe_gate=query.device.type != "npu",
         cu_seqlens=cu_seqlens,
     )
     return output, None

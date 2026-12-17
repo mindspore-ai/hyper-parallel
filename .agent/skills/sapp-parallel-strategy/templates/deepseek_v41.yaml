@@ -57,6 +57,11 @@ fsdp_config:
   forward_prefetch_depth: 1
   backward_prefetch_depth: 1
   comm_fusion: false
+ops:
+  dsa_indexer: native
+  deepseek_sparse_attention: native
+  dsa_indexer_kl: native
+
 plan_overrides:
 - match:
   - model.layers.*.attn_hc

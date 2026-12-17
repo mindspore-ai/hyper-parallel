@@ -30,7 +30,7 @@ from torch import nn
 from torch.utils.checkpoint import checkpoint
 
 from hyper_parallel import SkipDTensorDispatch, init_device_mesh
-from hyper_parallel.components.functional.npu_fusion_attention import npu_fusion_attention_forward
+from hyper_parallel.components.ops import multi_latent_attention
 from hyper_parallel.components.modules import MultiLatentAttention
 from hyper_parallel.models.kimi_k3.adapter.mla import KimiMultiLatentAttention
 from hyper_parallel.distributed._builder.fsdp_adapter import FSDP2Manager
@@ -117,7 +117,7 @@ def test_mla_npu_single_card() -> None:
             scores = torch.where(valid, scores.masked_fill(~allowed, -torch.inf), 0.0)
             expected = (scores.softmax(-1).masked_fill(~valid, 0.0) @ ref_value).transpose(1, 2)
             options = dict(metadata)
-            actual = npu_fusion_attention_forward(
+            actual = multi_latent_attention(
                 torch.nn.Module(), query, key, value, options.pop("attention_mask", None), scaling=scale, **options,
             )[0]
             _compare(actual, expected, dtype, "single-card kernel output")
@@ -430,7 +430,7 @@ def test_mla_local_callbacks_npu_bfloat16() -> None:
                 assert heads == 4 and query.shape[1] == 2
                 attention_offsets.add(offset)
             start = tp_rank * heads + offset if local else 0
-            output, weights = npu_fusion_attention_forward(owner, query, key, value, mask, **options)
+            output, weights = multi_latent_attention(owner, query, key, value, mask, **options)
             scales = (1 + (torch.arange(query.shape[1], device=query.device) + start) / 16).to(output.dtype)
             return output * scales.view(1, 1, -1, 1), weights
 

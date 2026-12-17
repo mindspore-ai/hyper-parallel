@@ -47,6 +47,11 @@ accelerator:
 fsdp_config:
   dp_shard_size: 4
   edp_shard_size: 4
+ops:
+  dsa_indexer: native
+  deepseek_sparse_attention: native
+  dsa_indexer_kl: native
+
 plan_overrides:
 # Use the public mHC and Engram implementations with their declared layouts.
 - match:

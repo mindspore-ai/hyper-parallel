@@ -240,64 +240,10 @@ def get_fla_kda_staged_ops() -> FLAKDAStagedOps:
     )
 
 
-def run_fla_chunk_kda(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    gate: torch.Tensor,
-    beta: torch.Tensor,
-    *,
-    a_log: torch.Tensor,
-    dt_bias: torch.Tensor,
-    scale: Optional[float] = None,
-    initial_state: Optional[torch.Tensor] = None,
-    output_final_state: bool = False,
-    lower_bound: float = -5.0,
-    chunk_size: int = 64,
-    safe_gate: bool = True,
-    cu_seqlens: Optional[torch.Tensor] = None,
-) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
-    """Run FLA's public KDA API with the validated Kimi K3 fused contract.
-
-    Args:
-        query: Raw query tensor before fused normalization.
-        key: Raw key tensor before fused normalization.
-        value: Value tensor in the input token layout.
-        gate: Raw gate projection before the fused decay transform.
-        beta: Raw beta projection before the fused sigmoid.
-        a_log: Learned log-scale of the gate transform.
-        dt_bias: Learned gate bias.
-        scale: Optional attention scale; FLA supplies the default when omitted.
-        initial_state: Optional incoming recurrent state.
-        output_final_state: Whether to return the outgoing recurrent state.
-        lower_bound: Lower bound of the safe gate transform.
-        chunk_size: Token chunk size accepted by the selected fused implementation.
-        safe_gate: Whether to use the bounded gate transform.
-        cu_seqlens: Optional cumulative document boundaries for packed input.
-
-    Returns:
-        Attention output and the optional outgoing state.
-    """
-    runtime = _require_fla_kda_runtime()
-    return runtime.chunk_kda(
-        q=query,
-        k=key,
-        v=value,
-        g=gate,
-        beta=beta,
-        A_log=a_log,
-        dt_bias=dt_bias,
-        scale=scale,
-        initial_state=initial_state,
-        output_final_state=output_final_state,
-        use_qk_l2norm_in_kernel=True,
-        use_gate_in_kernel=True,
-        use_beta_sigmoid_in_kernel=True,
-        safe_gate=safe_gate,
-        lower_bound=lower_bound,
-        chunk_size=chunk_size,
-        cu_seqlens=cu_seqlens,
-    )
+def _normalized_fp32(tensor: torch.Tensor) -> torch.Tensor:
+    """Round normalized Q/K once before accumulating the two value tiles in FP32."""
+    values = tensor.float()
+    return (values * (values.square().sum(-1, keepdim=True) + 1e-6).rsqrt()).to(tensor.dtype).float()
 
 
 def _validate_local_shapes(
@@ -410,7 +356,7 @@ def fused_chunk_kda(
         scale: Optional attention scaling factor.
         lower_bound: Lower bound for the activated gate.
         chunk_size: Tokens per local recurrence chunk.
-        safe_gate: Use the staged lower-bounded gate implementation.
+        safe_gate: Use FLA's optimized diagonal blocks for bounded gates.
     """
     validate_triton_kda_inputs(
         query,
@@ -423,21 +369,24 @@ def fused_chunk_kda(
         chunk_size=chunk_size,
         lower_bound=lower_bound,
     )
-    output, _ = run_fla_chunk_kda(
-        query,
-        key,
-        value,
-        gate,
-        beta,
-        a_log=a_log,
-        dt_bias=dt_bias.reshape(-1),
-        scale=scale,
-        lower_bound=lower_bound,
-        chunk_size=chunk_size,
-        safe_gate=safe_gate,
-        cu_seqlens=cu_seqlens,
-    )
-    return output
+    # V columns are independent in the recurrence. FLA's FP32 WY backward
+    # exceeds the 192 KiB Ascend buffer for a single 128-column tile.
+    runtime = _require_fla_kda_runtime()
+    query, key = _normalized_fp32(query), _normalized_fp32(key)
+    # Compute the shared decays once, so both tiles contribute to a single
+    # FP32 gate VJP before the gradients reach the BF16 projections.
+    shifted = gate.float() + dt_bias.reshape(gate.shape[-2:])
+    gate = lower_bound * (shifted * a_log.exp()[None, None, :, None]).sigmoid()
+    beta = beta.float().sigmoid()
+    outputs = []
+    for tile in value.split(64, dim=-1):
+        output, _ = runtime.chunk_kda(
+            q=query, k=key, v=tile.float(), g=gate, beta=beta,
+            scale=scale, chunk_size=chunk_size, cu_seqlens=cu_seqlens,
+            safe_gate=safe_gate,
+        )
+        outputs.append(output)
+    return torch.cat(outputs, dim=-1).to(value.dtype)
 
 
 def validate_kda_state_summary(state: torch.Tensor, matrix: torch.Tensor) -> None:
@@ -576,7 +525,7 @@ def _launch_kda_state_gradient_summary(
     # Triton is optional until a summary kernel is actually launched.
     import triton  # pylint: disable=import-outside-toplevel
 
-    from ._triton.kimi_delta_attention.state_summary import (  # pylint: disable=import-outside-toplevel
+    from hyper_parallel.components.functional._triton.kimi_delta_attention.state_summary import (  # pylint: disable=import-outside-toplevel
         kda_state_grad_ext_kernel,
     )
 
@@ -641,7 +590,7 @@ def _launch_kda_paired_state_summary(
     # Triton is optional until a summary kernel is actually launched.
     import triton  # pylint: disable=import-outside-toplevel
 
-    from ._triton.kimi_delta_attention.state_summary import (  # pylint: disable=import-outside-toplevel
+    from hyper_parallel.components.functional._triton.kimi_delta_attention.state_summary import (  # pylint: disable=import-outside-toplevel
         kda_split_state_summary_kernel,
         kda_state_transition_kernel,
     )

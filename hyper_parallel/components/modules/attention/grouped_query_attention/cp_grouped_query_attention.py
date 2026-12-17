@@ -24,7 +24,7 @@ from typing import Any
 
 import torch
 
-from hyper_parallel.components.functional.npu_fusion_attention import (
+from hyper_parallel.components.attention_layout import (
     PACKED_SEQUENCE_ARGUMENTS, resolve_packed_sequence_lengths,
 )
 from hyper_parallel.distributed.context_parallel.cp_context import CPContext

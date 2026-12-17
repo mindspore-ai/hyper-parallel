@@ -44,7 +44,7 @@ from hyper_parallel.components.modules.attention.multi_latent_attention.multi_la
 from hyper_parallel.distributed.context_parallel.collectives import (
     async_cp_allgather_launch,
 )
-from hyper_parallel.components.functional.npu_fusion_attention import (
+from hyper_parallel.components.attention_layout import (
     PACKED_SEQUENCE_ARGUMENTS, resolve_packed_sequence_lengths,
 )
 from hyper_parallel.core.utils.communication import (

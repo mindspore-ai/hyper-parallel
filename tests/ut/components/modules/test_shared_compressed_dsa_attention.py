@@ -30,7 +30,7 @@ from hyper_parallel.components.quantization.functional.hifloat8_linear_func impo
 from hyper_parallel.trainer.config.resolver import resolve_config
 from hyper_parallel.core.dtensor.placement_types import Shard
 
-from hyper_parallel.components.functional import sparse_flash_mla as attention_ops
+from hyper_parallel.components.ops.impl.dsa import _sparse_flash_mla as attention_ops
 from hyper_parallel.distributed.context_parallel.batch_plan import CPBatchPlanConfig, prepare_cp_batch
 from hyper_parallel.distributed.context_parallel.compressed_document import document_compression_plan
 from hyper_parallel.components.modules import CompressedSparseAttention2
@@ -38,19 +38,20 @@ from hyper_parallel.components.modules.module_family import (
     FamilyShardingContext, get_family_build_info, validate_family_context,
 )
 from hyper_parallel.distributed.module_binding import MeshBinding, ParallelBinding, validate_parallel_module
-from hyper_parallel.components.modules.attention.compressed_sparse_attention2 import indexer as attention
-from hyper_parallel.components.modules.attention.compressed_sparse_attention2 import indexer_kl_loss as loss_impl
+from hyper_parallel.components.ops import DsaQueryLayout, dsa_indexer, dsa_indexer_kl, ops
+from hyper_parallel.components.ops.impl.dsa import indexer_kl as loss_impl, sparse_attention as sparse_ops
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2 import (
     compressed_sparse_attention2_family as family,
 )
+from hyper_parallel.components.modules.attention.compressed_sparse_attention2.indexer import CSA2IndexerOutput
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.document_layout import (
     SharedCompressedPackedSequence,
 )
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2 import (
     compressed_sparse_attention2 as attention_impl,
 )
-from hyper_parallel.components.modules.attention.compressed_sparse_attention2.compressed_sparse_attention2 import (
-    reference_sparse_attention,
+from hyper_parallel.components.ops.impl.dsa.sparse_attention import (
+    reference_sparse_attention, build_sliding_window_indices,
 )
 from hyper_parallel.components.quantization.quantizers.csa2 import csa2_cache as cache_ops
 from hyper_parallel.components.quantization.quantizers.csa2 import CSA2CacheQuantizer
@@ -58,7 +59,7 @@ from hyper_parallel.components.quantization.tensor.quantized_tensor import Quant
 from hyper_parallel.distributed.context_parallel.indexer_balance import indexer_task_plan, indexer_route
 from hyper_parallel.distributed.context_parallel.index_key_dispatch import index_key_plan
 from hyper_parallel.distributed.context_parallel.sequence_dispatch import document_prefix_route, sliding_window_route
-from hyper_parallel.trainer.config import PlanOverride, ReplaceAction, Target, entries_to_module_replacements
+from hyper_parallel.trainer.config import entries_to_module_replacements
 from hyper_parallel.models.replacement import _apply_module_replacement_actions
 from tests.ut.components.quantization.csa2_cpu_reference import install_cache_standins
 from tests.ut.components.quantization.test_memory_contracts import IdentityQuantizer
@@ -152,7 +153,7 @@ class TestSharedCompressedFusionPolicy(unittest.TestCase):
         main = torch.arange(8 * 128, dtype=torch.float32).view(1, 8, 128)
         compact = main[:, plan.global_positions(main.device)].clone().requires_grad_()
         selected = torch.tensor([[[3, -1], [7, 4]]], dtype=torch.int32)
-        output = attention.CSA2IndexerOutput(
+        output = CSA2IndexerOutput(
             selected, compact.detach(), None, self.query, self.weights,
             key_plan=plan, owner_index_key=plan.owner_view(compact), owner_key_offset=plan.owner_range[0],
         )
@@ -160,53 +161,47 @@ class TestSharedCompressedFusionPolicy(unittest.TestCase):
         expected_segments = ((0, 2, 0, 5, 3),)
         for offset in (0, 3):
             with self.subTest(main_key_offset=offset):
-                with patch.object(attention_impl, "shared_compressed_indexer_kl_loss",
+                with patch.object(attention_impl, "dsa_indexer_kl",
                                   return_value=torch.zeros(())) as loss:
                     module._apply_indexer_loss(output, self.query, main[:, offset:], segments, offset)
                 args, kwargs = loss.call_args
                 torch.testing.assert_close(args[1], main[:, 3:], rtol=0, atol=0)
                 torch.testing.assert_close(args[4], main[:, 3:], rtol=0, atol=0)
                 torch.testing.assert_close(args[5], torch.tensor([[[0, -1], [4, 1]]], dtype=torch.int32))
-                self.assertEqual(kwargs["query_segments"], expected_segments)
+                self.assertEqual(kwargs["layout"].segments, expected_segments)
                 self.assertTrue(args[1].requires_grad)
 
-    def test_indexer_requires_native_when_explicitly_selected(self):
-        """Unsupported CPU inputs cannot silently satisfy native mode."""
-        kwargs = {"compress_ratio": 1, "sparse_count": 2}
-        reference = attention.compressed_causal_topk(self.query, self.key, self.weights, **kwargs)
-        torch.testing.assert_close(reference, self.indices)
-        with self.assertRaisesRegex(RuntimeError, "Fused LightningIndexer requires NPU inputs; got device=cpu"):
-            attention.compressed_causal_topk(self.query, self.key, self.weights, use_fused=True, **kwargs)
-        cases = (({"reduce_sum": lambda value: value}, NotImplementedError, "TP score reduction"),
-                 ({"minimum_key_indices": torch.zeros(1, 2, dtype=torch.int32)}, ValueError, "query_segments"))
-        for options, error, message in cases:
-            with self.subTest(options=options), self.assertRaisesRegex(error, message):
-                attention.compressed_causal_topk(self.query, self.key, self.weights,
-                                                use_fused=True, **kwargs, **options)
-
-    def test_kl_required_mode_never_invokes_reference(self):
-        """Reject unsupported active KL before entering the reference function."""
-        with patch.object(loss_impl._SharedCompressedIndexerKLLoss, "apply") as reference:
-            with self.assertRaisesRegex(RuntimeError, "Fused KL requires NPU inputs; got device=cpu"):
-                loss_impl.shared_compressed_indexer_kl_loss(
-                    self.query, self.key, self.weights, torch.ones(1, 1, 2, 128), self.key,
-                    self.indices, torch.zeros(1), attention_scale=1., loss_coeff=1.,
-                    use_fused=True, query_segments=((0, 2, 0, 2, 0),),
-                )
-            reference.assert_not_called()
-
-    def test_attention_required_mode_never_invokes_fallback(self):
-        """Unsupported explicit fusion must leave the reference path untouched."""
-        module = CompressedSparseAttention2(module=_source(), use_fused_ops=True)
+    def test_explicit_cann_rejects_cpu(self):
+        """An incompatible explicit backend cannot dispatch a CPU reference."""
+        self.addCleanup(ops.set_backends, ops.get_backends())
+        layout = DsaQueryLayout(segments=((0, 2, 0, 2, 0),))
+        actual = dsa_indexer(self.query, self.key, self.weights, layout=layout, sparse_count=2)
+        torch.testing.assert_close(actual, self.indices)
+        ops.set_backends(dict.fromkeys(("dsa_indexer", "dsa_indexer_kl", "deepseek_sparse_attention"), "cann"))
+        with self.assertRaisesRegex(RuntimeError, "dsa_indexer=.*cpu"):
+            dsa_indexer(self.query, self.key, self.weights, layout=layout, sparse_count=2)
+        with self.assertRaisesRegex(RuntimeError, "dsa_indexer_kl=.*cpu"):
+            dsa_indexer_kl(self.query, self.key, self.weights, torch.ones(1, 1, 2, 128), self.key,
+                           self.indices, torch.zeros(1), attention_scale=1., loss_coeff=1., layout=layout)
+        module = CompressedSparseAttention2(module=_source())
         query = torch.ones(1, 1, 2, 512)
-        with patch.object(attention_impl, "reference_sparse_attention") as reference:
-            with self.assertRaisesRegex(RuntimeError, "fused attention is required.*layer=0"):
-                module._run_sparse_attention(query, query, None, None, 0, 2, None, ((0, 2, 0, 2, 0),))
-            reference.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError, "deepseek_sparse_attention=.*cpu"):
+            module._run_sparse_attention(query, query, None, None, 0, 2, None, layout.segments)
+
+    def test_cann_rejects_partial_heads_and_hierarchical_selection(self):
+        """A matching physical shape cannot make these logical layouts ordinary TopK."""
+        segments = ((0, 2, 0, 2, 0),)
+        for options in ({"head_sharded": True}, {"candidate_pool": True}):
+            with self.subTest(options=options):
+                layout = DsaQueryLayout(segments=segments, **options)
+                with patch.object(sparse_ops, "supports_fused_attention_inputs", return_value=True):
+                    with self.assertRaisesRegex(ValueError, "ordinary TopK"):
+                        sparse_ops._cann_attention(self.query, self.key, None, None, torch.zeros(8), scale=1.,
+                                                   window=128, layout=layout, global_sequence_length=2)
 
     def test_cpu_baseline_never_loads_optional_operators(self):
         """The eager baseline produces gradients without querying optional packages."""
-        module = CompressedSparseAttention2(module=_source(), use_fused_ops=False)
+        module = CompressedSparseAttention2(module=_source())
         query = torch.ones(1, 1, 2, 512, requires_grad=True)
         with patch.object(
                 attention_ops, "_load_attention_ops", side_effect=AssertionError("native package queried"),
@@ -218,10 +213,11 @@ class TestSharedCompressedFusionPolicy(unittest.TestCase):
 
     def test_native_failure_is_not_converted_to_reference_execution(self):
         """A native exception is propagated after successful dispatch checks."""
-        module = CompressedSparseAttention2(module=_source(), use_fused_ops=True)
+        module = CompressedSparseAttention2(module=_source())
         query = torch.ones(1, 1, 2, 512)
-        with patch.object(attention_impl, "supports_fused_attention_inputs", return_value=True):
-            with patch.object(attention_impl, "sparse_flash_mla", side_effect=RuntimeError("native failure")):
+        with patch.object(sparse_ops, "_select_for_call", return_value=sparse_ops._cann_attention), patch.object(
+                sparse_ops, "supports_fused_attention_inputs", return_value=True):
+            with patch.object(sparse_ops, "sparse_flash_mla", side_effect=RuntimeError("native failure")):
                 with self.assertRaisesRegex(RuntimeError, "^native failure$"):
                     module._run_sparse_attention(query, query, None, None, 0, 2, None, ((0, 2, 0, 2, 0),))
 
@@ -255,53 +251,25 @@ class TestSharedCompressedFusionPolicy(unittest.TestCase):
                 else:
                     self.assertIsNone(native_main)
 
-    def test_replacement_config_selects_fused_kernels(self):
-        """Resolve the original baseline and fused kernels through the same replacement Target."""
-        for use_fused_ops in (False, True):
-            with self.subTest(use_fused_ops=use_fused_ops):
-                entry = PlanOverride(
-                    match="model.layers.*.self_attn",
-                    replace=ReplaceAction(
-                        kind="module", source_type="torch.nn.Module",
-                        implementation=Target(
-                            CompressedSparseAttention2,
-                            target_path="hyper_parallel.components.modules.CompressedSparseAttention2",
-                            use_fused_ops=use_fused_ops,
-                        ),
-                    ),
-                )
-                factory = entries_to_module_replacements([entry])[0].factory
-                source = _source(True)
-                parameters = {name: id(value) for name, value in source.named_parameters()}
-                module = factory(module=source, module_fqn="model.layers.0.self_attn", context={})
-                self.assertEqual(module.use_fused_ops, use_fused_ops)
-                self.assertEqual(module.indexer.use_fused, use_fused_ops)
-                self.assertEqual({name: id(value) for name, value in module.named_parameters()}, parameters)
-        default = CompressedSparseAttention2(module=_source(True))
-        self.assertFalse(default.use_fused_ops)
-        self.assertFalse(default.indexer.use_fused)
-        for value in ("false", "true", "auto", None, 0, 1):
-            with self.subTest(invalid=value), self.assertRaisesRegex(TypeError, "use_fused_ops"):
-                CompressedSparseAttention2(module=_source(), use_fused_ops=value)
-
-    def test_candidate_execution_is_rejected_without_reference_fallback(self):
-        """A candidate producer or consumer cannot enter its reference branch."""
-        for produces, consumes in ((True, False), (False, True)):
-            with self.subTest(produces=produces, consumes=consumes):
-                source = _source(True)
-                source.indexer.is_candidate_source = produces
-                source.indexer.uses_candidates = consumes
-                module = CompressedSparseAttention2(module=source, use_fused_ops=True)
-                with self.assertRaisesRegex(NotImplementedError, "candidate-pool"):
-                    module.indexer._select_indices(self.query, self.key, self.weights, None, 0, None, None, None)
+    def test_replacement_uses_process_configuration(self):
+        """The same CSA2 layer consults the active backend on every call."""
+        self.addCleanup(ops.set_backends, ops.get_backends())
+        module = CompressedSparseAttention2(module=_source(True))
+        for config in ({}, {"dsa_indexer": "native"}):
+            ops.set_backends(config)
+            indices, candidates = module.indexer._select_indices(
+                self.query, self.key, self.weights, None, 0, None, None, None,
+            )
+            torch.testing.assert_close(indices, self.indices)
+            self.assertIsNone(candidates)
+            self.assertIn(("dsa_indexer", "compressed_causal_topk", "native"), ops.used_backends())
 
     def test_zero_loss_does_not_require_an_unused_kernel(self):
         """A zero objective is not an attempted fused calculation."""
         query = self.query.clone().requires_grad_()
-        loss = loss_impl.shared_compressed_indexer_kl_loss(
+        loss = dsa_indexer_kl(
             query, self.key, self.weights, torch.ones(1, 1, 2, 128), self.key,
             self.indices, torch.zeros(1), attention_scale=1., loss_coeff=0.,
-            use_fused=True,
         )
         loss.backward()
         torch.testing.assert_close(loss, torch.tensor(0.))
@@ -374,10 +342,12 @@ class TestNaturalDocumentCompression(unittest.TestCase):
         """Compressed coordinates use cumulative complete blocks, not global token division."""
         packed = SharedCompressedPackedSequence(torch.tensor([0, 3, 8]), 0, 8, 8)
         packed = packed.prepare(torch.device("cpu"), (1, 2))
-        selected = attention.compressed_causal_topk(
+        selected = dsa_indexer(
             torch.ones(1, 8, 1, 2), torch.ones(1, 3, 2), torch.ones(1, 8, 1),
-            compress_ratio=2, sparse_count=3, query_segments=packed.indexer_segments(2),
-            minimum_key_indices=packed.minimum_key_indices(torch.device("cpu"), 2),
+            sparse_count=3, layout=DsaQueryLayout(
+                compress_ratio=2, segments=packed.indexer_segments(2),
+                minimum_key_indices=packed.minimum_key_indices(torch.device("cpu"), 2),
+            ),
         )
         expected = torch.tensor([[[-1, -1, -1], [0, -1, -1], [0, -1, -1], [-1, -1, -1],
                                   [1, -1, -1], [1, -1, -1], [1, 2, -1], [1, 2, -1]]], dtype=torch.int32)
@@ -401,19 +371,19 @@ class TestNaturalDocumentCompression(unittest.TestCase):
         self.assertTrue(attention_ops.supports_fused_attention_inputs(contract, 2, 128, 0))
         source = _source(True)
         source.compress_ratio = 2
-        module = CompressedSparseAttention2(module=source, use_fused_ops=True)
+        module = CompressedSparseAttention2(module=source)
         query = torch.ones(1, 1, 1, 512, requires_grad=True)
         key = torch.empty(1, 0, 512, requires_grad=True)
         indices = torch.empty(1, 1, 0, dtype=torch.int32)
-        with patch.object(attention_impl, "supports_fused_attention_inputs", return_value=True):
-            with patch.object(attention_impl, "sparse_flash_mla", return_value=query.transpose(1, 2)):
+        with patch.object(sparse_ops, "_select_for_call", return_value=sparse_ops._cann_attention), patch.object(
+                sparse_ops, "supports_fused_attention_inputs", return_value=True):
+            with patch.object(sparse_ops, "sparse_flash_mla", return_value=query.transpose(1, 2)):
                 output = module._run_sparse_attention(  # pylint: disable=protected-access
                     query, query, key, indices, 0, 1, None, ((0, 1, 0, 0, 1),),
                 )
         output.sum().backward()
         self.assertIsNotNone(key.grad)
         torch.testing.assert_close(key.grad, torch.zeros_like(key), rtol=0, atol=0)
-
 
     def test_bsnd_natural_document_start_and_bank_offsets(self):
         """Canonical K ID two belongs to raw document six, despite compact prefix routing."""
@@ -455,15 +425,16 @@ class TestNaturalDocumentCompression(unittest.TestCase):
         """Logical K is three for documents 3/3/2, even when this rank stores only two keys."""
         source = _source(True)
         source.compress_ratio = 2
-        module = CompressedSparseAttention2(module=source, use_fused_ops=True)
+        module = CompressedSparseAttention2(module=source)
         query = torch.ones(1, 1, 4, 512)
         bank = torch.ones(1, 2, 512)
         indices = torch.full((1, 4, 3), -1, dtype=torch.int32)
-        with patch.object(attention_impl, "supports_fused_attention_inputs", return_value=True):
-            with patch.object(attention_impl, "sparse_flash_mla", return_value=query.transpose(1, 2)) as native:
+        with patch.object(sparse_ops, "_select_for_call", return_value=sparse_ops._cann_attention), patch.object(
+                sparse_ops, "supports_fused_attention_inputs", return_value=True):
+            with patch.object(sparse_ops, "sparse_flash_mla", return_value=query.transpose(1, 2)) as native:
                 output = module._run_sparse_attention(  # pylint: disable=protected-access
                     query, query, bank, indices, 4, 8, None, ((0, 2, 1, 2, 1), (2, 4, 2, 3, 0)),
-                    raw_key_offset=3, main_key_offset=1, raw_document_starts=((0, 3), (2, 6)), global_key_length=3,
+                    raw_key_offset=3, main_key_offset=1, global_key_length=3,
                 )
         native.assert_called_once()
         torch.testing.assert_close(output, query.transpose(1, 2), rtol=0, atol=0)
@@ -497,16 +468,16 @@ class TestPackedCacheAttentionRouting(unittest.TestCase):
     def test_unfused_uses_reference_for_packed_multibatch_and_preserves_gradients(self):
         """Both KV producers and the sink receive the original reference gradient."""
         torch.manual_seed(37)
-        module = CompressedSparseAttention2(module=self.source, use_fused_ops=False)
+        module = CompressedSparseAttention2(module=self.source)
         query = torch.randn(2, 2, 3, 32, dtype=torch.bfloat16, requires_grad=True)
         raw = torch.randn(2, 1, 5, 32, dtype=torch.bfloat16, requires_grad=True)
         main = torch.randn(2, 3, 32, dtype=torch.bfloat16, requires_grad=True)
         raw_cache = CSA2CacheQuantizer("swa_kv").quantize(raw)
         main_cache = CSA2CacheQuantizer("main_kv").quantize(main)
         topk = torch.tensor([[[0, 1], [1, 2], [2, -1]], [[0, -1], [1, 1], [2, 0]]])
-        with patch.object(attention_impl, "reference_sparse_attention", wraps=reference_sparse_attention) as reference:
+        with patch.object(sparse_ops, "reference_sparse_attention", wraps=reference_sparse_attention) as reference:
             output = module._run_sparse_attention(  # pylint: disable=protected-access
-                query, raw_cache, main_cache, topk, 2, 5, None, ((0, 3, 0, 3, 0),),
+                query, raw_cache, main_cache, topk, 2, 5, None, ((0, 3, 0, 5, 0),),
             )
         reference.assert_called_once()
         self.assertIs(type(reference.call_args.args[1]), torch.Tensor)
@@ -516,9 +487,9 @@ class TestPackedCacheAttentionRouting(unittest.TestCase):
         raw_ref = CSA2CacheQuantizer.dequantize(raw_cache).detach().requires_grad_()
         main_ref = CSA2CacheQuantizer.dequantize(main_cache).detach().requires_grad_()
         sinks_ref = module.sinks.detach().requires_grad_()
-        bank, indices = module._build_sparse_indices(  # pylint: disable=protected-access
-            raw_ref, main_ref, topk, 3, 2, 5, None,
-        )
+        bank = torch.cat((raw_ref, main_ref.unsqueeze(1)), dim=2)
+        window = build_sliding_window_indices(2, 3, 3, query.device, query_offset=2, key_length=5)
+        indices = torch.cat((window, torch.where(topk >= 0, topk + 5, -1)), dim=-1)
         expected = reference_sparse_attention(query_ref, bank, indices, sinks_ref, .2)
         expected_gradients = torch.autograd.grad(
             expected.float().square().sum(), (query_ref, raw_ref, main_ref, sinks_ref),
@@ -530,7 +501,7 @@ class TestPackedCacheAttentionRouting(unittest.TestCase):
     def test_fused_decodes_packed_banks_before_original_smla_and_keeps_ste(self):
         """The fused call receives BF16 banks and its gradient reaches both producers."""
         self.source.compress_ratio = 2
-        module = CompressedSparseAttention2(module=self.source, use_fused_ops=True)
+        module = CompressedSparseAttention2(module=self.source)
         query = torch.ones(1, 2, 2, 32, dtype=torch.bfloat16, requires_grad=True)
         raw = torch.ones(1, 1, 3, 32, dtype=torch.bfloat16, requires_grad=True)
         main = torch.ones(1, 2, 32, dtype=torch.bfloat16, requires_grad=True)
@@ -542,8 +513,9 @@ class TestPackedCacheAttentionRouting(unittest.TestCase):
             return (q.transpose(1, 2) + raw_bank.mean(dim=2).unsqueeze(1)
                     + main_bank.mean(dim=1).view(1, 1, 1, 32) + sinks.view(1, 1, 2, 1))
 
-        with patch.object(attention_impl, "supports_fused_attention_inputs", return_value=True):
-            with patch.object(attention_impl, "sparse_flash_mla", side_effect=fused_stub) as fused:
+        with patch.object(sparse_ops, "_select_for_call", return_value=sparse_ops._cann_attention), patch.object(
+                sparse_ops, "supports_fused_attention_inputs", return_value=True):
+            with patch.object(sparse_ops, "sparse_flash_mla", side_effect=fused_stub) as fused:
                 output = module._run_sparse_attention(  # pylint: disable=protected-access
                     query, CSA2CacheQuantizer("swa_kv").quantize(raw), CSA2CacheQuantizer("main_kv").quantize(main),
                     topk, 0, 4, None, ((0, 2, 0, 2, 0),),
@@ -558,7 +530,7 @@ class TestPackedCacheAttentionRouting(unittest.TestCase):
 
     def test_fused_forward_shares_main_decode_without_teacher_gradients(self):
         """One layer reuses its decoded Main bank while shared storage remains packed."""
-        module = CompressedSparseAttention2(module=_source(index_source=True), use_fused_ops=True)
+        module = CompressedSparseAttention2(module=_source(index_source=True))
         query = torch.ones(1, 1, 2, 32, dtype=torch.bfloat16, requires_grad=True)
         main = torch.ones(1, 2, 32, dtype=torch.bfloat16, requires_grad=True)
         cache = CSA2CacheQuantizer("main_kv").quantize(main)
@@ -587,8 +559,11 @@ class TestPackedCacheAttentionRouting(unittest.TestCase):
                            prepare_document_inputs=Mock(return_value=document),
                            prepare_attention_inputs=Mock(return_value=None),
                            exchange_attention=Mock(return_value=inputs), _project_output=lambda output, *_args: output),
-            patch.object(attention_impl, "supports_fused_attention_inputs", return_value=True),
-            patch.object(attention_impl, "sparse_flash_mla", side_effect=attention_stub) as attention_call,
+            patch.object(sparse_ops, "_select_for_call", return_value=sparse_ops._cann_attention), patch.object(
+                sparse_ops, "supports_fused_attention_inputs", return_value=True),
+            patch.object(sparse_ops, "sparse_flash_mla", side_effect=attention_stub) as attention_call,
+            patch.object(loss_impl, "_select_for_call", return_value=loss_impl._cann_kl),
+            patch.object(loss_impl, "_indexer_kl_input_error", return_value=None),
             patch.object(loss_impl, "validate_fused_kl_inputs"),
             patch.object(loss_impl, "sparse_lightning_indexer_kl_loss", side_effect=teacher_stub) as teacher_call,
             patch.object(cache_ops, "dequantize_main_kv", wraps=cache_ops.dequantize_main_kv) as decode,
@@ -630,12 +605,12 @@ class TestPackedCacheIndexerKL(unittest.TestCase):
                                 [[3, 0, -1], [1, 4, 2], [-1, -1, -1]]])
         options = {"attention_scale": .25, "loss_coeff": .7, "query_chunk_size": 2}
 
-        dense_loss = loss_impl.shared_compressed_indexer_kl_loss(
+        dense_loss = dsa_indexer_kl(
             *dense_inputs, teacher_query, dense_main, indices, sinks, **options,
         )
         with patch.object(loss_impl.CSA2CacheQuantizer, "dequantize", side_effect=AssertionError("dense KL read")):
             with patch.object(cache_ops, "dequantize_main_kv", wraps=cache_ops.dequantize_main_kv) as unpack:
-                packed_loss = loss_impl.shared_compressed_indexer_kl_loss(
+                packed_loss = dsa_indexer_kl(
                     query, key, weights, teacher_query, cache, indices, sinks, **options,
                 )
         self.assertEqual(unpack.call_count, 2)
@@ -678,12 +653,12 @@ class TestPackedCacheIndexerKL(unittest.TestCase):
                     students = inputs[:3]
                     teachers = (main, inputs[3], inputs[6])
                     with patch.object(loss_impl, "_MAX_FP32_BANK_BYTES", 0):
-                        old_loss = loss_impl.shared_compressed_indexer_kl_loss(*inputs, **options)
+                        old_loss = dsa_indexer_kl(*inputs, **options)
                     old_grads = torch.autograd.grad(old_loss, (*students, *teachers), allow_unused=True)
                     with patch.object(cache_ops, "dequantize_main_kv", wraps=cache_ops.dequantize_main_kv) as codec:
                         with patch.object(loss_impl.CSA2CacheQuantizer, "dequantize_selected",
                                           side_effect=AssertionError("repeated selected decode")):
-                            new_loss = loss_impl.shared_compressed_indexer_kl_loss(*inputs, **options)
+                            new_loss = dsa_indexer_kl(*inputs, **options)
                     new_grads = torch.autograd.grad(new_loss, (*students, *teachers), allow_unused=True)
 
                     self.assertEqual(codec.call_count, 1)
@@ -736,7 +711,7 @@ class TestPackedCacheIndexerKL(unittest.TestCase):
                                       wraps=loss_impl.CSA2CacheQuantizer.dequantize) as full:
                         with patch.object(loss_impl.CSA2CacheQuantizer, "dequantize_selected",
                                           wraps=loss_impl.CSA2CacheQuantizer.dequantize_selected) as selected:
-                            loss = loss_impl.shared_compressed_indexer_kl_loss(*inputs, **options)
+                            loss = dsa_indexer_kl(*inputs, **options)
                 self.assertTrue(torch.isfinite(loss))
                 self.assertEqual(full.call_count, int(full_decode))
                 self.assertEqual(selected.call_count, 0 if full_decode else 3)
@@ -746,11 +721,11 @@ class TestPackedCacheIndexerKL(unittest.TestCase):
         inputs, main = self._low_precision_inputs(torch.bfloat16, teacher_length=0)
         options = {"attention_scale": .25, "loss_coeff": .7, "query_chunk_size": 2}
         dense_inputs = (*inputs[:4], torch.zeros_like(inputs[1]), *inputs[5:])
-        expected = loss_impl.shared_compressed_indexer_kl_loss(*dense_inputs, **options)
+        expected = dsa_indexer_kl(*dense_inputs, **options)
         expected_grads = torch.autograd.grad(expected, inputs[:3])
         with patch.object(loss_impl.CSA2CacheQuantizer, "dequantize", side_effect=AssertionError("empty full read")):
             with patch.object(cache_ops, "dequantize_main_kv", side_effect=AssertionError("empty codec read")):
-                observed = loss_impl.shared_compressed_indexer_kl_loss(*inputs, **options)
+                observed = dsa_indexer_kl(*inputs, **options)
         observed_grads = torch.autograd.grad(observed, (*inputs[:3], main), allow_unused=True)
         torch.testing.assert_close(observed, expected, rtol=0, atol=0)
         for actual, reference in zip(observed_grads[:3], expected_grads):
@@ -775,7 +750,7 @@ class TestPackedCacheIndexerKL(unittest.TestCase):
                                   side_effect=AssertionError("empty full read")):
                     with patch.object(loss_impl.CSA2CacheQuantizer, "dequantize_selected",
                                       side_effect=AssertionError("empty selected read")):
-                        loss = loss_impl.shared_compressed_indexer_kl_loss(
+                        loss = dsa_indexer_kl(
                             query, key, weights, teacher_query, cache, indices, sinks,
                             attention_scale=.25, loss_coeff=.7, query_chunk_size=2,
                         )
@@ -795,12 +770,14 @@ class TestPackedCacheIndexerKL(unittest.TestCase):
         cache = CSA2CacheQuantizer("main_kv").quantize(main)
         indices = torch.tensor([[[0, 2], [1, 4]]], dtype=torch.int32)
         sinks = torch.zeros(2, requires_grad=True)
-        with patch.object(loss_impl, "validate_fused_kl_inputs") as validate:
+        with patch.object(loss_impl, "_select_for_call", return_value=loss_impl._cann_kl), patch.object(
+                loss_impl, "_indexer_kl_input_error", return_value=None), patch.object(
+                loss_impl, "validate_fused_kl_inputs") as validate:
             with patch.object(loss_impl, "sparse_lightning_indexer_kl_loss", return_value=query.sum()) as fused:
                 with patch.object(cache_ops, "dequantize_main_kv", wraps=cache_ops.dequantize_main_kv) as unpack:
-                    result = loss_impl.shared_compressed_indexer_kl_loss(
+                    result = dsa_indexer_kl(
                         query, key, weights, teacher_query, cache, indices, sinks,
-                        attention_scale=.25, loss_coeff=.7, query_segments=((0, 2, 0, 5, 0),), use_fused=True,
+                        attention_scale=.25, loss_coeff=.7, layout=DsaQueryLayout(segments=((0, 2, 0, 5, 0),)),
                     )
         validate.assert_called_once()
         fused.assert_called_once()
@@ -909,17 +886,15 @@ class TestCSA2Family(unittest.TestCase):
 
     def test_source_identity_and_local_tp_cp_class_entries(self) -> None:
         """Source state survives local, TP and CP class selection."""
-        for cp_size, tp_size, fused in product((1, 2), (1, 2), (False, True)):
-            if tp_size > 1 and fused:
-                continue
-            with self.subTest(cp=cp_size, tp=tp_size, fused=fused):
+        for cp_size, tp_size in product((1, 2), (1, 2)):
+            with self.subTest(cp=cp_size, tp=tp_size):
                 source = CompressedSparseAttention2(module=_source(True))
                 source.register_buffer("calibration", torch.ones(1), persistent=False)
                 source.sinks.requires_grad_(False)
                 source.eval()
                 source.indexer.q_b_proj.train()
                 selected = CompressedSparseAttention2(
-                    module=source, context={"cp_size": cp_size, "tp_size": tp_size}, use_fused_ops=fused,
+                    module=source, context={"cp_size": cp_size, "tp_size": tp_size},
                 )
                 expected = "cp" if cp_size > 1 else "tp" if tp_size > 1 else "local"
                 expected_class = {"local": family.QuantizedCompressedSparseAttention2Module,
@@ -929,7 +904,6 @@ class TestCSA2Family(unittest.TestCase):
                 self.assertEqual(resolved.variant, expected)
                 self.assertIs(resolved.constructor, expected_class)
                 self.assertIs(type(selected), expected_class)
-                self.assertEqual(selected.use_fused_ops, fused)
                 self.assertEqual(source.state_dict().keys(), selected.state_dict().keys())
                 for name, parameter in source.named_parameters():
                     self.assertIs(selected.get_parameter(name), parameter)
@@ -955,7 +929,7 @@ class TestCSA2Family(unittest.TestCase):
                 }}},
                 "plan_overrides": [{"match": "attn", "replace": {"kind": "module", "implementation": {
                     "_target_": "hyper_parallel.components.modules.CompressedSparseAttention2",
-                    "linear_format": fmt, "quantized_linears": names, "use_fused_ops": True,
+                    "linear_format": fmt, "quantized_linears": names,
                 }}}],
             })
             policy = config.training.low_precision
@@ -984,7 +958,6 @@ class TestCSA2Family(unittest.TestCase):
                     self.assertFalse(selected.training)
                     self.assertFalse(selected.q_a_proj.weight.requires_grad)
                     self.assertEqual(isinstance(selected, family.CPCompressedSparseAttention2), cp_size > 1)
-                    self.assertTrue(selected.use_fused_ops)
                     self.assertIs(selected._main_kv_qat_strategy.format_config, policy.main_kv)
                     self.assertIs(selected._swa_kv_qat_strategy.format_config, policy.swa_kv)
                     if index_source:
@@ -1153,7 +1126,7 @@ class TestCSA2Family(unittest.TestCase):
         with self.assertRaises((ValueError, TypeError)):
             CompressedSparseAttention2(module=source, use_fused_ops="true")
         with self.assertRaisesRegex(NotImplementedError, "TP=1"):
-            CompressedSparseAttention2(module=source, context={"tp_size": 2}, use_fused_ops=True)
+            CompressedSparseAttention2(module=source, context={"tp_size": 2}, indexer_load_balance="zigzag")
         cp = CompressedSparseAttention2(module=source, context={"cp_size": 2})
         with self.assertRaisesRegex(RuntimeError, "must be bound"):
             cp.query_partition(2, torch.arange(2).unsqueeze(0))

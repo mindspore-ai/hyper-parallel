@@ -32,10 +32,8 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.co
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.document_layout import (
     SharedCompressedPackedSequence,
 )
-from hyper_parallel.components.modules.attention.compressed_sparse_attention2.indexer import (
-    compressed_causal_topk,
-    needs_torch_210_workaround,
-)
+from hyper_parallel.components.ops import DsaQueryLayout, dsa_indexer, ops
+from hyper_parallel.components.ops.impl.dsa._utils import needs_symbolic_matmul_workaround
 from hyper_parallel.data.batching.runtime_input import IndexedBoundaryResolver, OnlineBoundaryResolver
 from hyper_parallel.models.deepseek_v41.adapter.data.runtime import DeepseekV41Runtime
 
@@ -66,10 +64,13 @@ def _loss(model, model_inputs):
     _, key = model(hidden, embeddings, block_plan=plan)
     query = hidden.unsqueeze(2)
     weights = hidden.new_ones((1, sequence_length, 1))
-    indices = compressed_causal_topk(
-        query, key, weights, compress_ratio=2, sparse_count=2,
-        minimum_key_indices=packed.minimum_key_indices(hidden.device, 2),
-        causal_upper=packed.causal_key_upper_bounds(hidden.device, 2),
+    indices = dsa_indexer(
+        query, key, weights, sparse_count=2,
+        layout=DsaQueryLayout(
+            compress_ratio=2,
+            minimum_key_indices=packed.minimum_key_indices(hidden.device, 2),
+            causal_upper=packed.causal_key_upper_bounds(hidden.device, 2),
+        ),
     ).long()
     gathered = key.index_select(1, indices.clamp_min(0).reshape(-1)).reshape(1, sequence_length, 2, -1)
     return gathered.masked_fill((indices < 0).unsqueeze(-1), 0).sum()
@@ -84,7 +85,7 @@ class TestGraphDocumentBlocks(unittest.TestCase):
         self.device = torch.device("cpu")
         self.hidden = torch.arange(24, dtype=torch.float64).reshape(1, 12, 2) / 20
         self.attention = Mock(
-            spec=CompressedSparseAttention2Module, compress_ratio=2, use_fused_ops=False,
+            spec=CompressedSparseAttention2Module, compress_ratio=2, sinks=torch.zeros(1),
             candidate_source_layer_idx=None,
         )
         self.attention_model = Mock(spec=torch.nn.Module)
@@ -113,10 +114,13 @@ class TestGraphDocumentBlocks(unittest.TestCase):
 
         query = torch.ones(1, 12, 1, 2)
         key = torch.ones(1, 5, 2)
-        indices = compressed_causal_topk(
-            query, key, torch.ones(1, 12, 1), compress_ratio=2, sparse_count=2,
-            minimum_key_indices=packed.minimum_key_indices(self.device, 2),
-            causal_upper=packed.causal_key_upper_bounds(self.device, 2),
+        indices = dsa_indexer(
+            query, key, torch.ones(1, 12, 1), sparse_count=2,
+            layout=DsaQueryLayout(
+                compress_ratio=2,
+                minimum_key_indices=packed.minimum_key_indices(self.device, 2),
+                causal_upper=packed.causal_key_upper_bounds(self.device, 2),
+            ),
         )
         self.assertEqual(packed.compressed_key_length(2), 5)
         self.assertEqual(indices[0, 3].tolist(), [-1, -1])
@@ -159,6 +163,7 @@ class TestGraphDocumentBlocks(unittest.TestCase):
 
     def test_automatic_document_blocks_respect_attention_and_data(self):
         """Keep existing graph input structure for Online or unsupported attention paths."""
+        self.addCleanup(ops.set_backends, ops.get_backends())
         scenarios = (
             (OnlineBoundaryResolver(), 1, False, None, True),
             (IndexedBoundaryResolver(None), 2, False, None, True),
@@ -171,7 +176,7 @@ class TestGraphDocumentBlocks(unittest.TestCase):
                               dynamic=dynamic):
                 self.batch_runtime.boundary_resolver = resolver
                 self.batch_runtime.parallel_context.cp_world_size = cp_size
-                self.attention.use_fused_ops = fused
+                ops.set_backends({"dsa_indexer": "cann" if fused else "native"})
                 self.attention.candidate_source_layer_idx = candidate
                 effective = self.runtime.configure_graph_inputs(
                     {}, dynamic=dynamic, model=self.attention_model, batch_runtime=self.batch_runtime,
@@ -230,7 +235,7 @@ def _attention(ratio, topk, indexer_loss_coeff=0.0):
     config.v41_index_source_layer_ids = [0]
     config.v41_candidate_source_layer_id = -1
     config.v41_indexer_loss_coeff = indexer_loss_coeff
-    model = CompressedSparseAttention2Module(config=config, layer_idx=0, use_fused_ops=False).train()
+    model = CompressedSparseAttention2Module(config=config, layer_idx=0).train()
     # The source attention allocates its sinks uninitialised; weight loading zeroes them.
     with torch.no_grad():
         model.sinks.zero_()
@@ -315,20 +320,21 @@ class TestGraphAttentionReplay(unittest.TestCase):
                     compiled.zero_grad()
             self.assertEqual(capture.call_count, 1)
 
-    def test_torch_210_workaround_requires_symbolic_capture(self):
+    def test_matmul_workaround_requires_symbolic_capture(self):
         """A symbolic length outside make_fx must also use native operators."""
         lengths = []
 
         def probe(tensor):
             length = tensor.shape[0]
             lengths.append(length)
-            self.assertFalse(needs_torch_210_workaround(8))
-            self.assertEqual(needs_torch_210_workaround(length), torch.__version__.startswith("2.10."))
+            self.assertFalse(needs_symbolic_matmul_workaround(8))
+            affected = torch.__version__.startswith(("2.10.", "2.12."))
+            self.assertEqual(needs_symbolic_matmul_workaround(length), affected)
             return tensor
 
         make_fx(probe, tracing_mode="symbolic")(torch.randn(8))
         self.assertIsInstance(lengths[0], torch.SymInt)
-        self.assertFalse(needs_torch_210_workaround(lengths[0]))
+        self.assertFalse(needs_symbolic_matmul_workaround(lengths[0]))
 
     def test_replay_above_topk_threshold(self):
         """Vary the compressed bank length while the selection width stays fixed."""

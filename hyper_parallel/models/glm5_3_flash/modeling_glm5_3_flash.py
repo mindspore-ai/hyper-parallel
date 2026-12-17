@@ -21,7 +21,6 @@ from typing import Any
 
 import torch
 from torch import nn
-from torch.nn import functional as F
 from transformers.models.glm5_next.modeling_glm5_next import (
     Glm5NextForConditionalGeneration as HFGlm5NextForConditionalGeneration,
     Glm5NextModel as HFGlm5NextModel, Glm5NextPreTrainedModel,
@@ -30,7 +29,7 @@ from transformers.models.glm5_next.modeling_glm5_next import (
 )
 
 from hyper_parallel.components.functional.linear_attention_convolution import (
-    fused_causal_conv1d, packed_causal_conv1d, run_causal_short_conv, validate_causal_convolution,
+    run_causal_short_conv, validate_causal_convolution,
 )
 from hyper_parallel.components.modules.attention.kimi_delta_attention.cp_kimi_delta_attention import (
     CPKimiDeltaAttentionModule,
@@ -44,7 +43,7 @@ from hyper_parallel.components.functional.mhc_pre import mhc_pre
 from hyper_parallel.components.modules.attention.kpool_sparse_attention.kpool_sparse_attention import (
     KPoolSparseAttentionModule,
 )
-from hyper_parallel.components.ops import mhc_post
+from hyper_parallel.components.ops import causal_conv1d, mhc_post
 
 
 class _GlmKDASource:
@@ -79,10 +78,6 @@ class _GlmKDASource:
 
     def _validate_local_contract(self) -> None:
         validate_causal_convolution(self.conv1d)
-        if self.backend not in ("eager", "triton", "ascendc"):
-            raise ValueError("KDA backend must be eager, triton or ascendc")
-        if self.backend != "eager" and (self.head_dim != 128 or self.chunk_size != 64):
-            raise ValueError("Fused GLM KDA requires K=V=128 and chunk_size=64")
         if self.lower_bound is None or self.lower_bound >= 0:
             raise ValueError("GLM KDA requires its lower-bounded gate")
 
@@ -93,7 +88,7 @@ class _GlmKDASource:
     def convolve_inputs(self, operands: tuple, info: Any) -> tuple:
         """Apply the source's single depthwise convolution before splitting Q/K/V."""
         mixed = run_causal_short_conv(torch.cat(operands, dim=-1), self.conv1d,
-                                      sequence_info=info, backend=self.conv_backend)
+                                      sequence_info=info)
         return mixed.split((self.key_dim, self.key_dim, self.value_dim), dim=-1)
 
 
@@ -104,10 +99,10 @@ class GlmKimiDeltaAttentionModule(_GlmKDASource, KimiDeltaAttentionModule):
 class CPGlmKimiDeltaAttentionModule(_GlmKDASource, CPKimiDeltaAttentionModule):
     """Reuse KDA pure Ulysses; slice the GLM combined convolution by Q/K/V bank."""
 
-    def __init__(self, *, module: nn.Module, backend: str = "eager", module_fqn: str = "",
+    def __init__(self, *, module: nn.Module, module_fqn: str = "",
                  context: Any = None, ulysses_degree: None = None) -> None:
         """Keep pure Ulysses explicit when the planner constructs this member directly."""
-        super().__init__(module=module, backend=backend, module_fqn=module_fqn,
+        super().__init__(module=module, module_fqn=module_fqn,
                          context=context, ulysses_degree=ulysses_degree)
 
     def _convolve_local_heads(self, operands: tuple, info: Any) -> tuple:
@@ -119,15 +114,7 @@ class CPGlmKimiDeltaAttentionModule(_GlmKDASource, CPKimiDeltaAttentionModule):
             start = (bank * self.cp_size + self.cp_rank) * channels
             weight = conv.weight.narrow(0, start, channels)
             bias = None if conv.bias is None else conv.bias.narrow(0, start, channels)
-            if info is not None:
-                output = packed_causal_conv1d(tensor, conv, info, weight=weight, bias=bias, backend=self.conv_backend)
-            elif self.conv_backend != "eager":
-                output = fused_causal_conv1d(tensor, weight, bias, backend=self.conv_backend,
-                                             dilation=conv.dilation[0])
-            else:
-                output = torch.conv1d(tensor.transpose(1, 2), weight, bias, stride=conv.stride,
-                                      padding=conv.padding, dilation=conv.dilation, groups=channels)
-                output = F.silu(output[:, :, :tensor.shape[1]].transpose(1, 2))
+            output = causal_conv1d(tensor, weight, bias, info, dilation=conv.dilation[0])
             convolved.append(output)
         return *convolved, gate, beta
 
@@ -265,7 +252,7 @@ class Glm5NextForConditionalGeneration(HFGlm5NextForConditionalGeneration):
         """Use the original HF parameter names and initialization lifecycle."""
         # Skip the stock constructor: it would allocate a second vision/text tree.
         Glm5NextPreTrainedModel.__init__(self, config)  # pylint: disable=non-parent-init-called
-        for name in ("linear_attention_backend", "mhc_backend"):
+        for name in ("use_linear_attention_module", "mhc_backend"):
             if hasattr(config, name):
                 setattr(config.text_config, name, getattr(config, name))
         self.model = Glm5NextModel(config)

@@ -22,15 +22,13 @@ from typing import Any, Protocol
 import torch
 from torch.nn import functional as F
 
-from hyper_parallel.components.functional.npu_fusion_attention import (
-    npu_fusion_attention_forward,
-    resolve_packed_sequence_lengths,
-)
+from hyper_parallel.components.attention_layout import resolve_packed_sequence_lengths
 
 from ..factory import _select_for_call
 from ..registry import OpRegistry
 from ..spec import OpSpec
 from .._dependency import require_package, require_symbol
+from ._fusion_attention import fusion_attention
 from .dsa._utils import packed_segments
 
 
@@ -133,7 +131,8 @@ def _dense_attention(
         raise ValueError("Packed query and key lengths must contain the same number of segments")
     attention_mask = _dense_mask(attention_mask, k_len, lengths is not None)
     causal = kwargs.get("is_causal", getattr(module, "is_causal", True))
-    if q_len != k_len and attention_mask is not None and attention_mask.ndim >= 3 and lengths is None:
+    if (q_len != k_len and attention_mask is not None and attention_mask.ndim >= 3
+            and lengths is None and kwargs.get("query_offset") is None):
         # CP masks already encode the query's global offset.
         causal = False
     window = _dense_window(module, q_len, k_len, causal, kwargs)
@@ -256,7 +255,8 @@ class MultiLatentAttentionStatsFn(Protocol):
 
     def __call__(
         self, x: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
-        query_ends: torch.Tensor, key_ends: torch.Tensor, *, scale: float, need_stats: bool,
+        query_ends: torch.Tensor | tuple[int, ...], key_ends: torch.Tensor | tuple[int, ...],
+        *, scale: float, need_stats: bool,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Return BSND output and optional H,T,1 softmax maximum and exponential sum.
 
@@ -306,8 +306,8 @@ def multi_latent_attention_with_stats(
     x: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    query_ends: torch.Tensor,
-    key_ends: torch.Tensor,
+    query_ends: torch.Tensor | tuple[int, ...],
+    key_ends: torch.Tensor | tuple[int, ...],
     *,
     scale: float,
     need_stats: bool,
@@ -350,7 +350,7 @@ def _sdpa(x: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tens
 
 
 def _npu(x: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
-    output, _ = npu_fusion_attention_forward(
+    output, _ = fusion_attention(
         None, x, key, value, attention_mask=None,
         dropout=0.0, scaling=x.shape[-1] ** -0.5, is_causal=False, sparse_mode=0,
         pre_tokens=2147483647, next_tokens=2147483647,
@@ -502,11 +502,32 @@ def _npu_dense(
         causal_mask = _causal_mask(x, key, window, query_offset)
         mask = causal_mask if mask is None else causal_mask & mask
         causal = False
-    output, _ = npu_fusion_attention_forward(
+    output, _ = fusion_attention(
         None, x, key, value, mask, dropout=dropout, scaling=scale,
         is_causal=causal, sliding_window=window, **options,
     )
     return output
+
+
+def _npu_mla(
+    x: torch.Tensor, key: torch.Tensor, value: torch.Tensor, mask: torch.Tensor | None,
+    *, causal: bool, scale: float, dropout: float, window: int | None,
+    lengths: AttentionLengths | None, query_offset: int | None,
+) -> torch.Tensor:
+    """Preserve the latent projection's precision through the fused attention VJP."""
+    output_dtype = x.dtype
+    if output_dtype == torch.bfloat16:
+        x, key, value = x.float(), key.float(), value.float()
+    output = _npu_dense(
+        x, key, value, mask, causal=causal, scale=scale, dropout=dropout,
+        window=window, lengths=lengths, query_offset=query_offset,
+    )
+    return output.to(output_dtype) if output_dtype == torch.bfloat16 else output
+
+
+def _load_npu_mla() -> DenseAttentionFn:
+    require_symbol(require_package("torch_npu"), "npu_fusion_attention")
+    return _npu_mla
 
 
 def _load_npu_dense() -> DenseAttentionFn:
@@ -518,15 +539,17 @@ def _npu_mla_with_stats(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    query_ends: torch.Tensor,
-    key_ends: torch.Tensor,
+    query_ends: torch.Tensor | tuple[int, ...],
+    key_ends: torch.Tensor | tuple[int, ...],
     *,
     scale: float,
     need_stats: bool,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Run one TND FA and return dense-indexer statistics."""
-    query_ends, key_ends = query_ends.tolist(), key_ends.tolist()
-    q_flat, k_flat, v_flat = (tensor.flatten(0, 1) for tensor in (query, key, value))
+    query_ends = query_ends.tolist() if isinstance(query_ends, torch.Tensor) else query_ends
+    key_ends = key_ends.tolist() if isinstance(key_ends, torch.Tensor) else key_ends
+    dtype = torch.float32 if query.dtype == torch.bfloat16 else query.dtype
+    q_flat, k_flat, v_flat = (tensor.flatten(0, 1).to(dtype) for tensor in (query, key, value))
     num_heads = q_flat.shape[1]
     causal_mask = torch.ones((2048, 2048), dtype=torch.bool, device=query.device).triu(diagonal=1)
     # The native training kernel is optional outside the Ascend backend.
@@ -538,7 +561,7 @@ def _npu_mla_with_stats(
         pre_tockens=1048576, next_tockens=0, keep_prob=1.0, inner_precise=0,
         actual_seq_qlen=query_ends, actual_seq_kvlen=key_ends, sparse_mode=3,
     )
-    output = result[0].reshape(*query.shape[:3], value.shape[-1])
+    output = result[0].to(query.dtype).reshape(*query.shape[:3], value.shape[-1])
     if not need_stats:
         return output, None, None
 
@@ -562,7 +585,8 @@ def _make_mla_stats_reference(*, sdpa: bool = False) -> MultiLatentAttentionStat
     """Build packed MLA attention with optional detached softmax statistics."""
     def run(
         x: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
-        query_ends: torch.Tensor, key_ends: torch.Tensor, *, scale: float, need_stats: bool,
+        query_ends: torch.Tensor | tuple[int, ...], key_ends: torch.Tensor | tuple[int, ...],
+        *, scale: float, need_stats: bool,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Return packed MLA output and optional detached teacher statistics."""
         q_flat, k_flat, v_flat = (tensor.flatten(0, 1).transpose(0, 1) for tensor in (x, key, value))
@@ -617,7 +641,8 @@ def register_attention(registry: OpRegistry) -> None:
         registry.register_impl(
             spec, name="sdpa", devices=("cpu", "cuda"), load=lambda: _make_dense_reference(_sdpa_dense),
         )
-        registry.register_impl(spec, name="torch_npu", devices=("npu",), load=_load_npu_dense)
+        load = _load_npu_mla if spec is MULTI_LATENT_ATTENTION else _load_npu_dense
+        registry.register_impl(spec, name="torch_npu", devices=("npu",), load=load)
     registry.register_impl(
         MULTI_LATENT_ATTENTION_WITH_STATS, name="native", devices=("cpu", "cuda", "npu"),
         load=_make_mla_stats_reference,

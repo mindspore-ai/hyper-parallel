@@ -33,6 +33,7 @@ from torch.utils.checkpoint import checkpoint
 
 from hyper_parallel import init_device_mesh
 from hyper_parallel.components.modules import GatedDeltaNet
+from hyper_parallel.components.ops import ops
 from hyper_parallel.distributed.context_parallel.wrappers import sdpa_hf_cp_wrapper
 from tests.torch.context_parallel._test_linear_tnd import _bind_family
 
@@ -102,8 +103,6 @@ class _Attention(nn.Module):
         return self.out_proj(output.transpose(1, 2).reshape(batch, length, 16))
 
 
-
-
 def run_case(mesh: Any, device: torch.device, backend: str, recompute: bool) -> None:
     """Compare mixed-CP outputs, input gradients and every parameter gradient.
 
@@ -118,13 +117,17 @@ def run_case(mesh: Any, device: torch.device, backend: str, recompute: bool) -> 
     gdn = _GDN(128 if backend == "triton" else 8).to(device=device, dtype=dtype)
     attention = _Attention().to(device=device, dtype=dtype)
     reference_gdn, reference_attention = copy.deepcopy(gdn), copy.deepcopy(attention)
-    local_gdn = _bind_family(GatedDeltaNet, mesh, module=gdn, backend=backend)
-    full_gdn = GatedDeltaNet(module=reference_gdn, backend="eager")
+    local_gdn = _bind_family(GatedDeltaNet, mesh, module=gdn, state_backend=backend)
+    full_gdn = GatedDeltaNet(module=reference_gdn)
     attention.forward = sdpa_hf_cp_wrapper(attention, None, None, mesh, None)
     full_input = torch.randn(1, 64 * mesh.size(), 16, device=device, dtype=dtype, requires_grad=True)
     local_input = full_input.detach().chunk(mesh.size(), dim=1)[mesh.get_local_rank()].clone().requires_grad_()
 
+    ops.set_backends({"gdn": "native", "causal_conv1d": "native"})
     reference = reference_attention(full_input + full_gdn(full_input))
+    reference.float().square().sum().backward()
+    assert ("gdn", "zero_state", "native") in ops.used_backends(), f"Unexpected ops {ops.used_backends()}"
+    ops.set_backends({"causal_conv1d": "native"})
     if recompute:
         hidden = checkpoint(local_gdn, local_input, use_reentrant=False)
         actual = checkpoint(attention, local_input + hidden, use_reentrant=False)
@@ -135,8 +138,8 @@ def run_case(mesh: Any, device: torch.device, backend: str, recompute: bool) -> 
     torch.testing.assert_close(actual, expected, **tolerance)
     # Sum local objectives; do not divide by CP here. This tests the collective
     # Jacobians independently of the trainer's global token-loss normalization.
-    reference.float().square().sum().backward()
     actual.float().square().sum().backward()
+    assert ("causal_conv1d", "standard", "native") in ops.used_backends(), f"Unexpected ops {ops.used_backends()}"
     torch.testing.assert_close(
         local_input.grad, full_input.grad.chunk(mesh.size(), dim=1)[mesh.get_local_rank()], **tolerance,
     )
@@ -169,11 +172,13 @@ def run_distributed(communication_backend: str, gdn_backend: str) -> None:
     else:
         device = torch.device("cpu")
     dist.init_process_group(communication_backend, timeout=timedelta(seconds=120))
+    previous = ops.get_backends()
     try:
         mesh = init_device_mesh(device.type, (dist.get_world_size(),), mesh_dim_names=("cp",))
         for recompute in (False, True):
             run_case(mesh, device, gdn_backend, recompute)
     finally:
+        ops.set_backends(previous)
         dist.destroy_process_group()
 
 

@@ -22,7 +22,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from hyper_parallel.components.functional.sparse_flash_mla import CSATNDPlan
+from hyper_parallel.components.csa_layout import CSATNDPlan
 
 from hyper_parallel.components.ops import pooled_indexer, select_block_routes
 from hyper_parallel.core.activation_memory.api import checkpoint_exclude_wrapper

@@ -24,10 +24,10 @@ from torch.nn import functional as F
 
 from hyper_parallel.components.checkpoint import InterleaveQKV
 from hyper_parallel.components.checkpoint.weight_conversion import WeightConverter
-from hyper_parallel.components.functional.gated_delta_net import chunk_gated_delta_rule
+from hyper_parallel.components.ops import gdn
 from hyper_parallel.components.functional.linear_attention_convolution import (
     validate_causal_convolution,
-    run_causal_short_conv, validate_conv_backend,
+    run_causal_short_conv,
 )
 from hyper_parallel.components.modules.attention.linear_attention_utils.layer_adapter import (
     adopt_source_parameters, copy_unbound_linear_attention, prepare_linear_attention_input,
@@ -63,15 +63,12 @@ class GatedDeltaNetModule(nn.Module):
     """Local GDN projections, convolution, GVA, gates, recurrence and output."""
 
     def __init__(self, *, config: Any = None, module: nn.Module | None = None,
-                 backend: str = "eager", conv_backend: str | None = None,
                  chunk_size: int = 64, input_layout: str = "BSH") -> None:
         """Construct local parameters or convert source QKV rows, retaining checkpoint names."""
         super().__init__()
         if (config is None) == (module is None):
             raise ValueError("GDN requires exactly one of config or module")
         self.config = config if module is None else getattr(module, "config", None)
-        self.backend = backend
-        self.conv_backend = validate_conv_backend(backend if conv_backend is None else conv_backend)
         self.chunk_size, self.input_layout = chunk_size, input_layout
         self._config_initialization = module is None or getattr(module, "_config_initialization", False)
         if module is None:
@@ -82,10 +79,6 @@ class GatedDeltaNetModule(nn.Module):
         if self.num_v_heads % self.num_k_heads:
             raise ValueError("GDN value heads must be divisible by query heads")
         self._configure_qkv_layout(module)
-        if self.backend not in ("eager", "triton", "ascendc"):
-            raise ValueError("GDN backend must be eager, triton or ascendc")
-        if self.backend != "eager" and (self.head_k_dim != 128 or self.head_v_dim != 128 or chunk_size != 64):
-            raise ValueError("Fused GDN requires K=V=128 and chunk_size=64")
         if self.activation not in ("silu", "swish"):
             raise NotImplementedError("GDN family implements SiLU/Swish convolution")
 
@@ -220,28 +213,16 @@ class GatedDeltaNetModule(nn.Module):
         dt_bias = self.dt_bias if dt_bias is None else dt_bias
         beta = beta_logits.sigmoid()
         decay = -a_log.float().exp() * F.softplus(decay_logits.float() + dt_bias)
-        groups = self.num_v_heads // self.num_k_heads
-        if groups > 1 and self.backend == "eager":
-            # The native GVA kernels index shared Q/K directly. Existing eager
-            # and Triton state kernels still require matched head counts.
-            query = query.repeat_interleave(groups, dim=2)
-            key = key.repeat_interleave(groups, dim=2)
         return query, key, value, decay, beta
 
     def run_local_core(self, operands: tuple, info: PackedSequenceInfo | None) -> torch.Tensor:
-        """Call the explicit local backend with immutable document metadata.
+        """Call the local operator with immutable document metadata.
 
         Args:
             operands: Projected inputs consumed by this attention stage.
             info: Immutable packed-sequence metadata, or None for dense input.
         """
-        offsets = None
-        if info is not None:
-            offsets = (info.local_offsets if self.backend in ("eager", "ascendc") else
-                       info.materialize(operands[0].device, self.chunk_size).cu_seqlens)
-        return chunk_gated_delta_rule(*operands, initial_state=None, output_final_state=False,
-                                      chunk_size=self.chunk_size, use_qk_l2norm_in_kernel=True,
-                                      backend=self.backend, cu_seqlens=offsets)[0]
+        return gdn(*operands, chunk_size=self.chunk_size, normalize_qk=True, info=info)
 
     def execute_attention_pipeline(self, operands: tuple, info: PackedSequenceInfo | None) -> torch.Tensor:
         """Execute the local convolution and state recurrence.
@@ -251,7 +232,7 @@ class GatedDeltaNetModule(nn.Module):
             info: Immutable packed-sequence metadata, or None for dense input.
         """
         mixed, beta, decay = operands
-        mixed = run_causal_short_conv(mixed, self.conv1d, sequence_info=info, backend=self.conv_backend)
+        mixed = run_causal_short_conv(mixed, self.conv1d, sequence_info=info)
         return self.run_local_core(self.prepare_core_inputs(mixed, beta, decay), info)
 
     def project_output(self, output: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:

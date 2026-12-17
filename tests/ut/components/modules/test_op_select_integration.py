@@ -29,6 +29,7 @@ from hyper_parallel.components.ops import ops
 from hyper_parallel.components.modules import attention as attention_exports
 from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
 from hyper_parallel.models.qwen3_vl_moe.adapter.distributed import context_parallel
+from tests.common.op_attention_precision import attention_module_cases
 from tests.common.op_module_precision import (
     check_module_case, module_precision_cases, position_precision_cases, functional_precision_cases,
 )
@@ -43,6 +44,17 @@ class TestOpSelectIntegration(unittest.TestCase):
         """Restore process configuration even when a precision case fails."""
         self.previous = ops.get_backends()
         self.addCleanup(ops.set_backends, self.previous)
+
+    def test_attention_module_precision(self) -> None:
+        """Verify packed resets, backward, optimizer updates and strict state reload."""
+        for case in attention_module_cases():
+            with self.subTest(case=case.name, backend="native"):
+                check_module_case(case)
+            with self.subTest(case=case.name, backend="auto"):
+                check_module_case(case, selections={}, expected_backends={"attention": "sdpa"}, recompute=True)
+            if case.name in ("gqa", "vision"):
+                with self.subTest(case=case.name, backend="sdpa"):
+                    check_module_case(case, selections={"attention": "sdpa"}, compile_module=True)
 
     def test_native_module_precision(self) -> None:
         """Cover normalization, clamp policies and mixed-precision coefficients."""

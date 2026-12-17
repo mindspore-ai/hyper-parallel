@@ -48,12 +48,12 @@ def _validate_glm_kda_family(*, config: Any, module: nn.Module | None, context: 
 
 @module_replacement
 def GlmKimiDeltaAttention(  # pylint: disable=invalid-name
-    *, module: nn.Module, module_fqn: str = "", context: Any = None, mesh: Any = None, backend: str = "eager",
+    *, module: nn.Module, module_fqn: str = "", context: Any = None, mesh: Any = None,
     ulysses_degree: None = None,
 ) -> nn.Module:
     """Select a GLM source adapter; reuse the common KDA family layout and CP hooks."""
     return build_family(GlmKimiDeltaAttention, module=module, module_fqn=module_fqn,
-                        context=context, mesh=mesh, backend=backend, ulysses_degree=ulysses_degree)
+                        context=context, mesh=mesh, ulysses_degree=ulysses_degree)
 
 
 register_module_family(ModuleFamily(
@@ -82,8 +82,8 @@ def _validate_model_parallelism(config: Any, axis_sizes: Mapping[str, int]) -> N
     recurrent = "linear_attention" in getattr(config, "layer_types", ())
     if recurrent and axis_sizes.get("tp", 1) > 1:
         raise ValueError("Mixed GLM KDA currently requires TP=1")
-    if recurrent and axis_sizes.get("cp", 1) > 1 and getattr(config, "linear_attention_backend", None) is None:
-        raise ValueError("GLM CP requires an explicit linear_attention_backend and the common KDA member")
+    if recurrent and axis_sizes.get("cp", 1) > 1 and not getattr(config, "use_linear_attention_module", False):
+        raise ValueError("GLM CP requires use_linear_attention_module and the common KDA member")
     if axis_sizes.get("cp", 1) > 1 and getattr(config, "output_router_logits", False):
         raise ValueError("Sparse CP has not integrated global MoE load-balancing statistics")
 
@@ -131,11 +131,9 @@ def get_replacement_rules(*, model: nn.Module, context: Mapping[str, Any]) -> tu
     rules = (ModuleReplacementRequest(match=("model.language_model.layers.*.self_attn",), target=KPoolSparseAttention,
                                      module_type=Glm5NextTextAttention,
                                      kwargs={"indexer_loss_coeff": coefficient}),)
-    backend = getattr(config, "linear_attention_backend", None)
-    if backend is not None:
+    if getattr(config, "use_linear_attention_module", False):
         rules += (ModuleReplacementRequest(match=("model.language_model.layers.*.self_attn",),
-                  target=GlmKimiDeltaAttention, module_type=Glm5NextTextLinearAttention,
-                  kwargs={"backend": backend}),)
+                  target=GlmKimiDeltaAttention, module_type=Glm5NextTextLinearAttention),)
     return rules
 
 

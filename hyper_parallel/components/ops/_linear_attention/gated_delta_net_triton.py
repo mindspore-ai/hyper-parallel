@@ -48,8 +48,7 @@ def _get_gdn_state_kernels() -> Any:
 
     def jit_kernel(kernel: Any) -> Any:
         """Unwrap autotuning policy while retaining the release JIT function."""
-        # FLA's public summary wrapper fixes BV=64 before autotuning; select the
-        # value tile here while reusing its unchanged JIT implementation.
+        # Use the release value tile with a single stage on large grids.
         while hasattr(kernel, "fn") and not hasattr(kernel, "src"):
             kernel = kernel.fn
         return kernel
@@ -92,20 +91,20 @@ def _get_gdn_state_kernels() -> Any:
 
 
 def _gdn_summary_forward(*, k, w, u, g, hm, cu_seqlens, multi_seqs=False):
-    """Launch unchanged FLA S/M arithmetic with a full value tile at K=V=128."""
+    """Launch FLA S/M arithmetic for K=V=128."""
     _, tokens, heads, _ = k.shape
     value_heads = u.shape[2]
     kernels = _get_gdn_state_kernels()
     sequences = hm.shape[0] if multi_seqs else 1
-    # Widen only when the original four-column-block grid needs multiple waves;
-    # for very few heads, halving its programs can reduce useful parallelism.
+    # Keep BV=64 even for multi-wave grids. BV=128 exceeds the 192 KiB
+    # unified buffer on Ascend 910 when compiling packed summaries.
     if 4 * value_heads * sequences <= kernels.num_cores:
         kernels.forward_default(k=k, w=w, u=u, g=g, hm=hm, cu_seqlens=cu_seqlens, multi_seqs=multi_seqs)
         return
-    grid = (2, value_heads, sequences) if multi_seqs else (2, value_heads)
+    grid = (4, value_heads, sequences) if multi_seqs else (4, value_heads)
     kernels.forward[grid](
         k=k, v=u, w=w, g=g, gk=None, bg=None, u=u, hm=hm, cu_seqlens=cu_seqlens,
-        T=0 if multi_seqs else tokens, H=heads, HV=value_heads, K=128, V=128, BT=64, BV=128, BK=128,
+        T=0 if multi_seqs else tokens, H=heads, HV=value_heads, K=128, V=128, BT=64, BV=64, BK=128,
         USE_G=True, USE_GK=False, USE_BG=False, IS_VARLEN=cu_seqlens is not None, MULTI_SEQS=multi_seqs,
         num_warps=4, num_stages=1, multibuffer=False, set_workspace_multibuffer=1,
     )
@@ -121,7 +120,7 @@ def _gdn_summary_backward(*, q, k, w, do, dv, g, dhm, cu_seqlens, scale, compute
         return
     # G and N occupy independent column blocks. Launch only G's blocks when
     # N is cached or its terminal gradient is zero; keep G's arithmetic intact.
-    block_v = 64 if 4 * value_heads <= kernels.num_cores else 128
+    block_v = 64
     columns = (256 if compute_transition else 128) // block_v
     kernels.backward[(columns, value_heads)](
         q=q, k=k, w=w, do=do, dv=dv, g=g, gk=None, dhm=dhm, cu_seqlens=cu_seqlens, scale=scale,
@@ -224,16 +223,13 @@ class _GDNLocalFunction(torch.autograd.Function):
         return dq.to(query), dk.to(key), dv.to(value), dg.to(gate), db.to(beta_raw), dh0, None, None, None, None
 
 
-def prepare_gdn_fla(inputs: tuple, metadata: dict) -> tuple:
-    """Normalize compact Q/K and prepare the FLA log2-domain WY representation."""
+def prepare_gdn_fla(key, value, gate, beta, metadata: dict) -> tuple:
+    """Prepare the FLA log2-domain WY representation with normalized keys."""
     ops = get_fla_gdn_ops().local
-    query, key, value, gate, beta = inputs
-    query, q_rstd = ops.l2norm_fwd(query)
-    key, k_rstd = ops.l2norm_fwd(key)
     gate = ops.chunk_local_cumsum(gate, chunk_size=64, scale=ops.RCP_LN2, **metadata)
     weights, updates, matrix = ops.chunk_gated_delta_rule_fwd_intra(
         k=key, v=value, g=gate, beta=beta, chunk_size=64, **metadata)
-    return query, key, q_rstd, k_rstd, gate, matrix, weights, updates
+    return gate, matrix, weights, updates
 
 
 def finish_gdn_fla_backward(

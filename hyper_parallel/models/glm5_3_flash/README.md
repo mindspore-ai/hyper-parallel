@@ -33,8 +33,8 @@ TP 复用公共 embedding/普通 MLP/LM-head 布局；GR/mHC 与原生融合 MoE
 词表维度需满足所选 TP 与 FSDP 参数切分的整除要求；监督 loss 沿用公共 Trainer 契约。
 
 正式混合模型保持 HF 的 KDA＋KPool＋mHC＋MLP/MoE 计算顺序和参数名称。
-本配置使用四卡 FSDP2×CP2：`model.config.linear_attention_backend: ascendc`
-选择公共 KDA 的 Ascend C 后端，`model.config.mhc_backend: cann` 启用公共 mHC pre/Sinkhorn
+本配置使用四卡 FSDP2×CP2：`model.config.use_linear_attention_module: true`
+启用公共 KDA，顶层 `ops.kda` 和 `ops.causal_conv1d` 选择 `ascendc`，`model.config.mhc_backend: cann` 启用公共 mHC pre/Sinkhorn
 及解码器适配；post 及其反向算子由 `ops.mhc_post: cann` 选择，稀疏 attention/indexer/KL 同样由 `ops` 配置选择。
 KDA 使用 Ulysses CP，KPool 使用 local-Q/global-KV AG，mHC 逐 token 执行。
 GLM 的合并卷积与嵌套 forget gate 参数映射位于 `modeling_glm5_3_flash.py`，

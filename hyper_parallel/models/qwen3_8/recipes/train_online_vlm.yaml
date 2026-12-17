@@ -56,8 +56,6 @@ plan_overrides:
       exact_type: true
       implementation:
         _target_: hyper_parallel.components.modules.GatedDeltaNet
-        backend: triton
-        conv_backend: triton
         ulysses_degree: null
   - match: "model.language_model.layers.*.self_attn.forward"
     when: cp
@@ -124,3 +122,7 @@ checkpoint:
 
 profiler:
   enable: false
+
+ops:
+  gdn: triton_ascend
+  causal_conv1d: triton_ascend

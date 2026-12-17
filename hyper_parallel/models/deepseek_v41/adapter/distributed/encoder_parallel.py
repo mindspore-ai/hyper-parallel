@@ -480,7 +480,7 @@ class DeepseekV41EncoderParallelAttention(DeepseekV41VisionAttention):
             q, k, v = _exchange_encoder_qkv(query[start:stop], key[start:stop], value[start:stop], context)
             global_length = segment.local_padded_length * context.cp_mesh.size()
             key_length = global_length if segment.is_dummy else segment.item.sequence_length
-            attended = _vision_attention(self, q, k, v, key_length=key_length)
+            attended = _vision_attention(q, k, v, key_length=key_length)
             outputs.append(ulysses_head_to_seq(attended, seq_dim=0, head_dim=1, cp_mesh=context.cp_mesh))
         return self.wo(torch.cat(outputs, dim=0).reshape(count, -1))
 
@@ -488,7 +488,7 @@ class DeepseekV41EncoderParallelAttention(DeepseekV41VisionAttention):
                        context: EncoderAttentionContext, count: int) -> torch.Tensor:
         """Run image-isolated attention on completed inputs and return local rows."""
         valid = sum(context.packed_sequence_lengths)
-        attended = _vision_packed_attention(self, query[:valid], key[:valid], value[:valid],
+        attended = _vision_packed_attention(query[:valid], key[:valid], value[:valid],
                                             context.packed_sequence_lengths)
         if query.shape[0] != valid:
             attended = functional.pad(attended, (0, 0, 0, 0, 0, query.shape[0] - valid))

@@ -21,20 +21,31 @@ import pytest
 import torch
 
 from hyper_parallel.components.ops import ops
+from tests.common.op_attention_precision import attention_module_cases, packed_dsa_case
 from tests.common.op_module_precision import (
     ModulePrecisionCase, check_module_case, module_precision_cases, position_precision_cases,
     functional_precision_cases, _copy_member, _evaluate as _evaluate_module,
 )
 from tests.common.op_precision import PrecisionCase, check_case, assert_precision, _evaluate
 from tests.common.op_precision_suite import backend_precision_dtypes, registered_backends, precision_cases
-from tests.torch.ops._test_backend_precision import _device, _require_implementation
+from tests.torch.ops._test_backend_precision import (
+    _device, _require_implementation, _strict_npu_precision,
+)
 
+# Pytest discovers the shared autouse fixture in each precision worker.
+__all__ = ["_strict_npu_precision"]
+
+
+def _hardware_cases(dtype):
+    yield from module_precision_cases(dtype, hardware=True)
+    if dtype == torch.bfloat16:
+        yield from attention_module_cases(hardware=True)
 
 
 def _matrix():
     """Enumerate supported module, precision, backend and recomputation cases."""
     for dtype in (torch.float32, torch.float16, torch.bfloat16):
-        for case in module_precision_cases(dtype, hardware=True):
+        for case in _hardware_cases(dtype):
             if case.name == "mhc_post" and dtype == torch.float32:
                 continue
             for family, variant, backend, device_type in registered_backends():
@@ -58,6 +69,9 @@ def test_module_backend_precision(
             _require_implementation(family, variant, backend, device_type)
     selections = {owner: "native" for owner, _ in case.variants}
     selections[family] = backend
+    # BF16 AscendC rounds GDN's saved A and KDA's Aqk/U before native FP32
+    # would round them. Only the affected decay/projection gradients and KDA
+    # output use _module_limits. SGD updates and checkpoint reload stay strict.
     check_module_case(case, selections=selections, device=device, recompute=recompute)
 
 
@@ -71,14 +85,18 @@ def test_module_position_precision(case: PrecisionCase) -> None:
     check_case(case, backend="torch_npu", device=device)
 
 
-@pytest.mark.parametrize("case", [pytest.param(case, id=f"{case.name}/{dtype}")
-                                 for dtype in (torch.float32, torch.float16, torch.bfloat16)
-                                 for case in module_precision_cases(dtype, hardware=True)
-                                 if case.variants[0][0] in ("rms_norm", "swiglu", "grouped_matmul", "moe_router")])
+@pytest.mark.parametrize("case", [
+    pytest.param(case, id=f"{case.name}/{dtype}")
+    for dtype in (torch.float32, torch.float16, torch.bfloat16)
+    for case in _hardware_cases(dtype)
+    if case.variants[0][0] in ("rms_norm", "swiglu", "grouped_matmul", "moe_router", "attention", "gdn", "kda")
+])
 def test_module_auto_precision(case: ModulePrecisionCase) -> None:
     """Omitted ops configuration must reach real kernels through production members."""
     device = _device("npu")
-    expected = {family: "megagate" if family == "moe_router" else "torch_npu" for family, _ in case.variants}
+    overrides = {"moe_router": "megagate", "gdn": "triton_ascend", "kda": "triton_ascend",
+                 "causal_conv1d": "triton_ascend"}
+    expected = {family: overrides.get(family, "torch_npu") for family, _ in case.variants}
     for family, variant in case.variants:
         _require_implementation(family, variant, expected[family], "npu")
     check_module_case(case, selections={}, expected_backends=expected, device=device)
@@ -86,11 +104,26 @@ def test_module_auto_precision(case: ModulePrecisionCase) -> None:
 
 @pytest.mark.parametrize("case", [pytest.param(case, id=f"{case.name}/{dtype}")
                                  for dtype in (torch.float32, torch.float16, torch.bfloat16)
-                                 for case in module_precision_cases(dtype, hardware=True)])
+                                 for case in _hardware_cases(dtype)])
 def test_module_native_precision(case: ModulePrecisionCase) -> None:
     """Check module formulas on the target device before using native as the backend oracle."""
     check_module_case(case, device=_device("npu"))
 
+
+@pytest.mark.parametrize("warmup,family", [
+    (True, "auto"), (True, "attention"), (True, "dsa_indexer_kl"),
+    (False, "auto"), (False, "dsa_indexer"), (False, "deepseek_sparse_attention"), (False, "dsa_indexer_kl"),
+])
+def test_packed_dsa_backends(warmup: bool, family: str) -> None:
+    """Compare packed V3.2 student gradients to native with the same initial weights and upstream."""
+    case = packed_dsa_case(warmup)
+    device = _device("npu")
+    expected = {}
+    for owner, variant in case.variants:
+        backend = "torch_npu" if owner == "attention" else "cann"
+        expected[owner] = backend if family in ("auto", owner) else "native"
+        _require_implementation(owner, variant, expected[owner], "npu")
+    check_module_case(case, device=device, selections={} if family == "auto" else expected, expected_backends=expected)
 
 
 def _functional_matrix():

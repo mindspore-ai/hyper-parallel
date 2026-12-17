@@ -21,7 +21,7 @@ from unittest.mock import patch
 
 import torch
 
-from hyper_parallel.components.functional.npu_fusion_attention import _prepare_fusion_attention_context
+from hyper_parallel.components.ops.impl._fusion_attention import _prepare_fusion_attention_context
 from hyper_parallel.components.modules.attention.grouped_query_attention.grouped_query_attention import (
     GroupedQueryAttentionModule,
 )

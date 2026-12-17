@@ -259,7 +259,7 @@ def _kv_source_layer(use_cp, state, *, local_implementation=CompressedSparseAtte
     torch.manual_seed(11)
     implementation = _GatherCSA2 if use_cp else local_implementation
     layer = implementation(
-        _Source(), replace_indexer=False, use_fused_ops=False
+        _Source(), replace_indexer=False
     )
     layer.compressor = _Compressor()
     state.publish_topk_indices(LAYER, torch.zeros(BATCH, SEQUENCE, 2, dtype=torch.int32))
@@ -273,7 +273,7 @@ def _index_source_layer(use_cp, state):
     source = _IndexSource()
     source.indexer = CSA2Indexer(_IndexerSource(), apply_rope=_apply_v41_rope)
     implementation = _GatherCSA2 if use_cp else CompressedSparseAttention2Module
-    layer = implementation(source, replace_indexer=False, use_fused_ops=False)
+    layer = implementation(source, replace_indexer=False)
     layer.indexer.enable_selection_exclude()
     state.publish_compressed_kv(LAYER, torch.zeros(BATCH, SEQUENCE // RATIO, HEAD_DIM))
     state.publish_index_key(LAYER, torch.zeros(BATCH, SEQUENCE // RATIO, HEAD_DIM))
@@ -663,7 +663,7 @@ def test_attention_source_replacement_retains_norm_parameters() -> None:
         "cp_size": 1, "tp_size": 1,
         "module_replacement_requests": (ModuleReplacementRequest(
             match=("0",), target=CompressedSparseAttention2,
-            kwargs={"use_fused_ops": False},
+            kwargs={},
         ),),
     }
     converted, _ = prepare_model_components(model, context)

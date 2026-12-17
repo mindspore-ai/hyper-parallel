@@ -17,8 +17,8 @@ import pytest
 import torch
 
 from hyper_parallel.components.modules import KimiDeltaAttention
-from hyper_parallel.components.functional.kimi_delta_attention import chunk_kda
-from hyper_parallel.components.functional.kimi_delta_attention import (
+from hyper_parallel.components.ops._linear_attention.kimi_delta_attention import chunk_kda
+from hyper_parallel.components.ops._linear_attention.kimi_delta_attention import (
     torch_apply_kda_state_summary,
     torch_chunk_kda,
     torch_compose_kda_state_summaries,
@@ -429,8 +429,8 @@ def test_glm_kda_source_preserves_checkpoint_and_gradients():
     source = hf.Glm5NextTextLinearAttention(config, 0)
     torch.nn.init.zeros_(source.forget_gate.A_log)
     torch.nn.init.zeros_(source.forget_gate.dt_bias)
-    target = GlmKimiDeltaAttention(module=source, backend="eager")
-    cp_target = GlmKimiDeltaAttention(module=source, backend="eager", context={"cp_size": 2})
+    target = GlmKimiDeltaAttention(module=source)
+    cp_target = GlmKimiDeltaAttention(module=source, context={"cp_size": 2})
     assert cp_target.convolve_after_exchange
     assert {n: id(p) for n, p in source.named_parameters()} == {n: id(p) for n, p in target.named_parameters()}
     reference_input = torch.randn(2, 9, 16, requires_grad=True)

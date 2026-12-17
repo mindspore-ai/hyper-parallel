@@ -57,8 +57,6 @@ plan_overrides:
       exact_type: true
       implementation:
         _target_: hyper_parallel.components.modules.GatedDeltaNet
-        backend: triton
-        conv_backend: triton
         ulysses_degree: null
   - match: "model.language_model.layers.*.mlp.experts"
     replace:
@@ -132,3 +130,7 @@ checkpoint:
 
 profiler:
   enable: false
+
+ops:
+  gdn: triton_ascend
+  causal_conv1d: triton_ascend

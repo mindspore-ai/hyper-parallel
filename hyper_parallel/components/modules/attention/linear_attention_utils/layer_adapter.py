@@ -106,20 +106,17 @@ def copy_unbound_linear_attention(module: nn.Module, memo: dict) -> nn.Module:
     return result
 
 
-def validate_backend_options(options: Any) -> str:
-    """Validate the local algorithm independently of the CP topology.
+def validate_state_options(options: Any) -> str | None:
+    """Validate CP state execution independently of the local operators.
 
     Args:
         options: Explicit backend options or invocation document metadata.
     """
-    backend = options.get("backend", "eager")
-    if backend not in ("eager", "triton", "ascendc"):
-        raise ValueError("backend must be eager, triton or ascendc")
-    conv = options.get("conv_backend")
-    if conv is not None and conv not in ("eager", "triton", "ascendc"):
-        raise ValueError("conv_backend must be eager, triton or ascendc")
+    backend = options.get("state_backend")
+    if backend not in (None, "triton", "ascendc"):
+        raise ValueError("state_backend must be triton or ascendc for state CP")
     chunk = options.get("chunk_size", 64)
-    if (not isinstance(chunk, int) or isinstance(chunk, bool)) or chunk < 1 or (backend != "eager" and chunk != 64):
+    if (not isinstance(chunk, int) or isinstance(chunk, bool)) or chunk < 1 or (backend is not None and chunk != 64):
         raise ValueError("chunk_size must be positive; fused backends require 64")
     if options.get("input_layout", "BSH") not in ("BSH", "TH"):
         raise ValueError("input_layout must be BSH or TH; TH declares flat packed token axis 0")

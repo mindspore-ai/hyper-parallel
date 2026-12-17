@@ -29,6 +29,11 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.do
     GraphPackedSequence,
     SharedCompressedPackedSequence,
 )
+from hyper_parallel.components.ops import ops
+from hyper_parallel.components.ops.impl.dsa.indexer import DSA_INDEXER
+from hyper_parallel.components.ops.impl.dsa.indexer_kl import DSA_INDEXER_KL
+from hyper_parallel.components.ops.impl.dsa.sparse_attention import DSA_COMPRESSED_BANKS
+from hyper_parallel.components.ops.registry import builtin_registry
 from hyper_parallel.data.batching.runtime_input import (
     IndexedBoundaryResolver,
     RuntimeInputAdapter,
@@ -136,10 +141,17 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
         if batch_runtime.parallel_context.cp_world_size != 1:
             return set()
         members = tuple(module for module in model.modules() if isinstance(module, CompressedSparseAttention2Module))
-        unsupported = {
-            module.compress_ratio for module in members
-            if module.use_fused_ops or module.candidate_source_layer_idx is not None
-        }
+        # Dynamic document blocks require the native CSA2 path. Resolve auto without recording a kernel call.
+        selections = ops.get_backends()
+        unsupported = {module.compress_ratio for module in members if module.candidate_source_layer_idx is not None}
+        for device in {module.sinks.device for module in members}:
+            for spec in (DSA_COMPRESSED_BANKS, DSA_INDEXER, DSA_INDEXER_KL):
+                backend = selections.get(spec.config_key, "auto")
+                if backend == "auto":
+                    backend, _ = builtin_registry.resolve(spec, backend, device)
+                if backend != "native":
+                    unsupported.update(module.compress_ratio for module in members if module.sinks.device == device)
+                    break
         return {module.compress_ratio for module in members} - unsupported
 
     def prepare_graph_inputs(self, model_inputs: Mapping[str, Any]) -> dict[str, Any]:

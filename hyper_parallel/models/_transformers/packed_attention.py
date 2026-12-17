@@ -21,10 +21,8 @@ from typing import Any
 import torch
 from transformers import AttentionInterface, AttentionMaskInterface
 
-from hyper_parallel.components.functional.npu_fusion_attention import (
-    npu_fusion_attention_forward,
-    resolve_packed_sequence_lengths,
-)
+from hyper_parallel.components.attention_layout import resolve_packed_sequence_lengths
+from hyper_parallel.components.ops import grouped_query_attention
 
 
 def _packed_attention_mask(*, attention_mask: torch.Tensor | None = None, **kwargs: Any) -> None:
@@ -44,7 +42,7 @@ def _packed_attention_forward(
         kwargs, query.shape[0] * query.shape[2], key.shape[0] * key.shape[2])
     if query_lengths is None:
         raise ValueError("Packed NPU attention requires global cumulative document lengths")
-    return npu_fusion_attention_forward(module, query, key, value, None, **kwargs)
+    return grouped_query_attention(module, query, key, value, None, **kwargs)
 
 
 def register_npu_packed_attention() -> str:

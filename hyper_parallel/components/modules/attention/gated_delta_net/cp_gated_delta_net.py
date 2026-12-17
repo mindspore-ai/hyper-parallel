@@ -18,19 +18,18 @@ import math
 from typing import Any, Optional
 
 import torch
-from torch.nn import functional as F
 from torch.autograd.function import once_differentiable
 
-from hyper_parallel.components.functional.gated_delta_net import (
-    chunk_gated_delta_rule, is_triton_gdn_available,
+from hyper_parallel.components.ops._linear_attention.gated_delta_net import (
+    is_triton_gdn_available, normalize_gdn_qk,
 )
-from hyper_parallel.components.functional.gated_delta_net_triton import (
+from hyper_parallel.components.ops._linear_attention.gated_delta_net_triton import (
     get_fla_gdn_ops, prepare_gdn_fla, finish_gdn_fla_backward,
 )
-from hyper_parallel.components.functional.gated_delta_net_ascendc import (
+from hyper_parallel.components.ops._linear_attention.gated_delta_net_ascendc import (
     GDNNativePrepared, load_gdn_native_state_ops, prepare_gdn_native, finish_gdn_native_forward,
 )
-from hyper_parallel.components.functional.linear_attention_convolution import fused_causal_conv1d, packed_causal_conv1d
+from hyper_parallel.components.ops import causal_conv1d, gdn
 from hyper_parallel.components.modules.attention.linear_attention_utils.layer_adapter import (
     prepare_linear_attention_input,
 )
@@ -62,8 +61,8 @@ class CPGatedDeltaNetModule(GatedDeltaNetModule):
     """GDN Ulysses and state CP execution sharing the complete local layer math."""
 
     def __init__(self, *, config: Any = None, module: torch.nn.Module | None = None,
-                 module_fqn: str = "", context: Any = None, backend: str = "eager",
-                 conv_backend: str | None = None, chunk_size: int = 64,
+                 module_fqn: str = "", context: Any = None, state_backend: str | None = None,
+                 chunk_size: int = 64,
                  input_layout: str = "BSH", ulysses_degree: int | None = 1,
                  state_cp_method: str = "p2p", allgather_group_size: int = 1,
                  p2p_head_chunks: int = 1, reuse_cp_state_on_recompute: bool = False) -> None:
@@ -73,14 +72,13 @@ class CPGatedDeltaNetModule(GatedDeltaNetModule):
         self.state_cp_method = state_cp_method
         self.allgather_group_size = allgather_group_size
         self.p2p_head_chunks = p2p_head_chunks
-        if reuse_cp_state_on_recompute and backend not in ("triton", "ascendc"):
+        if reuse_cp_state_on_recompute and state_backend not in ("triton", "ascendc"):
             raise NotImplementedError("Checkpoint entry caching requires the Triton or Ascend C state backend.")
         self.reuse_cp_state_on_recompute, self._cp_entry_key = reuse_cp_state_on_recompute, object()
         self.state_cp = None
-        if conv_backend is None and ulysses_degree == 1:
-            conv_backend = "eager"
+        self.state_backend = state_backend
         super().__init__(config=config, module=module,
-                         backend=backend, conv_backend=conv_backend, chunk_size=chunk_size, input_layout=input_layout)
+                         chunk_size=chunk_size, input_layout=input_layout)
         self.cp_rank, self.cp_size = 0, 1
         self.ulysses_size, self.state_size = 1, 1
         self.ulysses_mesh = self.state_mesh = None
@@ -130,7 +128,7 @@ class CPGatedDeltaNetModule(GatedDeltaNetModule):
             self.state_mesh, self.ulysses_mesh = hybrid["gdn_state"], hybrid["gdn_ulysses"]
             self.ulysses_rank = self.ulysses_mesh.get_local_rank()
         if not self.convolve_after_exchange and self.cp_size > 1:
-            if self.backend not in ("triton", "ascendc"):
+            if self.state_backend not in ("triton", "ascendc"):
                 raise NotImplementedError("GDN state CP requires Triton or Ascend C")
             self.state_cp = build_kda_state_cp(self.state_mesh, self.state_cp_method, self.allgather_group_size)
             # Bind is collective; a reset-pruned first forward need not be.
@@ -158,13 +156,7 @@ class CPGatedDeltaNetModule(GatedDeltaNetModule):
     def _convolve_local_heads(self, mixed: torch.Tensor, info: PackedSequenceInfo | None) -> torch.Tensor:
         conv = self.conv1d
         weight, bias = self._local_conv_parameter(conv.weight), self._local_conv_parameter(conv.bias)
-        if info is not None:
-            return packed_causal_conv1d(mixed, conv, info, weight=weight, bias=bias, backend=self.conv_backend)
-        if self.conv_backend != "eager":
-            return fused_causal_conv1d(mixed, weight, bias, backend=self.conv_backend, dilation=conv.dilation[0])
-        output = torch.conv1d(mixed.transpose(1, 2), weight, bias, stride=conv.stride,
-                          padding=conv.padding, dilation=conv.dilation, groups=mixed.shape[-1])
-        return F.silu(output[:, :, :mixed.shape[1]]).transpose(1, 2)
+        return causal_conv1d(mixed, weight, bias, info, dilation=conv.dilation[0])
 
     def execute_attention_pipeline(self, operands: tuple, info: PackedSequenceInfo | None) -> torch.Tensor:
         """Exchange tokens before pure-U convolution, or exchange states inside P2P autograd.
@@ -188,8 +180,7 @@ class CPGatedDeltaNetModule(GatedDeltaNetModule):
                     exchange_sequence_heads(output, self.cp_context.mesh, split_dim=1, concat_dim=2))
         mixed, beta, decay = operands
         mixed, = causal_convolutions_with_halo((mixed,), (self.conv1d,), self.cp_context.mesh,
-                                               self.cp_rank, self.cp_size, sequence_info=info,
-                                               backend=self.conv_backend)
+                                               self.cp_rank, self.cp_size, sequence_info=info)
         inputs = self.prepare_core_inputs(mixed, beta, decay)
         if self.ulysses_mesh is not None:
             # Convolution and raw gates retain their original token ownership.
@@ -203,7 +194,9 @@ class CPGatedDeltaNetModule(GatedDeltaNetModule):
 
     def _run_state_core(self, inputs: tuple, info: PackedSequenceInfo | None) -> torch.Tensor:
         """Execute local phases on this head shard's chronological state group."""
-        if self.backend == "triton":
+        if self.state_size == 1:
+            return self.run_local_core(inputs, info)
+        if self.state_backend == "triton":
             if not is_triton_gdn_available(*inputs):
                 raise RuntimeError("GDN P2P Triton requires the fixed NPU BF16 K=V=128 contract")
             return triton_state_gdn(*inputs, self.state_mesh, self.state_mesh.get_local_rank(), self.state_size,
@@ -211,7 +204,7 @@ class CPGatedDeltaNetModule(GatedDeltaNetModule):
                                    p2p_head_chunks=self.p2p_head_chunks,
                                    reuse_cp_state_on_recompute=self.reuse_cp_state_on_recompute,
                                    cache_key=self._cp_entry_key)
-        if self.backend == "ascendc" and self.state_size > 1:
+        if self.state_backend == "ascendc" and self.state_size > 1:
             return ascendc_state_gdn(
                 *inputs, cp_mesh=self.state_mesh, state_cp=self.state_cp, sequence_info=info,
                 p2p_head_chunks=self.p2p_head_chunks,
@@ -233,8 +226,7 @@ class _GDNStateFunction(torch.autograd.Function):
         """Prepare local maps, exchange entry states, then evaluate local outputs."""
         ops = get_fla_gdn_ops()
         reception = exchange.receive(query, True)
-        query, key, q_rstd, k_rstd, gate, matrix, weights, updates = prepare_gdn_fla(
-            (query, key, value, gate, beta), metadata)
+        gate, matrix, weights, updates = prepare_gdn_fla(key, value, gate, beta, metadata)
         tail, head, prefix, suffix = native_state_intervals(
             exchange.info, exchange.local_length, exchange.rank, exchange.size)
         if exchange.batch_size > 1:
@@ -265,7 +257,7 @@ class _GDNStateFunction(torch.autograd.Function):
                                        scale=key.shape[-1] ** -0.5, chunk_size=64, **metadata)
         local_transition = exchange.local_transition
         exchange.local_transition = None
-        ctx.save_for_backward(query, key, value, gate, beta, matrix, q_rstd, k_rstd, entry, local_transition)
+        ctx.save_for_backward(query, key, value, gate, beta, matrix, entry, local_transition)
         ctx.exchange, ctx.local_metadata, ctx.head, ctx.suffix = exchange, metadata, head, suffix
         if send_handle is not None:
             send_handle.wait()
@@ -278,7 +270,7 @@ class _GDNStateFunction(torch.autograd.Function):
         """Recompute local intermediates and exchange only boundary gradients."""
         ops = get_fla_gdn_ops()
         saved = ctx.saved_tensors
-        query, key, value, gate, beta, matrix, _, _, initial, local_transition = saved
+        query, key, value, gate, beta, matrix, initial, local_transition = saved
         exchange, metadata = ctx.exchange, ctx.local_metadata
         if exchange.info is not None:
             initial = exchange.info.first_state(initial)
@@ -312,7 +304,7 @@ class _GDNStateFunction(torch.autograd.Function):
         work = [weights, hidden, values, dv_local]
         del weights, hidden, values, dv_local
         # G/N already supplies the CP entry gradient; local dh0 has no consumer.
-        gradients = finish_gdn_fla_backward(saved[:8], work,
+        gradients = finish_gdn_fla_backward((*saved[:6], None, None), work,
                                             grad_output, terminal, None, metadata)
         if send_handle is not None:
             send_handle.wait()
@@ -328,14 +320,12 @@ def triton_state_gdn(
 ) -> torch.Tensor:
     """Execute FLA GDN over Hyper's chronological state transport."""
     del cp_rank
+    if cp_size == 1:
+        return gdn(query, key, value, g, beta, info=sequence_info)
     if not is_triton_gdn_available(query, key, value, g, beta):
         raise ValueError("FLA GDN state CP requires BF16 NPU Q/K/V/beta, FP32 gates and K=V=128.")
     if sequence_info is not None and query.shape[0] != 1:
         raise ValueError("Packed GDN CP requires physical batch size one.")
-    if cp_size == 1:
-        return chunk_gated_delta_rule(
-            query, key, value, g, beta, backend="triton", use_qk_l2norm_in_kernel=True,
-            cu_seqlens=None if sequence_info is None else sequence_info.materialize(query.device, 64).cu_seqlens)[0]
     batch, tokens = query.shape[:2]
     if sequence_info is not None:
         metadata = sequence_info.materialize(query.device, 64).kwargs()
@@ -349,6 +339,8 @@ def triton_state_gdn(
     exchange = NativeStateExchange(cp_mesh, state_cp, sequence_info, tokens, value.shape[2],
                                    p2p_head_chunks, reuse_cp_state_on_recompute=reuse_cp_state_on_recompute,
                                    cache_key=cache_key, algorithm="gdn_fla", batch_size=batch)
+    # Share the local Q/K rounding boundary and keep its VJP outside the state exchange.
+    query, key = normalize_gdn_qk(query), normalize_gdn_qk(key)
     inputs = tuple(tensor.reshape(1, batch * tokens, *tensor.shape[2:]).contiguous()
                    for tensor in (query, key, value, g, beta))
     return _GDNStateFunction.apply(*inputs, metadata, exchange).reshape_as(value)

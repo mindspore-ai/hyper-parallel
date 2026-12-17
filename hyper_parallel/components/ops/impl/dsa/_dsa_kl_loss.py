@@ -20,10 +20,6 @@ from typing import Any, Tuple
 
 import torch
 
-from hyper_parallel.tools.logging import get_logger
-
-logger = get_logger()
-
 
 def _sparse_indexer_kl_loss_grad(
     query: torch.Tensor,
@@ -79,7 +75,6 @@ class _DSAKLLoss(torch.autograd.Function):
         actual_seq_kvlen: torch.Tensor | tuple[int, ...],
         scale: float,
         loss_coeff: float,
-        backend: str,
     ) -> torch.Tensor:
         """Compute the KL loss and save its precomputed indexer gradients.
 
@@ -99,58 +94,31 @@ class _DSAKLLoss(torch.autograd.Function):
             actual_seq_kvlen: Cumulative key document ends without a leading zero.
             scale: Main-attention logit scaling factor.
             loss_coeff: Multiplier applied to the token-mean auxiliary loss.
-            backend: Selected native operator implementation.
         """
         divisor = query.size(0)
         if divisor == 0:
             raise ValueError("DSA KL requires at least one valid query token")
-        # Load only the selected optional backend so either can be used independently.
-        # pylint: disable=import-outside-toplevel
-        if backend == "cann":
-            result = _sparse_indexer_kl_loss_grad(
-                query,
-                key,
-                index_query,
-                index_key,
-                merge_weight,
-                topk_indices,
-                softmax_max,
-                softmax_sum,
-                scale,
-                query_rope,
-                key_rope,
-                actual_seq_qlen,
-                actual_seq_kvlen,
-                "TND",
-            )
-        else:
-            import omni_training_custom_ops  # noqa: F401  # pylint: disable=unused-import
-
-            result = torch.ops.custom.npu_sparse_lightning_indexer_grad_kl_loss_enhance(
-                query=query,
-                key=key,
-                query_index=index_query,
-                key_index=index_key,
-                weights=merge_weight,
-                sparse_indices=topk_indices,
-                softmax_max=softmax_max,
-                softmax_sum=softmax_sum,
-                scale_value=scale,
-                query_rope=query_rope,
-                key_rope=key_rope,
-                actual_seq_qlen=actual_seq_qlen,
-                actual_seq_klen=actual_seq_kvlen,
-                layout="TND",
-                sparse_mode=3,
-                deterministic=torch.are_deterministic_algorithms_enabled(),
-                sparse_block_size=1,
-            )
-        # pylint: enable=import-outside-toplevel
+        result = _sparse_indexer_kl_loss_grad(
+            query,
+            key,
+            index_query,
+            index_key,
+            merge_weight,
+            topk_indices,
+            softmax_max,
+            softmax_sum,
+            scale,
+            query_rope,
+            key_rope,
+            actual_seq_qlen,
+            actual_seq_kvlen,
+            "TND",
+        )
         grad_index_query, grad_index_key, grad_merge_weight, inner_loss = result
         ctx.save_for_backward(
-            grad_index_query / divisor * loss_coeff,
-            grad_index_key / divisor * loss_coeff,
-            grad_merge_weight / divisor * loss_coeff,
+            grad_index_query.float() / divisor * loss_coeff,
+            grad_index_key.float() / divisor * loss_coeff,
+            grad_merge_weight.float() / divisor * loss_coeff,
         )
         return inner_loss.squeeze() / divisor * loss_coeff
 
@@ -162,7 +130,7 @@ class _DSAKLLoss(torch.autograd.Function):
             grad_index_query * grad_loss,
             grad_index_key * grad_loss,
             grad_merge_weight * grad_loss,
-            *((None,) * 12),
+            *((None,) * 11),
         )
 
 
@@ -181,8 +149,6 @@ def dsa_kl_loss(
     actual_seq_kvlen: torch.Tensor | tuple[int, ...],
     scale: float,
     loss_coeff: float,
-    *,
-    backend: str = "cann",
 ) -> torch.Tensor:
     """Compute the DSA indexer KL loss.
 
@@ -190,35 +156,8 @@ def dsa_kl_loss(
     tensors returned by :func:`dsa_indexer`. ``topk_indices``, ``softmax_max``,
     and ``softmax_sum`` come from :func:`dsa_sparse_attention`. The MLA query,
     key, and rotary states use TND layout; sequence lengths are cumulative
-    int32 tensors, following the custom-operator call contract. The CANN backend
-    also accepts matching host tuples, avoiding device-to-host length copies.
-    The result is a scalar auxiliary loss. The keyword-only ``backend`` selects
-    ``"cann"`` (default) or ``"omni"`` for the legacy implementation.
-
-    Args:
-        index_query: Indexer query states used to compute selection scores.
-        index_key: Indexer key states in the corresponding document bank.
-        merge_weight: Per-query Indexer head mixing weights.
-        query: Main-attention queries defining the detached teacher.
-        key: Main-attention keys defining the detached teacher.
-        topk_indices: Document-local sparse key indices; invalid slots are negative.
-        softmax_max: Per-head teacher logit maxima returned by attention.
-        softmax_sum: Per-head teacher exponential sums returned by attention.
-        query_rope: Rotary part of the main-attention queries.
-        key_rope: Rotary part of the main-attention keys.
-        actual_seq_qlen: Cumulative query document ends without a leading zero.
-        actual_seq_kvlen: Cumulative key document ends without a leading zero.
-        scale: Main-attention logit scaling factor.
-        loss_coeff: Multiplier applied to the token-mean auxiliary loss.
-        backend: Selected native operator implementation.
+    int32 tensors, following the custom-operator call contract.
     """
-    if backend not in ("cann", "omni"):
-        raise ValueError(f"backend must be 'cann' or 'omni', got {backend!r}")
-    if backend == "omni":
-        logger.warning(
-            "dsa_kl_loss backend='omni' is deprecated and will be removed in a future release; "
-            "use backend='cann'."
-        )
     return _DSAKLLoss.apply(
         index_query,
         index_key,
@@ -234,5 +173,4 @@ def dsa_kl_loss(
         actual_seq_kvlen,
         scale,
         loss_coeff,
-        backend,
     )

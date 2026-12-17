@@ -25,6 +25,7 @@ from torch import nn
 from torch.utils.checkpoint import DefaultDeviceType
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4HyperConnection
 
+from hyper_parallel.components.ops.impl import attention as attention_ops
 from hyper_parallel.core.activation_memory.wrapper import CheckpointWrapper
 from hyper_parallel.distributed.activation_checkpoint import _apply_activation_checkpointing
 from hyper_parallel.distributed.encoder_parallel.attention import (
@@ -198,7 +199,7 @@ class TestVisionAttention(unittest.TestCase):
         torch.manual_seed(41)
         tensors = [torch.randn(5, 2, 4, requires_grad=True) for _ in range(3)]
         reference = [tensor.detach().clone().requires_grad_() for tensor in tensors]
-        actual = _vision_attention(nn.Module(), *tensors, key_length=3)
+        actual = _vision_attention(*tensors, key_length=3)
         expected = _attention_oracle(
             reference[0].transpose(0, 1), reference[1][:3].transpose(0, 1),
             reference[2][:3].transpose(0, 1),
@@ -226,9 +227,9 @@ class TestVisionAttention(unittest.TestCase):
         extension = SimpleNamespace(npu_fusion_attention=native)
         with (
             patch.dict(sys.modules, {"torch_npu": extension}),
-            patch.object(torch.Tensor, "device", property(lambda _tensor: SimpleNamespace(type="npu"))),
+            patch.object(attention_ops, "_select_for_call", return_value=attention_ops._npu),
         ):
-            actual = _vision_attention(nn.Module(), query, key, value, key_length=3)
+            actual = _vision_attention(query, key, value, key_length=3)
         torch.testing.assert_close(actual, expected)
         native.assert_called_once()
         args, options = native.call_args

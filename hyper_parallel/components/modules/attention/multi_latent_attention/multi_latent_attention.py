@@ -27,10 +27,9 @@ from torch import nn
 from hyper_parallel.components.checkpoint.weight_conversion import WeightConverter
 
 from hyper_parallel.components.checkpoint import ConcatenateWithSections
-from hyper_parallel.components.functional.npu_fusion_attention import npu_fusion_attention_forward
+from hyper_parallel.components.ops import multi_latent_attention
 from hyper_parallel.components.modules.common.rms_norm import RMSNorm
 from hyper_parallel.components.functional.rotary_embedding import apply_rotary_pos_emb_bsnd
-
 
 
 def prepare_mla_attention_mask(
@@ -113,7 +112,7 @@ class MultiLatentAttentionModule(nn.Module):
         module: nn.Module | None = None,
         config: Any = None,
         attention_interface: Callable[..., tuple[torch.Tensor, torch.Tensor | None]] = (
-            npu_fusion_attention_forward
+            multi_latent_attention
         ),
     ) -> None:
         """Construct MLA projections and attention math from a source module or config.

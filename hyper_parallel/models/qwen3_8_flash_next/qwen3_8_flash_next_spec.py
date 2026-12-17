@@ -62,8 +62,8 @@ def _validate_parallel_config(model: nn.Module, context: FamilyShardingContext) 
     if context.axis_sizes.get("tp", 1) > 1 and (recurrent or ple):
         raise ValueError("Mixed Qwen recurrent/PLE training currently requires TP=1")
     if context.axis_sizes.get("cp", 1) > 1:
-        if recurrent and getattr(config, "linear_attention_backend", None) is None:
-            raise ValueError("CP requires an explicit linear_attention_backend and the common GDN member")
+        if recurrent and not getattr(config, "use_linear_attention_module", False):
+            raise ValueError("CP requires use_linear_attention_module and the common GDN member")
         if getattr(config, "output_router_logits", False):
             raise ValueError("Sparse CP has not integrated global MoE load-balancing statistics")
 
@@ -109,10 +109,9 @@ def get_replacement_rules(*, model: nn.Module, context: Mapping[str, Any]) -> tu
             match=("model.layers.*.attn_hyper_connection", "model.layers.*.mlp_hyper_connection",
                    "model.hyper_connection_mixer"), target=GatedResidual),
     )
-    backend = getattr(config, "linear_attention_backend", None)
-    if backend is not None:
+    if getattr(config, "use_linear_attention_module", False):
         rules += (ModuleReplacementRequest(match=("model.layers.*.linear_attn",), target=GatedDeltaNet,
-                  kwargs={"backend": backend, "ulysses_degree": None}),)
+                  kwargs={"ulysses_degree": None}),)
     if any(name.endswith(".ple") for name, _ in model.named_modules()):
         # Load the optional HF model dependency only when PLE is present.
         from hyper_parallel.models.qwen3_8_flash_next.modeling_qwen3_8_flash_next import (  # pylint: disable=import-outside-toplevel

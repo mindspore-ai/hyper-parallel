@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 import torch
 
-from hyper_parallel.components.functional.sparse_flash_mla import CSATNDPlan, csa_tnd_plan
+from hyper_parallel.components.csa_layout import CSATNDPlan, csa_tnd_plan
 
 if TYPE_CHECKING:
     from hyper_parallel.distributed.context_parallel.sequence_dispatch import RowIndexCache, RowIndexPlan
@@ -79,7 +79,7 @@ def _load_indexer_op() -> Callable[..., Any]:
         )
     except ImportError as err:
         raise RuntimeError(
-            "use_fused_ops=True requires cann_ops_transformer.lightning_indexer (LI V2). "
+            "The CANN backend requires cann_ops_transformer.lightning_indexer (LI V2). "
             "See hyper_parallel/components/functional/README.md for ops-transformer installation, "
             "environment setup and tested versions."
         ) from err
@@ -98,7 +98,7 @@ def _load_indexer_metadata_op() -> Callable[..., Any]:
         from cann_ops_transformer import lightning_indexer_metadata  # pylint: disable=import-outside-toplevel
     except ImportError as err:
         raise RuntimeError(
-            "use_fused_ops=True requires cann_ops_transformer.lightning_indexer_metadata on this device. "
+            "The CANN backend requires cann_ops_transformer.lightning_indexer_metadata on this device. "
             "See hyper_parallel/components/functional/README.md for ops-transformer installation, "
             "environment setup and tested versions."
         ) from err

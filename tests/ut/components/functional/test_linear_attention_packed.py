@@ -28,13 +28,13 @@ from hyper_parallel.components.modules.attention.linear_attention_utils.sequence
     PackedDocumentInfo, PackedSequenceInfo, resolve_packed_sequence,
 )
 from hyper_parallel.components.functional.linear_attention_convolution import (
-    packed_causal_conv1d,
+    run_causal_short_conv,
 )
 from hyper_parallel.components.modules.attention.linear_attention_utils.sequence_layout import (
     packed_eager,
 )
 from hyper_parallel.components.modules.attention.kimi_delta_attention import KimiDeltaAttention
-from hyper_parallel.components.functional.gated_delta_net import chunk_gated_delta_rule
+from hyper_parallel.components.ops._linear_attention.gated_delta_net import chunk_gated_delta_rule
 from hyper_parallel.data.batching.runtime_input import RuntimeInputContext
 from hyper_parallel.models.qwen3_5.adapter.data.runtime import Qwen35PackedRuntime
 from hyper_parallel.models.kimi_k3.adapter.data.runtime import KimiK3PackedRuntime
@@ -137,7 +137,7 @@ class TestLinearAttentionPacked(unittest.TestCase):
         for start, end in ((0, 8), (8, 16), (16, 23)):
             info = PackedSequenceInfo(offsets, start, end)
             halo = None if start == 0 else inputs[:, start - 3 : start]
-            pieces.append(packed_causal_conv1d(inputs[:, start:end], conv, info, halo))
+            pieces.append(run_causal_short_conv(inputs[:, start:end], conv, halo, info))
         actual = torch.cat(pieces, dim=1)
         torch.testing.assert_close(actual, reference, atol=1e-12, rtol=1e-12)
         grad = torch.randn_like(actual)

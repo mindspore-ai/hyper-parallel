@@ -87,6 +87,9 @@ class _AscendCGDN(torch.autograd.Function):
             # Native scalar gates, dO and output remain token-major in this API.
             layout = "NTD" if metadata else "BNSD"
             query, key, value = (tensor.transpose(1, 2).contiguous() for tensor in (query, key, value))
+        # With BF16 inputs, AscendC saves the chunk matrix A in BF16 for backward.
+        # The native PyTorch recurrence keeps its intermediates in FP32. Rounding A
+        # can change small decay gradients when token contributions cancel.
         result = _load_ops().chunk_gated_delta_rule_fwd(
             query, key, value, gate, beta, scale=scale, layout=layout, chunk_size=64,
             initial_state=None, output_final_state=False, disable_recompute=True,

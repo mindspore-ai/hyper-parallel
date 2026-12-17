@@ -21,6 +21,8 @@ from unittest.mock import patch
 import torch
 
 from hyper_parallel.components.ops import ops
+from tests.common.op_attention_precision import attention_module_cases, packed_dsa_case
+from tests.common.op_module_precision import _module_limits
 from tests.common.op_precision import Tolerance, assert_precision, check_case
 from tests.common.op_precision_suite import (
     FAMILY_BUILDERS, backend_precision_dtypes, precision_cases, registered_backends,
@@ -94,6 +96,69 @@ class TestPrecisionChecks(unittest.TestCase):
                     else:
                         with self.assertRaisesRegex(AssertionError, "gradient"):
                             check_case(case, backend=backend)
+
+    def test_packed_dsa_limits_follow_the_fused_family(self) -> None:
+        """Only fused KL affects the bias update and only sparse attention affects the three VJPs."""
+        sparse = {"deepseek_sparse_attention": "cann"}
+        kl = {"dsa_indexer_kl": "cann"}
+        update = "update.layer.indexer.k_norm.bias"
+        gradients = {"grad.layer.linear_qkv.weight", "grad.layer.o_proj.weight", "grad.input.0"}
+        for warmup in (True, False):
+            case = packed_dsa_case(warmup)
+            with self.subTest(warmup=warmup):
+                self.assertEqual(set(_module_limits(case, "npu", kl)), {update})
+                self.assertEqual(set(_module_limits(case, "npu", sparse)), set() if warmup else gradients)
+                self.assertFalse(_module_limits(case, "npu", {name: "native" for name, _ in case.variants}))
+                self.assertFalse(_module_limits(case, "cpu", kl | sparse))
+                self.assertFalse(_module_limits(replace(case, dtype=torch.float32), "npu", kl | sparse))
+                self.assertFalse(_module_limits(replace(case, variants=()), "npu", kl | sparse))
+
+    def test_packed_dsa_bias_update_still_rejects_drift(self) -> None:
+        """A tiny bias must pass both the tighter absolute check and the relative L2 check."""
+        case = packed_dsa_case(True)
+        limits = _module_limits(case, "npu", {"dsa_indexer_kl": "cann"})
+        tolerance = limits["update.layer.indexer.k_norm.bias"]
+        ref = torch.full((128,), 3e-7, dtype=case.dtype)
+        actual = ref.clone()
+        actual[0] = 3.1e-7
+        with self.assertRaises(AssertionError):
+            assert_precision(actual, ref, dtype=case.dtype, tolerance=tolerance)
+        with self.assertRaisesRegex(AssertionError, "relative_l2"):
+            assert_precision(ref * 1.015625, ref, dtype=case.dtype, tolerance=tolerance)
+
+    def test_ascendc_rounding_limits_are_local_to_the_bf16_core(self) -> None:
+        """A fused convolution, another backend or a different variant must keep the default checks."""
+        cases = {case.name: case for case in attention_module_cases(hardware=True)}
+        for family, keys in (("gdn", {"grad.layer.A_log", "grad.layer.dt_bias"}),
+                             ("kda", {"output.0", "grad.layer.k_proj.weight", "grad.layer.o_proj.weight"})):
+            with self.subTest(family=family):
+                case = cases[family]
+                selections = {family: "ascendc", "causal_conv1d": "native"}
+                self.assertEqual(set(_module_limits(case, "npu:0", selections)), keys)
+                self.assertFalse(_module_limits(case, "cpu", selections))
+                self.assertFalse(_module_limits(replace(case, dtype=torch.float32), "npu", selections))
+                self.assertFalse(_module_limits(replace(case, variants=((family, "state"),)), "npu", selections))
+                self.assertFalse(_module_limits(case, "npu", {family: "native", "causal_conv1d": "ascendc"}))
+                for backend in ("native", "triton_ascend"):
+                    self.assertFalse(_module_limits(case, "npu", {**selections, family: backend}))
+
+    def test_ascendc_projection_rounding_still_rejects_drift(self) -> None:
+        """Isolated BF16 projection errors get extra absolute headroom, never a larger L2 budget."""
+        case = next(case for case in attention_module_cases(hardware=True) if case.name == "kda")
+        limits = _module_limits(case, "npu", {"kda": "ascendc", "causal_conv1d": "native"})
+        tolerance = limits["grad.layer.k_proj.weight"]
+        ref = torch.ones(256, dtype=torch.bfloat16)
+        ref[0] = 0
+        actual = ref.clone()
+        actual[0] = 0.012
+        with self.assertRaises(AssertionError):
+            assert_precision(actual, ref, dtype=case.dtype, backward=True)
+        assert_precision(actual, ref, dtype=case.dtype, backward=True, tolerance=tolerance)
+        actual[0] = 0.02
+        with self.assertRaises(AssertionError):
+            assert_precision(actual, ref, dtype=case.dtype, backward=True, tolerance=tolerance)
+        with self.assertRaisesRegex(AssertionError, "relative_l2"):
+            assert_precision(ref * 1.015625, ref, dtype=case.dtype, backward=True, tolerance=tolerance)
 
     def test_relative_l2_success_does_not_bypass_pointwise(self) -> None:
         """A large tensor must not conceal one incorrect near-zero element."""

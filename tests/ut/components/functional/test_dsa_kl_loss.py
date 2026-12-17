@@ -21,7 +21,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from hyper_parallel.components.functional.dsa_kl_loss import dsa_kl_loss
+from hyper_parallel.components.ops.impl.dsa._dsa_kl_loss import dsa_kl_loss
 
 
 class TestDSAKLLoss(unittest.TestCase):

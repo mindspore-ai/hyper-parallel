@@ -29,6 +29,7 @@ from hyper_parallel.components.quantization.tensor.csa2_cache_tensor import CSA2
 from hyper_parallel.core.activation_memory.api import checkpoint_exclude_wrapper
 from hyper_parallel.core.activation_memory.recompute_state import is_recomputing
 from hyper_parallel.distributed.context_parallel.batch_plan import CPBatchPlan
+from hyper_parallel.components.ops import DsaQueryLayout, dsa_indexer
 from hyper_parallel.distributed.context_parallel.index_key_dispatch import IndexKeyPlan, index_key_plan
 from hyper_parallel.distributed.context_parallel.compressed_document import (
     document_compression_plan, launch_compressed_bank, exchange_compression_boundary,
@@ -48,7 +49,7 @@ from .compressed_sparse_attention2 import (
 )
 from .compressor import CSA2Compressor
 from .document_layout import SharedCompressedPackedSequence
-from .indexer import CSA2Indexer, CSA2IndexerOutput, compressed_causal_topk
+from .indexer import CSA2Indexer, CSA2IndexerOutput
 from .quantized_compressed_sparse_attention2 import QuantizedCompressedSparseAttention2Module
 
 
@@ -264,13 +265,14 @@ class _CPIndexer(CSA2Indexer):
         if key_plan is None:
             return super()._select_indices(query, key, merge_weight, candidate_blocks, query_offset,
                                            reduce_sum, minimum_key_indices, query_segments, causal_upper)
-        selected = compressed_causal_topk(
-            query, key, merge_weight, compress_ratio=self.compress_ratio, sparse_count=self.index_topk,
-            query_offset=query_offset, query_chunk_size=self.query_chunk_size, reduce_sum=reduce_sum,
-            query_segments=key_plan.map_segments(query_segments), use_fused=self.use_fused,
-            global_key_length=key_plan.global_length,
-            global_segments=query_segments if self.use_fused else None,
-            key_global_positions=None if self.use_fused else key_plan.global_positions(key.device),
+        layout = DsaQueryLayout(
+            compress_ratio=self.compress_ratio, query_offset=query_offset,
+            segments=key_plan.map_segments(query_segments), output_layout=(query_segments, key_plan.global_length),
+            key_global_positions=key_plan.global_positions,
+        )
+        selected = dsa_indexer(
+            query, key, merge_weight, layout=layout, sparse_count=self.index_topk,
+            query_chunk_size=self.query_chunk_size, reduce_sum=reduce_sum,
         )
         return selected, None
 
@@ -353,7 +355,7 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
     cp_context = None
 
     def __init__(self, module: torch.nn.Module | None = None, *, config: Any = None, layer_idx: int = 0,
-                 replace_indexer: bool = True, use_fused_ops: bool = False,
+                 replace_indexer: bool = True,
                  indexer_load_balance: str = "none", main_kv_comm: str = "all_gather",
                  indexer_balance_block_size: int | None = None, indexer_zigzag_min_length: int | None = None,
                  index_k_comm: str = "all_gather",
@@ -368,7 +370,7 @@ class CPCompressedSparseAttention2(_TPCompressedSparseAttention2):
         if index_k_comm not in ("all_gather", "all_to_all_v"):
             raise ValueError("index_k_comm must be all_gather or all_to_all_v")
         super().__init__(module, config=config, layer_idx=layer_idx,
-                         replace_indexer=replace_indexer, use_fused_ops=use_fused_ops,
+                         replace_indexer=replace_indexer,
                          low_precision=low_precision, context=context)
         if (index_k_comm == "all_to_all_v" and self.is_index_source
                 and self.indexer._qk_policy is not None):  # pylint: disable=protected-access

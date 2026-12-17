@@ -25,7 +25,7 @@ from torch import nn
 
 from hyper_parallel.components.checkpoint import InterleaveQKV
 from hyper_parallel.components.checkpoint.weight_conversion import WeightConverter
-from hyper_parallel.components.functional import npu_fusion_attention_forward
+from hyper_parallel.components.ops import grouped_query_attention
 from hyper_parallel.components.functional.rotary_embedding import apply_rotary_pos_emb_bsnd
 from hyper_parallel.components.modules.common.rms_norm import RMSNorm
 
@@ -248,7 +248,7 @@ class GroupedQueryAttentionModule(nn.Module):
         if config is None and module is None:
             raise ValueError("GroupedQueryAttention requires config or module")
         self._config_initialization = module is None or getattr(module, "_config_initialization", False)
-        self.attention_interface = npu_fusion_attention_forward
+        self.attention_interface = grouped_query_attention
         self.config = config if config is not None else module.config
         source = config if module is None else module
         self.layer_idx = getattr(source, "layer_idx", getattr(source, "layer_number", None))

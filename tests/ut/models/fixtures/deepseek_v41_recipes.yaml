@@ -1,6 +1,10 @@
 # Recipe fields used by test_deepseek_v41_recipes.py.
 # Keep these snapshots equal to the corresponding source YAML fields.
 examples/training_demo/deepseek_v41/train_deepseek_v41_online.yaml:
+  ops:
+    dsa_indexer: cann
+    deepseek_sparse_attention: cann
+    dsa_indexer_kl: cann
   accelerator:
     tp_size: 1
     cp_size: 4
@@ -21,7 +25,6 @@ examples/training_demo/deepseek_v41/train_deepseek_v41_online.yaml:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.CompressedSparseAttention2
-        use_fused_ops: true
   - match: model.layers.*.mlp.experts
     replace:
       kind: module
@@ -45,6 +48,10 @@ examples/training_demo/deepseek_v41/train_deepseek_v41_online.yaml:
         _target_: hyper_parallel.components.modules.Gate
         megakernel: true
 examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_online.yaml:
+  ops:
+    dsa_indexer: cann
+    deepseek_sparse_attention: cann
+    dsa_indexer_kl: cann
   accelerator:
     tp_size: 1
     cp_size: 4
@@ -73,7 +80,6 @@ examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_online.yaml:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.CompressedSparseAttention2
-        use_fused_ops: true
   - match: model
     params:
       image_start:
@@ -105,6 +111,10 @@ examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_online.yaml:
         _target_: hyper_parallel.components.modules.Gate
         megakernel: true
 examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_1M online_128die.yaml:
+  ops:
+    dsa_indexer: cann
+    deepseek_sparse_attention: cann
+    dsa_indexer_kl: cann
   accelerator:
     tp_size: 1
     cp_size: 128
@@ -133,7 +143,6 @@ examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_1M online_128die.yaml
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.CompressedSparseAttention2
-        use_fused_ops: true
   - match: model
     params:
       image_start:
@@ -165,6 +174,10 @@ examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_1M online_128die.yaml
         _target_: hyper_parallel.components.modules.Gate
         megakernel: true
 hyper_parallel/models/deepseek_v41/tools/nd_train_deepseek_v41_timing.yaml:
+  ops:
+    dsa_indexer: native
+    deepseek_sparse_attention: native
+    dsa_indexer_kl: native
   accelerator:
     tp_size: 1
     cp_size: 1
@@ -197,6 +210,10 @@ hyper_parallel/models/deepseek_v41/tools/nd_train_deepseek_v41_timing.yaml:
       implementation:
         _target_: hyper_parallel.components.modules.GroupedExperts
 .agent/skills/sapp-parallel-strategy/templates/deepseek_v41.yaml:
+  ops:
+    dsa_indexer: native
+    deepseek_sparse_attention: native
+    dsa_indexer_kl: native
   accelerator:
     tp_size: 1
     cp_size: 1
@@ -229,6 +246,10 @@ hyper_parallel/models/deepseek_v41/tools/nd_train_deepseek_v41_timing.yaml:
       implementation:
         _target_: hyper_parallel.components.modules.GroupedExperts
 hyper_parallel/compile/examples/dsv41_graph/train_deepseek_v41_graph_fsdp_tp_ep.yaml:
+  ops:
+    dsa_indexer: native
+    deepseek_sparse_attention: native
+    dsa_indexer_kl: native
   accelerator:
     tp_size: 2
     cp_size: 1
@@ -258,6 +279,10 @@ hyper_parallel/compile/examples/dsv41_graph/train_deepseek_v41_graph_fsdp_tp_ep.
         use_grouped_gemm: true
         fix_router: false
 hyper_parallel/compile/examples/dsv41_graph/train_demo_graph_muon.yaml:
+  ops:
+    dsa_indexer: native
+    deepseek_sparse_attention: native
+    dsa_indexer_kl: native
   accelerator:
     tp_size: 2
     cp_size: 1

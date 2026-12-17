@@ -160,8 +160,14 @@ def _sink_attention_backward(ctx, grad_rescaled_output, saved_tensors):
     )
 
 
+def _value_residual(grad_output, scale, dtype):
+    """Recover the part of the scaled value VJP lost at the branch kernel input."""
+    scaled = grad_output.float() * scale
+    return scaled - scaled.to(dtype).float()
+
+
 def _normalizer_backward(ctx, grad_output, saved_tensors):
-    """Differentiate the two softmax masses used to merge sparse and sink attention."""
+    """Differentiate the merge weights and accumulate branch rounding residuals in FP32."""
     query, key, q_rope, k_rope, sink_key, _, indices, maximum, total = saved_tensors[:9]
     alpha, beta, sparse_output, sink_output = saved_tensors[11:]
     mass_gradient = (
@@ -173,6 +179,7 @@ def _normalizer_backward(ctx, grad_output, saved_tensors):
         torch.zeros_like(tensor) for tensor in (query, key, q_rope, k_rope)
     )
     mass_gradient = mass_gradient.flatten(0, 1)
+    sparse_residual = _value_residual(grad_output[..., :key.shape[-1]], alpha, sink_key.dtype).flatten(0, 1)
     for qs, qe, ks, ke in packed_segments(ctx.actual_seq_qlen, ctx.actual_seq_kvlen):
         for start in range(qs, qe, 32):
             end = min(start + 32, qe)
@@ -191,6 +198,11 @@ def _normalizer_backward(ctx, grad_output, saved_tensors):
             ):
                 query_grad[start:end] = torch.einsum("tngk,tnkd->tngd", weights, selected_keys).flatten(1, 2)
                 rows = torch.einsum("tngk,tngd->tnkd", weights, source[start:end].unflatten(1, scores.shape[1:3]))
+                # The compressed bank is both K and V. Reuse the gathered
+                # probabilities and scatter both contributions together.
+                if key_grad is grad_key:
+                    residual = sparse_residual[start:end].unflatten(1, scores.shape[1:3])
+                    rows.add_(torch.einsum("tngk,tngd->tnkd", probabilities, residual))
                 positions = selected_indices.clamp(0, ke - ks - 1).long() + ks
                 heads = torch.arange(key.shape[1], device=key.device)[None, :, None].expand_as(positions)
                 key_grad.index_put_((positions.flatten(), heads.flatten()), rows.flatten(0, 2), accumulate=True)
@@ -200,6 +212,11 @@ def _normalizer_backward(ctx, grad_output, saved_tensors):
     sink_weights = -mass_gradient.reshape_as(saved_tensors[0][..., 0])[..., None] * sink_probabilities * ctx.scale
     sink_query_gradient = torch.einsum("bths,bshd->bthd", sink_weights, sink_key.float()).flatten(0, 1)
     sink_key_gradient = torch.einsum("bths,bthd->bshd", sink_weights, full_query)
+    # With dropout only the kernel has the sampled mask.
+    sink_value_residual = 0.0
+    if ctx.keep_prob == 1.0:
+        residual = _value_residual(grad_output, beta, sink_key.dtype)
+        sink_value_residual = torch.einsum("bths,bthd->bshd", sink_probabilities, residual)
     sink_q, sink_q_rope = sink_query_gradient.split((query.shape[-1], q_rope.shape[-1]), dim=-1)
     return (
         (grad_query + sink_q).reshape_as(saved_tensors[0]),
@@ -207,6 +224,7 @@ def _normalizer_backward(ctx, grad_output, saved_tensors):
         (grad_q_rope + sink_q_rope).reshape_as(saved_tensors[2]),
         grad_k_rope.reshape_as(saved_tensors[3]),
         sink_key_gradient,
+        sink_value_residual,
     )
 
 
@@ -308,7 +326,7 @@ class _SparseAttentionRescale(torch.autograd.Function):
             (grad_query_rope.float() + sink_grad_query_rope.float() + corrections[2]).to(saved_tensors[2].dtype),
             (grad_key_rope.float() + corrections[3]).to(saved_tensors[3].dtype),
             (sink_grad_key.float() + corrections[4]).to(saved_tensors[4].dtype),
-            sink_grad_value,
+            (sink_grad_value.float() + corrections[5]).to(saved_tensors[5].dtype),
             *((None,) * 8),
         )
 

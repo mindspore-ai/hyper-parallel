@@ -24,7 +24,8 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from hyper_parallel.components.functional import lightning_indexer as li
+from hyper_parallel.components.ops import DsaQueryLayout, dsa_indexer, dsa_indexer_packed
+from hyper_parallel.components.ops.impl.dsa import _lightning_indexer as li
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2 import (
     cp_compressed_sparse_attention2 as cp_attention,
 )
@@ -113,6 +114,16 @@ class TestIndexKeyDispatch(unittest.TestCase):
                         self.assertEqual(plan.dispatch.input_splits[peer],
                                          plans[peer].dispatch.output_splits[rank])
 
+    def test_packed_worker_keeps_document_local_indices(self):
+        """Worker order can differ from bank order and right-aligned prefixes can overlap."""
+        query = torch.ones(1, 3, 1, 1)
+        key = torch.arange(1, 6, dtype=torch.float32).view(1, 5, 1, 1)
+        weights = torch.ones(1, 3, 1)
+        segments = ((0, 1, 3, 5, 0), (1, 3, 0, 3, 0))
+        selected = dsa_indexer_packed(query, key, weights, None, None, 3, segments=segments)[0]
+        expected = torch.tensor([[[1, 0, -1]], [[1, 0, -1]], [[2, 1, 0]]], dtype=torch.int32)
+        torch.testing.assert_close(selected, expected, rtol=0, atol=0)
+
     def test_topk_and_owner_view_retain_global_document_coordinates(self):
         """
         Feature: Shared packed-attention planning and routing.
@@ -142,6 +153,20 @@ class TestIndexKeyDispatch(unittest.TestCase):
                 cursor += task.length
             segments = tuple(segments)
             mapped_segments = plan.map_segments(segments)
+            # Equal scores exercise the native TopK tie rule across omitted document prefixes.
+            query = torch.zeros(1, cursor, 1, 1)
+            weights = torch.ones(1, cursor, 1)
+            full_layout = DsaQueryLayout(compress_ratio=ratio, segments=segments)
+            compact_layout = DsaQueryLayout(
+                compress_ratio=ratio, segments=mapped_segments, output_layout=(segments, plan.global_length),
+                key_global_positions=plan.global_positions,
+            )
+            full = torch.arange(plan.global_length, dtype=torch.float32).view(1, -1, 1)
+            torch.testing.assert_close(
+                dsa_indexer(query, compact, weights, layout=compact_layout, sparse_count=3),
+                dsa_indexer(query, full, weights, layout=full_layout, sparse_count=3),
+                rtol=0, atol=0,
+            )
             native_ids = torch.tensor(native, dtype=torch.int32).reshape(-1, 1, 3)
             if len(segments) == 1:
                 native_ids = native_ids.unsqueeze(0)

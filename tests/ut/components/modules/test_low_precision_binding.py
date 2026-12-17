@@ -115,20 +115,16 @@ def _full_source() -> CompressedSparseAttention2Module:
 
 
 def test_every_variant_binds_kv_strategies_and_qk_policy():
-    """All four family members carry the bound policies on the right class."""
+    """Local and CP family members carry the bound policies on the right class."""
     cases = (
-        (False, {}, csa2_qat.QuantizedCompressedSparseAttention2Module),
-        (True, {}, csa2_qat.QuantizedCompressedSparseAttention2Module),
-        (False, {"cp_size": CP_SIZE}, CPCompressedSparseAttention2),
-        (True, {"cp_size": CP_SIZE}, CPCompressedSparseAttention2),
+        ({}, csa2_qat.QuantizedCompressedSparseAttention2Module),
+        ({"cp_size": CP_SIZE}, CPCompressedSparseAttention2),
     )
-    for fused, axes, expected in cases:
+    for axes, expected in cases:
         context = dict(axes)
         context["low_precision"] = FULL_CONFIG
-        layer = CompressedSparseAttention2(module=_full_source(), context=context,
-                                           use_fused_ops=fused)
+        layer = CompressedSparseAttention2(module=_full_source(), context=context)
         assert layer.__class__ is expected
-        assert layer.use_fused_ops is fused
         assert layer._main_kv_qat_strategy.format_config is FULL_CONFIG.main_kv
         assert layer._swa_kv_qat_strategy.format_config is FULL_CONFIG.swa_kv
         assert isinstance(layer.indexer._qk_policy, csa2_qat.IndexerQATPolicy)
@@ -320,8 +316,7 @@ def _assert_packed_recompute_matches_plain(*, use_cp: bool) -> None:
         """Build a fresh layer, compressor and shared state for one run."""
         torch.manual_seed(11)
         implementation = _GatherCSA2 if use_cp else csa2_qat.QuantizedCompressedSparseAttention2Module
-        layer = implementation(_Source(index_source=False), replace_indexer=False,
-                               use_fused_ops=False)
+        layer = implementation(_Source(index_source=False), replace_indexer=False)
         layer.compressor = _Compressor()
         layer.set_main_kv_qat_strategy(csa2_qat.MainKVQATStrategy(FULL_CONFIG.main_kv))
         layer.set_swa_kv_qat_strategy(csa2_qat.SWAKVQATStrategy(FULL_CONFIG.swa_kv))

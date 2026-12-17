@@ -20,9 +20,10 @@ import torch
 import torch.distributed as dist
 import torch_npu
 
+from hyper_parallel.components.ops import ops
 from hyper_parallel.components.modules import GatedDeltaNet
 import hyper_parallel as hp
-from hyper_parallel.components.functional.gated_delta_net_ascendc import chunk_gated_delta_rule_ascendc
+from hyper_parallel.components.ops._linear_attention.gated_delta_net_ascendc import chunk_gated_delta_rule_ascendc
 from hyper_parallel.distributed.context_parallel.collectives import (
     exchange_sequence_heads as _differentiable_all_to_all_shard,
 )
@@ -75,7 +76,7 @@ def _check_layer(mesh, length):
     rank, size = dist.get_rank(), dist.get_world_size()
     torch.manual_seed(451)
     model = _GDN(96, 128).float().npu()
-    wrapper = _bind_family(GatedDeltaNet, mesh, module=model, backend="ascendc", ulysses_degree=None)
+    wrapper = _bind_family(GatedDeltaNet, mesh, module=model, state_backend="ascendc", ulysses_degree=None)
     local = (torch.randn(length, 32) * .05).bfloat16().npu()
     grad_output = (torch.randn(length, 32) * .01).bfloat16().npu()
     tails = (0, length + length // 2 + 1, 3 * length, size * length - 1, size * length)
@@ -148,7 +149,9 @@ def test_gdn_ascendc_ulysses() -> None:
     torch.npu.config.allow_internal_format = False
     torch.use_deterministic_algorithms(True)
     dist.init_process_group("hccl", timeout=timedelta(seconds=600))
+    previous = ops.get_backends()
     try:
+        ops.set_backends({"gdn": "ascendc", "causal_conv1d": "ascendc"})
         size = dist.get_world_size()
         mesh = hp.init_device_mesh("npu", (size,), mesh_dim_names=("cp",))
         length = 4096
@@ -159,4 +162,5 @@ def test_gdn_ascendc_ulysses() -> None:
         _check_state_core(mesh, length, degree=2)
         _check_state_core(mesh, length, batch=2)
     finally:
+        ops.set_backends(previous)
         dist.destroy_process_group()

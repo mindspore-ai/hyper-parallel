@@ -23,10 +23,6 @@ import torch
 import torch.nn.functional as F
 from einops import rearrange
 
-from hyper_parallel.tools.logging import get_logger
-
-logger = get_logger()
-
 
 def _load_sparse_attention_grad():
     """Defer the optional NPU dependency until sparse-attention backward."""
@@ -39,11 +35,11 @@ def _load_sparse_attention_grad():
             for argument in schema.arguments):
         return native
 
-    # Prefer merged dKey when the extension supports it. Standalone SFA also
-    # works with a required-value TorchNPU API and no ops-transformer package.
+    # Some CANN releases ship the package without the merged dKey operator.
+    # In that case TorchNPU rounds dK and dV separately before their sum.
     try:
         from cann_ops_transformer.ops import sparse_flash_attention_grad  # pylint: disable=import-outside-toplevel
-    except ModuleNotFoundError as error:
+    except ImportError as error:
         if not callable(native) or error.name not in ("cann_ops_transformer", "cann_ops_transformer.ops"):
             raise
 
@@ -246,7 +242,6 @@ def dsa_sparse_attention(
     actual_seq_qlen: torch.Tensor,
     actual_seq_kvlen: torch.Tensor,
     *,
-    backend: str = "cann",
     pad_output: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute NPU DSA sparse flash attention without parameter-sink rescaling.
@@ -260,7 +255,6 @@ def dsa_sparse_attention(
         scale: Attention score scaling factor.
         actual_seq_qlen: Cumulative query lengths as an int32 NPU tensor.
         actual_seq_kvlen: Cumulative key lengths as an int32 NPU tensor.
-        backend: ``"cann"`` (default) or the legacy ``"omni"`` backend.
         pad_output: Retain the historical zero RoPE-width tail; disable when
             the consumer uses only the compressed-KV value channels.
 
@@ -271,59 +265,28 @@ def dsa_sparse_attention(
         dimension when ``pad_output=True``. Native backward consumes the
         unpadded output internally and does not require this public tail.
     """
-    if backend not in ("cann", "omni"):
-        raise ValueError(f"backend must be 'cann' or 'omni', got {backend!r}")
     query_tnd = rearrange(query_nope, "b s n d -> (b s) n d")
     key_tnd = rearrange(compressed_kv, "b s n d -> (b s) n d")
     query_rope_tnd = rearrange(query_rope, "b s n d -> (b s) n d")
     key_rope_tnd = rearrange(key_rope, "b s n d -> (b s) n d")
-    # Load only the selected optional backend so either can be used independently.
-    # pylint: disable=import-outside-toplevel
-    if backend == "cann":
-        import torch_npu
+    import torch_npu  # pylint: disable=import-outside-toplevel
 
-        output, softmax_max, softmax_sum = _cann_sparse_attention(
-            query_tnd,
-            key_tnd,
-            topk_indices,
-            scale,
-            query_rope=query_rope_tnd,
-            key_rope=key_rope_tnd,
-            query_lengths=actual_seq_qlen,
-            key_lengths=actual_seq_kvlen,
-            layout="TND",
-            attention_op=torch_npu.npu_sparse_flash_attention,
-            grad_op=_load_sparse_attention_grad,
-        )
-    else:
-        logger.warning(
-            "dsa_sparse_attention backend='omni' is deprecated and will be removed in a future release; "
-            "use backend='cann'."
-        )
-        import omni_training_custom_ops  # noqa: F401  # pylint: disable=unused-import
-
-        output, softmax_max, softmax_sum = torch.ops.custom.npu_sparse_flash_attention_enhance(
-            query_tnd,
-            key_tnd,
-            key_tnd,
-            topk_indices,
-            scale,
-            block_table=None,
-            actual_seq_lengths_query=actual_seq_qlen,
-            actual_seq_lengths_kv=actual_seq_kvlen,
-            query_rope=query_rope_tnd,
-            key_rope=key_rope_tnd,
-            sparse_block_size=1,
-            layout_query="TND",
-            layout_kv="TND",
-            sparse_mode=3,
-            attention_mode=2,
-            return_softmax_lse=True,
-        )
-    # pylint: enable=import-outside-toplevel
+    output, softmax_max, softmax_sum = _cann_sparse_attention(
+        query_tnd,
+        key_tnd,
+        topk_indices,
+        scale,
+        query_rope=query_rope_tnd,
+        key_rope=key_rope_tnd,
+        query_lengths=actual_seq_qlen,
+        key_lengths=actual_seq_kvlen,
+        layout="TND",
+        attention_op=torch_npu.npu_sparse_flash_attention,
+        grad_op=_load_sparse_attention_grad,
+    )
     if pad_output and query_rope.size(-1) > 0:
         output = F.pad(output, [0, query_rope.size(-1)])
-    if backend == "cann" and not pad_output:
+    if not pad_output:
         output = _ContiguousOutputGradient.apply(output)
     output = rearrange(output, "(b s) n d -> b s n d", b=query_nope.shape[0])
     return output, softmax_max, softmax_sum

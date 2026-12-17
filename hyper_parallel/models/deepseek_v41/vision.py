@@ -22,12 +22,10 @@ from typing import Any
 
 import torch
 from torch import nn
-from torch.nn import functional
 
 from hyper_parallel.components.modules.common.spatial_merge_projector import SpatialMergeProjectorModule
 from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
-from hyper_parallel.components.ops import rms_norm_fp32_affine
-from hyper_parallel.components.functional.npu_fusion_attention import npu_fusion_attention_forward
+from hyper_parallel.components.ops import rms_norm_fp32_affine, vision_attention
 from hyper_parallel.components.modules.mlp import SwiGLUMLPModule
 
 
@@ -65,24 +63,7 @@ def _apply_vision_rotary(
     )
 
 
-def _npu_vision_attention(
-        module: nn.Module,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-) -> torch.Tensor:
-    """Run bidirectional fused attention on canonical BNSD tensors."""
-    output, _ = npu_fusion_attention_forward(
-        module, query, key, value, attention_mask=None,
-        dropout=0.0, scaling=query.shape[-1] ** -0.5,
-        is_causal=False, sparse_mode=0,
-        pre_tokens=2147483647, next_tokens=2147483647,
-    )
-    return output
-
-
 def _vision_attention(
-        module: nn.Module,
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
@@ -91,7 +72,6 @@ def _vision_attention(
     """Attend one image without materializing its padding mask.
 
     Args:
-        module: Owning vision attention module.
         query: Query rows in sequence/head/dimension order, including padding.
         key: Key rows in the same order.
         value: Value rows in the same order.
@@ -108,30 +88,13 @@ def _vision_attention(
     query = query.transpose(0, 1).contiguous().view(1, heads, query.shape[0], head_dim)
     key = key.transpose(0, 1).contiguous().view(1, heads, key.shape[0], head_dim)
     value = value.transpose(0, 1).contiguous().view(1, heads, value.shape[0], head_dim)
-    if query.device.type == "npu":
-        return _npu_vision_attention(module, query, key, value).squeeze(0)
-    output = functional.scaled_dot_product_attention(  # pylint: disable=not-callable
-        query, key, value, is_causal=False,
-    )
-    return output.squeeze(0).transpose(0, 1)
+    return vision_attention(query, key, value).squeeze(0)
 
 
-def _vision_packed_attention(module: nn.Module, query: torch.Tensor, key: torch.Tensor,
+def _vision_packed_attention(query: torch.Tensor, key: torch.Tensor,
                              value: torch.Tensor, lengths: tuple[int, ...]) -> torch.Tensor:
-    """Attend independent image sequences in one native TND call."""
-    if query.device.type == "npu":
-        ends = [0]
-        for length in lengths:
-            ends.append(ends[-1] + length)
-        output, _ = npu_fusion_attention_forward(
-            module, query.transpose(0, 1).unsqueeze(0), key.transpose(0, 1).unsqueeze(0),
-            value.transpose(0, 1).unsqueeze(0), attention_mask=None,
-            dropout=0.0, scaling=query.shape[-1] ** -0.5, is_causal=False,
-            sparse_mode=0, pre_tokens=2147483647, next_tokens=2147483647,
-            cu_seqlens_q=ends, cu_seqlens_kv=ends,
-        )
-        return output.squeeze(0)
-    return torch.cat([_vision_attention(module, q, k, v) for q, k, v in
+    """Attend each image independently with its own valid keys."""
+    return torch.cat([_vision_attention(q, k, v) for q, k, v in
                       zip(query.split(lengths), key.split(lengths), value.split(lengths))], dim=0)
 
 
@@ -224,7 +187,7 @@ class DeepseekV41VisionAttention(nn.Module):
         )
         query = _apply_vision_rotary(query, cosine, sine)
         key = _apply_vision_rotary(key, cosine, sine)
-        attention_output = _vision_attention(self, query, key, value)
+        attention_output = _vision_attention(query, key, value)
         return self.wo(attention_output.reshape(token_count, -1))
 
 

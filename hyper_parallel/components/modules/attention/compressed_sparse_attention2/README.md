@@ -14,26 +14,25 @@ attention = CompressedSparseAttention2(
     config=config,  # V4.1 config with compression ratios and source-layer IDs
     layer_idx=layer_idx,
     mesh=mesh_context,  # an existing job mesh; omit for local construction
-    use_fused_ops=True,
 )
 ```
 
 To retain loaded weights, pass `module=source_attention` instead of `config`. Parameter construction does not create process groups. When construction only receives a logical parallel context, the generic model builder applies parameter layouts and binds the existing job resources before the first forward.
 
-| CP degree | `use_fused_ops` | Selected implementation |
-| --- | --- | --- |
-| 1 | false | Local reference CSA2 |
-| 1 | true | Local fused CSA2 |
-| >1 | false | CP reference CSA2 |
-| >1 | true | CP fused CSA2 |
-
-The boolean selects the existing Lightning Indexer V2, Sparse Flash MLA and sparse Indexer KL adapters together. Unsupported fused inputs raise errors; they do not fall back to reference operations. Fusion and Indexer load balancing currently require TP=1. Reference TP and TP sequence parallel use the family's declared projection layouts and framework-owned TP/SP input/output boundaries.
+CP degree selects the local or parallel module. Configure Indexer, attention and KL
+independently through [OpSelect](../../../../../docs/guide/op_select.md).
+For a Torch reference run set all three keys below to `native`. Omitted keys use `auto`.
+Use reference kernels for tensor parallelism and candidate pools. Load balancing requires TP=1.
 
 ## Model configuration
 
 [The V4.1 model spec](../../../../models/deepseek_v41/deepseek_v41_spec.py) declares this family as the default attention replacement. A Trainer override can select fusion and communication options:
 
 ```yaml
+ops:
+  dsa_indexer: cann
+  deepseek_sparse_attention: cann
+  dsa_indexer_kl: cann
 plan_overrides:
   - match: "model.layers.*.self_attn"
     replace:
@@ -41,7 +40,6 @@ plan_overrides:
       source_type: hyper_parallel.models.deepseek_v41.modeling_deepseek_v41.DeepseekV41Attention
       implementation:
         _target_: hyper_parallel.components.modules.attention.compressed_sparse_attention2.CompressedSparseAttention2
-        use_fused_ops: true
         main_kv_comm: all_to_all_v
         index_k_comm: all_to_all_v
         indexer_load_balance: greedy
@@ -100,7 +98,7 @@ CSA2 Linear quantization is disabled by default. Select `linear_format: mxfp8`
 or `linear_format: hif8` and explicitly list a non-empty `quantized_linears`
 collection of relative Linear module paths. No targets are selected automatically.
 The format controls both weights and activations in the native quantized
-Linear implementation. It is independent of `use_fused_ops` and supports both
+Linear implementation. It is independent of the attention kernels and supports both
 local and CP members through the same quantized construction entry.
 
 ```yaml
@@ -110,7 +108,6 @@ plan_overrides:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.CompressedSparseAttention2
-        use_fused_ops: true
         linear_format: mxfp8
         quantized_linears:
           - q_a_proj
@@ -177,7 +174,6 @@ plan_overrides:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.CompressedSparseAttention2
-        use_fused_ops: true
         linear_format: mxfp8
         quantized_linears:
           - q_a_proj
@@ -206,22 +202,7 @@ Its reference member preserves FP32 normalization, the cast before scale multipl
 and the existing scale Parameter. The V4.1 initializer restores these scales to one after
 meta materialization. Adopting a source attention preserves its existing child modules.
 
-CSA2 `use_fused_ops` controls Indexer, attention and KL, independently of normalization.
-To select fused normalization explicitly, add an RMSNorm replacement, for example:
-
-```yaml
-plan_overrides:
-  - match: "model.layers.*.self_attn.q_a_norm"
-    replace:
-      kind: module
-      implementation:
-        _target_: hyper_parallel.components.modules.RMSNorm
-        use_fused_ops: true
-```
-
-The same rule can target `kv_norm`, `compressor.norm` or `indexer.k_norm` where present.
-Changing normalization kernels needs its own numerical comparison; the refactor keeps
-the reference normalization default.
+Use `ops.rms_norm` to select normalization independently of the three CSA2 kernels.
 
 An adopted source must already implement the V4.1 source-layer contract and
 must not carry V4's `q_b_norm`. Construction rejects obsolete or incomplete
@@ -307,7 +288,7 @@ supported topology.
 - [CP member](cp_compressed_sparse_attention2.py): raw halo, compressed boundary/bank exchange, Indexer input/TopK dispatch and launch/wait ordering. It also binds the reference path's TP head SUM before TopK and teacher normalization; TP/SP ports use the common boundary executor.
 - [Compressor](compressor.py): learned non-overlapping pooling and normalization. The CP subclass completes projected boundary rows inside the managed compressor call.
 - [Indexer](indexer.py): owner/worker projections and reference/fused selection. The CP subclass schedules key exchange and selection dispatch inside the managed Indexer call, retaining FSDP/checkpoint boundaries.
-- [Indexer KL](indexer_kl_loss.py): the owner-side KL objective, precomputed reference gradients and strict native dispatch.
+- [Indexer KL](../../../ops/impl/dsa/indexer_kl.py): the owner-side KL objective, precomputed reference gradients and strict native dispatch.
 - [Document layout](document_layout.py): immutable document boundaries, local complete-block plans, prepared indices and graph-packing representations. Communication is explicit in the CP member, not hidden in metadata preparation.
 - [Family](compressed_sparse_attention2_family.py): allowlisted selection, parameter/port sharding and validation of the runtime stage protocol.
 

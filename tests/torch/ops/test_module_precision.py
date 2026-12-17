@@ -53,6 +53,13 @@ def test_module_auto_precision(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @arg_mark(plat_marks=["platform_ascend910b"], level_mark="level0",
           card_mark="onecard", essential_mark="essential")
+def test_packed_dsa_backends() -> None:
+    """Exercise DeepSeek V3.2 warm-up and sparse attention with packed documents."""
+    torchrun_case(file_name=_WORKER, case_name="test_packed_dsa_backends", num_proc=1)
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level0",
+          card_mark="onecard", essential_mark="essential")
 def test_module_native_precision() -> None:
     """Validate module native execution against independent formulas on Ascend."""
     torchrun_case(file_name=_WORKER, case_name="test_module_native_precision", num_proc=1)

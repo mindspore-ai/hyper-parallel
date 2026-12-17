@@ -394,7 +394,7 @@ def _op_select_contracts() -> Iterator[None]:
     own contexts. Explicit native selections remain native.
     """
     modules = [importlib.import_module(f"hyper_parallel.components.ops.impl.{family}")
-               for family in ("rms_norm", "swiglu", "rope", "grouped_matmul", "grouped_swiglu",
+               for family in ("attention", "rms_norm", "swiglu", "rope", "grouped_matmul", "grouped_swiglu",
                               "moe_token_permute", "moe_token_unpermute")]
     previous = [module._select_for_call for module in modules]  # pylint: disable=protected-access
     try:
@@ -516,11 +516,9 @@ def v41_attention_contract(rope_head_dim: int) -> Iterator[bool]:
             setattr(module, name, value)
 
 
-# The Lightning Indexer's selection functions, which return the chosen
-# indices and nothing else.  One of the four already states that it needs no
-# autograd graph; the other three do not, which is the whole of this contract.
+# Wrap the selection names used by the Indexer, including its OpSelect entry point.
 _V41_SELECTION = (
-    "compressed_causal_topk",
+    "dsa_indexer",
     "compressed_causal_candidates",
     "compressed_causal_topk_and_candidates",
     "compressed_candidate_topk",
@@ -549,10 +547,6 @@ def v41_indexer_contract() -> Iterator[bool]:
     reference path holds 26.542 GiB a rank at 4096 tokens with this contract
     and without it, so it changes no figure the census reports and only
     spares the census recording a graph no run keeps.
-
-    Of the four, ``compressed_causal_topk`` already carries
-    ``@torch.no_grad()``.  The other three record the graph and drop it,
-    which costs a run nothing it holds once the selection returns.
 
     Yields:
         Whether the selection was there to wrap, which is False on a tree

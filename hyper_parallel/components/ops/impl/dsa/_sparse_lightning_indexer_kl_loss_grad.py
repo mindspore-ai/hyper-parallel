@@ -21,8 +21,8 @@ from typing import Any, Callable
 
 import torch
 
-from hyper_parallel.components.functional.lightning_indexer import validate_indexer_tensors
-from hyper_parallel.components.functional.sparse_flash_mla import CSATNDPlan, csa_tnd_plan
+from hyper_parallel.components.ops.impl.dsa._lightning_indexer import validate_indexer_tensors
+from hyper_parallel.components.csa_layout import CSATNDPlan, csa_tnd_plan
 
 
 _MAX_FP32_BANK_BYTES = 128 * 1024 * 1024
@@ -39,7 +39,7 @@ def _load_kl_ops() -> tuple[Callable[..., Any], Callable[..., Any]]:
         )
     except ImportError as err:
         raise RuntimeError(
-            "use_fused_ops=True requires cann_ops_transformer.sparse_lightning_indexer_kl_loss_grad "
+            "The CANN backend requires cann_ops_transformer.sparse_lightning_indexer_kl_loss_grad "
             "and sparse_lightning_indexer_kl_loss_grad_metadata. "
             "See hyper_parallel/components/functional/README.md for ops-transformer installation, "
             "environment setup and tested versions."
