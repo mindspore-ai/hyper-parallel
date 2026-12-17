@@ -1,0 +1,83 @@
+# Four Ascend ranks. Use a local Qwen4 Exp config, processor and unpacked conversations.
+model:
+  _target_: hyper_parallel.models.qwen4_exp.adapter.vlm.build_model
+  config_path: &assets /path/to/qwen4_exp
+  mtp_loss_weight: 0.1
+model_init_dtype: float32
+
+training:
+  backend: hccl
+  init_device: meta
+  epochs: 1
+  max_steps: 100
+  global_batch_size: 4
+  micro_batch_size: 1
+  loss_aggregation: token_weighted
+  max_grad_norm: 1.0
+  seed: 42
+
+accelerator:
+  tp_size: 1
+  pp_size: 1
+  cp_size: 2
+  ep_size: 2
+  sequence_parallel: false
+  loss_parallel: false
+
+fsdp_config:
+  wrapper_class: [Qwen4ExpTextDecoderLayer, Qwen4ExpVisionBlock, Embedding]
+  dp_shard_size: 4
+  edp_shard_size: 2
+  mix_precision:
+    param_dtype: bfloat16
+    reduce_dtype: float32
+    cast_forward_inputs: false
+  reshard_after_forward: true
+  forward_prefetch_depth: 0
+  backward_prefetch_depth: 0
+
+plan_overrides:
+  - match: model.language_model.layers.*.linear_attn.run_local_core
+    replace:
+      kind: method
+      implementation: hyper_parallel.models.qwen4_exp.adapter.decoder.qwen4_delta_rule
+
+dataset:
+  _target_: hyper_parallel.data.omni.build_online_omni_mapping_dataset
+  training_mode: sft
+  data_path: /path/to/messages.jsonl
+  data_config:
+    max_seq_len: 2048
+  model_assets:
+    _target_: hyper_parallel.data.omni.build_auto_processor
+    pretrained_model_name_or_path: *assets
+    local_files_only: true
+  data_transform:
+    _target_: hyper_parallel.data.omni.AutoProcessorTransform
+
+dataloader:
+  _target_: hyper_parallel.data.batching.FixedBatchDataLoader
+  collate_fn:
+    _target_: hyper_parallel.data.batching.build_omni_collate_fn
+    pad_to_length: true
+  get_batch:
+    _target_: hyper_parallel.models.qwen4_exp.adapter.batch.Qwen4ExpParallelBatch
+  sampler_type: cyclic
+
+optimizer:
+  _target_: hyper_parallel.components.optim.AdamW
+  fp32_main_params: true
+  adamw_config:
+    adamw_lr: &lr 1.0e-5
+    adamw_weight_decay: 0.01
+    adamw_betas: [0.9, 0.95]
+
+lr_scheduler:
+  _target_: hyper_parallel.components.optim.MultiLRScheduler
+  lr_decay_style: constant
+  lr_config: {lr: *lr, lr_warmup_steps: 0}
+
+checkpoint:
+  save_ckpt: false
+  checkpoint_dir: ./outputs/qwen4_exp
+loss_fn: null

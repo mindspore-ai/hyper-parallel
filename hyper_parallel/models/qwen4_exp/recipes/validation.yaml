@@ -1,0 +1,15 @@
+# Local structure and module checks against Transformers, with the cropped training config.
+schema_version: 2
+model:
+  adapter: qwen4_exp
+  builder:
+    _target_: hyper_parallel.models.qwen4_exp.adapter.validation.build_validation_model
+reference:
+  revision: transformers-5.24.1
+  source_path: config_precision.json
+launcher:
+  module: scripts.train_vl
+  config: train.yaml
+acceptance:
+  parameters: {atol: 0.00004, rtol: 0.0005}
+output_dir: ../../../../output/qwen4_exp_validation

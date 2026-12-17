@@ -1,0 +1,33 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""qwen4_exp model integration package."""
+
+from importlib import import_module
+
+__all__ = [
+    "Qwen4ExpForCausalLM",
+    "Qwen4ExpForConditionalGeneration",
+    "Qwen4ExpModel",
+    "Qwen4ExpPreTrainedModel",
+    "Qwen4ExpTextModel",
+    "Qwen4ExpVisionModel",
+]
+
+
+def __getattr__(name: str) -> type:
+    """Keep registration usable without importing the optional HF architecture."""
+    if name not in __all__:
+        raise AttributeError(name)
+    return getattr(import_module(".adapter.vlm", __name__), name)
