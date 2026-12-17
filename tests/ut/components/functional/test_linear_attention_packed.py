@@ -36,9 +36,9 @@ from hyper_parallel.components.modules.attention.linear_attention_utils.sequence
 from hyper_parallel.components.modules.attention.kimi_delta_attention import KimiDeltaAttention
 from hyper_parallel.components.functional.gated_delta_net import chunk_gated_delta_rule
 from hyper_parallel.data.batching.runtime_input import RuntimeInputContext
-from hyper_parallel.models.qwen3_5.adapter.data.runtime import Qwen35PackedRuntime
+from hyper_parallel.models.qwen3_5.components.packed_runtime import Qwen35PackedRuntime
 from hyper_parallel.models.kimi_k3.adapter.data.runtime import KimiK3PackedRuntime
-from hyper_parallel.models.qwen3_5.adapter.linear_attention_decoder import qwen3_5_linear_attention_decoder_wrapper
+from hyper_parallel.models.qwen3_5.components.linear_attention_decoder import qwen3_5_linear_attention_decoder_wrapper
 from hyper_parallel.distributed._builder.forward_rewriter import _commit_forward_rewrite
 from tests.common.mark_utils import arg_mark
 
@@ -255,7 +255,7 @@ class TestLinearAttentionPacked(unittest.TestCase):
         _commit_forward_rewrite(qwen3_5_linear_attention_decoder_wrapper(decoder, None, None, None, None))
         values = torch.randn(1, 8, 4, requires_grad=True)
         family = SimpleNamespace(resolved=SimpleNamespace(family=SimpleNamespace(name="gated_delta_net")))
-        target = "hyper_parallel.models.qwen3_5.adapter.linear_attention_decoder.get_family_build_info"
+        target = "hyper_parallel.models.qwen3_5.components.linear_attention_decoder.get_family_build_info"
         with patch(target, return_value=family):
             decoder(values, **inputs).sum().backward()
         self.assertIs(decoder.linear_attn.seen, inputs["packed_sequence_info"])

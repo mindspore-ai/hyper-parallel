@@ -118,7 +118,7 @@ dataloader:
     source_type: online
     attention_mode: compressed
     runtime_input_adapter:
-      _target_: hyper_parallel.models.qwen3_5.adapter.data.runtime.Qwen35PackedRuntime
+      _target_: hyper_parallel.models.qwen3_5.components.packed_runtime.Qwen35PackedRuntime
     # One conversation still comes from GDNCPDataCollator; lengths avoid an S*S mask.
   sampler_type: cyclic
 

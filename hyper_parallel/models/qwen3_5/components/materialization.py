@@ -41,7 +41,13 @@ def register_rotary_materialization(model: nn.Module) -> None:
                 else:
                     reference = type(module)(module.config)
             elif class_name in _VISION_ROTARY_CLASSES:
-                reference = type(module)(module.dim, module.theta)
+                # Transformers 5.23 moved the axial vision rope to a config
+                # argument; the generated Qwen3.5-MoE classes still take the
+                # (dim, theta) pair.
+                if "config" in inspect.signature(type(module).__init__).parameters:
+                    reference = type(module)(module.config)
+                else:
+                    reference = type(module)(module.dim, module.theta)
             else:
                 continue
         for name, value in reference.named_buffers(recurse=False):

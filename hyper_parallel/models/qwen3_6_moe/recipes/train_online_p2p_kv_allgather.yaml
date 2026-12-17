@@ -133,7 +133,7 @@ dataloader:
     attention_mode: compressed
     reset_position_ids: true
     runtime_input_adapter:
-      _target_: hyper_parallel.models.qwen3_5.adapter.data.runtime.Qwen35PackedRuntime
+      _target_: hyper_parallel.models.qwen3_5.components.packed_runtime.Qwen35PackedRuntime
   sampler_type: cyclic
 
 loss_fn:

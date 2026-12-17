@@ -95,7 +95,7 @@ dataloader:
 
 这里展示的是配置增量，token packing、并行大小和 full-attention 后端仍使用模型自己的训练配置。
 `attention_mode: compressed` 保留紧凑累计长度而不创建平方大小的 dense mask，并不选择或实现 full attention。
-Qwen3.5 使用 `hyper_parallel.models.qwen3_5.adapter.data.runtime.Qwen35PackedRuntime`。
+Qwen3.5 使用 `hyper_parallel.models.qwen3_5.components.packed_runtime.Qwen35PackedRuntime`。
 这两个 adapter 从全局 `cu_seq_lens` 和当前 CP 坐标构造元数据，并保留供 full-attention 层消费的全局长度别名。
 
 Qwen3.5 来源 decoder 若未向 mixer 转发文档元数据，需要下面的显式转发规则；
@@ -116,7 +116,7 @@ plan_overrides:
     replace:
       kind: method
       implementation:
-        _target_: hyper_parallel.models.qwen3_5.adapter.linear_attention_decoder.qwen3_5_linear_attention_decoder_wrapper
+        _target_: hyper_parallel.models.qwen3_5.components.linear_attention_decoder.qwen3_5_linear_attention_decoder_wrapper
 ```
 
 纯 Ulysses 将 mixer 的 `ulysses_degree` 设为 `null`，卷积通过 `conv_backend` 显式选择。
@@ -282,7 +282,7 @@ plan_overrides:
     replace:
       kind: method
       implementation:
-        _target_: hyper_parallel.models.qwen3_5.adapter.linear_attention_decoder.qwen3_5_packed_model_wrapper
+        _target_: hyper_parallel.models.qwen3_5.components.linear_attention_decoder.qwen3_5_packed_model_wrapper
 ```
 
 该适配只在显式收到 `packed_sequence_info` 时让 HF 使用两类 attention 的空 mask 映射，
