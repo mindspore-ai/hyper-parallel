@@ -44,7 +44,7 @@ from hyper_parallel.distributed.recipe_spec import (
     ModuleShardingSpec,
 )
 from hyper_parallel.core.dtensor.placement_types import Replicate
-from hyper_parallel.models.qwen3_5.adapter import linear_attention_decoder as adapter_context_parallel
+from hyper_parallel.models.qwen3_5.components import linear_attention_decoder as adapter_context_parallel
 from hyper_parallel.models.registry import get_model_adapter
 from hyper_parallel.components.modules import GatedGroupedQueryAttention
 from hyper_parallel.models.module_build import prepare_model_components

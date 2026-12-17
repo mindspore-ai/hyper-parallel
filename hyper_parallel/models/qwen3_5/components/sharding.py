@@ -14,6 +14,7 @@
 # ============================================================================
 """Declare Qwen3.5 Gated DeltaNet parameter sharding roles."""
 
+from collections.abc import Mapping
 from typing import Any
 
 
@@ -31,4 +32,23 @@ def build_parameter_sharding_rules() -> list[tuple[list[str] | str, Any]]:
     ]
 
 
-__all__ = ["build_parameter_sharding_rules"]
+def validate_parallelism(config: Any, context: Mapping[str, Any] | None) -> None:
+    """Check the native decoder's grouped projections before allocating layers.
+
+    Args:
+        config: Dense text configuration.
+        context: Logical degrees chosen by the model builder.
+    """
+    if not context:
+        return
+    tp = context.get("tp_size", 1)
+    if context.get("ep_size", 1) != 1:
+        raise ValueError("Qwen3.5 Dense has no experts to partition, use ep_size=1")
+    if len(config.layer_types) != config.num_hidden_layers:
+        raise ValueError("Qwen3.5 requires one layer type per decoder layer")
+    # Each attention family validates its own TP and CP head grouping.
+    if config.intermediate_size % tp:
+        raise ValueError("intermediate_size must be divisible by TP")
+
+
+__all__ = ["build_parameter_sharding_rules", "validate_parallelism"]
