@@ -53,6 +53,23 @@ class HSDPModule
 
 HSDPModule 封装了 HSDP 参数切分的核心逻辑，包括参数 unshard/reshard、梯度同步等。
 
+#### 选择性通信融合
+
+在 eager Trainer 配置中，`comm_fusion_modules` 为已有的 FSDP 包装单元开启通信融合。
+用 `root` 选择根单元，用 `class:<Name>` 匹配精确的模块类名，用 `fqn:<path>` 匹配精确的模块路径。
+每个选择器都必须命中包装单元。全局设为 `comm_fusion: true` 时，所有单元都启用融合。
+
+```yaml
+fsdp_config:
+  comm_fusion: false
+  comm_fusion_modules: [root, "class:SelfAttention"]
+  reduce_scatter_wait_depth: 2
+```
+
+此示例要求 `SelfAttention` 已单独包装。`reduce_scatter_wait_depth` 控制梯度 reduce-scatter 可与多少个后续 FSDP 单元重叠。
+省略时保留根单元默认值 1，设置为 0 时在提交 reduce-scatter 后立即等待。
+直接调用 `fully_shard` 时，可在首次前向之前用 `root.set_reduce_comm_interval(depth)` 设置同一等待深度。
+
 ---
 
 ### `hsdp_sync_stream`

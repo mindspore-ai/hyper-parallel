@@ -33,7 +33,8 @@ from hyper_parallel.core.fully_shard.utils import CPUOffloadPolicy, DDPMeshInfo,
 from hyper_parallel.core.fully_shard.api import HSDPModule, _extend_module_with_hsdp_interface
 from hyper_parallel.core.fully_shard import hsdp_state as state_mod
 from hyper_parallel.core.fully_shard.hsdp_param import HSDPParamV2
-from hyper_parallel.core.fully_shard.param_group import AllReduceParamGroup
+from hyper_parallel.core.fully_shard.param_group import AllReduceParamGroup, HSDPParamGroup
+from hyper_parallel.core.dtensor.placement_types import Shard
 from hyper_parallel.core.fully_shard.hsdp_state import HSDPStateV2, _to_dtype_if_needed
 
 
@@ -648,6 +649,85 @@ class TestHSDPStateV2(unittest.TestCase):
                             param.apply_reduced_grad.call_args.args[0], torch.full((2,), (unit + 1) * 3.0 * replicas)
                         )
                         self.assertIsNone(param.reduce_partial_output)
+
+    def test_mixed_tree_reductions_share_unit_order(self):
+        """Feature: Selective FSDP communication fusion.
+
+        Description: Run instrumented reductions for fused, per-parameter, and mixed trees.
+        Expectation: Each wait depth preserves the corresponding FIFO completion order.
+        """
+        expected = {
+            0: ["r0", "w0", "a0", "r1", "w1", "a1", "r2", "w2", "a2"],
+            1: ["r0", "w0", "r1", "a0", "w1", "r2", "a1", "w2", "a2"],
+            2: ["r0", "r1", "w0", "r2", "a0", "w1", "a1", "w2", "a2"],
+            8: ["r0", "r1", "r2", "w0", "a0", "w1", "a1", "w2", "a2"],
+        }
+        for fusion in ((False, False, False), (True, True, True), (True, False, True), (False, True, False)):
+            for depth, events in expected.items():
+                with self.subTest(fusion=fusion, depth=depth):
+                    self._assert_reduction_order(fusion, depth, events)
+
+    def _assert_reduction_order(self, fusion, depth, expected):
+        """Feed real fused and per-parameter adapters with instrumented collectives."""
+        timeline = []
+        context = HSDPSchedulerContext()
+        context.reduce_interval = depth
+        states = []
+        for index, fused in enumerate(fusion):
+            param = _FakeHSDPParam(unsharded_grad=torch.ones(4))
+            param.mesh_info.shard_process_group = _FakeGroup()
+            param.mesh_info.shard_process_group.unit = index
+            param.mesh_info.replicate_process_group.unit = index
+            param.hsdp_placement = Shard(0)
+            param.get_source_replicate_process_group = lambda: None
+
+            def _issue_rs(*, reduce_op, output_buffer, unit=index, current=param):
+                self.assertEqual(reduce_op, torch.distributed.ReduceOp.SUM)
+                timeline.append(f"r{unit}")
+                output_buffer.fill_(1)
+
+                def _wait():
+                    timeline.append(f"w{unit}")
+                    return output_buffer
+
+                current.reduce_scatter_output.side_effect = _wait
+
+            param.reduce_scatter_grad.side_effect = _issue_rs
+            param.apply_reduced_grad.side_effect = lambda grad, unit=index: timeline.append(f"p{unit}")
+            state = _new_state([param], comm_fusion=fused)
+            state.reduce_op_type = torch.distributed.ReduceOp.SUM
+            state.scheduler_ctx = context
+            if fused:
+                state.param_group = HSDPParamGroup([param])
+            states.append(state)
+
+        def _reduce_scatter(*, output, group, **kwargs):
+            self.assertTrue(kwargs["async_op"])
+            timeline.append(f"r{group.unit}")
+
+            def _complete():
+                output.fill_(1)
+                timeline.append(f"w{group.unit}")
+
+            return SimpleNamespace(wait=_complete)
+
+        def _all_reduce(output, *, group, **kwargs):
+            self.assertTrue(kwargs["async_op"])
+            torch.testing.assert_close(output[:2], torch.ones(2))
+            timeline.append(f"a{group.unit}")
+            return SimpleNamespace(wait=lambda: timeline.append(f"v{group.unit}"))
+
+        scheduler = _new_root_scheduler(states[0])
+        context.all_hsdp_schedulers.extend(SimpleNamespace(hsdp_state=state) for state in states[1:])
+        with patch("hyper_parallel.core.fully_shard.param_group.dist.reduce_scatter_tensor", _reduce_scatter), \
+                patch("hyper_parallel.core.fully_shard.param_group.dist.all_reduce", _all_reduce):
+            for state in states:
+                state.post_backward()
+            scheduler._finalize_gradients()
+
+        self.assertEqual(timeline, expected + ["v0", "v1", "v2", "p0", "p1", "p2"])
+        self.assertFalse(context.pre_reduce_scatter_params)
+        self.assertFalse(context.pending_all_reduce_groups)
 
     def test_post_backward_for_comm_fusion_drains_context_and_launches_param_group(self):
         """Comm-fusion post-backward should drain prior groups before launching this group."""

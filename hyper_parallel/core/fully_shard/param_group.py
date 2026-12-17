@@ -29,16 +29,15 @@ communication groups or element types:
 - ``AllGatherBucket``: one fused all-gather, keyed by (shard group, param dtype).
   Owns the optional zero-copy ``flat_param_buffer`` that parameter shards are
   rebased onto, so the gather reads parameter storage directly.
-- ``ReduceScatterBucket``: one fused reduce-scatter, keyed by (shard group,
-  reduce dtype). Packs gradients whose shard dim may differ per parameter.
+- ``ReduceScatterBucket``: one fused reduce-scatter, grouped by shard group,
+  reduction dtype, device, and subsequent replica routes.
 - ``AllReduceBucket``: the optional HSDP/replicate stage paired with one
   reduce-scatter bucket; it takes over the completed RS output and reduces it
   in place without per-parameter repacking.
 
-``ParamGroupCommCtx`` tracks which ``HSDPParamGroup`` owns each in-flight backward
-stage so the next module's backward can wait on it, giving the three-way
-overlap: layer N reduce-scatter with layer N-1 backward compute, and layer N
-all-reduce with layer N-1 reduce-scatter.
+Eager backward submits one record per unit to its scheduler's tree-wide queue.
+Each record owns its buckets and buffers until their work has completed.
+Collective rows have 512-byte tail padding in the communication dtype.
 """
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -54,6 +53,15 @@ from hyper_parallel.core.fully_shard.utils import DDPMeshInfo, FSDPMeshInfo
 from hyper_parallel.core.fully_shard.hsdp_param import HSDPParamV2
 
 
+_COMM_ALIGNMENT_BYTES = 512
+
+
+def _aligned_numel(numel: int, dtype: torch.dtype, alignment_bytes: int = _COMM_ALIGNMENT_BYTES) -> int:
+    """Round up the communication capacity, keeping parameter offsets compact."""
+    itemsize = dtype.itemsize
+    return ((numel * itemsize + alignment_bytes - 1) // alignment_bytes) * alignment_bytes // itemsize
+
+
 @dataclass
 class AllGatherMetadata:
     """Describe the rank-local layout of one fused all-gather bucket."""
@@ -63,6 +71,11 @@ class AllGatherMetadata:
     dtype: torch.dtype
     inp_split_sizes: list[int]
     total_input_numel: int
+
+    @property
+    def aligned_input_numel(self) -> int:
+        """Return the communicated size of one rank row."""
+        return _aligned_numel(self.total_input_numel, self.dtype)
 
 
 @dataclass
@@ -111,7 +124,11 @@ class AllGatherBucket:
             return
 
         total_numel = sum(hsdp_param._sharded_param_data.numel() for hsdp_param in self.hsdp_params)
-        flat_param_buffer = torch.empty(total_numel, dtype=storage_dtype, device=device)
+        aligned_numel = _aligned_numel(total_numel, self.dtype)
+        flat_param_buffer = torch.empty(aligned_numel, dtype=storage_dtype, device=device)
+        if aligned_numel > total_numel:
+            # The cast to the communication dtype, when needed, also carries these zero elements.
+            flat_param_buffer[total_numel:].zero_()
         flat_offset = 0
         for hsdp_param in self.hsdp_params:
             param_numel = hsdp_param._sharded_param_data.numel()
@@ -140,15 +157,25 @@ class AllGatherBucket:
         surgery, ``load_state_dict``), which silently invalidates the zero-copy
         rebase; comparing storage pointers is what detects that.
         """
-        if self.flat_param_buffer is None:
+        flat = self.flat_param_buffer
+        if flat is None or flat.numel() != self.metadata.aligned_input_numel:
             return False
-        # Storage identity keeps empty shards and FakeTensors distinct, so the
-        # check only accepts a buffer the parameters actually alias.
-        flat_storage = self.flat_param_buffer.untyped_storage()
-        return all(
-            hsdp_param._sharded_param_data.untyped_storage() is flat_storage
-            for hsdp_param in self.hsdp_params
-        )
+        # Storage identity also works for empty shards and FakeTensors.
+        storage = flat.untyped_storage()
+        offset = flat.storage_offset()
+        for param, length in zip(self.hsdp_params, self.metadata.inp_split_sizes):
+            local = param._sharded_param_data
+            if (
+                local.untyped_storage() is not storage
+                or local.storage_offset() != offset
+                or local.numel() != length
+                or local.dtype != flat.dtype
+                or local.device != flat.device
+                or not local.is_contiguous()
+            ):
+                return False
+            offset += length
+        return True
 
     @torch.no_grad()
     def copy_out(self) -> None:
@@ -197,57 +224,68 @@ class AllGatherBucket:
                 hsdp_param.hsdp_placement.dim == 0
                 for hsdp_param in self.hsdp_params
             ):
+                input_split_sizes = metadata.inp_split_sizes
+                padding = gathered_rows.size(1) - metadata.total_input_numel
+                if padding:
+                    # Keep the input rows contiguous for the fused copy-out kernel.
+                    input_split_sizes = [*input_split_sizes, padding]
+                    output_rows.append(gathered_rows.new_empty((self.shard_world_size, padding)))
                 torch.split_with_sizes_copy(
                     gathered_rows,
-                    metadata.inp_split_sizes,
+                    input_split_sizes,
                     dim=1,
                     out=output_rows,
                 )
             else:
-                column_offset = 0
-                for input_numels, hsdp_param in zip(
-                    metadata.param_input_numels,
-                    self.hsdp_params,
-                ):
-                    if hsdp_param.hsdp_placement.dim != 0 and len(input_numels) != 1:
-                        raise NotImplementedError(
-                            "Fused non-dim-0 all-gather expects one local shard tensor per parameter."
-                        )
-                    for input_numel, output_buffer in zip(
-                        input_numels,
-                        hsdp_param.unsharded_param_buffers,
-                    ):
-                        gathered_param = gathered_rows.narrow(1, column_offset, input_numel)
-                        if hsdp_param.hsdp_placement.dim == 0:
-                            output_buffer.view(self.shard_world_size, -1).copy_(gathered_param)
-                        else:
-                            packed_shape = list(hsdp_param.sharded_size)
-                            packed_shape[0] *= self.shard_world_size
-                            packed_param = gathered_param.contiguous().view(packed_shape)
-                            param_chunks = torch.chunk(
-                                packed_param,
-                                self.shard_world_size,
-                                dim=0,
-                            )
-                            torch.cat(
-                                param_chunks,
-                                dim=hsdp_param.hsdp_placement.dim,
-                                out=output_buffer.view(hsdp_param._orig_size),
-                            )
-                        column_offset += input_numel
-                if column_offset != gathered_rows.size(1):
-                    raise AssertionError(
-                        "Fused all-gather copy-out consumed an unexpected number of elements: "
-                        f"{column_offset} != {gathered_rows.size(1)}"
-                    )
+                self._copy_out_mixed_placements(gathered_rows)
         all_gather_result.all_gather_input = None
         all_gather_result.all_gather_output = None
         self.all_gather_result = None
 
+    def _copy_out_mixed_placements(self, gathered_rows: torch.Tensor) -> None:
+        """Restore the original parameter order for non-leading shard dimensions."""
+        metadata = self.metadata
+        column_offset = 0
+        for input_numels, hsdp_param in zip(
+            metadata.param_input_numels,
+            self.hsdp_params,
+        ):
+            if hsdp_param.hsdp_placement.dim != 0 and len(input_numels) != 1:
+                raise NotImplementedError(
+                    "Fused non-dim-0 all-gather expects one local shard tensor per parameter."
+                )
+            for input_numel, output_buffer in zip(
+                input_numels,
+                hsdp_param.unsharded_param_buffers,
+            ):
+                gathered_param = gathered_rows.narrow(1, column_offset, input_numel)
+                if hsdp_param.hsdp_placement.dim == 0:
+                    output_buffer.view(self.shard_world_size, -1).copy_(gathered_param)
+                else:
+                    packed_shape = list(hsdp_param.sharded_size)
+                    packed_shape[0] *= self.shard_world_size
+                    packed_param = gathered_param.contiguous().view(packed_shape)
+                    param_chunks = torch.chunk(
+                        packed_param,
+                        self.shard_world_size,
+                        dim=0,
+                    )
+                    torch.cat(
+                        param_chunks,
+                        dim=hsdp_param.hsdp_placement.dim,
+                        out=output_buffer.view(hsdp_param._orig_size),
+                    )
+                column_offset += input_numel
+        if column_offset != metadata.total_input_numel:
+            raise AssertionError(
+                "Fused all-gather copy-out consumed an unexpected number of elements: "
+                f"{column_offset} != {metadata.total_input_numel}"
+            )
+
 
 @dataclass
 class GradientBucketLayout:
-    """Describe the shared per-parameter layout of an RS-to-AR bucket chain."""
+    """Describe the compact parameter ranges and aligned capacity shared by RS and AR."""
 
     hsdp_params: list[HSDPParamV2]
     param_offsets: list[int]
@@ -263,8 +301,7 @@ class ReduceScatterBucket:
     gradients. Buffer preparation, gradient scaling, collective launch, and
     final result placement are separate execution phases on ``HSDPParamGroup``.
 
-    The shard group plus reduce dtype is this bucket's identity across
-    micro-steps and keys its parked partial output.
+    Parked partials are keyed by the ordered layout and reduction semantics.
     """
 
     layout: GradientBucketLayout
@@ -274,6 +311,7 @@ class ReduceScatterBucket:
     dtype: torch.dtype
     reduce_op: dist.ReduceOp
     needs_avg_div: bool
+    source_group: Optional[dist.ProcessGroup] = None
     reduce_scatter_input: Optional[torch.Tensor] = None
     reduce_scatter_output: Optional[torch.Tensor] = None
     handle: Optional[dist.Work] = None
@@ -291,7 +329,16 @@ class ReduceScatterBucket:
     @property
     def bucket_key(self) -> tuple:
         """Identity of this bucket's reduce-scatter fusion class."""
-        return (id(self.shard_group), self.dtype)
+        return (
+            tuple(id(param) for param in self.hsdp_params),
+            tuple(self.param_offsets),
+            tuple(self.layout.param_numels),
+            id(self.shard_group),
+            id(self.source_group),
+            self.dtype,
+            self.reduce_op,
+            self.needs_avg_div,
+        )
 
     @property
     def uses_collective(self) -> bool:
@@ -384,16 +431,19 @@ def all_gather_copy_in(
     all_gather_input_numel: int,
     rank: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Copy local parameter shards into this rank's fused output slice."""
+    """Copy local parameter shards and zero the tail of this rank's output row."""
     all_gather_input = all_gather_output.narrow(
         0,
         all_gather_input_numel * rank,
         all_gather_input_numel,
     )
-    copy_destinations = torch.split(all_gather_input, inp_split_sizes)
+    payload_numel = sum(inp_split_sizes)
+    copy_destinations = all_gather_input.narrow(0, 0, payload_numel).split(inp_split_sizes)
     with torch.no_grad():
         # pylint: disable=W0212
         torch._foreach_copy_(copy_destinations, all_gather_inputs)
+        if payload_numel < all_gather_input_numel:
+            all_gather_input[payload_numel:].zero_()
     return all_gather_input, all_gather_output
 
 
@@ -418,10 +468,13 @@ def reduce_scatter_copy_in(
         )
     packed_rows = reduce_scatter_input.view(world_size, -1)
     expected_width = sum(param.padded_sharded_param_size.numel() for param in hsdp_params)
-    if packed_rows.size(1) != expected_width:
+    aligned_width = _aligned_numel(expected_width, packed_rows.dtype)
+    if packed_rows.size(1) not in (expected_width, aligned_width):
         raise AssertionError(
-            f"reduce_scatter_copy_in expected {expected_width} elements per rank, got {packed_rows.size(1)}"
+            f"reduce_scatter_copy_in expected {expected_width} elements per rank "
+            f"({aligned_width} with alignment), got {packed_rows.size(1)}"
         )
+    padding = packed_rows.size(1) - expected_width
     # The first chunk of each parameter defines its padded shard size. A single
     # ChunkCat can pack dense dim-0 inputs of one source dtype and widen into out.
     enable_chunkcat_cast_fused = len(unsharded_grads) > 1 and all(
@@ -430,10 +483,17 @@ def reduce_scatter_copy_in(
     )
     if enable_chunkcat_cast_fused:
         with torch.no_grad():
-            torch._chunk_cat(unsharded_grads, dim=0, num_chunks=world_size, out=packed_rows)
+            grad_inputs = unsharded_grads
+            if padding:
+                # Include the tail in the bulk pack so its destination remains contiguous.
+                tail = unsharded_grads[0].new_zeros((world_size, padding))
+                grad_inputs = [*unsharded_grads, tail]
+            torch._chunk_cat(grad_inputs, dim=0, num_chunks=world_size, out=packed_rows)
         return
     column_offset = 0
     with torch.no_grad():
+        if padding:
+            packed_rows[:, expected_width:].zero_()
         for hsdp_param, unsharded_grad in zip(hsdp_params, unsharded_grads):
             padded_shard_numel = hsdp_param.padded_sharded_param_size.numel()
             packed_grad_slot = packed_rows.narrow(1, column_offset, padded_shard_numel)
@@ -464,17 +524,10 @@ class HSDPParamGroup:
            and issues one ``all_gather_into_tensor`` per bucket.
         2. Forward (wait) -- ``wait_for_unshard()`` waits each bucket and copies
            the gathered data out into the per-parameter unsharded buffers.
-        3. Backward -- ``foreach_reduce()`` packs the unsharded gradients and
-           issues one fused ``reduce_scatter_tensor`` per bucket, then parks
-           itself on ``ParamGroupCommCtx`` so a later module's backward waits for it.
-        4. Backward (finalize) -- ``wait_reduce_scatter_and_issue_all_reduce()``
-           waits the RS buckets and launches the HSDP all-reduces;
-           ``wait_all_reduce_and_save_grad()`` waits those and exposes each
-           parameter's reduced-gradient view.
-
-    Steps 3 and 4 are deliberately split across modules: that is what allows one
-    module's communication to overlap the next module's backward compute. The
-    root backward hook drains whatever is still parked when backward ends.
+        3. Backward -- ``launch_reduce_scatter()`` packs gradients, launches
+           one reduce-scatter per bucket, and returns a per-submission record.
+        4. Backward (finalize) -- the tree queues finish RS, launch replica AR
+           in place on the shard buffers, and finish AR before gradient writeback.
 
     Gradient accumulation is held at bucket granularity in
     ``reduce_partial_outputs``, keyed by the reduce-scatter bucket key. A
@@ -482,7 +535,7 @@ class HSDPParamGroup:
     output there and skips the all-reduce entirely; the next synchronizing
     micro-step adds it back with a single whole-buffer ``add_`` and lets the
     fused all-reduce see the total. The dict lives on the group rather than on
-    the bucket because ``foreach_reduce`` rebuilds the buckets every micro-step,
+    the bucket because each submission rebuilds the buckets every micro-step,
     and holds whole buffers rather than per-parameter views so accumulation
     costs one kernel per bucket instead of one per parameter.
     """
@@ -512,6 +565,10 @@ class HSDPParamGroup:
         for hsdp_param in self.hsdp_params:
             if hsdp_param.shard_world_size <= 1:
                 continue
+            if hsdp_param.uses_fsdp_extension:
+                raise ValueError(
+                    f"{hsdp_param._param_fqn}: FSDP all-gather extensions require comm_fusion=False for their unit"
+                )
             if not isinstance(hsdp_param.mesh_info, FSDPMeshInfo):
                 raise ValueError(
                     f"Fused all-gather expects FSDPMeshInfo, got {type(hsdp_param.mesh_info)}"
@@ -575,7 +632,7 @@ class HSDPParamGroup:
 
             metadata = all_gather_bucket.metadata
             all_gather_output = torch.empty(
-                metadata.total_input_numel * all_gather_bucket.shard_world_size,
+                metadata.aligned_input_numel * all_gather_bucket.shard_world_size,
                 dtype=all_gather_bucket.dtype,
                 device=self.device,
             )
@@ -592,7 +649,7 @@ class HSDPParamGroup:
                     all_gather_inputs,
                     all_gather_output,
                     metadata.inp_split_sizes,
-                    metadata.total_input_numel,
+                    metadata.aligned_input_numel,
                     all_gather_bucket.shard_rank,
                 )
 
@@ -647,17 +704,26 @@ class HSDPParamGroup:
                 else None
             )
             reduce_dtype = hsdp_param.reduce_comm_dtype(unsharded_grad)
-            bucket_key = (id(shard_group), reduce_dtype)
+            replicate_group = (
+                hsdp_param.mesh_info.replicate_process_group
+                if isinstance(hsdp_param.mesh_info, DDPMeshInfo)
+                else None
+            )
+            source_group = hsdp_param.get_source_replicate_process_group()
+            bucket_key = (
+                id(shard_group), reduce_dtype, unsharded_grad.device, id(replicate_group),
+                hsdp_param.replicate_world_size, isinstance(hsdp_param.mesh_info, DDPMeshInfo), id(source_group),
+            )
             if bucket_key not in params_by_bucket:
                 params_by_bucket[bucket_key] = []
                 grads_by_bucket[bucket_key] = []
-                bucket_groups[bucket_key] = shard_group
+                bucket_groups[bucket_key] = (shard_group, source_group)
             params_by_bucket[bucket_key].append(hsdp_param)
             grads_by_bucket[bucket_key].append(unsharded_grad)
 
         reduce_scatter_buckets = []
         for bucket_key, hsdp_params in params_by_bucket.items():
-            shard_group = bucket_groups[bucket_key]
+            shard_group, source_group = bucket_groups[bucket_key]
             shard_world_size = hsdp_params[0].shard_world_size
             if any(
                 hsdp_param.shard_world_size != shard_world_size
@@ -666,29 +732,24 @@ class HSDPParamGroup:
                 raise ValueError("A reduce-scatter bucket must use one shard world size.")
             needs_avg_div = reduce_scatter_reduce_op == dist.ReduceOp.AVG
             communication_op = dist.ReduceOp.SUM if needs_avg_div else reduce_scatter_reduce_op
-            param_offsets = []
-            param_numels = []
-            flat_offset = 0
-            for hsdp_param in hsdp_params:
-                param_numel = hsdp_param.padded_sharded_param_size.numel()
-                param_offsets.append(flat_offset)
-                param_numels.append(param_numel)
-                flat_offset += param_numel
             reduce_scatter_buckets.append(
                 ReduceScatterBucket(
-                    layout=self._build_gradient_bucket_layout_from(hsdp_params),
+                    layout=self._build_gradient_bucket_layout_from(hsdp_params, bucket_key[1]),
                     unsharded_grads=grads_by_bucket[bucket_key],
                     shard_group=shard_group,
                     shard_world_size=shard_world_size,
                     dtype=bucket_key[1],
                     reduce_op=communication_op,
                     needs_avg_div=needs_avg_div,
+                    source_group=source_group,
                 )
             )
         return reduce_scatter_buckets
 
     @staticmethod
-    def _build_gradient_bucket_layout_from(hsdp_params):
+    def _build_gradient_bucket_layout_from(
+        hsdp_params: list[HSDPParamV2], dtype: torch.dtype
+    ) -> GradientBucketLayout:
         param_offsets = []
         param_numels = []
         flat_offset = 0
@@ -697,12 +758,7 @@ class HSDPParamGroup:
             param_offsets.append(flat_offset)
             param_numels.append(param_numel)
             flat_offset += param_numel
-        return GradientBucketLayout(
-                hsdp_params,
-                param_offsets,
-                param_numels,
-                flat_offset
-                )
+        return GradientBucketLayout(hsdp_params, param_offsets, param_numels, _aligned_numel(flat_offset, dtype))
 
     @staticmethod
     def _build_all_reduce_buckets(
@@ -748,9 +804,9 @@ class HSDPParamGroup:
             )
         return all_reduce_buckets
 
-    def _issue_reduce_scatter_buckets(self, async_op: bool) -> None:
+    def _issue_reduce_scatter_buckets(self, buckets: list[ReduceScatterBucket], async_op: bool) -> None:
         """Prepare RS buffers, release source gradients, and launch communication."""
-        for reduce_scatter_bucket in self.reduce_scatter_buckets:
+        for reduce_scatter_bucket in buckets:
             reduce_scatter_input = torch.empty(
                 reduce_scatter_bucket.layout.total_numel * reduce_scatter_bucket.shard_world_size,
                 dtype=reduce_scatter_bucket.dtype,
@@ -762,7 +818,9 @@ class HSDPParamGroup:
                 reduce_scatter_input,
                 reduce_scatter_bucket.shard_world_size,
             )
-            apply_gradient_scaling_factor(reduce_scatter_input, self.gradient_scaling_factor)
+            factor = self.gradient_scaling_factor
+            if not isinstance(factor, (int, float)) or factor != 1:
+                apply_gradient_scaling_factor(reduce_scatter_input, factor)
             reduce_scatter_bucket.reduce_scatter_input = reduce_scatter_input
             if not reduce_scatter_bucket.uses_collective:
                 reduce_scatter_bucket.reduce_scatter_output = reduce_scatter_input
@@ -789,29 +847,37 @@ class HSDPParamGroup:
             )
 
     @torch.no_grad()
+    def launch_reduce_scatter(
+        self, reduce_op: dist.ReduceOp, async_op: bool = True,
+    ) -> "FusedGradientReduction":
+        """Submit RS and return a record owned by this backward submission."""
+        buckets = self._build_reduce_scatter_buckets(reduce_op)
+        replica_buckets = self._build_all_reduce_buckets(buckets)
+        self._issue_reduce_scatter_buckets(buckets, async_op)
+        return FusedGradientReduction(self, buckets, replica_buckets, self.requires_all_reduce)
+
+    @torch.no_grad()
     def foreach_reducescatter(
         self,
-        reduce_scatter_reduce_op: Optional[dist.ReduceOp] = dist.ReduceOp.AVG,
+        reduce_scatter_reduce_op: dist.ReduceOp = dist.ReduceOp.AVG,
         async_op: bool = True,
-    ) -> Optional[torch.Tensor]:
-        """Launch fused reduce-scatter buckets for this module's gradients."""
-        self.reduce_scatter_buckets = self._build_reduce_scatter_buckets(
-            reduce_scatter_reduce_op,
-        )
+    ) -> None:
+        """Launch fused RS through the standalone parameter-group interface."""
+        reduction = self.launch_reduce_scatter(reduce_scatter_reduce_op, async_op)
+        self.reduce_scatter_buckets = reduction.shard_buckets
+        self.all_reduce_buckets = reduction.replica_buckets
         if not self.reduce_scatter_buckets:
             return
-        self.all_reduce_buckets = self._build_all_reduce_buckets(self.reduce_scatter_buckets)
-        self._issue_reduce_scatter_buckets(async_op)
         if async_op:
             self.comm_ctx.pre_param_group = self
         else:
             self.wait_reduce_scatter_and_issue_all_reduce(async_op=False)
             self.wait_all_reduce_and_save_grad()
-        return
 
-    def _wait_reduce_scatter_buckets(self) -> None:
+    @staticmethod
+    def _wait_reduce_scatter_buckets(buckets: list[ReduceScatterBucket]) -> None:
         """Wait prepared RS buckets and finish shard-dimension averaging."""
-        for reduce_scatter_bucket in self.reduce_scatter_buckets:
+        for reduce_scatter_bucket in buckets:
             if reduce_scatter_bucket.handle is not None:
                 reduce_scatter_bucket.handle.wait()
                 reduce_scatter_bucket.handle = None
@@ -843,16 +909,15 @@ class HSDPParamGroup:
                 async_op=async_op,
             )
 
-    def _sum_source_replica_gradients(self) -> None:
+    @staticmethod
+    def _sum_source_replica_gradients(buckets: list[ReduceScatterBucket]) -> None:
         """Sum completed shard gradients over replicated source axes."""
         views_by_group = {}
-        for bucket in self.reduce_scatter_buckets:
-            output = bucket.reduce_scatter_output
-            for param, offset, numel in zip(bucket.hsdp_params, bucket.param_offsets, bucket.layout.param_numels):
-                group = param.get_source_replicate_process_group()
-                if group is not None:
-                    key = (group, output.dtype, output.device)
-                    views_by_group.setdefault(key, []).append(output.narrow(0, offset, numel))
+        for bucket in buckets:
+            if bucket.source_group is not None:
+                output = bucket.reduce_scatter_output
+                key = (bucket.source_group, output.dtype, output.device)
+                views_by_group.setdefault(key, []).append(output)
 
         for (group, _, _), views in views_by_group.items():
             if len(views) == 1:
@@ -863,50 +928,47 @@ class HSDPParamGroup:
                 for view, reduced in zip(views, packed.split([view.numel() for view in views])):
                     view.copy_(reduced)
 
-    def wait_reduce_scatter_and_issue_all_reduce(self, async_op: bool = True) -> None:
-        """Wait all RS buckets and launch the resulting HSDP all-reduces."""
-        self._wait_reduce_scatter_buckets()
-        self._sum_source_replica_gradients()
-        # Step1: get fianal reduce_scatter output
-        if not self.requires_all_reduce:
-            # if set_requires_all_reduce is False, accmu grad into reduce_partial_ouptut.
-            for reduce_scatter_bucket in self.reduce_scatter_buckets:
-                bucket_key = reduce_scatter_bucket.bucket_key
-                current_output = reduce_scatter_bucket.move_reducescatter_output()
-                reduce_partial_output = self.reduce_partial_outputs.get(bucket_key)
-                if reduce_partial_output is None:
-                    self.reduce_partial_outputs[bucket_key] = current_output
-                else:
-                    reduce_partial_output.add_(current_output)
-            self.reduce_scatter_buckets = []
-            self.all_reduce_buckets = []
-            return
-
-        for reduce_scatter_bucket in self.reduce_scatter_buckets:
-            reduce_partial_output = self.reduce_partial_outputs.pop(
-                reduce_scatter_bucket.bucket_key,
-                None,
-            )
-            if reduce_partial_output is not None:
-                # current reduce-scattered grad add accmulated grad
-                reduce_scatter_bucket.reduce_scatter_output.add_(reduce_partial_output)
-        # Step2: moving reducescatter bucket lifecycle
-        # Step2.1 build mapping from rs_bucket -> ar_bucket
-        all_reduce_by_source = {
-            id(all_reduce_bucket.source_reduce_scatter_bucket): all_reduce_bucket
-            for all_reduce_bucket in self.all_reduce_buckets
+    @torch.no_grad()
+    def finish_reduce_scatter(self, reduction: "FusedGradientReduction") -> None:
+        """Wait RS, merge partials and move completed buffers to replica buckets."""
+        self._wait_reduce_scatter_buckets(reduction.shard_buckets)
+        self._sum_source_replica_gradients(reduction.shard_buckets)
+        replica_by_source = {
+            id(bucket.source_reduce_scatter_bucket): bucket for bucket in reduction.replica_buckets
         }
-        for reduce_scatter_bucket in self.reduce_scatter_buckets:
-            all_reduce_bucket = all_reduce_by_source.get(id(reduce_scatter_bucket))
-            if all_reduce_bucket is not None:
-                # Step2.2-A: need allreduce when HSDP
-                all_reduce_bucket.all_reduce_output = reduce_scatter_bucket.move_reducescatter_output()
+        ready = []
+        for bucket in reduction.shard_buckets:
+            replica_bucket = replica_by_source.get(id(bucket))
+            key = bucket.bucket_key
+            if replica_bucket is not None and replica_bucket.uses_collective and not reduction.requires_all_reduce:
+                output = bucket.move_reducescatter_output()
+                partial = self.reduce_partial_outputs.get(key)
+                if partial is None:
+                    self.reduce_partial_outputs[key] = output
+                else:
+                    partial.add_(output)
                 continue
-            # Step2.2-B: FSDP only. Hand the completed output to the per-parameter gradient writeback.
-            self._apply_final_reduce_scatter_bucket(reduce_scatter_bucket)
-        self.reduce_scatter_buckets = []
-        # Step3: luanch async allreduce buckets
-        self._issue_all_reduce_buckets(self.all_reduce_buckets, async_op)
+
+            partial = self.reduce_partial_outputs.pop(key, None)
+            if partial is not None:
+                bucket.reduce_scatter_output.add_(partial)
+            if replica_bucket is not None and replica_bucket.uses_collective:
+                replica_bucket.all_reduce_output = bucket.move_reducescatter_output()
+                ready.append(replica_bucket)
+            else:
+                self._apply_final_reduce_scatter_bucket(bucket)
+        reduction.shard_buckets = []
+        reduction.replica_buckets = ready
+
+    def wait_reduce_scatter_and_issue_all_reduce(self, async_op: bool = True) -> None:
+        """Finish standalone fused RS and launch its replica reductions."""
+        reduction = FusedGradientReduction(
+            self, self.reduce_scatter_buckets, self.all_reduce_buckets, self.requires_all_reduce,
+        )
+        reduction.finish_reduce_scatter()
+        reduction.issue_async_allreduce(async_op)
+        self.reduce_scatter_buckets = reduction.shard_buckets
+        self.all_reduce_buckets = reduction.replica_buckets
         if self.all_reduce_buckets:
             self.comm_ctx.all_reduce_param_group = self
 
@@ -928,9 +990,11 @@ class HSDPParamGroup:
             # accumulate into the CPU gradient, including an FP32 main_grad.
             torch.get_device_module(output.device).current_stream(output.device).synchronize()
 
-    def wait_all_reduce_and_save_grad(self) -> None:
-        """Wait HSDP all-reduces and expose their per-parameter output views."""
-        for all_reduce_bucket in self.all_reduce_buckets:
+    @staticmethod
+    @torch.no_grad()
+    def finish_all_reduce(buckets: list[AllReduceBucket]) -> None:
+        """Wait replica all-reduces and expose their per-parameter output views."""
+        for all_reduce_bucket in buckets:
             if all_reduce_bucket.handle is not None:
                 all_reduce_bucket.handle.wait()
                 all_reduce_bucket.handle = None
@@ -949,6 +1013,10 @@ class HSDPParamGroup:
                     param_numel,
                 )
             all_reduce_bucket.all_reduce_output = None
+
+    def wait_all_reduce_and_save_grad(self) -> None:
+        """Finish replica reductions from the standalone parameter-group interface."""
+        self.finish_all_reduce(self.all_reduce_buckets)
         self.all_reduce_buckets = []
         if self.comm_ctx.all_reduce_param_group is self:
             self.comm_ctx.all_reduce_param_group = None
@@ -976,6 +1044,29 @@ class HSDPParamGroup:
             self.comm_ctx.pre_param_group = None
         if self.comm_ctx.all_reduce_param_group is self:
             self.comm_ctx.all_reduce_param_group = None
+
+
+@dataclass
+class FusedGradientReduction:
+    """Communication buffers and replica-sync policy for one unit submission."""
+
+    group: HSDPParamGroup
+    shard_buckets: list[ReduceScatterBucket]
+    replica_buckets: list[AllReduceBucket]
+    requires_all_reduce: bool
+
+    def finish_reduce_scatter(self) -> None:
+        """Finish shard reductions and identify replica work to launch."""
+        self.group.finish_reduce_scatter(self)
+
+    def issue_async_allreduce(self, async_op: bool = True) -> None:
+        """Submit ready replica buckets in their original order."""
+        self.group._issue_all_reduce_buckets(self.replica_buckets, async_op)  # pylint: disable=protected-access
+
+    def wait_and_split_grads(self) -> None:
+        """Finish replica reductions and publish gradient views."""
+        self.group.finish_all_reduce(self.replica_buckets)
+        self.replica_buckets.clear()
 
 
 class AllReduceParamGroup:
@@ -1012,7 +1103,7 @@ class AllReduceParamGroup:
         all_reduce_handle: In-flight async all-reduce work, or None.
     """
 
-    ALIGNMENT_BYTES = 512
+    ALIGNMENT_BYTES = _COMM_ALIGNMENT_BYTES
 
     def __init__(
         self,
@@ -1034,18 +1125,13 @@ class AllReduceParamGroup:
         """Compute packed parameter offsets and align the total buffer size."""
         self.param_offsets = []
         self.param_numels = []
-        element_size = torch.tensor([], dtype=self.reduce_dtype).element_size()
         current_offset = 0
         for hsdp_param in self.hsdp_params:
             numel = hsdp_param.padded_sharded_param_size.numel()
             self.param_numels.append(numel)
             self.param_offsets.append(current_offset)
             current_offset += numel
-        total_bytes = current_offset * element_size
-        aligned_total_bytes = (
-            (total_bytes + self.ALIGNMENT_BYTES - 1) // self.ALIGNMENT_BYTES
-        ) * self.ALIGNMENT_BYTES
-        return aligned_total_bytes // element_size
+        return _aligned_numel(current_offset, self.reduce_dtype, self.ALIGNMENT_BYTES)
 
     def allocate_fused_buffer(self, device: torch.device) -> None:
         """Allocate and zero the fused all-reduce buffer."""

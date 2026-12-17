@@ -13,7 +13,6 @@
 # limitations under the License.
 # ============================================================================
 """hybrid shard data parallel interface"""
-import warnings
 from collections import namedtuple
 from typing import Any, List, Mapping, cast, Optional, Union
 
@@ -27,6 +26,7 @@ from hyper_parallel.core.fully_shard.utils import (
     SourceShardMetaInfo,
     load_into_param,
     parameters_dict,
+    validate_reduce_scatter_wait_depth,
     wait_grad_handle,
 )
 from hyper_parallel.core.utils.communication import get_device_handle
@@ -329,40 +329,29 @@ class HSDPModule:
         self.hsdp_scheduler.scheduler_ctx.is_last_backward = is_last_backward
 
     def set_reduce_comm_interval(self, interval: int = 1) -> None:
-        """Set the non-fused reduction interval for the entire FSDP module tree.
+        """Set how many subsequent units overlap each reduce-scatter.
 
-        Call on the root module before its first forward. A unit's reduce-scatter
-        is waited after the next ``interval`` non-fused units finish backward;
-        units without gradients still count. Larger intervals retain more
-        communication buffers. Root backward always drains the remaining work.
+        Call before the root's first forward. Fused and per-parameter units use
+        the same queue, and empty synchronizing units count towards the depth.
+        Root backward drains any remaining work.
 
         Args:
-            interval: Positive number of subsequent non-fused units to overlap.
+            interval: Non-negative unit count. Zero waits for reduce-scatter
+                immediately after submission, while replica reductions remain
+                asynchronous.
 
         Raises:
-            ValueError: If the interval is invalid, fully_shard has not initialized
-                the module, or the root has already started its first forward.
-
-        Note:
-            Communication fusion supports only interval=1. Configuring a larger
-            interval on a fused root warns and falls back to one for the tree.
+            ValueError: If the interval is invalid, the module has not been
+                wrapped, or the root has started its first forward.
         """
-        if isinstance(interval, bool) or not isinstance(interval, int) or interval < 1:
-            raise ValueError(f"interval must be a positive int, but got {interval!r}.")
+        validate_reduce_scatter_wait_depth(interval)
         if self.hsdp_scheduler is None:
             raise ValueError("call fully_shard before setting reduce communication interval")
         ctx = self.hsdp_scheduler.scheduler_ctx
         if ctx.lazy_init_done:
             raise ValueError("set reduce communication interval before the root module's first forward")
-        if self.hsdp_scheduler.comm_fusion_policy.enable_comm_fusion and interval > 1:
-            warnings.warn(
-                "reduce communication intervals greater than one are not supported when "
-                "comm_fusion=True; using interval=1.",
-                UserWarning,
-                stacklevel=2,
-            )
-            interval = 1
         ctx.reduce_interval = interval
+        ctx.reduce_interval_explicit = True
 
     def reset_iter_state(self, recursive: bool = True) -> None:
         """Reset fully_shard iteration bookkeeping without clearing optimizer gradients.

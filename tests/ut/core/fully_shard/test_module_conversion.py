@@ -21,7 +21,7 @@ import torch
 from torch.multiprocessing.reductions import StorageWeakRef
 
 from hyper_parallel.core.fully_shard.api import HSDPModule
-from hyper_parallel.core.fully_shard.param_group import AllGatherBucket
+from hyper_parallel.core.fully_shard.param_group import AllGatherBucket, AllGatherMetadata
 
 
 class ConvertedLinear(HSDPModule, torch.nn.Linear):
@@ -31,10 +31,18 @@ class ConvertedLinear(HSDPModule, torch.nn.Linear):
         """Attach a fused bucket whose storage must follow parameter conversion."""
         torch.nn.Linear.__init__(self, 3, 2, bias=False)
         HSDPModule.__init__(self)
+        dtype = self.weight.dtype
+        numel = self.weight.numel()
+        metadata = AllGatherMetadata([[dtype]], [[numel]], dtype, [numel], numel)
+        flat_buffer = self.weight.new_zeros(metadata.aligned_input_numel)
+        with torch.no_grad():
+            weight_view = flat_buffer[:numel].view_as(self.weight)
+            weight_view.copy_(self.weight)
+            self.weight.data = weight_view
         self.bucket = AllGatherBucket(
             hsdp_params=[SimpleNamespace(_sharded_param_data=self.weight)],
             shard_group=None, shard_rank=0, shard_world_size=1,
-            dtype=self.weight.dtype, metadata=None, flat_param_buffer=self.weight.detach(),
+            dtype=dtype, metadata=metadata, flat_param_buffer=flat_buffer,
         )
         self.hsdp_scheduler = SimpleNamespace(hsdp_state=SimpleNamespace(
             hsdp_params=[], param_group=SimpleNamespace(all_gather_buckets=[self.bucket]),

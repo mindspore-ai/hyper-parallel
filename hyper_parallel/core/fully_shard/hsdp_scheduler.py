@@ -90,9 +90,10 @@ class HSDPSchedulerContext:
         self.all_hsdp_schedulers = []
         # Parameter FQNs are initialized once after all schedulers share this context.
         self._param_fqn_initialized = False
-        # Each queue entry normally belongs to one non-fused unit, including empty units.
-        # Configuration and queues are shared by the entire module tree.
+        # Each queue entry belongs to one synchronizing unit, including empty units.
         self.reduce_interval: int = 1
+        self.reduce_interval_explicit = False
+        self.submitted_backward_units = set()
         self.pre_reduce_scatter_params = deque()
         self.pre_all_reduce_params = []
         self.pre_direct_all_reduce_grads = []
@@ -238,6 +239,7 @@ class HSDPSchedulerV2:
         self.scheduler_ctx.root_bp_state = False
         self.scheduler_ctx.post_backward_final_callback_queued = False
         self.scheduler_ctx.pre_direct_all_reduce_grads.clear()
+        self.scheduler_ctx.submitted_backward_units.clear()
         self.scheduler_ctx.param_group_comm_ctx.pre_param_group = None
         self.scheduler_ctx.param_group_comm_ctx.all_reduce_param_group = None
         self.scheduler_ctx.param_group_comm_ctx.comm_handle = None
@@ -285,34 +287,43 @@ class HSDPSchedulerV2:
             raise ValueError("Deferred gradient finalization requires reduce_interval=1")
         if self.scheduler_ctx.lazy_init_done:
             return
-        # HSDPModule imports the scheduler to implement its public API.
-        from hyper_parallel.core.fully_shard.api import HSDPModule  # pylint: disable=import-outside-toplevel
-        # Share the root context and register each unit's module name once.
         if self.scheduler_ctx.root_module is None:
-            tree_ctx = self.scheduler_ctx
-            tree_ctx.root_module = self.cell
-            registered_schedulers = set()
-            for module_name, module in tree_ctx.root_module.named_modules():
-                if not isinstance(module, HSDPModule):
-                    continue
-                submod_scheduler = module.hsdp_scheduler
-                if submod_scheduler is None or submod_scheduler in registered_schedulers:
-                    continue
-                registered_schedulers.add(submod_scheduler)
-                if submod_scheduler.scheduler_ctx is not tree_ctx:
-                    if submod_scheduler.scheduler_ctx.root_module is not None:
-                        raise ValueError("HSDP scheduler already belongs to another initialized module tree")
-                    submod_scheduler.scheduler_ctx = tree_ctx
-                    submod_scheduler.hsdp_state.scheduler_ctx = tree_ctx
-                    if submod_scheduler.hsdp_state.param_group is not None:
-                        submod_scheduler.hsdp_state.param_group.comm_ctx = tree_ctx.param_group_comm_ctx
-                submod_scheduler._is_root = submod_scheduler is self  # pylint: disable=protected-access
-                submod_scheduler.hsdp_state.module_name = module_name
-                tree_ctx.all_hsdp_schedulers.append(submod_scheduler)
+            self._register_tree_schedulers()
         # Initialize parameter names and reset sharded state.
         self._init_params_fqn()
         self._lazy_init_all_states()
         self.scheduler_ctx.lazy_init_done = True
+
+    def _register_tree_schedulers(self) -> None:
+        """Validate and attach each wrapping unit to the shared root context."""
+        # HSDPModule imports the scheduler to implement its public API.
+        from hyper_parallel.core.fully_shard.api import HSDPModule  # pylint: disable=import-outside-toplevel
+        tree_ctx = self.scheduler_ctx
+        registered_schedulers = {}
+        for module_name, module in self.cell.named_modules():
+            if not isinstance(module, HSDPModule):
+                continue
+            submod_scheduler = module.hsdp_scheduler
+            if submod_scheduler is None or submod_scheduler in registered_schedulers:
+                continue
+            child_ctx = submod_scheduler.scheduler_ctx
+            if child_ctx is not tree_ctx:
+                if child_ctx.root_module is not None:
+                    raise ValueError("HSDP scheduler already belongs to another initialized module tree")
+                if child_ctx.reduce_interval_explicit and child_ctx.reduce_interval != tree_ctx.reduce_interval:
+                    raise ValueError("A child FSDP wait depth must match the root's reduce communication interval")
+            if tree_ctx.defer_grad_finalize and submod_scheduler.comm_fusion_policy.enable_comm_fusion:
+                raise ValueError("Deferred gradient finalization does not support FSDP communication fusion")
+            registered_schedulers[submod_scheduler] = module_name
+        tree_ctx.root_module = self.cell
+        for submod_scheduler, module_name in registered_schedulers.items():
+            submod_scheduler.scheduler_ctx = tree_ctx
+            submod_scheduler.hsdp_state.scheduler_ctx = tree_ctx
+            if submod_scheduler.hsdp_state.param_group is not None:
+                submod_scheduler.hsdp_state.param_group.comm_ctx = tree_ctx.param_group_comm_ctx
+            submod_scheduler._is_root = submod_scheduler is self  # pylint: disable=protected-access
+            submod_scheduler.hsdp_state.module_name = module_name
+            tree_ctx.all_hsdp_schedulers.append(submod_scheduler)
 
     def _hsdp_forward_pre_hook(self, unused_cell, args, kwargs):
         """Forward pre hook to unsharded parameter for forward process."""
@@ -432,6 +443,12 @@ class HSDPSchedulerV2:
             logger.debug("hook=backward_hook action=post_backward module=%s", self.hsdp_state)
             # An empty root would consume a child's tail without issuing its own work.
             if not self.scheduler_ctx.defer_grad_finalize or self.hsdp_state.hsdp_params:
+                if not self.scheduler_ctx.defer_grad_finalize and self.hsdp_state.reduce_grads:
+                    submitted = self.scheduler_ctx.submitted_backward_units
+                    # Per-parameter result slots are reused if a unit runs twice in one graph.
+                    if self in submitted and self.hsdp_state.hsdp_params:
+                        self._finalize_gradients()
+                    submitted.add(self)
                 self.hsdp_state.post_backward()
         if self._fsdp_group_post_pending is not None:
             self._fsdp_group_post_pending.clear()
@@ -710,8 +727,7 @@ class HSDPSchedulerV2:
             comm_ctx.all_reduce_param_group = None
 
     def _finalize_per_param_reductions(self) -> None:
-        """Drain the module-tree-local comm_fusion=False RS/AR queues."""
-        # A fused root may own non-fused children, so always drain the tree queues.
+        """Drain the shared module-tree RS/AR queues."""
         self.flush_reduce_scatter()
         self.wait_all_reduce()
 
@@ -757,6 +773,7 @@ class HSDPSchedulerV2:
         self._finalize_comm_fusion_reductions()
         self._finalize_per_param_reductions()
         self.apply_reduced_gradients()
+        self.scheduler_ctx.submitted_backward_units.clear()
 
     def apply_reduced_gradients(self) -> None:
         """Apply pending reduced gradients after communication completes."""

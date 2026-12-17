@@ -114,6 +114,7 @@ def get_device_id() -> int:
 from hyper_parallel.components.quantization.config import (  # pylint: disable=C0413
     LowPrecisionConfig,
 )
+from hyper_parallel.core.fully_shard.utils import validate_reduce_scatter_wait_depth  # pylint: disable=C0413
 
 
 @dataclass
@@ -288,6 +289,27 @@ class FSDP2MixedPrecisionConfig:
                     )
 
 
+def _normalize_comm_fusion_modules(selectors: list[str]) -> list[str]:
+    """Return unique selectors in user-specified order."""
+    error = 'comm_fusion_modules must be a list such as ["root", "class:SelfAttention", "fqn:layers.0"]'
+    if not isinstance(selectors, list):
+        raise ValueError(error)
+    normalized = {}
+    for selector in selectors:
+        if not isinstance(selector, str):
+            raise ValueError(f"{error}, got {selector!r}")
+        selector = selector.strip()
+        prefix, _, target = selector.partition(":")
+        if (
+            selector != "root"
+            and not (prefix == "class" and target.isidentifier())
+            and not (prefix == "fqn" and all(target.split(".")))
+        ):
+            raise ValueError(f"{error}, got {selector!r}")
+        normalized[selector] = None
+    return list(normalized)
+
+
 @dataclass
 class FSDP2Config:
     """FSDP2 strategy configuration (06 §4.1).
@@ -295,6 +317,12 @@ class FSDP2Config:
     ``wrapper_class`` selects child units by exact runtime class name. An empty
     list retains automatic decoder discovery; expert units are discovered in
     either mode.
+
+    ``comm_fusion_modules`` enables fusion for existing units selected by
+    ``root``, ``class:<name>`` or ``fqn:<path>``. Global fusion still enables
+    every unit. ``reduce_scatter_wait_depth`` sets the number of subsequent
+    units that can overlap reduce-scatter in eager backward. None keeps the
+    root's default, and zero waits immediately after submission.
 
     ``reshard_after_forward`` also controls the remaining root parameters.
     """
@@ -315,9 +343,14 @@ class FSDP2Config:
     # Exact runtime class names; empty preserves automatic decoder discovery.
     wrapper_class: list[str] = field(default_factory=list)
     vdp_shard_size: int = 1
+    comm_fusion_modules: list[str] = field(default_factory=list)
+    reduce_scatter_wait_depth: Optional[int] = None
 
     def __post_init__(self) -> None:
-        """Validate topology sizes and prefetch depths."""
+        """Validate topology sizes, communication selectors and wait depths."""
+        self.comm_fusion_modules = _normalize_comm_fusion_modules(self.comm_fusion_modules)
+        if self.reduce_scatter_wait_depth is not None:
+            validate_reduce_scatter_wait_depth(self.reduce_scatter_wait_depth)
         if not isinstance(self.wrapper_class, list) or any(
             not isinstance(name, str) or not name.isidentifier() for name in self.wrapper_class
         ):

@@ -111,14 +111,20 @@ def _set_reduce_op_all(model: _StackedMLP, reduce_op: str) -> None:
             module.set_reduce_op_type(reduce_op)
 
 
-def _build_sharded_model(mesh, *, comm_fusion: bool, reduce_op: str, device_type: str) -> _StackedMLP:
+def _build_sharded_model(
+    mesh, *, comm_fusion: bool, reduce_op: str, device_type: str,
+    child_fusion: tuple[bool, ...] | None = None, wait_depth: int = 1,
+) -> _StackedMLP:
+    """Wrap the same units for each policy so shard layouts stay comparable."""
     model = _StackedMLP(_NUM_LAYERS, _HIDDEN)
     _init_deterministic_weights(model, device_type)
     model = to_device(model, device_type)
     shard_kw = {"mesh": mesh, "mp_policy": _mp_policy(), "comm_fusion": comm_fusion}
-    for layer in model.layers:
-        fully_shard(layer, **shard_kw)
+    for index, layer in enumerate(model.layers):
+        kwargs = shard_kw if child_fusion is None else dict(shard_kw, comm_fusion=child_fusion[index])
+        fully_shard(layer, **kwargs)
     fully_shard(model, **shard_kw)
+    model.set_reduce_comm_interval(wait_depth)
     _set_reduce_op_all(model, reduce_op)
     return model
 
@@ -223,6 +229,17 @@ def test_torch_hsdp_avg_grad_scale_parity():
         grad_fusion_avg,
         label="comm_fusion=False vs True (AVG)",
     )
+
+    for depth in (0, 1, 2):
+        mixed_model = _build_sharded_model(
+            mesh, comm_fusion=True, child_fusion=(True, False),
+            reduce_op="avg", device_type=device_type, wait_depth=depth,
+        )
+        _assert_grad_dicts_close(
+            grad_no_fusion_avg,
+            _run_one_backward(mixed_model, data),
+            label=f"per-parameter vs mixed fusion (AVG, wait depth {depth})",
+        )
 
     for key, grad_avg in grad_no_fusion_avg.items():
         _assert_avg_sum_ratio(
