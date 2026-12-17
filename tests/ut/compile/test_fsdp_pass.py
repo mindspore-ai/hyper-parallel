@@ -51,6 +51,7 @@ from unittest.mock import MagicMock, call, patch
 
 import torch
 from torch import fx, nn
+from torch._subclasses import FakeTensorMode
 
 from hyper_parallel.compile.compiler import GraphCompiler
 from hyper_parallel.compile.graph_shard_init import GraphInitShard
@@ -461,6 +462,11 @@ class TestFSDPPassRunSharding(unittest.TestCase):
         cast = gather.args[0]
         self.assertIs(cast.meta.get("autograd_backward"), True)
         self.assertNotIn("autograd_backward", cast.args[0].meta)
+        wait = next(iter(gather.users))
+        self.assertIs(wait.meta["val"], gather.meta["val"])
+        self.assertEqual(wait.meta["val"].dtype, torch.bfloat16)
+        self.assertEqual(tuple(wait.meta["val"].shape), (4, 4))
+        self.assertEqual(wait.meta["val"].device, cast.meta["val"].device)
         gm.graph.lint()
 
     def test_mixed_precision_gather_skips_only_eliminated_cast_anchor(self):
@@ -546,12 +552,18 @@ class TestFSDPPassRunSharding(unittest.TestCase):
         gm = _odd_joint_graph()
         model = _OddParam()
         self.assertEqual(tuple(model.odd.shape), (3, 4))
+        next(iter(gm.graph.nodes)).meta["val"] = FakeTensorMode().from_tensor(model.odd)
 
         with _patch_dist(world_size=2, rank=0, initialized=True):
             result = pas.run(gm, cfg, model=model, fsdp_group_name="fsdp")
 
         self.assertIs(result, gm, "run() should return the same graph_module")
         # 3 rows, degree 2 -> padded to 4 -> this rank owns a uniform 2-row shard.
+        gather = next(node for node in gm.graph.nodes if node.meta.get("comm_type") == "fsdp_all_gather")
+        wait = next(iter(gather.users))
+        narrow = next(node for node in wait.users if node.target == torch.ops.aten.narrow.default)
+        self.assertEqual(tuple(wait.meta["val"].shape), (4, 4))
+        self.assertEqual(tuple(narrow.meta["val"].shape), (3, 4))
         self.assertEqual(
             tuple(model.odd.shape),
             (2, 4),

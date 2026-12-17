@@ -342,3 +342,108 @@ def test_ragged_tp_ep_fsdp_joint_graph(dtype):
         sharded=True,
         topology=_Topology(dp_size=4, tp_size=2, ep_size=4, edp_shard_size=2),
     )
+
+
+class _PipelineMoE(nn.Module):
+    """Place one routed block on each pipeline stage."""
+
+    def __init__(self, group: object, device_type: str) -> None:
+        """Use the stage-local EP group for both reference layers."""
+        super().__init__()
+        self.layers = nn.ModuleList(
+            _RaggedMoE(group, use_grouped_gemm=device_type == "npu") for _ in range(2)
+        )
+
+    def forward(self, hidden: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+        """Keep routed tokens local to the block's stage."""
+        for layer in self.layers:
+            hidden = layer(hidden, ids)
+        return hidden
+
+
+def _pipeline_loss(model, hidden, ids):
+    """Use a scalar loss for the whole-step schedule."""
+    return model(hidden, ids).square().mean()
+
+
+@pytest.mark.parametrize("schedule", ["gpipe", "1f1b"])
+@pytest.mark.parametrize("layout", ["single", "shard", "replicate"])
+def test_pipeline_ragged_ep(layout: str, schedule: str) -> None:
+    """Compare both pipeline stages with an unpartitioned eager EP reference."""
+    device = get_device_type()
+    world = dist.get_world_size()
+    assert world == (4 if layout == "single" else 8), f"Unexpected world size {world} for {layout}"
+    dp = world // 2
+    edp_shard_size = 2 if layout == "shard" else 1
+    context = MeshContext(
+        pp_size=2, dp_size=dp, dp_shard_size=dp, ep_size=2, edp_shard_size=edp_shard_size
+    )
+    context.build_meshs(device, world)
+    ep = context.fsdp_moe_mesh["ep"].get_group()
+    dense = context.fsdp_non_moe_mesh["fsdp_shard"]
+    expert = context.fsdp_moe_mesh["edp_shard"]
+    replica = context.fsdp_moe_mesh["edp_replicate"] if layout == "replicate" else None
+    torch.manual_seed(42)
+    reference = _PipelineMoE(ep, device).to(device)
+    # Distinguish expert owners while keeping the dense weights and EDP replicas identical.
+    with torch.no_grad():
+        for layer in reference.layers:
+            layer.experts.down_proj.mul_(1 + dist.get_rank(ep))
+    candidate = _PipelineMoE(ep, device).to(device)
+    candidate.load_state_dict(reference.state_dict())
+    compiler = GraphCompiler(
+        candidate,
+        _pipeline_loss,
+        PassConfig(pp_enabled=True, pp_degree=2, pp_schedule=schedule, fsdp_enabled=True, enable_overlap=False),
+        device=torch.device(device),
+        mesh_context=context,
+    )
+    torch.manual_seed(71 + dense.get_local_rank())
+    # Swap the overloaded expert rank between microbatches.
+    routes = ((0, 1), (2, 3)) if dist.get_rank(ep) == 0 else ((0, 2), (1, 3))
+    prefix = f"layers.{context.pp_mesh.get_local_rank()}."
+    owned = {name for name, _ in reference.named_parameters() if name.startswith(prefix)}
+    optimizers = []
+    # On replay, send every token to one EP rank and then switch owners.
+    for step, pairs in enumerate((routes, ((0, 1), (2, 3)))):
+        for optimizer in optimizers:
+            optimizer.zero_grad(set_to_none=True)
+        batches = [
+            {
+                "hidden": torch.randn(1, 8, 64, device=device),
+                "ids": torch.tensor(pair, device=device).expand(8, 2).contiguous(),
+            }
+            for pair in pairs
+        ]
+        expected = sum(_pipeline_loss(reference, **batch) for batch in batches)
+        expected.backward()
+        actual, _, _ = compiler.forward_backward_micro_batches(batches)
+        torch.testing.assert_close(actual, expected.detach())
+        if step == 0:
+            # Only create optimizers once PP has pruned the model and FSDP has installed shards.
+            assert set(dict(candidate.named_parameters())) == owned, f"Expected stage parameters {owned}"
+            optimizers = [torch.optim.SGD(model.parameters(), lr=0.1) for model in (reference, candidate)]
+        _check_pipeline_update(reference, candidate, optimizers, dense, expert, replica)
+
+
+def _check_pipeline_update(reference, candidate, optimizers, dense, expert, replica):
+    """Reduce eager gradients over stage-local groups and compare each optimizer shard."""
+    # The eager reference executes both layers again on the next step, including the remote stage.
+    for name, ref in reference.named_parameters():
+        is_expert = ".experts." in name
+        mesh = expert if is_expert else dense
+        if mesh.size() > 1:
+            dist.all_reduce(ref.grad, group=mesh.get_group())
+        if is_expert and replica is not None:
+            dist.all_reduce(ref.grad, group=replica.get_group())
+        ref.grad.div_(dense.size())
+    for name, param in candidate.named_parameters():
+        mesh = expert if ".experts." in name else dense
+        grad = reference.get_parameter(name).grad.chunk(mesh.size())[mesh.get_local_rank()]
+        torch.testing.assert_close(param.grad, grad, msg=lambda msg, key=name: f"{key}: {msg}")
+    for optimizer in optimizers:
+        optimizer.step()
+    for name, param in candidate.named_parameters():
+        mesh = expert if ".experts." in name else dense
+        expected = reference.get_parameter(name).chunk(mesh.size())[mesh.get_local_rank()]
+        torch.testing.assert_close(param, expected, msg=lambda msg, key=name: f"{key}: {msg}")

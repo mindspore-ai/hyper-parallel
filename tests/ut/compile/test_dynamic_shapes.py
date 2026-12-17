@@ -232,7 +232,7 @@ class TestDynamicShapes(unittest.TestCase):
         """
         compiler = self._compiler()
         self._assert_step(compiler, 2, 5)
-        self.assertIsNone(compiler._joint_graph.input_guards)
+        self.assertIsNone(compiler._joint_graph.input_guards.shape_env)
         for dim in compiler._joint_graph.example_inputs[2].shape:
             self.assertIs(type(dim), int)
 

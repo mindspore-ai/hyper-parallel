@@ -127,21 +127,9 @@ class TrainerConfig:
     def _validate_graph_pipeline_topology(
         self, graph_mode: bool, pipeline_parallel: bool
     ) -> None:
-        """Reject graph-PP combinations GraphCompiler cannot yet host.
-
-        Dense FSDP (and HSDP / TP / CP) sharding composed with graph PP is
-        supported because the compiler reuses the Trainer's automodel
-        ``MeshContext.pp_mesh`` and shards only inside the per-stage tile. EP
-        (and therefore EDP) and encoder parallelism still require
-        ``pp_size=1`` in the compiler, so reject them here.
-        """
+        """Encoder parallelism still requires a single pipeline stage."""
         if not (graph_mode and pipeline_parallel):
             return
-        if self.accelerator.ep_size > 1:
-            raise ValueError(
-                "graph-mode pipeline parallelism cannot be combined with expert "
-                "parallelism yet: Graph EP requires pp_size=1"
-            )
         if self.accelerator.encoder_parallel.enabled:
             raise ValueError(
                 "graph-mode pipeline parallelism cannot be combined with encoder "

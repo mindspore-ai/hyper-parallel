@@ -98,6 +98,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Type
 import torch
 import torch.distributed as dist
 from torch import nn
+from torch.utils._pytree import tree_flatten
 
 
 class PipelineScheduleBase(nn.Module):
@@ -356,6 +357,19 @@ class PipelineScheduleBase(nn.Module):
             )
         num_microbatches = batch_size // self.microbatch_size
         return num_microbatches, owned_positions
+
+    def guard_inputs(self, user_inputs: Sequence[Any]) -> List[Any]:
+        """Validate a full step against the microbatch layout traced on every stage."""
+        for index, value in enumerate(user_inputs):
+            if self._is_batched(index, value) and value.ndim == 0:
+                raise ValueError(f"PP batched input {index} requires a leading batch dimension")
+        count, _ = self._resolve_microbatches(user_inputs)
+        if not count:
+            raise ValueError("PP requires at least one microbatch")
+        sample = self._owned_microbatch_inputs(user_inputs, range(len(user_inputs)), 0, count)
+        # Slicing an aliased input twice creates distinct view objects.
+        views = {}
+        return [views.setdefault(id(value), part) for value, part in zip(user_inputs, sample)]
 
     def _owned_microbatch_inputs(
         self,
@@ -646,6 +660,8 @@ class PipelineScheduleBase(nn.Module):
         are released.
         """
         dst_rank = self._global_rank(dst)
+        if any(isinstance(value, (tuple, list)) for value in values):
+            values = [leaf for leaf in tree_flatten(values)[0] if leaf is not None]
         anchor_device = next(
             (v.device for v in values if isinstance(v, torch.Tensor)), None
         )
@@ -679,9 +695,13 @@ class PipelineScheduleBase(nn.Module):
         a non-empty list carries at least one tensor).
         """
         src_rank = self._global_rank(src)
-        anchor_device = next((entry[3] for entry in spec if entry[0] == "tensor"), None)
+        flat_spec = [leaf for entry in spec for leaf in (entry[2] if entry[0] == "tree" else (entry,))]
+        anchor_device = next((entry[3] for entry in flat_spec if entry[0] == "tensor"), None)
         values: List[Any] = []
-        for entry in spec:
+        for entry in flat_spec:
+            if entry[0] == "none":
+                values.append(None)
+                continue
             if entry[0] == "scalar":
                 buffer = torch.empty((), dtype=torch.int64, device=anchor_device)
             else:
@@ -690,7 +710,13 @@ class PipelineScheduleBase(nn.Module):
             work = dist.irecv(buffer, src=src_rank, group=self.pp_group)
             work.wait()
             values.append(int(buffer.item()) if entry[0] == "scalar" else buffer)
-        return values
+        if not any(entry[0] == "tree" for entry in spec):
+            return values
+        leaves = iter(values)
+        return [
+            entry[1].unflatten([next(leaves) for _ in entry[2]]) if entry[0] == "tree" else next(leaves)
+            for entry in spec
+        ]
 
     def _global_rank(self, stage_idx: int) -> int:
         """Map a stage index to its global rank within the PP group."""
