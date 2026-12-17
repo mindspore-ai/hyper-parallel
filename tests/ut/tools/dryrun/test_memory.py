@@ -28,7 +28,11 @@ from torch.cuda import _memory_viz
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.layout import Layout
 from hyper_parallel.core.dtensor.placement_types import Shard
-from hyper_parallel.tools.dryrun.memory_tracker import LogicalMemoryTracker, write_memory_snapshot
+from hyper_parallel.tools.dryrun.memory_tracker import (
+    LogicalMemoryTracker,
+    format_memory_summary,
+    write_memory_snapshot,
+)
 
 
 class TestLogicalMemoryTracker(unittest.TestCase):
@@ -233,6 +237,31 @@ class TestLogicalMemoryTracker(unittest.TestCase):
             snapshot = tracker.snapshot()
         self.assertEqual(snapshot["summary"]["current_bytes"], 0)
         self.assertEqual(snapshot["summary"]["peak_bytes"], 0)
+
+
+class TestFormatMemorySummary(unittest.TestCase):
+    """Issue #1802: log a memory summary in the real-run per-step log format."""
+
+    def test_summary_matches_real_memory_usage_format(self):
+        summary = {
+            "current_bytes": 4615418912,
+            "peak_bytes": 13862609084,
+            "devices": {"0": {"current_bytes": 4615418912, "peak_bytes": 13862609084}},
+        }
+        line = format_memory_summary(summary, step=3, global_rank=2, tp_rank=1, dp_rank=0)
+        self.assertEqual(
+            line,
+            "Memory usage step=3 global_rank=2 tp_rank=1 dp_rank=0 "
+            "max_memory_reserved=13862609084 max_memory_allocated=13862609084",
+        )
+
+    def test_empty_summary_defaults(self):
+        line = format_memory_summary({}, step=0, global_rank=0, tp_rank=0, dp_rank=0)
+        self.assertEqual(
+            line,
+            "Memory usage step=0 global_rank=0 tp_rank=0 dp_rank=0 "
+            "max_memory_reserved=0 max_memory_allocated=0",
+        )
 
 
 if __name__ == "__main__":
