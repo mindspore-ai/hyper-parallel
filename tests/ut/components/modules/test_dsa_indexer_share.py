@@ -103,7 +103,7 @@ def kernels():
 class Stack(nn.Module):
     """Native kwargs loop matching the HF model's sharing transport."""
 
-    def __init__(self, *, mode="served", warmup=False, recompute=False, roles=None):
+    def __init__(self, *, mode="served", warmup=False, recompute=False, reentrant=False, roles=None):
         super().__init__()
         options = {} if roles is None else {"dsa_indexer_types": roles, "num_hidden_layers": len(roles)}
         model_config = config(dsa_index_share_loss=mode, dsa_dense_warm_up=warmup, **options)
@@ -112,6 +112,7 @@ class Stack(nn.Module):
             for i in range(model_config.num_hidden_layers)
         ])
         self.recompute = recompute
+        self.reentrant = reentrant
 
     def forward(self, hidden, **kwargs):
         """Pass each layer the immutable result of the preceding layer."""
@@ -119,7 +120,7 @@ class Stack(nn.Module):
         for layer in self.layers:
             layer_kwargs = {**kwargs, "index_state": index_state}
             if self.recompute:
-                result = checkpoint(layer, hidden, use_reentrant=False, **layer_kwargs)
+                result = checkpoint(layer, hidden, use_reentrant=self.reentrant, **layer_kwargs)
             else:
                 result = layer(hidden, **layer_kwargs)
             attention, _, index_state = result
@@ -230,11 +231,11 @@ class TestIndexerShare(unittest.TestCase):
     def test_checkpoint_replays_interleaved_forwards(self) -> None:
         """Compare forward values and all gradients across groups and pending micro-batches."""
         roles = ["full", "shared", "full", "shared", "shared"]
-        for mode in ("leader", "served"):
+        for mode, reentrant in (("leader", False), ("served", False), ("served", True)):
             for warmup in (False, True):
-                with self.subTest(mode=mode, warmup=warmup), kernels():
+                with self.subTest(mode=mode, warmup=warmup, reentrant=reentrant), kernels():
                     baseline = Stack(roles=roles, mode=mode, warmup=warmup)
-                    candidate = Stack(roles=roles, mode=mode, warmup=warmup, recompute=True)
+                    candidate = Stack(roles=roles, mode=mode, warmup=warmup, recompute=True, reentrant=reentrant)
                     candidate.load_state_dict(baseline.state_dict())
                     inputs = [torch.randn(1, 4, 16, requires_grad=True) for _ in range(2)]
                     replay_inputs = [value.detach().clone().requires_grad_() for value in inputs]
@@ -248,6 +249,23 @@ class TestIndexerShare(unittest.TestCase):
                         torch.testing.assert_close(left.grad, right.grad)
                     for left, right in zip(baseline.parameters(), candidate.parameters()):
                         torch.testing.assert_close(left.grad, right.grad)
+
+    def test_indexer_exclusion_is_scoped_to_each_checkpoint(self) -> None:
+        """Two pending batches need two selections, and both still train the Indexer."""
+        for warmup in (False, True):
+            with self.subTest(warmup=warmup), kernels() as (index, _, _, _, _):
+                layer = DeepseekSparseAttention(
+                    config=config(dsa_dense_warm_up=warmup), layer_idx=0, exclude_indexer_recompute=True,
+                )
+                inputs = [torch.randn(1, 4, 16, requires_grad=True) for _ in range(2)]
+                with patch("hyper_parallel.components.functional.dsa_dense.dsa_dense_indexer_lse",
+                           return_value=(torch.zeros(1), torch.ones(1))) as stats:
+                    outputs = [checkpoint(layer, value, use_reentrant=False)[0] for value in inputs]
+                    sum(output.square().mean() for output in outputs).backward()
+                self.assertEqual(index.call_count, 0 if warmup else 2)
+                self.assertEqual(stats.call_count, 2 if warmup else 0)
+                self.assertIsNotNone(layer.indexer.wq_b.weight.grad)
+                self.assertIsNotNone(layer.indexer.wk.weight.grad)
 
     def test_shared_rejects_missing_state_and_stage_mismatch(self) -> None:
         """Catch absent producer state and mixed sparse/dense execution."""
@@ -302,3 +320,30 @@ class TestIndexerShare(unittest.TestCase):
                     (attention[1].sum() + attention[3].sum()).backward()
                     self.assertIsNotNone(tensors[4].grad)
                     self.assertIsNotNone(tensors[6].grad)
+
+    def test_planned_cp_shared_skips_indexer_exchange(self) -> None:
+        """Prepared CP routes still exchange only main banks for a Shared layer."""
+        module = CPDeepseekSparseAttentionModule(
+            config=config(), layer_idx=1, kv_cp_size=2, cp_comm_overlap=True,
+            main_kv_comm="all_to_all_v", index_k_comm="all_to_all_v",
+            indexer_load_balance="greedy", indexer_balance_block_size=4,
+        )
+        metadata = CPSparseAttentionSequenceMetadata(
+            4, torch.tensor([4]), torch.tensor([4]), batch_plan=object(),
+        )
+        hidden = torch.randn(1, 4, 16, requires_grad=True)
+        inputs = module.prepare_attention_inputs(hidden, None, metadata, use_dense=False)
+        self.assertEqual(inputs.index_states, ())
+        main = (inputs.attention_states[1], inputs.attention_states[3])
+        pending = SimpleNamespace(wait=lambda: main)
+        with patch.object(module, "_launch_main_banks", return_value=pending) as launch_main, \
+                patch.object(module, "_launch_worker_inputs") as launch_worker, \
+                patch.object(module, "_launch_index_bank") as launch_index:
+            ready = module.exchange_attention(inputs)
+        launch_main.assert_called_once()
+        launch_worker.assert_not_called()
+        launch_index.assert_not_called()
+        self.assertEqual(ready.index_states, ())
+        (ready.attention_states[1].sum() + ready.attention_states[3].sum()).backward()
+        self.assertIsNotNone(module.linear_qkv.weight.grad)
+        self.assertIsNone(module.indexer)

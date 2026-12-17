@@ -96,9 +96,10 @@ class _CountingState(SharedCompressedAttentionState):
         self.topk_count += int(published)
         return published
 
-    def publish_index_key(self, source_layer: int, value: torch.Tensor) -> bool:
+    def publish_index_key(self, source_layer: int, value: torch.Tensor, plan: Any = None,
+                          owner_key: torch.Tensor | None = None) -> bool:
         """Count one indexer-K publication."""
-        published = super().publish_index_key(source_layer, value)
+        published = super().publish_index_key(source_layer, value, plan, owner_key)
         self.index_key_count += int(published)
         return published
 
@@ -220,7 +221,8 @@ class _GatherCounter:
 class _GatherCSA2(CPCompressedSparseAttention2):
     """Use the counting gather for raw KV without creating a process group in UT."""
 
-    def exchange_raw(self, tensor, sequence_dim, route):
+    def exchange_raw(self, tensor: torch.Tensor, sequence_dim: int, route: Any) -> Any:
+        """Use the counting gather in place of raw-halo communication."""
         del route
         return self.launch_bank(tensor, sequence_dim)
 
@@ -582,10 +584,10 @@ class _CPSelectionReplayProbe(_CPIndexer):
 
     def _launch_selection(
             self, qr: torch.Tensor, weights: torch.Tensor,
-            embeddings: tuple[torch.Tensor, torch.Tensor], lengths: tuple,
+            embeddings: tuple[torch.Tensor, torch.Tensor], lengths: tuple, prepared_batch: Any = None,
     ) -> _WaitHandle:
         """Create one input-transfer receipt."""
-        del lengths
+        del lengths, prepared_batch
         self.launch_calls += 1
         self.wave = _WaitHandle((qr.detach(), weights, *embeddings))
         return self.wave
@@ -598,9 +600,9 @@ class _CPSelectionReplayProbe(_CPIndexer):
         del cos, sin, owner_query_length
         return query_residual
 
-    def _select_dispatched(self, prepared: tuple, key: torch.Tensor) -> _WaitHandle:
+    def _select_dispatched(self, prepared: tuple, key: torch.Tensor, key_plan: Any = None) -> _WaitHandle:
         """Create one result-transfer receipt from prepared worker inputs."""
-        del key
+        del key, key_plan
         self.selection_calls += 1
         query, _, _ = prepared
         self.result = _WaitHandle(query.round())
