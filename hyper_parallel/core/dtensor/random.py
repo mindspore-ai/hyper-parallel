@@ -439,14 +439,23 @@ def _calc_shard_linear_idx(shard_coord: list[int], shard_size: list[int]) -> int
     return shard_linear_idx
 
 
-def _resolve_device():
-    device_handle = _utils.get_device_handle()
-    device_idx = dist.get_rank() % _utils.device_count(device_handle)
+def _resolve_device() -> torch.device:
+    """Return the device this process occupies.
 
-    def get_device(device_idx):
-        return _utils.device(device_idx)
+    The ordinal comes from the backend rather than from ``dist.get_rank()``:
+    the global rank is a node-local ordinal only on a single-node job, so
+    deriving it from the rank put the RNG state on another rank's card as soon
+    as the job spanned nodes or the visible device count differed from the
+    processes per node. A process that never bound a card keeps the backend's
+    answer, which keeps every device-scoped tensor on one card.
 
-    return get_device(device_idx)
+    No visible device means the host runs the CPU FakeTensor fallback, so the
+    state belongs on the CPU rather than on a card the backend cannot name.
+    """
+    device_handle = getattr(torch, _utils.device_type(), None)
+    if device_handle is None or int(device_handle.device_count()) < 1:
+        return torch.device("cpu")
+    return _utils.device(device_handle.current_device())
 
 
 def manual_seed(seed: int, device_mesh: DeviceMesh) -> None:

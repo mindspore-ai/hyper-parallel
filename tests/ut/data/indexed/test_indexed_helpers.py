@@ -20,18 +20,31 @@ import builtins
 import importlib.util
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 import unittest
 from unittest.mock import Mock, patch
 
 from hyper_parallel.data import offline
+from hyper_parallel.data.offline.blended_dataset import BlendedDataset
+from hyper_parallel.tools.dryrun.simulation import simulate_device_runtime
 
 
 _CPP_MODULE_NAME = "hyper_parallel.data.offline._indexed_helpers_cpp"
 _HELPER_SOURCE = Path(offline.__file__).with_name("helpers.py")
+_REPO_ROOT = Path(__file__).resolve().parents[4]
+_EXPECTED_LIBRARY = _HELPER_SOURCE.parent / "_indexed_helpers_cpp.test.so"
+_EXPECTED_COMMAND = [
+    "make",
+    "-B",
+    "-C",
+    str(_HELPER_SOURCE.parent / "csrc"),
+    f"PYTHON={sys.executable}",
+    f"OUTPUT={_EXPECTED_LIBRARY}.tmp",
+]
 
 
 class _MissingThenAvailableImporter:
@@ -105,7 +118,12 @@ class TestIndexedPackagePath(unittest.TestCase):
 
 
 class TestIndexedHelperCompilation(unittest.TestCase):
-    """Verify rank-local source compilation without invoking a compiler."""
+    """Verify indexed helper source compilation without invoking a compiler."""
+
+    def setUp(self) -> None:
+        """Disable simulation before each test and restore it afterwards."""
+        simulate_device_runtime(False)
+        self.addCleanup(simulate_device_runtime, False)
 
     def test_rank_zero_builds_and_loads_helper(self):
         """Verify rank zero builds and atomically publishes the native helper.
@@ -116,7 +134,6 @@ class TestIndexedHelperCompilation(unittest.TestCase):
         """
         cpp_module = _make_cpp_module()
         importer = _MissingThenAvailableImporter(cpp_module)
-        expected_library = _HELPER_SOURCE.parent / "_indexed_helpers_cpp.test.so"
 
         with patch.dict(os.environ, {"LOCAL_RANK": "0"}), \
                 patch("sysconfig.get_config_var", return_value=".test.so"), \
@@ -126,42 +143,86 @@ class TestIndexedHelperCompilation(unittest.TestCase):
                 patch("importlib.invalidate_caches") as mock_invalidate:
             module = _execute_helper_module(importer)
 
-        mock_run.assert_called_once_with(
-            [
-                "make",
-                "-B",
-                "-C",
-                str(_HELPER_SOURCE.parent / "csrc"),
-                f"PYTHON={sys.executable}",
-                f"OUTPUT={expected_library}.tmp",
-            ],
-            check=True,
-        )
-        mock_replace.assert_called_once_with(f"{expected_library}.tmp", expected_library)
+        mock_run.assert_called_once_with(_EXPECTED_COMMAND, check=True)
+        mock_replace.assert_called_once_with(f"{_EXPECTED_LIBRARY}.tmp", _EXPECTED_LIBRARY)
         mock_invalidate.assert_called_once_with()
         self.assertEqual(importer.calls, 2)
         self.assertIs(getattr(module, "build_sample_index_int32"), getattr(cpp_module, "build_sample_index_int32"))
 
+    def test_simulated_nonzero_rank_builds_helper(self):
+        """Verify the selected simulation rank builds without local rank zero.
+
+        Feature: Indexed helper JIT compilation under dry-run simulation.
+        Description: Enable simulation on local rank five with no published helper.
+        Expectation: The current rank runs make, publishes atomically and imports the helper.
+        """
+        cpp_module = _make_cpp_module()
+        importer = _MissingThenAvailableImporter(cpp_module)
+
+        with patch.dict(os.environ, {"LOCAL_RANK": "5"}), \
+                patch("sysconfig.get_config_var", return_value=".test.so"), \
+                patch("subprocess.run") as mock_run, \
+                patch("os.replace") as mock_replace, \
+                patch("time.monotonic", side_effect=[10.0, 12.5]), \
+                patch("time.sleep") as mock_sleep, \
+                patch("importlib.invalidate_caches") as mock_invalidate:
+            simulate_device_runtime(True)
+            module = _execute_helper_module(importer)
+
+        mock_run.assert_called_once_with(_EXPECTED_COMMAND, check=True)
+        mock_replace.assert_called_once_with(f"{_EXPECTED_LIBRARY}.tmp", _EXPECTED_LIBRARY)
+        mock_sleep.assert_not_called()
+        mock_invalidate.assert_called_once_with()
+        self.assertEqual(importer.calls, 2)
+        self.assertIs(getattr(module, "build_sample_index_int64"), getattr(cpp_module, "build_sample_index_int64"))
+
+    def test_simulated_nonzero_rank_rebuilds_existing_helper(self):
+        """Verify a published but unloadable helper is rebuilt under simulation.
+
+        Feature: Indexed helper JIT compilation under dry-run simulation.
+        Description: Simulate an existing library that still fails to import on local rank five.
+        Expectation: The current rank compiles again instead of skipping the build.
+        """
+        cpp_module = _make_cpp_module()
+        importer = _MissingThenAvailableImporter(cpp_module)
+
+        with patch.dict(os.environ, {"LOCAL_RANK": "5"}), \
+                patch("sysconfig.get_config_var", return_value=".test.so"), \
+                patch("pathlib.Path.is_file", return_value=True), \
+                patch("subprocess.run") as mock_run, \
+                patch("os.replace") as mock_replace, \
+                patch("time.monotonic", side_effect=[10.0, 12.5]), \
+                patch("time.sleep") as mock_sleep:
+            simulate_device_runtime(True)
+            module = _execute_helper_module(importer)
+
+        mock_run.assert_called_once_with(_EXPECTED_COMMAND, check=True)
+        mock_replace.assert_called_once_with(f"{_EXPECTED_LIBRARY}.tmp", _EXPECTED_LIBRARY)
+        mock_sleep.assert_not_called()
+        self.assertEqual(importer.calls, 2)
+        self.assertIs(getattr(module, "build_sample_index_int32"), getattr(cpp_module, "build_sample_index_int32"))
+
     def test_nonzero_rank_waits_for_rank_zero_output(self):
-        """Verify nonzero ranks wait for the rank-zero helper output.
+        """Verify nonzero ranks poll until the rank-zero helper appears.
 
         Feature: Indexed helper JIT coordination.
-        Description: Simulate the shared library appearing after one polling interval.
-        Expectation: The nonzero rank waits without compiling and then imports the helper.
+        Description: Simulate the shared library appearing after two polling intervals.
+        Expectation: The nonzero rank sleeps twice without compiling and then imports the helper.
         """
         cpp_module = _make_cpp_module()
         importer = _MissingThenAvailableImporter(cpp_module)
 
         with patch.dict(os.environ, {"LOCAL_RANK": "1"}), \
                 patch("sysconfig.get_config_var", return_value=".test.so"), \
-                patch("pathlib.Path.is_file", side_effect=[False, True]), \
-                patch("time.monotonic", side_effect=[10.0, 11.0]), \
+                patch("pathlib.Path.is_file", side_effect=[False, False, True]), \
+                patch("time.monotonic", side_effect=[10.0, 11.0, 12.0]), \
                 patch("time.sleep") as mock_sleep, \
                 patch("subprocess.run") as mock_run, \
                 patch("importlib.invalidate_caches") as mock_invalidate:
             module = _execute_helper_module(importer)
 
-        mock_sleep.assert_called_once_with(0.1)
+        self.assertEqual(mock_sleep.call_count, 2)
+        mock_sleep.assert_called_with(0.1)
         mock_run.assert_not_called()
         mock_invalidate.assert_called_once_with()
         self.assertEqual(importer.calls, 2)
@@ -188,6 +249,59 @@ class TestIndexedHelperCompilation(unittest.TestCase):
         mock_sleep.assert_not_called()
         mock_invalidate.assert_not_called()
         self.assertEqual(importer.calls, 1)
+
+
+class TestHelperImportBoundary(unittest.TestCase):
+    """Verify dataset builders only load the native helper when building indices."""
+
+    def test_importing_dataset_builders_does_not_import_helpers(self):
+        """Verify online and offline builders leave the native helper module unloaded.
+
+        Feature: Lazy helper import.
+        Description: Import the public text and blended dataset modules in a fresh interpreter.
+        Expectation: sys.modules contains no offline helpers module and no build is attempted.
+        """
+        probe = (
+            "import sys\n"
+            "import hyper_parallel.data.offline.blended_dataset\n"
+            "import hyper_parallel.data.text.build_dataset\n"
+            "loaded = [name for name in sys.modules\n"
+            "          if name.startswith('hyper_parallel.data.offline.helpers')]\n"
+            "assert not loaded, loaded\n"
+            "print('HELPERS_NOT_LOADED')\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", probe],
+            capture_output=True, text=True, cwd=_REPO_ROOT, timeout=300, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("HELPERS_NOT_LOADED", result.stdout)
+
+    def test_blended_dataset_loads_helper_when_building_indices(self):
+        """Verify in-memory blend indices import the helper at call time.
+
+        Feature: Lazy helper import.
+        Description: Build indices for a cache-free blended view with a fake helper module.
+        Expectation: The helper runs once with the requested weights and fills the index arrays.
+        """
+        helper_module = ModuleType("hyper_parallel.data.offline.helpers")
+
+        def fake_build_blending_indices(dataset_index, dataset_sample_index, weights):
+            """Assign every requested sample to source zero."""
+            del dataset_sample_index, weights
+            dataset_index[:] = 0
+
+        helper_module.build_blending_indices = Mock(side_effect=fake_build_blending_indices)
+        owner = SimpleNamespace(size=3, weights=[0.5, 0.5], datasets=[[0, 1, 2], [3, 4, 5]])
+        with patch.dict(sys.modules, {"hyper_parallel.data.offline.helpers": helper_module}):
+            dataset_index, sample_index = BlendedDataset._build_indices_in_memory(owner)
+
+        helper_module.build_blending_indices.assert_called_once_with(
+            dataset_index=dataset_index,
+            dataset_sample_index=sample_index,
+            weights=[0.5, 0.5],
+        )
+        self.assertEqual(dataset_index.tolist(), [0, 0, 0])
 
 
 if __name__ == "__main__":
