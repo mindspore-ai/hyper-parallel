@@ -33,6 +33,7 @@ hf = pytest.importorskip("transformers.models.glm5_next.modeling_glm5_next")
 # The architecture is optional in earlier Transformers releases.
 # pylint: disable=wrong-import-position
 from transformers import AutoConfig
+from transformers.modeling_outputs import MoeModelOutputWithPast
 
 from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale, aux_loss_scale_context, bind_aux_loss_scale
 from hyper_parallel.components.losses.model_output import ModelOutputLoss
@@ -56,6 +57,14 @@ from hyper_parallel.models.glm5_next.components.linear_attention import CPGlmKim
 from hyper_parallel.components.modules.module_family import FamilyShardingContext, get_family_build_info
 from hyper_parallel.core.dtensor.device_mesh import init_device_mesh
 from hyper_parallel.distributed._builder.planner import ShardingPlanner
+from hyper_parallel.distributed.encoder_parallel.config import EncoderParallelConfig
+from hyper_parallel.distributed.encoder_parallel.planning import DecoderSequenceLayout
+from hyper_parallel.distributed.encoder_parallel.runtime import EncoderParallelRuntime
+from hyper_parallel.distributed.encoder_parallel.transport import EncoderParallelBatchTransport
+from hyper_parallel.models.glm5_next.components.encoder_parallel import replace_vision_attention
+from hyper_parallel.models.replacement import (
+    ModuleReplacementSpec, apply_module_replacements, compile_module_replacements,
+)
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.models.glm5_next.glm5_next_spec import MODEL_SPEC, _mask_padding_gradient
 from hyper_parallel.models.glm5_next.modeling_glm5_next import _mtp_loss
@@ -268,6 +277,81 @@ class TestGlmFlash(unittest.TestCase):
             for model in (training, native):
                 torch.testing.assert_close(model.get_input_embeddings().weight.cpu(),
                                            reference.get_input_embeddings().weight)
+
+    def test_omni_native_and_encoder_parity(self) -> None:
+        """Compare native image insertion and the actual encoder transport with the same decoder."""
+        self.config.image_token_id = 99
+        self.config.text_config.mtp_weight = 0.1
+        model = Glm5NextForConditionalGeneration.from_config(self.config, attn_implementation="eager").float()
+        mesh = init_device_mesh("cpu", (1, 1, 1), mesh_dim_names=("dp", "cp", "tp"),
+                                rank_list=(0,), init_backend=False)
+        context = SimpleNamespace(device_mesh=mesh, cp_size=1, tp_size=1, cp_rank=0, tp_rank=0,
+                                  pp_size=1, sequence_parallel=False, loss_parallel=False)
+        batcher = Glm5NextOmniBatch(mesh_context=context, device="cpu", image_token_id=99, mtp=True,
+                                    dataloader_context=DataLoaderParallelContext(cp_world_size=1, cp_rank=0))
+        ids = self.tokens.clone()
+        ids[:, 3:7] = 99
+        vision = self.config.vision_config
+        width = vision.in_channels * vision.temporal_patch_size * vision.patch_size ** 2
+        source = {
+            "input_ids": ids,
+            "labels": ids.masked_fill(ids == 99, -100),
+            "image_grid_thw": torch.tensor([[1, 4, 4]]),
+            "pixel_values": torch.randn(16, width),
+        }
+        native, _ = batcher(iter([source]))
+        reference = model(**native)
+        reference.loss.backward()
+        grads = {name: param.grad.clone() for name, param in model.model.visual.named_parameters()
+                 if param.grad is not None}
+        self.assertTrue(grads)
+        model.zero_grad(set_to_none=True)
+        spec = MODEL_SPEC.encoder_parallel()
+        rule = ModuleReplacementSpec(match=(spec.attention_pattern,), factory=replace_vision_attention,
+                                     module_type=hf.Glm5NextVisionAttention)
+        apply_module_replacements(model, compile_module_replacements(model, (rule,)), weights_mapping=[])
+        runtime = EncoderParallelRuntime(config=EncoderParallelConfig(enabled=True, encoder_cp_size=1),
+                                         mesh_context=context, model=model, spec=spec,
+                                         execution_options={"micro_batch_size": 1, "validate_placement": False})
+        batcher.batch_transport = EncoderParallelBatchTransport(runtime=runtime)
+        routed, _ = batcher(iter([source]))
+        for key in ("shift_labels", "mtp_labels", "mtp_counts", "mtp_input_ids"):
+            torch.testing.assert_close(routed[key], native[key])
+        self.assertNotIn("image_feature_indices", routed)
+        self.assertNotIn("pixel_values", routed)
+        with patch.object(model.model, "get_image_features", side_effect=AssertionError("duplicate image encoding")):
+            actual = model(**routed)
+        torch.testing.assert_close(actual.logits, reference.logits, atol=1e-5, rtol=1e-4)
+        torch.testing.assert_close(actual.loss, reference.loss, atol=1e-5, rtol=1e-4)
+        actual.loss.backward()
+        for name, param in model.model.visual.named_parameters():
+            if name in grads:
+                torch.testing.assert_close(param.grad, grads[name], atol=1e-5, rtol=1e-4)
+
+    def test_sp_image_routing_after_sequence_input(self) -> None:
+        """Route image rows through HF and the real GLM SP boundary exactly once."""
+        model = Glm5NextForConditionalGeneration.from_config(self.config, attn_implementation="eager").float()
+        language = model.model.language_model
+        mesh = SimpleNamespace(cp_size=2, tp_size=2, cp_rank=1, tp_rank=1, sequence_parallel=True)
+        layout = DecoderSequenceLayout.build(mesh_context=mesh, cp_local_length=8)
+        ids = self.tokens[:, 8:]
+        feature = torch.randn(4, self.config.text_config.hidden_size, requires_grad=True)
+        item = SimpleNamespace(batch_index=0, decoder_token_start=10, feature_row_start=0)
+        plan = SimpleNamespace(active=True, decoder_layout=layout,
+                               encode_and_route=lambda _: ([(item, feature)], feature.sum() * 0))
+        reference = language.embed_tokens(ids).clone()
+        reference[:, 2:6] = feature
+        with patch.object(language.sequence_input, "forward", side_effect=layout.localize) as split, \
+                patch.object(hf.Glm5NextTextModel, "forward", return_value=MoeModelOutputWithPast()) as decoder:
+            model.model(input_ids=ids, encoder_parallel_plan=plan, encoder_parallel_inputs=object())
+        split.assert_called_once()
+        self.assertEqual(split.call_args.args[0].size(1), 8)
+        actual = decoder.call_args.kwargs["inputs_embeds"]
+        expected = layout.localize(reference)
+        torch.testing.assert_close(actual, expected)
+        params = (feature, language.embed_tokens.weight)
+        torch.testing.assert_close(torch.autograd.grad(actual.sum(), params),
+                                   torch.autograd.grad(expected.sum(), params))
 
     def test_hf_forward_backward(self) -> None:
         """Feature: HF parity.

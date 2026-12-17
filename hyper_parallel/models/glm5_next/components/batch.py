@@ -154,6 +154,28 @@ class Glm5NextOmniBatch(OmniParallelBatch):
         fields = OMNI_CP_TOKEN_FIELDS | {"mtp_input_ids", "mtp_labels", "kl_query_mask"}
         self.cp_sharder = CPBatchSharder(self.parallel_context, token_fields=fields)
 
+    def _prepare_encoder_source(self, batch: dict[str, Any]) -> None:
+        """Derive row coordinates before CP slicing and defer failures to the transport agreement."""
+        ids = batch["input_ids"]
+        try:
+            _normalize_padding(batch, self.parallel_context)
+            if "shift_labels" in batch:
+                raise ValueError("GLM Omni expects unshifted labels")
+            if "image_feature_indices" in batch:
+                raise ValueError("Encoder Parallel cannot consume native image_feature_indices")
+            starts = derive_image_token_starts(batch, self._image_config)
+            if starts is not None:
+                batch["image_token_starts"] = starts
+        except (ValueError, TypeError, KeyError) as exc:
+            defer_source_batch_error(batch, str(exc))
+            # The sharder validates boundaries before transport. Use a safe span
+            # only for rejected batches so peers can reach the same collective.
+            if "cu_seq_lens" in batch:
+                batch["cu_seq_lens"] = ids.new_tensor([0, ids.numel()], dtype=torch.int32)
+        if "position_ids" not in batch:
+            ids = batch["input_ids"]
+            batch["position_ids"] = torch.arange(ids.size(1), device=ids.device).expand_as(ids).contiguous()
+
     # The base helper is static. Binding self keeps its one-batch call signature and supplies the CP rank.
     # pylint: disable-next=arguments-differ
     def _normalize_source_batch(self, source_batch: Mapping[str, Any]) -> dict[str, Any]:
@@ -171,6 +193,8 @@ class Glm5NextOmniBatch(OmniParallelBatch):
                 ids = batch["input_ids"]
                 batch["cu_seq_lens"] = ids.new_tensor([0, ids.numel()], dtype=torch.int32)
                 return batch
+        elif self.batch_transport is not None:
+            self._prepare_encoder_source(batch)
         else:
             _normalize_padding(batch, context)
             if "shift_labels" in batch:
