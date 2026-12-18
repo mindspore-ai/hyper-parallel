@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Mapping
 from functools import partial
 import inspect
@@ -26,6 +27,7 @@ import torch
 import torch.distributed as dist
 
 from hyper_parallel.components.modules.engram import local_token_mask
+from hyper_parallel.core.activation_memory.recompute_state import get_recompute_state
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 from hyper_parallel.distributed.expert_parallel.experts import (
     bind_local_expert_forward,
@@ -376,10 +378,55 @@ def deepseek_v41_ep_compute_fn(
     return multimodal_compute_fn
 
 
+_MERGED_OUTPUT_RECORDS = object()
+
+
+def _load_merged_output(experts: DeepseekV41MegaMoeExperts) -> Any:
+    """Resolve the optional backend at binding time, before any expert collectives."""
+    if experts.dispatch_mode != "push" or not experts.apply_probs_before_fc2:
+        raise ValueError("Selective expert recompute requires push and apply_probs_before_fc2=True")
+    try:
+        # The selective backend is optional for ordinary MegaMoe configurations.
+        from hyper_multicore.modules.mega_moe.backends.bf16.selective import MergedOutput  # pylint: disable=C0415
+    except ImportError as exc:
+        raise RuntimeError("Selective expert recompute requires HyperMulticore BF16 MergedOutput support") from exc
+    return MergedOutput
+
+
+def _merge_checkpoint_experts(module: Any, hidden: torch.Tensor, indices: torch.Tensor,
+                              weights: torch.Tensor, backend: Any) -> torch.Tensor:
+    """Pair learned destinations and a merged output with exactly one checkpoint invocation."""
+    state = get_recompute_state()
+    if state is None:
+        return module.experts(hidden, indices, weights) + module.shared_experts(hidden)
+    if not torch.is_grad_enabled() or not state.preserve_rng_state:
+        raise RuntimeError("Selective expert recompute requires non-reentrant checkpointing with RNG preservation")
+    records = state.get_resource(_MERGED_OUTPUT_RECORDS, deque)
+    if not state.is_recomputing:
+        result = module.experts(hidden, indices, weights) + module.shared_experts(hidden)
+        records.append((id(module), backend.record(result), indices.detach(), indices._version, result.requires_grad))
+        return result
+
+    if not records:
+        raise RuntimeError("Missing expert output for this checkpoint invocation")
+    owner, record, destinations, version, needs_grad = records.popleft()
+    if (owner != id(module) or destinations._version != version or destinations.shape != indices.shape
+            or destinations.dtype != indices.dtype or destinations.device != indices.device):
+        raise RuntimeError("Expert destinations do not match the checkpoint invocation")
+    # The backend rebuilds the routed activations needed by backward. The gate
+    # still computes differentiable weights and the shared expert runs normally.
+    output = record.replay(lambda: module.experts(hidden, destinations, weights),
+                           lambda: module.shared_experts(hidden))
+    # A detached alias would suppress saved tensors of downstream ops such as
+    # square(). Only the original forward graph participates in backward.
+    return output.detach().requires_grad_(needs_grad)
+
+
 @local_compute
 def deepseek_v41_megamoe_compute_fn(
         *, module: Any, mesh: Any, tp_mesh: Any, cp_mesh: Any, ep_mesh: Any,
         fix_router: bool = False,
+        selective_expert_recompute: bool = False,
 ) -> Callable:
     """Bind a declaratively replaced expert module to the full EP mesh.
 
@@ -396,6 +443,8 @@ def deepseek_v41_megamoe_compute_fn(
             learned weights and gradients. Keep false for normal training.
             Enabled auxiliary statistics still describe learned gate decisions;
             pure throughput runs can disable both router coefficients.
+        selective_expert_recompute: Use the optional BF16 activation-only
+            backend during non-reentrant replay. Requires reproducible routing.
 
     Returns:
         The local compute callable matching the source forward signature.
@@ -407,6 +456,9 @@ def deepseek_v41_megamoe_compute_fn(
         raise ValueError("fix_router must be a boolean")
     if not isinstance(module.experts, DeepseekV41MegaMoeExperts):
         raise TypeError("MegaMoe compute requires the DeepseekV41MegaMoeExperts module replacement")
+    if not isinstance(selective_expert_recompute, bool):
+        raise TypeError("selective_expert_recompute must be a bool")
+    replay_backend = _load_merged_output(module.experts) if selective_expert_recompute else None
     if _swiglu_limit(module.shared_experts.limit) != module.experts.swiglu_limit:
         raise ValueError("Routed and shared experts must have the same swiglu_limit")
     ep_group = None if ep_mesh is None else ep_mesh.get_group("ep")
@@ -467,6 +519,8 @@ def deepseek_v41_megamoe_compute_fn(
             )
 
         indices, weights = _resolve_router(router_fn, fix_router=fix_router, ep_size=ep_size)(module, hidden_states)
+        if replay_backend is not None:
+            return _merge_checkpoint_experts(module, hidden_states, indices, weights, replay_backend)
         return module.experts(hidden_states, indices, weights) + module.shared_experts(hidden_states)
 
     if "image_mask" in inspect.signature(module.forward).parameters:
