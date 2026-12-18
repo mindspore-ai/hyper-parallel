@@ -530,6 +530,7 @@ class HSDPStateV2:
             hsdp_param.allgather_comm_ctx.allgather_output = None
             hsdp_param.reduce_scatter_comm_ctx.reduce_scatter_handle = None
             hsdp_param.reduce_scatter_comm_ctx.reduce_scatter_output = None
+            hsdp_param.reduce_scatter_comm_ctx.needs_avg_div = False
             hsdp_param.all_reduce_comm_ctx.all_reduce_handle = None
             hsdp_param.all_reduce_comm_ctx.all_reduce_output = None
             hsdp_param.reduce_partial_output = None

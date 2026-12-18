@@ -81,6 +81,7 @@ class ReduceScatterCommCtx:
 
     reduce_scatter_output: Optional[torch.Tensor] = None
     reduce_scatter_handle: Optional[dist.Work] = None
+    needs_avg_div: bool = False
 
 
 @dataclass
@@ -452,16 +453,20 @@ class HSDPParamV2:
         return self.param_dtype or self.orig_dtype
 
     def wait_reduce_scatter(self) -> None:
-        """Wait before reading the result or releasing the transferred input.
+        """Wait for reduce-scatter and finish any pending shard averaging.
 
         The current gradient slots belong to a later backward and must remain
         untouched. Results stay in ``reduce_scatter_comm_ctx`` until consumed.
         """
-        if self.reduce_scatter_comm_ctx.reduce_scatter_handle is not None:
-            self.reduce_scatter_comm_ctx.reduce_scatter_handle.wait()
+        ctx = self.reduce_scatter_comm_ctx
+        if ctx.reduce_scatter_handle is not None:
+            ctx.reduce_scatter_handle.wait()
             self._grad.untyped_storage().resize_(0)
             self._grad = None
-            self.reduce_scatter_comm_ctx.reduce_scatter_handle = None
+            ctx.reduce_scatter_handle = None
+        if ctx.needs_avg_div:
+            ctx.reduce_scatter_output.div_(self.shard_world_size)
+            ctx.needs_avg_div = False
 
     def reduce_scatter_output(self) -> Optional[torch.Tensor]:
         """Return the sharded gradient after waiting for its reduction."""
@@ -1241,17 +1246,15 @@ class HSDPParamV2:
 
         Args:
             async_op: Whether to execute asynchronously.
-            reduce_op: do reduce-scatter avg or sum.
+            reduce_op: SUM or AVG. AVG divides the shard in place after the SUM completes.
             output_buffer: Optional pre-allocated output buffer for fused all-reduce.
                           When provided, reduce_scatter writes directly into this buffer,
                           enabling zero-copy fusion with subsequent all_reduce operations.
                           The buffer must have ``padded_sharded_param_size.numel()`` elements
                           and the reduction dtype.
         """
-        if (
-            self.reduce_scatter_comm_ctx.reduce_scatter_handle is not None
-            or self.reduce_scatter_comm_ctx.reduce_scatter_output is not None
-        ):
+        ctx = self.reduce_scatter_comm_ctx
+        if ctx.reduce_scatter_handle is not None or ctx.reduce_scatter_output is not None:
             raise RuntimeError("Consume the previous ReduceScatter before reusing its communication slot")
         if self.unsharded_accumulated_grad is not None:
             self._grad = self.unsharded_accumulated_grad_data
@@ -1287,16 +1290,24 @@ class HSDPParamV2:
         if shard_process_group is None or self.shard_world_size <= 1:
             if output_buffer is not None:
                 output_buffer.copy_(self._grad)
-                self.reduce_scatter_comm_ctx.reduce_scatter_output = output_buffer
+                ctx.reduce_scatter_output = output_buffer
             else:
-                self.reduce_scatter_comm_ctx.reduce_scatter_output = self._grad
-            self.reduce_scatter_comm_ctx.reduce_scatter_handle = None
+                ctx.reduce_scatter_output = self._grad
             self._grad = None
             return
 
-        # Calculate output size
+        self._launch_reduce_scatter(shard_process_group, async_op, reduce_op, output_buffer)
+
+    def _launch_reduce_scatter(
+        self,
+        shard_process_group: dist.ProcessGroup,
+        async_op: bool,
+        reduce_op: Optional[dist.ReduceOp],
+        output_buffer: Optional[torch.Tensor],
+    ) -> None:
+        """Reduce the packed gradient into a new shard or a fused buffer view."""
+        ctx = self.reduce_scatter_comm_ctx
         output_numel = self._grad.numel() // self.shard_world_size
-        # Use provided output buffer or allocate a new one
         if output_buffer is not None:
             if output_buffer.numel() != output_numel:
                 raise ValueError(
@@ -1306,23 +1317,27 @@ class HSDPParamV2:
                 raise ValueError(
                     f"output_buffer dtype mismatch: expected {self._grad.dtype}, got {output_buffer.dtype}"
                 )
-            self.reduce_scatter_comm_ctx.reduce_scatter_output = output_buffer
+            ctx.reduce_scatter_output = output_buffer
         else:
-            self.reduce_scatter_comm_ctx.reduce_scatter_output = torch.empty(
+            ctx.reduce_scatter_output = torch.empty(
                 output_numel,
                 dtype=self._grad.dtype,
                 device=self._grad.device,
             )
-        # Execute reduce_scatter_tensor
-        self.reduce_scatter_comm_ctx.reduce_scatter_handle = dist.reduce_scatter_tensor(
-            self.reduce_scatter_comm_ctx.reduce_scatter_output,
+        # Keep AVG's division on the waiting stream to avoid competing with compute kernels.
+        ctx.needs_avg_div = reduce_op == dist.ReduceOp.AVG
+        work = dist.reduce_scatter_tensor(
+            ctx.reduce_scatter_output,
             self._grad,
-            op=reduce_op,
+            op=dist.ReduceOp.SUM if ctx.needs_avg_div else reduce_op,
             group=shard_process_group,
             async_op=async_op,
         )
-        if not async_op:
+        if async_op:
+            ctx.reduce_scatter_handle = work
+        else:
             self._grad = None
+            self.wait_reduce_scatter()
 
     def all_reduce_grad(
         self,
@@ -1339,7 +1354,7 @@ class HSDPParamV2:
         The output and optional asynchronous work are stored in
         ``all_reduce_comm_ctx``.
         """
-        grad = self.reduce_scatter_comm_ctx.reduce_scatter_output
+        grad = self.reduce_scatter_output()
         if grad is None:
             raise RuntimeError("all_reduce_grad requires a completed reduce-scatter output.")
         reduce_dtype = self.reduce_comm_dtype(grad)

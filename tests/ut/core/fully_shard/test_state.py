@@ -821,6 +821,7 @@ class TestHSDPStateV2(unittest.TestCase):
         param.allgather_comm_ctx.allgather_handle = MagicMock()
         param.reduce_scatter_comm_ctx.reduce_scatter_output = torch.ones(2)
         param.reduce_scatter_comm_ctx.reduce_scatter_handle = MagicMock()
+        param.reduce_scatter_comm_ctx.needs_avg_div = True
         param.all_reduce_comm_ctx.all_reduce_output = torch.ones(2)
         param.all_reduce_comm_ctx.all_reduce_handle = MagicMock()
         param.reduce_partial_output = torch.ones(2)
@@ -846,6 +847,7 @@ class TestHSDPStateV2(unittest.TestCase):
         self.assertIsNone(param.allgather_comm_ctx.allgather_handle)
         self.assertIsNone(param.reduce_scatter_comm_ctx.reduce_scatter_output)
         self.assertIsNone(param.reduce_scatter_comm_ctx.reduce_scatter_handle)
+        self.assertFalse(param.reduce_scatter_comm_ctx.needs_avg_div)
         self.assertIsNone(param.all_reduce_comm_ctx.all_reduce_output)
         self.assertIsNone(param.all_reduce_comm_ctx.all_reduce_handle)
         self.assertIsNone(param.reduce_partial_output)
