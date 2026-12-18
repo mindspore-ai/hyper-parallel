@@ -70,9 +70,13 @@ class ExpertMasterOffload:
     inspection and optimizer updates must stay outside the staging context.
     """
 
-    def __init__(self, model, stages, *, micro_batches: int, pp_size: int, tail_layers: int | None = None):
+    def __init__(self, model, stages, *, micro_batches: int, pp_size: int, tail_layers: int | None = None,
+                 release_after_backward_gather: bool = False):
         if micro_batches != 1 or pp_size != 1:
             raise ValueError("Expert master staging requires MBN1 and PP1")
+        if not isinstance(release_after_backward_gather, bool):
+            raise TypeError("release_after_backward_gather must be a bool")
+        self._release_after_backward_gather = release_after_backward_gather
         owners = {id(p.sharded_param): p for stage in stages for p in stage.hsdp_params}
         selected = []
         pointers = set()
@@ -106,6 +110,7 @@ class ExpertMasterOffload:
             for (owner, tensor, host), shadow in zip(batch, shadows):
                 active.append((owner, tensor, host))
                 owner._bf16_gather_shadow = shadow
+                owner._shadow_gathers_left = 2 if self._release_after_backward_gather else None
                 tensor.untyped_storage().resize_(0)
 
     @torch.no_grad()
@@ -113,6 +118,7 @@ class ExpertMasterOffload:
         torch.npu.synchronize()
         for owner, _, _ in active:
             owner._bf16_gather_shadow = None
+            owner._shadow_gathers_left = None
         for _, tensor, host in active:
             tensor.untyped_storage().resize_(host.nbytes)
             tensor.copy_(host, non_blocking=True)

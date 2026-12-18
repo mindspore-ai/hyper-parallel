@@ -187,6 +187,7 @@ class HSDPParamV2:
         self.orig_dtype = None
         self.param_dtype = None
         self._bf16_gather_shadow = None
+        self._shadow_gathers_left = None
         self.reduce_dtype = None
         self.apply_grad_on_fp32_main_grad = mp_policy.apply_grad_on_fp32_main_grad
         self.offload_to_cpu: bool = isinstance(offload_policy, CPUOffloadPolicy)
@@ -872,8 +873,14 @@ class HSDPParamV2:
     def all_gather_inputs(self) -> list[torch.Tensor]:
         """Return the local sharded tensor to use as input for all-gather, applying dtype cast if needed."""
         self._assert_in_states(ShardedState.SHARDED)
+        if self._shadow_gathers_left == 0:
+            raise RuntimeError("Expert shadow retired before an unexpected extra all-gather")
         if self._bf16_gather_shadow is not None:
-            return [self._bf16_gather_shadow]
+            shadow = self._bf16_gather_shadow
+            if self._shadow_gathers_left is not None and shadow.device.type == "npu":
+                # Fused gathers may copy the input on a prefetch stream.
+                shadow.record_stream(torch.npu.current_stream(shadow.device))
+            return [shadow]
         sharded_param_data = self._sharded_param_data
         if self.offload_to_cpu:
             sharded_param_data = sharded_param_data.to(
@@ -1135,6 +1142,12 @@ class HSDPParamV2:
 
         self.init_unsharded_param()
         self.to_unsharded()
+        # Both fused and individual gathers have completed their wait here.
+        # Count completed gathers, never metadata queries or prefetch requests.
+        if self._shadow_gathers_left is not None:
+            self._shadow_gathers_left -= 1
+            if self._shadow_gathers_left == 0:
+                self._bf16_gather_shadow = None
 
     def shard(self) -> None:
         """

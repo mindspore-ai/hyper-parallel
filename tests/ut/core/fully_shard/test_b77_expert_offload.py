@@ -45,6 +45,7 @@ def _plan():
     """Substitute CPU buffers for the hardware-specific constructor."""
     plan = ExpertMasterOffload.__new__(ExpertMasterOffload)
     plan._verified = False
+    plan._release_after_backward_gather = False
     plan._buffers = []
     for i in range(5):
         tensor = torch.arange(16, dtype=torch.float32) / 13 + i
@@ -80,6 +81,32 @@ def test_expert_shadow_round_trip(_npu):
             assert torch.equal(HSDPParamV2.all_gather_inputs.fget(owner)[0], saved.bfloat16())
             tensor.add_(step + 1)
     assert plan._verified
+
+
+@patch.object(torch, "npu", create=True)
+def test_release_shadow_after_second_completed_gather(_npu):
+    """Repeated metadata reads must not consume a use or bypass the retired state."""
+    plan = _plan()
+    plan._release_after_backward_gather = True
+    owner, tensor, _ = plan._buffers[0]
+    original = tensor.clone()
+    owner.init_unsharded_param = Mock()
+    owner.to_unsharded = Mock()
+    owner.allgather_comm_ctx = SimpleNamespace(allgather_handle=None)
+    with plan.forward_backward():
+        for remaining in (2, 1):
+            handle = Mock()
+            owner.allgather_comm_ctx.allgather_handle = handle
+            for _ in range(3):
+                assert torch.equal(HSDPParamV2.all_gather_inputs.fget(owner)[0], original.bfloat16())
+                assert owner._shadow_gathers_left == remaining
+            HSDPParamV2.wait_for_unshard(owner)
+            handle.wait.assert_called_once()
+        assert owner._bf16_gather_shadow is None
+        with pytest.raises(RuntimeError, match="unexpected extra"):
+            HSDPParamV2.all_gather_inputs.fget(owner)
+    assert torch.equal(HSDPParamV2.all_gather_inputs.fget(owner)[0], original.bfloat16())
+    assert all(p._shadow_gathers_left is None for p, _, _ in plan._buffers)
 
 
 @patch.object(torch, "npu", create=True)
