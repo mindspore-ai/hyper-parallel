@@ -179,10 +179,17 @@ def _collate_packed_samples(
 
     batch["cu_seq_lens"] = _collate_packed_boundaries(packed_samples, sequence_lengths, target_length)
 
-    if "image_patch_lengths" in fields:
+    if "token_valid_mask" not in fields and min(sequence_lengths) < target_length:
+        # Padding is a separate packed document. Its identity cannot be inferred from labels or token IDs.
+        lengths = batch["input_ids"].new_tensor(sequence_lengths)
+        valid = torch.arange(target_length, device=lengths.device) < lengths[:, None]
+        batch["token_valid_mask"] = valid & batch["attention_mask"].bool() if "attention_mask" in fields else valid
+
+    image_key = "image_patch_lengths" if "image_patch_lengths" in fields else "image_token_starts"
+    if image_key in fields and (image_key == "image_patch_lengths" or len(packed_samples) > 1):
         batch["image_batch_indices"] = torch.cat([
-            sample["image_patch_lengths"].new_full((sample["image_patch_lengths"].numel(),), batch_index)
-            for batch_index, sample in enumerate(packed_samples) if "image_patch_lengths" in sample
+            sample[image_key].new_full((sample[image_key].numel(),), batch_index)
+            for batch_index, sample in enumerate(packed_samples) if image_key in sample
         ])
 
     return batch

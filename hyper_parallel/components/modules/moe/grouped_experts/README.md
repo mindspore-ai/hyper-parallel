@@ -594,9 +594,10 @@ DeepSeek-V4.1 可通过公共 target 将来源 `limit` 转为配置 `swiglu_limi
 `replace_deepseek_v41_grouped_experts` 仍保留显式 activation 回调，供旧配置使用；新配置无需经过它。
 这与 HF 原始逐专家循环未显式转 FP32 的实现存在精度路径差异，不能据此声称逐位对齐。
 
-Kimi-K3 尚未注册新专家族替换。旧 w1/w3 合并与 w2 堆叠、checkpoint 映射、SituAndMul 激活、
-父层的三 Tensor 调用及训练分支仍需在模型整改中一起完成。若存在 latent MoE，专家的 H 应是
-`routed_expert_hidden_size`；前后投影、norm、router 和共享专家保留在父层。
+[Kimi-K3 的 Latent MoE](../../../../models/kimi_k3/components/latent_moe.py) 直接复用本族的本地、EP 和 MoonEP 实现。
+模型侧负责将 w1/w3 合并、将 w2 堆叠，以及声明路由专家的输入输出布局。TP 开启且 SP 关闭时，
+仅在路由专家入口按行切分 token、专家编号和路由权重，在出口收集结果。SP 开启时沿用已有序列分片。
+专家的 H 为 `routed_expert_hidden_size`。前后投影、归一化、路由器和共享专家由父层组织。
 
 Qwen3-MoE 和 Qwen3-VL-MoE 使用上面的族替换规则，后者按实际文本塔 FQN 调整 `match`。
 接入 packed 专家时在 FC2 后应用路由权重。

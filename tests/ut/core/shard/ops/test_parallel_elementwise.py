@@ -17,9 +17,10 @@ import unittest
 from unittest.mock import MagicMock, patch
 import copy
 import numpy as np
+import torch
 
-from hyper_parallel.core.dtensor.dtensor import _build_layout, _LAYOUT_CACHE
-from hyper_parallel.core.dtensor.placement_types import Shard, Replicate
+from hyper_parallel.core.dtensor.dtensor import DTensor, _build_layout, _LAYOUT_CACHE
+from hyper_parallel.core.dtensor.placement_types import Partial, Shard, Replicate
 from hyper_parallel.core.shard.ops.parallel_elementwise import ElementWiseDistributedOp, AddDistributedOp
 from hyper_parallel.core.shard.ops.parallel_ops_register import get_distributed_op
 from hyper_parallel.core.dtensor.device_mesh import (
@@ -191,6 +192,34 @@ class TestParallelElementwiseOps(unittest.TestCase):
         assert cache_values[0] is x_layout
         assert cache_values[1] is y_layout
         assert cache_values[2] == [(4, 8), (4, 8)]
+
+    @patch("hyper_parallel.core.dtensor.device_mesh.dist")
+    def test_log_inplace_preserves_shards(self, mock_platform) -> None:
+        """In-place log updates the original parameter without changing its layout."""
+        mesh = self._make_2x2x2_mesh(mock_platform)
+        for placements in (
+            (Replicate(), Replicate(), Replicate()),
+            (Shard(0), Replicate(), Replicate()),
+            (Replicate(), Replicate(), Shard(-1)),
+            (Shard(0), Replicate(), Shard(1)),
+        ):
+            local = torch.tensor([[1.0, 2.0], [4.0, 16.0]])
+            expected = local.log()
+            value = DTensor.from_local(local, mesh, placements)
+            self.assertIs(value.log_(), value)
+            self.assertEqual(tuple(value.placements), placements)
+            torch.testing.assert_close(value.to_local(), expected)
+            torch.testing.assert_close(local, expected)
+
+    @patch("hyper_parallel.core.dtensor.device_mesh.dist")
+    def test_log_inplace_rejects_partial(self, mock_platform) -> None:
+        """A local logarithm of partial sums would corrupt the original tensor."""
+        mesh = self._make_2x2x2_mesh(mock_platform)
+        local = torch.tensor([1.0, 2.0])
+        value = DTensor.from_local(local, mesh, (Replicate(), Replicate(), Partial()))
+        with self.assertRaisesRegex(ValueError, "has Partial status"):
+            value.log_()
+        torch.testing.assert_close(local, torch.tensor([1.0, 2.0]))
 
     def test_torch_clamp_family_uses_elementwise_layout_inference(self):
         """Torch clamp variants preserve the input element-wise layout."""

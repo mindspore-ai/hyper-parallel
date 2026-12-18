@@ -1085,6 +1085,10 @@ def _wrap_vocab_parallel_embedding(module, tp_mesh):
     v_local = local_weight.shape[0]
     lo = tp_mesh.get_local_rank() * v_local
     hi = lo + v_local
+    # Only the shard owning the padding token should suppress its embedding gradient.
+    padding_idx = module.padding_idx
+    if padding_idx is not None:
+        module.padding_idx = padding_idx - lo if lo <= padding_idx < hi else None
 
     @functools.wraps(original_forward)
     def masked_embedding_forward(

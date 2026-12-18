@@ -1,0 +1,399 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""Standalone K3 graph tests without a local HF modeling repository or NPU."""
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from safetensors.torch import save_file
+import torch
+from torch.nn import functional as F
+from transformers import AutoConfig, PretrainedConfig
+
+from hyper_parallel.codegen.planner_overlay import CodegenShardingPlanner
+from hyper_parallel.components.checkpoint.huggingface_checkpointer import HuggingFaceCheckpointer
+from hyper_parallel.components.modules import (
+    AttentionResidual, AttentionResidualModule, GatedMultiLatentAttention, KimiDeltaAttention, MLP, RMSNorm,
+    RMSNormModule,
+)
+from hyper_parallel.components.modules.module_family import get_family_build_info
+from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
+from hyper_parallel.core.dtensor.dtensor import DTensor
+from hyper_parallel.core.dtensor.placement_types import Replicate, Shard, StridedShard
+from hyper_parallel.distributed import ShardingPlanner
+from hyper_parallel.distributed.mesh import LogicalDeviceMesh
+from hyper_parallel.models import HyperAutoModelForCausalLM, kimi_k3
+from hyper_parallel.models._transformers import auto_model
+from hyper_parallel.models._transformers.model_builder import _initialize_model_weights
+from hyper_parallel.models.kimi_k3.components.latent_moe import KimiLatentMoE
+from hyper_parallel.models.kimi_k3.kimi_k3_spec import export_checkpoint
+from hyper_parallel.models.kimi_k3.modeling_kimi_k3 import KimiK3ForConditionalGeneration
+from hyper_parallel.models.module_build import model_weight_mapping, prepare_model_components
+from hyper_parallel.trainer.callbacks.moe_monitor_callback import MoEMonitorCallback
+from hyper_parallel.trainer.config.parser import load_training_config
+
+
+def _config():
+    """Use the released field nesting and exercise both mixer and FFN choices."""
+    text = SimpleNamespace(
+        hidden_act="situ", hidden_size=16, intermediate_size=32, num_hidden_layers=2,
+        rms_norm_eps=1e-5, vocab_size=32, pad_token_id=0, initializer_range=0.02,
+        attn_res_block_size=2, is_kda_layer=lambda i: i == 0,
+        linear_attn_config={"num_heads": 2, "head_dim": 8, "short_conv_kernel_size": 4,
+                            "gate_lower_bound": -5.0, "use_full_rank_gate": True},
+        mla_use_nope=True, mla_use_output_gate=True, num_attention_heads=2, q_lora_rank=8, kv_lora_rank=4,
+        qk_nope_head_dim=4, qk_rope_head_dim=4, v_head_dim=8, first_k_dense_replace=1,
+        num_experts=4, num_experts_per_token=2, num_shared_experts=1, routed_expert_hidden_size=8,
+        latent_moe_use_norm=True, moe_intermediate_size=8, activation_situ_beta=4.0,
+        activation_situ_linear_beta=25.0, moe_router_activation_func="sigmoid", moe_renormalize=True,
+        routed_scaling_factor=1.0,
+    )
+    vision = SimpleNamespace(
+        vt_hidden_size=16, vt_num_hidden_layers=1, vt_num_attention_heads=2, vt_intermediate_size=32,
+        patch_size=2, merge_kernel_size=(2, 2), merge_type="sd2_tpool", pos_emb_type="divided_fixed",
+        init_pos_emb_height=4, init_pos_emb_width=4, init_pos_emb_time=4, mm_projector_type="patchmergerv2",
+        mm_hidden_size=16, text_hidden_size=16, projector_ln_eps=1e-6,
+    )
+    return SimpleNamespace(text_config=text, vision_config=vision, media_placeholder_token_id=31, pad_token_id=0)
+
+
+def _sdpa(module, query, key, value, attention_mask, **kwargs):
+    """Supply the public attention interface with a CPU kernel."""
+    del module, attention_mask
+    output = F.scaled_dot_product_attention(  # pylint: disable=not-callable
+        query, key, value, is_causal=True, scale=kwargs["scaling"],
+    )
+    return output.transpose(1, 2), None
+
+
+def _hf_config(_path, **kwargs):
+    """Exercise the Transformers subconfig merge with a local stand-in for the published dimensions."""
+    quantization = {"format": "mxfp4-pack-quantized"}
+    text = PretrainedConfig(num_hidden_layers=93, hidden_size=7168, num_experts=896, num_experts_per_token=16,
+                            moe_intermediate_size=3072, vocab_size=163840, quantization_config=quantization)
+    return PretrainedConfig.from_dict({
+        "architectures": ["KimiK3ForConditionalGeneration"],
+        "text_config": text,
+        "vision_config": PretrainedConfig(vt_num_hidden_layers=27),
+        "quantization_config": quantization,
+    }, **kwargs)
+
+
+@pytest.mark.parametrize("filename, expected", [
+    ("kimi_k3.yaml", (93, 7168, 896, 16, 3072, 27)),
+    ("kimi_k3_crop.yaml", (13, 896, 112, 8, 384, 3)),
+])
+def test_training_recipe(monkeypatch, filename, expected):
+    """Resolve the Trainer YAML and check the training dimensions without materializing weights."""
+    monkeypatch.setattr(AutoConfig, "from_pretrained", _hf_config)
+    monkeypatch.setattr(auto_model, "_current_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(auto_model, "instantiate_infrastructure", lambda **kwargs: (None, None))
+    monkeypatch.setattr(HyperAutoModelForCausalLM, "_build_model", lambda *args, **kwargs: kwargs)
+    training = load_training_config(Path(kimi_k3.__file__).with_name("recipe") / filename)
+    assets = training.dataset.model_assets
+    assert training.model.pretrained_model_name_or_path == assets.pretrained_model_name_or_path == "moonshotai/Kimi-K3"
+    assert training.model.revision == assets.revision, f"{filename} processor and model revisions must agree"
+    built = training.model.build()
+    assert not built["load_base_model"], f"{filename} must not load the released MXFP4 checkpoint"
+    config = built["hf_config"]
+    assert config.text_config.vocab_size == 163840, f"{filename} lost the original vocabulary"
+    text = config.text_config
+    assert training.ops["kda"] == training.ops["causal_conv1d"] == "ascendc", f"{filename} has unexpected KDA backends"
+    actual = (text.num_hidden_layers, text.hidden_size, text.num_experts, text.num_experts_per_token,
+              text.moe_intermediate_size, config.vision_config.vt_num_hidden_layers)
+    assert actual == expected, f"{filename} dimensions mismatch, expected {expected}, got {actual}"
+    for owner in (config, text):
+        assert getattr(owner, "quantization_config", None) is None, f"{filename} retained checkpoint quantization"
+
+
+def test_kda_conv_backend_is_independent_of_chunk_backend():
+    """Changing the KDA operator leaves the recipe's short convolution on Ascend C."""
+    recipe = Path(kimi_k3.__file__).with_name("recipe") / "kimi_k3_crop.yaml"
+    training = load_training_config(recipe, cli_overrides=["--ops.kda=native"])
+    assert training.ops["kda"] == "native"
+    assert training.ops["causal_conv1d"] == "ascendc"
+
+
+@pytest.mark.parametrize("cp_size", [1, 2])
+def test_decoder_uses_shared_rms_norm(cp_size):
+    """Check the shared family, scale width and epsilon for each decoder norm."""
+    config = _config()
+    text = config.text_config
+    decoder = KimiK3ForConditionalGeneration(config, context={"cp_size": cp_size}).language_model.model
+    layer = decoder.layers[1]
+    norms = [(decoder.norm, text.hidden_size, text.rms_norm_eps)]
+    for block in decoder.layers:
+        norms.extend((module, text.hidden_size, text.rms_norm_eps)
+                     for module in (block.input_layernorm, block.post_attention_layernorm))
+    norms.extend([
+        (layer.block_sparse_moe.routed_expert_norm, text.routed_expert_hidden_size, text.rms_norm_eps),
+        (layer.self_attn.q_a_layernorm, text.q_lora_rank, 1e-6),
+        (layer.self_attn.kv_a_layernorm, text.kv_lora_rank, 1e-6),
+    ])
+    for module, width, eps in norms:
+        target = get_family_build_info(module).request.target
+        assert target is RMSNorm, f"Expected {RMSNorm}, got {target}"
+        assert module.eps == eps, f"Expected epsilon {eps}, got {module.eps}"
+        assert module.weight.shape == (width,), f"Expected shape {(width,)}, got {module.weight.shape}"
+        assert list(module.state_dict()) == ["weight"], f"Expected only weight, got {list(module.state_dict())}"
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_mla_rms_norm_scaling(dtype):
+    """Check the K3 MLA path against the common CPU RMSNorm calculation with non-unit scales."""
+    model = KimiK3ForConditionalGeneration(_config())
+    norm = model.language_model.model.layers[1].self_attn.kv_a_layernorm.to(dtype=dtype)
+    with torch.no_grad():
+        norm.weight.copy_(torch.tensor([0.7, 1.1, 1.3, 1.5]))
+    x = torch.tensor([[0.45, 1.1, 2.3, 4.6], [-1.1, 3.0, 0.2, 0.1]], dtype=dtype, requires_grad=True)
+    grad = torch.tensor([[0.8, 1.2, -0.5, 2.5], [-1.2, 0.3, -0.7, 0.5]], dtype=dtype)
+    values = x.float()
+    normalized = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + norm.eps)
+    expected = (normalized * norm.weight.float()).to(dtype)
+    actual = norm(x)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(torch.autograd.grad(actual, (x, norm.weight), grad),
+                               torch.autograd.grad(expected, (x, norm.weight), grad), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("fully_sharded", [False, True])
+def test_embedding_padding_initialization(fully_sharded, monkeypatch):
+    """TP-local forward row 15 and global initialization row 31 refer to the same token."""
+    config = _config()
+    config.text_config.pad_token_id = 31
+    model = KimiK3ForConditionalGeneration(config)
+    embedding = model.get_input_embeddings()
+    embedding.padding_idx = 15
+    local = torch.empty(16, config.text_config.hidden_size)
+    if fully_sharded:
+        # Put the test process at (DP=1, TP=1), owning vocabulary rows 24 through 31.
+        monkeypatch.setattr("hyper_parallel.core.dtensor.dtensor._LAYOUT_CACHE", {})
+        mesh = DeviceMesh("cpu", [[3, 2], [1, 0]], mesh_dim_names=("dp", "tp"), _init_backend=False)
+        local = DTensor.from_local(local[8:], mesh, (StridedShard(0, 2), Shard(0)))
+    embedding.weight = torch.nn.Parameter(local)
+    model.initialize_weights()
+    weight = embedding.weight.to_local() if fully_sharded else embedding.weight
+    torch.testing.assert_close(weight[-1], torch.zeros_like(weight[-1]), rtol=0, atol=0)
+    assert weight[:-1].ne(0).any(dim=1).all()
+    assert embedding.padding_idx == 15
+
+
+def test_attention_residual_initialization():
+    """All three K3 residual sites use the common family's initialization after materialization."""
+    config = _config()
+    with torch.device("meta"):
+        model = KimiK3ForConditionalGeneration(config)
+    model.to_empty(device="cpu")
+    _initialize_model_weights(model)
+    decoder = model.language_model.model
+    residuals = [decoder.output_attn_res]
+    for layer in decoder.layers:
+        residuals.extend((layer.self_attention_res, layer.mlp_res))
+    for module in residuals:
+        assert isinstance(module, AttentionResidualModule)
+        assert get_family_build_info(module).request.target is AttentionResidual
+        assert module.eps == config.text_config.rms_norm_eps
+        torch.testing.assert_close(module.projection, torch.zeros_like(module.projection), rtol=0, atol=0)
+        torch.testing.assert_close(module.norm_weight, torch.ones_like(module.norm_weight))
+
+
+@pytest.mark.parametrize("block_size", [2, None])
+def test_direct_graph(block_size):
+    """Verify module choice, media alignment, training gradients and QB lifecycle."""
+    torch.manual_seed(71)
+    config = _config()
+    config.text_config.attn_res_block_size = block_size
+    model = KimiK3ForConditionalGeneration(config)
+    first, second = model.language_model.model.layers
+    for module, factory in ((first.self_attn, KimiDeltaAttention), (first.mlp, MLP),
+                            (second.self_attn, GatedMultiLatentAttention), (second.block_sparse_moe, KimiLatentMoE)):
+        assert get_family_build_info(module).request.target is factory
+    assert first.self_attn.num_heads == 2
+    if block_size:
+        assert all(not p.requires_grad for p in first.self_attention_res.parameters())
+        assert all(p.requires_grad for p in second.self_attention_res.parameters())
+    else:
+        assert not any(isinstance(m, AttentionResidualModule) for m in model.modules())
+    second.self_attn.attention_interface = _sdpa
+    pixels = torch.randn(16, 3, 2, 2, requires_grad=True)
+    ids = torch.tensor([[1, 31, 31, 31, 31, 2, 3]])
+    grid = torch.tensor([[1, 4, 4]])
+    result = model(
+        input_ids=ids, pixel_values=pixels, image_grid_thw=grid,
+        image_feature_indices=torch.tensor([-1, 0, 1, 2, 3, -1, -1]),
+        shift_labels=torch.tensor([[-100, -100, -100, -100, 2, 3, -100]]),
+    )
+    assert result.logits.shape == (1, 7, 32)
+    result.loss.backward()
+    assert pixels.grad is not None and torch.isfinite(pixels.grad).all()
+    assert first.self_attn.o_proj.weight.grad is not None
+    assert second.self_attn.linear_qkv.weight.grad is not None
+    if block_size:
+        output = model.language_model.model.output_attn_res
+        for residual in (first.mlp_res, second.self_attention_res, second.mlp_res, output):
+            assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in residual.parameters())
+    balancer = second.block_sparse_moe.quantile_balancer
+    assert balancer.update_count == 0
+    model.eval()
+    with torch.no_grad():
+        text = model.get_input_embeddings()(ids)
+        image, = model.mm_projector(model.vision_tower(pixels, grid))
+        fused = torch.cat((text[:, :1], image.unsqueeze(0), text[:, 5:]), dim=1)
+        expected = model.language_model(
+            inputs_embeds=fused, labels=torch.tensor([[1, -100, -100, -100, -100, 2, 3]]),
+        )
+    torch.testing.assert_close(result.logits, expected.logits)
+    torch.testing.assert_close(result.loss, expected.loss)
+    model.train()
+    MoEMonitorCallback(model).on_step_end()
+    assert balancer.update_count == 1
+
+
+def test_text_only_vision_rank():
+    """A text-only VLM rank participates in visual backward without changing the text logits."""
+    model = KimiK3ForConditionalGeneration(_config())
+    model.language_model.model.layers[1].self_attn.attention_interface = _sdpa
+    ids = torch.tensor([[1, 2, 3]])
+    with torch.no_grad():
+        expected = model(input_ids=ids).logits
+    result = model(input_ids=ids, image_feature_indices=torch.full((3,), -1), labels=ids)
+    torch.testing.assert_close(result.logits, expected)
+    result.loss.backward()
+    grad = model.vision_tower.patch_embed.proj.weight.grad
+    assert grad is not None and torch.count_nonzero(grad) == 0
+
+
+def test_images_require_prepared_inputs():
+    """Reject raw processor images before the language model can train on unexpanded targets."""
+    model = KimiK3ForConditionalGeneration(_config())
+    pixels = torch.randn(16, 3, 2, 2)
+    with pytest.raises(ValueError, match="image_feature_indices"):
+        model(input_ids=torch.tensor([[1, 31, 2]]), pixel_values=pixels, image_grid_thw=torch.tensor([[1, 4, 4]]))
+
+
+@pytest.mark.parametrize("ep", [1, 2])
+def test_direct_checkpoint_roundtrip(tmp_path, ep):
+    """Export and load source names without a replacement plan, including unequal latent sections."""
+    config = _config()
+    config.text_config.q_lora_rank = 12
+    model = KimiK3ForConditionalGeneration(config, context={"ep_size": ep})
+    with torch.no_grad():
+        for module in model.modules():
+            if isinstance(module, AttentionResidualModule):
+                # A zero projection would hide a reset after checkpoint loading.
+                module.projection.uniform_(-0.1, 0.1)
+                module.norm_weight.uniform_(0.7, 1.3)
+            elif isinstance(module, RMSNormModule):
+                module.weight.uniform_(0.7, 1.3)
+    original = {name: value.clone() for name, value in model.state_dict().items()}
+    source, converted = export_checkpoint(model, model.state_dict(), True)
+    assert converted is False
+    names = ["language_model.model.output_attn_res"]
+    for index in range(config.text_config.num_hidden_layers):
+        names.extend(f"language_model.model.layers.{index}.{name}" for name in ("self_attention_res", "mlp_res"))
+    for name in names:
+        torch.testing.assert_close(source[f"{name}_proj.weight"], original[f"{name}.projection"])
+        torch.testing.assert_close(source[f"{name}_norm.weight"], original[f"{name}.norm_weight"])
+    prefix = "language_model.model.layers.1."
+    assert source[prefix + "self_attn.q_a_proj.weight"].shape == (12, 16)
+    assert source[prefix + "self_attn.kv_a_proj_with_mqa.weight"].shape == (8, 16)
+    for i in range(4):
+        for projection in ("w1", "w2", "w3"):
+            assert f"{prefix}block_sparse_moe.experts.{i}.{projection}.weight" in source
+    checkpoint = tmp_path / "model.safetensors"
+    save_file({key: value.contiguous() for key, value in source.items()}, checkpoint)
+    target = KimiK3ForConditionalGeneration(config, context={"ep_size": ep})
+    loader = HuggingFaceCheckpointer(weights_mapping=model_weight_mapping(target))
+    loader.load(str(checkpoint), {"model": target}, strict_model=True)
+    for module in target.modules():
+        if isinstance(module, AttentionResidualModule):
+            module.reset_parameters()
+    torch.testing.assert_close(target.state_dict(), original, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(("ep", "moonep", "variant"), [(1, False, "local"), (2, False, "ep"), (2, True, "ep_moonep")])
+def test_registry_prepares_experts_after_construction(monkeypatch, ep, moonep, variant):
+    """Resolve the registered K3 model and preserve its packed weights when selecting the final EP member."""
+    config = _config()
+    config.model_type = "kimi_k3"
+    config.architectures = ["KimiK3ForConditionalGeneration"]
+    config.text_config.moonep = moonep
+    setup = SimpleNamespace(mesh_context=SimpleNamespace(ep_size=ep))
+
+    def prepare(model, **_kwargs):
+        moe = model.language_model.model.layers[1].block_sparse_moe
+        original = moe.experts
+        assert moe.ep_size == 1
+        model, _ = prepare_model_components(model, model._hp_module_build_context)
+        assert moe.experts.gate_up_proj is original.gate_up_proj
+        assert moe.experts.down_proj is original.down_proj
+        return model
+
+    monkeypatch.setattr(auto_model, "_current_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(auto_model, "instantiate_infrastructure", lambda **kwargs: (None, None))
+    monkeypatch.setattr(auto_model, "apply_model_infrastructure", prepare)
+    model = HyperAutoModelForCausalLM.from_config(config, distributed_setup=setup)
+    assert isinstance(model, KimiK3ForConditionalGeneration)
+    moe = model.language_model.model.layers[1].block_sparse_moe
+    assert moe.ep_size == ep
+    assert get_family_build_info(moe.experts).resolved.variant == variant
+    if ep > 1:
+        with pytest.raises(RuntimeError, match="mesh binding"):
+            _ = moe.expert_bias_update_groups
+
+
+def test_vision_time_table_respects_compute_dtype():
+    """An FP32 nonpersistent time table must not upcast three-frame BF16 activations."""
+    model = KimiK3ForConditionalGeneration(_config())
+    positions = model.vision_tower.patch_embed.pos_emb
+    positions.weight = torch.nn.Parameter(positions.weight.detach().bfloat16())
+    hidden = torch.randn(48, 16, dtype=torch.bfloat16)
+    result = positions(hidden, torch.tensor([[3, 4, 4]]))
+    expected = positions.weight.reshape(1, 16, 16) + positions.time_weight[:3].bfloat16()
+    torch.testing.assert_close(result, hidden + expected.reshape_as(hidden), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("planner", [ShardingPlanner, CodegenShardingPlanner])
+def test_family_parameter_layouts(planner):
+    """Both planners use the final KDA, MLA and router layouts without model naming rules."""
+    config = _config()
+    config.model_type = "kimi_k3"
+    config.architectures = ["KimiK3ForConditionalGeneration"]
+    context = {"tp_size": 2, "ep_size": 2, "sequence_parallel": True}
+    mesh = LogicalDeviceMesh(("dp", "cp", "tp"), (1, 1, 2))
+    with torch.device("meta"):
+        model = KimiK3ForConditionalGeneration(config, context=context)
+    plan = planner().plan(model, mesh, **context)
+    prefix = "language_model.model.layers."
+    kda = plan.modules[prefix + "0.self_attn"].params
+    for key in ("q_conv1d.weight", "A_log", "dt_bias", "f_b_proj.weight", "g_proj.weight"):
+        assert kda[key]["tp"] == Shard(0)
+    assert kda["f_a_proj.weight"]["tp"] == Replicate()
+    mla = plan.modules[prefix + "1.self_attn"].params
+    for key in ("linear_qkv.weight", "q_a_layernorm.weight", "kv_a_layernorm.weight"):
+        assert mla[key]["tp"] == Replicate()
+    assert mla["g_proj.weight"]["tp"] == Shard(0)
+    moe = plan.modules[prefix + "1.block_sparse_moe"]
+    assert moe.params["gate.weight"]["tp"] == Replicate()
+    for path in (prefix + "0.self_attention_res", prefix + "1.mlp_res", "language_model.model.output_attn_res"):
+        residual = plan.modules[path]
+        assert residual.is_boundary
+        assert residual.params["projection"]["tp"] == residual.params["norm_weight"]["tp"] == Replicate()
+        assert residual.in_src["prefix"]["tp"] == residual.in_src["history"]["tp"] == Shard(1)
+        assert residual.out_dst["output"]["tp"] == Shard(1)
+    experts = plan.modules[prefix + "1.block_sparse_moe.experts"]
+    assert not experts.is_boundary, f"SP already partitions tokens, got an extra boundary {experts}"
+    for key in ("gate_up_proj", "down_proj"):
+        assert experts.params[key] == {"ep": Shard(0)}

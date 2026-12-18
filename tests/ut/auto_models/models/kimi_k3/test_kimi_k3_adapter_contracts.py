@@ -13,101 +13,37 @@
 # limitations under the License.
 # ============================================================================
 """Contract tests for Kimi K3 registration and KDA CP injection."""
-# pylint: disable=wrong-import-position
 
-import inspect
-import tempfile
 import unittest
-from pathlib import Path
-from types import SimpleNamespace
-from typing import Any
 from unittest.mock import MagicMock, patch
 
 import torch
-from torch import nn
 
-from hyper_parallel.components.modules import KimiDeltaAttention
-from hyper_parallel.distributed._builder.forward_rewriter import (
-    _ForwardRewriteRequest,
-)
-from hyper_parallel.distributed._builder.planner import ShardingPlanner
 from hyper_parallel.components.modules.attention.kimi_delta_attention import cp_kimi_delta_attention as state_cp
-from hyper_parallel.distributed.recipe_spec import (
-    CP,
-    INNER_WRAPPER,
-    ModuleShardingSpec,
-)
-from hyper_parallel.core.dtensor.placement_types import Replicate
-from hyper_parallel.distributed.tensor_parallel.param_role import (
-    ParamRole,
-    ParameterClassifier,
-)
 from hyper_parallel.models.registry import get_model_adapter
-from hyper_parallel.trainer.config import entries_to_plan_overrides
-from hyper_parallel.trainer.config.parser import parse_training_args
-from tests.ut.auto_models.distributed.conftest import FakeDeviceMesh
-from tests.common.mark_utils import arg_mark
-
-_WRAPPER_NAMES = (
-    "kimi_delta_attention_ulysses_cp_wrapper",
-    "kimi_delta_attention_p2p_cp_wrapper",
-)
-_MESH_FAMILY = frozenset({"mesh", "tp_mesh", "cp_mesh", "ep_mesh"})
-
-
-
-
-
-
 
 
 class TestKimiK3AdapterRegistration(unittest.TestCase):
-    """Pin model-family discovery and KDA-specific parameter roles."""
+    """Pin direct K3 model discovery without default replacement requests."""
 
-    def test_k3_aliases_keep_kda_without_retired_linear_adapter(self):
-        """K3 keeps its KDA provider after the standalone KimiLinear adapter is removed."""
+    def test_top_level_spec_uses_direct_construction(self):
+        """Feature: Kimi K3 model-family registration.
+
+        Description: Inspect the registered K3 aliases and construction defaults.
+        Expectation: K3 builds each family once and does not register a standalone Kimi Linear adapter.
+        """
         top_spec = get_model_adapter("KimiK3ForConditionalGeneration")
         self.assertIsNotNone(top_spec)
         self.assertIs(get_model_adapter("kimi_k3"), top_spec)
         self.assertIsNone(get_model_adapter("KimiLinearForCausalLM"))
         self.assertIsNone(top_spec.context_parallel)
-        self.assertIs(top_spec.replacements().KimiDeltaAttention, KimiDeltaAttention)
-
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
-              card_mark="onecard", essential_mark="essential")
-    def test_kda_specific_parameter_roles_override_generic_rules(self):
-        """Feature: Kimi KDA parameter roles.
-
-        Description: Inspect the model-specific role rules before generic matching.
-        Expectation: ShortConv, state and low-rank gate parameters receive their explicit roles.
-        """
-        rules = get_model_adapter("kimi_k3").sharding_rules()
-        classifier = ParameterClassifier()
-        expected = {
-            "self_attn.q_conv1d.weight": ParamRole.COLWISE,
-            "self_attn.A_log": ParamRole.REPLICATED,
-            "self_attn.dt_bias": ParamRole.REPLICATED,
-            "self_attn.f_a_proj.weight": ParamRole.REPLICATED,
-            "self_attn.g_a_proj.weight": ParamRole.REPLICATED,
-            "self_attn.f_b_proj.weight": ParamRole.COLWISE,
-            "self_attn.g_b_proj.weight": ParamRole.COLWISE,
-        }
-        for name, role in expected.items():
-            with self.subTest(parameter=name):
-                self.assertIs(classifier.classify_param(name, rules), role)
-
-
-
-
+        self.assertIsNone(top_spec.replacements)
+        self.assertIsNone(top_spec.sharding_rules)
 
 
 class TestKDACombinedAdapter(unittest.TestCase):
-    """Pin the recipe options for all pairwise and three-way combinations."""
+    """Validate KDA communication groups before launching collectives."""
 
-
-
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
-              card_mark="onecard", essential_mark="essential")
     def test_invalid_contracts_rejected_before_transport(self):
         """Feature: KDA state CP validation.
 
@@ -131,8 +67,6 @@ class TestKDACombinedAdapter(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unique"):
             state_cp.KDAStateAllGatherP2P(None, None, 0, (0, 0, 4, 6), 2)
 
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0",
-              card_mark="onecard", essential_mark="essential")
     def test_mesh_split_preserves_world_root_and_noncontiguous_peers(self):
         """Feature: Root-preserving KDA subgroup creation.
 

@@ -76,3 +76,11 @@ def test_mla_overlap_npu_4_cards() -> None:
     Expectation: Scheduled gradient nodes execute and outputs/gradients match overlap-disabled execution.
     """
     torchrun_case(_WORKER, "test_mla_overlap_npu_bfloat16", num_proc=4)
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1",
+          card_mark="allcards", essential_mark="essential")
+def test_gated_mla_tp_npu() -> None:
+    """Compare gated TP2 and TP2/CP2, including packed sequences and both overlap settings."""
+    torchrun_case(_WORKER, "test_gated_mla_tp_npu", num_proc=2)
+    torchrun_case(_WORKER, "test_gated_mla_tp_npu", num_proc=4)
