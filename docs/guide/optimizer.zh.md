@@ -194,6 +194,27 @@ for nested callback configuration and Engram parameter groups. The examples
 configure optimizer hyperparameters; they do not reproduce the report's full
 training schedule. Resume with the same optimizer partition and head layout.
 
+## 内置 Gram Newton-Schulz
+
+通过 Muon 的 `ns_algorithm` 启用 Gram 迭代。
+
+```python
+optimizer = get_hyper_optimizer(
+    model, muon_params, adamw_params,
+    muon_kwargs={"ns_algorithm": "gram"},
+)
+```
+
+默认值为 `"standard"`。内置 Gram 使用 PyTorch 算子，按各参数组的配置读取系数、
+步数和 epsilon。开启后，非方阵使用 Gram 迭代，方阵使用上游的标准迭代。两者都用
+FP32 归一化和 FP16 迭代，输出恢复输入 dtype。Gram 默认只在第 2 步后重启一次。
+通过 `muon_kwargs` 中的 `gram_newton_schulz_reset_iterations` 配置重启位置，
+例如 `[1, 4]` 表示在完成第 1 步和第 4 步后重建 Gram 矩阵，空序列关闭重启。
+恢复 checkpoint 时使用同一算法和重启配置。启用内置 Gram 时使用默认的
+`muon_ns_backend="native"` 和 `zeropower_fn=None`。
+
+参见 [HyperParallel 与 Dao-AILab 的 Gram 源码对照](muon_gram_comparison.zh.md)。
+
 ## 可选 Gram Newton-Schulz 后端
 
 通过 `muon_ns_backend` 选择带 Quack 加速的 Gram NS：

@@ -224,6 +224,28 @@ for nested callback configuration and Engram parameter groups. The examples
 configure optimizer hyperparameters; they do not reproduce the report's full
 training schedule. Resume with the same optimizer partition and head layout.
 
+## Built-in Gram Newton-Schulz
+
+Enable Gram iteration through Muon's `ns_algorithm` setting:
+
+```python
+optimizer = get_hyper_optimizer(
+    model, muon_params, adamw_params,
+    muon_kwargs={"ns_algorithm": "gram"},
+)
+```
+
+The default is `"standard"`. The built-in Gram path uses PyTorch operations
+and reads the coefficient schedule, steps, and epsilon from each Muon group.
+When enabled, non-square matrices use Gram iteration and square matrices use
+the upstream standard recurrence. Both use FP32 normalization and FP16
+iteration, then restore the input dtype. The built-in Gram path restarts once
+after step two by default. Set `gram_newton_schulz_reset_iterations` in
+`muon_kwargs` to a sequence of completed step counts such as `[1, 4]`.
+An empty sequence disables restarts. Use the same algorithm and restart
+settings when resuming from a checkpoint. Built-in Gram requires the default
+`muon_ns_backend="native"` and `zeropower_fn=None`.
+
 ## Optional Gram Newton-Schulz backend
 
 Set `muon_ns_backend` to select Gram NS with Quack acceleration:
