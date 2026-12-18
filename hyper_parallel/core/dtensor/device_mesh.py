@@ -22,6 +22,7 @@ from typing import Any, List, Literal, Optional, Sequence, Type, Union
 import numpy as np
 import torch
 import torch.distributed as dist
+from torch._subclasses.fake_tensor import unset_fake_temporarily
 
 from hyper_parallel.core.dtensor import _utils
 from hyper_parallel.core.dtensor._mesh_layout import IntTuple, _MeshLayout, _contiguous_strides, _is_int
@@ -33,11 +34,18 @@ Tensor = torch.Tensor
 def _host_tensor_from_numpy(np_array: np.ndarray):
     """Build a host-resident int tensor from a NumPy array for rank/mesh bookkeeping.
 
-    ``torch.from_numpy`` keeps the tensor off the meta device, so it stays
-    materialized even when a DeviceMesh is built while ``fully_shard`` runs with
-    ``mesh=None``.
+    ``torch.from_numpy`` keeps the tensor off the meta device, and
+    ``unset_fake_temporarily`` ensures rank metadata never becomes a FakeTensor
+    during dry-run simulation.
     """
-    return torch.from_numpy(np_array)
+    with unset_fake_temporarily():
+        return torch.from_numpy(np_array)
+
+
+def _host_numpy_from_tensor(tensor: Tensor) -> np.ndarray:
+    """Convert a host metadata tensor to NumPy without FakeTensor interception."""
+    with unset_fake_temporarily():
+        return tensor.cpu().numpy()
 
 
 class _MeshEnv(threading.local):
@@ -243,7 +251,7 @@ class DeviceMesh:
         # block — e.g., from ``DeviceMesh.concatenate`` invoked under
         # ``fully_shard``, which forces fresh ``Tensor()`` constructions onto
         # the meta device and any subsequent op (asnumpy, nonzero, …) crashes.
-        rank_map_np = self._rank_map.cpu().numpy().reshape(-1)
+        rank_map_np = _host_numpy_from_tensor(self._rank_map).reshape(-1)
         full_mesh_np = self._layout.remap_to_numpy(rank_map_np)
         if full_mesh_np.shape[0] == 1:
             per_rank_mesh_np = full_mesh_np[0]
@@ -258,7 +266,8 @@ class DeviceMesh:
         # Cache the numpy view so ``_compute_coordinate_on_dim`` doesn't need
         # to operate on ``self.mesh`` (which may be on the meta device).
         self._per_rank_mesh_np = per_rank_mesh_np
-        self.mesh = Tensor(per_rank_mesh_np.astype(np.int32)).int()
+        with unset_fake_temporarily():
+            self.mesh = Tensor(per_rank_mesh_np.astype(np.int32)).int()
         self._mesh_shape = tuple(per_rank_mesh_np.shape)
         self._rank_list = tuple(per_rank_mesh_np.reshape(-1).tolist())
         self._flatten_rank_map = tuple(rank_map_np.tolist())
@@ -316,7 +325,7 @@ class DeviceMesh:
 
     @staticmethod
     def _build_rank_map_from_mesh(mesh: Tensor) -> Tensor:
-        return _host_tensor_from_numpy(mesh.cpu().numpy().reshape(-1).astype(np.int32))
+        return _host_tensor_from_numpy(_host_numpy_from_tensor(mesh).reshape(-1).astype(np.int32))
 
     @staticmethod
     def _convert_rank_map_to_tensor(rank_map: Tensor) -> Tensor:
@@ -417,7 +426,7 @@ class DeviceMesh:
     def _convert_mesh_to_tensor(mesh: Union[Tensor, list, tuple, np.ndarray]) -> Tensor:
         """Convert a public mesh input into an int32 torch tensor."""
         if isinstance(mesh, Tensor):
-            mesh = mesh.cpu().numpy()
+            mesh = _host_numpy_from_tensor(mesh)
         elif isinstance(mesh, (list, tuple)):
             mesh = np.array(mesh)
         elif not isinstance(mesh, np.ndarray):
@@ -452,7 +461,7 @@ class DeviceMesh:
             rank_map: Tensor,
     ) -> tuple[list[list[int]], Optional[str]]:
         """Build rank lists and the local cache key for one logical mesh axis."""
-        pg_ranks_by_dim = sub_layout.remap_to_numpy(rank_map.cpu().numpy())
+        pg_ranks_by_dim = sub_layout.remap_to_numpy(_host_numpy_from_tensor(rank_map))
         current_rank = dist.get_rank()
         split_ranks = []
         split_ranks_set = set()
