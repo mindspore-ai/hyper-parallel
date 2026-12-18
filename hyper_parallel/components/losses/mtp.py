@@ -14,6 +14,8 @@
 # ============================================================================
 """Multi-Token-Prediction auxiliary loss objective."""
 
+from __future__ import annotations
+
 __all__ = ["calculate_mtp_loss", "compute_mtp_loss"]
 
 import math
@@ -65,11 +67,13 @@ def compute_mtp_loss(
     loss_factor: float = 0.3,
     normalization: Literal["sequence", "valid_tokens"] = "sequence",
     ignore_index: int = -100,
+    per_depth_targets: Sequence[torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Compute loss_factor / D times the sum of per-depth cross-entropies.
 
     Args:
-        per_depth_logits: Full-vocabulary logits, depth k shaped [B, S-k, V].
+        per_depth_logits: Full-vocabulary logits, depth k shaped [B, S-k, V]
+            or [B, S, V] when per_depth_targets are supplied.
         next_token_labels: ALREADY shifted main-LM targets [B, S]. If input_ids
             are [t0, t1, t2, t3], these labels are [t1, t2, t3, t4]; if t4 is
             unavailable, use ignore_index. Depth 1 scores [t2, t3, t4].
@@ -80,6 +84,8 @@ def compute_mtp_loss(
             gradient scaling and is explicit; neither is a claim about unpublished
             DeepSeek training code. Empty valid-target sets contribute zero.
         ignore_index: Label excluded from cross-entropy.
+        per_depth_targets: Aligned [B, S] targets from fixed-length MTP. Invalid
+            positions carry ignore_index. These targets have already been shifted.
 
     Returns:
         Scalar FP32 weighted MTP loss, connected to every depth's logits.
@@ -99,14 +105,28 @@ def compute_mtp_loss(
         raise ValueError("normalization must be 'sequence' or 'valid_tokens'")
     if not math.isfinite(loss_factor) or loss_factor < 0:
         raise ValueError("loss_factor must be finite and nonnegative")
+    if per_depth_targets is not None and len(per_depth_targets) != len(per_depth_logits):
+        raise ValueError("per_depth_targets must contain one tensor per MTP depth")
     total = torch.zeros((), device=next_token_labels.device, dtype=torch.float32)
     for depth, logits in enumerate(per_depth_logits, start=1):
-        targets = next_token_labels[:, depth:]
+        targets = _resolve_mtp_targets(next_token_labels, per_depth_targets, depth)
         if targets.shape[1] == 0 or logits.ndim != 3 or logits.shape[:2] != targets.shape:
-            raise ValueError("Depth k logits must have shape [B, S-k, V] for next_token_labels [B, S]")
+            raise ValueError("Depth k logits must have shape [B, S-k, V] or match fixed-length targets [B, S]")
         loss_sum = F.cross_entropy(logits.float().reshape(-1, logits.shape[-1]), targets.reshape(-1),
                                    ignore_index=ignore_index, reduction="sum")
         denominator = (next_token_labels.numel() if normalization == "sequence"
                        else (targets != ignore_index).sum().clamp_min(1))
         total = total + loss_sum / denominator
     return total * (loss_factor / len(per_depth_logits))
+
+
+def _resolve_mtp_targets(
+    labels: torch.Tensor, per_depth_targets: Sequence[torch.Tensor] | None, depth: int,
+) -> torch.Tensor:
+    """Use aligned fixed-length targets when the caller already rolled them."""
+    if per_depth_targets is None:
+        return labels[:, depth:]
+    targets = per_depth_targets[depth - 1]
+    if targets.shape != labels.shape or targets.dtype != labels.dtype or targets.device != labels.device:
+        raise ValueError("Fixed-length MTP targets must match next_token_labels shape, dtype and device")
+    return targets

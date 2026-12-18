@@ -21,7 +21,18 @@ import torch
 
 from hyper_parallel.core.activation_memory.api import checkpoint, checkpoint_exclude_wrapper
 
-from hyper_parallel.components.modules import KPoolIndexer, QSAIndexer, QwenSparseAttention, KPoolSparseAttention
+from hyper_parallel.components.modules import (
+    DeepseekSparseAttention, KPoolIndexer, KPoolSparseAttention, QSAIndexer, QwenSparseAttention, prepare_mtp_inputs,
+)
+from hyper_parallel.components.modules.attention.deepseek_sparse_attention import (
+    CPDeepseekSparseAttentionModule, DeepseekSparseAttentionModule, deepseek_sparse_attention as dsa,
+)
+from hyper_parallel.components.modules.attention.kpool_sparse_attention.kpool_indexer import export_token_routes
+from hyper_parallel.components.modules.attention.deepseek_sparse_attention.deepseek_sparse_attention_family import (
+    sparse_attention_sharding,
+)
+from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
+from hyper_parallel.models.module_build import prepare_model_components
 from hyper_parallel.components.losses.aux_loss import aux_loss_scale_context, bind_aux_loss_scale
 from hyper_parallel.components.ops.impl.pooled_indexer_kl import block_indexer_kl
 from hyper_parallel.components.ops.impl.pooled_indexer import block_scores
@@ -604,3 +615,219 @@ class TestCompletePooledAttention(unittest.TestCase):
                 self.assertTrue(torch.isfinite(parameter.grad).all(), name)
         with self.assertRaisesRegex(ValueError, 'requires matching previous'):
             shared(x)
+
+    def test_dsa_pooled_independent_and_meta(self) -> None:
+        """
+        Feature: Independent pooled DSA
+        Description: Pass aligned MTP metadata and build a second layer on the meta device.
+        Expectation: The layer preserves the ordinary DSA result, requested dtype and device.
+        """
+        config = self.config()
+        config.num_hidden_layers = 2
+        config.mtp_dsa_indexer_types = ["full", "full"]
+        ids = torch.arange(16)[None]
+        inputs = prepare_mtp_inputs(ids, num_depths=2, position_ids=ids)
+        layer = DeepseekSparseAttention(config=config, layer_idx=2)
+        self.assertIs(type(layer), DeepseekSparseAttentionModule)
+        self.assertIn("linear_qkv.weight", layer.state_dict())
+        context = SimpleNamespace(mesh_dim_names=("cp", "tp"), axis_sizes={"cp": 2, "tp": 2}, sequence_parallel=False)
+        spec = sparse_attention_sharding(module=layer, module_fqn="", member=None, context=context)
+        self.assertEqual(spec.params["q_b_proj.weight"]["tp"], Shard(0))
+        for name in ("linear_qkv.weight", "indexer.index_kpool_compress_ape", "indexer.index_kpool_compress_gate"):
+            self.assertEqual(spec.params[name], {"cp": Replicate(), "tp": Replicate()})
+        x = torch.randn(1, 16, 16)
+        output, weights = layer(x, **inputs.decoder_kwargs[0])
+        self.assertIsNone(weights)
+        self.assertEqual(output.shape, x.shape)
+        config.device, config.dtype = "meta", "bfloat16"
+        meta = DeepseekSparseAttention(config=config, layer_idx=3)
+        self.assertTrue(all(p.is_meta and p.dtype == torch.bfloat16 for p in meta.parameters()))
+        with self.assertRaisesRegex(ValueError, "only sparse"):
+            DeepseekSparseAttention(config=config, layer_idx=3, dense_warmup=True)
+
+    def test_dsa_pooled_routes_match_glm_and_gradients(self) -> None:
+        """
+        Feature: Compatibility between pooled DSA and GLM token routes
+        Description: Run two packed layers with identical weights, forced tails and KL.
+        Expectation: Expanded block routes, outputs and gradients match the GLM entry point.
+        """
+        config = self.config()
+        config.indexer_types = ["full", "shared"]
+        config.num_hidden_layers = 2
+        config.dsa_index_share_loss = "leader"
+        config.dsa_loss_coeff = 0.1
+        ends = (3, 19, 25, 38)
+        legacy = [KPoolSparseAttention(config=config, layer_idx=i, indexer_loss_coeff=0.1) for i in range(2)]
+        layers = [DeepseekSparseAttention(config=config, layer_idx=i) for i in range(2)]
+        for old, new in zip(legacy, layers):
+            converted = DeepseekSparseAttention(module=old)
+            self.assertIs(type(converted), DeepseekSparseAttentionModule)
+            self.assertIs(converted.indexer, old.indexer)
+            self.assertEqual(len(converted.make_transforms()), 1)
+            new.load_state_dict(converted.state_dict(), strict=True)
+        self.assertIsNone(layers[1].indexer)
+        x = torch.randn(2, 19, 16, requires_grad=True)
+        y = x.detach().clone().requires_grad_()
+        old, _, routes = legacy[0](x, actual_seq_len=ends)
+        reference, _, _ = legacy[1](old, prev_topk_indices=routes, actual_seq_len=ends)
+        new, _, state = layers[0](y, actual_seq_len=ends)
+        actual, _, returned = layers[1](new, index_state=state, actual_seq_len=ends)
+        self.assertIs(state, returned)
+        self.assertEqual(tuple(state.topk.shape), (1, 38, 2))
+        self.assertFalse(state.topk.requires_grad)
+        lengths = (3, 16, 6, 13)
+        layout = causal_prefix_plan(lengths, lengths)
+        tokens = export_token_routes(state.topk, 4, layout)
+        starts = torch.tensor([0] * 3 + [3] * 16 + [0] * 6 + [6] * 13).view(1, -1, 1)
+        exported = torch.where(tokens >= 0, tokens + starts, -1).to(torch.int32)
+        torch.testing.assert_close(exported.reshape_as(routes), routes)
+        torch.testing.assert_close(actual, reference)
+        for output in (reference, actual):
+            output.square().mean().backward()
+        torch.testing.assert_close(x.grad, y.grad)
+        for old, new in zip(legacy, layers):
+            gradients = {key: param.grad for key, param in new.named_parameters()}
+            gradients["q_a_proj.weight"], gradients["kv_a_proj_with_mqa.weight"] = (
+                gradients.pop("linear_qkv.weight").split((config.q_lora_rank, config.kv_lora_rank))
+            )
+            for name, param in old.named_parameters():
+                torch.testing.assert_close(param.grad, gradients[name], msg=name)
+        self.assertGreater(layers[0].indexer.index_kpool_compress_gate.grad.norm(), 0)
+
+    @staticmethod
+    def _pooled_rope_reference(layer, hidden, source, positions, indices):
+        """Apply a dense token mask and unabsorbed, head-expanded K/V as an independent oracle."""
+        q_dim, kv_dim, rotary = layer.q_lora_rank, layer.kv_lora_rank, layer.qk_rope_head_dim
+        q = layer.linear_qkv(hidden)[..., :q_dim]
+        q = layer.q_b_proj(layer.q_a_layernorm(q)).unflatten(-1, (layer.num_heads, -1))
+        q, qr = q.split((layer.qk_nope_head_dim, rotary), dim=-1)
+        _, latent, kr = layer.linear_qkv(source).split((q_dim, kv_dim, rotary), dim=-1)
+        kv = layer.kv_b_proj(layer.kv_a_layernorm(latent)).unflatten(-1, (layer.num_heads, -1))
+        key, value = kv.split((layer.qk_nope_head_dim, layer.v_head_dim), dim=-1)
+        cos, sin = (item.unsqueeze(2) for item in positions)
+        qr, kr = rope(qr, cos, sin), rope(kr.unsqueeze(2), cos, sin)
+        scores = torch.einsum("bqhd,bkhd->bhqk", q, key) + torch.einsum("bqhd,bkhd->bhqk", qr, kr)
+        routes = export_token_routes(indices, layer.index_kpool)
+        visible = (routes[..., None] == torch.arange(hidden.size(1))).any(dim=-2)
+        scaled = (scores * layer.scaling).masked_fill(~visible[:, None], -torch.inf)
+        return layer.o_proj(torch.einsum("bhqk,bkhd->bqhd", scaled.softmax(-1), value).flatten(2))
+
+    def test_dsa_pooled_rotary_index_share(self) -> None:
+        """
+        Feature: Native DSA rotary channels with pooled selection
+        Description: Reuse block IDs with either current or shared rotary KV and compare to dense masked MLA.
+        Expectation: Both outputs and gradients match the unabsorbed token-level reference.
+        """
+        for share_kv in (False, True):
+            config = self.config()
+            config.qk_rope_head_dim = 4
+            config.rotary_interleaved = False
+            config.num_hidden_layers = 2
+            config.mtp_share_parameters = True
+            config.mtp_dsa_indexer_types = ["full", "shared"]
+            config.mtp_share_kv_cache = share_kv
+            layer = DeepseekSparseAttention(config=config, layer_idx=2)
+            x, y = [torch.randn(1, 19, 16, requires_grad=True) for _ in range(2)]
+            positions = self.positions(x)
+            full, _, state = layer(x, positions)
+            output, _, reused = layer(y, positions, index_state=state, mtp_step=1)
+            self.assertIs(reused, state)
+            self.assertEqual(state.pool_size, 4)
+            if share_kv:
+                self.assertEqual(state.kv_bank[1].shape, (1, 19, 1, 4))
+            full_ref = self._pooled_rope_reference(layer, x, x, positions, state.topk)
+            out_ref = self._pooled_rope_reference(layer, y, x if share_kv else y, positions, state.topk)
+            torch.testing.assert_close((full, output), (full_ref, out_ref))
+            params = (x, y, layer.linear_qkv.weight, layer.kv_b_proj.weight)
+            actual = torch.autograd.grad((full + output).square().sum(), params)
+            expected = torch.autograd.grad((full_ref + out_ref).square().sum(), params)
+            torch.testing.assert_close(actual, expected)
+
+    def test_dsa_pooled_configuration_and_state(self) -> None:
+        """
+        Feature: Validation of pooled and token IndexShare groups
+        Description: Exercise invalid budgets, mismatched pool widths and incompatible routing modes.
+        Expectation: Invalid settings or cross-mode state fail before using the shared selection.
+        """
+        config = self.config()
+        config.num_hidden_layers = 2
+        config.dsa_indexer_types = ["full", "shared"]
+        hidden = torch.randn(1, 15, 16)
+        _, _, state = DeepseekSparseAttention(config=config, layer_idx=0)(hidden)
+        for size in (1, 2, None):
+            config.index_kpool = size
+            consumer = DeepseekSparseAttention(config=config, layer_idx=1)
+            with self.assertRaisesRegex(ValueError, "pool size"):
+                consumer(hidden, index_state=state)
+        for size in (True, 0, 3, -1):
+            config.index_kpool = size
+            with self.assertRaisesRegex(ValueError, "index_kpool"):
+                DeepseekSparseAttention(config=config, layer_idx=0)
+
+    def test_dsa_pooled_untied_teacher_gradient(self) -> None:
+        """
+        Feature: Pooled Indexer supervision across distinct MTP layers
+        Description: Backpropagate only the Shared output with an independent KV projection.
+        Expectation: The second teacher updates the first Indexer without updating its main KV.
+        """
+        config = self.config()
+        config.num_hidden_layers = 2
+        config.mtp_dsa_indexer_types = ["full", "shared"]
+        config.dsa_loss_coeff = 0.1
+        first, second = [DeepseekSparseAttention(config=config, layer_idx=i) for i in (2, 3)]
+        self.assertIsNone(second.indexer)
+        _, _, state = first(torch.randn(1, 32, 16))
+        output, _, _ = second(torch.randn(1, 32, 16), index_state=state)
+        output.square().mean().backward()
+        self.assertGreater(first.indexer.index_kpool_compress_gate.grad.norm(), 0)
+        self.assertIsNone(first.linear_qkv.weight.grad)
+        self.assertGreater(second.linear_qkv.weight.grad[config.q_lora_rank:].norm(), 0)
+
+    def test_dsa_pooled_mtp_served_and_kv(self) -> None:
+        """
+        Feature: Pooled MTP with served KL
+        Description: Toggle KV reuse with simulated overlapped CP gathers and a recurrent decoder.
+        Expectation: The shared teacher trains the first student and only the next Full refreshes routes.
+        """
+        for share_kv in (False, True):
+            config = self.config()
+            config.num_hidden_layers = 2
+            config.mtp_share_parameters = True
+            config.mtp_dsa_indexer_types = ["full", "shared", "full"]
+            config.mtp_share_kv_cache = share_kv
+            config.dsa_loss_coeff = 0.1
+            source = DeepseekSparseAttention(config=config, layer_idx=2, kv_cp_size=2, cp_comm_overlap=True)
+            layer, _ = prepare_model_components(source, {"cp_size": 2})
+            self.assertIs(layer.indexer.wk.weight, source.indexer.wk.weight)
+            calls = []
+
+            def launch(value: torch.Tensor, dim: int) -> SimpleNamespace:
+                """Mirror the local shard to emulate a two-rank gather."""
+                calls.append(value.shape)
+                return SimpleNamespace(wait=lambda: (torch.cat((value, value), dim=dim), None))
+
+            self.assertIs(type(layer), CPDeepseekSparseAttentionModule)
+            for name, parameter in layer.named_parameters():
+                self.assertIs(parameter, dict(source.named_parameters())[name])
+            layer._cp_context = SimpleNamespace(size=2, rank=0, launch_gather_sequence=launch)
+            x, y = [torch.randn(1, 16, 16, requires_grad=True) for _ in range(2)]
+            with self.subTest(kv=share_kv), patch.object(
+                dsa, "select_block_routes", wraps=dsa.select_block_routes,
+            ) as select:
+                _, _, state = layer(x)
+                output, _, reused = layer(y, index_state=state, mtp_step=1)
+                self.assertIs(state, reused)
+                self.assertEqual(len(calls), 1 if share_kv else 2)
+                self.assertEqual(select.call_count, 1)
+                self.assertEqual(state.kv_bank is not None, share_kv)
+                output.square().mean().backward()
+                # Joint CP transport backpropagates zeros through unused portions of the payload.
+                if share_kv:
+                    self.assertGreater(x.grad.norm(), 0)
+                else:
+                    torch.testing.assert_close(x.grad, torch.zeros_like(x))
+                self.assertGreater(layer.indexer.wk.weight.grad.norm(), 0)
+                _, _, last = layer(y, index_state=state, mtp_step=2)
+                self.assertEqual(last.leader, 4)
+                self.assertIsNone(last.kv_bank)
+                self.assertEqual(select.call_count, 2)
