@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""NPU parity for V4.1 MegaGate replacement, FSDP and expert dispatch."""
+"""NPU parity for direct V4.1 MegaGate, FSDP and expert dispatch."""
 
 from copy import deepcopy
 from types import MethodType, SimpleNamespace
@@ -24,22 +24,15 @@ import torch_npu  # pylint: disable=unused-import
 from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4DecoderLayer
 
-from hyper_multicore.modules.mega_gate import MegaGate
-
 from hyper_parallel import SkipDTensorDispatch, fully_shard, init_device_mesh
 from hyper_parallel.components.modules import Gate
 from hyper_parallel.components.modules.moe.router import MegaGateModule
 from hyper_parallel.core.fully_shard.utils import MixedPrecisionPolicy
-from hyper_parallel.models.deepseek_v41.adapter.distributed.mega_gate import (
-    DeepseekV41MegaGate,
-)
-from hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel import (
-    deepseek_v41_ep_compute_fn,
-)
+from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import deepseek_v41_ep_compute_fn
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
-    DeepseekV41TopKRouter,
+    deepseek_v41_gate,
     _initialize_v41_owned_module,
-    _v41_sparse_moe_forward,
+    DeepseekV41MoE,
 )
 from tests.torch.utils import init_dist
 
@@ -51,15 +44,17 @@ def _config(vision=True):
     )
 
 
-def _replace(router):
-    return DeepseekV41MegaGate(
-        module=router, module_fqn="model.layers.0.mlp.gate", context={},
-    )
+def _fused_gate(reference):
+    """Build the fused member with the reference dtype and checkpoint state."""
+    config = _config(reference.bias_vl is not None)
+    gate = deepseek_v41_gate(config=config, megakernel=True).to(reference.weight.device)
+    gate.load_state_dict(reference.state_dict(), assign=True)
+    return gate
 
 
 def _router(device, vision=True, bias_dtype=torch.float32):
     """Build a V4.1 router with deterministic parameters."""
-    router = DeepseekV41TopKRouter(_config(vision)).to(device)
+    router = deepseek_v41_gate(config=_config(vision)).to(device)
     with torch.no_grad():
         _initialize_v41_owned_module(router, 0.02)
         router.weight.data = router.weight.to(torch.bfloat16)
@@ -148,11 +143,11 @@ def test_router_parity():
     torch.manual_seed(73)
     for bias_dtype, vision in ((torch.float32, False), (torch.bfloat16, True)):
         golden = _router(device, vision, bias_dtype)
-        candidate = _replace(deepcopy(golden))
+        candidate = _fused_gate(deepcopy(golden))
         hidden = torch.randn(1, 257, 128, device=device, dtype=torch.bfloat16)
         mask = None if not vision else (torch.arange(257, device=device).remainder(4) == 0).view(1, 257)
         expected = _run_router(golden, hidden, mask, autocast_enabled=True)
-        with patch.object(MegaGate, "_torch_forward", side_effect=AssertionError("native required")):
+        with patch.object(MegaGateModule, "_torch_forward", side_effect=AssertionError("native required")):
             actual = _run_router(candidate, hidden, mask, autocast_enabled=True)
         _compare_router_runs(expected, actual, golden, candidate)
 
@@ -163,7 +158,7 @@ def test_router_parity():
                 golden.bias_vl.sub_(0.5)
                 candidate.bias_vl.copy_(golden.bias_vl)
             expected = _run_router(golden, hidden, mask)
-            with patch.object(MegaGate, "_torch_forward", side_effect=AssertionError("native required")):
+            with patch.object(MegaGateModule, "_torch_forward", side_effect=AssertionError("native required")):
                 actual = _run_router(candidate, hidden, mask)
             _compare_router_runs(expected, actual, golden, candidate)
 
@@ -174,7 +169,7 @@ def test_fsdp_bf16_parity():
     device = torch.device("npu", local_rank)
     torch.manual_seed(73)
     golden = _router(device).float()
-    candidate = _replace(deepcopy(golden))
+    candidate = _fused_gate(deepcopy(golden))
     mesh = init_device_mesh("npu", (dist.get_world_size(),), mesh_dim_names=("dp_shard",))
     policy = MixedPrecisionPolicy(
         param_dtype=torch.bfloat16, reduce_dtype=torch.float32, cast_forward_inputs=False,
@@ -187,7 +182,7 @@ def test_fsdp_bf16_parity():
     mask = (torch.arange(257, device=device).remainder(4) == rank % 4).view(1, 257)
     for _ in range(2):
         expected = _run_router(golden, hidden, mask, autocast_enabled=True)
-        with patch.object(MegaGate, "_torch_forward", side_effect=AssertionError("native required")):
+        with patch.object(MegaGateModule, "_torch_forward", side_effect=AssertionError("native required")):
             actual = _run_router(candidate, hidden, mask, autocast_enabled=True)
         _compare_router_runs(expected, actual, golden, candidate)
         # FSDP optimizer updates act on local parameter shards, as in the trainer.
@@ -210,7 +205,7 @@ def _moe(device):
     })
     module = DeepseekV4DecoderLayer(config, 0).mlp.to(device=device, dtype=torch.bfloat16)
     module.gate = _router(device)
-    module.forward = MethodType(_v41_sparse_moe_forward, module)
+    module.forward = MethodType(DeepseekV41MoE.forward, module)
     with torch.no_grad():
         for name, parameter in module.named_parameters():
             if not name.startswith("gate."):
@@ -234,25 +229,25 @@ def test_moe_parity():
     torch.manual_seed(73)
     golden = _moe(device)
     candidate = deepcopy(golden)
-    candidate.gate = _replace(candidate.gate)
+    candidate.gate = _fused_gate(candidate.gate)
     hidden = torch.randn(1, 257, 128, device=device, dtype=torch.bfloat16)
     mask = (torch.arange(257, device=device).remainder(4) == 0).view(1, 257)
-    expected = _run_moe(golden, hidden, mask, _v41_sparse_moe_forward)
-    with patch.object(MegaGate, "_torch_forward", side_effect=AssertionError("native required")):
-        actual = _run_moe(candidate, hidden, mask, _v41_sparse_moe_forward)
+    expected = _run_moe(golden, hidden, mask, DeepseekV41MoE.forward)
+    with patch.object(MegaGateModule, "_torch_forward", side_effect=AssertionError("native required")):
+        actual = _run_moe(candidate, hidden, mask, DeepseekV41MoE.forward)
     for result, baseline in zip(actual, expected):
         _close(result, baseline, gradient=True)
 
 
 def test_ep_parity():
-    """Replace only the Gate while retaining the V4.1 model-owned EP compute factory."""
+    """Compare the two Gate variants with the V4.1 model-owned EP compute factory."""
     rank, local_rank = init_dist()
     device = torch.device("npu", local_rank)
     world_size = dist.get_world_size()
     torch.manual_seed(73)
     golden = _moe(device)
     candidate = deepcopy(golden)
-    candidate.gate = _replace(candidate.gate)
+    candidate.gate = _fused_gate(candidate.gate)
     mesh = init_device_mesh("npu", (world_size,), mesh_dim_names=("ep",))
     computes = []
     for module in (golden, candidate):
@@ -269,7 +264,7 @@ def test_ep_parity():
     hidden = torch.randn(1, 257, 128, device=device, dtype=torch.bfloat16)
     mask = (torch.arange(257, device=device).remainder(4) == rank % 4).view(1, 257)
     expected = _run_moe(golden, hidden, mask, computes[0])
-    with patch.object(MegaGate, "_torch_forward", side_effect=AssertionError("native required")):
+    with patch.object(MegaGateModule, "_torch_forward", side_effect=AssertionError("native required")):
         actual = _run_moe(candidate, hidden, mask, computes[1])
     for result, baseline in zip(actual, expected):
         _close(result, baseline, gradient=True)

@@ -27,11 +27,10 @@ from hyper_parallel import init_device_mesh
 from hyper_parallel.components.modules import PipelinedMhc
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.placement_types import Shard
-from hyper_parallel.models.deepseek_v41.adapter.distributed.mega_mhc import (
+from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
     DeepseekV41HyperMegaMhc,
-    _reference_shifted_boundary,
+    DeepseekV41PipelinedHyperConnection,
 )
-from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41PipelinedHyperConnection
 from tests.torch.utils import init_dist
 
 
@@ -89,7 +88,7 @@ def _run_case(tokens: int, hidden: int, implementation: str) -> dict:
     values = _inputs(tokens, hidden)
     cpu = [value.clone().requires_grad_() for value in values]
     npu = [value.clone().to("npu").requires_grad_() for value in values]
-    expected = _reference_shifted_boundary(reference, *cpu, 1e-6)
+    expected = PipelinedMhc(module=reference, shifted=True, megakernel=False).advance(*cpu)
     actual = candidate.advance(*npu)
     output_names = ("residual", "next_pre", "next_post", "next_mix", "block_input")
     outputs = {name: _metric(a, b) for name, a, b in zip(output_names, actual, expected)}
@@ -135,7 +134,7 @@ def test_fused_mhc_cp_parity() -> None:
     local = [value[:, interval].clone().to("npu").requires_grad_() for value in values[:5]]
     norm = values[5].clone().to("npu").requires_grad_()
     inputs = [DTensor.from_local(value, mesh, (Shard(1),)) for value in local]
-    expected = _reference_shifted_boundary(reference, *baseline, 1e-6)
+    expected = PipelinedMhc(module=reference, shifted=True, megakernel=False).advance(*baseline)
     actual = member.advance(*inputs, norm)
     for value, target in zip(actual, expected):
         if not isinstance(value, DTensor) or tuple(value.shape) != tuple(target.shape):

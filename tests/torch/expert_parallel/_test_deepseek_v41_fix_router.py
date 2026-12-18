@@ -25,12 +25,12 @@ from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4Experts
 
 from hyper_parallel.core.dtensor.device_mesh import init_device_mesh
-from hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel import (
+from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import (
     deepseek_v41_ep_compute_fn,
 )
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
-    DeepseekV41TopKRouter,
-    _v41_sparse_moe_forward,
+    deepseek_v41_gate,
+    DeepseekV41MoE,
 )
 
 
@@ -43,11 +43,11 @@ def _make_moe() -> torch.nn.Module:
         router_aux_loss_coef=0.0, router_bias_update_rate=0.0,
     )
     module = torch.nn.Module()
-    module.gate = DeepseekV41TopKRouter(config)
+    module.gate = deepseek_v41_gate(config=config)
     module.experts = DeepseekV4Experts(config)
     module.shared_experts = torch.nn.Linear(4, 4, bias=False)
     module.is_hash = False
-    module.forward = MethodType(_v41_sparse_moe_forward, module)
+    module.forward = MethodType(DeepseekV41MoE.forward, module)
     for parameter in module.parameters():
         torch.nn.init.uniform_(parameter, -0.5, 0.5)
     return module

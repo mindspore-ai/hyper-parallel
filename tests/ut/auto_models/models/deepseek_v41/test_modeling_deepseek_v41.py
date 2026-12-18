@@ -18,7 +18,7 @@
 import copy
 import unittest
 from itertools import product
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import Mock, mock_open, patch
 
 import torch
@@ -31,20 +31,16 @@ try:
 except ImportError as exc:
     raise unittest.SkipTest(f"DeepSeek-V4 Transformers dependency unavailable: {exc}") from exc
 
+from hyper_parallel.components.modules import SharedExpert
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.document_layout import (
     SharedCompressedPackedSequence,
 )
-from hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel import (
-    deepseek_v41_ep_compute_fn,
-    deepseek_v41_megamoe_compute_fn,
-)
-from hyper_parallel.models.deepseek_v41.adapter.distributed.megamoe import DeepseekV41MegaMoeExperts
-from hyper_parallel.models.deepseek_v41.adapter.distributed.mega_mhc import DeepseekV41HyperMegaMhc
-from hyper_parallel.models.deepseek_v41.adapter.validation.native_module_parity import HyperParallelMoE
+from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import deepseek_v41_ep_compute_fn
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
     DeepseekV41Compressor,
+    DeepseekV41HyperMegaMhc,
     DeepseekV41Model,
-    bind_shared_expert_forward,
+    DeepseekV41MoE,
 )
 from tests.common.rms_norm_reference import rms_norm_reference
 
@@ -73,15 +69,23 @@ def _config() -> DeepseekV4Config:
     return config
 
 
+def _shared_expert(source: DeepseekV4MLP) -> torch.nn.Module:
+    """Build the public family with the same projection layout as the decoder."""
+    return SharedExpert(
+        module=source, preserve_source_layout=True, activation_dtype="float32", swiglu_limit=source.limit,
+    )
+
+
 def _native_shared_oracle(module: torch.nn.Module, states: torch.Tensor) -> torch.Tensor:
-    """Express released Expert.forward without using the bound candidate forward."""
-    # Keep the oracle independent of the HF activation and candidate binder.
+    """Express released Expert.forward independently of the shared expert."""
     gate = functional.linear(  # pylint: disable=not-callable
         states, module.gate_proj.weight, module.gate_proj.bias,
     ).float()
     up = functional.linear(  # pylint: disable=not-callable
         states, module.up_proj.weight, module.up_proj.bias,
     ).float()
+    # Match the packed projection strides for bitwise CPU gradient comparisons.
+    gate, up = torch.cat((gate, up), dim=-1).chunk(2, dim=-1)
     if module.limit > 0:
         up = torch.clamp(up, min=-module.limit, max=module.limit)
         gate = torch.clamp(gate, max=module.limit)
@@ -131,55 +135,6 @@ class TestV41SharedExpert(unittest.TestCase):
         torch.testing.assert_close(hidden.grad, separate_hidden.grad)
         for parameter, target in zip(module.parameters(), reference.parameters()):
             torch.testing.assert_close(parameter.grad, target.grad)
-
-    def test_megamoe_workspace_prepared_once_before_forward(self) -> None:
-        """Prepare model-owned expert sharing before the first native submission.
-
-        Feature: DSV4.1-owned MegaMoe workspace preparation.
-        Description: Run text/VLM backbones twice with two configured expert layers.
-        Expectation: The first expert call sees shared resources, prepared only once.
-        """
-        # Other CPU model tests do not need the optional multicore executor.
-        from hyper_multicore import MegaMoeExperts  # pylint: disable=C0415
-
-        for vision_enabled in (False, True):
-            with self.subTest(vision_enabled=vision_enabled):
-                config = _config()
-                config.num_hidden_layers = 2
-                config.layer_types = ["sliding_attention"] * 2
-                config.mlp_layer_types = ["moe"] * 2
-                config.v41_compress_ratios = [0, 0]
-                config.v41_vision_enabled = vision_enabled
-                with patch(
-                        "hyper_parallel.models.deepseek_v41.modeling_deepseek_v41.Path.open",
-                        mock_open(read_data='{"layer_ids": []}')):
-                    model = DeepseekV41Model(config)
-                experts = []
-                for layer in model.layers:
-                    layer.mlp.experts = DeepseekV41MegaMoeExperts(module=layer.mlp.experts)
-                    self.addCleanup(layer.mlp.experts.close_runtime)
-                    compute = deepseek_v41_megamoe_compute_fn(
-                        module=layer.mlp, mesh=None, tp_mesh=None, cp_mesh=None, ep_mesh=None,
-                    )
-                    layer.mlp.forward = MethodType(compute, layer.mlp)
-                    experts.append(layer.mlp.experts)
-
-                def execute(hidden_states: torch.Tensor, *_args: object,
-                            expert_group: tuple = tuple(experts), **_kwargs: object) -> torch.Tensor:
-                    """Check sharing at the actual executor boundary without native hardware."""
-                    # The shared resource group is intentionally private to the executors.
-                    self.assertIs(expert_group[0]._executor._resource_group,  # pylint: disable=protected-access
-                                  expert_group[1]._executor._resource_group)  # pylint: disable=protected-access
-                    return torch.zeros_like(hidden_states)
-
-                with (patch.object(DeepseekV41MegaMoeExperts, 'prepare_runtime_group',
-                                   wraps=DeepseekV41MegaMoeExperts.prepare_runtime_group) as prepare,
-                      patch.object(MegaMoeExperts, 'forward', side_effect=execute) as forward):
-                    for _ in range(2):
-                        output = model(input_ids=torch.tensor([[1, 2, 3, 4]])).last_hidden_state
-                        self.assertTrue(torch.isfinite(output).all())
-                prepare.assert_called_once_with(experts)
-                self.assertEqual(forward.call_count, 4)
 
     def test_shifted_mhc_preserves_dspark_targets_and_backbone_gradients(self) -> None:
         """Keep DSpark targets and backbone training equivalent after mHC replacement.
@@ -248,7 +203,7 @@ class TestV41SharedExpert(unittest.TestCase):
                 for parameter in shared.parameters():
                     torch.nn.init.normal_(parameter)
                 reference = copy.deepcopy(shared)
-                bind_shared_expert_forward(shared)
+                shared = _shared_expert(shared)
                 states = torch.randn(shape, dtype=dtype, requires_grad=True)
                 expected_states = states.detach().clone().requires_grad_()
                 actual = shared(states)
@@ -274,14 +229,14 @@ class TestV41SharedExpert(unittest.TestCase):
             shared.down_proj.weight.fill_(1.0)
         states = torch.ones(1, 1, dtype=torch.bfloat16)
         old_result = shared(states)
-        bind_shared_expert_forward(shared)
+        shared = _shared_expert(shared)
         self.assertEqual(shared(states).item(), -9.8125)
         self.assertNotEqual(shared(states).item(), old_result.item())
 
     def test_down_projection_receives_input_dtype(self) -> None:
         """Do not promote projection weights or pass FP32 activations to BF16 linear."""
         shared = DeepseekV4MLP(_config()).to(dtype=torch.bfloat16)
-        bind_shared_expert_forward(shared)
+        shared = _shared_expert(shared)
         seen = []
         handle = shared.down_proj.register_forward_pre_hook(lambda _module, args: seen.append(args[0].dtype))
         try:
@@ -291,36 +246,12 @@ class TestV41SharedExpert(unittest.TestCase):
         self.assertEqual(seen, [torch.bfloat16])
         self.assertTrue(all(parameter.dtype == torch.bfloat16 for parameter in shared.parameters()))
 
-    def test_binding_preserves_parameters_state_and_hooks(self) -> None:
-        """Binding twice retains module identity, state keys, modes, and hook calls."""
-        shared = DeepseekV4MLP(_config()).eval()
-        parameters = dict(shared.named_parameters())
-        state = copy.deepcopy(shared.state_dict())
-        calls = []
-        shared.register_forward_pre_hook(lambda _module, _args: calls.append("pre"))
-        shared.register_forward_hook(lambda _module, _args, _output: calls.append("post"))
-        bind_shared_expert_forward(shared)
-        bind_shared_expert_forward(shared)
-        self.assertIs(type(shared), DeepseekV4MLP)
-        self.assertFalse(shared.training)
-        self.assertEqual(list(shared.named_buffers()), [])
-        self.assertEqual(list(shared.state_dict()), list(state))
-        for name, parameter in shared.named_parameters():
-            self.assertIs(parameter, parameters[name])
-            torch.testing.assert_close(parameter, state[name], rtol=0, atol=0)
-        states = torch.randn(2, 16)
-        torch.testing.assert_close(shared(states), _native_shared_oracle(shared, states), rtol=0, atol=0)
-        self.assertEqual(calls, ["pre", "post"])
-        copied = copy.deepcopy(shared)
-        self.assertIs(copied.forward.__self__, copied)
-        torch.testing.assert_close(copied(states), shared(states), rtol=0, atol=0)
-
     def test_meta_materialization_and_checkpoint_load(self) -> None:
-        """Binding adds no state and survives meta construction plus strict loading."""
+        """The shared expert preserves HF state through meta construction plus strict loading."""
         reference = DeepseekV4MLP(_config())
         with torch.device("meta"):
             shared = DeepseekV4MLP(_config())
-            bind_shared_expert_forward(shared)
+            shared = _shared_expert(shared)
         shared.to_empty(device="cpu")
         shared.load_state_dict(reference.state_dict(), strict=True)
         states = torch.randn(2, 16)
@@ -349,9 +280,9 @@ class TestV41SharedExpert(unittest.TestCase):
             with self.subTest(grouped=grouped):
                 config = _config()
                 config.swiglu_limit = -1.0
-                module = HyperParallelMoE(config).to(dtype=torch.bfloat16)
-                module.is_hash = False
-                reference = copy.deepcopy(module.shared_experts)
+                module = DeepseekV41MoE(config, context=None, options=None).to(dtype=torch.bfloat16)
+                reference = DeepseekV4MLP(config).to(dtype=torch.bfloat16)
+                reference.load_state_dict(module.shared_experts.state_dict())
                 shared_forward = module.shared_experts.forward
                 ep_mesh = Mock()
                 ep_mesh.__getitem__ = Mock(return_value=SimpleNamespace(size=lambda: 2))
@@ -359,13 +290,12 @@ class TestV41SharedExpert(unittest.TestCase):
                     module=module, mesh=None, tp_mesh=None, cp_mesh=None,
                     ep_mesh=ep_mesh, use_grouped_gemm=grouped,
                 )
-                self.assertIs(module.shared_experts.forward, shared_forward)
+                self.assertEqual(module.shared_experts.forward, shared_forward)
                 states = torch.randn(2, 3, 16, dtype=torch.bfloat16, requires_grad=True)
                 expected_states = states.detach().clone().requires_grad_()
                 routed = torch.zeros_like(states)
                 with patch(
-                        "hyper_parallel.models.deepseek_v41.adapter.distributed."
-                        "moe_engram_expert_parallel.ep_routed_forward", return_value=routed):
+                        "hyper_parallel.models.deepseek_v41.deepseek_v41_spec.ep_routed_forward", return_value=routed):
                     actual = compute(module, states)
                 expected = _native_shared_oracle(reference, expected_states)
                 actual.float().sum().backward()

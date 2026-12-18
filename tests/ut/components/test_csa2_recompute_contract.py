@@ -65,7 +65,7 @@ from hyper_parallel.core.activation_memory.api import (
 from hyper_parallel.core.activation_memory.wrapper import (
     CheckpointExcludeWrapper,
 )
-from hyper_parallel.models.deepseek_v41.adapter.policies.activation_checkpointing import (
+from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import (
     configure_deepseek_v41_activation_checkpointing,
 )
 

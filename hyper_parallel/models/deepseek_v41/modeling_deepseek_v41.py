@@ -14,87 +14,102 @@
 # ============================================================================
 """Training-capable DeepSeek-V4.1 model implementation.
 
-The public V4.1 repository contains an inference-only implementation. This
-module reuses the Transformers 5.13 DeepSeek-V4 building blocks for the
-unchanged text path and implements the V4.1-only Engram, cross-layer shared
-compressed attention, and pipelined mHC semantics. The production-named model
-class accepts both full and explicitly cropped configurations; current validation
-assets exercise only ``v41_model_mode="validation_crop"``.
+The decoder, vision tower and optional DSpark drafter share one model definition.
+The online recipes select component families at construction. Graph and
+validation plans can retain the source modules for explicit replacement.
 """
 
 from __future__ import annotations
 
+import copy
 import json
-import math
+from collections.abc import Callable, Mapping
+from functools import partial
 from pathlib import Path
-from types import MethodType
+from types import SimpleNamespace
 from typing import Any
 
 import torch
-from torch import nn
+from torch import distributed as dist, nn
 from torch.nn import functional
+from transformers import PreTrainedModel
+from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import MoeModelOutputWithPast
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
-    DeepseekV4DecoderLayer,
+    DeepseekV4Experts,
     DeepseekV4ForCausalLM,
+    DeepseekV4HyperConnection,
+    DeepseekV4MLP,
     DeepseekV4PreTrainedModel,
-    DeepseekV4RMSNorm,
     DeepseekV4RotaryEmbedding,
 )
 
-from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale, router_batch_rows
-from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
-from hyper_parallel.components.modules.moe.shared_expert import SharedExpertModule
-from hyper_parallel.components.modules.mlp import swiglu_activation
-from hyper_parallel.components.modules.moe.router import routing_scores, select_topk_scores
-from hyper_parallel.components.functional.sinkhorn import sinkhorn_knopps
-from hyper_parallel.components.modules.engram import EngramModule, NgramHashMapping
-from hyper_parallel.components.modules.mhc import PipelinedMhcModule, pipelined_mhc_post
-from hyper_parallel.models.deepseek_v41.adapter.aux_loss import (
-    accumulate_router_load,
-    sequence_load_balancing_loss,
-    update_modality_bias,
+from hyper_parallel.components.checkpoint.load_groups import LoadReport
+from hyper_parallel.components.losses.chunked_cross_entropy import ChunkedCausalLMOutput
+from hyper_parallel.components.modules import (
+    CausalLMHead,
+    CompressedSparseAttention2,
+    GroupedExperts,
+    PipelinedMhc,
+    RMSNorm,
+    SharedExpert,
 )
-from hyper_parallel.models.deepseek_v41.dspark import DeepseekV41DSpark
-# pylint: disable=unused-import
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.compressed_sparse_attention2 import (
-    _apply_v41_rope,
     CompressedSparseAttention2Module,
 )
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.compressed_sparse_attention2 import (
     SharedCompressedAttentionState as SharedAttentionState,
 )
+from hyper_parallel.components.modules.attention.compressed_sparse_attention2.compressed_sparse_attention2 import (
+    _apply_v41_rope,
+)
+from hyper_parallel.components.modules.attention.compressed_sparse_attention2.compressor import CSA2Compressor
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.document_layout import (
     SharedCompressedPackedSequence as SharedPackedSequence,
 )
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.indexer import (
     CSA2Indexer,
 )
-from hyper_parallel.components.modules.attention.compressed_sparse_attention2.compressor import CSA2Compressor
-from hyper_parallel.models.deepseek_v41.adapter.data.image_layout import (
-    ImageGrid, ImageLayout, image_geometry,
+from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
+from hyper_parallel.components.modules.common.spatial_merge_projector import SpatialMergeProjectorModule
+from hyper_parallel.components.modules.engram import Engram, EngramModule
+from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
+from hyper_parallel.components.modules.engram.host_state import HostEngramState
+from hyper_parallel.components.modules.mhc import PipelinedMhcModule, pipelined_mhc_post
+from hyper_parallel.components.modules.mhc.pipelined_mhc import (
+    MegaShiftedPipelinedMhcModule,
 )
-from hyper_parallel.models.deepseek_v41.adapter.data.image_processor import (
+from hyper_parallel.components.modules.mlp import SwiGLUMLPModule
+from hyper_parallel.components.modules.module_family import (
+    ModuleFamily, SelectorSpec, VariantRule, build_family, register_module_family,
+)
+from hyper_parallel.components.modules.moe.grouped_experts import GroupedExpertsConfig
+from hyper_parallel.components.modules.moe.moe_utils import router_sharding
+from hyper_parallel.components.modules.moe.router import GateModule, MegaGateModule
+from hyper_parallel.data.constants import IGNORE_INDEX
+from hyper_parallel.models._transformers import HyperAutoModelForCausalLM
+from hyper_parallel.models.deepseek_v41.checkpoint_mapping import load_hf_weights
+from hyper_parallel.models.deepseek_v41.components.dspark_attention import DSparkDraftAttention
+from hyper_parallel.models.deepseek_v41.components.vision_attention import (
+    DeepseekV41VisionAttention,
+    DeepseekV41VisionRMSNorm,
+    _vision_cos_sin,
+    deepseek_v41_vision_attention,
+)
+from hyper_parallel.models.deepseek_v41.configuration_deepseek_v41 import (
+    DeepseekV41BuildOptions,
+    build_config,
+)
+from hyper_parallel.models.deepseek_v41.data.image_processor import (
+    ImageGrid, ImageLayout, image_geometry,
     IMAGE,
     IMAGE_END,
     IMAGE_NEW_LINE,
     IMAGE_START,
 )
-from hyper_parallel.models.deepseek_v41.adapter.distributed.megamoe import DeepseekV41MegaMoeExperts
-from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
-from hyper_parallel.models.deepseek_v41.vision import (
-    DeepseekV41VisionAligner,
-    DeepseekV41VisionTower,
-)
-from hyper_parallel.models.materialization import register_rebuildable_buffer
-
-# Native model replacements are optional; an installed package's own failures propagate.
-try:
-    from hyper_multicore import MegaGate as CORE_MEGA_GATE
-except ModuleNotFoundError as error:
-    if error.name != "hyper_multicore":
-        raise
-    CORE_MEGA_GATE = None
+from hyper_parallel.models.external_state import get_model_external_state
+from hyper_parallel.models.pipeline import PipelineAdapterSpec, PipelinePartition
+from hyper_parallel.models.replacement import module_replacement
 
 _FULL_MODEL_MODE = "full"
 _VALIDATION_CROP_MODE = "validation_crop"
@@ -158,301 +173,168 @@ def _initialize_embedding_shard_safe(module: nn.Embedding, std: float) -> None:
     module.weight[module.padding_idx].zero_()
 
 
-class DeepseekV41Engram(nn.Module):
-    """Reference V4.1 Engram owned and executed by the model architecture."""
+def _engram_config(config: Any, layer_id: int, assets: dict[str, Any]) -> SimpleNamespace:
+    """Resolve the physical table size and Host update limits for this layer."""
+    backend = getattr(config, "engram_storage_backend", "device")
+    if backend not in ("device", "host"):
+        raise ValueError("engram_storage_backend must be 'device' or 'host'")
+    if getattr(config, "engram_host_lookup_impl", None) is not None:
+        raise ValueError("Engram Host lookup implementation selection is unsupported")
+    layer_index = assets["layer_ids"].index(layer_id)
+    rows = int(assets["num_embeddings"][layer_index])
+    padded_sizes = assets.get("padded_num_embeddings")
+    if padded_sizes is None:
+        multiple = int(getattr(config, "v41_engram_table_pad_multiple", 1))
+        if multiple < 1:
+            raise ValueError("Engram table padding multiple must be positive")
+        padded = (rows + multiple - 1) // multiple * multiple
+    else:
+        padded = int(padded_sizes[layer_index])
+    if padded < rows:
+        raise ValueError("Engram padded table cannot be smaller than its hash address space")
+    return SimpleNamespace(
+        assets=assets, layer_id=layer_id, hidden_size=config.hidden_size, hc_mult=config.hc_mult,
+        eps=config.rms_norm_eps, clamp_value=1.0e-6, padded_num_embeddings=padded,
+        embedding_dim=int(assets["head_dim"]),
+        engram_max_pending_entries=int(getattr(config, "engram_max_pending_entries", 1000000)),
+        engram_max_sparse_rows_per_step=int(getattr(config, "engram_max_sparse_rows_per_step", 1000000)),
+    )
+
+
+class DeepseekV41Engram(EngramModule):
+    """Source table for auxiliary plans that explicitly replace Engram."""
 
     def __init__(self, config: Any, layer_id: int, assets: dict[str, Any]) -> None:
-        """Create the scaled table and the V4.1 gated residual projection."""
+        """Expose Host limits to legacy recipes that adopt an existing table."""
+        settings = _engram_config(config, layer_id, assets)
+        super().__init__(config=settings)
+        self.engram_max_pending_entries = settings.engram_max_pending_entries
+        self.engram_max_sparse_rows_per_step = settings.engram_max_sparse_rows_per_step
+
+
+class DeepseekV41GateModule(GateModule):
+    """Use the common routing and parallel logic with native V4.1 correction state."""
+
+    def _init_router_training(self, source: Any, context: Mapping[str, Any] | None,
+                              weight: nn.Parameter, module: nn.Module | None = None) -> None:
+        """Supply the two modality bins before the common gate registers its rebuildable buffer."""
+        if module is None:
+            device = "cpu" if weight.is_meta else weight.device
+            counts = torch.zeros(2, self.num_experts, dtype=torch.long, device=device)
+            module = SimpleNamespace(tokens_per_expert=counts)
+        super()._init_router_training(source, context, weight, module)
+        self._initialize_correction_state(None, source.vision_enabled)
+        self.bias.requires_grad_(False)
+        if self.bias_vl is not None:
+            self.bias_vl.requires_grad_(False)
+        # Both biases have native checkpoint keys. Never synthesize them from the projection.
+        self.source_has_correction_bias = True
+
+
+class DeepseekV41MegaGateModule(MegaGateModule, DeepseekV41GateModule):
+    """Combine the shared fused forward with V4.1 modality state."""
+
+
+def deepseek_v41_gate(*, config: Any, context: Mapping[str, Any] | None = None,
+                      megakernel: bool = False) -> GateModule:
+    """Build the V4.1 router with separate text and image expert counts.
+
+    Args:
+        config: Decoder or drafter routing dimensions and training settings.
+        context: Logical parallel topology and training options.
+        megakernel: Select the fused implementation for the decoder.
+    """
+    settings = SimpleNamespace(
+        hidden_size=config.hidden_size, num_experts=config.num_local_experts, top_k=config.num_experts_per_tok,
+        scoring_func=config.scoring_func, routed_scaling_factor=config.routed_scaling_factor,
+        initializer_range=getattr(config, "initializer_range", 0.02),
+        vision_enabled=getattr(config, "v41_vision_enabled", False),
+        moe_aux_loss_coeff=getattr(config, "router_aux_loss_coef", 0.0),
+        moe_router_bias_update_rate=getattr(config, "router_bias_update_rate", 0.001),
+        moe_router_force_load_balancing=getattr(config, "moe_router_force_load_balancing", False),
+    )
+    gate = build_family(deepseek_v41_gate, config=settings, context=context, megakernel=megakernel)
+    # The model initializes local projections. Only the fused variant resets after materialization.
+    gate._hp_reset_after_materialization = megakernel  # pylint: disable=protected-access
+    return gate
+
+
+register_module_family(ModuleFamily(
+    name="deepseek_v41_gate", baseline=deepseek_v41_gate,
+    variants={"local": f"{__name__}.DeepseekV41GateModule", "mega": f"{__name__}.DeepseekV41MegaGateModule"},
+    default_variant="local", sharding=router_sharding,
+    selector_specs={"megakernel": SelectorSpec(bool, False)},
+    variant_rules=(VariantRule({"megakernel": True, "parallel": False}, "mega"),),
+))
+
+
+class DeepseekV41MoE(nn.Module):
+    """Route text and image tokens to packed experts and add the shared expert."""
+
+    def __init__(
+            self, config: Any, *, context: Mapping[str, Any] | None, options: DeepseekV41BuildOptions | None,
+    ) -> None:
+        """Keep the two modality counters and the checkpoint's three shared projections."""
         super().__init__()
-        self.layer_id = layer_id
-        backend = getattr(config, "engram_storage_backend", "device")
-        if backend not in ("device", "host"):
-            raise ValueError("engram_storage_backend must be 'device' or 'host'")
-        if getattr(config, "engram_host_lookup_impl", None) is not None:
-            raise ValueError("Engram Host lookup implementation selection is unsupported")
-        self.engram_max_pending_entries = int(getattr(config, "engram_max_pending_entries", 1000000))
-        self.engram_max_sparse_rows_per_step = int(getattr(config, "engram_max_sparse_rows_per_step", 1000000))
-        self.hidden_size = config.hidden_size
-        self.hc_mult = config.hc_mult
-        self.eps = config.rms_norm_eps
-        self.clamp_value = 1.0e-6
-        self.hash_mapping = NgramHashMapping(assets, layer_id)
-        self.logical_num_embeddings = self.hash_mapping.logical_num_embeddings
-        layer_index = assets["layer_ids"].index(layer_id)
-        padded_sizes = assets.get("padded_num_embeddings")
-        if padded_sizes is None:
-            pad_multiple = int(getattr(config, "v41_engram_table_pad_multiple", 1))
-            if pad_multiple < 1:
-                raise ValueError("Engram table padding multiple must be positive")
-            logical_size = int(assets["num_embeddings"][layer_index])
-            self.padded_num_embeddings = (
-                (logical_size + pad_multiple - 1) // pad_multiple * pad_multiple
+        self.is_hash = False
+        self.gate = deepseek_v41_gate(
+            config=config, context=context, megakernel=options is not None and options.use_mega_gate,
+        )
+        if options is None:
+            self.experts = DeepseekV4Experts(config)
+            self.shared_experts = SharedExpert(
+                module=DeepseekV4MLP(config), context=context, preserve_source_layout=True,
+                activation_dtype="float32", swiglu_limit=config.swiglu_limit,
             )
-        else:
-            self.padded_num_embeddings = int(padded_sizes[layer_index])
-        if self.padded_num_embeddings < self.logical_num_embeddings:
-            raise ValueError("Engram padded table cannot be smaller than its hash address space")
-        head_dim = int(assets["head_dim"])
-        hash_columns = (int(assets["max_ngram_size"]) - 1) * int(assets["num_heads"])
-        self.embed = nn.Embedding(self.padded_num_embeddings, head_dim)
-        self.wkv = nn.Linear(hash_columns * head_dim, self.hidden_size * (self.hc_mult + 1), bias=False)
-        self.q_weight = nn.Parameter(torch.ones(self.hc_mult, self.hidden_size))
-        self.k_weight = nn.Parameter(torch.ones(self.hc_mult, self.hidden_size))
+            return
 
-    def checkpoint_logical_shapes(self) -> dict[str, tuple[int, ...]]:
-        """Declare Engram embedding logical dimensions for padded HF loading."""
-        return {"embed.weight": (int(self.logical_num_embeddings), self.embed.embedding_dim)}
+        self.experts = GroupedExperts(
+            config=GroupedExpertsConfig(
+                num_experts=config.num_local_experts, hidden_size=config.hidden_size,
+                intermediate_size=config.moe_intermediate_size, num_layers=config.num_hidden_layers,
+                top_k=config.num_experts_per_tok, swiglu_limit=config.swiglu_limit,
+                routing_weight_mode="output", init_method_std=config.initializer_range,
+            ),
+            context=context, megakernel=options.use_mega_moe, dispatch_mode=options.expert_dispatch_mode,
+        )
+        self.shared_experts = SharedExpert(
+            config=SimpleNamespace(
+                hidden_size=config.hidden_size, intermediate_size=config.moe_intermediate_size,
+                bias=False, return_bias_tuple=False, num_layers=config.num_hidden_layers,
+                init_method_std=config.initializer_range,
+            ),
+            context=context, preserve_source_layout=True, activation_dtype="float32", swiglu_limit=config.swiglu_limit,
+        )
+        # V4.1 initializes all three projections in the model, without Megatron down-projection scaling.
+        self.shared_experts._hp_reset_after_materialization = False  # pylint: disable=protected-access
 
     def forward(
             self,
             hidden_states: torch.Tensor,
-            input_ids: torch.Tensor,
-            segment_starts: torch.Tensor | None = None,
-            token_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Apply the released hash lookup and gated residual update.
-
-        Args:
-            hidden_states: Decoder hidden rows to update.
-            input_ids: Token IDs for Engram hash lookup.
-            segment_starts: Optional packed sequence boundaries.
-            token_mask: Optional mask excluding image tokens.
-        """
-        hash_ids = self.hash_mapping(input_ids, segment_starts, token_mask)
-        embeddings = self.embed(hash_ids)
-        key_value = self.wkv(embeddings.flatten(start_dim=-2))
-        key, value = key_value.split(
-            [self.hc_mult * self.hidden_size, self.hidden_size],
-            dim=-1,
-        )
-        key = key.float().unflatten(-1, (self.hc_mult, self.hidden_size))
-        hidden_fp32 = hidden_states.float()
-        weight = self.q_weight.float() * self.k_weight.float()
-        reciprocal_std = torch.rsqrt(hidden_fp32.square().mean(-1) + self.eps)
-        reciprocal_std = reciprocal_std * torch.rsqrt(key.square().mean(-1) + self.eps)
-        dot = (hidden_fp32 * weight * key).sum(-1)
-        dot = dot * reciprocal_std * self.hidden_size**-0.5
-        root = dot.abs().clamp_min(self.clamp_value).sqrt()
-        gate = torch.sigmoid(torch.where(dot < 0, -root, root))
-        fused = (
-            hidden_fp32 + gate.unsqueeze(-1) * value.float().unsqueeze(-2)
-        ).to(hidden_states.dtype)
-        if token_mask is None:
-            return fused
-        return torch.where(
-            token_mask.to(torch.bool).unsqueeze(-1).unsqueeze(-1),
-            fused,
-            hidden_states,
-        )
-
-
-def _router_scores(logits: torch.Tensor, scoring_func: str) -> torch.Tensor:
-    """Convert router logits to the released nonnegative expert scores."""
-    if scoring_func not in ("sqrtsoftplus", "softmax", "sigmoid"):
-        raise ValueError(f"Unsupported V4.1 router scoring function: {scoring_func!r}")
-    return routing_scores(logits, scoring_func)
-
-
-def _apply_router_training_state(
-        module: nn.Module,
-        hidden_states: torch.Tensor,
-        scores: torch.Tensor | None,
-        weights: torch.Tensor,
-        indices: torch.Tensor,
-        image_mask: torch.Tensor | None,
-        token_mask: torch.Tensor | None,
-        sequence_partition_groups: tuple[Any, ...],
-        sequence_ids: torch.Tensor | None,
-        num_sequences: int | None,
-) -> torch.Tensor:
-    """Attach sequence auxiliary gradients and deferred modality counts."""
-    if token_mask is not None:
-        if token_mask.shape != hidden_states.shape[:-1] or token_mask.dtype != torch.bool:
-            raise ValueError("token_mask must be boolean and match the hidden-state token dimensions")
-        token_mask = token_mask.reshape(-1)
-    module.last_aux_loss = None
-    if module.training and module.aux_loss_coeff:
-        if scores is None:
-            raise RuntimeError("router scores are required when auxiliary loss is enabled")
-        rows, batch_size = router_batch_rows(hidden_states, sequence_ids, num_sequences)
-        unbiased_indices = torch.topk(scores, module.top_k, dim=-1, sorted=False).indices
-        aux_loss = sequence_load_balancing_loss(
-            scores,
-            unbiased_indices,
-            rows,
-            batch_size,
-            token_mask,
-            sequence_partition_groups,
-        )
-        module.last_aux_loss = aux_loss.detach()
-        weights = aux_loss_auto_scale(weights, aux_loss * module.aux_loss_coeff)
-    if module.training and module.enable_expert_bias:
-        weights = accumulate_router_load(weights, indices, image_mask, token_mask, module.tokens_per_expert)
-    return weights
-
-
-class DeepseekV41TopKRouter(nn.Module):
-    """V4.1 learned router with independent text and image correction biases."""
-
-    def __init__(self, config: Any) -> None:
-        """Create the released noaux_tc routing parameter layout."""
-        super().__init__()
-        self.hidden_size = int(config.hidden_size)
-        self.num_experts = int(config.num_local_experts)
-        self.top_k = int(config.num_experts_per_tok)
-        self.scoring_func = str(config.scoring_func)
-        self.routed_scaling_factor = float(config.routed_scaling_factor)
-        self.initializer_range = float(getattr(config, "initializer_range", 0.02))
-        self.aux_loss_coeff = float(getattr(config, "router_aux_loss_coef", 0.0))
-        if not math.isfinite(self.aux_loss_coeff) or self.aux_loss_coeff < 0:
-            raise ValueError("router_aux_loss_coef must be finite and nonnegative")
-        self.last_aux_loss: torch.Tensor | None = None
-        self.weight = nn.Parameter(torch.empty(self.num_experts, self.hidden_size))
-        self.expert_bias_update_rate = float(getattr(config, "router_bias_update_rate", 0.001))
-        if not math.isfinite(self.expert_bias_update_rate) or self.expert_bias_update_rate < 0:
-            raise ValueError("router_bias_update_rate must be finite and nonnegative")
-        self.enable_expert_bias = self.expert_bias_update_rate > 0
-        self.expert_bias_update_groups: tuple[Any, ...] | None = None
-        self.register_buffer("tokens_per_expert", torch.zeros(2, self.num_experts, dtype=torch.long), persistent=False)
-        register_rebuildable_buffer(
-            self, "tokens_per_expert", value=torch.zeros(2, self.num_experts, dtype=torch.long, device="cpu"),
-        )
-        self.bias = nn.Parameter(torch.zeros(self.num_experts, dtype=torch.float32), requires_grad=False)
-        if bool(getattr(config, "v41_vision_enabled", False)):
-            self.bias_vl = nn.Parameter(torch.zeros(self.num_experts, dtype=torch.float32), requires_grad=False)
-        else:
-            self.register_parameter("bias_vl", None)
-
-    def forward(
-            self,
-            hidden_states: torch.Tensor,
+            input_ids: torch.Tensor | None = None,
             image_mask: torch.Tensor | None = None,
-            token_mask: torch.Tensor | None = None,
-            sequence_partition_groups: tuple[Any, ...] = (),
-            sequence_ids: torch.Tensor | None = None,
-            num_sequences: int | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return raw logits, routing weights, and selected experts.
-
-        ``bias`` and ``bias_vl`` select experts only; the gathered routing
-        weights intentionally use the unbiased scores, matching V4.1.
+            router_token_mask: torch.Tensor | None = None,
+            router_sequence_ids: torch.Tensor | None = None,
+            router_num_sequences: int | None = None,
+    ) -> torch.Tensor:
+        """Run V4.1 text/image routing with optional auxiliary token masking.
 
         Args:
-            hidden_states: Token activations ending in the hidden dimension.
-            image_mask: Optional boolean [batch, sequence] image-token mask.
-            token_mask: Optional boolean mask matching the token dimensions;
-                true tokens contribute to auxiliary statistics.
-            sequence_partition_groups: Independent CP/TP groups partitioning
-                one microbatch's token stream, supplied by the parallel adapter.
-            sequence_ids: Optional logical sample IDs matching the token dimensions.
-            num_sequences: Total logical samples, including samples absent on this rank.
-
-        Returns:
-            Flattened logits, scaled top-k weights, and expert indices. During
-            training with a positive coefficient, weights carry the auxiliary
-            gradient and ``last_aux_loss`` stores its unweighted detached value.
+            hidden_states: Token representations entering the experts.
+            input_ids: Reserved for expert-parallel replacements.
+            image_mask: Select the visual correction bias for image tokens.
+            router_token_mask: Tokens included in load statistics.
+            router_sequence_ids: Packed sequence membership for each token.
+            router_num_sequences: Number of sequences in the packed batch.
         """
-        flattened = hidden_states.reshape(-1, self.hidden_size)
-        logits = functional.linear(  # pylint: disable=not-callable
-            flattened.float(), self.weight.float()
+        del input_ids
+        batch_size, sequence_length, hidden_size = hidden_states.shape
+        _, weights, indices = self.gate(
+            hidden_states, image_mask=image_mask, token_mask=router_token_mask,
+            sequence_ids=router_sequence_ids, num_sequences=router_num_sequences,
         )
-        scores = _router_scores(logits, self.scoring_func)
-        correction_bias = self.bias
-        if image_mask is not None:
-            if image_mask.shape != hidden_states.shape[:-1] or image_mask.dtype != torch.bool:
-                raise ValueError("image_mask must be boolean and match the hidden-state token dimensions")
-            if self.bias_vl is not None:
-                correction_bias = torch.where(
-                    image_mask.reshape(-1, 1),
-                    self.bias_vl.unsqueeze(0),
-                    self.bias.unsqueeze(0),
-                )
-        weights, indices = select_topk_scores(
-            scores, top_k=self.top_k, correction_bias=correction_bias,
-            routed_scaling_factor=self.routed_scaling_factor, normalize_topk=self.top_k > 1,
-        )
-        weights = _apply_router_training_state(
-            self,
-            hidden_states,
-            scores,
-            weights,
-            indices,
-            image_mask,
-            token_mask,
-            sequence_partition_groups,
-            sequence_ids,
-            num_sequences,
-        )
-        return logits, weights, indices
-
-    @torch.no_grad()
-    def update_expert_bias(self, lr: float | None = None, num_recomputations: int = 1) -> None:
-        """Update text/image selection biases once after the optimizer step.
-
-        The shared monitor synchronizes counts first. Backward counts each
-        microbatch once, so checkpoint recomputation needs no correction.
-
-        Args:
-            lr: Optional step size, defaulting to this router's configured rate.
-            num_recomputations: Shared monitor compatibility argument; unused.
-        """
-        del num_recomputations
-        if lr is None:
-            lr = self.expert_bias_update_rate
-        update_modality_bias(self.bias, self.tokens_per_expert, lr, vision_bias=self.bias_vl)
-        self.tokens_per_expert.zero_()
-
-
-def deepseek_v41_swiglu(gate: torch.Tensor, up: torch.Tensor, limit: float) -> torch.Tensor:
-    """Apply native FP32 clamp and SwiGLU to separate expert projections.
-
-    Args:
-        gate: Gate projection output, either dense or expert-major.
-        up: Up projection output with the same shape as ``gate``.
-        limit: ``swiglu_limit``; nonpositive values disable clamping.
-
-    Returns:
-        FP32 activation. The caller restores its projection input dtype before
-        the down projection, keeping this math shared by routed and shared experts.
-    """
-    return swiglu_activation(gate, up, limit=limit, activation_dtype="float32")
-
-
-def _v41_shared_expert_forward(module: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
-    """Use native activation math without replacing the HF projection modules."""
-    intermediate = deepseek_v41_swiglu(
-        module.gate_proj(hidden_states), module.up_proj(hidden_states), module.limit,
-    )
-    return module.down_proj(intermediate.to(hidden_states.dtype))
-
-
-def bind_shared_expert_forward(shared_expert: nn.Module) -> None:
-    """Bind native shared-expert math while preserving HF state and module hooks.
-
-    Args:
-        shared_expert: HF shared MLP whose ``limit`` comes from ``swiglu_limit``.
-    """
-    shared_expert.forward = MethodType(_v41_shared_expert_forward, shared_expert)
-
-
-def _v41_sparse_moe_forward(
-        self: nn.Module,
-        hidden_states: torch.Tensor,
-        input_ids: torch.Tensor | None = None,
-        image_mask: torch.Tensor | None = None,
-        router_token_mask: torch.Tensor | None = None,
-        router_sequence_ids: torch.Tensor | None = None,
-        router_num_sequences: int | None = None,
-) -> torch.Tensor:
-    """Run V4.1 text/image routing with optional auxiliary token masking."""
-    del input_ids
-    batch_size, sequence_length, hidden_size = hidden_states.shape
-    _, weights, indices = self.gate(
-        hidden_states, image_mask=image_mask, token_mask=router_token_mask,
-        sequence_ids=router_sequence_ids, num_sequences=router_num_sequences,
-    )
-    routed = self.experts(hidden_states.view(-1, hidden_size), indices, weights)
-    return routed.view(batch_size, sequence_length, hidden_size) + self.shared_experts(hidden_states)
+        routed = self.experts(hidden_states.view(-1, hidden_size), indices, weights)
+        return routed.view(batch_size, sequence_length, hidden_size) + self.shared_experts(hidden_states)
 
 
 class DeepseekV41Compressor(CSA2Compressor):
@@ -479,60 +361,37 @@ class DeepseekV41Attention(CompressedSparseAttention2Module):
         super().__init__(config=config, layer_idx=layer_idx)
 
 
-class DeepseekV41PipelinedHyperConnection(nn.Module):
-    """Reference pipelined mHC coefficient module owned by V4.1."""
+class DeepseekV41PipelinedHyperConnection(PipelinedMhcModule):
+    """Adopt the HF coefficient state without changing its initialization order."""
 
     def __init__(self, module: nn.Module) -> None:
-        """Adopt the V4 parameter layout without enabling fused kernels."""
-        super().__init__()
-        self.input_norm = module.input_norm
-        self.fn = module.fn
-        self.base = module.base
-        self.scale = module.scale
-        self.hc_mult = int(module.hc_mult)
-        self.hc_sinkhorn_iters = int(module.hc_sinkhorn_iters)
-        self.hc_eps = float(module.hc_eps)
+        """Retain source parameters and training mode."""
+        super().__init__(module=module)
         self.train(module.training)
 
-    def forward(
-            self,
-            hidden_streams: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Compute V4.1 pre, post, and residual mixing coefficients.
 
-        Args:
-            hidden_streams: Hyper-connection streams entering the mixer.
-        """
-        flattened = self.input_norm(hidden_streams.flatten(start_dim=2).float())
-        mix = functional.linear(flattened, self.fn.float())  # pylint: disable=not-callable
-        num_stream = self.hc_mult
-        pre, post, residual = mix.split(
-            [num_stream, num_stream, num_stream * num_stream],
-            dim=-1,
-        )
-        pre_bias, post_bias, residual_bias = self.base.split(
-            [num_stream, num_stream, num_stream * num_stream]
-        )
-        pre_scale, post_scale, residual_scale = self.scale.unbind(0)
-        pre = torch.sigmoid(pre * pre_scale + pre_bias) + self.hc_eps
-        post = 2 * torch.sigmoid(post * post_scale + post_bias)
-        residual = residual.view(*residual.shape[:-1], num_stream, num_stream)
-        residual = residual * residual_scale + residual_bias.view(num_stream, num_stream)
-        residual = sinkhorn_knopps(residual, self.hc_sinkhorn_iters, self.hc_eps)
-        return pre, post, residual
+@module_replacement
+class DeepseekV41HyperMegaMhc(MegaShiftedPipelinedMhcModule):
+    """Select the shared CPU reference for hardware-free shifted-boundary validation."""
+
+    def _advance_local(self, previous_output: torch.Tensor, residual: torch.Tensor,
+                       *inputs: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        if residual.device.type == "cpu":
+            # Skip the NPU-only Mega override and run the inherited reference implementation.
+            return super(MegaShiftedPipelinedMhcModule, self)._advance_local(previous_output, residual, *inputs)
+        return super()._advance_local(previous_output, residual, *inputs)
 
 
 def _initialize_v41_owned_module(module: nn.Module, std: float) -> None:
     """Preserve special initialization after V4.1 changes the HF source type."""
-    if isinstance(module, (DeepseekV41Engram, EngramModule)):
+    if isinstance(module, EngramModule):
         module.q_weight.fill_(1.0)
         module.k_weight.fill_(1.0)
-    elif (isinstance(module, DeepseekV41TopKRouter)
-          or (CORE_MEGA_GATE is not None and isinstance(module, CORE_MEGA_GATE))):
+    elif isinstance(module, DeepseekV41MegaGateModule):
+        module.tokens_per_expert.zero_()
+    elif isinstance(module, DeepseekV41GateModule):
         nn.init.normal_(module.weight, mean=0.0, std=std)
-        tokens_per_expert = getattr(module, "tokens_per_expert", None)
-        if tokens_per_expert is not None:
-            tokens_per_expert.zero_()
+        module.tokens_per_expert.zero_()
         module.bias.zero_()
         if module.bias_vl is not None:
             module.bias_vl.zero_()
@@ -540,7 +399,10 @@ def _initialize_v41_owned_module(module: nn.Module, std: float) -> None:
         module.reset_parameters()
     elif isinstance(module, CompressedSparseAttention2Module):
         module.sinks.zero_()
-    elif isinstance(module, (DeepseekV41PipelinedHyperConnection, PipelinedMhcModule)):
+    elif isinstance(module, DSparkMhc):
+        # The draft head initializes each stage with a dedicated seed after sharding.
+        return
+    elif isinstance(module, PipelinedMhcModule):
         nn.init.normal_(module.fn, mean=0.0, std=std)
         module.base.zero_()
         module.scale.fill_(1.0)
@@ -657,91 +519,343 @@ def _v41_shifted_decoder_layer_forward(
     return ffn_output, residual, ffn_pre, ffn_post, ffn_comb
 
 
-def _v41_decoder_layer_forward(
-        self: nn.Module,
-        hidden_states: torch.Tensor,
-        *,
-        pre_mix: torch.Tensor,
-        input_ids: torch.LongTensor,
-        position_embeddings: dict[str, tuple[torch.Tensor, torch.Tensor]],
-        position_ids: torch.LongTensor,
-        attention_mask: torch.Tensor | None,
-        shared_attention_state: SharedAttentionState,
-        segment_starts: torch.Tensor | None,
-        engram_token_mask: torch.Tensor | None = None,
-        image_mask: torch.Tensor | None = None,
-        previous_output: torch.Tensor | None = None,
-        previous_post_mix: torch.Tensor | None = None,
-        previous_residual_mix: torch.Tensor | None = None,
-        router_token_mask: torch.Tensor | None = None,
-        router_sequence_ids: torch.Tensor | None = None,
-        router_num_sequences: int | None = None,
-        **kwargs: Any,
-) -> tuple[torch.Tensor, ...]:
-    """Run one V4.1 block while preserving the decoder module call boundary."""
-    if _uses_shifted_mhc(self):
-        return _v41_shifted_decoder_layer_forward(
+def _build_mhc(
+        config: Any, context: Mapping[str, Any] | None, options: DeepseekV41BuildOptions | None,
+) -> nn.Module:
+    """Build a shifted mixer or retain the reference coefficients for source-based plans."""
+    if options is None:
+        return DeepseekV41PipelinedHyperConnection(DeepseekV4HyperConnection(config))
+    return PipelinedMhc(
+        config=SimpleNamespace(
+            num_stream=config.hc_mult, hidden_size=config.hidden_size, sinkhorn_iters=config.hc_sinkhorn_iters,
+            hc_eps=config.hc_eps, norm_eps=config.rms_norm_eps, use_gamma=False,
+            init_scale=1.0, init_method_std=config.initializer_range,
+        ),
+        context=context, shifted=True, megakernel=options.use_mega_mhc,
+    )
+
+
+class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
+    """One V4.1 layer with optional Engram, shared KV attention and a routed FFN."""
+
+    def __init__(
+            self, config: Any, layer_idx: int, *, context: Mapping[str, Any] | None,
+            options: DeepseekV41BuildOptions | None, engram_assets: dict[str, Any] | None = None,
+    ) -> None:
+        """Create only the submodules used by this layer."""
+        super().__init__()
+        self.layer_idx = layer_idx
+        if options is None:
+            self.self_attn = DeepseekV41Attention(config, layer_idx)
+        else:
+            self.self_attn = CompressedSparseAttention2(
+                config=config, layer_idx=layer_idx, context=context,
+            )
+        self.mlp = DeepseekV41MoE(config, context=context, options=options)
+        self.input_layernorm = RMSNorm(hidden_size=config.hidden_size, eps=config.rms_norm_eps, context=context)
+        self.post_attention_layernorm = RMSNorm(
+            hidden_size=config.hidden_size, eps=config.rms_norm_eps, context=context,
+        )
+        self.attn_hc = _build_mhc(config, context, options)
+        self.ffn_hc = _build_mhc(config, context, options)
+        if engram_assets is not None:
+            if options is None:
+                self.engram = DeepseekV41Engram(config, layer_idx, engram_assets)
+            else:
+                self.engram = Engram(
+                    config=_engram_config(config, layer_idx, engram_assets), context=context,
+                    engram_storage_backend=getattr(config, "engram_storage_backend", "device"),
+                )
+
+    def forward(
             self,
-            hidden_states,
-            pre_mix=pre_mix,
-            input_ids=input_ids,
+            hidden_states: torch.Tensor,
+            *,
+            pre_mix: torch.Tensor,
+            input_ids: torch.LongTensor,
+            position_embeddings: dict[str, tuple[torch.Tensor, torch.Tensor]],
+            position_ids: torch.LongTensor,
+            attention_mask: torch.Tensor | None,
+            shared_attention_state: SharedAttentionState,
+            segment_starts: torch.Tensor | None,
+            engram_token_mask: torch.Tensor | None = None,
+            image_mask: torch.Tensor | None = None,
+            previous_output: torch.Tensor | None = None,
+            previous_post_mix: torch.Tensor | None = None,
+            previous_residual_mix: torch.Tensor | None = None,
+            router_token_mask: torch.Tensor | None = None,
+            router_sequence_ids: torch.Tensor | None = None,
+            router_num_sequences: int | None = None,
+            **kwargs: Any,
+    ) -> tuple[torch.Tensor, ...]:
+        """Run one V4.1 block while preserving the decoder module call boundary.
+
+        Args:
+            hidden_states: Residual streams from the preceding layer.
+            pre_mix: Coefficients for collapsing the current streams.
+            input_ids: Token IDs for Engram and the FFN.
+            position_embeddings: Rotary tables keyed by attention type.
+            position_ids: Token positions in each sequence.
+            attention_mask: Mask for the attention window.
+            shared_attention_state: Cache of compressed keys, values and indices shared across layers.
+            segment_starts: First token of each packed segment.
+            engram_token_mask: Tokens eligible for Engram updates.
+            image_mask: Positions belonging to the image modality.
+            previous_output: Deferred FFN output for shifted mHC.
+            previous_post_mix: Deferred output mixing coefficients.
+            previous_residual_mix: Deferred residual mixing matrix.
+            router_token_mask: Positions counted towards router balance.
+            router_sequence_ids: Sequence membership of routed tokens.
+            router_num_sequences: Sequence count for routing statistics.
+            **kwargs: Additional attention inputs.
+        """
+        if _uses_shifted_mhc(self):
+            return _v41_shifted_decoder_layer_forward(
+                self,
+                hidden_states,
+                pre_mix=pre_mix,
+                input_ids=input_ids,
+                position_embeddings=position_embeddings,
+                position_ids=position_ids,
+                attention_mask=attention_mask,
+                shared_attention_state=shared_attention_state,
+                segment_starts=segment_starts,
+                engram_token_mask=engram_token_mask,
+                image_mask=image_mask,
+                previous_output=previous_output,
+                previous_post_mix=previous_post_mix,
+                previous_residual_mix=previous_residual_mix,
+                router_token_mask=router_token_mask,
+                router_sequence_ids=router_sequence_ids,
+                router_num_sequences=router_num_sequences,
+                **kwargs,
+            )
+
+        if hasattr(self, "engram"):
+            hidden_states = self.engram(
+                hidden_states,
+                input_ids,
+                segment_starts,
+                token_mask=engram_token_mask,
+            )
+        residual = hidden_states
+        attention_pre, attention_post, attention_comb = self.attn_hc(hidden_states)
+        attention_input = self.input_layernorm(_hc_pre(hidden_states, pre_mix))
+        attention_output, _ = self.self_attn(
+            attention_input,
             position_embeddings=position_embeddings,
             position_ids=position_ids,
             attention_mask=attention_mask,
+            past_key_values=None,
             shared_attention_state=shared_attention_state,
-            segment_starts=segment_starts,
-            engram_token_mask=engram_token_mask,
-            image_mask=image_mask,
-            previous_output=previous_output,
-            previous_post_mix=previous_post_mix,
-            previous_residual_mix=previous_residual_mix,
-            router_token_mask=router_token_mask,
-            router_sequence_ids=router_sequence_ids,
-            router_num_sequences=router_num_sequences,
             **kwargs,
         )
+        hidden_states = _hc_post(attention_output, residual, attention_post, attention_comb)
 
-    if hasattr(self, "engram"):
-        hidden_states = self.engram(
-            hidden_states,
-            input_ids,
-            segment_starts,
-            token_mask=engram_token_mask,
+        residual = hidden_states
+        ffn_pre, ffn_post, ffn_comb = self.ffn_hc(hidden_states)
+        ffn_input = self.post_attention_layernorm(_hc_pre(hidden_states, attention_pre))
+        ffn_output = self.mlp(
+            ffn_input, input_ids=input_ids, image_mask=image_mask, router_token_mask=router_token_mask,
+            router_sequence_ids=router_sequence_ids, router_num_sequences=router_num_sequences,
         )
-    residual = hidden_states
-    attention_pre, attention_post, attention_comb = self.attn_hc(hidden_states)
-    attention_input = self.input_layernorm(_hc_pre(hidden_states, pre_mix))
-    attention_output, _ = self.self_attn(
-        attention_input,
-        position_embeddings=position_embeddings,
-        position_ids=position_ids,
-        attention_mask=attention_mask,
-        past_key_values=None,
-        shared_attention_state=shared_attention_state,
-        **kwargs,
-    )
-    hidden_states = _hc_post(attention_output, residual, attention_post, attention_comb)
+        hidden_states = _hc_post(ffn_output, residual, ffn_post, ffn_comb)
+        return hidden_states, ffn_pre
 
-    residual = hidden_states
-    ffn_pre, ffn_post, ffn_comb = self.ffn_hc(hidden_states)
-    ffn_input = self.post_attention_layernorm(_hc_pre(hidden_states, attention_pre))
-    ffn_output = self.mlp(
-        ffn_input, input_ids=input_ids, image_mask=image_mask, router_token_mask=router_token_mask,
-        router_sequence_ids=router_sequence_ids, router_num_sequences=router_num_sequences,
-    )
-    hidden_states = _hc_post(ffn_output, residual, ffn_post, ffn_comb)
-    return hidden_states, ffn_pre
+
+class DeepseekV41VisionPatchEmbed(nn.Module):
+    """Project flattened RGB patches into the vision hidden space."""
+
+    def __init__(self, patch_size: int, hidden_size: int) -> None:
+        """Create the released linear patch projection."""
+        super().__init__()
+        self.proj = nn.Linear(3 * patch_size ** 2, hidden_size)
+
+    def forward(self, patches: torch.Tensor) -> torch.Tensor:
+        """Embed ``[patches, 3, patch, patch]`` RGB patches.
+
+        Args:
+            patches: Channel-first RGB crops from one image.
+        """
+        if patches.ndim != 4 or patches.shape[1] != 3:
+            raise ValueError(f"pixel patches must have shape [N, 3, P, P], got {tuple(patches.shape)}")
+        return self.proj(patches.flatten(1).to(self.proj.weight.dtype))
+
+
+class DeepseekV41VisionBlock(nn.Module):
+    """One pre-normalized full-attention vision Transformer block."""
+
+    def __init__(self, hidden_size: int, num_attention_heads: int, intermediate_size: int,
+                 *, layer_idx: int | None = None) -> None:
+        """Create a released V4.1 vision block."""
+        super().__init__()
+        self.norm1 = DeepseekV41VisionRMSNorm(hidden_size=hidden_size, eps=1e-6)
+        if layer_idx is None:
+            self.attn = DeepseekV41VisionAttention(hidden_size, num_attention_heads)
+        else:
+            self.attn = deepseek_v41_vision_attention(
+                hidden_size=hidden_size, num_attention_heads=num_attention_heads,
+                module_fqn=f"model.vision.blocks.{layer_idx}.attn",
+            )
+        self.norm2 = DeepseekV41VisionRMSNorm(hidden_size=hidden_size, eps=1e-6)
+        self.mlp = SwiGLUMLPModule(config=SimpleNamespace(
+            hidden_size=hidden_size, intermediate_size=intermediate_size, bias=False))
+
+    def forward(
+            self,
+            hidden_states: torch.Tensor,
+            cosine: torch.Tensor,
+            sine: torch.Tensor,
+    ) -> torch.Tensor:
+        """Apply attention then MLP residual updates.
+
+        Args:
+            hidden_states: Image patches in raster order.
+            cosine: Two-dimensional rotary cosine values.
+            sine: Two-dimensional rotary sine values.
+        """
+        hidden_states = hidden_states + self.attn(self.norm1(hidden_states), cosine, sine)
+        return hidden_states + self.mlp(self.norm2(hidden_states))
+
+
+class DeepseekV41VisionTower(nn.Module):
+    """DeepSeek V4.1 ViT over one independently processed image grid."""
+
+    def __init__(self, config: Any, *, direct: bool = False) -> None:
+        """Create the configured vision tower from V4.1 extension fields."""
+        super().__init__()
+        # Let the model-owned checkpoint policy discover every vision block.
+        self.gradient_checkpointing = False
+        self.hidden_size = int(config.v41_vision_hidden_size)
+        self.patch_size = int(config.v41_vision_patch_size)
+        self.num_attention_heads = int(config.v41_vision_num_attention_heads)
+        self.rope_theta = float(config.v41_vision_rope_theta)
+        if self.hidden_size % self.num_attention_heads:
+            raise ValueError("V4.1 vision hidden_size must be divisible by its attention head count")
+        self.rope_dim = self.hidden_size // self.num_attention_heads // 2
+        if self.rope_dim <= 0 or self.rope_dim % 2:
+            raise ValueError("V4.1 vision RoPE dimension must be a positive even number")
+        self.patch_embed = DeepseekV41VisionPatchEmbed(self.patch_size, self.hidden_size)
+        self.blocks = nn.ModuleList([
+            DeepseekV41VisionBlock(
+                self.hidden_size,
+                self.num_attention_heads,
+                int(config.v41_vision_intermediate_size),
+                layer_idx=index if direct else None,
+            )
+            for index in range(int(config.v41_vision_num_hidden_layers))
+        ])
+        self.norm = DeepseekV41VisionRMSNorm(hidden_size=self.hidden_size, eps=1e-6)
+
+    def forward(self, patches: torch.Tensor, grid_height: int, grid_width: int) -> torch.Tensor:
+        """Encode one image's raster-order ViT patches.
+
+        Args:
+            patches: Normalized RGB patches in raster order.
+            grid_height: Number of ViT patch rows.
+            grid_width: Number of ViT patch columns.
+
+        Returns:
+            Vision features with one row per input patch.
+        """
+        expected_patches = grid_height * grid_width
+        if expected_patches <= 0 or patches.shape[0] != expected_patches:
+            raise ValueError(
+                "vision patch count must equal grid_height * grid_width; "
+                f"got patches={patches.shape[0]}, grid=({grid_height}, {grid_width})"
+            )
+        hidden_states = self.patch_embed(patches)
+        cosine, sine = _vision_cos_sin(grid_height, grid_width, self.rope_dim, self.rope_theta, hidden_states.device)
+        for block in self.blocks:
+            hidden_states = block(hidden_states, cosine, sine)
+        return self.norm(hidden_states)
+
+
+class DeepseekV41VisionAligner(SpatialMergeProjectorModule):
+    """Pixel-unshuffle 3x3 (or configured) ViT features into LLM hidden rows."""
+
+    def __init__(self, config: Any) -> None:
+        """Create the released two-layer aligner."""
+        super().__init__(config=SimpleNamespace(
+            input_size=int(config.v41_vision_hidden_size), hidden_size=int(config.hidden_size),
+            output_size=int(config.hidden_size), downsample_ratio=int(config.v41_vision_downsample_ratio), bias=True,
+        ))
+
+
+class _MPipeVision(nn.Module):
+    """Run the ordinary per-image ViT and aligner on an MPipe owner."""
+
+    def __init__(self, vision: nn.Module, aligner: nn.Module, hidden_size: int) -> None:
+        super().__init__()
+        self.vision = vision
+        self.aligner = aligner
+        self.hidden_size = hidden_size
+
+    @staticmethod
+    def take_inputs(batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
+        """Pack variable image geometry as one tensor alongside the owner pixels.
+
+        Args:
+            batch: Owner's model inputs. Pixels are consumed by the preprocess.
+        """
+        pixels = batch.pop("pixel_values", None)
+        if pixels is None:
+            if batch.get("image_vit_grid_hw") is not None:
+                raise ValueError("MPipe image geometry requires owner pixel_values")
+            # Nonempty wire tensors allow text-only and image micros on the same HCCL group.
+            ids = batch["input_ids"]
+            return ids.new_zeros(1, dtype=torch.float32), ids.new_zeros((1, 7))
+        if batch.get("token_types") is None:
+            raise ValueError("MPipe images require token_types")
+        offsets = batch["image_patch_offsets"].reshape(-1)
+        geometry = torch.cat((offsets[1:, None], batch["image_vit_grid_hw"], batch["image_llm_grid_hw"],
+                              batch["image_batch_indices"].reshape(-1, 1), batch["image_token_starts"].reshape(-1, 1)),
+                             dim=1)
+        if pixels.ndim != 4 or geometry.shape[0] == 0 or int(offsets[0]) != 0 or int(offsets[-1]) != pixels.shape[0]:
+            raise ValueError("MPipe pixel_values and image_patch_offsets disagree")
+        return pixels, geometry
+
+    def forward(self, pixels: torch.Tensor, geometry: torch.Tensor) -> torch.Tensor:
+        """Encode each image independently and concatenate its LLM-width feature rows.
+
+        Args:
+            pixels: Owner-local patches or the text-only placeholder.
+            geometry: Offsets, image grids and token spans packed by take_inputs.
+        """
+        if pixels.ndim == 1:
+            return pixels.new_zeros(1, self.hidden_size)
+        offsets = torch.cat((geometry.new_zeros(1), geometry[:, 0]))
+        grids, _ = image_geometry(pixels, offsets, geometry[:, 1:3], geometry[:, 3:5], geometry[:, 5], geometry[:, 6])
+        features = DeepseekV41Model._encode_image_features(self, pixels, grids)  # pylint: disable=protected-access
+        return torch.cat(features)
+
+
+def _merge_mpipe_features(backbone, embeddings, features, token_types, image_grid, indices, starts, sequence_start):
+    if image_grid is None:
+        return embeddings
+    sizes = image_grid.tolist()
+    rows = features.split([height * width for height, width in sizes])
+    records = [(index, start, height, width, feature) for index, start, (height, width), feature in
+               zip(indices.tolist(), starts.tolist(), sizes, rows, strict=True)]
+    # pylint: disable-next=protected-access
+    return backbone._merge_image_embeddings(embeddings, token_types, records, sequence_start)
 
 
 class DeepseekV41Model(DeepseekV4PreTrainedModel):
     """Depth-configurable V4.1 backbone with optional native vision support."""
+
+    _no_split_modules = ["DeepseekV41DecoderLayer"]
+    _can_record_outputs = {**DeepseekV4PreTrainedModel._can_record_outputs, "hidden_states": DeepseekV41DecoderLayer}
 
     @classmethod
     def _can_set_experts_implementation(cls) -> bool:
         """Inspect the native module that owns the reused HF expert layers."""
         return DeepseekV4PreTrainedModel._can_set_experts_implementation()
 
-    def __init__(self, config: Any) -> None:
+    def __init__(
+        self, config: Any, *, context: Mapping[str, Any] | None = None,
+        options: DeepseekV41BuildOptions | None = None,
+    ) -> None:
         """Create the configured backbone and attach active V4.1 modules."""
         super().__init__(config)
         self.model_mode = _resolve_v41_model_mode(config)
@@ -766,45 +880,26 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
         self.padding_idx = config.pad_token_id
         self.vocab_size = config.vocab_size
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, self.padding_idx)
+        engram_layers = set(getattr(config, "v41_engram_layer_ids", assets["layer_ids"]))
         self.layers = nn.ModuleList(
-            [DeepseekV4DecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
-        )
-        for layer_idx in range(config.num_hidden_layers):
-            layer = self.layers[layer_idx]
-            layer.attn_hc = DeepseekV41PipelinedHyperConnection(layer.attn_hc)
-            layer.ffn_hc = DeepseekV41PipelinedHyperConnection(layer.ffn_hc)
-            layer.self_attn = DeepseekV41Attention(config, layer_idx)
-            layer.forward = MethodType(_v41_decoder_layer_forward, layer)
-            layer.mlp.gate = DeepseekV41TopKRouter(config)
-            layer.mlp.shared_experts = SharedExpertModule(
-                module=layer.mlp.shared_experts, preserve_source_layout=True,
-                activation_dtype="float32", swiglu_limit=layer.mlp.shared_experts.limit,
+            DeepseekV41DecoderLayer(
+                config, layer_idx, context=context, options=options,
+                engram_assets=assets if layer_idx in engram_layers else None,
             )
-            layer.mlp.forward = MethodType(_v41_sparse_moe_forward, layer.mlp)
-        for layer_id in getattr(config, "v41_engram_layer_ids", assets["layer_ids"]):
-            self.layers[layer_id].engram = DeepseekV41Engram(config, layer_id, assets)
-        self.norm = DeepseekV4RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+            for layer_idx in range(config.num_hidden_layers)
+        )
+        self.norm = RMSNorm(hidden_size=config.hidden_size, eps=config.rms_norm_eps, context=context)
         self.rotary_emb = DeepseekV4RotaryEmbedding(config)
         self.vision = None
         self.aligner = None
         if bool(getattr(config, "v41_vision_enabled", False)):
-            self.vision = DeepseekV41VisionTower(config)
+            self.vision = DeepseekV41VisionTower(config, direct=options is not None)
             self.aligner = DeepseekV41VisionAligner(config)
             self.image_start = nn.Parameter(torch.empty(config.hidden_size))
             self.image_end = nn.Parameter(torch.empty(config.hidden_size))
             self.image_newline = nn.Parameter(torch.empty(config.hidden_size))
         self.gradient_checkpointing = False
-        self._megamoe_runtime_prepared = False
         self.post_init()
-
-    def _prepare_megamoe_runtime(self) -> None:
-        """Share serial expert workspace once after EP binding and before execution."""
-        if self._megamoe_runtime_prepared:
-            return
-        experts = [layer.mlp.experts for layer in self.layers
-                   if isinstance(layer.mlp.experts, DeepseekV41MegaMoeExperts)]
-        DeepseekV41MegaMoeExperts.prepare_runtime_group(experts)
-        self._megamoe_runtime_prepared = True
 
     @torch.no_grad()
     def _init_weights(self, module: nn.Module) -> None:
@@ -1121,6 +1216,19 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
             hidden_states = _hc_post(previous_output, hidden_states, post_mix, residual_mix)
         return hidden_states, pre_mix
 
+    def _validate_decoder_inputs(self, input_ids: torch.Tensor | None, inputs_embeds: torch.Tensor | None,
+                                 use_cache: bool | None, past_key_values: Any) -> None:
+        """Check the training-only input contract shared by full models and stages."""
+        partition = getattr(self, "pipeline_partition", None)
+        if use_cache or past_key_values is not None:
+            if partition is not None:
+                raise ValueError("V4.1 pipeline training does not support KV cache")
+            raise NotImplementedError("the V4.1 validation crop supports training without KV cache")
+        if (input_ids is None) == (inputs_embeds is None):
+            raise ValueError("specify exactly one of input_ids or inputs_embeds")
+        if input_ids is None:
+            raise ValueError("input_ids are required while Engram is enabled")
+
     def forward(
             self,
             input_ids: torch.LongTensor | None = None,
@@ -1140,8 +1248,9 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
             encoder_parallel_plan: Any | None = None,
             encoder_parallel_inputs: Any | None = None,
             image_layout: ImageLayout | None = None,
+            pipeline_inputs: tuple = (),
             **kwargs: Any,
-    ) -> MoeModelOutputWithPast:
+    ) -> MoeModelOutputWithPast | tuple:
         """Execute image injection, Engram, shared attention, and pipelined mHC.
 
         Args:
@@ -1161,44 +1270,57 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
             image_sequence_start: Global start of this decoder hidden shard.
             encoder_parallel_plan: Derived visual work and feature route for this batch.
             encoder_parallel_inputs: Device patches already packed for this encoder rank.
+            pipeline_inputs: Activations and shared CSA2 tensors from the previous stage.
             image_layout: Prepared grid geometry and row indices for a complete decoder sequence.
             **kwargs: Additional decoder-layer keyword arguments.
 
         Returns:
-            Decoder hidden state and optional cache metadata.
+            Normalized decoder output on the last stage or boundary tensors for the next stage.
         """
-        if use_cache or past_key_values is not None:
-            raise NotImplementedError("the V4.1 validation crop supports training without KV cache")
-        if (input_ids is None) == (inputs_embeds is None):
-            raise ValueError("specify exactly one of input_ids or inputs_embeds")
-        if input_ids is None:
-            raise ValueError("input_ids are required while Engram is enabled")
-        self._prepare_megamoe_runtime()
-        inputs_embeds = self._prepare_image_embeddings(
-            input_ids=input_ids, inputs_embeds=inputs_embeds, token_types=token_types,
-            image_inputs={
-                "pixel_values": pixel_values,
-                "image_patch_offsets": image_patch_offsets,
-                "image_vit_grid_hw": image_vit_grid_hw,
-                "image_llm_grid_hw": image_llm_grid_hw,
-                "image_batch_indices": image_batch_indices,
-                "image_token_starts": image_token_starts,
-            },
-            image_sequence_start=image_sequence_start, encoder_parallel_plan=encoder_parallel_plan,
-            encoder_parallel_inputs=encoder_parallel_inputs, image_layout=image_layout,
-        )
+        self._validate_decoder_inputs(input_ids, inputs_embeds, use_cache, past_key_values)
+        partition = getattr(self, "pipeline_partition", None)
+        dspark_layer_ids = tuple(getattr(self.config, "v41_dspark_target_layer_ids", ()) or ())
+        dspark_enabled = bool(dspark_layer_ids) if partition is None else self.pipeline_dspark_enabled
+        is_last = partition is None or partition.is_last
+        pending_mhc = ()
+        if partition is not None and not partition.is_first:
+            hidden_states, pre_mix = pipeline_inputs[:2]
+            boundary = self.pipeline_boundary_width
+            pending_mhc = pipeline_inputs[2:boundary]
+            end = boundary + len(self.pipeline_state_in)
+            shared_state = unpack_pipeline_state(pipeline_inputs[boundary:end], self.pipeline_state_in)
+            inputs_embeds = pipeline_inputs[end] if dspark_enabled else None
+        else:
+            if partition is not None and partition.mpipe:
+                inputs_embeds = _merge_mpipe_features(
+                    self, self.embed_tokens(input_ids), pipeline_inputs[0], token_types, image_llm_grid_hw,
+                    image_batch_indices, image_token_starts, image_sequence_start,
+                )
+            else:
+                inputs_embeds = self._prepare_image_embeddings(
+                    input_ids=input_ids, inputs_embeds=inputs_embeds, token_types=token_types,
+                    image_inputs={
+                        "pixel_values": pixel_values,
+                        "image_patch_offsets": image_patch_offsets,
+                        "image_vit_grid_hw": image_vit_grid_hw,
+                        "image_llm_grid_hw": image_llm_grid_hw,
+                        "image_batch_indices": image_batch_indices,
+                        "image_token_starts": image_token_starts,
+                    },
+                    image_sequence_start=image_sequence_start, encoder_parallel_plan=encoder_parallel_plan,
+                    encoder_parallel_inputs=encoder_parallel_inputs, image_layout=image_layout,
+                )
+            hidden_states = inputs_embeds.unsqueeze(2).expand(-1, -1, self.config.hc_mult, -1).contiguous()
+            pre_mix = hidden_states.new_zeros(*hidden_states.shape[:2], self.config.hc_mult, dtype=torch.float32)
+            pre_mix[:, :, 0] = 1.0
+            shared_state = SharedAttentionState()
         image_mask = None if token_types is None else token_types >= 0
         engram_token_mask = None if image_mask is None else ~image_mask
         position_ids, position_embeddings, segment_start_mask = self._prepare_decoder_inputs(
-            input_ids, inputs_embeds, position_ids, kwargs,
+            input_ids, hidden_states[:, :, 0] if partition is not None else inputs_embeds, position_ids, kwargs,
         )
-        hidden_states = inputs_embeds.unsqueeze(2).expand(-1, -1, self.config.hc_mult, -1).contiguous()
-        pre_mix = hidden_states.new_zeros(*hidden_states.shape[:2], self.config.hc_mult, dtype=torch.float32)
-        pre_mix[:, :, 0] = 1.0
-        shared_state = SharedAttentionState()
-        dspark_layer_ids = tuple(getattr(self.config, "v41_dspark_target_layer_ids", ()) or ())
-        self.dspark_target_hiddens = [] if dspark_layer_ids else None
-        self.dspark_inputs_embeds = inputs_embeds.detach() if dspark_layer_ids else None
+        self.dspark_target_hiddens = [] if dspark_enabled and is_last else None
+        self.dspark_inputs_embeds = inputs_embeds.detach() if dspark_enabled else None
         decoder_outputs = self._run_decoder_layers(
             hidden_states,
             pre_mix,
@@ -1211,61 +1333,693 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
             engram_token_mask=engram_token_mask,
             image_mask=image_mask,
             dspark_layer_ids=dspark_layer_ids,
+            pending_mhc=pending_mhc,
+            finish_mhc=is_last,
             **kwargs,
         )
+        if not is_last:
+            indexer_loss = bool(getattr(self.config, "v41_indexer_loss_coeff", 0))
+            shared = pack_pipeline_state(shared_state, self.pipeline_state_out, hidden_states, indexer_loss)
+            drafter = (self.dspark_inputs_embeds,) if dspark_enabled else ()
+            return tuple(tensor.contiguous() for tensor in (*decoder_outputs, *shared, *drafter))
         hidden_states, pre_mix = decoder_outputs[:2]
         hidden_states = self.norm(_hc_pre(hidden_states, pre_mix))
         return MoeModelOutputWithPast(last_hidden_state=hidden_states)
 
 
-def _dspark_sparse_moe_forward(
-        self: nn.Module,
-        hidden_states: torch.Tensor,
-        input_ids: torch.Tensor | None = None,
-        image_mask: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Drafter MoE forward that recomputes the shared expert in backward.
-
-    The routed-expert container performs the expert-parallel dispatch and
-    must not sit inside a recomputed region (its collectives would
-    interleave with FSDP backward collectives), but the shared expert is
-    purely local, so checkpointing it trims the drafter's resident
-    activations on the long flattened draft stream.
+def pipeline_state_layout(layers: Any, cut: int) -> tuple[tuple[str, int], ...]:
+    """Select published tensors with consumers beyond this pipeline cut.
 
     Args:
-        self: Bound HF MoE module (gate / experts / shared_experts).
-        hidden_states: ``[batch, seq, hidden]`` FFN input.
-        input_ids: Unused router-correction hook argument.
-        image_mask: Visual-token mask forwarded to the router.
-
-    Returns:
-        Combined routed plus shared expert output.
+        layers: All decoder layers in execution order.
+        cut: First layer on the receiving side of the boundary.
     """
-    del input_ids
-    batch_size, sequence_length, hidden_size = hidden_states.shape
-    _, weights, indices = self.gate(hidden_states, image_mask=image_mask)
-    routed = self.experts(hidden_states.view(-1, hidden_size), indices, weights)
-    if torch.is_grad_enabled() and self.training and hidden_states.device.type != "cpu":
-        shared = torch.utils.checkpoint.checkpoint(
-            self.shared_experts, hidden_states, use_reentrant=False)
-    else:
-        shared = self.shared_experts(hidden_states)
-    return routed.view(batch_size, sequence_length, hidden_size) + shared
+    entries = set()
+    for layer in list(layers)[cut:]:
+        attention = layer.self_attn
+        if not attention.compress_ratio:
+            continue
+        source = attention.kv_source_layer_idx
+        if source is not None and source < cut:
+            entries.add(("compressed_kv_by_source", source))
+            entries.add(("compressed_kv_offsets", source))
+            if attention.is_index_source:
+                entries.add(("index_key_by_source", source))
+        source = attention.index_source_layer_idx
+        if source is not None and source < cut:
+            entries.add(("topk_indices_by_source", source))
+        source = attention.candidate_source_layer_idx
+        if source is not None and source < cut and attention.is_index_source and attention.indexer.uses_candidates:
+            entries.add(("candidate_blocks_by_source", source))
+    return tuple(sorted(entries))
 
 
-def _build_dspark_mlp(config: Any) -> nn.Module:
-    """Build one DSpark-stage MoE FFN reusing the crop expert container."""
-    import copy  # local: config templates are cloned only when DSpark is on  # pylint: disable=C0415
+def pack_pipeline_state(state: SharedAttentionState, layout: tuple, reference: torch.Tensor,
+                        indexer_loss_enabled: bool) -> tuple:
+    """Only the Indexer KL objective differentiates through a shared index key.
 
-    dspark_config = copy.deepcopy(config)
-    experts = int(getattr(config, "v41_dspark_n_routed_experts", config.num_local_experts))
-    dspark_config.n_routed_experts = experts
-    dspark_config.num_local_experts = experts
-    dspark_config.num_experts_per_tok = int(getattr(config, "v41_dspark_top_k", config.num_experts_per_tok))
-    mlp = DeepseekV4DecoderLayer(dspark_config, 0).mlp
-    mlp.gate = DeepseekV41TopKRouter(dspark_config)
-    mlp.forward = MethodType(_dspark_sparse_moe_forward, mlp)
-    return mlp
+    Args:
+        state: Shared banks populated by the current microbatch.
+        layout: Ordered bank names and producer layer IDs.
+        reference: Tensor supplying the device for scalar offsets.
+        indexer_loss_enabled: Keep index-key gradients for the auxiliary KL loss.
+    """
+    values = []
+    for name, source in layout:
+        value = getattr(state, name)[source]
+        if name == "compressed_kv_offsets":
+            value = torch.tensor(value, device=reference.device, dtype=torch.int64)
+        if name == "index_key_by_source" and not indexer_loss_enabled:
+            value = value.detach()
+        values.append(value)
+    return tuple(values)
+
+
+def unpack_pipeline_state(values: tuple, layout: tuple) -> SharedAttentionState:
+    """Restore the published tensors required by this stage.
+
+    Args:
+        values: Boundary tensors ordered by producer and bank.
+        layout: Layout computed before the receiver prunes its layers.
+    """
+    state = SharedAttentionState()
+    if len(values) != len(layout):
+        raise ValueError("CSA2 pipeline shared-state tensor count does not match the partition")
+    for (name, source), value in zip(layout, values):
+        getattr(state, name)[source] = int(value.item()) if name == "compressed_kv_offsets" else value
+    return state
+
+
+def _prune_stage_inputs(backbone: nn.Module, partition: PipelinePartition) -> None:
+    """Retain stage-zero embeddings and any MPipe visual preprocessing replica."""
+    if partition.mpipe and backbone.vision is None:
+        raise ValueError("V4.1 MPipe requires a vision tower")
+    if (partition.mpipe or not partition.is_first) and not partition.preprocess_replica:
+        backbone.vision = backbone.aligner = None
+    if not partition.is_first:
+        backbone.embed_tokens = None
+        for name in ("image_start", "image_end", "image_newline"):
+            if hasattr(backbone, name):
+                setattr(backbone, name, None)
+
+
+def install_stage(model: nn.Module, partition: PipelinePartition) -> None:
+    """Prune endpoint ownership and install the V4.1 tensor boundary protocol.
+
+    Args:
+        model: Full V4.1 model before sharding and parameter materialization.
+        partition: Decoder range and endpoint ownership for this rank.
+    """
+    backbone = model.model
+    backbone.pipeline_dspark_enabled = getattr(model, "dspark", None) is not None
+    targets = tuple(getattr(model.config, "v41_dspark_target_layer_ids", ()) or ())
+    if backbone.pipeline_dspark_enabled and not partition.is_last:
+        if any(partition.start <= target < partition.stop for target in targets):
+            raise ValueError("DSpark target layers must all belong to the final pipeline stage")
+        model.dspark = None
+    _prune_stage_inputs(backbone, partition)
+    protocols = {_uses_shifted_mhc(layer) for layer in backbone.layers}
+    if len(protocols) != 1:
+        raise ValueError("shifted mHC must replace every V4.1 layer in a pipeline")
+    backbone.pipeline_boundary_width = 5 if protocols.pop() else 2
+    backbone.dspark_target_hiddens = None
+    backbone.pipeline_state_in = pipeline_state_layout(backbone.layers, partition.start)
+    backbone.pipeline_state_out = pipeline_state_layout(backbone.layers, partition.stop)
+    backbone.pipeline_partition = partition
+    if not partition.is_last:
+        backbone.norm = None
+        model.lm_head = None
+
+
+def _register_local_endpoints(model: nn.Module, parts: tuple[nn.Module, ...]) -> None:
+    """Merge stage-owned endpoints without changing their checkpoint names."""
+    first = parts[0].model
+    model.model.embed_tokens = first.embed_tokens
+    if not first.pipeline_partition.mpipe:
+        model.model.vision = first.vision
+        model.model.aligner = first.aligner
+        for name in ("image_start", "image_end", "image_newline"):
+            if getattr(first, name, None) is not None:
+                setattr(model.model, name, getattr(first, name))
+    model.model.layers = nn.ModuleDict({key: layer for part in parts for key, layer in part.model.layers.items()})
+    model.model.norm = parts[-1].model.norm
+    model.lm_head = parts[-1].lm_head
+    model.dspark = parts[-1].dspark
+
+
+class _LocalChunks(nn.Module):
+    """Register stage-owned layers/endpoints under their original checkpoint FQNs.
+
+    The schedule runs the independent FSDP roots in `parts`. Keeping them in a
+    tuple avoids registering a second, chunk-prefixed name for every parameter.
+    """
+
+    def __init__(self, parts: tuple[nn.Module, ...], pp_group: dist.ProcessGroup) -> None:
+        super().__init__()
+        self.parts = parts
+        self.config = parts[0].config
+        self._hp_pipeline_partition = parts[-1]._hp_pipeline_partition  # pylint: disable=protected-access
+        self.model = nn.Module()
+        _register_local_endpoints(self, parts)
+        first = parts[0].model
+        self._replica_keys = set()
+        chunk_parameters = [(name, param) for part in parts for name, param in part.named_parameters()]
+        if first.pipeline_partition.mpipe:
+            self._detach_visual_preprocess(first)
+            chunk_parameters = [(n, p) for n, p in chunk_parameters if n not in self._replica_keys]
+        owned = dict(self.named_parameters())
+        if len(owned) != len(chunk_parameters) or any(owned.get(name) is not param for name, param in chunk_parameters):
+            raise ValueError("V4.1 virtual chunks must partition the rank's model parameters under unique global names")
+        self._collect_load_metadata(pp_group)
+        states = [get_model_external_state(part) for part in parts]
+        if states[0] is not None:
+            self._hp_external_state = HostEngramState(
+                self, {name: table for state in states for name, table in state.tables.items()}, states[0].mesh_context,
+            )
+            self._hp_external_state.check_identities()
+
+    def _detach_visual_preprocess(self, first: nn.Module) -> None:
+        """Give the visual FSDP units their own execution root and stage-zero checkpoint ownership."""
+        self._visual_modules = (first.vision, first.aligner)
+        if first.pipeline_partition.is_first:
+            self.model.vision, self.model.aligner = first.vision, first.aligner
+            self.model.image_start, self.model.image_end = first.image_start, first.image_end
+            self.model.image_newline = first.image_newline
+        else:
+            # Only stage zero checkpoints and optimizes the visual weights.
+            self._replica_keys = {f"model.{name}.{key}" for name in ("vision", "aligner")
+                                  for key in getattr(first, name).state_dict()}
+        # The transpose prefix runs first. Avoid making a visual FSDP unit a child
+        # of a decoder execution root that will initialize its own HSDP scheduler.
+        first.vision = first.aligner = None
+
+    def build_mpipe_preprocess(self) -> nn.Module:
+        """Bind the visual execution replica after FSDP and weight loading."""
+        return _MPipeVision(*self._visual_modules, self.config.hidden_size)
+
+    def _collect_load_metadata(self, pp_group: dist.ProcessGroup) -> None:
+        """Merge weight-loading reports only for keys unused across all stages."""
+        reports = [getattr(part, "_hp_checkpoint_load_report", None) for part in self.parts]
+        if all(report is None for report in reports):
+            return
+        if any(report is None for report in reports):
+            raise ValueError("Virtual stages must use the same pretrained-weight loading policy")
+        # A source key is unexpected only when no virtual stage on any PP rank consumed it.
+        unused = set.intersection(*(set(report.unexpected_keys) for report in reports))
+        unused_by_rank = [None] * dist.get_world_size(pp_group)
+        dist.all_gather_object(unused_by_rank, unused, group=pp_group)
+        self._hp_checkpoint_load_report = LoadReport(
+            loaded_keys=tuple(sorted({key for report in reports for key in report.loaded_keys} - self._replica_keys)),
+            missing_keys=tuple(sorted({key for report in reports for key in report.missing_keys} - self._replica_keys)),
+            unexpected_keys=tuple(sorted(set.intersection(*unused_by_rank))),
+        )
+        self._weight_conversions = [
+            transform for part in self.parts for transform in (getattr(part, "_weight_conversions", None) or ())
+        ]
+
+    def train(self, mode: bool = True) -> nn.Module:
+        """Set training mode on the execution roots as well as their shared children.
+
+        Args:
+            mode: Whether to enable training.
+        """
+        for part in self.parts:
+            part.train(mode)
+        if self._replica_keys:
+            for module in self._visual_modules:
+                module.train(mode)
+        return super().train(mode)
+
+
+def get_pipeline_spec() -> PipelineAdapterSpec:
+    """Return the V4.1 decoder partition provider."""
+    return PipelineAdapterSpec("model.layers", install_stage, _LocalChunks)
+
+
+class DSparkMoE(nn.Module):
+    """Keep draft expert dispatch outside the recomputed shared projection."""
+
+    def __init__(self, config: Any) -> None:
+        """Use the drafter's expert count, top-k and HF shared MLP precision."""
+        super().__init__()
+        draft = copy.deepcopy(config)
+        draft.num_local_experts = int(getattr(config, "v41_dspark_n_routed_experts", config.num_local_experts))
+        draft.n_routed_experts = draft.num_local_experts
+        draft.num_experts_per_tok = int(getattr(config, "v41_dspark_top_k", config.num_experts_per_tok))
+        self.is_hash = False
+        self.gate = deepseek_v41_gate(config=draft)
+        self.experts = DeepseekV4Experts(draft)
+        self.shared_experts = DeepseekV4MLP(draft)
+
+    def forward(
+            self,
+            hidden_states: torch.Tensor,
+            input_ids: torch.Tensor | None = None,
+            image_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Drafter MoE forward that recomputes the shared expert in backward.
+
+        The routed-expert container performs the expert-parallel dispatch and
+        must not sit inside a recomputed region (its collectives would
+        interleave with FSDP backward collectives), but the shared expert is
+        purely local, so checkpointing it trims the drafter's resident
+        activations on the long flattened draft stream.
+
+        Args:
+            hidden_states: ``[batch, seq, hidden]`` FFN input.
+            input_ids: Unused router-correction hook argument.
+            image_mask: Visual-token mask forwarded to the router.
+
+        Returns:
+            Combined routed plus shared expert output.
+        """
+        del input_ids
+        batch_size, sequence_length, hidden_size = hidden_states.shape
+        _, weights, indices = self.gate(hidden_states, image_mask=image_mask)
+        routed = self.experts(hidden_states.view(-1, hidden_size), indices, weights)
+        if torch.is_grad_enabled() and self.training and hidden_states.device.type != "cpu":
+            shared = torch.utils.checkpoint.checkpoint(
+                self.shared_experts, hidden_states, use_reentrant=False)
+        else:
+            shared = self.shared_experts(hidden_states)
+        return routed.view(batch_size, sequence_length, hidden_size) + shared
+
+
+def _checkpoint(function: Callable, *args: Any) -> Any:
+    """Activation-checkpoint on device; run directly on CPU.
+
+    Non-reentrant checkpoint replays the device autocast state when it
+    recomputes, which initializes the accelerator. On a CPU-only host that
+    has ``torch_npu`` installed (the CI unit-test image) that lazy
+    initialization raises. Checkpointing is a device-memory optimization
+    with no benefit on CPU, so the function runs directly there; the
+    autograd result is identical either way.
+    """
+    on_device = any(isinstance(arg, torch.Tensor) and arg.device.type != "cpu"
+                    for arg in args)
+    if on_device:
+        return torch.utils.checkpoint.checkpoint(function, *args, use_reentrant=False)
+    return function(*args)
+
+
+class DSparkMarkovHead(nn.Module):
+    """Low-rank 2-gram head biasing draft logits with the previous token."""
+
+    def __init__(self, vocab_size: int, markov_rank: int) -> None:
+        """Create the tied-rank embedding and output projections."""
+        super().__init__()
+        self.embed = nn.Embedding(vocab_size, markov_rank)
+        self.head = nn.Linear(markov_rank, vocab_size, bias=False)
+
+    def forward(self, token_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the vocabulary bias and the rank-space embedding.
+
+        Args:
+            token_ids: Teacher-forced tokens preceding each draft position.
+        """
+        embedded = self.embed(token_ids)
+        return self.head(embedded), embedded
+
+
+class DSparkConfidenceHead(nn.Module):
+    """FP32 acceptance-probability head over hidden and Markov features."""
+
+    def __init__(self, input_dim: int) -> None:
+        """Create the FP32 scalar projection."""
+        super().__init__()
+        self.proj = nn.Linear(input_dim, 1, bias=False, dtype=torch.float32)
+
+    def forward(self, hidden: torch.Tensor, markov_embed: torch.Tensor) -> torch.Tensor:
+        """Return per-position confidence logits in FP32.
+
+        Args:
+            hidden: Draft hidden states.
+            markov_embed: Embeddings of the preceding tokens.
+        """
+        joined = torch.cat([hidden, markov_embed], dim=-1)
+        return self.proj(joined.float()).squeeze(-1)
+
+
+class DSparkMhc(PipelinedMhcModule):
+    """Apply public mHC math to the drafter's learned RMSNorm and stage-specific initialization."""
+
+    def __init__(self, config: Any) -> None:
+        """Preserve the draft parameter creation order even under HF empty-weight construction."""
+        source = nn.Module()
+        source.hc_mult = int(config.hc_mult)
+        source.hc_sinkhorn_iters = int(config.hc_sinkhorn_iters)
+        source.hc_eps = float(config.hc_eps)
+        width = source.hc_mult * config.hidden_size
+        count = (source.hc_mult + 2) * source.hc_mult
+        source.input_norm = nn.RMSNorm(width, eps=config.rms_norm_eps)
+        source.fn = nn.Parameter(torch.randn(count, width) * float(config.initializer_range))
+        source.base = nn.Parameter(torch.zeros(count))
+        source.scale = nn.Parameter(torch.ones(3))
+        super().__init__(module=source)
+
+
+class DSparkStage(nn.Module):
+    """One trainable DSpark Transformer stage with pipelined-mHC semantics."""
+
+    def __init__(self, config: Any, mlp_factory: Any) -> None:
+        """Create the stage from the shared crop configuration.
+
+        Args:
+            config: Crop configuration carrying ``v41_dspark_*`` fields.
+            mlp_factory: Zero-argument callable building the stage MoE FFN.
+        """
+        super().__init__()
+        self.hc_mult = int(config.hc_mult)
+        self.attn_hc = DSparkMhc(config)
+        self.ffn_hc = DSparkMhc(config)
+        self.input_layernorm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.post_attention_layernorm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.self_attn = DSparkDraftAttention(config)
+        self.mlp = mlp_factory()
+
+    def _pre_ffn(
+            self,
+            hidden_streams: torch.Tensor,
+            pre_mix: torch.Tensor,
+            main_states: torch.Tensor,
+            rope_cos: torch.Tensor,
+            rope_sin: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run the communication-free stage prefix up to the FFN input.
+
+        Kept separate so activation checkpointing can recompute it without
+        replaying the draft-MoE dispatch: collectives inside a recomputed
+        region interleave with FSDP's backward collectives and deadlock
+        across ranks.
+
+        Args:
+            hidden_streams: ``[batch, seq, block, streams, hidden]`` input.
+            pre_mix: Previous-stage mHC pre-mix coefficients.
+            main_states: Stage KV source stream.
+            rope_cos: Rotary cosine table.
+            rope_sin: Rotary sine table.
+
+        Returns:
+            Post-attention flat stream, FFN input, and the mHC pre/post/
+            combine coefficients of the FFN half.
+        """
+        batch, seq, block, streams, hidden = hidden_streams.shape
+        flat = hidden_streams.reshape(batch, seq * block, streams, hidden)
+        residual = flat
+        attn_pre, attn_post, attn_comb = self.attn_hc(flat)
+        collapsed = (pre_mix.unsqueeze(-1) * flat.float()).sum(dim=2).to(flat.dtype)
+        attn_input = self.input_layernorm(collapsed).view(batch, seq, block, hidden)
+        attn_output = self.self_attn(attn_input, main_states, rope_cos, rope_sin)
+        flat = pipelined_mhc_post(attn_output.reshape(batch, seq * block, hidden), residual, attn_post, attn_comb)
+        ffn_pre, ffn_post, ffn_comb = self.ffn_hc(flat)
+        collapsed = (attn_pre.unsqueeze(-1) * flat.float()).sum(dim=2).to(flat.dtype)
+        ffn_input = self.post_attention_layernorm(collapsed)
+        return flat, ffn_input, ffn_pre, ffn_post, ffn_comb
+
+    def forward(
+            self,
+            hidden_streams: torch.Tensor,
+            pre_mix: torch.Tensor,
+            main_states: torch.Tensor,
+            rope_cos: torch.Tensor,
+            rope_sin: torch.Tensor,
+            input_ids: torch.Tensor,
+            use_checkpoint: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run one DSpark stage over the flattened draft stream.
+
+        Args:
+            hidden_streams: ``[batch, seq, block, streams, hidden]`` input.
+            pre_mix: Previous-stage mHC pre-mix coefficients.
+            main_states: Stage KV source stream.
+            rope_cos: Rotary cosine table.
+            rope_sin: Rotary sine table.
+            input_ids: Flattened draft token ids for the MoE router.
+            use_checkpoint: Recompute the communication-free prefix in
+                backward instead of storing its activations.
+
+        Returns:
+            Updated hidden streams and the FFN-half pre-mix coefficients.
+        """
+        batch, seq, block, streams, hidden = hidden_streams.shape
+        if use_checkpoint:
+            flat, ffn_input, ffn_pre, ffn_post, ffn_comb = _checkpoint(
+                self._pre_ffn, hidden_streams, pre_mix, main_states,
+                rope_cos, rope_sin)
+        else:
+            flat, ffn_input, ffn_pre, ffn_post, ffn_comb = self._pre_ffn(
+                hidden_streams, pre_mix, main_states, rope_cos, rope_sin)
+        ffn_output = self.mlp(ffn_input, input_ids=input_ids)
+        flat = pipelined_mhc_post(ffn_output, flat, ffn_post, ffn_comb)
+        return flat.view(batch, seq, block, streams, hidden), ffn_pre
+
+
+class DeepseekV41DSpark(nn.Module):
+    """Draft future tokens from detached backbone states with Markov and confidence heads.
+
+    Each draft attends to a sliding window of backbone keys. The Markov head
+    models dependencies within a draft block under teacher forcing. Training
+    uses token-weighted cross-entropy and confidence BCE with configurable
+    coefficients, without materializing FP4/FP8 scale companions.
+    """
+
+    def __init__(self, config: Any, mlp_factory: Any) -> None:
+        """Create ``num_stages`` DSpark stages plus entry/exit components."""
+        super().__init__()
+        self.block_size = int(config.v41_dspark_block_size)
+        self.noise_token_id = int(config.v41_dspark_noise_token_id)
+        self.num_targets = len(tuple(config.v41_dspark_target_layer_ids))
+        self.hc_mult = int(config.hc_mult)
+        self.rope_theta = float(config.rope_theta)
+        self.head_dim = int(config.head_dim)
+        self.rope_dim = int(round(self.head_dim * float(config.partial_rotary_factor)))
+        self.confidence_coeff = float(config.v41_dspark_confidence_coeff)
+        # Sequence-chunk granularity of the draft objective: smaller chunks
+        # lower the vocabulary-logits peak at the cost of more recompute
+        # rounds; the loss value itself is chunking-invariant.
+        self.loss_chunk_size = int(getattr(config, "v41_dspark_loss_chunk_size", 64) or 64)
+        if self.block_size <= 0 or self.num_targets == 0:
+            raise ValueError("DSpark requires a positive block size and target layers")
+        hidden = int(config.hidden_size)
+        self.main_proj = nn.Linear(hidden * self.num_targets, hidden, bias=False)
+        self.main_norm = nn.RMSNorm(hidden, eps=config.rms_norm_eps)
+        depth = int(config.v41_dspark_depth)
+        self.stages = nn.ModuleList(DSparkStage(config, mlp_factory) for _ in range(depth))
+        # v1 deviation (recorded): the released checkpoint feeds the noise
+        # placeholder through the tied backbone embedding row; a drafter-owned
+        # vector is training-equivalent and avoids sharded-embedding lookups
+        # from the frozen tied table.
+        # An all-zero noise vector puts zero vectors through the stage
+        # RMSNorms, whose backward scales like 1/sqrt(eps) and compounds
+        # across stages into overflow-level gradients.
+        self.noise_embedding = nn.Parameter(
+            torch.randn(hidden) * float(config.initializer_range))
+        self.norm = nn.RMSNorm(hidden, eps=config.rms_norm_eps)
+        self.markov_head = DSparkMarkovHead(int(config.vocab_size), int(config.v41_dspark_markov_rank))
+        self.confidence_head = DSparkConfidenceHead(hidden + int(config.v41_dspark_markov_rank))
+
+    def _rope_tables(self, seq: int, device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        """Build cosine/sine tables over backbone positions."""
+        half = self.rope_dim // 2
+        inv_freq = 1.0 / (
+            self.rope_theta ** (torch.arange(0, half, device=device, dtype=torch.float32) / half)
+        )
+        angles = torch.arange(seq, device=device, dtype=torch.float32)[:, None] * inv_freq[None, :]
+        emb = torch.cat([angles, angles], dim=-1)
+        return emb.cos()[None].to(dtype), emb.sin()[None].to(dtype)
+
+    def init_weights(self, std: float) -> None:
+        """Deterministically initialize drafter-owned bare parameters.
+
+        Meta-device construction discards __init__-time values, and these
+        parameters are replicated across data-parallel ranks, so every
+        rank must draw identical values; fixed-seed CPU generators
+        provide that.
+
+        Args:
+            std: Backbone initializer range for the random draws.
+        """
+        def _local(parameter: torch.Tensor) -> torch.Tensor:
+            return parameter.to_local() if hasattr(parameter, "to_local") else parameter
+
+        def _fill(parameter: torch.Tensor, seed: int) -> None:
+            target = _local(parameter)
+            # A replicated local equals the full shape and must draw the
+            # same values on every rank; a dp-sharded local holds a
+            # distinct slice, so an independent per-rank stream is valid.
+            if tuple(target.shape) != tuple(parameter.shape):
+                rank = (torch.distributed.get_rank()
+                        if torch.distributed.is_initialized() else 0)
+                seed = seed + 7919 * (rank + 1)
+            generator = torch.Generator().manual_seed(seed)
+            values = torch.randn(target.shape, generator=generator) * std
+            with torch.no_grad():
+                target.copy_(values.to(target.device, target.dtype))
+
+        _fill(self.noise_embedding, 0x44530001)
+        for index, stage in enumerate(self.stages):
+            _fill(stage.attn_hc.fn, 0x44530100 + index)
+            _fill(stage.ffn_hc.fn, 0x44530200 + index)
+            with torch.no_grad():
+                _local(stage.attn_hc.base).zero_()
+                _local(stage.ffn_hc.base).zero_()
+                _local(stage.attn_hc.scale).fill_(1.0)
+                _local(stage.ffn_hc.scale).fill_(1.0)
+                _local(stage.self_attn.attn_sink).zero_()
+
+    def forward(
+            self,
+            target_hiddens: list[torch.Tensor],
+            input_ids: torch.Tensor,
+            labels: torch.Tensor | None,
+            inputs_embeds: torch.Tensor,
+            lm_head: nn.Linear,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Compute the DSpark draft objective for one batch.
+
+        Args:
+            target_hiddens: Detached collapsed backbone hiddens, one per
+                configured target layer, each ``[batch, seq, hidden]``.
+            input_ids: ``[batch, seq]`` backbone input tokens.
+            labels: Optional ``[batch, seq]`` supervised labels with
+                ``IGNORE_INDEX`` holes; ``None`` supervises every position
+                from ``input_ids`` (full LM-draft objective).
+            embed_tokens: Backbone embedding tied into the drafter.
+            lm_head: Backbone output head tied into the drafter.
+
+        Returns:
+            The scalar DSpark loss and a metrics dictionary.
+        """
+        if any(hidden.requires_grad for hidden in target_hiddens):
+            raise ValueError("DSpark target hiddens must be detached from the backbone")
+        batch, seq = input_ids.shape
+        block = self.block_size
+        device = input_ids.device
+        main_states = self.main_norm(self.main_proj(torch.cat(target_hiddens, dim=-1)))
+
+        # Tied-but-frozen backbone surfaces: the drafter reuses the backbone
+        # token embeddings (already computed by the backbone forward, handed
+        # over detached) and the frozen output head; the report forbids DSpark
+        # gradients from reaching the backbone.
+        if inputs_embeds.requires_grad:
+            raise ValueError("DSpark inputs_embeds must be detached from the backbone")
+        token_embeddings = inputs_embeds
+        noise = self.noise_embedding.to(token_embeddings.dtype)
+        draft = torch.empty(batch, seq, block, token_embeddings.shape[-1],
+                            dtype=token_embeddings.dtype, device=device)
+        draft[:, :, 0] = token_embeddings
+        draft[:, :, 1:] = noise
+        streams = draft.unsqueeze(3).expand(-1, -1, -1, self.hc_mult, -1).contiguous()
+        pre_mix = streams.new_zeros(batch, seq * block, self.hc_mult, dtype=torch.float32)
+        pre_mix[:, :, 0] = 1.0
+        rope_cos, rope_sin = self._rope_tables(seq, device, token_embeddings.dtype)
+        draft_ids = input_ids.unsqueeze(-1).expand(-1, -1, block).reshape(batch, seq * block)
+        # The flattened draft stream (seq x block positions, hc streams) makes
+        # stage activations the dominant memory term; each stage recomputes
+        # its communication-free prefix in backward while the draft-MoE
+        # dispatch stays outside the recomputed region (DSparkStage._pre_ffn).
+        gradient_active = torch.is_grad_enabled() and self.training
+        for stage in self.stages:
+            streams, pre_mix = stage(streams, pre_mix, main_states, rope_cos,
+                                     rope_sin, draft_ids, use_checkpoint=gradient_active)
+
+        def _collapse(streams_in: torch.Tensor, pre_mix_in: torch.Tensor) -> torch.Tensor:
+            merged = (pre_mix_in.unsqueeze(-1)
+                      * streams_in.reshape(batch, seq * block, self.hc_mult, -1).float())
+            merged = merged.sum(dim=2).to(streams_in.dtype).view(batch, seq, block, -1)
+            return self.norm(merged)
+
+        # The fp32 merge buffer otherwise stays resident for the norm
+        # backward; recomputing it is cheap and communication-free.
+        if gradient_active:
+            hidden_out = _checkpoint(_collapse, streams, pre_mix)
+        else:
+            hidden_out = _collapse(streams, pre_mix)
+
+        # Teacher-forced targets: draft offset j at position t predicts the
+        # token at t + 1 + j; the Markov head is conditioned on t + j.  When
+        # the trainer keeps labels on the loss-only path (the model never sees
+        # them), the drafter supervises every next token from input_ids — the
+        # standard LM-draft objective; labels only add the SFT ignore mask.
+        pad_ids = functional.pad(input_ids, (0, block), value=self.noise_token_id)
+        offsets = torch.arange(block, device=device)
+        gather = torch.arange(seq, device=device)[:, None] + offsets[None, :]
+        gather_flat = gather.reshape(1, -1).expand(batch, -1)
+        markov_inputs = pad_ids.gather(1, gather_flat).view(batch, seq, block)
+        # Draft targets always come from input_ids: offset j at position t
+        # predicts input_ids[t + 1 + j].  Trainer labels are already shifted
+        # (labels[t] supervises input_ids[t + 1]), so they must not be
+        # gathered as values; they only contribute the SFT ignore mask,
+        # aligned via labels[t + j] <-> input_ids[t + 1 + j].
+        pad_target_ids = functional.pad(input_ids, (0, block), value=IGNORE_INDEX)
+        targets = pad_target_ids.gather(1, (gather + 1).reshape(1, -1).expand(batch, -1)).view(batch, seq, block)
+        if labels is not None:
+            pad_label_mask = functional.pad(labels, (0, block), value=IGNORE_INDEX)
+            label_mask = pad_label_mask.gather(1, gather_flat).view(batch, seq, block) == IGNORE_INDEX
+            targets = targets.masked_fill(label_mask, IGNORE_INDEX)
+
+        # Sequence-chunked objective: the [batch, seq, block, vocab] draft
+        # logits are never materialized whole.  Each chunk recomputes its
+        # logits inside activation checkpointing, bounding the vocabulary
+        # spike to one chunk (same technique as the repository chunk loss).
+        # The tied head may live as a sharded distributed tensor once it owns
+        # an FSDP unit; gather one frozen full copy for the draft projection.
+        raw_head_weight = lm_head.weight
+        if hasattr(raw_head_weight, "full_tensor"):
+            raw_head_weight = raw_head_weight.full_tensor()
+        head_weight = raw_head_weight.detach()
+        chunk = self.loss_chunk_size
+
+        def _chunk_objective(hidden_chunk, markov_chunk, target_chunk):
+            markov_bias, markov_embed = self.markov_head(markov_chunk)
+            logits = functional.linear(hidden_chunk, head_weight) + markov_bias  # pylint: disable=not-callable
+            chunk_mask = target_chunk != IGNORE_INDEX
+            ce_sum = functional.cross_entropy(
+                logits.reshape(-1, logits.shape[-1]).float(),
+                target_chunk.reshape(-1),
+                ignore_index=IGNORE_INDEX,
+                reduction="sum",
+            )
+            with torch.no_grad():
+                hit_sum = ((logits.argmax(dim=-1) == target_chunk) & chunk_mask).sum()
+            confidence = self.confidence_head(hidden_chunk, markov_embed)
+            if bool(chunk_mask.any()):
+                with torch.no_grad():
+                    chunk_hits = (logits.argmax(dim=-1) == target_chunk) & chunk_mask
+                bce_sum = functional.binary_cross_entropy_with_logits(
+                    confidence[chunk_mask], chunk_hits[chunk_mask].float(), reduction="sum"
+                )
+            else:
+                bce_sum = confidence.sum() * 0.0
+            return ce_sum, bce_sum, hit_sum.float()
+
+        ce_total = hidden_out.new_zeros((), dtype=torch.float32)
+        bce_total = hidden_out.new_zeros((), dtype=torch.float32)
+        hit_total = hidden_out.new_zeros((), dtype=torch.float32)
+        for start in range(0, seq, chunk):
+            stop = min(start + chunk, seq)
+            ce_sum, bce_sum, hit_sum = _checkpoint(
+                _chunk_objective,
+                hidden_out[:, start:stop],
+                markov_inputs[:, start:stop],
+                targets[:, start:stop],
+            )
+            ce_total = ce_total + ce_sum
+            bce_total = bce_total + bce_sum
+            hit_total = hit_total + hit_sum
+        supervised = (targets != IGNORE_INDEX).sum()
+        denominator = supervised.clamp(min=1).float()
+        draft_ce = ce_total / denominator
+        confidence_bce = bce_total / denominator
+        loss = draft_ce + self.confidence_coeff * confidence_bce
+        accuracy = (hit_total / denominator).detach()
+        metrics = {
+            "dspark_ce": draft_ce.detach(),
+            "dspark_confidence_bce": confidence_bce.detach(),
+            "dspark_draft_accuracy": accuracy,
+            "dspark_supervised_tokens": supervised.detach(),
+        }
+        return loss, metrics
 
 
 class DeepseekV41CroppedForCausalLM(DeepseekV4ForCausalLM):
@@ -1275,25 +2029,32 @@ class DeepseekV41CroppedForCausalLM(DeepseekV4ForCausalLM):
 class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
     """Causal-LM facade shared by full and validation-crop configurations."""
 
+    supports_chunked_loss = True
+    _no_split_modules = ["DeepseekV41DecoderLayer"]
+    _can_record_outputs = {**DeepseekV4ForCausalLM._can_record_outputs, "hidden_states": DeepseekV41DecoderLayer}
+
     @classmethod
     def _can_set_experts_implementation(cls) -> bool:
         """Keep the facade's backend capabilities consistent with its backbone."""
         return DeepseekV4ForCausalLM._can_set_experts_implementation()
 
-    def __init__(self, config: Any) -> None:
+    def __init__(
+        self, config: Any, *, context: Mapping[str, Any] | None = None,
+        options: DeepseekV41BuildOptions | None = None,
+    ) -> None:
         """Create the configured backbone and unchanged causal-LM facade."""
         DeepseekV4PreTrainedModel.__init__(self, config)  # pylint: disable=non-parent-init-called
-        self.model = DeepseekV41Model(config)
+        self.model = DeepseekV41Model(config, context=context, options=options)
         self.model_mode = self.model.model_mode
         self.vocab_size = config.vocab_size
-        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        self.lm_head = CausalLMHead(config=config, context=context)
         self.router_aux_loss_coef = config.router_aux_loss_coef
         self.num_experts = config.num_local_experts
         self.num_experts_per_tok = config.num_experts_per_tok
         self.dspark = None
         self.dspark_loss_coeff = 0.0
         if int(getattr(config, "v41_dspark_depth", 0) or 0) > 0:
-            self.dspark = DeepseekV41DSpark(config, mlp_factory=lambda: _build_dspark_mlp(config))
+            self.dspark = DeepseekV41DSpark(config, mlp_factory=partial(DSparkMoE, config))
             self.dspark_loss_coeff = float(getattr(config, "v41_dspark_loss_coeff", 1.0))
         self.post_init()
 
@@ -1307,6 +2068,28 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
             return
         super()._init_weights(module)
         _initialize_v41_owned_module(module, self.config.initializer_range)
+
+    def _forward_chunked(
+            self, *, chunk_loss_targets: torch.Tensor, chunk_loss_mask: torch.Tensor | None,
+            chunk_loss_chunk_size: int, chunk_loss_ignore_index: int, **inputs: Any,
+    ) -> ChunkedCausalLMOutput:
+        """Pass aligned targets to the shared head without materializing full logits."""
+        if inputs.get("past_key_values") is not None or inputs.get("use_cache"):
+            raise ValueError("Chunk Loss does not support KV cache")
+        if inputs.pop("return_dict", True) is False:
+            raise ValueError("Chunk Loss requires return_dict=True")
+        logits_to_keep = inputs.pop("logits_to_keep", 0)
+        if isinstance(logits_to_keep, torch.Tensor) or logits_to_keep != 0:
+            raise ValueError("Chunk Loss requires logits_to_keep=0")
+        inputs["use_cache"] = False
+        outputs = self.model(**inputs)
+        result = self.lm_head(
+            outputs.last_hidden_state, targets=chunk_loss_targets, loss_mask=chunk_loss_mask,
+            chunk_size=chunk_loss_chunk_size, ignore_index=chunk_loss_ignore_index,
+        )
+        result.hidden_states = outputs.hidden_states
+        result.attentions = outputs.attentions
+        return result
 
     def forward(
             self,
@@ -1325,6 +2108,14 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
             The causal-LM output with the DSpark objective folded into
             ``loss`` and drafter metrics attached when enabled.
         """
+        partition = getattr(self.model, "pipeline_partition", None)
+        if partition is not None and not partition.is_last:
+            for name in ("shift_labels", "loss_mask", "chunk_loss_targets", "chunk_loss_mask",
+                         "chunk_loss_chunk_size", "chunk_loss_ignore_index"):
+                kwargs.pop(name, None)
+            return self.model(input_ids=input_ids, **kwargs)
+        if "chunk_loss_targets" in kwargs:
+            return self._forward_chunked(input_ids=input_ids, **kwargs)
         outputs = super().forward(input_ids=input_ids, labels=labels, **kwargs)
         # The trainer may keep labels on its loss-only path, so the drafter
         # must not depend on them: it supervises from input_ids when absent.
@@ -1362,13 +2153,60 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
         return cls(config)
 
 
+def load_model(
+        config: dict[str, Any],
+        engram_assets_path: str,
+        config_path: str | None = None,
+        *,
+        build_options: dict[str, Any] | None = None,
+        load_base_model: bool = False,
+        verify_hf_weights: str | None = None,
+        **kwargs: Any,
+) -> PreTrainedModel:
+    """Build the V4.1 training model from a recipe and optional HF weights.
+
+    Args:
+        config: Model dimensions, layer roles, router and Engram settings.
+        engram_assets_path: Engram assets matching the recipe.
+        config_path: Local HF directory for weights or code generation.
+        build_options: Component selectors. Omit for legacy replacement plans.
+        load_base_model: Initialize from the weights at config_path.
+        verify_hf_weights: Optional report directory for HF weight checks.
+        **kwargs: Trainer topology, precision and other shared builder options.
+    """
+    if load_base_model and not config_path:
+        raise ValueError("load_base_model requires config_path")
+    if verify_hf_weights is not None and not load_base_model:
+        raise ValueError("verify_hf_weights requires load_base_model=true")
+
+    model_config = build_config(config, engram_assets_path, config_path)
+    kwargs.setdefault("torch_dtype", "bfloat16")
+    kwargs.setdefault("model_init_dtype", "float32")
+    kwargs.setdefault("attn_implementation", "eager")
+    if build_options is not None:
+        options = DeepseekV41BuildOptions(**build_options)
+        kwargs["model_factory"] = partial(DeepseekV41ForCausalLM, options=options)
+    if not load_base_model:
+        return HyperAutoModelForCausalLM.from_config(model_config, **kwargs)
+    return load_hf_weights(model_config, config_path, verify_hf_weights=verify_hf_weights, **kwargs)
+
+
 __all__ = [
+    "build_config",
+    "load_model",
+    "DeepseekV41DSpark",
+    "DSparkStage",
+    "DeepseekV41VisionTower",
+    "DeepseekV41VisionBlock",
+    "DeepseekV41VisionAligner",
     "DeepseekV41Attention",
     "DeepseekV41Engram",
     "DeepseekV41ForCausalLM",
     "DeepseekV41Indexer",
     "DeepseekV41Model",
+    "DeepseekV41DecoderLayer",
+    "DeepseekV41MoE",
     "DeepseekV41PipelinedHyperConnection",
-    "DeepseekV41TopKRouter",
+    "deepseek_v41_gate",
     "SharedAttentionState",
 ]

@@ -233,8 +233,7 @@ logical shape and owner interval; ordinary shape validation and DCP region plann
 Explicit owner-local views use DCP even when the
 legacy HF loader is selected.
 
-The HF reader also accepts an optional `engram_host_rows.json` produced by
-`hyper_parallel/models/deepseek_v41/tools/prepare_engram_host_rows.py`. It replaces a table's source
+The HF reader also accepts an optional `engram_host_rows.json` manifest. It replaces a table's source
 metadata with FP32 row chunks and their file/key locations. The same reader and DCP load handle dense
 and fragmented Host weights. Remap axis mappings are split at source chunk boundaries and use offsets
 local to each fragment file; target owner rows and padding handling are unchanged. Deferred whole-tensor

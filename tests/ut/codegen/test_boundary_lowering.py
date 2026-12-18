@@ -1621,6 +1621,36 @@ def test_model_adapter_replacement_keeps_declared_factory_contract():
     assert rules[0].replace_target == meta.module_overrides[0]["replacement_target"]
 
 
+def test_vision_parallel_replacement_keeps_declared_factory() -> None:
+    """Feature: Codegen for model-owned encoder parallelism.
+    Description: Resolve the observed V4.1 classmethod construction after moving the factory.
+    Expectation: The generated wrapper calls the original factory with its source module.
+    """
+    module = "hyper_parallel.models.deepseek_v41.components.vision_attention"
+    observed = f"{module}.DeepseekV41EncoderParallelAttention"
+    declared = f"{module}.replace_vision_attention"
+    meta = SimpleNamespace(
+        module_overrides=[{
+            "factory": observed,
+            "replacement_target": declared,
+            "module_type": "hyper_parallel.models.deepseek_v41.components.vision_attention.DeepseekV41VisionAttention",
+            "fqns": ["model.vision.blocks.0.attn"],
+            "construction": {"implementation": observed},
+        }],
+        injections=[],
+    )
+
+    rules = collect_source_observations(meta)
+    assert len(rules) == 1
+    rule = rules[0]
+    assert rule.replace_target == declared
+    spec = observed_constructor_spec(rule)
+    assert spec is not None
+    assert spec.new_ctor == "replace_vision_attention"
+    assert spec.mode == "wrap_source"
+    assert spec.defer_to_fqns
+
+
 def test_imported_cp_host_and_boundary_share_one_forward_impl():
     """CP dispatch and boundary lowering compose into one implementation."""
     patches = InlinePatchSet(

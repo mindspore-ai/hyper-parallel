@@ -27,11 +27,10 @@ from hyper_parallel.distributed.encoder_parallel.config import EncoderParallelCo
 from hyper_parallel.distributed.encoder_parallel.contracts import EncoderLocalInputs
 from hyper_parallel.distributed.encoder_parallel.planning import assign_lpt, build_segments
 from hyper_parallel.distributed.encoder_parallel.transport import EncoderParallelBatchTransport
-from hyper_parallel.models.deepseek_v41.adapter.distributed.encoder_parallel import DeepseekV41VisionBridge
-from hyper_parallel.models.deepseek_v41.vision import (
+from hyper_parallel.models.deepseek_v41.components.vision_attention import DeepseekV41VisionBridge, _vision_cos_sin
+from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
     DeepseekV41VisionAligner,
     DeepseekV41VisionTower,
-    _vision_cos_sin,
 )
 
 

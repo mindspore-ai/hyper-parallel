@@ -38,14 +38,13 @@ from hyper_parallel.models._transformers.model_builder import (
     _apply_activation_features,
     validate_model_init_dtype,
 )
-from hyper_parallel.models.deepseek_v41.adapter.distributed.encoder_parallel import DeepseekV41VisionBridge
-from hyper_parallel.models.deepseek_v41.adapter.distributed.mega_gate import DeepseekV41MegaGate
-from hyper_parallel.models.deepseek_v41.adapter.distributed.mega_mhc import DeepseekV41HyperMegaMhc
+from hyper_parallel.models.deepseek_v41.components.vision_attention import DeepseekV41VisionBridge, _vision_attention
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
+    DeepseekV41HyperMegaMhc,
     DeepseekV41PipelinedHyperConnection,
-    DeepseekV41TopKRouter,
+    deepseek_v41_gate,
+    DeepseekV41VisionTower,
 )
-from hyper_parallel.models.deepseek_v41.vision import DeepseekV41VisionTower, _vision_attention
 from hyper_parallel.trainer.config.parallelism import (
     ActivationCheckpointConfig,
     FullCheckpointConfig,
@@ -263,9 +262,7 @@ class TestFusedModulePrecision(unittest.TestCase):
             initializer_range=0.02, hc_mult=4, hc_sinkhorn_iters=20,
             hc_eps=1.0e-6, rms_norm_eps=1.0e-6,
         )
-        model.gate = DeepseekV41MegaGate(
-            module=DeepseekV41TopKRouter(config), module_fqn="gate", context={},
-        )
+        model.gate = deepseek_v41_gate(config=config, megakernel=True)
         source_mhc = DeepseekV41PipelinedHyperConnection(DeepseekV4HyperConnection(config))
         for parameter in source_mhc.parameters():
             nn.init.normal_(parameter, std=0.02)

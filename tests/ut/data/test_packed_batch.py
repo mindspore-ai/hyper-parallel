@@ -23,9 +23,9 @@ import torch
 from hyper_parallel.data.batching.get_batch import OmniParallelBatch, TextParallelBatch
 from hyper_parallel.data.parallel.dataloader_parallel import DataLoaderParallelContext
 from hyper_parallel.distributed.encoder_parallel.batch_input import EncoderParallelInputAdapter
-from hyper_parallel.models.deepseek_v41.adapter.data.image_processor import image_token_types
-from hyper_parallel.models.deepseek_v41.adapter.data.runtime import DeepseekV41Runtime
-from hyper_parallel.models.deepseek_v41.adapter.distributed.encoder_parallel import build_deepseek_v41_work_items
+from hyper_parallel.models.deepseek_v41.data.image_processor import image_token_types
+from hyper_parallel.models.deepseek_v41.data.processor import DeepseekV41Runtime
+from hyper_parallel.models.deepseek_v41.components.vision_attention import build_deepseek_v41_work_items
 
 
 class TestPackedBatchFlattening(unittest.TestCase):

@@ -53,7 +53,7 @@ class _TinyCausalLM(nn.Module):
         self.proj = nn.Linear(hidden, hidden, bias=False)
         self.lm_head = nn.Linear(hidden, vocab, bias=False)
 
-    def model(self, input_ids=None, **_kwargs):
+    def model(self, input_ids: torch.Tensor, **_kwargs: object) -> SimpleNamespace:
         """Return hidden states matching input_ids shape."""
         hidden = self.proj(input_ids)
         return SimpleNamespace(last_hidden_state=hidden)
@@ -145,14 +145,14 @@ class TestDeepSeekV41Example(unittest.TestCase):
         orig_forward = _RaggedAllToAllPadded.forward
         try:
             with (
-                patch.object(deepseek_v41, "build_deepseek_v41_validation_config", return_value=fake_cfg),
+                patch.object(deepseek_v41, "build_config", return_value=fake_cfg),
                 patch.object(
                     deepseek_v41.HyperAutoModelForCausalLM, "from_config", return_value=_TinyCausalLM()
                 ),
                 patch.object(deepseek_v41, "install_moe_replay") as mock_moe,
             ):
                 built = deepseek_v41.build_text_model(
-                    "cfg",
+                    {"hidden_size": 4},
                     "engram",
                     loss_chunks=2,
                     distributed_setup=fake_setup,

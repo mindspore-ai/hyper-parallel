@@ -31,10 +31,8 @@ from hyper_parallel.components.checkpoint import weight_verifier as verifier
 from hyper_parallel.components.checkpoint.conversion_ops import ConcatenateWithSections
 from hyper_parallel.components.checkpoint.huggingface_checkpointer import HuggingFaceCheckpointer
 from hyper_parallel.components.checkpoint.weight_conversion import Transpose, WeightConverter, WeightRenaming
-from hyper_parallel.models.deepseek_v41.adapter.conversion.checkpoint_mapping import (
-    build_deepseek_v41_checkpoint_mapping,
-)
-from hyper_parallel.models.deepseek_v41.adapter.engram.host_state import DeepseekV41HostState
+from hyper_parallel.models.deepseek_v41.checkpoint_mapping import build_deepseek_v41_checkpoint_mapping
+from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import DeepseekV41HostState
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
 from hyper_parallel.models.external_state import CheckpointTensorShard
 

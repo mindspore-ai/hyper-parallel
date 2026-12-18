@@ -42,12 +42,11 @@ from hyper_parallel.data.batching.get_batch import OmniParallelBatch
 from hyper_parallel.core.fully_shard.api import fully_shard
 from hyper_parallel.core.utils.clip_grad import clip_grad_norm_
 from hyper_parallel.distributed.mesh import MeshContext
-from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41ForCausalLM
-from hyper_parallel.models.deepseek_v41.adapter.data.image_processor import (
+from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41ForCausalLM, get_pipeline_spec
+from hyper_parallel.models.deepseek_v41.data.image_processor import (
     IMAGE, IMAGE_END, IMAGE_NEW_LINE, IMAGE_START,
 )
 from hyper_parallel.models.pipeline import PipelineConfig, partition_model
-from hyper_parallel.models.deepseek_v41.adapter.pipeline import get_pipeline_spec
 from hyper_parallel.trainer.base import BaseTrainer
 from hyper_parallel.trainer.runtime.distributed import destroy_process_group
 from hyper_parallel.trainer.runtime.loss_aggregation import count_loss_token

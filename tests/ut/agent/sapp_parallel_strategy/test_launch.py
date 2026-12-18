@@ -239,21 +239,19 @@ class ShippedLauncherTest(unittest.TestCase):
         """
         skill = ask.SKILL
         timers = json.loads((skill / "references" / "timers.json").read_text(encoding="utf-8"))
-        checked = 0
+        self.assertIsNone(timing.timer_entry("deepseek_v41", "a3_64"))
         for name, timer in timers.items():
             if name.startswith("_"):
                 continue
             family = name.split("/")[0]
             template = skill / "templates" / f"{family}.yaml"
             launcher = ask.repo_root() / timer["launcher"]
-            if not template.is_file() or not launcher.is_file():
-                continue
+            self.assertTrue(template.is_file(), f"Missing template for {name}: {template}")
+            self.assertTrue(launcher.is_file(), f"Missing launcher for {name}: {launcher}")
             priced = yaml.safe_load(template.read_text(encoding="utf-8"))
             states = yaml.safe_load(launcher.read_text(encoding="utf-8"))
             self.assertEqual(launch.launcher_differences(priced, timer, states), [],
                              f"{timer['launcher']} does not state what {template.name} prices")
-            checked += 1
-        self.assertGreater(checked, 0, "no timer record could be checked in this checkout")
 
 
 if __name__ == "__main__":

@@ -22,13 +22,14 @@ import torch
 from torch.utils import _pytree
 
 from hyper_parallel.data.batching.runtime_input import RuntimeInputContext
-from hyper_parallel.models.deepseek_v41.adapter.data.image_layout import (
-    IMAGE_FIELDS, ImageLayout, build_image_layout,
+from hyper_parallel.models.deepseek_v41.data.image_processor import (
+    IMAGE_FIELDS,
+    ImageLayout,
+    build_image_layout,
+    image_token_types,
 )
-from hyper_parallel.models.deepseek_v41.adapter.data.image_processor import image_token_types
-from hyper_parallel.models.deepseek_v41.adapter.data.runtime import DeepseekV41Runtime
-from hyper_parallel.models.deepseek_v41.adapter.pipeline import _MPipeVision
-from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41Model, _insert_image_rows
+from hyper_parallel.models.deepseek_v41.data.processor import DeepseekV41Runtime
+from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41Model, _MPipeVision, _insert_image_rows
 from tests.ut.auto_models.models.deepseek_v41.test_modeling_deepseek_v41 import _config
 
 
@@ -108,6 +109,7 @@ class TestImageLayout(unittest.TestCase):
     def _check_reduction(self, dtype: torch.dtype, shapes: list[tuple[int, int]]) -> None:
         """Compare image rows and marker gradients with per-image assignment."""
         def tensor(rows: int) -> torch.Tensor:
+            """Create independent leaf rows for the gradient comparison."""
             return torch.randn(rows, 16, dtype=dtype, requires_grad=True)
 
         markers = [tensor(1).squeeze(0) for _ in range(3)]
