@@ -14,23 +14,35 @@
 
 from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import Mock
 
 import torch
 from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
 
+from hyper_parallel.components.modules.attention.grouped_query_attention.grouped_query_attention import (
+    GroupedQueryAttentionModule,
+)
 from hyper_parallel.core.dtensor.device_mesh import _DEVICE_MESH_MAP, init_device_mesh
+from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.data.batching.get_batch import OmniParallelBatch
 from hyper_parallel.data.parallel import DataLoaderParallelContext
+from hyper_parallel.distributed._builder.fsdp_adapter import FSDP2Manager
+from hyper_parallel.distributed._builder.planner import ShardingPlanner
 from hyper_parallel.distributed.encoder_parallel.config import EncoderParallelConfig
 from hyper_parallel.distributed.encoder_parallel.runtime import EncoderParallelRuntime
 from hyper_parallel.distributed.encoder_parallel.transport import EncoderParallelBatchTransport
-from hyper_parallel.models.qwen3_5_moe.adapter.encoder_parallel import (
-    QwenEncoderAttention, get_encoder_parallel_spec,
+from hyper_parallel.models.module_build import prepare_model_components
+from hyper_parallel.models.qwen3_5.components.encoder_parallel import (
+    QwenEncoderAttention, QwenVisionBridge, get_encoder_parallel_spec, replace_vision_attention,
 )
-from tests.common.mark_utils import arg_mark
+from hyper_parallel.models.qwen3_5.components.vlm import select_local_image_features
+from hyper_parallel.models.qwen3_5.components.vlm_cp import QwenVLMDataCollator, QwenVLMParallelBatch
+from hyper_parallel.models.qwen3_5.modeling_qwen3_5 import Qwen35ForConditionalGeneration
+from hyper_parallel.models.replacement import ModuleReplacementRequest
+from tests.ut.auto_models.models.qwen3_5.test_qwen3_5_checkpoint_fidelity import eager_attention
 
 
-def _tiny_model() -> Qwen3_5ForConditionalGeneration:
+def _tiny_model() -> Qwen35ForConditionalGeneration:
     """Build a test model without loading a checkpoint."""
     config = Qwen3_5Config.from_dict({
         "image_token_id": 15,
@@ -48,7 +60,11 @@ def _tiny_model() -> Qwen3_5ForConditionalGeneration:
     })
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(123)
-        return Qwen3_5ForConditionalGeneration(config)
+        model = Qwen35ForConditionalGeneration(config)
+        for module in model.modules():
+            if isinstance(module, GroupedQueryAttentionModule):
+                module.attention_interface = eager_attention
+        return model
 
 
 def _batch(with_images: bool) -> dict[str, torch.Tensor]:
@@ -69,8 +85,107 @@ class TestQwenEncoderTransport(TestCase):
         """Remove temporary meshes built with the backend disabled."""
         _DEVICE_MESH_MAP.clear()
 
-    @arg_mark(plat_marks=["cpu_linux", "cpu_macos"], level_mark="level0",
-              card_mark="allcards", essential_mark="essential")
+    def test_tp_cp_decoder_plan(self) -> None:
+        """Verify GDN, GQA, embedding and output ownership with and without SP."""
+        config = _tiny_model().config
+        text = config.text_config
+        text.num_hidden_layers = 2
+        text.layer_types = ["linear_attention", "full_attention"]
+        text.num_key_value_heads = text.num_attention_heads = 4
+        text.linear_num_key_heads = text.linear_num_value_heads = 4
+        text.linear_key_head_dim = text.linear_value_head_dim = 8
+        mesh = init_device_mesh("cpu", (1, 2, 2), mesh_dim_names=("dp", "cp", "tp"),
+                                rank_list=(0, 1, 2, 3), init_backend=False)
+        for sp in (False, True):
+            options = {"tp_size": 2, "cp_size": 2, "sequence_parallel": sp}
+            model = Qwen35ForConditionalGeneration(config, context=options)
+            plan = ShardingPlanner().plan(model, mesh, **options)
+            prefix = "model.language_model."
+            for path in ("embed_tokens", "layers.0.linear_attn", "layers.1.self_attn", "layers.0.mlp"):
+                with self.subTest(sp=sp, path=path):
+                    output = plan.modules[prefix + path].out_dst["output"]
+                    self.assertEqual(output["tp"], Shard(1) if sp else Replicate())
+                    self.assertEqual(output["cp"], Shard(1))
+            self.assertEqual(plan.modules["lm_head"].out_dst["output"]["tp"], Replicate())
+            self.assertEqual(plan.modules[prefix + "layers.0.linear_attn"].params["dt_bias"]["tp"], Shard(0))
+            self.assertEqual(plan.modules[prefix + "layers.1.self_attn"].params["linear_qkv.weight"]["tp"], Shard(0))
+
+    def test_sp_image_and_label_intervals(self) -> None:
+        """Keep targets CP-local while embedding output owns only its SP interval."""
+        bridge = QwenVisionBridge(_tiny_model(), install_forward=False)
+        samples = []
+        for start in (31, 1):
+            ids = torch.ones(70, dtype=torch.long)
+            ids[start:start + 2] = 15
+            samples.append({
+                "input_ids": ids,
+                "labels": ids.clone(),
+                "pixel_values": torch.zeros(8, 24),
+                "image_grid_thw": torch.tensor([[1, 4, 2]]),
+            })
+        batch = QwenVLMDataCollator()(samples)
+        items = bridge.parse_images(batch)
+        self.assertEqual([(item.batch_index, item.decoder_token_start) for item in items], [(0, 31), (1, 1)])
+        features = torch.arange(4.0, requires_grad=True)
+        records = list(reversed(list(zip(items, features.reshape(2, 2, 1)))))
+        outputs = []
+        for tp_rank in range(2):
+            mesh = SimpleNamespace(cp_size=2, tp_size=2, sequence_parallel=True)
+            context = DataLoaderParallelContext(distributed_enabled=True, cp_world_size=2, tp_world_size=2,
+                                                tp_rank=tp_rank, build_on_rank=lambda rank=tp_rank: rank == 0)
+            runtime = QwenVLMParallelBatch(mesh_context=mesh, device="cpu", dataloader_context=context)
+            runtime.tp_broadcaster = Mock()
+            runtime.tp_broadcaster.broadcast.return_value = runtime._pad(batch)
+            inputs, loss = runtime(iter([batch]) if tp_rank == 0 else None)
+            self.assertEqual(runtime.tp_broadcaster.broadcast.call_args.args[0] is None, tp_rank == 1)
+            torch.testing.assert_close(loss["shift_labels"], batch["labels"][:, 1:65])
+            hidden = torch.zeros(2, 32, 1)
+            outputs.append(select_local_image_features(records, inputs["vlm_cp_inputs"], hidden,
+                                                       inputs["input_ids"], 15))
+        result = torch.cat(outputs, dim=1)
+        torch.testing.assert_close(result[batch["input_ids"][:, :64] == 15].flatten(), features)
+        result.sum().backward()
+        torch.testing.assert_close(features.grad, torch.ones_like(features))
+
+    def test_invalid_decoder_batch_reaches_transport_validation(self) -> None:
+        """Reject misaligned labels through the same collective guard as bad images."""
+        mesh = SimpleNamespace(cp_size=2, tp_size=1, sequence_parallel=False)
+        runtime = SimpleNamespace(bridge=QwenVisionBridge(_tiny_model(), install_forward=False))
+        context = DataLoaderParallelContext(distributed_enabled=True, cp_world_size=2, build_on_rank=lambda: True)
+        loader = QwenVLMParallelBatch(mesh_context=mesh, device="cpu", dataloader_context=context)
+        loader.batch_transport = EncoderParallelBatchTransport(runtime=runtime)
+        batch = _batch(False)
+        batch["labels"] = batch["labels"][:, :-1]
+        with self.assertRaisesRegex(ValueError, "invalid encoder CPU input: .*aligned labels"):
+            loader(iter([batch]))
+
+    def test_image_cannot_cross_samples(self) -> None:
+        """An image spanning two conversations is invalid even if its total token count matches."""
+        bridge = QwenVisionBridge(_tiny_model(), install_forward=False)
+        with self.assertRaisesRegex(ValueError, "within one conversation"):
+            bridge.parse_images({
+                "input_ids": torch.tensor([[1, 15], [15, 1]]),
+                "pixel_values": torch.zeros(8, 24),
+                "image_grid_thw": torch.tensor([[1, 4, 2]]),
+            })
+
+    def test_visual_fsdp_boundaries(self) -> None:
+        """Feature: Patch embedding and merger share the root mixed-precision scope.
+        Description: Inspect automatic FSDP units for the native and HF backbones.
+        Expectation: Only transformer blocks become visual children.
+        """
+        native = _tiny_model()
+        for model in (native, Qwen3_5ForConditionalGeneration(native.config)):
+            with self.subTest(model=type(model).__name__):
+                # Exercise the planner before wrapping, without a process group.
+                excluded = FSDP2Manager._find_adapter_excluded_subtrees(model)  # pylint: disable=protected-access
+                discover = FSDP2Manager._find_transformer_block_modules  # pylint: disable=protected-access
+                _, wrapped = discover(model, excluded)
+                visual = model.model.visual
+                self.assertIn(id(visual.blocks[0]), wrapped)
+                self.assertNotIn(id(visual.patch_embed.proj), wrapped)
+                self.assertNotIn(id(visual.merger.linear_fc2), wrapped)
+
     def test_first_batches_match_native_qwen(self) -> None:
         """Feature: Qwen CPU encoder payload transport.
         Description: Compare text-only and differently sized image batches to native Qwen.
@@ -78,24 +193,35 @@ class TestQwenEncoderTransport(TestCase):
         """
         model = _tiny_model()
         fqn = "model.visual.blocks.0.attn"
-        block = model.model.visual.blocks[0]
-        block.attn = QwenEncoderAttention(block.attn, fqn)
-        model._hp_replaced_module_fqns = (fqn,)  # pylint: disable=protected-access
+        request = ModuleReplacementRequest(
+            match=("model.visual.blocks.*.attn",), target=replace_vision_attention,
+        )
+        model, _ = prepare_model_components(model, {"module_replacement_requests": (request,)})
+        self.assertIsInstance(model.get_submodule(fqn), QwenEncoderAttention)
         mesh = init_device_mesh("cpu", (1, 1, 1), mesh_dim_names=("dp", "cp", "tp"),
                                 rank_list=(0,), init_backend=False)
         context = SimpleNamespace(device_mesh=mesh, cp_size=1, tp_size=1, cp_rank=0, tp_rank=0,
                                   pp_size=1, sequence_parallel=False, loss_parallel=False)
         runtime = EncoderParallelRuntime(
             config=EncoderParallelConfig(enabled=True), mesh_context=context, model=model,
-            spec=get_encoder_parallel_spec(), execution_options={"micro_batch_size": 1},
+            spec=get_encoder_parallel_spec(), execution_options={"micro_batch_size": 2},
         )
         get_batch = OmniParallelBatch(mesh_context=context, device="cpu",
                                       dataloader_context=DataLoaderParallelContext())
         get_batch.batch_transport = EncoderParallelBatchTransport(runtime=runtime)
-        projection = model.model.visual.patch_embed.proj.weight
-        for with_images in (False, True):
-            with self.subTest(with_images=with_images):
+        visual = model.model.visual
+        probes = {
+            "patch": visual.patch_embed.proj.weight,
+            "attention": visual.blocks[0].attn.qkv.weight,
+            "merger": visual.merger.linear_fc2.weight,
+        }
+        for with_images, count in ((False, 1), (True, 1), (True, 2)):
+            with self.subTest(with_images=with_images, count=count):
+                model.zero_grad(set_to_none=True)
                 batch = _batch(with_images)
+                if count == 2:
+                    batch = QwenVLMDataCollator()([batch, _batch(False)])
+                    self.assertEqual(batch["labels"][1, 4:].tolist(), [-100] * 3)
                 model_inputs, _ = get_batch(iter([batch]))
                 self.assertNotIn("pixel_values", model_inputs)
                 self.assertEqual(model_inputs["encoder_parallel_plan"].active, with_images)
@@ -106,9 +232,14 @@ class TestQwenEncoderTransport(TestCase):
                 torch.testing.assert_close(actual.loss, reference.loss)
                 if with_images:
                     reference.loss.backward()
-                    reference_grad = projection.grad.clone()
+                    expected = {}
+                    for name, parameter in probes.items():
+                        self.assertIsNotNone(parameter.grad, name)
+                        expected[name] = parameter.grad.clone()
                     model.zero_grad(set_to_none=True)
                     actual.loss.backward()
-                    torch.testing.assert_close(projection.grad, reference_grad)
+                    for name, parameter in probes.items():
+                        self.assertIsNotNone(parameter.grad, name)
+                        torch.testing.assert_close(parameter.grad, expected[name], msg=name)
                 else:
                     self.assertNotIn("encoder_parallel_inputs", model_inputs)

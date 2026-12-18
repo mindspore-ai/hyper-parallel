@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from math import lcm
 from typing import Any
 
 import torch
@@ -38,9 +39,8 @@ class GDNCPDataCollator:
         tp_size = int(getattr(mesh_context, "tp_size", 1))
         if cp_size < 1 or chunk_size < 1:
             raise ValueError("cp_size and chunk_size must be positive")
-        if tp_size != 1:
-            raise NotImplementedError("The GDN P2P batch path currently requires tp_size=1")
-        self.collator = TextPackingCollator(alignment_size=cp_size * chunk_size)
+        sp_size = tp_size if getattr(mesh_context, "sequence_parallel", False) else 1
+        self.collator = TextPackingCollator(alignment_size=cp_size * lcm(chunk_size, sp_size))
 
     def __call__(self, model_samples: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
         """Keep each conversation in its own batch row with ignored tail labels."""
@@ -77,8 +77,6 @@ class GDNCPParallelBatch(TextParallelBatch):
         """Build the two HF Qwen3.5 layer-mask entries for independent rows."""
         if self.attention_runtime.mode != "dense" or not self.causal or self.sliding_window is not None:
             raise ValueError("GDN P2P batches require dense full causal attention without sliding_window")
-        if self.parallel_context.tp_world_size != 1:
-            raise NotImplementedError("GDN P2P batches currently require tp_size=1")
         if parallel_batch["cu_seq_lens"].numel() != parallel_batch["input_ids"].shape[0] + 1:
             raise ValueError("GDN P2P batches require one conversation per row; use GDNCPDataCollator")
         if parallel_batch["input_ids"].shape[1] % 64:

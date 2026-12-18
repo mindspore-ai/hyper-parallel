@@ -12,4 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Adapters for the Qwen3.5 model family."""
+"""Qwen3.5-owned training components kept beside the model implementation.
+
+These modules back one model family only, so they stay inside the model
+directory instead of the shared ``hyper_parallel/components`` tree.
+"""
