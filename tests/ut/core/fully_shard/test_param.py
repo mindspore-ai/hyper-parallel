@@ -772,9 +772,45 @@ class TestTorchHSDPParamHelpers(unittest.TestCase):
         output, packed_grad = mock_reduce_scatter.call_args.args
         self.assertIs(output, hsdp_param.reduce_scatter_comm_ctx.reduce_scatter_output)
         torch.testing.assert_close(packed_grad, expected_grad)
-        self.assertEqual(mock_reduce_scatter.call_args.kwargs["op"], torch.distributed.ReduceOp.AVG)
+        self.assertEqual(mock_reduce_scatter.call_args.kwargs["op"], torch.distributed.ReduceOp.SUM)
         self.assertEqual(mock_reduce_scatter.call_args.kwargs["group"], "shard-group")
         self.assertFalse(mock_reduce_scatter.call_args.kwargs["async_op"])
+
+    @patch("hyper_parallel.core.fully_shard.hsdp_param.dist.reduce_scatter_tensor")
+    def test_reduce_scatter_averages_once_after_completion(self, mock_reduce_scatter: MagicMock) -> None:
+        """Feature: Per-parameter reduce-scatter averaging.
+
+        Description: Reuse a buffer view for synchronous and asynchronous AVG and SUM.
+        Expectation: Only AVG divides the completed sum, exactly once across repeated reads.
+        """
+        param = _new_param()
+        param.mesh_info.shard_process_group = "shard-group"
+        summed = torch.tensor([3.0, -5.0])
+        for async_op, op in product((True, False), (torch.distributed.ReduceOp.AVG, torch.distributed.ReduceOp.SUM)):
+            with self.subTest(async_op=async_op, op=op):
+                param.unsharded_param.grad = torch.ones(4)
+                output = torch.ones(4)[1:3]
+                work = MagicMock()
+                work.wait.side_effect = partial(output.copy_, summed)
+                mock_reduce_scatter.return_value = work if async_op else None
+                if not async_op:
+                    output.copy_(summed)
+
+                param.reduce_scatter_grad(async_op=async_op, reduce_op=op, output_buffer=output)
+                self.assertEqual(mock_reduce_scatter.call_args.kwargs["op"], torch.distributed.ReduceOp.SUM)
+                expected = summed / param.shard_world_size if op == torch.distributed.ReduceOp.AVG else summed
+                if async_op:
+                    work.wait.assert_not_called()
+                    torch.testing.assert_close(output, torch.ones_like(output))
+                else:
+                    torch.testing.assert_close(output, expected)
+                param.all_reduce_grad()
+                torch.testing.assert_close(param.all_reduce_output(), expected)
+                param.clear_all_reduce_output()
+                self.assertIs(param.reduce_scatter_output(), output)
+                param.clear_reduce_scatter_output()
+                torch.testing.assert_close(output, expected)
+                self.assertEqual(work.wait.call_count, int(async_op))
 
     @patch("hyper_parallel.core.fully_shard.hsdp_param.dist.reduce_scatter_tensor")
     def test_reduce_scatter_grad_releases_source_storage_before_communication(self, mock_reduce_scatter):
@@ -840,7 +876,7 @@ class TestTorchHSDPParamHelpers(unittest.TestCase):
                 hsdp_param.wait_reduce_scatter()
                 torch.testing.assert_close(
                     hsdp_param.reduce_scatter_comm_ctx.reduce_scatter_output,
-                    expected_input[:8],
+                    expected_input[:8] / hsdp_param.shard_world_size,
                 )
                 self.assertIsNone(hsdp_param._grad)
                 if async_op:
