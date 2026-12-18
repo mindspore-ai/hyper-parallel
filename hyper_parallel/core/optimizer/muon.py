@@ -276,6 +276,7 @@ class Muon(BaseDistributedOptimizer):
             momentum_mode: str = "legacy",
             hsdp_batch_max_numel: Optional[int] = None,
             balance_shard_compute: bool = False,
+            hsdp_batch_by_shape: bool = False,
             **advanced_options: Any,
     ) -> None:
         """Initialize Muon and build parameter-identity runtime caches.
@@ -316,6 +317,9 @@ class Muon(BaseDistributedOptimizer):
             balance_shard_compute: Rotate Newton-Schulz work across homogeneous
                 single-axis batches without changing optimizer state ownership.
                 Set consistently on all ranks.
+            hsdp_batch_by_shape: For single-axis NS groups without replicas,
+                bucket equal shapes and dtypes together with at most one record
+                per shard rank. Requires a positive logical element limit.
             momentum_mode: Momentum formula, either "legacy" or "vanilla".
                 Both modes support distinct update and buffer coefficients.
         """
@@ -329,6 +333,11 @@ class Muon(BaseDistributedOptimizer):
         if not isinstance(balance_shard_compute, bool):
             raise TypeError("balance_shard_compute must be a bool")
         self.balance_shard_compute = balance_shard_compute
+        if not isinstance(hsdp_batch_by_shape, bool):
+            raise TypeError("hsdp_batch_by_shape must be a bool")
+        if hsdp_batch_by_shape and not hsdp_batch_max_numel:
+            raise ValueError("hsdp_batch_by_shape requires a positive hsdp_batch_max_numel")
+        self.hsdp_batch_by_shape = hsdp_batch_by_shape
         advanced = _resolve_muon_advanced_options(advanced_options)
         if not isinstance(advanced.overlap_shard_comm, bool):
             raise TypeError("overlap_shard_comm must be a bool")
@@ -831,6 +840,28 @@ class Muon(BaseDistributedOptimizer):
                 **context_values,
             )
             self.post_update_fn(param, local_tensor, context)
+
+    def _split_hsdp_records(self, hsdp_group: Any, max_batch_numel: int) -> List[List[Dict]]:
+        """Avoid mixing projection shapes or assigning multiple matrices to one NS rank."""
+        if (not self.hsdp_batch_by_shape or hsdp_group.replicate_pgs or len(hsdp_group.shard_pgs) != 1
+                or hsdp_group.shard_pgs[0] is None or not hsdp_group.layout_spec.is_last2d_sharded):
+            return super()._split_hsdp_records(hsdp_group, max_batch_numel)
+        shard_size = dist.get_world_size(hsdp_group.shard_pgs[0])
+        if shard_size <= 1:
+            return super()._split_hsdp_records(hsdp_group, max_batch_numel)
+
+        lanes = defaultdict(list)
+        for record in hsdp_group.records:
+            lanes[(tuple(record.param.shape), record.param.dtype)].append(record)
+        batches = []
+        for records in sorted(lanes.values(), key=lambda lane: -lane[0].param.numel()):
+            # A record is indivisible even when it alone exceeds the requested bound.
+            numel = max(1, records[0].param.numel())
+            width = min(shard_size, max(1, max_batch_numel // numel))
+            for start in range(0, len(records), width):
+                batches.append([{"record": record, "hsdp_group": hsdp_group}
+                                for record in records[start:start + width]])
+        return batches
 
     def _assign_shard_compute(
             self, assignments: List[HSDPGroupAssignment],

@@ -81,9 +81,49 @@ class TestMuonHsdpBatchLimit(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "balance_shard_compute"):
             Muon([torch.nn.Parameter(torch.empty(2, 2))], balance_shard_compute=1)
 
+    @patch("torch.distributed.get_world_size", return_value=8)
+    def test_shape_batches_preserve_each_expert_once(self, _world_size) -> None:
+        """Use scaled-down GateUp and Down projections for three EDP caps."""
+        records = [SimpleNamespace(index=i, param=torch.empty(8, 3 if i % 2 else 6)) for i in range(156)]
+        group = SimpleNamespace(records=records, shard_pgs=(object(),), replicate_pgs=(),
+                                layout_spec=SimpleNamespace(is_last2d_sharded=True))
+        for cap, count in ((8, 30), (12, 23), (16, 20)):
+            with self.subTest(cap=cap):
+                limit = cap * 24
+                optimizer = Muon([torch.nn.Parameter(torch.empty(2, 2))],
+                                 hsdp_batch_by_shape=True, hsdp_batch_max_numel=limit)
+                optimizer._hsdp_grouping = {0: ([], [group])}  # pylint: disable=protected-access
+                optimizer._build_hsdp_batch(limit)  # pylint: disable=protected-access
+                batches = optimizer._hsdp_batches[0][0]["sub_batches"]  # pylint: disable=protected-access
+                self.assertEqual(len(batches), count)
+                indices = [e["record"].index for batch in batches for e in batch]
+                self.assertEqual(indices, list(range(0, 156, 2)) + list(range(1, 156, 2)))
+                for batch in batches:
+                    self.assertLessEqual(len(batch), 8)
+                    self.assertEqual(len({e["record"].param.shape for e in batch}), 1)
+                    self.assertLessEqual(sum(e["record"].param.numel() for e in batch), limit)
+
+    @patch("torch.distributed.get_world_size", return_value=2)
+    def test_shape_filter_and_replica_fallback(self, _world_size) -> None:
+        """Separate equal-size matrices with distinct shapes or dtypes only for pure shards."""
+        optimizer = Muon([torch.nn.Parameter(torch.empty(2, 2))], hsdp_batch_max_numel=32, hsdp_batch_by_shape=True)
+        records = [SimpleNamespace(param=p) for p in (torch.empty(2, 4), torch.empty(4, 2), torch.ones(2, 4).half())]
+        group = SimpleNamespace(records=records, shard_pgs=(object(),), replicate_pgs=(),
+                                layout_spec=SimpleNamespace(is_last2d_sharded=True))
+        split = optimizer._split_hsdp_records  # pylint: disable=protected-access
+        self.assertEqual(len(split(group, 32)), 3)
+        self.assertEqual(len(split(group, 1)), 3)
+        group.replicate_pgs = (object(),)
+        self.assertEqual(len(split(group, 32)), 1)
+
     def test_rejects_invalid_batch_limits(self) -> None:
         """Reject negative and non-integer settings at construction."""
         param = torch.nn.Parameter(torch.empty(2, 2))
         for limit in (-1, 3.0, True):
             with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, "non-negative integer or None"):
                 Muon([param], hsdp_batch_max_numel=limit)
+        for limit in (None, 0):
+            with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, "positive"):
+                Muon([param], hsdp_batch_max_numel=limit, hsdp_batch_by_shape=True)
+        with self.assertRaisesRegex(TypeError, "hsdp_batch_by_shape"):
+            Muon([param], hsdp_batch_by_shape=1)
