@@ -30,6 +30,26 @@ from hyper_parallel.core.dtensor.dtensor import DTensor, SkipDTensorDispatch
 from hyper_parallel.core.utils.communication import differentiable_all_reduce
 
 
+class _PackedSequenceStats(torch.autograd.Function):
+    """Reduce FP32 counts and probability sums together, differentiating only the latter."""
+
+    @staticmethod
+    def forward(ctx, counts, probability_sum, group):
+        """Use one SUM per partition axis with no in-place writes to the inputs."""
+        ctx.group = group
+        packed = torch.stack((counts, probability_sum))
+        dist.all_reduce(packed, group=group)
+        reduced_counts, reduced_sum = packed.unbind(0)
+        ctx.mark_non_differentiable(reduced_counts)
+        ctx.set_materialize_grads(False)
+        return reduced_counts, reduced_sum
+
+    @staticmethod
+    def backward(ctx, _grad_counts, grad_sum):
+        """Keep the original probability-only backward payload."""
+        return None, differentiable_all_reduce(grad_sum, "sum", ctx.group), None
+
+
 def sequence_load_balancing_loss(
         scores: torch.Tensor,
         selected_experts: torch.Tensor,
@@ -37,6 +57,8 @@ def sequence_load_balancing_loss(
         num_sequences: int,
         token_mask: torch.Tensor | None = None,
         sequence_partition_groups: tuple[Any, ...] = (),
+        *,
+        pack_statistics: bool = False,
 ) -> torch.Tensor:
     """Average ``E * sum_i(fraction_i * mean_probability_i)`` over sequences.
 
@@ -50,6 +72,8 @@ def sequence_load_balancing_loss(
             sequences' tokens. Never include a data-parallel/expert-dispatch
             group. Probability sums use a differentiable SUM all-reduce;
             callers must account for replicated losses in gradient reduction.
+        pack_statistics: Combine forward counts and probability sums in one
+            collective per axis. Set consistently across partition ranks.
 
     Returns:
         Unweighted mean over nonempty sequences. Empty or fully masked inputs
@@ -78,8 +102,11 @@ def sequence_load_balancing_loss(
         0, sequence_ids, probabilities * valid.unsqueeze(-1),
     )
     for group in sequence_partition_groups:
-        dist.all_reduce(counts, group=group)
-        probability_sum = differentiable_all_reduce(probability_sum, "sum", group)
+        if pack_statistics:
+            counts, probability_sum = _PackedSequenceStats.apply(counts, probability_sum, group)
+        else:
+            dist.all_reduce(counts, group=group)
+            probability_sum = differentiable_all_reduce(probability_sum, "sum", group)
     assignments = counts.sum(dim=-1, keepdim=True)
     token_count = (assignments / top_k).clamp_min(1.0)
     losses = num_experts * ((counts / assignments.clamp_min(1.0)) * (probability_sum / token_count)).sum(-1)

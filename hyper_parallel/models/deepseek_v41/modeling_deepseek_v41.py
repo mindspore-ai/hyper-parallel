@@ -231,11 +231,13 @@ def _router_sequence_auxiliary(
         num_sequences: int,
         token_mask: torch.Tensor | None,
         partition_groups: tuple[Any, ...],
+        pack_statistics: bool = False,
 ) -> torch.Tensor:
     """Compute the auxiliary objective independently of bias-adjusted expert selection."""
     unbiased_indices = torch.topk(scores, top_k, dim=-1, sorted=False).indices
     return sequence_load_balancing_loss(
         scores, unbiased_indices, sequence_ids, num_sequences, token_mask, partition_groups,
+        pack_statistics=pack_statistics,
     )
 
 
@@ -282,6 +284,7 @@ def _apply_router_training_state(
             num_sequences,
             token_mask,
             sequence_partition_groups,
+            getattr(module, "pack_aux_statistics", False),
         )
         module.last_aux_loss = aux_loss.detach()
         weights = aux_loss_auto_scale(weights, aux_loss * module.aux_loss_coeff)
@@ -308,6 +311,9 @@ class DeepseekV41TopKRouter(nn.Module):
         self.skip_aux_recompute = getattr(config, "router_skip_aux_recompute", False)
         if not isinstance(self.skip_aux_recompute, bool):
             raise TypeError("router_skip_aux_recompute must be a bool")
+        self.pack_aux_statistics = getattr(config, "router_pack_aux_statistics", False)
+        if not isinstance(self.pack_aux_statistics, bool):
+            raise TypeError("router_pack_aux_statistics must be a bool")
         self.last_aux_loss: torch.Tensor | None = None
         self.weight = nn.Parameter(torch.empty(self.num_experts, self.hidden_size))
         self.expert_bias_update_rate = float(getattr(config, "router_bias_update_rate", 0.001))
