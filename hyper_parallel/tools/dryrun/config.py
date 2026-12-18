@@ -52,11 +52,14 @@ class DryRunConfig:
     Args:
         target_device: Target accelerator type to simulate (``"npu"`` or ``"cuda"``).
         ranks: Global ranks to execute under ``torchrun``; defaults to ``[0]``.
+        world_size: Optional virtual cluster size for ``hyperdryrun`` (issue #1843).
+            ``None`` defers to the launcher CLI or ``torchrun`` environment.
         snapshot: Snapshot persistence and stack-capture settings.
     """
 
     target_device: Literal["npu", "cuda"] = "npu"
     ranks: list[int] = field(default_factory=lambda: [0])
+    world_size: Optional[int] = None
     snapshot: DryRunSnapshotConfig = field(default_factory=DryRunSnapshotConfig)
 
     @classmethod
@@ -88,6 +91,12 @@ class DryRunConfig:
         if not isinstance(self.snapshot, DryRunSnapshotConfig):
             raise TypeError("dry_run.snapshot must resolve to DryRunSnapshotConfig")
         self.snapshot.validate()
+        if self.world_size is not None and (
+                isinstance(self.world_size, bool)
+                or not isinstance(self.world_size, int)
+                or self.world_size < 1
+        ):
+            raise ValueError("dry_run.world_size must be a positive integer or null")
         if (
                 not isinstance(self.ranks, list)
                 or not self.ranks

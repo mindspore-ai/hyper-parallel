@@ -237,6 +237,11 @@ if __name__ == '__main__':
         distclass=BinaryDistribution,
         python_requires='>=3.10,<3.13',
         install_requires=get_install_requires(),
+        entry_points={
+            'console_scripts': [
+                'hyperdryrun=hyper_parallel.tools.dryrun.__main__:hyperdryrun_main',
+            ],
+        },
         classifiers=[
             'Development Status :: 4 - Beta',
             'Environment :: Console',
