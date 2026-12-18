@@ -437,3 +437,26 @@ python -m hyper_parallel.data.tools.huggingface_offline \
 python -m hyper_parallel.data.tools.offline_preparation --help
 python -m hyper_parallel.data.tools.huggingface_offline --help
 ```
+
+### 在申请训练卡前构建 GPT 索引
+
+对已生成的 Indexed GPT 语料，在训练 YAML 中设置
+`dataset.data_config.data_cache_path`，指向预构建机器和训练节点可见的同一文件系统目录。
+在与训练相同的工作目录下运行：
+
+```bash
+python -m hyper_parallel.data.tools.prepare_cache examples/training_demo/qwen3_moe/train_parallel_offline.yaml
+```
+
+命令使用训练的 tokenizer、seed、序列长度、split、采样量和 blend 配置生成各源的
+document/sample/shuffle 索引，以及多源加权 blend 的索引。可传训练使用的
+`--training.train_iters=...` 等数据或训练覆盖项。完成后照常启动训练。
+为获得相同的 blend 顺序，跨节点时推荐显式列出带权前缀，例如
+`data_path: ["3", "/corpus/books", "1", "/corpus/code"]`。
+修改训练采样计划会产生相应的新缓存键。
+
+对 S3 上的 GPT 语料，预构建与训练环境均需安装与 fsspec 兼容的 `s3fs`，
+并配置可读取语料的凭据。使用显式、不可变的版本化前缀，例如
+`data_path: "s3://my-bucket/corpus/v3/books"`。源文件为该前缀加上 `.idx` 和
+`.bin`。源索引存放在缓存目录的 `source_indices/` 下，训练按 token 范围读取远端
+`.bin`。更新语料时使用新前缀，以免命中旧的索引。
