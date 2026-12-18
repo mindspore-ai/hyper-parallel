@@ -22,6 +22,7 @@ from torch import nn
 from hyper_parallel.core.fully_shard.api import HSDPModule
 from hyper_parallel.core.fully_shard.hsdp_scheduler import HSDPSchedulerContext, HSDPSchedulerV2
 from hyper_parallel.core.fully_shard.hsdp_state import HSDPStateV2
+from hyper_parallel.core.fully_shard.reduction import ReduceScatterBatch
 from hyper_parallel.core.pipeline_parallel._stage import PipelineStageBase
 from hyper_parallel.core.pipeline_parallel.fsdp_comm_controller import FSDPCommController
 
@@ -176,18 +177,18 @@ class TestFSDPConfiguration(unittest.TestCase):
         controller = FSDPCommController([stage], 2)
         context = scheduler.scheduler_ctx
         controller.reduction_tail_stage = 0
-        context.pre_reduce_scatter_params.append([object()])
-        context.pre_all_reduce_groups.append([])
-        original_queue = context.pre_reduce_scatter_params
+        context.reduce_ctx.enqueue(ReduceScatterBatch(0, [object()]))
+        context.reduce_ctx.all_reduce_groups.append(MagicMock())
+        original_reductions = context.reduce_ctx
 
         controller.handoff_reduction_tail({0})
-        self.assertIs(context.pre_reduce_scatter_params, original_queue)
+        self.assertIs(context.reduce_ctx, original_reductions)
         controller.handoff_reduction_tail(set())
-        self.assertFalse(context.pre_reduce_scatter_params)
+        self.assertFalse(context.reduce_ctx.has_work())
         scheduler.flush_reduce_scatter.assert_not_called()
 
         controller.finish_handed_off_tail()
-        self.assertIs(context.pre_reduce_scatter_params, original_queue)
+        self.assertIs(context.reduce_ctx, original_reductions)
         scheduler.flush_reduce_scatter.assert_called_once_with()
         scheduler.wait_all_reduce.assert_called_once_with()
         scheduler.apply_reduced_gradients.assert_called_once_with()
@@ -198,44 +199,35 @@ class TestFSDPConfiguration(unittest.TestCase):
         controller = FSDPCommController([stage], 2)
         controller.reduction_tail_stage = 0
         events = []
-        root_state = schedulers[0].hsdp_state
-        context = root_state.scheduler_ctx
-        context.pre_reduce_scatter_params.extend([[], []])
-        context.pre_all_reduce_groups.extend([[], []])
-
-        def wait_groups():
-            events.append("wait old groups")
-            return context.pre_all_reduce_groups.popleft()
-
-        def wait_shards():
-            context.pre_reduce_scatter_params.popleft()
-            events.append("wait old shards")
+        context = schedulers[0].scheduler_ctx
+        for unit in (1, 2):
+            group = MagicMock()
+            group.issue_async_allreduce.side_effect = lambda: events.append("submit old all reduce")
+            batch = MagicMock(replica_groups=[group], unit_index=unit)
+            batch.wait.side_effect = lambda: events.append("wait old shards")
+            context.reduce_ctx.shard_batches.append(batch)
 
         def submit(index):
             events.append(("submit", index))
-            context.pre_reduce_scatter_params.append([index])
-            context.pre_all_reduce_groups.append([index])
+            context.reduce_ctx.enqueue(ReduceScatterBatch(3, [index], [index]))
 
-        root_state._wait_prev_reduce_scatter.side_effect = wait_groups
-        root_state._wait_prev_reduce_scatter_without_all_reduce.side_effect = wait_shards
-        root_state.wait_reduce_scatter.side_effect = lambda: HSDPStateV2.wait_reduce_scatter(root_state)
-        root_state.issue_prev_fused_all_reduce.side_effect = lambda groups: events.append("submit old all reduce")
         for index, scheduler in enumerate(schedulers):
             param = MagicMock()
             scheduler.hsdp_state.hsdp_params = [param]
             param.accumulate_unsharded_grad_if_needed.side_effect = (
                 lambda index=index: events.append(("prepare", index))
             )
-            scheduler.hsdp_state.issue_reduce_scatter_for_current_module.side_effect = (
+            scheduler.hsdp_state.issue_reduce_scatter.side_effect = (
                 lambda index=index: submit(index)
             )
         controller.reduce_dw_gradients(0)
         self.assertEqual(events, [
-            "wait old groups", "wait old shards", "wait old groups", "wait old shards",
-            ("prepare", 0), ("prepare", 1), ("submit", 0), ("submit", 1), "submit old all reduce",
+            "wait old shards", "wait old shards", ("prepare", 0), ("prepare", 1),
+            ("submit", 0), ("submit", 1), "submit old all reduce", "submit old all reduce",
         ])
-        self.assertEqual(list(context.pre_reduce_scatter_params), [[0, 1]])
-        self.assertEqual(list(context.pre_all_reduce_groups), [[0, 1]])
+        batch, = context.reduce_ctx.shard_batches
+        self.assertEqual(batch.direct_params, [0, 1])
+        self.assertEqual(batch.replica_groups, [0, 1])
         schedulers[0].flush_reduce_scatter.assert_not_called()
 
     def test_finalize_rejects_incomplete_graphs_and_retained_units(self):
@@ -284,7 +276,7 @@ class TestFSDPConfiguration(unittest.TestCase):
         controller = FSDPCommController([stage], 1)
         controller.begin()
         controller.completed_microbatches[0].add(0)
-        scheduler.hsdp_state.issue_reduce_scatter_for_current_module.side_effect = RuntimeError("collective failed")
+        scheduler.hsdp_state.issue_reduce_scatter.side_effect = RuntimeError("collective failed")
         with self.assertRaisesRegex(RuntimeError, "collective failed"):
             controller.finalize()
         scheduler.reset_iter_state.assert_not_called()

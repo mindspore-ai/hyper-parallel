@@ -15,8 +15,6 @@
 """HSDP scheduler"""
 import functools
 import inspect
-from collections import deque
-from itertools import chain
 from typing import Any, Callable, List, Mapping, Optional, ParamSpec, Tuple, TypeVar, Union
 
 import torch
@@ -27,10 +25,12 @@ from torch.utils._pytree import tree_flatten, tree_unflatten
 from hyper_parallel.core.activation_memory.recompute_state import is_recomputing
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 from hyper_parallel.core.fully_shard.hook_function import PostBackwardFunction
+from hyper_parallel.core.fully_shard.hsdp_state import HSDPStateV2
 from hyper_parallel.core.fully_shard.hsdp_utils import (
     FSDPSchedulerState,
     get_managed_modules_parameters,
 )
+from hyper_parallel.core.fully_shard.reduction import HSDPReduceContext
 from hyper_parallel.core.fully_shard.utils import (
     CommFusionPolicy,
     SourceShardMetaInfo,
@@ -62,15 +62,6 @@ def _dynamo_disable(func: Callable[_P, _R]) -> Callable[_P, _R]:
     return wrapper
 
 
-class ParamGroupCommCtx:
-    """Track the in-flight parameter-group communication for one module tree."""
-
-    def __init__(self) -> None:
-        self.pre_param_group = None
-        self.all_reduce_param_group = None
-        self.comm_handle = None
-
-
 class HSDPSchedulerContext:
     """Share scheduler and backward-pipeline state within one HSDP module tree."""
 
@@ -90,24 +81,8 @@ class HSDPSchedulerContext:
         self.all_hsdp_schedulers = []
         # Parameter FQNs are initialized once after all schedulers share this context.
         self._param_fqn_initialized = False
-        # Each queue entry normally belongs to one non-fused unit, including empty units.
-        # Configuration and queues are shared by the entire module tree.
         self.reduce_interval: int = 1
-        self.pre_reduce_scatter_params = deque()
-        self.pre_all_reduce_params = []
-        self.pre_direct_all_reduce_grads = []
-        self.pre_all_reduce_groups = deque()
-        self.pending_all_reduce_groups = []
-        self.param_group_comm_ctx = ParamGroupCommCtx()
-
-    def merge_reduce_scatter_tail(self) -> None:
-        """Keep the last two entries in one batch for the next PP backward."""
-        if len(self.pre_reduce_scatter_params) < 2:
-            return
-        params = self.pre_reduce_scatter_params.pop()
-        groups = self.pre_all_reduce_groups.pop()
-        self.pre_reduce_scatter_params[-1].extend(params)
-        self.pre_all_reduce_groups[-1].extend(groups)
+        self.reduce_ctx = HSDPReduceContext()
 
 
 class HSDPSchedulerV2:
@@ -172,12 +147,6 @@ class HSDPSchedulerV2:
 
     def _new_cell_state(self):
         """Create the HSDP state that owns this scheduler's managed parameters."""
-        # Imported lazily: ``state`` pulls in ``param_group``, which imports this
-        # module for ``ParamGroupCommCtx``.
-        from hyper_parallel.core.fully_shard.hsdp_state import (  # pylint: disable=C0415
-            HSDPStateV2,
-        )
-
         self.hsdp_state = HSDPStateV2(
             self.modules,
             self.mesh,
@@ -237,10 +206,6 @@ class HSDPSchedulerV2:
         """Reset scheduler bookkeeping after a completed iteration."""
         self.scheduler_ctx.root_bp_state = False
         self.scheduler_ctx.post_backward_final_callback_queued = False
-        self.scheduler_ctx.pre_direct_all_reduce_grads.clear()
-        self.scheduler_ctx.param_group_comm_ctx.pre_param_group = None
-        self.scheduler_ctx.param_group_comm_ctx.all_reduce_param_group = None
-        self.scheduler_ctx.param_group_comm_ctx.comm_handle = None
         self.scheduler_state = None
         if self._fsdp_group_post_pending is not None:
             self._fsdp_group_post_pending.clear()
@@ -304,11 +269,19 @@ class HSDPSchedulerV2:
                         raise ValueError("HSDP scheduler already belongs to another initialized module tree")
                     submod_scheduler.scheduler_ctx = tree_ctx
                     submod_scheduler.hsdp_state.scheduler_ctx = tree_ctx
-                    if submod_scheduler.hsdp_state.param_group is not None:
-                        submod_scheduler.hsdp_state.param_group.comm_ctx = tree_ctx.param_group_comm_ctx
                 submod_scheduler._is_root = submod_scheduler is self  # pylint: disable=protected-access
                 submod_scheduler.hsdp_state.module_name = module_name
                 tree_ctx.all_hsdp_schedulers.append(submod_scheduler)
+            # A parameterless wrapper does not change the replica wait policy of its children.
+            fusion_modes = {
+                scheduler.comm_fusion_policy.enable_comm_fusion
+                for scheduler in tree_ctx.all_hsdp_schedulers
+                if scheduler.hsdp_state.hsdp_params
+            }
+            # Pure per-parameter trees defer replica waits to the root. Pure
+            # fused trees wait per unit but keep their original root writeback.
+            tree_ctx.reduce_ctx.wait_replicas_per_unit = any(fusion_modes)
+            tree_ctx.reduce_ctx.writeback_per_unit = len(fusion_modes) > 1
         # Initialize parameter names and reset sharded state.
         self._init_params_fqn()
         self._lazy_init_all_states()
@@ -622,8 +595,7 @@ class HSDPSchedulerV2:
         ):
             # Keep the full gradient on the parameter until the previous RS releases its slot.
             return
-        state.issue_reduce_scatter_for_current_module()
-        self.scheduler_ctx.merge_reduce_scatter_tail()
+        state.issue_reduce_scatter()
 
     def _finalize_unused_prefetches(self) -> None:
         """Wait and release this scheduler's unused all-gathers after backward.
@@ -688,99 +660,48 @@ class HSDPSchedulerV2:
                 "according to the model's actual execution order."
             )
 
-    def _finalize_comm_fusion_reductions(self) -> None:
-        """Drain the comm_fusion=True RS/AR pipeline."""
-        comm_ctx = self.scheduler_ctx.param_group_comm_ctx
-        if comm_ctx.all_reduce_param_group is not None:
-            logger.debug(
-                "hook=root_backward_hook wait=comm_fusion_all_reduce module=%s",
-                self.hsdp_state,
-            )
-            comm_ctx.all_reduce_param_group.wait_all_reduce_and_save_grad()
-            comm_ctx.all_reduce_param_group = None
-        if comm_ctx.pre_param_group is not None:
-            logger.debug(
-                "hook=root_backward_hook wait=comm_fusion_reduce_scatter module=%s",
-                self.hsdp_state,
-            )
-            comm_ctx.pre_param_group.wait_reduce_scatter_and_issue_all_reduce()
-            comm_ctx.pre_param_group = None
-        if comm_ctx.all_reduce_param_group is not None:
-            comm_ctx.all_reduce_param_group.wait_all_reduce_and_save_grad()
-            comm_ctx.all_reduce_param_group = None
-
-    def _finalize_per_param_reductions(self) -> None:
-        """Drain the module-tree-local comm_fusion=False RS/AR queues."""
-        # A fused root may own non-fused children, so always drain the tree queues.
-        self.flush_reduce_scatter()
-        self.wait_all_reduce()
-
     def flush_reduce_scatter(self) -> None:
-        """Consume this tree's old shards and submit their replica reductions."""
-        while self.scheduler_ctx.pre_reduce_scatter_params:
-            last_all_reduce_groups = self.hsdp_state._wait_prev_reduce_scatter()
-            self.hsdp_state._wait_prev_reduce_scatter_without_all_reduce()
-            self.hsdp_state.issue_prev_fused_all_reduce(last_all_reduce_groups)
+        """Release outstanding shards and submit the last replica reductions."""
+        self.scheduler_ctx.reduce_ctx.flush_reduce_scatter()
 
     def wait_all_reduce(self) -> None:
         """Wait for replica reductions already submitted in this tree."""
-        self.hsdp_state.wait_and_split_all_reduce_work_groups()
+        self.scheduler_ctx.reduce_ctx.wait_all_reduce()
 
-    def launch_pending_reduce_scatter(self) -> None:
+    def launch_blocked_gradients(self) -> None:
         """Release occupied slots and submit full gradients left by the root hook."""
         context = self.scheduler_ctx
-        direct_params = chain.from_iterable(context.pre_reduce_scatter_params)
-        replica_groups = chain.from_iterable(context.pre_all_reduce_groups)
-        replica_params = chain.from_iterable(group.hsdp_params for group in replica_groups)
         blocked_params = {
-            param for param in chain(direct_params, replica_params)
+            param
+            for batch in context.reduce_ctx.shard_batches
+            for param in batch.parameters()
             if param.unsharded_param.grad is not None or param.unsharded_accumulated_grad_data is not None
         }
         if not blocked_params:
             return
-        pending = []
+        blocked_states = []
         for scheduler in context.all_hsdp_schedulers:
             state = scheduler.hsdp_state
             if state.reduce_grads and any(param in blocked_params for param in state.hsdp_params):
-                pending.append(state)
-        if not pending:
+                blocked_states.append(state)
+        if not blocked_states:
             return
         self.flush_reduce_scatter()
-        for state in pending:
-            state.issue_reduce_scatter_for_current_module()
-            context.merge_reduce_scatter_tail()
+        for state in blocked_states:
+            state.issue_reduce_scatter()
 
     def _finalize_gradients(self) -> None:
         """Finish all reductions and apply their completed results."""
         if self.scheduler_ctx.defer_grad_finalize:
-            self.launch_pending_reduce_scatter()
-        self._finalize_comm_fusion_reductions()
-        self._finalize_per_param_reductions()
+            self.launch_blocked_gradients()
+        self.flush_reduce_scatter()
+        self.wait_all_reduce()
         self.apply_reduced_gradients()
 
     def apply_reduced_gradients(self) -> None:
-        """Apply pending reduced gradients after communication completes."""
-        for hsdp_scheduler in self.scheduler_ctx.all_hsdp_schedulers:
-            hsdp_state = hsdp_scheduler.hsdp_state
-            if hsdp_state is None:
-                continue
-            fused = hsdp_state.comm_fusion_policy.enable_comm_fusion
-            need_synchronize = False
-            for hsdp_param in hsdp_state.hsdp_params:
-                all_reduce_output = hsdp_param.all_reduce_comm_ctx.all_reduce_output
-                reduced_grad = all_reduce_output
-                if reduced_grad is None and fused:
-                    # The fused wait publishes its ready shard here. The per-parameter
-                    # wait already consumes its shard directly or submits replica AR.
-                    reduced_grad = hsdp_param.reduce_scatter_comm_ctx.reduce_scatter_output
-                if reduced_grad is None:
-                    continue
-                need_synchronize = hsdp_param.apply_reduced_grad(reduced_grad) or need_synchronize
-                if all_reduce_output is not None:
-                    hsdp_param.clear_all_reduce_output()
-                else:
-                    hsdp_param.clear_reduce_scatter_output()
-            hsdp_state._sync_current_stream_if_needed(need_synchronize)
+        """Write back the remaining outputs after communication completes."""
+        for scheduler in self.scheduler_ctx.all_hsdp_schedulers:
+            scheduler.hsdp_state.apply_reduced_gradients()
 
     @_dynamo_disable
     def _backward_hook(self):

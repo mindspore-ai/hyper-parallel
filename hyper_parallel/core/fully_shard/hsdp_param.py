@@ -497,7 +497,7 @@ class HSDPParamV2:
         elif self.unsharded_param.grad is not None:
             self.unsharded_param.grad = None
 
-    def apply_reduced_grad(self, reduced_grad: torch.Tensor) -> bool:
+    def apply_reduced_grad(self, reduced_grad: torch.Tensor) -> None:
         """
         Apply reduced gradient to the sharded parameter.
 
@@ -509,8 +509,8 @@ class HSDPParamV2:
             reduced_grad (torch.Tensor): Gradient after reduce-scatter
                 and/or all-reduce.
 
-        Returns:
-            Whether the current stream must synchronize for CPU offload.
+        CPU offload can issue a nonblocking copy. The batch owner must
+        synchronize before the host consumes or accumulates these gradients.
         """
         sharded_grad = None
         if not self.apply_grad_on_fp32_main_grad:
@@ -530,13 +530,11 @@ class HSDPParamV2:
         ):
             reduced_grad = reduced_grad.to(self.orig_dtype)
         to_accumulate_grad = sharded_grad is not None
-        need_synchronize = False
         if self.offload_to_cpu:
             non_blocking = self.pin_memory and not to_accumulate_grad
             reduced_grad = reduced_grad.to(
                 torch.device("cpu"), non_blocking=non_blocking
             )
-            need_synchronize = True
         if sharded_grad is None:
             if not self.apply_grad_on_fp32_main_grad:
                 self.sharded_param.grad = self.to_sharded_dtensor(reduced_grad)
@@ -549,7 +547,6 @@ class HSDPParamV2:
             else:
                 self.sharded_param.main_grad._local_tensor += reduced_grad
                 self.sharded_param.grad = None
-        return need_synchronize
 
     def _resolve_hsdp_placement(
         self,
