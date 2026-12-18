@@ -3,7 +3,7 @@
 # Launch from the repository root with the NPU environment and editable install ready:
 # torchrun --standalone --nproc_per_node=8 --module scripts.train_vl hyper_parallel/models/qwen3_8/recipes/train_online_vlm.yaml
 model:
-  _target_: hyper_parallel.models.qwen3_5_moe.adapter.vlm.build_qwen_vlm
+  _target_: hyper_parallel.models.qwen3_5.components.vlm.build_hf_qwen_vlm
   pretrained_model_name_or_path: path/to/model_weights
   torch_dtype: bfloat16
   attn_implementation: sdpa
@@ -88,7 +88,7 @@ dataloader:
   collate_fn:
     _target_: hyper_parallel.data.batching.build_omni_collate_fn
   get_batch:
-    _target_: hyper_parallel.models.qwen3_5_moe.vlm_cp.QwenVLMParallelBatch
+    _target_: hyper_parallel.models.qwen3_5.components.vlm_cp.QwenHFVLMParallelBatch
     sequence_alignment: 128
   sampler_type: cyclic
 

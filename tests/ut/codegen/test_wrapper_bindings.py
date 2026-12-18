@@ -270,7 +270,7 @@ class TestObservedWrapperBindings(unittest.TestCase):
 
     def test_qwen_native_state_publication_keeps_parameter_ownership(self):
         """Publishing the bridge adds no registered modules or parameter aliases."""
-        adapter = import_module("hyper_parallel.models.qwen3_5_moe.adapter.vlm")
+        adapter = import_module("hyper_parallel.models.qwen3_5.components.vlm")
         model = _Model()
         model.config = SimpleNamespace(image_token_id=3)
         model.model = nn.Module()

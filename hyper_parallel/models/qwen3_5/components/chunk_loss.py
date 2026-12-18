@@ -72,12 +72,13 @@ def _chunk_loss_forward(
     aux_loss = None
     if is_moe and output_router_logits:
         # Keep optional MoE model imports out of dense-only registry discovery.
-        from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (  # pylint: disable=C0415
-            load_balancing_loss_func,
+        from hyper_parallel.models.qwen3_5_moe.modeling_qwen3_5_moe import (  # pylint: disable=C0415
+            load_balancing_aux_loss,
         )
 
-        aux_loss = load_balancing_loss_func(
-            outputs.router_logits, model.num_experts, model.num_experts_per_tok, kwargs.get("attention_mask"),
+        aux_loss = load_balancing_aux_loss(
+            outputs.router_logits, model.num_experts, model.num_experts_per_tok,
+            kwargs.get("attention_mask"), kwargs.get("token_valid_mask"), kwargs,
         )
     return ChunkedCausalLMOutput(
         loss_sum=loss_sum,

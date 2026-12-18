@@ -24,7 +24,7 @@ from hyper_parallel.data.batching.runtime_input import RuntimeInputAdapter, Runt
 
 
 class Qwen35PackedRuntime(RuntimeInputAdapter):
-    """Describe one contiguous CP interval without allocating a dense attention mask.
+    """Supply document boundaries for dense masks or compact CP attention.
 
     Position IDs, shifted labels and loss masks remain owned by TextParallelBatch.
     cu_seq_lens is the global leading-zero sample list emitted by the collator.
@@ -32,10 +32,15 @@ class Qwen35PackedRuntime(RuntimeInputAdapter):
 
     def runtime_input_fields(self) -> tuple[str, ...]:
         """Declare the metadata shared by the model's linear and full attention."""
-        return ("packed_sequence_info", "cu_seq_lens_q", "cu_seq_lens_k")
+        return ("packed_sequence_info", "cu_seq_lens_q", "cu_seq_lens_k", "cu_seq_lens", "token_valid_mask")
 
     def build_runtime_inputs(self, *, batch: Mapping[str, Any], context: RuntimeInputContext) -> Mapping[str, Any]:
         """Snapshot global boundaries once, then reuse their immutable local plan."""
+        if context.options.get("attention_mode") == "dense":
+            # Full attention already has a 4D mask. GDN still needs global
+            # boundaries, and the optional router loss needs per-token validity.
+            return {key: batch[key] for key in ("cu_seq_lens", "token_valid_mask") if batch.get(key) is not None}
+
         shape = context.local_input_shape
         if len(shape) != 2 or shape[0] != 1:
             raise ValueError("Packed linear attention requires flattened input_ids [1,T].")
