@@ -12,4 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""DeepSeek-V3 model adapter package."""
+
+"""DeepseekV3 feed-forward components."""
+
+from .moe import DeepseekV3MoE, MLPConfig
+
+__all__ = ["DeepseekV3MoE", "MLPConfig"]

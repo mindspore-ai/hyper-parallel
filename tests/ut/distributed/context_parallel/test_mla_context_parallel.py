@@ -542,7 +542,9 @@ class TestMLAModel(unittest.TestCase):
         Expectation: Only algorithm options enter the request; no method rewrite or runtime resources leak in.
         """
         # CI runs copied tests against the installed package, outside the source tree.
-        recipe = Path(hyper_parallel.__file__).resolve().parent / "models/deepseek_v3/recipes/mla_ulysses.yaml"
+        recipe = (
+            Path(hyper_parallel.__file__).resolve().parent / "models/deepseek_v3/recipe/compat/mla_ulysses.yaml"
+        )
         raw = yaml.safe_load(recipe.read_text(encoding="utf-8"))
         raw.update(model={"_target_": "torch.nn.Identity"},
                    optimizer={"_target_": "torch.optim.AdamW", "lr": 1e-4})

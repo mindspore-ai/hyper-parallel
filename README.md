@@ -72,7 +72,7 @@ See the [model roadmap](https://github.com/mindspore-ai/hyper-parallel/issues/13
 | Qwen3-VL-MoE | [Model adapter](hyper_parallel/models/qwen3_vl_moe) |
 | Qwen3-Omni | [Model adapter](hyper_parallel/models/qwen3_omni) |
 | Qwen3.5 Dense | [Model entry](hyper_parallel/models/qwen3_5) |
-| DeepSeek-V3 | [Recipes](hyper_parallel/models/deepseek_v3/recipes) |
+| DeepSeek-V3 | [Model entry](hyper_parallel/models/deepseek_v3) |
 | DeepSeek-V3.2 | [Recipes](hyper_parallel/models/deepseek_v32/recipes) |
 | DeepSeek-V4.1 | [Text configuration](examples/training_demo/deepseek_v41/train_deepseek_v41_online.yaml) · [Multimodal configuration](examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_online.yaml) |
 | Kimi-K2.6 | [Recipes](hyper_parallel/models/kimi_k26/recipes) |
