@@ -19,6 +19,14 @@ from typing import Any, Dict, List, Optional, Literal
 
 from hyper_parallel.auto_parallel._model_spec import ModelSpec, model_fields
 
+# The ``estimator["recompute_strategy"]`` values under which the search
+# chooses the recompute itself: "auto" one mode for every layer, "per_layer"
+# one for each layer, which the trainer runs as the layers
+# ``activation_checkpoint.full.recompute_layer`` names. Under any other value
+# the recompute is the one the yaml states, which the search prices and
+# leaves as it stands.
+CHOSEN_RECOMPUTE = ("auto", "per_layer")
+
 
 @dataclass
 class NormalizedConfig:

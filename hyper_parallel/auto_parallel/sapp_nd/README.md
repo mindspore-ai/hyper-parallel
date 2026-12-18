@@ -37,6 +37,13 @@ and `context` are accepted but optional: the search varies those dimensions
 itself, and the device count, batch size and memory budget come from `-d`,
 `-b` and `-M`. Give them only when costing one fixed strategy.
 
+An `activation_checkpoint` you give is priced as the trainer runs it: the
+mode, and where `full.recompute_layer` narrows full recompute to some of
+the blocks, those blocks alone, every other layer keeping its activations.
+`hybrid` is priced as its full layers; the modules `selective.recompute`
+names recompute besides, which ND does not price, so that estimate is above
+what the run keeps and ND says so.
+
 ### Search configurations (`-s`)
 
 `-s` adds what the CLI cannot express: a candidate list per dimension, pinned
