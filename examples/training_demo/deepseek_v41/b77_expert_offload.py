@@ -22,7 +22,34 @@ import torch
 from hyper_parallel.core.fully_shard.hsdp_param import ShardedState
 
 
-_EXPERT = re.compile(r"(?:^|\.)(?:layers\.\d+|mtp_decoder)\.mlp\.experts\.(?:gate_up_proj|down_proj)$")
+_EXPERT = re.compile(r"(?:^|\.)(layers\.(\d+)|mtp_decoder)\.mlp\.experts\.(gate_up_proj|down_proj)$")
+
+
+def _select_experts(model, tail_layers):
+    """Select whole expert modules in numeric layer order, counting MTP last."""
+    if tail_layers is None:
+        return [(name, param) for name, param in model.named_parameters() if _EXPERT.search(name)]
+    if isinstance(tail_layers, bool) or not isinstance(tail_layers, int) or tail_layers < 1:
+        raise ValueError("tail_layers must be a positive integer or None")
+    modules = {}
+    for name, param in model.named_parameters():
+        match = _EXPERT.search(name)
+        if match is None:
+            continue
+        _, index, projection = match.groups()
+        key = int(index) if index is not None else float("inf")
+        pair = modules.setdefault(key, {})
+        if projection in pair:
+            raise ValueError(f"Ambiguous expert projection for {name}")
+        pair[projection] = (name, param)
+    if tail_layers > len(modules):
+        raise ValueError("tail_layers exceeds the available expert modules")
+    selected = []
+    for key in sorted(modules)[-tail_layers:]:
+        if len(modules[key]) != 2:
+            raise ValueError("Each selected expert module must contain both GateUp and Down")
+        selected.extend(modules[key].values())
+    return selected
 
 
 def _validate(owner, tensor):
@@ -43,15 +70,13 @@ class ExpertMasterOffload:
     inspection and optimizer updates must stay outside the staging context.
     """
 
-    def __init__(self, model, stages, *, micro_batches: int, pp_size: int):
+    def __init__(self, model, stages, *, micro_batches: int, pp_size: int, tail_layers: int | None = None):
         if micro_batches != 1 or pp_size != 1:
             raise ValueError("Expert master staging requires MBN1 and PP1")
         owners = {id(p.sharded_param): p for stage in stages for p in stage.hsdp_params}
         selected = []
         pointers = set()
-        for name, param in model.named_parameters():
-            if not _EXPERT.search(name):
-                continue
+        for name, param in _select_experts(model, tail_layers):
             owner = owners.get(id(param))
             if owner is None:
                 raise ValueError(f"Missing HSDP owner for {name}")

@@ -20,8 +20,25 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from examples.training_demo.deepseek_v41.b77_expert_offload import ExpertMasterOffload
+from examples.training_demo.deepseek_v41.b77_expert_offload import ExpertMasterOffload, _select_experts
 from hyper_parallel.core.fully_shard.hsdp_param import HSDPParamV2
+
+
+def test_tail_selection_counts_mtp_last():
+    """Select 30 complete backbone pairs plus MTP independent of registration order."""
+    layers = ["mtp_decoder", *(f"layers.{i}" for i in reversed(range(77)))]
+    names = [(f"model.{layer}.mlp.experts.{proj}", layer) for layer in layers for proj in ("gate_up_proj", "down_proj")]
+    model = SimpleNamespace(named_parameters=lambda: iter(names))
+    selected = _select_experts(model, 31)
+    expected = [*(f"layers.{i}" for i in range(47, 77)), "mtp_decoder"]
+    assert [layer for _, layer in selected] == [layer for layer in expected for _ in range(2)]
+    assert _select_experts(model, None) == names
+    for invalid in (0, True, 1.5, 79):
+        with pytest.raises(ValueError, match="tail_layers"):
+            _select_experts(model, invalid)
+    names.pop(0)
+    with pytest.raises(ValueError, match="both"):
+        _select_experts(model, 1)
 
 
 def _plan():
