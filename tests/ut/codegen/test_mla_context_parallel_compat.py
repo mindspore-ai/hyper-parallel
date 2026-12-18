@@ -33,9 +33,6 @@ from hyper_parallel.codegen.session import CodegenBuildSession
 from hyper_parallel.components.modules import MultiLatentAttention
 from hyper_parallel.distributed.mesh import DistributedSetup, LogicalDeviceMesh, MeshContext
 from hyper_parallel.models import HyperAutoModelForCausalLM
-from hyper_parallel.models.deepseek_v3.generated.modeling_Deepseek_V3_gen_npu import (
-    DeepseekV3ForCausalLM as BundledDeepseekV3ForCausalLM,
-)
 from hyper_parallel.models._transformers import auto_model
 from hyper_parallel.models.replacement import ModuleReplacementRequest
 from tests.common.mla_cp_utils import make_deepseek_model, make_mla
@@ -143,10 +140,6 @@ class TestMLAContextParallelCompatibility(unittest.TestCase):
                 spec.loader.exec_module(generated_module)
                 with torch.device("meta"):
                     generated = getattr(generated_module, "DeepseekV3ForCausalLM")(config)
-        # The tracked bundle is a snapshot of its recipe, with its own layer
-        # count and topology. Import it to guard compatibility; exercise the
-        # constructor and layouts on the matching generated fixture above.
-        self.assertTrue(issubclass(BundledDeepseekV3ForCausalLM, torch.nn.Module))
         self.assertEqual(set(generated.state_dict()), set(native.state_dict()))
         for index, (expected, actual) in enumerate(zip(native.model.layers, generated.model.layers)):
             expected, actual = expected.self_attn, actual.self_attn

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""CPU contracts for the DeepSeek Dense Linear policy replacement."""
+"""CPU contracts for the public Dense Linear policy replacement."""
 
 import unittest
 from unittest import mock
@@ -32,10 +32,8 @@ from hyper_parallel.components.quantization.functional.linear_strategy_factory i
 from hyper_parallel.components.quantization.functional.mxfp8_linear_func import (
     MXFP8LinearStrategy,
 )
+from hyper_parallel.components.quantization.modules.replacement import replace_linear
 from hyper_parallel.components.quantization.tensor import QuantizedTensorStorage
-from hyper_parallel.models.deepseek_v3.adapter.conversion.module_replacement import (
-    replace_linear,
-)
 
 
 class _ContractStrategy(LinearStrategy):
@@ -48,6 +46,7 @@ class _ContractStrategy(LinearStrategy):
         rowwise: bool,
         colwise: bool,
     ) -> QuantizedTensorStorage:
+        """Raise if construction unexpectedly invokes input quantization."""
         raise NotImplementedError
 
     def quantize_weight(
@@ -57,6 +56,7 @@ class _ContractStrategy(LinearStrategy):
         rowwise: bool,
         colwise: bool,
     ) -> QuantizedTensorStorage:
+        """Raise if construction unexpectedly invokes weight quantization."""
         raise NotImplementedError
 
     def quantize_grad_output(
@@ -66,6 +66,7 @@ class _ContractStrategy(LinearStrategy):
         rowwise: bool,
         colwise: bool,
     ) -> QuantizedTensorStorage:
+        """Raise if construction unexpectedly invokes gradient quantization."""
         raise NotImplementedError
 
     def matmul(
@@ -76,14 +77,18 @@ class _ContractStrategy(LinearStrategy):
         layout: str,
         output_dtype: torch.dtype,
     ) -> torch.Tensor:
+        """Raise if construction unexpectedly invokes matrix multiplication."""
         raise NotImplementedError
 
 
 class TestLinearReplacement(unittest.TestCase):
-    """The DeepSeek adapter replacement preserves source Linear state."""
+    """The public replacement preserves source Linear state."""
 
-    def test_replacement_reuses_parameters_and_training_state(self):
-        """Conversion does not allocate new weights or alter module mode."""
+    def test_replacement_reuses_parameters_and_training_state(self) -> None:
+        """Feature: Dense linear replacement
+        Description: Convert an evaluation layer with a mocked precision strategy.
+        Expectation: The converted layer reuses both parameters and keeps evaluation mode.
+        """
         source = nn.Linear(8, 4)
         source.eval()
         strategy = _ContractStrategy()
@@ -106,8 +111,11 @@ class TestLinearReplacement(unittest.TestCase):
         self.assertIs(converted.strategy, strategy)
         self.assertFalse(converted.training)
 
-    def test_replacement_rejects_non_exact_linear_types(self):
-        """Subclasses are excluded because the adapter contract is exact nn.Linear."""
+    def test_replacement_rejects_non_exact_linear_types(self) -> None:
+        """Feature: Dense replacement type checks
+        Description: Request replacement of a Linear subclass.
+        Expectation: A TypeError identifies the required exact type.
+        """
         class DerivedLinear(nn.Linear):
             pass
 
@@ -118,8 +126,11 @@ class TestLinearReplacement(unittest.TestCase):
                 context={},
             )
 
-    def test_replacement_rejects_pipeline_parallel(self):
-        """The direct Dense replacement rejects PP as specified by its contract."""
+    def test_replacement_rejects_pipeline_parallel(self) -> None:
+        """Feature: Dense replacement topology
+        Description: Request low-precision conversion with two pipeline stages.
+        Expectation: Unsupported pipeline execution is rejected.
+        """
         source = nn.Linear(8, 4)
         with self.assertRaisesRegex(NotImplementedError, "pipeline parallelism"):
             replace_linear(
@@ -128,8 +139,11 @@ class TestLinearReplacement(unittest.TestCase):
                 context={"pp": 2},
             )
 
-    def test_replacement_adds_target_context_to_invalid_policy(self):
-        """Policy errors identify the FQN selected by the replacement plan."""
+    def test_replacement_adds_target_context_to_invalid_policy(self) -> None:
+        """Feature: Precision policy diagnostics
+        Description: Raise an error while building a strategy for a named projection.
+        Expectation: The error includes the target name and original cause.
+        """
         source = nn.Linear(8, 4)
         path = (
             "hyper_parallel.components.modules.linear.linear_family."
@@ -147,8 +161,11 @@ class TestLinearReplacement(unittest.TestCase):
 class TestLinearStrategyFactory(unittest.TestCase):
     """Dense policy dispatch stays independent of grouped strategy selection."""
 
-    def test_factory_selects_mxfp8_after_alignment_gate(self):
-        """MXFP8 runtime validation follows a successful 32-feature shape check."""
+    def test_factory_selects_mxfp8_after_alignment_gate(self) -> None:
+        """Feature: MXFP8 alignment
+        Description: Compare aligned and unaligned feature sizes.
+        Expectation: Runtime validation runs only after alignment succeeds.
+        """
         policy = LowPrecisionDtypeScheme(weight_format="mxfp8", act_format="mxfp8")
         path = (
             "hyper_parallel.components.quantization.functional."
@@ -164,8 +181,11 @@ class TestLinearStrategyFactory(unittest.TestCase):
                 build_linear_strategy(policy, in_features=63, out_features=32)
         validate.assert_not_called()
 
-    def test_factory_selects_hif8_without_tile_alignment(self):
-        """Native HiFloat8 accepts non-MX feature sizes and validates its runtime."""
+    def test_factory_selects_hif8_without_tile_alignment(self) -> None:
+        """Feature: HiFloat8 dispatch
+        Description: Build a strategy with dimensions that are not multiples of 32.
+        Expectation: The HiFloat8 runtime is validated and its strategy is selected.
+        """
         policy = LowPrecisionDtypeScheme(weight_format="hif8", act_format="hif8")
         path = (
             "hyper_parallel.components.quantization.functional."
@@ -177,8 +197,11 @@ class TestLinearStrategyFactory(unittest.TestCase):
         self.assertIsInstance(strategy, HiFloat8LinearStrategy)
         validate.assert_called_once_with()
 
-    def test_factory_rejects_fake_dense_policy(self):
-        """Dense fake QAT remains outside the current Linear design scope."""
+    def test_factory_rejects_fake_dense_policy(self) -> None:
+        """Feature: Dense fake quantization
+        Description: Pass a fake MXFP4 policy to the dense strategy factory.
+        Expectation: The factory rejects the unsupported policy.
+        """
         policy = LowPrecisionDtypeScheme(
             is_fake_quantize=True,
             weight_format="mxfp4",
