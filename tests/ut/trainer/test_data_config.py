@@ -36,6 +36,14 @@ def _resolve(suffix: str) -> DataLoaderConfig:
 class TestDataLoaderBalanceConfig(unittest.TestCase):
     """Keep optional balance blocks separate from native DataLoader arguments."""
 
+    def test_prefetch_depth_is_owned_by_trainer(self) -> None:
+        """A deeper queue round-trips without leaking into the loader constructor."""
+        config = _resolve("use_background_prefetcher: true\nbackground_prefetch_depth: 4")
+        self.assertNotIn("background_prefetch_depth", config.target.to_dict())
+        restored = resolve_component(config.to_dict(), annotation=DataLoaderConfig, path="$.dataloader")
+        self.assertEqual(restored.background_prefetch_depth, 4)
+        self.assertTrue(restored.use_background_prefetcher)
+
     def test_yaml_presence_and_round_trip(self) -> None:
         """Feature: Presence-based load balancing.
         Description: Resolve omitted, empty and populated YAML blocks, then serialize and reload.

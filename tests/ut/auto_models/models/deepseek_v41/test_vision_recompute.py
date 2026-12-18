@@ -25,6 +25,7 @@ from torch import nn
 from torch.utils.checkpoint import DefaultDeviceType
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4HyperConnection
 
+from hyper_parallel.components.modules.moe.grouped_experts.ep.moonep_grouped_experts import MoonEPGroupedExperts
 from hyper_parallel.core.activation_memory.wrapper import CheckpointWrapper
 from hyper_parallel.distributed.activation_checkpoint import _apply_activation_checkpointing
 from hyper_parallel.distributed.encoder_parallel.attention import (
@@ -33,6 +34,8 @@ from hyper_parallel.distributed.encoder_parallel.attention import (
     current_encoder_attention_context,
     encoder_attention_checkpoint_contexts,
 )
+from hyper_parallel.distributed.expert_parallel.moonep.checkpoint_replay import bind_execution, is_replaying
+from hyper_parallel.distributed.expert_parallel.moonep.lifecycle import ExecutionKey
 from hyper_parallel.models._transformers.model_builder import (
     _apply_activation_features,
     validate_model_init_dtype,
@@ -81,6 +84,42 @@ class TestVisionRecompute(unittest.TestCase):
         previous_device_type = DefaultDeviceType.get_device_type()
         DefaultDeviceType.set_device_type("cpu")
         self.addCleanup(DefaultDeviceType.set_device_type, previous_device_type)
+
+    def test_managed_moonep_replay_reuses_decoder_invocation(self) -> None:
+        runtime = SimpleNamespace(version=0, executions={}, trace=[], begin_checkpoint_replay=Mock())
+        key = ExecutionKey(layer=0, invocation=1, version=0)
+        runtime.executions[key] = object()
+        runtime.trace.append(key)
+        binding = SimpleNamespace(runtime=runtime)
+        observed = []
+        create_key = Mock(return_value=key)
+
+        class Experts(MoonEPGroupedExperts):
+            def __init__(self):
+                nn.Module.__init__(self)
+                self.fsdp_lifecycle_hooks_enabled = True
+
+            def forward(self, x):
+                observed.append((is_replaying(), bind_execution(binding, create_key)))
+                return x.square()
+
+        model = nn.Module()
+        model.config = SimpleNamespace(model_type="deepseek_v41")
+        model.model = nn.Module()
+        model.model.gradient_checkpointing = False
+        model.model.layers = nn.ModuleList([nn.Sequential(Experts())])
+        _apply_activation_features(
+            model,
+            ActivationCheckpointConfig(mode="full", full=FullCheckpointConfig(recompute_layer=["0-0"])),
+            compile_for_execution=False,
+        )
+        self.assertIsInstance(model.model.layers[0], CheckpointWrapper)
+        x = torch.tensor([2.0], requires_grad=True)
+        model.model.layers[0](x).sum().backward()
+        self.assertEqual(observed, [(False, key), (True, key)])
+        create_key.assert_called_once()
+        runtime.begin_checkpoint_replay.assert_called_once_with(key, error=None)
+        torch.testing.assert_close(x.grad, torch.tensor([4.0]))
 
     def test_inactive_checkpoint_contexts_leave_attention_inactive(self) -> None:
         """Feature: Vision checkpointing without encoder parallelism.

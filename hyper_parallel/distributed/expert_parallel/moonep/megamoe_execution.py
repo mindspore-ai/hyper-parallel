@@ -22,12 +22,16 @@ from weakref import ref
 import numpy as np
 import torch
 
-from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions, PreparedExpertInvocation, SwiGLUParameters
+from hyper_multicore import (
+    MegaMoeExperts, MegaMoeNumericsOptions, MegaMoeRecomputeOptions, PreparedExpertInvocation, SwiGLUParameters,
+)
 from hyper_multicore.experimental import MegaMoeTuningOptions
+from hyper_multicore.modules.mega_moe.backends.mxfp8.weights import MXFP8ExpertWeightBinding
 
 from .checkpoint_replay import is_replaying
 from .expert_parameters import return_home_gradients
 from .routing.device_routing_tables import HostControl
+from .routing.host_ep8 import compile_host_ep8, supports_traffic_policy
 from .routing.native_plan import native_plan_for
 from .routing.placement import RoutingPlacement, plan_host_placement
 from .routing.plan import ExecutionPlan
@@ -154,18 +158,7 @@ def _compile_host_route(
     controls = np.column_stack((offsets, target_ends, physical))
     send_slots = np.flatnonzero(home_guests.T) % home
     packed = torch.from_numpy(np.concatenate((controls.ravel(), send_slots)))
-    if ids.device.type != "cpu":
-        packed = packed.pin_memory().to(ids.device, non_blocking=True)
-    controls_device, send_ids = packed.split((controls.size, send_slots.size))
-    controls_device = controls_device.view(controls.shape)
-
-    sorted_ids = ids.reshape(-1).index_select(0, order).long()
-    source = controls_device.index_select(0, sorted_ids)
-    ordinal = torch.arange(order.numel(), device=ids.device) + source[:, 0]
-    peer = (ordinal[:, None] >= source[:, 1:ranks + 1]).sum(1)
-    physical_ids = source[:, ranks + 1:].gather(1, peer[:, None]).squeeze(1)
-    virtual = torch.empty_like(order, dtype=torch.int32)
-    virtual.scatter_(0, order, physical_ids.int())
+    virtual, send_ids = _render_ids(ids, order, packed, ranks, experts)
 
     weight_send = home_guests.sum(axis=0).tolist()
     receive_rows = None
@@ -188,26 +181,98 @@ def _compile_host_route(
     )
 
 
+def _render_ids(ids, order, packed, ranks, experts):
+    """Keep the per-token mapping on device for both host compilation paths."""
+    control_size = experts * (1 + 2 * ranks)
+    if ids.device.type != "cpu":
+        packed = packed.pin_memory().to(ids.device, non_blocking=True)
+    controls_device, send_ids = packed.split((control_size, packed.numel() - control_size))
+    controls_device = controls_device.view(experts, 1 + 2 * ranks)
+
+    sorted_ids = ids.reshape(-1).index_select(0, order).long()
+    source = controls_device.index_select(0, sorted_ids)
+    ordinal = torch.arange(order.numel(), device=ids.device) + source[:, 0]
+    peer = (ordinal[:, None] >= source[:, 1:ranks + 1]).sum(1)
+    physical_ids = source[:, ranks + 1:].gather(1, peer[:, None]).squeeze(1)
+    virtual = torch.empty_like(order, dtype=torch.int32)
+    virtual.scatter_(0, order, physical_ids.int())
+
+    return virtual, send_ids
+
+
+def _compact_ep8_ids(ids, order, control, local_counts):
+    """Expand at most 128 sorted segments without per-token peer comparisons."""
+    rows = control[:272].reshape(16, 17)
+    local = local_counts.numpy()
+    starts = rows[:, 0] + local.cumsum() - local
+    ends = np.clip(rows[:, 1:9] - starts[:, None], 0, local[:, None])
+    repeats = np.diff(ends, axis=1, prepend=0).reshape(-1)
+    packed = torch.from_numpy(np.concatenate((repeats, rows[:, 9:].reshape(-1), control[272:])))
+    if ids.device.type != "cpu":
+        packed = packed.pin_memory().to(ids.device, non_blocking=True)
+    lengths, labels, send_ids = packed.split((128, 128, packed.numel() - 256))
+    sorted_ids = torch.repeat_interleave(labels, lengths, output_size=order.numel())
+    virtual = torch.empty_like(order, dtype=torch.int32)
+    virtual.scatter_(0, order, sorted_ids.int())
+    return virtual, send_ids
+
+
+def _compile_ep8_route(packet, ids, order, local_counts=None):
+    """Construct the same prepared invocation without a second placement pass."""
+    control, table, splits, migration = packet
+    if local_counts is None:
+        virtual, send_ids = _render_ids(ids, order, torch.from_numpy(control), 8, 16)
+    else:
+        virtual, send_ids = _compact_ep8_ids(ids, order, control, local_counts)
+    return MegaMoeExecutionPlan(
+        token_send=splits[0], token_recv=splits[1], weight_send=splits[2], weight_recv=splits[3],
+        send_ids=send_ids, home_count=2, any_migration=migration,
+        send_slots=tuple(control[16 * 17:].tolist()),
+        prepared=PreparedExpertInvocation(virtual.view_as(ids), torch.from_numpy(table), None),
+    )
+
+
 class MegaMoeExecution:
     """Own one upstream executor for a compatible MoonEP runtime group."""
 
     def __init__(self, executor):
         self.guest_capacity = min(executor.replica_capacity, executor.experts - executor.home_count)
         config = executor.owner.config
+        policy = getattr(executor, "placement_policy", "balanced")
+        if policy != "balanced" and not supports_traffic_policy():
+            raise RuntimeError("Traffic-aware MoonEP needs the updated EP8 host compiler on every rank")
         capacity_options = {
             name: value for name, value in (
                 ("initial_token_capacity", executor.initial_token_capacity),
                 ("initial_receive_capacity", executor.initial_receive_capacity),
             ) if value is not None
         }
+        mx = executor.precision == "mxfp8"
+        if mx and executor.device_route_token_bound is not None:
+            bound = executor.device_route_token_bound
+            capacity_options.setdefault("initial_token_capacity", bound)
+            capacity_options.setdefault("initial_receive_capacity", bound * executor.top_k)
+        if mx or capacity_options:
+            capacity_options["initial_capacity_factor"] = 1.0
+        if mx:
+            # The admitted placement equalizes destination loads. Reuse its counts
+            # with a common receive bound, without invoking the internal router.
+            capacity_options.update(
+                forward_dispatch_dtype="mxfp8", backward_dispatch_dtype="mxfp8",
+                device_route_token_bound=executor.device_route_token_bound,
+            )
         self.engine = MegaMoeExperts(
             hidden_size=config.hidden_size,
             intermediate_size=config.intermediate_size,
             num_experts=executor.ranks * (executor.home_count + self.guest_capacity),
             top_k=executor.top_k, ep_group=executor.group,
+            precision=executor.precision,
             activation=SwiGLUParameters(clamp_limit=config.swiglu_limit or None),
-            numerics_options=MegaMoeNumericsOptions(partial_weight_grad_dtype="float32"),
-            tuning_options=MegaMoeTuningOptions(dispatch_mode="push", **capacity_options),
+            numerics_options=MegaMoeNumericsOptions(partial_weight_grad_dtype="float32", apply_probs_before_fc2=mx),
+            tuning_options=MegaMoeTuningOptions(
+                dispatch_mode="push", route_mode="bounded_device" if mx else "exact", **capacity_options,
+            ),
+            recompute_options=MegaMoeRecomputeOptions(permute=True) if mx else None,
         )
 
     def validate_inputs(self, hidden, ids, scores, home, executor):
@@ -229,6 +294,8 @@ class MegaMoeExecution:
         gathered: torch.Tensor,
         work: torch.distributed.Work | None,
         error: Exception | None,
+        *,
+        hidden: torch.Tensor | None = None,
     ) -> MegaMoeExecutionPlan:
         """Admit the shared count vote and build the original MegaMoE route."""
         routing = getattr(executor.owner, "expert_gradient_forward_routing", None)
@@ -244,11 +311,15 @@ class MegaMoeExecution:
             )
 
         order = None
+        early = None
         if work is not None:
             work.wait()
             snapshot = HostControl(gathered)
             if error is None:
                 order = torch.argsort(ids.flatten().float(), stable=True)
+                if getattr(executor, "early_prepare", False) and hidden is not None:
+                    with torch.profiler.record_function("MoonEP.prepare_indexed_push"):
+                        early = self.engine.prepare_indexed_push(hidden)
             host = snapshot.wait()
         else:
             host = gathered.cpu()
@@ -262,7 +333,25 @@ class MegaMoeExecution:
             raise RuntimeError(f"MoonEP route admission failed across the EP group: {rows}") from error
         if order is None:
             order = torch.argsort(ids.flatten().float(), stable=True)
-        placement = plan_host_placement(host[:, :executor.experts], executor.replica_capacity)
+        counts = host[:, :executor.experts]
+        if routing is None and executor.precision == "mxfp8" and executor.replica_capacity == self.guest_capacity == 2:
+            policy = getattr(executor, "placement_policy", "balanced")
+            if policy == "balanced":
+                packet = compile_host_ep8(counts, executor.rank, self.guest_capacity)
+            else:
+                limit = executor.device_route_token_bound * executor.top_k if policy == "selective" else 0
+                packet = compile_host_ep8(counts, executor.rank, self.guest_capacity, receive_limit=limit)
+            if packet is not None:
+                local = counts[executor.rank] if getattr(executor, "compact_ids", False) else None
+                if local is None:
+                    result = _compile_ep8_route(packet, ids, order)
+                else:
+                    with torch.profiler.record_function("MoonEP.render_ep8"):
+                        result = _compile_ep8_route(packet, ids, order, local)
+                if early is not None:
+                    result.prepared.forward_preparation = early
+                return result
+        placement = plan_host_placement(counts, executor.replica_capacity)
         return _compile_host_route(placement, ids, order, executor.rank, self.guest_capacity, routing, peer_placement)
 
     def run_forward(self, runtime, key, hidden, scores, weights):
@@ -298,6 +387,14 @@ class _ManagedWeights:
             executor, _ = runtime.executions[self.key]
             runtime.prepare_backward_weight_access(executor, self.key)
         lease = runtime.require_weight_lease(self.key)
+        executor, _ = runtime.executions[self.key]
+        if executor.precision == "mxfp8":
+            backward = self.backward and not is_replaying()
+            weights = runtime.acquire_expert_weight_views(self.key, backward=backward)
+            self.device = weights[0].device
+            return tuple(MXFP8ExpertWeightBinding(weight, tuple(weight.shape)).resolve(
+                "backward" if backward else "forward",
+            ) for weight in weights)
         weights = runtime.acquire_expert_weight_views(self.key)
         self.device = weights[0].device
         # Slots are allocated to configured capacity. Trailing guests have

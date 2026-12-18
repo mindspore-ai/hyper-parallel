@@ -16,11 +16,14 @@
 
 from typing import Any
 
+from hyper_parallel.components.modules.moe.grouped_experts.ep.moonep_grouped_experts import MoonEPGroupedExperts
+from hyper_parallel.core.activation_memory.api import _compose_context_fns
 from hyper_parallel.core.activation_memory.wrapper import (
     CheckpointExcludeWrapper,
     CheckpointWrapper,
 )
 from hyper_parallel.distributed.encoder_parallel.attention import encoder_attention_checkpoint_contexts
+from hyper_parallel.distributed.expert_parallel.moonep.checkpoint_replay import checkpoint_context_factory
 from hyper_parallel.models.deepseek_v41.vision import DeepseekV41VisionTower
 
 
@@ -39,12 +42,30 @@ def _enable_indexer_selection_exclude(module: Any, configured: set[int]) -> None
         _enable_indexer_selection_exclude(child, configured)
 
 
+def _contains_managed_moonep(module: Any) -> bool:
+    """Find managed experts owned by this checkpoint region."""
+    if isinstance(module, (CheckpointExcludeWrapper, CheckpointWrapper)):
+        return False
+    if isinstance(module, MoonEPGroupedExperts):
+        return module.fsdp_lifecycle_hooks_enabled
+    return any(_contains_managed_moonep(child) for child in module.children())
+
+
 def _configure_decoder_replay(model: Any) -> None:
-    """Keep Full/Reindex discrete selection stable during decoder replay."""
+    """Keep attention selection and MoonEP invocation identity stable during replay."""
     configured: set[int] = set()
     for module in model.modules():
         if isinstance(module, CheckpointWrapper):
-            _enable_indexer_selection_exclude(module._wrapped_module, configured)  # pylint: disable=protected-access
+            block = module._wrapped_module  # pylint: disable=protected-access
+            _enable_indexer_selection_exclude(block, configured)
+            if _contains_managed_moonep(block):
+                factory = checkpoint_context_factory(block)
+                previous = module.checkpoint_kwargs.get("context_fn")
+                module.checkpoint_kwargs.update(
+                    context_fn=_compose_context_fns((previous, factory)) if previous is not None else factory,
+                    use_reentrant=False,
+                    early_stop=False,
+                )
 
 
 def configure_deepseek_v41_activation_checkpointing(model: Any) -> None:

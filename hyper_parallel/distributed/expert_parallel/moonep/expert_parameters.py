@@ -23,6 +23,8 @@ import torch
 import torch.distributed as dist
 
 from hyper_parallel.core.dtensor.dtensor import DTensor
+from hyper_parallel.components.quantization.quantizers import MXFP8Quantizer
+from hyper_parallel.components.quantization.tensor import MXFP8Tensor
 from hyper_parallel.distributed.expert_parallel.moonep.routing.plan import DenseExecutionPlan, ExecutionPlan
 from hyper_parallel.distributed.expert_parallel.moonep.expert_math import (
     accumulate_grouped_expert_weight_gradients,
@@ -52,6 +54,7 @@ class _WeightLease:
     down: torch.Tensor
     ready: Any
     consumed: bool = False
+    mx_axes: dict[str, tuple] | None = None
 
 
 def local_tensor(value: torch.Tensor) -> torch.Tensor:
@@ -168,7 +171,7 @@ def return_home_gradients(
 
 
 def submit_expert_weight_gradients(
-    executor: Any, plan: DenseExecutionPlan, values: tuple[torch.Tensor, ...],
+    executor: Any, plan: DenseExecutionPlan, values: tuple[torch.Tensor, ...], *, compute=compute_grouped_expert_weight_gradients,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Compute NF gradients and publish the two physical expert contributions."""
     x, intermediate, derivative, du = values
@@ -178,19 +181,24 @@ def submit_expert_weight_gradients(
         home_rows = sum(plan.group_counts[:plan.home_count])
         bounds = plan.boundaries[plan.home_count:] - home_rows
         replicas = (
-            compute_grouped_expert_weight_gradients(x[home_rows:], du[home_rows:], bounds),
-            compute_grouped_expert_weight_gradients(intermediate[home_rows:], derivative[home_rows:], bounds),
+            compute(x[home_rows:], du[home_rows:], bounds),
+            compute(intermediate[home_rows:], derivative[home_rows:], bounds),
         )
         for target, (_, transposed), left, right in zip(
             extension.accumulation_buffers(state), extension._layouts(state), (x, intermediate), (du, derivative)
         ):
-            accumulate_grouped_expert_weight_gradients(
-                target, left[:home_rows], right[:home_rows], plan.boundaries[:plan.home_count], transposed=transposed,
-            )
+            home_bounds = plan.boundaries[:plan.home_count]
+            if compute is compute_grouped_expert_weight_gradients:
+                accumulate_grouped_expert_weight_gradients(
+                    target, left[:home_rows], right[:home_rows], home_bounds, transposed=transposed,
+                )
+            else:
+                gradient = compute(left[:home_rows], right[:home_rows], home_bounds)
+                target.add_(gradient.mT if transposed else gradient)
         extension.publish_expert_gradients(None, replicas, plan)
     else:
-        gate_up = compute_grouped_expert_weight_gradients(x, du, plan.boundaries)
-        down = compute_grouped_expert_weight_gradients(intermediate, derivative, plan.boundaries)
+        gate_up = compute(x, du, plan.boundaries)
+        down = compute(intermediate, derivative, plan.boundaries)
         if extension is None:
             return return_home_gradients(gate_up, down, plan, executor.group)
         home = gate_up[:plan.home_count], down[:plan.home_count]
@@ -246,9 +254,10 @@ class CollectiveExpertParameterResources:
     def allocate_weight_table_slot(self, gate_up: torch.Tensor, down: torch.Tensor) -> _WeightTableSlot:
         """Allocate one maximum-capacity table when concurrent leases need another slot."""
         # 长期表使用既有 EP 通信流的分配池，减少与 C 激活和交叉熵临时量的交错分配。
+        count = self.bindings[0].home_count if getattr(self.bindings[0], "precision", "bf16") == "mxfp8" else self.capacity
         with torch.npu.stream(self.stream) if self.stream is not None else nullcontext():
             return _WeightTableSlot(
-                gate_up.new_empty((self.capacity, *gate_up.shape[1:])), down.new_empty((self.capacity, *down.shape[1:]))
+                gate_up.new_empty((count, *gate_up.shape[1:])), down.new_empty((count, *down.shape[1:]))
             )
 
     def _stage_home_weights(
@@ -294,12 +303,16 @@ class CollectiveExpertParameterResources:
                 self.stream.wait_event(home_ready)
                 source_gate_up.record_stream(self.stream)
                 source_down.record_stream(self.stream)
-            remote_gate_up, remote_down, keepalive = self.exchange_replica_weights(
-                executor, plan, source_gate_up, source_down
-            )
-            active = plan.active_experts
+            if executor.precision == "mxfp8":
+                remote_gate_up = remote_down = None
+                keepalive = ()
+            else:
+                remote_gate_up, remote_down, keepalive = self.exchange_replica_weights(
+                    executor, plan, source_gate_up, source_down
+                )
+            active = plan.home_count if executor.precision == "mxfp8" else plan.active_experts
             target_gate_up, target_down = slot.gate_up[:active], slot.down[:active]
-            if sum(plan.weight_recv):
+            if remote_gate_up is not None and sum(plan.weight_recv):
                 target_gate_up[plan.home_count :].copy_(remote_gate_up)
                 target_down[plan.home_count :].copy_(remote_down)
             ready = None
@@ -311,6 +324,92 @@ class CollectiveExpertParameterResources:
         lease = _WeightLease(slot, target_gate_up, target_down, ready)
         self.weight_workspace_busy = False
         return lease
+
+    @torch.no_grad()
+    def prefetch_mxfp8_axis(self, executor, plan, lease, *, backward: bool):
+        """Publish one immutable axis after home copy, without joining the consumer stream."""
+        axis = "row" if backward else "col"
+        if lease.mx_axes is None:
+            lease.mx_axes = {}
+        if axis in lease.mx_axes:
+            return
+        lease.mx_axes[axis] = self._submit_mxfp8_axis(
+            executor, plan, (lease.gate_up, lease.down), axis, True, lease.ready,
+        )
+        # The slot may be retired without consuming both axes (e.g. early checkpoint stop).
+        lease.slot.home_layout_read_done = lease.mx_axes[axis][1]
+
+    def _submit_mxfp8_axis(self, executor, plan, home, axis, megamoe, home_ready):
+        quantizer = MXFP8Quantizer()
+        with torch.npu.stream(self.stream) if self.stream is not None else nullcontext():
+            if self.stream is not None:
+                if home_ready is not None:
+                    self.stream.wait_event(home_ready)
+                plan.send_ids.record_stream(self.stream)
+            roots = tuple(quantizer.quantize(
+                (weight if megamoe else weight.mT).contiguous(), rowwise=axis == "row", colwise=axis == "col",
+            ) for weight in home)
+            payloads = tuple(tensor for root in roots for tensor in (
+                getattr(root, f"{axis}_data"), getattr(root, f"{axis}_scale"),
+            ))
+            slots = (executor.home_count + min(executor.replica_capacity, executor.experts - executor.home_count)
+                     if megamoe else plan.active_experts)
+            with torch.profiler.record_function(f"MoonEP.replica_weights.mxfp8.{axis}"):
+                physical = self.exchange_mxfp8_axis(executor, plan, payloads, slots)
+            ready = None
+            if self.stream is not None:
+                ready = torch.npu.Event()
+                ready.record(self.stream)
+        return physical, ready, quantizer, tuple(t.dtype for t in roots)
+
+    def acquire_mxfp8_weights(self, executor, plan, lease, megamoe: bool, backward: bool):
+        """Join only the requested data and scale axis."""
+        axis = "col" if megamoe != backward else "row"
+        if lease and lease.mx_axes and axis in lease.mx_axes:
+            physical, ready, quantizer, dtypes = lease.mx_axes.pop(axis)
+            lease.consumed = True
+        else:
+            home = self.acquire_expert_weight_views(lease)
+            if self.stream is not None:
+                self.stream.wait_stream(torch.npu.current_stream(home[0].device))
+            physical, ready, quantizer, dtypes = self._submit_mxfp8_axis(executor, plan, home, axis, megamoe, None)
+        if ready is not None:
+            current = torch.npu.current_stream(lease.gate_up.device)
+            current.wait_event(ready)
+            for tensor in physical:
+                tensor.record_stream(current)
+        result = []
+        for index, dtype in enumerate(dtypes):
+            data, scale = physical[2 * index:2 * index + 2]
+            result.append(MXFP8Tensor(data.shape, dtype, quantizer=quantizer,
+                                      **{f"{axis}_data": data, f"{axis}_scale": scale}))
+        return tuple(result)
+
+    @staticmethod
+    def exchange_mxfp8_axis(executor, plan, payloads: tuple, slots: int) -> tuple:
+        """Pack one expert per wire row and retain the original guest ordering."""
+        splits = [value[0].numel() for value in payloads]
+        received = sum(plan.weight_recv)
+        if plan.any_migration:
+            packed = torch.cat([value.view(torch.uint8).index_select(0, plan.send_ids).reshape(
+                sum(plan.weight_send), width,
+            ) for value, width in zip(payloads, splits)], dim=1)
+            remote = packed.new_empty((received, sum(splits)))
+            dist.all_to_all_single(remote, packed, plan.weight_recv, plan.weight_send, group=executor.weight_group)
+            guests = remote.split(splits, dim=1)
+        else:
+            guests = (None,) * len(payloads)
+        physical = []
+        for value, guest, width in zip(payloads, guests, splits):
+            if slots == plan.home_count:
+                physical.append(value)
+                continue
+            table = torch.zeros((slots, width), dtype=torch.uint8, device=value.device)
+            table[:plan.home_count].copy_(value.view(torch.uint8).reshape(plan.home_count, width))
+            if received:
+                table[plan.home_count:plan.home_count + received].copy_(guest)
+            physical.append(table.view(value.dtype).reshape(slots, *value.shape[1:]))
+        return tuple(physical)
 
     def borrow_weight_exchange_workspace(
         self, role: str, template: torch.Tensor, elements: int, limit: int

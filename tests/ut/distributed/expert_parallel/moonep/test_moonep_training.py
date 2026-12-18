@@ -15,6 +15,7 @@
 """CPU regressions for the MoonEP training path and its FSDP hooks."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 import inspect
 import types
 import unittest
@@ -43,6 +44,69 @@ from hyper_parallel.distributed.expert_parallel.moonep.moonep_collective import 
 from hyper_parallel.distributed.expert_parallel.moonep.runtime import MoonEPExecutionService
 from hyper_parallel.distributed.expert_parallel.moonep.lifecycle import ExecutionKey, MoonEPExecutionLifecycle
 from tests.common.mark_utils import arg_mark
+
+
+class TestMXFP8ReplicaPayload(unittest.TestCase):
+    def test_axis_follows_backend_layout_and_consumption_phase(self):
+        resources = object.__new__(expert_parameters.CollectiveExpertParameterResources)
+        resources.stream = None
+        resources.acquire_expert_weight_views = Mock(return_value=(torch.ones(1, 64, 128), torch.ones(1, 64, 128)))
+        binding = SimpleNamespace(home_count=1, replica_capacity=0, experts=1)
+        plan = SimpleNamespace(home_count=1, active_experts=1, any_migration=False, weight_recv=[0])
+
+        def quantize(weight, *, rowwise, colwise):
+            axis = "row" if rowwise else "col"
+            self.assertNotEqual(rowwise, colwise)
+            data = torch.empty(weight.shape, dtype=torch.float8_e4m3fn)
+            shapes = expert_parameters.MXFP8Tensor.physical_shapes(weight.shape)
+            scale = torch.ones(shapes[1 if rowwise else 3], dtype=torch.uint8)
+            return expert_parameters.MXFP8Tensor(weight.shape, weight.dtype, quantizer=quantizer,
+                                                 **{f"{axis}_data": data, f"{axis}_scale": scale})
+
+        quantizer = SimpleNamespace(quantize=Mock(side_effect=quantize))
+        with patch.object(expert_parameters, "MXFP8Quantizer", return_value=quantizer):
+            for megamoe in (False, True):
+                for backward in (False, True):
+                    weights = resources.acquire_mxfp8_weights(binding, plan, None, megamoe, backward)
+                    self.assertEqual(tuple(weights[0].shape), (1, 64, 128) if megamoe else (1, 128, 64))
+                    for operand in weights:
+                        self.assertEqual(operand.col_data is not None, megamoe != backward)
+                        self.assertEqual(operand.row_data is not None, megamoe == backward)
+
+    def test_selected_axis_round_trips_raw_bytes_and_respects_slot_order(self):
+        engine = expert_parameters.CollectiveExpertParameterResources
+        group = object()
+        executor = SimpleNamespace(weight_group=group)
+        plan = SimpleNamespace(home_count=2, any_migration=True, send_ids=torch.tensor([1, 0]),
+                               weight_send=[0, 2], weight_recv=[0, 1])
+        raw = tuple((torch.arange(2 * width, dtype=torch.uint8) + 5 * i).view(2, width)
+                    for i, width in enumerate((6, 3, 4, 2)))
+        payloads = tuple(data.view(torch.float8_e4m3fn) if i % 2 == 0 else data
+                         for i, data in enumerate(raw))
+        wire = torch.cat(tuple(data[plan.send_ids] for data in raw), dim=1)
+
+        def exchange(target, sent, receive_splits, send_splits, *, group):
+            self.assertIs(group, executor.weight_group)
+            self.assertEqual((receive_splits, send_splits), ([0, 1], [0, 2]))
+            torch.testing.assert_close(sent, wire)
+            target.copy_(wire[1:])
+
+        with patch.object(expert_parameters.dist, "all_to_all_single", side_effect=exchange) as a2a:
+            result = engine.exchange_mxfp8_axis(executor, plan, payloads, 4)
+            a2a.assert_called_once()
+        for table, home in zip(result, raw):
+            table = table.view(torch.uint8)
+            torch.testing.assert_close(table[:2], home)
+            torch.testing.assert_close(table[2], home[0])
+            self.assertEqual(table[3].count_nonzero().item(), 0)
+
+    def test_no_migration_skips_exchange(self):
+        engine = expert_parameters.CollectiveExpertParameterResources
+        plan = SimpleNamespace(home_count=1, any_migration=False, weight_recv=[0, 0])
+        values = (torch.ones(1, 2, dtype=torch.uint8),) * 4
+        with patch.object(expert_parameters.dist, "all_to_all_single") as a2a:
+            self.assertEqual(engine.exchange_mxfp8_axis(None, plan, values, 1), values)
+            a2a.assert_not_called()
 
 
 def make_module_hook_owner(binding: Any, runtime: Any) -> MoonEPGroupedExperts:
@@ -175,6 +239,47 @@ class TestPreReduceDelivery(unittest.TestCase):
     def tearDown(self) -> None:
         """Restore the device default for unrelated unit tests."""
         DefaultDeviceType.set_device_type(self.previous_device)
+
+    def test_deferred_fp32_return_fences(self):
+        """Exercise real row merging and EFS1 accumulation with mocked stream events."""
+        _, params, state, _, owner, _, _, _ = make_delivery()
+        for param in params:
+            param.hsdp_placement = SimpleNamespace(dim=0)
+            param.mesh_info = None
+        state.reduce_op_type = torch.distributed.ReduceOp.SUM
+        backend = Mock()
+        backend.stream.return_value = nullcontext()
+        current = backend.current_stream.return_value
+        stream = backend.Stream.return_value
+        owner.execution_binding.runtime = Mock(gradient_merge_stream=None)
+        plan = SimpleNamespace(any_migration=True, send_ids=torch.tensor([0, 0]))
+        replicas = (torch.ones(2, 1, 1), torch.ones(2, 1, 1))
+        home = (torch.ones(1, 1, 1), torch.ones(1, 1, 1))
+        rows = torch.tensor([[2., 3.], [4., 5.]])
+        work = Mock()
+        with (patch.object(torch, "get_device_module", return_value=backend),
+              patch.object(torch.Tensor, "record_stream"),
+              patch.object(torch.autograd.Variable, "_execution_engine") as engine,
+              patch.object(moonep_grouped_experts, "launch_replica_gradient_return",
+                           return_value=(None, rows, work))):
+            for sync in (False, True):
+                state.reduce_grads = sync
+                owner.publish_expert_gradients(tuple(t.clone() for t in home), replicas, plan)
+                result = owner._defer_return(state, tuple(params), owner._moonep_gradient_pending)
+                event = stream.record_event.return_value
+                if not sync:
+                    self.assertEqual(result, ())
+                    current.wait_event.assert_not_called()
+                    engine.queue_callback.call_args.args[0]()
+                    current.wait_event.assert_called_once_with(event)
+                else:
+                    self.assertEqual(result, tuple(params))
+                    event.wait.assert_not_called()
+                    for param, expected in zip(params, (14., 18.)):
+                        self.assertEqual(param.reduce_scatter_output().item(), expected)
+                    self.assertEqual(event.wait.call_count, 2)
+        self.assertEqual(work.wait.call_count, 2)
+        backend.Stream.assert_called_once()
 
     def test_three_no_sync_then_one_reduce(self):
         """Four invocations keep every prior g contribution and reduce only once."""

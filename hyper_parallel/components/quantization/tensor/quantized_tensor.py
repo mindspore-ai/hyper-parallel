@@ -110,12 +110,13 @@ class QuantizedTensor(torch.Tensor):
             payload_shapes.append((padded_shape, full_shape))
             value = getattr(self, name)
             dtypes.append(value.dtype)
+            encoded = value.contiguous().view(torch.uint8)
             if tuple(value.shape) != padded_shape:
-                padded = value.new_zeros(padded_shape)
-                padded[:value.shape[0]].copy_(value)
-                value = padded
+                padded = value.new_empty(padded_shape).view(torch.uint8).zero_()
+                padded[:value.shape[0]].copy_(encoded)
+                encoded = padded
             # Byte collectives also support packed FP4 and vendor-specific HiF8 dtypes.
-            inputs.append(value.contiguous().view(torch.uint8).view(-1))
+            inputs.append(encoded.view(-1))
         metadata = (tuple(names), tuple(payload_shapes), context.shape, tuple(dtypes), context.world_size)
         return torch.cat(inputs), metadata
 

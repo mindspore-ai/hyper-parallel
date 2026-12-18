@@ -393,8 +393,9 @@ class HSDPSchedulerV2:
             logger.debug("hook=forward_pre action=unshard module=%s", self.hsdp_state)
             self.hsdp_state.unshard()
         for prefetch_cell in self.forward_prefetch_cells:
-            prefetch_state = prefetch_cell.hsdp_scheduler.hsdp_state
-            prefetch_state.set_all_gather_phase(phase, prefetch_cell.hsdp_scheduler.reshard_after_forward)
+            target = prefetch_cell.hsdp_scheduler
+            prefetch_state = target.hsdp_state
+            prefetch_state.set_all_gather_phase(phase, target.reshard_after_forward)
             with profiler_record(f"pre_forward prefetch:"
                                  f"{prefetch_state.module_name}"):
                 logger.debug(
@@ -403,6 +404,10 @@ class HSDPSchedulerV2:
                     prefetch_state,
                 )
                 prefetch_state.prefetch()
+                if phase == "forward":
+                    notify = _resolve_module_hook(getattr(target, "_module_prefetch_hook", None))
+                    if notify is not None:
+                        notify(prefetch_state, "forward")
         return args, kwargs
 
     def _lazy_init_all_states(self):

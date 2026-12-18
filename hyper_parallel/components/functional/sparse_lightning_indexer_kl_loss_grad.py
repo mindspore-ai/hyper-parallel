@@ -361,6 +361,31 @@ def _tnd_kl_metadata(plan, device, heads, dim, ratio):
     return options, metadata
 
 
+def _tnd_prediction_log(prediction, query, key, weights, indices, plan, chunk_size):
+    """Check all documents once. Only recovery needs document-local key offsets."""
+    values = prediction[:, 0]
+    valid = indices[:, 0] >= 0
+    bad = ((values <= 0) & valid).any()
+    logs_fast = values.masked_fill(~valid, 1).log()
+    if not bool(bad):
+        return logs_fast
+
+    # Preserve the original FP32 recovery and per-document key bank for underflow.
+    del logs_fast
+    logs = []
+    q_start = k_start = 0
+    for q_length, k_length in zip(plan.q_lengths, plan.k_lengths):
+        q_slice = slice(q_start, q_start+q_length)
+        logs.append(_stable_prediction_log(
+            prediction[q_slice, 0].unsqueeze(0), query[q_slice].unsqueeze(0),
+            key[k_start:k_start+k_length].unsqueeze(0), weights[q_slice].unsqueeze(0),
+            indices[q_slice, 0].unsqueeze(0), chunk_size,
+        )[0])
+        q_start += q_length
+        k_start += k_length
+    return torch.cat(logs)
+
+
 class _SparseLightningIndexerKLLossTND(torch.autograd.Function):
     """Fuse the student gradients for several documents, retaining Hyper's teacher."""
 
@@ -376,18 +401,7 @@ class _SparseLightningIndexerKLLossTND(torch.autograd.Function):
             dq, dk, dw, prediction = kernel(
                 query, key.unsqueeze(1), weights.float(), indices, target.unsqueeze(1), metadata=metadata, **options,
             )
-            logs = []
-            q_start = k_start = 0
-            for q_length, k_length in zip(plan.q_lengths, plan.k_lengths):
-                q_slice = slice(q_start, q_start+q_length)
-                logs.append(_stable_prediction_log(
-                    prediction[q_slice, 0].unsqueeze(0), query[q_slice].unsqueeze(0),
-                    key[k_start:k_start+k_length].unsqueeze(0), weights[q_slice].unsqueeze(0),
-                    indices[q_slice, 0].unsqueeze(0), chunk_size,
-                )[0])
-                q_start += q_length
-                k_start += k_length
-            log_prediction = torch.cat(logs)
+            log_prediction = _tnd_prediction_log(prediction, query, key, weights, indices, plan, chunk_size)
             loss = (target * (target.clamp_min(torch.finfo(torch.float32).tiny).log() - log_prediction)).sum()
         ctx.save_for_backward(dq, dk.squeeze(1), dw)
         return loss

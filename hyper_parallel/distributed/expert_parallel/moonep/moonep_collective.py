@@ -23,6 +23,7 @@ import torch.distributed as dist
 from torch.autograd.function import once_differentiable
 
 from hyper_parallel.components.ops import moe_token_unpermute
+from hyper_parallel.components.quantization.functional.mxfp8_gmm_func import MXFP8GroupedLinear
 
 from .checkpoint_replay import is_replaying
 from .collective_exchange import ep_all_to_all
@@ -90,6 +91,24 @@ class MoonEPCollectiveExecution:
     def __init__(self, executor: Any, resources: Any) -> None:
         """Borrow the expert binding and shared parameter resources."""
         self.executor, self.resources = executor, resources
+        self.mx = MXFP8GroupedLinear() if getattr(executor, "precision", "bf16") == "mxfp8" else None
+
+    def _mx_gmm(self, inputs, weight, boundaries, *, backward=False):
+        if not inputs.shape[0]:
+            return inputs.new_empty((0, weight.shape[-1 if backward else -2]))
+        quantized = self.mx.quantize_input(inputs, rowwise=True, colwise=False, group_list=boundaries, group_list_type=0)
+        return self.mx.grouped_matmul(quantized, weight, layout="NN" if backward else "NT",
+                                      group_list=boundaries, group_type=0, group_list_type=0,
+                                      output_dtype=inputs.dtype)
+
+    def _mx_weight_grad(self, inputs, derivative, boundaries):
+        if not inputs.shape[0]:
+            return inputs.new_zeros((boundaries.numel(), inputs.shape[-1], derivative.shape[-1]))
+        args = dict(rowwise=False, colwise=True, group_list=boundaries, group_list_type=0)
+        left = self.mx.quantize_grad_output(derivative, **args)
+        right = self.mx.quantize_input(inputs, **args)
+        return self.mx.grouped_matmul(left, right, layout="TN", group_list=boundaries,
+                                      group_type=2, group_list_type=0, output_dtype=inputs.dtype).mT.contiguous()
 
     def dispatch_forward_tokens(self, plan: Any, hidden: torch.Tensor, source_rows: torch.Tensor) -> torch.Tensor:
         """Submit the original forward token exchange and retain its required readers."""
@@ -108,7 +127,8 @@ class MoonEPCollectiveExecution:
         x = incoming
         gate_up, down = weights
         output, saved = expert_forward_values(
-            x, gate_up, down, plan.boundaries, executor.limit, compute_grouped_expert_outputs, executor.activation
+            x, gate_up, down, plan.boundaries, executor.limit,
+            self._mx_gmm if self.mx is not None else compute_grouped_expert_outputs, executor.activation,
         )
         return output, saved
 
@@ -149,10 +169,12 @@ class MoonEPCollectiveExecution:
         received = incoming.take()
         gate_up, down = weights
         derivative = received.index_select(0, plan.sort_order)
-        mid = compute_grouped_expert_outputs(derivative, down.transpose(-1, -2), boundaries)
+        mid = (self._mx_gmm(derivative, down, boundaries, backward=True) if self.mx is not None else
+               compute_grouped_expert_outputs(derivative, down.transpose(-1, -2), boundaries))
         du = compute_expert_activation_gradients(mid, preact, executor.limit, executor.activation)
         del mid, preact
-        expert_dx = compute_grouped_expert_outputs(du, gate_up.transpose(-1, -2), boundaries)
+        expert_dx = (self._mx_gmm(du, gate_up, boundaries, backward=True) if self.mx is not None else
+                     compute_grouped_expert_outputs(du, gate_up.transpose(-1, -2), boundaries))
         # The private dV receive buffer has no readers after the gather.
         # Reuse it for dX packing without overwriting an autograd input.
         packed = received if executor.ranks > 1 else torch.empty_like(expert_dx)
@@ -160,7 +182,9 @@ class MoonEPCollectiveExecution:
         packed.index_add_(0, plan.sort_order, expert_dx)
         dx_return = self.submit_input_gradient_return(plan, (expert_dx, packed))
         del expert_dx, received, packed
-        home = submit_expert_weight_gradients(executor, plan, (x, intermediate, derivative, du))
+        values = (x, intermediate, derivative, du)
+        home = (submit_expert_weight_gradients(executor, plan, values, compute=self._mx_weight_grad)
+                if self.mx is not None else submit_expert_weight_gradients(executor, plan, values))
         return dx_return, home
 
     def submit_input_gradient_return(self, plan: Any, payload: tuple) -> Any:
@@ -234,7 +258,7 @@ class MoonEPCollectiveExecution:
         del x, preact, intermediate, boundaries, source_rows
         executor, plan = runtime.executions[key]
         runtime.prepare_backward_weight_access(executor, key)
-        weights = runtime.acquire_expert_weight_views(key)
+        weights = runtime.acquire_expert_weight_views(key, backward=True)
         incoming = self.dispatch_output_gradients(plan, decoded, grad_output)
         dx_return, (home_gate, home_down) = self.compute_expert_gradients(plan, decoded, incoming, weights)
         runtime.release_expert_weight_lease(key)

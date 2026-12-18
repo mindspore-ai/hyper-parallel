@@ -49,7 +49,8 @@ def empty_parameter(
     """
     names = tensor_type.fsdp_payload_names
     shapes = tensor_type.physical_shapes(tuple(source.shape))
-    buffers = [torch.ones(shape, dtype=data_dtype if index % 2 == 0 else scale_dtype, device=source.device)
+    buffers = [torch.empty(shape, dtype=data_dtype, device=source.device) if index % 2 == 0
+               else torch.ones(shape, dtype=scale_dtype, device=source.device)
                for index, shape in enumerate(shapes)]
     payloads = dict(zip(names, buffers))
     if len(names) == 2:

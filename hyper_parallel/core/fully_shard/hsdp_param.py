@@ -1188,7 +1188,11 @@ class HSDPParamV2:
             if len(self.unsharded_param_buffers) == 0:
                 self.unsharded_param_buffers = [all_gather_input]
             elif self.unsharded_param_buffers[0] is not all_gather_input:
-                # if param_dtype cast or tensor.to caused by cpu_offload
+                # Extension payloads may grow when backward needs another axis.
+                if self.uses_fsdp_extension:
+                    self.init_unsharded_param_buffers(
+                        [all_gather_input.numel()], [all_gather_input.dtype], 1, all_gather_input.device,
+                    )
                 self.alloc_unsharded_param_buffers()
                 _copy_without_bumping_version(self.unsharded_param_buffers[0], all_gather_input)
             self.allgather_comm_ctx.allgather_output = None

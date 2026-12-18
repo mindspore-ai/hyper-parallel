@@ -26,6 +26,7 @@ from hyper_parallel.core.fully_shard.extension import (
     FSDPGatherContext, fsdp_pre_all_gather, fsdp_post_all_gather, validate_fsdp_local_tensor_extension,
 )
 from hyper_parallel.core.fully_shard.hsdp_param import AllGatherCommCtx, HSDPParamV2
+from hyper_parallel.core.fully_shard.hsdp_scheduler import HSDPSchedulerV2
 from hyper_parallel.core.fully_shard.hsdp_utils import ShardedState
 
 
@@ -119,6 +120,25 @@ class TestFSDPExtension(unittest.TestCase):
                 self.assertIsNone(param._extension_gather_metadata)
                 param.to_unsharded.assert_called_once()
 
+    def test_single_rank_gather_can_change_payload_size(self) -> None:
+        """Reallocate when backward requests both axes after a one-axis forward."""
+        param = object.__new__(HSDPParamV2)
+        param.uses_fsdp_extension = True
+        param.shard_world_size = 1
+        param.allgather_comm_ctx = AllGatherCommCtx()
+        param._extension_gather_context = FSDPGatherContext((2,), (2,))
+        source = Mock()
+        param.sharded_param = SimpleNamespace(_local_tensor=source)
+        forward = torch.tensor([1, 2], dtype=torch.uint8)
+        backward = torch.tensor([1, 2, 3, 4], dtype=torch.uint8)
+        param.unsharded_param_buffers = []
+        source.fsdp_pre_all_gather.side_effect = [(forward, None), (backward, None)]
+
+        param.unshard()
+        torch.testing.assert_close(param.unsharded_param_buffers[0], forward)
+        param.unshard()
+        torch.testing.assert_close(param.unsharded_param_buffers[0], backward)
+
     def test_post_shape_matches_original_parameter(self) -> None:
         """The FSDP caller checks logical shape without knowing payload geometry."""
         param = object.__new__(HSDPParamV2)
@@ -163,3 +183,33 @@ class TestFSDPExtension(unittest.TestCase):
                 context = FSDPGatherContext((128, 64), (64, 64), phase, reshard)
                 expected = names if required is None else tuple(name for name in names if name.startswith(required))
                 self.assertEqual(QuantizedTensor.fsdp_gather_names(weight, context), expected)
+
+class TestPrefetchNotification(unittest.TestCase):
+    def test_notify_target_after_forward_submission_only(self):
+        order = []
+        target_state = Mock(module_name="target")
+        target_state.prefetch.side_effect = lambda: order.append("submitted")
+        notify = Mock(side_effect=lambda *args: order.append("notified"))
+        target = SimpleNamespace(hsdp_state=target_state, reshard_after_forward=True,
+                                 _module_prefetch_hook=lambda: notify)
+        scheduler = SimpleNamespace(
+            hsdp_state=Mock(module_name="source"), scheduler_state=None,
+            scheduler_ctx=SimpleNamespace(root_bp_state=False), lazy_init=Mock(),
+            mp_policy=SimpleNamespace(cast_forward_inputs=False), reshard_after_forward=True,
+            forward_prefetch_cells=[SimpleNamespace(hsdp_scheduler=target)],
+        )
+        forward = HSDPSchedulerV2._hsdp_forward_pre_hook
+        forward(scheduler, None, (), {})
+        notify.assert_called_once_with(target_state, "forward")
+        self.assertEqual(order, ["submitted", "notified"])
+        notify.reset_mock()
+        target_state.prefetch.side_effect = RuntimeError("submission failed")
+        with self.assertRaisesRegex(RuntimeError, "submission failed"):
+            forward(scheduler, None, (), {})
+        notify.assert_not_called()
+        target_state.prefetch.side_effect = None
+        with patch("hyper_parallel.core.fully_shard.hsdp_scheduler.is_recomputing", return_value=True):
+            forward(scheduler, None, (), {})
+        notify.assert_not_called()
+        del target._module_prefetch_hook
+        forward(scheduler, None, (), {})

@@ -42,6 +42,7 @@ class TrainingConfig:
     seed: Optional[int] = None
     enable_full_determinism: bool = False
     gc_steps: int = 0
+    step_only_gc: bool = False
     empty_cache_steps: int = 0
     empty_cache_before_backward: bool = False
     eval_steps: int = 0
@@ -52,6 +53,8 @@ class TrainingConfig:
     def __post_init__(self) -> None:
         """Keep explicit epoch plans separate from legacy global run limits."""
 
+        if type(self.step_only_gc) is not bool or (self.step_only_gc and self.gc_steps <= 0):
+            raise ValueError("step_only_gc requires a boolean flag and a positive gc_steps interval")
         if self.epochs is None and self.max_steps is None:
             return
 

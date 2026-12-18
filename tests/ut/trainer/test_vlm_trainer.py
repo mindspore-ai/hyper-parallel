@@ -68,6 +68,45 @@ class TestVLMTrainer(unittest.TestCase):
         base._callbacks = [meter]  # pylint: disable=protected-access  # Install callbacks in the lightweight fixture.
         return trainer
 
+    def test_packing_prefetch_checkpoint_and_exit(self):
+        """Resume from consumed samples even with a queued batch and an early exit."""
+        class Loader:
+            source_dataloader = None
+            repeat = False
+
+            def __init__(self, cursor):
+                self.cursor = cursor
+
+            def __iter__(self):
+                while self.cursor < 30:
+                    self.cursor += 1
+                    yield self.cursor
+
+            def state_dict(self):
+                return {"cursor": self.cursor}
+
+        trainer = self._make_trainer(2)
+        base = trainer.base
+        base.train_steps = base.train_iters = 5
+        base.config = SimpleNamespace(dataloader=SimpleNamespace(use_background_prefetcher=True))
+        seen = []
+        trainer.train_step = lambda it: seen.extend((next(it), next(it)))
+        with patch("hyper_parallel.trainer.vlm_trainer.OmniPackingLoader", Loader):
+            for cursor in (0, 10):
+                base.train_dataloader = Loader(cursor)
+                self.assertFalse(trainer._train_epoch(0, False))
+                self.assertFalse(base.data_iterator.iterator.thread.is_alive())
+                self.assertEqual(base.data_iterator.state_dict(), {"cursor": cursor + 10})
+            self.assertEqual(seen, list(range(1, 21)))
+            base.train_dataloader = Loader(0)
+            trainer.train_step = Mock(side_effect=ValueError("failed step"))
+            with self.assertRaisesRegex(ValueError, "failed step"):
+                trainer._train_epoch(0, False)
+            self.assertFalse(base.data_iterator.iterator.thread.is_alive())
+            base.config.dataloader.use_background_prefetcher = False
+            self.assertEqual(next(trainer._create_data_iterator()), base.train_dataloader.cursor)
+            self.assertIsNone(base.data_iterator)
+
     def test_flattened_micro_batches_keep_logical_sample_count(self) -> None:
         """Count original rows through real callbacks without changing model inputs."""
         trainer = self._make_trainer(2)

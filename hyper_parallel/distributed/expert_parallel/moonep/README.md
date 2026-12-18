@@ -4,7 +4,7 @@
 with original tokens and router outputs. `execution_backend` selects the
 `collective_autograd` default, `collective_managed`, or `megamoe_managed`.
 VeOmni exposes `nonfused` and `megamoe`. Both route per top-k choice. The
-`megamoe` variant uses the upstream BF16 push executor with an HP-owned replica plan.
+`megamoe` variant uses the upstream BF16 or indexed MXFP8 Push executor with an HP-owned replica plan.
 
 ## Read the execution path
 
@@ -55,9 +55,16 @@ module lifecycle hooks through weak references; applications do not register the
 | Hook | Caller and purpose |
 | --- | --- |
 | `fsdp_pre_forward(state, args, kwargs)` | Scheduler, after input casting: capture this invocation before home restoration |
-| `fsdp_prefetch_submitted(state, direction)` | Target scheduler, after native backward prefetch submission: record a candidate for the active backward window |
+| `fsdp_prefetch_submitted(state, direction)` | Target scheduler after forward or backward prefetch submission. MoonEP records only backward candidates. |
 | `fsdp_post_unshard(state)` | Whole-unit completion: prepare replicas using ready home parameters |
 | `fsdp_reduce_gradients(state)` | Consume the pending gradient delivery and issue the selected expert gradient exchange |
+
+Forward submission signals neither a ready home tensor nor a valid token route.
+Managed MXFP8 MegaMoE waits for the actual module's post-unshard hook. After
+route admission, MoonEP stages its home parameters and submits the col data
+and scale exchange on the EP stream. The consumer waits on its completion
+event. This works without a forward prefetch notification or a particular
+expert shard size. Replay follows the retained backward lease.
 
 Backward replica prefetch is enabled by default for managed NF and MegaMoE.
 For layers A then B, configure FSDP to prefetch A during B's backward with
@@ -127,10 +134,41 @@ NF uses collective token transport. Only `megamoe_managed` loads the
 upstream HyperMulticore MegaMoE executor.
 
 `execution_options` configures managed prefetch and gradient accumulation.
-For managed MegaMoE, `initial_token_capacity` and `initial_receive_capacity`
-reserve physical workspace during the first resource bind. The EP group uses
-the same capacities on all its ranks. With the VeOmni GLM trainer, set
-`VEOMNI_MOONEP_INITIAL_TOKEN_CAPACITY` and `VEOMNI_MOONEP_INITIAL_RECEIVE_CAPACITY`.
+For managed MegaMoE, MXFP8 uses bounded indexed Push. Set
+`device_route_token_bound` to a common upper bound on **local input tokens**
+after partitioning and padding. For example, 4096 tokens and Top-6 reserve
+24576 receive rows. Without a fixed limit, all peers use the largest source
+length in the admitted plan. The placement must balance physical loads.
+The executor rejects source or receive overflow before publishing records.
+The external planner supplies the counts and no second count vote is needed.
+
+BF16 Push (including A3) retains exact execution. Leave `device_route_token_bound`
+unset. Both precisions accept `initial_token_capacity` and
+`initial_receive_capacity` to reserve workspace at first bind. Reservations
+are rounded up to 128 rows and can grow. Use identical settings on every EP
+rank. VeOmni exposes `VEOMNI_MOONEP_INITIAL_TOKEN_CAPACITY` and
+`VEOMNI_MOONEP_INITIAL_RECEIVE_CAPACITY`.
+
+### Optional indexed Push optimizations
+
+For MXFP8 on A5, `early_prepare: true` requires a fixed source bound. It
+prepares the bound plan and private buffers during the existing control copy
+once the workspace has been bound. The original forward consumes the buffers
+once. Recompute uses fresh buffers. There is no new FSDP hook.
+
+The EP8 Host compiler for 16 experts, two guest slots and a single EP
+gradient plane supports `compact_ids: true` and `placement_policy`:
+
+- `balanced` (default) keeps the original equal-load allocation.
+- `traffic` compares feasible equal-load placements using the busiest
+  source/destination pair, aggregate remote rows and full expert copies.
+- `selective` also considers returning small copies to their owners within
+  `device_route_token_bound * top_k`. This may increase peak receive rows.
+  Enlarging the bound increases activation and workspace reservations.
+
+Use the same options and compiled library on every rank. Rebuild the EP8
+host library when changing placement policy. Unsupported routes retain the
+standard balanced fallback. BF16 Push on A3 keeps exact metadata.
 
 The FSDP root's `set_reduce_comm_interval()` controls when the non-fused
 scheduler consumes RS results. VeOmni exposes this as

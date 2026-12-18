@@ -95,6 +95,9 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
             self._moonep_parameter_layout = None
         self._expert_gradient_exchange: ExpertGradientExchange | None = None
         self.execution_options = dict(execution_options or {})
+        self.precision = self.execution_options.get("precision", "bf16")
+        if self.precision not in ("bf16", "mxfp8"):
+            raise ValueError("Managed MoonEP precision must be bf16 or mxfp8")
         if execution_backend == "collective_autograd" and self.execution_options:
             raise ValueError("execution_options require a managed MoonEP backend")
         self._resolve_gradient_exchange = self.execution_options.get("direct_gradient_exchange", True)
@@ -102,9 +105,11 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
             raise ValueError("direct_gradient_exchange must be a boolean")
         allowed_options = {
             "prefetch_depth", "gradient_accumulation_fusion", "direct_gradient_exchange", "activation", "swiglu_limit",
+            "precision",
         }
         if execution_backend == "megamoe_managed":
-            allowed_options.update(("initial_token_capacity", "initial_receive_capacity"))
+            allowed_options.update(("initial_token_capacity", "initial_receive_capacity", "device_route_token_bound",
+                                    "placement_policy", "early_prepare", "compact_ids"))
         unsupported_options = self.execution_options.keys() - allowed_options
         if unsupported_options:
             raise ValueError(f"Unsupported managed MoonEP options: {sorted(unsupported_options)}")
@@ -446,6 +451,55 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
             self._merge_replica_gradients(layouts, delivery, received, prepared[0] if prepared else None)
         return prepared
 
+    def _can_defer_return(self, state: Any, params: tuple, delivery: _GradientDelivery) -> bool:
+        """Only EFS1 without a replica group can publish a local result directly."""
+        return (
+            delivery.ready is not None and delivery.plan.any_migration
+            and self.execution_backend == "megamoe_managed" and self.precision == "mxfp8"
+            and len(params) == 2 and delivery.replicas[0].device.type == "npu"
+            and not state.scheduler_ctx.defer_grad_finalize
+            and all(t.dtype == torch.float32 for t in delivery.replicas)
+            and all(p.shard_world_size == p.replicate_world_size == 1 for p in params)
+        )
+
+    def _defer_return(self, state: Any, params: tuple, delivery: _GradientDelivery) -> tuple:
+        """Queue G and its merge on one service stream, then publish the consumer fence."""
+        runtime = self.execution_binding.runtime
+        device = delivery.replicas[0].device
+        backend = torch.get_device_module(device)
+        if runtime.gradient_merge_stream is None:
+            runtime.gradient_merge_stream = backend.Stream(device=device)
+        stream = runtime.gradient_merge_stream
+        current = backend.current_stream(device)
+        stream.wait_stream(current)
+        for param in params:
+            for grad in (param.unsharded_accumulated_grad, param.unsharded_param.grad):
+                if grad is not None:
+                    self._local(grad).record_stream(stream)
+        with backend.stream(stream):
+            self._consume_gradient_delivery(self._layouts(state), delivery, ())
+            for param in params:
+                param.accumulate_unsharded_grad_if_needed()
+                if state.reduce_grads:
+                    # EFS1 only reshapes/scales locally. Preserve the native dtype and order.
+                    param.reduce_scatter_grad(reduce_op=state.reduce_op_type)
+                    output = param.reduce_scatter_comm_ctx.reduce_scatter_output
+                else:
+                    # Move the grad here so the scheduler's subsequent call is a no-op.
+                    param.to_accumulated_grad_if_needed()
+                    output = param.unsharded_accumulated_grad
+                self._local(output).record_stream(current)
+            done = stream.record_event()
+        if state.reduce_grads:
+            for param in params:
+                param.reduce_scatter_comm_ctx.shared = done
+        else:
+            # No FSDP reduction slot on non-final microsteps. Join before backward returns.
+            torch.autograd.Variable._execution_engine.queue_callback(lambda: current.wait_event(done))
+        self._moonep_gradient_pending = None
+        runtime.prefetch_mxfp8_after_return()
+        return params if state.reduce_grads else ()
+
     @torch.no_grad()
     def fsdp_reduce_gradients(self, state: Any) -> tuple:
         """Deliver expert gradient shards through the configured exchange."""
@@ -466,6 +520,8 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
             self._moonep_gradient_pending = None
             install_expert_gradient_shards(state, params, sizes, output, completion)
             return params
+        if exchange is None and delivery is not None and self._can_defer_return(state, params, delivery):
+            return self._defer_return(state, params, delivery)
         prepared = ()
         if delivery is not None:
             pack_parameters = params if (
@@ -475,7 +531,10 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
             self._moonep_gradient_pending = None
         for parameter in params:
             parameter.accumulate_unsharded_grad_if_needed()
-        return reduce_expert_gradients(state, params, prepared)
+        result = reduce_expert_gradients(state, params, prepared)
+        if delivery is not None and self.execution_backend == "megamoe_managed":
+            self.execution_binding.runtime.prefetch_mxfp8_after_return()
+        return result
 
     def fsdp_pre_forward(self, _state: Any, args: tuple, kwargs: dict) -> None:
         """Capture FSDP's cast routing inputs before restoring expert parameters."""

@@ -77,6 +77,12 @@ def bind_execution(executor: Any, create_key: Any) -> Any:
     return key
 
 
+def is_recording() -> bool:
+    """Whether this invocation belongs to an original checkpoint forward."""
+    scope = _SCOPE.get()
+    return scope is not None and not scope.replay
+
+
 def is_replaying() -> bool:
     """读取动态重算状态；例如R7返回True，随后真实B7返回False。"""
     scope = _SCOPE.get()

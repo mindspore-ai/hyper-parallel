@@ -25,7 +25,7 @@ import torch.distributed as dist
 from .expert_parameters import CollectiveExpertParameterResources
 from .gradient_exchange import ExpertGradientExchange
 from .moonep_collective import MoonEPCollectiveExecution
-from .checkpoint_replay import bind_execution
+from .checkpoint_replay import bind_execution, is_recording
 from .lifecycle import ExecutionKey, ExpertExecutionPolicy, MoonEPExecutionLifecycle
 from .routing.device_routing_tables import HostControl, gather_route_counts, route_histogram
 
@@ -49,6 +49,11 @@ class CollectiveExpertBinding:
         gradient_accumulation_fusion: bool | None = None,
         initial_token_capacity: int | None = None,
         initial_receive_capacity: int | None = None,
+        device_route_token_bound: int | None = None,
+        placement_policy: str = "balanced",
+        early_prepare: bool = False,
+        compact_ids: bool = False,
+        precision: str = "bf16",
     ) -> None:
         """绑定布局读取器；例如 EP=4 时按规划同步分发并回传 token。"""
         if ep_size < 1 or num_experts < 1 or num_experts % ep_size or not 0 < top_k <= num_experts:
@@ -56,6 +61,24 @@ class CollectiveExpertBinding:
         self.gradient_accumulation_fusion = gradient_accumulation_fusion
         self.initial_token_capacity = initial_token_capacity
         self.initial_receive_capacity = initial_receive_capacity
+        if device_route_token_bound is not None and (
+            precision != "mxfp8" or type(device_route_token_bound) is not int or device_route_token_bound <= 0
+        ):
+            raise ValueError("device_route_token_bound requires a positive integer and indexed MXFP8 Push")
+        if placement_policy not in ("balanced", "traffic", "selective"):
+            raise ValueError("Unsupported MoonEP placement_policy")
+        if type(early_prepare) is not bool or type(compact_ids) is not bool:
+            raise TypeError("early_prepare and compact_ids must be boolean")
+        if (early_prepare or placement_policy == "selective") and device_route_token_bound is None:
+            raise ValueError("Early preparation and selective placement require device_route_token_bound")
+        if (compact_ids or placement_policy != "balanced") and (
+                precision != "mxfp8" or (ep_size, num_experts, replica_capacity) != (8, 16, 2)):
+            raise ValueError("Compact IDs and traffic policies require indexed MXFP8 EP8 with 16 experts and B=2")
+        self.placement_policy = placement_policy
+        self.early_prepare = early_prepare
+        self.compact_ids = compact_ids
+        self.device_route_token_bound = device_route_token_bound
+        self.precision = precision
         self.owner, self.read_weights = owner, read_weights
         self.group, self.ranks, self.experts, self.top_k = ep_group, ep_size, num_experts, top_k
         self.rank = dist.get_rank(ep_group) if ep_size > 1 else 0
@@ -89,11 +112,13 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
     ) -> None:
         """Bind common owners and construct optional physical resources lazily."""
         super().__init__(executors)
+        self.gradient_merge_stream = None
         self._gradient_exchanges: dict[tuple, ExpertGradientExchange | None] = {}
         self.policy = ExpertExecutionPolicy(standalone_prefetch)
         self._routing_admitted = False
         self.use_megamoe = use_megamoe
         self.megamoe = None
+        self.checkpointed: set[ExecutionKey] = set()
         self._configure_groups()
         self.resources = CollectiveExpertParameterResources(executors)
         self.stages = ()
@@ -104,6 +129,8 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
             raise RuntimeError("MoonEP is closed or has failed")
         key = super().create_execution_key(executor)
         self.policy.record_new_execution(key)
+        if self.use_megamoe and is_recording():
+            self.checkpointed.add(key)
         return key
 
     def prepare_expert_weights(self, key: ExecutionKey, *, ready_events: tuple = ()) -> Any:
@@ -117,9 +144,12 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
         self.weight_leases[key] = lease
         return lease
 
-    def acquire_expert_weight_views(self, key: ExecutionKey) -> Any:
+    def acquire_expert_weight_views(self, key: ExecutionKey, *, backward: bool = False) -> Any:
         """Borrow fresh views of the currently restored home parameters."""
         lease = self.require_weight_lease(key)
+        binding, plan = self.executions[key]
+        if binding.precision == "mxfp8":
+            return self.resources.acquire_mxfp8_weights(binding, plan, lease, self.use_megamoe, backward)
         return self.resources.acquire_expert_weight_views(lease)
 
     def release_expert_weight_lease(self, key: ExecutionKey) -> None:
@@ -130,8 +160,24 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
 
     def complete_expert_execution(self, key: ExecutionKey) -> None:
         """Retire per-call resources while keeping the parameter version intact."""
+        self.checkpointed.discard(key)
         super().complete_expert_execution(key)
         self.policy.retire_completed_execution(key)
+
+    @torch.no_grad()
+    def prefetch_mxfp8_after_return(self):
+        """Use the next restored home lease after submitting the current replica return."""
+        if not self.trace or not self.use_megamoe or self.policy.closed or self.policy.poisoned:
+            return
+        target = self.trace[-1]
+        lease = self.weight_leases.get(target)
+        if lease is None or lease.consumed or target.version != self.version:
+            return
+        binding, plan = self.executions[target]
+        if binding.precision == "mxfp8":
+            if target in self.checkpointed:
+                self.resources.prefetch_mxfp8_axis(binding, plan, lease, backward=False)
+            self.resources.prefetch_mxfp8_axis(binding, plan, lease, backward=True)
 
     def finish_step(self) -> None:
         """Require complete gradient delivery before advancing the parameter version."""
@@ -187,11 +233,19 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
         layers = ()
         megamoe = None
         try:
-            layers = tuple((item.top_k, item.experts, item.replica_capacity) for item in self.executors)
+            layers = tuple((item.top_k, item.experts, item.replica_capacity, getattr(item, "precision", "bf16"),
+                            getattr(item, "placement_policy", "balanced"), getattr(item, "device_route_token_bound", None),
+                            getattr(item, "compact_ids", False), getattr(item, "early_prepare", False))
+                           for item in self.executors)
             if self.use_megamoe:
                 # HyperMulticore is optional for collective-only installations.
                 from .megamoe_execution import MegaMoeExecution
 
+                for item in self.executors:
+                    if (getattr(item, "placement_policy", "balanced") != "balanced"
+                            or getattr(item, "compact_ids", False)) and getattr(
+                                item.owner, "expert_gradient_forward_routing", None) is not None:
+                        raise ValueError("EP8 host optimizations require the single EP gradient plane")
                 megamoe = MegaMoeExecution(executor)
             else:
                 self.stages = tuple(MoonEPCollectiveExecution(item, self.resources) for item in self.executors)
@@ -289,16 +343,24 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
     def prepare_fsdp_home(self, binding: Any, *, backward: bool) -> None:
         """Use the current invocation's routing inputs or retained backward plan."""
         pending = self.forward_inputs.get(binding.layer)
+        submit_col = False
         if pending is not None:
             key, values = pending
             if key in self.weight_leases:
                 return
+            # Replay already owns a route and follows backward lease scheduling.
+            submit_col = self.use_megamoe and binding.precision == "mxfp8" and key not in self.executions
             self.prepare_forward_execution(binding, key, *values)
         elif backward and self.trace and self.trace[-1].layer == binding.layer:
             key = self.trace[-1]
         else:
             return
         self.prepare_restored_weights(key)
+        if submit_col:
+            _, plan = self.executions[key]
+            lease = self.require_weight_lease(key)
+            with torch.profiler.record_function("MoonEP.forward_col.route_ready"):
+                self.resources.prefetch_mxfp8_axis(binding, plan, lease, backward=False)
 
     def capture_fsdp_forward_inputs(self, binding: Any, values: tuple) -> None:
         """Own invocation creation and the original pending/live-call guards."""
@@ -333,7 +395,10 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
             if self.megamoe is not None:
                 home = executor.read_weights()
                 gathered, work, error = self._exchange_route_counts(executor, key, hidden, ids, scores, home)
-                plan = self.megamoe.build_token_plan(executor, ids, gathered, work, error)
+                if getattr(executor, "early_prepare", False):
+                    plan = self.megamoe.build_token_plan(executor, ids, gathered, work, error, hidden=hidden)
+                else:
+                    plan = self.megamoe.build_token_plan(executor, ids, gathered, work, error)
             else:
                 plan = self.stages[key.layer].build_token_plan(
                     hidden, ids, scores, graphs=self.resources.planning_graphs,
