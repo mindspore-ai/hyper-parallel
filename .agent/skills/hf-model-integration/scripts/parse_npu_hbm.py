@@ -27,6 +27,10 @@ def parse_hbm(text: str, expected_total: int = None) -> list:
     """
     column = None
     card_header = False
+    single_chip_rows = False
+    pending_card = None
+    ratio_index = 0
+    ratio_count = 1
     values = []
     for line in text.splitlines():
         fields = line.split("|")
@@ -41,6 +45,11 @@ def parse_hbm(text: str, expected_total: int = None) -> list:
             if len(headers) != 1:
                 raise ValueError("ambiguous HBM column")
             column = headers[0]
+            single_chip_rows = card_header and fields[1].strip() == "Chip"
+            usage_labels = list(re.finditer(r"[\w-]+[- ]Usage\s*\(MB\)", fields[column], re.I))
+            ratio_count = len(usage_labels)
+            ratio_index = next(index for index, label in enumerate(usage_labels)
+                               if re.match(r"HBM[- ]Usage", label.group(), re.I))
             continue
         if not line.strip() or re.fullmatch(r"\s*[+|][+|=\-]+\s*", line):
             continue
@@ -51,26 +60,36 @@ def parse_hbm(text: str, expected_total: int = None) -> list:
         identity = fields[1].strip()
         # npu-smi interleaves card health rows and numeric Chip/Device rows.
         if card_header and re.fullmatch(r"\d+\s+(?:Ascend|910|310|950)[\w.-]*", identity):
+            if single_chip_rows and pending_card is not None:
+                raise ValueError("card is missing its labelled Chip HBM row")
+            pending_card = identity.split()[0]
             continue
         if not re.fullmatch(r"\d+\s+\d+", identity):
-            if column is not None:
+            if single_chip_rows and identity.isdecimal() and pending_card is not None:
+                pass
+            elif column is not None:
                 raise ValueError("incomplete or unrecognized device identity")
-            continue
-        used, total = _read_hbm_usage(column, fields, expected_total)
+            else:
+                continue
+        used, total = _read_hbm_usage(column, fields, expected_total, ratio_index, ratio_count)
         values.append((used, total))
+        pending_card = None
+    if single_chip_rows and pending_card is not None:
+        raise ValueError("card is missing its labelled Chip HBM row")
     if not values:
         raise ValueError("no labelled HBM device rows parsed")
     return values
 
 
-def _read_hbm_usage(column, fields, expected_total):
+def _read_hbm_usage(column, fields, expected_total, ratio_index=0, ratio_count=1):
     if column is None or column >= len(fields):
         raise ValueError("device row without an HBM header/column")
-    # Some releases put AICore utilization before HBM in the same cell.
-    match = re.fullmatch(r"\s*(?:\d+(?:\.\d+)?\s+)?(\d+)\s*/\s*(\d+)\s*", fields[column])
-    if not match:
+    # Some releases combine AICore, host memory and HBM in one pipe-delimited cell.
+    matches = list(re.finditer(r"(\d+)\s*/\s*(\d+)", fields[column]))
+    remaining = re.sub(r"\d+\s*/\s*\d+", "", fields[column])
+    if len(matches) != ratio_count or not re.fullmatch(r"\s*(?:\d+(?:\.\d+)?)?\s*", remaining):
         raise ValueError("unreadable HBM in a device row")
-    used, total = map(int, match.groups())
+    used, total = map(int, matches[ratio_index].groups())
     if total <= 0 or used > total:
         raise ValueError("invalid HBM used/total values")
     if expected_total is not None and total != expected_total:

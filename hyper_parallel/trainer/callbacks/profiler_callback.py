@@ -97,6 +97,8 @@ class ProfilerCallback(Callback):
                 str(self.output_path), **trace_handler_options
             ),
         }
+        if self.config.record_shapes:
+            profile_kwargs["record_shapes"] = True
         if self._device_type == "npu":
             profile_kwargs["experimental_config"] = self._get_npu_experimental_config()
         self.profiler = self._profiler_module.profile(**profile_kwargs)
@@ -199,6 +201,8 @@ class ProfilerCallback(Callback):
             "memory",
             "with_stack",
             "data_simplification",
+            "record_shapes",
+            "export_db",
         )
         for name in boolean_fields:
             if not isinstance(getattr(self.config, name), bool):
@@ -293,11 +297,13 @@ class ProfilerCallback(Callback):
         options = {
             "profiler_level": profiler_level,
             "data_simplification": self.config.data_simplification,
-            "mstx": False,
         }
         export_type = getattr(getattr(self._profiler_module, "ExportType", None), "Text", None)
         if export_type is not None:
             options["export_type"] = [export_type]
+        if self.config.export_db:
+            database_type = getattr(self._profiler_module.ExportType, "Db")
+            options.setdefault("export_type", []).append(database_type)
         # torch-npu exposes this version-dependent profiler entry point only under its private name.
         experimental_config = getattr(self._profiler_module, "_ExperimentalConfig")
         return experimental_config(**options)

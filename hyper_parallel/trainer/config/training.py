@@ -42,6 +42,7 @@ class TrainingConfig:
     seed: Optional[int] = None
     enable_full_determinism: bool = False
     gc_steps: int = 0
+    """Periodic manual Python GC interval; zero disables callback collection."""
     empty_cache_steps: int = 0
     empty_cache_before_backward: bool = False
     eval_steps: int = 0
@@ -147,6 +148,8 @@ class ProfilingConfig:
         output_path: Output root. Each rank writes under ``profile/rank_<rank>``.
         level: Ascend collection level, from 0 through 2. ``None`` selects level 0.
         with_stack: Whether Python stack traces are collected.
+        record_shapes: Whether input tensor shapes are collected.
+        export_db: Whether the NPU profiler also exports its database format.
         data_simplification: Whether torch-npu removes selected auxiliary CANN data after export.
         analysis: Ascend NPU automatic trace analysis options; ignored on CPU/CUDA.
     """
@@ -160,5 +163,7 @@ class ProfilingConfig:
     output_path: Optional[str] = None
     level: Optional[int] = 1
     with_stack: bool = False
+    record_shapes: bool = False
+    export_db: bool = False
     data_simplification: bool = False
     analysis: ProfilingAnalysisConfig = field(default_factory=ProfilingAnalysisConfig)

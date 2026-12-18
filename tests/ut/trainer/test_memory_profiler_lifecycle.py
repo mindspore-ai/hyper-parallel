@@ -22,6 +22,7 @@ from unittest.mock import MagicMock, patch
 
 from hyper_parallel.trainer.base import BaseTrainer
 from hyper_parallel.trainer.config.training import MemoryConfig
+from hyper_parallel.trainer.dit_trainer import DiTTrainer
 from hyper_parallel.trainer.text_trainer import TextTrainer
 from hyper_parallel.trainer.vlm_trainer import VLMTrainer
 
@@ -56,24 +57,27 @@ class TestMemoryProfilerLifecycle(unittest.TestCase):
         """
         trainer_cases = (
             ("hyper_parallel.trainer.base", BaseTrainer),
+            ("hyper_parallel.trainer.dit_trainer", DiTTrainer),
             ("hyper_parallel.trainer.text_trainer", TextTrainer),
             ("hyper_parallel.trainer.vlm_trainer", VLMTrainer),
         )
         for module_name, trainer_class in trainer_cases:
             events = []
+            config = types.SimpleNamespace(memory=MemoryConfig())
             with self.subTest(trainer=trainer_class.__name__):
                 with (
                     patch.object(BaseTrainer, "_setup", autospec=True,
                                  side_effect=partial(_setup_trainer, events=events)),
                     patch.object(BaseTrainer, "_build_model", autospec=True) as build_model_mock,
                     patch(f"{module_name}.memory_profiler.reset",
-                          side_effect=partial(_reset_profiler, events=events)),
+                          side_effect=partial(_reset_profiler, events=events)) as reset_mock,
                     patch(f"{module_name}.memory_profiler.abort", side_effect=partial(events.append, "abort")),
                 ):
                     with self.assertRaises(_ProbeError):
-                        trainer_class(types.SimpleNamespace(memory=MemoryConfig()))
+                        trainer_class(config)
 
                     self.assertEqual(events, ["setup", "reset"])
+                    reset_mock.assert_called_once_with(config.memory, global_rank=4, tp_rank=2, dp_rank=3)
                     build_model_mock.assert_not_called()
 
     def test_train_step_advances_profiler_before_accessing_trainer_state(self) -> None:
@@ -85,6 +89,7 @@ class TestMemoryProfilerLifecycle(unittest.TestCase):
         """
         trainer_cases = (
             ("hyper_parallel.trainer.base", BaseTrainer),
+            ("hyper_parallel.trainer.dit_trainer", DiTTrainer),
             ("hyper_parallel.trainer.text_trainer", TextTrainer),
             ("hyper_parallel.trainer.vlm_trainer", VLMTrainer),
         )
@@ -109,16 +114,18 @@ class TestMemoryProfilerLifecycle(unittest.TestCase):
         """
         trainer_cases = (
             ("hyper_parallel.trainer.base", BaseTrainer),
+            ("hyper_parallel.trainer.dit_trainer", DiTTrainer),
             ("hyper_parallel.trainer.text_trainer", TextTrainer),
             ("hyper_parallel.trainer.vlm_trainer", VLMTrainer),
         )
         for module_name, trainer_class in trainer_cases:
             events = []
-            trainer, _ = self._empty_trainer(trainer_class, events)
+            trainer, base = self._empty_trainer(trainer_class, events)
+            hooks = base if trainer_class is DiTTrainer else trainer
             with self.subTest(trainer=trainer_class.__name__):
                 with (
-                    patch.object(trainer, "on_train_begin", side_effect=partial(events.append, "train_begin")),
-                    patch.object(trainer, "on_train_end", side_effect=partial(events.append, "train_end")),
+                    patch.object(hooks, "on_train_begin", side_effect=partial(events.append, "train_begin")),
+                    patch.object(hooks, "on_train_end", side_effect=partial(events.append, "train_end")),
                     patch(f"{module_name}.memory_profiler.stop",
                           side_effect=partial(events.append, "memory_stop")),
                     patch(f"{module_name}.synchronize", side_effect=partial(events.append, "synchronize")),
@@ -140,16 +147,18 @@ class TestMemoryProfilerLifecycle(unittest.TestCase):
         """
         trainer_cases = (
             ("hyper_parallel.trainer.base", BaseTrainer),
+            ("hyper_parallel.trainer.dit_trainer", DiTTrainer),
             ("hyper_parallel.trainer.text_trainer", TextTrainer),
             ("hyper_parallel.trainer.vlm_trainer", VLMTrainer),
         )
         for module_name, trainer_class in trainer_cases:
             events = []
-            trainer, _ = self._empty_trainer(trainer_class, events)
+            trainer, base = self._empty_trainer(trainer_class, events)
+            hooks = base if trainer_class is DiTTrainer else trainer
             with self.subTest(trainer=trainer_class.__name__):
                 with (
-                    patch.object(trainer, "on_train_begin", side_effect=_ProbeError),
-                    patch.object(trainer, "on_train_end") as train_end_mock,
+                    patch.object(hooks, "on_train_begin", side_effect=_ProbeError),
+                    patch.object(hooks, "on_train_end") as train_end_mock,
                     patch(f"{module_name}.memory_profiler.abort", side_effect=partial(events.append, "abort")),
                     patch(f"{module_name}.memory_profiler.stop",
                           side_effect=partial(events.append, "memory_stop")) as stop_mock,
@@ -168,14 +177,15 @@ class TestMemoryProfilerLifecycle(unittest.TestCase):
         Description: Raise from training, snapshot export, memory abort, and profiler close.
         Expectation: Every Trainer closes profiling and propagates the training error.
         """
-        for trainer_class in (BaseTrainer, TextTrainer, VLMTrainer):
+        for trainer_class in (BaseTrainer, DiTTrainer, TextTrainer, VLMTrainer):
             events = []
             trainer, base = self._empty_trainer(trainer_class, events)
+            hooks = base if trainer_class is DiTTrainer else trainer
             base.profiler_callback = MagicMock()
             base.profiler_callback.close.side_effect = KeyboardInterrupt("cleanup interrupted")
             with self.subTest(trainer=trainer_class.__name__):
                 with (
-                    patch.object(trainer, "on_train_begin", side_effect=_ProbeError("training failed")),
+                    patch.object(hooks, "on_train_begin", side_effect=_ProbeError("training failed")),
                     patch("hyper_parallel.trainer.base.memory_profiler.stop",
                           side_effect=RuntimeError("snapshot failed")) as stop_mock,
                     patch("hyper_parallel.trainer.base.memory_profiler.abort",
@@ -188,11 +198,42 @@ class TestMemoryProfilerLifecycle(unittest.TestCase):
                 stop_mock.assert_called_once_with()
                 abort_mock.assert_called_once_with()
 
+    def test_dit_failed_update_saves_before_cleanup_without_distributed_wait(self) -> None:
+        """Dump an in-flight failed update without masking OOM or waiting for other ranks."""
+        events = []
+        trainer, base = self._empty_trainer(DiTTrainer, events)
+        base.train_epochs = 1
+        base.train_iters = 1
+        base.train_steps = 1
+        base.on_train_begin = MagicMock()
+        base.on_train_end = MagicMock()
+        base.on_epoch_begin = MagicMock()
+        base.monitor = MagicMock()
+        base.profiler_callback = MagicMock()
+        failure = RuntimeError("NPU out of memory")
+        trainer.train_step = MagicMock(side_effect=failure)
+        with (
+            patch("hyper_parallel.trainer.dit_trainer.memory_profiler.stop",
+                  side_effect=partial(events.append, "memory_stop")),
+            patch("hyper_parallel.trainer.dit_trainer.memory_profiler.abort",
+                  side_effect=partial(events.append, "abort")),
+            patch("hyper_parallel.trainer.dit_trainer.synchronize") as synchronize_mock,
+        ):
+            with self.assertRaises(RuntimeError) as raised:
+                trainer.train()
+
+        self.assertIs(raised.exception, failure)
+        self.assertEqual(events, ["memory_stop", "abort"])
+        base.profiler_callback.close.assert_called_once_with()
+        base.monitor.close.assert_called_once_with()
+        base.on_train_end.assert_not_called()
+        synchronize_mock.assert_not_called()
+
     @staticmethod
     def _empty_trainer(
             trainer_class: type,
             events: list[str],
-    ) -> tuple[Union[BaseTrainer, TextTrainer, VLMTrainer], BaseTrainer]:
+    ) -> tuple[Union[BaseTrainer, DiTTrainer, TextTrainer, VLMTrainer], BaseTrainer]:
         """Return a minimal Trainer and its base for a zero-iteration train call."""
         base = BaseTrainer.__new__(BaseTrainer)
         base.config = types.SimpleNamespace(

@@ -1,0 +1,73 @@
+WALL-WM sources incorporated into HyperParallel
+============================================
+
+Copyright 2026 X-Square-Robot
+Copyright 2026 Huawei Technologies Co., Ltd (HyperParallel modifications)
+
+The modeling, pipeline, and utility sources identified below are derived from
+X-Square-Robot/wall-wm, licensed under the Apache License, Version 2.0.
+The complete upstream license is reproduced verbatim in LICENSE.txt beside
+this file. Third-party portions retain the terms and attributions collected
+in THIRD_PARTY_NOTICES.txt. These notices do not replace or modify any license.
+
+Upstream repository: https://github.com/X-Square-Robot/wall-wm
+Upstream revision: 737e5d28b03ab78ae5ed119cb8b4606bcc624896
+Upstream license:
+https://github.com/X-Square-Robot/wall-wm/blob/737e5d28b03ab78ae5ed119cb8b4606bcc624896/LICENSE
+Upstream third-party inventory:
+https://github.com/X-Square-Robot/wall-wm/blob/737e5d28b03ab78ae5ed119cb8b4606bcc624896/THIRD_PARTY_NOTICES.md
+
+Historical NPU delivery reference: https://gitcode.com/Ascend-SACT/wall-wm
+NPU delivery revision: 81800883d67ddd3b6c372347fd034ec16193604f
+This identifies the separate NPU patch delivery used as an adaptation reference;
+it is not an additional license grant for that delivery repository's contents.
+
+Source correspondence
+---------------------
+Local paths below are relative to this directory. Upstream paths are relative
+to the upstream repository at the revision identified above.
+
+  modeling/base.py              <- wall_wm/model/vga/modeling/base.py
+  modeling/modeling_wan_act.py  <- wall_wm/model/vga/modeling/modeling_wan_act.py
+  modeling/wan_action.py        <- wall_wm/model/vga/modeling/wan_action.py
+  modeling/wan_camera_controller.py
+                               <- wall_wm/model/vga/modeling/wan_camera_controller.py
+  modeling/wan_dit.py           <- wall_wm/model/vga/modeling/wan_dit.py
+  modeling/wan_image_encoder.py <- wall_wm/model/vga/modeling/wan_image_encoder.py
+  modeling/wan_text_encoder.py  <- wall_wm/model/vga/modeling/wan_text_encoder.py
+  modeling/wan_vae.py           <- wall_wm/model/vga/modeling/wan_vae.py
+  modeling/wan_video.py         <- wall_wm/model/vga/modeling/wan_video.py
+  pipeline/config.py           <- wall_wm/model/vga/pipeline/config.py
+  pipeline/model_manager.py    <- wall_wm/model/vga/pipeline/model_manager.py
+  pipeline/prompter.py         <- wall_wm/model/vga/pipeline/prompter.py
+  pipeline/scheduler.py        <- wall_wm/model/vga/pipeline/scheduler.py
+  pipeline/units.py            <- wall_wm/model/vga/pipeline/units.py
+  utils/constant.py            <- wall_wm/utils/constant.py
+  utils/data_utils.py          <- wall_wm/model/vga/data_utils.py
+  utils/io.py                  <- wall_wm/utils/io.py
+  utils/math_utils.py          <- wall_wm/model/vga/math_utils.py
+  utils/utils_camera.py        <- wall_wm/model/vga/utils_camera.py
+
+The model settings in recipes/model.yaml adapt
+workspace/example/post_train/config_posttrain_5b.yml from upstream for the
+HyperParallel recipe. New HyperParallel wrappers and adapters carry their own
+copyright headers; the source mapping above does not assert upstream authorship
+of those independently added files.
+
+Modification notice
+-------------------
+The incorporated files have been modified by Huawei Technologies Co., Ltd
+for HyperParallel integration. Changes include package imports, the common
+Trainer and FSDP interfaces, deferred initialization, operator adapters, and
+removal of native sequence-parallel branches. Individual incorporated files
+also carry a modification notice. Original upstream and third-party rights
+remain with their respective owners.
+
+Redistribution
+--------------
+Keep LICENSE.txt, NOTICE.txt, THIRD_PARTY_NOTICES.txt, and applicable source
+attributions with copies of this directory and its redistributed derivatives.
+The package configuration includes these texts in source and wheel releases.
+Externally supplied checkpoints, tokenizers, datasets, and separately installed
+dependencies are governed by their respective licenses; this notice does not
+grant rights to those assets or permission to imply upstream endorsement.

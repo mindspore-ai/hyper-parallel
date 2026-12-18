@@ -23,7 +23,7 @@ from .base import Callback, TrainerState
 
 
 class GarbageCollectionCallback(Callback):
-    """Run Python GC and device cache cleanup on independent step cadences."""
+    """Disable automatic Python GC and schedule optional explicit collection."""
 
     def __init__(self, trainer: Any) -> None:
         """Read cleanup intervals from the Trainer configuration.
@@ -35,6 +35,11 @@ class GarbageCollectionCallback(Callback):
         training_config = trainer.config.training
         self.gc_steps = training_config.gc_steps
         self.empty_cache_steps = training_config.empty_cache_steps
+
+    def on_train_begin(self, state: TrainerState, **kwargs: Any) -> None:
+        """Disable automatic GC for the training process, independently of the interval."""
+        del state, kwargs
+        gc.disable()
 
     def on_step_end(self, state: TrainerState, **kwargs: Any) -> None:
         """Run configured cleanup operations after an optimizer step."""

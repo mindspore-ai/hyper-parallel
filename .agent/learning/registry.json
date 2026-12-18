@@ -437,6 +437,26 @@
         "dc0584fc8f818e8db67f1f8c5a9b7a8763247e7e895248a7ef651802aca86138"
       ],
       "revision": 1
+    },
+    "backward-prefetch-requires-a-consumer": {
+      "title": "Check actual gradient consumers before backward prefetch",
+      "claim": "Inspect backward consumers before excluding a frozen FSDP target. Remove only proven no-consumer targets through public setters, preserve input-gradient consumers, and replay the original workload before accepting the repaired combination.",
+      "fingerprint": "7ab05f51ccc9ed3b7ecd4676cd10b57d24909d2be16bd9df2981034c00e76fa2",
+      "owner": "perf-playbook",
+      "form": "diagnostic and repair applicability procedure",
+      "qualification": "validated",
+      "files": [
+        ".agent/skills/perf-playbook/references/failure-repair.md"
+      ],
+      "evidence_sha256": [
+        "381473fe1c962ecf21025b82ebfcf89cf0fd2592aa6a739c41ff5a454bc1ffa1",
+        "59ee875d6f844b7c8fb614ca798f1df1894364b64692c0252ea74bd2f026efa5",
+        "609a7876533fe1f0349f15afcd01b3eff35e1404bf81b775a0ca526ce684a360",
+        "b7e54d7872d27accf4c80abdd896c3bba645549e8907a55b88713165e8d09dc2",
+        "cbbd416136a73ec0499b2a9c61d8bdec7133632857ac776b09175af5985d14ed",
+        "fb21429d9ca06484e34e3f5230c8a07785b0553c13ca46eb9dfd3375bf84af01"
+      ],
+      "revision": 1
     }
   }
 }
