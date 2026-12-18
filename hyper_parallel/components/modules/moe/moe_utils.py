@@ -160,6 +160,19 @@ def update_router_bias(bias: torch.Tensor, counts: torch.Tensor, update_rate: fl
     bias.add_(delta)
 
 
+def _resolve_bias_groups(
+    moe: nn.Module,
+    tp_group: Optional[Any],
+    cp_group: Optional[Any],
+    dp_group: Optional[Any],
+) -> tuple[Any, ...]:
+    """Resolve non-None raw process groups for expert-bias synchronization."""
+    groups = getattr(moe, "expert_bias_update_groups", None)
+    if groups is None:
+        groups = (tp_group, cp_group, dp_group)
+    return tuple(getattr(group, "group", group) for group in groups if group is not None)
+
+
 def sync_and_update_expert_bias(
     moe: nn.Module,
     lr: float = 1e-3,
@@ -217,14 +230,76 @@ def sync_and_update_expert_bias(
         Model adapters may provide ``expert_bias_update_groups`` and
         ``expert_bias_update_rate`` to override generic groups and update speed.
     """
-    groups = getattr(moe, "expert_bias_update_groups", None)
-    if groups is None:
-        groups = (tp_group, cp_group, dp_group)
-    for group in groups:
-        if group is not None:
-            dist.all_reduce(moe.tokens_per_expert, group=getattr(group, "group", group))
+    for group in _resolve_bias_groups(moe, tp_group, cp_group, dp_group):
+        dist.all_reduce(moe.tokens_per_expert, group=group)
 
     moe.update_expert_bias(
         lr=getattr(moe, "expert_bias_update_rate", lr),
         num_recomputations=num_recomputations,
     )
+
+
+def sync_and_update_expert_biases(
+    moes: list[nn.Module] | tuple[nn.Module, ...],
+    lr: float = 1e-3,
+    tp_group: Optional[Any] = None,
+    cp_group: Optional[Any] = None,
+    dp_group: Optional[Any] = None,
+    num_recomputations: int = 1,
+) -> None:
+    """Coalesce expert-load all-reduces across MoE layers, then update expert biases.
+
+    Modules in eval mode or marked ``frozen_expert_bias=True`` have their
+    ``tokens_per_expert`` counters cleared without modifying their biases.
+    Active modules sharing the same synchronization groups, counter shape,
+    dtype, and device are stacked into one tensor per axis collective to avoid
+    per-layer small all-reduce launch overhead.
+
+    Args:
+        moes: Sequence of router/MoE modules to synchronize and update.
+        lr: Default bias update step size when a module omits ``expert_bias_update_rate``.
+        tp_group: Optional TP process group or GroupInfo.
+        cp_group: Optional CP process group or GroupInfo.
+        dp_group: Optional DP process group or GroupInfo.
+        num_recomputations: Compatibility argument forwarded to ``update_expert_bias``.
+    """
+    buckets: dict[tuple[Any, ...], tuple[tuple[Any, ...], list[tuple[nn.Module, float]]]] = {}
+    for moe in moes:
+        if not moe.enable_expert_bias:
+            continue
+        counts = moe.tokens_per_expert
+        rate = moe.expert_bias_update_rate if hasattr(moe, "expert_bias_update_rate") else lr
+        frozen = hasattr(moe, "frozen_expert_bias") and moe.frozen_expert_bias
+        if not moe.training or frozen or rate == 0.0:
+            with torch.no_grad():
+                counts.zero_()
+            continue
+        groups = _resolve_bias_groups(moe, tp_group, cp_group, dp_group)
+        if not groups:
+            moe.update_expert_bias(lr=rate, num_recomputations=num_recomputations)
+            continue
+        bucket_key = (
+            tuple(id(group) for group in groups),
+            tuple(counts.shape),
+            counts.dtype,
+            counts.device,
+        )
+        if bucket_key not in buckets:
+            buckets[bucket_key] = (groups, [])
+        buckets[bucket_key][1].append((moe, rate))
+
+    for groups, entries in buckets.values():
+        if len(entries) == 1:
+            moe, rate = entries[0]
+            for group in groups:
+                dist.all_reduce(moe.tokens_per_expert, group=group)
+            moe.update_expert_bias(lr=rate, num_recomputations=num_recomputations)
+            continue
+        stacked = torch.stack([moe.tokens_per_expert for moe, _ in entries], dim=0)
+        for group in groups:
+            dist.all_reduce(stacked, group=group)
+        with torch.no_grad():
+            for (moe, _), synced in zip(entries, stacked):
+                moe.tokens_per_expert.copy_(synced)
+        for moe, rate in entries:
+            moe.update_expert_bias(lr=rate, num_recomputations=num_recomputations)

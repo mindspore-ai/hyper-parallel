@@ -18,6 +18,9 @@ from hyper_parallel.components.losses.aux_loss import (
     aux_loss_auto_scale,
     aux_loss_scale_context,
     bind_aux_loss_scale,
+    global_load_balancing_loss,
+    load_balancing_loss,
+    sequence_load_balancing_loss,
     set_aux_loss_scale,
 )
 from hyper_parallel.components.losses.chunked_cross_entropy import (
@@ -49,5 +52,8 @@ __all__ = [
     "chunked_cross_entropy",
     "calculate_mtp_loss",
     "compute_mtp_loss",
+    "global_load_balancing_loss",
+    "load_balancing_loss",
+    "sequence_load_balancing_loss",
     "set_aux_loss_scale",
 ]

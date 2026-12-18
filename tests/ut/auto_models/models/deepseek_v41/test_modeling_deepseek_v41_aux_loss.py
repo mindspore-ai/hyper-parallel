@@ -33,6 +33,7 @@ except ImportError as exc:
     raise unittest.SkipTest(f"DeepSeek-V4 Transformers dependency unavailable: {exc}") from exc
 
 from hyper_parallel.components.losses.aux_loss import aux_loss_scale_context, bind_aux_loss_scale
+from hyper_parallel.components.modules import Gate
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.document_layout import (
     SharedCompressedPackedSequence,
 )
@@ -94,6 +95,30 @@ def tiny_config(coefficient: float = 0.1) -> DeepseekV4Config:
 class TestV41RouterAuxLoss(unittest.TestCase):
     """Verify the learned text/image router against an independent objective."""
 
+    def test_router_replacement_resolves_bias_from_model_config(self) -> None:
+        """Feature: V4.1 expert bias configuration during replacement.
+        Description: Override a zero update rate with and without an explicit switch.
+        Expectation: Only enabled gates with a positive rate change their bias.
+        """
+        source_config = SimpleNamespace(
+            hidden_size=4, num_local_experts=4, num_experts_per_tok=1,
+            scoring_func="softmax", routed_scaling_factor=1.0, router_bias_update_rate=0.0,
+        )
+        for rate, switch, enabled in ((0.1, None, True), (0.1, False, False), (0.0, True, True)):
+            with self.subTest(rate=rate, switch=switch):
+                source = DeepseekV41TopKRouter(source_config)
+                with torch.no_grad():
+                    source.weight.copy_(torch.eye(4))
+                config = {"moe_router_bias_update_rate": rate}
+                if switch is not None:
+                    config["moe_router_enable_expert_bias"] = switch
+                gate = Gate(module=source, context={"module_configs": (config,)})
+                self.assertEqual(gate.enable_expert_bias, enabled)
+                gate(torch.eye(4)[:1])[1].sum().backward()
+                gate.update_expert_bias()
+                expected = torch.tensor([-rate, rate, rate, rate]) if enabled else torch.zeros(4)
+                torch.testing.assert_close(gate.bias, expected)
+
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_router_gradient_matches_explicit_full_score_loss(self) -> None:
         """
@@ -136,10 +161,12 @@ class TestV41RouterAuxLoss(unittest.TestCase):
                     route_map = functional.one_hot(  # pylint: disable=not-callable
                         unbiased_indices[sample, selected], config.num_local_experts,
                     ).sum(1).float()
-                    frequency = route_map.mean(0) / config.num_experts_per_tok
-                    probabilities = functional.normalize(scores[sample, selected], p=1, dim=-1).mean(0)
-                    sample_losses.append(config.num_local_experts * torch.dot(frequency, probabilities))
-                aux = torch.stack(sample_losses).mean()
+                    probabilities = functional.normalize(scores[sample, selected], p=1, dim=-1)
+                    sample_losses.append(torch.dot(route_map.sum(0), probabilities.sum(0)))
+                length = valid.sum() // len(sample_losses)
+                aux = torch.stack(sample_losses).mean() * config.num_local_experts / (
+                    config.num_experts_per_tok * length.square()
+                )
                 upstream = torch.randn_like(weights)
                 (weights * upstream).sum().backward()
                 ((reference_weights * upstream).sum() + config.router_aux_loss_coef * aux).backward()
