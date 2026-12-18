@@ -24,7 +24,6 @@ from math import prod
 from typing import Any
 
 import torch
-import torch.distributed as dist
 from torch.nn import functional as F
 
 from hyper_parallel.core.activation_memory.recompute_state import get_recompute_state
@@ -113,7 +112,7 @@ def load_balancing_loss(
     )
     probability_sum = (probabilities * valid.unsqueeze(-1)).sum(dim=0)
     for group in partition_groups:
-        dist.all_reduce(counts, group=group)
+        counts = differentiable_all_reduce(counts, "sum", group)
         if not return_local_partial:
             probability_sum = differentiable_all_reduce(probability_sum, "sum", group)
     return _switch_loss(probability_sum, counts, counts.sum() / top_k, top_k)
@@ -190,7 +189,7 @@ def sequence_load_balancing_loss(
         0, sequence_ids, probabilities * valid.unsqueeze(-1),
     )
     for group in sequence_partition_groups:
-        dist.all_reduce(counts, group=group)
+        counts = differentiable_all_reduce(counts, "sum", group)
         if not return_local_partial:
             probability_sum = differentiable_all_reduce(probability_sum, "sum", group)
     # Packed graph inputs pad the row capacity. Count represented rows before
@@ -387,9 +386,9 @@ def _resolve_backward_scale(
     cache_key = tuple(id(group) for group in scale_reduce_groups)
     if scale_state is not None and cache_key in scale_state.reduced_scales:
         return scale_state.reduced_scales[cache_key].to(device=aux_loss.device, dtype=aux_loss.dtype)
-    reduced = scale_tensor.detach().clone()
+    reduced = scale_tensor.detach()
     for group in scale_reduce_groups:
-        dist.all_reduce(reduced, group=group)
+        reduced = differentiable_all_reduce(reduced, "sum", group)
     if scale_state is not None:
         scale_state.reduced_scales[cache_key] = reduced
     return reduced
