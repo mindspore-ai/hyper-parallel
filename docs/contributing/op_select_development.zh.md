@@ -224,6 +224,8 @@ relative_l2 = norm(actual - reference, 2) / norm(reference, 2)
 | FP16 | `1e-3 / 1e-3` | ≤ `1e-3` | `3e-3 / 3e-3` | ≤ `3e-3` |
 | BF16 | `2e-3 / 1e-2` | ≤ `5e-3` | `8e-3 / 2e-2` | ≤ `1e-2` |
 
+NPU BF16 模块测试单独切换 AscendC 的 GDN 或 KDA `zero_state` 核心时，分块中间量的 BF16 舍入会影响少数输出和梯度。[模块判据](../../tests/common/op_module_precision.py)仅对 GDN 的 `dt_bias`、`A_log` 梯度，以及 KDA 的首个输出、`k_proj.weight` 和 `o_proj.weight` 梯度使用专项容差。单算子、native、Triton、卷积单切、参数更新和重载检查保持原标准。
+
 `precision_dtype` 按计算路径显式选择，不能仅按返回张量的 dtype 推断。例如 BF16 计算链路中的 FP32 系数梯度仍需考虑中间舍入；内部全 FP32 计算的变体则需据其契约判断使用的门槛。
 
 BF16 前反向的绝对容差分别用于逐点比较的近零区域。迁移用例应覆盖代表性量级和有意义的小输出或小梯度。容易被整张量误差稀释的结果，应按契约切片单独验收，例如逐专家梯度、逐 head 输出或逐 packed 文档。必要时按该子路径的参考量级给出更严格的上限，并明确检查被屏蔽行、未使用专家和其他结构性零值。
@@ -277,7 +279,7 @@ python -m pip install -e .
 python -c "import hyper_parallel; print(hyper_parallel.__file__)"
 ```
 
-先运行本次涉及的族及覆盖审计，必要时扩展到相关模块和功能测试：
+先运行受影响算子族的测试和覆盖审计，再按需扩展到相关模块和功能测试。
 
 ```bash
 python -m pytest -q tests/ut/components/ops/test_swiglu.py
@@ -300,9 +302,9 @@ python -m pytest -q -rs tests/torch/ops/_test_backend_precision.py
 python3 .agent/scripts/check_agents_catalog.py
 ```
 
-### 8.2 验收记录
+### 8.2 验收信息要求
 
-在 PR 或开发记录中填写以下信息，不将一次运行结果写成长期支持承诺：
+在 PR 中按下表提供验收信息。公共文档只维护接口契约、支持范围、使用限制和验证流程。测试日志、阶段计划和单次验收结果随 PR 提供。
 
 | 项目 | 记录内容 |
 | --- | --- |

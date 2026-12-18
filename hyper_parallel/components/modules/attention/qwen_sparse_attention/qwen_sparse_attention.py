@@ -25,7 +25,7 @@ from hyper_parallel.components.modules.common.rms_norm import OffsetRMSNorm
 
 from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale
 from hyper_parallel.components.ops import prepare_block_routes, pooled_attention_kl, block_sparse_attention, rope
-from hyper_parallel.components.functional.sparse_flash_mla import CSATNDPlan, causal_prefix_plan
+from hyper_parallel.components.csa_layout import CSATNDPlan, causal_prefix_plan
 from ..compressed_sparse_attention2.document_layout import packed_lengths, document_ranges
 from .qsa_indexer import QSAIndexer
 

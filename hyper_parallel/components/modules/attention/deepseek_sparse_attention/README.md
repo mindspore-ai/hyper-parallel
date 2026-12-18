@@ -101,7 +101,7 @@ CP 按序列维切分输入和输出，不切分参数。例如 TP2 × CP2 时�
    main KV 按 owner 文档前缀发送。两个路由独立，不能用 worker 的分配替代主 attention 布局。
    main KV 和未均衡 Index K 使用公共可微 A2AV；均衡 Index K 才使用 owner KL 区间的受限反向。
 6. SFA 与 teacher/KL 复用连续主 Q/RoPE Q；DSA 消费端不再产生随后被切掉的零 padding 尾部。
-   公共 `dsa_sparse_attention` 接口仍默认保留旧输出宽度。
+   公共 `deepseek_sparse_attention_absorbed` 接口仍默认保留旧输出宽度。
 7. backward 由现有通信 autograd 实现反向传输和多源 SUM。SFA 优先使用支持 `value=None` 的
    TorchNPU 或扩展接口，直接返回合并的 dK，避免分别转低精度再相加。BF16 舍入可能与旧求和不同。
    单独使用 SFA 时，若 TorchNPU 要求显式 V 且未安装扩展，则保留传两份 K 并相加 dK、dV 的路径。

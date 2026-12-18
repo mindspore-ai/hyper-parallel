@@ -26,9 +26,7 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.in
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.cp_compressed_sparse_attention2 import (
     sum_head_scores,
 )
-from hyper_parallel.components.modules.attention.compressed_sparse_attention2.indexer_kl_loss import (
-    shared_compressed_indexer_kl_loss,
-)
+from hyper_parallel.components.ops import dsa_indexer_kl
 
 
 def test_deepseek_v41_indexer_tp_gloo():
@@ -84,7 +82,7 @@ def test_deepseek_v41_indexer_tp_gloo():
         attention_query = torch.randn(1, 4, 8, 5)
         compressed_key = torch.randn(1, 4, 5)
         sinks = torch.randn(4)
-        expected_loss = shared_compressed_indexer_kl_loss(
+        expected_loss = dsa_indexer_kl(
             *full_inputs,
             attention_query,
             compressed_key,
@@ -94,7 +92,7 @@ def test_deepseek_v41_indexer_tp_gloo():
             loss_coeff=0.1,
             query_chunk_size=2,
         )
-        actual_loss = shared_compressed_indexer_kl_loss(
+        actual_loss = dsa_indexer_kl(
             *local_inputs,
             attention_query[:, local_head_slice],
             compressed_key,

@@ -258,19 +258,14 @@ model:
 
 ### 关闭 CSA2 融合算子
 
-将已有注意力替换规则中的 `use_fused_ops` 改为 `false`：
+在顶层 `ops` 中修改下列三项，保留其他算子及模块配置。
 
 ```yaml
-plan_overrides:
-  - match: "model.layers.*.self_attn"
-    replace:
-      kind: module
-      implementation:
-        _target_: hyper_parallel.components.modules.attention.compressed_sparse_attention2.CompressedSparseAttention2
-        use_fused_ops: false
+ops:
+  dsa_indexer: native
+  deepseek_sparse_attention: native
+  dsa_indexer_kl: native
 ```
-
-此处只展示需修改的规则，其余 `plan_overrides` 保留。当前融合路径要求 TP1，并关闭 candidate pool。
 
 ### 关闭 MegaKernel 后使用普通 EP
 

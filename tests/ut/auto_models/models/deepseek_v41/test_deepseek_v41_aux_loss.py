@@ -29,9 +29,7 @@ from hyper_parallel.components.losses.aux_loss import (
     aux_loss_scale_context,
     bind_aux_loss_scale,
 )
-from hyper_parallel.components.modules.attention.compressed_sparse_attention2.indexer_kl_loss import (
-    shared_compressed_indexer_kl_loss,
-)
+from hyper_parallel.components.ops import dsa_indexer_kl
 from hyper_parallel.components.modules.moe.moe_utils import update_router_bias
 from hyper_parallel.core.activation_memory import checkpoint as hp_checkpoint
 from hyper_parallel.models.deepseek_v41.adapter.aux_loss import (
@@ -289,12 +287,12 @@ class TestV41IndexerAuxLossScaling(unittest.TestCase):
         indices = torch.tensor([[[0, 1], [0, 2], [1, 2], [-1, -1]]])
 
         def _inject(query, key, weight):
-            loss = shared_compressed_indexer_kl_loss(
+            loss = dsa_indexer_kl(
                 query, key, weight, teacher[0], teacher[1], indices, teacher[2], attention_scale=0.5, loss_coeff=0.1,
             )
             return aux_loss_auto_scale(query.sum() * 0, loss)
 
-        loss = shared_compressed_indexer_kl_loss(
+        loss = dsa_indexer_kl(
             *inputs, teacher[0], teacher[1], indices, teacher[2], attention_scale=0.5, loss_coeff=0.1,
         )
         expected_grads = torch.autograd.grad(loss, inputs)

@@ -21,13 +21,10 @@ from dataclasses import dataclass
 from typing import Any, TYPE_CHECKING
 
 import torch
-from packaging.version import Version
 from torch import nn
-from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
-from hyper_parallel.components.functional.lightning_indexer import (
-    lightning_indexer, sort_key_indices, validate_indexer_tensors,
-)
+from hyper_parallel.components.ops import DsaQueryLayout, dsa_indexer
+from hyper_parallel.components.ops.impl.dsa._utils import needs_symbolic_matmul_workaround
 from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
 from hyper_parallel.components.quantization.quantizers.csa2 import CSA2CacheQuantizer
 from hyper_parallel.components.quantization.tensor.csa2_cache_tensor import CSA2CacheTensor
@@ -36,25 +33,6 @@ from hyper_parallel.core.activation_memory.api import checkpoint_exclude_wrapper
 if TYPE_CHECKING:
     # Policies are injected; importing the binding layer at runtime would cycle.
     from .quantized_compressed_sparse_attention2 import IndexerQATPolicy
-
-
-_TORCH_210 = Version(torch.__version__).release[:2] == (2, 10)
-
-
-def needs_torch_210_workaround(length: int | torch.SymInt) -> bool:
-    """Only work around size specialization during symbolic make_fx capture."""
-    return _TORCH_210 and isinstance(length, torch.SymInt) and get_proxy_mode() is not None
-
-
-def batched_matmul(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
-    """Multiply [B, H, M, K] by [B, 1, K, N] without specializing symbolic sizes.
-
-    PyTorch 2.10's broadcast matmul can read concrete sizes during tracing.
-    Expand the shared bank explicitly before combining the batch dimensions.
-    """
-    right = right.expand(-1, left.shape[1], -1, -1)
-    result = torch.bmm(left.flatten(0, 1), right.flatten(0, 1))
-    return result.unflatten(0, left.shape[:2])
 
 
 @dataclass
@@ -74,191 +52,6 @@ class CSA2IndexerOutput:
     key_plan: Any = None
     owner_index_key: torch.Tensor | None = None
     owner_key_offset: int = 0
-
-
-def _run_lightning_indexer(
-        query: torch.Tensor, key: torch.Tensor, merge_weight: torch.Tensor,
-        top_k: int, compress_ratio: int, query_offset: int,
-        reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None,
-        minimum_key_indices: torch.Tensor | None, query_segments: tuple | None,
-        output_layout: tuple[tuple, int] | None,
-) -> torch.Tensor:
-    """Run LI V2 with explicit adapter errors and native capability validation."""
-    if reduce_sum is not None:
-        raise NotImplementedError("Fused LightningIndexer does not support TP score reduction before TopK")
-    if minimum_key_indices is not None and query_segments is None:
-        raise ValueError("Fused LightningIndexer requires query_segments when minimum_key_indices is set")
-    validate_indexer_tensors(query, key, merge_weight)
-    if query.device.type != "npu":
-        raise RuntimeError(f"Fused LightningIndexer requires NPU inputs; got device={query.device}")
-    if query_segments is None:
-        length = query.shape[1]
-        raw_end = query_offset + length
-        query_segments = ((0, length, 0, raw_end // compress_ratio, raw_end % compress_ratio),)
-    return lightning_indexer(query, key, merge_weight, compress_ratio, top_k, query_segments,
-                             output_layout=output_layout)
-
-
-def _causal_key_bounds(
-        query: torch.Tensor, ratio: int, query_offset: int,
-        minimum_key_indices: torch.Tensor | None, segments: tuple | None,
-        causal_upper: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Derive visibility from original query positions within each independently compressed document.
-
-    The returned upper bound always has shape ``[1, queries]`` (shared across
-    the batch), so chunked consumers slice it along the sequence dimension.
-    ``causal_upper`` is the packed per-query exclusive bound shared by eager and
-    graph execution; Python ``segments`` remain available for eager callers and
-    the fused native kernels.
-    """
-    batch_size, length = query.shape[:2]
-    if causal_upper is not None:
-        return causal_upper, minimum_key_indices
-    if segments is None:
-        positions = torch.arange(query_offset, query_offset + length, device=query.device)
-        return ((positions + 1) // ratio).unsqueeze(0), minimum_key_indices
-    upper = torch.empty(length, device=query.device, dtype=torch.long)
-    lower = torch.empty_like(upper)
-    for begin, end, key_start, key_end, residual in segments:
-        first = ratio * key_end + residual - (end - begin)
-        positions = torch.arange(first, first + end - begin, device=query.device)
-        upper[begin:end] = (positions + 1) // ratio
-        lower[begin:end] = key_start
-    return upper.unsqueeze(0), lower.unsqueeze(0).expand(batch_size, -1)
-
-
-def _validate_causal_inputs(
-        query: torch.Tensor, key: torch.Tensor, merge_weight: torch.Tensor, compress_ratio: int,
-        query_chunk_size: int, minimum_key_indices: torch.Tensor | None,
-) -> None:
-    """Validate selection tensor relationships before scoring or native dispatch."""
-    if compress_ratio <= 0:
-        raise ValueError(f"compress_ratio must be positive, got {compress_ratio}")
-    if query_chunk_size <= 0:
-        raise ValueError(f"query_chunk_size must be positive, got {query_chunk_size}")
-    if query.ndim != 4:
-        raise ValueError(f"Indexer query must have shape [B, Q, H, D], got {tuple(query.shape)}")
-    batch_size, _, _, head_dim = query.shape
-    if key.ndim != 3 or key.shape[::2] != (batch_size, head_dim):
-        raise ValueError(
-            "compressed index key must have shape [batch, compressed_sequence, head_dim]"
-        )
-    if merge_weight.shape != query.shape[:3]:
-        raise ValueError(
-            f"merge_weight must have shape {tuple(query.shape[:3])}, got {tuple(merge_weight.shape)}"
-        )
-    if minimum_key_indices is not None and minimum_key_indices.shape != query.shape[:2]:
-        raise ValueError("minimum_key_indices must have shape [batch, query]")
-
-
-def _reference_causal_topk(
-        scores: torch.Tensor, top_k: int, logical_length: int,
-        key_global_positions: torch.Tensor | None,
-) -> torch.Tensor:
-    """Keep the reference TopK tie convention when remote K rows are omitted.
-
-    Eager TopK can choose different tied IDs when its input width changes.
-    Restore logical score slots only; the physical K bank stays compact.
-    Native LI already packs the same per-document prefix in both CP modes.
-    """
-    if key_global_positions is not None:
-        full_scores = scores.new_full((*scores.shape[:-1], logical_length), float("-inf"))
-        full_scores.index_copy_(-1, key_global_positions, scores)
-        scores = full_scores
-    length = scores.shape[-1]
-    # Only a compact CP bank can be shorter than the logical TopK input.
-    compact = length < logical_length
-    top = scores.topk(min(top_k, length) if compact else top_k, dim=-1, sorted=False)
-    indices = top.indices.masked_fill(~torch.isfinite(top.values), length)
-    indices = sort_key_indices(indices, length)
-    indices = indices.masked_fill(indices == length, -1)
-    if compact and indices.shape[-1] < top_k:
-        indices = torch.nn.functional.pad(indices, (0, top_k - indices.shape[-1]), value=-1)
-    return indices.to(torch.int32)
-
-
-@torch.no_grad()
-def compressed_causal_topk(
-        query: torch.Tensor,
-        key: torch.Tensor,
-        merge_weight: torch.Tensor,
-        *,
-        compress_ratio: int,
-        sparse_count: int,
-        query_offset: int = 0,
-        query_chunk_size: int = 256,
-        reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None = None,
-        minimum_key_indices: torch.Tensor | None = None,
-        query_segments: tuple[tuple[int, int, int, int, int], ...] | None = None,
-        causal_upper: torch.Tensor | None = None,
-        use_fused: bool = False,
-        global_key_length: int | None = None,
-        key_global_positions: torch.Tensor | None = None,
-        global_segments: tuple | None = None,
-) -> torch.Tensor:
-    """Select compressed positions with V4.1's ratio-aware causal rule.
-
-    CSA2 keys represent closed groups of ``compress_ratio`` source tokens.
-    Both LI V2 and the batched reference preserve the source rule
-    ``key < floor((query + 1) / ratio)``. The optional native path requires
-    document-local K prefixes; the reference retains TP score reductions.
-
-    Args:
-        query_segments: Local Q intersections and physical compressed K prefixes.
-        global_key_length: Logical bank length before optional CP compaction, used
-            to retain the global output width. Unfilled slots remain -1.
-        global_segments: Original document segments for fused TopK on compact banks.
-        key_global_positions: Optional compact-to-global row IDs for eager TopK.
-            Logical score slots preserve the original reference tie selection.
-        causal_upper: Packed per-query exclusive causal bound in the physical
-            key coordinates; supersedes ``query_segments`` for reference selection.
-        use_fused: Select LI V2 and raise if a nonempty call is unsupported.
-            False explicitly selects the numerical reference.
-    """
-    _validate_causal_inputs(query, key, merge_weight, compress_ratio, query_chunk_size, minimum_key_indices)
-    batch_size, sequence_length = query.shape[:2]
-    compressed_length = key.shape[1]
-    logical_length = compressed_length if global_key_length is None else global_key_length
-    if logical_length < compressed_length:
-        raise ValueError("global_key_length cannot be shorter than the physical Index K bank")
-    # Python min would guard the block count on one side of the first batch's TopK.
-    min_fn = torch.sym_min if isinstance(logical_length, torch.SymInt) else min
-    top_k = min_fn(sparse_count, logical_length)
-    if top_k <= 0 or sequence_length == 0 or compressed_length == 0:
-        return torch.full(
-            (batch_size, sequence_length, max(top_k, 0)), -1, dtype=torch.int32, device=query.device,
-        )
-
-    if use_fused:
-        return _run_lightning_indexer(
-            query, key, merge_weight, top_k, compress_ratio, query_offset,
-            reduce_sum, minimum_key_indices, query_segments,
-            None if global_segments is None else (global_segments, logical_length),
-        )
-
-    visible_keys, minimum_key_indices = _causal_key_bounds(
-        query, compress_ratio, query_offset, minimum_key_indices, query_segments, causal_upper,
-    )
-    key_fp32 = key.float().transpose(1, 2).unsqueeze(1)
-    key_positions = torch.arange(compressed_length, device=query.device).view(1, 1, -1)
-    matmul = batched_matmul if needs_torch_210_workaround(compressed_length) else torch.matmul
-    selected_chunks = []
-    for start in range(0, sequence_length, query_chunk_size):
-        end = min(start + query_chunk_size, sequence_length)
-        # SAC may retain the matmul result; do not mutate its cached tensor.
-        scores = matmul(query[:, start:end].float(), key_fp32).relu()
-        scores = (scores * merge_weight[:, start:end].float().unsqueeze(-1)).sum(dim=2)
-        if reduce_sum is not None:
-            scores = reduce_sum(scores)
-        # Bounds are [1, S]; slice the query axis so the mask covers this chunk.
-        visible = visible_keys[:, start:end].unsqueeze(-1)
-        scores.masked_fill_(key_positions >= visible, float("-inf"))
-        if minimum_key_indices is not None:
-            minimum = minimum_key_indices[:, start:end].unsqueeze(-1)
-            scores.masked_fill_(key_positions < minimum, float("-inf"))
-        selected_chunks.append(_reference_causal_topk(scores, top_k, logical_length, key_global_positions))
-    return torch.cat(selected_chunks, dim=1)
 
 
 def select_candidate_blocks(
@@ -601,7 +394,6 @@ class CSA2Indexer(nn.Module):
         self.apply_rope = apply_rope if apply_rope is not None else getattr(module, "apply_rope", None)
         if self.apply_rope is None:
             raise ValueError("CSA2 Indexer requires the enclosing attention's rotary function")
-        self.use_fused = getattr(module, "use_fused", False)
         self.compress_ratio = module.compress_ratio
         self.global_num_heads = getattr(module, "global_num_heads", getattr(module, "num_heads", None))
         self.head_dim = module.head_dim
@@ -666,8 +458,8 @@ class CSA2Indexer(nn.Module):
             if latent is None:
                 raise RuntimeError("a Full Indexer requires the compressor latent")
             detached = latent.detach()
-            if needs_torch_210_workaround(detached.shape[1]):
-                # A 3D linear can specialize the block count on PyTorch 2.10.
+            if needs_symbolic_matmul_workaround(detached.shape[1]):
+                # A 3D linear can specialize the symbolic block count.
                 key = self.wk(detached.flatten(0, 1)).unflatten(0, detached.shape[:2])
             else:
                 key = self.wk(detached)
@@ -753,8 +545,6 @@ class CSA2Indexer(nn.Module):
             causal_upper: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Select the requested implementation without changing candidate policies."""
-        if self.use_fused and (self.is_candidate_source or self.uses_candidates):
-            raise NotImplementedError("V4.1 fused Indexer does not support candidate-pool selection")
         if self.is_candidate_source:
             topk_indices, candidate_blocks = compressed_causal_topk_and_candidates(
                 query,
@@ -789,18 +579,12 @@ class CSA2Indexer(nn.Module):
             )
         else:
             candidate_blocks = None
-            topk_indices = compressed_causal_topk(
-                query,
-                key,
-                merge_weight,
-                compress_ratio=self.compress_ratio,
-                sparse_count=self.index_topk,
-                query_offset=query_offset,
-                query_chunk_size=self.query_chunk_size,
-                reduce_sum=reduce_sum,
-                minimum_key_indices=minimum_key_indices,
-                query_segments=query_segments,
-                causal_upper=causal_upper,
-                use_fused=self.use_fused,
+            layout = DsaQueryLayout(
+                compress_ratio=self.compress_ratio, query_offset=query_offset, segments=query_segments,
+                minimum_key_indices=minimum_key_indices, causal_upper=causal_upper,
+            )
+            topk_indices = dsa_indexer(
+                query, key, merge_weight, layout=layout, sparse_count=self.index_topk,
+                query_chunk_size=self.query_chunk_size, reduce_sum=reduce_sum,
             )
         return topk_indices, candidate_blocks

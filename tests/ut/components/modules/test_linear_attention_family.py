@@ -25,6 +25,7 @@ from tests.common.mark_utils import arg_mark
 
 from hyper_parallel.components.modules import KimiDeltaAttention, GatedDeltaNet
 from hyper_parallel.components.modules.module_family import FamilyShardingContext, get_family_build_info
+from hyper_parallel.components.ops import ops
 from hyper_parallel.core.dtensor.placement_types import Partial, Replicate, Shard
 from hyper_parallel.models.module_build import prepare_model_components
 
@@ -112,25 +113,25 @@ class TestLinearAttentionFamily(unittest.TestCase):
                 "p2p", "allgather", "recursive_doubling", "grouped_allgather_p2p", "alltoallv")
             for method in methods:
                 for degree in (1, 2):
-                    module = GatedDeltaNet(config=config, backend=backend, context={"cp_size": 4},
+                    module = GatedDeltaNet(config=config, state_backend=backend, context={"cp_size": 4},
                                           ulysses_degree=degree, state_cp_method=method,
                                           allgather_group_size=2 if method == "grouped_allgather_p2p" else 1)
                     self.assertEqual(module.state_cp_method, method)
                     self.assertEqual(module.ulysses_degree, degree)
         with self.assertRaisesRegex(NotImplementedError, "currently require Triton"):
-            GatedDeltaNet(config=config, backend="ascendc", context={"cp_size": 4},
+            GatedDeltaNet(config=config, state_backend="ascendc", context={"cp_size": 4},
                           state_cp_method="recursive_doubling")
         for method in ("recursive_doubling", "grouped_allgather_p2p", "alltoallv"):
-            layer = GatedDeltaNet(config=config, backend="triton", context={"cp_size": 4},
+            layer = GatedDeltaNet(config=config, state_backend="triton", context={"cp_size": 4},
                                  state_cp_method=method, reuse_cp_state_on_recompute=True,
                                  allgather_group_size=2 if method == "grouped_allgather_p2p" else 1)
             self.assertTrue(layer.reuse_cp_state_on_recompute)
         cached_kda = KimiDeltaAttention(hidden_size=16, num_heads=4, context={"cp_size": 4},
-                                       backend="triton", state_cp_method="recursive_doubling",
+                                       state_backend="triton", state_cp_method="recursive_doubling",
                                        reuse_cp_state_on_recompute=True)
         self.assertTrue(cached_kda.reuse_cp_state_on_recompute)
         with self.assertRaisesRegex(ValueError, "allgather_group_size"):
-            GatedDeltaNet(config=config, backend="triton", context={"cp_size": 4},
+            GatedDeltaNet(config=config, state_backend="triton", context={"cp_size": 4},
                           state_cp_method="grouped_allgather_p2p", allgather_group_size=3)
         with self.assertRaisesRegex(ValueError, "ulysses_degree"):
             _layer("kda", context={"cp_size": 4}, ulysses_degree=3)
@@ -145,6 +146,7 @@ class TestLinearAttentionFamily(unittest.TestCase):
         # CPU-only inputs must not inherit torch-npu's checkpoint device default.
         self.addCleanup(DefaultDeviceType.set_device_type, DefaultDeviceType.get_device_type())
         DefaultDeviceType.set_device_type("cpu")
+        self.addCleanup(ops.set_backends, ops.get_backends())
         for kind in ("kda", "gdn"):
             with self.subTest(kind=kind):
                 torch.manual_seed(318)
@@ -158,6 +160,7 @@ class TestLinearAttentionFamily(unittest.TestCase):
                               for model in (baseline, candidate)]
                 for step in range(2):
                     for model, optimizer, live in zip((baseline, candidate), optimizers, (False, True)):
+                        ops.set_backends({} if live else {kind: "native", "causal_conv1d": "native"})
                         optimizer.zero_grad(set_to_none=True)
                         if live:
                             outputs = [checkpoint(model, value, use_reentrant=False, cu_seqlens=boundary)
@@ -167,6 +170,8 @@ class TestLinearAttentionFamily(unittest.TestCase):
                         else:
                             for index in (1, 0):
                                 model(values[index], cu_seqlens=offsets[index]).backward(upstream[index])
+                        self.assertIn((kind, "zero_state", "native"), ops.used_backends())
+                        self.assertIn(("causal_conv1d", "standard", "native"), ops.used_backends())
                         optimizer.step()
                     for first, second in zip(baseline.parameters(), candidate.parameters()):
                         torch.testing.assert_close(first, second, rtol=0, atol=0, msg=f"{kind}/step={step}")

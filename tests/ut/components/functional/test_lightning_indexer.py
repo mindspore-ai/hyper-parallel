@@ -19,8 +19,8 @@ from unittest.mock import patch
 
 import torch
 
-from hyper_parallel.components.functional import lightning_indexer as indexer
-from hyper_parallel.components.functional.sparse_flash_mla import csa_tnd_plan
+from hyper_parallel.components.ops.impl.dsa import _lightning_indexer as indexer
+from hyper_parallel.components.csa_layout import csa_tnd_plan
 
 
 class TestIndexerPacking(unittest.TestCase):

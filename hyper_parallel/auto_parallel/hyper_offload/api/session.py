@@ -42,13 +42,14 @@ from hyper_parallel.auto_parallel.hyper_offload.ir.trace import ActivationTrace
 from hyper_parallel.auto_parallel.hyper_offload.planning.peak import PeakResidencyPlanner
 from hyper_parallel.auto_parallel.hyper_offload.runtime.residency import ResidencyManager
 
-from hyper_parallel.components.functional.lightning_indexer import (
+from hyper_parallel.components.csa_layout import _device_lengths
+from hyper_parallel.components.ops.impl.dsa._lightning_indexer import (
     _bsnd_indexer_metadata, _tnd_indexer_metadata,
 )
-from hyper_parallel.components.functional.sparse_flash_mla import (
-    _attention_metadata, _device_lengths, _tnd_attention_metadata,
+from hyper_parallel.components.ops.impl.dsa._sparse_flash_mla import (
+    _attention_metadata, _tnd_attention_metadata,
 )
-from hyper_parallel.components.functional.sparse_lightning_indexer_kl_loss_grad import (
+from hyper_parallel.components.ops.impl.dsa._sparse_lightning_indexer_kl_loss_grad import (
     _kl_metadata, _tnd_kl_metadata,
 )
 

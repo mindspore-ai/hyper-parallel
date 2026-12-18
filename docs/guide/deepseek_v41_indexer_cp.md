@@ -12,7 +12,7 @@
 r2 按每篇文档独立构造完整压缩块，文档边界和 local Q 可以为奇数；尾部不足一块的 token 仍参与 raw attention。
 跨 CP 的完整块由最后一个 token 所在 rank 持有，各 rank 的 compressed K 行数可不同或为零。
 不添加 token 或跨文档组块。后训练 candidate pool 不支持任务均衡。
-融合开关与均衡选项独立；`use_fused_ops: true` 继续要求相应原生算子，且不静默回退。
+顶层 `ops` 和均衡选项独立。显式选择 `cann` 时需要安装对应算子，输入不满足要求会报错。
 
 ## 配置
 
@@ -23,7 +23,7 @@ from hyper_parallel.components.modules import CompressedSparseAttention2
 
 attention = CompressedSparseAttention2(
     config=config, layer_idx=layer_idx, mesh=mesh,
-    use_fused_ops=True, main_kv_comm="all_to_all_v",
+    main_kv_comm="all_to_all_v",
     index_k_comm="all_to_all_v",
     indexer_load_balance="greedy", indexer_balance_block_size=2048,
 )
@@ -34,6 +34,10 @@ attention = CompressedSparseAttention2(
 类型过滤放在 `replace.source_type`，而非旧顶层 `module_type`。
 
 ```yaml
+ops:
+  dsa_indexer: cann
+  deepseek_sparse_attention: cann
+  dsa_indexer_kl: cann
 plan_overrides:
   - match: "model.layers.*.self_attn"
     replace:
@@ -41,7 +45,6 @@ plan_overrides:
       source_type: hyper_parallel.models.deepseek_v41.modeling_deepseek_v41.DeepseekV41Attention
       implementation:
         _target_: hyper_parallel.components.modules.CompressedSparseAttention2
-        use_fused_ops: true
         main_kv_comm: all_to_all_v
         index_k_comm: all_to_all_v
         indexer_load_balance: greedy

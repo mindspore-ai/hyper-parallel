@@ -31,6 +31,7 @@ from hyper_parallel.components.modules import DeepseekSparseAttention
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention.cp_deepseek_sparse_attention import (
     CPDeepseekSparseAttentionModule, CPSparseAttentionSequenceMetadata, _gather_key_banks,
 )
+from hyper_parallel.components.ops import ops
 from hyper_parallel.models.module_build import prepare_model_components
 
 
@@ -62,10 +63,10 @@ def sparse(query, key, qrope, krope, indices, scale, *_args, **_kwargs):
     return output, scores.amax(-1).detach(), torch.ones_like(scores[..., 0]).detach()
 
 
-def dense(module, query, key, value, lengths, *, need_stats):
+def dense(query, key, value, *lengths, scale, need_stats):
     """Dense CPU kernel boundary with real Q/K/V projections."""
     del lengths
-    scores = torch.einsum("bqhd,bkhd->bhqk", query, key) * module.scaling
+    scores = torch.einsum("bqhd,bkhd->bhqk", query, key) * scale
     output = torch.einsum("bhqk,bkhd->bqhd", scores.softmax(-1), value)
     if not need_stats:
         return output, None, None
@@ -77,9 +78,11 @@ def sparse_loss(query, key, weights, *args, **_kwargs):
     return args[-1] * (1 + args[0].square().mean()) * sum(t.square().mean() for t in (query, key, weights))
 
 
-def dense_loss(query, key, weights, *args, loss_coefficient, **_kwargs):
+def dense_loss(query, key, weights, *args, loss_coeff, **_kwargs):
     """The same known objective for dense warm-up."""
-    return loss_coefficient * (1 + args[0].square().mean()) * sum(
+    if _kwargs["student_lse"] is not None:
+        _kwargs["student_lse"](query, key, weights, *args[-2:])
+    return loss_coeff * (1 + args[0].square().mean()) * sum(
         tensor.square().mean() for tensor in (query, key, weights)
     )
 
@@ -88,15 +91,11 @@ def dense_loss(query, key, weights, *args, loss_coefficient, **_kwargs):
 def kernels():
     """Mock only unavailable accelerator kernels, retaining projections/autograd."""
     with ExitStack() as stack:
-        index = stack.enter_context(patch.object(impl, "dsa_indexer", side_effect=select))
-        attention = stack.enter_context(patch.object(impl, "dsa_sparse_attention", side_effect=sparse))
-        loss = stack.enter_context(patch.object(impl, "dsa_kl_loss", side_effect=sparse_loss))
-        flash = stack.enter_context(patch.object(impl, "_dense_flash_attention", side_effect=dense))
-        stack.enter_context(patch("hyper_parallel.components.functional.dsa_dense.dsa_dense_indexer_lse",
-                                  return_value=(torch.zeros(1), torch.ones(1))))
-        dense_kl = stack.enter_context(patch(
-            "hyper_parallel.components.functional.dsa_dense.dsa_dense_indexer_kl_loss", side_effect=dense_loss,
-        ))
+        index = stack.enter_context(patch.object(impl, "dsa_indexer_packed", side_effect=select))
+        attention = stack.enter_context(patch.object(impl, "deepseek_sparse_attention_absorbed", side_effect=sparse))
+        loss = stack.enter_context(patch.object(impl, "dsa_indexer_kl_packed", side_effect=sparse_loss))
+        flash = stack.enter_context(patch.object(impl, "multi_latent_attention_with_stats", side_effect=dense))
+        dense_kl = stack.enter_context(patch.object(impl, "dsa_indexer_kl_dense", side_effect=dense_loss))
         yield index, attention, flash, loss, dense_kl
 
 
@@ -136,6 +135,37 @@ class TestIndexerShare(unittest.TestCase):
         self.addCleanup(DefaultDeviceType.set_device_type, DefaultDeviceType.get_device_type())
         DefaultDeviceType.set_device_type("cpu")
         torch.manual_seed(42)
+
+    def test_native_packed_backends(self) -> None:
+        """Real packed kernels preserve the shared student gradients under recomputation."""
+        self.addCleanup(ops.set_backends, ops.get_backends())
+        for warmup in (False, True):
+            with self.subTest(warmup=warmup):
+                expected = {("attention", "mla_with_stats", "native"),
+                            ("dsa_indexer_kl", "packed_dense_teacher", "native")} if warmup else {
+                    ("dsa_indexer", "packed_causal_topk", "native"),
+                    ("deepseek_sparse_attention", "absorbed_with_stats", "native"),
+                    ("dsa_indexer_kl", "packed_sparse_teacher", "native"),
+                }
+                reference = Stack(warmup=warmup)
+                candidate = Stack(warmup=warmup, recompute=True)
+                candidate.load_state_dict(reference.state_dict(), strict=True)
+                inputs = torch.randn(1, 4, 16)
+                outputs = []
+                for model, selections in ((reference, {key: "native" for key, _, _ in expected}), (candidate, {})):
+                    ops.set_backends(selections)
+                    value = inputs.clone().requires_grad_()
+                    result = model(value, actual_seq_len=[2, 4])
+                    result.square().mean().backward()
+                    hits = {(key, variant, "sdpa" if key == "attention" and not selections else backend)
+                            for key, variant, backend in expected}
+                    self.assertTrue(hits.issubset(ops.used_backends()), ops.used_backends())
+                    gradients = {name: param.grad for name, param in model.named_parameters()}
+                    self.assertTrue(any(grad is not None and grad.count_nonzero() for name, grad in gradients.items()
+                                        if "indexer" in name))
+                    torch.optim.SGD(model.parameters(), lr=.01, foreach=False).step()
+                    outputs.append((result, value.grad, gradients, model.state_dict()))
+                torch.testing.assert_close(*outputs)
 
     def test_config_resolves_leaders_and_short_group(self) -> None:
         """Cover periodic configuration, its aliases, and explicit role precedence."""
@@ -258,7 +288,7 @@ class TestIndexerShare(unittest.TestCase):
                     config=config(dsa_dense_warm_up=warmup), layer_idx=0, exclude_indexer_recompute=True,
                 )
                 inputs = [torch.randn(1, 4, 16, requires_grad=True) for _ in range(2)]
-                with patch("hyper_parallel.components.functional.dsa_dense.dsa_dense_indexer_lse",
+                with patch("hyper_parallel.components.ops.impl.dsa._dsa_dense.dsa_dense_indexer_lse",
                            return_value=(torch.zeros(1), torch.ones(1))) as stats:
                     outputs = [checkpoint(layer, value, use_reentrant=False)[0] for value in inputs]
                     sum(output.square().mean() for output in outputs).backward()

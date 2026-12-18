@@ -765,10 +765,9 @@ DeepSeek-V4.1 core model modules and optimized paths correspond one to one, but 
 | CSA2 Attention | `DeepseekV41Attention` | `CompressedSparseAttention2` | `replace.kind: module` + `implementation` |
 
 The `CompressedSparseAttention2` family owns the complete attention algorithm, parameter layouts
-and CP/TP stages. The model spec selects it by default; recipe options choose `use_fused_ops`
-and communication policies. The native model and family use the same `CompressedSparseAttention2Module`
-algorithm. Setting `use_fused_ops: false` selects reference operations; removing an explicit recipe
-override retains the model-spec default. A separate attention forward wrapper is not required.
+and CP/TP stages. The model spec selects it by default. Configure communication on the module.
+Set `dsa_indexer`, `deepseek_sparse_attention` and `dsa_indexer_kl` to `native` under top-level `ops`
+for the baseline, then switch one key at a time to `cann`.
 
 The example uses EP16 for `recompute_topology` and EP1 for the baseline, so the recomputation group deliberately uses cross-topology thresholds. To validate only the explicitly specified set of recomputed layers, make the parallel fields in `recompute_topology` match the baseline.
 

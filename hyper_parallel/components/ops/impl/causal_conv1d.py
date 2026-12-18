@@ -16,13 +16,11 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from typing import Protocol
 
 import torch
 from torch.nn import functional as F
 
-from hyper_parallel.components.functional.linear_attention_convolution import fused_causal_conv1d, packed_causal_conv1d
 from hyper_parallel.components.modules.attention.linear_attention_utils.sequence_layout import (
     PackedSequenceInfo,
 )
@@ -31,6 +29,7 @@ from .._dependency import import_fla_module, require_package, require_symbol
 from ..factory import _select_for_call
 from ..registry import OpRegistry
 from ..spec import OpSpec
+from ._convolution import fused_causal_conv1d, packed_causal_conv1d
 
 
 class CausalConv1dFn(Protocol):
@@ -99,11 +98,7 @@ def _native(
 ) -> torch.Tensor:
     """Apply native causal depthwise convolution and SiLU with document resets."""
     if info is not None:
-        convolution = SimpleNamespace(
-            groups=x.shape[-1], in_channels=x.shape[-1], out_channels=x.shape[-1], stride=(1,),
-            kernel_size=(weight.shape[-1],), dilation=(dilation,), weight=weight, bias=bias,
-        )
-        return packed_causal_conv1d(x, convolution, info, weight=weight, bias=bias)
+        return packed_causal_conv1d(x, weight, bias, info, dilation)
     padding = (weight.shape[-1] - 1) * dilation
     output = torch.conv1d(x.transpose(1, 2), weight, bias, padding=padding, dilation=dilation, groups=x.shape[-1])
     return F.silu(output[:, :, :x.shape[1]].transpose(1, 2))
@@ -134,21 +129,16 @@ def _validate_fused_inputs(
     x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None, *, dilation: int = 1, backend: str
 ) -> None:
     """Reject unsupported inputs in the selected fused implementation."""
-    reason = 'fused convolution requires nonempty batches and dilation one' if dilation != 1 or not x.numel() else None
-    blocked = ()
-    if (
+    if dilation != 1 or not x.numel():
+        raise ValueError("fused convolution requires nonempty batches and dilation one")
+    if backend == "ascendc" and (
         weight.shape[-1] not in (2, 3, 4)
         or x.shape[-1] % 16
         or x.dtype not in (torch.bfloat16, torch.float16)
         or (weight.dtype != x.dtype)
         or (bias is not None and bias.dtype != x.dtype)
     ):
-        blocked = (('ascendc', 'requires width 2/3/4, 16-aligned channels and matching BF16/FP16 dtypes'),)
-    if reason is not None:
-        raise ValueError(reason)
-    for name, message in blocked:
-        if name == {'triton': 'triton_ascend'}.get(backend, backend):
-            raise ValueError(message)
+        raise ValueError("AscendC convolution requires width 2/3/4, 16-aligned channels and matching BF16/FP16 dtypes")
 
 
 def _implementation(backend: str) -> CausalConv1dFn:
@@ -164,6 +154,6 @@ def _implementation(backend: str) -> CausalConv1dFn:
     ) -> torch.Tensor:
         """Execute the selected fused convolution without changing backend."""
         _validate_fused_inputs(x, weight, bias, dilation=dilation, backend=backend)
-        return fused_causal_conv1d(x, weight, bias, info, dilation=dilation, backend=backend)
+        return fused_causal_conv1d(x, weight, bias, info, backend=backend)
 
     return run

@@ -21,7 +21,7 @@ model:
     pretrained_model_name_or_path: /path/to/model-config
     architectures: [Qwen4ExpForCausalLM]
     indexer_loss_coeff: 0.01
-    linear_attention_backend: ascendc
+    use_linear_attention_module: true
     gated_residual_backend: ascendc
 accelerator:
   tp_size: 1
@@ -29,6 +29,8 @@ accelerator:
 fsdp_config:
   dp_shard_size: 2
 ops:
+  gdn: ascendc
+  causal_conv1d: ascendc
   pooled_indexer: cann
   block_sparse_attention: cann
   pooled_indexer_kl: cann

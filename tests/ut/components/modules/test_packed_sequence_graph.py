@@ -24,7 +24,7 @@ from torch import nn
 from torch.utils._pytree import tree_flatten, tree_unflatten
 
 from hyper_parallel.compile.tracer.graph_tracer import trace_model_graph, run_traced_graph
-from hyper_parallel.components.modules.attention.compressed_sparse_attention2 import indexer as attention
+from hyper_parallel.components.ops import DsaQueryLayout, dsa_indexer
 from hyper_parallel.models.deepseek_v41.adapter.data.runtime import DeepseekV41Runtime
 from hyper_parallel.models.deepseek_v41.adapter.aux_loss import sequence_load_balancing_loss
 from hyper_parallel.core.fully_shard.hsdp_scheduler import HSDPSchedulerV2
@@ -260,17 +260,14 @@ class TestCompressionGraphInputs(unittest.TestCase):
                     packed = _inputs(boundaries, graph=False)["packed_seq_params"]
                     prepared = packed.prepare(device, (ratio,))
                     query = torch.zeros(1, boundaries[-1], 1, 4)
-                    segment_upper, lower = attention._causal_key_bounds(  # pylint: disable=protected-access
-                        query, ratio, 0,
-                        prepared.minimum_key_indices(device, ratio),
-                        prepared.indexer_segments(ratio),
-                    )
-                    tensor_upper, tensor_lower = attention._causal_key_bounds(  # pylint: disable=protected-access
-                        query, ratio, 0,
-                        prepared.minimum_key_indices(device, ratio),
-                        None,
-                        prepared.causal_key_upper_bounds(device, ratio),
-                    )
+                    minima = prepared.minimum_key_indices(device, ratio)
+                    segment_upper, lower = DsaQueryLayout(
+                        compress_ratio=ratio, segments=prepared.indexer_segments(ratio), minimum_key_indices=minima,
+                    ).compressed_bounds(query)
+                    tensor_upper, tensor_lower = DsaQueryLayout(
+                        compress_ratio=ratio, causal_upper=prepared.causal_key_upper_bounds(device, ratio),
+                        minimum_key_indices=minima,
+                    ).compressed_bounds(query)
                     self.assertEqual(tensor_upper.ndim, 2)
                     torch.testing.assert_close(tensor_upper.long(), segment_upper.long())
                     torch.testing.assert_close(tensor_lower, lower)
@@ -338,39 +335,39 @@ class TestCompressionGraphInputs(unittest.TestCase):
         key = torch.randn(1, 256, 8)
         weights = torch.rand(1, 512, 2)
         shared = {
-            "compress_ratio": 2, "sparse_count": 3,
+            "compress_ratio": 2,
             "minimum_key_indices": prepared.minimum_key_indices(device, 2),
         }
         for chunk in (256, 100):
             with self.subTest(chunk=chunk):
-                from_segments = attention.compressed_causal_topk(
-                    query, key, weights, query_segments=prepared.indexer_segments(2),
-                    query_chunk_size=chunk, **shared,
+                from_segments = dsa_indexer(
+                    query, key, weights, layout=DsaQueryLayout(segments=prepared.indexer_segments(2), **shared),
+                    query_chunk_size=chunk, sparse_count=3,
                 )
-                from_tensors = attention.compressed_causal_topk(
+                from_tensors = dsa_indexer(
                     query, key, weights,
-                    causal_upper=prepared.causal_key_upper_bounds(device, 2),
-                    query_chunk_size=chunk, **shared,
+                    layout=DsaQueryLayout(causal_upper=prepared.causal_key_upper_bounds(device, 2), **shared),
+                    query_chunk_size=chunk, sparse_count=3,
                 )
                 self.assertEqual(tuple(from_tensors.shape), (1, 512, 3))
                 torch.testing.assert_close(from_tensors, from_segments)
         # Multi-document, multi-chunk tail on a tiny sequence.
         small = _inputs([0, 4, 8], graph=False)["packed_seq_params"].prepare(device, (2,))
         small_shared = {
-            "compress_ratio": 2, "sparse_count": 2,
+            "compress_ratio": 2,
             "minimum_key_indices": small.minimum_key_indices(device, 2),
         }
         small_query = torch.randn(1, 8, 1, 4)
         small_key = torch.ones(1, 4, 4)
         small_weights = torch.ones(1, 8, 1)
-        from_segments = attention.compressed_causal_topk(
-            small_query, small_key, small_weights, query_segments=small.indexer_segments(2),
-            query_chunk_size=3, **small_shared,
+        from_segments = dsa_indexer(
+            small_query, small_key, small_weights, layout=DsaQueryLayout(segments=small.indexer_segments(2), **small_shared),
+            query_chunk_size=3, sparse_count=2,
         )
-        from_tensors = attention.compressed_causal_topk(
+        from_tensors = dsa_indexer(
             small_query, small_key, small_weights,
-            causal_upper=small.causal_key_upper_bounds(device, 2),
-            query_chunk_size=3, **small_shared,
+            layout=DsaQueryLayout(causal_upper=small.causal_key_upper_bounds(device, 2), **small_shared),
+            query_chunk_size=3, sparse_count=2,
         )
         torch.testing.assert_close(from_tensors, from_segments)
 
@@ -385,14 +382,16 @@ class TestCompressionGraphInputs(unittest.TestCase):
         key = torch.ones(1, 3, 2)
         weights = torch.ones(1, 8, 1)
         shared = {
-            "compress_ratio": ratio, "sparse_count": 3,
+            "compress_ratio": ratio,
             "minimum_key_indices": prepared.minimum_key_indices(device, ratio),
         }
-        from_segments = attention.compressed_causal_topk(
-            query, key, weights, query_segments=prepared.indexer_segments(ratio), **shared,
+        from_segments = dsa_indexer(
+            query, key, weights, layout=DsaQueryLayout(segments=prepared.indexer_segments(ratio), **shared),
+            sparse_count=3,
         )
-        from_tensors = attention.compressed_causal_topk(
-            query, key, weights, causal_upper=prepared.causal_key_upper_bounds(device, ratio), **shared,
+        from_tensors = dsa_indexer(
+            query, key, weights, layout=DsaQueryLayout(causal_upper=prepared.causal_key_upper_bounds(device, ratio), **shared),
+            sparse_count=3,
         )
         torch.testing.assert_close(from_tensors, from_segments)
 

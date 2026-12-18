@@ -27,7 +27,7 @@ from hyper_parallel.components.modules.module_family import (
 from hyper_parallel.components.modules.attention.linear_attention_utils.parallel_layout import (
     linear_attention_local_spec, linear_attention_sharding, validate_state_packets,
 )
-from hyper_parallel.components.modules.attention.linear_attention_utils.layer_adapter import validate_backend_options
+from hyper_parallel.components.modules.attention.linear_attention_utils.layer_adapter import validate_state_options
 from hyper_parallel.models.replacement import module_replacement
 from .gated_delta_net import GatedDeltaNetModule
 
@@ -51,7 +51,7 @@ def _validate_gdn_protocol(cp, degree, backend, arguments):
 def validate_gdn_family(*, config: Any, module: nn.Module | None, context: Any, member: Any) -> None:
     """Check this family's supported algorithms before constructing parameters or groups."""
     del context
-    backend = validate_backend_options(member.arguments)
+    backend = validate_state_options(member.arguments)
     cp = member.axis_sizes["cp"]
     degree = member.arguments.get("ulysses_degree", 1)
     degree = cp if degree is None else degree
@@ -88,23 +88,22 @@ def gdn_sharding(*, module: nn.Module, module_fqn: str, member: Any, context: An
 
 def _build_local(
     *, config: Any = None, module: nn.Module | None = None, module_fqn: str = "", context: Any = None,
-    backend: str = "eager", conv_backend: str | None = None, chunk_size: int = 64,
+    state_backend: str | None = None, chunk_size: int = 64,
     input_layout: str = "BSH", ulysses_degree: int | None = 1,
     state_cp_method: str = "p2p", allgather_group_size: int = 1,
     p2p_head_chunks: int = 1, reuse_cp_state_on_recompute: bool = False,
 ) -> nn.Module:
     """Keep CP selection in the family request, outside the standalone algorithm."""
     del module_fqn, context, ulysses_degree, state_cp_method, allgather_group_size
-    del p2p_head_chunks, reuse_cp_state_on_recompute
-    return GatedDeltaNetModule(config=config, module=module, backend=backend, conv_backend=conv_backend,
-                                     chunk_size=chunk_size, input_layout=input_layout)
+    del p2p_head_chunks, reuse_cp_state_on_recompute, state_backend
+    return GatedDeltaNetModule(config=config, module=module, chunk_size=chunk_size, input_layout=input_layout)
 
 
 # Public factories follow the ModuleFamily class-style naming convention.
 @module_replacement
 def GatedDeltaNet(  # pylint: disable=invalid-name
     *, config: Any = None, module: nn.Module | None = None, module_fqn: str = "",
-    context: Any = None, mesh: Any = None, backend: str = "eager", conv_backend: str | None = None,
+    context: Any = None, mesh: Any = None, state_backend: str | None = None,
     chunk_size: int = 64, input_layout: str = "BSH", ulysses_degree: int | None = 1,
     state_cp_method: str = "p2p", allgather_group_size: int = 1,
     p2p_head_chunks: int = 1, reuse_cp_state_on_recompute: bool = False,
@@ -117,8 +116,7 @@ def GatedDeltaNet(  # pylint: disable=invalid-name
         module_fqn: Path supplied by model replacement.
         context: Logical parallel degrees for selection without process groups.
         mesh: Existing runtime mesh for layout and resource binding.
-        backend: Explicit eager, triton or ascendc attention implementation.
-        conv_backend: Independent convolution implementation; omission preserves scheduling defaults.
+        state_backend: Triton or Ascend C for cross-rank recurrent state exchange only.
         chunk_size: Local chunk length; fused implementations require 64.
         input_layout: BSH or TH, determining the external token shard axis.
         ulysses_degree: Head-exchange degree; None selects pure Ulysses scheduling.
@@ -129,7 +127,7 @@ def GatedDeltaNet(  # pylint: disable=invalid-name
         reuse_cp_state_on_recompute: Retain the CP entry across outer checkpoint replay; default False.
     """
     return build_family(GatedDeltaNet, config=config, module=module, module_fqn=module_fqn,
-                        context=context, mesh=mesh, backend=backend, conv_backend=conv_backend,
+                        context=context, mesh=mesh, state_backend=state_backend,
                         chunk_size=chunk_size, input_layout=input_layout, ulysses_degree=ulysses_degree,
                         state_cp_method=state_cp_method, allgather_group_size=allgather_group_size,
                         p2p_head_chunks=p2p_head_chunks, reuse_cp_state_on_recompute=reuse_cp_state_on_recompute)

@@ -72,12 +72,33 @@ class TestSparseAttentionRescale(unittest.TestCase):
             sparse_output, sink_output,
         )
         context = SimpleNamespace(
-            actual_seq_qlen=torch.tensor([2, 4]), actual_seq_kvlen=torch.tensor([2, 4]), scale=0.7,
+            actual_seq_qlen=torch.tensor([2, 4]), actual_seq_kvlen=torch.tensor([2, 4]), scale=0.7, keep_prob=1.0,
         )
         with torch.no_grad():
             actual = self.adapter._normalizer_backward(context, gradient, saved)
         for value, reference in zip(actual, expected):
             torch.testing.assert_close(value, reference, atol=1e-6, rtol=1e-4)
+        torch.testing.assert_close(actual[5], torch.zeros_like(sink_key), atol=0, rtol=0)
+
+    def test_value_gradients_recover_bf16_branch_rounding(self):
+        """One sparse token and two equal sink logits each receive one third of the gradient."""
+        query = torch.zeros(1, 1, 1, 2, dtype=torch.bfloat16)
+        rope = query[..., :1]
+        sinks = torch.zeros(1, 2, 1, 3, dtype=query.dtype)
+        indices = torch.zeros(1, 1, 1, dtype=torch.int32)
+        alpha = torch.full((1, 1, 1, 1), 1 / 3)
+        gradient = torch.tensor([[[[1., -2., 4.]]]], dtype=query.dtype)
+        saved = (
+            query, query, rope, rope, sinks, sinks, indices, torch.zeros(1, 1, 1), torch.ones(1, 1, 1),
+            None, None, alpha, 1 - alpha, torch.zeros_like(gradient), torch.zeros_like(gradient),
+        )
+        ends = torch.tensor([1])
+        ctx = SimpleNamespace(actual_seq_qlen=ends, actual_seq_kvlen=ends, scale=1.0, keep_prob=1.0)
+        corrections = self.adapter._normalizer_backward(ctx, gradient, saved)
+        sparse = (gradient[..., :2] * alpha).to(query.dtype).float() + corrections[1]
+        sink = (gradient * (1 - alpha)).to(query.dtype).float() / 2 + corrections[5]
+        torch.testing.assert_close(sparse, gradient[..., :2].float() / 3, atol=1e-6, rtol=0)
+        torch.testing.assert_close(sink, gradient.float().expand_as(sinks) / 3, atol=1e-6, rtol=0)
 
     def test_sparse_teacher_statistics_are_non_differentiable(self):
         """A parameter-sink attention output must not connect teacher max/sum to autograd."""

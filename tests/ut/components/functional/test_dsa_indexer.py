@@ -21,7 +21,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from hyper_parallel.components.functional.dsa_indexer import dsa_indexer
+from hyper_parallel.components.ops.impl.dsa._dsa_indexer import dsa_indexer
 
 
 class TestDSAIndexer(unittest.TestCase):

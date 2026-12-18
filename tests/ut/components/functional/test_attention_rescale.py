@@ -80,7 +80,7 @@ class TestAttentionRescale(unittest.TestCase):
                 patch.object(sparse_module, "_sink_attention_backward", return_value=sink_gradients) as sink,
                 patch.object(sparse_module, "_normalizer_backward", return_value=(
                     torch.ones(1, 1, 1, 2), torch.ones(1, 1, 1, 2), torch.ones(1, 1, 1, 1),
-                    torch.ones(1, 1, 1, 1), torch.ones(1),
+                    torch.ones(1, 1, 1, 1), torch.ones(1), torch.ones(1),
                 )) as normalizer,
             ):
                 result = sparse_module._SparseAttentionRescale.backward(context, gradient, None, None)
@@ -93,4 +93,5 @@ class TestAttentionRescale(unittest.TestCase):
         torch.testing.assert_close(result[2], torch.full((1, 1, 1, 1), 4.))
         torch.testing.assert_close(result[3], torch.full((1, 1, 1, 1), 2.))
         torch.testing.assert_close(result[4], torch.full((1,), 2.))
+        torch.testing.assert_close(result[5], torch.full((1,), 2.))
         self.assertEqual(len(result), 14)

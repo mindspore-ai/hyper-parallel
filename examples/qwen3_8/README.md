@@ -3,7 +3,7 @@
 本目录使用 Hugging Face 的 Qwen3.8-27B 模型、HyperParallel 的 FSDP/CP，以及仓库内的高性能
 GDN 融合算子。三份训练 YAML 通过 `plan_overrides[*].replace.implementation` 选择
 [`GatedDeltaNet`](../../hyper_parallel/components/modules/attention/gated_delta_net/gated_delta_net_family.py)
-完整模块族，使用 `backend: triton`，并通过独立的 `conv_backend` 指定卷积实现。CP 成员共享本地层参数，
+完整模块族，使用 `ops.gdn: triton_ascend`，并通过独立的 `ops.causal_conv1d` 指定卷积实现。CP 成员共享本地层参数，
 不再拦截来源模型的 `chunk_gated_delta_rule` primitive。
 
 - [`launch_1node_8dies.sh`](launch_1node_8dies.sh) **只启动 online** `train_online.yaml`，接受 Trainer 的
@@ -60,9 +60,10 @@ pip install -e . --no-deps
 ```
 
 `requirements.txt` 固定了 PyTorch 2.9.0、torch-npu 2.9.0.post6、Triton-Ascend 3.2.2、
-Transformers 5.13.0 等 Python 依赖。`pip install -e . --no-deps` 以可编辑模式安装当前仓库，沿用本示例固定的版本组合。融合算子源码已在
-[`components/functional/_triton/gated_delta_net`](../../hyper_parallel/components/functional/_triton/gated_delta_net)；不需要另装 FLA、
-AscendC GDN 扩展或 `causal-conv1d`。Triton-Ascend 与普通 Triton 共用 `triton` 包路径，安装后不要再
+Transformers 5.13.0 等 Python 依赖。`pip install -e . --no-deps` 以可编辑模式安装当前仓库，沿用本示例固定的版本组合。该环境记录早于当前 GDN 接入。现有训练配方显式选择 `triton_ascend`，需要 FLA v0.6.0 和 Triton-Ascend 3.6.0 或更高版本，
+详见[线性注意力依赖](../../hyper_parallel/components/functional/README.md#linear-attention-backends)。
+单卡或纯 Ulysses 的 Torch 对照可将 `ops.gdn` 和 `ops.causal_conv1d` 设为 `native`。
+Triton-Ascend 与普通 Triton 共用 `triton` 包路径，安装后不要再
 单独升级普通 Triton；相关说明见[官方安装指南](https://github.com/triton-lang/triton-ascend/blob/main/docs/en/installation_guide.md)。
 分阶段安装 psutil 是因为成功实验使用 7.2.2，而 Triton-Ascend 3.2.2 的依赖声明固定为 6.0.0。
 
@@ -72,7 +73,7 @@ AscendC GDN 扩展或 `causal-conv1d`。Triton-Ascend 与普通 Triton 共用 `t
 npu-smi info
 python3 -c 'import torch, torch_npu; x = torch.ones(8, device="npu"); print("NPU sum:", x.sum().item())'
 python3 -c 'import triton.backends.ascend, importlib.metadata as m; print("triton-ascend:", m.version("triton-ascend"))'
-python3 -c 'import hyper_parallel; from hyper_parallel.components.functional.gated_delta_net import chunk_gated_delta_rule; print(hyper_parallel.__file__, chunk_gated_delta_rule.__module__)'
+python3 -c 'import hyper_parallel; from hyper_parallel.components.ops import gdn; print(hyper_parallel.__file__, gdn.__module__)'
 ```
 
 导入成功只说明 Python 模块可加载，**不代表融合算子已在 NPU 上执行**。三份 YAML 都以 `*.linear_attn` 匹配 Hugging Face 的 `Qwen3_5GatedDeltaNet`，通过

@@ -130,6 +130,17 @@ class TestNativeContracts(unittest.TestCase):
             with self.subTest(case=case.name):
                 check_case(replace(case, kwargs={"dilation": 2}))
 
+    def test_packed_convolution_sums_tap_gradients_before_cast(self) -> None:
+        """The small middle tap must survive cancellation between the two outer taps."""
+        x = torch.zeros(1, 6, 1, dtype=torch.bfloat16, requires_grad=True)
+        weight = torch.tensor([[[1., 0.001, -1.]]], dtype=x.dtype)
+        info = PackedSequenceInfo((0, 3, 6), 0, 6)
+        output = operators.causal_conv1d(x, weight, None, info)
+        # SiLU'(0) = 1/2, so the first input in each document gets the sum of the taps.
+        output.backward(torch.full_like(output, 2.))
+        expected = weight.float().sum().to(x.dtype).expand(2)
+        torch.testing.assert_close(x.grad[0, ::3, 0], expected, atol=0, rtol=0)
+
     def test_delta_rules_across_chunk_boundary(self) -> None:
         """A 65-token sequence exercises carry and a one-token tail with an independent recurrence."""
         for family in ("gdn", "kda"):
@@ -139,6 +150,12 @@ class TestNativeContracts(unittest.TestCase):
                 with self.subTest(family=family, packed=packed):
                     info = PackedSequenceInfo((0, 3, 65), 0, 65) if packed else None
                     check_case(replace(case, args=args, kwargs={**case.kwargs, "info": info}))
+
+    def test_gdn_bf16_qk_normalization(self) -> None:
+        """Check BF16 outputs and Q/K derivatives against FP32 norms and a token recurrence."""
+        for case in precision_cases("gdn", torch.bfloat16):
+            with self.subTest(case=case.name):
+                check_case(case)
 
     def test_gdn_without_qk_normalization(self) -> None:
         """Disabling normalization preserves the public effective-gate contract."""

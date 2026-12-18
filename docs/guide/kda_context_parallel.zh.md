@@ -32,14 +32,16 @@ CP rank，并保持 CP mesh 中的 rank 顺序与全局 token 顺序一致。
 在训练配置的 `plan_overrides` 中选择完整 KDA 模块族，参见 [模块族说明](linear_attention_module_families.md)：
 
 ```yaml
+ops:
+  kda: triton_ascend
+  causal_conv1d: native
 plan_overrides:
   - match: "*.self_attn"
     replace:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.KimiDeltaAttention
-        backend: triton
-        conv_backend: eager
+        state_backend: triton
         state_cp_method: grouped_allgather_p2p
         ulysses_degree: 2
         allgather_group_size: 2
@@ -52,11 +54,11 @@ CP1 选择普通成员，CP>1 选择 CP 成员；不再叠加旧 CP method wrapp
 上例在 CP8 下形成 U2、状态 CP4、组内 AG2 和两个组 owner 的 P2P 链。
 CP 总大小由训练的并行配置决定。`state_cp_method` 只选择状态 CP 方式，完整方案还需结合
 `ulysses_degree` 和 `allgather_group_size` 判断；例如 `state_cp_method: p2p` 配合 `ulysses_degree: 2`
-表示 Ulysses + P2P。模块族的 `chunk_size` 默认 64，融合后端要求 64；eager 可显式指定其他正整数。
+表示 Ulysses + P2P。模块族的 `chunk_size` 默认 64，融合后端要求 64；native 可显式指定其他正整数。
 
 | 参数 | 默认值 | 含义与约束 |
 |------|--------|------------|
-| `backend` | `eager` | 本地 KDA 后端。本地与纯 Ulysses 支持 `eager`；P2P、AG、分组 AG、RD 及其 Ulysses 组合支持 `triton` 和 `ascendc`。 |
+| `state_backend` | 未设置 | 跨 rank 递推需配置 `triton` 或 `ascendc`。本地和纯 Ulysses 通过顶层 `ops.kda` 选择。 |
 | `state_cp_method` | `p2p` | 状态 CP 方式，可选 `p2p`、`allgather`、`alltoallv`、`grouped_allgather_p2p`、`recursive_doubling`。 |
 | `p2p_head_chunks` | `1` | Ascend C 状态 P2P 按 head 对 H/dH 分包；不切分 Prepare、S/M/G/N，支持不等宽包，包数不超过 TP/U 后本地 heads。 |
 | `ulysses_degree` | `1` | U；正整数，必须整除 CP 大小，且 query/key head 数和 value head 数都必须能被 U 整除。 |
@@ -79,7 +81,7 @@ CP8 的常用组合：
 `U=1` 时不做 Ulysses；`U=P` 时状态 CP 大小为 1，只运行本地 KDA。
 分组协议在 `g=1` 时退化为 P2P，在 `g=R` 时退化为 AG。
 旧 wrapper 已删除；配置统一迁移为完整模块族替换。
-`conv_backend` 独立选择卷积；`input_layout: TH` 声明 flat TND 的 token 轴。纯 Ulysses 可使用
+`ops.causal_conv1d` 独立选择卷积；`input_layout: TH` 声明 flat TND 的 token 轴。纯 Ulysses 可使用
 `ulysses_degree: null`，采用交换后卷积；整数 `U=P` 保留交换前 halo/卷积调度，详见模块族说明。
 
 ## 输入与 mesh 约束
@@ -111,7 +113,7 @@ Triton AG 和分组 AG 都只为每次在途调用保留一份本地 M，反向�
 ## 本地算子与数值范围
 
 Triton 路径复用 FLA 的 prepare、h、dAv、dhu 和局部梯度算子，自研摘要只输出通信所需的状态。
-当前配对验证的 FLA release 为 `v0.6.0` (`413ad2c655ece57b94bc9ddc51fdbd43cf09d984`)；最低版本检查不代表所有后续版本均已验证。
+使用官方 [FLA v0.6.0](https://github.com/fla-org/flash-linear-attention/releases/tag/v0.6.0)。升级时需检查新版本的内核接口和数值行为。
 S 按 Ascend FLA h 的 FP32 状态与残差反馈生成，对应零初态 h 的最终状态；G 保留 Ascend FLA dhu
 先缩放、再转换矩阵输入 dtype 的顺序，以及两组 K64 的加减组织，对应零终态梯度 dhu 的输出状态梯度。
 
@@ -120,9 +122,9 @@ M 按 FLA CP 的形式先构造每个 chunk 的显式转移矩阵，再以 FP32 
 因此本地 M 缓存大小不等于算子的运行峰值。反向复用前向本地 M 的转置；
 FLA 通用 CP 则在反向重新生成转移矩阵，两者实数公式等价，但浮点乘法顺序和重算输入可能不同。
 
-S/G 配对参照的是 Ascend 本地 h/dhu，FLA 通用 CP 摘要的舍入组织并不完全相同。零状态配对也不代表
-完整 CP 与原生非零状态递推逐位一致：原生 dhu 包含依赖输入状态梯度的 BF16 舍入，而仿射通信通过 G
-与 M 转置传播状态梯度。不同 CP 合并顺序也会改变浮点舍入；更换 FLA 实现时需要重新检查配对。
+Triton 状态路径将 FP32 入口状态保留到输出点积，再将结果转回训练 dtype。反向的本地 dhu 和通信摘要 G
+使用 FP32 的门控 key 与反馈权重，减少递归倍增和 P2P 因合并顺序造成的舍入差异。
+这些临时张量增加了计算和显存开销。更换 FLA 实现后需要重新验证整层输出、状态与输入梯度。
 
 纯 P2P 且初态为零时，第一个状态 rank 不生成或保存没有后续读者的 M；AG 和分组 AG 仍为每个 rank
 保存本地 M。状态缓存按调用独立持有，以支持多个在途 forward、逆序 backward 与 checkpoint 重算。
@@ -154,7 +156,7 @@ for layer in local_layers:
 只在每层重复传入原始 `cu_seq_lens` 仍然正确，但会重新构建快照，不能获得同批元数据复用的收益。
 CPU 计划共享不共享通信缓冲区或反向状态缓存；这些仍按调用独立持有。
 
-通信与缓存按调用隔离，支持反序 backward 和非重入 checkpoint 的验证路径。Triton RD 转移缓存随轮次增长；
+通信与缓存按调用隔离，支持反序 backward 和非重入 checkpoint。Triton RD 转移缓存随轮次增长；
 AG 的“只留一份本地 M”不能用于估算 RD。当前不支持图捕获、空或不等长 rank；TP/SP 使用上述模块族布局。
 底层通信统一使用公开的 `torch.distributed.batch_isend_irecv`，由后端选择内部实现，
 框架不按版本或设备型号切换私有 coalescing API。协议资格与整层训练资格应分别判断，
@@ -162,11 +164,14 @@ AG 的“只留一份本地 M”不能用于估算 RD。当前不支持图捕获
 
 ## Ascend C Ulysses 后端
 
-纯 Ulysses 可选择 `backend: ascendc`，使用 fla-npu 的本地注意力。
-ShortConv 由独立的 `conv_backend` 选择，下例为二者均使用 Ascend C。
+纯 Ulysses 可选择 `ops.kda: ascendc`，使用 fla-npu 的本地注意力。
+ShortConv 由独立的 `ops.causal_conv1d` 选择，下例为二者均使用 Ascend C。
 依赖与公开算子接口见 [functional 说明](../../hyper_parallel/components/functional/README.md#linear-attention-backends)。
 
 ```yaml
+ops:
+  kda: ascendc
+  causal_conv1d: ascendc
 plan_overrides:
   - match: "*.self_attn"
     replace:
@@ -175,8 +180,6 @@ plan_overrides:
         _target_: hyper_parallel.components.modules.KimiDeltaAttention
         ulysses_degree: 8
         state_cp_method: p2p
-        backend: ascendc
-        conv_backend: ascendc
 ```
 
 `ulysses_degree` 等于 CP mesh 大小时，状态通信域大小为 1，仅进行 Ulysses AllToAll。
@@ -200,7 +203,7 @@ TND 调用传入全局文档 offsets，Ulysses 交换后按完整文档边界执
 
 ## Ascend C 状态 P2P、AllGather、RD 与混合
 
-在具有原生 CP 摘要和独立反向阶段接口的未修改 fla-npu 包上，`backend: ascendc` 支持
+在具有原生 CP 摘要和独立反向阶段接口的未修改 fla-npu 包上，`state_backend: ascendc` 支持
 `state_cp_method: p2p`、`allgather`、`alltoallv`、`grouped_allgather_p2p` 和 `recursive_doubling`。
 它们均可与 `ulysses_degree` 组合；分组方式还使用 `allgather_group_size`。
 前述 CP8 配置表中的组合均可使用这一后端。

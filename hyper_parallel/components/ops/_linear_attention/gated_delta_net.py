@@ -27,12 +27,10 @@ from hyper_parallel.components.modules.attention.linear_attention_utils.sequence
 from .gated_delta_net_ascendc import chunk_gated_delta_rule_ascendc
 
 
-def _l2norm(x: torch.Tensor, dim: int = -1, eps: float = 1e-6) -> torch.Tensor:
-    """L2-normalize along ``dim``."""
-    # ``(x * x).sum`` (MulBackward) instead of ``x.pow(2).sum`` (PowBackward):
-    # equal math, NPU yields ULP-different gradients across the two ops.
-    # NPU autocast promotes the reduction; the native core still consumes x.dtype.
-    return (x * torch.rsqrt((x * x).sum(dim=dim, keepdim=True) + eps)).to(x.dtype)
+def normalize_gdn_qk(x: torch.Tensor, dim: int = -1, eps: float = 1e-6) -> torch.Tensor:
+    """Accumulate norms in FP32 and round once at the Q/K input boundary."""
+    values = x.float() if x.dtype in (torch.bfloat16, torch.float16) else x
+    return (values * torch.rsqrt((values * values).sum(dim=dim, keepdim=True) + eps)).to(x.dtype)
 
 
 def torch_chunk_gated_delta_rule(
@@ -75,8 +73,8 @@ def torch_chunk_gated_delta_rule(
         )
     initial_dtype = query.dtype
     if normalize_qk:
-        query = _l2norm(query, dim=-1, eps=1e-6)
-        key = _l2norm(key, dim=-1, eps=1e-6)
+        query = normalize_gdn_qk(query, dim=-1, eps=1e-6)
+        key = normalize_gdn_qk(key, dim=-1, eps=1e-6)
     # (B, S, H, D) → (B, H, S, D), fp32
     query, key, value, beta, g = [
         x.transpose(1, 2).contiguous().to(torch.float32)
@@ -309,20 +307,26 @@ def chunk_gated_delta_rule(
         )
 
     # FLA is optional; do not load its kernels when registering eager operators.
-    from hyper_parallel.components.functional.gated_delta_net_triton import (  # pylint: disable=import-outside-toplevel
+    from hyper_parallel.components.ops._linear_attention.gated_delta_net_triton import (  # pylint: disable=import-outside-toplevel
         chunk_gated_delta_rule as triton_chunk_gated_delta_rule,
     )
 
-    return triton_chunk_gated_delta_rule(
-        query,
-        key,
-        value,
+    # Round normalized Q/K to the input dtype before promoting the recurrence to FP32.
+    if use_qk_l2norm_in_kernel:
+        query, key = normalize_gdn_qk(query), normalize_gdn_qk(key)
+    # FLA derives its WY buffers from the input dtypes. Accumulate the
+    # recurrence in FP32 to retain small decay gradients across a chunk.
+    output, final = triton_chunk_gated_delta_rule(
+        query.float(),
+        key.float(),
+        value.float(),
         g,
-        beta,
+        beta.float(),
         initial_state=initial_state,
         output_final_state=output_final_state,
-        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        use_qk_l2norm_in_kernel=False,
         chunk_size=chunk_size,
         cu_seqlens=cu_seqlens,
         use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
     )
+    return output.to(value.dtype), final

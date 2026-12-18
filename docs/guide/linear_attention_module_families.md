@@ -2,7 +2,7 @@
 
 KDA 与 Gated DeltaNet（GDN）采用完整层的模块族入口。普通成员负责投影、卷积、gate、状态递推、
 输出 norm 和投影；CP 成员复用普通成员的 `forward`，只覆盖需要通信的计算阶段。
-本地算子由 `backend` 选择，卷积由独立的 `conv_backend` 选择。
+本地零状态算子由顶层 `ops.kda` 或 `ops.gdn` 选择，卷积由 `ops.causal_conv1d` 选择。
 
 ## 配置方式
 
@@ -12,14 +12,16 @@ full-attention 层替换为 KDA/GDN。以下是配置增量，CP 总大小仍由
 KDA 的 Ulysses × RD：
 
 ```yaml
+ops:
+  kda: triton_ascend
+  causal_conv1d: native
 plan_overrides:
   - match: "model.layers.0.self_attn"
     replace:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.KimiDeltaAttention
-        backend: triton
-        conv_backend: eager
+        state_backend: triton
         ulysses_degree: 2
         state_cp_method: recursive_doubling
 ```
@@ -27,21 +29,23 @@ plan_overrides:
 GDN 的状态 P2P：
 
 ```yaml
+ops:
+  gdn: triton_ascend
+  causal_conv1d: native
 plan_overrides:
   - match: "model.layers.0.linear_attn"
     replace:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.GatedDeltaNet
-        backend: triton
-        conv_backend: eager
+        state_backend: triton
         ulysses_degree: 1
 ```
 
-纯 Ulysses 使用 `ulysses_degree: null`，可同时设置 `conv_backend: triton` 或 `ascendc`。
+纯 Ulysses 使用 `ulysses_degree: null`，可同时设置 `ops.causal_conv1d: triton_ascend` 或 `ascendc`。
 `null` 的含义是绑定时使用整个 CP 域，且采用先交换 token/head、再做本地卷积的调度。
 KDA 中显式的整数 `ulysses_degree=P` 则保留状态 CP 入口的调度：先沿原序列交换 halo 和卷积，
-再做 AllToAll，状态域退化为 1。二者都没有跨卡状态递推，但卷积位置和默认后端并不相同。
+再做 AllToAll，状态域退化为 1。二者都没有跨卡状态递推，但卷积位置不同。
 
 不设置 `when: cp` 时，同一模块请求在 CP1 选择普通成员，在 CP>1 选择 CP 成员。
 若只希望更改 CP 作业而保留来源模型的 CP1 实现，可加 `when: cp`。
@@ -51,10 +55,11 @@ KDA 中显式的整数 `ulysses_degree=P` 则保留状态 CP 入口的调度：�
 
 | 选项 | 含义 |
 |---|---|
-| `backend` | `eager`、`triton`、`ascendc`；新模块工厂默认 `eager`，训练配置应明确指定。 |
-| `conv_backend` | 独立选择卷积；建议显式配置，避免把 core 后端和卷积性能混在一起比较。 |
+| `state_backend` | 跨 rank 递推选择 `triton` 或 `ascendc`。单卡和纯 Ulysses 可省略。 |
+| `ops.gdn` / `ops.kda` | 顶层配置，支持 `auto`、`native`、`triton_ascend`、`ascendc`。 |
+| `ops.causal_conv1d` | 独立选择卷积；建议显式配置，避免把 core 后端和卷积性能混在一起比较。 |
 | `input_layout` | `BSH` 或 `TH`；用于声明外部 token 分片轴，分别为 1 和 0。flat packed 输入配置 `TH`。 |
-| `chunk_size` | 默认 64。融合后端要求 64；eager 可显式使用其他正整数。不是通信包长。 |
+| `chunk_size` | 默认 64。融合后端要求 64；native 可显式使用其他正整数。不是通信包长。 |
 | `ulysses_degree` | 正整数或 `null`；CP>1 时整数必须整除总 CP；`TP × Ulysses` 必须整除 query/value head 数。 |
 | `state_cp_method` | KDA：`p2p`、`allgather`、`alltoallv`、`grouped_allgather_p2p`、`recursive_doubling`；GDN Triton：同上述五种；GDN Ascend C：`p2p`、`allgather`。 |
 | `p2p_head_chunks` | Ascend C 状态 P2P 的包数，默认 1；不切分 Prepare 和摘要生产。 |
@@ -71,7 +76,8 @@ KDA 中显式的整数 `ulysses_degree=P` 则保留状态 CP 入口的调度：�
 
 模块族支持按 head 的 TP，并复用框架的 SP 边界。GDN 的 CP 能力仍限于上表，
 GDN 的 RD、分组 AG 和稀疏 AllToAllV 当前限 Triton；稀疏方案在 dense 输入退化为 AG。训练成员不支持推理状态缓存。
-本次 KDA 的 TP/SP 验收范围为 Q/K/V 同头数；GDN 按配置读取 key/value heads，
+KDA 的 TP/SP 配置建议使用相同的 Q/K/V 头数。查询头数和 value 头数都必须能被 TP 度与 Ulysses 度的乘积整除。
+GDN 按配置读取 key/value heads，
 不固定为两倍；Ascend C 和 FLA Triton 保留紧凑 GVA，只有 eager 在 core 前展开 Q/K。底层算子的其他形状限制仍然适用。
 Ascend C KDA/GDN 及 FLA Triton GDN 的 dense 状态 CP 在 core 入口将本地 batch 打包为 `[1,B*T,H,D]`，
 用 `cu_seqlens=[0,T,...,B*T]` 分隔独立样本；输出和 token 梯度恢复为原来的 batch 形状。
@@ -82,8 +88,7 @@ P2P 保留 `[B,H,128,128]` 状态；AG 一次收集后逐样本调用原生 merg
 已有连续 TND 分片仍只保留需要跨 rank 继承的首片段入口，不能将两种局部布局混同。
 显式选择后端时缺少依赖或能力会报错，不自动切换到另一后端。
 
-省略卷积选项时，为兼容原调度：普通成员和纯 Ulysses 跟随 `backend`；KDA 状态/混合入口的
-Triton/eager 默认 eager 卷积，Ascend C 默认 Ascend C 卷积；GDN P2P 默认 eager 卷积。
+省略卷积配置时，OpSelect 按设备与依赖自动选择。要复现原有 Torch 卷积，请显式设置 `ops.causal_conv1d: native`。
 
 Triton KDA/GDN 使用未修改的 FLA `v0.6.0` release。
 Ascend C KDA/GDN 使用同一份未修改的 fla-npu `26.10.0+feature` release；安装、运行时和接口要求见
@@ -95,7 +100,7 @@ Ascend C KDA 与 Triton 采用对应的保存/重建流程：前向不长期保�
 正常 backward 使用 `chunk_kda_bwd_recompute` 重建 WY，再从保存的真实入口 H 重新执行本地 h。
 Q/K 归一化辅助量、有效 beta 和 Aqk/Akk 仍保存；不是重新执行整个层，也不重新通信状态。
 本地、纯 Ulysses 和状态 CP 共用该流程，不新增算子重计算开关。
-GDN Ascend C 保持原生保存策略；FLA Triton 保存规范化 Q/K、V、累计 gate、beta、A、norm 辅助量和入口状态，反向局部重建 W/U 与 h/v_new。
+GDN Ascend C 保持原生保存策略；FLA Triton 的本地与 CP 分支共用 Q/K 归一化。状态计算保存归一化后的 Q/K、V、累计 gate、beta、A 和入口状态，反向局部重建 W/U 与 h/v_new。
 
 ## 外层重计算保留 CP 入口
 
@@ -108,6 +113,9 @@ KDA 的 Triton/Ascend C 状态协议、FLA Triton GDN 的 P2P、AllGather、RD�
 名称强调“外层重算时复用 CP 状态”，避免将其误解为推理缓存或所有激活的缓存。
 
 ```yaml
+ops:
+  kda: ascendc
+  causal_conv1d: native
 activation_checkpoint:
   mode: full
 plan_overrides:
@@ -116,7 +124,7 @@ plan_overrides:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.KimiDeltaAttention
-        backend: ascendc
+        state_backend: ascendc
         state_cp_method: p2p
         ulysses_degree: 1
         reuse_cp_state_on_recompute: true
@@ -133,19 +141,12 @@ plan_overrides:
 重放会核对模块、通信协议、通信组、形状和文档区间，退出或异常时释放资源。没有外层 checkpoint 时不产生此缓存。
 B1、H96、K=V128 的一份入口为 6 MiB；多个层或微批次同时在途时需按实际调用数累计。
 
-已验证的是普通非重入 checkpoint：单次 backward、多层、同一区域重复调用、
-多个在途微批次及逆序 backward；dense B2 的 Kimi/Qwen Trainer 覆盖 FSDP、梯度累加和 FP32 AdamW。
-KDA/GDN 的 B2 Ulysses2＋P2P/AG 及两个独立 CP2 子组也已验证，重放不重复状态通信。
-重复 backward 消费已清理资源时会明确报错。嵌套/重入 checkpoint、编译捕获和 TP/SP 组合
-尚未取得本选项的验收资格；不能据现有 CP 能力推断缓存优化已经覆盖所有组合。
-FLA Triton GDN 的 RD、分组 AG 和稀疏 AllToAllV 也已覆盖 CP4 dense B2/packed/reset、
-多层及两个在途调用、丢弃计算图和异常释放；CP8 完整 GDN 层覆盖 U2＋RD、U2＋AG2＋P2P2、
-U2＋稀疏交换，在相同数据和 AdamW 状态下，开关缓存的输出、梯度及实际更新逐位一致。
-这是入口缓存开关的同协议比较，不是不同协议与未切分整序列的逐位等价声明。
+入口缓存适用于非重入 checkpoint，支持多层、同一区域重复调用和多个在途微批次的逆序 backward。
+每次调用的缓存只供一次 backward 使用，重复消费已释放的资源会报错。
+嵌套或重入 checkpoint、编译捕获及 TP/SP 组合需要单独验证缓存行为。
+
 KDA Triton 重放还需恢复原前向保存的转移矩阵：P2P/AG 保存本地 M，RD 保存实际参与轮次的转移。
 它们与 H0 一起归当前 checkpoint 调用所有；RD 的这部分保留量随活跃轮数增长，不能按一份 H0 估算。
-该扩展已覆盖 CP4、本地 4K、dense B2/非对齐 packed/reset、两个在途调用逆序 backward；
-上述更大规模 Trainer 结果仅适用于原有已验收路径，不代表新扩展也完成了同一套 Trainer 验收。
 
 ### GDN Triton 的本地 M 复用
 
@@ -240,14 +241,16 @@ packed 文档元数据；batch 样本保持独立，CP 切口不能被当作新�
 不是第二个 CP 执行器：
 
 ```yaml
+ops:
+  gdn: triton_ascend
+  causal_conv1d: native
 plan_overrides:
   - match: "model.layers.0.linear_attn"
     replace:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.GatedDeltaNet
-        backend: triton
-        conv_backend: eager
+        state_backend: triton
   - match: "model.layers.0.forward"
     params: {}  # decoder 无直接参数；声明仅转发元数据的边界
     replace:
@@ -273,7 +276,7 @@ flowchart TD
     H --> E
     F --> I[投影 / 卷积 / gate]
     I --> J[可覆盖的 attention pipeline]
-    J --> K[显式 functional 后端]
+    J --> K[OpSelect 本地算子]
     J --> L[halo / AllToAll / 状态协议]
     K --> M[norm / 输出投影]
     L --> M
@@ -282,7 +285,7 @@ flowchart TD
 - `components/modules/attention/kimi_delta_attention/`：完整本地层和族工厂独立。`cp_kimi_delta_attention.py` 集中层级 CP 调度、mesh 拆分、AG/分组协议，以及 Triton 和 Ascend C 各自的状态 autograd；`cp_recursive_doubling.py` 保留 RD 计划和执行。
 - `components/modules/attention/gated_delta_net/`：完整本地层、族工厂和 `cp_gated_delta_net.py`；Ulysses/状态协议的层级调度，以及 Triton 和 Ascend C 各自的状态 autograd 在同一个 CP 文件中。
 - `components/modules/attention/linear_attention_utils/`：`layer_adapter.py` 负责来源参数与输入适配，`parallel_layout.py` 负责公共 TP/SP token 边界，各算法族声明参数的 head 归属，`cp_convolution.py` 包含 Q/K/V halo 打包、相邻 rank 交换及本地卷积调度。`sequence_layout.py` 集中文档区间、状态槽位、局部文档执行和 chunk 索引；它只依赖 Torch 与标准库，供 functional、模块族及模型 runtime 共同使用。
-- `components/functional/`：每个算法使用公共数学入口、Triton、Ascend C 三个文件。公共入口包含 eager 及简单状态 apply，Triton 文件包含本地阶段和 summary/merge 前端，KDA 的必要自研 kernels 保留在 `_triton/`；GDN 不再保存一套上游 kernel 副本。本地卷积独立；这些文件不持有通信组、不执行跨卡通信。
+- `components/ops/` 提供零状态算子和短卷积。内部 `_linear_attention/` 复用本地阶段与 CP 状态计算所需的内核适配。跨卡通信由 CP 模块管理。
 - `distributed/context_parallel/collectives.py`：保留公共 Tensor 交换原语；因果卷积专用的邻居选择归 `linear_attention_utils/cp_convolution.py`。
 - `models/qwen3_5/adapter/linear_attention_decoder.py`：将本次调用的文档边界透传给 Qwen 线性注意力 decoder 内的 GDN，不负责数据打包或算法后端选择。
 
@@ -296,14 +299,14 @@ KDA 采用来源参数对象；GDN 仅为 QKV 投影和卷积的行排列转换�
 CP 协议不额外归约权重梯度。
 已绑定通信资源或应用布局的成员不能直接 `deepcopy`；应复制未绑定权重或通过 checkpoint 重建。
 
-Triton RD 反向复用前向 M；Ascend C 仍按原生 G/N 合同执行反向 scan。目录和阶段统一不意味着
-更换算术顺序或把 N 当成 M 的转置。跨协议/后端的有限精度差异不属于本次结构迁移的数值保证。
+Triton RD 反向复用前向 M。Ascend C 按原生 G/N 契约执行反向扫描，不能直接以 M 的转置代替 N。
+不同协议和后端的浮点运算顺序可能不同，切换时需分别检查输出和梯度。
 
 ## 旧接口迁移
 
 旧 `components.modules.kimi_delta_attention` / `gated_delta_net` 重导出、LayerCP/CoreCP wrapper、
 `TritonGDN` primitive 替换及 `gdn_ulysses` 方法拦截已删除。模块从
-`hyper_parallel.components.modules` 导入，数学函数从 `components.functional` 的对应实现导入。
+`hyper_parallel.components.modules` 导入，本地算子从 `hyper_parallel.components.ops` 导入。
 旧方法替换配置需迁移为上述完整模块替换，不能继续使用旧 wrapper 路径。
 
 重复的 eager state-P2P 分布式实现已删除；eager 保留本地数学参考与纯 Ulysses。状态 CP 显式选择
@@ -316,7 +319,7 @@ GDN 对应 `GatedDeltaNetModule` / `CPGatedDeltaNetModule`。
 ### 本地数学与协议的边界
 
 `gated_delta_net_triton.py` 和 `kimi_delta_attention_triton.py` 集中相应后端的本地阶段及摘要入口；
-KDA 的 FLA 适配也在后者，不再单列 `kimi_delta_attention_fla_adapter.py`。纯 Torch 状态 apply
+KDA 的 FLA 适配也在后者。纯 Torch 状态 apply
 归各算法的公共数学文件。KDA 和 GDN 保留各自已有的 autocast 与舍入行为；只有实际选择相应
 融合路径时才加载可选依赖，缺失时明确报错。
 
@@ -338,7 +341,7 @@ KDA/GDN 共用的原生状态传输和重算入口缓存由 `linear_attention_ut
 - `ulysses_degree=None`：先交换投影结果，再对局部 heads 卷积。
 - KDA 的整数 U 配置：先在原 CP token 分片上执行 halo 卷积，再交换 heads；即使 U 等于 CP 大小也保留此顺序。
 
-独立的 `conv_backend`、checkpoint 参数名及每调用缓存生命周期均保留。
+独立的 `ops.causal_conv1d`、checkpoint 参数名及每调用缓存生命周期均保留。
 GDN 的 Triton 状态路径支持下述五种协议；Ascend C 支持 P2P/AG/稀疏 AllToAllV 及其 Ulysses 组合。
 FLA Triton GDN 复用既有状态传输工厂创建 RD、分组 AG 和稀疏 AllToAllV；
 仅复用通信与规划，不调用 KDA 的 S/G kernel。GDN 生成自己的 G，符合本地 M 复用条件的 rank

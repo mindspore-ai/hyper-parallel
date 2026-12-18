@@ -476,7 +476,7 @@ class DeepseekV41Attention(CompressedSparseAttention2Module):
 
     def __init__(self, config: Any, layer_idx: int) -> None:
         """Create CSA2 parameters with the original initialization order."""
-        super().__init__(config=config, layer_idx=layer_idx, use_fused_ops=False)
+        super().__init__(config=config, layer_idx=layer_idx)
 
 
 class DeepseekV41PipelinedHyperConnection(nn.Module):

@@ -577,7 +577,7 @@ class TestLowPrecisionConfig(unittest.TestCase):
 
     def test_enabled_low_precision_requires_a_target(self) -> None:
         """An ordinary replacement cannot activate an empty or unbound W/A policy."""
-        csa2 = ModuleReplacementRequest(("0",), CompressedSparseAttention2, {"use_fused_ops": True})
+        csa2 = ModuleReplacementRequest(("0",), CompressedSparseAttention2, {})
         for requests in ((), (csa2,)):
             for schemes in ({}, {"w4a8": LowPrecisionDtypeScheme(weight_format="mxfp4", act_format="mxfp8")}):
                 with self.subTest(replacements=len(requests), schemes=tuple(schemes)):

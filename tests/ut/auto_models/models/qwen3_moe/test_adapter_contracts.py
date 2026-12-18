@@ -27,6 +27,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import torch
+from hyper_parallel.components.ops.impl import attention as attention_ops
 from torch import nn
 
 from hyper_parallel.components import modules as component_modules
@@ -627,7 +628,10 @@ class TestFlashAttentionMaskBranches(unittest.TestCase):
     def _run(self, query, key, value, attention_mask, module=None, **options):
         """Run the attention helper with a recording ``torch_npu`` stub."""
         stub = _AttentionNpuStub()
-        with unittest.mock.patch.dict(sys.modules, {"torch_npu": stub}):
+        with (
+            unittest.mock.patch.dict(sys.modules, {"torch_npu": stub}),
+            unittest.mock.patch.object(attention_ops, "_select_for_call", return_value=attention_ops._npu_dense),
+        ):
             output, weights = run_qwen3_moe_flash_attention(
                 module if module is not None else nn.Module(),
                 query,
@@ -670,7 +674,7 @@ class TestFlashAttentionMaskBranches(unittest.TestCase):
             model = model_type(config)
             query = torch.zeros(1, 8, 4, 8)
             with unittest.mock.patch(
-                "hyper_parallel.models._transformers.packed_attention.npu_fusion_attention_forward",
+                "hyper_parallel.models._transformers.packed_attention.grouped_query_attention",
                 return_value=(query, None),
             ) as attention:
                 model(torch.arange(8)[None], use_cache=False,
@@ -715,7 +719,7 @@ class TestFlashAttentionMaskBranches(unittest.TestCase):
         key = torch.randn(1, 2, 4, 8)
         mask = torch.ones(1, 1, 2, 4, dtype=torch.bool)
         stub, _, _ = self._run(query, key, key, mask)
-        self.assertEqual(stub.calls[0]["next_tockens"], 0)
+        self.assertEqual(stub.calls[0]["next_tockens"], 2147483647)
         non_causal = nn.Module()
         non_causal.is_causal = False
         self_mask = torch.ones(1, 1, 4, 4, dtype=torch.bool)

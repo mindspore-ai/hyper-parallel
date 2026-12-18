@@ -6,7 +6,7 @@ model:
     local_files_only: true
     indexer_loss_coeff: 0.01
     architectures: [Qwen4ExpForCausalLM]
-    linear_attention_backend: ascendc
+    use_linear_attention_module: true
     gated_residual_backend: ascendc
   torch_dtype: float32
   attn_implementation: eager
@@ -121,6 +121,8 @@ checkpoint:
   restore_from: null
 model_init_dtype: float32
 ops:
+  gdn: ascendc
+  causal_conv1d: ascendc
   pooled_indexer: cann
   block_sparse_attention: cann
   pooled_indexer_kl: cann

@@ -20,8 +20,8 @@ from typing import Any, Callable, Protocol
 import torch
 from torch.autograd.function import once_differentiable
 
-from hyper_parallel.components.functional.sparse_flash_mla import CSATNDPlan, causal_prefix_plan
-from hyper_parallel.components.functional.sparse_lightning_indexer_kl_loss_grad import gather_selected_keys
+from hyper_parallel.components.csa_layout import CSATNDPlan, causal_prefix_plan
+from hyper_parallel.components.ops.impl.dsa._sparse_lightning_indexer_kl_loss_grad import gather_selected_keys
 
 from .._dependency import require_package, require_symbol
 from ..factory import _select_for_call

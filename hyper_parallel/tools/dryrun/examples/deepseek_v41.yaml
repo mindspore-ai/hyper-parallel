@@ -37,7 +37,6 @@ plan_overrides:
       implementation:
         _target_: >-
           hyper_parallel.components.modules.attention.compressed_sparse_attention2.CompressedSparseAttention2
-        use_fused_ops: false
   - match: "model.layers.*.*_hc"
     region_dispatch: false
     params:
@@ -119,3 +118,8 @@ dry_run:
   snapshot:
     path: "outputs/dryrun/deepseek_v41"
     stack_depth: 64
+
+ops:
+  dsa_indexer: native
+  deepseek_sparse_attention: native
+  dsa_indexer_kl: native

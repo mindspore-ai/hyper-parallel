@@ -48,8 +48,8 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.co
 )
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.compressed_sparse_attention2 import (
     CompressedSparseAttention2Module,
-    reference_sparse_attention,
 )
+from hyper_parallel.components.ops.impl.dsa.sparse_attention import reference_sparse_attention
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
     DeepseekV41Attention,
     DeepseekV41Engram,

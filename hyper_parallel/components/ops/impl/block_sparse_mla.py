@@ -19,9 +19,8 @@ from typing import Protocol
 
 import torch
 
-from hyper_parallel.components.functional.sparse_flash_mla import (
-    CSATNDPlan, causal_prefix_plan, indexed_sparse_flash_mla,
-)
+from hyper_parallel.components.csa_layout import CSATNDPlan, causal_prefix_plan
+from .dsa._sparse_flash_mla import indexed_sparse_flash_mla
 
 from ..factory import _select_for_call
 from ..registry import OpRegistry

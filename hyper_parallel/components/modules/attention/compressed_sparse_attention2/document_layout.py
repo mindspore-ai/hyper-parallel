@@ -23,8 +23,7 @@ from functools import lru_cache
 import torch
 from torch.utils._pytree import register_pytree_node
 
-from hyper_parallel.components.functional.npu_fusion_attention import resolve_packed_sequence_lengths
-
+from hyper_parallel.components.attention_layout import resolve_packed_sequence_lengths
 
 
 @dataclass(frozen=True)
@@ -417,7 +416,6 @@ class SharedCompressedPackedSequence:
                      for start, end in zip(self.document_boundaries(), self.document_boundaries()[1:])
                      if max(first, start) < min(last, end))
 
-
     def pytree_flatten(self) -> tuple[list[Any], tuple]:
         """Expose packing tensors with a schema independent of document count and S."""
         if self._use_prepared_packing_inputs:
@@ -461,8 +459,6 @@ class GraphPackedSequence(SharedCompressedPackedSequence):
 
 register_pytree_node(GraphPackedSequence, GraphPackedSequence.pytree_flatten,
                     GraphPackedSequence.pytree_unflatten)
-
-
 
 
 def document_ranges(batch: int, length: int, actual_seq_len: tuple[int, ...] | None) -> list[tuple[int, int, int]]:

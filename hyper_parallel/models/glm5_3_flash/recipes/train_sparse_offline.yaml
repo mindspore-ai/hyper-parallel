@@ -6,7 +6,7 @@ model:
     local_files_only: true
     indexer_loss_coeff: 0.01
     architectures: [Glm5NextForConditionalGeneration]
-    linear_attention_backend: ascendc
+    use_linear_attention_module: true
     mhc_backend: cann
   torch_dtype: float32
   attn_implementation: eager
@@ -122,6 +122,8 @@ checkpoint:
   restore_from: null
 model_init_dtype: float32
 ops:
+  kda: ascendc
+  causal_conv1d: ascendc
   mhc_post: cann
   pooled_indexer: cann
   block_sparse_mla: cann

@@ -65,6 +65,18 @@ class TestAttentionMasks(unittest.TestCase):
         actual.sum().backward()
         torch.testing.assert_close(value.grad, torch.tensor([[[[1., 1.], [0., 0.], [0., 0.], [1., 1.]]]]))
 
+    def test_explicit_query_offset_intersects_pairwise_mask(self) -> None:
+        """A supplied global position constrains visibility even with a rectangular mask."""
+        query = torch.zeros(1, 1, 2, 2)
+        key = torch.zeros(1, 1, 4, 2)
+        value = torch.arange(4.).reshape(1, 1, 4, 1)
+        mask = torch.tensor([[[True, True, True, True], [False, True, True, True]]])
+        for backend in ("native", "sdpa"):
+            with self.subTest(backend=backend):
+                operators.ops.set_backends({"attention": backend})
+                actual, _ = operators.multi_latent_attention(SimpleNamespace(), query, key, value, mask, query_offset=1)
+                torch.testing.assert_close(actual.flatten(), torch.tensor([.5, 1.5]))
+
     def test_module_window_limits_attention_to_previous_token_and_self(self) -> None:
         """The legacy pre_tockens module option defines the causal window width."""
         query = key = torch.zeros(1, 1, 4, 2)

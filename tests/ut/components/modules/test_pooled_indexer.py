@@ -36,7 +36,7 @@ from hyper_parallel.components.ops.impl.block_sparse_attention import sort_routi
 from hyper_parallel.data.batching.runtime_input import PackedAttentionRuntime
 from hyper_parallel.models.glm5_3_flash.glm5_3_flash_spec import model_sharding as glm_model_sharding
 from hyper_parallel.data.batching.runtime_input import RuntimeInputContext
-from hyper_parallel.components.functional.sparse_flash_mla import causal_prefix_plan
+from hyper_parallel.components.csa_layout import causal_prefix_plan
 from hyper_parallel.distributed.context_parallel.sequence_dispatch import QueryPrefixPartition
 from tests.common.rms_norm_reference import rms_norm_reference
 from tests.common.op_precision import check_case
@@ -48,7 +48,6 @@ def _config():
                            index_topk=4, index_kpool=4, qk_rope_head_dim=0, index_kpool_always_select_tail=True,
                            indexer_n_heads=4, indexer_kv_heads=1, indexer_head_dim=8, indexer_budget=4,
                            indexer_compress_ratio=4, rms_norm_eps=1e-6)
-
 
 
 class TestPooledIndexer(unittest.TestCase):
@@ -85,7 +84,6 @@ class TestPooledIndexer(unittest.TestCase):
         # The common runtime validates global coverage; attention validates batch-local documents.
         with self.assertRaisesRegex(ValueError, "batch boundary"):
             document_ranges(2, 8, (9, 16))
-
 
     def test_packed_matches_separate_documents(self):
         """Match independently routed documents, including forced tails and batch boundaries."""
@@ -494,7 +492,7 @@ class TestCompletePooledAttention(unittest.TestCase):
         Expectation: Invalid combinations fail and initialized parameters are finite."""
         mixed = torch.nn.Module()
         mixed.config = SimpleNamespace(layer_types=['linear_attention', 'indexed_attention'])
-        with self.assertRaisesRegex(ValueError, 'GLM CP requires an explicit linear_attention_backend'):
+        with self.assertRaisesRegex(ValueError, 'GLM CP requires use_linear_attention_module'):
             glm_model_sharding(model=mixed, context=SimpleNamespace(axis_sizes={'cp': 2}))
         for factory in (QwenSparseAttention, KPoolSparseAttention):
             with self.assertRaisesRegex(ValueError, 'divisible by TP'):
@@ -515,7 +513,6 @@ class TestCompletePooledAttention(unittest.TestCase):
                 model(*inputs, use_cache=True)
             with self.assertRaisesRegex(ValueError, 'strictly increasing'):
                 model(*inputs, actual_seq_len=(0, 5))
-
 
     def test_packed_attention_and_kl_match_document_reference(self):
         """Uneven B2 documents use token-weighted KL and never pool across a boundary."""
@@ -566,8 +563,6 @@ class TestCompletePooledAttention(unittest.TestCase):
                 torch.testing.assert_close(parameter.grad, dict(reference.named_parameters())[name].grad,
                                            rtol=2e-5, atol=2e-7, msg=name)
             self.assertGreater(sum(p.grad.abs().sum() for p in model.indexer.parameters()), 0)
-
-
 
     def test_glm_shared_routes_match_dense_oracle(self):
         """Shared layers keep their own MLA parameters and reuse only discrete token routes."""

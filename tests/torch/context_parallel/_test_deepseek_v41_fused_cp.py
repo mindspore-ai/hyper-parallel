@@ -22,9 +22,10 @@ from typing import Any
 
 import torch
 import torch.distributed as dist
-from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
 from transformers.utils import is_torchvision_available
 
+from tests.common.deepseek_attention import tiny_v41_config
+from hyper_parallel.components.ops import ops
 from hyper_parallel.components.modules import CompressedSparseAttention2
 from hyper_parallel.distributed.context_parallel.cp_context import CPContext
 from hyper_parallel.distributed.module_binding import MeshBinding, ParallelBinding
@@ -55,44 +56,9 @@ class _CPMesh:
         return dist.group.WORLD
 
 
-def _config() -> DeepseekV4Config:
-    """Create a small V4.1 attention configuration."""
-    config = DeepseekV4Config(  # pylint: disable=unexpected-keyword-arg
-        vocab_size=64,
-        hidden_size=32,
-        moe_intermediate_size=16,
-        num_hidden_layers=4,
-        num_attention_heads=4,
-        num_key_value_heads=1,
-        head_dim=8,
-        q_lora_rank=16,
-        num_experts_per_tok=2,
-        n_routed_experts=4,
-        n_shared_experts=1,
-        max_position_embeddings=128,
-        layer_types=["sliding_attention"] * 4,
-        mlp_layer_types=["moe"] * 4,
-        compress_rates={"compressed_sparse_attention": 2, "heavily_compressed_attention": 2},
-        compress_rope_theta=10000.0,
-        sliding_window=8,
-        o_groups=2,
-        o_lora_rank=16,
-        index_n_heads=4,
-        index_head_dim=8,
-        index_topk=2,
-        rms_norm_eps=1.0e-6,
-        use_cache=False,
-        partial_rotary_factor=0.5,
-    )
-    config.v41_compress_ratios = [0, 0, 2, 2]
-    config.v41_kv_source_layer_ids = [2]
-    config.v41_index_source_layer_ids = [2]
-    return config
-
-
 def _chain():
     """Cover SWA, r2 Full/Reuse, r1 Full/Reindex/Reuse and two source banks."""
-    config = _config()
+    config = tiny_v41_config()
     config.num_hidden_layers = 6
     config.layer_types = ["sliding_attention"] * 6
     config.mlp_layer_types = ["moe"] * 6
@@ -100,7 +66,6 @@ def _chain():
     config.v41_kv_source_layer_ids = [1, 3]
     config.v41_index_source_layer_ids = [1, 3, 4]
     config.v41_candidate_source_layer_id = -1
-    config.v41_indexer_loss_coeff = .01
     config.index_topk = 512
     torch.manual_seed(975)
     attention_type = import_module("hyper_parallel.models.deepseek_v41.modeling_deepseek_v41").DeepseekV41Attention
@@ -128,9 +93,6 @@ def _forward(modules, hidden, start, boundaries):
     packed = packed.prepare(hidden.device, (0, 1, 2))
     state = SharedCompressedAttentionState()
     for module in modules:
-        module.use_fused_ops = False
-        if module.is_index_source:
-            module.indexer.use_fused = False
         parameters = {name: value if name == "sinks" or hidden.dtype == torch.float32 else value.bfloat16()
                       for name, value in module.named_parameters()}
         update = torch.func.functional_call(
@@ -158,6 +120,7 @@ def test_native_geometry_cp8_gloo():
     is_torchvision_available.cache_clear()
     torch.set_num_threads(1)
     dist.init_process_group("gloo", timeout=timedelta(minutes=5))
+    previous = ops.get_backends()
     try:
         rank, size, length = dist.get_rank(), dist.get_world_size(), 128
         assert size == 8
@@ -184,11 +147,18 @@ def test_native_geometry_cp8_gloo():
             for optimizer in optimizers:
                 optimizer.zero_grad(set_to_none=True)
             set_aux_loss_scale(torch.tensor(1.))
+            hits = {("dsa_indexer", "compressed_causal_topk", "native"),
+                    ("deepseek_sparse_attention", "compressed_banks", "native"),
+                    ("dsa_indexer_kl", "compressed_teacher", "native")}
+            ops.set_backends({key: "native" for key, _, _ in hits})
             expected = _forward(reference, full, 0, boundaries)
             expected.square().mean().backward()
+            assert hits.issubset(ops.used_backends()), ops.used_backends()
+            ops.set_backends({})
             set_aux_loss_scale(torch.tensor(1./size))
             actual = _forward(candidate, shard, rank*local, boundaries)
             (actual.square().sum()/expected.numel()).backward()
+            assert hits.issubset(ops.used_backends()), ops.used_backends()
             _sum_gradients(candidate)
             torch.testing.assert_close(actual, expected[:, rank*local:(rank+1)*local])
             torch.testing.assert_close(shard.grad, full.grad[:, rank*local:(rank+1)*local])
@@ -204,4 +174,5 @@ def test_native_geometry_cp8_gloo():
                 torch.testing.assert_close(value, target)
     finally:
         set_aux_loss_scale(torch.tensor(1.))
+        ops.set_backends(previous)
         dist.destroy_process_group()

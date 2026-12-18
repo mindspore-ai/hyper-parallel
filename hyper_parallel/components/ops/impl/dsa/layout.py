@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -31,6 +32,8 @@ class DsaQueryLayout:
     Each segment stores local query start/end, document key start/prefix end,
     and the trailing raw tokens after the last complete block. Tensor starts
     and bounds represent the same geometry for graph packing and eager reuse.
+    Head sharding and candidate pools distinguish partial heads and hierarchical
+    selections from ordinary full-head causal TopK.
     """
 
     compress_ratio: int = 1
@@ -39,6 +42,11 @@ class DsaQueryLayout:
     segment_starts: torch.Tensor | None = None
     minimum_key_indices: torch.Tensor | None = None
     causal_upper: torch.Tensor | None = None
+    head_sharded: bool = False
+    candidate_pool: bool = False
+    # Original document ranges and global width when CP compacts the physical key bank.
+    output_layout: tuple[tuple[Segment, ...], int] | None = None
+    key_global_positions: Callable[[torch.device], torch.Tensor] | None = None
 
     def raw_document_starts(self) -> tuple[tuple[int, int], ...]:
         """Derive the raw token origin of each query segment."""

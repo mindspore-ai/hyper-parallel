@@ -22,13 +22,16 @@ from typing import Any, Protocol
 
 import torch
 
-from hyper_parallel.components.functional.dsa_dense import dsa_dense_indexer_kl_loss, dsa_dense_indexer_lse
-from hyper_parallel.components.functional.dsa_kl_loss import dsa_kl_loss as fused_packed_kl
-from hyper_parallel.components.functional.sparse_lightning_indexer_kl_loss_grad import (
-    gather_selected_keys,
+from hyper_parallel.components.ops.impl.dsa._dsa_dense import dsa_dense_indexer_kl_loss, dsa_dense_indexer_lse
+from hyper_parallel.components.ops.impl.dsa._dsa_kl_loss import dsa_kl_loss as fused_packed_kl
+from hyper_parallel.components.ops.impl.dsa._sparse_lightning_indexer_kl_loss_grad import (
+    _MAX_FP32_BANK_BYTES, gather_selected_keys,
     sparse_lightning_indexer_kl_loss,
     validate_fused_kl_inputs,
 )
+
+from hyper_parallel.components.quantization.quantizers.csa2 import CSA2CacheQuantizer
+from hyper_parallel.components.quantization.tensor.csa2_cache_tensor import CSA2CacheTensor
 
 from ..._dependency import load_cann, require_package, require_symbol
 from ...factory import _select_for_call
@@ -153,7 +156,8 @@ class PackedDsaKlFn(Protocol):
         self, x: torch.Tensor, index_key: torch.Tensor, merge_weight: torch.Tensor,
         query: torch.Tensor, key: torch.Tensor, topk_indices: torch.Tensor,
         softmax_max: torch.Tensor, softmax_sum: torch.Tensor, query_rope: torch.Tensor, key_rope: torch.Tensor,
-        query_ends: torch.Tensor, key_ends: torch.Tensor, scale: float, loss_coeff: float,
+        query_ends: torch.Tensor | tuple[int, ...], key_ends: torch.Tensor | tuple[int, ...],
+        scale: float, loss_coeff: float,
     ) -> torch.Tensor:
         """Return a token-mean KL loss with gradients on the three student inputs only.
 
@@ -194,7 +198,9 @@ class DenseDsaKlFn(Protocol):
     def __call__(
         self, x: torch.Tensor, index_key: torch.Tensor, weights: torch.Tensor, query: torch.Tensor, key: torch.Tensor,
         maximum: torch.Tensor, total: torch.Tensor, query_rope: torch.Tensor, key_rope: torch.Tensor,
-        query_ends: torch.Tensor, key_ends: torch.Tensor, *, scale: float, loss_coeff: float,
+        query_ends: torch.Tensor | tuple[int, ...], key_ends: torch.Tensor | tuple[int, ...],
+        *, scale: float, loss_coeff: float,
+        student_lse: Callable | None = None,
     ) -> torch.Tensor:
         """Return the token-mean KL and differentiate the indexer inputs only.
 
@@ -212,6 +218,7 @@ class DenseDsaKlFn(Protocol):
             key_ends: Cumulative packed key document ends.
             scale: Teacher query-key score multiplier.
             loss_coeff: Multiplier for the token-mean loss.
+            student_lse: Optional checkpoint-aware statistics provider for fused dense KL.
 
         Returns:
             Scalar FP32 KL loss with gradients on x, index_key and weights only.
@@ -232,8 +239,8 @@ def dsa_indexer_kl_packed(
     softmax_sum: torch.Tensor,
     query_rope: torch.Tensor,
     key_rope: torch.Tensor,
-    query_ends: torch.Tensor,
-    key_ends: torch.Tensor,
+    query_ends: torch.Tensor | tuple[int, ...],
+    key_ends: torch.Tensor | tuple[int, ...],
     scale: float,
     loss_coeff: float,
 ) -> torch.Tensor:
@@ -296,11 +303,12 @@ def dsa_indexer_kl_dense(
     total: torch.Tensor,
     query_rope: torch.Tensor,
     key_rope: torch.Tensor,
-    query_ends: torch.Tensor,
-    key_ends: torch.Tensor,
+    query_ends: torch.Tensor | tuple[int, ...],
+    key_ends: torch.Tensor | tuple[int, ...],
     *,
     scale: float,
     loss_coeff: float,
+    student_lse: Callable | None = None,
 ) -> torch.Tensor:
     """Return the token-mean KL and differentiate the indexer inputs only.
 
@@ -318,6 +326,7 @@ def dsa_indexer_kl_dense(
         key_ends: Cumulative packed key document ends.
         scale: Teacher query-key score multiplier.
         loss_coeff: Multiplier for the token-mean loss.
+        student_lse: Optional checkpoint-aware student statistics provider for fused dense KL.
 
     Returns:
         Scalar FP32 KL loss with gradients on x, index_key and weights only.
@@ -345,17 +354,22 @@ def dsa_indexer_kl_dense(
         query_ends,
         key_ends,
         scale=scale,
-        loss_coeff=loss_coeff,
+        loss_coeff=loss_coeff, student_lse=student_lse,
     )
 
 
 def _native_dense_kl(
     x: torch.Tensor, index_key: torch.Tensor, weights: torch.Tensor, query: torch.Tensor, key: torch.Tensor,
     maximum: torch.Tensor, total: torch.Tensor, query_rope: torch.Tensor, key_rope: torch.Tensor,
-    query_ends: torch.Tensor, key_ends: torch.Tensor, *, scale: float, loss_coeff: float,
+    query_ends: torch.Tensor | tuple[int, ...], key_ends: torch.Tensor | tuple[int, ...],
+    *, scale: float, loss_coeff: float,
+    student_lse: Callable | None = None,
 ) -> torch.Tensor:
     """Compute packed dense-teacher KL while differentiating only student inputs."""
-    del maximum, total
+    del maximum, total, student_lse
+    # Accumulate gradients of a shared student key across query chunks
+    # and repeated selections before rounding back to the source dtype.
+    index_key = index_key.float()
     loss = x.new_zeros((), dtype=torch.float32)
     with torch.autocast(device_type=x.device.type, enabled=False):
         for qs, qe, ks, ke in packed_segments(query_ends, key_ends):
@@ -369,7 +383,7 @@ def _native_dense_kl(
                     rotary = torch.einsum("thd,khd->thk", query_rope[start:end].float(), key_rope[ks:ke].float())
                     teacher = ((logits + rotary) * scale).masked_fill(~valid[:, None], -1.0e9)
                     target = teacher.softmax(-1).mean(1).masked_fill(~valid, 0.0)
-                student = (x[start:end].float() @ index_key[ks:ke, 0].float().T).relu()
+                student = (x[start:end].float() @ index_key[ks:ke, 0].T).relu()
                 student = (student * weights[start:end].float().unsqueeze(-1)).sum(dim=1)
                 student = student.masked_fill(~valid, -1.0e9)
                 loss = loss + (target * (target.clamp_min(1.0e-30).log() - student.log_softmax(-1))).sum()
@@ -379,10 +393,15 @@ def _native_dense_kl(
 def _cann_dense_kl(
     x: torch.Tensor, index_key: torch.Tensor, weights: torch.Tensor, query: torch.Tensor, key: torch.Tensor,
     maximum: torch.Tensor, total: torch.Tensor, query_rope: torch.Tensor, key_rope: torch.Tensor,
-    query_ends: torch.Tensor, key_ends: torch.Tensor, *, scale: float, loss_coeff: float,
+    query_ends: torch.Tensor | tuple[int, ...], key_ends: torch.Tensor | tuple[int, ...],
+    *, scale: float, loss_coeff: float,
+    student_lse: Callable | None = None,
 ) -> torch.Tensor:
     """Compute the unclipped dense KL value while retaining CANN indexer gradients."""
-    indexer_stats = dsa_dense_indexer_lse(x, index_key, weights, query_lengths=query_ends, key_lengths=key_ends)
+    if student_lse is None:
+        indexer_stats = dsa_dense_indexer_lse(x, index_key, weights, query_lengths=query_ends, key_lengths=key_ends)
+    else:
+        indexer_stats = student_lse(x, index_key, weights, query_ends, key_ends)
     fused_loss = dsa_dense_indexer_kl_loss(
         x, index_key, weights, query, key, maximum, total, indexer_stats, scale=scale,
         query_rope=query_rope, key_rope=key_rope, query_lengths=query_ends, key_lengths=key_ends,
@@ -415,10 +434,14 @@ def _native_packed_kl(
     x: torch.Tensor, index_key: torch.Tensor, merge_weight: torch.Tensor,
     query: torch.Tensor, key: torch.Tensor, topk_indices: torch.Tensor,
     softmax_max: torch.Tensor, softmax_sum: torch.Tensor, query_rope: torch.Tensor, key_rope: torch.Tensor,
-    query_ends: torch.Tensor, key_ends: torch.Tensor, scale: float, loss_coeff: float,
+    query_ends: torch.Tensor | tuple[int, ...], key_ends: torch.Tensor | tuple[int, ...],
+    scale: float, loss_coeff: float,
 ) -> torch.Tensor:
     """Compute sparse-teacher KL over selected document-local keys."""
     del softmax_max, softmax_sum
+    # Accumulate gradients of a shared student key across query chunks
+    # and repeated selections before rounding back to the source dtype.
+    index_key = index_key.float()
     loss = x.new_zeros((), dtype=torch.float32)
     with torch.autocast(device_type=x.device.type, enabled=False):
         for qs, qe, ks, ke in packed_segments(query_ends, key_ends):
@@ -455,8 +478,23 @@ def _cann_packed_kl(*args: Any, **kwargs: Any) -> torch.Tensor:
     return _stable_fused_loss(fused_loss, loss)
 
 
+def _prepare_packed_teacher_bank(cache: torch.Tensor, selected_count: int) -> torch.Tensor | None:
+    """Decode a bounded Main teacher with zero sentinel rows for invalid selections."""
+    if (not isinstance(cache, CSA2CacheTensor) or cache.cache_format != "main_kv"
+            or cache.ndim != 3 or cache.shape[1] == 0 or cache.dtype not in (torch.bfloat16, torch.float16)):
+        return None
+    bank_bytes = cache.shape[0] * (cache.shape[1] + 2) * cache.shape[-1] * 4
+    selected_bytes = selected_count * cache.shape[-1] * cache.element_size()
+    if not 0 < bank_bytes <= _MAX_FP32_BANK_BYTES or bank_bytes >= selected_bytes:
+        return None
+    # Preserve the codec's original low-precision rescale rounding before FP32.
+    # This received bank is local to one no-grad forward, including under CP.
+    # Small sentinel rows avoid masking the much larger gathered teacher tensor.
+    return torch.nn.functional.pad(CSA2CacheQuantizer.dequantize(cache).float(), (0, 0, 1, 1))
+
+
 class _SharedCompressedIndexerKLLoss(torch.autograd.Function):
-    """PanGu-style precomputed-gradient KL loss for compressed index keys."""
+    """Sparse KL with forward-computed Indexer gradients applied during backward."""
 
     @staticmethod
     def forward(
@@ -482,6 +520,8 @@ class _SharedCompressedIndexerKLLoss(torch.autograd.Function):
         grad_merge_weight = torch.zeros_like(merge_weight, dtype=torch.float32)
 
         with torch.no_grad(), torch.autocast(device_type=index_query.device.type, enabled=False):
+            selected_count = batch_size * min(sequence_length, query_chunk_size) * topk_indices.shape[-1]
+            teacher_bank = _prepare_packed_teacher_bank(compressed_key, selected_count)
             for start in range(0, sequence_length, query_chunk_size):
                 end = min(start + query_chunk_size, sequence_length)
                 selected = topk_indices[:, start:end]
@@ -504,7 +544,16 @@ class _SharedCompressedIndexerKLLoss(torch.autograd.Function):
                     index_scores = reduce_sum(index_scores)
                 index_scores.masked_fill_(~valid, -1.0e9)
 
-                selected_attention_key = gather_selected_keys(compressed_key, safe_indices).float()
+                if isinstance(compressed_key, CSA2CacheTensor):
+                    if teacher_bank is None:
+                        selected_attention_key = CSA2CacheQuantizer.dequantize_selected(
+                            compressed_key, safe_indices
+                        ).float()
+                    else:
+                        teacher_indices = selected.clamp(min=-1, max=compressed_key.shape[1]).long() + 1
+                        selected_attention_key = gather_selected_keys(teacher_bank, teacher_indices)
+                else:
+                    selected_attention_key = gather_selected_keys(compressed_key, safe_indices).float()
                 attention_scores = torch.einsum(
                     "bhcd,bckd->bhck",
                     attention_query[:, :, start:end].float(),
@@ -549,12 +598,13 @@ class _SharedCompressedIndexerKLLoss(torch.autograd.Function):
                 )
                 # Preserve the einsum result if SAC cached its storage.
                 selected_key_grad = selected_key_grad.masked_fill(~valid.unsqueeze(-1), 0.0)
-                # Accumulate complete key rows without expanded-index ScatterAdd.
+                # Each selected key contributes a complete gradient row. Avoid
+                # CANN ScatterAdd's expanded-index host preprocessing path.
                 key_indices = safe_indices.reshape(batch_size, -1)
                 key_grad_rows = selected_key_grad.reshape(batch_size, -1, index_key.shape[-1])
                 for batch_idx in range(batch_size):
                     grad_index_key[batch_idx].index_put_(
-                        (key_indices[batch_idx],), key_grad_rows[batch_idx], accumulate=True,
+                        (key_indices[batch_idx],), key_grad_rows[batch_idx], accumulate=True
                     )
 
         ctx.save_for_backward(grad_index_query, grad_index_key, grad_merge_weight)
@@ -633,6 +683,8 @@ def _cann_kl(
     del reduce_sum
     if query_chunk_size <= 0:
         raise ValueError(f"query_chunk_size must be positive, got {query_chunk_size}")
+    if isinstance(compressed_key, CSA2CacheTensor):
+        compressed_key = CSA2CacheQuantizer.dequantize(compressed_key)
     indices = _mask_compressed_keys(topk_indices, layout, x)
     validate_fused_kl_inputs(x, index_key, merge_weight, indices)
     return sparse_lightning_indexer_kl_loss(

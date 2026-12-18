@@ -20,7 +20,7 @@ from typing import Callable
 import torch
 from torch import nn
 
-from hyper_parallel.components.functional.sparse_flash_mla import CSATNDPlan
+from hyper_parallel.components.csa_layout import CSATNDPlan
 from hyper_parallel.components.ops.impl.pooled_indexer_kl import sparse_block_teacher
 
 

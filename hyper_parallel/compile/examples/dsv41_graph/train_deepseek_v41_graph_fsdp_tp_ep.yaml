@@ -121,6 +121,11 @@ dataloader:
 checkpoint:
   save_ckpt: false
 model_init_dtype: bfloat16
+ops:
+  dsa_indexer: native
+  deepseek_sparse_attention: native
+  dsa_indexer_kl: native
+
 plan_overrides:
 # Use the public mHC and Engram implementations with their declared layouts.
 - match:

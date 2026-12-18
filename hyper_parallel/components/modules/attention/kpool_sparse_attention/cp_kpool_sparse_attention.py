@@ -26,7 +26,7 @@ from hyper_parallel.distributed.context_parallel.compressed_document import (
     document_compression_plan, exchange_compression_boundary, launch_raw_and_compressed,
     select_compressed_prefixes,
 )
-from hyper_parallel.components.functional.sparse_flash_mla import causal_prefix_plan
+from hyper_parallel.components.csa_layout import causal_prefix_plan
 from hyper_parallel.components.ops import prepare_block_routes, pooled_attention_kl
 from ..compressed_sparse_attention2.document_layout import document_ranges, packed_lengths
 from .kpool_indexer import export_token_routes, import_block_routes
@@ -191,7 +191,6 @@ class CPKPoolSparseAttentionModule(_TPKPoolSparseAttentionModule):
         payload = self._gather_key(torch.cat(flat, dim=-1), plan)
         pieces = payload.split([tensor.shape[-1] for tensor in flat], dim=-1)
         return tuple(piece.reshape(*payload.shape[:2], *shape) for piece, shape in zip(pieces, shapes))
-
 
     def _gather_pooled_keys(self, bank, key, gates, partition, ends):
         pending, documents = self._launch_pooled_keys(bank, key, gates, ends)

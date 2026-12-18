@@ -22,8 +22,8 @@ from typing import Any
 
 import torch
 
-from hyper_parallel.components.functional.dsa_indexer import dsa_indexer_select
-from hyper_parallel.components.functional.npu_fusion_attention import resolve_packed_sequence_lengths
+from hyper_parallel.components.attention_layout import resolve_packed_sequence_lengths
+from hyper_parallel.components.ops import dsa_indexer_packed
 from hyper_parallel.components.modules.attention.deepseek_sparse_attention.deepseek_sparse_attention import (
     DeepseekSparseAttentionModule,
     SparseAttentionInputs, SparseAttentionSequenceMetadata, cumulative_length_tensors, _apply_index_query_rope,
@@ -296,9 +296,10 @@ class CPDeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
             segments = exchange.route.segments
             if key_plan is not None:
                 segments = key_plan.map_segments(segments)
-            selected = dsa_indexer_select(
-                query, selection_key, weights, segments, self.index_topk,
-            )[:, 0]
+            with torch.no_grad():
+                selected = dsa_indexer_packed(
+                    query, selection_key, weights, None, None, self.index_topk, segments=segments,
+                )[0][:, 0]
         return exchange.launch_result(selected)
 
     @staticmethod

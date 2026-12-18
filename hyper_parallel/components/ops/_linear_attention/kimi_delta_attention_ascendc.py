@@ -92,6 +92,10 @@ def prepare_kda_native(inputs: tuple[torch.Tensor, ...], scale: float, lower_bou
     """
     ops = load_kda_native_ops()
     query, key, value, gate, beta, a_log, dt_bias = inputs
+    # For BF16 queries, Prepare materializes the intra-chunk scores (Aqk) and
+    # transformed values (U) in BF16 before the state update and final matmul.
+    # Native PyTorch keeps both in FP32. These extra rounding points affect the
+    # projected output and its gradients even with identical normalized Q/K.
     result = ops.chunk_kda_fwd_prepare(
         query, key, value, gate, beta,
         scale, layout="BSND", chunk_size=64,

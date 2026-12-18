@@ -23,7 +23,7 @@ from torch import nn
 
 from hyper_parallel.components.modules.common.rms_norm import OffsetRMSNorm
 
-from hyper_parallel.components.functional.sparse_flash_mla import CSATNDPlan
+from hyper_parallel.components.csa_layout import CSATNDPlan
 
 from hyper_parallel.components.ops import rope
 

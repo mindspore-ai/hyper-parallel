@@ -50,6 +50,12 @@ fsdp_config:
   backward_prefetch_depth: 1
   comm_fusion: false
 
+ops:
+  attention: torch_npu
+  dsa_indexer: cann
+  deepseek_sparse_attention: cann
+  dsa_indexer_kl: cann
+
 plan_overrides:
   - match:
       - "*.input_layernorm"

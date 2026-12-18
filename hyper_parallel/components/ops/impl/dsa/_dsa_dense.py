@@ -145,9 +145,9 @@ class _DenseIndexerKLLoss(torch.autograd.Function):
             layout=layout, sparse_mode=3,
         )
         ctx.save_for_backward(
-            grad_query / token_count * loss_coefficient,
-            grad_key / token_count * loss_coefficient,
-            grad_weights / token_count * loss_coefficient,
+            grad_query.float() / token_count * loss_coefficient,
+            grad_key.float() / token_count * loss_coefficient,
+            grad_weights.float() / token_count * loss_coefficient,
         )
         return loss.squeeze() / token_count * loss_coefficient
 

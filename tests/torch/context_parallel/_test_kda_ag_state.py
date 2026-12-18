@@ -116,6 +116,6 @@ def test_kda_ag_state_gloo():
     """Qualify root-preserving subgroup order with real CPU communication."""
     arithmetic = SimpleNamespace(merge_affine_summaries=_cpu_merge, scan_kda_affine_maps=_cpu_scan)
     with patch.dict(sys.modules, {
-        "hyper_parallel.components.functional.kimi_delta_attention_triton": arithmetic,
+        "hyper_parallel.components.ops._linear_attention.kimi_delta_attention_triton": arithmetic,
     }):
         _run("cpu")

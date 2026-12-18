@@ -22,18 +22,18 @@ import torch.distributed as dist
 from torch.nn import functional as F
 from torch.autograd.function import once_differentiable
 
-from hyper_parallel.components.functional.kimi_delta_attention import (
+from hyper_parallel.components.ops._linear_attention.kimi_delta_attention import (
     apply_kda_state_gradient_summary, apply_kda_state_summary,
 )
-from hyper_parallel.components.functional.kimi_delta_attention_ascendc import (
+from hyper_parallel.components.ops._linear_attention.kimi_delta_attention_ascendc import (
     load_kda_native_ops, prepare_kda_native, finish_kda_native_forward, restore_kda_native_backward,
     prepare_kda_native_backward, finish_kda_native_backward,
 )
-from hyper_parallel.components.functional.kimi_delta_attention_triton import (
+from hyper_parallel.components.ops._linear_attention.kimi_delta_attention_triton import (
     get_fla_kda_staged_ops, validate_triton_kda_inputs, validate_kda_state_summary,
     kda_state_gradient_summary_from_prepared, kda_state_summary_forward_from_prepared,
 )
-from hyper_parallel.components.functional.linear_attention_convolution import fused_causal_conv1d, packed_causal_conv1d
+from hyper_parallel.components.ops import causal_conv1d
 from hyper_parallel.components.modules.attention.linear_attention_utils.cp_state_exchange import (
     NativeStateAllGather, NativeStateExchange as _NativeStateExchange,
     native_state_intervals as _native_ag_intervals, bind_cp_recompute_cache,
@@ -61,8 +61,8 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
     """KDA pure Ulysses or Ulysses plus a state protocol, sharing local layer math."""
 
     def __init__(self, *, config: Any = None, module: torch.nn.Module | None = None,
-                 module_fqn: str = "", context: Any = None, backend: str = "eager",
-                 conv_backend: str | None = None, chunk_size: int = 64, input_layout: str = "BSH",
+                 module_fqn: str = "", context: Any = None, state_backend: str | None = None,
+                 chunk_size: int = 64, input_layout: str = "BSH",
                  ulysses_degree: int | None = 1, state_cp_method: str = "p2p",
                  allgather_group_size: int = 1, p2p_head_chunks: int = 1,
                  reuse_cp_state_on_recompute: bool = False) -> None:
@@ -71,15 +71,14 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
         # Preserve the established post-A2A convolution for the degree=None request.
         # Topology is tracked separately as CP = ulysses_size * state_size.
         self.convolve_after_exchange = ulysses_degree is None
-        if conv_backend is None and not self.convolve_after_exchange:
-            conv_backend = "ascendc" if backend == "ascendc" else "eager"
+        self.state_backend = state_backend
         super().__init__(config=config, module=module,
-                         backend=backend, conv_backend=conv_backend, chunk_size=chunk_size, input_layout=input_layout)
+                         chunk_size=chunk_size, input_layout=input_layout)
         self.ulysses_degree = ulysses_degree
         self.state_cp_method = state_cp_method
         self.allgather_group_size = allgather_group_size
         self.p2p_head_chunks = p2p_head_chunks
-        if reuse_cp_state_on_recompute and backend not in ("triton", "ascendc"):
+        if reuse_cp_state_on_recompute and state_backend not in ("triton", "ascendc"):
             raise NotImplementedError("Checkpoint entry caching requires the Triton or Ascend C state backend.")
         self.reuse_cp_state_on_recompute, self._cp_entry_key = reuse_cp_state_on_recompute, object()
         self.cp_rank, self.cp_size = 0, 1
@@ -143,19 +142,21 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
         if self.state_size == 1:
             return self.run_local_core(operands, info, a_log, dt_bias)
         size, rank = self.state_size, self.state_mesh.get_local_rank()
-        if self.backend == "ascendc":
+        if self.state_backend == "ascendc":
             # FSDP may expose BF16 compute weights; native gates require FP32, as in the local core.
             return ascendc_state_kda(
                 *operands, a_log=a_log.float(), dt_bias=dt_bias.float(), lower_bound=self.lower_bound,
                 state_cp=self.state_cp, cp_mesh=self.state_mesh, sequence_info=info,
                 p2p_head_chunks=self.p2p_head_chunks,
                 reuse_cp_state_on_recompute=self.reuse_cp_state_on_recompute, cache_key=self._cp_entry_key)
-        if self.backend != "triton":
+        if self.state_backend != "triton":
             raise NotImplementedError("KDA state CP requires Triton or Ascend C; eager supports local/pure Ulysses")
         ranks = self.state_mesh.rank_list
         return triton_state_kda(
             *operands, a_log=a_log.float(), dt_bias=dt_bias.float(), lower_bound=self.lower_bound,
-            chunk_size=self.chunk_size, safe_gate=self.safe_gate,
+            # Match the local Triton path. lower_bound still controls the
+            # sigmoid transform when the fast diagonal blocks are disabled.
+            chunk_size=self.chunk_size, safe_gate=False,
             cp_group=self.state_mesh.get_group(), cp_rank=rank, cp_size=size,
             prev_rank=int(ranks[max(rank - 1, 0)]), next_rank=int(ranks[min(rank + 1, size - 1)]),
             state_cp=self.state_cp, sequence_info=info,
@@ -207,15 +208,7 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
             start = self.cp_rank * channels
             weight = conv.weight.narrow(0, start, channels)
             bias = None if conv.bias is None else conv.bias.narrow(0, start, channels)
-            if info is not None:
-                output = packed_causal_conv1d(tensor, conv, info, weight=weight, bias=bias, backend=self.conv_backend)
-            elif self.conv_backend != "eager":
-                output = fused_causal_conv1d(tensor, weight, bias, backend=self.conv_backend,
-                                             dilation=conv.dilation[0])
-            else:
-                output = torch.conv1d(tensor.transpose(1, 2), weight, bias, stride=conv.stride,
-                                  padding=conv.padding, dilation=conv.dilation, groups=channels)
-                output = F.silu(output[:, :, :tensor.shape[1]].transpose(1, 2))
+            output = causal_conv1d(tensor, weight, bias, info, dilation=conv.dilation[0])
             convolved.append(output)
         return *convolved, gate, beta
 
@@ -247,7 +240,7 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
         if self.use_short_conv:
             query, key, value = causal_convolutions_with_halo(
                 (query, key, value), (self.q_conv1d, self.k_conv1d, self.v_conv1d),
-                self.cp_context.mesh, self.cp_rank, self.cp_size, sequence_info=info, backend=self.conv_backend)
+                self.cp_context.mesh, self.cp_rank, self.cp_size, sequence_info=info)
         else:
             query, key, value = (F.silu(tensor) for tensor in (query, key, value))
         gate, beta = self.project_state_gates(hidden_states)
@@ -325,7 +318,7 @@ class KDAStateAllGather(NativeStateAllGather):
         """
         validate_kda_state_summary(state, matrix)
         # The native driver uses transport only and must not import Triton.
-        from hyper_parallel.components.functional.kimi_delta_attention_triton import (  # pylint: disable=import-outside-toplevel
+        from hyper_parallel.components.ops._linear_attention.kimi_delta_attention_triton import (  # pylint: disable=import-outside-toplevel
             merge_affine_summaries,
         )
         maps = _gather_maps(state, matrix, self.group, self.size)
@@ -344,7 +337,7 @@ class KDAStateAllGather(NativeStateAllGather):
         matrix, = cache
         validate_kda_state_summary(gradient, matrix)
         # Load optional Triton math only for this protocol implementation.
-        from hyper_parallel.components.functional.kimi_delta_attention_triton import (  # pylint: disable=import-outside-toplevel
+        from hyper_parallel.components.ops._linear_attention.kimi_delta_attention_triton import (  # pylint: disable=import-outside-toplevel
             merge_affine_summaries,
         )
         maps = _gather_maps(gradient, matrix, self.group, self.size)
@@ -417,7 +410,7 @@ class _SparseAllGatherInvocation:
         """Merge only the head document's earlier fragments and cache local M."""
         validate_kda_state_summary(state, matrix)
         # Triton math is optional for native transport-only users.
-        from hyper_parallel.components.functional.kimi_delta_attention_triton import (  # pylint: disable=import-outside-toplevel
+        from hyper_parallel.components.ops._linear_attention.kimi_delta_attention_triton import (  # pylint: disable=import-outside-toplevel
             merge_affine_summaries,
         )
         maps, rank = self.exchange_maps(torch.cat((state, matrix), dim=-1), True)
@@ -429,7 +422,7 @@ class _SparseAllGatherInvocation:
         matrix, = cache
         validate_kda_state_summary(gradient, matrix)
         # Keep the native path free of an optional Triton import.
-        from hyper_parallel.components.functional.kimi_delta_attention_triton import (  # pylint: disable=import-outside-toplevel
+        from hyper_parallel.components.ops._linear_attention.kimi_delta_attention_triton import (  # pylint: disable=import-outside-toplevel
             merge_affine_summaries,
         )
         maps, rank = self.exchange_maps(torch.cat((gradient, matrix), dim=-1), False)
@@ -474,7 +467,7 @@ class KDAStateAllGatherP2P:
         """
         validate_kda_state_summary(state, matrix)
         # The native driver borrows groups without loading these Triton scans.
-        from hyper_parallel.components.functional.kimi_delta_attention_triton import (  # pylint: disable=import-outside-toplevel
+        from hyper_parallel.components.ops._linear_attention.kimi_delta_attention_triton import (  # pylint: disable=import-outside-toplevel
             scan_kda_affine_maps,
         )
         incoming, recv_handle = self._receive(state, True)
@@ -509,7 +502,7 @@ class KDAStateAllGatherP2P:
         matrix, = cache
         validate_kda_state_summary(gradient, matrix)
         # Keep the optional Triton implementation local to the selected path.
-        from hyper_parallel.components.functional.kimi_delta_attention_triton import (  # pylint: disable=import-outside-toplevel
+        from hyper_parallel.components.ops._linear_attention.kimi_delta_attention_triton import (  # pylint: disable=import-outside-toplevel
             scan_kda_affine_maps,
         )
         incoming, recv_handle = self._receive(gradient, False)
@@ -778,14 +771,17 @@ class _KDAStateCPFunction(torch.autograd.Function):
                 # checkpoint replay skips the entire forward state exchange.
                 entry_cache.save(signature, (initial_state, state_cache))
         kernel_initial_state = initial_state if sequence_info is None else sequence_info.first_state(initial_state)
+        # Carry the FP32 entry state through the output dot. Rounding every
+        # chunk state amplifies scan-order differences in the output VJP.
         states, value_new, _ = ops.chunk_gated_delta_rule_fwd_h(
-            k=kg, w=w, u=u, gk=gate, initial_state=kernel_initial_state,
+            k=kg.float(), w=w.float(), u=u.float(), gk=gate, initial_state=kernel_initial_state,
             output_final_state=False, chunk_size=chunk_size, **recurrent_varlen,
         )
         # Local h was their last forward consumer on this stream.
         del w, u, kg, _
         output = ops.chunk_gla_fwd_o_gk(
-            q=query, v=value_new, g=gate, A=attention_qk, h=states, scale=scale, chunk_size=chunk_size, **varlen,
+            q=query.float(), v=value_new, g=gate, A=attention_qk.float(), h=states, scale=scale,
+            chunk_size=chunk_size, **varlen,
         )
         if send_handle is not None:
             send_handle.wait()
@@ -858,10 +854,14 @@ class _KDAStateCPFunction(torch.autograd.Function):
         w, u, query_gated, key_gated = ops.recompute_w_u_fwd(
             q=query, k=key, v=value, beta=beta, A=attention_kk, gk=gate, **varlen,
         )
+        # Both the local recurrence and its boundary summary must accumulate
+        # feedback without casting the incoming FP32 adjoint to BF16.
+        key_gated, w = key_gated.float(), w.float()
         states, value_new, _ = ops.chunk_gated_delta_rule_fwd_h(
-            k=key_gated, w=w, u=u, gk=gate, initial_state=kernel_initial_state, output_final_state=False,
+            k=key_gated, w=w, u=u.float(), gk=gate, initial_state=kernel_initial_state, output_final_state=False,
             chunk_size=ctx.chunk_size, **recurrent_varlen,
         )
+        states, value_new = states.to(query.dtype), value_new.to(query.dtype)
         grad_attention_qk, grad_value_local = ops.chunk_kda_bwd_dav(
             q=query, k=key, v=value_new, do=grad_output, A=attention_qk, scale=ctx.scale,
             chunk_size=ctx.chunk_size, **varlen,
