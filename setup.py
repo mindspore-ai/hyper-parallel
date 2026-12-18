@@ -19,8 +19,12 @@ import os
 import shutil
 import stat
 import platform
+import re
 import subprocess
 from importlib import import_module
+from pathlib import Path
+from urllib.parse import urlsplit
+
 from setuptools import setup, find_packages, find_namespace_packages, Distribution
 from setuptools.command.egg_info import egg_info
 from setuptools.command.build_py import build_py
@@ -40,11 +44,57 @@ def _read_requirements(requirements_path: str) -> list[str]:
         ]
 
 
-def get_readme_content() -> str:
-    """Read and return the contents of README.md for use as the package long description."""
-    pwd = os.path.dirname(os.path.realpath(__file__))
-    with open(os.path.join(pwd, 'README.md'), encoding='UTF-8') as f:
-        return f.read()
+def get_readme_content(root: Path = Path(ROOT_DIR)) -> str:
+    """Resolve README links for PyPI without modifying the source document.
+
+    Args:
+        root: Source tree or unpacked source distribution containing README.md.
+
+    Returns:
+        Markdown with repository links and direct image URLs.
+    """
+    repo = "mindspore-ai/hyper-parallel"
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    # A reference definition can point to either a document or a raw image.
+    image_labels = {
+        (label or alt).casefold()
+        for alt, label in re.findall(r"!\[([^\]\n]*)\](?!\()(?:\[([^\]\n]*)\])?", readme)
+    }
+
+    def absolute_url(target: str, *, image: bool) -> str:
+        parsed = urlsplit(target)
+        if parsed.scheme or not parsed.path or target.startswith("/"):
+            return target
+        relative = target.removeprefix("./")
+        if image:
+            return f"https://raw.githubusercontent.com/{repo}/master/{relative}"
+        view = "tree" if (root / parsed.path).is_dir() else "blob"
+        return f"https://github.com/{repo}/{view}/master/{relative}"
+
+    def resolve(match: re.Match[str]) -> str:
+        if match["srcset"]:
+            # Preserve the descriptors and spacing between image candidates.
+            return match["srcset"] + re.sub(
+                r"(^\s*|,\s*)(\S+?)(?=,\s|\s|$)",
+                lambda item: item[1] + absolute_url(item[2], image=True),
+                match["candidates"],
+            )
+        if not match["target"]:
+            return match.group()
+        prefix = match["prefix"]
+        label = match["label"]
+        image = label.casefold() in image_labels if label else prefix.startswith(("!", "src"))
+        return prefix + absolute_url(match["target"], image=image)
+
+    # Match code first so examples are copied verbatim.
+    links = (
+        r"^ {0,3}(?P<fence>```|~~~)[\s\S]*?^ {0,3}(?P=fence)[ \t]*$|`[^`\n]*`"
+        r"""|(?P<srcset>\bsrcset\s*=\s*["'])(?P<candidates>[^"']*)"""
+        r"""|(?P<prefix>!\[[^\]\n]*\]\(|\]\(|\b(?:href|src)\s*=\s*["']"""
+        r"|^ {0,3}\[(?P<label>[^\]\n]+)\]:[ \t]+)"
+        r"""(?P<target>[^"'\s)]+)"""
+    )
+    return re.sub(links, resolve, readme, flags=re.MULTILINE)
 
 
 def get_platform() -> str:

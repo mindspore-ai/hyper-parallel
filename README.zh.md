@@ -9,9 +9,9 @@
   </picture>
 
 [![WeChat 微信交流群](https://img.shields.io/badge/WeChat-64A519?style=flat&logo=wechat&logoColor=07C160)](#parallel-training-system-sig)
-[![小红书 HyperParallel（小红书号：hyperparallel）](https://img.shields.io/badge/%E5%B0%8F%E7%BA%A2%E4%B9%A6-FF2442?style=flat&logo=xiaohongshu&logoColor=white)](#xiaohongshu-qrcode)
+[![小红书 HyperParallel（小红书号：hyperparallel）](https://img.shields.io/badge/%E5%B0%8F%E7%BA%A2%E4%B9%A6-FF2442?style=flat&logo=xiaohongshu&logoColor=white)](#hyperparallel-技术博客)
 [![Document 文档中心](https://img.shields.io/badge/Document-0088CC?style=flat&logo=readthedocs&logoColor=white)](docs/index.zh.md)
-[![Papers](https://img.shields.io/badge/Papers-red?style=flat&logo=arxiv&logoColor=white)](#technical-reports)
+[![Papers](https://img.shields.io/badge/Papers-red?style=flat&logo=arxiv&logoColor=white)](#-技术报告)
   <h3>简化超节点编程 &nbsp;·&nbsp; 释放并行算力</h3>
 
   <p><a href="README.md">English</a> | <strong>简体中文</strong></p>
@@ -19,13 +19,13 @@
   <p>
     <a href="#-快速开始">快速开始</a>
     &emsp;·&emsp;
-    <a href="#supported-models">支持模型</a>
+    <a href="#-支持模型">支持模型</a>
     &emsp;·&emsp;
     <a href="docs/index.zh.md">文档中心</a>
     &emsp;·&emsp;
     <a href="docs/api/api_reference.zh.md">API 参考</a>
     &emsp;·&emsp;
-    <a href="#technical-reports">技术报告</a>
+    <a href="#-技术报告">技术报告</a>
   </p>
 </div>
 
@@ -52,7 +52,7 @@ HyperParallel 面向昇腾超节点提供分布式并行加速能力。针对资
 ## 📣 最新消息
 
 - [Nov. 26, 2026]: [HyperParallel 加速 VeOmni 昇腾训练](https://github.com/ByteDance-Seed/VeOmni)
-- [Nov, 12, 2026]: [Qwen/Qwen3-Omni-30B-A3B 模型支持](hyper_parallel/models/qwen3_omni/recipes/train.yaml)
+- [Nov, 12, 2026]: [Qwen/Qwen3-Omni-30B-A3B 模型支持](hyper_parallel/models/qwen3_omni/recipe/qwen3_omni_single.yaml)
 - [Oct. 15, 2026]: [DeepSeek-V4.1-Flash 模型支持](docs/deepseek_v41_article/README.zh.md)
 - [Oct, 9, 2026]: [moonshotai/Kimi-K2.6 模型支持](hyper_parallel/models/kimi_k26/README.zh.md)
 - [Aug. 25, 2026]: [Qwen/Qwen3-30B-A3B 模型支持](examples/training_demo/README.md#full-pretrained-model)
