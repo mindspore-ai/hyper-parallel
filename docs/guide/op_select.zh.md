@@ -26,6 +26,32 @@ ops:
 
 也可以使用 `--ops.<算子族>=<实现>` 新增或覆盖一个算子族的配置，例如 `--ops.deepseek_sparse_attention=native`。已经接入的模块和独立 PyTorch 调用均读取此配置；后续 PR 继续迁移其余模型路径。
 
+### Ascend 后端
+
+按上游要求安装所需依赖：[TileKernels](https://github.com/deepseek-ai/TileKernels#requirements)、[DeepSelect](https://github.com/deepseek-ai/DeepSelect)、[DeepGEMM-Ascend](https://github.com/deepseek-ai/DeepGEMM-Ascend) 或 [DeepEP-Ascend](https://github.com/deepseek-ai/DeepEP-Ascend)。
+例如，在满足要求的 Ascend 环境中执行 `python -m pip install git+https://github.com/deepseek-ai/TileKernels.git` 安装 TileKernels。
+
+```yaml
+ops:
+  swiglu: tile_kernels
+  mhc_pre: tile_kernels
+  mhc_post: tile_kernels
+  sinkhorn: tile_kernels
+  engram: tile_kernels
+```
+
+此配置适用于支持 TileKernels 的 SwiGLU、mHC 和 Engram 路径。mHC 和 Engram 模块族保留原有的模型参数。mHC Pre、PipelinedMhc、Engram gate 和 MegaGate 仅在对应后端显式指定为 `tile_kernels` 时切换到新实现。
+
+- `rope: tile_kernels` 适用于直接调用 `rope_interleaved`、`rope_interleaved_single` 和 `rope_cached`。使用 `rope`（`half` 变体）的模型配方应保留现有 RoPE 选型。
+- `grouped_matmul: deep_gemm` 适用于直接调用带对齐填充的 `m_grouped_gemm` 和 `k_grouped_gemm`。现有 DeepSeek 专家层调用标准 `grouped_matmul`，应保留其现有后端配置。
+- DeepSelect 支持对应的 Indexer 变体。DeepEP 通信接口位于 `hyper_parallel.distributed.expert_parallel`。
+
+这些可选计算后端在 Ascend 950 上验收。安装相应依赖后，运行以下入口，或加 `-k tile_kernels` 单验一个后端。910B 默认门禁不运行这些用例。DeepEP 需要单独在支持 UBMEM 和 URMA 的 950 多卡环境验证。
+
+```bash
+python -m pytest -v tests/torch/ops/_test_backend_precision.py::test_ascend_950_precision
+```
+
 ## 选型如何生效
 
 公共算子不接收 `backend` 参数，后端统一由 YAML 的 `ops:` 或 `ops.set_backends()` 配置。旧 `mhc_post`、`grouped_swiglu`、`causal_conv1d`、`gdn`、`kda` 的 `backend=` 调用应迁移为对应 family 配置；未配置的族统一使用 `auto`。

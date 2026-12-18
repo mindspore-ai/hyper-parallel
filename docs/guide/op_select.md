@@ -26,6 +26,32 @@ NPU and GPU training recipes can share the same `ops` settings when they use `au
 
 Use `--ops.<family>=<implementation>` to add or override a selection, for example `--ops.deepseek_sparse_attention=native`. Migrated modules and standalone PyTorch calls read this configuration; later PRs migrate the remaining model paths.
 
+### Ascend backends
+
+Install the required upstream packages: [TileKernels](https://github.com/deepseek-ai/TileKernels#requirements), [DeepSelect](https://github.com/deepseek-ai/DeepSelect), [DeepGEMM-Ascend](https://github.com/deepseek-ai/DeepGEMM-Ascend) or [DeepEP-Ascend](https://github.com/deepseek-ai/DeepEP-Ascend).
+For example, install TileKernels with `python -m pip install git+https://github.com/deepseek-ai/TileKernels.git` in a supported Ascend environment.
+
+```yaml
+ops:
+  swiglu: tile_kernels
+  mhc_pre: tile_kernels
+  mhc_post: tile_kernels
+  sinkhorn: tile_kernels
+  engram: tile_kernels
+```
+
+The example selects TileKernels for compatible SwiGLU, mHC, and Engram paths. The mHC and Engram module families keep their existing model parameters. The existing mHC Pre, PipelinedMhc, Engram gate and MegaGate module paths select the new implementation only when the corresponding backend is explicitly set to `tile_kernels`.
+
+- Use `rope: tile_kernels` for direct calls to `rope_interleaved`, `rope_interleaved_single`, and `rope_cached`. Keep the existing RoPE selection in model recipes that call `rope` (the `half` variant).
+- Use `grouped_matmul: deep_gemm` for direct calls to the padded `m_grouped_gemm` and `k_grouped_gemm`. Existing DeepSeek expert layers call the standard `grouped_matmul` variant and should keep their existing backend selection.
+- DeepSelect supports the corresponding indexer variants. DeepEP transport is exposed through `hyper_parallel.distributed.expert_parallel`.
+
+Run the optional compute backend checks on Ascend 950 with the required packages installed. Use `-k tile_kernels` to select one backend. The default 910B gate excludes these cases. Validate DeepEP separately on multiple 950 devices with UBMEM and URMA.
+
+```bash
+python -m pytest -v tests/torch/ops/_test_backend_precision.py::test_ascend_950_precision
+```
+
 ## How backend selection works
 
 Public operators do not accept a `backend` argument. Configure backends through YAML `ops:` or `ops.set_backends()`. Migrate legacy `backend=` calls for `mhc_post`, `grouped_swiglu`, `causal_conv1d`, `gdn` and `kda` to the corresponding family setting. Omitted families always use `auto`.

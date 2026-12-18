@@ -24,6 +24,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from hyper_parallel.components.ops import engram_gate, ops
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.distributed.module_binding import ParallelBinding, ParallelModuleSpec
@@ -255,6 +256,10 @@ class EngramModule(nn.Module):
     def _fuse(self, hidden_states: torch.Tensor, embeddings: torch.Tensor) -> torch.Tensor:
         """Apply the exact V4.1 WKV projection and signed-root gate."""
         key_value = self.wkv(embeddings.flatten(start_dim=-2))
+        if ops.get_backends().get("engram") == "tile_kernels":
+            return engram_gate(
+                hidden_states, key_value, self.q_weight, self.k_weight, self.clamp_value, self.eps,
+            )
         key, value = key_value.split(
             [self.hc_mult * self.hidden_size, self.hidden_size], dim=-1
         )
