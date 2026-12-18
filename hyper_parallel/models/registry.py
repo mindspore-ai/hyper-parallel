@@ -125,7 +125,6 @@ _FAMILY_DIR_ALIASES = {
     # Published model names differ from the HF configuration identities.
     "qwen4exp": "qwen3_8_flash_next",
     "qwen4exptext": "qwen3_8_flash_next",
-    "glm5next": "glm5_3_flash",
     # Wan 2.1: checkpoints keep the upstream ``wan`` model_type while the
     # family lives under ``models/wan2_1/``. The architecture spelling does
     # not strip to the model_type, so it needs its own discovery alias.
