@@ -81,6 +81,45 @@ class _PassthroughWrapper(ActivationWrapper):
         return wrapped_module(*args, **kwargs)
 
 
+class TestKeywordInputSwap(unittest.TestCase):
+    """Exercise the actual non-reentrant checkpoint saver with CPU packing hooks."""
+
+    def test_shifted_keyword_is_saved_and_replayed(self):
+        """Preserve keyword-only calls and swap just the requested tensors."""
+        class Layer(torch.nn.Module):
+            """Model a shifted residual that multiplies the previous FFN output."""
+
+            _checkpoint_swap_input_names = ("previous_output", "missing")
+
+            def forward(self, x, *, previous_output, mask):
+                calls.append(previous_output.shape)
+                return (x * previous_output) + mask
+
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                calls, saved = [], []
+                x = torch.randn(2, requires_grad=True)
+                prev = torch.randn(2, requires_grad=True)
+                mask = torch.randn(2)
+                wrapped = ckpt_wrapper(Layer(), swap_inputs=enabled)
+
+                def pack(tensor):
+                    saved.append(id(tensor))
+                    return tensor.detach().clone()
+
+                hooks = torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor)
+                with patch.object(_api_module, "_checkpoint_input_context", return_value=hooks):
+                    out = wrapped(x, previous_output=prev, mask=mask)
+                torch.testing.assert_close(out, x * prev + mask)
+                out.sum().backward()
+                self.assertEqual(len(calls), 2)
+                self.assertIn(id(x), saved)
+                self.assertEqual(id(prev) in saved, enabled)
+                self.assertNotIn(id(mask), saved)
+                torch.testing.assert_close(prev.grad, x)
+                torch.testing.assert_close(x.grad, prev)
+
+
 class TestWrapperHelpers(unittest.TestCase):
     """Unit tests for wrapper validation and overlap-tracking helpers."""
 

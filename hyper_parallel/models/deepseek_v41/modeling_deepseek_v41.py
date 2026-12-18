@@ -787,6 +787,8 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
             layer.ffn_hc = DeepseekV41PipelinedHyperConnection(layer.ffn_hc)
             layer.self_attn = DeepseekV41Attention(config, layer_idx)
             layer.forward = MethodType(_v41_decoder_layer_forward, layer)
+            # Shifted mHC carries the previous FFN output into this block.
+            layer._checkpoint_swap_input_names = ("previous_output",)
             layer.mlp.gate = DeepseekV41TopKRouter(config)
             layer.mlp.shared_experts = SharedExpertModule(
                 module=layer.mlp.shared_experts, preserve_source_layout=True,

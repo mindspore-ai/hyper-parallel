@@ -539,6 +539,19 @@ class CheckpointWrapper(ActivationWrapper):
                 self._swap_state = "backward"
 
         from hyper_parallel.core.activation_memory.api import checkpoint  # pylint: disable=C0415
+        if self.checkpoint_kwargs.get("swap_inputs"):
+            # The checkpoint saver only sees top-level positional tensors. Keep the
+            # module's keyword-only interface and avoid closing over the activations.
+            names = tuple(name for name in getattr(wrapped_module, "_checkpoint_swap_input_names", ())
+                          if isinstance(kwargs.get(name), torch.Tensor))
+            if names:
+                def invoke(*inputs: Any, **options: Any) -> Any:
+                    """Restore the selected keywords on both forward and replay."""
+                    options.update(zip(names, inputs[-len(names):]))
+                    return wrapped_module(*inputs[:-len(names)], **options)
+
+                extra = tuple(kwargs.pop(name) for name in names)
+                return checkpoint(invoke, *args, *extra, **self.checkpoint_kwargs, **kwargs)
         return checkpoint(
             wrapped_module,
             *args,
