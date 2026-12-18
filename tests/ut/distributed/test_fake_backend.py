@@ -265,28 +265,6 @@ class TestMirroredExpertTransport(unittest.TestCase):
         with self.assertRaises(ValueError):
             ep_all_to_all(torch.randn(6, 4), [4, 2], [6, 2], self._group)
 
-    def test_local_experts_fold_global_ids_onto_local_range(self):
-        from hyper_parallel.distributed.expert_parallel import experts as ep_experts
-
-        class _Experts:
-            local_expert_count = 4
-
-            def __call__(self, states, indices):
-                self.seen = indices
-                return states
-
-        class _Module:
-            experts = _Experts()
-
-        rows = torch.randn(6, 4)
-        ids = torch.tensor([0, 2, 3, 5, 6, 7], dtype=torch.int64)
-        module = _Module()
-        out = ep_experts._run_local_experts(  # pylint: disable=protected-access
-            module, rows, ids, expert_offset=4)
-        self.assertTrue(torch.equal(out, rows))
-        self.assertTrue(torch.equal(
-            module.experts.seen, torch.tensor([0, 2, 3, 1, 2, 3], dtype=torch.int64)))
-
     def test_dispatch_and_combine_keep_every_slot(self):
         from hyper_parallel.distributed.expert_parallel.ep_context import EPContext
 
@@ -329,11 +307,11 @@ class TestMirroredExpertTransport(unittest.TestCase):
         rows = torch.randn(6, 4)
         indices = torch.tensor([[0], [2], [3], [5], [6], [7]], dtype=torch.int64)
         out = ep_experts._run_ep_local_experts(  # pylint: disable=protected-access
-            _Module(), rows, indices, [3, 3], [3, 3], self._group, expert_offset=0)
+            _Module(), rows, indices, [3, 3], [3, 3], self._group, expert_offset=4)
         self.assertEqual(out.shape, rows.shape)
         self.assertEqual(seen["rows"], rows.shape[0])
-        self.assertGreaterEqual(int(seen["indices"].min()), 0)
-        self.assertLess(int(seen["indices"].max()), _Experts.local_expert_count)
+        self.assertTrue(torch.equal(
+            seen["indices"], torch.tensor([0, 2, 3, 1, 2, 3], dtype=torch.int64)))
 
 
 @unittest.skipUnless(HAS_TORCH, "torch is not installed")
