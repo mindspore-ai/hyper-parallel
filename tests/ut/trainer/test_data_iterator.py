@@ -201,3 +201,72 @@ class TestBackgroundPrefetcher(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_step_gc_scope_restores_caller_state_on_failure():
+    """A training error must not leave cyclic GC disabled in the embedding process."""
+    import gc
+    from types import SimpleNamespace
+    from hyper_parallel.trainer.callbacks.garbage_collection_callback import step_gc_scope
+
+    prior = gc.isenabled()
+    trainer = SimpleNamespace(config=SimpleNamespace(training=SimpleNamespace(step_only_gc=True)))
+
+    @step_gc_scope
+    def run(_trainer):
+        assert not gc.isenabled()
+        raise RuntimeError("intentional")
+
+    try:
+        for enabled in (False, True):
+            (gc.enable if enabled else gc.disable)()
+            try:
+                run(trainer)
+            except RuntimeError as error:
+                assert str(error) == "intentional"
+            assert gc.isenabled() == enabled
+    finally:
+        (gc.enable if prior else gc.disable)()
+
+
+def test_background_depth_is_bounded_and_positive():
+    """Reject Queue's implicit unlimited size and preserve the default."""
+    from hyper_parallel.trainer.config.data import DataLoaderConfig
+
+    assert DataLoaderConfig(target=None).background_prefetch_depth == 1
+    for bad in (True, 0, -1, 1.5):
+        try:
+            DataLoaderConfig(target=None, background_prefetch_depth=bad)
+        except ValueError as error:
+            assert "background_prefetch_depth" in str(error)
+        else:
+            raise AssertionError("accepted invalid prefetch depth")
+
+
+def test_prefetch_depth_restores_consumed_position():
+    """Queued items must not advance a checkpoint past the consumed minibatch."""
+    class Loader:
+        def __init__(self, index=0):
+            self.index = index
+
+        def __iter__(self):
+            while self.index < 12:
+                self.index += 1
+                yield self.index
+
+        def state_dict(self):
+            return {"index": self.index}
+
+    for depth in (1, 2, 4):
+        stream = HyperIter(Loader(), use_background_prefetcher=True, maxsize=depth)
+        try:
+            assert [next(stream) for _ in range(3)] == [1, 2, 3]
+            saved = stream.state_dict()
+            assert saved == {"index": 3}
+        finally:
+            assert stream.stop()
+        resumed = HyperIter(Loader(**saved), use_background_prefetcher=True, maxsize=depth)
+        try:
+            assert list(resumed) == list(range(4, 13))
+        finally:
+            assert resumed.stop()

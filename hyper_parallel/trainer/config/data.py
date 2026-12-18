@@ -89,6 +89,12 @@ class DataLoaderConfig:
     data_rearrange_map: Any = None
     data_sharding: bool = False
     use_background_prefetcher: bool = False
+    background_prefetch_depth: int = 1
+
+    def __post_init__(self) -> None:
+        """Prevent unbounded or fractional prefetch queues."""
+        if type(self.background_prefetch_depth) is not int or self.background_prefetch_depth < 1:
+            raise ValueError("background_prefetch_depth must be a positive integer")
 
     def build(self, **runtime_kwargs: Any) -> Any:
         """Build the DataLoader target with runtime Dataset arguments."""
@@ -117,4 +123,6 @@ class DataLoaderConfig:
         config["data_rearrange_map"] = _serialize_config_value(self.data_rearrange_map)
         config["data_sharding"] = self.data_sharding
         config["use_background_prefetcher"] = self.use_background_prefetcher
+        if self.background_prefetch_depth != 1:
+            config["background_prefetch_depth"] = self.background_prefetch_depth
         return config

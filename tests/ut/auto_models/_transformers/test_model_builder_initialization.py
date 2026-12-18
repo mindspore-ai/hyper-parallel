@@ -56,11 +56,13 @@ class _ModelWithNativeInitialization(nn.Module):
 class ModelBuilderInitializationTest(unittest.TestCase):
     """Materialization reset hooks should run on the real module once."""
 
-    def test_partition_factory_follows_configuration(self) -> None:
-        """The enabled switch alone controls injection, regardless of replacement arguments."""
-        for enabled in (False, True):
-            with self.subTest(enabled=enabled):
+    def test_partition_factory_follows_configuration_and_weight_owners(self) -> None:
+        """Use aligned sharding for enabled policies or installed quantized weights."""
+        for enabled, installed in ((False, False), (False, True), (True, False)):
+            with self.subTest(enabled=enabled, installed=installed):
                 model = nn.Linear(4, 4)
+                if installed:
+                    model.quantized_parameter_specs = lambda: (("weight", None, "row"),)
                 setup = SimpleNamespace(
                     module_replacement_requests=(SimpleNamespace(kwargs={"weight_format": "mxfp8"}),),
                     module_replacements=(SimpleNamespace(static_arguments={"low_precision_dtype_scheme": "mx"}),),
@@ -68,12 +70,12 @@ class ModelBuilderInitializationTest(unittest.TestCase):
                 model._hp_module_build_context = build_module_context(
                     setup, low_precision_config=SimpleNamespace(enabled=enabled),
                 )
-                with patch.object(model, "modules", side_effect=AssertionError("Must use configuration")), patch(
+                with patch(
                     "hyper_parallel.models._transformers.model_builder._apply_fsdp2", return_value=model,
                 ) as apply_fsdp:
                     model_builder._apply_fsdp2_with_external(model, object(), None, None)
                 kwargs = apply_fsdp.call_args.kwargs
-                if enabled:
+                if enabled or installed:
                     self.assertIs(kwargs["placement_factory"], build_quantized_shard_placement)
                 else:
                     self.assertIsNone(kwargs["placement_factory"])

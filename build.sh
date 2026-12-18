@@ -22,11 +22,13 @@ function die() {
 }
 
 if [[ $# -eq 1 && ( "$1" == -h || "$1" == --help ) ]]; then
-    echo "Usage: bash build.sh [-h|--help]"
-    echo "Build the indexed Dataset C++ helper and package HyperParallel."
+    echo "Usage: bash build.sh [--moonep-plan|-h|--help]"
+    echo "Build the indexed Dataset helper, MoonEP CPU routing compiler and optional A3 routing extension."
     exit 0
 fi
-[[ $# -eq 0 ]] || die "Unknown option '$1'. Run bash build.sh --help."
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --moonep-plan ) ]]; then
+    die "Unknown options '$*'. Run bash build.sh --help."
+fi
 PYTHON_BIN=$(command -v python) || die "Python is unavailable in the active PATH."
 UV_BIN=$(command -v uv) || die "Install uv and make it available on PATH to build the wheel."
 cd "${PROJECT_ROOT}"
@@ -34,6 +36,16 @@ mkdir -p "${PAYLOAD_STAGING_ROOT}" "${NATIVE_ROOT}/logs"
 trap 'rm -rf "${PAYLOAD_STAGING_ROOT}"' EXIT
 bash hyper_parallel/data/offline/build.sh --stage-only 2>&1 | tee "${NATIVE_ROOT}/logs/offline.log"
 cp -a "${NATIVE_ROOT}/components/offline/hyper_parallel/." "${PAYLOAD_STAGING_ROOT}/"
+# The CPU compiler does not depend on the optional A3 device extension.
+MOONEP_ROUTING="distributed/expert_parallel/moonep/routing"
+mkdir -p "${PAYLOAD_STAGING_ROOT}/${MOONEP_ROUTING}"
+"${CXX:-g++}" -std=c++17 -O3 -shared -fPIC -Wl,-z,relro,-z,now,-z,noexecstack \
+    "hyper_parallel/${MOONEP_ROUTING}/csrc/host_ep8.cpp" \
+    -o "${PAYLOAD_STAGING_ROOT}/${MOONEP_ROUTING}/libhp_moonep_host.so"
+if [[ ${1:-} == --moonep-plan ]]; then
+    "${PYTHON_BIN}" hyper_parallel/distributed/expert_parallel/moonep/routing/build_plan.py \
+        "${PAYLOAD_STAGING_ROOT}" 2>&1 | tee "${NATIVE_ROOT}/logs/moonep-plan.log"
+fi
 
 rm -rf "${PAYLOAD_ROOT}"
 mkdir -p "$(dirname "${PAYLOAD_ROOT}")"

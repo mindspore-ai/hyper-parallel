@@ -16,8 +16,8 @@
 
 from __future__ import annotations
 
-import warnings
 from typing import Any
+import warnings
 
 from torch import nn
 
@@ -69,6 +69,10 @@ def validate_grouped_experts(
 ) -> None:
     """Validate expert ownership and backend-specific transport options."""
     del context
+    if not member.selectors["moonep"] and (
+            member.arguments.get("execution_backend", "collective_autograd") != "collective_autograd"
+            or member.arguments.get("execution_options")):
+        raise ValueError("MoonEP execution backend/options require moonep=True")
     if not isinstance(member.arguments.get("overlap_shared_expert", True), bool):
         raise ValueError("overlap_shared_expert must be bool")
     if module is not None and not isinstance(module, GroupedExpertsModule):
@@ -123,6 +127,7 @@ def GroupedExperts(  # pylint: disable=invalid-name
     capacity_growth_factor: float | None = None, moonep_replica_capacity: int | None = None,
     use_mxfp8: bool = False, fused: bool = False,
     weight_format: str = "", act_format: str = "", is_fake_quantize: bool = False,
+    execution_backend: str = "collective_autograd", execution_options: dict | None = None,
 ) -> nn.Module:
     """Construct the local/EP/MoonEP/Mega/low-precision member through the shared builder.
 
@@ -141,6 +146,8 @@ def GroupedExperts(  # pylint: disable=invalid-name
         initial_capacity_factor: Mega push receive-capacity factor; None uses the backend default.
         capacity_growth_factor: Mega push growth factor; None uses the backend default.
         moonep_replica_capacity: Maximum remote expert rows per rank; None means E/EP.
+        execution_backend: MoonEP collective strategy or upstream MegaMoE.
+        execution_options: Explicit MoonEP policy and transport options.
         use_mxfp8: Explicit MXFP8 selector when not using a named dtype scheme.
         fused: Select fused MXFP8 SwiGLU dual-axis quantization when paired with MXFP8.
         weight_format: Quantized weight format selector injected from a dtype scheme.
@@ -154,7 +161,8 @@ def GroupedExperts(  # pylint: disable=invalid-name
                         dispatch_mode=dispatch_mode, initial_capacity_factor=initial_capacity_factor,
                         capacity_growth_factor=capacity_growth_factor, moonep_replica_capacity=moonep_replica_capacity,
                         use_mxfp8=use_mxfp8, fused=fused, weight_format=weight_format,
-                        act_format=act_format, is_fake_quantize=is_fake_quantize)
+                        act_format=act_format, is_fake_quantize=is_fake_quantize,
+                        execution_backend=execution_backend, execution_options=execution_options)
 
 
 register_module_family(ModuleFamily(

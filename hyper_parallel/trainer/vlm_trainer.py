@@ -22,8 +22,10 @@ from typing import Any, Dict, Iterator, Optional
 
 import torch
 
+from hyper_parallel.trainer.callbacks.garbage_collection_callback import step_gc_scope
+from hyper_parallel.trainer.runtime.data_iterator import HyperIter
 from hyper_parallel.trainer.runtime.timers import get_timers
-from hyper_parallel.data.batching import calculate_num_micro_batches
+from hyper_parallel.data.batching import OmniPackingLoader, calculate_num_micro_batches
 from hyper_parallel.data.batching.get_batch import OmniParallelBatch
 from hyper_parallel.data.omni import OmniDataTransform
 from hyper_parallel.data.omni.metadata import vlm_sample_metadata
@@ -369,33 +371,50 @@ class VLMTrainer:
     def _create_data_iterator(self) -> Optional[Iterator[Any]]:
         """Construct the native iterator before consuming this epoch's data."""
         loader = self.base.train_dataloader
+        self.base.data_iterator = None
+        if (isinstance(loader, OmniPackingLoader)
+                and not isinstance(loader.source_dataloader, DistributedDataLoader)
+                and self.base.config.dataloader.use_background_prefetcher
+                # Repeating loaders retain a live source cursor across epochs.
+                and (not loader.repeat or self.base.train_epochs == 1)):
+            # Checkpoints must see the consumed cursor, even after the worker stops.
+            self.base.data_iterator = HyperIter(
+                loader, use_background_prefetcher=True,
+                maxsize=getattr(self.base.config.dataloader, "background_prefetch_depth", 1),
+            )
+            return self.base.data_iterator
         return iter(loader) if loader is not None else None
 
     def _train_epoch(self, epoch: int, balanced_loader: bool) -> bool:
         """Run complete optimizer steps and report actual Dataset exhaustion."""
         data_iterator = self._create_data_iterator()
-        start_step = self.base.state.global_step - epoch * self.base.train_steps
-        train_steps = min(self.base.train_steps, self.base.train_iters - epoch * self.base.train_steps)
+        try:
+            start_step = self.base.state.global_step - epoch * self.base.train_steps
+            train_steps = min(self.base.train_steps, self.base.train_iters - epoch * self.base.train_steps)
 
-        if balanced_loader:
-            start_step = 0
-            train_steps = self.base.train_iters - self.base.state.global_step
+            if balanced_loader:
+                start_step = 0
+                train_steps = self.base.train_iters - self.base.state.global_step
 
-        for _ in range(start_step, train_steps):
-            try:
-                self.train_step(data_iterator)
-            except StopIteration:
-                optimizers = self.base.optimizer
-                for optimizer in optimizers if isinstance(optimizers, list) else [optimizers]:
-                    optimizer.zero_grad()
-                logger.info(
-                    "epoch:%s Dataloader finished with drop_last %s", epoch, self.base.config.dataloader.drop_last
-                )
-                return True
+            for _ in range(start_step, train_steps):
+                try:
+                    self.train_step(data_iterator)
+                except StopIteration:
+                    optimizers = self.base.optimizer
+                    for optimizer in optimizers if isinstance(optimizers, list) else [optimizers]:
+                        optimizer.zero_grad()
+                    logger.info(
+                        "epoch:%s Dataloader finished with drop_last %s", epoch, self.base.config.dataloader.drop_last
+                    )
+                    return True
 
-        return False
+            return False
+        finally:
+            if isinstance(data_iterator, HyperIter) and not data_iterator.stop():
+                raise RuntimeError("VLM prefetch worker is still using the epoch loader")
 
     @recovery_train_loop
+    @step_gc_scope
     def train(self) -> None:
         """Run the VLM training loop."""
         try:

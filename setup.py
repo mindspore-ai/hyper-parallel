@@ -127,7 +127,7 @@ class BuildPy(build_py):
     """Build py files."""
 
     def run(self) -> None:
-        """Build Python sources and copy the explicitly prepared indexed helper."""
+        """Build Python sources and copy explicitly prepared native components."""
         if self.editable_mode:
             return
         shutil.rmtree(self.build_lib, ignore_errors=True)
@@ -141,11 +141,10 @@ class BuildPy(build_py):
                     native_payload,
                 )
             else:
-                shutil.copytree(
-                    os.path.join(native_payload, "data", "offline"),
-                    os.path.join(target_lib_dir, "data", "offline"),
-                    dirs_exist_ok=True,
-                )
+                for component in ("data/offline", "distributed/expert_parallel/moonep/routing"):
+                    source = os.path.join(native_payload, component)
+                    if os.path.isdir(source):
+                        shutil.copytree(source, os.path.join(target_lib_dir, component), dirs_exist_ok=True)
                 logger.info("Copied optional native payload from %s", native_payload)
         else:
             logger.info("No native payload selected; assembling a core-only wheel.")

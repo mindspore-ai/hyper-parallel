@@ -16,7 +16,7 @@
 
 import sys
 import unittest
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -315,6 +315,37 @@ class TestSparseLightningIndexerKL(unittest.TestCase):
         self.assertEqual(metadata_modes, [0, 0])
         self.assertEqual(forward_modes, [0, 0])
         self.assertEqual(backward_modes, [0, 0])
+
+    def test_packed_prediction_check_and_document_local_recovery(self):
+        """One packed check preserves padding and recovery in every local key bank."""
+        generator = torch.Generator().manual_seed(93)
+        plan = SimpleNamespace(q_lengths=(4, 2, 5), k_lengths=(3, 6, 4))
+        query = torch.randn(11, 2, 8, generator=generator)
+        key = torch.randn(13, 8, generator=generator)
+        weights = torch.randn(11, 2, generator=generator)
+        ids = torch.tensor([0, 2, 1, -1]).expand(11, 1, 4).clone()
+        ids[1] = -1
+        ids[4, 0, 0] = 5
+        for row in (None, 0, 4, 10):
+            with self.subTest(row=row):
+                pred = torch.rand(11, 1, 4, generator=generator)
+                pred[ids < 0] = 0
+                if row is not None:
+                    pred[row, 0, 0] = 0
+                expected = []
+                q_start = k_start = 0
+                for q_len, k_len in zip(plan.q_lengths, plan.k_lengths):
+                    part = slice(q_start, q_start + q_len)
+                    expected.append(_stable_prediction_log(
+                        pred[part, 0][None], query[part][None], key[k_start:k_start + k_len][None],
+                        weights[part][None], ids[part, 0][None], 2,
+                    )[0])
+                    q_start += q_len
+                    k_start += k_len
+                with patch.object(kl_ops, "_stable_prediction_log", wraps=_stable_prediction_log) as fallback:
+                    actual = kl_ops._tnd_prediction_log(pred, query, key, weights, ids, plan, 2)
+                    self.assertEqual(fallback.call_count, 0 if row is None else 3)
+                torch.testing.assert_close(actual, torch.cat(expected), atol=0, rtol=0)
 
     def test_underflow_recovery_ignores_invalid_slots_and_empty_rows(self):
         """Only valid zero probabilities need stable recomputation."""

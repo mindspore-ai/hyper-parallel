@@ -1026,6 +1026,7 @@ class AllReduceParamGroup:
         self.reduce_op = reduce_op
         self.replicate_world_size = replicate_group.size() if replicate_group else 1
         self.fused_buffer: Optional[torch.Tensor] = None
+        self.uses_reduce_scatter_output = False
         self.param_offsets: List[int] = []
         self.param_numels: List[int] = []
         self.all_reduce_handle: Optional[dist.Work] = None
@@ -1048,12 +1049,30 @@ class AllReduceParamGroup:
         return aligned_total_bytes // element_size
 
     def allocate_fused_buffer(self, device: torch.device) -> None:
-        """Allocate and zero the fused all-reduce buffer."""
-        self.fused_buffer = torch.zeros(
-            self.compute_aligned_layout(),
-            dtype=self.reduce_dtype,
-            device=device,
-        )
+        """Bind a compatible grouped RS output or allocate the replica buffer."""
+        size = self.compute_aligned_layout()
+        self.fused_buffer = self._shared_reduce_scatter_output(size)
+        self.uses_reduce_scatter_output = self.fused_buffer is not None
+        if self.fused_buffer is None:
+            self.fused_buffer = torch.zeros(size, dtype=self.reduce_dtype, device=device)
+
+    def _shared_reduce_scatter_output(self, size: int) -> Optional[torch.Tensor]:
+        """Check that every parameter already occupies the required replica view."""
+        contexts = [getattr(parameter, "reduce_scatter_comm_ctx", None) for parameter in self.hsdp_params]
+        shared = getattr(contexts[0], "shared", None)
+        if shared is None or shared.output.numel() != size or shared.output.dtype != self.reduce_dtype:
+            return None
+        output = shared.output
+        if not output.is_contiguous():
+            return None
+        for context, offset, numel in zip(contexts, self.param_offsets, self.param_numels):
+            if getattr(context, "shared", None) is not shared:
+                return None
+            view = context.reduce_scatter_output
+            if (view is None or view.numel() != numel or not view.is_contiguous()
+                    or view.data_ptr() != output.data_ptr() + offset * output.element_size()):
+                return None
+        return output
 
     def get_param_buffer_view(self, index: int) -> torch.Tensor:
         """Return one parameter's padded communication view."""

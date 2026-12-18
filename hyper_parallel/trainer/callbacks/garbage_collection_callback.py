@@ -15,11 +15,29 @@
 """Periodic Python and accelerator garbage collection callback."""
 
 import gc
+from functools import wraps
 from typing import Any
 
 from hyper_parallel.trainer.runtime.device import empty_cache, get_device_type
 
 from .base import Callback, TrainerState
+
+
+def step_gc_scope(train):
+    """Leave collection to the existing step callback and restore GC even on abort."""
+    @wraps(train)
+    def wrapped(self, *args, **kwargs):
+        owner = getattr(self, "base", self)
+        training = getattr(getattr(owner, "config", None), "training", None)
+        if getattr(training, "step_only_gc", False) is not True or not gc.isenabled():
+            return train(self, *args, **kwargs)
+        gc.collect()
+        gc.disable()
+        try:
+            return train(self, *args, **kwargs)
+        finally:
+            gc.enable()
+    return wrapped
 
 
 class GarbageCollectionCallback(Callback):

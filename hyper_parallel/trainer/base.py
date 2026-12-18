@@ -100,6 +100,7 @@ from hyper_parallel.components.optim.mixed_precision_optimizer import (
 from hyper_parallel.components.optim.quantized_parameters import prepare_quantized_parameters
 from hyper_parallel.trainer.runtime import fsdp as fsdp_runtime
 from hyper_parallel.trainer.runtime import model_integration as model_integration_runtime
+from hyper_parallel.trainer.callbacks.garbage_collection_callback import step_gc_scope
 from hyper_parallel.trainer.runtime.data_iterator import HyperIter
 from hyper_parallel.trainer.runtime.logging import enable_third_party_logging
 from hyper_parallel.trainer.runtime.memory import empty_cache, print_device_mem_info
@@ -1661,11 +1662,13 @@ class BaseTrainer(Stateful, ABC):
             self.data_iterator = HyperIter(
                 self.train_dataloader,
                 use_background_prefetcher=self.config.dataloader.use_background_prefetcher,
+                maxsize=getattr(self.config.dataloader, "background_prefetch_depth", 1),
             )
         self.state.epoch = epoch
         self.on_epoch_begin()
 
     @recovery_train_loop
+    @step_gc_scope
     def train(self) -> None:
         """Run the configured training loop."""
         offload_context = getattr(self, "hyper_offload_context", None)
@@ -1675,6 +1678,7 @@ class BaseTrainer(Stateful, ABC):
             self.data_iterator = HyperIter(
                 self.train_dataloader,
                 use_background_prefetcher=config.dataloader.use_background_prefetcher,
+                maxsize=getattr(config.dataloader, "background_prefetch_depth", 1),
             )
             logger.info(
                 "Rank%s Start training. Global step: %s. Train iters: %s. Start epoch: %s. Train epochs: %s.",

@@ -76,11 +76,31 @@ def _same_storage_location(left: torch.Tensor, right: torch.Tensor) -> bool:
 
 
 @dataclass
+class SharedReduceScatter:
+    """Hold the input and completion shared by a module's reduced parameter views."""
+
+    input: Optional[torch.Tensor]
+    output: torch.Tensor
+    work: Optional[dist.Work]
+    divisor: int
+
+    def wait(self) -> None:
+        """Make the whole result readable before releasing the communication input."""
+        if self.work is not None:
+            self.work.wait()
+            self.work = None
+            if self.divisor > 1:
+                self.output.div_(self.divisor)
+            self.input = None
+
+
+@dataclass
 class ReduceScatterCommCtx:
     """Per-parameter reduce-scatter output and asynchronous work."""
 
     reduce_scatter_output: Optional[torch.Tensor] = None
     reduce_scatter_handle: Optional[dist.Work] = None
+    shared: Optional[SharedReduceScatter] = None
 
 
 @dataclass
@@ -449,6 +469,9 @@ class HSDPParamV2:
             return self.unsharded_accumulated_grad_data.dtype
         if self.unsharded_param.grad is not None:
             return self.unsharded_grad_data.dtype
+        output = self.reduce_scatter_comm_ctx.reduce_scatter_output
+        if output is not None:
+            return output.dtype
         return self.param_dtype or self.orig_dtype
 
     def wait_reduce_scatter(self) -> None:
@@ -457,7 +480,11 @@ class HSDPParamV2:
         The current gradient slots belong to a later backward and must remain
         untouched. Results stay in ``reduce_scatter_comm_ctx`` until consumed.
         """
-        if self.reduce_scatter_comm_ctx.reduce_scatter_handle is not None:
+        context = self.reduce_scatter_comm_ctx
+        if context.shared is not None:
+            context.shared.wait()
+            context.shared = None
+        if context.reduce_scatter_handle is not None:
             self.reduce_scatter_comm_ctx.reduce_scatter_handle.wait()
             self._grad.untyped_storage().resize_(0)
             self._grad = None
@@ -1161,7 +1188,11 @@ class HSDPParamV2:
             if len(self.unsharded_param_buffers) == 0:
                 self.unsharded_param_buffers = [all_gather_input]
             elif self.unsharded_param_buffers[0] is not all_gather_input:
-                # if param_dtype cast or tensor.to caused by cpu_offload
+                # Extension payloads may grow when backward needs another axis.
+                if self.uses_fsdp_extension:
+                    self.init_unsharded_param_buffers(
+                        [all_gather_input.numel()], [all_gather_input.dtype], 1, all_gather_input.device,
+                    )
                 self.alloc_unsharded_param_buffers()
                 _copy_without_bumping_version(self.unsharded_param_buffers[0], all_gather_input)
             self.allgather_comm_ctx.allgather_output = None

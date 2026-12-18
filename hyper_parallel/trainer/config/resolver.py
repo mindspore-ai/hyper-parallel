@@ -745,6 +745,7 @@ def _resolve_dataloader_config(node: object, *, path: str) -> DataLoaderConfig:
         bool,
         path=f"{path}.data_sharding",
     )
+    background_prefetch_depth = target_node.pop("background_prefetch_depth", 1)
     use_background_prefetcher = normalize_value(
         target_node.pop("use_background_prefetcher", False),
         bool,
@@ -774,6 +775,7 @@ def _resolve_dataloader_config(node: object, *, path: str) -> DataLoaderConfig:
         data_rearrange_map=data_rearrange_map,
         data_sharding=data_sharding,
         use_background_prefetcher=use_background_prefetcher,
+        background_prefetch_depth=background_prefetch_depth,
     )
 
 

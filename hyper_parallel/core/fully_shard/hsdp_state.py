@@ -34,6 +34,7 @@ from hyper_parallel.core.fully_shard.utils import (
     SourceShardMetaInfo,
 )
 from hyper_parallel.core.fully_shard.hsdp_param import HSDPParamV2
+from hyper_parallel.core.fully_shard.hsdp_scheduler import _resolve_module_hook
 from hyper_parallel.core.fully_shard.param_group import HSDPParamGroup, AllReduceParamGroup
 from hyper_parallel.tools.dryrun.simulation import is_device_runtime_simulated
 
@@ -310,6 +311,7 @@ class HSDPStateV2:
         for hsdp_param in self.hsdp_params:
             hsdp_param.accumulate_unsharded_grad_if_needed()
         if not self.reduce_grads:
+            self._reduce_module_gradients()
             if self.reshard_after_backward:
                 self.shard()
             for hsdp_param in self.hsdp_params:
@@ -318,7 +320,7 @@ class HSDPStateV2:
         if self.reshard_after_backward:
             # Reshard before gradient communication to reduce backward memory peak.
             self.shard()
-        if not self.comm_fusion_policy.enable_comm_fusion:
+        if not self.comm_fusion_policy.enable_comm_fusion or self._has_module_gradient_reducer():
             prev_group = []
             if len(self.scheduler_ctx.pre_reduce_scatter_params) >= self.scheduler_ctx.reduce_interval:
                 prev_group = self._wait_prev_reduce_scatter()
@@ -339,6 +341,7 @@ class HSDPStateV2:
         if self.reshard_after_backward:
             self.shard()
         if not self.reduce_grads:
+            self._reduce_module_gradients()
             for hsdp_param in self.hsdp_params:
                 hsdp_param.to_accumulated_grad_if_needed()
 
@@ -350,6 +353,17 @@ class HSDPStateV2:
             self._wait_prev_reduce_scatter_without_all_reduce()
         return groups
 
+    def _has_module_gradient_reducer(self) -> bool:
+        return getattr(self, "_module_reduce_gradients_hook", None) is not None
+
+    def _reduce_module_gradients(self) -> tuple:
+        hook_ref = getattr(self, "_module_reduce_gradients_hook", None)
+        hook = hook_ref() if hook_ref is not None else None
+        if hook is None:
+            return ()
+        with torch.profiler.record_function("fsdp::gradient_delivery"):
+            return hook(self)
+
     def issue_reduce_scatter_for_current_module(self) -> None:
         """Issue and queue ReduceScatter for the current module's parameters.
 
@@ -358,11 +372,19 @@ class HSDPStateV2:
         2. For params with all_reduce needs: allocate fused buffer and issue reduce_scatter
            into aligned views, enabling zero-copy fused all_reduce later.
         """
-        # Collect parameters that need gradient reduction
-        params_to_reduce = []
+        if self._has_module_gradient_reducer():
+            # PP can reach the same module again while its previous result occupies the slot.
+            while any(param.reduce_scatter_comm_ctx.reduce_scatter_output is not None for param in self.hsdp_params):
+                if not self.scheduler_ctx.pre_reduce_scatter_params:
+                    raise RuntimeError("Module ReduceScatter output is missing from the FSDP queue")
+                self.issue_prev_fused_all_reduce(self._wait_prev_reduce_scatter())
+                self._wait_prev_reduce_scatter_without_all_reduce()
+        supplied = self._reduce_module_gradients()
+        params_to_reduce = list(supplied)
         for hsdp_param in self.hsdp_params:
             skip_param = (
-                not hasattr(hsdp_param, "_unsharded_param")
+                hsdp_param in supplied
+                or not hasattr(hsdp_param, "_unsharded_param")
                 or not hsdp_param.unsharded_param_buffers
                 or not hsdp_param.sharded_param.requires_grad
             )
@@ -391,9 +413,8 @@ class HSDPStateV2:
                     self,
                     hsdp_param,
                 )
-                hsdp_param.reduce_scatter_grad(
-                    reduce_op=self.reduce_op_type,
-                )
+                if hsdp_param not in supplied:
+                    hsdp_param.reduce_scatter_grad(reduce_op=self.reduce_op_type)
                 params_without_all_reduce.append(hsdp_param)
 
         # Handle params that need all_reduce (HSDP with multiple replicas)
@@ -417,11 +438,11 @@ class HSDPStateV2:
                 hsdp_params,
             )
             for idx, hsdp_param in enumerate(hsdp_params):
-                buffer_view = group.get_param_buffer_view(idx)
-                hsdp_param.reduce_scatter_grad(
-                    reduce_op=self.reduce_op_type,
-                    output_buffer=buffer_view,
-                )
+                if hsdp_param not in supplied:
+                    hsdp_param.reduce_scatter_grad(
+                        reduce_op=self.reduce_op_type,
+                        output_buffer=group.get_param_buffer_view(idx),
+                    )
 
             all_reduce_groups.append(group)
 
@@ -445,9 +466,12 @@ class HSDPStateV2:
                     self,
                     prev_group.hsdp_params,
                 )
-                for hsdp_param in prev_group.hsdp_params:
+                for idx, hsdp_param in enumerate(prev_group.hsdp_params):
+                    shared = getattr(hsdp_param.reduce_scatter_comm_ctx, "shared", None) is not None
                     reduced_grad = hsdp_param.reduce_scatter_output()
                     hsdp_param.all_reduce_source_replicate_grad_inplace(reduced_grad, torch.distributed.ReduceOp.SUM)
+                    if shared and not prev_group.uses_reduce_scatter_output:
+                        prev_group.get_param_buffer_view(idx).copy_(reduced_grad)
                     hsdp_param.clear_reduce_scatter_output()
             return prev_groups
         return []
@@ -594,6 +618,8 @@ class HSDPStateV2:
             self.hsdp_params,
         )
         if not self.is_shard:
+            if not async_op:
+                self._notify_home_ready()
             return
 
         if self.comm_fusion_policy.enable_comm_fusion and self.param_group is not None:
@@ -621,6 +647,7 @@ class HSDPStateV2:
             self.hsdp_params,
         )
         if not self.is_shard:
+            self._notify_home_ready()
             return
 
         if self.comm_fusion_policy.enable_comm_fusion and self.param_group is not None:
@@ -629,6 +656,13 @@ class HSDPStateV2:
             for param in self.hsdp_params:
                 param.wait_for_unshard()
         self.is_shard = False
+        self._notify_home_ready()
+
+    def _notify_home_ready(self) -> None:
+        """Notify the module at demand, including when its home weights are already installed."""
+        hook = _resolve_module_hook(getattr(self, "_module_post_unshard_hook", None))
+        if hook is not None:
+            hook(self)
 
     def set_gradient_scaling_factor(self, factor):
         """Propagate the gradient scaling factor to the layer that applies it.
