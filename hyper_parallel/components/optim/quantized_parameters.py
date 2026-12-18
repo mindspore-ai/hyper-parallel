@@ -73,7 +73,7 @@ def build_quantized_shard_placement(
 def _validate_layout(full_name: str, state: Any, owner: Any) -> None:
     """Reject layouts whose local requantization cannot preserve global scale blocks."""
     if state.comm_fusion_policy.enable_comm_fusion:
-        raise ValueError("Quantized parameter gathering currently requires fsdp_config.comm_fusion=false")
+        raise ValueError(f"{full_name}: quantized parameter gathering requires comm_fusion=False for its FSDP unit")
     if owner.offload_to_cpu:
         raise ValueError("Quantized parameter gathering does not yet support parameter CPU offload")
     if owner.hsdp_placement.dim != 0:

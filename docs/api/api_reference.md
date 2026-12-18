@@ -53,6 +53,24 @@ class HSDPModule
 
 HSDPModule encapsulates core HSDP parameter sharding logic, including parameter unshard/reshard and gradient synchronization.
 
+#### Selective communication fusion
+
+In an eager Trainer recipe, `comm_fusion_modules` enables fusion for existing FSDP wrapping units.
+Use `root` for the root unit, `class:<Name>` for an exact module class, or `fqn:<path>` for an exact module path.
+Each selector must match a wrapping unit. With global `comm_fusion: true`, all units use fusion.
+
+```yaml
+fsdp_config:
+  comm_fusion: false
+  comm_fusion_modules: [root, "class:SelfAttention"]
+  reduce_scatter_wait_depth: 2
+```
+
+This example assumes `SelfAttention` modules are independently wrapped.
+`reduce_scatter_wait_depth` controls how many subsequent FSDP units can overlap a gradient reduce-scatter.
+Omitting it keeps the root's default of one. A value of zero waits immediately after submitting the reduce-scatter.
+When calling `fully_shard` directly, set the same depth with `root.set_reduce_comm_interval(depth)` before the first forward.
+
 ---
 
 ### `hsdp_sync_stream`

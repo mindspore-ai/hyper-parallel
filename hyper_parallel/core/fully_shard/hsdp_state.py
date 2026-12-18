@@ -16,7 +16,7 @@
 # pylint: disable=protected-access
 
 from collections import defaultdict
-from typing import List, Mapping, Optional
+from typing import Any, List, Mapping, Optional
 
 import torch
 from torch import nn
@@ -34,7 +34,7 @@ from hyper_parallel.core.fully_shard.utils import (
     SourceShardMetaInfo,
 )
 from hyper_parallel.core.fully_shard.hsdp_param import HSDPParamV2
-from hyper_parallel.core.fully_shard.param_group import HSDPParamGroup, AllReduceParamGroup
+from hyper_parallel.core.fully_shard.param_group import AllReduceParamGroup, FusedGradientReduction, HSDPParamGroup
 from hyper_parallel.tools.dryrun.simulation import is_device_runtime_simulated
 
 logger = get_logger("FSDP")
@@ -298,7 +298,7 @@ class HSDPStateV2:
                 reduce_scatter_reduce_op=self.reduce_op_type,
             )
 
-    def post_backward(self, *unused):  # pylint: disable=unused-argument
+    def post_backward(self, *unused: Any) -> None:  # pylint: disable=unused-argument
         """Reduce gradients and reshard parameters after backward."""
         logger.debug(
             "post_backward module=%s enter reduce_grads=%s comm_fusion=%s reshard_after_backward=%s",
@@ -318,19 +318,29 @@ class HSDPStateV2:
         if self.reshard_after_backward:
             # Reshard before gradient communication to reduce backward memory peak.
             self.shard()
-        if not self.comm_fusion_policy.enable_comm_fusion:
-            prev_group = []
-            if len(self.scheduler_ctx.pre_reduce_scatter_params) >= self.scheduler_ctx.reduce_interval:
-                prev_group = self._wait_prev_reduce_scatter()
-                self._wait_prev_reduce_scatter_without_all_reduce()
+        ctx = self.scheduler_ctx
+        depth = ctx.reduce_interval
+        ready = []
+        if depth and len(ctx.pre_reduce_scatter_params) >= depth:
+            ready = self.finish_next_reduce_scatter()
 
-            # Step 3: issue current reduce_scatter
-            self.issue_reduce_scatter_for_current_module()
-
-            # Step 4: issue previous fused all-reduce asynchronously
-            self.issue_prev_fused_all_reduce(prev_group)
+        if self.comm_fusion_policy.enable_comm_fusion:
+            groups = []
+            if self.param_group is not None:
+                groups.append(self.param_group.launch_reduce_scatter(self.reduce_op_type))
+            ctx.pre_reduce_scatter_params.append([])
+            ctx.pre_all_reduce_groups.append(groups)
         else:
-            self.post_backward_for_comm_fusion()
+            self.issue_reduce_scatter_for_current_module()
+        if depth == 0:
+            ready = self.finish_next_reduce_scatter()
+        self.issue_prev_fused_all_reduce(ready)
+
+    def finish_next_reduce_scatter(self) -> list[AllReduceParamGroup | FusedGradientReduction]:
+        """Finish one unit and return its ready replica reductions."""
+        groups = self._wait_prev_reduce_scatter()
+        self._wait_prev_reduce_scatter_without_all_reduce()
+        return groups
 
     def accumulate_grads_in_reduce_dtype_and_reshard(self) -> None:
         """Accumulate unsharded gradients in the reduction dtype and reshard if enabled."""
@@ -342,7 +352,7 @@ class HSDPStateV2:
             for hsdp_param in self.hsdp_params:
                 hsdp_param.to_accumulated_grad_if_needed()
 
-    def wait_reduce_scatter(self) -> List[AllReduceParamGroup]:
+    def wait_reduce_scatter(self) -> list[AllReduceParamGroup | FusedGradientReduction]:
         """Wait queued reductions and return the replica groups ready to launch."""
         groups = []
         while self.scheduler_ctx.pre_reduce_scatter_params:
@@ -429,7 +439,7 @@ class HSDPStateV2:
         self.scheduler_ctx.pre_reduce_scatter_params.append(params_without_all_reduce)
         self.scheduler_ctx.pre_all_reduce_groups.append(all_reduce_groups)
 
-    def _wait_prev_reduce_scatter(self) -> List[AllReduceParamGroup]:
+    def _wait_prev_reduce_scatter(self) -> list[AllReduceParamGroup | FusedGradientReduction]:
         """Wait the oldest unit's reduce-scatter before replica all-reduce.
 
         The shared interval determines how many subsequent units overlap it.
@@ -440,6 +450,9 @@ class HSDPStateV2:
         if self.scheduler_ctx.pre_all_reduce_groups:
             prev_groups = self.scheduler_ctx.pre_all_reduce_groups.popleft()
             for prev_group in prev_groups:
+                if isinstance(prev_group, FusedGradientReduction):
+                    prev_group.finish_reduce_scatter()
+                    continue
                 logger.debug(
                     "post_backward module=%s wait=fused_reduce_scatter group_params=%s",
                     self,
@@ -452,7 +465,7 @@ class HSDPStateV2:
             return prev_groups
         return []
 
-    def issue_prev_fused_all_reduce(self, prev_groups: List[AllReduceParamGroup]) -> None:
+    def issue_prev_fused_all_reduce(self, prev_groups: list[AllReduceParamGroup | FusedGradientReduction]) -> None:
         """Step 4: issue the previous module's fused all-reduce asynchronously.
 
         The all-reduce work is collected in ``pending_all_reduce_groups``
@@ -462,6 +475,11 @@ class HSDPStateV2:
             prev_groups: Previous parameter groups whose all-reduce should be issued.
         """
         for prev_group in prev_groups:
+            if isinstance(prev_group, FusedGradientReduction):
+                if prev_group.replica_buckets:
+                    prev_group.issue_async_allreduce()
+                    self.scheduler_ctx.pending_all_reduce_groups.append(prev_group)
+                continue
             prev_group.accumulate_reduce_partial_outputs()
             logger.debug(
                 "post_backward module=%s launch=fused_all_reduce group_params=%s",
@@ -509,11 +527,6 @@ class HSDPStateV2:
     def wait_and_split_all_reduce_work_groups(self) -> None:
         """Wait fused all-reduce work and expose each parameter result."""
         for group in self.scheduler_ctx.pending_all_reduce_groups:
-            logger.debug(
-                "post_backward module=%s wait=fused_all_reduce group_params=%s",
-                self,
-                group.hsdp_params,
-            )
             group.wait_and_split_grads()
         self.scheduler_ctx.pending_all_reduce_groups.clear()
 

@@ -364,6 +364,13 @@ class CPUOffloadPolicy(OffloadPolicy):
     pin_memory: bool = True
 
 
+def validate_reduce_scatter_wait_depth(depth: int) -> None:
+    """Validate a unit count used to defer waiting on reduce-scatter."""
+    # pylint: disable-next=unidiomatic-typecheck
+    if type(depth) is not int or depth < 0:
+        raise ValueError(f"Reduce-scatter wait depth must be a non-negative integer, got {depth!r}")
+
+
 @dataclass
 class CommFusionPolicy():
     enable_comm_fusion: bool = False

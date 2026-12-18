@@ -167,6 +167,11 @@ class GraphCompiler:
         self._expert_replicate_group_name: Optional[str] = None
         self._expert_replicate_degree: int = 1
         self._fsdp_config = getattr(trainer_config, 'fsdp_config', None)
+        if (
+            getattr(self._fsdp_config, "comm_fusion_modules", ())
+            or getattr(self._fsdp_config, "reduce_scatter_wait_depth", None) is not None
+        ):
+            raise ValueError("FSDP communication selectors and wait depth require eager execution")
         # Set by ``forward_backward_micro_batches`` before the lazy compile:
         # that whole-step entry follows the Trainer loss contract (every
         # microbatch loss is a token-weighted numerator, normalized later by
