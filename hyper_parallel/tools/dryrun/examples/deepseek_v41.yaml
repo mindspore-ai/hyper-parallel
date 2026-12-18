@@ -114,7 +114,7 @@ optimizer:
                  adamw_betas: [0.9, 0.999], adamw_eps: 1.0e-08}
 checkpoint: {save_ckpt: false, checkpoint_dir: outputs/dryrun/deepseek_v41/checkpoints}
 dry_run:
-  ranks: [0]
+  rank_id: 0
   snapshot:
     path: "outputs/dryrun/deepseek_v41"
     stack_depth: 64
