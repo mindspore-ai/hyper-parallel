@@ -1158,7 +1158,7 @@ class HSDPParamV2:
         all_gather_input = self.all_gather_inputs[0]
 
         if self.shard_world_size <= 1 or self.mesh_info.shard_process_group is None:
-            if len(self.unsharded_param_buffers) == 0:
+            if self.uses_fsdp_extension or len(self.unsharded_param_buffers) == 0:
                 self.unsharded_param_buffers = [all_gather_input]
             elif self.unsharded_param_buffers[0] is not all_gather_input:
                 # if param_dtype cast or tensor.to caused by cpu_offload

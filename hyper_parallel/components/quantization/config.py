@@ -330,16 +330,29 @@ class LowPrecisionConfig:
 
     @property
     def supported_parallel_axes(self) -> frozenset[str]:
-        """Return model-parallel axes implemented by the configured formats.
+        """Return model-parallel axes implemented by all configured formats in this policy.
 
-        Direct activation/cache formats support TP and CP. Legacy W/A precision
-        and catalogs mixing W/A schemes with direct formats retain their
-        single-card restriction.
+        Direct CSA2 activation/cache formats support TP and CP. Dense W/A formats
+        (MXFP8 and HiFloat8) support TP; unsupported or fake-quantized W/A schemes
+        retain their single-card restriction on the global switch.
         """
-        direct_formats = self.active_direct_formats()
-        if direct_formats and len(direct_formats) == len(self.dtype_schemes):
-            return frozenset({"tp", "cp"})
-        return frozenset()
+        def _scheme_axes(scheme: CSA2DtypeScheme) -> frozenset[str]:
+            if isinstance(scheme, tuple(_CSA2_FORMAT_TYPES.values())):
+                return frozenset({"tp", "cp"})
+            if (
+                isinstance(scheme, LowPrecisionDtypeScheme)
+                and not scheme.is_fake_quantize
+                and (scheme.weight_format, scheme.act_format) in (("mxfp8", "mxfp8"), ("hif8", "hif8"))
+            ):
+                return frozenset({"tp"})
+            return frozenset()
+
+        if not self.dtype_schemes:
+            return _scheme_axes(self.resolve_dtype_scheme())
+        axes = frozenset({"tp", "cp", "ep", "pp"})
+        for scheme in self.dtype_schemes.values():
+            axes = axes & _scheme_axes(scheme)
+        return axes
 
     def resolve_dtype_scheme(
         self, dtype_scheme_name: Optional[str] = None,
