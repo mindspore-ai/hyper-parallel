@@ -21,8 +21,9 @@ from typing import Any
 
 import torch
 
+from hyper_parallel.components._sparse_keys import _MAX_FP32_BANK_BYTES, gather_selected_keys
 from hyper_parallel.components.functional.sparse_lightning_indexer_kl_loss_grad import (
-    _MAX_FP32_BANK_BYTES, gather_selected_keys, sparse_lightning_indexer_kl_loss, validate_fused_kl_inputs,
+    sparse_lightning_indexer_kl_loss, validate_fused_kl_inputs,
 )
 from hyper_parallel.components.quantization.quantizers.csa2 import CSA2CacheQuantizer
 from hyper_parallel.components.quantization.tensor.csa2_cache_tensor import CSA2CacheTensor
@@ -188,6 +189,7 @@ def shared_compressed_indexer_kl_loss(
         compress_ratio: int = 1,
         query_segments: tuple[tuple[int, int, int, int, int], ...] | None = None,
         use_fused: bool = False,
+        teacher_reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Compute the sparse-stage DSA KL objective on V4.1 compressed keys.
 
@@ -200,7 +202,26 @@ def shared_compressed_indexer_kl_loss(
     prefix; its ratio and residual encode the CP query offset for the kernel.
     ``use_fused=True`` raises for unsupported calls when ``loss_coeff != 0``;
     False explicitly selects the numerical reference. Native errors propagate.
+
+    Args:
+        index_query: Student queries [B, Q, I, D].
+        index_key: Student key bank [B, K, D].
+        merge_weight: Student head weights [B, Q, I].
+        attention_query: Main queries [B, H, Q, Dmain].
+        compressed_key: Main compressed keys, including supported quantized caches.
+        topk_indices: Selected IDs with negative padding.
+        sinks: Local main-head sink logits.
+        attention_scale: Main score scale.
+        loss_coeff: Scalar multiplier for the loss and student gradients.
+        query_chunk_size: Maximum reference query chunk.
+        reduce_sum: Joint score and teacher reducer for the reference Indexer.
+        compress_ratio: Number of raw tokens per compressed key.
+        query_segments: Per-document query and compressed key intervals and residual.
+        use_fused: Enable the complete-head native student.
+        teacher_reduce_sum: Optional TP sum for the fused student's detached target.
     """
+    if not use_fused and teacher_reduce_sum is not None:
+        raise ValueError("Teacher TP reduction requires use_fused=True")
     if query_chunk_size <= 0:
         raise ValueError(f"query_chunk_size must be positive, got {query_chunk_size}")
     if not loss_coeff:
@@ -213,7 +234,7 @@ def shared_compressed_indexer_kl_loss(
         raise ValueError("topk_indices and index_query must share batch/query dimensions")
     if use_fused:
         if reduce_sum is not None:
-            raise NotImplementedError("Fused KL does not support TP score/teacher reduction")
+            raise NotImplementedError("Fused KL requires complete Indexer heads without student score reduction")
         if query_segments is None:
             raise ValueError("Fused KL requires document-local causal query_segments")
         validate_fused_kl_inputs(index_query, index_key, merge_weight, topk_indices)
@@ -225,7 +246,7 @@ def shared_compressed_indexer_kl_loss(
         return sparse_lightning_indexer_kl_loss(
             index_query, index_key, merge_weight, attention_query.detach(), teacher_key.detach(),
             topk_indices, sinks.detach(), attention_scale, loss_coeff, query_chunk_size,
-            compress_ratio, query_segments,
+            compress_ratio, query_segments, teacher_reduce_sum,
         )
     return _SharedCompressedIndexerKLLoss.apply(
         index_query,

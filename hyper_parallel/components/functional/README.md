@@ -83,6 +83,7 @@ The V4.1 adapters use the optional `cann_ops_transformer` PyTorch extension:
 | Indexer | `lightning_indexer` (LI V2), `lightning_indexer_metadata` when required by the device |
 | Attention | `sparse_flash_mla`, `sparse_flash_mla_grad`, `sparse_flash_mla_metadata`; `sparse_flash_mla_grad_metadata` on Ascend 950/A5 |
 | Indexer KL | `sparse_lightning_indexer_kl_loss_grad`, `sparse_lightning_indexer_kl_loss_grad_metadata` |
+| Optional CSA2 teacher | `sparse_flash_mla_softmax_l1_norm`, `sparse_flash_mla_softmax_l1_norm_metadata` and the sparse attention forward entries |
 
 ### Installation
 
@@ -130,6 +131,15 @@ plan_overrides:
 raises on missing entries or unsupported inputs, without automatic fallback.
 The fused path supports ordinary causal CSA with compression ratio 1 or 2;
 candidate-pool selection is not supported.
+
+With CSA2 `use_fused_ops: true`, the optional teacher is selected separately through
+the top-level `ops.compressed_sparse_teacher` setting. Set it to `cann` for sparse
+LSE and L1Norm. Both `auto` and `native` keep the FP32 Torch teacher.
+Enabling it also requires both L1Norm entries in the extension and the corresponding
+native kernels. The base configuration above does not establish their availability.
+The optional path was tested on Ascend 910B3 with CANN 9.2, BF16, D=512 and Top-K 512.
+See [CSA2 teacher and TP](../modules/attention/compressed_sparse_attention2/README.md#selected-key-teacher)
+for the normalization, memory and sharding contracts.
 
 ### Optional Index K prefix communication
 

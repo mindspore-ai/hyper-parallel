@@ -28,6 +28,7 @@ from .impl.block_sparse_mla import block_sparse_mla
 from .impl.pooled_indexer import pooled_indexer, select_block_routes, prepare_block_routes
 from .impl.pooled_indexer_kl import pooled_indexer_kl, pooled_attention_kl
 from .impl.causal_conv1d import causal_conv1d
+from .impl.compressed_sparse_teacher import compressed_sparse_teacher
 from .impl.dsa.sparse_attention import (
     deepseek_sparse_attention_compressed_banks,
     deepseek_sparse_attention_absorbed,
@@ -63,6 +64,7 @@ __all__ = [
     "grouped_query_attention",
     "multi_latent_attention",
     "multi_latent_attention_with_stats",
+    "compressed_sparse_teacher",
     "causal_conv1d",
     "deepseek_sparse_attention_compressed_banks",
     "deepseek_sparse_attention_absorbed",

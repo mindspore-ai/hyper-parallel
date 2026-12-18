@@ -22,10 +22,10 @@ from typing import Any, Protocol
 
 import torch
 
+from hyper_parallel.components._sparse_keys import gather_selected_keys
 from hyper_parallel.components.functional.dsa_dense import dsa_dense_indexer_kl_loss, dsa_dense_indexer_lse
 from hyper_parallel.components.functional.dsa_kl_loss import dsa_kl_loss as fused_packed_kl
 from hyper_parallel.components.functional.sparse_lightning_indexer_kl_loss_grad import (
-    gather_selected_keys,
     sparse_lightning_indexer_kl_loss,
     validate_fused_kl_inputs,
 )

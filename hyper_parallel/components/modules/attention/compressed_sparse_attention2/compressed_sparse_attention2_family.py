@@ -43,9 +43,15 @@ def _sharding(*, module: nn.Module, module_fqn: str, member: Any, context: Any) 
     """Declare parameter roles and let the framework execute the TP/SP boundary."""
     del module_fqn, member
     axes = {axis: Replicate() for axis in context.mesh_dim_names if axis in context.axis_sizes}
-    columns = ("q_b_proj", "indexer.q_b_proj", "indexer.weights_proj", "o_a_proj")
+    columns = ("q_b_proj", "o_a_proj")
     replicated = ("q_a_proj", "q_a_norm", "kv_proj", "kv_norm", "compressor.wkv", "compressor.wgate",
                   "compressor.norm", "indexer.wk", "indexer.k_norm")
+    # Native LI selects Top-K locally and needs the complete Indexer head set.
+    indexer_columns = ("indexer.q_b_proj", "indexer.weights_proj")
+    if module.use_fused_ops:
+        replicated += indexer_columns
+    else:
+        columns += indexer_columns
     roles = {f"{name}.{suffix}": Shard(0) for name in columns for suffix in ("weight", "bias")}
     roles.update({f"{name}.{suffix}": Replicate() for name in replicated for suffix in ("weight", "bias")})
     roles.update({"sinks": Shard(0), "o_b_proj.weight": Shard(1), "o_b_proj.bias": Replicate()})
@@ -77,8 +83,8 @@ def _validate_layout(*, module: nn.Module, sharding: Any, context: Any) -> None:
     validate_tp_boundary(sharding, expected, name="CSA2")
     tp_size = context.axis_sizes["tp"]
     if (module.config.o_groups % tp_size or module.num_heads % tp_size
-            or (module.is_index_source and module.indexer.global_num_heads % tp_size)):
-        raise ValueError("CSA2 main heads, Indexer heads and output groups must be divisible by TP")
+            or (module.is_index_source and not module.use_fused_ops and module.indexer.global_num_heads % tp_size)):
+        raise ValueError("CSA2 sharded heads and output groups must be divisible by TP")
 
 
 def _parallel_spec(*, module: nn.Module, member: Any) -> ParallelModuleSpec:
@@ -131,8 +137,8 @@ def _validate(*, config: Any, module: nn.Module | None, context: Any, member: An
         raise ValueError("main_kv_comm must be 'all_gather' or 'all_to_all_v'")
     if arguments.get("index_k_comm", "all_gather") not in ("all_gather", "all_to_all_v"):
         raise ValueError("index_k_comm must be 'all_gather' or 'all_to_all_v'")
-    if member.axis_sizes["tp"] > 1 and (member.arguments.get("use_fused_ops", False) or mode != "none"):
-        raise NotImplementedError("CSA2 fusion and Indexer load balancing currently require TP=1")
+    if member.axis_sizes["tp"] > 1 and mode != "none":
+        raise NotImplementedError("CSA2 Indexer load balancing currently requires TP=1")
 
 
 def _build_local(*, config: Any = None, module: nn.Module | None = None, layer_idx: int = 0,

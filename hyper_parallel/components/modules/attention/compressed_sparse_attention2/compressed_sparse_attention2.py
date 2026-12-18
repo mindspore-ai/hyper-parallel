@@ -381,6 +381,7 @@ class CompressedSparseAttention2Module(nn.Module):
         self.sliding_window = module.sliding_window
         self.scaling = module.scaling
         self.use_fused_ops = use_fused_ops
+        self.indexer_gradient_divisor = 1
         if self.is_index_source:
             self.indexer.use_fused = use_fused_ops
         # Children are adopted by identity; preserve their individual training modes.
@@ -635,7 +636,7 @@ class CompressedSparseAttention2Module(nn.Module):
             prepare_attention=prepare_attention,
             index_key=index_key,
             candidate_blocks=candidate_blocks,
-            reduce_sum=self.head_reducer(),
+            reduce_sum=None if self.use_fused_ops else self.head_reducer(),
             query_offset=document.query_offset,
             minimum_key_indices=document.minimum_key_indices,
             query_segments=document.query_segments,
@@ -732,11 +733,16 @@ class CompressedSparseAttention2Module(nn.Module):
                 attention_scale=self.scaling,
                 loss_coeff=self.indexer.loss_coeff,
                 query_chunk_size=self.indexer.query_chunk_size,
-                reduce_sum=self.head_reducer(),
+                reduce_sum=None if self.use_fused_ops else self.head_reducer(),
+                teacher_reduce_sum=self.head_reducer() if self.use_fused_ops else None,
                 compress_ratio=self.compress_ratio,
                 query_segments=query_segments,
                 use_fused=self.use_fused_ops,
             )
+            if self.indexer_gradient_divisor > 1:
+                # Preserve the logged value while splitting the replicated objective across the TP gradient SUM.
+                value = indexer_loss.detach()
+                indexer_loss = value + (indexer_loss - value) / self.indexer_gradient_divisor
             query = aux_loss_auto_scale(query, indexer_loss)
         return query
 

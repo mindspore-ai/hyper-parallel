@@ -27,7 +27,41 @@ To retain loaded weights, pass `module=source_attention` instead of `config`. Pa
 | >1 | false | CP reference CSA2 |
 | >1 | true | CP fused CSA2 |
 
-The boolean selects the existing Lightning Indexer V2, Sparse Flash MLA and sparse Indexer KL adapters together. Unsupported fused inputs raise errors; they do not fall back to reference operations. Fusion and Indexer load balancing currently require TP=1. Reference TP and TP sequence parallel use the family's declared projection layouts and framework-owned TP/SP input/output boundaries.
+The boolean selects the existing Lightning Indexer V2, Sparse Flash MLA and sparse Indexer KL adapters together. Unsupported fused inputs raise errors; they do not fall back to reference operations. Indexer load balancing requires TP=1. Both reference and fused TP use the family's declared projection layouts and framework-owned TP/SP input/output boundaries.
+
+## Selected-key teacher
+
+The CSA2 path with `use_fused_ops: true` uses the `compressed_sparse_teacher` operator
+for ordinary causal Indexer selections on Full and Reindex layers. Its default
+`auto` policy keeps the bounded FP32 Torch implementation. To request CANN, add
+the following top-level entry to the training YAML.
+
+```yaml
+ops:
+  compressed_sparse_teacher: cann
+```
+
+This setting controls the detached local teacher only. It leaves student KLGrad
+in forward and preserves the existing checkpoint policy. See the
+[operator requirements](../../../functional/README.md#deepseek-v41-fused-operators).
+An explicit CANN selection requires BF16 main Q/K, head dimension 512, 512 slots
+after padding and both L1Norm entries. Unsupported inputs or missing kernels raise.
+
+1. Compute a dedicated log-sum-exp over selected compressed main keys and each
+   head's sink. The main attention normalizer also includes the raw sliding window,
+   which would change the relative contribution of each head.
+2. Run L1Norm for the same selections and restore the local head sum. Mask invalid
+   slots and empty rows. Sum FP32 mass across TP before normalizing each row.
+3. Pass this target to the existing KL adapter with the original compression ratio
+   and residual. Packed documents share one TP SUM per nonempty KL call.
+
+The packed path uses one TND LSE pass and one TND L1Norm pass across active documents.
+When a physical K prefix is shorter than its Q span, A2 can skip leading LSE rows.
+For LSE only, translate the explicit document-local routes to compact bank offsets
+and pad once if total K is shorter than total Q. This avoids copying a long CP
+prefix to pad short documents. L1Norm retains the original document boundaries.
+The unused BF16 attention output occupies 512 MiB for 8192 packed queries, 64 local
+heads and D=512. Single-document BSND bounds this output with 2048-query blocks.
 
 ## Model configuration
 
@@ -138,8 +172,7 @@ Only selected modules need to satisfy the format's shape constraints. Both
 backends require Ascend 950PR/950DT (A5) and their corresponding `torch_npu`
 quantization/matmul operators. MXFP8 dimensions, including TP-local dimensions,
 must be multiples of 32. HiF8 does not use this MX block-alignment restriction.
-The Linear factory rejects PP. CSA2 fusion and Indexer load balancing require
-TP=1 independently of the Linear format.
+The Linear factory rejects PP. Indexer load balancing requires TP=1 independently of the Linear format.
 
 The CSA2 factory converts the selected Linear modules internally after local/CP
 child adaptation, so no child replacement rules are needed. Parameters,
@@ -254,8 +287,8 @@ All parameter names below are relative to `model.layers.<layer>.self_attn`.
 | `compressor.wkv.weight` | `[d, D]` | `Replicate` | `[d, D]` |
 | `compressor.wgate.weight` | `[d, D]` | `Replicate` | `[d, D]` |
 | `compressor.norm.weight` | `[d]` | `Replicate` | `[d]` |
-| `indexer.q_b_proj.weight` | `[I*di, Rq]` | `Shard(0)`, complete Indexer heads | `[(I/P)*di, Rq]` |
-| `indexer.weights_proj.weight` | `[I, D]` | `Shard(0)`, same Indexer heads | `[I/P, D]` |
+| `indexer.q_b_proj.weight` | `[I*di, Rq]` | Reference `Shard(0)`, fused `Replicate` | `[(I/P)*di, Rq]` or `[I*di, Rq]` |
+| `indexer.weights_proj.weight` | `[I, D]` | Reference `Shard(0)`, fused `Replicate` | `[I/P, D]` or `[I, D]` |
 | `indexer.wk.weight` | `[di, d]` | `Replicate` | `[di, d]` |
 | `indexer.k_norm.weight` | `[di]` | `Replicate` | `[di]` |
 
@@ -265,7 +298,7 @@ the source layer's main KV and Index K; Reuse layers own neither. `wgate` exists
 only for compression ratios greater than one. Current V4.1 projections are
 bias-free. No checkpoint parameter names or global tensor shapes are changed.
 
-`H`, `G`, and, where present, `I` must be divisible by `P`. In particular,
+`H` and `G` must be divisible by `P`. Only the reference Indexer requires `I` divisible by `P`. In particular,
 `o_a_proj` keeps each group's full input width `H*d/G`: TP selects whole groups,
 then `o_b_proj` produces a partial hidden output from those local groups. It does
 not split the head dimension or independently split the two output projections.
@@ -289,17 +322,23 @@ For hidden states `[B, S, D]`, the declared ports are:
 
 With TP=1 the TP transformations are absent. SP gathers only the current CP
 rank's token interval; it does not gather the global sequence. The common
-boundary executor owns these transformations. Independently, reference Indexer
-scores and teacher head statistics need an internal TP SUM before TopK and KL
-normalization. The CP/TP member binds that reduction to the existing TP group;
-an output-only reduction would not provide the same selection or teacher.
+boundary executor owns these transformations. The reference Indexer sums
+partial head scores before Top-K. Fused LI and KL consume replicated Indexer heads,
+so each TP rank computes the same student objective without a student score collective.
+With loss parallelism the local auxiliary gradient is divided by the TP degree before
+the parameter gradient SUM. Without loss parallelism the framework already averages
+replicas. The scalar KL value is unchanged in both cases.
 
-Raw KV, compressed main KV and Index K each have one head shared by the query
-heads within a TP rank,
-while Q and sinks have local heads. `main_kv_comm` selects how CP distributes the
-main activation bank and does not change any parameter placement. Fusion and
-Indexer task balancing still require TP=1; this table does not extend their
-supported topology.
+Main Q and sinks remain head-sharded. The fused KL path sums the detached FP32
+teacher mass across TP with either teacher backend. Its payload is one FP32 value
+per padded selection and local query, independent of the number of heads.
+Raw KV, compressed main KV and Index K each have one shared head.
+`main_kv_comm` selects how CP distributes the main activation bank and preserves parameter
+placement. Use `indexer_load_balance="none"` for TP greater than one.
+
+The V4.1 routed MoE consumes CP-local router sequence IDs and token/image masks.
+When the MoE processes TP-sharded tokens, the planner shards these inputs like
+the hidden states. The sequence count remains a shared scalar.
 
 ## Responsibilities and execution
 
@@ -344,10 +383,8 @@ Execution uses class-defined stages rather than assigning a CP wrapper to `forwa
 Old checked-in codegen output is removed with the obsolete wrapper; generate a fresh
 bundle from the current training YAML instead of importing the old artifact.
 
-The teacher formula, Q chunk size and candidate-pool restrictions retain their
-existing behavior. CP row addresses are derived from the CP rank and local
-sequence length; RoPE position IDs may reset within a document and are not used
-as communication addresses. Packed local/global bounds are still validated.
-An optional `cp_batch_plan` is validated and carried by the current call, never
-stored as mutable module state. Index K dispatch, TND selection packing and AG
-de-padding do not change the existing collective submission order or add fused TP.
+CP derives row addresses from the CP rank and local sequence length. RoPE
+position IDs may reset within a document. Packed local and global bounds are
+validated. An optional `cp_batch_plan` belongs to the current call only.
+The optional teacher preserves CP ownership, Index K dispatch, TND selection
+packing and all-gather de-padding. It adds no CP collectives.
