@@ -165,6 +165,7 @@ def _new_state(hsdp_params=None, replicate_params=None, *, comm_fusion=False, of
     state.requires_all_reduce = True
     state._user_reduce_op_type = None
     state.reduce_op_type = torch.distributed.ReduceOp.AVG
+    state.defer_reduce_scatter_average = False
     state.comm_fusion = comm_fusion
     state.param_group = None
     state._reset_sharded_params = False
@@ -337,6 +338,18 @@ class TestHSDPStateV2(unittest.TestCase):
         param_group.assert_called_once()
         self.assertEqual(param_group.call_args.args[0], [sharded, replicated])
         self.assertEqual(supported.param_group, "group")
+
+    def test_defer_reduce_scatter_average_preserves_replica_op(self):
+        """Deferred averaging leaves the replica op and width-one path alone."""
+        state = _new_state()
+        state.defer_reduce_scatter_average = True
+        sharded = _FakeHSDPParam()
+        sharded._deferred_rs_receipt = {}
+        replicated = _FakeHSDPParam(shard_size=1)
+        self.assertEqual(state._reduce_scatter_op(sharded), torch.distributed.ReduceOp.SUM)
+        self.assertEqual(sharded._deferred_rs_receipt["issued"], str(torch.distributed.ReduceOp.SUM))
+        self.assertEqual(state._reduce_scatter_op(replicated), torch.distributed.ReduceOp.AVG)
+        self.assertEqual(state.reduce_op_type, torch.distributed.ReduceOp.AVG)
 
     def test_set_requires_all_reduce_propagates_to_param_group(self):
         """The state switch should update both state and active parameter group."""
@@ -668,7 +681,7 @@ class TestHSDPStateV2(unittest.TestCase):
         previous_all_reduce.wait_all_reduce_and_save_grad.assert_called_once()
         previous_reduce_scatter.wait_reduce_scatter_and_issue_all_reduce.assert_called_once()
         param_group.foreach_reducescatter.assert_called_once_with(
-            reduce_scatter_reduce_op=torch.distributed.ReduceOp.AVG
+            reduce_scatter_reduce_op=torch.distributed.ReduceOp.AVG, defer_average=False,
         )
         replicate.reduce_scatter_grad.assert_not_called()
         replicate.all_reduce_grad.assert_not_called()
