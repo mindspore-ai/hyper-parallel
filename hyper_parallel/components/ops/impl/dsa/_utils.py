@@ -14,6 +14,8 @@
 # ============================================================================
 """Internal packed-document tensor operations shared by attention backends."""
 
+from __future__ import annotations
+
 from collections.abc import Callable
 
 import torch
@@ -24,7 +26,7 @@ from torch.fx.experimental.proxy_tensor import get_proxy_mode
 ReduceSum = Callable[[torch.Tensor], torch.Tensor]
 
 
-_SPECIALIZES_SYMBOLIC_MATMUL = Version(torch.__version__).release[:2] in ((2, 10), (2, 12))
+_SPECIALIZES_SYMBOLIC_MATMUL = Version(torch.__version__).release[:2] in ((2, 10), (2, 11), (2, 12))
 
 
 def needs_symbolic_matmul_workaround(length: int | torch.SymInt) -> bool:
@@ -35,7 +37,7 @@ def needs_symbolic_matmul_workaround(length: int | torch.SymInt) -> bool:
 def batched_matmul(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
     """Multiply [B, H, M, K] by [B, 1, K, N] without specializing symbolic sizes.
 
-    Broadcast matmul on PyTorch 2.10 and 2.12 can read concrete sizes during tracing.
+    Broadcast matmul on PyTorch 2.10-2.12 can read concrete sizes during tracing.
     Expand the shared bank explicitly before combining the batch dimensions.
     """
     right = right.expand(-1, left.shape[1], -1, -1)

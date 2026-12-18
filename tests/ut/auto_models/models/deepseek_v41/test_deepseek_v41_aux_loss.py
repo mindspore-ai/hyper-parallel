@@ -114,16 +114,17 @@ class TestSequenceLoadBalancingLoss(unittest.TestCase):
             ids = torch.zeros(tokens, dtype=torch.long)
             group = object()
             module = "hyper_parallel.components.losses.aux_loss"
-            with patch(f"{module}.dist.all_reduce") as reduce_counts, patch(
+            with patch(
                     f"{module}.differentiable_all_reduce", side_effect=lambda tensor, *args: tensor,
-            ) as reduce_probs:
+            ) as reduce:
                 loss = sequence_load_balancing_loss(scores, indices, ids, 2,
                                                     torch.zeros(tokens, dtype=torch.bool), (group,))
                 loss.backward()
             torch.testing.assert_close(loss, torch.tensor(0.0))
             torch.testing.assert_close(scores.grad, torch.zeros_like(scores))
-            reduce_counts.assert_called_once()
-            reduce_probs.assert_called_once()
+            self.assertEqual(reduce.call_count, 2)
+            self.assertFalse(reduce.call_args_list[0].args[0].requires_grad)
+            self.assertTrue(reduce.call_args_list[1].args[0].requires_grad)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_partitioned_statistics_match_full_sequences(self) -> None:
@@ -148,14 +149,13 @@ class TestSequenceLoadBalancingLoss(unittest.TestCase):
                 0, remote_ids, functional.normalize(values[remote_slice], p=1, dim=-1),
             )
             module = "hyper_parallel.components.losses.aux_loss"
-            with (
-                patch(f"{module}.dist.all_reduce",
-                      side_effect=lambda tensor, counts=remote_counts, **kwargs: tensor.add_(counts)),
-                patch(f"{module}.differentiable_all_reduce",
-                      side_effect=lambda tensor, *args, probabilities=remote_sum: (
-                          2 * tensor + probabilities - tensor.detach()
-                      )),
-            ):
+
+            def reduce_sum(tensor, *_, counts=remote_counts, probabilities=remote_sum):
+                if not tensor.requires_grad:
+                    return tensor + counts
+                return 2 * tensor + probabilities - tensor.detach()
+
+            with patch(f"{module}.differentiable_all_reduce", side_effect=reduce_sum):
                 actual = sequence_load_balancing_loss(local, indices[local_slice], ids[local_slice], 2,
                                                      sequence_partition_groups=(object(),))
                 actual.backward()

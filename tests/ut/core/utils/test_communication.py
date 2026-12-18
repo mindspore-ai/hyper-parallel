@@ -32,13 +32,57 @@ class TestDifferentiableCollectives(unittest.TestCase):
             with self.subTest(op=op):
                 inputs = torch.randn(2, 3, requires_grad=True)
                 collective = Mock(side_effect=lambda value, *_args, factor=scale: value * factor)
-                with patch.object(communication, "_is_tracing_or_compiling", return_value=True), \
-                        patch.object(communication, "_functional_collectives", SimpleNamespace(all_reduce=collective)):
+                with patch.multiple(
+                    communication,
+                    _is_tracing_or_compiling=Mock(return_value=True),
+                    _LEGACY_ALL_REDUCE=False,
+                    _functional_collectives=SimpleNamespace(all_reduce=collective),
+                ):
                     actual = communication.differentiable_all_reduce(inputs, op, "tp")
                     actual.sum().backward()
                 collective.assert_called_once_with(inputs, expected_op, "tp")
                 torch.testing.assert_close(actual, inputs * scale)
                 torch.testing.assert_close(inputs.grad, torch.full_like(inputs, scale))
+
+    def test_legacy_graph_all_reduce_sum_backward(self) -> None:
+        """A SUM without native autograd must also reduce non-contiguous upstream gradients."""
+        inputs = torch.arange(6.).reshape(2, 3).requires_grad_()
+        upstream = torch.arange(6.).reshape(3, 2).t()
+        collective = Mock(side_effect=lambda value, *_: value.detach() * 2)
+        with patch.multiple(
+            communication,
+            _is_tracing_or_compiling=Mock(return_value=True),
+            _LEGACY_ALL_REDUCE=True,
+            _functional_collectives=SimpleNamespace(all_reduce=collective),
+        ):
+            result = communication.differentiable_all_reduce(inputs, torch.distributed.ReduceOp.SUM, "tp")
+            result.backward(upstream)
+            self.assertEqual(collective.call_count, 2)
+            self.assertTrue(collective.call_args.args[0].is_contiguous())
+            self.assertEqual(collective.call_args.args[1:], ("sum", "tp"))
+            torch.testing.assert_close(result, inputs * 2)
+            torch.testing.assert_close(inputs.grad, upstream * 2)
+
+            maximum = communication.differentiable_all_reduce(inputs, "max", "tp")
+            collective.assert_called_with(inputs, "max", "tp")
+            self.assertFalse(maximum.requires_grad)
+
+    def test_legacy_graph_sum_without_grad_uses_native_collective(self) -> None:
+        """Detached statistics and no-grad regions skip the explicit backward wrapper."""
+        wrapper, backend = Mock(), Mock()
+        with patch.multiple(
+            communication,
+            _is_tracing_or_compiling=Mock(return_value=True),
+            _LEGACY_ALL_REDUCE=True,
+            _LegacyAllReduceSum=wrapper,
+            _functional_collectives=backend,
+        ):
+            counts = torch.ones(2)
+            communication.differentiable_all_reduce(counts, "sum", "tp")
+            with torch.no_grad():
+                communication.differentiable_all_reduce(counts.requires_grad_(), "sum", "tp")
+            wrapper.apply.assert_not_called()
+            self.assertEqual(backend.all_reduce.call_count, 2)
 
     def test_graph_all_gather_keeps_nonzero_dim_and_autograd(self):
         """Negative axes normalize before native gathering without changing shard order."""

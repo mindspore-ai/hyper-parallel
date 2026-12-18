@@ -58,6 +58,9 @@ _functional_reduce_scatter_forward = _resolve_functional_collective("reduce_scat
 # to native collectives that require contiguous inputs.
 _LEGACY_COLLECTIVES_NEED_CONTIGUOUS_GRAD = Version(torch.__version__).release[:2] in ((2, 10), (2, 11))
 
+# Torch 2.10 lacks an autograd kernel for functional all-reduce.
+_LEGACY_ALL_REDUCE = Version(torch.__version__).release[:2] == (2, 10)
+
 
 def get_group_local_rank(group: Optional[ProcessGroup] = None) -> int:
     """Return the current rank's index within ``group``, or 0 before init.
@@ -526,6 +529,21 @@ def differentiable_all_to_all(input_data: Tensor, output_shape: Sequence[int], g
     return dist_func.all_to_all_single(output_tensor, input_data, group=group)
 
 
+class _LegacyAllReduceSum(torch.autograd.Function):
+    """Sum gradients of the replicated result on the same process group."""
+
+    @staticmethod
+    def forward(ctx: Any, data: Tensor, group: ProcessGroup) -> Tensor:
+        """Run the functional collective during graph capture."""
+        ctx.group = group
+        return _functional_collectives.all_reduce(data, "sum", group)
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: Tensor) -> tuple[Tensor, None]:
+        """Reduce upstream gradients from every rank."""
+        return _functional_collectives.all_reduce(ensure_contiguous(grad_output), "sum", ctx.group), None
+
+
 def differentiable_all_reduce(data: Tensor, op: Union[str, Any], group) -> Tensor:
     """Autograd-aware all-reduce with string or ``ReduceOp`` *op*."""
     data = ensure_contiguous(data)
@@ -543,6 +561,8 @@ def differentiable_all_reduce(data: Tensor, op: Union[str, Any], group) -> Tenso
         }.get(op, "sum")
     else:
         op_name = _reduce_op_to_str(reduce_op)
+    if _LEGACY_ALL_REDUCE and op_name == "sum" and torch.is_grad_enabled() and data.requires_grad:
+        return _LegacyAllReduceSum.apply(data, group)
     return _functional_collectives.all_reduce(data, op_name, group)
 
 

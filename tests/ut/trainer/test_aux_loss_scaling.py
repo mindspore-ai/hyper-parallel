@@ -120,7 +120,9 @@ class TestTrainerAuxLossScaling(unittest.TestCase):
         trainer.moe_monitor = MoEMonitorCallback(gate)
         with torch.no_grad():
             gate.weight.copy_(torch.eye(2))
-        with patch("torch.distributed.all_reduce", side_effect=lambda tensor, group: tensor.mul_(2)) as reduce:
+        with patch(
+            "torch.distributed.all_reduce", side_effect=lambda tensor, group, op=None: tensor.mul_(2),
+        ) as reduce:
             gate(torch.tensor([[0.8, 0.2]]).log(), sequence_partition_groups=("cp",))
             self.assertIsNone(gate.last_aux_loss)
             loss, metrics = trainer.postforward(

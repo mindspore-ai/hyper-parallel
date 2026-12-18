@@ -216,7 +216,7 @@ def _run_aux_loss_8cards(device: torch.device, rank: int, world_size: int) -> No
                 bind_aux_loss_scale(local_loss)
                 if ckpt_mode == "none":
                     with patch(
-                        "hyper_parallel.components.losses.aux_loss.dist.all_reduce",
+                        "torch.distributed.all_reduce",
                         wraps=dist.all_reduce,
                     ) as reduce_calls:
                         (local_loss * rank_scale).backward()

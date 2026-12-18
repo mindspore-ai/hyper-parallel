@@ -25,6 +25,7 @@ from torch.utils.checkpoint import DefaultDeviceType, checkpoint
 from hyper_parallel.components import functional, losses
 from hyper_parallel.core.activation_memory.api import checkpoint as hp_checkpoint
 from hyper_parallel.core.dtensor.dtensor import DTensor
+from hyper_parallel.core.utils import communication
 from hyper_parallel.components.losses.aux_loss import (
     aux_loss_auto_scale,
     aux_loss_scale_context,
@@ -39,6 +40,32 @@ from tests.common.mark_utils import arg_mark
 
 class TestSequenceLoadBalancingLoss(unittest.TestCase):
     """Keep sequence statistics compatible with Tensor factory signatures."""
+
+    def test_sequence_count_reduction_during_capture(self) -> None:
+        """Check count reduction and probability gradients with two identical shards."""
+        scores = torch.tensor([[3., 1.], [2., 1.]], requires_grad=True)
+        experts = torch.tensor([[0], [0]])
+        ids = torch.zeros(2, dtype=torch.long)
+        expected = sequence_load_balancing_loss(scores, experts, ids, 1)
+        reference_grad, = torch.autograd.grad(expected, scores)
+        group = object()
+        with (
+            patch.object(communication, "_LEGACY_ALL_REDUCE", True),
+            patch.object(communication, "_is_tracing_or_compiling", return_value=True),
+            patch.object(communication, "_functional_collectives") as backend,
+        ):
+            backend.all_reduce.side_effect = lambda value, *_: value.detach() * 2
+            for partial in (False, True):
+                backend.all_reduce.reset_mock()
+                actual = sequence_load_balancing_loss(
+                    scores, experts, ids, 1, sequence_partition_groups=(group,), return_local_partial=partial,
+                )
+                # Two equal local contributions sum to the full objective.
+                total = actual * 2 if partial else actual
+                torch.testing.assert_close(total, expected)
+                actual_grad, = torch.autograd.grad(total, scores)
+                torch.testing.assert_close(actual_grad, reference_grad)
+                self.assertEqual(backend.all_reduce.call_count, 1 if partial else 3)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
     def test_sequence_factory_call_matches_dtensor_signature(self) -> None:
@@ -134,7 +161,7 @@ class TestLoadBalancingAndGlobalLoss(unittest.TestCase):
     def test_local_partial_decomposition_sums_to_global_without_backward_comm(self) -> None:
         """Feature: Zero-backward-comm linear decomposition for aux_loss and seq_aux_loss.
         Description: Split tokens into two shards, sum counts via mocked all_reduce, and keep local probs.
-        Expectation: Partial losses and gradients sum to the full-batch reference without differentiable all-reduce.
+        Expectation: Partial losses and gradients sum to the full-batch reference with only detached count reductions.
         """
         full_scores = torch.tensor([[4., 2., 1.], [2., 3., 1.], [1., 1., 4.], [1., 2., 3.]], requires_grad=True)
         selected = torch.tensor([[0, 1], [0, 1], [0, 2], [1, 2]])
@@ -150,31 +177,28 @@ class TestLoadBalancingAndGlobalLoss(unittest.TestCase):
         global_seq_counts = torch.tensor([[1., 1., 0.], [1., 1., 2.]])
         aux_partials, aux_grads = [], []
         seq_partials, seq_grads = [], []
-        with patch("hyper_parallel.components.losses.aux_loss.differentiable_all_reduce") as diff_reduce:
+        with patch(
+            "hyper_parallel.components.losses.aux_loss.differentiable_all_reduce",
+            side_effect=[global_aux_counts, global_seq_counts] * len(shards),
+        ) as reduce:
             for shard in shards:
                 s_aux = full_scores.detach()[shard].clone().requires_grad_()
-                with patch(
-                    "hyper_parallel.components.losses.aux_loss.dist.all_reduce",
-                    side_effect=lambda tensor, group=None: tensor.copy_(global_aux_counts),
-                ):
-                    p_aux = load_balancing_loss(
-                        s_aux, selected[shard], mask[shard], ("g",), return_local_partial=True,
-                    )
+                p_aux = load_balancing_loss(
+                    s_aux, selected[shard], mask[shard], ("g",), return_local_partial=True,
+                )
                 aux_partials.append(p_aux)
                 aux_grads.append(torch.autograd.grad(p_aux, s_aux)[0])
 
                 s_seq = full_scores.detach()[shard].clone().requires_grad_()
-                with patch(
-                    "hyper_parallel.components.losses.aux_loss.dist.all_reduce",
-                    side_effect=lambda tensor, group=None: tensor.copy_(global_seq_counts),
-                ):
-                    p_seq = sequence_load_balancing_loss(
-                        s_seq, selected[shard], seq_ids[shard], 2, mask[shard], ("g",),
-                        return_local_partial=True,
-                    )
+                p_seq = sequence_load_balancing_loss(
+                    s_seq, selected[shard], seq_ids[shard], 2, mask[shard], ("g",), return_local_partial=True,
+                )
                 seq_partials.append(p_seq)
                 seq_grads.append(torch.autograd.grad(p_seq, s_seq)[0])
-            diff_reduce.assert_not_called()
+            self.assertEqual(reduce.call_count, 2 * len(shards))
+            for call in reduce.call_args_list:
+                self.assertFalse(call.args[0].requires_grad)
+                self.assertEqual(call.args[1:], ("sum", "g"))
 
         torch.testing.assert_close(aux_partials[0] + aux_partials[1], expected_aux)
         torch.testing.assert_close(torch.cat(aux_grads, dim=0), expected_aux_grad)
@@ -316,13 +340,13 @@ class TestAuxLossScale(unittest.TestCase):
     def test_scale_reduce_groups_caches_once_per_microstep(self) -> None:
         """Feature: Cached scalar backward scale reduction.
         Description: Attach three layers sharing the same scale_reduce_groups inside one aux_loss_scale_context.
-        Expectation: dist.all_reduce runs exactly once in backward and all layers receive the reduced multiplier.
+        Expectation: The scale is reduced exactly once in backward and all layers receive the reduced multiplier.
         """
         x = torch.tensor([2.0, 3.0], requires_grad=True)
         group = object()
         with patch(
-            "hyper_parallel.components.losses.aux_loss.dist.all_reduce",
-            side_effect=lambda tensor, group=None: tensor.mul_(4.0),
+            "hyper_parallel.components.losses.aux_loss.differentiable_all_reduce",
+            side_effect=lambda tensor, *_: tensor * 4.0,
         ) as mock_reduce:
             with aux_loss_scale_context():
                 out = x * 1.0
