@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import math
 from typing import Any
 
@@ -44,7 +45,41 @@ from hyper_parallel.components.functional.mhc_pre import mhc_pre
 from hyper_parallel.components.modules.attention.kpool_sparse_attention.kpool_sparse_attention import (
     KPoolSparseAttentionModule,
 )
+from hyper_parallel.components.modules.vision import (
+    PerceptionConvProjector,
+    VisionRMSNorm,
+    build_vision_module,
+    merge_visual_embeddings,
+)
 from hyper_parallel.components.ops import mhc_post
+
+
+def is_pluggable_vision_config(vision_config: Any) -> bool:
+    """Return True when ``vision_config`` selects a pluggable vision arch such as ``siglip2``."""
+    if vision_config is None:
+        return False
+    arch = (
+        vision_config.get("vision_arch")
+        if isinstance(vision_config, Mapping)
+        else getattr(vision_config, "vision_arch", None)
+    )
+    return isinstance(arch, str) and bool(arch) and arch != "glm5_next"
+
+
+def _normalize_glm5_image_grid_hw(
+    image_grid_hw: torch.Tensor | None,
+    image_grid_thw: torch.Tensor | None,
+) -> torch.Tensor | None:
+    """Normalize optional ``image_grid_thw`` (T==1) to ``image_grid_hw`` for SigLIP2."""
+    if image_grid_hw is not None:
+        return image_grid_hw
+    if image_grid_thw is None:
+        return None
+    if image_grid_thw.ndim != 2 or image_grid_thw.shape[1] != 3:
+        raise ValueError(f"image_grid_thw must have shape [N, 3], got {tuple(image_grid_thw.shape)}")
+    if not bool((image_grid_thw[:, 0] == 1).all().item()):
+        raise NotImplementedError("SigLIP2 pluggable vision supports single-frame images (T=1) only")
+    return image_grid_thw[:, 1:].contiguous()
 
 
 class _GlmKDASource:
@@ -242,19 +277,132 @@ class Glm5NextTextModel(HFGlm5NextTextModel):
 
 
 class Glm5NextModel(HFGlm5NextModel):
-    """Preserve the vision/text composition and specialize only the text decoder."""
+    """Preserve the vision/text composition with optional pluggable SigLIP2 vision replacement."""
 
     def __init__(self, config: Any) -> None:
-        """Construct each HF submodel once, preserving checkpoint paths."""
+        """Construct each submodel once, swapping ``self.visual`` when ``vision_arch`` opts in."""
         # Skip the stock constructor: it would allocate a second vision/text tree.
         Glm5NextPreTrainedModel.__init__(self, config)  # pylint: disable=non-parent-init-called
-        self.visual = Glm5NextVisionModel._from_config(config.vision_config)
+        self._uses_pluggable_vision = is_pluggable_vision_config(getattr(config, "vision_config", None))
+        if self._uses_pluggable_vision:
+            self.visual = build_vision_module(
+                config.vision_config,
+                llm_hidden_size=int(config.text_config.hidden_size),
+            )
+        else:
+            self.visual = Glm5NextVisionModel._from_config(config.vision_config)
         self.language_model = Glm5NextTextModel._from_config(config.text_config)
         self.post_init()
 
+    @torch.no_grad()
+    def _init_weights(self, module: nn.Module) -> None:
+        """Keep pluggable vision norm and projector initialization intact during HF post_init."""
+        if isinstance(module, VisionRMSNorm):
+            nn.init.ones_(module.weight)
+            return
+        if isinstance(module, PerceptionConvProjector):
+            module.init_weights()
+            return
+        super()._init_weights(module)
+
+    def _should_force_dummy_vision(self) -> bool:
+        """Keep autograd connected on all-empty batches when language is frozen and vision trains."""
+        if not self._uses_pluggable_vision:
+            return False
+        return (
+            self.visual.has_trainable_params()
+            and not any(param.requires_grad for param in self.language_model.parameters())
+        )
+
+    def _build_1d_position_ids(
+        self,
+        batch_size: int,
+        seq_len: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Build sequential 1D position IDs expanded to mRoPE 3-axis layout when required."""
+        positions_1d = torch.arange(seq_len, dtype=torch.long, device=device).unsqueeze(0).expand(batch_size, -1)
+        rope_scaling = getattr(self.config.text_config, "rope_scaling", None)
+        uses_mrope = isinstance(rope_scaling, Mapping) and "mrope_section" in rope_scaling
+        if uses_mrope:
+            return positions_1d.unsqueeze(0).expand(3, -1, -1).contiguous()
+        return positions_1d.contiguous()
+
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        past_key_values: Any = None,
+        inputs_embeds: torch.FloatTensor | None = None,
+        pixel_values: torch.Tensor | None = None,
+        pixel_values_videos: torch.Tensor | None = None,
+        image_grid_thw: torch.LongTensor | None = None,
+        video_grid_thw: torch.LongTensor | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Run native HF multimodal forward, or the decoupled SigLIP2 + Encoder-DP path."""
+        encoder_parallel_plan = kwargs.pop("encoder_parallel_plan", None)
+        image_grid_hw = kwargs.pop("image_grid_hw", None)
+        if not self._uses_pluggable_vision:
+            return super().forward(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+                inputs_embeds=inputs_embeds,
+                pixel_values=pixel_values,
+                pixel_values_videos=pixel_values_videos,
+                image_grid_thw=image_grid_thw,
+                video_grid_thw=video_grid_thw,
+                **kwargs,
+            )
+
+        if pixel_values_videos is not None or video_grid_thw is not None:
+            raise NotImplementedError("SigLIP2 pluggable vision currently supports image inputs only")
+        resolved_grid_hw = _normalize_glm5_image_grid_hw(image_grid_hw, image_grid_thw)
+
+        if inputs_embeds is None:
+            if input_ids is None:
+                raise ValueError("either input_ids or inputs_embeds must be provided")
+            inputs_embeds = self.language_model.get_input_embeddings()(input_ids)
+
+        vis_out = self.visual(
+            pixel_values,
+            resolved_grid_hw,
+            encoder_parallel_plan=encoder_parallel_plan,
+            force_dummy_on_empty=self._should_force_dummy_vision(),
+        )
+        if input_ids is not None:
+            image_token_id = int(getattr(self.config, "image_token_id", 154854))
+            inputs_embeds = merge_visual_embeddings(
+                inputs_embeds,
+                input_ids,
+                vis_out.features,
+                image_token_id,
+                grad_anchor=vis_out.grad_anchor,
+            )
+        elif vis_out.grad_anchor is not None:
+            inputs_embeds = inputs_embeds + vis_out.grad_anchor.to(dtype=inputs_embeds.dtype) * 0.0
+
+        if position_ids is None:
+            position_ids = self._build_1d_position_ids(
+                inputs_embeds.shape[0],
+                inputs_embeds.shape[1],
+                inputs_embeds.device,
+            )
+        return self.language_model(
+            input_ids=None,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            inputs_embeds=inputs_embeds,
+            **kwargs,
+        )
+
 
 class Glm5NextForConditionalGeneration(HFGlm5NextForConditionalGeneration):
-    """Retain the HF LM and multimodal forward; packed support currently covers text."""
+    """Retain the HF LM and multimodal forward with optional pluggable SigLIP2 vision."""
 
     @classmethod
     def from_config(cls, config: Any, **kwargs: Any) -> Any:
@@ -274,3 +422,11 @@ class Glm5NextForConditionalGeneration(HFGlm5NextForConditionalGeneration):
         self.num_experts = config.text_config.num_local_experts
         self.num_experts_per_tok = config.text_config.num_experts_per_tok
         self.post_init()
+
+    def forward(self, *args: Any, **kwargs: Any) -> Any:
+        """Forward optional ``image_grid_hw`` and ``encoder_parallel_plan`` through the HF head."""
+        if not getattr(self.model, "_uses_pluggable_vision", False):
+            kwargs.pop("image_grid_hw", None)
+            kwargs.pop("encoder_parallel_plan", None)
+            return super().forward(*args, **kwargs)
+        return super().forward(*args, **kwargs)

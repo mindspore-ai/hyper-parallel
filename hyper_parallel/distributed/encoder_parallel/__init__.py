@@ -15,6 +15,21 @@
 """Visual Encoder-DP and Encoder-CP planning and runtime APIs."""
 
 from hyper_parallel.distributed.encoder_parallel.config import EncoderParallelConfig
+from hyper_parallel.distributed.encoder_parallel.contracts import DPEncoderBalanceAdapterSpec
+from hyper_parallel.distributed.encoder_parallel.dp_balance import (
+    DPEncoderBalancePlan,
+    DPEncoderBalanceRuntime,
+    DPImageRecord,
+    assign_dp_balance_buckets,
+)
 from hyper_parallel.distributed.encoder_parallel.runtime import build_encoder_parallel_runtime
 
-__all__ = ["EncoderParallelConfig", "build_encoder_parallel_runtime"]
+__all__ = [
+    "DPEncoderBalanceAdapterSpec",
+    "DPEncoderBalancePlan",
+    "DPEncoderBalanceRuntime",
+    "DPImageRecord",
+    "EncoderParallelConfig",
+    "assign_dp_balance_buckets",
+    "build_encoder_parallel_runtime",
+]

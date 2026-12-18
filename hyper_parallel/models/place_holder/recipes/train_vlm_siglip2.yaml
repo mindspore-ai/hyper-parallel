@@ -1,0 +1,101 @@
+# 12B (PlaceHolderForConditionalGeneration) + Pluggable HY4-Flash SigLIP2 VLM training recipe.
+#
+# Pre-step: merge 12B LLM + HF google/siglip2-so400m-patch16-512 + Perception projector into
+# one checkpoint via:
+#   python -m hyper_parallel.tools.checkpoint.merge_siglip2_vlm_ckpt \
+#     --target-arch place_holder --llm-ckpt /path/to/12b_llm --vision-ckpt /path/to/siglip2-patch16-512 \
+#     --output-dir /path/to/merged_12b_siglip2 --projector-hidden-size 3072
+#
+# Freeze stage presets under model.freeze_config:
+#   Stage 1 (alignment):     {vision: true,  projector: false, language: true}
+#   Stage 2 (vision+bridge): {vision: false, projector: false, language: true}
+#   Stage 3 (full VLM SFT):  {vision: false, projector: false, language: false}
+
+model:
+  _target_: hyper_parallel.models._transformers.HyperAutoModelForImageTextToText.from_pretrained
+  pretrained_model_name_or_path: /path/to/merged_12b_siglip2
+  local_files_only: true
+  torch_dtype: float32
+  attn_implementation: eager
+  validate_placement: false
+  freeze_config:
+    vision: true
+    projector: false
+    language: true
+
+model_init_dtype: float32
+
+training:
+  train_iters: 100
+  eval_iters: 0
+  global_batch_size: 8
+  micro_batch_size: 1
+  backend: hccl
+  init_device: meta
+  loss_aggregation: token_weighted
+  max_grad_norm: 1.0
+  seed: 42
+  enable_full_determinism: false
+
+accelerator:
+  tp_size: 1
+  cp_size: 1
+  ep_size: 1
+  pp_size: 1
+  sequence_parallel: false
+  loss_parallel: false
+  encoder_parallel:
+    enabled: true
+    mode: dp_balance
+    dp_group_size: null
+    encoder_cp_size: 1
+    packed_attention: true
+    projector_mode: leader
+    overlap: false
+    balance_cost: encoder_flops
+
+fsdp_config:
+  dp_shard_size: 8
+  edp_shard_size: 1
+  replicate_params: []
+  reshard_after_forward: true
+  reshard_after_backward: true
+  requires_grad_sync: true
+  forward_prefetch_depth: 1
+  backward_prefetch_depth: 1
+  comm_fusion: false
+  mix_precision:
+    param_dtype: bfloat16
+    reduce_dtype: float32
+    cast_forward_inputs: false
+
+mixed_precision:
+  enabled: false
+
+# Global flattened layer numbering: 0-26 are SigLIP2 vision layers, 27-50 are 12B text layers.
+activation_checkpoint:
+  mode: full
+
+optimizer:
+  _target_: hyper_parallel.components.optim.AdamW
+  fp32_main_params: true
+  adamw_config:
+    adamw_lr: 1.0e-04
+    adamw_weight_decay: 0.01
+    adamw_betas: [0.9, 0.999]
+    adamw_eps: 1.0e-08
+
+lr_scheduler:
+  _target_: hyper_parallel.components.optim.MultiLRScheduler
+  lr_decay_style: cosine
+  lr_config:
+    lr: 1.0e-04
+    lr_warmup_steps: 10
+    min_lr: 1.0e-05
+
+checkpoint:
+  save_ckpt: false
+  checkpoint_dir: ''
+  restore_from: null
+
+loss_fn: null

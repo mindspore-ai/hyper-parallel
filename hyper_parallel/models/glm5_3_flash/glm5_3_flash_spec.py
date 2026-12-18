@@ -29,6 +29,15 @@ from hyper_parallel.components.modules.attention.linear_attention_utils.parallel
 from hyper_parallel.components.modules.module_family import (
     FamilyShardingContext, ModuleFamily, VariantRule, build_family, collect_family_modules, register_module_family,
 )
+from hyper_parallel.components.modules.vision.dp_balance_bridge import build_siglip2_encoder_parallel_spec
+from hyper_parallel.components.modules.vision.policies import (
+    configure_vision_activation_checkpointing,
+    get_default_vlm_freeze_groups,
+    get_vision_fsdp_excluded_subtrees,
+    get_vision_fsdp_wrap_modules,
+    order_vision_first_fsdp_units,
+    validate_fsdp_only_parallelism,
+)
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.registry import register_custom_model
@@ -88,10 +97,19 @@ def _validate_model_parallelism(config: Any, axis_sizes: Mapping[str, int]) -> N
         raise ValueError("Sparse CP has not integrated global MoE load-balancing statistics")
 
 
+def _uses_pluggable_vision(model: nn.Module) -> bool:
+    """Return True when ``model`` mounted the pluggable SigLIP2 vision subsystem."""
+    inner = getattr(model, "model", model)
+    return bool(getattr(inner, "_uses_pluggable_vision", False))
+
+
 def model_sharding(*, model: nn.Module, context: FamilyShardingContext) -> dict[str, ModuleShardingSpec]:
     """Reuse standard TP templates for embeddings/MLPs/LM head; retain full GR and expert tensors."""
     config = getattr(model.config, "text_config", model.config)
-    _validate_model_parallelism(config, context.axis_sizes)
+    if _uses_pluggable_vision(model):
+        validate_fsdp_only_parallelism(context.axis_sizes, context_name="Glm5Next SigLIP2 VLM")
+    else:
+        _validate_model_parallelism(config, context.axis_sizes)
     # Keep GR/mHC and native fused expert tensors replicated. In particular,
     # contiguous Shard of a fused expert gate/up weight would separate its two halves.
     owned = {id(parameter) for boundary in collect_family_modules(model)
@@ -139,8 +157,43 @@ def get_replacement_rules(*, model: nn.Module, context: Mapping[str, Any]) -> tu
     return rules
 
 
+def get_fsdp_wrap_modules(model: nn.Module) -> tuple[str, ...]:
+    """Expose disjoint visual FSDP units when pluggable SigLIP2 vision is active."""
+    if not _uses_pluggable_vision(model):
+        return ()
+    return get_vision_fsdp_wrap_modules(model, "model.visual")
+
+
+def get_fsdp_excluded_subtrees(model: nn.Module) -> tuple[str, ...]:
+    """Exclude pluggable vision from generic HF decoder discovery."""
+    if not _uses_pluggable_vision(model):
+        return ()
+    return get_vision_fsdp_excluded_subtrees(model, "model.visual")
+
+
+def get_fsdp_execution_order(model: nn.Module, module_fqns: tuple[str, ...]) -> tuple[str, ...]:
+    """Order pluggable visual FSDP child units ahead of text layers."""
+    if not _uses_pluggable_vision(model):
+        return tuple(module_fqns)
+    return order_vision_first_fsdp_units(model, module_fqns, prefix="model.visual")
+
+
+def get_freeze_groups(model: nn.Module) -> dict[str, tuple[str, ...]]:
+    """Expose independent ``vision``, ``projector``, and ``language`` freeze groups."""
+    return get_default_vlm_freeze_groups(
+        model,
+        vision_prefix="model.visual",
+        language_prefixes=("model.language_model", "lm_head"),
+    )
+
+
+def _load_encoder_parallel_spec() -> Any:
+    """Return the cross-DP Encoder-DP balance spec for pluggable SigLIP2 vision."""
+    return build_siglip2_encoder_parallel_spec(prefix="model.visual")
+
+
 def configure_activation_checkpointing(model: nn.Module) -> None:
-    """Retain only discrete indexer routes inside actual checkpointed subtrees."""
+    """Retain discrete indexer routes and align checkpoint replay on pluggable vision blocks."""
     def configure(module: nn.Module, checkpointed: bool = False) -> None:
         if isinstance(module, CheckpointExcludeWrapper):
             return
@@ -151,12 +204,20 @@ def configure_activation_checkpointing(model: nn.Module) -> None:
             configure(child, checkpointed)
 
     configure(model)
+    configure_vision_activation_checkpointing(model, "model.visual")
 
 
 MODEL_SPEC = ModelAdapterSpec(
-    architecture="Glm5NextForConditionalGeneration", model_type="glm5_next",
-    replacements=get_replacement_rules, sharding=model_sharding,
+    architecture="Glm5NextForConditionalGeneration",
+    model_type="glm5_next",
+    replacements=get_replacement_rules,
+    sharding=model_sharding,
+    fsdp_wrap_modules=get_fsdp_wrap_modules,
+    fsdp_excluded_subtrees=get_fsdp_excluded_subtrees,
+    fsdp_execution_order=get_fsdp_execution_order,
     activation_checkpointing=configure_activation_checkpointing,
+    encoder_parallel=_load_encoder_parallel_spec,
+    freeze_groups=get_freeze_groups,
 )
 register_custom_model(
     "Glm5NextForConditionalGeneration", "hyper_parallel.models.glm5_3_flash.modeling_glm5_3_flash",

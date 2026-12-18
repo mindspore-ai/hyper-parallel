@@ -32,12 +32,14 @@ from hyper_parallel.distributed.encoder_parallel.attention import (
 )
 from hyper_parallel.distributed.encoder_parallel.config import EncoderParallelConfig
 from hyper_parallel.distributed.encoder_parallel.contracts import (
+    DPEncoderBalanceAdapterSpec,
     EncoderFeature,
     EncoderLocalInputs,
     EncoderParallelAdapterSpec,
     EncoderSegment,
     EncoderWorkItem,
 )
+from hyper_parallel.distributed.encoder_parallel.dp_balance import DPEncoderBalanceRuntime
 from hyper_parallel.distributed.encoder_parallel.exchange import (
     FeatureExchangeMode,
     route_features,
@@ -376,16 +378,38 @@ class EncoderParallelRuntime:
             dist.all_reduce(slot_count, op=dist.ReduceOp.MAX, group=self.global_mesh.get_group())
         return max(1, int(slot_count.item()))
 
+    def create_batch_transport(self) -> Any:
+        """Build the CP/TP-domain CPU-patch batch transport for this runtime."""
+        # Deferred import avoids a runtime <-> transport import cycle.
+        from hyper_parallel.distributed.encoder_parallel.transport import (  # pylint: disable=C0415
+            EncoderParallelBatchTransport,
+        )
+
+        return EncoderParallelBatchTransport(runtime=self)
+
 
 def build_encoder_parallel_runtime(*, config: EncoderParallelConfig, mesh_context: Any,
                                    model: nn.Module | None, model_adapter_spec: Any,
-                                   execution_options: Mapping[str, Any] | None) -> EncoderParallelRuntime | None:
+                                   execution_options: Mapping[str, Any] | None
+                                   ) -> EncoderParallelRuntime | DPEncoderBalanceRuntime | None:
     """Create the model-neutral runtime only when the feature is enabled."""
     if not config.enabled:
         return None
     if model is None or model_adapter_spec is None or model_adapter_spec.encoder_parallel is None:
         raise ValueError("enabled encoder parallel requires a model adapter provider")
     spec = model_adapter_spec.encoder_parallel()
+    if config.mode == "dp_balance":
+        if not isinstance(spec, DPEncoderBalanceAdapterSpec):
+            raise TypeError(
+                "encoder_parallel.mode='dp_balance' requires a DPEncoderBalanceAdapterSpec provider"
+            )
+        return DPEncoderBalanceRuntime(
+            config=config,
+            mesh_context=mesh_context,
+            model=model,
+            spec=spec,
+            execution_options=execution_options or {},
+        )
     if not isinstance(spec, EncoderParallelAdapterSpec):
         raise TypeError("encoder_parallel provider returned an invalid spec")
     return EncoderParallelRuntime(config=config, mesh_context=mesh_context, model=model,

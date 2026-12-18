@@ -86,3 +86,17 @@ class EncoderParallelAdapterSpec:
     attention_pattern: str
     replacement_attention_type: type[nn.Module]
     bind: Callable[[nn.Module], Any]
+
+
+@dataclass(frozen=True)
+class DPEncoderBalanceAdapterSpec:
+    """Model-owned visual bridge contract for cross-DP image-level load balancing.
+
+    ``bind(model)`` returns a bridge exposing ``vision_module``, ``input_fields``,
+    ``compute_output_rows(height, width)``, and ``estimate_work_cost(height, width)``.
+    Unlike :class:`EncoderParallelAdapterSpec`, cross-DP rebalancing executes whole
+    images per rank and requires no attention module replacement.
+    """
+
+    isolated_subtrees: tuple[str, ...]
+    bind: Callable[[nn.Module], Any]

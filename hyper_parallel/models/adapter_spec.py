@@ -95,6 +95,11 @@ class ModelAdapterSpec:
         dit: provider returning a DiT-family construction adapter. Diffusers
             model classes remain upstream-owned; the adapter only resolves
             config, checkpoint, and condition-model contracts.
+        pipeline_parallel: provider declaring explicit pipeline-parallel stage specs.
+        freeze_groups: optional provider accepting the constructed model and returning
+            a mapping from logical modality names (e.g. ``vision``, ``projector``,
+            ``language``) to tuples of exact module FQN prefixes for declarative
+            boolean ``freeze_config`` rules.
         microbatch_sum_metrics: Diagnostic names that represent totals across
             micro-batches, such as token counts.
         stock_model_patches: no-arg callable applying the family's idempotent
@@ -128,5 +133,6 @@ class ModelAdapterSpec:
     native_parallel: Optional[Callable[..., Any]] = None
     dit: Optional[Callable[..., Any]] = None
     pipeline_parallel: Optional[Callable[..., Any]] = None
+    freeze_groups: Optional[Callable[[Any], Any]] = None
     microbatch_sum_metrics: tuple[str, ...] = ()
     stock_model_patches: Optional[Callable[[], None]] = None

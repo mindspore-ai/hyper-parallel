@@ -34,6 +34,8 @@ class EncoderParallelConfig:
     """
 
     enabled: bool = False
+    mode: str = "cp_tp"
+    dp_group_size: int | None = None
     encoder_cp_size: int = 1
     packed_attention: bool = False
     projector_mode: str = "leader"
@@ -43,6 +45,16 @@ class EncoderParallelConfig:
     def __post_init__(self) -> None:
         if not isinstance(self.enabled, bool):
             raise ValueError("enabled must be a boolean")
+        if self.mode not in ("cp_tp", "dp_balance"):
+            raise ValueError(f"mode must be 'cp_tp' or 'dp_balance', got {self.mode!r}")
+        if self.dp_group_size is not None:
+            if (isinstance(self.dp_group_size, bool)
+                    or not isinstance(self.dp_group_size, int)
+                    or self.dp_group_size < 1):
+                raise ValueError(
+                    "accelerator.encoder_parallel.dp_group_size must be a positive integer or None, "
+                    f"got {self.dp_group_size!r}"
+                )
         if not isinstance(self.packed_attention, bool):
             raise ValueError("packed_attention must be a boolean")
         if not isinstance(self.overlap, bool):
@@ -59,6 +71,13 @@ class EncoderParallelConfig:
                 "accelerator.encoder_parallel.encoder_cp_size "
                 f"must be a positive integer, got {self.encoder_cp_size!r}"
             )
+        if self.mode == "dp_balance":
+            if self.encoder_cp_size != 1:
+                raise ValueError("encoder_parallel.mode='dp_balance' requires encoder_cp_size=1")
+            if self.overlap:
+                raise ValueError("encoder_parallel.mode='dp_balance' does not support attention overlap")
+            if self.projector_mode != "leader":
+                raise ValueError("encoder_parallel.mode='dp_balance' requires projector_mode='leader'")
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None) -> "EncoderParallelConfig":
