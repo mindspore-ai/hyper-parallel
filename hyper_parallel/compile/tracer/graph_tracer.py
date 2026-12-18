@@ -64,7 +64,7 @@ import warnings
 from collections.abc import Callable, Generator
 from collections import deque
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List
 
 import torch
@@ -235,6 +235,7 @@ class JointGraph:
     state_fqns: List[str]
     example_inputs: tuple
     input_guards: InputGuards | None = None
+    unused_params: set[str] = field(default_factory=set)
 
 
 def extract_module_state(mod: nn.Module) -> Dict[str, torch.Tensor]:
@@ -312,6 +313,22 @@ def _has_module_stack(node: torch.fx.Node) -> bool:
     return bool(node.meta.get("nn_module_stack"))
 
 
+def _initial_backward_seeds(
+    grad_seeds: list[Any], fwd_loss_nodes: set[torch.fx.Node]
+) -> list[torch.fx.Node]:
+    """Select stack-less gradient outputs that seed the backward dataflow."""
+    seeds: list[torch.fx.Node] = []
+    for seed in grad_seeds:
+        if (
+            isinstance(seed, torch.fx.Node)
+            and not _has_module_stack(seed)
+            and seed.op != "placeholder"
+            and seed not in fwd_loss_nodes
+        ):
+            seeds.append(seed)
+    return seeds
+
+
 def _annotate_autograd_backward(fx_g: torch.fx.GraphModule, num_named_losses: int = 0) -> None:
     """Tag backward nodes with ``meta['autograd_backward'] = True``.
 
@@ -339,17 +356,9 @@ def _annotate_autograd_backward(fx_g: torch.fx.GraphModule, num_named_losses: in
     # stack-less, non-loss-source node as backward. Stack-bearing nodes are
     # forward (module boundaries); loss-source nodes are forward (the loss is
     # the backward's *source*, not part of it).
-    bwd_nodes = set()
-    dq = deque()
-    for seed in grad_seeds:
-        if (
-            isinstance(seed, torch.fx.Node)
-            and not _has_module_stack(seed)
-            and seed.op != "placeholder"
-            and seed not in fwd_loss_nodes
-        ):
-            bwd_nodes.add(seed)
-            dq.append(seed)
+    seeds = _initial_backward_seeds(grad_seeds, fwd_loss_nodes)
+    bwd_nodes = set(seeds)
+    dq = deque(seeds)
     while dq:
         n = dq.popleft()
         for a in _iter_node_args(n):
@@ -468,6 +477,16 @@ def _input_meta(x: Any) -> Any:
     return x
 
 
+def _reject_state_aliases(state: dict[str, torch.Tensor], inputs: list[Any]) -> None:
+    """Keep user inputs independent of state that graph passes may shard or prune."""
+    tensors = [value for value in inputs if isinstance(value, torch.Tensor)]
+    identities = {id(value) for value in tensors}
+    storages = {value.untyped_storage() for value in tensors if value.layout == torch.strided}
+    for name, value in state.items():
+        if id(value) in identities or (value.layout == torch.strided and value.untyped_storage() in storages):
+            raise ValueError(f"Graph input aliases model parameter or buffer {name!r}. Pass an independent copy.")
+
+
 def _validate_trace_leaves(leaves: list[Any]) -> None:
     """Reject state or input objects that cannot become explicit FX inputs."""
     for leaf in leaves:
@@ -492,13 +511,14 @@ def _make_fwd_bwd_fn(
     state_spec: Any,
     user_inputs_spec: Any,
     mixed_precision: GraphMixedPrecision | None = None,
-) -> tuple[Callable, list[str]]:
+) -> tuple[Callable, list[str], set[str]]:
     """Build the joint callable and its named-loss output metadata."""
     num_state_inputs = len(state_fqns)
     # ``_fwd_bwd_fn`` communicates the traced ``loss_dict`` key order to the
     # enclosing scope through this box (plain closure writes cannot escape
     # the nested ``def``); the keys are attached to the GraphModule below.
     loss_dict_keys_box: list[str] = []
+    unused_params: set[str] = set()
 
     def _fwd_bwd_fn(*plain_args):
         state_wrapped = plain_args[:num_state_inputs]
@@ -545,6 +565,7 @@ def _make_fwd_bwd_fn(
         processed_grads = []
         for (name, param), grad in zip(params.items(), grads):
             if grad is None:
+                unused_params.add(name)
                 grad = torch.zeros_like(param)
             if mixed_precision is not None:
                 grad = mixed_precision.cast_gradient(name, grad)
@@ -552,7 +573,7 @@ def _make_fwd_bwd_fn(
 
         return [loss] + processed_grads + loss_dict_values
 
-    return _fwd_bwd_fn, loss_dict_keys_box
+    return _fwd_bwd_fn, loss_dict_keys_box, unused_params
 
 
 def _annotate_fsdp_compute_dtypes(
@@ -651,6 +672,7 @@ def trace_model_graph(  # pylint: disable=too-many-locals
     user_inputs_flat, user_inputs_spec = torch.utils._pytree.tree_flatten(inputs)
 
     _validate_trace_leaves([*state_flat, *user_inputs_flat])
+    _reject_state_aliases(model_state, user_inputs_flat)
 
     if not isinstance(dynamic, bool):
         raise ValueError("dynamic must be a bool")
@@ -664,7 +686,8 @@ def trace_model_graph(  # pylint: disable=too-many-locals
     fake_args = _restore_logical_fake_parameters(fake_mode, fake_args, model_state, shards)
     num_state_inputs = len(state_flat)
 
-    _fwd_bwd_fn, loss_dict_keys_box = _make_fwd_bwd_fn(  # pylint: disable=C0103
+    fake_inputs = fake_args[num_state_inputs:]
+    _fwd_bwd_fn, loss_dict_keys_box, unused_params = _make_fwd_bwd_fn(  # pylint: disable=C0103
         model, train_fn, state_fqns, state_is_param, state_spec, user_inputs_spec, mixed_precision
     )
 
@@ -746,11 +769,29 @@ def trace_model_graph(  # pylint: disable=too-many-locals
         num_layers=num_layers,
         state_fqns=state_fqns,
         example_inputs=fake_args,
-        input_guards=(
-            InputGuards(user_inputs_flat, fake_args[num_state_inputs:], fake_mode.shape_env)
-            if symbolic else None
-        ),
+        unused_params=unused_params,
+        input_guards=InputGuards(user_inputs_flat, fake_inputs, fake_mode.shape_env if symbolic else None),
     )
+
+
+def _validate_trainable_parameters(joint_graph: JointGraph, model: torch.nn.Module, model_state: dict) -> list[str]:
+    """Validate live trainable names and order against the traced joint graph."""
+    trainable = [name for name, param in model.named_parameters() if param.requires_grad]
+    # PP slices state_fqns in place while param_names describes the full trace.
+    expected = [name for name in joint_graph.param_names if name in model_state]
+    if trainable != expected:
+        raise ValueError("Trainable parameter names changed since tracing. Recompile before running the graph.")
+    return trainable
+
+
+def _restore_unused_gradients(joint_graph: JointGraph, trainable: list[str], grads: list) -> None:
+    """Restore None for unused parameters after all graph reductions finish."""
+    # Keep tensor slots through all graph passes and collectives. Only restore
+    # missing gradients after reductions so optimizers can skip these parameters.
+    if joint_graph.unused_params:
+        for index, name in enumerate(trainable):
+            if name in joint_graph.unused_params:
+                grads[index] = None
 
 
 def run_traced_graph(
@@ -785,7 +826,8 @@ def run_traced_graph(
 
     Returns:
         tuple: (loss, grads, loss_dict) where ``grads`` aligns with the
-        model's trainable parameter list and ``loss_dict`` maps the traced
+        model's trainable parameter list (unused gradients are None)
+        and ``loss_dict`` maps the traced
         loss names to their graph outputs (empty when ``train_fn`` returned
         a bare loss tensor).
     """
@@ -796,6 +838,8 @@ def run_traced_graph(
             f"  Traced: {joint_graph.state_fqns}\n"
             f"  Got:    {list(model_state.keys())}"
         )
+
+    trainable = _validate_trainable_parameters(joint_graph, model, model_state)
 
     user_flat, user_spec = torch.utils._pytree.tree_flatten(inputs)
     traced_spec = getattr(joint_graph.graph_module, "user_inputs_spec", None)
@@ -809,8 +853,13 @@ def run_traced_graph(
 
     state_flat, _ = torch.utils._pytree.tree_flatten({"model": model_state})
 
+    # The whole-step PP entry supplies all microbatches here even when it
+    # validates their individual input layouts separately.
+    _reject_state_aliases(model_state, user_flat)
     if validate_inputs and joint_graph.input_guards is not None:
-        joint_graph.input_guards.validate(user_flat)
+        schedule = getattr(joint_graph.graph_module, "pp_schedule", None)
+        guard_inputs = schedule.guard_inputs(user_flat) if schedule is not None else user_flat
+        joint_graph.input_guards.validate(guard_inputs)
 
     flat_inputs = list(state_flat) + list(user_flat)
 
@@ -833,4 +882,5 @@ def run_traced_graph(
         )
     else:
         loss, grads, loss_dict = outputs, [], {}
+    _restore_unused_gradients(joint_graph, trainable, grads)
     return loss, grads, loss_dict

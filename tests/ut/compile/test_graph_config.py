@@ -525,15 +525,7 @@ class TestGraphModeIntegration(unittest.TestCase):
         self.assertTrue(config.compile.selects_graph_compiler())
 
     def test_graph_pipeline_rejects_hf_export_but_allows_fsdp_hybrid(self):
-        """Graph PP cannot export HF weights but now composes with dense FSDP.
-
-        Stages own disjoint submodules (the graph pass prunes the live model),
-        and HF export cannot gather them — reject it at config time. Dense FSDP
-        sharding is accepted: the compiler reuses the Trainer's
-        ``MeshContext.pp_mesh`` and shards only inside the per-stage tile. EDP
-        stays gated by the EP ``pp_size=1`` check (EP/EDP requires no PP), so
-        only the dense ``dp_shard_size`` axis composes here.
-        """
+        """Allow stage-local FSDP and EP while rejecting HF export of a pruned stage."""
         base = {
             "model": Target(
                 _target_=_build_model,
@@ -558,10 +550,10 @@ class TestGraphModeIntegration(unittest.TestCase):
         self.assertTrue(config.compile.selects_graph_compiler())
         self.assertEqual(config.fsdp_config.dp_shard_size, 2)
 
-        # Dense FSDP is allowed, but EDP (which needs EP) still requires PP=1.
         ep_base = {**base, "accelerator": AcceleratorConfig(pp_size=2, ep_size=2)}
-        with self.assertRaisesRegex(ValueError, "expert parallelism"):
-            TrainerConfig(**ep_base)
+        config = TrainerConfig(**ep_base)
+        self.assertEqual(config.accelerator.ep_size, 2)
+        self.assertEqual(config.accelerator.pp_size, 2)
 
     def test_pipeline_example_config_drives_graph_pp(self):
         """The shipped PP example projects its YAML and adapter container.

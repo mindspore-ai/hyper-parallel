@@ -67,3 +67,17 @@ def test_ragged_tp_ep_fsdp_joint_graph(dtype):
         case_name=f"test_ragged_tp_ep_fsdp_joint_graph[{dtype}]",
         num_proc=8,
     )
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1",
+          card_mark="allcards", essential_mark="essential")
+@pytest.mark.parametrize("schedule", ["gpipe", "1f1b"])
+@pytest.mark.parametrize("layout, ranks", [("single", 4), ("shard", 8), ("replicate", 8)])
+def test_pipeline_ragged_ep(schedule: str, layout: str, ranks: int) -> None:
+    """
+    Feature: Graph PP with stage-local expert parallelism.
+    Description: Replay uneven and empty routes with single, sharded or replicated expert weights.
+    Expectation: Stage gradients, SGD updates and loss match eager EP.
+    """
+    worker = str(Path(__file__).with_name("_test_ragged_graph_ep.py"))
+    torchrun_case(file_name=worker, case_name=f"test_pipeline_ragged_ep[{layout}-{schedule}]", num_proc=ranks)

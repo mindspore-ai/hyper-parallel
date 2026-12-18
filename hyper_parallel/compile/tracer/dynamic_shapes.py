@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import struct
 from typing import Any
 
 import torch
@@ -65,6 +66,28 @@ def _resolve_input(inputs: dict[str, Any], path: str) -> torch.Tensor:
     return value
 
 
+def _resolve_dynamic_dims(
+    user_flat: list[Any],
+    inputs: dict[str, Any],
+    mapping: dict[str, list[int]] | None,
+) -> dict[int, set[int]]:
+    """Map registered user tensor ids to the dimensions that stay symbolic."""
+    if mapping is None:
+        return {id(value): set(range(value.ndim)) for value in user_flat if isinstance(value, torch.Tensor)}
+    tensor_ids = {id(value) for value in user_flat if isinstance(value, torch.Tensor)}
+    dynamic_dims: dict[int, set[int]] = {}
+    for path, dims in mapping.items():
+        tensor = _resolve_input(inputs, path)
+        if id(tensor) not in tensor_ids:
+            raise ValueError(f"dynamic_arg_dims input {path!r} must be a registered pytree tensor leaf")
+        selected = dynamic_dims.setdefault(id(tensor), set())
+        for dim in dims:
+            if not -tensor.ndim <= dim < tensor.ndim:
+                raise ValueError(f"dynamic_arg_dims[{path!r}] dimension {dim} is invalid for rank {tensor.ndim}")
+            selected.add(dim % tensor.ndim)
+    return dynamic_dims
+
+
 def build_symbolic_inputs(
     state_flat: list[Any],
     inputs: dict[str, Any],
@@ -82,20 +105,7 @@ def build_symbolic_inputs(
     """
     mapping = normalize_dynamic_arg_dims(dynamic_arg_dims)
     user_flat, _ = pytree.tree_flatten(inputs)
-    tensor_ids = {id(value) for value in user_flat if isinstance(value, torch.Tensor)}
-    dynamic_dims = {}
-    if mapping is None:
-        dynamic_dims = {id(value): set(range(value.ndim)) for value in user_flat if isinstance(value, torch.Tensor)}
-    else:
-        for path, dims in mapping.items():
-            tensor = _resolve_input(inputs, path)
-            if id(tensor) not in tensor_ids:
-                raise ValueError(f"dynamic_arg_dims input {path!r} must be a registered pytree tensor leaf")
-            selected = dynamic_dims.setdefault(id(tensor), set())
-            for dim in dims:
-                if not -tensor.ndim <= dim < tensor.ndim:
-                    raise ValueError(f"dynamic_arg_dims[{path!r}] dimension {dim} is invalid for rank {tensor.ndim}")
-                selected.add(dim % tensor.ndim)
+    dynamic_dims = _resolve_dynamic_dims(user_flat, inputs, mapping)
 
     # Equal sample sizes do not imply equality across future batches.
     fake_mode = FakeTensorMode(allow_non_fake_inputs=True, shape_env=ShapeEnv(duck_shape=False))
@@ -122,7 +132,10 @@ class InputGuards:
     No real input tensors or storage are retained here.
     """
 
-    def __init__(self, inputs: list[Any], fake_inputs: tuple[Any, ...], shape_env: ShapeEnv) -> None:
+    def __init__(
+        self, inputs: list[Any], fake_inputs: tuple[Any, ...], shape_env: ShapeEnv | None,
+    ) -> None:
+        """Capture trace-time input metadata, constants, aliases and shape guards."""
         self.shape_env = shape_env
         self.fake_tensors = [value for value in fake_inputs if isinstance(value, torch.Tensor)]
         self.leaves = [self._metadata(value) for value in inputs]
@@ -130,28 +143,50 @@ class InputGuards:
         self.expression = None
         self.refresh()
 
-    @staticmethod
-    def _metadata(value: Any) -> tuple:
+    def _metadata(self, value: Any) -> tuple:
+        """Describe one trace-time leaf for equality checks at replay."""
         if isinstance(value, torch.Tensor):
-            return (torch.Tensor, value.ndim, value.dtype, value.device, value.layout, value.requires_grad)
+            metadata = (
+                type(value), value.ndim, value.dtype, value.device, value.layout, value.requires_grad,
+                value.is_conj(), value.is_neg(), value.is_inference(),
+            )
+            if self.shape_env is None:
+                return (*metadata, tuple(value.shape), value.stride() if value.layout == torch.strided else None)
+            return metadata
+        if isinstance(value, float):
+            # Python equality ignores the sign of zero, which traced branches may observe.
+            return (type(value), struct.pack(">d", value))
         return (type(value), value)
 
     @staticmethod
-    def _aliases(inputs: list[Any]) -> list[int]:
-        seen = {}
-        return [
-            seen.setdefault(id(value), index)
-            for index, value in enumerate(inputs) if isinstance(value, torch.Tensor)
-        ]
+    def _aliases(inputs: list[Any]) -> list[tuple[int, int]]:
+        """Record first-occurrence object and storage-sharing indices."""
+        # Keep only first-occurrence indices so fresh allocations with the same
+        # sharing pattern are valid and no input storage survives in the guard.
+        objects = {}
+        storages = {}
+        aliases = []
+        for index, value in enumerate(inputs):
+            if not isinstance(value, torch.Tensor):
+                continue
+            owner = objects.setdefault(id(value), index)
+            storage = storages.setdefault(value.untyped_storage(), index) if value.layout == torch.strided else owner
+            aliases.append((owner, storage))
+        return aliases
 
     def refresh(self) -> None:
         """Include constraints introduced by tracing and graph passes."""
+        if self.shape_env is None:
+            return
         self.expression = self.shape_env.produce_guards_expression(self.fake_tensors, ignore_static=False)
 
     def validate(self, inputs: list[Any]) -> None:
         """Reject incompatible inputs before any graph or collective is executed."""
         if [self._metadata(value) for value in inputs] != self.leaves:
-            raise ValueError("Graph input rank, dtype, device, layout, requires_grad or Python constant changed")
+            raise ValueError(
+                "Graph input rank, dtype, device, layout, requires_grad, tensor type, tensor flags, shape/stride "
+                "or Python constant changed"
+            )
         if self._aliases(inputs) != self.aliases:
             raise ValueError("Graph input tensor aliasing changed since compilation")
         tensors = [value for value in inputs if isinstance(value, torch.Tensor)]

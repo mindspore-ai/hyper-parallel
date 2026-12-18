@@ -52,17 +52,43 @@ def _loss(model, hidden, ids):
 class TestRaggedExperts(unittest.TestCase):
     """Reject unsupported meshes and retain exact expert ownership."""
 
-    def test_compile_rejects_ep_with_pipeline_parallelism(self):
-        """Pipeline stages bring cross-stage P2P that graph EP cannot schedule yet."""
-        context = MeshContext(ep_size=2, pp_size=2)
+    def test_ep_pipeline_mesh_requires_pipeline_pass(self) -> None:
+        """A multi-stage expert mesh requires stage partitioning."""
         compiler = GraphCompiler(
-            _LocalExperts(),
-            _loss,
-            PassConfig(enable_overlap=False),
-            mesh_context=context,
+            _LocalExperts(), _loss, PassConfig(pp_enabled=False), mesh_context=MeshContext(ep_size=2, pp_size=2),
         )
-        with self.assertRaisesRegex(ValueError, "PP=1"):
+        with self.assertRaisesRegex(ValueError, "pp_enabled=True"):
             compiler.compile()
+
+    def test_compile_allows_ep_with_pipeline_parallelism(self) -> None:
+        """Use stage-local DP and EDP groups and exclude PP from the gradient divisor."""
+        dense, expert, pipeline = MagicMock(), MagicMock(), MagicMock()
+        dense.mesh_dim_names = ("fsdp_shard",)
+        dense["fsdp_shard"].size.return_value = 4
+        expert.mesh_dim_names = ("edp_shard", "ep")
+        expert["edp_shard"].size.return_value = 2
+        pipeline.size.return_value = 2
+        context = MeshContext(
+            pp_size=2, pp_mesh=pipeline, ep_size=2, dp_size=4, dp_shard_size=4,
+            edp_shard_size=2, fsdp_non_moe_mesh=dense, fsdp_moe_mesh=expert,
+        )
+        compiler = GraphCompiler(
+            _LocalExperts(), _loss, PassConfig(pp_enabled=True, enable_overlap=False), mesh_context=context,
+        )
+        with (
+            patch("hyper_parallel.compile.compiler.dist.is_initialized", return_value=True),
+            patch("hyper_parallel.compile.compiler.dist.get_world_size", return_value=8),
+            patch("hyper_parallel.compile.compiler._register_process_group") as register,
+            patch("hyper_parallel.compile.compiler.trace_model_graph", return_value=MagicMock(input_guards=None)),
+            patch("hyper_parallel.compile.compiler.PassPipeline.from_config"),
+        ):
+            compiler.compile()
+        groups = {call.args[0]: call.args[1] for call in register.call_args_list}
+        self.assertIs(groups["pp"], pipeline.get_group())
+        self.assertIs(groups["fsdp"], dense["fsdp_shard"].get_group())
+        self.assertIs(groups["fsdp_expert"], expert["edp_shard"].get_group())
+        reductions = compiler._build_pass_kwargs()["gradient_reductions"]
+        self.assertEqual({policy.divisor for policy in reductions.values()}, {4})
 
     def test_compile_allows_ep_with_context_parallelism(self):
         """CP folds into the expert DP domain and the gradient normalization."""

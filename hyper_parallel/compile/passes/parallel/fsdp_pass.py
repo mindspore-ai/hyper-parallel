@@ -787,7 +787,6 @@ class FSDPPass(GraphPass):
         node.meta["fsdp_degree"] = degree
         node.meta["is_param"] = True
         # Record the TP-local, unsharded size before live-model FSDP slicing.
-        # Newly inserted collective nodes have no shape-propagated ``val``.
         value = param if param is not None else node.meta.get("val")
         if isinstance(value, torch.Tensor) and isinstance(value.numel(), int):
             dtype = node.meta.get("fsdp_compute_dtype", value.dtype)
@@ -949,6 +948,19 @@ class FSDPPass(GraphPass):
         parts = param_fqn.split(".")
         return ".".join(parts[:-1]) if len(parts) > 1 else param_fqn
 
+    def _set_gather_metadata(self, gather: fx.Node, wait: fx.Node) -> None:
+        """Describe the full gathered buffer without allocating real parameter storage."""
+        # The traced placeholder still describes the full TP-local parameter.
+        # The gather input also reflects any pre-collective compute cast.
+        value = gather.args[0].meta.get("val")
+        if not isinstance(value, FakeTensor):
+            return
+        padding = self._padded_params.get(gather.meta.get("param_name"))
+        shape = (padding.n_pad, *value.shape[1:]) if padding is not None else value.shape
+        gathered = value.new_empty(shape)
+        gather.meta["val"] = gathered
+        wait.meta["val"] = gathered
+
     def _insert_all_gather_for_params(
         self,
         graph_module: fx.GraphModule,
@@ -1024,6 +1036,7 @@ class FSDPPass(GraphPass):
                     args=(ag_node,),
                 )
                 wait_node.meta["wait_for"] = ag_node.name
+            self._set_gather_metadata(ag_node, wait_node)
 
             param_node.meta["fsdp_sharded"] = True
             param_node.meta["fsdp_ag_node"] = ag_node.name
@@ -1048,6 +1061,8 @@ class FSDPPass(GraphPass):
                     )
                 replacement.meta["param_name"] = param_node.meta.get("param_name")
                 replacement.meta["state_idx"] = param_node.meta.get("state_idx")
+                if "val" in wait_node.meta:
+                    replacement.meta["val"] = wait_node.meta["val"].narrow(0, 0, pad_info.n)
 
             for user in list(param_node.users):
                 if user in (gather_input, ag_node, wait_node):
@@ -1592,6 +1607,7 @@ class FSDPPass(GraphPass):
             )
             wait_node.meta["wait_for"] = ag_node.name
             wait_node.meta["autograd_backward"] = True
+        self._set_gather_metadata(ag_node, wait_node)
         return wait_node
 
     def _clone_with_remap(

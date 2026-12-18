@@ -32,6 +32,7 @@ Tracing uses a tiny ``nn.Linear`` model and the same joint-graph capture the
 tracer tests validate; only the compiler wiring is asserted here.
 """
 
+import math
 import os
 import random
 from types import SimpleNamespace
@@ -78,6 +79,186 @@ def _fixed_batch():
 
 class TestGraphCompilerForwardBackward(unittest.TestCase):
     """``compile`` / lazy ``forward_backward`` without distributed."""
+
+    def test_static_input_guards(self) -> None:
+        """Reject changed constants or tensor metadata before a static graph runs."""
+        model = _make_model()
+        compiler = GraphCompiler(model, lambda model, x, scale: model(x).sum() * scale)
+        x, _ = _fixed_batch()
+        compiler.compile(x=x, scale=2)
+        for value, scale in ((x, 3), (x, 2.0), (x[:1], 2), (x.double(), 2), (x.T.contiguous().T, 2)):
+            with self.subTest(scale=scale, shape=value.shape, dtype=value.dtype, stride=value.stride()):
+                with self.assertRaisesRegex(ValueError, "Graph input"):
+                    compiler.forward_backward(x=value, scale=scale)
+        self.assertIsNone(model.weight.grad)
+        loss, _ = compiler.forward_backward(x=x.clone(), scale=2)
+        torch.testing.assert_close(loss, model(x).sum() * 2)
+
+    def test_tensor_dispatch_flags(self) -> None:
+        """Reject flag changes that can specialize Python branches during tracing."""
+        complex_input = torch.ones(4, dtype=torch.complex64)
+        with torch.inference_mode():
+            inference_input = torch.ones(4)
+        for flag, sample, changed in (
+            ("is_conj", complex_input, complex_input.conj()),
+            ("is_neg", complex_input.imag, complex_input.conj().imag),
+            ("is_inference", torch.ones(4), inference_input),
+        ):
+            with self.subTest(flag=flag):
+                model = _make_model()
+
+                def train_fn(model, x, attribute=flag):
+                    return model.weight.sum() * (2 if getattr(x, attribute)() else 1)
+
+                compiler = GraphCompiler(model, train_fn)
+                compiler.compile(x=sample)
+                with self.assertRaisesRegex(ValueError, "Graph input"):
+                    compiler.forward_backward(x=changed)
+                self.assertIsNone(model.weight.grad)
+
+    def test_packed_position_cache_replay(self) -> None:
+        """Trace the real version-aware cache and replay with updated positions."""
+        device = torch.device("cpu")
+        packed = GraphPackedSequence(torch.tensor([0, 4, 8], dtype=torch.int32), 0, 8, 8).prepare(device, (2,))
+        packed.prepare_graph_packing_geometry(device)
+
+        def train_fn(model, x, packing):
+            embeddings = (x, x)
+            positions = packing.cached_compressed_positions(2, embeddings)
+            if positions is None:
+                positions = tuple(value[::2] for value in embeddings)
+                packing.cache_compressed_positions(2, embeddings, positions)
+            return model.weight.sum() * positions[0].sum()
+
+        model = _make_model()
+        compiler = GraphCompiler(model, train_fn)
+        x = torch.ones(8)
+        compiler.compile(x=x, packing=packed)
+        x.add_(1)
+        compiler.forward_backward(x=x, packing=packed)
+        torch.testing.assert_close(model.weight.grad, torch.full_like(model.weight, 8))
+
+    def test_tensor_subclass_specialization(self) -> None:
+        """A frozen Parameter can share every ordinary tensor flag with a plain input."""
+        for dynamic in (False, True):
+            with self.subTest(dynamic=dynamic):
+                model = _make_model()
+
+                def train_fn(model, x):
+                    return model.weight.sum() * (2 if isinstance(x, nn.Parameter) else 1)
+
+                compiler = GraphCompiler(model, train_fn, dynamic=dynamic)
+                compiler.compile(x=torch.ones(4))
+                with self.assertRaisesRegex(ValueError, "tensor type"):
+                    compiler.forward_backward(x=nn.Parameter(torch.ones(4), requires_grad=False))
+                self.assertIsNone(model.weight.grad)
+
+    def test_signed_zero_constant(self) -> None:
+        """Distinguish both signs of zero when a Python constant is folded."""
+        model = _make_model()
+        compiler = GraphCompiler(model, lambda model, scale: model.weight.sum() * math.copysign(1., scale))
+        compiler.compile(scale=0.0)
+        with self.assertRaisesRegex(ValueError, "Python constant"):
+            compiler.forward_backward(scale=-0.0)
+        self.assertIsNone(model.weight.grad)
+        loss, _ = compiler.forward_backward(scale=0.0)
+        torch.testing.assert_close(loss, model.weight.sum())
+
+    def test_model_state_aliases(self) -> None:
+        """Reject shared parameters and buffer views both at trace time and replay."""
+        model = _make_model()
+        model.register_buffer("cache", torch.ones(4, 4))
+        for value in (model.weight, model.cache.view_as(model.cache)):
+            with self.subTest(requires_grad=value.requires_grad):
+                compiler = GraphCompiler(model, lambda model, x: (model.weight * x).sum())
+                with self.assertRaisesRegex(ValueError, "aliases model"):
+                    compiler.compile(x=value)
+                compiler.compile(x=value.clone())
+                with self.assertRaisesRegex(ValueError, "aliases model"):
+                    compiler.forward_backward(x=value)
+                self.assertIsNone(model.weight.grad)
+
+    def test_static_storage_aliases(self) -> None:
+        """Guard storage sharing independently of tensor identity and allocation."""
+        def loss_fn(model, x, y):
+            shared = x.untyped_storage() is y.untyped_storage()
+            return model.weight.sum() * (2 if shared else 1)
+
+        x, y = torch.ones(4, 4).chunk(2)
+        for shared in (True, False):
+            with self.subTest(shared=shared):
+                model = _make_model()
+                compiler = GraphCompiler(model, loss_fn)
+                compiler.compile(x=x, y=y if shared else y.clone())
+                with self.assertRaisesRegex(ValueError, "aliasing"):
+                    compiler.forward_backward(x=x, y=y.clone() if shared else y)
+                self.assertIsNone(model.weight.grad)
+                left, right = torch.ones(4, 4).chunk(2)
+                if not shared:
+                    right = right.clone()
+                loss, _ = compiler.forward_backward(x=left, y=right)
+                torch.testing.assert_close(loss, loss_fn(model, left, right))
+
+    def test_replay_with_different_input_views(self) -> None:
+        """Logical inputs may move between slices of different allocations."""
+        model = _make_model()
+        compiler = GraphCompiler(model, lambda model, x: model(x).sum())
+        compiler.compile(x=torch.ones(4, 4)[:2])
+        second = torch.randn(8, 4)[3:5]
+        loss, _ = compiler.forward_backward(x=second)
+        torch.testing.assert_close(loss, model(second).sum())
+
+    def test_swapped_trainable_parameters(self) -> None:
+        """Changing trainable names with equal shapes and counts must fail before execution."""
+        model = nn.Module()
+        model.a = nn.Parameter(torch.ones(()))
+        model.b = nn.Parameter(torch.ones(()), requires_grad=False)
+        compiler = GraphCompiler(model, lambda model, x: model.a * x + model.b * x * 5)
+        x = torch.tensor(2.)
+        compiler.compile(x=x)
+        model.a.requires_grad_(False)
+        model.b.requires_grad_(True)
+        with self.assertRaisesRegex(ValueError, "Trainable parameter names"):
+            compiler.forward_backward(x=x)
+        self.assertIsNone(model.b.grad)
+
+    def test_deferred_writeback_skips_unused_gradients(self) -> None:
+        """Accumulate two microbatches without cloning an unused gradient."""
+        model = _make_model()
+        model.extra = nn.Parameter(torch.ones(()))
+        compiler = GraphCompiler(model, lambda model, x: model(x).sum())
+        x, _ = _fixed_batch()
+        compiler.set_requires_replica_sync(False)
+        compiler.compile(x=x)
+        joint = compiler._joint_graph
+        joint.graph_module.meta["deferred_replica_gradients"] = dict.fromkeys(range(3), (None, "sum"))
+        compiler._init_replica_gradients()
+        compiler.forward_backward(x=x)
+        self.assertIsNone(model.bias.grad)
+        compiler.set_requires_replica_sync(True)
+        compiler.forward_backward(x=x)
+        torch.testing.assert_close(model.bias.grad, torch.full_like(model.bias, 2 * x.size(0)))
+        self.assertIsNone(model.extra.grad)
+
+    def test_unused_gradient_preserves_adamw_semantics(self) -> None:
+        """AdamW must skip unused weights and still decay weights with a real zero gradient."""
+        model = _make_model()
+        model.extra = nn.Parameter(torch.ones(()))
+        # TorchNPU can probe the device during foreach selection even for CPU parameters.
+        optimizer = torch.optim.AdamW(model.parameters(), lr=0.1, weight_decay=0.1, foreach=False, fused=False)
+        compiler = GraphCompiler(model, lambda model, x: model(x).sum() * 0, device=torch.device("cpu"))
+        x, _ = _fixed_batch()
+        with torch.no_grad():
+            weight = model.weight.clone()
+        compiler.forward_backward(x=x)
+        self.assertIsNone(model.extra.grad)
+        optimizer.step()
+        torch.testing.assert_close(model.extra, torch.ones(()))
+        self.assertNotIn(model.extra, optimizer.state)
+        torch.testing.assert_close(model.weight, weight * 0.99)
+        model.extra.grad = torch.tensor(3.)
+        compiler.forward_backward(x=x)
+        torch.testing.assert_close(model.extra.grad, torch.tensor(3.))
 
     def test_compile_preserves_python_rng_on_success_and_failure(self) -> None:
         """Feature: Recompilation preserves the checkpoint random stream.
@@ -2189,6 +2370,57 @@ class TestParameterLayoutMeshFallback(unittest.TestCase):
 class TestGraphCompilerMicroBatches(unittest.TestCase):
     """Whole-step entry point used by Trainer-driven graph PP."""
 
+    def test_whole_step_registers_pytree_before_validation(self) -> None:
+        """Register custom leaves once across invalid input, lazy compilation and replay."""
+        class Features(list):
+            """A container registered only by the compiler's preparation hook."""
+
+        def register_features():
+            torch.utils._pytree.register_pytree_node(
+                Features, lambda values: (list(values), None), lambda values, _: Features(values)
+            )
+            self.addCleanup(torch.utils._pytree._deregister_pytree_node, Features)
+
+        compiler = GraphCompiler(
+            _make_model(), lambda model, x: model(x[0]).sum(), PassConfig(pp_enabled=True, pp_degree=2)
+        )
+        compiler.set_pytree_pre_hook(register_features)
+        schedule = SimpleNamespace(grad_reduction="sum", num_microbatches=2)
+        compiler.add_post_compile_hook(lambda: setattr(compiler._joint_graph.graph_module, "pp_schedule", schedule))
+        batches = [{"x": Features([torch.randn(2, 4)])} for _ in range(2)]
+        with self.assertRaisesRegex(ValueError, "dtype/device"):
+            compiler.forward_backward_micro_batches([batches[0], {"x": Features([torch.ones(2, 4).double()])}])
+
+        grads = [torch.zeros_like(param) for param in compiler.model.parameters()]
+        outputs = [(torch.zeros(()), grads.copy(), {}) for _ in range(2)]
+        with patch.object(compiler, "_run_graph", side_effect=outputs) as run:
+            for _ in range(2):
+                compiler.forward_backward_micro_batches(batches)
+                grouped = run.call_args.kwargs["x"][0]
+                for index, batch in enumerate(batches):
+                    self.assertIs(grouped[index], batch["x"][0])
+
+    def test_whole_step_checks_traced_aliases_and_metadata(self) -> None:
+        """Reject mismatched later microbatches before running any pipeline stage."""
+        model = _make_model()
+        compiler = GraphCompiler(model, lambda model, x, y: (model(x) + model(y)).sum())
+        x = torch.ones(2, 4)
+        first = {"x": x, "y": x}
+        compiler.compile(**first)
+        compiler.pass_config.pp_enabled = True
+        compiler._joint_graph.graph_module.pp_schedule = SimpleNamespace(grad_reduction="sum", num_microbatches=2)
+        transposed = x.T.contiguous().T
+        differentiable = x.clone().requires_grad_()
+        with patch.object(compiler, "_run_graph") as run:
+            for left, right, reason in (
+                (x, x * 3, "aliasing"),
+                (transposed, transposed, "stride"),
+                (differentiable, differentiable, "requires_grad"),
+            ):
+                with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, f"micro-batch 1.*{reason}"):
+                    compiler.forward_backward_micro_batches([first, {"x": left, "y": right}])
+            run.assert_not_called()
+
     def test_whole_step_rejects_invalid_entry(self) -> None:
         """Reject non-PP, empty, and post-compile-failed entries before running."""
         with self.subTest(case="no pp"):
@@ -2627,6 +2859,8 @@ class TestGraphCompilerMicroBatches(unittest.TestCase):
         """The whole-step entry opts out of the traced input guards."""
         joint = SimpleNamespace(
             state_fqns=[],
+            param_names=[],
+            unused_params=set(),
             input_guards=MagicMock(),
             graph_module=lambda *args: torch.zeros(()),
         )

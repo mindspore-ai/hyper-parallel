@@ -67,6 +67,7 @@ from .pass_config import (
 from .passes.pipeline import PassPipeline
 from .passes.inductor_pass import validate_inductor_backend
 from .passes.parallel.fsdp_pass import FsdpParamSpec, FsdpPlan
+from .passes.parallel.pp_pass import PpPass
 from .passes.activation_checkpoint import prepare_activation_checkpoint
 from .passes.aclgraph_runtime import teardown_aclgraph
 from .tracer.dynamic_shapes import normalize_dynamic_arg_dims
@@ -182,8 +183,7 @@ class GraphCompiler:
         # than its own dict insertion order (which may change between steps).
         self._pp_input_spec: Any = None
         # Per flattened user input: (shape, dtype, device) for tensors, else
-        # ``None``. ``validate_inputs=False`` skips the traced guards for the
-        # whole-step call, so dtype/device parity is enforced here too.
+        # ``None``. Check these before lazy compilation mutates the model.
         self._pp_input_leaf_meta: Optional[
             List[Optional[Tuple[Tuple[int, ...], torch.dtype, torch.device]]]
         ] = None
@@ -433,7 +433,6 @@ class GraphCompiler:
             })
         return trace_kwargs
 
-    @_preserve_python_rng()
     def compile(self, **inputs: Any) -> None:
         """
         Compile model into parallel graph
@@ -445,6 +444,29 @@ class GraphCompiler:
             **inputs: Model inputs, forwarded to ``train_fn`` as keyword
                 arguments and used to trace the joint graph
         """
+        self._compile(inputs, full_pp_batch=False)
+
+    @staticmethod
+    def _first_pp_microbatch(inputs: dict, size: int) -> dict:
+        """Slice batched leaves once per tensor, preserving repeated input identities."""
+        leaves, spec = tree_flatten(inputs)
+        batched = [value for value in leaves if isinstance(value, torch.Tensor) and value.ndim]
+        if not batched:
+            raise ValueError("PP requires at least one batched tensor model input")
+        batch = batched[0].shape[0]
+        if not batch or batch % size:
+            raise ValueError(f"PP requires a positive batch size divisible by pp_microbatch_size {size}, got {batch}")
+        views = {}
+        for value in batched:
+            if value.shape[0] != batch:
+                raise ValueError(f"PP expected batch size {batch} for all batched inputs, got {value.shape[0]}")
+            if id(value) not in views:
+                views[id(value)] = value[:size]
+        return spec.unflatten([views.get(id(value), value) for value in leaves])
+
+    @_preserve_python_rng()
+    def _compile(self, inputs: dict, *, full_pp_batch: bool) -> None:
+        """Prepare the trace sample after any custom pytree registration."""
         if self._compile_started:
             raise RuntimeError(
                 "GraphCompiler.compile() may only be called once: the "
@@ -453,8 +475,7 @@ class GraphCompiler:
                 "already-partitioned model"
             )
         self._validate_compile_mode()
-        if self._pytree_pre_hook is not None:
-            self._pytree_pre_hook()
+        self._prepare_pytree()
 
         self._validate_ep_topology()
         self._validate_tp_topology()
@@ -465,6 +486,10 @@ class GraphCompiler:
             and dist.get_world_size() > 1
         ):
             self._init_device_mesh(self._mesh_context)
+
+        # Mesh initialization can infer a single pipeline stage from the DP degree.
+        if full_pp_batch and PpPass.is_active(self.pass_config):
+            inputs = self._first_pp_microbatch(inputs, self.pass_config.pp_microbatch_size)
 
         # Activation checkpointing must resolve its scope BEFORE tracing so
         # block discovery happens once. The pass receives the same scope; a
@@ -580,6 +605,12 @@ class GraphCompiler:
         reductions = self._joint_graph.graph_module.meta.get("deferred_replica_gradients")
         if not reductions:
             return
+        reductions = {
+            index: policy for index, policy in reductions.items()
+            if self._joint_graph.param_names[index] not in self._joint_graph.unused_params
+        }
+        if not reductions:
+            return
         params = dict(self.model.named_parameters())
         dtypes = self._mixed_precision.parameter_dtypes if self._mixed_precision else {}
         layouts = {}
@@ -622,7 +653,10 @@ class GraphCompiler:
 
         Compiles lazily on the first call. Gradients are ACCUMULATED into
         ``param.grad`` (not overwritten), so several micro-batch calls may
-        run before the caller's optimizer step / zero_grad.
+        run before the caller's optimizer step / zero_grad. With PP, lazy
+        compilation traces the first microbatch of the full batch. For
+        per-microbatch scalar vectors, explicitly compile with a scalar
+        sample so the schedule can distinguish them from batched vectors.
 
         Args:
             **inputs: Model inputs, forwarded to ``train_fn`` as keyword
@@ -639,7 +673,10 @@ class GraphCompiler:
                 "Graph post-compile initialization failed; rebuild the trainer"
             ) from self._post_compile_error
         if self._joint_graph is None:
-            self.compile(**inputs)
+            if self.pass_config.pp_enabled:
+                self._compile(inputs, full_pp_batch=True)
+            else:
+                self.compile(**inputs)
         else:
             schedule = getattr(
                 getattr(self._joint_graph, "graph_module", None),
@@ -703,12 +740,14 @@ class GraphCompiler:
             raise RuntimeError(
                 "Graph post-compile initialization failed; rebuild the trainer"
             ) from self._post_compile_error
+        if self._joint_graph is None:
+            self._prepare_pytree()
         # Validate the step layout before the lazy compile bakes the first
         # microbatch's shapes into the graph: structure and (static) shapes.
         # The canonical spec is pinned by the first compile and reused on every
         # later step, so a different dict key order cannot silently reorder the
         # positional PP stub bindings.
-        if self._pp_input_spec is None:
+        if self._joint_graph is None or self._pp_input_spec is None:
             first_flat, self._pp_input_spec = tree_flatten(micro_batches[0])
             self._pp_input_leaf_meta = [
                 self._tensor_meta(value) for value in first_flat
@@ -734,6 +773,16 @@ class GraphCompiler:
         # with the field-major micro-list would otherwise fail deep inside
         # ``run_traced_graph`` with a misleading pytree-structure error.
         self._validate_compiled_schedule(len(micro_batches))
+
+        # The grouped stub has a different pytree from the traced microbatch.
+        # Check every original batch before any stage starts communication.
+        guards = getattr(self._joint_graph, "input_guards", None)
+        if guards is not None:
+            for index, batch in enumerate(micro_batches):
+                try:
+                    guards.validate(self._pp_input_spec.flatten_up_to(batch))
+                except ValueError as exc:
+                    raise ValueError(f"Invalid graph PP micro-batch {index}: {exc}") from exc
 
         loss, grads, loss_dict = self._run_graph(validate_inputs=False, **run_inputs)
         self._accumulate_grads(grads)
@@ -889,7 +938,7 @@ class GraphCompiler:
         """Require every micro-batch to match the traced first one's leaves.
 
         The joint graph is traced once on the first micro-batch and the
-        whole-step entry disables the traced input guards, so a later
+        whole-step entry checks the layout before lazy compilation. A later
         micro-batch (or a later step) with a different shape, dtype or device
         would silently run against the baked graph. The reference metadata is
         pinned by the first whole-step compile, not by the current step's first
@@ -1044,8 +1093,14 @@ class GraphCompiler:
             for index in range(rows.shape[0])
         ]
 
+    def _prepare_pytree(self) -> None:
+        """Run registration once before flattening inputs, even if validation later fails."""
+        if self._pytree_pre_hook is not None:
+            self._pytree_pre_hook()
+            self._pytree_pre_hook = None
+
     def set_pytree_pre_hook(self, hook: Callable[[], None]) -> "GraphCompiler":
-        """Register a no-arg hook run immediately before first compilation.
+        """Register a no-arg hook run once before input preparation for tracing.
 
         Args:
             hook: Callback that prepares model state before tracing.
@@ -1414,7 +1469,7 @@ class GraphCompiler:
         self.pass_config.fsdp_degree = world_size
 
     def _validate_ep_topology(self) -> None:
-        """Allow graph EP with CP, but not with pipeline parallelism."""
+        """Require data-parallel handling for expert weights within each stage."""
         context = self._mesh_context
         if context is None or getattr(context, "ep_size", 1) <= 1:
             return
@@ -1426,8 +1481,8 @@ class GraphCompiler:
                 "Graph EP requires fsdp_enabled=True so expert parameters can "
                 "be sharded over the EDP mesh"
             )
-        if getattr(context, "pp_size", 1) != 1:
-            raise ValueError("Graph EP currently requires PP=1")
+        if getattr(context, "pp_size", 1) > 1 and not self.pass_config.pp_enabled:
+            raise ValueError("Graph EP with pp_size > 1 requires pp_enabled=True")
 
     def _validate_tp_topology(self) -> None:
         """Require a source sharding plan before tracing a TP-sharded model."""
@@ -1479,8 +1534,8 @@ class GraphCompiler:
         * the cross-stage ``"pp"`` group is ``mesh_context.pp_mesh`` (so PP
           pipelines each DP replica with the same replica of its neighbours);
         * FSDP/HSDP shards only inside the per-stage tile (never across stage
-          boundaries), and TP/CP keep the mesh they were built with (EP is
-          rejected with PP by ``_validate_ep_topology``).
+          boundaries), TP/CP keep their original mesh and expert parameters
+          use the stage-local EDP groups from ``fsdp_moe_mesh``.
 
         Args:
             dp_mode: Normalized DP mode (``"fsdp"``, ``"hsdp"`` or ``"ddp"``).
@@ -2075,7 +2130,7 @@ class GraphCompiler:
             validate_inputs=validate_inputs,
         )
 
-    def _accumulate_grads(self, grads: List[torch.Tensor]) -> None:
+    def _accumulate_grads(self, grads: List[Optional[torch.Tensor]]) -> None:
         """Accumulate graph-computed gradients into the live model's parameters.
 
         The graph emits gradients in ``state_fqns`` order (trainable
