@@ -275,6 +275,7 @@ class Muon(BaseDistributedOptimizer):
             hsdp_replica_count: Optional[Union[int, Tuple[int, ...]]] = None,
             momentum_mode: str = "legacy",
             hsdp_batch_max_numel: Optional[int] = None,
+            balance_shard_compute: bool = False,
             **advanced_options: Any,
     ) -> None:
         """Initialize Muon and build parameter-identity runtime caches.
@@ -312,6 +313,9 @@ class Muon(BaseDistributedOptimizer):
             hsdp_batch_max_numel: Logical element limit per HSDP batch.
                 Zero assigns owners over each entire communication group.
                 None preserves the automatic limit.
+            balance_shard_compute: Rotate Newton-Schulz work across homogeneous
+                single-axis batches without changing optimizer state ownership.
+                Set consistently on all ranks.
             momentum_mode: Momentum formula, either "legacy" or "vanilla".
                 Both modes support distinct update and buffer coefficients.
         """
@@ -322,6 +326,9 @@ class Muon(BaseDistributedOptimizer):
         ):
             raise ValueError("hsdp_batch_max_numel must be a non-negative integer or None")
         self.hsdp_batch_max_numel = hsdp_batch_max_numel
+        if not isinstance(balance_shard_compute, bool):
+            raise TypeError("balance_shard_compute must be a bool")
+        self.balance_shard_compute = balance_shard_compute
         advanced = _resolve_muon_advanced_options(advanced_options)
         if not isinstance(advanced.overlap_shard_comm, bool):
             raise TypeError("overlap_shard_comm must be a bool")
@@ -825,6 +832,37 @@ class Muon(BaseDistributedOptimizer):
             )
             self.post_update_fn(param, local_tensor, context)
 
+    def _assign_shard_compute(
+            self, assignments: List[HSDPGroupAssignment],
+    ) -> Dict[int, Tuple[int, ...]]:
+        """Assign NS work separately from the replica owners of optimizer state."""
+        owners = {}
+        counts = defaultdict(int)
+        lanes = defaultdict(list)
+        for assignment in assignments:
+            sizes, _, groups, _ = self._get_shard_info(assignment)
+            records = assignment.owned_records
+            mapping = build_owner_by_size(records=records, replicate_sizes=sizes)
+            owners.update(mapping)
+            if (not self.balance_shard_compute or len(sizes) != 1 or sizes[0] <= 1
+                    or assignment.is_replicated or not mapping):
+                continue
+            shapes = {(tuple(r.param.shape), r.param.dtype) for r in records if r.index in mapping}
+            if len(shapes) == 1:
+                # Keep separate lanes even if a tail bucket was sorted after another shape.
+                key = (groups[0], shapes.pop())
+                lanes[key].append((sizes[0], mapping))
+
+        # Start each shape at the previous shape's end to spread partial batches.
+        # Rotating all coordinates together preserves per-batch owner uniqueness.
+        for (group, _), batches in lanes.items():
+            for width, mapping in batches:
+                offset = counts[group]
+                for index, (rank,) in mapping.items():
+                    owners[index] = ((rank + offset) % width,)
+                counts[group] += len(mapping)
+        return owners
+
     def _classify_parameters_for_step(self) -> None:
         """Classify params by whether the last two dims are sharded.
 
@@ -859,15 +897,7 @@ class Muon(BaseDistributedOptimizer):
             # Shard params only include locally owned params; replica ownership is enforced at apply time.
             shard_params = [p for a in shard_hsdp_assignments for p in a.owned_params]
 
-            # Greedily assign NS compute across shard ranks.
-            self._shard_compute_coord[group_idx] = {}
-            for hsdp_assign in shard_hsdp_assignments:
-                shard_sizes, _, _, _ = self._get_shard_info(hsdp_assign)
-                compute_by_index = build_owner_by_size(
-                    records=hsdp_assign.owned_records,
-                    replicate_sizes=shard_sizes,
-                )
-                self._shard_compute_coord[group_idx].update(compute_by_index)
+            self._shard_compute_coord[group_idx] = self._assign_shard_compute(shard_hsdp_assignments)
 
             self.unshard_params_by_group[group_idx] = unshard_params
             self.shard_assignments_by_group[group_idx] = shard_hsdp_assignments
