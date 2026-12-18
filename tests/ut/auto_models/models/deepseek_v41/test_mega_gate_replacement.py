@@ -61,6 +61,17 @@ def _replace(router: DeepseekV41TopKRouter) -> DeepseekV41MegaGate:
 class TestMegaGateReplacement(unittest.TestCase):
     """Preserve model state and construction semantics across replacement."""
 
+    def test_preserve_auxiliary_policies(self):
+        """Keep reduction packing independent of checkpoint exclusion after replacement."""
+        for skip, pack in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(skip=skip, pack=pack):
+                config = _config(False)
+                config.router_skip_aux_recompute = skip
+                config.router_pack_aux_statistics = pack
+                gate = _replace(DeepseekV41TopKRouter(config))
+                self.assertEqual(gate.skip_aux_recompute, skip)
+                self.assertEqual(gate.pack_aux_statistics, pack)
+
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_replacement_preserves_router_state(self) -> None:
         """Feature: MegaGate replacement state adoption.

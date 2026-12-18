@@ -77,6 +77,8 @@ class DeepseekV41MegaGate(MegaGate):
         self.bias = module.bias
         self.bias_vl = module.bias_vl
         self.aux_loss_coeff = module.aux_loss_coeff
+        self.skip_aux_recompute = module.skip_aux_recompute
+        self.pack_aux_statistics = module.pack_aux_statistics
         self.last_aux_loss = module.last_aux_loss
         self.expert_bias_update_rate = module.expert_bias_update_rate
         self.enable_expert_bias = module.enable_expert_bias
