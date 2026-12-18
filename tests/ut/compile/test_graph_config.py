@@ -18,7 +18,6 @@ import math
 import os
 import unittest
 from contextlib import nullcontext
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -61,7 +60,6 @@ from hyper_parallel.trainer.config import (
     TrainerConfig,
     TrainingConfig,
 )
-from hyper_parallel.trainer.config.parser import load_training_config
 from hyper_parallel.trainer.runtime.model_integration import DisabledModelIntegrationSession
 
 
@@ -555,47 +553,26 @@ class TestGraphModeIntegration(unittest.TestCase):
         self.assertEqual(config.accelerator.ep_size, 2)
         self.assertEqual(config.accelerator.pp_size, 2)
 
-    def test_pipeline_example_config_drives_graph_pp(self):
-        """The shipped PP example projects its YAML and adapter container.
-
-        The example lives in a namespace subpackage that a wheel or CI test
-        bundle may not ship. Locate it from the package that is actually
-        imported and skip cleanly when the source-only assets are absent,
-        instead of hard-coding a checkout layout.
-        """
-        import importlib  # pylint: disable=C0415
-        import importlib.util  # pylint: disable=C0415
-
-        from hyper_parallel.models.pipeline import (  # pylint: disable=C0415
-            resolve_pipeline_layers_fqn,
+    def test_pipeline_config_drives_graph_pp(self):
+        """Project the explicit virtual pipeline layout into graph passes."""
+        config = TrainerConfig(
+            model=Target(_target_=_build_model, target_path=f"{__name__}._build_model", width=16),
+            optimizer=OptimizerConfig(
+                target=Target(_target_=_build_optimizer, target_path=f"{__name__}._build_optimizer"),
+            ),
+            accelerator=AcceleratorConfig(pp_size=2),
+            pipeline=PipelineConfig(
+                schedule="interleaved_1f1b", virtual_stages_per_rank=2, split_points=[1, 2, 3],
+            ),
+            compile=CompileConfig(enabled=True, use_joint_graph=True),
         )
-
-        module_name = "hyper_parallel.compile.examples.pipeline_parallel.model"
-        try:
-            spec = importlib.util.find_spec(module_name)
-        except ImportError:
-            spec = None
-        if spec is None or spec.origin is None:
-            self.skipTest(f"{module_name} is not installed in this environment")
-        config_path = Path(spec.origin).resolve().parent / "config.yaml"
-        if not config_path.is_file():
-            self.skipTest(f"pipeline PP example config is not installed: {config_path}")
-        example_model = importlib.import_module(module_name)
-
-        pass_config = build_pass_config_from_trainer_config(
-            load_training_config(config_path)
-        )
+        pass_config = build_pass_config_from_trainer_config(config)
         self.assertTrue(pass_config.pp_enabled)
         self.assertEqual(pass_config.pp_degree, 2)
         self.assertEqual(pass_config.pp_chunks, 2)
         self.assertEqual(pass_config.pp_split_points, [1, 2, 3])
         self.assertEqual(pass_config.pp_schedule, "interleaved_1f1b")
         self.assertFalse(pass_config.fsdp_enabled)
-
-        model = example_model.PPDemoModel(
-            example_model.PPDemoConfig(vocab_size=8, dim=4, hidden_dim=8, num_layers=4)
-        )
-        self.assertEqual(resolve_pipeline_layers_fqn(model), "layers")
 
     def test_graph_mode_pipeline_schedule_selection(self):
         """Graph mode accepts gpipe/1f1b/interleaved and rejects mpipe."""

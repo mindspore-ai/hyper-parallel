@@ -7,7 +7,7 @@
 # HyperParallel graph run — only the model/data are toy stand-ins.
 
 model:
-  _target_: hyper_parallel.compile.examples.simple_model.model.build_model
+  _target_: models.fsdp_model.build_model
   vocab_size: 128256
   dim: 256
   hidden_dim: 512
@@ -31,7 +31,6 @@ training:
   train_iters: 20
   global_batch_size: 8
   micro_batch_size: 1
-  backend: hccl
   init_device: meta
   logging_steps: 1
   seed: 42
@@ -64,7 +63,7 @@ activation_checkpoint:
     recompute_layer: [0, 1, 2, 3]
 
 dataset:
-  _target_: hyper_parallel.compile.examples.simple_model.data.build_dataset
+  _target_: models.data.build_dataset
   vocab_size: 128256
   data_config:
     max_seq_len: 128
@@ -75,9 +74,9 @@ dataloader:
   _target_: hyper_parallel.data.batching.FixedBatchDataLoader
   sampler_type: single
   collate_fn:
-    _target_: hyper_parallel.compile.examples.simple_model.data.build_collate_fn
+    _target_: models.data.build_collate_fn
   get_batch:
-    _target_: hyper_parallel.compile.examples.simple_model.data.build_get_batch
+    _target_: models.data.build_get_batch
     source_type: offline
 
 checkpoint:

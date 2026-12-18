@@ -12,12 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Synthetic next-token data targets for the pipeline-parallel example.
-
-The pipeline demo only needs a stable batch to exercise graph slicing, so it
-plugs deterministic dataset / collator / get-batch targets into the same
-``TrainerConfig`` extension points the production text stack uses.
-"""
+"""Synthetic next-token datasets and batch handling for graph training tests."""
 
 from __future__ import annotations
 
@@ -59,7 +54,7 @@ class SyntheticTextDataset(Dataset):
         return self.num_samples
 
     def __getitem__(self, index: int) -> dict:
-        """Return the deterministic sample for ``index``."""
+        """Return unshifted labels. Both models shift targets when computing loss."""
         generator = torch.Generator().manual_seed(self.seed + int(index))
         input_ids = torch.randint(
             0, self.vocab_size, (self.seq_length,), generator=generator
@@ -79,7 +74,22 @@ def build_dataset(
     tokenizer: Any = None,
     **kwargs: Any,
 ) -> SyntheticTextDataset:
-    """YAML ``dataset`` target: build the synthetic mapping Dataset."""
+    """YAML ``dataset`` target: build the synthetic mapping Dataset.
+
+    Args:
+        vocab_size: Vocabulary size for the synthetic tokens.
+        data_config: Required max_seq_len for every synthetic sample.
+        num_samples: Number of synthetic samples.
+        seed: Base seed for deterministic sampling.
+        mesh_context: Trainer mesh (unused; injection point).
+        training_config: Trainer training config (unused; injection point).
+        transform: Sample transform (unused; no text tokenization).
+        tokenizer: Tokenizer (unused; no text tokenization).
+        **kwargs: Ignored extra build kwargs.
+
+    Returns:
+        The synthetic Dataset.
+    """
     del mesh_context, training_config, transform, tokenizer, kwargs
     return SyntheticTextDataset(
         vocab_size=vocab_size,
@@ -96,24 +106,37 @@ def build_collate_fn(*, mesh_context: Any = None, **kwargs: Any) -> Callable:
 
 
 class SyntheticGetBatch:
-    """Build one step's ``(model_inputs, loss_inputs)`` from a collated batch."""
+    """Build one step's ``(model_inputs, loss_inputs)`` from a collated batch.
+
+    Tensors are placed on the training ``device`` here (not only later in the
+    Trainer's ``preforward``): ``TextTrainer`` computes ``current_token_counts``
+    from ``loss_inputs`` *before* ``preforward``, and those counts become
+    explicit graph inputs. Leaving them on CPU breaks graph execution on
+    accelerators (``No backend type associated with device type cpu``).
+    """
 
     def __init__(self, device: Any = None) -> None:
         """Record the device that every batch tensor is placed on."""
         self.device = device
 
     def __call__(self, data_iterator: Any) -> tuple[dict, dict]:
-        """Fetch one batch and split model-facing from loss-only inputs."""
+        """Fetch one batch and split model-facing from loss-only inputs.
+
+        Args:
+            data_iterator: Iterator yielding one collated batch mapping.
+
+        Returns:
+            ``(model_inputs, loss_inputs)`` for one forward-backward step.
+        """
         batch = next(data_iterator)
         input_ids = batch["input_ids"]
         labels = batch["labels"]
         if self.device is not None:
             input_ids = input_ids.to(self.device)
             labels = labels.to(self.device)
-        return (
-            {"input_ids": input_ids, "labels": labels},
-            {"labels": labels},
-        )
+        model_inputs = {"input_ids": input_ids, "labels": labels}
+        loss_inputs = {"labels": labels}
+        return model_inputs, loss_inputs
 
 
 def build_get_batch(

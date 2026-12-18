@@ -8,7 +8,7 @@
 # stage plan is involved.
 
 model:
-  _target_: hyper_parallel.compile.examples.pipeline_parallel.model.build_model
+  _target_: models.pipeline_model.build_model
   vocab_size: 512
   dim: 64
   hidden_dim: 128
@@ -31,9 +31,6 @@ training:
   train_iters: 20
   global_batch_size: 8
   micro_batch_size: 4
-  # Portable across backends: nccl is auto-mapped to hccl on NPU and gloo on
-  # CPU; pinning hccl here would fail on GPU/CPU nodes.
-  backend: nccl
   init_device: meta
   logging_steps: 5
   seed: 42
@@ -64,7 +61,7 @@ compile:
   use_joint_graph: true
 
 dataset:
-  _target_: hyper_parallel.compile.examples.pipeline_parallel.data.build_dataset
+  _target_: models.data.build_dataset
   vocab_size: 512
   data_config:
     max_seq_len: 32
@@ -75,9 +72,9 @@ dataloader:
   _target_: hyper_parallel.data.batching.FixedBatchDataLoader
   sampler_type: single
   collate_fn:
-    _target_: hyper_parallel.compile.examples.pipeline_parallel.data.build_collate_fn
+    _target_: models.data.build_collate_fn
   get_batch:
-    _target_: hyper_parallel.compile.examples.pipeline_parallel.data.build_get_batch
+    _target_: models.data.build_get_batch
     source_type: offline
 
 checkpoint:

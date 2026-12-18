@@ -24,9 +24,8 @@ from __future__ import annotations
 import math
 from typing import Any, Set
 
-from tests.torch.compile._graph_pp_st_helpers import (
+from _graph_pp_st_helpers import (
     _build_trainer_config,
-    _require_pipeline_example,
 )
 from hyper_parallel.trainer.callbacks import Callback, TrainerState
 from hyper_parallel.trainer.text_trainer import TextTrainer
@@ -134,7 +133,6 @@ class _MeshAlignmentProbe(Callback):
 
 def test_pp_fsdp_graph_reuses_eager_mesh() -> None:
     """Graph ``pp=2, fsdp=2`` must register the eager mesh groups and shard."""
-    _require_pipeline_example()
     trainer = TextTrainer(
         _build_trainer_config(
             dp_shard_size=_FSDP_SIZE,
