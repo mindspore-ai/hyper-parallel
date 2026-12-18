@@ -138,9 +138,13 @@ class GraphReplayExecutor(ReplayExecutor):
                 return matches[0]
             if name == "add.Tensor" and kwargs.get("alpha", 1) == 1:
                 ids = Counter(bindings.values())
-                matches = [index for index in self._by_add_inputs.get(tuple(sorted(bindings.values())), ())
-                           if index not in self._claimed
-                           and Counter((self._guide[index].input_bindings or {}).values()) == ids]
+                matches = []
+                for index in self._by_add_inputs.get(tuple(sorted(bindings.values())), ()):
+                    if index in self._claimed:
+                        continue
+                    expected_ids = Counter((self._guide[index].input_bindings or {}).values())
+                    if expected_ids == ids:
+                        matches.append(index)
                 if len(matches) == 1:
                     return matches[0]
         return None
@@ -188,9 +192,14 @@ class GraphReplayExecutor(ReplayExecutor):
     def _enforce_budget(self) -> None:
         """Evict unleased device buffers until only the protected working set remains."""
         while self.residency_manager.resident_bytes > self._memory_limit_bytes:
-            victim = next((sid for sid in self._alive_shadows
-                           if not self._input_leases[sid]
-                           and self.residency_manager.device_resident_size(sid) is not None), None)
+            victim = None
+            for sid in self._alive_shadows:
+                if self._input_leases[sid]:
+                    continue
+                if self.residency_manager.device_resident_size(sid) is None:
+                    continue
+                victim = sid
+                break
             if victim is None:
                 protected_sids = {
                     sid for sid, count in self._input_leases.items() if count

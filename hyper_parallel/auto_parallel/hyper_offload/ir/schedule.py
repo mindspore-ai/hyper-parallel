@@ -65,5 +65,9 @@ class ResidencySchedule:
 
 def copy_actions(schedule: ResidencySchedule) -> list[ResidencyAction]:
     """Collect transfers in schedule order, visiting pre-actions before post-actions."""
-    return [action for phase in (schedule.pre, schedule.post) for group in phase.values()
-            for action in group if action.kind in (ResidencyActionType.COPY_D2H, ResidencyActionType.COPY_H2D)]
+    actions = []
+    for phase in (schedule.pre, schedule.post):
+        for group in phase.values():
+            actions.extend(group)
+    return [action for action in actions
+            if action.kind in (ResidencyActionType.COPY_D2H, ResidencyActionType.COPY_H2D)]
