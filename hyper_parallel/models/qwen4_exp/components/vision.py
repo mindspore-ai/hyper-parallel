@@ -17,6 +17,7 @@
 import torch
 import torch.nn.functional as F
 from torch import nn
+from transformers.models.qwen4_exp import modeling_qwen4_exp as hf
 
 
 class Qwen4ExpVisionPatchProjection(nn.Conv3d):
@@ -41,3 +42,17 @@ class Qwen4ExpVisionPatchProjection(nn.Conv3d):
             raise ValueError("patch projection expects one complete [C,T,H,W] kernel per sample")
         projected = F.linear(patches.flatten(1), self.weight.flatten(1), self.bias)  # pylint: disable=not-callable
         return projected[:, :, None, None, None]
+
+
+class Qwen4ExpVisionPatchEmbed(hf.Qwen4ExpVisionPatchEmbed):
+    """Keep the HF patch contract and construct the full-patch projection directly."""
+
+    def __init__(self, config: hf.Qwen4ExpVisionConfig) -> None:
+        """Use one projection with the original five-dimensional checkpoint shape."""
+        nn.Module.__init__(self)  # pylint: disable=non-parent-init-called
+        self.patch_size = config.patch_size
+        self.temporal_patch_size = config.temporal_patch_size
+        self.in_channels = config.in_channels
+        self.embed_dim = config.hidden_size
+        kernel = (self.temporal_patch_size, self.patch_size, self.patch_size)
+        self.proj = Qwen4ExpVisionPatchProjection(self.in_channels, self.embed_dim, kernel)

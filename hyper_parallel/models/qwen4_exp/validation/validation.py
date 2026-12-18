@@ -34,7 +34,7 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import (
 )
 
 from hyper_parallel.distributed.mesh import DistributedSetup
-from hyper_parallel.models.qwen4_exp.adapter.vlm import build_model
+from hyper_parallel.models.qwen4_exp.modeling_qwen4_exp import build_model
 from hyper_parallel.models.validation_spec import (
     DataValidationSpec,
     ModelValidationSpec,
@@ -48,8 +48,9 @@ from hyper_parallel.trainer.config.parallelism import (
 )
 from hyper_parallel.trainer.config.parser import load_training_config
 
-_RECIPES = Path(__file__).resolve().parents[1] / "recipes"
-_CONFIG = _RECIPES / "config_precision.json"
+_MODEL_DIR = Path(__file__).resolve().parents[1]
+_CONFIG = Path(__file__).resolve().parent / "config_precision.json"
+_RECIPE = _MODEL_DIR / "recipe" / "qwen4_exp.yaml"
 
 
 class _ReferenceBackbone(nn.Module):
@@ -124,7 +125,7 @@ def _config(context: Any) -> Any:
 
 
 def build_validation_model(
-    config_path: str = str(_CONFIG), recipe: str = str(_RECIPES / "train.yaml"),
+    config_path: str = str(_CONFIG), recipe: str = str(_RECIPE),
 ) -> nn.Module:
     """Construct the training tree with a draft layer for module parity.
 
@@ -141,7 +142,7 @@ def _candidate(context: Any) -> nn.Module:
     torch.manual_seed(42)
     model = build_validation_model(
         str(context.manifest.reference_path or _CONFIG),
-        str(context.manifest.launcher_config_path or _RECIPES / "train.yaml"),
+        str(context.manifest.launcher_config_path or _RECIPE),
     )
     return model.to(device=context.device, dtype=getattr(torch, context.dtype))
 

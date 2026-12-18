@@ -12,4 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Qwen4 Exp adapters for Transformers training."""
+"""Qwen4 Exp validation package."""
+
+from .validation import build_validation_model, get_validation_spec
+
+__all__ = ["build_validation_model", "get_validation_spec"]

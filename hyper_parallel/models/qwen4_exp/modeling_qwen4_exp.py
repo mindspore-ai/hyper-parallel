@@ -14,6 +14,8 @@
 # ============================================================================
 """Parallel Qwen4 Exp training with Transformers-compatible public interfaces."""
 
+from __future__ import annotations
+
 from typing import Any
 
 import torch
@@ -36,10 +38,11 @@ from transformers.utils.output_capturing import capture_outputs
 
 from hyper_parallel.models import HyperAutoModelForImageTextToText
 
-from .decoder import DecoderInitialization, Qwen4ExpTextDecoderLayer
-from .mtp import DraftInputs, Qwen4ExpMultiTokenPrediction
-from .sequence import gather_optional_outputs, local_slice, sequence_context
-from .vision import Qwen4ExpVisionPatchProjection
+from .components.checkpoint import Qwen4ExpCheckpointMixin
+from .components.decoder import DecoderInitialization, Qwen4ExpTextDecoderLayer
+from .components.mtp import DraftInputs, Qwen4ExpMultiTokenPrediction
+from .components.sequence import gather_optional_outputs, local_slice, sequence_context
+from .components.vision import Qwen4ExpVisionPatchEmbed
 
 
 class Qwen4ExpVisionModel(hf.Qwen4ExpVisionModel):
@@ -47,15 +50,23 @@ class Qwen4ExpVisionModel(hf.Qwen4ExpVisionModel):
 
     def __init__(self, config: hf.Qwen4ExpVisionConfig, *args: Any, **kwargs: Any) -> None:
         """Keep the original five-dimensional weights, initialization and parameter names."""
-        super().__init__(config, *args, **kwargs)
-        source = self.patch_embed.proj
-        with torch.device("meta"):
-            projection = Qwen4ExpVisionPatchProjection(source.in_channels, source.out_channels, source.kernel_size)
-        projection.weight, projection.bias = source.weight, source.bias
-        self.patch_embed.proj = projection
+        Qwen4ExpPreTrainedModel.__init__(self, config, *args, **kwargs)  # pylint: disable=non-parent-init-called
+        self.spatial_merge_size = config.spatial_merge_size
+        self.patch_size = config.patch_size
+        self.spatial_merge_unit = self.spatial_merge_size ** 2
+        self.patch_embed = Qwen4ExpVisionPatchEmbed(config)
+        self.pos_embed = nn.Embedding(config.num_position_embeddings, config.hidden_size)
+        self.num_grid_per_side = int(config.num_position_embeddings ** 0.5)
+        self.interpolation_align_corners = True
+        self.interpolation_mode = "bilinear"
+        self.rotary_pos_emb = hf.Qwen4ExpVisionRotaryEmbedding(config)
+        self.blocks = nn.ModuleList(hf.Qwen4ExpVisionBlock(config) for _ in range(config.depth))
+        self.merger = hf.Qwen4ExpVisionPatchMerger(config)
+        self.gradient_checkpointing = False
+        self.post_init()
 
 
-class Qwen4ExpTextModel(DecoderInitialization, hf.Qwen4ExpTextModel):
+class Qwen4ExpTextModel(Qwen4ExpCheckpointMixin, DecoderInitialization, hf.Qwen4ExpTextModel):
     """Partition the decoder after global position, mask and media preparation."""
 
     def __init__(self, config: hf.Qwen4ExpTextConfig, *, context: dict | None = None) -> None:
@@ -91,38 +102,69 @@ class Qwen4ExpTextModel(DecoderInitialization, hf.Qwen4ExpTextModel):
             raise ValueError("Specify exactly one of input_ids and inputs_embeds")
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
-        if self.config.ple_layer_ids and ple_input_ids is None:
-            ple_input_ids = input_ids if input_ids is not None else self.reverse_embedding(inputs_embeds)
 
+        text_positions, positions = self._prepare_positions(position_ids, inputs_embeds)
+        attention_mask = self._prepare_attention_mask(attention_mask, inputs_embeds, text_positions)
+        conv_mask = attention_mask.get("linear_attention")
+        ple_input_ids = self._resolve_ple_input_ids(input_ids, inputs_embeds, ple_input_ids, conv_mask)
+        inputs_embeds, conv_mask = self._slice_for_cp(inputs_embeds, conv_mask)
+        outputs = self._decode(inputs_embeds, positions, attention_mask["indexed_attention"], conv_mask,
+                               ple_input_ids, return_dict=True, **kwargs)
+        gather_optional_outputs(outputs, self.cp)
+        return outputs
+
+    def _prepare_positions(
+        self, position_ids: Tensor | None, inputs_embeds: Tensor
+    ) -> tuple[Tensor | None, Tensor]:
+        """Expand default positions and return text positions plus three-axis rotary positions."""
         if position_ids is None:
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device)
             position_ids = position_ids.expand(inputs_embeds.shape[:2])
         if position_ids.ndim == 2:
             position_ids = position_ids.unsqueeze(0)
         text_positions = position_ids[0] if position_ids.shape[0] in (1, 4) else None
-        positions = position_ids[-3:].expand(3, -1, -1)
-        if not isinstance(attention_mask, dict):
-            # Transformers renamed the fourth mask argument from past_key_values to cache.
-            mask_args = (self.config, inputs_embeds, attention_mask, None)
-            attention_mask = {
-                "indexed_attention": create_causal_mask(
-                    *mask_args, position_ids=text_positions, allow_is_causal_skip=False
-                ),
-                "linear_attention": create_recurrent_attention_mask(*mask_args),
-            }
+        return text_positions, position_ids[-3:].expand(3, -1, -1)
 
-        conv_mask = attention_mask.get("linear_attention")
-        if self.config.ple_layer_ids and conv_mask is not None:
-            eos = self.config.eos_token_id
-            ple_input_ids = torch.where(conv_mask.bool(), ple_input_ids, eos[0] if isinstance(eos, list) else eos)
-        if self.cp is not None:
-            inputs_embeds = local_slice(inputs_embeds, self.cp)
-            if conv_mask is not None:
-                conv_mask = local_slice(conv_mask, self.cp)
-        outputs = self._decode(inputs_embeds, positions, attention_mask["indexed_attention"], conv_mask,
-                               ple_input_ids, return_dict=True, **kwargs)
-        gather_optional_outputs(outputs, self.cp)
-        return outputs
+    def _prepare_attention_mask(
+        self, attention_mask: Tensor | dict | None, inputs_embeds: Tensor, text_positions: Tensor | None
+    ) -> dict:
+        """Build indexed and recurrent masks when the caller passes a tensor or None."""
+        if isinstance(attention_mask, dict):
+            return attention_mask
+        # Transformers renamed the fourth mask argument from past_key_values to cache.
+        mask_args = (self.config, inputs_embeds, attention_mask, None)
+        return {
+            "indexed_attention": create_causal_mask(
+                *mask_args, position_ids=text_positions, allow_is_causal_skip=False
+            ),
+            "linear_attention": create_recurrent_attention_mask(*mask_args),
+        }
+
+    def _resolve_ple_input_ids(
+        self,
+        input_ids: Tensor | None,
+        inputs_embeds: Tensor,
+        ple_input_ids: Tensor | None,
+        conv_mask: Tensor | None,
+    ) -> Tensor | None:
+        """Derive PLE ids from full inputs and restore EOS over padded positions."""
+        if not self.config.ple_layer_ids:
+            return ple_input_ids
+        if ple_input_ids is None:
+            ple_input_ids = input_ids if input_ids is not None else self.reverse_embedding(inputs_embeds)
+        if conv_mask is None:
+            return ple_input_ids
+        eos = self.config.eos_token_id
+        return torch.where(conv_mask.bool(), ple_input_ids, eos[0] if isinstance(eos, list) else eos)
+
+    def _slice_for_cp(self, inputs_embeds: Tensor, conv_mask: Tensor | None) -> tuple[Tensor, Tensor | None]:
+        """Keep only the local sequence interval when context parallel is active."""
+        if self.cp is None:
+            return inputs_embeds, conv_mask
+        inputs_embeds = local_slice(inputs_embeds, self.cp)
+        if conv_mask is not None:
+            conv_mask = local_slice(conv_mask, self.cp)
+        return inputs_embeds, conv_mask
 
     @capture_outputs
     def _decode(
@@ -141,7 +183,7 @@ class Qwen4ExpTextModel(DecoderInitialization, hf.Qwen4ExpTextModel):
         return MoeModelOutputWithPast(last_hidden_state=hidden)
 
 
-class Qwen4ExpForCausalLM(hf.Qwen4ExpForCausalLM):
+class Qwen4ExpForCausalLM(Qwen4ExpCheckpointMixin, hf.Qwen4ExpForCausalLM):
     """Use the parallel text decoder with the HF causal LM head and loss."""
 
     def __init__(self, config: hf.Qwen4ExpTextConfig, *, context: dict | None = None) -> None:
@@ -156,7 +198,7 @@ class Qwen4ExpForCausalLM(hf.Qwen4ExpForCausalLM):
         self.post_init()
 
 
-class Qwen4ExpModel(hf.Qwen4ExpModel):
+class Qwen4ExpModel(Qwen4ExpCheckpointMixin, hf.Qwen4ExpModel):
     """Use HF image/video insertion and multimodal RoPE with the parallel decoder."""
 
     def __init__(self, config: hf.Qwen4ExpConfig, *, context: dict | None = None) -> None:
@@ -168,7 +210,7 @@ class Qwen4ExpModel(hf.Qwen4ExpModel):
         self.post_init()
 
 
-class Qwen4ExpForConditionalGeneration(hf.Qwen4ExpForConditionalGeneration):
+class Qwen4ExpForConditionalGeneration(Qwen4ExpCheckpointMixin, hf.Qwen4ExpForConditionalGeneration):
     """HF conditional generation with an optional training-only draft loss."""
 
     def __init__(self, config: hf.Qwen4ExpConfig, *, context: dict | None = None) -> None:
@@ -185,9 +227,17 @@ class Qwen4ExpForConditionalGeneration(hf.Qwen4ExpForConditionalGeneration):
         self.post_init()
 
     @classmethod
-    def from_config(cls, config: hf.Qwen4ExpConfig, **kwargs: Any) -> "Qwen4ExpForConditionalGeneration":
-        """Construct via the registered HyperAutoModel path."""
-        return cls._from_config(config, **kwargs)
+    def from_config(
+        cls, config: hf.Qwen4ExpConfig, *, context: dict | None = None, **kwargs: Any,
+    ) -> Qwen4ExpForConditionalGeneration:
+        """Construct via the registered HyperAutoModel path.
+
+        Args:
+            config: Multimodal configuration.
+            context: Job topology passed to all parallel components at construction.
+            **kwargs: Extra arguments forwarded to Transformers.
+        """
+        return cls._from_config(config, context=context, **kwargs)
 
     @can_return_tuple
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")

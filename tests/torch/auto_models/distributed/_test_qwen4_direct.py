@@ -25,7 +25,7 @@ from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpConfig
 from hyper_parallel.core.dtensor.dtensor import DTensor, distribute_tensor
 from hyper_parallel.distributed.mesh import DistributedSetup, MeshContext
 from hyper_parallel.models import HyperAutoModelForImageTextToText
-from hyper_parallel.models.qwen4_exp.adapter.vlm import (
+from hyper_parallel.models.qwen4_exp.modeling_qwen4_exp import (
     Qwen4ExpForConditionalGeneration,
 )
 from hyper_parallel.trainer.config.parallelism import (
@@ -49,7 +49,7 @@ def _setup(cp: int, ep: int, device: str, *, dense: bool = False) -> Distributed
     if not dense:
         mesh.build_meshs(device, world)
     setup = DistributedSetup() if dense else DistributedSetup(mesh_context=mesh)
-    recipe = load_training_config(Path("hyper_parallel/models/qwen4_exp/recipes/train.yaml"))
+    recipe = load_training_config(Path("hyper_parallel/models/qwen4_exp/recipe/qwen4_exp.yaml"))
     normalize_distributed_setup_overrides(setup, recipe)
     return setup
 

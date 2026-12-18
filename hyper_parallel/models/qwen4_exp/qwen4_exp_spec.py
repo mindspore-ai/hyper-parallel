@@ -14,13 +14,9 @@
 # ============================================================================
 """Lazy registration and training contracts for the multimodal model."""
 
-from collections.abc import Mapping
-from typing import Any
-
 import torch
 from torch import nn
 
-from hyper_parallel.components.modules import GatedDeltaNet
 from hyper_parallel.components.modules.module_family import (
     FamilyShardingContext,
     collect_family_modules,
@@ -28,12 +24,11 @@ from hyper_parallel.components.modules.module_family import (
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.materialization import register_rebuildable_buffer
-from hyper_parallel.models.registry import register_custom_model, register_model_adapter
-from hyper_parallel.models.replacement import ModuleReplacementRequest
+from hyper_parallel.models.registry import register_custom_model
 from hyper_parallel.models.validation_spec import ModelValidationSpec
 
-from .layout import native_parallel
-from .sequence import sequence_context
+from .components.layout import native_parallel
+from .components.sequence import sequence_context
 
 
 def _validation() -> ModelValidationSpec:
@@ -43,25 +38,14 @@ def _validation() -> ModelValidationSpec:
     return get_validation_spec()
 
 
-def _replacements(*, model: nn.Module, context: Mapping[str, Any]) -> tuple[ModuleReplacementRequest, ...]:
-    """Resolve the GDN family for each job, including registry-based construction."""
-    del context
-    if "linear_attention" not in model.config.text_config.layer_types:
-        return ()
-    return (ModuleReplacementRequest(
-        match=("model.language_model.layers.*.linear_attn",),
-        target=GatedDeltaNet, kwargs={"backend": "eager", "ulysses_degree": None},
-    ),)
-
-
 def _materialization(model: nn.Module) -> None:
     """Restore deterministic rotary buffers without touching persistent n-gram state."""
-    # HyperAutoModel can attach the job mesh after the HF constructor returns.
-    if model.model.language_model.cp is None:
-        cp = sequence_context(getattr(model, "_hp_module_build_context", None))
-        model.model.language_model.cp = cp
+    # Registry construction attaches the mesh after the HF constructor returns.
+    text = model.model.language_model
+    if text.cp is None:
+        text.cp = sequence_context(getattr(model, "_hp_module_build_context", None))
         if hasattr(model, "mtp"):
-            model.mtp.cp = cp
+            model.mtp.cp = text.cp
     for module in model.modules():
         if type(module).__name__ in ("Qwen4ExpTextRotaryEmbedding", "Qwen4ExpVisionRotaryEmbedding"):
             with torch.device("cpu"):
@@ -86,12 +70,10 @@ def _sharding(*, model: nn.Module, context: FamilyShardingContext) -> dict[str, 
 MODEL_SPEC = ModelAdapterSpec(
     architecture="Qwen4ExpForConditionalGeneration",
     model_type="qwen4_exp",
-    replacements=_replacements,
     native_parallel=native_parallel,
     sharding=_sharding,
     materialization=_materialization,
     validation=_validation,
 )
-register_model_adapter(MODEL_SPEC)
-register_custom_model(MODEL_SPEC.architecture, "hyper_parallel.models.qwen4_exp.adapter.vlm",
+register_custom_model(MODEL_SPEC.architecture, "hyper_parallel.models.qwen4_exp.modeling_qwen4_exp",
                       MODEL_SPEC.architecture)

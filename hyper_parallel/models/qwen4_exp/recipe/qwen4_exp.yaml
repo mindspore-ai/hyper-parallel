@@ -1,6 +1,6 @@
 # Four Ascend ranks. Use a local Qwen4 Exp config, processor and unpacked conversations.
 model:
-  _target_: hyper_parallel.models.qwen4_exp.adapter.vlm.build_model
+  _target_: hyper_parallel.models.qwen4_exp.modeling_qwen4_exp.build_model
   config_path: &assets /path/to/qwen4_exp
   mtp_loss_weight: 0.1
 model_init_dtype: float32
@@ -36,12 +36,6 @@ fsdp_config:
   forward_prefetch_depth: 0
   backward_prefetch_depth: 0
 
-plan_overrides:
-  - match: model.language_model.layers.*.linear_attn.run_local_core
-    replace:
-      kind: method
-      implementation: hyper_parallel.models.qwen4_exp.adapter.decoder.qwen4_delta_rule
-
 dataset:
   _target_: hyper_parallel.data.omni.build_online_omni_mapping_dataset
   training_mode: sft
@@ -61,7 +55,7 @@ dataloader:
     _target_: hyper_parallel.data.batching.build_omni_collate_fn
     pad_to_length: true
   get_batch:
-    _target_: hyper_parallel.models.qwen4_exp.adapter.batch.Qwen4ExpParallelBatch
+    _target_: hyper_parallel.models.qwen4_exp.components.batch.Qwen4ExpParallelBatch
   sampler_type: cyclic
 
 optimizer:

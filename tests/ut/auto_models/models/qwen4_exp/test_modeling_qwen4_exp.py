@@ -13,6 +13,7 @@
 # limitations under the License.
 # ============================================================================
 """Direct Qwen4 construction, HF parity and checkpoint-layout regression tests."""
+# pylint: disable=wrong-import-position
 
 import inspect
 import unittest
@@ -35,29 +36,40 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import (
     Qwen4ExpTextSparseMoeBlock as HFMoE,
 )
 
+from hyper_parallel.components.checkpoint.huggingface_load_planner import (
+    load_hf_checkpoint,
+)
 from hyper_parallel.components.modules.attention.gated_delta_net import (
     GatedDeltaNetModule,
 )
+from hyper_parallel.components.modules.module_family import get_family_build_info
 from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import (
     GroupedExpertsModule,
 )
 from hyper_parallel.data.batching.get_batch import OmniParallelBatch
 from hyper_parallel.data.parallel.dataloader_parallel import DataLoaderParallelContext
 from hyper_parallel.distributed.mesh import MeshContext
-from hyper_parallel.models import qwen4_exp
-from hyper_parallel.models.qwen4_exp.adapter.moe import (
+from hyper_parallel.models import HyperAutoModelForImageTextToText, qwen4_exp
+from hyper_parallel.models._transformers.checkpoint_loader import CheckpointManager
+from hyper_parallel.models.module_build import model_weight_mapping
+from hyper_parallel.models.qwen4_exp.components.checkpoint import convert_gdn_state
+from hyper_parallel.models.qwen4_exp.components.gated_delta_net import (
+    Qwen4ExpCPGatedDeltaNet,
+    Qwen4ExpTextGatedDeltaNet,
+    build_gated_delta_net,
+)
+from hyper_parallel.models.qwen4_exp.components.moe import (
     Qwen4ExpTextSparseMoeBlock,
 )
-from hyper_parallel.models.qwen4_exp.adapter.validation import (
-    _ReferenceDraft,
-    build_validation_model,
-)
-from hyper_parallel.models.qwen4_exp.adapter.vision import (
+from hyper_parallel.models.qwen4_exp.components.vision import (
     Qwen4ExpVisionPatchProjection,
 )
-from hyper_parallel.models.qwen4_exp.adapter.vlm import (
+from hyper_parallel.models.qwen4_exp.modeling_qwen4_exp import (
     Qwen4ExpForConditionalGeneration,
 )
+from hyper_parallel.models.qwen4_exp.qwen4_exp_spec import MODEL_SPEC
+from hyper_parallel.models.qwen4_exp.validation import build_validation_model
+from hyper_parallel.models.qwen4_exp.validation.validation import _ReferenceDraft
 from hyper_parallel.trainer.config.parser import load_training_config
 
 _CONFIG = Path(__file__).with_name("tiny_config.json")
@@ -74,7 +86,7 @@ def tiny_config() -> Qwen4ExpConfig:
 
 
 class TestDirectModel(unittest.TestCase):
-    """Compare the HF-layout model and the materialized Trainer recipe."""
+    """Exercise executable final modules without recipe replacements."""
 
     def setUp(self) -> None:
         """Keep CPU tests deterministic and bounded."""
@@ -99,14 +111,18 @@ class TestDirectModel(unittest.TestCase):
             with self.subTest(model=name):
                 candidate = inspect.signature(getattr(qwen4_exp, name).forward)
                 reference = inspect.signature(getattr(hf, name).forward)
-                self.assertEqual(list(candidate.parameters), list(reference.parameters))
+                # Both public spellings are exercised below. HF 5.19 exposes the previous name.
+                expected = list(reference.parameters)
+                if "past_key_values" in expected and "cache" in candidate.parameters:
+                    expected[expected.index("past_key_values")] = "cache"
+                self.assertEqual(list(candidate.parameters), expected)
 
     def test_causal_lm_embeddings_and_tuple(self) -> None:
         """Compare the text-only class, embedded inputs and tuple outputs with HF."""
         config = tiny_config().text_config
         candidate = qwen4_exp.Qwen4ExpForCausalLM(deepcopy(config))
         reference = hf.Qwen4ExpForCausalLM(config)
-        reference.load_state_dict(candidate.state_dict(), strict=True)
+        reference.load_state_dict(convert_gdn_state(candidate.state_dict(), config, to_hf=True), strict=True)
         tokens = torch.arange(16).unsqueeze(0)
         expected = reference(tokens, labels=tokens, use_cache=False, return_dict=False)
         actual = candidate(
@@ -116,9 +132,49 @@ class TestDirectModel(unittest.TestCase):
         self.assertIsInstance(actual, tuple)
         torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-5)
 
+    def test_direct_training_components(self) -> None:
+        """No recipe or post-construction rewrites are needed for the final training tree."""
+        model = Qwen4ExpForConditionalGeneration(tiny_config())
+        self.assertIsNone(MODEL_SPEC.replacements)
+        self.assertIsInstance(model.model.visual.patch_embed.proj, Qwen4ExpVisionPatchProjection)
+        for index, layer in enumerate(model.model.language_model.layers):
+            if layer.layer_type == "linear_attention":
+                attention = layer.linear_attn
+                self.assertIsInstance(attention, Qwen4ExpTextGatedDeltaNet)
+                self.assertEqual(attention.layer_idx, index)
+                self.assertEqual(attention.norm.activation, "sigmoid")
+                self.assertEqual(get_family_build_info(attention).origin, "direct")
+                self.assertNotIn("run_local_core", vars(attention))
+
+    def test_gdn_context_selects_ulysses(self) -> None:
+        """Select the CP implementation before creating communication groups."""
+        config = tiny_config().text_config
+        attention = build_gated_delta_net(config, 1, context={"cp_size": 2})
+        self.assertIsInstance(attention, Qwen4ExpCPGatedDeltaNet)
+        self.assertEqual(attention.layer_idx, 1)
+        self.assertIsNone(attention.ulysses_degree)
+        self.assertEqual(get_family_build_info(attention).origin, "direct")
+        self.assertIs(type(attention).run_local_core, Qwen4ExpTextGatedDeltaNet.run_local_core)
+        with self.assertRaisesRegex(ValueError, "divide"):
+            build_gated_delta_net(config, 1, context={"cp_size": 3})
+
+    def test_cache_argument_compatibility(self) -> None:
+        """Both Transformers keyword spellings must reach the training-only cache guard."""
+        model = Qwen4ExpForConditionalGeneration(tiny_config())
+        ids = torch.arange(16).unsqueeze(0)
+        for module in (model, model.model.language_model):
+            with self.subTest(module=type(module).__name__):
+                current = module(ids, cache=None, use_cache=False, return_dict=False)
+                previous = module(ids, past_key_values=None, use_cache=False, return_dict=False)
+                torch.testing.assert_close(current, previous, atol=0, rtol=0)
+                for keyword in ("cache", "past_key_values"):
+                    with self.assertRaisesRegex(ValueError, "use_cache=False"):
+                        module(ids, **{keyword: object()}, use_cache=False)
+
     def test_recipe_online_batch(self) -> None:
         """Keep media, positions and unshifted labels global before CP slices the fused embeddings."""
-        config = load_training_config(Path(qwen4_exp.__file__).parent / "recipes" / "train.yaml")
+        config = load_training_config(Path(qwen4_exp.__file__).parent / "recipe" / "qwen4_exp.yaml")
+        self.assertFalse(config.plan_overrides)
         self.assertGreater(config.training.epochs * config.training.max_steps, 0)
         target = config.dataloader.get_batch
         self.assertTrue(issubclass(target.callable, OmniParallelBatch))
@@ -140,7 +196,7 @@ class TestDirectModel(unittest.TestCase):
 
     def test_recipe_materialization(self) -> None:
         """Rebuild the recipe on meta twice and catch uninitialized router or draft weights."""
-        recipe = Path(qwen4_exp.__file__).parent / "recipes" / "train.yaml"
+        recipe = Path(qwen4_exp.__file__).parent / "recipe" / "qwen4_exp.yaml"
         with TemporaryDirectory() as directory:
             tiny_config().save_pretrained(directory)
             first = build_validation_model(directory, str(recipe))
@@ -148,7 +204,6 @@ class TestDirectModel(unittest.TestCase):
             second = build_validation_model(directory, str(recipe))
         layers = first.model.language_model.layers
         self.assertIsInstance(layers[0].linear_attn, GatedDeltaNetModule)
-        self.assertIn("run_local_core", vars(layers[0].linear_attn))
         self.assertIsInstance(layers[0].mlp.experts, GroupedExpertsModule)
         self.assertEqual(layers[0].linear_attn.norm.activation, "sigmoid")
         self.assertTrue(torch.isfinite(first.model.language_model.rotary_emb.inv_freq).all())
@@ -166,7 +221,8 @@ class TestDirectModel(unittest.TestCase):
         config = tiny_config()
         candidate = Qwen4ExpForConditionalGeneration(deepcopy(config))
         reference = HFModel(deepcopy(config))
-        reference.load_state_dict(candidate.state_dict(), strict=True)
+        source = convert_gdn_state(candidate.state_dict(), config.text_config, to_hf=True)
+        reference.load_state_dict(source, strict=True)
         ids = torch.tensor([[10, 502, 500, 503, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]])
         mask = torch.ones_like(ids)
         mask[:, 0] = 0
@@ -193,8 +249,10 @@ class TestDirectModel(unittest.TestCase):
             torch.testing.assert_close(actual_hidden, expected_hidden, atol=2e-6, rtol=2e-5)
         expected.loss.backward()
         actual.loss.backward()
+        gradients = {name: parameter.grad for name, parameter in candidate.named_parameters()}
+        gradients = convert_gdn_state(gradients, config.text_config, to_hf=True)
         for name, parameter in reference.named_parameters():
-            gradient = candidate.get_parameter(name).grad
+            gradient = gradients[name]
             with self.subTest(parameter=name):
                 if parameter.grad is None:
                     self.assertIsNone(gradient)
@@ -260,15 +318,46 @@ class TestDirectModel(unittest.TestCase):
                 torch.testing.assert_close(candidate.get_parameter(name).grad, parameter.grad, atol=0, rtol=0)
 
     def test_saved_checkpoint_roundtrip(self) -> None:
-        """Round-trip a Transformers checkpoint through the public model."""
+        """Load HF expert and PLE shards, then export the trained layout back to the unmodified HF class."""
+        native = HFModel(tiny_config())
+        expected = convert_gdn_state(native.state_dict(), native.config.text_config)
+        with TemporaryDirectory() as directory, TemporaryDirectory() as exported:
+            native.save_pretrained(directory)
+            direct = Qwen4ExpForConditionalGeneration.from_pretrained(directory, local_files_only=True)
+            torch.testing.assert_close(direct.state_dict(), expected, atol=0, rtol=0)
+            model = HyperAutoModelForImageTextToText.from_pretrained(
+                directory, model_init_dtype="float32", local_files_only=True
+            )
+            self.assertIsInstance(model, Qwen4ExpForConditionalGeneration)
+            torch.testing.assert_close(model.state_dict(), expected, atol=0, rtol=0)
+            self.assertTrue(CheckpointManager(model).save_pretrained(exported))
+            restored = HFModel.from_pretrained(exported, local_files_only=True)
+            torch.testing.assert_close(restored.state_dict(), native.state_dict(), atol=0, rtol=0)
+
+    def test_model_owned_checkpoint_mapping(self) -> None:
+        """Feature: Standalone checkpoint loading.
+        Description: Pass the model's rules to the unmodified DCP reader.
+        Expectation: GDN rows, experts and n-gram tables reproduce the original HF state.
+        """
+        native = HFModel(tiny_config())
+        candidate = Qwen4ExpForConditionalGeneration(tiny_config())
+        self.assertIs(type(candidate).config_class, Qwen4ExpConfig)
+        self.assertIsInstance(candidate.config, Qwen4ExpConfig)
+        self.assertIs(native.config_class, Qwen4ExpConfig)
+        with TemporaryDirectory() as directory:
+            native.save_pretrained(directory)
+            load_hf_checkpoint(candidate, directory, weights_mapping=model_weight_mapping(candidate))
+        restored = convert_gdn_state(candidate.state_dict(), candidate.config.text_config, to_hf=True)
+        torch.testing.assert_close(restored, native.state_dict(), atol=0, rtol=0)
+
+    def test_fresh_model_exports_hf_layout(self) -> None:
+        """Export from scratch without relying on conversions cached during pretrained loading."""
         model = Qwen4ExpForConditionalGeneration(tiny_config())
         with TemporaryDirectory() as directory:
             model.save_pretrained(directory)
-            restored = Qwen4ExpForConditionalGeneration.from_pretrained(directory, local_files_only=True)
-        self.assertEqual(model.state_dict().keys(), restored.state_dict().keys())
-        for name, value in model.state_dict().items():
-            with self.subTest(parameter=name):
-                torch.testing.assert_close(restored.state_dict()[name], value, atol=0, rtol=0)
+            restored = HFModel.from_pretrained(directory, local_files_only=True)
+            expected = convert_gdn_state(model.state_dict(), model.config.text_config, to_hf=True)
+            torch.testing.assert_close(restored.state_dict(), expected, atol=0, rtol=0)
 
     def test_cached_inference_is_explicitly_rejected(self) -> None:
         """Training components must not silently return incorrect cached decoding."""

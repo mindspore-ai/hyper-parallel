@@ -19,7 +19,7 @@ from importlib.resources import files
 from types import SimpleNamespace
 
 from hyper_parallel.models.module_build import resolve_effective_model_spec
-from hyper_parallel.models.qwen4_exp.adapter.registration import MODEL_SPEC
+from hyper_parallel.models.qwen4_exp.qwen4_exp_spec import MODEL_SPEC
 from hyper_parallel.models.registry import family_dir_for_model_type, get_model_adapter
 from hyper_parallel.tools.model_integration.manifest import load_manifest
 
@@ -48,10 +48,11 @@ class TestRegistration(unittest.TestCase):
         Description: Resolve the manifest independently of the repository working directory.
         Expectation: The reference config and Trainer recipe are present next to the manifest.
         """
-        recipes = files("hyper_parallel.models.qwen4_exp") / "recipes"
-        manifest = load_manifest(recipes / "validation.yaml")
+        model_dir = files("hyper_parallel.models.qwen4_exp")
+        validation_dir = model_dir / "validation"
+        manifest = load_manifest(validation_dir / "validation.yaml")
         self.assertIs(get_model_adapter(manifest.family), MODEL_SPEC)
-        self.assertEqual(manifest.reference_path, recipes / "config_precision.json")
-        self.assertEqual(manifest.launcher_config_path, recipes / "train.yaml")
+        self.assertEqual(manifest.reference_path, validation_dir / "config_precision.json")
+        self.assertEqual(manifest.launcher_config_path, model_dir / "recipe" / "qwen4_exp.yaml")
         self.assertTrue(manifest.reference_path.is_file())
         self.assertTrue(manifest.launcher_config_path.is_file())

@@ -13,6 +13,7 @@
 # limitations under the License.
 # ============================================================================
 """qwen4_exp model integration package."""
+# pylint: disable=undefined-all-variable
 
 from importlib import import_module
 
@@ -30,4 +31,4 @@ def __getattr__(name: str) -> type:
     """Keep registration usable without importing the optional HF architecture."""
     if name not in __all__:
         raise AttributeError(name)
-    return getattr(import_module(".adapter.vlm", __name__), name)
+    return getattr(import_module(".modeling_qwen4_exp", __name__), name)

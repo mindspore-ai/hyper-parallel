@@ -14,8 +14,8 @@
 # ============================================================================
 """Qwen4 decoder components with contiguous CP intervals and routed experts."""
 
-from collections.abc import Callable
-from functools import wraps
+from __future__ import annotations
+
 from typing import Any
 
 import torch
@@ -32,13 +32,15 @@ from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts impor
 )
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.distributed.context_parallel.cp_context import CPContext
-from hyper_parallel.models.replacement import method_replacement
 
+from .gated_delta_net import build_gated_delta_net
 from .moe import Qwen4ExpTextSparseMoeBlock
 
 
 class DecoderInitialization:
     """Initialize the same parallel parameters in the main and draft decoders."""
+
+    config: Any
 
     @torch.no_grad()
     def _init_weights(self, module: nn.Module) -> None:
@@ -55,7 +57,7 @@ class DecoderInitialization:
             init.normal_(module.gate_up_proj, std=self.config.initializer_range)
             init.normal_(module.down_proj, std=self.config.initializer_range)
         else:
-            super()._init_weights(module)
+            super()._init_weights(module)  # pylint: disable=no-member
             return
         module._hp_reset_after_materialization = False  # pylint: disable=protected-access
 
@@ -108,11 +110,11 @@ class Qwen4ExpTextDecoderLayer(hf.Qwen4ExpTextDecoderLayer):
     """Reuse the HF residual and injection sequence around parallel components."""
 
     def __init__(self, config: hf.Qwen4ExpTextConfig, layer_idx: int, context: dict | None = None) -> None:
-        """Keep HF linear attention until the recipe resolves the parallel topology."""
+        """Construct the final training attention and expert modules."""
         GradientCheckpointingLayer.__init__(self)  # pylint: disable=non-parent-init-called
         self.layer_type = config.layer_types[layer_idx]
         if self.layer_type == "linear_attention":
-            self.linear_attn = hf.Qwen4ExpTextGatedDeltaNet(config, layer_idx)
+            self.linear_attn = build_gated_delta_net(config, layer_idx, context=context)
         else:
             self.self_attn = Qwen4ExpTextAttention(config, layer_idx)
         self.mlp = Qwen4ExpTextSparseMoeBlock(config, context)
@@ -121,21 +123,3 @@ class Qwen4ExpTextDecoderLayer(hf.Qwen4ExpTextDecoderLayer):
             self.ple = Qwen4ExpTextPLELayer(config, layer_idx, config.ple_layer_ids.index(layer_idx + 1))
         self.attn_hyper_connection = hf.Qwen4ExpTextGatedResidual(config)
         self.mlp_hyper_connection = hf.Qwen4ExpTextGatedResidual(config)
-
-
-@method_replacement
-def qwen4_delta_rule(
-    *, module: GatedDeltaNetModule, method_fqn: str, original_method: Callable, context: Any,
-) -> Callable:
-    """Use FP32 Q/K normalization as in the HF eager recurrence, after Ulysses exchange."""
-    del method_fqn, context
-    if module.backend != "eager":
-        raise ValueError("The Qwen4 Exp reference delta rule requires the eager backend")
-
-    @wraps(original_method)
-    def run_local_core(operands: tuple, info: Any) -> Tensor:
-        query, key, *rest = operands
-        output = original_method((query.float(), key.float(), *rest), info)
-        return output.to(query.dtype)
-
-    return run_local_core

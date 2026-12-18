@@ -14,6 +14,8 @@
 # ============================================================================
 """Optional teacher-forced draft prediction over pre-mixer residual streams."""
 
+from __future__ import annotations
+
 from copy import deepcopy
 from dataclasses import dataclass
 

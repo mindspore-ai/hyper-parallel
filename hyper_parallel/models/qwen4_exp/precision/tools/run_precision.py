@@ -35,8 +35,8 @@ from hyper_parallel.core.fully_shard.state_dict_utils import (
 )
 from hyper_parallel.core.utils import clip_grad_norm_
 from hyper_parallel.distributed.mesh import DistributedSetup
-from hyper_parallel.models.qwen4_exp.adapter.checkpoint import convert_gdn_state
-from hyper_parallel.models.qwen4_exp.adapter.vlm import build_model
+from hyper_parallel.models.qwen4_exp.components.checkpoint import convert_gdn_state
+from hyper_parallel.models.qwen4_exp.modeling_qwen4_exp import build_model
 from hyper_parallel.trainer.config.parallelism import (
     normalize_distributed_setup_overrides,
 )
@@ -47,13 +47,14 @@ from hyper_parallel.trainer.runtime.distributed import (
 )
 from hyper_parallel.trainer.runtime.random import enable_high_precision_for_bf16
 
-HERE = Path(__file__).resolve().parent
-RECIPE = HERE / "train.yaml"
+MODEL_DIR = Path(__file__).resolve().parents[2]
+RECIPE = MODEL_DIR / "recipe" / "qwen4_exp.yaml"
+CONFIG = MODEL_DIR / "validation" / "config_precision.json"
 TOPOLOGIES = {"hf": (1, 1, 1), "hp": (1, 1, 1), "fsdp": (4, 1, 1), "hybrid": (4, 2, 2)}
 
 
 def _config():
-    config = hf.Qwen4ExpConfig.from_json_file(str(HERE / "config_precision.json"))
+    config = hf.Qwen4ExpConfig.from_json_file(str(CONFIG))
     config.text_config.dtype = config.vision_config.dtype = "float32"
     config._attn_implementation = "sdpa"
     config._experts_implementation = "eager"
@@ -139,7 +140,12 @@ def _build(case, state):
     if case == "hf":
         model = hf.Qwen4ExpForConditionalGeneration(_config()).to("npu")
     else:
-        model = build_model(str(HERE / "config_precision.json"), model_init_dtype="float32", distributed_setup=setup, attn_implementation="sdpa")
+        model = build_model(
+            str(CONFIG),
+            model_init_dtype="float32",
+            distributed_setup=setup,
+            attn_implementation="sdpa",
+        )
         if world == 1:
             model.to("npu")
         config = _config().text_config

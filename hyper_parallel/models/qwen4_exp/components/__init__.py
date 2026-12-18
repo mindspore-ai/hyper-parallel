@@ -12,4 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Qwen4 Exp training and numerical validation recipes."""
+"""Qwen4-specific parallel training components."""
