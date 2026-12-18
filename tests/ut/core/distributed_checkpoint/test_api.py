@@ -185,6 +185,16 @@ class TestApi(unittest.TestCase):
 class TestAsyncSaveStoragePreparation(unittest.TestCase):
     """Storage exchange cleanup belongs to DCP, including direct API callers."""
 
+    def test_sync_save_does_not_cleanup_storage_exchange_files(self) -> None:
+        """Collective synchronous saves do not need storage exchange cleanup."""
+        with patch.object(api_mod, "_cleanup_stale_communication_files") as cleanup, \
+                patch.object(api_mod, "_save_impl", return_value="metadata"), \
+                patch.object(api_mod.dist, "get_world_size", return_value=2), \
+                patch.object(api_mod.dist, "barrier") as barrier:
+            self.assertEqual(api_mod.save({}, checkpoint_id="unused"), "metadata")
+        cleanup.assert_not_called()
+        barrier.assert_called_once_with()
+
     def _mock_persistence(self, stack: ExitStack) -> Mock:
         """Provide a persistence process and completion queue without starting a child."""
         proc = Mock()
@@ -198,13 +208,15 @@ class TestAsyncSaveStoragePreparation(unittest.TestCase):
         stack.enter_context(patch.dict(os.environ, {"MASTER_ADDR": "127.0.0.1", "MASTER_PORT": "29500"}))
         return proc
 
-    def test_cleanup_and_barrier_precede_starting_persistence(self) -> None:
+    def test_cleanup_precedes_starting_persistence(self) -> None:
         """Feature: Same-step retry. Description: Start via either checkpoint_id or
-        a writer directory. Expectation: Delete own stale files before admitting new writers.
+        a writer directory. Expectation: Delete own stale files before starting the child.
         """
         for use_writer in (False, True):
             with self.subTest(use_writer=use_writer), tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
-                own_files = [Path(directory) / name for name in ("LOCAL_PLAN_0.pkl", "STORAGE_DATA_0.pkl")]
+                own_files = [Path(directory) / name for name in (
+                    "LOCAL_PLAN_0.pkl", "STORAGE_DATA_0.pkl", "CONSISTENCY_0.pkl", "CONSISTENCY_RESULT_0.pkl",
+                )]
                 peer = Path(directory) / "LOCAL_PLAN_1.pkl"
                 for filename in own_files + [peer]:
                     filename.write_text("old", encoding="utf-8")
@@ -212,19 +224,17 @@ class TestAsyncSaveStoragePreparation(unittest.TestCase):
 
                 sync = stack.enter_context(patch.object(api_mod.dist, "barrier"))
 
-                def barrier(context=(own_files, peer, proc, sync)):
-                    own_files, peer, proc, sync = context
+                def start_persistence(own_files=own_files, peer=peer):
                     self.assertTrue(all(not filename.exists() for filename in own_files))
                     self.assertTrue(peer.exists())
-                    self.assertEqual(proc.start.call_count, sync.call_count - 1)
 
-                sync.side_effect = barrier
+                proc.start.side_effect = start_persistence
                 api_mod.async_save(
                     {},
                     checkpoint_id=None if use_writer else directory,
                     storage_writer=Mock(checkpoint_dir=directory) if use_writer else None,
                 )
-                self.assertEqual(sync.call_count, 1)
+                sync.assert_called_once_with()
                 proc.start.assert_called_once_with()
 
     def test_startup_failure_cleans_up_before_returning_response(self) -> None:
@@ -278,12 +288,13 @@ class TestAsyncSaveStoragePreparation(unittest.TestCase):
         """Feature: Failed preparation. Description: The old exchange file cannot be
         removed. Expectation: Surface the I/O error without starting a new persist child.
         """
-        with ExitStack() as stack:
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            (Path(directory) / "LOCAL_PLAN_0.pkl").write_text("old", encoding="utf-8")
             proc = self._mock_persistence(stack)
             sync = stack.enter_context(patch.object(api_mod.dist, "barrier"))
-            stack.enter_context(patch.object(api_mod.os, "remove", side_effect=PermissionError("read-only")))
+            stack.enter_context(patch.object(Path, "unlink", side_effect=PermissionError("read-only")))
             with self.assertRaisesRegex(PermissionError, "read-only"):
-                api_mod.async_save({}, checkpoint_id="unused")
+                api_mod.async_save({}, checkpoint_id=directory)
             sync.assert_not_called()
             proc.start.assert_not_called()
 
@@ -324,6 +335,7 @@ class TestCreatePersistProcess(unittest.TestCase):
         rank: int = 0,
         checkpoint_id: Optional[Any] = Path("ckpt"),
         storage_writer: Optional[Any] = None,
+        enable_consistency_check: bool = False,
     ) -> Any:
         """Build the persist process with a recording ``mp.Process`` and return that recorder."""
         recorder = Mock(name="Process")
@@ -343,8 +355,17 @@ class TestCreatePersistProcess(unittest.TestCase):
                 no_dist,
                 use_collectives,
                 use_gloo,
+                enable_consistency_check=enable_consistency_check,
             )
         return recorder
+
+    def test_consistency_switch_is_passed_to_both_persist_targets(self):
+        """Carry the per-save option into storage and Gloo persist children."""
+        for use_gloo in (False, True):
+            for enabled in (False, True):
+                with self.subTest(use_gloo=use_gloo, enabled=enabled):
+                    recorder = self._create(use_gloo=use_gloo, enable_consistency_check=enabled)
+                    self.assertEqual(recorder.call_args.kwargs["kwargs"], {"enable_consistency_check": enabled})
 
     def _assert_plain_persist(self, recorder: Any, use_storage_comm: bool) -> None:
         """Assert the child runs the plain persist target with the expected comm flag."""

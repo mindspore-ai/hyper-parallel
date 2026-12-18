@@ -20,9 +20,36 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
+from hyper_parallel.core.distributed_checkpoint.metadata import CHUNK_INFO, ChunkInfo, ChunkStorageMetadata
 from hyper_parallel.distributed.mesh import MeshContext
 from hyper_parallel.distributed.vocab_parallel import VocabPartition
 from .parallel_engram import host_lookup
+
+
+def row_shard(param: torch.Tensor, shape: tuple[int, ...], start: int) -> torch.Tensor:
+    """Return a detached row view clipped to the checkpoint's global shape.
+
+    Args:
+        param: Live owner-local CPU storage, possibly containing padding rows.
+        shape: Global tensor shape in the checkpoint.
+        start: First global row held by this owner.
+
+    Returns:
+        A view sharing storage with the input, annotated for DCP planning.
+    """
+    rows = max(0, min(param.shape[0], shape[0] - start))
+    view = param[:rows].detach()
+    start = min(start, shape[0])
+    setattr(view, CHUNK_INFO,
+            ChunkInfo(
+                chunk=ChunkStorageMetadata(
+                    offsets=(start,) + (0,) * (param.ndim - 1),
+                    sizes=tuple(view.shape)
+                ),
+                global_shape=shape
+            )
+    )
+    return view
 
 
 class HostEngramTable(nn.Module):
@@ -43,6 +70,7 @@ class HostEngramTable(nn.Module):
         if max_pending_entries <= 0 or max_sparse_rows_per_step <= 0:
             raise ValueError("Host Engram sparse budgets must be positive")
         self.weight = source_weight
+        self.assets_digest = ""
         self.logical_rows = logical_rows
         self.physical_rows = physical_rows
         self.width = width
@@ -97,6 +125,47 @@ class HostEngramTable(nn.Module):
             raise ValueError("Planner did not produce one VP row shard")
         self.partition = partition
         self.lookup_compute_dtype = compute_dtype
+
+    def get_extra_state(self) -> dict[str, str]:
+        """Persist asset identity through the ordinary module state dictionary."""
+        return {"assets_digest": self.assets_digest}
+
+    def set_extra_state(self, state: dict[str, str]) -> None:
+        """Validate asset identity after loading."""
+        if state.get("assets_digest") != self.assets_digest:
+            raise ValueError("Host checkpoint asset digest mismatch")
+
+    def _save_to_state_dict(self, destination, prefix, keep_vars):
+        """Expose the owner interval without annotating the live parameter."""
+        super()._save_to_state_dict(destination, prefix, keep_vars)
+        if self.partition is None:
+            # Model replacement must preserve source keys before Host layout binding.
+            destination.pop(prefix + "_extra_state", None)
+            return
+        destination[prefix + "weight"] = row_shard(
+            destination[prefix + "weight"],
+            (self.logical_rows, self.width),
+            self.global_row_start,
+        )
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict,
+                              missing_keys, unexpected_keys, error_msgs):
+        """Restore into the existing CPU parameter and discard pending gradients."""
+        if local_metadata.get("assign_to_params_buffers", False):
+            raise ValueError("Host Engram loading requires assign=False to preserve optimizer references")
+        if self.rows_per_owner is not None:
+            rows = max(0, min(self.rows_per_owner, self.logical_rows - self.global_row_start))
+            value = state_dict.get(prefix + "weight")
+            if isinstance(value, torch.Tensor) and tuple(value.shape) == (rows, self.width):
+                target = self.weight.detach()
+                target[:rows].copy_(value.detach())
+                target[rows:].zero_()
+                state_dict = dict(state_dict)
+                state_dict[prefix + "weight"] = target
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs,
+        )
+        self.clear_step()
 
     def _apply(self, fn, recurse=True):
         """Keep the CPU parameter outside model-wide device and dtype changes."""

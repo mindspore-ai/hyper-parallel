@@ -90,7 +90,8 @@ class TestMuonResumeModes(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
     @staticmethod
-    def _trainer(mode: str, directory: Path, restore: Optional[Path] = None) -> SimpleNamespace:
+    def _trainer(mode: str, directory: Path, restore: Optional[Path] = None,
+                 *, partial_load_mode: str = "none") -> SimpleNamespace:
         """Construct the callback's runtime surface with real trainable components."""
         model = torch.nn.Linear(4, 4)
         optimizer = ChainedOptimizer(model, {
@@ -105,7 +106,8 @@ class TestMuonResumeModes(unittest.TestCase):
                                      dynamic=True, dynamic_arg_dims=dimensions, device=torch.device("cpu"))
         scheduler = MultiLRScheduler(optimizer, "linear", 6, {"lr": 0.01, "lr_warmup_steps": 1})
         checkpoint = CheckpointingConfig(checkpoint_dir=str(directory), save_epochs=0,
-                                         restore_from=str(restore) if restore else None)
+                                         restore_from=str(restore) if restore else None,
+                                         partial_load_mode=partial_load_mode)
         trainer = SimpleNamespace(
             model=model, optimizer=optimizer, graph_compiler=compiler, mesh=None,
             config=SimpleNamespace(checkpoint=checkpoint, model_init_dtype=None),
@@ -173,7 +175,8 @@ class TestMuonResumeModes(unittest.TestCase):
                         payload["optimizer"] = copy.deepcopy(source.optimizer.state_dict())
                         payload["optimizer"].pop("state.bias.exp_avg_sq")
                     save(payload, checkpoint_id=root / "partial", no_dist=True)
-                    resumed = self._trainer(mode, root / "resumed", root / "partial")
+                    resumed = self._trainer(mode, root / "resumed", root / "partial",
+                                            partial_load_mode="optimizer")
                     if mode != "eager":
                         self.assertTrue(all(not leaf.state for leaf in resumed.optimizer.chained_optimizers))
                         with self.assertLogs(_CALLBACK, level="INFO") as captured:

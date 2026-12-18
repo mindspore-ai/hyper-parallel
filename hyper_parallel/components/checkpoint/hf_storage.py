@@ -347,9 +347,81 @@ def _describe_checkpoint(checkpoint_dir: Path, file_names: list[str], sharded: b
     return Metadata(state_dict_metadata=state_dict_metadata, storage_data=storage_data)
 
 
+def _row_fragment_fields(fragment: Any, key: str) -> tuple[int, int, str, str]:
+    """Validate one manifest entry before sorting fragments or opening files."""
+    if not isinstance(fragment, dict):
+        raise ValueError(f"Invalid row fragment: {key}")
+    start, rows = fragment.get("start"), fragment.get("rows")
+    file_name, tensor_key = fragment.get("file"), fragment.get("key")
+    if (any(not isinstance(value, int) or isinstance(value, bool) for value in (start, rows))
+            or start < 0 or rows <= 0
+            or not isinstance(file_name, str) or not file_name
+            or not isinstance(tensor_key, str) or not tensor_key):
+        raise ValueError(f"Invalid row-fragment fields: {key}")
+    return start, rows, file_name, tensor_key
+
+
+def _row_table_fields(spec: Any, key: str) -> tuple[tuple[int, int], list]:
+    """Validate the declared matrix shape and fragment list."""
+    if not isinstance(spec, dict):
+        raise ValueError(f"Invalid row-fragment table: {key}")
+    shape = spec.get("shape")
+    fragments = spec.get("fragments")
+    if (not isinstance(shape, list) or len(shape) != 2
+            or any(not isinstance(size, int) or isinstance(size, bool) or size <= 0 for size in shape)):
+        raise ValueError(f"Invalid row-fragment table: {key}")
+    if not isinstance(fragments, list) or not fragments:
+        raise ValueError(f"Row-fragment table has no fragments: {key}")
+    return tuple(shape), fragments
+
+
+def _row_fragment_metadata(checkpoint_dir: Path, key: str, spec: Any) -> tuple[TensorStorageMetadata, dict]:
+    """Describe a matrix stored as explicit row fragments beside HF weights."""
+    shape, fragments = _row_table_fields(spec, key)
+    chunks, storage, cursor = [], {}, 0
+    fields = sorted(_row_fragment_fields(fragment, key) for fragment in fragments)
+    for start, rows, file_name, tensor_key in fields:
+        if start != cursor or rows <= 0:
+            raise ValueError(f"Checkpoint row gap or overlap: {key}")
+        cursor += rows
+        path = (checkpoint_dir / file_name).resolve()
+        if (Path(file_name).is_absolute() or not path.is_relative_to(checkpoint_dir.resolve())
+                or path.suffix != SAFETENSORS_SUFFIX):
+            raise ValueError(f"Invalid row-fragment path: {key}")
+        header = _read_header(path)
+        dtype, saved_shape = _dtype_and_shape(header.get(tensor_key), tensor_key, path)
+        if saved_shape != (rows, shape[1]) or dtype != "torch.float32":
+            raise ValueError(f"Row-fragment shape or dtype mismatch: {key}")
+        chunk = ChunkStorageMetadata(offsets=(start, 0), sizes=(rows, shape[1]))
+        chunks.append(chunk)
+        storage[MetadataIndex(key, chunk.offsets)] = StorageInfo(
+            relative_path=file_name, offset=0, length=-1, tensor_key=tensor_key,
+        )
+    if cursor != shape[0]:
+        raise ValueError(f"Checkpoint row coverage incomplete: {key}")
+    return TensorStorageMetadata(TensorProperties(dtype="torch.float32"), tuple(shape), chunks), storage
+
+
+def _add_row_fragments(checkpoint_dir: Path, metadata: Metadata) -> None:
+    """Augment the shared HF metadata from an optional preprocessing manifest."""
+    path = checkpoint_dir / "engram_host_rows.json"
+    if not path.is_file():
+        return
+    manifest = _loads(path.read_bytes(), str(path))
+    if (not isinstance(manifest, dict) or manifest.get("format_version") != 1
+            or not isinstance(manifest.get("tables"), dict)):
+        raise ValueError(f"Invalid row-fragment manifest: {path}")
+    tables = manifest["tables"]
+    metadata.storage_data = {index: value for index, value in metadata.storage_data.items() if index.fqn not in tables}
+    for key, spec in tables.items():
+        entry, storage = _row_fragment_metadata(checkpoint_dir, key, spec)
+        metadata.state_dict_metadata[key] = entry
+        metadata.storage_data.update(storage)
+
+
 class HuggingFaceStorageReader(FileSystemReader):
     """
-    Storage reader for a Hugging Face checkpoint: whole tensors, each in exactly one file.
+    Storage reader for HF whole tensors and optional manifest-described Engram row fragments.
 
     Pass it to :func:`load` in place of a checkpoint path::
 
@@ -392,7 +464,9 @@ class HuggingFaceStorageReader(FileSystemReader):
             ValueError: If the index or a header is malformed, a dtype has no torch counterpart, a
                 tensor is a shard of a larger one, or two files hold the same tensor.
         """
-        return _describe_checkpoint(self.checkpoint_dir, self._weight_files(), sharded=False)
+        metadata = _describe_checkpoint(self.checkpoint_dir, self._weight_files(), sharded=False)
+        _add_row_fragments(self.checkpoint_dir, metadata)
+        return metadata
 
     def _weight_files(self) -> list[str]:
         """

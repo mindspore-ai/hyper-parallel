@@ -136,7 +136,7 @@ def _assert_bytes_file_count(checkpoint_path: Path, world_size: int, *, expect_b
     Args:
         checkpoint_path (Path): Checkpoint directory path.
         world_size (int): Distributed world size.
-        expect_bytes (bool): Whether BYTE_IO files are expected to exist.
+        expect_bytes (bool): Whether BYTES files are expected to exist.
     """
     bytes_files = sorted(file_path.name for file_path in checkpoint_path.glob("*.bytes"))
     if not expect_bytes:

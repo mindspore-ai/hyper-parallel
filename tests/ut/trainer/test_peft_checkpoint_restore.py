@@ -81,6 +81,23 @@ class TestPEFTCheckpointRestore(unittest.TestCase):
                 self.assertEqual(self.model.a.item(), 11.0)
                 self.assertEqual(self.model.b.item(), 37.0)
 
+    def test_partial_model_restore_keeps_missing_adapter_and_frozen_weights(self) -> None:
+        """Model/all modes permit missing adapters without weakening the frozen namespace check."""
+        for mode in ("model", "all"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as root:
+                with torch.no_grad():
+                    self.model.a.fill_(11.0)
+                    self.model.b.fill_(37.0)
+                self.callback.checkpointer.partial_load_mode = mode
+                directory = str(Path(root) / "global_step_1")
+                self.callback.checkpointer.save(directory, {'model': {'a': torch.tensor([5.0])}}, global_step=1)
+                self.callback._restore_from = directory
+                with self.assertLogs(_BACKEND, level="WARNING"):
+                    self.callback._load_checkpoint()
+                self.assertEqual(self.model.a.item(), 5.0)
+                self.assertEqual(self.model.b.item(), 37.0)
+                self.assertEqual(self.model.frozen.item(), 23.0)
+
     def test_complete_adapter_restores_without_frozen_weights(self) -> None:
         """Regression case.
 

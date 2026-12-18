@@ -32,11 +32,7 @@ import torch
 import torch.distributed as dist
 
 from hyper_parallel import SkipDTensorDispatch
-from hyper_parallel.components.optim.mixed_precision_optimizer import (
-    FP32_MAIN_PARAM_STATE_KEY,
-    MIXED_PRECISION_OPTIMIZER_STATE_KEY,
-    MixedPrecisionOptimizer,
-)
+from hyper_parallel.components.optim.mixed_precision_optimizer import MixedPrecisionOptimizer
 from hyper_parallel.models.build_options import (
     IS_CUDA_AVAILABLE,
     IS_NPU_AVAILABLE,
@@ -53,7 +49,6 @@ from hyper_parallel.core.distributed_checkpoint.filesystem_storage import FileSy
 from hyper_parallel.core.distributed_checkpoint.utils import flatten_state_dict
 from hyper_parallel.core.optimizer.adamw import AdamW as HyperAdamW
 from hyper_parallel.core.optimizer.muon import Muon as HyperMuon
-from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
 
 
 logger = logging.getLogger(__name__)
@@ -106,56 +101,6 @@ def _barrier() -> None:
         dist.barrier()
 
 
-def _prepare_main_param_state_for_dcp_load(
-        state_dict: Dict[str, Any],
-        available_keys: set[str],
-) -> None:
-    """Select the ordinary or fp32-main optimizer checkpoint branch."""
-    flattened_state, _ = flatten_state_dict(state_dict)
-    optimizer_state = state_dict.get("optimizer")
-    optimizer_state_is_list = isinstance(optimizer_state, list)
-    optimizer_states = (
-        optimizer_state
-        if optimizer_state_is_list
-        else [optimizer_state]
-    )
-    for optimizer_index, optimizer_state in enumerate(optimizer_states):
-        if not isinstance(optimizer_state, dict):
-            continue
-        if MIXED_PRECISION_OPTIMIZER_STATE_KEY not in optimizer_state:
-            continue
-
-        state_prefix = (
-            f"optimizer.{optimizer_index}"
-            if optimizer_state_is_list
-            else "optimizer"
-        )
-        main_param_prefix = (
-            f"{state_prefix}.{MIXED_PRECISION_OPTIMIZER_STATE_KEY}."
-            f"{FP32_MAIN_PARAM_STATE_KEY}."
-        )
-        expected_keys = {
-            key for key in flattened_state if key.startswith(main_param_prefix)
-        }
-        if not expected_keys:
-            continue
-
-        checkpoint_keys = {
-            key for key in available_keys if key.startswith(main_param_prefix)
-        }
-        if not checkpoint_keys:
-            optimizer_state.pop(MIXED_PRECISION_OPTIMIZER_STATE_KEY)
-            continue
-
-        missing_keys = sorted(expected_keys - checkpoint_keys)
-        if missing_keys:
-            preview = ", ".join(missing_keys[:10])
-            raise RuntimeError(
-                "Mixed-precision optimizer checkpoint is incomplete; missing "
-                f"{len(missing_keys)} fp32 main parameter(s): {preview}"
-            )
-
-
 def _prune_missing_extra_state(state: Dict[str, Any], available: set[str], prefix: str = "extra_state") -> None:
     """Keep fresh restore templates from masquerading as absent saved progress.
 
@@ -166,33 +111,39 @@ def _prune_missing_extra_state(state: Dict[str, Any], available: set[str], prefi
     """
     for key in list(state):
         name = f"{prefix}.{key}"
-        if not any(entry == name or entry.startswith(name + ".") for entry in available):
-            del state[key]
-        elif isinstance(state[key], dict):
+        if isinstance(state[key], dict) and state[key]:
             _prune_missing_extra_state(state[key], available, name)
+            if not state[key] and name not in available:
+                del state[key]
+        elif name not in available:
+            # Lists containing mappings or tensors expose their own leaves to DCP.
+            leaves, _ = flatten_state_dict({name: state[key]})
+            if not any(leaf in available for leaf in leaves):
+                del state[key]
+
+
+def _validate_partial_load_mode(mode: str) -> None:
+    """Reject unknown partial-restore policies before starting checkpoint I/O."""
+    if mode not in ("none", "model", "optimizer", "all"):
+        raise ValueError(f"partial_load_mode must be none, model, optimizer or all, got {mode!r}")
+
+
+def _read_checkpoint_model_keys(path: str) -> set[str]:
+    """Read the persisted model namespace from shared or rank-local metadata."""
+    reader = FileSystemReader(path)
+    shared = os.path.isfile(os.path.join(path, _DCP_METADATA_FILE))
+    metadata = reader.load_metadata(**({} if shared else {"rank": _get_rank()}))
+    return {key.removeprefix("model.") for key in metadata.state_dict_metadata if key.startswith("model.")}
 
 
 class _ModelStrictLoadPlanner(StandardLoadPlanner):
-    """Allow partial optimizer state while still requiring a complete model.
+    """Apply the configured model and optimizer missing-key policy."""
 
-    A parameter that never received a gradient --- a frozen weight, an MoE expert
-    no batch routed to, or simply a checkpoint written before the first
-    ``step()`` --- has no optimizer state to save. Meanwhile the load side primes
-    the optimizer (see :func:`initialize_optimizer_state`) so DCP has entries to
-    fill, which means it legitimately asks for keys the checkpoint does not
-    carry. Under the planner's default strict mode that is a hard error, so
-    ``allow_partial_load`` lets those entries keep the zero-initialised values
-    the optimizer would have created on its next step anyway.
-
-    ``allow_partial_load`` is global to the planner and cannot be scoped to the
-    optimizer subtree, so model completeness is re-checked here: a truncated
-    model checkpoint must still fail loudly instead of resuming half-loaded.
-    """
-
-    def __init__(self, strict_model: bool = True) -> None:
-        """Load partially, optionally demanding every requested model key."""
-        super().__init__(allow_partial_load=True)
-        self.strict_model = strict_model
+    def __init__(self, partial_load_mode: str = "none") -> None:
+        """Select namespaces permitted to omit requested checkpoint entries."""
+        super().__init__()
+        _validate_partial_load_mode(partial_load_mode)
+        self.partial_load_mode = partial_load_mode
 
     def configure_planner(
             self,
@@ -207,46 +158,28 @@ class _ModelStrictLoadPlanner(StandardLoadPlanner):
             metadata: Persisted checkpoint metadata.
             **kwargs: Planner configuration forwarded to the base implementation.
         """
-        _prepare_main_param_state_for_dcp_load(
-            state_dict,
-            set(metadata.state_dict_metadata),
-        )
         extra = state_dict.get("extra_state")
         if isinstance(extra, dict):
             extra_keys = {key for key in metadata.state_dict_metadata if key.startswith("extra_state.")}
             _prune_missing_extra_state(extra, extra_keys)
         super().configure_planner(state_dict, metadata, **kwargs)
 
-    def build_local_plan(self) -> Any:
-        """Validate model coverage, then defer to the standard planner."""
-        if self.state_dict is None or self.metadata is None:
-            return super().build_local_plan()
-
-        available = self.metadata.state_dict_metadata
-        missing = [fqn for fqn in self.state_dict if fqn not in available]
-
-        missing_model = sorted(fqn for fqn in missing if fqn.startswith("model."))
-        if self.strict_model and missing_model:
-            preview = ", ".join(missing_model[:10])
-            suffix = " ..." if len(missing_model) > 10 else ""
-            raise RuntimeError(
-                f"Checkpoint is missing {len(missing_model)} model key(s) required "
-                f"for a full-model resume: {preview}{suffix}"
-            )
-
-        missing_optimizer = sorted(fqn for fqn in missing if fqn.startswith("optimizer."))
-        if missing_optimizer:
-            preview = ", ".join(missing_optimizer[:3])
-            logger.warning(
-                "%s optimizer entries are absent from the checkpoint and keep their "
-                "zero-initialised values (e.g. %s). Expected for parameters that "
-                "never received a gradient, or for a checkpoint written with "
-                "save_optimizer=false.",
-                len(missing_optimizer),
-                preview,
-            )
-
-        return super().build_local_plan()
+    def _validate_missing_keys(self, missing_keys: List[str]) -> None:
+        """Warn for permitted namespaces and reject every other requested missing key."""
+        permitted, required = [], []
+        for key in sorted(missing_keys):
+            if self.partial_load_mode == "all":
+                permitted.append(key)
+            elif self.partial_load_mode == "model" and key.startswith("model."):
+                permitted.append(key)
+            elif self.partial_load_mode == "optimizer" and key.startswith("optimizer."):
+                permitted.append(key)
+            else:
+                required.append(key)
+        if permitted:
+            logger.warning("Checkpoint is missing permitted entries; keeping current target values: %s", permitted)
+        if required:
+            raise RuntimeError(f"Checkpoint is incomplete; missing requested entries: {required}")
 
 
 def _optimizer_parameters(optimizer: Any) -> List[torch.Tensor]:
@@ -281,6 +214,14 @@ def _materialize_hyper_optimizer_state(
         params: List[torch.Tensor],
 ) -> bool:
     """Create lazy Hyper AdamW/Muon state without executing an update step."""
+    if isinstance(optimizer, torch.optim.SparseAdam):
+        for param in params:
+            state = optimizer.state[param]
+            state.setdefault("step", 0)
+            for name in ("exp_avg", "exp_avg_sq"):
+                if name not in state:
+                    state[name] = torch.zeros_like(param)
+        return True
     if isinstance(optimizer, HyperMuon):
         state_keys = ("momentum_buffer",)
     elif isinstance(optimizer, HyperAdamW):
@@ -330,8 +271,9 @@ def _leaf_optimizers(optimizer: Any) -> List[Any]:
         if isinstance(optimizer, MixedPrecisionOptimizer)
         else optimizer
     )
-    if isinstance(inner_optimizer, ChainedOptimizer):
-        return list(inner_optimizer.chained_optimizers)
+    children = getattr(inner_optimizer, "chained_optimizers", None)
+    if children is not None:
+        return [leaf for child in children for leaf in _leaf_optimizers(child)]
     return [inner_optimizer]
 
 
@@ -411,9 +353,25 @@ class DistributedCheckpointer(CheckpointerBase):
     flag may differ from the run that produced it.
     """
 
-    def __init__(self, extra_state_per_rank: bool = True) -> None:
-        """Select the ``extra_state`` layout used by :meth:`save`."""
+    def __init__(self, extra_state_per_rank: bool = True, *, use_gloo: bool = False,
+                 enable_consistency_check: bool = False, partial_load_mode: str = "none") -> None:
+        """Select the extra-state layout and asynchronous coordination mode.
+
+        Args:
+            extra_state_per_rank: Save extra state in a separate file per rank.
+            use_gloo: Use Gloo for asynchronous cross-rank coordination. False
+                exchanges plans and write results through shared checkpoint storage.
+                Only affects asynchronous saves.
+            enable_consistency_check: Compare replicas on save and validate checkpoint chunk layouts on save/load.
+                Disabled by default because each checked save scans tensors and exchanges digests.
+            partial_load_mode: Permit missing model, optimizer or all requested entries, warning instead of raising.
+                "none" requires complete requested state by default.
+        """
+        _validate_partial_load_mode(partial_load_mode)
+        self.partial_load_mode = partial_load_mode
         self.extra_state_per_rank = extra_state_per_rank
+        self.use_gloo = use_gloo
+        self.enable_consistency_check = enable_consistency_check
         self._async_save_response: Optional[Any] = None
 
     # ------------------------------------------------------------------
@@ -673,11 +631,13 @@ class DistributedCheckpointer(CheckpointerBase):
             self._async_save_response = dcp_async_save(
                 payload,
                 checkpoint_id=path,
+                use_gloo=self.use_gloo,
                 callback=partial(self._publish_latest, path, global_step),
+                enable_consistency_check=self.enable_consistency_check,
             )
             logger.info("Async DCP save dispatched: %s", path)
         else:
-            dcp_save(payload, checkpoint_id=path)
+            dcp_save(payload, checkpoint_id=path, enable_consistency_check=self.enable_consistency_check)
             logger.info("Sync DCP save completed: %s", path)
 
         _empty_cache()
@@ -694,7 +654,6 @@ class DistributedCheckpointer(CheckpointerBase):
         path: str,
         state: Dict[str, Any],
         *,
-        strict_model: bool = True,
         extra_state_skeleton: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Fill ``state`` from ``path``; see :meth:`CheckpointerBase.load`.
@@ -702,7 +661,6 @@ class DistributedCheckpointer(CheckpointerBase):
         Args:
             path: Checkpoint directory to read.
             state: Payload whose existing tensors receive the stored values.
-            strict_model: Require all requested model keys to exist on disk.
             extra_state_skeleton: Training state template, or None to skip it.
 
         Returns:
@@ -728,7 +686,8 @@ class DistributedCheckpointer(CheckpointerBase):
             dcp_load(
                 state,
                 checkpoint_id=path,
-                planner=_ModelStrictLoadPlanner(strict_model=strict_model),
+                planner=_ModelStrictLoadPlanner(partial_load_mode=self.partial_load_mode),
+                enable_consistency_check=self.enable_consistency_check,
             )
         except Exception:
             logger.exception("Failed to load checkpoint from %s", path)
@@ -759,11 +718,7 @@ class DistributedCheckpointer(CheckpointerBase):
         """
         available, error = set(), None
         try:
-            reader = FileSystemReader(path)
-            shared = os.path.isfile(os.path.join(path, _DCP_METADATA_FILE))
-            metadata = reader.load_metadata(**({} if shared else {"rank": _get_rank()}))
-            available = {key.removeprefix("model.") for key in metadata.state_dict_metadata
-                         if key.startswith("model.")}
+            available = _read_checkpoint_model_keys(path)
         except Exception as exc:  # pylint: disable=broad-exception-caught
             # Every rank must reach the same preflight exchange even if its storage read fails.
             error = f"{type(exc).__name__}: {exc}"
@@ -781,7 +736,7 @@ class DistributedCheckpointer(CheckpointerBase):
         persisted = set().union(*persisted_sets)
         missing = sorted(f"model.{key}" for key in expected - persisted)
         unexpected = sorted(f"model.{key}" for key in persisted - expected - allowed)
-        if missing or unexpected:
+        if (missing and self.partial_load_mode not in ("model", "all")) or unexpected:
             raise RuntimeError(
                 "PEFT checkpoint trainable keys differ from the current model: "
                 f"missing={missing[:10]}, unexpected={unexpected[:10]}"

@@ -15,7 +15,6 @@
 """UT for :mod:`hyper_parallel.core.distributed_checkpoint.filesystem_storage`."""
 # pylint: disable=wrong-import-position
 import importlib
-import os
 import pickle
 import tempfile
 import unittest
@@ -231,7 +230,7 @@ class TestFilesystemStorage(unittest.TestCase):
                 loaded_md = pickle.loads((ckpt_dir / f"0{METADATA_FILE_NAME}").read_bytes())
                 load_planner = StandardLoadPlanner()
                 load_planner.configure_planner(
-                    {"weight": target}, loaded_md, rank=0, use_collectives=False
+                    {"weight": target}, loaded_md, rank=0, use_collectives=False, shared_metadata=False
                 )
                 reader = FileSystemReader(ckpt_dir)
                 reader.configure_reader(loaded_md, is_coordinator=True, rank=0)

@@ -26,10 +26,11 @@ What a block cannot describe is handed to :class:`DeferredRead`: its checkpoint 
 whole and given to a function that puts the result in place itself.
 """
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Optional
 
 from hyper_parallel.core.distributed_checkpoint.metadata import (
+    ChunkStorageMetadata,
     MetadataIndex,
     TensorStorageMetadata,
     dtype_element_size,
@@ -140,6 +141,28 @@ class _Recipe:
     block: RemapBlock
     sub_lengths: tuple[int, ...]
     axes: Optional[tuple[tuple[int, int], ...]]
+
+
+def _clip_block_to_chunk(block: RemapBlock, chunk: ChunkStorageMetadata) -> Optional[RemapBlock]:
+    """Restrict an axis-mapped block to one physical source chunk."""
+    offsets = list(block.offsets)
+    ends = [start + length for start, length in zip(block.offsets, block.lengths)]
+    for base, row, start, length in zip(block.base, block.coeff, chunk.offsets, chunk.sizes):
+        axes = [axis for axis, step in enumerate(row) if step]
+        if not axes:
+            if not start <= base < start + length:
+                return None
+            continue
+        if len(axes) != 1:
+            raise ValueError(f"Chunked source requires an axis-mapped conversion: {block.source}")
+        axis = axes[0]
+        step = row[axis]
+        offsets[axis] = max(offsets[axis], block.offsets[axis] + (start - base + step - 1) // step)
+        ends[axis] = min(ends[axis], block.offsets[axis] + (start + length - base + step - 1) // step)
+    if any(start >= end for start, end in zip(offsets, ends)):
+        return None
+    return replace(block, offsets=tuple(offsets), lengths=tuple(end - start for start, end in zip(offsets, ends)),
+                   base=_source_start(block, tuple(offsets)))
 
 
 class _Capture:
@@ -265,8 +288,8 @@ class RemapLoadPlanner(StandardLoadPlanner):
 
     Each rank intersects the shards it holds with the blocks and reads only those regions. A read that
     is a plain region of a checkpoint tensor is copied straight into place; one that has to be gathered
-    or changed is read into a buffer first. Only whole checkpoint tensors are read, one chunk each, as
-    :class:`HuggingFaceStorageReader` describes them.
+    or changed is read into a buffer first. Axis-mapped blocks may span multiple physical source
+    chunks; deferred reads still require a whole checkpoint tensor stored in one chunk.
 
     Example::
 
@@ -308,7 +331,8 @@ class RemapLoadPlanner(StandardLoadPlanner):
         Raises:
             RuntimeError: If the planner is not configured.
             ValueError: If the table names an entry the state dict does not have, or a checkpoint
-                tensor that is missing, stored in shards, or smaller than a block reads.
+                tensor that is missing or smaller than a block reads, or a fragmented source whose
+                conversion cannot be split by checkpoint axes.
         """
         if self.state_dict is None or self.metadata is None:
             raise RuntimeError("Planner not configured")
@@ -384,12 +408,33 @@ class RemapLoadPlanner(StandardLoadPlanner):
         for local_index, chunk in enumerate(create_chunk_list_for_tensor(obj)):
             dest_index = MetadataIndex(fqn=fqn, offset=chunk.offsets, index=local_index)
             chunk_area = chunk_to_area(chunk)
-            for block in blocks:
-                block_area = tuple((start, start + length) for start, length in zip(block.offsets, block.lengths))
-                overlap = infer_intersection(chunk_area, block_area)
-                if overlap is not None:
-                    items.append(self._plan_block_read(dest_index, chunk.offsets, block, overlap, broadcastable))
+            for original in blocks:
+                for block, source_chunk in self._source_blocks(original):
+                    block_area = tuple((start, start + length) for start, length in zip(block.offsets, block.lengths))
+                    overlap = infer_intersection(chunk_area, block_area)
+                    if overlap is not None:
+                        items.append(self._plan_block_read(
+                            dest_index, chunk.offsets, block, overlap, broadcastable, source_chunk,
+                        ))
         return items
+
+    def _source_blocks(self, block: RemapBlock) -> list[tuple[RemapBlock, ChunkStorageMetadata]]:
+        """Keep whole-source behavior and split fragmented sources by physical chunk."""
+        metadata = self.metadata.state_dict_metadata.get(block.source)
+        if not isinstance(metadata, TensorStorageMetadata) or not metadata.chunks:
+            raise ValueError(f"Checkpoint has no tensor {block.source!r}")
+        lengths = _source_lengths(block, block.lengths)
+        if len(lengths) != len(metadata.size) or any(
+                start < 0 or start + length > size for start, length, size in zip(block.base, lengths, metadata.size)):
+            raise ValueError(f"Remap block reads outside checkpoint tensor {block.source!r}: {block.base}, {lengths}")
+        if len(metadata.chunks) == 1:
+            return [(block, self._whole_tensor(block.source).chunks[0])]
+        result = []
+        for chunk in metadata.chunks:
+            clipped = _clip_block_to_chunk(block, chunk)
+            if clipped is not None:
+                result.append((clipped, chunk))
+        return result
 
     def _plan_block_read(
             self,
@@ -398,11 +443,12 @@ class RemapLoadPlanner(StandardLoadPlanner):
             block: RemapBlock,
             overlap: tuple[tuple[int, int], ...],
             broadcastable: bool,
+            source_chunk: ChunkStorageMetadata,
     ) -> ReadItem:
         """Plan the read of the part of ``block`` that lands in one shard, and remember how to place it."""
         sub_offsets = tuple(start for start, _ in overlap)
         sub_lengths = tuple(stop - start for start, stop in overlap)
-        metadata = self._whole_tensor(block.source)
+        metadata = self.metadata.state_dict_metadata[block.source]
         storage_offsets = _source_start(block, sub_offsets)
         lengths = _source_lengths(block, sub_lengths)
         if len(lengths) != len(metadata.size) or any(
@@ -416,8 +462,8 @@ class RemapLoadPlanner(StandardLoadPlanner):
             type=LoadItemType.TENSOR,
             dest_index=dest_index,
             dest_offsets=tuple(offset - origin for offset, origin in zip(sub_offsets, chunk_offsets)),
-            storage_index=MetadataIndex(fqn=block.source, offset=metadata.chunks[0].offsets),
-            storage_offsets=storage_offsets,
+            storage_index=MetadataIndex(fqn=block.source, offset=source_chunk.offsets),
+            storage_offsets=tuple(start - origin for start, origin in zip(storage_offsets, source_chunk.offsets)),
             lengths=lengths,
             broadcastable=broadcastable,
         )

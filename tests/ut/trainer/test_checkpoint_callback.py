@@ -27,10 +27,11 @@ from typing import Any, Dict, Iterator, Optional, Tuple
 from unittest.mock import MagicMock, patch
 
 import torch
+import yaml
 
 from hyper_parallel.components.checkpoint.config import CheckpointingConfig
-from hyper_parallel.components.checkpoint.dcp_checkpointer import DistributedCheckpointer
 from hyper_parallel.trainer.callbacks.environ_meter_callback import EnvironMeterCallback
+from hyper_parallel.trainer.config.resolver import ConfigResolutionError, resolve_component
 from hyper_parallel.trainer.runtime.timers import Timers
 from hyper_parallel.components.optim.mixed_precision_optimizer import (
     FP32_MAIN_PARAM_STATE_KEY,
@@ -46,7 +47,6 @@ from hyper_parallel.data.text.build_tokenizer import AutoTokenizer
 from hyper_parallel.trainer.callbacks.checkpoint_callback import (
     CheckpointerCallback,
     _cleanup_muon_checkpoint_state,
-    _state_leaf_keys,
 )
 from hyper_parallel.high_availability.group_registry import GroupRegistry
 from hyper_parallel.trainer.state import TrainerState
@@ -105,11 +105,10 @@ class _FakeCheckpointer:
         path: str,
         state: Dict[str, Any],
         *,
-        strict_model: bool = True,
         extra_state_skeleton: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Fill ``state`` only when the caller asked for the extra_state bundle."""
-        del path, strict_model
+        del path
         self.skeleton_seen = extra_state_skeleton
         if extra_state_skeleton is not None:
             state["extra_state"] = dict(self.extra_state or {})
@@ -301,7 +300,7 @@ class TestCheckpointerCallbackRestore(unittest.TestCase):
                                             "lr_scheduler": {"last_epoch": 10},
                                             "train_dataloader": {"cursor": 80}}
                 else:
-                    self.assertEqual(kwargs, {"strict_model": False})
+                    self.assertEqual(kwargs, {})
                     self.assertTrue(trainer.optimizer.parameter_views.bound)
                     self.assertIsNone(trainer.model.weight.grad)
                     state["optimizer"]["state.weight.momentum_buffer"].fill_(3)
@@ -798,36 +797,9 @@ class TestCheckpointerCallbackAsyncFailure(unittest.TestCase):
 class _FakeExternalState:
     """Minimal host external-state surface the callback interacts with."""
 
-    def __init__(self, parameters: Optional[Dict[str, Any]] = None,
-                 persisted_keys: Optional[frozenset] = None) -> None:
-        """Seed the external parameter FQNs and the dense optimizer manifest."""
-        self.parameters = dict(parameters or {})
-        self.persisted_keys = persisted_keys if persisted_keys is not None else frozenset()
-        self.saved_runtime: Any = None
-        self.load_runtime: Any = None
-        self.weights_only_loaded = False
-        self.dense_optimizer: Any = None
-
-    def before_checkpoint_save(self, runtime: Any) -> None:
-        """Record the save-side runtime the callback publishes."""
-        self.saved_runtime = runtime
-
-    def before_checkpoint_load(self, runtime: Any) -> Any:
-        """Return the validated load plan carrying the dense key manifest."""
-        self.load_runtime = runtime
-        return SimpleNamespace(persisted_optimizer_keys=self.persisted_keys)
-
-    def after_checkpoint_load(self, runtime: Any, load_plan: Any) -> None:
-        """Record the completed external restore."""
-        del runtime, load_plan
-
-    def optimizer_for_dcp(self) -> Any:
-        """Expose the dense optimizer used for DCP skeleton initialization."""
-        return self.dense_optimizer
-
-    def after_weights_only_load(self) -> None:
-        """Record a weights-only external restore."""
-        self.weights_only_loaded = True
+    def checkpoint_backend_options(self) -> Dict[str, Any]:
+        """Leave storage selection to the ordinary backend in these callback tests."""
+        return {}
 
 
 class _FakeMixedPrecision:
@@ -880,98 +852,43 @@ def _bare_callback(trainer: SimpleNamespace) -> Any:
     return callback
 
 
-class TestCheckpointerCallbackExternalValidation(unittest.TestCase):
-    """Reject checkpoint modes incompatible with host external state."""
+class TestCheckpointerCallbackExternalConfiguration(unittest.TestCase):
+    """Host state follows the same checkpoint configuration as ordinary model state."""
 
-    def _build(self, checkpoint: CheckpointingConfig, pp_size: int = 1) -> Any:
-        """Construct the callback with external state visible on the model."""
-        trainer = _external_trainer(checkpoint, pp_size)
-        with patch(f"{_CALLBACK_MODULE}.get_model_external_state",
-                   return_value=_FakeExternalState()), \
-                patch(f"{_CALLBACK_MODULE}.build_checkpointer"):
-            return CheckpointerCallback(trainer)
-
-    def test_async_and_peft_checkpointing_are_rejected(self) -> None:
-        """Host external state requires synchronous non-PEFT checkpointing."""
-        for flag in ({"is_async": True}, {"is_peft": True}):
-            with self.subTest(**flag):
-                with self.assertRaisesRegex(ValueError, "synchronous non-PEFT"):
-                    self._build(CheckpointingConfig(**flag))
-
-    def test_partial_save_is_rejected(self) -> None:
-        """Host checkpoints must save optimizer and train state together."""
-        with self.assertRaisesRegex(ValueError, "requires optimizer and train-state saving"):
-            self._build(CheckpointingConfig(save_optimizer=False))
-
-    def test_partial_restore_is_rejected(self) -> None:
-        """Host restores must include optimizer and train state together."""
-        with self.assertRaisesRegex(ValueError, "restore requires optimizer and train state"):
-            self._build(CheckpointingConfig(restore_from="x", restore_train_state=False))
-
-    def test_pp_requires_per_rank_extra_state(self) -> None:
-        """Host PP checkpoints must write extra state per rank."""
-        with self.assertRaisesRegex(ValueError, "per-rank extra state"):
-            self._build(CheckpointingConfig(save_extra_state_per_rank=False), pp_size=2)
-
-    def test_compatible_configuration_passes(self) -> None:
-        """A synchronous, complete, per-rank configuration is accepted."""
-        callback = self._build(CheckpointingConfig())
-        self.assertEqual(callback._last_saved_step, -1)
-
-
-class TestStateLeafKeys(unittest.TestCase):
-    """Dense optimizer manifest flattening."""
-
-    def test_nested_optimizer_state_flattens_to_leaf_keys(self) -> None:
-        """DCP traversal lists every persisted dense optimizer leaf."""
-        keys = _state_leaf_keys({"state": {"w": {"exp_avg": 1}}, "param_groups": []})
-        self.assertEqual(keys, frozenset({"state.w.exp_avg", "param_groups"}))
+    def test_external_state_does_not_restrict_checkpoint_modes(self) -> None:
+        """Accept independent save and restore options, PEFT, async and shared extra state."""
+        cases = (
+            {},
+            {"is_async": True},
+            {"is_peft": True},
+            {"save_optimizer": False},
+            {"save_train_state": False},
+            {"save_optimizer": False, "save_train_state": False},
+            {"restore_from": "x", "restore_optimizer": False},
+            {"restore_from": "x", "restore_train_state": False},
+            {"save_extra_state_per_rank": False},
+        )
+        for options in cases:
+            with self.subTest(options=options), patch(f"{_CALLBACK_MODULE}.build_checkpointer") as build:
+                config = CheckpointingConfig(**options)
+                trainer = _external_trainer(config, pp_size=2)
+                trainer.model._hp_external_state = _FakeExternalState()
+                callback = CheckpointerCallback(trainer)
+                self.assertEqual(callback._is_async, config.is_async)
+                self.assertEqual(callback._is_peft, config.is_peft)
+                self.assertEqual(callback._save_optimizer, config.save_optimizer)
+                self.assertEqual(callback._save_train_state, config.save_train_state)
+                self.assertEqual(callback._restore_optimizer, config.restore_optimizer)
+                self.assertEqual(callback._restore_train_state, config.restore_train_state)
+                self.assertEqual(build.call_args.kwargs["extra_state_per_rank"], config.save_extra_state_per_rank)
 
 
 class TestModelStateDictExternal(unittest.TestCase):
-    """External parameter exclusion from the persisted model state."""
+    """Host keys take the same model state path as dense keys."""
 
-    def test_external_parameters_are_stripped(self) -> None:
-        """The dense payload drops every external FQN."""
+    def test_external_parameters_are_retained(self) -> None:
         callback = _bare_callback(_external_trainer(CheckpointingConfig()))
-        external = _FakeExternalState({"host": object()})
-        with patch(f"{_CALLBACK_MODULE}.get_model_external_state", return_value=external):
-            state_dict = callback._model_state_dict()
-        self.assertEqual(state_dict, {"dense": 1})
-
-    def test_missing_external_fqn_is_rejected(self) -> None:
-        """Every external FQN must exist in the model state dict."""
-        callback = _bare_callback(_external_trainer(CheckpointingConfig()))
-        external = _FakeExternalState({"host": object(), "other": object()})
-        with patch(f"{_CALLBACK_MODULE}.get_model_external_state", return_value=external):
-            with self.assertRaisesRegex(RuntimeError, "External model FQNs missing"):
-                callback._model_state_dict()
-
-
-class TestSaveCheckpointExternal(unittest.TestCase):
-    """External sidecar publication during checkpoint save."""
-
-    def test_save_publishes_persisted_dense_keys(self) -> None:
-        """The external save receives the dense optimizer leaf manifest."""
-        callback = _bare_callback(_external_trainer(CheckpointingConfig()))
-        callback.trainer.optimizer = _FakeStateful({"state": {"w": 1}})
-        external = _FakeExternalState({"host": object()})
-        with patch(f"{_CALLBACK_MODULE}.get_model_external_state", return_value=external), \
-                patch(f"{_CALLBACK_MODULE}.get_device_rng_state", return_value=None):
-            callback._save_checkpoint(TrainerState(global_step=3, epoch=0))
-        self.assertEqual(external.saved_runtime.step_dir, "unused/global_step_3")
-        self.assertEqual(external.saved_runtime.persisted_optimizer_keys,
-                         frozenset({"state.w"}))
-
-    def test_save_without_optimizer_publishes_an_empty_manifest(self) -> None:
-        """A weights-only save reports no persisted dense optimizer keys."""
-        callback = _bare_callback(_external_trainer(CheckpointingConfig()))
-        callback._save_optimizer = False
-        external = _FakeExternalState({"host": object()})
-        with patch(f"{_CALLBACK_MODULE}.get_model_external_state", return_value=external), \
-                patch(f"{_CALLBACK_MODULE}.get_device_rng_state", return_value=None):
-            callback._save_checkpoint(TrainerState(global_step=3, epoch=0))
-        self.assertEqual(external.saved_runtime.persisted_optimizer_keys, frozenset())
+        self.assertEqual(callback._model_state_dict(), {"dense": 1, "host": 2})
 
 
 class TestLoadOptimizerPayloadExternal(unittest.TestCase):
@@ -992,20 +909,11 @@ class TestLoadOptimizerPayloadExternal(unittest.TestCase):
         })
         callback = _bare_callback(trainer)
         with patch(f"{_CALLBACK_MODULE}.initialize_optimizer_state", return_value=True):
-            state, _ = callback._build_restore_skeleton("unused", None)
+            state, _ = callback._build_restore_skeleton("unused")
         saved = state["optimizer"][MIXED_PRECISION_OPTIMIZER_STATE_KEY][FP32_MAIN_PARAM_STATE_KEY]["dense"]
         main.copy_(main.to(torch.bfloat16))
         torch.testing.assert_close(saved, torch.tensor([1.0001]), rtol=0, atol=0)
         self.assertFalse(torch.equal(saved, main))
-
-    def test_unpersisted_dense_state_is_dropped(self) -> None:
-        """Primed optimizer state outside the manifest is dropped after load."""
-        callback = _bare_callback(_external_trainer(CheckpointingConfig()))
-        optimizer = MagicMock()
-        callback._load_optimizer_payload(
-            {"optimizer": {"state": {}}}, [optimizer], frozenset({"state"}))
-        optimizer.load_state_dict.assert_called_once_with({"state": {}})
-        optimizer.drop_unpersisted_dense_state.assert_called_once_with(frozenset({"state"}))
 
     def test_weights_only_reload_restores_main_params(self) -> None:
         """Without optimizer leaves, mixed-precision main params are reloaded."""
@@ -1013,177 +921,96 @@ class TestLoadOptimizerPayloadExternal(unittest.TestCase):
         mixed = _FakeMixedPrecision()
         callback.trainer.optimizer = [mixed]
         with patch(f"{_CALLBACK_MODULE}.MixedPrecisionOptimizer", _FakeMixedPrecision):
-            callback._load_optimizer_payload({"model": {}}, [], None)
+            callback._load_optimizer_payload({"model": {}}, [])
         self.assertEqual(mixed.reloads, 1)
 
 
-class TestApplyRestoredPayloadExternal(unittest.TestCase):
-    """Dense/external key agreement checks after a checkpoint load."""
+class TestRestoreModelPayload(unittest.TestCase):
+    """All ordinary model keys, including Host tables, are required."""
 
-    @staticmethod
-    def _ready_callback() -> Any:
-        """Build a callback whose load result is one external key short."""
+    def test_strict_module_loading_rejects_missing_host_weight(self) -> None:
         callback = _bare_callback(_external_trainer(CheckpointingConfig()))
-        callback.trainer.model.load_state_dict = (
-            lambda state_dict, strict=True: SimpleNamespace(
-                missing_keys=["host"], unexpected_keys=[]))
-        return callback
+        callback.trainer.model = torch.nn.Linear(2, 2)
+        with self.assertRaisesRegex(RuntimeError, "Missing key"):
+            callback._restore_model_payload({"weight": torch.ones(2, 2)})
 
-    def test_dense_keys_must_match_external_exclusions(self) -> None:
-        """A dense payload that is not exactly the complement raises."""
-        callback = self._ready_callback()
-        external = _FakeExternalState({"host": object(), "other": object()})
-        with self.assertRaisesRegex(RuntimeError, "differ from exact external exclusions"):
-            callback._apply_restored_payload(
-                {"model": {"dense": 1}}, [], external, None, "path", None)
-
-    def test_load_result_keys_must_match_external_exclusions(self) -> None:
-        """Unexpected missing keys from load_state_dict raise."""
-        callback = self._ready_callback()
-        callback.trainer.model.load_state_dict = (
-            lambda state_dict, strict=True: SimpleNamespace(
-                missing_keys=["stray"], unexpected_keys=[]))
-        external = _FakeExternalState({"host": object()})
-        with self.assertRaisesRegex(RuntimeError, "differ from exact external exclusions"):
-            callback._apply_restored_payload(
-                {"model": {"dense": 1}}, [], external, None, "path", None)
-
-    def test_weights_only_restore_reloads_mixed_precision_main_params(self) -> None:
-        """A weights-only load finishes external state without optimizer moments."""
-        callback = self._ready_callback()
-        callback._restore_optimizer = False
-        callback.trainer.optimizer = []
-        external = _FakeExternalState({"host": object()})
-        external.dense_optimizer = _FakeMixedPrecision()
-        with patch(f"{_CALLBACK_MODULE}.MixedPrecisionOptimizer", _FakeMixedPrecision), \
-                patch(f"{_CALLBACK_MODULE}.validate_model_init_dtype"):
-            callback._apply_restored_payload(
-                {"model": {"dense": 1}}, [], external, None, "path", None)
-        self.assertEqual(external.dense_optimizer.reloads, 1)
-        self.assertTrue(external.weights_only_loaded)
-
-
-class TestLoadCheckpointExternal(unittest.TestCase):
-    """External load plan validation inside the restore flow."""
-
-    def test_root_restore_shares_resolved_step_with_external_and_dense(self) -> None:
-        """Feature: Host root restore.
-
-        Description: Load a root containing a saved step.
-
-        Expectation: External validation, dense load and payload application use the same step.
-        """
-        external = _FakeExternalState({"host": object()}, frozenset({"w"}))
-        callback = self._callback_with_skeleton(frozenset({"w"}))
-        with tempfile.TemporaryDirectory() as root:
-            step_dir = os.path.join(root, "global_step_5")
-            os.mkdir(step_dir)
-            with open(os.path.join(step_dir, ".metadata"), "wb"):
-                pass
-            with open(os.path.join(root, "latest_checkpoint_iteration.txt"), "w", encoding="utf-8") as handle:
-                handle.write("5")
-            callback._restore_from = root
-            del callback._resolve_restore_path
-            callback.checkpointer = DistributedCheckpointer()
-            with patch.object(callback.checkpointer, "load") as load, \
-                    patch(f"{_CALLBACK_MODULE}.get_model_external_state", return_value=external), \
-                    patch(f"{_CALLBACK_MODULE}.logger"):
-                callback._load_checkpoint()
-            self.assertEqual(external.load_runtime.step_dir, step_dir)
-            self.assertEqual(load.call_args.args[0], step_dir)
-            self.assertEqual(callback._apply_restored_payload.call_args.args[4], step_dir)
-
-    def _callback_with_skeleton(self, optimizer_keys: frozenset) -> Any:
-        """Build a callback whose restore skeleton carries the given keys."""
+    def test_weights_only_uses_optimizer_reload_interface(self) -> None:
         callback = _bare_callback(_external_trainer(CheckpointingConfig()))
-        callback._resolve_restore_path = lambda: "ckpt_dir"
-        optimizer_sd = {key: 1 for key in optimizer_keys}
-        callback._build_restore_skeleton = (
-            lambda restore_path, ext, **kwargs: ({"model": {"dense": 1}, "optimizer": optimizer_sd},
-                                       [callback.trainer.optimizer]))
-        callback._apply_restored_payload = MagicMock()
-        callback.trainer.model.load_state_dict = (
-            lambda state_dict, strict=True: SimpleNamespace(
-                missing_keys=["host"], unexpected_keys=[]))
-        return callback
-
-    def test_no_restore_path_returns_early(self) -> None:
-        """Without a restore path the load hook is a no-op."""
-        callback = _bare_callback(_external_trainer(CheckpointingConfig()))
-        callback._resolve_restore_path = lambda: None
-        callback._load_checkpoint()
-        callback.checkpointer.load.assert_not_called()
-
-    def test_matching_dense_manifest_passes(self) -> None:
-        """A load plan whose keys survive the skeleton proceeds to apply."""
-        external = _FakeExternalState({"host": object()}, frozenset({"w"}))
-        callback = self._callback_with_skeleton(frozenset({"w"}))
-        with patch(f"{_CALLBACK_MODULE}.get_model_external_state", return_value=external), \
-                patch(f"{_CALLBACK_MODULE}.logger"):
-            callback._load_checkpoint()
-        self.assertEqual(external.load_runtime.step_dir, "ckpt_dir")
-        callback._apply_restored_payload.assert_called_once()
-
-    def test_lost_dense_optimizer_keys_are_rejected(self) -> None:
-        """Persisted keys missing from the loaded skeleton raise."""
-        external = _FakeExternalState({"host": object()}, frozenset({"w", "lost"}))
-        callback = self._callback_with_skeleton(frozenset({"w"}))
-        with patch(f"{_CALLBACK_MODULE}.get_model_external_state", return_value=external), \
-                patch(f"{_CALLBACK_MODULE}.logger"):
-            with self.assertRaisesRegex(RuntimeError, "lost persisted keys"):
-                callback._load_checkpoint()
-
-    def test_missing_optimizer_payload_reports_manifest_error(self) -> None:
-        """A non-deferred missing payload must fail validation, not raise KeyError."""
-        callback = _bare_callback(_external_trainer(CheckpointingConfig()))
-        plan = SimpleNamespace(persisted_optimizer_keys=frozenset({"state.w"}))
-        with self.assertRaisesRegex(RuntimeError, "lost persisted keys.*state.w"):
-            callback._validate_optimizer_payload({"model": {}}, plan)
-
-    def test_deferred_manifest_is_validated_after_binding(self) -> None:
-        """Model-only loading defers manifest validation, but bound loading enforces it."""
-        for missing in (False, True):
-            with self.subTest(missing=missing):
-                keys = frozenset({"state.weight.momentum_buffer"})
-                external = _FakeExternalState({"host": object()}, keys)
-                callback = self._callback_with_skeleton(keys)
-                model = torch.nn.Linear(4, 4, bias=False)
-                leaf = Muon(list(model.parameters()), lr=0.01)
-                callback.trainer.optimizer = ChainedOptimizer(model, {"muon": leaf}, flatten=True)
-                callback.trainer.optimizer.defer_parameter_binding()
-                hooks = []
-                callback.trainer.graph_compiler = SimpleNamespace(
-                    optimizer_parameter_layouts=None, parameter_layouts=None, is_compiled=True,
-                    add_post_compile_hook=hooks.append,
-                )
-                callback._build_restore_skeleton = lambda *_args, **_kwargs: ({"model": {"dense": 1}}, [])
-                with patch(f"{_CALLBACK_MODULE}.get_model_external_state", return_value=external), \
-                        patch(f"{_CALLBACK_MODULE}.empty_cache"):
-                    callback._load_checkpoint()
-                callback._apply_restored_payload.assert_called_once()
-                self.assertEqual(len(hooks), 1)
-
-                def load(path: str, payload: Dict[str, Any], *, drop_momentum: bool = missing,
-                         **kwargs: Any) -> None:
-                    del path
-                    self.assertEqual(kwargs, {"strict_model": False})
-                    if drop_momentum:
-                        payload["optimizer"].pop("state.weight.momentum_buffer")
-
-                callback.checkpointer.load.side_effect = load
-                if missing:
-                    with self.assertRaisesRegex(RuntimeError, "lost persisted keys"):
-                        hooks[0]()
-                    self.assertIsNotNone(callback._pending_optimizer_restore)
-                    self.assertIsNotNone(callback._pending_optimizer_load_plan)
-                else:
-                    hooks[0]()
-                    self.assertIsNone(callback._pending_optimizer_restore)
-                    self.assertIsNone(callback._pending_optimizer_load_plan)
+        optimizer = _FakeMixedPrecision()
+        callback.trainer.optimizer = optimizer
+        callback._load_optimizer_payload({"model": {}}, [])
+        self.assertEqual(optimizer.reloads, 1)
 
 
 class TestHuggingFaceCheckpointCallback(unittest.TestCase):
     """Verify DCP and Hugging Face checkpoint orchestration."""
+
+    def test_yaml_async_coordination_reaches_dcp_api(self) -> None:
+        """YAML selects Gloo or storage through the callback and real checkpointer."""
+        for setting, expected in (("", False), ("use_gloo: false\n", False), ("use_gloo: true\n", True)):
+            with self.subTest(setting=setting), tempfile.TemporaryDirectory() as directory:
+                config = resolve_component(
+                    yaml.safe_load("is_async: true\nsave_extra_state_per_rank: false\n" + setting),
+                    annotation=CheckpointingConfig,
+                    path="$.checkpoint",
+                )
+                callback = CheckpointerCallback(self._build_trainer(config))
+                with patch("hyper_parallel.components.checkpoint.dcp_checkpointer._barrier"), \
+                        patch("hyper_parallel.components.checkpoint.dcp_checkpointer._empty_cache"), \
+                        patch("hyper_parallel.components.checkpoint.dcp_checkpointer.dcp_async_save") as save:
+                    callback.checkpointer.save(directory, {"model": {"weight": 1}}, global_step=1, save_async=True)
+                actual = save.call_args.kwargs["use_gloo"]
+                self.assertEqual(actual, expected, f"Expected use_gloo={expected}, got {actual}")
+
+    def test_yaml_partial_load_mode_reaches_restore_planner(self) -> None:
+        """Validate namespace choices and pass the selected policy through the Trainer backend."""
+        self.assertEqual(CheckpointingConfig().partial_load_mode, "none")
+        for mode in ("none", "model", "optimizer", "all"):
+            with self.subTest(mode=mode):
+                config = resolve_component(yaml.safe_load(f"partial_load_mode: {mode}"),
+                                           annotation=CheckpointingConfig, path="$.checkpoint")
+                callback = CheckpointerCallback(self._build_trainer(config))
+                with patch("hyper_parallel.components.checkpoint.dcp_checkpointer.dcp_load") as restore, \
+                        patch("hyper_parallel.components.checkpoint.dcp_checkpointer._barrier"):
+                    callback.checkpointer.load("unused", {"model": {}})
+                self.assertEqual(restore.call_args.kwargs["planner"].partial_load_mode, mode)
+        for invalid in ("true", "null", "invalid"):
+            with self.subTest(invalid=invalid), self.assertRaises(ConfigResolutionError):
+                resolve_component(yaml.safe_load(f"partial_load_mode: {invalid}"),
+                                  annotation=CheckpointingConfig, path="$.checkpoint")
+
+    def test_yaml_consistency_switch_reaches_sync_and_async_save_planners(self) -> None:
+        """One typed switch controls the same DCP checks for either persistence path."""
+        self.assertFalse(CheckpointingConfig().dcp_consistency_check)
+        for enabled in (False, True):
+            for asynchronous in (False, True):
+                with self.subTest(enabled=enabled, asynchronous=asynchronous), \
+                        tempfile.TemporaryDirectory() as directory:
+                    config = resolve_component(
+                        yaml.safe_load(f"dcp_consistency_check: {str(enabled).lower()}\n"
+                                       f"is_async: {str(asynchronous).lower()}\n"
+                                       "save_extra_state_per_rank: false\n"),
+                        annotation=CheckpointingConfig, path="$.checkpoint",
+                    )
+                    callback = CheckpointerCallback(self._build_trainer(config))
+                    with patch("hyper_parallel.components.checkpoint.dcp_checkpointer._barrier"), \
+                            patch("hyper_parallel.components.checkpoint.dcp_checkpointer._empty_cache"), \
+                            patch("hyper_parallel.components.checkpoint.dcp_checkpointer.dcp_save") as sync_save, \
+                            patch("hyper_parallel.components.checkpoint.dcp_checkpointer.dcp_async_save") as async_save:
+                        callback.checkpointer.save(directory, {"model": {"weight": torch.ones(2)}},
+                                                   global_step=1, save_async=asynchronous)
+                    save = async_save if asynchronous else sync_save
+                    self.assertEqual(save.call_args.kwargs["enable_consistency_check"], enabled)
+        with self.assertRaisesRegex(ConfigResolutionError, "dcp_consistency_check"):
+            resolve_component(yaml.safe_load('dcp_consistency_check: "yes"'),
+                              annotation=CheckpointingConfig, path="$.checkpoint")
+
+    def test_yaml_rejects_invalid_async_coordination(self) -> None:
+        """Reject a string backend flag instead of silently treating it as true."""
+        with self.assertRaisesRegex(ConfigResolutionError, "use_gloo"):
+            resolve_component(
+                yaml.safe_load("use_gloo: storage"), annotation=CheckpointingConfig, path="$.checkpoint",
+            )
 
     @staticmethod
     def _build_trainer(checkpoint_config: CheckpointingConfig) -> SimpleNamespace:
@@ -1404,8 +1231,7 @@ class TestMuonCheckpointState(unittest.TestCase):
             save=_write, maybe_wait_for_async_save=MagicMock(),
         )
         momentum = optimizer.state[owner]["momentum_buffer"]
-        with patch(f"{_CALLBACK_MODULE}.get_model_external_state", return_value=None):
-            callback._save_checkpoint(TrainerState(global_step=3))
+        callback._save_checkpoint(TrainerState(global_step=3))
         self.assertIsNone(payload_ref[0]())
         self.assertNotIn(replica, optimizer.state)
         self.assertIs(optimizer.state[owner]["momentum_buffer"], momentum)
@@ -1422,9 +1248,8 @@ class TestMuonCheckpointState(unittest.TestCase):
         optimizer, _, replica, _ = _replica_muon()
         callback = _callback(optimizer)
         callback.checkpointer.save.side_effect = OSError("save failed")
-        with patch(f"{_CALLBACK_MODULE}.get_model_external_state", return_value=None):
-            with self.assertRaisesRegex(OSError, "save failed"):
-                callback._save_checkpoint(TrainerState(global_step=3))
+        with self.assertRaisesRegex(OSError, "save failed"):
+            callback._save_checkpoint(TrainerState(global_step=3))
         self.assertIn(replica, optimizer.state)
 
     def test_restore_cleans_after_apply_and_uses_external_dense_target(self) -> None:
@@ -1436,18 +1261,15 @@ class TestMuonCheckpointState(unittest.TestCase):
     def _check_restore_cleanup(self, external_state: bool) -> None:
         """Give each restore mode its own optimizer and consumers."""
         optimizer, owner, replica, _ = _replica_muon()
-        outer = SimpleNamespace() if external_state else optimizer
+        outer = SimpleNamespace(chained_optimizers=[optimizer]) if external_state else optimizer
         callback = _callback(outer)
         callback._resolve_restore_path = lambda: "ckpt"
         callback._build_restore_skeleton = lambda *_args, **_kwargs: ({"model": {}}, [outer])
         callback._resume_position = lambda: (0, 0)
-        external = SimpleNamespace(
-            optimizer_for_dcp=lambda: optimizer,
-            before_checkpoint_load=lambda _runtime: None,
-        ) if external_state else None
+        external = _FakeExternalState() if external_state else None
         callback._apply_restored_payload = lambda *_args: self.assertIn(replica, optimizer.state)
-        with patch(f"{_CALLBACK_MODULE}.get_model_external_state", return_value=external), \
-                patch(f"{_CALLBACK_MODULE}.empty_cache"):
+        callback.trainer.model._hp_external_state = external
+        with patch(f"{_CALLBACK_MODULE}.empty_cache"):
             callback._load_checkpoint()
         self.assertIn(owner, optimizer.state)
         self.assertNotIn(replica, optimizer.state)
@@ -1455,10 +1277,10 @@ class TestMuonCheckpointState(unittest.TestCase):
     def test_external_save_cleans_the_actual_dense_target(self) -> None:
         """An opaque host coordinator exposes its ordinary dense Muon explicitly."""
         optimizer, owner, replica, _ = _replica_muon()
-        callback = _callback(SimpleNamespace(state_dict=optimizer.state_dict))
-        external = SimpleNamespace(optimizer_for_dcp=lambda: optimizer, before_checkpoint_save=MagicMock())
-        with patch(f"{_CALLBACK_MODULE}.get_model_external_state", return_value=external):
-            callback._save_checkpoint(TrainerState(global_step=3))
+        callback = _callback(SimpleNamespace(state_dict=optimizer.state_dict, chained_optimizers=[optimizer]))
+        external = _FakeExternalState()
+        callback.trainer.model._hp_external_state = external
+        callback._save_checkpoint(TrainerState(global_step=3))
         self.assertIn(owner, optimizer.state)
         self.assertNotIn(replica, optimizer.state)
 

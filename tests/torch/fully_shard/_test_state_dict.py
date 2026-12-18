@@ -27,13 +27,12 @@ Verified scenarios:
   T10 (1-card): _to_dtype_if_needed cast / no-op
   T11 (8-card): meta init -> load_state_dict -> backward (requires_grad regression)
 """
-import os
 
 # pylint: disable=C0413
 import torch
 import torch.distributed as dist
-import torch_npu  # pylint: disable=W0611
 from torch.distributed.checkpoint.state_dict import StateDictOptions
+import torch_npu  # pylint: disable=W0611
 
 from hyper_parallel import init_device_mesh, SkipDTensorDispatch
 from hyper_parallel.core.dtensor.dtensor import DTensor
@@ -284,6 +283,9 @@ def test_t4_roundtrip_4cards():
     sd = model.state_dict()
 
     # Phase 2: load hyper DTensor, verify, continue training
+    # assign=True shares checkpoint storage; snapshot the other restore branch
+    # before resumed training mutates those tensors.
+    local_sd = _to_local_sd(sd)
     model2 = _make_model(4)
     model2.load_state_dict(sd, assign=True)
     _assert_fwd_match(fwd_trained, _forward_val(model2, x), "DTensor load")
@@ -293,7 +295,6 @@ def test_t4_roundtrip_4cards():
     _assert_all_dtensor(model2, "DTensor round-trip")
 
     # Phase 3: load torch Tensor (local shard), verify, continue training
-    local_sd = _to_local_sd(sd)
     model3 = _make_model(4)
     model3.load_state_dict(local_sd, assign=True)
     _assert_fwd_match(fwd_trained, _forward_val(model3, x), "Tensor load")

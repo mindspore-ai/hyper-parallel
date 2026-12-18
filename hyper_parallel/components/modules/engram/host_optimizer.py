@@ -18,14 +18,15 @@ import logging
 import time
 from typing import Any, Mapping
 
-from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
-from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
+import torch
+
+from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable, row_shard
 
 logger = logging.getLogger(__name__)
 
 
 class HostSparseOptimizerCoordinator:
-    """Keep sparse optimizer state out of the ordinary dense DCP payload."""
+    """Expose dense and owner-local sparse state through one optimizer interface."""
 
     def __init__(self, dense: Any, sparse: Any,
                  tables: Mapping[str, HostEngramTable]) -> None:
@@ -86,42 +87,62 @@ class HostSparseOptimizerCoordinator:
         self.state = "ACCUMULATING"
 
     def state_dict(self) -> dict[str, Any]:
-        """Return only dense optimizer state for regular DCP."""
-        return self.dense.state_dict()
+        """Return dense state and SparseAdam's named owner shards without priming."""
+        result = self.dense.state_dict()
+        sparse_state = {}
+        for fqn, table in self.tables.items():
+            moments = self.sparse.state.get(table.weight, {})
+            shape = (table.logical_rows, table.width)
+            sparse_state[fqn] = {
+                name: row_shard(moments[name] if name in moments else torch.zeros_like(table.weight),
+                                shape, table.global_row_start)
+                for name in ("exp_avg", "exp_avg_sq")
+            }
+            sparse_state[fqn]["step"] = torch.tensor(int(moments.get("step", 0)), dtype=torch.int64)
+        groups = [{key: value for key, value in group.items() if key != "params"}
+                  for group in self.sparse.param_groups] if self.sparse is not None else []
+        if self.sparse is not None:
+            result["host_sparse"] = {"state": sparse_state, "param_groups": groups}
+        return result
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
-        """Load only dense optimizer state; the sparse sidecar restores the rest.
+        """Load dense optimizer state and refresh the live parameter groups.
 
         Args:
             state_dict: State dictionary to read or write.
         """
-        self.dense.load_state_dict(state_dict)
+        dense_state = {key: value for key, value in state_dict.items() if key != "host_sparse"}
+        sparse_state = (state_dict["host_sparse"] if self.sparse is not None
+                        else {"state": {}, "param_groups": []})
+        if len(sparse_state["param_groups"]) != (len(self.sparse.param_groups) if self.sparse else 0):
+            raise ValueError("Host SparseAdam parameter-group count differs from checkpoint")
+        self.dense.load_state_dict(dense_state)
+        for fqn, table in self.tables.items():
+            saved = sparse_state["state"][fqn]
+            moments = self.sparse.state[table.weight]
+            moments["step"] = int(saved["step"].item())
+            for name in ("exp_avg", "exp_avg_sq"):
+                if name not in moments:
+                    moments[name] = torch.zeros_like(table.weight)
+                rows = max(0, min(table.rows_per_owner, table.logical_rows - table.global_row_start))
+                moments[name][:rows].copy_(saved[name])
+                moments[name][rows:].zero_()
+            table.clear_step()
+        if self.sparse is not None:
+            for current, saved in zip(self.sparse.param_groups, sparse_state["param_groups"]):
+                current.update(saved)
+        self.state = "ACCUMULATING"
+        # Native optimizer loading replaces group dictionaries, invalidating the
+        # aggregate references captured before checkpoint state initialization.
+        self.param_groups = [group for optimizer in self.chained_optimizers for group in optimizer.param_groups]
 
-    def drop_unpersisted_dense_state(self, persisted_keys: frozenset[str]) -> None:
-        """Discard lazy moments absent from the saved dense optimizer state.
-
-        Args:
-            persisted_keys: DCP leaf keys present at the saved training step.
-        """
-        dense_raw = self.dense if isinstance(self.dense, ChainedOptimizer) else self.dense.optimizer
-        named = dict(dense_raw.model.named_parameters())
-        fqns_by_specificity = sorted(named, key=len, reverse=True)
-        saved_fqns = set()
-        for key in persisted_keys:
-            if not key.startswith("state."):
-                continue
-            for fqn in fqns_by_specificity:
-                if key.startswith(f"state.{fqn}."):
-                    saved_fqns.add(fqn)
-                    break
-        optimizer_by_model_param = dense_raw.optimizer_param_by_model_param
-        for fqn, model_param in named.items():
-            if fqn in saved_fqns:
-                continue
-            optimizer_param = optimizer_by_model_param.get(model_param, model_param)
-            for optimizer in self.dense.optimizers_dict.values():
-                optimizer.state.pop(optimizer_param, None)
-
-    def optimizer_for_dcp(self) -> Any:
-        """Return the dense wrapper for lazy optimizer-state materialization."""
-        return self.dense
+    def reload_model_params(self) -> None:
+        """Reset sparse training state after a weights-only restore."""
+        reload_dense = getattr(self.dense, "reload_model_params", None)
+        if reload_dense is not None:
+            reload_dense()
+        if self.sparse is not None:
+            self.sparse.state.clear()
+        for table in self.tables.values():
+            table.clear_step()
+        self.state = "ACCUMULATING"

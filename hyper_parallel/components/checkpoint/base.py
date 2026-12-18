@@ -76,7 +76,6 @@ class CheckpointerBase(ABC):
         path: str,
         state: Dict[str, Any],
         *,
-        strict_model: bool = True,
         extra_state_skeleton: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Fill ``state`` in place from the checkpoint at ``path``.
@@ -84,9 +83,6 @@ class CheckpointerBase(ABC):
         Args:
             path: Directory holding the checkpoint.
             state: Payload to fill; its existing keys define what is read.
-            strict_model: Require every requested ``model`` key to exist in the
-                checkpoint. PEFT callers request only their trainable subset and
-                must keep this enabled; frozen base weights are not requested.
             extra_state_skeleton: A dict shaped like the ``extra_state`` that
                 was saved. Required to restore a bundle that was embedded in
                 the payload, because a backend fills only the keys the caller

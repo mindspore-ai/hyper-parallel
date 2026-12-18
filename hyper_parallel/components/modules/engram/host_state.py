@@ -18,9 +18,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 import hashlib
+import json
 import logging
 import os
 import time
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -37,21 +39,13 @@ from hyper_parallel.core.utils.clip_grad import (
 from hyper_parallel.components.modules.engram.parallel_engram import sparse_sum_same_vp
 from hyper_parallel.distributed.vocab_parallel.validation import stage_check, stage_reduce_scalar
 from hyper_parallel.models.external_state import (
-    CheckpointRuntime,
     CheckpointTensorShard,
     ExternalBuildContext,
     ExternalLoadContext,
     ExternalMaterializationResult,
     GradientPreparation,
 )
-from hyper_parallel.components.modules.engram.host_checkpoint import (
-    HostSidecarLoadPlan,
-    after_checkpoint_load,
-    after_weights_only_load,
-    before_checkpoint_load,
-    before_checkpoint_save,
-)
-from hyper_parallel.components.modules.engram.host_source import materialize_owner_rows
+from hyper_parallel.components.modules.engram.host_source import allocate_owner_rows
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
 from hyper_parallel.components.modules.engram.host_optimizer import (
     HostSparseOptimizerCoordinator,
@@ -61,6 +55,24 @@ logger = logging.getLogger(__name__)
 
 _BYTES_PER_GIB = 1 << 30
 _HOST_WEIGHT_WARNING_GIB = 500
+
+
+def _asset_path(state) -> Path | None:
+    config = getattr(state.model, "config", None)
+    path = getattr(config, "engram_assets_path", getattr(config, "v41_engram_assets_path", None))
+    return Path(path) if path else None
+
+
+def _asset_digest(state) -> str:
+    """Fingerprint asset semantics independently of physical padding and JSON formatting."""
+    path = _asset_path(state)
+    if path is None:
+        return ""
+    assets = json.loads(path.read_text(encoding="utf-8"))
+    assets.pop("padded_num_embeddings", None)
+    assets.pop("table_pad_multiple", None)
+    encoded = json.dumps(assets, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 class HostEngramState:
@@ -73,6 +85,9 @@ class HostEngramState:
         self.model = model
         self.tables = dict(sorted(tables.items()))
         self.mesh_context = mesh_context
+        digest = _asset_digest(self) if self.tables else ""
+        for table in self.tables.values():
+            table.assets_digest = digest
         self.parameters = {f"{fqn}.weight": table.weight for fqn, table in self.tables.items()}
         self.optimizer = None
         self.sparse_optimizer = None
@@ -127,9 +142,9 @@ class HostEngramState:
                     "(warning threshold %d GiB). These large tables may cause a host OOM and crash the node.",
                     estimated_bytes, local_workers, _HOST_WEIGHT_WARNING_GIB,
                 )
-        source_keys = materialize_owner_rows(self.model, self.tables, context)
+        allocate_owner_rows(self.model, self.tables, context)
         self.check_identities()
-        return ExternalMaterializationResult(frozenset(self.parameters), source_keys)
+        return ExternalMaterializationResult(frozenset(self.parameters), frozenset())
 
     def materialize_for_recovery(self) -> None:
         """Allocate owner-local CPU receive storage without reading or initializing weights."""
@@ -193,39 +208,6 @@ class HostEngramState:
         self.optimizer = HostSparseOptimizerCoordinator(dense, sparse, self.tables)
         self.sparse_optimizer = sparse
         return self.optimizer
-
-    def optimizer_for_dcp(self) -> Any:
-        """Return the dense optimizer that owns the DCP state."""
-        return self.optimizer.optimizer_for_dcp()
-
-    def before_checkpoint_save(self, runtime: CheckpointRuntime) -> None:
-        """Write and verify CPU owner sidecars before dense DCP save.
-
-        Args:
-            runtime: Checkpoint runtime and topology context.
-        """
-        before_checkpoint_save(self, runtime)
-
-    def before_checkpoint_load(self, runtime: CheckpointRuntime) -> HostSidecarLoadPlan:
-        """Validate all Host files before dense DCP state is read.
-
-        Args:
-            runtime: Checkpoint runtime and topology context.
-        """
-        return before_checkpoint_load(self, runtime)
-
-    def after_checkpoint_load(self, runtime: CheckpointRuntime, load_plan: HostSidecarLoadPlan) -> None:
-        """Restore this rank's owner rows and optional sparse moments.
-
-        Args:
-            runtime: Checkpoint runtime and topology context.
-            load_plan: Validated sidecar schema from this restore attempt.
-        """
-        after_checkpoint_load(self, runtime, load_plan)
-
-    def after_weights_only_load(self) -> None:
-        """Reset sparse moments after a weights-only restore."""
-        after_weights_only_load(self)
 
     def is_sparse_norm_representative(self) -> bool:
         """Count each owner's synchronized row gradient on one VDP replica."""

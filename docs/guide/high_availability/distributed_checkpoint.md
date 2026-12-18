@@ -153,6 +153,99 @@ If `.metadata` is missing, metadata loading falls back to `{rank}.metadata`, as 
 
 ---
 
+## Generic DCP Consistency Checks
+
+One switch controls additional checks for model weights, optimizer state and other DCP payloads. It is off by default:
+
+```yaml
+checkpoint:
+  dcp_consistency_check: true
+```
+
+Each checked save computes SHA256 digests locally, then exchanges a separate consistency report containing FQNs,
+chunk coordinates and digests. Only rank zero validates the gathered reports and publishes one shared success/failure
+decision. Replicas must agree on layout and content. Deduplicated chunks must stay within the
+global tensor shape, have no overlapping regions and cover the whole tensor. Checks support N-D partitions without
+a global coverage bitmap. Scalar and other non-tensor leaves also participate through serialized payload digests.
+Save plans still use their cache; reports and fresh digests are exchanged on every save independently of plans.
+Checks never inspect, invalidate or select cached plans; they validate only the current payload.
+With checks off, no payload
+digests or extra consistency reports are computed or exchanged. Existing basic format checks remain active.
+
+Synchronous saves check the current payload; asynchronous saves check the staged snapshot in the persistence process.
+Storage coordination additionally exchanges `CONSISTENCY_{rank}.pkl` files. Checks add CPU scans, any necessary
+device-to-host copies, and communication. They do not read back written files or verify on-disk payload integrity.
+Only rank zero reads reports, consuming each file immediately after reading it. Peers read only
+`CONSISTENCY_RESULT_0.pkl`; shared decisions and local-plan files remain until cleanup before the next save to this path.
+Failed checks retain the decision until a retry, so slower peers can still observe the same error.
+All exchange files are written to their fixed `.tmp` paths in the same directory, closed, then atomically published
+with `os.replace()`. Readers open only final names; no completion footer is used. A retry clears stale exchange
+files and this rank's orphan temporary files before starting new persist workers.
+On load, this switch also controls validation of metadata chunk bounds, overlap and coverage.
+Rank-local metadata that intentionally stores partial tensors checks bounds and overlap without requiring full global coverage.
+
+Direct DCP callers can pass `enable_consistency_check=True` to `save()` or `async_save()` for save checks,
+and to `load()` for load layout checks. The option belongs to the operation, not the planner. Key, shape and dtype checks
+remain active independently. Engram no longer performs its own replica content,
+layout or row coverage checks; its metadata only describes module assets and restore requirements.
+
+## Host Engram in Trainer Checkpoints
+
+Trainer saves dense parameters and Host Engram through normal model and optimizer state dictionaries in one DCP checkpoint.
+Host weights retain their model FQNs under `model`; SparseAdam moments and replicated scalar step counters
+live under `optimizer.host_sparse.state`. Both are recorded in the root `.metadata` and restored by the same
+DCP load call. New checkpoints do not create an `engram_host/` DCP subdirectory.
+
+Host parameters remain ordinary CPU FP32 tensors. Detached views carry `ChunkInfo` describing
+the logical global shape and VP-owner row interval; the views exclude local padding rows. DCP uses
+those coordinates to plan reads and deduplicate replicas. Different physical padding sizes can restore
+the same logical table; current padding rows in weights and moments are zeroed after loading.
+The table's standard `get_extra_state()` supplies its assets digest, saved as
+`model.<table>._extra_state` through the same model state dictionary. `set_extra_state()` checks asset
+identity during module loading. Host checkpoints use only the native DCP format, without a module format-version flag
+or compatibility with historical owner files.
+The digest is computed once when Host state is built, from canonical JSON excluding
+`padded_num_embeddings` and `table_pad_multiple`; padding and whitespace changes preserve identity.
+Logical dimensions and tensor layouts come from DCP metadata; optimizer
+settings and learning rates come from the ordinary optimizer payload. By default, every requested model
+and optimizer entry must exist, including dense moments, sparse state and FP32 main parameters.
+Trainer configuration `checkpoint.partial_load_mode` accepts `none` (default), `model`, `optimizer`, or `all`.
+Missing entries in permitted namespaces produce warnings and retain current target values; all other requested
+missing entries fail before tensor reads. Shape and dtype mismatches still fail in every mode.
+Requested keys outside `model.*` and `optimizer.*` may be missing only in `all` mode.
+PEFT applies this policy to the trainable-only model skeleton; weights-only loading does not request optimizer state.
+New checkpoints do not write a separate schema JSON or add fields to the DCP `Metadata` structure.
+Host checkpointing uses the same save and restore configuration as dense parameters, without additional
+Host-only mode restrictions. DCP restores weights and moments into the current VP partition.
+Empty sparse gradients advance the step on every owner, so the shared counter uses ordinary replicated
+scalar storage and requires no owner-layout mapping. Optional DCP consistency checks compare its replicas.
+The table module supplies its weight shard view; the optimizer coordinator owns
+sparse moments, counters and parameter groups. The callback no longer excludes Host model keys,
+merges external tensor payloads or invokes Host load hooks. Host and dense checkpoint tensors use the
+ordinary DCP storage reader; optimizer completeness checks run in the checkpointer's load planner.
+
+For HF initialization, Host materialization only allocates CPU FP32 storage. `build_load_targets()`
+collects targets through `model.state_dict(keep_vars=True)`, excluding reserved `_extra_state` keys.
+The shared HF planner uses those views, and one HF reader and DCP load fill Host and dense targets.
+HF load targets remain parameters and persistent buffers; module extra state is not loaded
+from HF weights. HF Engram sources contain only logical rows. The target view describes its global
+logical shape and owner interval; ordinary shape validation and DCP region planning handle the load.
+Explicit owner-local views use DCP even when the
+legacy HF loader is selected.
+
+The HF reader also accepts an optional `engram_host_rows.json` produced by
+`hyper_parallel/models/deepseek_v41/tools/prepare_engram_host_rows.py`. It replaces a table's source
+metadata with FP32 row chunks and their file/key locations. The same reader and DCP load handle dense
+and fragmented Host weights. Remap axis mappings are split at source chunk boundaries and use offsets
+local to each fragment file; target owner rows and padding handling are unchanged. Deferred whole-tensor
+conversions and mappings that mix several destination axes into one source axis are not supported for
+fragmented sources in this first implementation and fail explicitly.
+
+FSDP keeps its existing local-shard copy path. Modules overriding `_load_from_state_dict()` load their
+own parameters and persistent buffers, regardless of tensor type. Host uses this interface to validate
+assets and clear padding. Other modules and descendants retain the existing copy path;
+no separate generic extra-state restore is added.
+
 ## Three Coordination Modes for Asynchronous Saving
 
 The subprocess cannot reuse training-side HCCL/NCCL groups directly because their C++ global state is invalid after `fork`. Three coordination modes are available:
@@ -160,7 +253,7 @@ The subprocess cannot reuse training-side HCCL/NCCL groups directly because thei
 | Combination | Behavior | Use case |
 |------|------|----------|
 | `use_collectives=True, use_gloo=True` | Recreate an independent **CPU Gloo group** in subprocesses to exchange plans and write results | Available ports and minimal coordination overhead |
-| `use_collectives=True, use_gloo=False` | Exchange through **storage**: each rank writes `LOCAL_PLAN_{rank}.pkl` / `STORAGE_DATA_{rank}.pkl` with completion markers; multiple threads poll and read in parallel | Default when another communication group is inconvenient |
+| `use_collectives=True, use_gloo=False` | Exchange through **storage**: each rank atomically publishes `LOCAL_PLAN_{rank}.pkl` / `STORAGE_DATA_{rank}.pkl` by renaming a temporary file; multiple threads poll and read final names | Default when another communication group is inconvenient |
 | `use_collectives=False` | No cross-rank coordination; each writes `{rank}.metadata` | Local debugging or consistency managed by the caller |
 
 `use_gloo=True` requires `MASTER_ADDR` / `MASTER_PORT`, otherwise raising `AssertionError`. Storage-based coordination requires `checkpoint_id` as a mailbox directory.
@@ -173,6 +266,18 @@ async_save(sd, checkpoint_id=path, use_collectives=True, use_gloo=False)
 # No coordination.
 async_save(sd, checkpoint_id=path, use_collectives=False)
 ```
+
+Trainer users can select asynchronous coordination through `checkpoint.use_gloo` in YAML:
+
+```yaml
+checkpoint:
+  is_async: true
+  use_gloo: true  # true uses Gloo; false (default) uses shared checkpoint storage
+```
+
+The Checkpointer forwards this setting to `async_save(use_gloo=...)`; it only affects asynchronous saves.
+Gloo requires `MASTER_ADDR` and `MASTER_PORT`; storage coordination requires shared storage accessible to every rank.
+Direct Checkpointer callers can also use `build_checkpointer(use_gloo=True)`.
 
 ---
 
@@ -209,7 +314,7 @@ load(state_dict, checkpoint_id=path, use_collectives=True,
 
 `StandardLoadPlanner.build_global_plan` decides **who reads each piece**. Every rank runs the same algorithm on the same all-gathered results, requiring no extra alignment communication: assign pieces in descending byte size, each to the group rank with the fewest assigned bytes. The assignment is stored in `ReadItem.source`, which `FileSystemReader` follows.
 
-**Groups are defined per shard, not per tensor.** A shard is the local buffer returned by `to_local()`, uniquely identified by `dest_index` (`fqn` + `offset` + `index`). Ranks holding the same `dest_index` form a group. Each broadcast sends the full buffer: `dist.broadcast` requires contiguous memory, whereas narrowed subregions are often strided. Different shards of one tensor broadcast independently; if ranks 0/2 hold shard 1 and ranks 1/3 hold shard 2, these become independent 0→2 and 1→3 broadcasts. `BYTE_IO`, which stores pickled Python objects rather than tensor storage, never participates.
+**Groups are defined per shard, not per tensor.** A shard is the local buffer returned by `to_local()`, uniquely identified by `dest_index` (`fqn` + `offset` + `index`). Ranks holding the same `dest_index` form a group. Each broadcast sends the full buffer: `dist.broadcast` requires contiguous memory, whereas narrowed subregions are often strided. Different shards of one tensor broadcast independently; if ranks 0/2 hold shard 1 and ranks 1/3 hold shard 2, these become independent 0→2 and 1→3 broadcasts. `BYTES`, which stores pickled Python objects rather than tensor storage, never participates.
 
 **Reads and broadcasts are pipelined.** `execute_read` traverses shards in total `(fqn, offset, index)` order. A rank immediately starts an asynchronous broadcast after reading its assigned shard, then reads the next without waiting. Each broadcast therefore overlaps the next read, with up to eight broadcasts in flight. Every rank uses identical `all_plans` and ordering, so enqueue order agrees automatically. Collectives within a group execute serially in enqueue order on the stream, ensuring correctness and avoiding deadlock. Shards with no waiting peers are read last, so they do not delay broadcasts and can fill the tail while broadcasts remain in flight.
 

@@ -110,6 +110,29 @@ def _has_extension_params(module: nn.Module) -> bool:
                for param in module.parameters())
 
 
+def _load_module_state(module: nn.Module, state_dict: Mapping[str, Any], assign: bool) -> dict[str, Any]:
+    """Let overridden module loaders own their tensors before copying remaining parameters."""
+    loaded = set()
+    metadata = getattr(state_dict, "_metadata", {})
+    for name, child in module.named_modules():
+        if type(child)._load_from_state_dict is nn.Module._load_from_state_dict:
+            continue
+        prefix = name + "." if name else ""
+        tensors = dict(child.named_parameters(recurse=False))
+        tensors.update((key, value) for key, value in child.named_buffers(recurse=False)
+                       if key not in child._non_persistent_buffers_set)  # pylint: disable=protected-access
+        local_metadata = dict(metadata.get(name, {}))
+        local_metadata["assign_to_params_buffers"] = assign
+        errors = []
+        child._load_from_state_dict(  # pylint: disable=protected-access
+            state_dict, prefix, local_metadata, False, [], [], errors,
+        )
+        if errors:
+            raise RuntimeError("Error(s) in loading state_dict:\n\t" + "\n\t".join(errors))
+        loaded.update(prefix + key for key in tensors)
+    return {key: value for key, value in state_dict.items() if key not in loaded}
+
+
 class _UnshardHandle:
     """Unshard handle for user call HSDPModule.unshard(async_op=True)"""
     def __init__(self, hsdp_state=None):
@@ -305,7 +328,8 @@ class HSDPModule:
             _check_strict_keys(self_module, state_dict)
 
         with torch.no_grad():
-            for key, val in state_dict.items():
+            remaining = _load_module_state(self_module, state_dict, assign)
+            for key, val in remaining.items():
                 target = target_map.get(key)
                 if target is None:
                     continue
