@@ -12,32 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Architecture and lazy provider registration for DeepSeek-V3.2."""
+"""Register DeepSeek-V3.2."""
 
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.fsdp_plan import transformer_fsdp_plan
-from hyper_parallel.models.deepseek_v32.adapter.materialization import register_rotary_materialization
-from hyper_parallel.models.deepseek_v32.adapter.policies.sharding import (
-    build_parameter_sharding_rules,
-)
 from hyper_parallel.models.registry import register_model_adapter
 
 
-def _load_replacements():
-    """Return the family's replacement factories without importing NPU ops."""
-    from hyper_parallel.models.deepseek_v32.adapter.conversion import (  # pylint: disable=C0415
-        module_replacement,
-    )
-
-    return module_replacement
-
-
-DEEPSEEK_V32_ADAPTER_SPEC = ModelAdapterSpec(
+MODEL_SPEC = ModelAdapterSpec(
     fsdp_plan=transformer_fsdp_plan,
     architecture="DeepseekV32ForCausalLM",
     model_type="deepseek_v32",
-    replacements=_load_replacements,
-    materialization=register_rotary_materialization,
-    sharding_rules=build_parameter_sharding_rules,
 )
-register_model_adapter(DEEPSEEK_V32_ADAPTER_SPEC)
+
+register_model_adapter(MODEL_SPEC)
+
+
+__all__ = ["MODEL_SPEC"]

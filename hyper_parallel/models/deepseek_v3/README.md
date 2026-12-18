@@ -11,7 +11,7 @@
 hyper_parallel/models/deepseek_v3/
 ├── README.md                    # 训练指南
 ├── __init__.py                  # 查询模型注册信息
-├── deepseek_v3_spec.py          # 注册 DeepSeek-V3，定义参数分片规则
+├── deepseek_v3_spec.py          # 注册 DeepSeek-V3
 ├── modeling_deepseek_v3.py      # 网络结构、前向计算和权重转换
 └── recipe/
     ├── deepseek_v3_crop.yaml    # 默认四层模型
@@ -89,6 +89,8 @@ bash hyper_parallel/models/deepseek_v3/recipe/run.sh --distributed \
 
 ### 原生 Transformers
 
+设置 `force_hf=true` 时，HF 原生模型仅用于单卡或纯 FSDP 精度基线。使用 TP、CP、EP 或 VP 时，请保留默认的 HP 实现。
+
 ```bash
 bash hyper_parallel/models/deepseek_v3/recipe/run.sh --single \
   --model.force_hf=true --model.attn_implementation=eager
@@ -127,6 +129,8 @@ python -m hyper_parallel.codegen generate \
 四项指标均达标。250 步内，HP 八卡的裁剪前全局梯度范数相对误差均低于 1%，最大值出现在第 15 步。
 
 ### 融合替换的性能与显存
+
+以下四卡数据来自移除 HF 注意力分片规则之前的实验。当前版本无法用 HF 原生模型复现该 TP 配置。
 
 两组固定使用同一组 4 张昇腾 NPU，采用 TP=2、FSDP=2、CP=1、EP=1，加载相同的四层初始权重和 WikiText-103 训练分片。
 训练精度、批大小和优化器配置相同。为对齐两组的 MoE 布局，原始组通过 `plan_overrides` 在 TP 维度复制路由专家和共享专家的权重。

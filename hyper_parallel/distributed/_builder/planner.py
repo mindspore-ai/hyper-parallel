@@ -91,13 +91,6 @@ from hyper_parallel.distributed._builder.special_handlers import (
 
 logger = logging.getLogger(__name__)
 
-# Per-family naming-rule overrides no longer live here: each family declares
-# them via ``ModelAdapterSpec.sharding_rules`` in
-# ``models/<family>/adapter/registration.py`` (DeepSeek MLA, Qwen2-MoE
-# shared_expert_gate), discovered through ``models/registry.py``. The
-# planner core stays family-agnostic (05 §15.9 step 1).
-
-
 # Leaf-segment guard for projection/container segment names: these segment
 # names are not boundary containers themselves; inference returns unknown
 # and continues upward.

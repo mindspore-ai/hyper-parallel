@@ -65,8 +65,8 @@ class ModelAdapterSpec:
             factories.
         sharding_rules: provider returning the family's planner naming-rule
             overrides — ``[(pattern | [patterns], ParamRole), ...]`` checked
-            before the default naming rules in Phase 1 (e.g. DeepSeek MLA's
-            replicated down-projections). Lives here so the generic planner
+            before the default naming rules in Phase 1 (e.g. Qwen2-MoE's
+            replicated shared expert gate). Lives here so the generic planner
             never carries per-family knowledge.
         fsdp_plan: provider returning the complete ordered sequence of FSDPUnitSpec
             child calls. The root owns all remaining parameters.
