@@ -17,12 +17,15 @@
 import importlib
 import sys
 import unittest
+from collections.abc import Iterator
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import torch
 
 from hyper_parallel.data.batching import FixedBatchDataLoader, TokenBatchLoader, build_online_text_collate_fn
+from hyper_parallel.data.distributed import DistributedDataLoader
+from hyper_parallel.trainer.state import TrainerState
 from hyper_parallel.trainer.config.data import ModelAssetsConfig
 from hyper_parallel.trainer.config.monitor import DatasetMonitorConfig, MonitorConfig
 from hyper_parallel.trainer.base import BaseTrainer
@@ -51,6 +54,70 @@ TextTrainer = _load_text_trainer()
 
 class TestTextTrainer(unittest.TestCase):
     """Verify text training streams prepared batches into callbacks."""
+
+    @staticmethod
+    def _train_until(loader, limit: int, state: TrainerState) -> list[int]:
+        """Exercise the optimizer loop with one sample per step and 43 steps per epoch."""
+        trainer = TextTrainer.__new__(TextTrainer)
+        trainer.base = Mock(state=state, train_dataloader=loader, train_iters=limit,
+                            train_steps=43, train_epochs=(limit + 42) // 43)
+        samples = []
+
+        def update(iterator: Iterator[torch.Tensor]) -> None:
+            """Consume one batch before counting an optimizer step."""
+            samples.append(next(iterator).item())
+            state.global_step += 1
+
+        trainer.train_step = update
+        with (
+            patch("hyper_parallel.trainer.text_trainer.memory_profiler"),
+            patch("hyper_parallel.trainer.text_trainer.print_device_mem_info"),
+            patch("hyper_parallel.trainer.text_trainer.synchronize"),
+        ):
+            trainer.train()
+        trainer.base.on_train_end.assert_called_once()
+        return samples
+
+    def test_resume_after_partial_epoch(self) -> None:
+        """Feature: Resume ordinary training after a partial epoch.
+        Description: Restore step three and the loader cursor into a fresh run targeting step four.
+        Expectation: The fourth sample is consumed once and the epoch remains zero.
+        """
+        loader = FixedBatchDataLoader(range(1, 44), batch_size=1)
+        state = TrainerState()
+        samples = self._train_until(loader, 3, state)
+        self.assertEqual((state.epoch, state.global_step), (0, 3))
+        restored = FixedBatchDataLoader(range(1, 44), batch_size=1)
+        restored.load_state_dict(loader.state_dict())
+        resumed = TrainerState(epoch=state.epoch, global_step=state.global_step)
+        samples.extend(self._train_until(restored, 4, resumed))
+        continuous = self._train_until(FixedBatchDataLoader(range(1, 44), batch_size=1), 4, TrainerState())
+        self.assertEqual(samples, continuous)
+        self.assertEqual(samples, [1, 2, 3, 4])
+        self.assertEqual((resumed.epoch, resumed.global_step), (0, 4))
+
+    def test_epoch_progress_at_step_and_source_boundaries(self) -> None:
+        """Feature: Epoch transitions for ordinary and balanced loaders.
+        Description: Stop at a full epoch, in the next epoch, or when the source runs out.
+        Expectation: Only source exhaustion or a complete ordinary epoch advances the cursor.
+        """
+        for balanced, available, limit, expected in (
+                (False, 43, 43, (1, 43)),
+                (False, 43, 46, (1, 46)),
+                (False, 2, 5, (1, 2)),
+                (True, 43, 3, (0, 3)),
+                (True, 3, 5, (1, 5)),
+                (True, 50, 43, (0, 43)),
+        ):
+            with self.subTest(balanced=balanced, available=available, limit=limit):
+                if balanced:
+                    loader = MagicMock(spec=DistributedDataLoader)
+                    loader.__iter__.return_value = torch.arange(available)
+                else:
+                    loader = FixedBatchDataLoader(range(available), batch_size=1)
+                state = TrainerState()
+                self._train_until(loader, limit, state)
+                self.assertEqual((state.epoch, state.global_step), expected)
 
     def test_online_balance_preserves_native_rows_and_step_limits(self) -> None:
         """Feature: Online mapping data with native sampler balancing.
