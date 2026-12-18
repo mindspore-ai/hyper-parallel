@@ -21,7 +21,9 @@ from dataclasses import dataclass
 from typing import Any, TYPE_CHECKING
 
 import torch
+from packaging.version import Version
 from torch import nn
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
 from hyper_parallel.components.functional.lightning_indexer import (
     lightning_indexer, sort_key_indices, validate_indexer_tensors,
@@ -34,6 +36,25 @@ from hyper_parallel.core.activation_memory.api import checkpoint_exclude_wrapper
 if TYPE_CHECKING:
     # Policies are injected; importing the binding layer at runtime would cycle.
     from .quantized_compressed_sparse_attention2 import IndexerQATPolicy
+
+
+_TORCH_210 = Version(torch.__version__).release[:2] == (2, 10)
+
+
+def needs_torch_210_workaround(length: int | torch.SymInt) -> bool:
+    """Only work around size specialization during symbolic make_fx capture."""
+    return _TORCH_210 and isinstance(length, torch.SymInt) and get_proxy_mode() is not None
+
+
+def batched_matmul(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+    """Multiply [B, H, M, K] by [B, 1, K, N] without specializing symbolic sizes.
+
+    PyTorch 2.10's broadcast matmul can read concrete sizes during tracing.
+    Expand the shared bank explicitly before combining the batch dimensions.
+    """
+    right = right.expand(-1, left.shape[1], -1, -1)
+    result = torch.bmm(left.flatten(0, 1), right.flatten(0, 1))
+    return result.unflatten(0, left.shape[:2])
 
 
 @dataclass
@@ -146,11 +167,13 @@ def _reference_causal_topk(
         full_scores.index_copy_(-1, key_global_positions, scores)
         scores = full_scores
     length = scores.shape[-1]
-    top = scores.topk(min(top_k, length), dim=-1, sorted=False)
+    # Only a compact CP bank can be shorter than the logical TopK input.
+    compact = length < logical_length
+    top = scores.topk(min(top_k, length) if compact else top_k, dim=-1, sorted=False)
     indices = top.indices.masked_fill(~torch.isfinite(top.values), length)
     indices = sort_key_indices(indices, length)
     indices = indices.masked_fill(indices == length, -1)
-    if indices.shape[-1] < top_k:
+    if compact and indices.shape[-1] < top_k:
         indices = torch.nn.functional.pad(indices, (0, top_k - indices.shape[-1]), value=-1)
     return indices.to(torch.int32)
 
@@ -199,7 +222,9 @@ def compressed_causal_topk(
     logical_length = compressed_length if global_key_length is None else global_key_length
     if logical_length < compressed_length:
         raise ValueError("global_key_length cannot be shorter than the physical Index K bank")
-    top_k = min(sparse_count, logical_length)
+    # Python min would guard the block count on one side of the first batch's TopK.
+    min_fn = torch.sym_min if isinstance(logical_length, torch.SymInt) else min
+    top_k = min_fn(sparse_count, logical_length)
     if top_k <= 0 or sequence_length == 0 or compressed_length == 0:
         return torch.full(
             (batch_size, sequence_length, max(top_k, 0)), -1, dtype=torch.int32, device=query.device,
@@ -217,11 +242,12 @@ def compressed_causal_topk(
     )
     key_fp32 = key.float().transpose(1, 2).unsqueeze(1)
     key_positions = torch.arange(compressed_length, device=query.device).view(1, 1, -1)
+    matmul = batched_matmul if needs_torch_210_workaround(compressed_length) else torch.matmul
     selected_chunks = []
     for start in range(0, sequence_length, query_chunk_size):
         end = min(start + query_chunk_size, sequence_length)
         # SAC may retain the matmul result; do not mutate its cached tensor.
-        scores = torch.matmul(query[:, start:end].float(), key_fp32).relu()
+        scores = matmul(query[:, start:end].float(), key_fp32).relu()
         scores = (scores * merge_weight[:, start:end].float().unsqueeze(-1)).sum(dim=2)
         if reduce_sum is not None:
             scores = reduce_sum(scores)
@@ -639,7 +665,13 @@ class CSA2Indexer(nn.Module):
         if self.owns_key:
             if latent is None:
                 raise RuntimeError("a Full Indexer requires the compressor latent")
-            key = self.k_norm(self.wk(latent.detach()))
+            detached = latent.detach()
+            if needs_torch_210_workaround(detached.shape[1]):
+                # A 3D linear can specialize the block count on PyTorch 2.10.
+                key = self.wk(detached.flatten(0, 1)).unflatten(0, detached.shape[:2])
+            else:
+                key = self.wk(detached)
+            key = self.k_norm(key)
             compressed_length = key.shape[1]
             if key_position_embeddings is None:
                 key_cos = cos[:, :compressed_length * self.compress_ratio:self.compress_ratio]

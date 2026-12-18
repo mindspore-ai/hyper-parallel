@@ -22,11 +22,15 @@ from typing import Any
 
 import torch
 
+from hyper_parallel.components.modules.attention.compressed_sparse_attention2.compressed_sparse_attention2 import (
+    CompressedSparseAttention2Module,
+)
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.document_layout import (
     GraphPackedSequence,
     SharedCompressedPackedSequence,
 )
 from hyper_parallel.data.batching.runtime_input import (
+    IndexedBoundaryResolver,
     RuntimeInputAdapter,
     RuntimeInputContext,
 )
@@ -66,6 +70,7 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
             if ratio < 0:
                 raise ValueError(f"compress_ratios entries must be nonnegative, got {ratio}")
         self.compress_ratios = tuple(int(ratio) for ratio in compress_ratios or ())
+        self._graph_document_block_ratios: tuple[int, ...] = ()
 
     def prepare_packed_batch(self, batch: Mapping[str, Any]) -> dict[str, Any]:
         """Translate row-local image coordinates into one global token stream."""
@@ -93,6 +98,50 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
         prepared["image_batch_indices"] = torch.zeros_like(indices)
         return prepared
 
+    def configure_graph_inputs(
+            self,
+            dynamic_arg_dims: dict[str, list[int]] | None,
+            *,
+            dynamic: bool = False,
+            model: torch.nn.Module | None = None,
+            batch_runtime: Any = None,
+    ) -> dict[str, list[int]] | None:
+        """Register document-local block counts for Indexed dynamic graphs.
+
+        Capture and replay need the same input tree, so these leaves are
+        supplied even when the first batch has only aligned documents.
+        """
+        automatic = self._indexed_graph_block_ratios(model, batch_runtime) if dynamic else set()
+        ratios = {ratio for ratio in self.compress_ratios if ratio > 1}
+        if dynamic_arg_dims is None:
+            self._graph_document_block_ratios = tuple(sorted(ratios & automatic))
+            return None
+
+        dims_by_path = dict(dynamic_arg_dims)
+        document_block_ratios = []
+        for ratio in sorted(ratios):
+            path = f"model_inputs.packed_seq_params.graph_block_starts.{ratio}"
+            if ratio in automatic:
+                dims_by_path.setdefault(path, [0])
+            if {0, -1}.intersection(dims_by_path.get(path, ())):
+                document_block_ratios.append(ratio)
+        self._graph_document_block_ratios = tuple(document_block_ratios)
+        return dims_by_path
+
+    @staticmethod
+    def _indexed_graph_block_ratios(model: torch.nn.Module | None, batch_runtime: Any) -> set[int]:
+        """Find ratios whose active attention layers all support unaligned Indexed documents."""
+        if model is None or not isinstance(getattr(batch_runtime, "boundary_resolver", None), IndexedBoundaryResolver):
+            return set()
+        if batch_runtime.parallel_context.cp_world_size != 1:
+            return set()
+        members = tuple(module for module in model.modules() if isinstance(module, CompressedSparseAttention2Module))
+        unsupported = {
+            module.compress_ratio for module in members
+            if module.use_fused_ops or module.candidate_source_layer_idx is not None
+        }
+        return {module.compress_ratio for module in members} - unsupported
+
     def prepare_graph_inputs(self, model_inputs: Mapping[str, Any]) -> dict[str, Any]:
         """Build an isolated packing representation with compressed-key metadata.
 
@@ -119,21 +168,20 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
             source.local_query_length, source.global_sequence_length,
         )
         ratios = tuple(sorted({ratio for ratio in self.compress_ratios if ratio > 0}))
-        if ratios:
-            packed = packed.prepare(device, ratios)
-            alignment = lcm(*ratios)
+        packed = packed.prepare(device, ratios)
+        aligned_ratios = tuple(ratio for ratio in ratios if ratio not in self._graph_document_block_ratios)
+        alignment = lcm(*aligned_ratios) if aligned_ratios else 0
+        if alignment > 1:
             misaligned = [boundary for boundary in packed.document_boundaries() if boundary % alignment]
             if misaligned:
                 raise ValueError(
                     "graph-mode DSA compression requires every packed document boundary "
-                    f"to be a multiple of {alignment} (lcm of compress ratios {list(ratios)}); "
+                    f"to be a multiple of {alignment} (lcm of compress ratios {list(aligned_ratios)}); "
                     f"misaligned boundaries: {misaligned[:8]}. Pad documents at the packing "
                     "boundary (per-doc alignment) so eager and the graph share one shape policy"
                 )
-        else:
-            packed = packed.prepare(device, ())
-        object.__setattr__(packed, "_packing_alignment", lcm(*ratios) if ratios else 0)  # pylint: disable=protected-access
-        packed.prepare_packing_geometry(device)
+        object.__setattr__(packed, "_packing_alignment", alignment)  # pylint: disable=protected-access
+        packed.prepare_graph_packing_geometry(device, document_block_ratios=self._graph_document_block_ratios)
         inputs["packed_seq_params"] = packed
         return inputs
 

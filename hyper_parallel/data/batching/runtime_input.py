@@ -226,6 +226,18 @@ class RuntimeInputAdapter(ABC):
             )
         return dict(runtime_inputs)
 
+    def configure_graph_inputs(
+            self,
+            dynamic_arg_dims: dict[str, list[int]] | None,
+            *,
+            dynamic: bool = False,
+            model: torch.nn.Module | None = None,
+            batch_runtime: Any = None,
+    ) -> dict[str, list[int]] | None:
+        """Configure graph-only inputs and return the dimensions to trace."""
+        del dynamic, model, batch_runtime
+        return dynamic_arg_dims
+
     def prepare_graph_inputs(self, model_inputs: dict[str, Any]) -> dict[str, Any]:
         """Return inputs unchanged unless the model needs graph-only metadata.
 

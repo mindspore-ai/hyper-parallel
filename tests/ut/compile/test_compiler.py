@@ -272,7 +272,7 @@ class TestGraphCompilerForwardBackward(unittest.TestCase):
         """Preserve packed geometry and share compressed KV across cast boundaries."""
         device = torch.device("cpu")
         packed = GraphPackedSequence(torch.tensor([0, 4, 8], dtype=torch.int32), 0, 8, 8).prepare(device, (2,))
-        packed.prepare_packing_geometry(device)
+        packed.prepare_graph_packing_geometry(device)
         observed_packing = []
 
         class CacheLinear(nn.Linear):
@@ -2275,7 +2275,7 @@ class TestGraphCompilerMicroBatches(unittest.TestCase):
             value = GraphPackedSequence(
                 torch.tensor(ends, dtype=torch.int32), 0, 8, 8,
             ).prepare(device, (2,))
-            value.prepare_packing_geometry(device)
+            value.prepare_graph_packing_geometry(device)
             return value
 
         batches = [
