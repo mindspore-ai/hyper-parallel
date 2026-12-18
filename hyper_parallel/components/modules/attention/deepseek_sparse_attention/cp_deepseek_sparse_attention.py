@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, replace
+from itertools import accumulate
 from typing import Any
 
 import torch
@@ -40,8 +41,13 @@ from hyper_parallel.distributed.context_parallel.indexer_balance import launch_i
 from hyper_parallel.distributed.context_parallel.sequence_dispatch import (
     async_sequence_dispatch, launch_differentiable_sequence_dispatch,
 )
+from hyper_parallel.distributed.context_parallel.compressed_document import (
+    document_compression_plan, exchange_compression_boundary, launch_raw_and_compressed,
+    select_compressed_prefixes,
+)
 from hyper_parallel.distributed.context_parallel.cp_context import CPContext
 from hyper_parallel.distributed.module_binding import ParallelBinding, ParallelModuleSpec
+from ..compressed_sparse_attention2.document_layout import document_ranges
 
 
 @dataclass(frozen=True)
@@ -325,12 +331,71 @@ class CPDeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
             )
         return query, weights
 
+    def _local_pools(
+        self, keys: torch.Tensor, gates: torch.Tensor, documents: list[tuple[int, int, int]],
+    ) -> tuple[tuple[torch.Tensor, ...], tuple[tuple[int, ...], ...]]:
+        """Assign a block to the rank owning its final token and exchange only the missing rows."""
+        context = self._cp_context
+        batch, length = keys.shape[:2]
+        banks, counts = [], []
+        for row in range(batch):
+            key, gate = keys[row], gates[row]
+            if self.index_kpool == 1:
+                counts.append((length,) * context.size)
+            else:
+                boundaries = (0, *(end for item, _, end in documents if item == row))
+                plan = document_compression_plan(boundaries, self.index_kpool, length, context.size, context.rank)
+                payload = torch.cat((key, gate), dim=-1)[None]
+                completed = exchange_compression_boundary(payload, plan.route, context)
+                indices, _ = plan.indices(keys.device)
+                key, gate = completed[0].index_select(0, indices).chunk(2, dim=-1)
+                counts.append(plan.counts)
+            pooled = self._pool_index_keys(key, gate)
+            # Avoid spurious zero gradients and AdamW decay through a shared transport payload.
+            if not self.training or self.freeze_dsa or not self.dsa_loss_coeff:
+                pooled = pooled.detach()
+            banks.append(pooled)
+        return tuple(banks), tuple(counts)
+
+    def _exchange_pooled(self, inputs: SparseAttentionInputs) -> SparseAttentionInputs:
+        """Gather raw KV and Full pooled keys once, optionally overlapping local query absorption."""
+        context = self._cp_context
+        metadata = inputs.metadata
+        query, latent, query_rope, key_rope = inputs.attention_states
+        batch, length = query.shape[:2]
+        if inputs.index_states:
+            iq, ik, weights, gates = inputs.index_states
+            ends = tuple(accumulate(metadata.document_plan.lengths))
+            documents = document_ranges(batch, length * context.size, ends)
+            banks, counts = self._local_pools(ik, gates, documents)
+            joint = launch_raw_and_compressed((latent, key_rope), banks, counts, context)
+        else:
+            raw = torch.cat((latent, key_rope), dim=-1)
+            main = context.launch_gather_sequence(raw, dim=1)
+        if self.cp_comm_overlap:
+            query = self._absorb_query(query)
+        index = ()
+        if inputs.index_states:
+            (latent, key_rope), banks = joint.wait()
+            pooled = select_compressed_prefixes(banks, documents, length, context.rank, self.index_kpool)
+            index = (iq.flatten(0, 1)[None], pooled, weights.flatten(0, 1)[None])
+        else:
+            raw, _ = main.wait()
+            latent, key_rope = torch.split(raw, (self.kv_lora_rank, self.qk_rope_head_dim), dim=-1)
+        if not self.cp_comm_overlap:
+            query = self._absorb_query(query)
+        attention = (query, _pack_key_prefixes(latent, metadata.key_ranges),
+                     query_rope, _pack_key_prefixes(key_rope, metadata.key_ranges))
+        return SparseAttentionInputs(index, attention, metadata, inputs.use_dense)
+
     def exchange_attention(self, inputs: SparseAttentionInputs) -> SparseAttentionInputs:
         """Exchange banks and sparse selection while retaining the original owner learning layout.
 
         Args:
             inputs: Invocation-owned projection states and prepared metadata.
         """
+        if self.index_kpool is not None:
+            return self._exchange_pooled(inputs)
         if inputs.metadata.batch_plan is None:
             index, attention = self.prepare_key_bank(inputs.index_states, inputs.attention_states, inputs.metadata)
             return replace(inputs, index_states=index, attention_states=attention, query_residual=None,
@@ -342,6 +407,11 @@ class CPDeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
             query, _, query_rope, _ = inputs.attention_states
             return replace(inputs, attention_states=(query, main[0], query_rope, main[1]),
                            query_residual=None, position_embeddings=None)
+
+        return self._exchange_planned(inputs)
+
+    def _exchange_planned(self, inputs: SparseAttentionInputs) -> SparseAttentionInputs:
+        """Schedule the token indexer and main KV exchanges for a prepared CP plan."""
         plan = inputs.metadata.batch_plan.for_ratio(1)
         balanced = not inputs.use_dense and plan.worker_route is not None
         replay = self.exclude_indexer_recompute and is_recomputing()
@@ -364,15 +434,7 @@ class CPDeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
             selected = self._owner_topk(index_query, owner_key, weights, inputs.metadata, self.index_topk)
         if balanced and not self.cp_comm_overlap:
             selected = self._finish_worker_topk(pending_topk)
-        if index_query is None:
-            # Owner learning is independent of TopK. Keep its parameter call
-            # inside the same FSDP/checkpoint boundary, after return submission.
-            index_query = self.indexer.wq_b(inputs.query_residual.detach()).view(
-                *inputs.query_residual.shape[:2], self.num_index_heads, self.index_head_dim,
-            )
-            index_query = _apply_index_query_rope(
-                index_query, inputs.position_embeddings, self.qk_rope_head_dim, self.index_rotary_interleaved,
-            )
+        index_query = self._owner_index_query(inputs)
         query, _, query_rope, _ = inputs.attention_states
         if not inputs.use_dense:
             # These copies do not depend on returned IDs. Keep them before wait
@@ -385,6 +447,20 @@ class CPDeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
         return replace(inputs, index_states=(index_query, owner_key, weights),
                        attention_states=(query, main[0], query_rope, main[1]), selected=selected,
                        query_residual=None, position_embeddings=None)
+
+    def _owner_index_query(self, inputs: SparseAttentionInputs) -> torch.Tensor:
+        """Complete deferred owner projection while worker Top-K results are in flight."""
+        index_query = inputs.index_states[0]
+        if index_query is None:
+            # Owner learning is independent of TopK. Keep its parameter call
+            # inside the same FSDP/checkpoint boundary, after return submission.
+            index_query = self.indexer.wq_b(inputs.query_residual.detach()).view(
+                *inputs.query_residual.shape[:2], self.num_index_heads, self.index_head_dim,
+            )
+            index_query = _apply_index_query_rope(
+                index_query, inputs.position_embeddings, self.qk_rope_head_dim, self.index_rotary_interleaved,
+            )
+        return index_query
 
     def preflight_attention(
         self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None,
@@ -413,14 +489,17 @@ class CPDeepseekSparseAttentionModule(DeepseekSparseAttentionModule):
         )
         advanced = (self.indexer_load_balance != "none"
                     or self.main_kv_comm != "all_gather" or self.index_k_comm != "all_gather")
-        if not advanced and not self.cp_comm_overlap and kwargs.get("cp_batch_plan") is None:
+        if self.index_kpool is not None and advanced:
+            raise ValueError("DSA KPool requires all_gather for both banks and indexer_load_balance='none'")
+        required = advanced or kwargs.get("cp_batch_plan") is not None
+        if not required and (not self.cp_comm_overlap or self.index_kpool is not None):
             return metadata
         if not metadata.aligned_documents:
-            if advanced or kwargs.get("cp_batch_plan") is not None:
+            if required:
                 raise ValueError("DSA advanced CP options require matching self-attention document boundaries")
             return metadata
         if hidden_states.shape[0] != 1:
-            if advanced or kwargs.get("cp_batch_plan") is not None:
+            if required:
                 raise ValueError(
                     "DSA advanced CP options and prepared plans require physical batch one; flatten before CP"
                 )

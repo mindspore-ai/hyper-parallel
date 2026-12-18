@@ -75,6 +75,7 @@ def sparse_attention_sharding(*, module: nn.Module, module_fqn: str, member: Any
     roles = {
         **dict.fromkeys(columns, Shard(0)), **dict.fromkeys(replicas, Replicate()),
         "o_proj.weight": Shard(1), "o_proj.bias": Replicate(),
+        "indexer.index_kpool_compress_gate": Replicate(), "indexer.index_kpool_compress_ape": Replicate(),
     }
     params = {}
     for name, _ in module.named_parameters(remove_duplicate=False):
