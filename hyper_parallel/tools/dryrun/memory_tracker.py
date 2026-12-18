@@ -329,4 +329,25 @@ def write_memory_snapshot(snapshot: dict[str, Any], output_path: str) -> str:
     return str(destination)
 
 
-__all__ = ["LogicalMemoryTracker", "write_memory_snapshot"]
+def format_memory_summary(
+        summary: dict[str, Any],
+        *,
+        step: int,
+        global_rank: int,
+        tp_rank: int,
+        dp_rank: int,
+) -> str:
+    """Render the logical memory summary in the real-run per-step log format.
+
+    Mirrors ``MemoryProfiler._log_memory_info``; the logical tracker has no
+    caching allocator, so reserved and allocated both report the peak bytes.
+    """
+    peak_bytes = int(summary.get("peak_bytes", 0))
+    return (
+        f"Memory usage step={step} global_rank={global_rank} tp_rank={tp_rank} "
+        f"dp_rank={dp_rank} max_memory_reserved={peak_bytes} "
+        f"max_memory_allocated={peak_bytes}"
+    )
+
+
+__all__ = ["LogicalMemoryTracker", "write_memory_snapshot", "format_memory_summary"]

@@ -16,6 +16,7 @@
 # pylint: disable=protected-access
 
 import importlib.util
+import logging
 import os
 import sys
 import tempfile
@@ -35,7 +36,7 @@ from hyper_parallel.core.dtensor.device_mesh import clear_device_mesh_cache
 from hyper_parallel.models._transformers import model_builder
 from hyper_parallel.tools.dryrun import __main__ as dryrun_main
 from hyper_parallel.tools.dryrun import examples as dryrun_examples
-from hyper_parallel.tools.dryrun.config import DryRunConfig, DryRunSnapshotConfig, resolve_dryrun_config
+from hyper_parallel.tools.dryrun.config import DryRunConfig, resolve_dryrun_config
 from hyper_parallel.tools.dryrun.data_adapter import (
     DryRunBatchMocker,
     DryRunDataAdapter,
@@ -140,8 +141,7 @@ class TestDryRunConfiguration(unittest.TestCase):
         default_cfg = DryRunConfig()
         self.assertFalse(hasattr(default_cfg, "enabled"))
         self.assertFalse(hasattr(default_cfg, "steps"))
-        self.assertFalse(hasattr(default_cfg.snapshot, "enabled"))
-        self.assertFalse(hasattr(default_cfg.snapshot, "capture_stacks"))
+        self.assertFalse(hasattr(default_cfg, "snapshot"))
         self.assertEqual(default_cfg.rank_id, 0)
         self.assertFalse(hasattr(default_cfg, "world_size"))
         self.assertFalse(hasattr(default_cfg, "devices_per_node"))
@@ -174,29 +174,40 @@ class TestDryRunConfiguration(unittest.TestCase):
             HyperModelsDryRunRunner(config, DryRunRuntime(rank=0, world_size=2, local_rank=0))._validate_config()
 
     def test_validate_normalizes_yaml_mapping(self):
-        """Normalize raw YAML dry_run mappings including stack_depth=0 and path=None."""
+        """Normalize raw YAML dry_run mappings and read persistence from memory config."""
         runtime = DryRunRuntime(rank=0, world_size=1, local_rank=0)
         config = _config()
         config.dry_run = {
             "target_device": "npu",
             "rank_id": 0,
-            "snapshot": {
-                "path": "outputs/dry_run",
-                "stack_depth": 8,
-            },
         }
         runner = HyperModelsDryRunRunner(config, runtime)
         dry_run = runner._validate_config()
         self.assertIsInstance(dry_run, DryRunConfig)
-        self.assertEqual(dry_run.snapshot.stack_depth, 8)
+        self.assertIsNone(runner._snapshot_path(runtime))
+
+        with self.assertRaisesRegex(ValueError, "dry_run.snapshot has been removed"):
+            resolve_dryrun_config({"snapshot": {"path": None, "stack_depth": 0}})
+
+        config.memory.enable = True
+        config.memory.save_path = "outputs/dry_run"
+        config.memory.dump_ranks = [0]
         self.assertEqual(
-            runner._snapshot_path(dry_run, runtime),
+            runner._snapshot_path(runtime),
             "outputs/dry_run/rank_0/memory.pickle",
         )
 
-        no_disk = resolve_dryrun_config({"snapshot": {"path": None, "stack_depth": 0}})
-        no_disk.validate(world_size=1)
-        self.assertIsNone(runner._snapshot_path(no_disk, runtime))
+        config.memory.dump_ranks = [1]
+        self.assertIsNone(runner._snapshot_path(runtime))
+
+        config.memory.dump_ranks = ["bad"]
+        with self.assertRaisesRegex(ValueError, "memory.dump_ranks"):
+            runner._snapshot_path(runtime)
+
+        config.memory.dump_ranks = [0]
+        config.memory.save_path = "   "
+        with self.assertRaisesRegex(ValueError, "memory.save_path"):
+            runner._snapshot_path(runtime)
 
     def test_validate_rejects_rank_outside_world_size(self):
         """Configured rank_id must exist inside the launched world size."""
@@ -309,7 +320,9 @@ class TestDryRunConfiguration(unittest.TestCase):
         example_yaml = Path(dryrun_examples.__file__).resolve().parent / "deepseek_v41.yaml"
         example_cfg = load_training_config(str(example_yaml))
         self.assertNotIn("steps", example_cfg.dry_run)
-        self.assertNotIn("enabled", example_cfg.dry_run.get("snapshot", {}))
+        self.assertNotIn("snapshot", example_cfg.dry_run)
+        self.assertTrue(example_cfg.memory.enable)
+        self.assertEqual(example_cfg.memory.save_path, "outputs/dryrun/deepseek_v41")
         self.assertEqual(example_cfg.training.epochs, 1)
         self.assertEqual(example_cfg.training.max_steps, 2)
 
@@ -330,7 +343,8 @@ class TestDryRunConfiguration(unittest.TestCase):
             recipe_path.write_text(rendered, encoding="utf-8")
             st_cfg = load_training_config(str(recipe_path))
         self.assertNotIn("steps", st_cfg.dry_run)
-        self.assertNotIn("enabled", st_cfg.dry_run.get("snapshot", {}))
+        self.assertNotIn("snapshot", st_cfg.dry_run)
+        self.assertTrue(st_cfg.memory.enable)
         self.assertEqual(st_cfg.training.epochs, 1)
         self.assertEqual(st_cfg.training.max_steps, 3)
 
@@ -738,18 +752,8 @@ class TestDryRunRunnerCoverage(unittest.TestCase):
             HyperModelsDryRunRunner(cfg, rt)._validate_config()
 
         cfg = _config()
-        cfg.dry_run.snapshot = "bad"
-        with self.assertRaisesRegex(TypeError, "DryRunSnapshotConfig"):
-            HyperModelsDryRunRunner(cfg, rt)._validate_config()
-
-        cfg = _config()
-        cfg.dry_run.snapshot.path = "   "
-        with self.assertRaisesRegex(ValueError, "snapshot.path"):
-            HyperModelsDryRunRunner(cfg, rt)._validate_config()
-
-        cfg = _config()
-        cfg.dry_run.snapshot.stack_depth = -1
-        with self.assertRaisesRegex(ValueError, "stack_depth"):
+        cfg.dry_run = {"snapshot": {"path": "outputs/dry_run"}}
+        with self.assertRaisesRegex(ValueError, "dry_run.snapshot has been removed"):
             HyperModelsDryRunRunner(cfg, rt)._validate_config()
 
         cfg = _config()
@@ -822,7 +826,9 @@ class TestDryRunRunnerCoverage(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "edp_shard_size"):
             HyperModelsDryRunRunner(cfg, rt)._validate_config()
 
-        cfg = _config(DryRunConfig(snapshot=DryRunSnapshotConfig(path="/tmp/hp_dryrun_test_snap", stack_depth=0)))
+        cfg = _config()
+        cfg.memory.enable = True
+        cfg.memory.save_path = "/tmp/hp_dryrun_test_snap"
         HyperModelsDryRunRunner(cfg, rt)._validate_config()
 
     def test_device_resolution_and_simulation_device_selection(self):
@@ -963,6 +969,43 @@ class TestDryRunRunnerCoverage(unittest.TestCase):
             mock_runner_cls.return_value.run.assert_called_once()
             runtime = mock_runner_cls.call_args.args[1]
             self.assertEqual((runtime.rank, runtime.world_size, runtime.local_rank), (1, 2, 1))
+
+    def test_runner_logger_enables_info(self):
+        """The runner logger must accept INFO so the memory summary is visible."""
+        from hyper_parallel.tools.dryrun import runner as runner_module
+
+        self.assertTrue(runner_module.logger.isEnabledFor(logging.INFO))
+
+    def test_run_simulation_logs_memory_summary_with_rank_and_step(self):
+        """The simulation logs one trainer-format memory line with the run's step and ranks."""
+        from hyper_parallel.tools.dryrun import runner as runner_module
+
+        rt = DryRunRuntime(rank=2, world_size=8, local_rank=0)
+        runner = HyperModelsDryRunRunner(_config(), rt)
+        base = SimpleNamespace(
+            state=SimpleNamespace(global_step=7),
+            mesh=SimpleNamespace(tp_rank=1, dp_rank=3),
+        )
+        snapshot = {"summary": {"peak_bytes": 4096}}
+        with (
+            patch.object(runner_module, "logger") as mock_logger,
+            patch.object(runner_module, "fake_process_group"),
+            patch.object(runner_module, "normalize_distributed_setup_overrides"),
+            patch.object(runner_module, "fsdp_device_context"),
+            patch.object(runner, "_build_distributed_setup", return_value=SimpleNamespace()),
+            patch.object(runner, "_build_target_model", return_value=MagicMock()),
+            patch.object(runner, "_record_model_dtype"),
+            patch.object(runner, "_materialize_fake_model", return_value=MagicMock()),
+            patch.object(runner, "_prepare_base", return_value=base),
+            patch.object(runner, "_execute_step", return_value=snapshot),
+        ):
+            result = runner._run_simulation(rt, FakeTensorMode(), None)
+
+        self.assertEqual(result, snapshot)
+        mock_logger.info.assert_called_once_with(
+            "Memory usage step=7 global_rank=2 tp_rank=1 dp_rank=3 "
+            "max_memory_reserved=4096 max_memory_allocated=4096"
+        )
 
 
 if __name__ == "__main__":

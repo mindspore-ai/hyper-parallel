@@ -160,7 +160,7 @@ def test_dryrun_memory_reconciles_with_real_training():
                 "--standalone", "--nproc_per_node=8",
                 "--module", "hyper_parallel.tools.dryrun", str(recipe),
                 *overrides,
-                f"--dry_run.snapshot.path={dry_dir}",
+                f"--memory.save_path={dry_dir}",
             ])
             real_result = _run([
                 sys.executable, "-m", "torch.distributed.run",

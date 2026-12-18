@@ -173,9 +173,6 @@ memory:
 
 dry_run:
   rank_id: 0
-  snapshot:
-    path: @OUTPUT_ROOT@/dryrun_snapshots
-    stack_depth: 64
 
 ops:
   dsa_indexer: native
