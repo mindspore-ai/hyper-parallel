@@ -14,11 +14,14 @@
 # ============================================================================
 """Verify single-source sampling does not depend on the training horizon."""
 
+import gc
 import json
+import pickle
 import random
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from hyper_parallel.data.online.mapping import build_online_mapping_source
 from hyper_parallel.data.parallel.batch_sampler import build_dataset_batch_sampler
@@ -26,6 +29,43 @@ from hyper_parallel.data.parallel.batch_sampler import build_dataset_batch_sampl
 
 class TestOnlineMappingOrder(unittest.TestCase):
     """Keep source ordering separate from epoch sampling."""
+
+    def test_jsonl_readers_are_process_local_and_closed_on_release(self) -> None:
+        """Reuse a handle per process and close live readers when their owners go away."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "samples.jsonl"
+            path.write_text('{"id": 7}\n', encoding="utf-8")
+            source = build_online_mapping_source(data_path=str(path), data_config={}, sampler_type="cyclic")
+            self.assertEqual(source[0]["id"], 7)
+            reader = source._file_handles[str(path)]
+            self.assertEqual(source[0]["id"], 7)
+            self.assertIs(source._file_handles[str(path)], reader)
+            restored = pickle.loads(pickle.dumps(source))
+            self.assertEqual(restored[0]["id"], 7)
+            child_reader = restored._file_handles[str(path)]
+            self.assertIsNot(child_reader, reader)
+            with patch("os.getpid", return_value=-1):
+                self.assertEqual(source[0]["id"], 7)
+            self.assertTrue(reader.closed)
+            last_reader = source._file_handles[str(path)]
+            del source, restored
+            gc.collect()
+            self.assertTrue(last_reader.closed)
+            self.assertTrue(child_reader.closed)
+
+    def test_jsonl_parse_error_closes_reader_before_source_release(self) -> None:
+        """A failed read must release the handle even if the caller keeps the source alive."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "samples.jsonl"
+            path.write_text('{"id": 7}\ninvalid\n', encoding="utf-8")
+            source = build_online_mapping_source(data_path=str(path), data_config={}, sampler_type="cyclic")
+            for _ in range(2):
+                self.assertEqual(source[0]["id"], 7)
+                reader = source._file_handles[str(path)]
+                with self.assertRaisesRegex(ValueError, "Invalid JSONL record"):
+                    _ = source[1]
+                self.assertTrue(reader.closed)
+                self.assertNotIn(str(path), source._file_handles)
 
     def test_training_horizon_preserves_cyclic_prefix(self):
         """Different training lengths must share the same initial samples.
