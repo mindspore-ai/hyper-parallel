@@ -45,6 +45,8 @@ from hyper_parallel.core.optimizer.muon import (
     _NS_LEGACY_COEFFS,
 )
 # pylint: enable=protected-access
+from hyper_parallel.core.optimizer.muon_shard import build_param_shard_metadata_for_group, gather_ns_inputs_to_owners
+from hyper_parallel.core.optimizer.sharding_category import group_parameters_for_hsdp
 from tests.torch.utils import init_dist
 
 _DIM = 64
@@ -416,11 +418,10 @@ def _assert_pipeline_buffer_stream(mesh):
         return record_function(name, *args, **kwargs)
 
     with patch.object(torch.profiler, "record_function", wraps=check_apply_stream) as scopes, \
-            patch.object(dist, "all_gather_into_tensor", wraps=check_operands(dist.all_gather_into_tensor)) as gather, \
-            patch.object(dist, "broadcast", wraps=check_operands(dist.broadcast)) as broadcast:
+            patch.object(dist, "all_to_all_single", wraps=check_operands(dist.all_to_all_single)) as exchange:
         _optimizer_step(optimizer)
     applied = any(invocation.args[0] == "muon.pipeline.apply" for invocation in scopes.call_args_list)
-    assert gather.called and broadcast.called and applied, "Expected shard gather, broadcast and apply"
+    assert exchange.call_count == 8 and applied, f"Expected eight exchanges and apply, got {exchange.call_count}"
 
 
 def test_muon_e2e_fsdp_overlap_2p():
@@ -817,3 +818,37 @@ def test_muon_post_update_fn_context():
         f"post_update_fn coverage mismatch, missing: {expected - set(records)}, "
         f"unexpected: {set(records) - expected}"
     )
+
+
+def test_muon_shard_exchange_uneven_4p():
+    """Route uneven columns and rows to one owner and restore every local shard exactly."""
+    init_dist()
+    mesh = init_device_mesh("npu", (2, 2), mesh_dim_names=("columns", "rows"))
+    column_rank, row_rank = mesh.get_coordinate()
+    placements = [Shard(1), Shard(0)]
+    full_inputs = {}
+    local_inputs = {}
+    for width in (5, 1):
+        full = torch.arange(3 * width, dtype=torch.float32).reshape(3, width).to(device="npu", dtype=torch.bfloat16)
+        local = full.tensor_split(2, dim=0)[row_rank].tensor_split(2, dim=1)[column_rank].contiguous()
+        param = DTensor.from_local(local, mesh, placements, shape=full.shape)
+        full_inputs[param] = full
+        if local.numel():
+            local_inputs[param] = local
+
+    params = list(full_inputs)
+    _, (group,) = group_parameters_for_hsdp(params)
+    metadata = build_param_shard_metadata_for_group(group)
+    owner = (0, 1)
+    gathered, stages = gather_ns_inputs_to_owners(
+        params, local_inputs, dict.fromkeys(params, owner), group.shard_pgs, metadata, {},
+    )
+    expected_params = params if (column_rank, row_rank) == owner else []
+    assert list(gathered) == expected_params, f"received {list(gathered)}, expected {expected_params}"
+    for param, value in gathered.items():
+        torch.testing.assert_close(value, full_inputs[param], atol=0, rtol=0)
+    updates = {param: value + 1 for param, value in gathered.items()}
+    for stage in reversed(stages):
+        updates = stage.scatter(updates, {}).wait()
+    for param in params:
+        torch.testing.assert_close(updates[param], param.to_local() + 1, atol=0, rtol=0)
