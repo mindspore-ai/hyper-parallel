@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import lcm
+from math import gcd, lcm
 from typing import Any, Callable, Mapping, Sequence, cast
 
 # This adapter implements the Torch-only Qwen Transformers training contract.
@@ -26,7 +26,60 @@ from torch.nn import functional
 
 from hyper_parallel.data.batching.get_batch import OmniParallelBatch
 from hyper_parallel.data.batching.runtime_input import RuntimeInputAdapter, RuntimeInputContext
+from hyper_parallel.distributed.context_parallel.wrappers import (
+    inner_wrapper,
+    sdpa_hf_hybrid_cp_wrapper,
+    sdpa_hf_ulysses_cp_wrapper,
+)
 from hyper_parallel.distributed.encoder_parallel.planning import DecoderSequenceLayout
+
+
+@inner_wrapper
+def qwen_hf_sdpa_cp_wrapper(
+    target_module: Any, mesh: Any, tp_mesh: Any, cp_mesh: Any, ep_mesh: Any,
+) -> Callable[..., Any]:
+    """Wrap the HF full-attention forward for CP, honouring the two KV heads.
+
+    Pure Ulysses needs the CP degree to divide every head count. Qwen3.5 keeps two
+    KV heads, so CP=4 and above use Hybrid CP with the largest degree that still
+    divides the KV heads.
+
+    Args:
+        target_module: HF attention module owning the intercepted SDPA call.
+        mesh: Full device mesh.
+        tp_mesh: Tensor-parallel mesh.
+        cp_mesh: Context-parallel mesh.
+        ep_mesh: Expert-parallel mesh.
+
+    Returns:
+        The replacement forward.
+    """
+    cp_size = cp_mesh.size()
+    degree = gcd(cp_size, target_module.config.num_key_value_heads)
+    if degree == cp_size:
+        return sdpa_hf_ulysses_cp_wrapper(target_module, mesh, tp_mesh, cp_mesh, ep_mesh)
+    return sdpa_hf_hybrid_cp_wrapper(target_module, mesh, tp_mesh, cp_mesh, ep_mesh, degree)
+
+
+def tail_alignment(sequence_alignment: int, cp_size: int) -> int:
+    """Return the global tail alignment for one CP size.
+
+    Every CP rank must own whole 64-token GDN chunks, so the alignment is raised to
+    ``64 * cp_size`` when the configured value is smaller.
+
+    Args:
+        sequence_alignment: Tail alignment requested by the recipe.
+        cp_size: Context-parallel degree.
+
+    Returns:
+        The alignment to pad every conversation to.
+    """
+    if isinstance(sequence_alignment, bool) or not isinstance(sequence_alignment, int) or sequence_alignment <= 0:
+        raise ValueError("sequence_alignment must be a positive integer")
+    alignment = max(sequence_alignment, 64 * cp_size)
+    if alignment % (64 * cp_size):
+        raise ValueError("sequence_alignment must be divisible by 64 * cp_size")
+    return alignment
 
 
 class QwenVLMDataCollator:
@@ -267,3 +320,24 @@ class QwenVLMParallelBatch(OmniParallelBatch, RuntimeInputAdapter):
         """Provide shifted targets without depending on the selected model loss adapter."""
         loss_inputs["shift_labels"] = targets
         loss_inputs["loss_mask"] = targets.ne(-100)
+
+
+class QwenHFVLMParallelBatch(QwenVLMParallelBatch):
+    """Adapt single-conversation HF batches to the shared Qwen decoder layout."""
+
+    def __init__(self, *, mesh_context: Any, device: Any, sequence_alignment: int = 128, **kwargs: Any) -> None:
+        """Keep whole GDN chunks on each CP rank."""
+        if mesh_context.sequence_parallel:
+            raise NotImplementedError("Qwen HF VLM CP requires SP=false")
+        super().__init__(mesh_context=mesh_context, device=device,
+                         sequence_alignment=tail_alignment(sequence_alignment, mesh_context.cp_size), **kwargs)
+
+    def _pad(self, source: Mapping[str, Any]) -> dict[str, Any]:
+        """Collapse EOD turn boundaries before the shared row validation and padding."""
+        ids = source["input_ids"]
+        if ids.ndim != 2 or ids.shape[0] != 1 or ids.shape[1] < 1:
+            raise ValueError("Qwen VLM CP requires one nonempty conversation")
+        boundaries = source.get("cu_seq_lens")
+        if boundaries is not None:
+            source = dict(source, cu_seq_lens=boundaries.new_tensor([0, ids.shape[1]]))
+        return super()._pad(source)
