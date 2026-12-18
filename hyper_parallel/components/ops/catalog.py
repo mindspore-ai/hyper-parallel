@@ -19,6 +19,7 @@ from .impl.block_sparse_attention import register_block_sparse_attention
 from .impl.block_sparse_mla import register_block_sparse_mla
 from .impl.pooled_indexer import register_pooled_indexer
 from .impl.pooled_indexer_kl import register_pooled_indexer_kl
+from .impl.sparse_block_teacher import register_sparse_block_teacher
 from .impl.attention import register_attention
 from .impl.causal_conv1d import register_causal_conv1d
 from .impl.dsa.indexer import register_dsa_indexer
@@ -58,6 +59,7 @@ register_dsa_indexer_kl(builtin_registry)
 register_block_sparse_attention(builtin_registry)
 register_block_sparse_mla(builtin_registry)
 register_pooled_indexer_kl(builtin_registry)
+register_sparse_block_teacher(builtin_registry)
 register_pooled_indexer(builtin_registry)
 apply_auto_policy(builtin_registry)
 builtin_registry.seal()

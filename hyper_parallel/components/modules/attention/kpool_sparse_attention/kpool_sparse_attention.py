@@ -131,12 +131,19 @@ class KPoolSparseAttentionModule(nn.Module):
         return query, bank, index
 
     def project_query(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Produce absorbed main Q and the latent used by indexer Q."""
+        """Produce absorbed main Q and the latent used by indexer Q.
+
+        Args:
+            hidden_states: Local activations of shape [B, S, hidden_size].
+        """
         batch, length = hidden_states.shape[:2]
         latent = self.q_a_layernorm(self.q_a_proj(hidden_states))
         query = self.q_b_proj(latent).reshape(batch, length, -1, self.qk_head_dim)
         weights = self.kv_b_proj.weight.reshape(-1, self.qk_head_dim+self.v_head_dim, self.kv_lora_rank)
         query = torch.einsum('bshd,hdc->bshc', query, weights[:, :self.qk_head_dim])
+        # Let MLA and its teacher share the same contiguous projection.
+        if not self.skip_topk and self.training and self.indexer_loss_coeff > 0 and torch.is_grad_enabled():
+            query = query.contiguous()
         return query, latent
 
     def project_key_value(self, hidden_states: torch.Tensor) -> torch.Tensor:

@@ -21,7 +21,7 @@ import torch
 from torch import nn
 
 from hyper_parallel.components.functional.sparse_flash_mla import CSATNDPlan
-from hyper_parallel.components.ops.impl.pooled_indexer_kl import sparse_block_teacher
+from hyper_parallel.components.ops import sparse_block_teacher
 
 
 class PooledBlockTeacher(nn.Module):

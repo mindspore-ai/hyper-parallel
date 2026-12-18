@@ -32,6 +32,7 @@ FAMILY_BUILDERS: dict[str, Callable[..., list[PrecisionCase]]] = {
     "block_sparse_attention": pooled_cases,
     "block_sparse_mla": pooled_cases,
     "pooled_indexer_kl": pooled_cases,
+    "sparse_block_teacher": pooled_cases,
     "rms_norm": pointwise_cases,
     "swiglu": pointwise_cases,
     "rope": pointwise_cases,
@@ -61,7 +62,7 @@ def backend_precision_dtypes(family: str, backend: str) -> tuple[torch.dtype, ..
     three training dtypes. CUDA grouped_mm only accepts BF16.
     """
     if family in ("pooled_indexer", "block_sparse_attention",
-                  "block_sparse_mla", "pooled_indexer_kl"):
+                  "block_sparse_mla", "pooled_indexer_kl", "sparse_block_teacher"):
         return (torch.float16, torch.bfloat16) if backend == "cann" else (
             torch.float32, torch.float16, torch.bfloat16)
     if backend == "torch_grouped_mm":
