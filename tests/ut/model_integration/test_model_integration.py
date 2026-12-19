@@ -41,8 +41,8 @@ from hyper_parallel.models.deepseek_v41.adapter.validation.shared_state_trace im
     begin_shared_state_trace,
     finish_shared_state_trace,
 )
-from hyper_parallel.models.qwen3_5_moe.adapter.registration import QWEN3_5_MOE_ADAPTER_SPEC
-from hyper_parallel.models.qwen3_5_moe.vlm_cp import QwenVLMParallelBatch
+from hyper_parallel.models.qwen3_5_moe.qwen3_5_moe_spec import QWEN3_5_MOE_SPEC
+from hyper_parallel.models.qwen3_5.components.vlm_cp import QwenHFVLMParallelBatch
 from hyper_parallel.tools.model_integration.checkpoint_coverage import build_checkpoint_coverage
 from hyper_parallel.tools.model_integration.data_contract import (
     modality_gradient_parameters,
@@ -745,7 +745,7 @@ class TestModelIntegrationContracts(unittest.TestCase):
 
     def test_qwen_moe_vlm_input_identity_is_invariant_to_cp(self) -> None:
         """Hash replicated Qwen images once and rebuild the logical sequence."""
-        validation_spec = QWEN3_5_MOE_ADAPTER_SPEC.validation()
+        validation_spec = QWEN3_5_MOE_SPEC.validation()
         batch = {
             "input_ids": torch.arange(128).view(1, -1),
             "labels": torch.arange(128).view(1, -1),
@@ -758,7 +758,7 @@ class TestModelIntegrationContracts(unittest.TestCase):
             payloads = []
             for cp_rank in range(cp_size):
                 mesh = SimpleNamespace(cp_size=cp_size, cp_rank=cp_rank, tp_size=1, sequence_parallel=False)
-                batcher = QwenVLMParallelBatch(
+                batcher = QwenHFVLMParallelBatch(
                     mesh_context=mesh,
                     device="cpu",
                     dataloader_context=DataLoaderParallelContext(

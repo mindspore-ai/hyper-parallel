@@ -1,0 +1,128 @@
+# Qwen3.5-MoE VLM training recipe — single card smoke and multi-card share the
+# same configuration; the HP module families select members from the accelerator
+# and fsdp_config topology at build time.
+#
+# Vision tower: FSDP only. Decoder: FSDP; context parallelism is opt-in through
+# accelerator.cp_size (see README 5.4 for the supported CP degrees).
+
+model:
+  _target_: hyper_parallel.models.qwen3_5.components.vlm.build_hf_qwen_vlm
+  pretrained_model_name_or_path: /path/to/qwen3_5_moe_vlm_checkpoint
+  torch_dtype: bfloat16
+  attn_implementation: sdpa
+  force_hf: true
+
+training:
+  epochs: 1
+  max_steps: 20
+  global_batch_size: 1
+  micro_batch_size: 1
+  backend: hccl
+  init_device: meta
+  loss_aggregation: token_weighted
+  max_grad_norm: 1.0
+  seed: 42
+  enable_full_determinism: true
+
+accelerator:
+  tp_size: 1
+  cp_size: 1
+  ep_size: 1
+  pp_size: 1
+  sequence_parallel: false
+  loss_parallel: false
+
+fsdp_config:
+  wrapper_class:
+    - Qwen3_5MoeDecoderLayer
+    - Embedding
+    - Qwen3_5MoeVisionBlock
+  dp_shard_size: 1
+  mix_precision:
+    param_dtype: bfloat16
+    reduce_dtype: float32
+  replicate_params: []
+  reshard_after_forward: true
+
+plan_overrides:
+  - match: "model.language_model.layers.*.linear_attn"
+    replace:
+      kind: module
+      source_type: transformers.models.qwen3_5_moe.modeling_qwen3_5_moe.Qwen3_5MoeGatedDeltaNet
+      exact_type: true
+      implementation:
+        _target_: hyper_parallel.components.modules.GatedDeltaNet
+        backend: ascendc
+        conv_backend: ascendc
+        ulysses_degree: null
+  # Full attention keeps the HF forward at CP=1 and exchanges heads under CP.
+  - match: "model.language_model.layers.*.self_attn.forward"
+    when: cp
+    replace:
+      kind: method
+      implementation: hyper_parallel.models.qwen3_5.components.vlm_cp.qwen_hf_sdpa_cp_wrapper
+  - match: "model.language_model.layers.*.mlp.experts"
+    replace:
+      kind: module
+      source_type: transformers.models.qwen3_5_moe.modeling_qwen3_5_moe.Qwen3_5MoeExperts
+      exact_type: true
+      implementation:
+        _target_: hyper_parallel.components.modules.GroupedExperts
+
+mixed_precision:
+  enabled: false
+activation_checkpoint:
+  mode: 'off'
+compile:
+  enabled: false
+
+dataset:
+  training_mode: sft
+  model_assets:
+    _target_: hyper_parallel.data.omni.build_auto_processor
+    pretrained_model_name_or_path: /path/to/qwen3_5_moe_vlm_checkpoint
+    local_files_only: true
+  _target_: hyper_parallel.data.omni.build_online_omni_mapping_dataset
+  # JSONL messages with image paths; relative paths resolve against the file.
+  data_path: /path/to/qwen3_5_vlm_data.jsonl
+  data_config:
+    max_seq_len: 2048
+  data_transform:
+    _target_: hyper_parallel.data.omni.AutoProcessorTransform
+
+dataloader:
+  _target_: hyper_parallel.data.batching.FixedBatchDataLoader
+  collate_fn:
+    _target_: hyper_parallel.data.batching.build_omni_collate_fn
+    # Unpacked conversations: pad only to the real row length, never a fixed tail.
+    pad_to_length: false
+  get_batch:
+    _target_: hyper_parallel.models.qwen3_5.components.vlm_cp.QwenHFVLMParallelBatch
+    sequence_alignment: 128
+  batch_size: 1
+  sampler_type: cyclic
+
+optimizer:
+  _target_: hyper_parallel.components.optim.AdamW
+  # A single card cannot hold both the FP32 master copy and Adam moments for
+  # a 4B-class checkpoint; multi-card runs can turn this back on.
+  fp32_main_params: false
+  no_decay_params: [bias, norm, ln_]
+  adamw_config:
+    adamw_lr: 1.0e-5
+    adamw_weight_decay: 0.01
+    adamw_betas: [0.9, 0.95]
+    adamw_eps: 1.0e-8
+
+lr_scheduler:
+  _target_: hyper_parallel.components.optim.MultiLRScheduler
+  lr_decay_style: cosine
+  lr_config:
+    lr: 1.0e-5
+    lr_warmup_steps: 0
+    min_lr: 1.0e-6
+
+checkpoint:
+  save_ckpt: false
+  save_hf_weights: false
+  checkpoint_dir: ./outputs/qwen3_5_moe_vlm/checkpoints
