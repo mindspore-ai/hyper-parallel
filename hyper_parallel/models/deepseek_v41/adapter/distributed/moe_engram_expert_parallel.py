@@ -68,8 +68,7 @@ def _deepseek_v41_grouped_expert_forward(
         experts.gate_up_proj.transpose(1, 2),
         group_list=group_list,
     )
-    # Cast the packed projections once; the shared helper's casts are then no-ops.
-    gate, up = gate_up.float().chunk(2, dim=-1)
+    gate, up = gate_up.chunk(2, dim=-1)
     intermediate = deepseek_v41_swiglu(gate, up, experts.limit)
     return grouped_matmul(  # pylint: disable=not-callable
         intermediate.to(hidden_states.dtype),
