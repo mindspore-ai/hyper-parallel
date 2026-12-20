@@ -184,6 +184,20 @@ def _resolve_ns_coefficients(
     raise ValueError(f"ns_variant must be 'legacy', 'asym5', or 'custom', got {ns_variant!r}")
 
 
+def _use_direct_ns_product(ns_inputs: torch.Tensor) -> bool:
+    """Avoid a large output copy only for plain BF16 NPU inputs outside autocast."""
+    # Some backends materialize a separate product even for out=. For smaller
+    # matrices, keep reusing the buffer to avoid allocation overhead.
+    return (
+        ns_inputs.__class__ is torch.Tensor
+        and ns_inputs.numel() >= 4 * 1024 * 1024
+        and ns_inputs.dtype == torch.bfloat16
+        and ns_inputs.device.type == "npu"
+        and not ns_inputs.requires_grad
+        and not torch.is_autocast_enabled("npu")
+    )
+
+
 def zeropower_via_newtonschulz5(
         ns_inputs: torch.Tensor,
         steps: int,
@@ -214,7 +228,8 @@ def zeropower_via_newtonschulz5(
     n_size = mat_x.size(-2)
     buf_a = torch.empty(mat_x.shape[:-2] + (n_size, n_size), dtype=mat_x.dtype, device=mat_x.device)
     buf_b = torch.empty_like(buf_a)
-    buf_c = torch.empty(mat_x.shape, dtype=mat_x.dtype, device=mat_x.device)
+    use_product = _use_direct_ns_product(ns_inputs)
+    buf_c = None if use_product else torch.empty(mat_x.shape, dtype=mat_x.dtype, device=mat_x.device)
 
     step_coeffs = _resolve_ns_coefficients(steps, ns_variant, ns_coefficients)
 
@@ -224,8 +239,18 @@ def zeropower_via_newtonschulz5(
         buf_a.mul_(coeff_b)
         buf_b.mul_(coeff_c)
         buf_a.add_(buf_b)
-        torch.matmul(buf_a, mat_x, out=buf_c)
-        mat_x.mul_(coeff_a).add_(buf_c)
+        if buf_c is None:
+            product = torch.matmul(buf_a, mat_x)
+            # A backend can compute in another dtype. Preserve the rounding
+            # performed by the original out= buffer before the in-place add.
+            if product.dtype != mat_x.dtype:
+                product = product.to(mat_x.dtype)
+        else:
+            torch.matmul(buf_a, mat_x, out=buf_c)
+            product = buf_c
+        mat_x.mul_(coeff_a).add_(product)
+        # Release the temporary before computing the next iteration's product.
+        del product
 
     del buf_a, buf_b, buf_c
 

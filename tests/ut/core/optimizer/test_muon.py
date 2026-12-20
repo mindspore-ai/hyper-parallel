@@ -32,6 +32,7 @@ from hyper_parallel.core.optimizer.muon import (
     NSInputTransform,
     _NS_ASYM5_COEFFS,
     _NS_LEGACY_COEFFS,
+    _use_direct_ns_product,
     zeropower_via_newtonschulz5,
 )
 from hyper_parallel.core.optimizer.muon_shard import (
@@ -186,6 +187,80 @@ def test_native_ns_coefficient_resolution_preserves_updates(variant: str, steps:
         inputs, steps=len(coefficients), ns_variant="custom", ns_coefficients=coefficients,
     )
     actual = zeropower_via_newtonschulz5(inputs, steps=steps, ns_variant=variant)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_native_ns_direct_product_guard() -> None:
+    """Feature: Native NS output selection.
+
+    Description: Check the BF16 size threshold and fallbacks using storage-free tensors.
+    Expectation: Only plain, large NPU inputs without gradients or autocast qualify.
+    """
+    size = 4 * 1024 * 1024
+    large = torch.empty(size, dtype=torch.bfloat16, device="meta")
+    small = large[:-1]
+    fp32 = large.float()
+    tracked = large.detach().requires_grad_()
+    parameter = torch.nn.Parameter(large, requires_grad=False)
+    assert not _use_direct_ns_product(large), f"expected fallback for device={large.device}, got direct product"
+    with patch.object(torch.Tensor, "device", MagicMock(type="npu")), patch.object(
+        torch, "is_autocast_enabled", return_value=False,
+    ) as autocast:
+        assert _use_direct_ns_product(large), f"expected direct product at size={size}, got fallback"
+        autocast.assert_called_once_with("npu")
+        for value in (small, fp32, tracked, parameter):
+            assert not _use_direct_ns_product(value), (
+                f"expected fallback, got direct product for type={type(value)}, size={value.numel()}, "
+                f"dtype={value.dtype}, requires_grad={value.requires_grad}"
+            )
+        autocast.return_value = True
+        assert not _use_direct_ns_product(large), f"expected fallback for autocast={autocast.return_value}, got direct"
+
+
+@pytest.mark.parametrize("shape", [(2, 4, 8), (2, 8, 4), (4, 4)])
+@pytest.mark.parametrize("steps", [0, 1, 5])
+def test_native_ns_direct_product_matches_preallocated(shape: Tuple[int, ...], steps: int) -> None:
+    """Feature: Native NS matrix products.
+
+    Description: Compare both buffer choices with the same CPU inputs and coefficient sequence.
+    Expectation: Only the third matmul drops out=, and input bytes and output layout are preserved.
+    """
+    inputs = torch.randn(shape, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(17))
+    original = inputs.clone()
+    expected = zeropower_via_newtonschulz5(inputs, steps)
+    with patch("hyper_parallel.core.optimizer.muon._use_direct_ns_product", return_value=True), patch.object(
+        torch, "matmul", wraps=torch.matmul,
+    ) as matmul:
+        actual = zeropower_via_newtonschulz5(inputs, steps)
+    buffered = ["out" in entry.kwargs for entry in matmul.call_args_list]
+    pattern = [True, True, False] * steps
+    assert buffered == pattern, f"expected out= pattern {pattern}, got {buffered}"
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0, check_stride=True)
+    torch.testing.assert_close(inputs, original, atol=0, rtol=0)
+
+
+def test_native_ns_direct_product_rounds_before_add() -> None:
+    """Feature: Native NS mixed-precision output.
+
+    Description: Return a half-precision third product near a BF16 rounding boundary.
+    Expectation: Both buffer strategies round to the update dtype before addition.
+    """
+    inputs = torch.tensor([[1.0, 0.0]], dtype=torch.bfloat16)
+    matmul = torch.matmul
+
+    def mixed_matmul(left: torch.Tensor, right: torch.Tensor, *, out=None) -> torch.Tensor:
+        if right.shape[-1] == 1:
+            return matmul(left, right, out=out)
+        # This FP16 value rounds to 1 + 1/128 in BF16. Adding one before
+        # the conversion would round the sum up instead of down.
+        product = torch.full_like(right, 1 + 11 / 1024, dtype=torch.float16)
+        return product if out is None else out.copy_(product)
+
+    with patch.object(torch, "matmul", mixed_matmul):
+        kwargs = {"steps": 1, "ns_variant": "custom", "ns_coefficients": [(1.0, 0.0, 0.0)]}
+        expected = zeropower_via_newtonschulz5(inputs, **kwargs)
+        with patch("hyper_parallel.core.optimizer.muon._use_direct_ns_product", return_value=True):
+            actual = zeropower_via_newtonschulz5(inputs, **kwargs)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
