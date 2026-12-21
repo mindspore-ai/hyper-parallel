@@ -1425,13 +1425,16 @@ class Platform:
         raise NotImplementedError("Platform subclasses must implement swap_wrapper")
 
     @staticmethod
-    def swap_tensor_wrapper(target, tag=None, group_swap=False):
+    def swap_tensor_wrapper(target: Any, tag: Optional[str] = None, group_swap: bool = False,
+                            *, pinned_pool: Optional[Any] = None) -> Any:
         """Register target tensors into the current swap group.
 
         Args:
             target: A tensor or nested container of tensors to register.
             tag: Optional debug tag associated with the wrapped tensors.
             group_swap (bool, optional): Whether tensors participate in group copy fusion. Default: ``False``.
+            pinned_pool: Optional PinnedMemoryPool shared by explicitly swapped tensors.
+                Packed group copies keep their own staging buffers.
 
         Returns:
             The original target structure, unchanged semantically.
