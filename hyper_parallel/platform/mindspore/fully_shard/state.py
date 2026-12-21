@@ -467,7 +467,16 @@ class MindSporeHSDPStateV2(HSDPState):
 
         groups_by_comm = defaultdict(list)
         for hsdp_param in params_to_reduce:
-            if self._should_run_all_reduce(hsdp_param):
+            # An optimizer may consume the completed shard directly and do
+            # its own replica reduction. Do not also queue a fused all-reduce.
+            reducer = getattr(hsdp_param.sharded_param, "_hsdp_replica_reducer", None)
+            if reducer is not None:
+                if self._resolve_reduce_op() != ops.ReduceOp.SUM:
+                    raise RuntimeError("A replica reducer requires SUM gradients.")
+                if not self.requires_all_reduce and getattr(reducer, "microbatches", 1) == 1:
+                    raise RuntimeError("The replica reducer does not support deferred synchronization.")
+                groups_by_comm[None].append(hsdp_param)
+            elif self._should_run_all_reduce(hsdp_param):
                 replicate_group = hsdp_param.unsharded_group_info.group
                 key = id(replicate_group) if replicate_group is not None else None
                 groups_by_comm[key].append(hsdp_param)
