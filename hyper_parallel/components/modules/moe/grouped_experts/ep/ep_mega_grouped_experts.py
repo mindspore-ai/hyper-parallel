@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+import torch
 from torch import Tensor, nn
 
 from hyper_parallel.trainer.runtime.monitor.interface import report_statistics
@@ -35,7 +36,8 @@ class _MegaExpertsRuntime:
 
     def __init__(self, config: Any, *, dispatch_mode: str = "push",
                  initial_capacity_factor: float | None = None,
-                 capacity_growth_factor: float | None = None) -> None:
+                 capacity_growth_factor: float | None = None,
+                 execution_options: dict | None = None) -> None:
         """Record algorithm facts and the existing Mega transport options."""
         if config.top_k is None:
             raise ValueError("MegaKernel requires config.top_k from the model or explicit standalone config")
@@ -48,6 +50,14 @@ class _MegaExpertsRuntime:
         self.config = config
         self.tuning = {"dispatch_mode": dispatch_mode, "initial_capacity_factor": initial_capacity_factor,
                        "capacity_growth_factor": capacity_growth_factor}
+        self.hot_options = dict(execution_options or {})
+        if self.hot_options:
+            if (dispatch_mode != "push" or self.hot_options.get("precision") != "mxfp8"
+                    or set(self.hot_options) != {"precision", "replica_slots_per_rank", "device_route_token_bound"}
+                    or any(type(value) is not int or value <= 0 for key, value in self.hot_options.items()
+                           if key != "precision")):
+                raise ValueError("HotReplica requires MXFP8 Push, positive replica_slots_per_rank "
+                                 "and device_route_token_bound")
         self.executor = None
 
     def configure(self, group: Any) -> None:
@@ -63,6 +73,26 @@ class _MegaExpertsRuntime:
         from hyper_multicore.experimental import MegaMoeTuningOptions  # pylint: disable=C0415
 
         config = self.config
+        if self.hot_options:
+            # The optional extension owns both replica placement and token transport.
+            from hyper_multicore import MegaMoeRecomputeOptions
+            from hyper_multicore.experimental import HotReplicaPlanner
+
+            self.executor = MegaMoeExperts(
+                hidden_size=config.hidden_size, intermediate_size=config.intermediate_size,
+                num_experts=config.num_experts, top_k=config.top_k, ep_group=group, precision="mxfp8",
+                activation=SwiGLUParameters(clamp_limit=config.swiglu_limit),
+                numerics_options=MegaMoeNumericsOptions(partial_weight_grad_dtype="float32",
+                                                        apply_probs_before_fc2=True),
+                recompute_options=MegaMoeRecomputeOptions(permute=True),
+                tuning_options=MegaMoeTuningOptions(
+                    **self.tuning, route_mode="bounded_device",
+                    device_route_token_bound=self.hot_options["device_route_token_bound"],
+                    forward_dispatch_dtype="mxfp8", backward_dispatch_dtype="mxfp8",
+                    expert_placement=HotReplicaPlanner(replica_slots_per_rank=self.hot_options["replica_slots_per_rank"]),
+                ),
+            )
+            return
         executor = MegaMoeExperts(
             hidden_size=config.hidden_size, intermediate_size=config.intermediate_size,
             num_experts=config.num_experts, top_k=config.top_k, ep_group=group,
@@ -82,10 +112,25 @@ class _MegaExpertsRuntime:
         """Pass current canonical weights directly; the native executor infers EOI layout."""
         if self.executor is None:
             raise RuntimeError("prepare_module_runtimes must run before MegaKernel forward")
+        if self.hot_options:
+            gate_up, down = (self._mx_root(weight) for weight in (gate_up, down))
         return self.executor(
             hidden, ids, weights,
             expert_weights=(gate_up, down),
         )
+
+    @staticmethod
+    def _mx_root(weight: Tensor) -> Tensor:
+        """Create the upstream FP32 EIO root and preserve the FSDP gradient edge."""
+        import torch_npu
+
+        root = weight.mT.contiguous().float()
+        row, row_scale, col, col_scale = torch_npu.npu_dynamic_mx_quant_with_dual_axis(
+            root.detach().bfloat16(), dst_type=torch.float8_e4m3fn, scale_alg=1,
+        )[:4]
+        root.row_data, root.row_scale = row, row_scale.view(torch.uint8)
+        root.col_data, root.col_scale = col, col_scale.view(torch.uint8)
+        return root
 
     @staticmethod
     def share(runtimes: list["_MegaExpertsRuntime"]) -> None:
@@ -120,7 +165,8 @@ class EPMegaGroupedExperts(GroupedExpertsModule):
     def __init__(self, *, config: GroupedExpertsConfig | None = None, module: nn.Module | None = None,
                  module_fqn: str = "", context: Mapping[str, Any] | None = None,
                  dispatch_mode: str = "push", initial_capacity_factor: float | None = None,
-                 capacity_growth_factor: float | None = None) -> None:
+                 capacity_growth_factor: float | None = None,
+                 execution_options: dict | None = None) -> None:
         """Adopt canonical state and record a parameterless native runtime holder.
 
         Args:
@@ -131,11 +177,12 @@ class EPMegaGroupedExperts(GroupedExpertsModule):
             dispatch_mode: Existing Mega push or pull transport policy.
             initial_capacity_factor: Optional push receive-capacity factor.
             capacity_growth_factor: Optional push growth factor.
+            execution_options: Explicit MXFP8 HotReplica configuration, otherwise native BF16.
         """
         super().__init__(config=config, module=module, module_fqn=module_fqn, context=context)
         self._runtime = _MegaExpertsRuntime(
             self.config, dispatch_mode=dispatch_mode, initial_capacity_factor=initial_capacity_factor,
-            capacity_growth_factor=capacity_growth_factor,
+            capacity_growth_factor=capacity_growth_factor, execution_options=execution_options,
         )
         self._ep_group: Any = None
         self._parallel_bound = False
@@ -173,7 +220,7 @@ class EPMegaGroupedExperts(GroupedExpertsModule):
         if not self._parallel_bound:
             raise RuntimeError("bind_parallel must run before preparing MegaKernel runtimes")
         return (type(self), self._ep_group, config, self.gate_up_proj.device, self.gate_up_proj.dtype,
-                tuple(self._runtime.tuning.items()))
+                tuple(self._runtime.tuning.items()), tuple(sorted(self._runtime.hot_options.items())))
 
     def _bound_runtime(self) -> tuple[_MegaExpertsRuntime, Any]:
         """Return the native holder and EP group after parallel binding."""

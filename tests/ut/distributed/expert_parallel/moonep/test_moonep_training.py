@@ -183,7 +183,7 @@ def make_delivery(fused: bool = False) -> tuple:
     views = tuple(p.transpose(1, 2) for p in weights)
     executor = types.SimpleNamespace(
         owner=owner, read_weights=lambda: views, gradient_accumulation_fusion=fused,
-        ranks=1, group=None, rank=0, home_count=1, replica_capacity=1,
+        ranks=1, group=None, weight_group=None, rank=0, home_count=1, replica_capacity=1,
     )
     extension = make_module_hook_owner(executor, types.SimpleNamespace())
     executor.gradient_owner = extension
@@ -280,6 +280,28 @@ class TestPreReduceDelivery(unittest.TestCase):
                     self.assertEqual(event.wait.call_count, 2)
         self.assertEqual(work.wait.call_count, 2)
         backend.Stream.assert_called_once()
+
+    def test_sharded_async_return_needs_local_fp32_accumulation(self):
+        """A sharded final microbatch must use its direct exchange."""
+        _, params, state, _, owner, _, _, _ = make_delivery(True)
+        owner.execution_binding.replica_planner = "k64_peer"
+        owner.execution_binding.defer_replica_gradients = True
+        owner.precision = "mxfp8"
+        for param in params:
+            param.shard_world_size = 2
+            param.replicate_world_size = 1
+            param.unsharded_accumulated_grad = torch.ones(2, dtype=torch.float32)
+        replica = SimpleNamespace(device=SimpleNamespace(type="npu"), dtype=torch.float32)
+        delivery = SimpleNamespace(ready=object(), home=None, replicas=(replica, replica),
+                                   plan=SimpleNamespace(any_migration=True))
+        state.scheduler_ctx.defer_grad_finalize = False
+        state.reduce_grads = False
+        self.assertTrue(owner._can_defer_return(state, tuple(params), delivery))
+        state.reduce_grads = True
+        self.assertFalse(owner._can_defer_return(state, tuple(params), delivery))
+        state.reduce_grads = False
+        params[0].unsharded_accumulated_grad = None
+        self.assertFalse(owner._can_defer_return(state, tuple(params), delivery))
 
     def test_three_no_sync_then_one_reduce(self):
         """Four invocations keep every prior g contribution and reduce only once."""

@@ -68,24 +68,30 @@ def _can_pack_directly(parameter: Any, gradient: torch.Tensor) -> bool:
     return gradient.shape == torch.Size(shape)
 
 
-def supports_direct_exchange(parameters: list) -> bool:
+def supports_direct_exchange(parameters: list, *, expert_axis=False) -> bool:
     """Check restored weights before the forward plan needs the gradient receive splits."""
+    if expert_axis and parameters and all(p.hsdp_placement.dim == 0 for p in parameters):
+        # The K64 manifest retains the logical ID of every guest. This is
+        # required to select the final EFS owner when experts are sharded.
+        min_dim = 0
+    else:
+        min_dim = 1
     return len(parameters) == 2 and all(
         param.shard_world_size == 2 and param.sharded_param.requires_grad
-        and param.hsdp_placement.dim > 0 and param.reduce_comm_dtype() == torch.float32
+        and param.hsdp_placement.dim >= min_dim and param.reduce_comm_dtype() == torch.float32
         and _can_pack_directly(param, local_tensor(param.unsharded_param))
         for param in parameters
     )
 
 
-def can_merge_into_bucket(parameters: tuple) -> bool:
+def can_merge_into_bucket(parameters: tuple, *, expert_axis=False) -> bool:
     """Preserve accumulation precision and keep the full expert axis in every shard."""
     if not parameters or parameters[0].shard_world_size <= 1:
         return False
     for parameter in parameters:
         grad = parameter.unsharded_accumulated_grad_data
         if (grad is None or grad.dtype != torch.float32 or parameter.reduce_comm_dtype(grad) != grad.dtype
-                or parameter.unsharded_param.grad is not None or parameter.hsdp_placement.dim <= 0
+                or parameter.unsharded_param.grad is not None or (parameter.hsdp_placement.dim <= 0 and not expert_axis)
                 or not _can_pack_directly(parameter, local_tensor(grad))):
             return False
     return True

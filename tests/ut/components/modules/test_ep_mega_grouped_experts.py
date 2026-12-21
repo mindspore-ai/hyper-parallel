@@ -100,12 +100,31 @@ class TestEPMegaGroupedExperts(unittest.TestCase):
         package = ModuleType("hyper_multicore")
         package.MegaMoeExperts = _Executor
         package.MegaMoeNumericsOptions = SimpleNamespace
+        package.MegaMoeRecomputeOptions = SimpleNamespace
         package.SwiGLUParameters = SimpleNamespace
         experimental = ModuleType("hyper_multicore.experimental")
         experimental.MegaMoeTuningOptions = SimpleNamespace
+        experimental.HotReplicaPlanner = SimpleNamespace
         self.addCleanup(patch.stopall)
         patch.dict(sys.modules, {"hyper_multicore": package, "hyper_multicore.experimental": experimental}).start()
         _Executor.shared.clear()
+
+    def test_mxfp8_hot_replica_selection(self) -> None:
+        """Use the same canonical parameters and select the native HotReplica planner."""
+        options = dict(precision="mxfp8", replica_slots_per_rank=2, device_route_token_bound=4096)
+        module = GroupedExperts(config=self.config, megakernel=True, context={"ep_size": 2},
+                                execution_options=options)
+        self._bind(module)
+        prepare_module_runtimes(module)
+        native = _Executor.shared[-1][0].options
+        self.assertEqual(native["precision"], "mxfp8")
+        self.assertEqual(native["tuning_options"].expert_placement.replica_slots_per_rank, 2)
+        self.assertTrue(native["recompute_options"].permute)
+        self.assertEqual(native["tuning_options"].device_route_token_bound, 4096)
+        close_module_runtimes(module)
+        with self.assertRaisesRegex(ValueError, "HotReplica"):
+            GroupedExperts(config=self.config, megakernel=True, context={"ep_size": 2},
+                           execution_options={**options, "replica_slots_per_rank": 0})
 
     @staticmethod
     def _bind(module: EPMegaGroupedExperts, *, ep: int = 2, tp: int = 1, pp: int = 1,

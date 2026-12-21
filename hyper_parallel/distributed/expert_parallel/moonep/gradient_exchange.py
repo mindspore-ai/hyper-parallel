@@ -199,11 +199,10 @@ class AllToAllExpertGradientExchange:
         offset = 0
         for part in shards:
             width = part.size // part.shape[0]
-            output[:, offset:offset + width].view(count, *part.shape[1:]).copy_(
-                part.replicas.narrow(0, start, count).narrow(
-                    part.dim, shard * part.shape[part.dim], part.shape[part.dim]
-                )
-            )
+            source = part.replicas.narrow(0, start, count)
+            if part.dim != 0:
+                source = source.narrow(part.dim, shard * part.shape[part.dim], part.shape[part.dim])
+            output[:, offset:offset + width].view(count, *part.shape[1:]).copy_(source)
             offset += width
 
     @staticmethod
@@ -224,7 +223,24 @@ class AllToAllExpertGradientExchange:
         receive_rows: tuple[tuple[int, ...], ...],
     ) -> None:
         size = output.numel()
-        row_width = size // plan.home_count
+        rows_per_shard = shards[0].shape[0]
+        row_width = size // rows_per_shard
+        if shards[0].dim == 0:
+            if plan.home_count != 2 * rows_per_shard or any(part.dim != 0 for part in shards):
+                raise ValueError("Direct expert-axis exchange requires two equal contiguous expert shards")
+            # The receive table is sorted by logical expert. Each EP owner's
+            # two EFS intervals are contiguous so no payload permutation is needed.
+            counts = [[0, 0] for _ in self.ranks]
+            for dst, expert in plan.guest_sources:
+                if dst == self.ep:
+                    owner, slot = divmod(expert, plan.home_count)
+                    counts[owner][slot // rows_per_shard] += 1
+            if [sum(pair) for pair in counts] != list(plan.weight_recv):
+                raise ValueError("Missing logical expert IDs for direct gradient routing")
+            receive_rows = tuple(tuple(row % rows_per_shard for row in rows
+                                       if row // rows_per_shard == self.shard) for rows in receive_rows)
+        else:
+            counts = None
         peer_shard = 1 - self.shard
         partner = self.peers.index((self.ep, peer_shard))
         wire_dtype = torch.bfloat16 if all(part.replicas.dtype == torch.bfloat16 for part in shards) else torch.float32
@@ -234,7 +250,8 @@ class AllToAllExpertGradientExchange:
             elements = rows * row_width
             return (elements + lanes - 1) // lanes * lanes
 
-        out_sizes = [replica_elements(plan.weight_recv[ep]) for ep, _ in self.peers]
+        out_sizes = [replica_elements(plan.weight_recv[ep] if counts is None else counts[ep][shard])
+                     for ep, shard in self.peers]
         in_sizes = [replica_elements(len(rows)) for rows in receive_rows]
         # Source-owned scaling can be set after forward. The EFS partner
         # receives the FP32 shard and scales bitwise even on a BF16 wire.
@@ -254,9 +271,10 @@ class AllToAllExpertGradientExchange:
                         else:
                             scalar.fill_(1.0 if part.scale is None else part.scale)
             elif buffer.numel():
-                count = plan.weight_recv[ep]
+                count = plan.weight_recv[ep] if counts is None else counts[ep][shard]
+                start = starts[ep] + (counts[ep][0] if counts is not None and shard else 0)
                 elements = count * row_width
-                self._pack_replicas(buffer[:elements].view(count, row_width), shards, starts[ep], count, shard)
+                self._pack_replicas(buffer[:elements].view(count, row_width), shards, start, count, shard)
                 if buffer.numel() > elements:
                     buffer[elements:].zero_()
         work = dist.all_to_all_single(incoming, outgoing, in_sizes, out_sizes, group=self.group, async_op=True)

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Replica axis prefetch must not change the BF16 path or resubmit a replayed axis."""
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -47,6 +48,90 @@ class TestReplicaPrefetch(unittest.TestCase):
                 self.assertNotIn(axis, lease.mx_axes)
         self.assertTrue(lease.consumed)
         self.assertEqual(seen, [(False, True)] * 2 + [(True, False)] * 2)
+
+    def test_k64_weight_fences_follow_axes_with_or_without_fsdp_lookahead(self):
+        for prefetched in (False, True):
+            with self.subTest(prefetched=prefetched):
+                resources = object.__new__(ep.CollectiveExpertParameterResources)
+                resources.layout = ep.MEGA_LAYOUT
+                events = []
+                resources.stream = Mock()
+                resources.stream.record_event.side_effect = lambda: len(events)
+                homes = (tuple(range(8)), None, Mock(), (torch.bfloat16,) * 2)
+                resources._submit_mxfp8_axis = Mock(return_value=homes)
+                home = torch.ones(2, 2, 2)
+                lease = ep._WeightLease(ep._WeightTableSlot(home, home), home, home, ready=None)
+                if prefetched:
+                    lease.quantized_home = homes
+                executor = SimpleNamespace(home_count=2, replica_capacity=2, cache_backward_weights=True,
+                                           replica_planner="k64")
+                plan = SimpleNamespace(any_migration=True)
+
+                def exchange(binding, placement, tensors, slots):
+                    self.assertIs(binding, executor)
+                    self.assertIs(placement, plan)
+                    self.assertEqual(slots, 4)
+                    events.append(tensors)
+                    return tensors
+
+                resources.exchange_mxfp8_axis = exchange
+                with patch.object(torch.npu, "stream", return_value=nullcontext()):
+                    for backward in (False, False, True):
+                        resources.prefetch_mxfp8_axis(executor, plan, lease, backward=backward)
+                self.assertEqual(events, [(0, 1, 2, 3), (4, 5, 6, 7)])
+                self.assertEqual(resources._submit_mxfp8_axis.call_count, int(not prefetched))
+                self.assertEqual(lease.mx_axes["col"][1], 1)
+                self.assertEqual(lease.mx_axes["row"][1], 2)
+                self.assertEqual(lease.slot.home_layout_read_done, 2)
+                self.assertIsNone(lease.quantized_home)
+
+    def test_dual_exchange_and_cached_backward_without_home_slot(self):
+        resources = object.__new__(ep.CollectiveExpertParameterResources)
+        resources.stream = None
+        home = (torch.ones(2, 64, 128, dtype=torch.bfloat16), torch.ones(2, 128, 64, dtype=torch.bfloat16))
+        lease = ep._WeightLease(ep._WeightTableSlot(*home), *home, ready=None)
+        executor = SimpleNamespace(home_count=2, replica_capacity=1, experts=16, cache_backward_weights=True)
+        plan = SimpleNamespace(home_count=2, weight_recv=[0] * 8, any_migration=False)
+        quantizer = Mock()
+        quantizer.quantize.side_effect = [
+            SimpleNamespace(dtype=torch.bfloat16, row_data=i, row_scale=i+1, col_data=i+2, col_scale=i+3)
+            for i in (0, 4)
+        ]
+        resources.exchange_mxfp8_axis = Mock(side_effect=lambda _e, _p, data, _s: data)
+        with patch.object(ep, "MXFP8Quantizer", return_value=quantizer):
+            resources.prefetch_mxfp8_axis(executor, plan, lease, backward=False)
+            self.assertEqual(lease.mx_axes["col"][0], (2, 3, 6, 7))
+            self.assertEqual(lease.mx_axes["row"][0], (0, 1, 4, 5))
+            cached = resources.restore_mxfp8_axes(lease.mx_axes["row"], lease.mx_axes["col"])
+            resources.prefetch_mxfp8_axis(executor, plan, cached, backward=True)
+            resources.prefetch_mxfp8_axis(executor, plan, cached, backward=False)
+            self.assertEqual(cached.home_dtype, torch.bfloat16)
+            self.assertIsNone(cached.slot)
+            cached.consumed = True
+            resources.release_expert_weight_lease(cached)
+        self.assertTrue(all(c.kwargs == dict(rowwise=True, colwise=True)
+                            for c in quantizer.quantize.call_args_list))
+        resources.exchange_mxfp8_axis.assert_called_once()
+
+    def test_dual_packing_preserves_wire_order(self):
+        executor = SimpleNamespace(cache_backward_weights=True, weight_group=None)
+        payloads = tuple(torch.arange(i * 2, dtype=torch.uint8).reshape(2, i) for i in range(1, 9))
+        exchange = ep.CollectiveExpertParameterResources.exchange_mxfp8_axis
+        for slots in ((), (1,), (1, 0)):
+            plan = SimpleNamespace(home_count=2, weight_send=[len(slots)], weight_recv=[1],
+                                   send_slots=slots, any_migration=True)
+
+            def transfer(remote, packed, *args, **kwargs):
+                self.assertEqual(packed.shape, (len(slots), 36))
+                for index, row in enumerate(slots):
+                    self.assertTrue(torch.equal(packed[index], torch.cat([value[row] for value in payloads])))
+                remote.fill_(42)
+
+            with patch.object(ep.dist, "all_to_all_single", side_effect=transfer):
+                physical = exchange(executor, plan, payloads, 3)
+            for source, result in zip(payloads, physical):
+                self.assertTrue(torch.equal(result[:2], source))
+                self.assertTrue((result[2] == 42).all())
 
     def test_successor_needs_a_live_unconsumed_lease(self):
         key = ExecutionKey(1, 2, 3)
@@ -137,6 +222,59 @@ class TestForwardRouteExchange(unittest.TestCase):
                 self.submit.assert_not_called()
 
 
+class TestHomePrefetch(unittest.TestCase):
+    def test_speculative_pack_does_not_commit_or_fence(self):
+        from hyper_parallel.distributed.expert_parallel.moonep.peer_weights import PeerWeights
+
+        peers = object.__new__(PeerWeights)
+        peers.home, peers.rank, peers.bank, peers.width = 2, 0, 0, 4
+        peers.table = torch.zeros(4, 4, dtype=torch.uint8)
+        homes = [torch.ones(2, 4, dtype=torch.uint8)]
+        with patch("torch.distributed.all_reduce") as fence:
+            peers.stage(homes)
+            staged = peers.stage([homes[0] + 1])
+            self.assertEqual(peers.bank, 0)
+            self.assertEqual(peers.publish(homes, staged=staged, route_fence=True), (0, [4]))
+            self.assertTrue(torch.equal(peers.table[:2], homes[0] + 1))
+            self.assertEqual(peers.bank, 1)
+            with self.assertRaisesRegex(RuntimeError, "Stale"):
+                peers.publish(homes, staged=staged, route_fence=True)
+            fence.assert_not_called()
+
+    def test_backward_lookahead_only_reads_ready_last_manifest(self):
+        binding = SimpleNamespace(owner=SimpleNamespace(), replica_planner="k64_peer", group=None,
+                                  home_count=2, replica_capacity=2, experts=16, precision="mxfp8", gradient_owner=None)
+        service = MoonEPExecutionService([binding], use_megamoe=True)
+        state = Mock()
+        state.scheduler_ctx.defer_grad_finalize = False
+        key = ExecutionKey(0, 0, 0)
+        service.trace.append(key)
+        service.executions[key] = (binding, None)
+        service.manifest = Mock()
+        service.manifest.ready.query.side_effect = [False, True]
+        with patch.object(service, "_prefetch_row") as submit, patch.object(service, "record_fsdp_prefetch"):
+            service.notify_fsdp_prefetch(binding, None, state, "backward")
+            submit.assert_not_called()
+            service.notify_fsdp_prefetch(binding, None, state, "backward")
+            submit.assert_called_once_with(key)
+
+    def test_prefetch_only_quantizes_local_weights_once(self):
+        binding = SimpleNamespace(owner=SimpleNamespace(), home_count=2, replica_capacity=2, placement_policy="bounded",
+                                  group=None, precision="mxfp8", experts=16, gradient_owner=None)
+        service = MoonEPExecutionService([binding], use_megamoe=True)
+        service.resources = Mock(weight_workspace_busy=False)
+        state = Mock(device=torch.device("cpu"))
+        state.scheduler_ctx.root_bp_state = False
+        for _ in range(2):
+            service.notify_fsdp_prefetch(binding, None, state, "forward")
+        state.wait_for_unshard.assert_called_once()
+        service.resources.quantize_home.assert_called_once()
+        service.resources.exchange_mxfp8_axis.assert_not_called()
+        service._drain_forward_prefetch()
+        service.resources.release_expert_weight_lease.assert_called_once()
+        self.assertFalse(service.forward_prefetch)
+
+
 class TestManagedCapacity(unittest.TestCase):
     def test_precision_selects_execution_and_reservation(self):
         from hyper_parallel.distributed.expert_parallel.moonep import megamoe_execution as managed
@@ -149,7 +287,21 @@ class TestManagedCapacity(unittest.TestCase):
             managed.MegaMoeExecution(executor)
             mx = engine.call_args.kwargs["tuning_options"]
             self.assertEqual((mx.route_mode, mx.device_route_token_bound), ("bounded_device", 4096))
+            self.assertFalse(mx.fuse_route_metadata)
+            self.assertEqual(mx.device_route_receive_factor, 1.0)
             self.assertEqual((mx.initial_token_capacity, mx.initial_receive_capacity), (4096, 24576))
+            executor.placement_policy = "bounded"
+            executor.device_route_receive_factor = 1.3
+            executor.replica_planner = "k64"
+            managed.MegaMoeExecution(executor)
+            mx = engine.call_args.kwargs["tuning_options"]
+            self.assertTrue(mx.fuse_route_metadata)
+            # FSDP owns replica exchange. The kernel sees physical experts only.
+            self.assertIsNone(mx.expert_placement)
+            self.assertEqual(engine.call_args.kwargs["num_experts"], 32)
+            self.assertEqual(mx.device_route_receive_factor, 1.3)
+            self.assertEqual(mx.initial_receive_capacity, 32000)
+            executor.placement_policy = "balanced"
             executor.precision = "bf16"
             executor.device_route_token_bound = None
             executor.initial_token_capacity = 2048
@@ -158,3 +310,162 @@ class TestManagedCapacity(unittest.TestCase):
             bf16 = engine.call_args.kwargs["tuning_options"]
             self.assertEqual((bf16.route_mode, bf16.device_route_token_bound), ("exact", None))
             self.assertEqual((bf16.initial_token_capacity, bf16.initial_receive_capacity), (2048, 12288))
+
+
+class TestPeerBackward(unittest.TestCase):
+    def test_current_and_one_successor_share_a_single_manifest(self):
+        from hyper_parallel.distributed.expert_parallel.moonep.megamoe_execution import MegaMoeExecution
+        from hyper_parallel.distributed.expert_parallel.moonep.routing.bounded import replica_plan
+        service = object.__new__(MoonEPExecutionService)
+        service.manifest_group = None
+        service.policy = SimpleNamespace(closed=False, poisoned=False)
+        service.version = 3
+        service.trace = [ExecutionKey(i, i+1, 3) for i in range(3)]
+        service.pending_rows, service.backward_weights, service.peer_slots, service.executions = {}, {}, {}, {}
+        service.resources = Mock()
+        service.resources.exchange_mxfp8_axis.side_effect = lambda _, plan, local, slots: local
+        for key in service.trace:
+            executor = SimpleNamespace(rank=0, layer=key.layer, home_count=2, replica_capacity=2, owner=None)
+            ids = torch.zeros(1, 6, dtype=torch.int32)
+            plan = MegaMoeExecution.bind_physical_ids(replica_plan((), 0, ids.device), ids)
+            service.executions[key] = executor, plan
+            service.pending_rows[key] = ((key.layer,), None, (torch.bfloat16,)*2)
+            pairs = torch.full((8, 2), -1, dtype=torch.int32)
+            pairs[0, 0], pairs[2, 0], pairs[4, 0] = 3, 1, 1
+            service.peer_slots[key] = pairs
+        service._submit_manifest()
+        control = service.manifest
+        with patch.object(torch.npu, "stream", return_value=nullcontext()), patch.object(
+                control, "wait", wraps=control.wait) as join:
+            service.admit_backward(service.trace[-1])
+            service.admit_backward(service.trace[-1])
+            join.assert_called_once()
+            self.assertEqual(service.resources.exchange_mxfp8_axis.call_count, 2)
+            self.assertEqual(list(service.pending_rows), service.trace[:1])
+            self.assertEqual(list(service.backward_weights), service.trace[:0:-1])
+            for _, plan in service.executions.values():
+                self.assertEqual(plan.weight_send, [0, 0, 1, 0, 1, 0, 0, 0])
+                self.assertEqual(plan.send_slots, (1, 1))
+                self.assertEqual(plan.weight_recv, [0, 1, 0, 0, 0, 0, 0, 0])
+
+    def test_mixed_fields_keep_wire_order_and_local_padding(self):
+        from hyper_parallel.distributed.expert_parallel.moonep.peer_weights import PeerWeights
+        from hyper_parallel.distributed.expert_parallel.moonep.routing.bounded import manifest_plan
+
+        peer = object.__new__(PeerWeights)
+        peer.home, peer.rank, peer.width = 2, 1, 12
+        peer.table = torch.full((12, 16), 255, dtype=torch.uint8)
+        peer.edges = ((True, True, False), (False, True, True), (False, True, True))
+        payload = torch.arange(6 * 12, dtype=torch.uint8).view(6, 12)
+        homes = (payload[2:4, :8].contiguous().view(torch.int16), payload[2:4, 8:].contiguous())
+        plan = manifest_plan([[-1]*3, [0, 5, -1], [-1]*3], 1, 2)
+        for offset in (0, 2):
+            peer.table[4 + offset, :12] = payload[2]
+            peer.table[9 + offset, :12] = payload[5]
+
+            def exchange(executor, wire, packed, received):
+                self.assertEqual(wire.weight_recv, [1, 0, 0])
+                self.assertEqual(packed.numel(), 0)
+                return SimpleNamespace(wait=lambda: received.copy_(payload[:1]))
+
+            with patch.object(ep, "_exchange_mxfp8_rows", side_effect=exchange):
+                a, b = peer.read_mixed(SimpleNamespace(replica_capacity=3), homes, plan, (offset, [8, 4]))
+            self.assertTrue(torch.equal(torch.cat((a.view(torch.uint8), b), 1), payload[[2, 3, 0, 5, 2]]))
+
+    def test_block_gather_writes_final_contiguous_fields(self):
+        from hyper_parallel.distributed.expert_parallel.moonep.peer_weights import PeerWeights
+
+        for ranks, home, guests in ((4, 4, [14, 3, -1, -1]), (8, 2, [13, -1]), (3, 2, [5, 1])):
+            peer = object.__new__(PeerWeights)
+            peer.device = torch.device("cpu")
+            peer.home, peer.rank, peer.bank = home, 1, 0
+            widths = (4096 * 6, 4096, 4096 * 3, 4096)
+            peer.width, peer.pitch = sum(widths), 16 * 4096
+            peer.table = torch.full((2 * ranks * home, peer.pitch), 255, dtype=torch.uint8)
+            for step in range(3):
+                fields = [torch.randint(0, 255, (ranks * home, width), dtype=torch.uint8) for width in widths]
+                fields[0] = fields[0].view(torch.float8_e4m3fn).reshape(ranks * home, 6, 4096)
+                fields[1] = fields[1].view(torch.int16)
+                fields[2] = fields[2].reshape(ranks * home, 3, 4096)
+                for rank in range(ranks):
+                    peer.rank, peer.bank = rank, step % 2
+                    local = [x[rank * home:(rank + 1) * home] for x in fields]
+                    publication = peer.publish(local, route_fence=True)
+                peer.rank = 1
+                local = [x[home:2 * home] for x in fields]
+                ids = list(range(home, 2 * home)) + [x if x >= 0 else home for x in guests]
+                with patch.object(peer, "_assemble", side_effect=AssertionError("unexpected guest scratch")):
+                    actual = peer.read(local, torch.tensor(guests, dtype=torch.int32), publication)
+                for a, x in zip(actual, fields):
+                    self.assertTrue(a.is_contiguous())
+                    self.assertEqual(a.dtype, x.dtype)
+                    self.assertTrue(torch.equal(a.view(torch.uint8), x.view(torch.uint8)[ids]))
+                self.assertEqual(len({x.untyped_storage().data_ptr() for x in actual}), 1)
+
+    def test_column_publications_alternate_and_skip_remote_empty_slots(self):
+        from hyper_parallel.distributed.expert_parallel.moonep.peer_weights import PeerWeights
+        peers = object.__new__(PeerWeights)
+        peers.home = 2
+        peers.bank, peers.pitch, peers.width = 0, 16, 10
+        peers.signal, peers.group = torch.zeros(1), object()
+        peers.table = torch.full((32, 16), 255, dtype=torch.uint8)
+        for i in range(3):
+            for rank in range(8):
+                peers.rank = rank
+                peers.bank = i % 2
+                ids = torch.tensor([2*rank, 2*rank+1], dtype=torch.uint8)
+                home = tuple((ids + i*50 + j*20)[:, None].expand(2, width).contiguous()
+                             for j, width in enumerate((4, 1, 4, 1)))
+                with patch("torch.distributed.all_reduce") as fence:
+                    publication = peers.publish(home)
+                    fence.assert_called_once_with(peers.signal, group=peers.group)
+                self.assertEqual(publication[0], 2*(i % 2))
+                self.assertEqual(peers.bank, (i+1) % 2)
+            for guest, expected in [([1, 6], [14, 15, 1, 6]), ([0, -1], [14, 15, 0, 14])]:
+                values = peers.read(home, torch.tensor(guest, dtype=torch.int32), publication)
+                for j, value in enumerate(values):
+                    ref = torch.tensor(expected, dtype=torch.uint8) + i*50 + j*20
+                    self.assertTrue(torch.equal(value, ref[:, None].expand_as(value)))
+
+    def test_failed_manifest_cannot_publish_splits(self):
+        service = object.__new__(MoonEPExecutionService)
+        service.manifest_group = None
+        key = ExecutionKey(0, 1, 0)
+        service.executions = {key: (SimpleNamespace(rank=0, home_count=2, owner=None), None)}
+        for invalid in (-2, 0, 16):
+            with self.subTest(invalid=invalid):
+                slots = torch.full((8, 2), -1, dtype=torch.int32)
+                slots[0, 0] = invalid
+                service.peer_slots = {key: slots}
+                service.manifest = None
+                with self.assertRaisesRegex(RuntimeError, "manifest"):
+                    service._resolve_manifest()
+                self.assertIsNone(service.executions[key][1])
+
+    def test_tiled_read_preserves_bytes_across_fields_banks_and_padding(self):
+        from hyper_parallel.distributed.expert_parallel.moonep.peer_weights import PeerWeights
+        owner = object.__new__(PeerWeights)
+        owner.device, owner.rank, owner.home = torch.device("cpu"), 1, 3
+        owner.BLOCK_BYTES, owner.width, owner.pitch = 8, 29, 32
+        owner.table = torch.arange(3*6*32).byte().reshape(18, 32)
+        homes = tuple(torch.full((3, width), i, dtype=torch.uint8)
+                      for i, width in enumerate([7, 3, 18, 1]))
+        indices = torch.tensor([1, 8, -1], dtype=torch.int32)
+        for offset in (0, 3):
+            actual = owner.read(homes, indices, (offset, [7, 3, 18, 1]))
+            rows = torch.cat(actual, 1)
+            self.assertTrue(torch.equal(rows[:3], torch.cat(homes, 1)))
+            self.assertTrue(torch.equal(rows[3:], owner.table[torch.tensor([1, 14, 6])+offset, :29]))
+
+    def test_manifest_uses_independent_partner_and_actual_plane_order(self):
+        from hyper_parallel.distributed.expert_parallel.moonep.gradient_exchange import AllToAllExpertGradientExchange
+        from hyper_parallel.distributed.expert_parallel.moonep.routing.bounded import manifest_plan
+        plane = object.__new__(AllToAllExpertGradientExchange)
+        plane.peers = ((1, 1), (0, 0), (2, 0), (2, 1), (0, 1), (1, 0))
+        plane.shard = 1
+        local = [[4, -1], [0, 2], [1, -1]]
+        partner = [[6, -1], [2, -1], [0, 1]]
+        plan = manifest_plan(local, 0, 3, plane, partner)
+        self.assertEqual(plan.direct_gradient_receive_rows, ((0, 2), (), (0, 1), (1,), (), (2,)))
+        with self.assertRaisesRegex(RuntimeError, "manifest"):
+            manifest_plan(local, 0, 3, plane, [partner[0], [1, 0], partner[2]])

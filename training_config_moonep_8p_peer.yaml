@@ -1,0 +1,223 @@
+# DeepSeek-V4.1 · Ascend 950 · 8 ranks, CP8 / EP8 / TP1 / PP1.
+# DP=1, two packed microbatches per update. EP shares the DP x CP domain.
+accelerator:
+  cp_size: 8
+  ep_size: 8
+  tp_size: 1
+  pp_size: 1
+  sequence_parallel: false
+  loss_parallel: false
+  encoder_parallel:
+    enabled: true
+    encoder_cp_size: 1
+    packed_attention: true
+
+model:
+  # Native from_config keeps the original vision freeze before FSDP planning.
+  _target_: hyper_parallel.models._transformers.HyperAutoModelForCausalLM.from_config
+  config:
+    _target_: hyper_parallel.models.deepseek_v41.adapter.validation.cropped_model.build_deepseek_v41_validation_config
+    config_path: &assets /home/ma-user/work/s3-asset-g-ma-hlge-infra-training/r00988599/hyper-parallel-experiments/hyper-a5-vlm-latest-megamoe-prefetch-8p-20261124/processor_assets
+    engram_assets_path: /home/ma-user/work/s3-asset-g-ma-hlge-infra-training/r00988599/hyper-parallel-experiments/hyper-a5-vlm-latest-megamoe-prefetch-8p-20261124/engram_disabled.json
+    num_hidden_layers: 8
+    text_parameter_divisor: 1
+    enable_vision: true
+    vision_num_hidden_layers: 8
+    vision_parameter_divisor: 1
+    num_routed_experts: 16
+    moe_router_force_load_balancing: false
+    moe_aux_loss_coeff: 0.0001
+    moe_router_bias_update_rate: 0.001
+    enable_candidate_pool: false
+    exercise_post_training_indexer: false
+    indexer_loss_coeff: 0.001
+    dspark_depth: 0
+  torch_dtype: bfloat16
+  attn_implementation: eager
+  freeze_config:
+    - model.vision.patch_embed
+    - model.vision.blocks.*
+model_init_dtype: bfloat16
+model_integration:
+  mode: "off"
+
+training:
+  backend: hccl
+  init_device: meta
+  epochs: 1
+  max_steps: 20
+  eval_iters: 0
+  global_batch_size: 2
+  micro_batch_size: 1
+  loss_aggregation: token_weighted
+  max_grad_norm: 1.0
+  seed: 42
+  enable_full_determinism: false
+  gc_steps: 20
+  step_only_gc: true
+  # The global W/A policy rejects EP. MXFP8 is selected per module below.
+  low_precision:
+    enabled: false
+mixed_precision:
+  enabled: false
+
+fsdp_config:
+  dp_shard_size: 8
+  edp_shard_size: 1
+  mix_precision:
+    cast_forward_inputs: false
+    param_dtype: bfloat16
+    reduce_dtype: float32
+  requires_grad_sync: false
+  reshard_after_forward: true
+  reshard_after_backward: true
+  forward_prefetch_depth: 2
+  backward_prefetch_depth: 2
+  comm_fusion: false
+  comm_fusion_zero_copy: false
+
+activation_checkpoint:
+  mode: full
+  full:
+    recompute_layer: [0-4]
+compile:
+  enabled: false
+
+plan_overrides:
+  - match: model.layers.*.mlp.experts
+    replace:
+      kind: module
+      implementation:
+        _target_: hyper_parallel.components.modules.GroupedExperts
+        moonep: true
+        moonep_replica_capacity: 2
+        overlap_shared_expert: false
+        execution_backend: megamoe_managed
+        execution_options:
+          precision: mxfp8
+          # 32768 / CP8 = 4096 local tokens. Top-6, EFS1, two guest slots. FSDP peer reads for forward, HCCL row prefetch for backward.
+          device_route_token_bound: 4096
+          placement_policy: bounded
+          replica_planner: k64_peer
+          device_route_receive_factor: 1.3
+          cache_backward_weights: true
+  - match: model.layers.*.mlp.gate
+    replace:
+      kind: module
+      implementation:
+        _target_: hyper_parallel.components.modules.Gate
+  - match:
+      - model.layers.*.mlp.shared_experts.gate_proj
+      - model.layers.*.mlp.shared_experts.up_proj
+      - model.layers.*.mlp.shared_experts.down_proj
+    replace:
+      kind: module
+      implementation:
+        _target_: hyper_parallel.components.modules.Linear
+        weight_format: mxfp8
+        act_format: mxfp8
+  - match: model.layers.*.self_attn
+    replace:
+      kind: module
+      implementation:
+        _target_: hyper_parallel.components.modules.CompressedSparseAttention2
+        use_fused_ops: true
+        linear_format: mxfp8
+        quantized_linears: [q_a_proj, q_b_proj, kv_proj, o_b_proj, indexer.q_b_proj]
+  - match: [model.layers.*.attn_hc, model.layers.*.ffn_hc]
+    replace:
+      kind: module
+      implementation:
+        _target_: hyper_parallel.components.modules.PipelinedMhc
+        shifted: true
+        megakernel: true
+  - match: model.vision.blocks.*.attn
+    replace:
+      kind: module
+      implementation:
+        _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.encoder_parallel.replace_vision_attention
+  - match: model
+    params:
+      image_start: {tp: replicate}
+      image_end: {tp: replicate}
+      image_newline: {tp: replicate}
+
+dataset:
+  _target_: scripts.moonep_superflickr.build_dataset
+  training_mode: pretrain
+  data_path: /home/ma-user/work/s3-asset-g-ma-hlge-infra-training/r00988599/hyper-parallel-experiments/SuperFlickr-30K-LARGE-Remastered/
+  data_config:
+    max_seq_len: 32768
+  model_assets:
+    _target_: hyper_parallel.models.deepseek_v41.adapter.data.processor.build_deepseek_v41_processor
+    config_path: *assets
+  data_transform:
+    _target_: hyper_parallel.models.deepseek_v41.adapter.data.transform_fn.build_deepseek_v41_omni_transform
+    sample_format: image_caption
+    sample_alignment_size: 2
+
+dataloader:
+  _target_: scripts.moonep_superflickr.SuperFlickrLoader
+  collate_fn:
+    _target_: hyper_parallel.data.batching.build_omni_collate_fn
+    pad_to_length: true
+  get_batch:
+    _target_: hyper_parallel.data.batching.OmniParallelBatch
+    runtime_input_adapter:
+      _target_: hyper_parallel.models.deepseek_v41.adapter.data.runtime.DeepseekV41Runtime
+  sampler_type: single
+  min_buffered_samples: 64
+  background_prefetch_depth: 3
+  use_background_prefetcher: true
+
+optimizer:
+  _target_: hyper_parallel.components.optim.Sinkhorn
+  fp32_main_params: true
+  no_decay_params:
+    - bias
+    - norm
+    - ln_
+  muon_config:
+    lr: 3.0e-05
+    weight_decay: 0.0
+    momentum: 0.95
+    nesterov: true
+    ns_steps: 5
+    ns_variant: asym5
+    reshape_fn:
+      _target_: hyper_parallel.models.deepseek_v41.adapter.optim.headwise_muon.build_reshape_fn
+      attention_head_dim: 512
+      indexer_head_dim: 128
+  sinkhorn_config:
+    lr: 3.0e-05
+    momentum: 0.95
+    nesterov: true
+    steps: 11
+    tau: 0.001
+    eps: 1.0e-20
+    correction: 0.18
+  adamw_config:
+    lr: 1.0e-05
+    weight_decay: 0.01
+    betas:
+      - 0.9
+      - 0.999
+    eps: 1.0e-08
+lr_scheduler:
+  _target_: hyper_parallel.components.optim.MultiLRScheduler
+  lr_config:
+    lr: 3.0e-05
+    lr_warmup_steps: 0
+    min_lr: 3.0e-05
+  lr_decay_style: constant
+
+checkpoint:
+  save_ckpt: false
+  checkpoint_dir: ./output/moonep_8p_peer/checkpoints
+  restore_from: null
+profiler:
+  enable: false
+  rank_ids: [0]
+  output_path: ./output/moonep_8p_peer/profiler
+monitor:
+  enabled: false

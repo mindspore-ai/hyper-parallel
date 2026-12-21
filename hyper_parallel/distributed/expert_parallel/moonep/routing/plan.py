@@ -36,17 +36,17 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True, kw_only=True)
-class ExecutionPlan:
-    """Common token routing and replica communication layout."""
+class ReplicaPlan:
+    """W/G placement is immutable across the original call, replay and backward."""
 
-    token_send: list[int]
-    token_recv: list[int]
     weight_send: list[int]
     weight_recv: list[int]
     send_ids: torch.Tensor
     home_count: int
     any_migration: bool
     send_slots: tuple[int, ...] = ()
+    # Global (guest destination, logical expert) pairs for bounded placements.
+    guest_sources: tuple[tuple[int, int], ...] = ()
     direct_gradient_receive_rows: tuple[tuple[int, ...], ...] | None = None
 
     @property
@@ -56,12 +56,20 @@ class ExecutionPlan:
 
 
 @dataclass(frozen=True, kw_only=True)
+class ExecutionPlan(ReplicaPlan):
+    """A placement bound to the current invocation's token splits."""
+
+    token_send: list[int]
+    token_recv: list[int]
+
+
+@dataclass(frozen=True, kw_only=True)
 class DenseExecutionPlan(ExecutionPlan):
     """NF token permutations and grouped GEMM boundaries."""
 
     dispatch_order: torch.Tensor
     unpermute_indices: torch.Tensor
-    sort_order: torch.Tensor
+    sort_order: torch.Tensor | None
     boundaries: torch.Tensor
     group_counts: tuple[int, ...]
 
@@ -271,6 +279,12 @@ def prepare_plan(
         positions = torch.arange(executor.ranks, device=ids.device)
         peers = positions != executor.rank
         peer_replica_mask = (peer_allocation.narrow(0, executor.rank * home_count, home_count).T > 0) & peers[:, None]
+    return plan_from_counts(executor, ids, counts, graphs, valid, entry_order, gradient_routing, peer_replica_mask)
+
+
+def plan_from_counts(executor, ids, counts, graphs, valid, entry_order=None, gradient_routing=None,
+                     peer_replica_mask=None):
+    """Reuse an admitted count exchange for the current allocation, including its peer ordering."""
     geometry = None
     if ids.device.type == 'npu':
         key = ('plan', str(ids.device), executor.ranks, executor.experts, executor.replica_capacity, executor.rank)

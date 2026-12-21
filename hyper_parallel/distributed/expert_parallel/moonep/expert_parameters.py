@@ -34,6 +34,42 @@ from hyper_parallel.distributed.expert_parallel.moonep.collective_exchange impor
 from hyper_parallel.distributed.expert_parallel.moonep.lifecycle import ExecutionKey
 
 
+def _exchange_mxfp8_rows(executor, plan, packed, remote):
+    """Fence the dedicated group's first real packet, including zero-byte peers."""
+    resources = None
+    if packed.device.type == "npu" and executor.weight_group is not executor.group:
+        resources = executor.runtime.resources
+    if resources is not None and resources.first_weight_exchange_complete and getattr(
+            executor, "placement_policy", None) == "bounded":
+        return dist.all_to_all_single(remote, packed, plan.weight_recv, plan.weight_send,
+                                      group=executor.weight_group, async_op=True)
+    if resources is None or resources.first_weight_exchange_complete:
+        dist.all_to_all_single(remote, packed, plan.weight_recv, plan.weight_send, group=executor.weight_group)
+        return
+    # On A5 a cold variable-size exchange can expose stale guest data even
+    # after Work.wait(). Drain only this stream around the first transfer.
+    stream = torch.npu.current_stream(packed.device)
+    stream.synchronize()
+    dist.all_to_all_single(remote, packed, plan.weight_recv, plan.weight_send, group=executor.weight_group)
+    stream.synchronize()
+    resources.first_weight_exchange_complete = True
+
+
+@dataclass(frozen=True)
+class WeightLayout:
+    """Mapping from execution phase to the physical storage used by one backend."""
+
+    transposed: bool
+    fixed_slots: bool
+
+    def axis(self, backward: bool) -> str:
+        return "col" if self.transposed == backward else "row"
+
+
+MEGA_LAYOUT = WeightLayout(transposed=False, fixed_slots=True)
+NF_LAYOUT = WeightLayout(transposed=True, fixed_slots=False)
+
+
 @dataclass
 class _WeightTableSlot:
     """Final weights and fences for their EP and compute readers."""
@@ -49,12 +85,19 @@ class _WeightTableSlot:
 class _WeightLease:
     """当前执行键的槽租约与物化完成事件；例如K6被K7预取后直接命中。"""
 
-    slot: _WeightTableSlot
-    gate_up: torch.Tensor
-    down: torch.Tensor
+    slot: _WeightTableSlot | None
+    gate_up: torch.Tensor | None
+    down: torch.Tensor | None
     ready: Any
     consumed: bool = False
     mx_axes: dict[str, tuple] | None = None
+    cached_home_dtype: torch.dtype | None = None
+    quantized_home: tuple | None = None
+
+    @property
+    def home_dtype(self) -> torch.dtype:
+        """Return the gradient destination dtype even after releasing the home table."""
+        return self.gate_up.dtype if self.gate_up is not None else self.cached_home_dtype
 
 
 def local_tensor(value: torch.Tensor) -> torch.Tensor:
@@ -213,6 +256,9 @@ class CollectiveExpertParameterResources:
     def __init__(self, executors: list) -> None:
         """Describe capacity; device storage is allocated by original first demand."""
         self.bindings = executors
+        self.layout = MEGA_LAYOUT
+        self.dx_stream = None
+        self.first_weight_exchange_complete = False
         self.slots = []
         self.weight_workspace = {}
         self.weight_workspace_demand = {}
@@ -229,7 +275,11 @@ class CollectiveExpertParameterResources:
             return None
         if self.stream is None:
             raise RuntimeError("Token dX return requires the initialized EP communication stream")
-        return self.stream
+        if self.bindings[0].weight_group is self.bindings[0].group:
+            return self.stream
+        if self.dx_stream is None:
+            self.dx_stream = communication_stream(self.bindings[0].group, device)
+        return self.dx_stream
 
     def ensure_weight_table_slots(self, gate_up: torch.Tensor, down: torch.Tensor) -> None:
         """首次计算只分配一张最终表；例如 BF16 计算不会按 FSDP 深度预留空槽。"""
@@ -310,7 +360,7 @@ class CollectiveExpertParameterResources:
                 remote_gate_up, remote_down, keepalive = self.exchange_replica_weights(
                     executor, plan, source_gate_up, source_down
                 )
-            active = plan.home_count if executor.precision == "mxfp8" else plan.active_experts
+            active = executor.home_count if executor.precision == "mxfp8" else plan.active_experts
             target_gate_up, target_down = slot.gate_up[:active], slot.down[:active]
             if remote_gate_up is not None and sum(plan.weight_recv):
                 target_gate_up[plan.home_count :].copy_(remote_gate_up)
@@ -326,34 +376,94 @@ class CollectiveExpertParameterResources:
         return lease
 
     @torch.no_grad()
+    def quantize_home(self, binding, key):
+        """Overlap local dual-axis quantization with routing. No remote rows are requested."""
+        lease = self.prepare_expert_weights(binding, None, key)
+        lease.quantized_home = self._submit_mxfp8_axis(
+            binding, None, (lease.gate_up, lease.down), "dual", self.layout, lease.ready)
+        lease.slot.home_layout_read_done = lease.quantized_home[1]
+        return lease
+
+    @torch.no_grad()
     def prefetch_mxfp8_axis(self, executor, plan, lease, *, backward: bool):
         """Publish one immutable axis after home copy, without joining the consumer stream."""
-        axis = "row" if backward else "col"
+        layout = getattr(self, "layout", MEGA_LAYOUT)
+        axis = layout.axis(backward)
         if lease.mx_axes is None:
             lease.mx_axes = {}
         if axis in lease.mx_axes:
             return
-        lease.mx_axes[axis] = self._submit_mxfp8_axis(
-            executor, plan, (lease.gate_up, lease.down), axis, True, lease.ready,
-        )
+        if lease.slot is None:
+            raise RuntimeError("Cached MoonEP lease is missing its requested MXFP8 axis")
+        dual = not backward and getattr(executor, "cache_backward_weights", False)
+        # The collective schedule must depend only on the shared plan, even
+        # if some ranks did not get the FSDP lookahead hook for this layer.
+        if (dual and layout.fixed_slots and getattr(executor, "replica_planner", None) == "k64"
+                and plan.any_migration):
+            if lease.quantized_home is None:
+                lease.quantized_home = self._submit_mxfp8_axis(
+                    executor, None, (lease.gate_up, lease.down), "dual", layout, lease.ready,
+                )
+            homes, _, quantizer, dtypes = lease.quantized_home
+            slots = executor.home_count + executor.replica_capacity
+            with torch.npu.stream(self.stream) if self.stream is not None else nullcontext():
+                for name, tensors in (("col", homes[:4]), ("row", homes[4:])):
+                    payload = self.exchange_mxfp8_axis(executor, plan, tensors, slots)
+                    ready = self.stream.record_event() if self.stream is not None else None
+                    lease.mx_axes[name] = (payload, ready, quantizer, dtypes)
+            # Forward joins col only. Keep the slot live through the last read.
+            lease.slot.home_layout_read_done = lease.mx_axes["row"][1]
+            lease.quantized_home = None
+            return
+        if lease.quantized_home is None:
+            payload, ready, quantizer, dtypes = self._submit_mxfp8_axis(
+                executor, plan, (lease.gate_up, lease.down), "dual" if dual else axis, layout, lease.ready,
+            )
+        else:
+            homes, _, quantizer, dtypes = lease.quantized_home
+            slots = executor.home_count + executor.replica_capacity if layout.fixed_slots else plan.active_experts
+            with torch.npu.stream(self.stream) if self.stream is not None else nullcontext():
+                payload = self.exchange_mxfp8_axis(executor, plan, homes, slots)
+                ready = self.stream.record_event() if self.stream is not None else None
+            lease.quantized_home = None
+        if dual:
+            # One wire row holds both matrices' columns followed by both rows.
+            lease.mx_axes["row"] = (payload[4:], ready, quantizer, dtypes)
+            lease.mx_axes["col"] = (payload[:4], ready, quantizer, dtypes)
+        else:
+            lease.mx_axes[axis] = (payload, ready, quantizer, dtypes)
         # The slot may be retired without consuming both axes (e.g. early checkpoint stop).
         lease.slot.home_layout_read_done = lease.mx_axes[axis][1]
 
-    def _submit_mxfp8_axis(self, executor, plan, home, axis, megamoe, home_ready):
+    @staticmethod
+    def restore_mxfp8_axes(backward: tuple, replay: tuple | None, layout=MEGA_LAYOUT) -> _WeightLease:
+        """Borrow immutable quantized data without another FSDP home copy."""
+        axes = {layout.axis(True): backward}
+        if replay is not None:
+            axes[layout.axis(False)] = replay
+        _, ready, _, dtypes = backward
+        return _WeightLease(None, None, None, ready, mx_axes=axes, cached_home_dtype=dtypes[0])
+
+    def _submit_mxfp8_axis(self, executor, plan, home, axis, layout: WeightLayout, home_ready):
         quantizer = MXFP8Quantizer()
         with torch.npu.stream(self.stream) if self.stream is not None else nullcontext():
             if self.stream is not None:
                 if home_ready is not None:
                     self.stream.wait_event(home_ready)
-                plan.send_ids.record_stream(self.stream)
+                if plan is not None:
+                    plan.send_ids.record_stream(self.stream)
             roots = tuple(quantizer.quantize(
-                (weight if megamoe else weight.mT).contiguous(), rowwise=axis == "row", colwise=axis == "col",
+                (weight.mT if layout.transposed else weight).contiguous(), rowwise=axis != "col", colwise=axis != "row",
             ) for weight in home)
-            payloads = tuple(tensor for root in roots for tensor in (
-                getattr(root, f"{axis}_data"), getattr(root, f"{axis}_scale"),
+            axes = ("col", "row") if axis == "dual" else (axis,)
+            payloads = tuple(tensor for name in axes for root in roots for tensor in (
+                getattr(root, f"{name}_data"), getattr(root, f"{name}_scale"),
             ))
+            if plan is None:
+                ready = self.stream.record_event() if self.stream is not None else None
+                return payloads, ready, quantizer, tuple(t.dtype for t in roots)
             slots = (executor.home_count + min(executor.replica_capacity, executor.experts - executor.home_count)
-                     if megamoe else plan.active_experts)
+                     if layout.fixed_slots else plan.active_experts)
             with torch.profiler.record_function(f"MoonEP.replica_weights.mxfp8.{axis}"):
                 physical = self.exchange_mxfp8_axis(executor, plan, payloads, slots)
             ready = None
@@ -364,7 +474,8 @@ class CollectiveExpertParameterResources:
 
     def acquire_mxfp8_weights(self, executor, plan, lease, megamoe: bool, backward: bool):
         """Join only the requested data and scale axis."""
-        axis = "col" if megamoe != backward else "row"
+        layout = MEGA_LAYOUT if megamoe else NF_LAYOUT
+        axis = layout.axis(backward)
         if lease and lease.mx_axes and axis in lease.mx_axes:
             physical, ready, quantizer, dtypes = lease.mx_axes.pop(axis)
             lease.consumed = True
@@ -372,9 +483,9 @@ class CollectiveExpertParameterResources:
             home = self.acquire_expert_weight_views(lease)
             if self.stream is not None:
                 self.stream.wait_stream(torch.npu.current_stream(home[0].device))
-            physical, ready, quantizer, dtypes = self._submit_mxfp8_axis(executor, plan, home, axis, megamoe, None)
+            physical, ready, quantizer, dtypes = self._submit_mxfp8_axis(executor, plan, home, axis, layout, None)
         if ready is not None:
-            current = torch.npu.current_stream(lease.gate_up.device)
+            current = torch.npu.current_stream(physical[0].device)
             current.wait_event(ready)
             for tensor in physical:
                 tensor.record_stream(current)
@@ -391,24 +502,46 @@ class CollectiveExpertParameterResources:
         splits = [value[0].numel() for value in payloads]
         received = sum(plan.weight_recv)
         if plan.any_migration:
-            packed = torch.cat([value.view(torch.uint8).index_select(0, plan.send_ids).reshape(
-                sum(plan.weight_send), width,
-            ) for value, width in zip(payloads, splits)], dim=1)
+            sent = sum(plan.weight_send)
+            if not sent:
+                packed = payloads[0].new_empty((0, sum(splits)), dtype=torch.uint8)
+            elif getattr(executor, "cache_backward_weights", False):
+                # Send slots follow wire order. Balanced plans may repeat an expert.
+                chunks = [value[row].view(torch.uint8).reshape(-1)
+                          for row in plan.send_slots for value in payloads]
+                packed = torch.cat(chunks).view(sent, sum(splits))
+            else:
+                packed = torch.cat([value.view(torch.uint8).index_select(0, plan.send_ids).reshape(
+                    sent, width,
+                ) for value, width in zip(payloads, splits)], dim=1)
             remote = packed.new_empty((received, sum(splits)))
-            dist.all_to_all_single(remote, packed, plan.weight_recv, plan.weight_send, group=executor.weight_group)
+            work = _exchange_mxfp8_rows(executor, plan, packed, remote)
             guests = remote.split(splits, dim=1)
         else:
+            work = None
             guests = (None,) * len(payloads)
-        physical = []
+        physical, pending = [], []
+        end = plan.home_count + received
         for value, guest, width in zip(payloads, guests, splits):
             if slots == plan.home_count:
                 physical.append(value)
                 continue
-            table = torch.zeros((slots, width), dtype=torch.uint8, device=value.device)
-            table[:plan.home_count].copy_(value.view(torch.uint8).reshape(plan.home_count, width))
-            if received:
-                table[plan.home_count:plan.home_count + received].copy_(guest)
+            local = value.view(torch.uint8).reshape(plan.home_count, width)
+            if work is None and end == slots:
+                table = torch.cat((local, guest), dim=0)
+            else:
+                # Local rows and padding are independent of the HCCL receive.
+                table = local.new_empty((slots, width))
+                table[:plan.home_count].copy_(local)
+                if end < slots:
+                    table[end:].zero_()
+                if received:
+                    pending.append((table[plan.home_count:end], guest))
             physical.append(table.view(value.dtype).reshape(slots, *value.shape[1:]))
+        if work is not None:
+            work.wait()
+        for destination, guest in pending:
+            destination.copy_(guest)
         return tuple(physical)
 
     def borrow_weight_exchange_workspace(
@@ -481,6 +614,8 @@ class CollectiveExpertParameterResources:
 
     def acquire_expert_weight_views(self, lease: _WeightLease) -> tuple[torch.Tensor, torch.Tensor]:
         """在真正消费流等待当前ready；例如已预取K6无需再执行AG或EP。"""
+        if lease.slot is None:
+            raise RuntimeError("The retained MXFP8 lease has no high-precision home table")
         if self.stream is not None:
             current = torch.npu.current_stream()
             current.wait_event(lease.ready)
@@ -494,6 +629,8 @@ class CollectiveExpertParameterResources:
         """最后一次GMM读取排队后退役，下一写者等事件；例如K7槽供K5复用。"""
         if not lease.consumed:
             raise RuntimeError("不能按正常路径归还尚未消费的预取")
+        if lease.slot is None:
+            return
         if self.stream is not None:
             lease.slot.compute_read_done = torch.npu.Event()
             lease.slot.compute_read_done.record(torch.npu.current_stream())

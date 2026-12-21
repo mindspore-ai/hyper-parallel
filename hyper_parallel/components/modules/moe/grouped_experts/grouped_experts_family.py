@@ -71,7 +71,8 @@ def validate_grouped_experts(
     del context
     if not member.selectors["moonep"] and (
             member.arguments.get("execution_backend", "collective_autograd") != "collective_autograd"
-            or member.arguments.get("execution_options")):
+            or (member.arguments.get("execution_options") and not (
+                member.selectors["megakernel"] and member.axis_sizes["ep"] > 1))):
         raise ValueError("MoonEP execution backend/options require moonep=True")
     if not isinstance(member.arguments.get("overlap_shared_expert", True), bool):
         raise ValueError("overlap_shared_expert must be bool")
@@ -147,7 +148,7 @@ def GroupedExperts(  # pylint: disable=invalid-name
         capacity_growth_factor: Mega push growth factor; None uses the backend default.
         moonep_replica_capacity: Maximum remote expert rows per rank; None means E/EP.
         execution_backend: MoonEP collective strategy or upstream MegaMoE.
-        execution_options: Explicit MoonEP policy and transport options.
+        execution_options: MoonEP policies or MXFP8 HotReplica options for the EP Mega backend.
         use_mxfp8: Explicit MXFP8 selector when not using a named dtype scheme.
         fused: Select fused MXFP8 SwiGLU dual-axis quantization when paired with MXFP8.
         weight_format: Quantized weight format selector injected from a dtype scheme.

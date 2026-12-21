@@ -105,11 +105,18 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
             raise ValueError("direct_gradient_exchange must be a boolean")
         allowed_options = {
             "prefetch_depth", "gradient_accumulation_fusion", "direct_gradient_exchange", "activation", "swiglu_limit",
-            "precision",
+            "precision", "cache_backward_weights", "placement_policy",
+            "device_route_token_bound", "device_route_receive_factor", "balance_target", "replica_planner",
+            "defer_replica_gradients",
         }
+        if execution_backend == "collective_managed":
+            placement = self.execution_options.get("placement_policy", "balanced")
+            if placement not in ("balanced", "bounded"):
+                raise ValueError("NF supports balanced or bounded placement")
+            if placement != "bounded" and "device_route_token_bound" in self.execution_options:
+                raise ValueError("NF only uses device_route_token_bound with bounded placement")
         if execution_backend == "megamoe_managed":
-            allowed_options.update(("initial_token_capacity", "initial_receive_capacity", "device_route_token_bound",
-                                    "placement_policy", "early_prepare", "compact_ids"))
+            allowed_options.update(("initial_token_capacity", "initial_receive_capacity", "early_prepare", "compact_ids"))
         unsupported_options = self.execution_options.keys() - allowed_options
         if unsupported_options:
             raise ValueError(f"Unsupported managed MoonEP options: {sorted(unsupported_options)}")
@@ -311,7 +318,11 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
         self._resolve_gradient_exchange = False
         if binding.ranks <= 1 or binding.replica_capacity == 0 or binding.gradient_accumulation_fusion is False:
             return
-        if supports_direct_exchange(state.hsdp_params):
+        planner = getattr(binding, "replica_planner", None)
+        if planner == "k64":
+            # The collective-only route has no cross-EFS guest manifest.
+            return
+        if supports_direct_exchange(state.hsdp_params, expert_axis=planner == "k64_peer"):
             shard_group = state.hsdp_params[0].mesh_info.shard_process_group
             self._expert_gradient_exchange = runtime.gradient_exchange_for(binding.group, shard_group, state.device)
 
@@ -401,6 +412,10 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
         self, layouts: tuple, delivery: _GradientDelivery, received: Tensor, packed: _ExpertGradientBucket | None,
     ) -> None:
         """Merge returned rows into the owning experts in their parameter layouts."""
+        bounded = getattr(self.execution_binding, "placement_policy", None) == "bounded"
+        if bounded and not delivery.plan.send_slots:
+            # Ranks without exported experts still joined the collective.
+            return
         contributions = unpack_replica_gradient_rows(received, delivery.replicas)
         plan = delivery.plan
         accumulated = delivery.home is None
@@ -417,6 +432,19 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
                     target[local_row].add_(contribution[remote_row])
             else:
                 target = self._local(parameter.unsharded_param.grad)
+                if bounded:
+                    # Repeated BF16 index_add_ on A5 may accumulate peers in
+                    # different orders. Sum each exported row in wire order
+                    # and round once, without promoting the entire home table.
+                    for slot in dict.fromkeys(plan.send_slots):
+                        row = target[slot]
+                        merged = row.to(torch.float32)
+                        for index, owner in enumerate(plan.send_slots):
+                            if owner == slot:
+                                merged.add_(contribution[index])
+                        if merged is not row:
+                            row.copy_(merged)
+                    continue
                 merge_dtype = torch.promote_types(target.dtype, contribution.dtype)
                 merged = target.to(merge_dtype)
                 merged.index_add_(0, plan.send_ids, contribution.to(merge_dtype).contiguous())
@@ -438,7 +466,7 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
         prepared = ()
         if plan.any_migration:
             _outgoing, received, work = launch_replica_gradient_return(
-                delivery.replicas, plan, self.execution_binding.group,
+                delivery.replicas, plan, self.execution_binding.weight_group,
             )
         if delivery.home is not None:
             self._install_home(layouts, delivery.home)
@@ -446,20 +474,27 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
             if pack_parameters:
                 prepared = pack_expert_gradients(pack_parameters)
             work.wait()
-            if delivery.ready is not None and delivery.home is not None:
+            if delivery.ready is not None and delivery.home is not None and plan.send_ids.device.type != "cpu":
                 plan.send_ids.record_stream(stream)
             self._merge_replica_gradients(layouts, delivery, received, prepared[0] if prepared else None)
         return prepared
 
     def _can_defer_return(self, state: Any, params: tuple, delivery: _GradientDelivery) -> bool:
-        """Only EFS1 without a replica group can publish a local result directly."""
+        """No-sync accumulates in full FP32 buffers even when the final delivery is sharded."""
+        local_accumulation = (
+            not state.reduce_grads and delivery.home is None
+            and getattr(self.execution_binding, "replica_planner", None) == "k64_peer"
+            and all(p.unsharded_accumulated_grad is not None and p.unsharded_accumulated_grad.dtype == torch.float32
+                    for p in params)
+        )
         return (
             delivery.ready is not None and delivery.plan.any_migration
-            and self.execution_backend == "megamoe_managed" and self.precision == "mxfp8"
+            and getattr(self.execution_binding, "defer_replica_gradients", False) and self.precision == "mxfp8"
             and len(params) == 2 and delivery.replicas[0].device.type == "npu"
             and not state.scheduler_ctx.defer_grad_finalize
-            and all(t.dtype == torch.float32 for t in delivery.replicas)
-            and all(p.shard_world_size == p.replicate_world_size == 1 for p in params)
+            and (all(t.dtype == torch.float32 for t in delivery.replicas)
+                 or (delivery.home is not None and all(t.dtype == torch.bfloat16 for t in delivery.replicas)))
+            and (local_accumulation or all(p.shard_world_size == p.replicate_world_size == 1 for p in params))
         )
 
     def _defer_return(self, state: Any, params: tuple, delivery: _GradientDelivery) -> tuple:
@@ -472,6 +507,8 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
         stream = runtime.gradient_merge_stream
         current = backend.current_stream(device)
         stream.wait_stream(current)
+        # _consume_gradient_delivery records home, replica and index tensors
+        # on the actual merge stream. Only pre-existing grad storage is extra.
         for param in params:
             for grad in (param.unsharded_accumulated_grad, param.unsharded_param.grad):
                 if grad is not None:
@@ -512,7 +549,8 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
         delivery = self._moonep_gradient_pending
         exchange = self._expert_gradient_exchange
         if exchange is not None and state.reduce_grads and delivery is not None:
-            if delivery.home is not None or not can_merge_into_bucket(params):
+            if delivery.home is not None or not can_merge_into_bucket(
+                    params, expert_axis=getattr(self.execution_binding, "replica_planner", None) == "k64_peer"):
                 raise ValueError("Direct expert gradient exchange requires FP32 accumulators and regular EFS shards")
             output, sizes, completion = exchange.reduce(
                 params, self._layouts(state), delivery.replicas, delivery.plan, delivery.ready,
@@ -520,7 +558,8 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
             self._moonep_gradient_pending = None
             install_expert_gradient_shards(state, params, sizes, output, completion)
             return params
-        if exchange is None and delivery is not None and self._can_defer_return(state, params, delivery):
+        if (delivery is not None and (exchange is None or not state.reduce_grads)
+                and self._can_defer_return(state, params, delivery)):
             return self._defer_return(state, params, delivery)
         prepared = ()
         if delivery is not None:
@@ -532,7 +571,7 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
         for parameter in params:
             parameter.accumulate_unsharded_grad_if_needed()
         result = reduce_expert_gradients(state, params, prepared)
-        if delivery is not None and self.execution_backend == "megamoe_managed":
+        if delivery is not None and getattr(self.execution_binding, "prefetch_axes", False):
             self.execution_binding.runtime.prefetch_mxfp8_after_return()
         return result
 
@@ -555,7 +594,7 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
         self.ep_context.execution_service.capture_fsdp_forward_inputs(self.execution_binding, values)
 
     def fsdp_prefetch_submitted(self, state: Any, direction: str) -> None:
-        """Record eligibility to consume an actual backward home prefetch early."""
+        """Notify the runtime of a submitted forward or backward home prefetch."""
         if self.execution_binding is not None and self.ep_context is not None:
             runtime = self.ep_context.execution_service
             if runtime is not None:

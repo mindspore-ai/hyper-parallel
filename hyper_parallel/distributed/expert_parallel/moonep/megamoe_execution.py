@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Connect upstream BF16 MegaMoE to the HP-owned replica lifecycle."""
+"""Connect upstream BF16 and MXFP8 MegaMoE to the HP-owned replica lifecycle."""
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from weakref import ref
@@ -31,10 +32,11 @@ from hyper_multicore.modules.mega_moe.backends.mxfp8.weights import MXFP8ExpertW
 from .checkpoint_replay import is_replaying
 from .expert_parameters import return_home_gradients
 from .routing.device_routing_tables import HostControl
+from .routing.bounded import render_ids as _render_ids
 from .routing.host_ep8 import compile_host_ep8, supports_traffic_policy
 from .routing.native_plan import native_plan_for
 from .routing.placement import RoutingPlacement, plan_host_placement
-from .routing.plan import ExecutionPlan
+from .routing.plan import ExecutionPlan, ReplicaPlan
 
 if TYPE_CHECKING:
     from .gradient_exchange import AllToAllExpertGradientExchange
@@ -181,25 +183,6 @@ def _compile_host_route(
     )
 
 
-def _render_ids(ids, order, packed, ranks, experts):
-    """Keep the per-token mapping on device for both host compilation paths."""
-    control_size = experts * (1 + 2 * ranks)
-    if ids.device.type != "cpu":
-        packed = packed.pin_memory().to(ids.device, non_blocking=True)
-    controls_device, send_ids = packed.split((control_size, packed.numel() - control_size))
-    controls_device = controls_device.view(experts, 1 + 2 * ranks)
-
-    sorted_ids = ids.reshape(-1).index_select(0, order).long()
-    source = controls_device.index_select(0, sorted_ids)
-    ordinal = torch.arange(order.numel(), device=ids.device) + source[:, 0]
-    peer = (ordinal[:, None] >= source[:, 1:ranks + 1]).sum(1)
-    physical_ids = source[:, ranks + 1:].gather(1, peer[:, None]).squeeze(1)
-    virtual = torch.empty_like(order, dtype=torch.int32)
-    virtual.scatter_(0, order, physical_ids.int())
-
-    return virtual, send_ids
-
-
 def _compact_ep8_ids(ids, order, control, local_counts):
     """Expand at most 128 sorted segments without per-token peer comparisons."""
     rows = control[:272].reshape(16, 17)
@@ -239,7 +222,7 @@ class MegaMoeExecution:
         self.guest_capacity = min(executor.replica_capacity, executor.experts - executor.home_count)
         config = executor.owner.config
         policy = getattr(executor, "placement_policy", "balanced")
-        if policy != "balanced" and not supports_traffic_policy():
+        if policy in ("traffic", "selective") and not supports_traffic_policy():
             raise RuntimeError("Traffic-aware MoonEP needs the updated EP8 host compiler on every rank")
         capacity_options = {
             name: value for name, value in (
@@ -248,17 +231,22 @@ class MegaMoeExecution:
             ) if value is not None
         }
         mx = executor.precision == "mxfp8"
+        receive_factor = executor.device_route_receive_factor if policy == "bounded" else 1.0
         if mx and executor.device_route_token_bound is not None:
             bound = executor.device_route_token_bound
             capacity_options.setdefault("initial_token_capacity", bound)
-            capacity_options.setdefault("initial_receive_capacity", bound * executor.top_k)
+            # Match the first fused receive reservation. Starting with mean load
+            # forces the automatic heap to grow on the very first route.
+            rows = bound * executor.top_k
+            if policy == "bounded":
+                rows = math.ceil(rows * receive_factor / 128) * 128
+            capacity_options.setdefault("initial_receive_capacity", rows)
         if mx or capacity_options:
             capacity_options["initial_capacity_factor"] = 1.0
         if mx:
-            # The admitted placement equalizes destination loads. Reuse its counts
-            # with a common receive bound, without invoking the internal router.
             capacity_options.update(
                 forward_dispatch_dtype="mxfp8", backward_dispatch_dtype="mxfp8",
+                fuse_route_metadata=policy == "bounded", device_route_receive_factor=receive_factor,
                 device_route_token_bound=executor.device_route_token_bound,
             )
         self.engine = MegaMoeExperts(
@@ -273,6 +261,13 @@ class MegaMoeExecution:
                 dispatch_mode="push", route_mode="bounded_device" if mx else "exact", **capacity_options,
             ),
             recompute_options=MegaMoeRecomputeOptions(permute=True) if mx else None,
+        )
+
+    @staticmethod
+    def bind_physical_ids(placement: ReplicaPlan, ids):
+        """Let the device build fresh token metadata for the current W/G layout."""
+        return MegaMoeExecutionPlan(
+            **vars(placement), token_send=[], token_recv=[], prepared=PreparedExpertInvocation(ids, None, None),
         )
 
     def validate_inputs(self, hidden, ids, scores, home, executor):
@@ -434,7 +429,7 @@ class _ManagedWeights:
             return tuple(value.to(weight.dtype) for value, weight in zip(owner_gradients, weights))
 
         state = executor.owner.hsdp_scheduler.hsdp_state
-        dtype = runtime.require_weight_lease(self.key).gate_up.dtype
+        dtype = runtime.require_weight_lease(self.key).home_dtype
         guest = tuple(value[self.home_experts:] for value in gradients)
         home = tuple(value[:self.home_experts] for value in gradients)
         if owner.uses_accumulated_grad(state):
