@@ -247,7 +247,7 @@ class TestSwapTensor(unittest.TestCase):
             st = SwapTensor(t, "test_func")
             key = st.dedup_key()
             self.assertIsNotNone(key)
-            self.assertEqual(len(key), 5)
+            self.assertEqual(len(key), 7)
 
     def test_dedup_key_non_tensor(self):
         """Test dedup_key returns None for non-tensor."""

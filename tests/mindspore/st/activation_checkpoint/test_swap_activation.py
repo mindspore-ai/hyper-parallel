@@ -26,9 +26,11 @@ def test_swap_group():
     Description:
         1. test_act_swap_memory_comparison
         2. test_act_swap_function_mode
+        3. test_shared_activation_round_trip
     Expectation: Run success.
     """
     parallel_run([
         MindSporeCase(BASE_SHARD, "test_act_swap_memory_comparison", 11537, 1),
-        MindSporeCase(BASE_SHARD, "test_act_swap_function_mode", 11538, 1)
+        MindSporeCase(BASE_SHARD, "test_act_swap_function_mode", 11538, 1),
+        MindSporeCase(BASE_SHARD, "test_shared_activation_round_trip", 11539, 1)
     ])

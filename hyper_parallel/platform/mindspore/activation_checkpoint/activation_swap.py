@@ -361,17 +361,18 @@ class AsyncSaveOnCpu(ms.saved_tensors_hooks):
         def pack_to_cpu(tensor: ms.Tensor):
             if not base_check_fn(tensor):
                 return tensor.detach()
-            if policy_fn is not None:
-                if policy_fn(tensor) == CheckpointPolicy.MUST_SAVE:
-                    return tensor.detach()
-                if policy_fn(tensor) != CheckpointPolicy.MUST_SWAP:
-                    raise RuntimeError(f"Swap :set an invalid policy {policy_fn(tensor)}")
+            decision = policy_fn(tensor) if policy_fn is not None else CheckpointPolicy.MUST_SWAP
+            if decision not in (CheckpointPolicy.MUST_SAVE, CheckpointPolicy.MUST_SWAP):
+                raise RuntimeError(f"Swap: invalid policy {decision}")
             group_name = swap_manager.get_current_group_name()
             if not group_name:
                 return tensor.detach()
             if not self.add_to_storage:
                 swap_manager.add_storage(group_name, self.storage)
                 self.add_to_storage = True
+            if decision == CheckpointPolicy.MUST_SAVE:
+                self.storage.resident_ptrs.add(tensor.untyped_storage().data_ptr())
+                return tensor.detach()
             funcname = f"{group_name}::{tensor.shape}"
             detached = tensor.detach()
             self.storage[self.count_idx].append(

@@ -127,7 +127,9 @@ class SwapTensor:
             val_storage.data_ptr(),
             self.val.storage_offset(),
             val_storage.size(),
+            tuple(self.val.shape),
             tuple(self.val.stride()),
+            self.val.dtype,
         )
 
     def mark_duplicate_swap(self) -> None:
@@ -245,6 +247,11 @@ class SwapTensor:
 
     def wait_offload(self):
         """wait offload to host and free device memory"""
+        if self._keep_on_device and self._state == self.STATE_D2H:
+            # A later layer registered an alias while this copy was in flight.
+            # The stream wait has completed. The device allocation is still live.
+            self._state = self.STATE_DEVICE
+            return
         if self._state == self.STATE_NON_TENSOR or self._keep_on_device or self._duplicate_swap:
             return
 
@@ -284,6 +291,7 @@ class Storage:
 
     def __init__(self):
         self._data: Dict[Any, List[Any]] = defaultdict(list)
+        self.resident_ptrs: Set[int] = set()
 
     def __getitem__(self, key: Any) -> List[Any]:
         return self._data[key]
@@ -295,6 +303,7 @@ class Storage:
     def clear(self):
         """Remove all entries from the storage."""
         self._data.clear()
+        self.resident_ptrs.clear()
 
     def iter_swap_tensors(self):
         """Iterate all SwapTensor objects stored in this storage."""
@@ -443,6 +452,34 @@ class SwapGroup:
         for storage in self._storages:
             storage.protect_alias_storage_ptrs(alias_storage_ptrs)
 
+    def _protect_shared_storages(self, peers: tuple = ()) -> None:
+        """Resolve aliases after saved-tensor hooks have finished populating each Storage.
+
+        A slice copy cannot restore the rest of an allocation after resize_(0).
+        Also, group packing rebinds one tensor via set_ and leaves its siblings
+        pointing to the old allocation. Keep these allocations intact. Ordinary
+        unaliased full checkpoints remain eligible for asynchronous offload.
+        """
+        first = {}
+        resident = set()
+        storages = [storage for group in (self, *peers) for storage in group._storages]
+        for storage in storages:
+            resident.update(storage.resident_ptrs)
+        for storage in storages:
+            for entry in storage.iter_swap_tensors():
+                if entry.state not in (SwapTensor.STATE_DEVICE, SwapTensor.STATE_D2H):
+                    continue
+                ptr = entry.val.untyped_storage().data_ptr()
+                if not ptr:
+                    continue
+                key = (str(entry.val.device), ptr)
+                if ptr in resident or entry.is_slice_tensor or key in first:
+                    entry._keep_on_device = True
+                    if key in first:
+                        first[key]._keep_on_device = True
+                else:
+                    first[key] = entry
+
     def _collect_packable_tensors(self) -> int:
         """Identify tensors eligible for group packing and mark them for bulk copy.
 
@@ -455,7 +492,7 @@ class SwapGroup:
         tensors are excluded because the packing step copies storage-order
         bytes while restore uses the original stride; those tensors fall back to
         the per-tensor copy path.
-        Shared-storage tensors also fall back together because group packing
+        Shared-storage tensors stay on device because group packing
         frees the original storage after packing, which would invalidate any
         non-packed aliases such as transpose views before their own offload.
 
@@ -544,9 +581,10 @@ class SwapGroup:
         """Launch async offload for all storages in the group.
 
         Non-slice tensors are first packed into bounded contiguous device
-        buffers, then transferred to pinned CPU memory.  Slice tensors are
-        offloaded individually via the existing per-tensor path.
+        buffers, then transferred to pinned CPU memory. Shared allocations
+        and partial views stay resident.
         """
+        self._protect_shared_storages()
         total_bytes = self._collect_packable_tensors()
         with platform.no_grad():
             if total_bytes > 0:
@@ -633,7 +671,8 @@ class SwapGroup:
                 self._group_device_buf = group_device_bufs
                 # Mirror async_load's STATE_H2D transition: H2D is in flight.
                 for st, _, _ in self._packed_tensor_info:
-                    st._state = SwapTensor.STATE_H2D
+                    if not st._keep_on_device:
+                        st._state = SwapTensor.STATE_H2D
 
             # Slice tensors use the existing per-tensor path.
             # Group-managed tensors skip async_load via _group_managed flag.
@@ -663,6 +702,8 @@ class SwapGroup:
                 prev_key = None
                 group_storage = None
                 for st, bucket_key, element_offset in self._packed_tensor_info:
+                    if st._keep_on_device:
+                        continue
                     if bucket_key != prev_key:
                         group_device_buf = self._group_device_buf.get(bucket_key)
                         group_storage = group_device_buf.untyped_storage() if group_device_buf is not None else None
@@ -747,6 +788,12 @@ class SwapManager:
         group = self._groups.get(group_name)
         if group is None:
             raise RuntimeError(f"Group {group_name} does not exist.")
+        # A following layer may save the same allocation after this group's
+        # D2H launch. Resolve both sides before either one resizes its storage.
+        pending = tuple(peer for peer in self._groups.values()
+                        if peer is not group and peer._offload_event is not None)
+        if pending:
+            group._protect_shared_storages(pending)
         group.wait_offload()
 
     def launch_load(self, group_name: str, copy_stream=None):
@@ -775,6 +822,7 @@ class SwapManager:
         group = self._groups.get(group_name)
         if group is not None:
             group._storages.clear()
+            group._seen_dedup_keys.clear()
 
     def get_current_group_name(self) -> str:
         """Return the name of the currently active swap group."""
@@ -882,7 +930,13 @@ class SwapManager:
                 SwapManager().launch_offload(group_name)
             prev_name = module._swap_group_order.get('prev', None)
             if prev_name:
-                SwapManager().wait_offload(prev_name)
+                # The terminal layer never launches its own offload. Its saved
+                # inputs can still alias an allocation in the preceding group.
+                manager = SwapManager()
+                manager.protect_alias_tensors(prev_name, (args, output))
+                if not next_name:
+                    manager._groups[prev_name]._protect_shared_storages((manager._groups[group_name],))
+                manager.wait_offload(prev_name)
 
         def _backward_pre_hook(group_name, module, grad_input):  # pylint: disable=W0613
             """
