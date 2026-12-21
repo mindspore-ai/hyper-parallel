@@ -181,6 +181,7 @@ class EPContext:
 
     def combine(
         self, values: Tensor, send_splits: list[int], recv_splits: list[int], recv_inverse: Tensor,
+        *, defer_wait: bool = False,
     ) -> Tensor:
         """Return outputs to source prepared-slot order, without weighting or reduction.
 
@@ -189,6 +190,7 @@ class EPContext:
             send_splits: Original per-peer send sizes from this call's dispatch.
             recv_splits: Original per-peer receive sizes, reversed for combine.
             recv_inverse: Mapping from peer-major rows to local expert-major rows [R].
+            defer_wait: Allow the next chunk to compute before consuming this return exchange.
 
         Returns:
             Source-side slot outputs; the Experts algorithm restores original tokens.
@@ -205,7 +207,7 @@ class EPContext:
             probabilities = values.new_ones((values.shape[0], 1))
             values = moe_token_unpermute(values.contiguous(), recv_inverse.long(), probabilities)
         asynchronous = self._overlap_ready("fc2")
-        returned = self._exchange(values, recv_splits, send_splits, async_op=asynchronous)
+        returned = self._exchange(values, recv_splits, send_splits, async_op=asynchronous or defer_wait)
         if asynchronous:
             self._run_overlap("fc2", returned)
         return returned
@@ -219,6 +221,33 @@ class EPContext:
         if any(flag != int(weighted) for flag in fields[1::2]):
             raise ValueError("all EP ranks must agree on whether slot routing_weights are transported")
         return ep_split_sizes(counts), fields[::2]
+
+    def chunk_splits(
+        self, chunks: tuple[Tensor, ...], weighted: bool,
+    ) -> list[tuple[list[int], list[int]]]:
+        """Exchange all chunk counts in one peer-major metadata collective.
+
+        Args:
+            chunks: Globally indexed top-k choices for each contiguous token range.
+            weighted: Whether dispatch also transports learned route weights.
+
+        Returns:
+            Per-peer send and receive sizes for each chunk, including empty ranges.
+        """
+        peers = self.mesh.size()
+        counts = []
+        for ids in chunks:
+            peer = ids.reshape(-1).long() // self.local_experts
+            counts.append(peer.new_zeros(peers).scatter_add_(0, peer, torch.ones_like(peer)))
+        outgoing = torch.stack(counts, dim=1)
+        metadata = torch.cat((outgoing, outgoing.new_full((peers, 1), int(weighted))), dim=1)
+        incoming = ep_exchange_counts(metadata, self.mesh.get_group()) if peers > 1 else metadata
+        fields = ep_split_sizes(torch.cat((outgoing.T, incoming.T)).reshape(-1))
+        if any(flag != int(weighted) for flag in fields[-peers:]):
+            raise ValueError("all EP ranks must agree on whether slot routing_weights are transported")
+        offset = len(chunks) * peers
+        return [(fields[i:i + peers], fields[offset + i:offset + i + peers])
+                for i in range(0, offset, peers)]
 
     def dispatch(
         self, hidden_states: Tensor, expert_ids: Tensor, routing_weights: Tensor | None = None,
@@ -241,16 +270,32 @@ class EPContext:
         global_counts = ids.new_zeros(self.num_experts).scatter_add_(0, ids, torch.ones_like(ids))
         counts = global_counts.reshape(self.mesh.size(), self.local_experts).sum(dim=1)
         send, receive = self._slot_split_sizes(counts, routing_weights is not None)
+        payload = self.begin_dispatch(hidden_states, ids, routing_weights, send, receive)
+        return self.finish_dispatch(payload, send, receive)
+
+    def begin_dispatch(
+        self, hidden_states: Tensor, ids: Tensor, routing_weights: Tensor | None,
+        send: list[int], receive: list[int], *, defer_wait: bool = False,
+    ) -> tuple[Tensor, Tensor, Tensor | None]:
+        """Enqueue expert-major payloads without consuming the received IDs."""
         # Ascending global IDs already group rows by rank under contiguous expert ownership.
-        asynchronous = self._overlap_ready("fc1")
+        shared = self._overlap_ready("fc1")
+        asynchronous = shared or defer_wait
         hidden = self._exchange(hidden_states.contiguous(), send, receive, async_op=asynchronous)
         global_ids = self._exchange(ids[:, None].contiguous(), send, receive, async_op=asynchronous).reshape(-1)
         weights = None
         if routing_weights is not None:
             weights = self._exchange(routing_weights[:, None].contiguous(), send, receive,
                                      async_op=asynchronous).reshape(-1)
-        if asynchronous:
+        if shared:
             self._run_overlap("fc1", hidden, global_ids, weights)
+        return hidden, global_ids, weights
+
+    def finish_dispatch(
+        self, payload: tuple[Tensor, Tensor, Tensor | None], send: list[int], receive: list[int],
+    ) -> tuple[Tensor, Tensor, Tensor | None, list[int], list[int], Tensor]:
+        """Regroup a dispatched chunk for owner-local expert computation."""
+        hidden, global_ids, weights = payload
         # AsyncCollectiveTensor inserts the wait at these first non-view consumers.
         local_ids = global_ids - self.rank * self.local_experts
         local_counts = local_ids.new_zeros(self.local_experts).scatter_add_(

@@ -71,6 +71,11 @@ def validate_grouped_experts(
     del context
     if not isinstance(member.arguments.get("overlap_shared_expert", True), bool):
         raise ValueError("overlap_shared_expert must be bool")
+    chunks = member.arguments.get("dispatch_chunks", 1)
+    if isinstance(chunks, bool) or not isinstance(chunks, int) or chunks < 1:
+        raise ValueError("dispatch_chunks must be a positive integer")
+    if chunks != 1 and member.variant != "ep":
+        raise ValueError("dispatch_chunks > 1 requires ordinary EP grouped experts")
     if module is not None and not isinstance(module, GroupedExpertsModule):
         gate_up = getattr(module, "gate_up_proj", None)
         if not isinstance(gate_up, nn.Parameter) or gate_up.ndim != 3:
@@ -118,6 +123,7 @@ def GroupedExperts(  # pylint: disable=invalid-name
     *, config: GroupedExpertsConfig | None = None, module: nn.Module | None = None,
     module_fqn: str = "", context: Any = None, mesh: Any = None,
     megakernel: bool = False, moonep: bool = False, overlap_shared_expert: bool = True,
+    dispatch_chunks: int = 1,
     activation_dtype: str = "input", swiglu_limit: float | None = None,
     dispatch_mode: str = "push", initial_capacity_factor: float | None = None,
     capacity_growth_factor: float | None = None, moonep_replica_capacity: int | None = None,
@@ -135,6 +141,7 @@ def GroupedExperts(  # pylint: disable=invalid-name
         megakernel: Select fused Mega transport/compute for EP>1; EP=1 warns and uses local GMM.
         moonep: Select collective MoonEP with dynamic execution replicas.
         overlap_shared_expert: Let ordinary/Moon EP schedule a bound shared family member.
+        dispatch_chunks: Equal number of token ranges per EP rank for pipelined variable-size exchange.
         activation_dtype: SwiGLU precision for packed source adoption by non-fused members.
         swiglu_limit: Clamp override for packed source adoption; None reads the source.
         dispatch_mode: Mega transport policy, push or pull.
@@ -149,7 +156,7 @@ def GroupedExperts(  # pylint: disable=invalid-name
     """
     return build_family(GroupedExperts, config=config, module=module, module_fqn=module_fqn,
                         context=context, mesh=mesh, megakernel=megakernel, moonep=moonep,
-                        overlap_shared_expert=overlap_shared_expert,
+                        overlap_shared_expert=overlap_shared_expert, dispatch_chunks=dispatch_chunks,
                         activation_dtype=activation_dtype, swiglu_limit=swiglu_limit,
                         dispatch_mode=dispatch_mode, initial_capacity_factor=initial_capacity_factor,
                         capacity_growth_factor=capacity_growth_factor, moonep_replica_capacity=moonep_replica_capacity,

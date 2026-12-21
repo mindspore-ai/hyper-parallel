@@ -320,6 +320,29 @@ SharedExpert 随机初始化对齐 Megatron MLP：FC1 使用 `N(0, init_method_s
 该规则只用于随机初始化，采用已有模块或加载 checkpoint 不会重置已加载的投影。
 保留 separate 源布局且未配置 clamp/FP32 激活时，共享 FC1 直接执行源 `act_fn(gate_proj(x)) * up_proj(x)`。
 
+## 普通 EP 的分段专家交换
+
+在 `GroupedExperts` 的模块替换参数中设置 `dispatch_chunks`。默认值 1 保留原路径。
+例如在已有 EP 大于 1 的普通分组专家配方中，使用以下替换规则。
+
+```yaml
+plan_overrides:
+  - match: model.layers.*.mlp.experts
+    replace:
+      kind: module
+      implementation:
+        _target_: hyper_parallel.components.modules.GroupedExperts
+        dispatch_chunks: 4
+```
+
+路由器仍按整个微批选出实际 Top-K。各 rank 必须使用相同的正整数段数，本地 token 数和每段目的地可以不同。
+一次元数据交换获取所有段的变长收发量。各段在同一次专家模块调用内完成分派、分组矩阵乘、反向交换与还原。
+处理当前段前先提交下一段分派，前一段的返回值延迟到后续计算时才使用。这样 FSDP 仍只进入一次专家模块。
+支持 FC2 前乘或输出加权，沿用现有可微变长 AllToAll，后端不支持异步变长交换时沿用填充路径。
+
+此选项限定普通 EP，不能与 Mega、MoonEP 或量化变体混用。增加段数会增加小矩阵乘和通信发射，
+也会改变权重梯度的浮点累加顺序。请在目标设备对照路由偏斜、分段大小、梯度误差和整步耗时。
+
 ## 验证边界
 
 CPU UT 检查新 Gate 的真实路由统计、aux 梯度、mask、累积、checkpoint、统计组、
