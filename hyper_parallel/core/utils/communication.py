@@ -126,10 +126,8 @@ def get_world_size() -> int:
     return dist.get_world_size()
 
 
-# Process-group cache keyed by the string form of the sorted rank tuple, e.g.
-# ``"(0, 1, 2, 3)"``. Lives here rather than in a module-specific ``utils`` so
-# that every sub-group creator in ``core`` shares one map. Values are
-# framework-native groups, hence ``Any``.
+# Cache default groups by sorted rank tuple and isolated groups by domain and
+# ranks. All subgroup creators in core share this cache.
 EXISTING_COMM_GROUPS: dict[str, Any] = {}
 
 
@@ -150,35 +148,56 @@ def ensure_contiguous(x):
 # Process group helpers
 # ---------------------------------------------------------------------------
 
+def get_group_cache_key(rank_list: Union[list[int], tuple[int, ...]], group_desc: Optional[str] = None) -> str:
+    """Key a process group by its ranks and optional communication domain.
+
+    Args:
+        rank_list: Member ranks of the process group.
+        group_desc: Communication domain for groups with the same members.
+
+    Returns:
+        The cache key for the process group.
+    """
+    ranks = tuple(sorted(rank_list))
+    return str(ranks) if group_desc is None else repr((group_desc, ranks))
+
+
 def get_created_group(rank_list: Union[list[int], tuple[int, ...]]):
     """Return an existing process group by rank list, or ``None``."""
-    group_key = str(tuple(sorted(rank_list)))
-    if group_key in EXISTING_COMM_GROUPS:
-        return EXISTING_COMM_GROUPS[group_key]
-    return None
+    return EXISTING_COMM_GROUPS.get(get_group_cache_key(rank_list))
 
 
-def split_group(parent_pg=None,
+def split_group(parent_pg: Optional[ProcessGroup] = None,
                 split_ranks: Optional[list] = None,
-                timeout=None,
-                pg_options=None,
-                group_desc=None,
-                ):
-    """Create split groups for every rank list in *split_ranks*.
+                timeout: Optional[Any] = None,
+                pg_options: Optional[Any] = None,
+                group_desc: Optional[str] = None,
+                ) -> Optional[ProcessGroup]:
+    """Create process groups for each rank list.
 
-    Returns the split process group relative to the current rank id.
+    Args:
+        parent_pg: Reserved for compatibility.
+        split_ranks: Rank lists for the process groups.
+        timeout: Reserved for compatibility.
+        pg_options: Options to use when creating a process group.
+        group_desc: Communication domain for groups with the same members.
+
+    Returns:
+        The process group containing the current rank, if any.
     """
-    del parent_pg, timeout, group_desc
+    del parent_pg, timeout
     if split_ranks is None or len(split_ranks) == 0:
         raise ValueError("split_ranks cannot be None or empty")
 
+    rank = dist.get_rank()
     split_group_pg = None
     for split_rank in split_ranks:
-        dist_group = get_created_group(split_rank)
+        key = get_group_cache_key(split_rank, group_desc)
+        dist_group = EXISTING_COMM_GROUPS.get(key)
         if dist_group is None:
-            dist_group = dist.new_group(ranks=split_rank, pg_options=pg_options)
-            EXISTING_COMM_GROUPS[str(tuple(sorted(split_rank)))] = dist_group
-        if dist.get_rank() in split_rank:
+            dist_group = dist.new_group(ranks=split_rank, pg_options=pg_options, group_desc=group_desc)
+            EXISTING_COMM_GROUPS[key] = dist_group
+        if rank in split_rank:
             split_group_pg = dist_group
 
     return split_group_pg

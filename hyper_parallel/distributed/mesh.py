@@ -428,7 +428,7 @@ class MeshContext:
             "mesh_dim_names": ("fsdp_replicate", "fsdp_shard", "tp"),
             "init_backend": init_backend,
         }
-        self.fsdp_non_moe_mesh = self._stage_mesh(dense_mesh_kwargs)
+        self.fsdp_non_moe_mesh = self._stage_mesh(dense_mesh_kwargs, fsdp=True)
         _validate_dense_tp_rank_layout(self.device_mesh, self.fsdp_non_moe_mesh)
         self._build_expert_parallel_mesh(device_type, init_backend)
         self._build_vocab_parallel_mesh(device_type, init_backend)
@@ -444,17 +444,21 @@ class MeshContext:
             "mesh_shape": shape,
             "mesh_dim_names": names,
             "init_backend": init_backend,
-        })
+        }, fsdp=True)
         if (hasattr(self.fsdp_vocab_mesh, "rank_list") and hasattr(self.device_mesh, "rank_list")
                 and tuple(self.fsdp_vocab_mesh.rank_list) != tuple(self.device_mesh.rank_list)):
             raise ValueError("fsdp_vocab_mesh and device_mesh stage rank orders differ")
 
 
-    def _stage_mesh(self, kwargs: dict[str, Any]) -> Any:
+    def _stage_mesh(self, kwargs: dict[str, Any], *, fsdp: bool = False) -> Any:
         """Create every stage's group in the same order before selecting the local tile."""
+        names = kwargs["mesh_dim_names"]
+        if fsdp and self.cp_size > 1:
+            aliases = {name: name.replace("_", ".", 1) for name in names
+                       if name.startswith(("fsdp_", "edp_", "vdp_"))}
+            kwargs = {**kwargs, "group_aliases": aliases}
         if not kwargs["init_backend"] or self.pp_size == 1:
             return _init_topology_mesh(kwargs)
-        names = kwargs["mesh_dim_names"]
         root = _init_topology_mesh({
             **kwargs, "mesh_shape": (self.pp_size, *kwargs["mesh_shape"]), "mesh_dim_names": ("pp", *names),
         })
@@ -496,7 +500,7 @@ class MeshContext:
             "mesh_dim_names": expert_mesh_names,
             "init_backend": init_backend,
         }
-        self.fsdp_moe_mesh = self._stage_mesh(expert_mesh_kwargs)
+        self.fsdp_moe_mesh = self._stage_mesh(expert_mesh_kwargs, fsdp=True)
 
 
 def _validate_dense_tp_rank_layout(device_mesh: Any, fsdp_non_moe_mesh: Any) -> None:

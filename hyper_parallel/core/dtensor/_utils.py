@@ -26,11 +26,10 @@ callers elsewhere should import from :mod:`hyper_parallel.core.utils`.
 """
 # pylint: disable=C9006,C9007
 from contextlib import contextmanager
-from typing import Any, Optional, Union
+from typing import Union
 
 import torch
 from torch import nn
-from torch._C._distributed_c10d import ProcessGroup
 from torch.distributed.distributed_c10d import _get_default_group
 
 import torch.distributed as dist
@@ -44,8 +43,11 @@ from hyper_parallel.core.utils.communication import (
     differentiable_all_reduce,
     differentiable_reduce_scatter,
     differentiable_variable_all_gather,
+    get_created_group,
+    get_device_handle,
+    get_group_cache_key,
+    split_group,
 )
-from hyper_parallel.core.utils.communication import get_device_handle
 from hyper_parallel.core.shard.utils import get_op_name
 
 
@@ -109,21 +111,19 @@ def set_rng_state(state, device=None, device_handle=None):  # pylint: disable=W0
     return device_handle.set_rng_state(state, device)
 
 
-def get_created_group(rank_list: Union[list[int], tuple[int]]):
-    """Return an existing process group by rank list, or ``None``."""
-    group_key = str(tuple(sorted(rank_list)))
-    if group_key in EXISTING_COMM_GROUPS:
-        return EXISTING_COMM_GROUPS[group_key]
-    return None
-
-
-def create_group(rank_list):
+def create_group(rank_list: Union[list[int], tuple[int, ...]]) -> dist.ProcessGroup:
     """Create or retrieve a communication group with the specified ranks.
 
     If a group with the same rank list already exists, returns the existing
     group instead of creating a new one.
+
+    Args:
+        rank_list: Members of the default communication domain.
+
+    Returns:
+        The cached or newly created process group.
     """
-    group_key = str(tuple(sorted(rank_list)))
+    group_key = get_group_cache_key(rank_list)
     if group_key in EXISTING_COMM_GROUPS:
         return EXISTING_COMM_GROUPS[group_key]
 
@@ -136,32 +136,6 @@ def create_group(rank_list):
 
     EXISTING_COMM_GROUPS[group_key] = group
     return group
-
-
-def split_group(parent_pg: Optional[ProcessGroup] = None,
-                split_ranks: Optional[list] = None,
-                timeout: Optional[Any] = None,
-                pg_options: Optional[Any] = None,
-                group_desc: Optional[str] = None,
-                ) -> Optional[ProcessGroup]:
-    """Create split groups for every rank list in *split_ranks*.
-
-    Returns the split process group relative to the current rank id.
-    """
-    del parent_pg, timeout, group_desc
-    if split_ranks is None or len(split_ranks) == 0:
-        raise ValueError("split_ranks cannot be None or empty")
-
-    split_group_pg = None
-    for split_rank in split_ranks:
-        dist_group = get_created_group(split_rank)
-        if dist_group is None:
-            dist_group = dist.new_group(ranks=split_rank, pg_options=pg_options)
-            EXISTING_COMM_GROUPS[str(tuple(sorted(split_rank)))] = dist_group
-        if dist.get_rank() in split_rank:
-            split_group_pg = dist_group
-
-    return split_group_pg
 
 
 def init_process_group(*args, **kwargs):

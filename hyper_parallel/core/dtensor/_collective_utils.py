@@ -25,17 +25,6 @@ from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 Tensor = torch.Tensor
 
 
-def _ensure_mesh_process_groups(mesh: DeviceMesh) -> None:
-    """Lazily create per-axis process groups when mesh was built with ``init_backend=False``."""
-    if hasattr(mesh, "_dim_group_names") and mesh._dim_group_names is not None:
-        return
-    mesh._dim_group_names = DeviceMesh._init_process_groups(  # pylint: disable=protected-access
-        mesh._mesh_shape,
-        mesh.mesh_dim_names,
-        mesh._rank_list,
-    )
-
-
 def mesh_scatter(
     output: Tensor,
     scatter_list: Sequence[Tensor],
@@ -45,7 +34,7 @@ def mesh_scatter(
     group_src: int = 0,
 ) -> Tensor:
     """Scatter tensor chunks along one mesh dimension (PyTorch ``mesh_scatter`` parity)."""
-    _ensure_mesh_process_groups(mesh)
+    mesh._initialize_process_groups()  # pylint: disable=protected-access
     group = mesh.get_group(mesh_dim)
     contiguous_list = [
         chunk.contiguous() if hasattr(chunk, "is_contiguous") and not chunk.is_contiguous() else chunk
@@ -83,7 +72,7 @@ def mesh_scatter_ragged(
     Raises:
         ValueError: If the source rank or source scatter list is invalid.
     """
-    _ensure_mesh_process_groups(mesh)
+    mesh._initialize_process_groups()  # pylint: disable=protected-access
     group = mesh.get_group(mesh_dim)
     group_size = mesh.size(mesh_dim)
     if group_src < 0 or group_src >= group_size:
@@ -135,7 +124,7 @@ def mesh_broadcast(
     group_src: int = 0,
 ) -> Tensor:
     """Broadcast a tensor along one mesh dimension (PyTorch ``mesh_broadcast`` parity)."""
-    _ensure_mesh_process_groups(mesh)
+    mesh._initialize_process_groups()  # pylint: disable=protected-access
     group = mesh.get_group(mesh_dim)
     if hasattr(tensor, "is_contiguous") and not tensor.is_contiguous():
         tensor = tensor.contiguous()
