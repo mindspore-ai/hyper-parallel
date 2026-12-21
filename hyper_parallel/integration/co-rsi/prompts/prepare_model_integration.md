@@ -1,4 +1,8 @@
-## 要求
+## 目标
+
+完成模型适配与评测入口，实现接线并通过发布权重布局校验。
+
+## 任务
 
 依据 `prepare_model_analysis/migration.md` 和 `prepare_model_analysis/parallel.json` 在 `source/` 适配模型。按 `source/.agent/skills/hf-model-integration/SKILL.md` 的 S1 和 `source/.agent/skills/hf-model-integration/references/bringup-field-checklist.md` 第 5 节先检查接线，再运行 released-layout pin。
 

@@ -1,4 +1,8 @@
-## 要求
+## 目标
+
+核对本轮执行证据并追加可供后续轮次使用的优化经验。
+
+## 任务
 
 核对 CONTEXT 的 `record` 及 `record.evidence` 指向的会话、评测和可能的 `rejected_diff`，向 `experience_file` 追加本轮经验。
 

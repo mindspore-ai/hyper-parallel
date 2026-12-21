@@ -170,12 +170,19 @@ def check_output(content: bytes, *, checks: list | tuple, workspace) -> None:
         CHECKS[name](content, workspace)
 
 
-def parse_output_declarations(prompt: str) -> list[dict]:
-    """从两段式角色模板的产物段读取 JSON 声明，空段表示没有必需文件。"""
+def split_prompt_sections(prompt: str) -> tuple[str, str, str]:
+    """校验三段式模板并返回目标、任务和产物正文。"""
     headings = re.findall(r"^## [^\r\n]+", prompt, flags=re.MULTILINE)
-    require([heading.rstrip() for heading in headings] == ["## 要求", "## 产物"],
-            "Expected requirements followed by products")
-    content = re.split(r"^## 产物[ \t]*\r?$", prompt, flags=re.MULTILINE)[1].strip()
+    require([heading.rstrip() for heading in headings] == ["## 目标", "## 任务", "## 产物"],
+            "Expected goal, task and products")
+    prefix, goal, task, products = re.split(r"^## (?:目标|任务|产物)[ \t]*\r?$", prompt, flags=re.MULTILINE)
+    require(not prefix.strip() and bool(goal.strip()) and bool(task.strip()), "Missing goal or task")
+    return goal.strip(), task.strip(), products.strip()
+
+
+def parse_output_declarations(prompt: str) -> list[dict]:
+    """从三段式角色模板的产物段读取 JSON 声明，空段表示没有必需文件。"""
+    _, _, content = split_prompt_sections(prompt)
     outputs = load_json_strict(content) if content else []
     require(isinstance(outputs, list) and all(isinstance(item, dict) for item in outputs),
              "Expected a list of output declarations")

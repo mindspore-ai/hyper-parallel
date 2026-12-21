@@ -23,16 +23,64 @@ from pathlib import Path
 
 import config
 
-from .checks import RequiredOutput, parse_required_outputs
+from .checks import RequiredOutput, parse_required_outputs, split_prompt_sections
 
 PROMPTS = Path(__file__).resolve().parent
 PLACEHOLDER = re.compile(r"\{\{占位符:([A-Za-z_][A-Za-z0-9_]*)\}\}")
 
 
+def _render_template(template: str, substitutions: dict, path: Path) -> str:
+    """渲染模板占位符并检查残留或缺失字段。"""
+    if "{{占位符" in PLACEHOLDER.sub("", template):
+        raise ValueError(f"Invalid placeholder format in {path}")
+    missing = sorted({match[1] for match in PLACEHOLDER.finditer(template)} - substitutions.keys())
+    if missing:
+        raise ValueError(f"Missing prompt parameters in {path}: {', '.join(missing)}")
+    rendered = PLACEHOLDER.sub(lambda match: str(substitutions[match[1]]), template)
+    if "{{占位符" in rendered:
+        raise ValueError(f"Unresolved prompt placeholders in {path}")
+    return rendered
+
+
+def _failure_context(archive: Path, values: dict) -> str:
+    """注入会话信息及该角色实际已有的失败记录和优化经验。"""
+    blocks = [f"当前会话归档目录为 `{archive}`。任务配置与本轮证据见 CONTEXT，"
+              "历史会话见实验目录的 `progress.jsonl` 和 `chat/<session_id>/`。"]
+    if values["failure"] not in ("无", "[]", ""):
+        blocks.append(f"本次角色之前尝试的失败历史：\n\n{values['failure']}")
+    if values["experience"] not in ("[]", "", "无"):
+        blocks.append(f"优化经验：\n\n{values['experience']}")
+    return "\n\n".join(blocks)
+
+
+def _artifact_checks(outputs: list[RequiredOutput], workspace: Path) -> str:
+    """根据当前角色的产物声明生成自检要求。"""
+    if not outputs:
+        return ""
+    instructions = ["按 scope 与实际路径逐项读取必需产物，核对文件非空、字段及 description 要求。"]
+    if any(output.checks for output in outputs):
+        instructions.append(
+            f"按声明的 checks 实际调用 `{PROMPTS / 'checks.py'}` 的 "
+            f"`check_output(content, checks=..., workspace=...)`，workspace 使用 `{workspace.absolute()}`。"
+            "执行全部声明检查，禁止用其他检查替代。"
+        )
+    instructions.append("检查失败时修复并复验。自检仅核对当前角色产物，禁止因此新增完整训练或 Profile。")
+    return "\n\n".join(instructions)
+
+
+def _prompt_block(name: str, purpose: str, content: str) -> str:
+    """保留内容来源，方便 Agent 识别约束优先级。"""
+    if "{{占位符" in content:
+        raise ValueError(f"Unresolved prompt placeholders in {name}")
+    begin = f" BEGIN {name} PROMPT | {purpose} ".center(64 - len(purpose), "=")
+    end = f" END {name} PROMPT | {purpose} ".center(64 - len(purpose), "=")
+    return f"{begin}\n\n{content.strip()}\n\n{end}"
+
+
 def render_prompt(
     *, user: str, role: str, context: str, workspace: Path, archive: Path, variables: dict | None = None,
-) -> tuple[str, list[RequiredOutput]]:
-    """渲染角色和 COMMON；参数可为值或返回值的无参函数，残留占位符时抛出异常。"""
+) -> tuple[str, str, list[RequiredOutput]]:
+    """分别渲染角色目标、任务正文和必需产物。"""
     values = {"experience": [], "failure": "无", **(variables or {}), "archive": str(archive)}
     optimization = values.pop("optimization", None)
     if optimization is not None:
@@ -58,7 +106,7 @@ def render_prompt(
             "若必须使用完整模型探针，先说明必要性，使用最少步数；"
             "缩短步数的完整训练仍属于完整模型探针。"
             "获得支持或否定假设的证据后及时停止，尽量避免反复运行父版本、候选版本或额外采集完整 Profile。"
-            "完整训练的精度、性能、显存、主机内存和 gate 验收由编排流程的正式 Val 完成。\n\n"
+            "完整训练的精度、性能、显存、主机内存及 gate 验收以正式 Val 为准，排除 Train 占位值。\n\n"
             "Gate 相对父版本依次比较："
             f"MFU（越高越好，容差 {config.GATE_MFU_TOLERANCE * 100:g}%）、"
             f"显存（越低越好，{config.GATE_DEVICE_MEMORY_TOLERANCE * 100:g}%）、"
@@ -76,47 +124,39 @@ def render_prompt(
         if not isinstance(value, str):
             value = json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False)
         values[key] = value
-    values["failure"] = f"本次调用的失败记录：\n\n{values['failure']}"
-    values["experience"] = f"优化经验：\n\n{values['experience']}"
     substitutions = {**vars(config), **values}
-    rendered = {}
-    for name in (role, "common"):
-        path = PROMPTS / f"{name}.md"
-        template = path.read_text(encoding="utf-8")
-        if "{{占位符" in PLACEHOLDER.sub("", template):
-            raise ValueError(f"Invalid placeholder format in {path}: expected {{{{占位符:variable_name}}}}")
-        missing = sorted({match[1] for match in PLACEHOLDER.finditer(template)} - substitutions.keys())
-        if missing:
-            raise ValueError(f"Missing prompt parameters in {path}: {', '.join(missing)}")
-        rendered[name] = PLACEHOLDER.sub(lambda match: str(substitutions[match[1]]), template)
-    role_prompt = rendered[role]
+    role_path = PROMPTS / f"{role}.md"
+    role_prompt = _render_template(role_path.read_text(encoding="utf-8"), substitutions, role_path)
     required_outputs = parse_required_outputs(role_prompt)
+    common_path = PROMPTS / "common.md"
+    common_values = {
+        **substitutions,
+        "FAILURE_CONTEXT": _failure_context(archive, values),
+        "ARTIFACT_CHECKS": _artifact_checks(required_outputs, workspace),
+    }
+    common_template = common_path.read_text(encoding="utf-8")
+    if parse_required_outputs(common_template):
+        raise ValueError("Common prompt must have an empty artifact declaration")
+    common_goal_template, common_task_template, _ = split_prompt_sections(common_template)
+    common_goal = _render_template(common_goal_template, common_values, common_path)
+    common_task = _render_template(common_task_template, common_values, common_path)
     declarations = []
     for output in required_outputs:
         destination = archive / output.artifact if output.scope == "session" else workspace / output.path
         declaration = asdict(output)
-        declaration["description"] += f" 必需产物须为非空文件，路径：{destination.absolute()}。"
+        declaration["description"] += f" 实际路径：{destination.absolute()}。"
         declarations.append(declaration)
-    requirements, _ = role_prompt.split("## 产物", 1)
+    role_goal, role_task, _ = split_prompt_sections(role_prompt)
+    objective = f"{role_goal}\n\n{common_goal}"
     outputs = json.dumps(declarations, ensure_ascii=False, indent=2)
-    role_prompt = requirements.rstrip() + "\n\n## 产物\n\n" + outputs + "\n"
     sections = (
         ("USER", "用户目标与约束", user),
-        ("ROLE", "当前任务、职责与交付要求", role_prompt),
-        ("COMMON", "通用执行规范", rendered["common"]),
+        ("ROLE", "当前任务与职责", role_task),
+        ("COMMON", "通用执行规范", common_task),
         ("CONTEXT", "框架提供的任务上下文", context),
     )
-    blocks = ["第一个 Prompt 优先级最高，后续依次降低。要求冲突时，优先遵循排在前面的 Prompt。"]
-    for name, purpose, content in sections:
-        if not content.strip():
-            continue
-        if "{{占位符" in content:
-            unresolved = sorted({match[1] for match in PLACEHOLDER.finditer(content)})
-            details = ', '.join(unresolved) if unresolved else "invalid placeholder format"
-            raise ValueError(f"Unresolved prompt placeholders in {name} ({role}.md, common.md): {details}")
-        # 中文说明按每字两列计算，使起止标记在等宽字体下均占 64 列。
-        begin = f" BEGIN {name} PROMPT | {purpose} ".center(64 - len(purpose), "=")
-        end = f" END {name} PROMPT ".center(64, "=")
-        blocks.append(f"{begin}\n\n{content.strip()}\n\n{end}")
-    prompt = "\n\n\n".join(blocks) + "\n"
-    return prompt, required_outputs
+    blocks = ["## 任务\n\n要求冲突时，按 USER、ROLE（含产物声明）、COMMON、CONTEXT 的顺序遵循。"]
+    blocks.extend(_prompt_block(name, purpose, content) for name, purpose, content in sections if content.strip())
+    blocks.extend(("## 产物", outputs))
+    prompt = "\n\n".join(blocks) + "\n"
+    return objective, prompt, required_outputs

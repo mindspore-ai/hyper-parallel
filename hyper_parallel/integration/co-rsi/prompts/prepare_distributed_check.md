@@ -1,4 +1,8 @@
-## 要求
+## 目标
+
+完成推荐布局的分布式精度验证，交付正式评测使用的精度参考。
+
+## 任务
 
 使用 `prepare_model_analysis/parallel.json` 的推荐布局和 `prepare_single_device_check/precision.json` 的单卡结果，按 `source/.agent/skills/hf-model-integration/SKILL.md` 的 S3 和 `source/.agent/skills/hf-model-precision-validation/SKILL.md` 验证分布式对齐，仅使用推荐布局，无需跨布局对照。
 

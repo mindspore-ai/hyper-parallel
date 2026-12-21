@@ -1,4 +1,8 @@
-## 要求
+## 目标
+
+按单卡验收要求交付真实精度与训练检查证据，修复发现的适配问题。
+
+## 任务
 
 对 `source/` 中的适配实现，按 `source/.agent/skills/hf-model-integration/SKILL.md` 的 S2 和 `source/.agent/skills/hf-model-precision-validation/SKILL.md` 验证单卡精度。
 

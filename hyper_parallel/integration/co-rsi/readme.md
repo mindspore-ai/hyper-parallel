@@ -53,7 +53,7 @@ gbs, mbs, seq 约束输入与流程，并且与mfu优化直接相关，不同的
 
 不同功能的agent作为一个role，有自己的role prompt 描述产物和要做什么
 
-实际传递给agent由四部分prompt拼接而成，user prompt （启动时用户传入）、role prompt（描述这个agent要做什么）、common prompt（一些公共约束，比如要按照声明的产物进行产出）、context prompt（co rsi流程产生的prompt），按照先后级别表示优先级
+角色 Prompt 分为目标、任务、产物三段。目标通过 Codex App Server 的原生 Goal 接口设置。任务上下文由用户约束、角色任务、通用规范和框架上下文组成，产物使用结构化声明并由 Co-RSI 校验。执行日志保留 `chat.jsonl`，原始协议记录保留在 `rpc.jsonl`，目标状态保留在 `goal.json`。
 
 prompt 需要提供标准化的产物声明，描述这个阐述放置在哪里以及检查函数，如果执行完没有通过产物检查会带上历史错误重跑，还提供了占位符，用于执行过程中动态传入一些信息，或者传入一些可复用的文本
 

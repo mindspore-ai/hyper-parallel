@@ -1,4 +1,8 @@
-## 要求
+## 目标
+
+完成模型结构和硬件调研，交付模型迁移规格、推荐并行布局及硬件信息。
+
+## 任务
 
 候选源码位于 `source/`。按 `source/.agent/skills/hf-model-integration/SKILL.md` 的 S0 和 `source/.agent/skills/hf-model-integration/references/bringup-field-checklist.md` 第 1 至 3 节调研模型结构与适配范围。
 
