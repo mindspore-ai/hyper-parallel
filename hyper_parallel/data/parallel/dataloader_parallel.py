@@ -25,7 +25,6 @@ import torch.distributed as dist
 
 from hyper_parallel.high_availability.group_registry import is_recovery_reboot
 from hyper_parallel.data.dataset_logging import get_dataset_logger
-from hyper_parallel.process_role import is_dry_run
 
 logger = get_dataset_logger(__name__)
 
@@ -78,11 +77,6 @@ def _is_global_cache_builder_rank(shared_storage: bool) -> bool:
     if not shared_storage:
         return True
 
-    if is_dry_run():
-        # The dry run is the only process of the job and may stand for any
-        # logical rank; it takes rank 0's path so both runs build the same cache.
-        return True
-
     try:
         global_rank = int(dist.get_rank())
     except (RuntimeError, ValueError):
@@ -105,8 +99,7 @@ def create_dataloader_parallel_context(
         mesh_context: Trainer mesh state that provides TP, CP, and DP ranks.
         data_index_cache: Whether every Dataset rank may consume an existing index cache.
         tp_source_rank: TP-local source rank, or ``None`` when the loader already
-            distributes batches to all model ranks. It is set to ``None``
-            on a dry run (one process cannot broadcast its own batch as a peer).
+            distributes batches to all model ranks.
         shared_storage: Whether Dataset index caches are visible to every process.
         barrier: Optional Dataset-specific long-wait synchronization callback.
 
@@ -130,19 +123,6 @@ def create_dataloader_parallel_context(
     tp_size = int(getattr(mesh_context, "tp_size", 1))
     if tp_source_rank is not None and not 0 <= tp_source_rank < tp_size:
         raise ValueError("tp_source_rank must be a rank within the TP group or None")
-    if tp_source_rank is not None and tp_size > 1 and is_dry_run():
-        # Native loading reads on one TP rank and broadcasts the batch out.
-        # The fake backend never moves data, so a dry run standing for a
-        # non-source TP rank would train on uninitialized buffers. One process
-        # must therefore own its own input: tp_source_rank=None makes every
-        # rank read, which is what a non-source rank receives in a real run
-        # anyway (same DP/CP coordinates, same shard, same order).
-        logger.info(
-            "Dry run: this process owns its DataLoader input; "
-            "the TP batch broadcast (tp_source_rank=%d) is skipped.",
-            tp_source_rank,
-        )
-        tp_source_rank = None
     build_on_rank = _always_build if tp_source_rank is None else partial(
         _is_dataloader_rank, mesh_context, tp_source_rank,
     )

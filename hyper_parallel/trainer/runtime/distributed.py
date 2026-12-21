@@ -108,32 +108,20 @@ def get_local_rank_safe() -> int:
     return 0
 
 
-def initialize_distributed(
-    backend: str = "nccl",
-    rank: Optional[int] = None,
-    world_size: Optional[int] = None,
-) -> Any:
+def initialize_distributed(backend: str = "nccl") -> Any:
     """Initialize torch.distributed process group.
 
     Calls dist.init_process_group if not already initialized.
     Falls back to gloo when the requested backend is unavailable (e.g. CPU).
 
     The "fake" backend replaces collectives with local no-ops while compute
-    stays real. It never reads launcher variables on its own: torch skips
-    rendezvous for that backend, so the process group is built from the
-    ``rank`` and ``world_size`` given here. A real run leaves both unset and
-    lets the launcher's rendezvous fill them in.
+    stays real. It never runs env rendezvous: the process group is built from
+    ``RANK`` and ``WORLD_SIZE``, which the dry-run runner writes before the
+    trainer starts (a plain launch reads as rank 0 of a 1-rank world).
 
     Args:
         backend: Requested backend name (``nccl`` is remapped to ``hccl`` on
             NPU and to ``gloo`` on CPU).
-        rank: Global rank for the fake backend. ``None`` falls back to the
-            launcher's ``RANK`` (a plain ``python -m ...`` launch reads as
-            rank 0, which is what it is).
-        world_size: Rank count for the fake backend. ``None`` falls back to
-            the launcher's ``WORLD_SIZE`` (a plain launch reads as 1). A dry
-            run passes the simulated world here so that one process can stand
-            for a larger one.
 
     Sets the current accelerator device before process group initialization.
     """
@@ -161,18 +149,13 @@ def initialize_distributed(
             # The fake backend never runs env rendezvous, so torch would
             # otherwise create the PG with its argument defaults (-1/-1) and
             # every get_rank()/get_world_size() consumer would see a broken
-            # world. Callers that know the simulated identity (a dry run) pass
-            # it in; the fallbacks below describe a plain ``python -m ...``
-            # launch exactly (one process, rank 0), the same way LOCAL_RANK is
-            # read above.
-            if rank is None:
-                rank = int(os.environ.get("RANK", "0"))
-            if world_size is None:
-                world_size = int(os.environ.get("WORLD_SIZE", "1"))
+            # world. The dry-run runner writes the simulated identity to RANK
+            # and WORLD_SIZE before the trainer starts; the defaults below
+            # describe a plain one-process launch.
             dist.init_process_group(
                 backend="fake",
-                rank=rank,
-                world_size=world_size,
+                rank=int(os.environ.get("RANK", "0")),
+                world_size=int(os.environ.get("WORLD_SIZE", "1")),
             )
             if needs_device_binding:
                 # Fail here, with the cause, instead of at the first NPU

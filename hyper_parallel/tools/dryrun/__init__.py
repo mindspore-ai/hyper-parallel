@@ -16,18 +16,19 @@
 
 One command, one added argument::
 
-    torchrun --nnodes=32 --nproc-per-node=8 -m scripts.train_lm recipe.yaml \
-        --dry_run.rank_id=32
+    python -m scripts.train_lm recipe.yaml --dry_run.rank_id=32
 
-That is the real launch with one argument appended. The training entry points
-(``scripts/train_lm.py`` and the examples) hand a resolved ``dry_run`` block to
-:func:`run_dry_run`, which lets the one process whose launcher rank equals
-``rank_id`` train with fake collectives and real compute; every other process of
-the launch exits before a process group is built.
+That is the real single-process launch with one argument appended; an empty
+``dry_run`` block defaults to level 1, rank 0 and world size 8. The training
+entry points (``scripts/train_lm.py`` and the examples) hand a resolved
+``dry_run`` block to :func:`run_dry_run`, which runs the real code path of
+``rank_id`` with fake collectives and real compute, refusing a launch that
+started several processes.
 
 The package assembles, it does not re-implement training: process-group
 construction, mesh and shard layout, the trainer loop, callbacks and the
-optimizer are the real ones.
+optimizer are the real ones. Peer-dependent steps are patched only for the
+duration of the run (see :mod:`hyper_parallel.tools.dryrun.runtime_patches`).
 """
 
 from hyper_parallel.tools.dryrun.runner import run_dry_run

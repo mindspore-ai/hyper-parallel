@@ -83,10 +83,9 @@ def _apply_typed_overrides(
 ) -> TrainerConfig:
     """Parse CLI override values and apply them to the resolved configuration."""
     config_with_overrides = config
-    # ``dry_run`` is collected and applied once, after the other overrides. The
-    # block cannot exist without a rank, so building it field by field would
-    # make ``--dry_run.world_size=N --dry_run.rank_id=3`` fail on token order
-    # alone: the first token would construct a block with no rank.
+    # ``dry_run`` is collected and applied once, after the other overrides, so
+    # ``--dry_run.world_size=N --dry_run.rank_id=3`` does not depend on token
+    # order and the block is validated once with all overrides in place.
     dry_run_fields: dict[str, object] = {}
     dry_run_source = ""
     for dot_path, raw_value in _parse_override_tokens(overrides):
@@ -102,11 +101,11 @@ def _apply_typed_overrides(
             # one recipe file serves real runs and simulated runs. Every other
             # unset optional section keeps failing with "component was not
             # selected by the YAML".
-            if len(parts) != 2 or parts[1] not in ("rank_id", "world_size"):
+            if len(parts) != 2 or parts[1] not in ("level", "rank_id", "world_size"):
                 raise ConfigResolutionError(
                     f"CLI.{dot_path}",
                     f"unknown dry_run field {'.'.join(parts[1:])!r}: the block has "
-                    "only rank_id and world_size",
+                    "only level, rank_id and world_size",
                 )
             dry_run_fields[parts[1]] = parsed_value
             dry_run_source = dot_path
@@ -131,43 +130,15 @@ def _apply_typed_overrides(
             raise ConfigResolutionError(f"CLI.{dry_run_source}", str(exc)) from exc
         return config_with_overrides
     for name, value in dry_run_fields.items():
-        config_with_overrides = replace_override_path(
-            config_with_overrides, ["dry_run", name], value, path=""
-        )
+        try:
+            config_with_overrides = replace_override_path(
+                config_with_overrides, ["dry_run", name], value, path=""
+            )
+        except ConfigResolutionError:
+            raise
+        except ValueError as exc:
+            raise ConfigResolutionError(f"CLI.{dry_run_source}", str(exc)) from exc
     return config_with_overrides
-
-
-def _check_dry_run_world(config: TrainerConfig) -> None:
-    """Reject a dry-run block whose world is unknown or does not contain its rank.
-
-    Args:
-        config: Resolved configuration, with every CLI override applied.
-
-    Raises:
-        ConfigResolutionError: The block exists but the world it names is
-            unknown, or ``rank_id`` lies outside it.
-    """
-    dry_run = config.dry_run
-    if dry_run is None:
-        return
-    if dry_run.world_size is None:
-        # Neither the recipe nor the launcher described a world. Guessing one
-        # here would let the shard arithmetic describe a topology nobody asked
-        # for, so the block is refused while it is still cheap to fix.
-        raise ConfigResolutionError(
-            "$.dry_run.world_size",
-            "dry_run.world_size is required when no launcher supplies one: a "
-            "plain ``python -m ...`` launch writes no WORLD_SIZE, so the "
-            "simulated world must be declared. Add world_size to the dry_run "
-            "block (for example world_size: 8192), or pass "
-            "--dry_run.world_size=8192, or launch with torchrun.",
-        )
-    if dry_run.rank_id >= dry_run.world_size:
-        raise ConfigResolutionError(
-            "$.dry_run.rank_id",
-            f"dry_run.rank_id={dry_run.rank_id} must be inside the simulated "
-            f"world of size {dry_run.world_size}.",
-        )
 
 
 def _load_training_config(
@@ -210,13 +181,7 @@ def parse_training_args(argv: Sequence[str] | None = None) -> TrainerConfig:
     parser = argparse.ArgumentParser(description="HyperParallel training config")
     parser.add_argument("config_file", help="Path to the YAML training config")
     args, overrides = parser.parse_known_args(argv)
-    config = load_training_config(args.config_file, overrides)
-    # Checked at the training entry point rather than in the loader: the codegen
-    # sidecar loads the same recipe with the launcher variables removed from its
-    # environment, so a world resolved from ``WORLD_SIZE`` would look missing
-    # there even though the training launch has it.
-    _check_dry_run_world(config)
-    return config
+    return load_training_config(args.config_file, overrides)
 
 
 def load_training_config(

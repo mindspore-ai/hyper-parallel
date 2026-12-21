@@ -61,7 +61,6 @@ import torch
 from hyper_parallel.high_availability.group_registry import is_recovery_reboot
 from hyper_parallel.data.constants import INDEX_HEADER, INDEX_VERSION, MSC_PREFIX, S3_PREFIX
 from hyper_parallel.data.dataset_logging import get_dataset_logger
-from hyper_parallel.process_role import is_main_process
 
 logger = get_dataset_logger(__name__)
 
@@ -150,6 +149,11 @@ def _get_index_cache_path(idx_path: str, object_storage_config: ObjectStorageCon
     return os.path.join(object_storage_config.path_to_idx_cache, stripped)
 
 
+def _is_index_cache_owner(rank: int) -> bool:
+    """Return whether this rank downloads a missing shared index cache."""
+    return rank == 0
+
+
 def _cache_index_file(remote_path: str, local_path: str) -> None:
     """Download ``.idx`` from object storage to ``local_path``.
 
@@ -178,10 +182,7 @@ def _cache_index_file(remote_path: str, local_path: str) -> None:
     reboot = is_recovery_reboot()
     torch_dist_enabled = torch.distributed.is_initialized() and not reboot
     rank = torch.distributed.get_rank() if torch_dist_enabled else 0
-    # The download must happen even when this process stands for a non-zero
-    # logical rank: a dry run is the only process, so nobody else can fetch
-    # the shared index file.
-    if not os.path.exists(local_path) and (rank == 0 or is_main_process()):
+    if not os.path.exists(local_path) and _is_index_cache_owner(rank):
         directory = os.path.dirname(local_path) or "."
         os.makedirs(directory, exist_ok=True)
         if reboot:

@@ -53,7 +53,6 @@ from hyper_parallel.distributed.expert_parallel.collectives import (
     ep_all_to_all_async,
     ep_split_sizes,
 )
-from hyper_parallel.process_role import is_dry_run
 
 
 _SORT_KEY_FP32_LIMIT = 2**24
@@ -395,6 +394,18 @@ def _prepare_ep_dispatch(
     )
 
 
+def _local_expert_indices(
+    indices: torch.Tensor, expert_offset: int, _local_expert_count: int
+) -> torch.Tensor:
+    """Map received expert IDs onto this rank's local expert indices.
+
+    Real rows are already owned by this rank. A dry run has no peers to
+    receive from and patches this helper to fold global IDs onto the local
+    range.
+    """
+    return indices - expert_offset
+
+
 def _run_ep_local_experts(
     module: Any,
     dispatched_states: torch.Tensor,
@@ -409,13 +420,8 @@ def _run_ep_local_experts(
     received_indices = ep_all_to_all(
         dispatched_indices, send_counts, receive_counts, ep_group
     ).squeeze(-1)
-    if is_dry_run():
-        # No peers to receive from: rows never left this rank, so a slot may
-        # still name an expert owned by another rank. Fold it onto the local
-        # expert at the same offset.
-        local_indices = received_indices % module.experts.local_expert_count
-    else:
-        local_indices = received_indices - expert_offset
+    local_indices = _local_expert_indices(
+        received_indices, expert_offset, module.experts.local_expert_count)
     local_outputs = module.experts(received_states, local_indices)
     return ep_all_to_all(local_outputs.contiguous(), receive_counts, send_counts, ep_group)
 
@@ -639,12 +645,10 @@ def ep_routed_experts_and_combine(
         The routed branch output, shape ``state.output_shape``.
     """
     expert_offset = dist.get_rank(group=ep_group) * module.experts.local_expert_count
-    local_indices = state.received_indices
-    if is_dry_run():
-        local_indices = local_indices % module.experts.local_expert_count
-    else:
-        local_indices = local_indices - expert_offset
-    local_outputs = module.experts(state.received_states, local_indices)
+    local_outputs = module.experts(
+        state.received_states,
+        _local_expert_indices(
+            state.received_indices, expert_offset, module.experts.local_expert_count))
     combined_expert_outputs = ep_all_to_all_async(
         local_outputs.contiguous(), state.receive_counts, state.send_counts, ep_group,
     )

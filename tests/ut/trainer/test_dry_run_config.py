@@ -15,15 +15,20 @@
 """Configuration-level contract of the dry_run block (no torch required).
 
 These cases pin the decisions that are cheapest to get wrong later: what the
-block may contain, which identities are impossible, and how the block
-interacts with ``training.backend``. They are deliberately torch-free so they
-run on any machine.
+block may contain, which identities are impossible, its defaults and how the
+block interacts with ``training.backend``. They are deliberately torch-free so
+they run on any machine.
 """
 
 import os
 import unittest
 
-from hyper_parallel.trainer.config.dry_run import DryRunConfig
+from hyper_parallel.trainer.config.dry_run import (
+    DEFAULT_RANK_ID,
+    DEFAULT_WORLD_SIZE,
+    DryRunConfig,
+    LEVEL_FAKE_COMM_REAL_COMPUTE,
+)
 
 import importlib.util
 
@@ -31,22 +36,32 @@ HAS_TORCH = importlib.util.find_spec("torch") is not None
 
 
 class TestDryRunConfigIdentity(unittest.TestCase):
-    """The block names one rank; it carries no topology and no other knob."""
+    """The block names one rank of one world at one simulation level."""
+
+    def test_defaults_are_level_one_rank_zero_world_eight(self):
+        # An empty block (``dry_run: {}``) enables a level-1 simulation of
+        # rank 0 in an 8-rank world without any other knob.
+        config = DryRunConfig()
+        self.assertEqual(config.level, LEVEL_FAKE_COMM_REAL_COMPUTE)
+        self.assertEqual(config.rank_id, DEFAULT_RANK_ID)
+        self.assertEqual(config.world_size, DEFAULT_WORLD_SIZE)
+        self.assertEqual((config.level, config.rank_id, config.world_size), (1, 0, 8))
 
     def test_rank_can_be_pinned(self):
-        self.assertEqual(DryRunConfig(rank_id=8095).rank_id, 8095)
+        self.assertEqual(DryRunConfig(rank_id=8095, world_size=8192).rank_id, 8095)
 
-    def test_a_block_without_a_rank_cannot_be_built(self):
-        # The block only exists in an enabled run, so its rank is required and
-        # is checked here rather than later: a half-enabled block would read
-        # like a simulation while every rank trained for real. Checked at
-        # construction, so no half-enabled block can be carried around.
+    def test_the_block_names_a_level_a_rank_and_a_world(self):
+        from dataclasses import fields
+
+        self.assertEqual(
+            [f.name for f in fields(DryRunConfig)], ["level", "rank_id", "world_size"]
+        )
+
+    def test_rejects_an_explicit_none_rank(self):
+        # ``--dry_run.rank_id=null`` must not silently fall back to the default.
         with self.assertRaises(ValueError) as ctx:
-            DryRunConfig()
-        message = str(ctx.exception)
-        self.assertIn("dry_run.rank_id", message)
-        self.assertIn("enables", message)
-        self.assertEqual(DryRunConfig(rank_id=32).rank_id, 32)
+            DryRunConfig(rank_id=None)
+        self.assertIn("dry_run.rank_id", str(ctx.exception))
 
     def test_rejects_a_rank_of_the_wrong_type(self):
         # ``--dry_run.rank_id="3"`` reaches the block as a string; a comparison
@@ -58,22 +73,36 @@ class TestDryRunConfigIdentity(unittest.TestCase):
         with self.assertRaises(ValueError):
             DryRunConfig(rank_id=-1)
 
-    def test_the_block_names_a_rank_and_a_world(self):
-        # Two fields are the whole contract: which rank to stand for, and how
-        # large the world is when the launch does not say.
-        from dataclasses import fields
+    def test_rejects_rank_outside_the_world(self):
+        with self.assertRaises(ValueError) as ctx:
+            DryRunConfig(rank_id=8, world_size=8)
+        self.assertIn("inside the simulated world", str(ctx.exception))
 
-        self.assertEqual(
-            [f.name for f in fields(DryRunConfig)], ["rank_id", "world_size"]
-        )
+
+class TestDryRunLevel(unittest.TestCase):
+    """Only level 1 (fake collectives + real compute) is implemented here."""
+
+    def test_level_one_is_accepted(self):
+        self.assertEqual(DryRunConfig(level=1).level, 1)
+
+    def test_unsupported_level_is_rejected(self):
+        for level in (0, 2, -1):
+            with self.subTest(level=level):
+                with self.assertRaises(ValueError) as ctx:
+                    DryRunConfig(level=level)
+                self.assertIn("dry_run.level", str(ctx.exception))
+
+    def test_wrong_level_type_is_rejected(self):
+        for level in ("1", None, True):
+            with self.subTest(level=level):
+                with self.assertRaises(ValueError):
+                    DryRunConfig(level=level)
 
 
 class TestDryRunWorld(unittest.TestCase):
-    """The simulated world comes from the recipe, or from the launcher."""
+    """The simulated world defaults to 8 and can be declared in the block."""
 
     def setUp(self):
-        # A plain ``python -m ...`` launch writes no launcher variables. Cases
-        # that want one set it themselves.
         self._saved = os.environ.pop("WORLD_SIZE", None)
 
     def tearDown(self):
@@ -81,26 +110,14 @@ class TestDryRunWorld(unittest.TestCase):
             os.environ["WORLD_SIZE"] = self._saved
 
     def test_world_can_be_declared(self):
-        # A plain launch writes no WORLD_SIZE, so a single process standing for
-        # a larger world has to declare one.
         self.assertEqual(DryRunConfig(rank_id=3, world_size=8192).world_size, 8192)
 
-    def test_world_falls_back_to_the_launcher(self):
-        # torchrun --nnodes=1 --nproc-per-node=8 writes 8; the block does not
-        # have to repeat it.
-        os.environ["WORLD_SIZE"] = "8"
+    def test_default_world_is_not_overridden_by_the_environment(self):
+        # The block has a concrete default; unlike the old contract it does not
+        # read the launcher's WORLD_SIZE, so a stale value cannot change the
+        # simulated topology behind the recipe's back.
+        os.environ["WORLD_SIZE"] = "4"
         self.assertEqual(DryRunConfig(rank_id=3).world_size, 8)
-
-    def test_declared_world_wins_over_the_launcher(self):
-        # One process can stand for a world larger than the launch laid out.
-        os.environ["WORLD_SIZE"] = "8"
-        self.assertEqual(DryRunConfig(rank_id=3, world_size=8192).world_size, 8192)
-
-    def test_world_stays_unset_without_a_launcher(self):
-        # Nothing to resolve from: the block is accepted here and refused by
-        # the configuration once every override is applied, where the message
-        # can say how to fix it.
-        self.assertIsNone(DryRunConfig(rank_id=3).world_size)
 
     def test_rejects_a_world_of_the_wrong_type(self):
         with self.assertRaises(ValueError):
@@ -110,21 +127,14 @@ class TestDryRunWorld(unittest.TestCase):
         with self.assertRaises(ValueError):
             DryRunConfig(rank_id=0, world_size=0)
 
-    def test_rejects_an_unreadable_launcher_value(self):
-        os.environ["WORLD_SIZE"] = "many"
-        with self.assertRaises(ValueError) as ctx:
-            DryRunConfig(rank_id=0)
-        self.assertIn("WORLD_SIZE", str(ctx.exception))
-
 
 @unittest.skipUnless(HAS_TORCH, "the trainer config tree imports torch")
 class TestDryRunBackendCoupling(unittest.TestCase):
-    """``dry_run.rank_id`` selects the fake backend; real backends are upgraded."""
+    """The dry_run block selects the fake backend; real backends are upgraded."""
 
     def _config(self, backend, rank_id=0):
         from dataclasses import replace
 
-        from hyper_parallel.trainer.config.dry_run import DryRunConfig
         from hyper_parallel.trainer.config.optimization import OptimizerConfig
         from hyper_parallel.trainer.config.target import Target
         from hyper_parallel.trainer.config.trainer import TrainerConfig
@@ -166,7 +176,7 @@ class TestDryRunBackendCoupling(unittest.TestCase):
                 optimizer=OptimizerConfig(),
                 training=TrainingConfig(backend="fake"),
             )
-        self.assertIn("dry_run.rank_id", str(ctx.exception))
+        self.assertIn("dry_run", str(ctx.exception))
 
     def test_absent_block_leaves_a_real_run_alone(self):
         from hyper_parallel.trainer.config.optimization import OptimizerConfig
@@ -187,13 +197,14 @@ class TestDryRunBackendCoupling(unittest.TestCase):
 class TestDryRunRecipeRefusals(unittest.TestCase):
     """Settings needing peers a dry run does not have are refused by the recipe."""
 
-    def _config(self, *, is_async=False, load_balance=None, restore_from=None):
+    def _config(self, *, is_async=False, load_balance=None, restore_from=None, pp_size=1):
         from dataclasses import replace
 
         from hyper_parallel.components.checkpoint.config import CheckpointingConfig
         from hyper_parallel.trainer.config.data import DataLoaderConfig
         from hyper_parallel.trainer.config.dry_run import DryRunConfig
         from hyper_parallel.trainer.config.optimization import OptimizerConfig
+        from hyper_parallel.trainer.config.parallelism import AcceleratorConfig
         from hyper_parallel.trainer.config.target import Target
         from hyper_parallel.trainer.config.trainer import TrainerConfig
         from hyper_parallel.trainer.config.training import TrainingConfig
@@ -202,6 +213,7 @@ class TestDryRunRecipeRefusals(unittest.TestCase):
             model=Target(lambda: None, target_path="test.model"),
             optimizer=OptimizerConfig(),
             training=TrainingConfig(backend="hccl"),
+            accelerator=AcceleratorConfig(pp_size=pp_size),
             dataloader=DataLoaderConfig(
                 target=Target(lambda: None, target_path="test.loader")
             ),
@@ -235,6 +247,12 @@ class TestDryRunRecipeRefusals(unittest.TestCase):
             self._config(restore_from="LATEST")
         self.assertIn("checkpoint.restore_from", str(ctx.exception))
 
+    def test_pipeline_parallelism_is_refused(self):
+        # One fake process only stands for one pipeline stage.
+        with self.assertRaises(ValueError) as ctx:
+            self._config(pp_size=2)
+        self.assertIn("pp_size == 1", str(ctx.exception))
+
     def test_a_plain_recipe_is_accepted(self):
         config = self._config()
         self.assertEqual(config.training.backend, "fake")
@@ -244,32 +262,58 @@ class TestDryRunRecipeRefusals(unittest.TestCase):
 
 @unittest.skipUnless(HAS_TORCH, "the trainer config tree imports torch")
 class TestDryRunCliOverride(unittest.TestCase):
-    """``--dry_run.rank_id=N`` turns a recipe without a dry_run block into a simulation."""
+    """CLI overrides create or edit the dry_run block on a real recipe."""
 
-    def _config(self):
+    def _config(self, dry_run=None):
+        from dataclasses import replace
+
         from hyper_parallel.trainer.config.optimization import OptimizerConfig
         from hyper_parallel.trainer.config.target import Target
         from hyper_parallel.trainer.config.trainer import TrainerConfig
         from hyper_parallel.trainer.config.training import TrainingConfig
 
-        return TrainerConfig(
+        base = TrainerConfig(
             model=Target(lambda: None, target_path="test.model"),
             optimizer=OptimizerConfig(),
             training=TrainingConfig(backend="hccl"),
         )
+        return base if dry_run is None else replace(base, dry_run=dry_run)
 
     def test_one_argument_turns_a_real_recipe_into_a_dry_run(self):
-        # The recipe file is not edited: the CLI creates the block, and the
-        # block selects the backend.
+        # The recipe file is not edited: the CLI creates the block with its
+        # defaults for everything not named, and the block selects the backend.
         from hyper_parallel.trainer.config.parser import _apply_typed_overrides  # pylint: disable=protected-access
 
         config = _apply_typed_overrides(self._config(), ["--dry_run.rank_id=3"])
-        self.assertEqual(config.dry_run.rank_id, 3)
+        self.assertEqual((config.dry_run.level, config.dry_run.rank_id, config.dry_run.world_size), (1, 3, 8))
         self.assertEqual(config.training.backend, "fake")
 
+    def test_level_override_creates_a_default_block(self):
+        from hyper_parallel.trainer.config.parser import _apply_typed_overrides  # pylint: disable=protected-access
+
+        config = _apply_typed_overrides(self._config(), ["--dry_run.level=1"])
+        self.assertEqual((config.dry_run.level, config.dry_run.rank_id, config.dry_run.world_size), (1, 0, 8))
+        self.assertEqual(config.training.backend, "fake")
+
+    def test_an_unsupported_level_is_rejected(self):
+        from hyper_parallel.trainer.config.parser import _apply_typed_overrides  # pylint: disable=protected-access
+        from hyper_parallel.trainer.config.resolver import ConfigResolutionError
+
+        with self.assertRaises(ConfigResolutionError) as ctx:
+            _apply_typed_overrides(self._config(), ["--dry_run.level=0"])
+        self.assertIn("dry_run.level", str(ctx.exception))
+
+    def test_an_existing_block_keeps_its_other_fields(self):
+        from hyper_parallel.trainer.config.dry_run import DryRunConfig
+        from hyper_parallel.trainer.config.parser import _apply_typed_overrides  # pylint: disable=protected-access
+
+        config = _apply_typed_overrides(
+            self._config(DryRunConfig(rank_id=2, world_size=16)), ["--dry_run.rank_id=5"]
+        )
+        self.assertEqual((config.dry_run.rank_id, config.dry_run.world_size), (5, 16))
+
     def test_a_rank_of_none_still_fails(self):
-        # The block is attached in one step, so it never exists without its
-        # rank; the configuration's own rejection surfaces as a CLI error.
+        # An explicit null does not fall back to the default rank.
         from hyper_parallel.trainer.config.parser import _apply_typed_overrides  # pylint: disable=protected-access
         from hyper_parallel.trainer.config.resolver import ConfigResolutionError
 
@@ -282,7 +326,7 @@ class TestDryRunCliOverride(unittest.TestCase):
         from hyper_parallel.trainer.config.resolver import ConfigResolutionError
 
         with self.assertRaises(ConfigResolutionError):
-            _apply_typed_overrides(self._config(), ["--dry_run.level=1"])
+            _apply_typed_overrides(self._config(), ["--dry_run.foo=1"])
 
 
 class TestUnsetSectionOverride(unittest.TestCase):

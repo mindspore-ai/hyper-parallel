@@ -341,45 +341,11 @@ class BaseTrainer(Stateful, ABC):
         if backend == "hccl" and self.config.training.enable_full_determinism:
             # HCCL reads this when creating communicators, before set_seed runs below.
             os.environ["HCCL_DETERMINISTIC"] = "true"
-        if backend == "fake" and getattr(self.config.accelerator, "pp_size", 1) > 1:
-            # A single fake process only stands for one pipeline stage, so a
-            # "successful" run would silently mean stage 0 alone. Fail fast
-            # instead of implying the full pipeline was exercised.
-            raise ValueError(
-                "training.backend='fake' supports pp_size == 1 only "
-                f"(got accelerator.pp_size={self.config.accelerator.pp_size}). "
-                "Pipeline-parallel questions need a real distributed run."
-            )
-        # A simulation carries its own identity: the rank it stands for and the
-        # world that rank belongs to. Both come from the dry_run block, which
-        # resolved the world from the recipe or the launcher at configuration
-        # time, so the process group and the shard arithmetic describe the same
-        # topology. A real run passes neither and keeps the launcher's.
-        dry_run = getattr(self.config, "dry_run", None)
-        initialize_distributed(
-            backend=backend,
-            rank=dry_run.rank_id if dry_run is not None else None,
-            world_size=dry_run.world_size if dry_run is not None else None,
-        )
+        initialize_distributed(backend=backend)
 
         self.local_rank = get_local_rank_safe()
         self.global_rank = get_global_rank_safe()
         self.world_size = get_world_size_safe()
-        if dry_run is not None:
-            # Banner before any model work: everything this process writes is
-            # the work of one simulated rank, and a reader of the log has to be
-            # able to tell that from the first lines rather than from values
-            # that behave strangely.
-            logger.warning(
-                "DRY RUN | collectives: local no-ops | compute: real | this "
-                "process runs the code path of global rank %s of %s on %s:%s | "
-                "memory figures are this rank's real allocator usage; "
-                "throughput and gradient values are NOT a real run's.",
-                self.global_rank,
-                self.world_size,
-                get_device_type(),
-                self.local_rank,
-            )
         if self.config.debug.check_dataset:
             enable_dataset_logging(self.config.debug.check_dataset)
 

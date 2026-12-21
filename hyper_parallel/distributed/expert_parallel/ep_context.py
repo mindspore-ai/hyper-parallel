@@ -28,7 +28,6 @@ from hyper_parallel.distributed.expert_parallel.collectives import (
     ep_all_to_all, ep_all_to_all_async, ep_exchange_counts, ep_split_sizes,
 )
 from hyper_parallel.core.activation_memory.recompute_state import get_recompute_state
-from hyper_parallel.process_role import is_dry_run
 
 
 def _validate_slot_inputs(hidden: Tensor, ids: Tensor, weights: Tensor | None) -> None:
@@ -68,7 +67,6 @@ class EPContext:
         self.num_experts = num_experts
         self.local_experts = num_experts // mesh.size()
         self.rank = mesh.get_local_rank()
-        self._dry_run = is_dry_run()
 
     def _exchange(self, tensor: Tensor, send: list[int], receive: list[int], *, async_op: bool = False) -> Tensor:
         """Share one synchronous/lazy exchange entry between dispatch and combine."""
@@ -217,12 +215,17 @@ class EPContext:
             self._run_overlap("fc2", returned)
         return returned
 
+    def _local_expert_ids(self, global_ids: Tensor) -> Tensor:
+        """Map global expert IDs onto this rank's local expert indices.
+
+        Real rows are already owned by this rank. A dry run has no peers to
+        receive from and patches this method to fold global IDs onto the local
+        range.
+        """
+        return global_ids - self.rank * self.local_experts
+
     def _slot_split_sizes(self, counts: Tensor, weighted: bool) -> tuple[list[int], list[int]]:
         """Exchange counts and verify optional probability transport agrees across peers."""
-        if self._dry_run:
-            # Dry run: no peers to ask, every rank sends back the same counts.
-            sizes = ep_split_sizes(counts)
-            return sizes, sizes
         metadata = torch.stack((counts, torch.full_like(counts, int(weighted))), dim=1)
         received = (ep_exchange_counts(metadata, self.mesh.get_group())
                     if self.mesh.size() > 1 else metadata)
@@ -263,11 +266,7 @@ class EPContext:
         if asynchronous:
             self._run_overlap("fc1", hidden, global_ids, weights)
         # AsyncCollectiveTensor inserts the wait at these first non-view consumers.
-        local_ids = global_ids - self.rank * self.local_experts
-        if self._dry_run:
-            # No rows moved: every slot is already local, so fold each global ID
-            # onto the local expert at the same offset.
-            local_ids = global_ids % self.local_experts
+        local_ids = self._local_expert_ids(global_ids)
         local_counts = local_ids.new_zeros(self.local_experts).scatter_add_(
             0, local_ids, torch.ones_like(local_ids),
         )

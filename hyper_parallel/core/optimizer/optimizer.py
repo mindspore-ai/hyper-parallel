@@ -29,7 +29,6 @@ from torch.distributed.checkpoint.state_dict import (
 )
 
 from hyper_parallel.high_availability.group_registry import recovery_optimizer_subgroup
-from hyper_parallel.process_role import is_dry_run
 from hyper_parallel.core.optimizer.dtensor_compat import to_local_if_dtensor
 from hyper_parallel.core.optimizer.sharding_category import (
     HSDPGroupAssignment,
@@ -781,11 +780,6 @@ class BaseDistributedOptimizer(torch.optim.Optimizer):
                     else:
                         local_tensor = torch.empty_like(p, dtype=torch.float32)
                         param_state[key] = local_tensor
-                        if is_dry_run():
-                            # A dry run has no peer to receive this state from: the
-                            # broadcast below is a local no-op, so the placeholder would
-                            # be written to the checkpoint as uninitialised memory.
-                            to_local_if_dtensor(local_tensor).zero_()
                         local_tensor = to_local_if_dtensor(local_tensor)
 
                     rank_dtype_tensors[(src_coord, local_tensor.dtype, replicate_pgs)].append(local_tensor)

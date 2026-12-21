@@ -27,7 +27,9 @@ from hyper_parallel.data.parallel import (
     DataLoaderParallelContext, TPBatchBroadcaster, build_dataset_for_dataloader,
     create_dataloader_parallel_context,
 )
+from hyper_parallel.data.parallel import dataloader_parallel
 from hyper_parallel.data.parallel.dataloader_parallel import _is_global_cache_builder_rank
+from hyper_parallel.tools.dryrun.runtime_patches import dry_run_patches
 
 
 class _RandomRecoveryDataset(torch.utils.data.Dataset):
@@ -199,12 +201,10 @@ class TestDataLoaderParallelContext(unittest.TestCase):
         """A dry run has no TP peer to receive the batch from, so it reads."""
         mesh = SimpleNamespace(mesh_dim_names=())
         runtime = SimpleNamespace(device_mesh=mesh, tp_size=2, tp_rank=1, cp_size=2, cp_rank=1)
-        with patch(
+        with dry_run_patches(), patch(
             "hyper_parallel.data.parallel.dataloader_parallel.dist.get_world_size", return_value=8,
-        ), patch(
-            "hyper_parallel.data.parallel.dataloader_parallel.is_dry_run", return_value=True,
         ):
-            context = create_dataloader_parallel_context(
+            context = dataloader_parallel.create_dataloader_parallel_context(
                 runtime, tp_source_rank=0, shared_storage=False,
             )
             factory = Mock(return_value=object())
@@ -219,9 +219,9 @@ class TestDataLoaderParallelContext(unittest.TestCase):
         context = DataLoaderParallelContext(tp_world_size=2, tp_group=object())
         broadcaster = TPBatchBroadcaster(context, "cpu")
         batch = {"input_ids": torch.arange(4).reshape(1, 4), "labels": torch.ones((1, 4))}
-        with patch(
-            "hyper_parallel.data.parallel.batch_parallel.is_dry_run", return_value=True,
-        ), patch("hyper_parallel.data.parallel.batch_parallel.dist.broadcast") as broadcast:
+        with dry_run_patches(), patch(
+            "hyper_parallel.data.parallel.batch_parallel.dist.broadcast",
+        ) as broadcast:
             with self.assertRaises(RuntimeError):
                 broadcaster.broadcast(batch, torch.tensor([0, 4]))
             broadcast.assert_not_called()
@@ -231,9 +231,9 @@ class TestDataLoaderParallelContext(unittest.TestCase):
         context = DataLoaderParallelContext(tp_source_rank=None, tp_rank=1, tp_world_size=2)
         broadcaster = TPBatchBroadcaster(context, "cpu")
         batch = {"input_ids": torch.arange(4).reshape(1, 4), "labels": torch.ones((1, 4))}
-        with patch(
-            "hyper_parallel.data.parallel.batch_parallel.is_dry_run", return_value=True,
-        ), patch("hyper_parallel.data.parallel.batch_parallel.dist.broadcast") as broadcast:
+        with dry_run_patches(), patch(
+            "hyper_parallel.data.parallel.batch_parallel.dist.broadcast",
+        ) as broadcast:
             result = broadcaster.broadcast(batch, torch.tensor([0, 4]))
             broadcast.assert_not_called()
         self.assertEqual(result["cu_seq_lens"].tolist(), [0, 4])
@@ -243,27 +243,23 @@ class TestDataLoaderParallelContext(unittest.TestCase):
         context = DataLoaderParallelContext(tp_source_rank=0, tp_world_size=1)
         broadcaster = TPBatchBroadcaster(context, "cpu")
         batch = {"input_ids": torch.arange(4).reshape(1, 4), "labels": torch.ones((1, 4))}
-        with patch(
-            "hyper_parallel.data.parallel.batch_parallel.is_dry_run", return_value=True,
-        ), patch("hyper_parallel.data.parallel.batch_parallel.dist.broadcast") as broadcast:
+        with dry_run_patches(), patch(
+            "hyper_parallel.data.parallel.batch_parallel.dist.broadcast",
+        ) as broadcast:
             result = broadcaster.broadcast(batch, torch.tensor([0, 4]))
             broadcast.assert_not_called()
         self.assertEqual(result["cu_seq_lens"].tolist(), [0, 4])
 
     def test_dry_run_builds_the_shared_cache_first(self):
         """A dry run takes rank 0's cache path whatever its logical rank is."""
-        with patch("hyper_parallel.data.parallel.dataloader_parallel.is_dry_run", return_value=True):
-            self.assertTrue(_is_global_cache_builder_rank(shared_storage=True))
+        with dry_run_patches():
+            self.assertTrue(dataloader_parallel._is_global_cache_builder_rank(shared_storage=True))
         # A real run keeps the upstream rule: global rank 0 alone builds first.
         with patch(
-            "hyper_parallel.data.parallel.dataloader_parallel.is_dry_run", return_value=False,
-        ), patch(
             "hyper_parallel.data.parallel.dataloader_parallel.dist.get_rank", return_value=3,
         ):
             self.assertFalse(_is_global_cache_builder_rank(shared_storage=True))
         with patch(
-            "hyper_parallel.data.parallel.dataloader_parallel.is_dry_run", return_value=False,
-        ), patch(
             "hyper_parallel.data.parallel.dataloader_parallel.dist.get_rank", return_value=0,
         ):
             self.assertTrue(_is_global_cache_builder_rank(shared_storage=True))

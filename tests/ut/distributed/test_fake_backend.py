@@ -26,7 +26,6 @@ from hyper_parallel.distributed.fake_backend import (
     ensure_fake_backend_supports_device,
     verify_fake_backend_bound,
 )
-from hyper_parallel.process_role import is_dry_run
 
 try:
     import torch  # noqa: F401 pylint: disable=unused-import
@@ -69,7 +68,7 @@ class TestFakeProcessGroup(unittest.TestCase):
         dist.init_process_group(backend="fake", rank=5, world_size=8)
         self.assertEqual(dist.get_rank(), 5)
         self.assertEqual(dist.get_world_size(), 8)
-        self.assertTrue(is_dry_run())
+        self.assertEqual(dist.get_backend(), "fake")
 
     def test_collectives_complete_without_communicator(self):
         dist.init_process_group(backend="fake", rank=0, world_size=8)
@@ -183,13 +182,14 @@ class TestFakeParallelLayout(unittest.TestCase):
 
 
 @unittest.skipUnless(HAS_TORCH, "torch is not installed")
-class TestMirroredExpertTransport(unittest.TestCase):
-    """Expert-parallel exchange on the fake backend: peers mirror the local rank.
+class TestDryRunExpertTransport(unittest.TestCase):
+    """Expert-parallel exchange with the dry-run runtime patches installed.
 
     torch's FakeProcessGroup leaves all-to-all outputs untouched, so a ragged
     MoE dispatch cannot learn its receive counts (the internal NPU run failed
-    with "all EP ranks must agree ..."). On a fake group the EP transport hands
-    the sent rows straight back instead. Everything below runs on CPU.
+    with "all EP ranks must agree ..."). The dry-run patches return the sent
+    rows straight back and fold global expert IDs onto local ones. Everything
+    below runs on CPU.
     """
 
     NUM_EXPERTS = 8
@@ -202,7 +202,7 @@ class TestMirroredExpertTransport(unittest.TestCase):
             self._group = group
 
         def size(self):
-            return TestMirroredExpertTransport.EP_SIZE
+            return TestDryRunExpertTransport.EP_SIZE
 
         def get_local_rank(self):
             return dist.get_rank(self._group)
@@ -235,61 +235,67 @@ class TestMirroredExpertTransport(unittest.TestCase):
         return hidden, ids, weights
 
     def test_counts_come_back_unchanged_with_flags(self):
-        from hyper_parallel.distributed.expert_parallel.collectives import ep_exchange_counts
+        from hyper_parallel.distributed.expert_parallel import collectives
+        from hyper_parallel.tools.dryrun.runtime_patches import dry_run_patches
 
         metadata = torch.tensor([[3, 1], [3, 1]], dtype=torch.int64)
-        received = ep_exchange_counts(metadata, self._group)
+        with dry_run_patches():
+            received = collectives.ep_exchange_counts(metadata, self._group)
         self.assertTrue(torch.equal(received, metadata))
         self.assertIsNot(received, metadata)
 
     def test_exchange_is_identity_and_passes_gradients(self):
-        from hyper_parallel.distributed.expert_parallel.collectives import (
-            ep_all_to_all,
-            ep_all_to_all_async,
-        )
+        from hyper_parallel.distributed.expert_parallel import collectives
+        from hyper_parallel.tools.dryrun.runtime_patches import dry_run_patches
 
-        for exchange in (ep_all_to_all, ep_all_to_all_async):
-            with self.subTest(exchange=exchange.__name__):
-                rows = torch.randn(6, 4, requires_grad=True)
-                out = exchange(rows, [4, 2], [4, 2], self._group)
-                self.assertEqual(out.shape, (6, 4))
-                self.assertTrue(torch.equal(out.detach(), rows.detach()))
-                out.sum().backward()
-                self.assertTrue(torch.equal(rows.grad, torch.ones_like(rows)))
+        with dry_run_patches():
+            for name in ("ep_all_to_all", "ep_all_to_all_async"):
+                with self.subTest(exchange=name):
+                    rows = torch.randn(6, 4, requires_grad=True)
+                    out = getattr(collectives, name)(rows, [4, 2], [4, 2], self._group)
+                    self.assertEqual(out.shape, (6, 4))
+                    self.assertTrue(torch.equal(out.detach(), rows.detach()))
+                    out.sum().backward()
+                    self.assertTrue(torch.equal(rows.grad, torch.ones_like(rows)))
 
     def test_exchange_rejects_mismatched_receive_total(self):
-        from hyper_parallel.distributed.expert_parallel.collectives import ep_all_to_all
+        from hyper_parallel.distributed.expert_parallel import collectives
+        from hyper_parallel.tools.dryrun.runtime_patches import dry_run_patches
 
         # A caller whose receive counts came from elsewhere (not the mirrored
         # count exchange) must fail loudly rather than hand back wrong shapes.
-        with self.assertRaises(ValueError):
-            ep_all_to_all(torch.randn(6, 4), [4, 2], [6, 2], self._group)
+        with dry_run_patches():
+            with self.assertRaises(ValueError):
+                collectives.ep_all_to_all(torch.randn(6, 4), [4, 2], [6, 2], self._group)
 
     def test_dispatch_and_combine_keep_every_slot(self):
         from hyper_parallel.distributed.expert_parallel.ep_context import EPContext
+        from hyper_parallel.tools.dryrun.runtime_patches import dry_run_patches
 
-        context = EPContext(
-            self._Mesh(self._group), num_experts=self.NUM_EXPERTS, overlap_shared_expert=False)
-        hidden, ids, weights = self._slots()
-        received, counts, _, send, receive, recv_inverse = context.dispatch(hidden, ids, weights)
-        local_experts = self.NUM_EXPERTS // self.EP_SIZE
+        with dry_run_patches():
+            context = EPContext(
+                self._Mesh(self._group), num_experts=self.NUM_EXPERTS, overlap_shared_expert=False)
+            hidden, ids, weights = self._slots()
+            received, counts, _, send, receive, recv_inverse = context.dispatch(hidden, ids, weights)
+            local_experts = self.NUM_EXPERTS // self.EP_SIZE
 
-        # Row counts are those of a balanced EP run: every slot is computed.
-        self.assertEqual(send, receive)
-        self.assertEqual(tuple(counts.shape), (local_experts,))
-        self.assertEqual(int(counts.sum()), ids.numel())
-        self.assertEqual(received.shape, hidden.shape)
-        self.assertEqual(int(recv_inverse.min()), 0)
-        self.assertEqual(int(recv_inverse.max()), ids.numel() - 1)
+            # Row counts are those of a balanced EP run: every slot is computed.
+            self.assertEqual(send, receive)
+            self.assertEqual(tuple(counts.shape), (local_experts,))
+            self.assertEqual(int(counts.sum()), ids.numel())
+            self.assertEqual(received.shape, hidden.shape)
+            self.assertEqual(int(recv_inverse.min()), 0)
+            self.assertEqual(int(recv_inverse.max()), ids.numel() - 1)
 
-        # Identity experts: combine returns each slot's own row, in slot order.
-        returned = context.combine(received, send, receive, recv_inverse)
-        self.assertTrue(torch.equal(returned.detach(), hidden.detach()))
-        returned.sum().backward()
-        self.assertTrue(torch.equal(hidden.grad, torch.ones_like(hidden)))
+            # Identity experts: combine returns each slot's own row, in slot order.
+            returned = context.combine(received, send, receive, recv_inverse)
+            self.assertTrue(torch.equal(returned.detach(), hidden.detach()))
+            returned.sum().backward()
+            self.assertTrue(torch.equal(hidden.grad, torch.ones_like(hidden)))
 
     def test_legacy_dispatch_folds_onto_local_experts(self):
         from hyper_parallel.distributed.expert_parallel import experts as ep_experts
+        from hyper_parallel.tools.dryrun.runtime_patches import dry_run_patches
 
         seen = {}
 
@@ -306,12 +312,35 @@ class TestMirroredExpertTransport(unittest.TestCase):
 
         rows = torch.randn(6, 4)
         indices = torch.tensor([[0], [2], [3], [5], [6], [7]], dtype=torch.int64)
-        out = ep_experts._run_ep_local_experts(  # pylint: disable=protected-access
-            _Module(), rows, indices, [3, 3], [3, 3], self._group, expert_offset=4)
+        with dry_run_patches():
+            out = ep_experts._run_ep_local_experts(  # pylint: disable=protected-access
+                _Module(), rows, indices, [3, 3], [3, 3], self._group, expert_offset=4)
         self.assertEqual(out.shape, rows.shape)
         self.assertEqual(seen["rows"], rows.shape[0])
         self.assertTrue(torch.equal(
             seen["indices"], torch.tensor([0, 2, 3, 1, 2, 3], dtype=torch.int64)))
+
+    def test_runtime_patches_are_restored_after_the_block(self):
+        from hyper_parallel.data.tools import io
+        from hyper_parallel.distributed.expert_parallel import collectives, experts
+        from hyper_parallel.tools.dryrun.runtime_patches import dry_run_patches
+
+        originals = {
+            "counts": collectives.ep_exchange_counts,
+            "all_to_all": collectives.ep_all_to_all,
+            "local_indices": experts._local_expert_indices,  # pylint: disable=protected-access
+            "cache_owner": io._is_index_cache_owner,  # pylint: disable=protected-access
+        }
+        with dry_run_patches():
+            self.assertIsNot(collectives.ep_exchange_counts, originals["counts"])
+            self.assertIsNot(collectives.ep_all_to_all, originals["all_to_all"])
+            self.assertIsNot(experts._local_expert_indices, originals["local_indices"])
+            self.assertIsNot(io._is_index_cache_owner, originals["cache_owner"])
+            self.assertTrue(io._is_index_cache_owner(3))  # pylint: disable=protected-access
+        self.assertIs(collectives.ep_exchange_counts, originals["counts"])
+        self.assertIs(collectives.ep_all_to_all, originals["all_to_all"])
+        self.assertIs(experts._local_expert_indices, originals["local_indices"])
+        self.assertIs(io._is_index_cache_owner, originals["cache_owner"])
 
 
 @unittest.skipUnless(HAS_TORCH, "torch is not installed")

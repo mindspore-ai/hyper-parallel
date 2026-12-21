@@ -22,6 +22,7 @@ These cases pin all three without building a trainer.
 import os
 import sys
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
@@ -67,7 +68,9 @@ def _run(cfg, calls):
     module.TextTrainer = _Trainer
     with patch.dict(
         sys.modules, {"hyper_parallel.trainer.text_trainer": module}
-    ), patch("hyper_parallel.tools.dryrun.runner._start_codegen_sidecar"):
+    ), patch("hyper_parallel.tools.dryrun.runner._start_codegen_sidecar"), patch(
+        "hyper_parallel.tools.dryrun.runner.dry_run_patches", nullcontext
+    ):
         run_dry_run(cfg)
 
 

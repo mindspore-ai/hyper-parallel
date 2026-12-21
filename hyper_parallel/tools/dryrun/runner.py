@@ -15,11 +15,12 @@
 """Dry-run runner: one simulated rank, real compute, fake collectives.
 
 A dry run is one process that stands for a whole topology: it is started as
-``python -m <entry> <recipe> --dry_run.rank_id=N`` (with ``world_size`` in the
-block when no launcher supplies one), builds a process group for the simulated
-world by itself, and runs the real rank-``N`` code path with the fake backend.
-Compute, allocator, weights and data stay real; collectives are local no-ops.
-No peers are needed and one card is used.
+``python -m <entry> <recipe> --dry_run.rank_id=N`` (or with an empty
+``dry_run`` block, which defaults to level 1, rank 0 and world size 8), builds
+a process group for the simulated world by itself, and runs the real
+rank-``N`` code path with the fake backend. Compute, allocator, weights and
+data stay real; collectives are local no-ops. No peers are needed and one card
+is used.
 
 The process adopts the identity the launcher would have given it: ``RANK``,
 ``WORLD_SIZE`` and ``LOCAL_RANK`` are written from the configuration before
@@ -41,7 +42,9 @@ It owns three decisions a real run never makes:
 import logging
 import os
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Sequence
+
+from hyper_parallel.tools.dryrun.runtime_patches import dry_run_patches
 
 logger = logging.getLogger(__name__)
 
@@ -50,9 +53,9 @@ def run_dry_run(config: Any, overrides: Sequence[str] = ()) -> None:
     """Run one simulated rank with real compute.
 
     Args:
-        config: Resolved ``TrainerConfig`` whose ``dry_run`` block is set and
-            carries a ``rank_id`` and a resolved ``world_size``. The block
-            already selected ``training.backend="fake"`` at configuration time.
+        config: Resolved ``TrainerConfig`` whose ``dry_run`` block is set. The
+            block already selected ``training.backend="fake"`` at configuration
+            time.
         overrides: Remaining CLI overrides, forwarded to the codegen sidecar
             exactly as ``scripts/train_lm.py`` does.
 
@@ -64,11 +67,21 @@ def run_dry_run(config: Any, overrides: Sequence[str] = ()) -> None:
     _adopt_identity(rank_id, config.dry_run.world_size)
     _scope_checkpoint_dir(config, rank_id)
     _start_codegen_sidecar(config, overrides)
+    logger.warning(
+        "DRY RUN | collectives: local no-ops | compute: real | this "
+        "process runs the code path of global rank %s of %s | "
+        "memory figures are this rank's real allocator usage; "
+        "throughput and gradient values are NOT a real run's.",
+        rank_id,
+        config.dry_run.world_size,
+    )
 
-    # Imported late: the trainer pulls in the whole parallel stack.
-    from hyper_parallel.trainer.text_trainer import TextTrainer  # pylint: disable=C0415
+    # Imported late: the trainer pulls in the whole parallel stack. The
+    # peer-dependent steps are patched only for the duration of the run.
+    with dry_run_patches():
+        from hyper_parallel.trainer.text_trainer import TextTrainer  # pylint: disable=C0415
 
-    TextTrainer(config).train()
+        TextTrainer(config).train()
 
 
 def _refuse_multi_process_launch() -> None:
@@ -83,9 +96,8 @@ def _refuse_multi_process_launch() -> None:
     files from N processes at once.
 
     The launcher is recognised by ``RANK``, not by ``WORLD_SIZE``: torchrun
-    writes both, while a plain launch may set ``WORLD_SIZE`` alone to declare
-    the world it simulates, and the configuration reads that as a declaration
-    rather than as a process count.
+    writes both, while a plain launch may set ``WORLD_SIZE`` alone, which the
+    runner overwrites with the simulated world size.
 
     Checked before the identity is adopted, while the variables still describe
     the real launch.
@@ -117,7 +129,7 @@ def _refuse_multi_process_launch() -> None:
     )
 
 
-def _adopt_identity(rank_id: int, world_size: Optional[int]) -> None:
+def _adopt_identity(rank_id: int, world_size: int) -> None:
     """Write the simulated identity into the launcher variables.
 
     Code throughout the tree reads ``RANK``, ``WORLD_SIZE`` and ``LOCAL_RANK``
@@ -137,13 +149,10 @@ def _adopt_identity(rank_id: int, world_size: Optional[int]) -> None:
 
     Args:
         rank_id: Global rank this process stands for.
-        world_size: Rank count of the world being simulated, or ``None`` when
-            the configuration did not resolve one (it refuses that before a
-            launch starts, so this only guards direct calls).
+        world_size: Rank count of the world being simulated.
     """
     os.environ["RANK"] = str(rank_id)
-    if world_size is not None:
-        os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["WORLD_SIZE"] = str(world_size)
     os.environ["LOCAL_RANK"] = "0"
 
 

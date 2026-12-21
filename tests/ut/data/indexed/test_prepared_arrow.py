@@ -48,6 +48,7 @@ from hyper_parallel.data.text.build_dataset import build_indexed_text_dataset
 from hyper_parallel.data.text.build_tokenizer import AutoTokenizer
 from hyper_parallel.data.tools.io import IndexedDatasetBuilder
 from hyper_parallel.data.distributed import WorkloadCost
+from hyper_parallel.tools.dryrun.runtime_patches import dry_run_patches
 from hyper_parallel.trainer.config.resolver import resolve_config
 
 
@@ -299,9 +300,8 @@ class TestPreparedArrow(unittest.TestCase):
 
         with (patch("hyper_parallel.data.indexed.indexed_data_config.dist.get_rank", return_value=1),
               patch("hyper_parallel.data.indexed.indexed_data_config.dist.get_world_size", return_value=2),
-              patch("hyper_parallel.data.indexed.indexed_data_config.is_dry_run", return_value=True),
-              patch("hyper_parallel.process_role.is_dry_run", return_value=True),
-              patch("hyper_parallel.data.indexed.indexed_data_config.dist.all_gather_object") as mock_gather):
+              patch("hyper_parallel.data.indexed.indexed_data_config.dist.all_gather_object") as mock_gather,
+              dry_run_patches()):
             paths = resolve_data_paths(str(self.root / "fake"), file_suffix=".arrow")
 
         self.assertEqual(paths[0::2], ["1", "1", "1"])

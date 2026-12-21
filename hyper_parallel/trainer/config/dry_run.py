@@ -18,65 +18,36 @@ A dry run keeps compute real (kernels, allocator, weights, data) and replaces
 the collectives with local no-ops, so a recipe can be exercised on one card
 without a real collective fabric.
 
-The block has two fields, ``rank_id`` and ``world_size``, and the block's
-presence is the switch:
+The block's presence is the switch, and its fields have defaults::
+
+    dry_run: {}              # level 1, rank 0, world size 8
+    dry_run:
+      level: 1               # fake collectives + real compute
+      rank_id: 3             # global rank this process stands for
+      world_size: 8192       # rank count of the simulated world
 
 * No block means a real run: every rank trains with the backend the recipe
   names.
-* ``--dry_run.rank_id=3`` appended to the real command, or ``rank_id: 3`` in the
-  recipe, turns the launch into a simulation.
+* ``level`` defaults to ``1``: fake collectives and real compute. It is the
+  only level implemented by this branch; other values are rejected.
+* ``rank_id`` defaults to ``0`` and names the global rank to simulate. It must
+  be a non-negative integer strictly inside ``world_size``.
+* ``world_size`` defaults to ``8`` and is the rank count of the simulated
+  world. It is used as-is; the launcher's ``WORLD_SIZE`` is not consulted.
 
-``rank_id`` names the global rank to simulate and is always required. The world
-that rank belongs to comes from one of two places, checked in this order:
-
-1. ``world_size`` in the block, when the recipe declares the topology;
-2. ``WORLD_SIZE`` written by the launcher
-   (``torchrun --nnodes=M --nproc-per-node=N`` writes ``M*N``), when the launch
-   itself lays the topology out.
-
-A plain ``python -m ...`` launch writes no ``WORLD_SIZE``, so a single-process
-simulation of a larger world must declare ``world_size``. Missing it is
-rejected at configuration time rather than silently describing a one-rank
-world. A declared value wins over the launcher's, so one process can stand for
-a world larger than the one the launcher laid out; ``rank_id`` must lie inside
-the world that was resolved here.
-
-A block without a rank is rejected when it is built, so no half-enabled block
-exists to be carried around; the rest of the tree may rely on ``rank_id`` being
-a non-negative integer and on ``world_size`` being either ``None`` (nothing
-declared, no launcher) or a positive integer.
-
-Setting ``rank_id`` also upgrades the recipe's real backend (``hccl`` /
-``nccl`` / ``gloo``) to the fake one in place; see
-``TrainerConfig.__post_init__``.
+Enabling the block upgrades the recipe's real backend (``hccl`` / ``nccl`` /
+``gloo``) to the fake one in place; see ``TrainerConfig.__post_init__``.
 """
 
-import os
 from dataclasses import dataclass
-from typing import Optional
 
+#: Fake collectives + real compute (single-process fake process group).
+LEVEL_FAKE_COMM_REAL_COMPUTE = 1
 
-def launcher_world_size() -> Optional[int]:
-    """Return ``WORLD_SIZE`` written by the launcher, or ``None`` when absent.
+SUPPORTED_LEVELS = (LEVEL_FAKE_COMM_REAL_COMPUTE,)
 
-    Returns:
-        The rank count the launcher laid out, or ``None`` for a plain
-        ``python -m ...`` launch, which writes no launcher variables.
-
-    Raises:
-        ValueError: The variable exists but is not an integer.
-    """
-    raw = os.environ.get("WORLD_SIZE")
-    if raw is None:
-        return None
-    try:
-        return int(raw)
-    except ValueError as exc:
-        raise ValueError(
-            f"WORLD_SIZE={raw!r} written by the launcher is not an integer. "
-            "It is the rank count the launcher laid out, and a dry run reads it "
-            "when dry_run.world_size is not set."
-        ) from exc
+DEFAULT_RANK_ID = 0
+DEFAULT_WORLD_SIZE = 8
 
 
 @dataclass
@@ -84,53 +55,49 @@ class DryRunConfig:
     """Simulation settings for one dry-run process.
 
     Args:
-        rank_id: The global rank this launch simulates. The block only exists in
-            an enabled run, so the value is required. It must lie inside the
-            resolved ``world_size``.
-        world_size: Rank count of the world being simulated. Optional: when
-            omitted, the launcher's ``WORLD_SIZE`` is used. Required when no
-            launcher supplies one, which is the case for a plain
-            ``python -m ...`` launch.
+        level: Simulation level. ``1`` runs fake collectives with real compute;
+            defaults to ``1``.
+        rank_id: Global rank this process stands for. Defaults to ``0`` and
+            must lie inside ``world_size``.
+        world_size: Rank count of the world being simulated. Defaults to ``8``.
     """
 
-    rank_id: Optional[int] = None
-    world_size: Optional[int] = None
+    level: int = LEVEL_FAKE_COMM_REAL_COMPUTE
+    rank_id: int = DEFAULT_RANK_ID
+    world_size: int = DEFAULT_WORLD_SIZE
 
     def __post_init__(self) -> None:
-        """Validate the block and resolve the world it belongs to.
+        """Validate the block and the simulated identity it names.
 
         Raises:
-            ValueError: ``rank_id`` is missing, is not an integer, or is
-                negative; or ``world_size`` is not a positive integer, or the
-                launcher's value cannot be read as one.
+            ValueError: A field has the wrong type, names an unsupported
+                level, or ``rank_id`` lies outside ``world_size``.
         """
-        if self.rank_id is None:
+        if isinstance(self.level, bool) or not isinstance(self.level, int):
             raise ValueError(
-                "dry_run.rank_id is what enables the simulation: it names the "
-                "one global rank this launch simulates, and every other process "
-                "of the same launch exits. Set it (for example "
-                "--dry_run.rank_id=0) to simulate, or remove the dry_run block "
-                "to run for real."
+                "dry_run.level must be an integer, got "
+                f"{self.level!r}. Only level {LEVEL_FAKE_COMM_REAL_COMPUTE} "
+                "(fake collectives + real compute) is supported."
             )
-        if isinstance(self.rank_id, bool) or not isinstance(self.rank_id, int):
+        if self.level not in SUPPORTED_LEVELS:
+            raise ValueError(
+                f"dry_run.level must be one of {SUPPORTED_LEVELS}, got "
+                f"{self.level!r}. Only level {LEVEL_FAKE_COMM_REAL_COMPUTE} "
+                "(fake collectives + real compute) is supported."
+            )
+
+        if self.rank_id is None or isinstance(self.rank_id, bool) or not isinstance(self.rank_id, int):
             raise ValueError(
                 "dry_run.rank_id must be an integer, got "
                 f"{self.rank_id!r}. The block names one global rank of the "
-                "launch, for example --dry_run.rank_id=0."
+                "simulated world, for example --dry_run.rank_id=0."
             )
         if self.rank_id < 0:
             raise ValueError(
                 f"dry_run.rank_id must be non-negative, got {self.rank_id!r}."
             )
 
-        if self.world_size is None:
-            # A declared world is what a single-process simulation uses; a
-            # launch that laid a topology out already wrote the same number to
-            # the environment, and reusing it keeps one source per launch.
-            self.world_size = launcher_world_size()
-        if self.world_size is None:
-            return
-        if isinstance(self.world_size, bool) or not isinstance(self.world_size, int):
+        if self.world_size is None or isinstance(self.world_size, bool) or not isinstance(self.world_size, int):
             raise ValueError(
                 "dry_run.world_size must be an integer, got "
                 f"{self.world_size!r}. It is the rank count of the world being "
@@ -140,4 +107,9 @@ class DryRunConfig:
             raise ValueError(
                 "dry_run.world_size must be at least 1, got "
                 f"{self.world_size!r}."
+            )
+        if self.rank_id >= self.world_size:
+            raise ValueError(
+                f"dry_run.rank_id={self.rank_id} must be inside the simulated "
+                f"world of size {self.world_size}."
             )

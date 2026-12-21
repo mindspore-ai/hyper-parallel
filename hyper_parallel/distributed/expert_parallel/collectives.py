@@ -21,9 +21,6 @@ other backends that do not support ragged a2a use pad-to-max +
 equivalent (padding only adds filler rows that do not participate in
 computation).
 
-The single-process dry run takes a third path: there are no peers, so the
-exchange calls return their input unchanged (see :func:`is_dry_run`).
-
 Split out of components/distributed/ep_utils.py in stage 4e.
 """
 
@@ -35,9 +32,9 @@ from torch.distributed import _functional_collectives
 
 from hyper_parallel.core.dtensor._utils import differentiable_all_to_all_single_async
 from hyper_parallel.core.utils.communication import _is_tracing_or_compiling
-from hyper_parallel.process_role import is_dry_run
 
 _UNEVEN_A2A_BACKENDS = ("nccl", "hccl")
+
 
 
 def ep_exchange_counts(counts: torch.Tensor, group: Any) -> torch.Tensor:
@@ -52,10 +49,6 @@ def ep_exchange_counts(counts: torch.Tensor, group: Any) -> torch.Tensor:
     Returns:
         Counts received from each peer in the same rank order.
     """
-    if is_dry_run():
-        # Dry run: one process stands for every rank, so each peer sends back
-        # the counts this rank sent it.
-        return counts.clone()
     if _is_tracing_or_compiling():
         return _functional_collectives.wait_tensor(
             _functional_collectives.all_to_all_single(counts, None, None, group)
@@ -218,19 +211,6 @@ class _EPAllToAllPadded(torch.autograd.Function):  # pylint: disable=abstract-me
         return grad, None, None, None
 
 
-def _dry_run_all_to_all(x: torch.Tensor, send_counts: list[int], recv_counts: list[int]) -> torch.Tensor:
-    """Return the payload unchanged after checking the caller's counts add up."""
-    if sum(send_counts) != x.shape[0]:
-        raise ValueError(
-            f"dry-run all_to_all: send counts sum to {sum(send_counts)} "
-            f"but the payload has {x.shape[0]} rows")
-    if sum(recv_counts) != sum(send_counts):
-        raise ValueError(
-            "dry-run all_to_all: receive counts must sum to the send total "
-            f"({sum(recv_counts)} != {sum(send_counts)})")
-    return x
-
-
 def ep_all_to_all(
     x: torch.Tensor,
     send_counts: list[int],
@@ -240,8 +220,7 @@ def ep_all_to_all(
     """Unified entry for EP token exchange (autograd-differentiable).
 
     NCCL/HCCL use variable splits. Other backends pad each segment for the exchange.
-    A dry run has no peers and returns the payload unchanged. The
-    eager entry returns a materialized tensor. Graph capture records the
+    The eager entry returns a materialized tensor. Graph capture records the
     functional exchange and its consumer wait.
 
     Args:
@@ -253,9 +232,6 @@ def ep_all_to_all(
     Returns:
         Received payload with sum(recv_counts) rows.
     """
-    if is_dry_run():
-        # Dry run: peers mirror this rank, so the rows sent come straight back.
-        return _dry_run_all_to_all(x, send_counts, recv_counts)
     if _is_tracing_or_compiling():
         # Keep the autograd wrapper; its first consumer inserts the stream wait.
         return _functional_collectives.all_to_all_single_autograd(x, recv_counts, send_counts, group)
@@ -279,8 +255,7 @@ def ep_all_to_all_async(
     exchange and that first read therefore overlaps with the in-flight transfer
     (forward and backward alike).
 
-    Backends without that support use the padded blocking exchange; a dry run
-    returns the payload unchanged.
+    Backends without that support use the padded blocking exchange.
 
     Args:
         x: Input tensor, split along dim 0 by ``send_counts``.
@@ -290,9 +265,6 @@ def ep_all_to_all_async(
     Returns:
         The exchanged rows, materialized lazily on the async path.
     """
-    if is_dry_run():
-        # Dry run: peers mirror this rank, so the rows sent come straight back.
-        return _dry_run_all_to_all(x, send_counts, recv_counts)
     if not _backend_supports_uneven_a2a(group):
         return _EPAllToAllPadded.apply(x, send_counts, recv_counts, group)
     return differentiable_all_to_all_single_async(x, send_counts, recv_counts, group)

@@ -39,7 +39,6 @@ import torch.distributed as dist
 
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 from hyper_parallel.data.parallel.dataloader_parallel import DataLoaderParallelContext
-from hyper_parallel.process_role import is_dry_run
 
 
 def _pad_batch_for_cp(batch: dict[str, Any], pad_len: int) -> dict[str, Any]:
@@ -343,26 +342,7 @@ class TPBatchBroadcaster:
 
         Returns:
             Local batch populated on every TP rank.
-
-        Raises:
-            RuntimeError: A TP source rank is configured on a dry run. The
-                broadcast is the only thing that carries the batch itself, and
-                the fake backend moves no data, so a non-source rank would train
-                on uninitialized buffers.
         """
-        if self.parallel_context.tp_source_rank is not None \
-                and self.parallel_context.tp_world_size > 1 and is_dry_run():
-            # Only a TP group with more than one rank ever broadcasts: at
-            # tp_size == 1 the source rank already holds the batch, and the
-            # local path below hands it on untouched. Raising there would fail a
-            # perfectly good TP=1 dry run (FSDP+CP recipes set tp_size: 1).
-            raise RuntimeError(
-                "A dry run cannot broadcast the batch: this process stands "
-                "for one logical rank, but the batch is read only on TP rank "
-                f"{self.parallel_context.tp_source_rank}. Build the DataLoader "
-                "context with tp_source_rank=None so this process reads its own "
-                "input (see create_dataloader_parallel_context)."
-            )
         if broadcast_all_fields:
             parallel_batch = self._broadcast_mapping(cp_local_batch)
             return parallel_batch

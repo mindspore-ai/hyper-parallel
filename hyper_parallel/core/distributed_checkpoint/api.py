@@ -26,7 +26,6 @@ from typing import Any, Optional, Union
 
 import torch.distributed as dist
 
-from hyper_parallel.process_role import is_dry_run
 from hyper_parallel.core.distributed_checkpoint.async_persist import (
     AsyncSaveResponse,
     FileType,
@@ -143,20 +142,13 @@ def _save_impl(
         local_plan = storage_writer.optimize_local_plan(local_plan)
 
         #Gather all local plans and build global plan
-        if is_dry_run():
-            # One process reports the whole world size, and the fake backend hands it
-            # world_size copies of its own plan. Planned as if every rank held the
-            # same items, this rank would keep only a share of them.
-            all_local_plans = [local_plan]
-        elif use_storage_comm:
-            all_local_plans = gather_all_results_from_storage(checkpoint_id,
-                                                             is_coordinator,
-                                                             world_size,
-                                                             local_plan,
-                                                             FileType.LOCAL_PLAN,
-                                                             rank)
-        else:
-            all_local_plans = all_gather_object(local_plan, world_size, use_collectives)
+        all_local_plans = gather_all_results_from_storage(checkpoint_id,
+                                                          is_coordinator,
+                                                          world_size,
+                                                          local_plan,
+                                                          FileType.LOCAL_PLAN,
+                                                          rank) if use_storage_comm \
+            else all_gather_object(local_plan, world_size, use_collectives)
         # build_global_plan returns this rank's plan only: every rank runs it over the same
         # gathered plans and writes just its own shards.
         central_plan, global_metadata = planner.build_global_plan(all_local_plans)
@@ -182,19 +174,13 @@ def _save_impl(
     write_results = storage_writer.execute_write(final_plan, planner)
 
     # Finalize checkpoint
-    if is_dry_run():
-        # Same reason as the plan gather above: the peers' results are this
-        # rank's own copied world_size times.
-        all_write_results = [write_results]
-    elif use_storage_comm:
-        all_write_results = gather_all_results_from_storage(checkpoint_id,
-                                                           is_coordinator,
-                                                           world_size,
-                                                           write_results,
-                                                           FileType.STORAGE_DATA,
-                                                           rank)
-    else:
-        all_write_results = all_gather_object(write_results, world_size, use_collectives)
+    all_write_results = gather_all_results_from_storage(checkpoint_id,
+                                                        is_coordinator,
+                                                        world_size,
+                                                        write_results,
+                                                        FileType.STORAGE_DATA,
+                                                        rank) if use_storage_comm \
+        else all_gather_object(write_results, world_size, use_collectives)
     storage_writer.finalize_checkpoint(metadata, all_write_results)
 
     return metadata

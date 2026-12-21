@@ -87,10 +87,9 @@ class TrainerConfig:
     model_integration: ModelIntegrationConfig = field(default_factory=ModelIntegrationConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     dry_run: Optional[DryRunConfig] = None
-    """Simulation block. ``None`` means a real run. When present it must carry
-    ``rank_id`` - that value is the switch that selects the fake backend and
-    the one global rank this launch simulates (see
-    ``hyper_parallel.trainer.config.dry_run``)."""
+    """Simulation block. ``None`` means a real run; its presence enables the
+    simulation and selects the fake backend. Fields default to level 1, rank 0
+    and world size 8 (see ``hyper_parallel.trainer.config.dry_run``)."""
     wandb: WandbConfig = field(default_factory=WandbConfig)
     profiler: ProfilingConfig = field(default_factory=ProfilingConfig)
     stress_detect: StressDetectConfig = field(default_factory=StressDetectConfig)
@@ -105,8 +104,8 @@ class TrainerConfig:
             # Asking for a simulation *is* asking for the fake backend: the
             # block only says which rank of which world this process is, and a
             # real collective would immediately contradict it. The block itself
-            # rejects a run without a rank (see ``DryRunConfig``), so everything
-            # below only has to act on a fully specified simulation.
+            # validates its fields (see ``DryRunConfig``), so everything below
+            # only has to act on a fully specified simulation.
             # A recipe names the backend its platform really uses: ``hccl`` on
             # Ascend, ``nccl`` on CUDA, ``gloo`` on CPU. None of those is an
             # argument *against* the simulation --- replacing real collectives
@@ -116,6 +115,14 @@ class TrainerConfig:
             # is the platform this runs on.
             if self.training.backend != "fake":
                 self.training.backend = "fake"
+            if self.accelerator.pp_size > 1:
+                # A single fake process only stands for one pipeline stage, so
+                # a "successful" run would silently mean stage 0 alone.
+                raise ValueError(
+                    "training.backend='fake' supports pp_size == 1 only "
+                    f"(got accelerator.pp_size={self.accelerator.pp_size}). "
+                    "Pipeline-parallel questions need a real distributed run."
+                )
             # Both settings ask for peers a dry run does not have: the async
             # persist child waits for one plan file per rank, and collective
             # loading builds real Gloo/HCCL data-plane groups. The recipe says
@@ -133,7 +140,7 @@ class TrainerConfig:
                 if selected:
                     raise ValueError(
                         f"{setting} needs peers that a dry run does not have: {fix}, "
-                        "or run without dry_run.rank_id."
+                        "or remove the dry_run block."
                     )
             # Loading matches read plans across every rank of the job, and a dry
             # run is a single process: what it would read back is undefined.
@@ -150,9 +157,10 @@ class TrainerConfig:
             # would run on fake collectives while none of them takes the dry-run
             # path (the entry points dispatch on the ``dry_run`` block).
             raise ValueError(
-                "training.backend='fake' is selected by dry_run.rank_id and must "
-                "not be set on its own. Add --dry_run.rank_id=<rank> to simulate "
-                "one rank, or name a real backend (nccl, hccl or gloo)."
+                "training.backend='fake' is selected by the dry_run block and "
+                "must not be set on its own. Add a dry_run block (for example "
+                "--dry_run.rank_id=<rank>) to simulate one rank, or name a real "
+                "backend (nccl, hccl or gloo)."
             )
         if (
             self.compile.enabled
