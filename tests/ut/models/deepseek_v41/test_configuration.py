@@ -122,8 +122,13 @@ class TestDeepseekV41Configuration(unittest.TestCase):
         """
         with tempfile.TemporaryDirectory() as directory:
             assets = _write_engram_assets(directory)
+            options = {
+                "main_kv_comm": "all_to_all_v", "index_k_comm": "all_to_all_v",
+                "indexer_load_balance": "hybrid", "indexer_balance_block_size": 128,
+                "indexer_zigzag_min_length": 512,
+            }
             with patch.object(HyperAutoModelForCausalLM, "from_config") as build:
-                load_model(_layout(), str(assets), build_options={})
+                load_model(_layout(), str(assets), build_options=options)
             config = build.call_args.args[0]
             factory = build.call_args.kwargs["model_factory"]
             config.v41_engram_layer_ids = []
@@ -144,6 +149,9 @@ class TestDeepseekV41Configuration(unittest.TestCase):
                             self.assertEqual(info.origin, "direct")
                             self.assertEqual(info.resolved.axis_sizes["cp"], degree)
                             self.assertEqual(attention.layer_idx, index)
+                            if degree > 1:
+                                for name, value in options.items():
+                                    self.assertEqual(getattr(attention, name), value)
 
     @patch("hyper_parallel.models._transformers.auto_model._current_device", new=lambda: torch.device("cpu"))
     def test_default_decoder_uses_families(self) -> None:
