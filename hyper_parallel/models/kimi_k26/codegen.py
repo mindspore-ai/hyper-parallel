@@ -12,4 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Adapters for the Kimi K3 model family."""
+"""Compatibility for K2.6 sources that import OutputRecorder from its former location."""
+
+from transformers.utils import generic
+
+if hasattr(generic, "OutputRecorder"):
+    _OUTPUT_RECORDER = generic.OutputRecorder
+else:
+    from transformers.utils.output_capturing import OutputRecorder as _OUTPUT_RECORDER
+
+
+def prepare_model_import() -> None:
+    """Expose the Transformers descriptor before Codegen imports legacy K2.6 source."""
+    if not hasattr(generic, "OutputRecorder"):
+        generic.OutputRecorder = _OUTPUT_RECORDER

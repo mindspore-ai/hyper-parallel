@@ -1,0 +1,119 @@
+# Full Kimi K3 from configuration, with randomly initialized training weights.
+# Example topology: TP4 x CP2 x PP4 x DP32.
+model:
+  _target_: hyper_parallel.models.kimi_k3.modeling_kimi_k3.load_model
+  pretrained_model_name_or_path: moonshotai/Kimi-K3
+  revision: c7945ea0e737dcaddd22c68ddb7639b1407c081c
+  trust_remote_code: true
+  load_base_model: false
+  torch_dtype: float32
+  attn_implementation: eager
+  config_overrides:
+    # Both HF configs describe the released MXFP4 weights. Train from scratch without quantization.
+    quantization_config: null
+    text_config:
+      quantization_config: null
+      use_cache: false
+      moonep: false
+      num_nextn_predict_layers: 0  # Set to 1 for joint MTP training.
+      mtp_loss_scaling_factor: 0.3
+    vision_config:
+      attn_implementation: sdpa
+
+model_init_dtype: float32
+ops:
+  kda: ascendc
+  causal_conv1d: ascendc
+
+training:
+  epochs: 1
+  max_steps: 10
+  global_batch_size: 128
+  micro_batch_size: 1
+  backend: hccl
+  init_device: meta
+  loss_aggregation: token_weighted
+  max_grad_norm: 1.0
+  seed: 99173
+  enable_full_determinism: true
+  logging_steps: 1
+
+accelerator:
+  tp_size: 4
+  cp_size: 2
+  ep_size: 64
+  pp_size: 4
+  sequence_parallel: true
+  loss_parallel: false
+
+pipeline:
+  schedule: 1f1b
+  split_points: [24, 48, 72]
+
+fsdp_config:
+  dp_shard_size: 64
+  edp_shard_size: 4
+  reshard_after_forward: true
+  reshard_after_backward: true
+  requires_grad_sync: true
+  mix_precision:
+    param_dtype: bfloat16
+    reduce_dtype: float32
+    cast_forward_inputs: false
+
+mixed_precision:
+  enabled: false
+
+activation_checkpoint:
+  mode: 'off'
+
+model_integration:
+  mode: build
+
+dataset:
+  _target_: hyper_parallel.data.omni.build_online_omni_mapping_dataset
+  training_mode: sft
+  # Supply a messages JSONL file here or set K3_DATA when using run.sh.
+  data_path: ./data/kimi_k3/train.jsonl
+  data_config:
+    max_seq_len: 4096
+    repeat: true
+  model_assets:
+    _target_: hyper_parallel.data.omni.build_auto_processor
+    pretrained_model_name_or_path: moonshotai/Kimi-K3
+    revision: c7945ea0e737dcaddd22c68ddb7639b1407c081c
+  data_transform:
+    _target_: hyper_parallel.models.kimi_k3.data.omni_transform.KimiK3OmniTransform
+    sample_format: messages
+
+dataloader:
+  _target_: hyper_parallel.data.batching.OmniPackingLoader
+  min_buffered_samples: 1
+  collate_fn:
+    _target_: hyper_parallel.models.kimi_k3.data.batch.KimiK3OmniCollator
+  get_batch:
+    _target_: hyper_parallel.models.kimi_k3.data.batch.KimiK3OmniBatch
+    runtime_input_adapter:
+      _target_: hyper_parallel.models.kimi_k3.data.packed_runtime.KimiK3PackedRuntime
+  sampler_type: cyclic
+
+optimizer:
+  # For AdamW, change only _target_ to hyper_parallel.components.optim.AdamW.
+  _target_: hyper_parallel.models.kimi_k3.components.headwise_muon.build_per_head_muon
+  fp32_main_params: true
+  adamw_config:
+    adamw_lr: 1.0e-5
+    adamw_weight_decay: 0.0
+
+lr_scheduler:
+  _target_: hyper_parallel.components.optim.MultiLRScheduler
+  lr_decay_style: constant
+  lr_config:
+    lr: 1.0e-5
+    min_lr: 0.0
+    lr_warmup_steps: 0
+
+checkpoint:
+  save_ckpt: false
+  checkpoint_dir: ./outputs/kimi_k3/full
+  save_steps: 5

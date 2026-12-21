@@ -60,8 +60,9 @@ def _load_loss():
 
 
 def _load_codegen():
-    """Return shared Kimi source-export compatibility lazily."""
-    from hyper_parallel.models.kimi_k3.adapter import codegen  # pylint: disable=C0415
+    """Return the K2.6 source-import compatibility provider lazily."""
+    # Registry discovery does not need Transformers source-import compatibility.
+    from hyper_parallel.models.kimi_k26 import codegen  # pylint: disable=C0415
 
     return codegen
 

@@ -12,4 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Declarative policies for the Kimi K3 model family."""
+"""Kimi K3 sample encoding and packed training inputs."""
