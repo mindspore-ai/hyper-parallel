@@ -21,6 +21,7 @@ import torch.distributed as dist
 from torch import nn
 
 from hyper_parallel.core.activation_memory.wrapper import ActivationWrapper
+from hyper_parallel.core.utils.communication import _is_tracing_or_compiling, differentiable_all_reduce
 from hyper_parallel.components.modules.moe.moe_utils import sync_and_update_expert_biases
 
 
@@ -111,7 +112,10 @@ class MoEMonitorCallback:
         for (groups, _, _), entries in buckets.items():
             values = torch.stack([value for _, _, value in entries])
             for group in groups:
-                dist.all_reduce(values, group=group)
+                if _is_tracing_or_compiling():
+                    values = differentiable_all_reduce(values, "sum", group)
+                else:
+                    dist.all_reduce(values, group=group)
             for (module, name, _), metric in zip(entries, values.unbind()):
                 module.last_aux_losses[name] = metric
 
