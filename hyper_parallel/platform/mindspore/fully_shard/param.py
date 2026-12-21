@@ -15,6 +15,8 @@
 """HSDP parameter"""
 from typing import Callable, List, Optional, Tuple, Union, cast
 import itertools
+import os
+
 import mindspore as ms
 from mindspore import nn
 from mindspore.common.api import _no_grad
@@ -155,6 +157,56 @@ def make_contiguous_strides_for(shape, row_major=True):
     return c_strides[:-2] + (1, max(shape[-2], 1))
 
 
+class _ExpertUnpackBuffer:
+    """Own the dim-1 unpack result across forward, reshard and backward.
+
+    A saved view can outlive the current unshard. Keep its storage object and
+    refill it after the next all-gather, just as for dim-0 all-gather views.
+    """
+
+    def __init__(self, local: ms.Tensor, world_size: int):
+        self.local = local
+        self.storage = local.untyped_storage()
+        self.nbytes = local.numel() * local.itemsize
+        experts, rows, cols = local.shape
+        self.gather_shape = (world_size, experts, rows // world_size, cols)
+        self.unpack_shape = (experts, world_size, rows // world_size, cols)
+        self.owner_stream = self._current_stream()
+
+    def _current_stream(self):
+        if self.local.device.startswith("CPU"):
+            return None
+        return ms.runtime.current_stream()
+
+    def release(self) -> None:
+        """Release only the independent unpack allocation on the reshard boundary."""
+        if self.storage.size() == 0:
+            return
+        if self.storage.size() != self.nbytes or self.storage.data_ptr() != self.local.untyped_storage().data_ptr():
+            raise RuntimeError("The expert unpack buffer was replaced before reshard")
+        # The HSDP hook runs on the consumer stream. Order recycling on the
+        # allocation stream after the consumer, without a device-wide barrier.
+        if self.owner_stream is not None:
+            consumer = self._current_stream()
+            if consumer != self.owner_stream:
+                self.owner_stream.wait_stream(consumer)
+        self.storage.resize_(0)
+
+    @_no_grad()
+    def restore(self, packed: ms.Tensor) -> None:
+        """Unpack a completed [rank, expert, row, col] gather into the original storage."""
+        if packed.dtype != self.local.dtype or packed.numel() != self.local.numel():
+            raise RuntimeError("The expert all-gather layout changed between unshards")
+        if self.storage.size() != 0:
+            raise RuntimeError("Expert storage must be released before the next unshard")
+        self.owner_stream = self._current_stream()
+        self.storage.resize_(self.nbytes)
+        # Equivalent to chunk(dim=0) + cat(dim=1) without rebinding saved
+        # tensors to new storage or incrementing their autograd version.
+        source = packed.view(self.gather_shape).swapaxes(0, 1)
+        copy_without_bumping_version(self.local.view(self.unpack_shape), source)
+
+
 class MindSporeHSDPParamV2(HSDPParamV2):
     """
     MindSpore HSDP parameter.
@@ -200,6 +252,8 @@ class MindSporeHSDPParamV2(HSDPParamV2):
         self.all_gather_outputs: List[ms.Tensor] = []
         self.unsharded_accumulated_grad = None
         self._unsharded_param: Optional[Parameter] = None
+        self._expert_buffer: Optional[_ExpertUnpackBuffer] = None
+        self._reclaim_expert = os.getenv("HP_EXPERT_RECLAIM") == "1"
         self._param_fqn: Optional[str] = None
         # Communication attributes for prefetch pattern
         self.prefetch_handle: Optional[_AllGatherHandle] = None
@@ -398,6 +452,28 @@ class MindSporeHSDPParamV2(HSDPParamV2):
             for numel, dtype in zip(all_gather_input_numels, all_gather_input_dtypes)
         ]
 
+    def _track_expert_unpack(self) -> None:
+        """Track only independently materialized, non-shared grouped expert weights."""
+        if not (self.is_sharded and self.hsdp_placement.dim == 1 and len(self._orig_size) == 3):
+            return
+        if self._module_info.shared_modules or self.offload_to_cpu:
+            return
+        name = self.sharded_param.name
+        if not ("." + name).endswith((".experts.weight1", ".experts.weight2")):
+            return
+        local = self._unsharded_param.to_local()
+        if not local.is_contiguous() or local.storage_offset() != 0:
+            return
+        storage = local.untyped_storage()
+        if storage.size() != local.numel() * local.itemsize or not storage.data_ptr():
+            return
+        # A view into the collective output or the persistent shard has a
+        # different owner. Never resize such storage independently.
+        for tensor in (self.all_gather_outputs[0], self._sharded_local_tensor):
+            if storage.data_ptr() == tensor.untyped_storage().data_ptr():
+                return
+        self._expert_buffer = _ExpertUnpackBuffer(local, self.shard_world_size)
+
     def init_unsharded_param(self):
         """
         Initialize unsharded parameter from all-gather outputs.
@@ -405,6 +481,11 @@ class MindSporeHSDPParamV2(HSDPParamV2):
         This reconstructs the full parameter after all-gather by unpacking the
         gathered flat buffer back to the original tensor layout.
         """
+        if getattr(self, "_expert_buffer", None) is not None:
+            self._expert_buffer.restore(self.all_gather_outputs[0])
+            set_requires_grad_if_needed(self.sharded_param, self._unsharded_param)
+            self._unsharded_param.grad = None
+            return
         unsharded_param = self._get_unsharded_param_from_all_gather_output()
         if self._unsharded_param is not None:
             # Keep the Parameter identity stable across forward-reshard-backward
@@ -423,6 +504,8 @@ class MindSporeHSDPParamV2(HSDPParamV2):
                 name=self.sharded_param.name,
                 requires_grad=self.sharded_param.requires_grad,
             )
+            if getattr(self, "_reclaim_expert", False):
+                self._track_expert_unpack()
             return
         # For MindSpore, if use `Parameter(tensor)`, Parameter will create a new Tensor instead of a view.
         # Here we need to share storage, so we use the `.data = tensor` approach to create shared storage.
@@ -538,6 +621,8 @@ class MindSporeHSDPParamV2(HSDPParamV2):
                 storage.resize_(expected_size)
 
     def free_unsharded_param(self) -> None:
+        if getattr(self, "_expert_buffer", None) is not None:
+            self._expert_buffer.release()
         for tensor in itertools.chain(
             self.all_gather_outputs
         ):

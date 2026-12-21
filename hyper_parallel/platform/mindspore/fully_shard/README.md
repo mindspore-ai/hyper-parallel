@@ -55,3 +55,22 @@ This should still be distinguished from `Parameter` / DTensor rebasing, which
 must continue to use `set_data(...)`. DTensor-backed parameters may maintain
 multiple synchronized storages internally, and `.data = ...` only updates one of
 them, while `set_data(...)` updates the full parameter state correctly.
+
+## 5. Reclaim unpacked expert weights
+
+Set `HP_EXPERT_RECLAIM=1` before model construction to opt in. This MindSpore
+feature applies to 3-D DTensor parameters named `experts.weight1` and
+`experts.weight2` sharded on dimension 1. Shared parameters, CPU parameter
+offload, LoRA weights and dimension-0 sharding keep the existing path.
+
+For dimension-1 sharding, the first all-gather unpack concatenates the rank
+slices into an independent contiguous tensor. Resharding frees that allocation
+while retaining the Parameter, storage object and saved views. Once the next
+all-gather completes, the framework resizes the storage and refills it in place
+by swapping the rank and expert axes. The collective count, forward reshard
+policy and recomputation schedule stay unchanged.
+
+Custom kernels must join all weight readers to the HSDP hook stream before
+resharding. The allocation stream waits on the hook stream if they differ.
+Full weights cannot be read while sharded. Verify gradients, recomputation,
+loss, communication overlap and peak memory on the target hardware.
