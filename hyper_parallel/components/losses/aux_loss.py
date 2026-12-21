@@ -98,6 +98,56 @@ def _prepare_aux_inputs(
     return probabilities, selected_experts.to(torch.long), valid, num_experts, top_k
 
 
+def _local_global_counts(
+        indices: torch.Tensor, valid: torch.Tensor | None, num_experts: int,
+) -> torch.Tensor:
+    """Keep exact integer assignments for the global microbatch accumulator."""
+    num_tokens = indices.shape[0]
+    valid_int = (
+        indices.new_ones(num_tokens, dtype=torch.int64)
+        if valid is None
+        else valid.to(dtype=torch.int64)
+    )
+    return indices.new_zeros(num_experts, dtype=torch.int64).scatter_add(
+        0, indices.to(torch.int64).reshape(-1),
+        valid_int.unsqueeze(-1).expand(-1, indices.shape[1]).reshape(-1),
+    )
+
+
+def _local_router_stats(
+        scores: torch.Tensor, selected_experts: torch.Tensor, token_mask: torch.Tensor | None,
+        sequence_ids: torch.Tensor | None = None, num_sequences: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build the same local counts and differentiable probability sums in either scheduling mode."""
+    probabilities, selected_experts, valid, num_experts, top_k = _prepare_aux_inputs(
+        scores, selected_experts, token_mask,
+    )
+    if num_sequences is None:
+        counts = probabilities.new_zeros(num_experts).scatter_add(
+            0, selected_experts.reshape(-1), valid.unsqueeze(-1).expand(-1, top_k).reshape(-1),
+        )
+        probability_sum = (probabilities * valid.unsqueeze(-1)).sum(dim=0)
+        return counts, probability_sum
+    num_tokens = scores.shape[0]
+    if (sequence_ids is None or num_sequences <= 0 or sequence_ids.shape != (num_tokens,)
+            or sequence_ids.dtype != torch.long):
+        raise ValueError("sequence_ids must be int64 [T] and num_sequences must be positive")
+    indices = sequence_ids.unsqueeze(-1) * num_experts + selected_experts
+    counts = probabilities.new_zeros(num_sequences * num_experts).scatter_add(
+        0, indices.reshape(-1), valid.unsqueeze(-1).expand(-1, top_k).reshape(-1),
+    ).view(num_sequences, num_experts)
+    probability_sum = probabilities.new_zeros((num_sequences, num_experts)).index_add(
+        0, sequence_ids, probabilities * valid.unsqueeze(-1),
+    )
+    return counts, probability_sum
+
+
+def _switch_scale(counts: torch.Tensor, token_count: torch.Tensor, top_k: int) -> torch.Tensor:
+    """Compute the shared linear coefficient for the Switch objective."""
+    tokens = token_count.float().clamp_min(1.0)
+    return counts.shape[-1] / (top_k * tokens.square())
+
+
 def _switch_loss(
         probability_sum: torch.Tensor,
         counts: torch.Tensor,
@@ -105,8 +155,7 @@ def _switch_loss(
         top_k: int,
 ) -> torch.Tensor:
     """Megatron Switch loss, with an explicit FP32 denominator for long sequences."""
-    tokens = token_count.float().clamp_min(1.0)
-    return (probability_sum * counts).sum() * (counts.shape[-1] / (top_k * tokens.square()))
+    return (probability_sum * counts).sum() * _switch_scale(counts, token_count, top_k)
 
 
 def load_balancing_loss(
@@ -136,13 +185,8 @@ def load_balancing_loss(
         ``return_local_partial=True``). Empty or fully masked inputs return a
         differentiable zero.
     """
-    probabilities, selected_experts, valid, num_experts, top_k = _prepare_aux_inputs(
-        scores, selected_experts, token_mask,
-    )
-    counts = probabilities.new_zeros(num_experts).scatter_add(
-        0, selected_experts.reshape(-1), valid.unsqueeze(-1).expand(-1, top_k).reshape(-1),
-    )
-    probability_sum = (probabilities * valid.unsqueeze(-1)).sum(dim=0)
+    counts, probability_sum = _local_router_stats(scores, selected_experts, token_mask)
+    top_k = selected_experts.shape[1]
     counts, probability_sum = _reduce_partition_stats(
         counts, probability_sum, partition_groups, return_local_partial,
     )
@@ -206,19 +250,8 @@ def sequence_load_balancing_loss(
         local linear share. Fully masked rows still belong to the batch.
         An entirely masked batch returns a differentiable zero.
     """
-    probabilities, selected_experts, valid, num_experts, top_k = _prepare_aux_inputs(
-        scores, selected_experts, token_mask,
-    )
-    num_tokens = scores.shape[0]
-    if num_sequences <= 0 or sequence_ids.shape != (num_tokens,) or sequence_ids.dtype != torch.long:
-        raise ValueError("sequence_ids must be int64 [T] and num_sequences must be positive")
-    indices = sequence_ids.unsqueeze(-1) * num_experts + selected_experts
-    counts = probabilities.new_zeros(num_sequences * num_experts).scatter_add(
-        0, indices.reshape(-1), valid.unsqueeze(-1).expand(-1, top_k).reshape(-1),
-    ).view(num_sequences, num_experts)
-    probability_sum = probabilities.new_zeros((num_sequences, num_experts)).index_add(
-        0, sequence_ids, probabilities * valid.unsqueeze(-1),
-    )
+    counts, probability_sum = _local_router_stats(scores, selected_experts, token_mask, sequence_ids, num_sequences)
+    top_k = selected_experts.shape[1]
     counts, probability_sum = _reduce_partition_stats(
         counts, probability_sum, sequence_partition_groups, return_local_partial,
     )
@@ -226,7 +259,7 @@ def sequence_load_balancing_loss(
     # masking so fully masked samples still contribute to Megatron's batch size.
     batch_size = num_sequences
     if not sequence_partition_groups:
-        present = probabilities.new_zeros(num_sequences).scatter_(0, sequence_ids, 1.0)
+        present = probability_sum.new_zeros(num_sequences).scatter_(0, sequence_ids, 1.0)
         batch_size = present.sum().clamp_min(1.0)
     length = torch.div(counts.sum(), top_k * batch_size, rounding_mode="floor")
     return _switch_loss(probability_sum, counts, length, top_k) / batch_size

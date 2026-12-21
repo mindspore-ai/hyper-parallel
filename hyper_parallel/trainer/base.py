@@ -76,10 +76,13 @@ from hyper_parallel.trainer.runtime.distributed import (
     destroy_process_group,
     initialize_distributed,
 )
+from hyper_parallel.trainer.runtime.forward_loss import move_fsdp_scale_to_loss
 from hyper_parallel.trainer.runtime.logging import setup_logging
 from hyper_parallel.trainer.runtime.loss_aggregation import count_loss_token
 from hyper_parallel.trainer.runtime.metrics import mean_global_loss
 from hyper_parallel.components.losses.aux_loss import aux_loss_scale_context, bind_aux_loss_scale
+from hyper_parallel.components.losses.router_counts import batch_router_counts
+from hyper_parallel.components.modules.moe.router import GateModule
 from hyper_parallel.trainer.callbacks.moe_monitor_callback import MoEMonitorCallback
 from hyper_parallel.components.ops import ops
 from hyper_parallel.trainer.runtime.pipeline import TrainerPipeline
@@ -832,6 +835,15 @@ class BaseTrainer(Stateful, ABC):
             self.model_fwd_context = partial(loss_parallel, mesh=tp_mesh)
         else:
             self.model_fwd_context = nullcontext()
+        # DiT owns a separate backward path. PP and compiled trainers also
+        # control the backward boundary outside the eager microbatch loop.
+        self._forward_loss_factor = 1.0
+        if self.loss_fn is not None and self.mesh.pp_size == 1 and not self.config.compile.enabled:
+            self._forward_loss_factor = move_fsdp_scale_to_loss(self.model, self.mesh)
+            if self._forward_loss_factor != 1.0:
+                logger.info("Moved uniform FSDP SUM scaling to the backward loss: %s", self._forward_loss_factor)
+            if any(isinstance(m, GateModule) and m.is_aux_loss_enabled() for m in self.model.modules()):
+                self.model_fwd_context = partial(batch_router_counts, self.model_fwd_context)
         self.model_bwd_context = nullcontext()
         offload = self.config.auto_offload
         self.auto_offload_context = nullcontext()
@@ -1257,9 +1269,12 @@ class BaseTrainer(Stateful, ABC):
                 if self.config.training.empty_cache_before_backward:
                     empty_cache()
 
-                # Backward pass
+                # Keep the reported numerator unchanged. The task loss hook passes
+                # the same multiplier to router and indexer auxiliary gradients.
+                factor = getattr(self, "_forward_loss_factor", 1.0)
+                backward_loss = loss if factor == 1.0 else loss * factor
                 with self.model_bwd_context:
-                    loss.backward()
+                    backward_loss.backward()
             prefetch = getattr(self.train_dataloader, "prefetch", None)
             if callable(prefetch):
                 prefetch()  # pylint: disable=not-callable  # Guarded dynamic hook.
@@ -1494,6 +1509,9 @@ class BaseTrainer(Stateful, ABC):
         external = get_model_external_state(self.model)
 
         if external is not None:
+            factor = getattr(self, "_forward_loss_factor", 1.0)
+            if isinstance(factor, float) and factor != 1.0:
+                gradient_divisor *= factor
             preparation = external.prepare_optimizer_step(
                 max_norm=max_grad_norm, gradient_divisor=gradient_divisor)
             self.model_integration.after_clip(preparation.post_clip_norm)
