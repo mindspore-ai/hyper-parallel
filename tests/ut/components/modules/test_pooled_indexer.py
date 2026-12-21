@@ -34,7 +34,7 @@ from hyper_parallel.components.ops import (
 from hyper_parallel.components.ops.impl.pooled_indexer_kl import sparse_block_teacher
 from hyper_parallel.components.ops.impl.block_sparse_attention import sort_routing_indices
 from hyper_parallel.data.batching.runtime_input import PackedAttentionRuntime
-from hyper_parallel.models.glm5_3_flash.glm5_3_flash_spec import model_sharding as glm_model_sharding
+from hyper_parallel.models.glm5_next.glm5_next_spec import model_sharding as glm_model_sharding
 from hyper_parallel.data.batching.runtime_input import RuntimeInputContext
 from hyper_parallel.components.csa_layout import causal_prefix_plan
 from hyper_parallel.distributed.context_parallel.sequence_dispatch import QueryPrefixPartition
@@ -492,7 +492,7 @@ class TestCompletePooledAttention(unittest.TestCase):
         Expectation: Invalid combinations fail and initialized parameters are finite."""
         mixed = torch.nn.Module()
         mixed.config = SimpleNamespace(layer_types=['linear_attention', 'indexed_attention'])
-        with self.assertRaisesRegex(ValueError, 'GLM CP requires use_linear_attention_module'):
+        with self.assertRaisesRegex(ValueError, 'GLM CP requires the common KDA module'):
             glm_model_sharding(model=mixed, context=SimpleNamespace(axis_sizes={'cp': 2}))
         for factory in (QwenSparseAttention, KPoolSparseAttention):
             with self.assertRaisesRegex(ValueError, 'divisible by TP'):

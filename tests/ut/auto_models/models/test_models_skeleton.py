@@ -76,10 +76,10 @@ def test_models_import_boundary_subprocess():
     ("qwen3_moe", "Qwen3MoeForCausalLM", "qwen3_moe", "qwen3_moe"),
     ("Qwen4ExpForCausalLM", "Qwen4ExpForCausalLM", "qwen4_exp_text", "qwen3_8_flash_next"),
     ("qwen4_exp_text", "Qwen4ExpForCausalLM", "qwen4_exp_text", "qwen3_8_flash_next"),
-    ("Glm5NextForConditionalGeneration", "Glm5NextForConditionalGeneration", "glm5_next", "glm5_3_flash"),
-    ("glm5_next", "Glm5NextForConditionalGeneration", "glm5_next", "glm5_3_flash"),
     ("WanTransformer3DModel", "WanTransformer3DModel", "wan", "wan2_1"),
     ("wan", "WanTransformer3DModel", "wan", "wan2_1"),
+    ("Glm5NextForConditionalGeneration", "Glm5NextForConditionalGeneration", "glm5_next", "glm5_next"),
+    ("glm5_next", "Glm5NextForConditionalGeneration", "glm5_next", "glm5_next"),
 ])
 def test_lazy_family_discovery(identity, architecture, model_type, directory):
     """Resolve source identities even when the published family directory differs."""
