@@ -23,9 +23,11 @@ from itertools import accumulate
 from typing import Any
 
 import torch
+import torch.distributed._functional_collectives as funcol
 from torch.nn import functional
 
-from hyper_parallel.core.utils.communication import differentiable_all_to_all_single
+from hyper_parallel.core.utils.communication import _is_tracing_or_compiling, differentiable_all_to_all_single
+from hyper_parallel.distributed.context_parallel.collectives import resolve_functional_result
 
 
 @dataclass(frozen=True)
@@ -115,7 +117,9 @@ class DocumentCompressionPlan:
         Returns:
             Flattened pooling rows and block-start rows, relative to exchanged input.
         """
-        return _compression_indices(self, device)
+        # Cached eager tensors and trace-local FakeTensors cannot cross graphs.
+        build = _compression_indices if _is_tracing_or_compiling() else _cached_compression_indices
+        return build(self, device)
 
 
 @dataclass
@@ -211,10 +215,8 @@ def document_compression_plan(boundaries: tuple[int, ...], ratio: int, local_len
                                    _boundary_route(local_length, rank, tuple(intervals)))
 
 
-@lru_cache(maxsize=8)
-@torch.inference_mode(False)
 def _compression_indices(plan: DocumentCompressionPlan, device: torch.device) -> tuple:
-    """Reuse block rows; bound the cache since compact AG maps scale with global K."""
+    """Build pooling and rotary indices in the current execution context."""
     starts = [torch.arange(start, start + count * plan.ratio, plan.ratio, device=device)
               for start, count in plan.local_blocks]
     starts = torch.cat(starts) if starts else torch.empty(0, device=device, dtype=torch.long)
@@ -223,15 +225,23 @@ def _compression_indices(plan: DocumentCompressionPlan, device: torch.device) ->
     return rows.long(), starts.long()
 
 
-@lru_cache(maxsize=8)
-@torch.inference_mode(False)
-def _bank_slots(counts: tuple[int, ...], device: torch.device) -> torch.Tensor | None:
+def _build_bank_slots(counts: tuple[int, ...], device: torch.device) -> torch.Tensor | None:
     """Materialize global padding maps only for the all-gather reference path."""
     if len(set(counts)) == 1:
         return None
     capacity = max(counts)
     return torch.cat([torch.arange(peer*capacity, peer*capacity+count, device=device)
                       for peer, count in enumerate(counts)])
+
+
+_cached_compression_indices = lru_cache(maxsize=8)(torch.inference_mode(False)(_compression_indices))
+_cached_bank_slots = lru_cache(maxsize=8)(torch.inference_mode(False)(_build_bank_slots))
+
+
+def _bank_slots(counts: tuple[int, ...], device: torch.device) -> torch.Tensor | None:
+    """Keep device maps local to the trace while retaining bounded eager caches."""
+    build = _build_bank_slots if _is_tracing_or_compiling() else _cached_bank_slots
+    return build(counts, device)
 
 
 def launch_compressed_bank(tensor: torch.Tensor, counts: tuple[int, ...], launch: Any) -> CompactBankGather:
@@ -268,9 +278,16 @@ def exchange_compression_boundary(tensor: torch.Tensor, route: CompressionBounda
     parts = [local.narrow(0, offset, count)
              for offset, count in zip(route.send_offsets, route.input_splits) if count]
     send = torch.cat(parts, dim=0) if parts else local[:0]
-    received = differentiable_all_to_all_single(
-        send, list(route.input_splits), list(route.output_splits), group=context.mesh.get_group(),
-    )
+    group = context.mesh.get_group()
+    if _is_tracing_or_compiling():
+        received = funcol.all_to_all_single_autograd(
+            send, list(route.output_splits), list(route.input_splits), group,
+        )
+        received = resolve_functional_result(received)
+    else:
+        received = differentiable_all_to_all_single(
+            send, list(route.input_splits), list(route.output_splits), group=group,
+        )
     return torch.cat((received, local), dim=0).movedim(0, 1).contiguous()
 
 

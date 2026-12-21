@@ -589,7 +589,9 @@ Add paths for other tensors whose sizes vary, such as
 `train_fn`; BaseTrainer supplies `model_inputs` and `labels`. Use `dynamic: true`
 instead of the mapping to automatically symbolize all user tensor dimensions.
 
-- `dynamic_arg_dims` overrides `dynamic`; unlisted dimensions stay static.
+- `dynamic_arg_dims` overrides `dynamic`. Dimensions marked by
+  `torch._dynamo.mark_dynamic` supplement the mapping and retain
+  their explicit min/max constraints. Other dimensions stay static.
   Nested input paths and negative dimension indices are supported.
 - Model parameters and buffers keep static shapes. Runtime guards reject
   incompatible shapes, metadata and Python constants without recompiling.

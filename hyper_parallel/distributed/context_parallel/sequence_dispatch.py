@@ -27,8 +27,9 @@ from typing import Any
 import numpy as np
 import torch
 import torch.distributed as dist
+import torch.distributed._functional_collectives as funcol
 
-from hyper_parallel.core.utils.communication import differentiable_all_to_all_single_async
+from hyper_parallel.core.utils.communication import _is_tracing_or_compiling, differentiable_all_to_all_single_async
 from hyper_parallel.distributed.context_parallel.compressed_document import (
     compressed_document_offsets, compressed_owner_offsets,
 )
@@ -354,6 +355,8 @@ def async_sequence_dispatch(tensor: torch.Tensor, sequence_dim: int,
         group: Existing framework-owned CP process group, in sequence-shard rank order.
         gradient: Optional restricted reverse route; all other output rows must have zero gradient.
     """
+    if gradient is None and _is_tracing_or_compiling():
+        return launch_differentiable_sequence_dispatch(tensor, sequence_dim, route, group)
     if not -tensor.ndim <= sequence_dim < tensor.ndim:
         raise ValueError("sequence dispatch dimension is outside the input tensor dimensions")
     sequence_dim %= tensor.ndim
@@ -404,6 +407,14 @@ def launch_differentiable_sequence_dispatch(tensor: torch.Tensor, sequence_dim: 
     local = tensor.movedim(sequence_dim, 0).contiguous()
     if not route.needs_exchange:
         return AsyncSequenceDispatch(local, None, None, None, route, group, sequence_dim)
+    if _is_tracing_or_compiling():
+        # Keep both transport readiness and overlapping slice gradients in FX.
+        parts = [local.narrow(0, offset, count) for offset, count in route.owner_ranges() if count]
+        send = torch.cat(parts, dim=0) if parts else local[:0]
+        received = funcol.all_to_all_single_autograd(
+            send, list(route.output_splits), list(route.input_splits), group,
+        )
+        return AsyncSequenceDispatch(local, send, received, None, route, group, sequence_dim)
     send = pack_sequence_rows(local, route)
     received = differentiable_all_to_all_single_async(
         send, list(route.input_splits), list(route.output_splits), group,

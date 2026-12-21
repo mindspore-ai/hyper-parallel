@@ -16,11 +16,13 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from typing import Any
 from functools import lru_cache
 
 import torch
+from torch._dynamo import mark_dynamic
 from torch.utils._pytree import register_pytree_node
 
 from hyper_parallel.components.attention_layout import resolve_packed_sequence_lengths
@@ -98,20 +100,37 @@ class SharedCompressedPackedSequence:
     )
     _use_prepared_packing_inputs: bool = field(default=False, init=False, repr=False, compare=False)
     _restored_from_packing_tensors: bool = field(default=False, init=False, repr=False, compare=False)
+    _document_prefix: torch.Tensor | None = field(default=None, init=False, repr=False, compare=False)
 
     def prepare_graph_packing_geometry(
             self, device: torch.device, *, document_block_ratios: tuple[int, ...] = (),
     ) -> None:
-        """Prepare CP1 graph metadata independently of compression or indexing.
+        """Prepare graph metadata independently of compression or indexing.
 
-        The runtime calls this before capture. Eager retains its real boundaries;
-        graph inputs carry token-shaped metadata, not a variable document list.
+        CP shards use the boundary tensor's length for the global document count.
+        CP1 keeps its token-shaped inputs even when the document count changes.
         """
-        if self.local_query_start != 0 or self.local_query_length != self.global_sequence_length:
+        if (self.local_query_length <= 0 or self.global_sequence_length <= 0
+                or self.local_query_start < 0
+                or self.local_query_start + self.local_query_length > self.global_sequence_length
+                or self.global_sequence_length % self.local_query_length
+                or self.local_query_start % self.local_query_length):
+            raise ValueError("graph packing requires equal contiguous CP query shards")
+        self.segment_start_mask(device)
+        if self.local_query_length != self.global_sequence_length:
             if any(ratio > 1 for ratio in document_block_ratios):
                 raise ValueError("Graph document compression requires the complete local sequence (CP=1)")
-            return
-        self.segment_start_mask(device)
+            mark_dynamic(self.cu_seq_lens, 0)
+        if self.local_query_start:
+            bounds = self.document_boundaries()
+            start = bounds[bisect_right(bounds, self.local_query_start) - 1]
+            # Carry the number of preceding tokens in the first local document
+            # as a symbolic size without reading a scalar inside the graph.
+            # The empty dimension costs no storage. Bias by two because tracing
+            # specializes dimensions of size zero and one.
+            prefix = self.cu_seq_lens.new_empty((self.local_query_start - start + 2, 0))
+            mark_dynamic(prefix, 0)
+            object.__setattr__(self, "_document_prefix", prefix)
         for ratio in document_block_ratios:
             if ratio <= 1:
                 continue
@@ -124,10 +143,16 @@ class SharedCompressedPackedSequence:
             self.graph_block_starts[str(ratio)] = starts.to(device)
         object.__setattr__(self, "_use_prepared_packing_inputs", True)
 
+    def raw_halo_trim(self, raw_start: int) -> int:
+        """Count received rows that precede the first local query's document."""
+        prefix_length = self._document_prefix.shape[0] - 2
+        return torch.sym_max(0, self.local_query_start - raw_start - prefix_length)
+
     def router_metadata(self, device: torch.device) -> tuple[torch.Tensor, int]:
-        """Return document IDs and storage capacity; empty rows do not affect the mean."""
-        count = self.local_query_length if self._restored_from_packing_tensors else self.cu_seq_lens.numel() - 1
-        return self._prepared_sequences[torch.device(device)], count
+        """Use fixed CP1 graph capacity or the global document count for CP collectives."""
+        fixed = self._restored_from_packing_tensors and self.local_query_length == self.global_sequence_length
+        capacity = self.local_query_length if fixed else self.cu_seq_lens.numel() - 1
+        return self._prepared_sequences[torch.device(device)], capacity
 
     def prepare(self, device: torch.device, compress_ratios: tuple[int, ...]) -> SharedCompressedPackedSequence:
         """Prepare an owned boundary snapshot, reused until the input is mutated.
@@ -165,12 +190,10 @@ class SharedCompressedPackedSequence:
 
     def _prepare_owned_metadata(self, device: torch.device, compress_ratios: tuple[int, ...]) -> None:
         """Populate caches on the owned snapshot, never on caller-owned boundaries."""
-        starts = self.local_segment_starts(device)
-        self._prepared_starts[device] = starts
-        if device not in self._prepared_sequences:
-            self._prepared_sequences[device] = torch.bucketize(
-                self.local_positions(device).squeeze(0), self.cu_seq_lens.to(device=device)[1:], right=True,
-            ).unsqueeze(0)
+        if device not in self._prepared_starts:
+            starts, sequences = self._local_document_geometry(device)
+            self._prepared_starts[device] = starts
+            self._prepared_sequences[device] = sequences
         for ratio in set(compress_ratios):
             self.validate_compression_ratio(ratio)
             if ratio > 0 and (device, ratio) not in self._prepared_minima:
@@ -299,24 +322,35 @@ class SharedCompressedPackedSequence:
         cached = self._prepared_starts.get(torch.device(device))
         if cached is not None:
             return cached
+        return self._local_document_geometry(torch.device(device))[0]
+
+    def _local_document_geometry(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        """Validate once on the host and share one document lookup across metadata."""
         if self.local_query_start < 0 or self.local_query_length < 0 or (
                 self.local_query_start + self.local_query_length > self.global_sequence_length
         ):
             raise ValueError("packed local query interval must lie within the global sequence")
         boundaries = self.cu_seq_lens.to(dtype=torch.long)
-        if boundaries.ndim != 1 or boundaries.numel() < 2 or int(boundaries[0]) != 0:
+        if boundaries.ndim != 1 or boundaries.numel() < 2:
             raise ValueError("packed cu_seq_lens must be one-dimensional and start with zero")
-        if int(boundaries[-1]) != self.global_sequence_length:
+        # Owned snapshots already serve host-side routing and alignment checks.
+        # Reuse that transfer instead of synchronizing each validation scalar.
+        host_boundaries = (self.document_boundaries() if self._snapshot.get("owned")
+                           else tuple(boundaries.detach().cpu().tolist()))
+        if host_boundaries[0] != 0:
+            raise ValueError("packed cu_seq_lens must be one-dimensional and start with zero")
+        if host_boundaries[-1] != self.global_sequence_length:
             raise ValueError(
                 "packed cu_seq_lens must cover global_sequence_length: "
-                f"{int(boundaries[-1])} versus {self.global_sequence_length}"
+                f"{host_boundaries[-1]} versus {self.global_sequence_length}"
             )
-        if torch.any(boundaries[1:] <= boundaries[:-1]):
+        if any(end <= start for start, end in zip(host_boundaries, host_boundaries[1:])):
             raise ValueError("packed cu_seq_lens must be strictly increasing")
         boundaries = boundaries.to(device=device)
         query_positions = self.local_positions(device).squeeze(0)
         segment_ids = torch.bucketize(query_positions, boundaries[1:], right=True)
-        return boundaries[:-1].index_select(0, segment_ids).unsqueeze(0)
+        starts = boundaries.index_select(0, segment_ids).unsqueeze(0)
+        return starts, segment_ids.unsqueeze(0)
 
     @staticmethod
     def validate_compression_ratio(compress_ratio: int) -> None:
@@ -352,7 +386,7 @@ class SharedCompressedPackedSequence:
         ratio = max(1, compress_ratio)
         if self._restored_from_packing_tensors:
             starts = self.graph_block_starts.get(str(ratio))
-            return starts.shape[0] if starts is not None else self.local_query_length // ratio
+            return starts.shape[0] if starts is not None else self.global_sequence_length // ratio
         boundaries = self.document_boundaries()
         return sum((end - start) // ratio for start, end in zip(boundaries, boundaries[1:]))
 
@@ -419,9 +453,15 @@ class SharedCompressedPackedSequence:
     def pytree_flatten(self) -> tuple[list[Any], tuple]:
         """Expose packing tensors with a schema independent of document count and S."""
         if self._use_prepared_packing_inputs:
-            return [self._prepared_starts, self._prepared_positions,
-                    self._prepared_masks, self._prepared_sequences,
-                    self._prepared_minima, self.graph_block_starts], ("packing", self._packing_alignment)
+            size = self.global_sequence_length // self.local_query_length
+            rank = self.local_query_start // self.local_query_length
+            children: list[Any] = [self._prepared_starts, self._prepared_positions, self._prepared_masks,
+                                   self._prepared_sequences, self._prepared_minima, self.graph_block_starts]
+            if size > 1:
+                children.append(self.cu_seq_lens)
+            if rank:
+                children.append(self._document_prefix)
+            return children, ("packing", self._packing_alignment, rank, size)
         return [self.cu_seq_lens], (self.local_query_start, self.local_query_length, self.global_sequence_length)
 
     @classmethod
@@ -429,16 +469,19 @@ class SharedCompressedPackedSequence:
         """Restore prepared metadata without reading boundary values during capture."""
         if context[0] != "packing":
             return cls(children[0], *context)
-        starts, positions, masks, sequences, minima, blocks = children
+        starts, positions, masks, sequences, minima, blocks, *boundaries = children
         reference = next(iter(starts.values()))
         length = reference.shape[-1]
-        packed = cls(reference.new_empty(0), 0, length, length)
+        cu_seq_lens = boundaries[0] if boundaries else reference.new_empty(0)
+        packed = cls(cu_seq_lens, context[2] * length, length, context[3] * length)
         packed._prepared_starts.update(starts)
         packed._prepared_positions.update(positions)
         packed._prepared_masks.update(masks)
         packed._prepared_sequences.update(sequences)
         packed._prepared_minima.update(minima)
         packed.graph_block_starts.update(blocks)
+        if context[2]:
+            object.__setattr__(packed, "_document_prefix", boundaries[1])
         object.__setattr__(packed, "_packing_alignment", context[1])
         object.__setattr__(packed, "_use_prepared_packing_inputs", True)
         object.__setattr__(packed, "_restored_from_packing_tensors", True)
