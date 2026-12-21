@@ -22,7 +22,7 @@ from hyper_parallel.data.distributed.balancing_algorithm import (
     LPTBalancingAlgorithm,
 )
 from hyper_parallel.data.distributed.cost_model import (
-    BackboneFlopsConfig, CausalAttentionCostModel, CostModel, DefaultCostModel,
+    BackboneFlopsConfig, CausalAttentionCostModel, CostModel, DefaultCostModel, TransformerTextCostModel,
 )
 from hyper_parallel.data.distributed.data_constructor import default_collate_fn, default_pack_fn
 from hyper_parallel.data.distributed.distributed_dataloader import DistributedDataLoader
@@ -50,6 +50,7 @@ __all__ = [
     "LPTBalancingAlgorithm",
     "CostModel",
     "DefaultCostModel",
+    "TransformerTextCostModel",
     "DistributedDataLoader",
     "DistributedDatasetConfig",
     "DistributedPackingPlan",

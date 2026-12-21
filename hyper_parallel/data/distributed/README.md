@@ -694,6 +694,33 @@ The window objective remains the sum of each round's maximum rank cost, and
 its packs. Explicit Python or configured cost models override this default;
 custom models can expose `padding_cost(padding_tokens)` in their own cost units.
 
+To include token-wise matrix products in text repacking, merge this fragment into
+the existing Trainer recipe. The Trainer supplies the final model configuration.
+
+```yaml
+dataloader:
+  load_balance:
+    repack_sequences: true
+  cost_model:
+    _target_: hyper_parallel.data.distributed.TransformerTextCostModel
+```
+
+The estimator scores each independent length L as `a * L + b * L**2`. It derives
+a from Q/K/V/O projections, SwiGLU, optional top-k routed experts and router,
+and the vocabulary projection when provided. It derives b from the causal
+attention area across layers. Use this mode for full causal MHA/GQA/MQA text.
+It does not predict routing skew, tile rounding or communication. For an
+architecture-independent approximation, pass `hidden_size: 4096` under
+`cost_model` (replace 4096 with the model width). This selects the approximation
+`6 * hidden_size * L + L**2`.
+
+By default appended padding is an independent computed segment. With equal
+physical widths and row counts the linear cost is constant across ranks.
+It can change the relative gain threshold even when assignment is unchanged.
+Set `compute_padding: false` under `cost_model` only if the backend actually
+skips appended padding in both attention and token-wise kernels. This flag
+changes only the score. It neither removes padding nor relaxes packing limits.
+
 The original records remain the sampler's unit of
 selection and checkpoint progress. A runtime `SampleKey.sequence_index`
 distinguishes sequences within each record occurrence, including repeated
