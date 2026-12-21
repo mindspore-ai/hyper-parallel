@@ -189,10 +189,10 @@ class TestPinnedMemoryPool(unittest.TestCase):
 
     def test_exact_key_and_capacity(self) -> None:
         """Equal byte counts with different metadata must never hit the pool."""
-        for invalid in (True, 0, -1, 1.5):
+        for invalid in (True, 0, -1, "20", 1e-12, float("inf"), float("nan")):
             with self.assertRaises(ValueError):
                 PinnedMemoryPool(invalid)
-        pool = PinnedMemoryPool(max_buffers=1)
+        pool = PinnedMemoryPool(max_memory_gb=32 / 1e9)
         first = torch.ones(2, 4)
         ready = MagicMock()
         pool._put(first, "cuda:0", ready)
@@ -206,9 +206,33 @@ class TestPinnedMemoryPool(unittest.TestCase):
             ready.wait.assert_called_once_with(mock_platform.get_current_stream())
             self.assertIsNone(pool.get((2, 4), first.dtype, "cuda:0"))
 
+    def test_byte_budget_across_shapes_and_dtypes(self) -> None:
+        """Use storage bytes across buckets, accept an exact fit and reclaim capacity on checkout."""
+        pool = PinnedMemoryPool(max_memory_gb=48 / 1e9)
+        ready = MagicMock()
+        first = torch.ones(8, dtype=torch.float32)
+        second = torch.ones(8, dtype=torch.bfloat16)
+        pool._put(first, "cuda:0", ready)
+        pool._put(second, "cuda:0", ready)
+        pool._put(torch.ones(1), "cuda:0", ready)
+        self.assertEqual(pool.cached_bytes, 48)
+        self.assertIsNone(pool.get((1,), torch.float32, "cuda:0"))
+        with _swap_plat_patch():
+            self.assertIs(pool.get((8,), first.dtype, "cuda:0"), first)
+            self.assertEqual(pool.cached_bytes, 16)
+            pool._put(torch.ones(32, dtype=torch.uint8), "cuda:0", ready)
+            self.assertEqual(pool.cached_bytes, 48)
+        large = MagicMock()
+        large.untyped_storage.return_value.size.return_value = 20_000_000_000
+        default = PinnedMemoryPool()
+        self.assertEqual(default.cached_bytes, 0)
+        default._put(large, "cuda:0", ready)
+        default._put(second, "cuda:0", ready)
+        self.assertEqual(default.cached_bytes, 20_000_000_000)
+
     def test_concurrent_inputs_recycle_after_reload(self) -> None:
         """Two outstanding identical shapes retain independent data and wait before overwrite."""
-        pool = PinnedMemoryPool(max_buffers=2)
+        pool = PinnedMemoryPool()
         mock_platform = _build_mock_platform()
         mock_platform.new_event.side_effect = MagicMock
         mock_platform.get_stream_context = lambda: lambda stream: contextlib.nullcontext()

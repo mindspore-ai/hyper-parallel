@@ -16,6 +16,7 @@
 # pylint: disable=W0212
 
 import functools
+import math
 import threading
 import warnings
 
@@ -80,16 +81,28 @@ class PinnedMemoryPool:
 
     Each checked-out buffer belongs to one activation until its reload. Reuse
     waits on the previous H2D event on the new copy stream. No CPU-side wait
-    is needed. The limit bounds idle buffers, not simultaneous activations.
+    is needed. The limit bounds cached host storage. Active transfers may
+    still allocate temporary buffers when the cache has no matching entry.
+
+    Args:
+        max_memory_gb: Maximum cached pinned memory in decimal GB (10**9
+            bytes). Buffers are allocated lazily. Defaults to 20 GB.
     """
 
-    def __init__(self, max_buffers: int) -> None:
-        if isinstance(max_buffers, bool) or not isinstance(max_buffers, int) or max_buffers < 1:
-            raise ValueError("max_buffers must be a positive integer")
-        self._limit = max_buffers
+    def __init__(self, max_memory_gb: float = 20) -> None:
+        if (isinstance(max_memory_gb, bool) or not isinstance(max_memory_gb, (int, float))
+                or not math.isfinite(max_memory_gb) or max_memory_gb < 1e-9):
+            raise ValueError("max_memory_gb must be finite and at least one byte")
+        self._max_bytes = int(max_memory_gb * 1_000_000_000)
         self._free = {}
-        self._count = 0
+        self._cached_bytes = 0
         self._lock = threading.Lock()
+
+    @property
+    def cached_bytes(self) -> int:
+        """Return the total storage bytes retained for reuse."""
+        with self._lock:
+            return self._cached_bytes
 
     def get(self, shape: tuple, dtype: Any, device: Any) -> Optional[Any]:
         """Take an exact match for a D2H copy, or return None for normal allocation."""
@@ -98,8 +111,8 @@ class PinnedMemoryPool:
             bucket = self._free.get(key)
             if not bucket:
                 return None
-            buf, ready = bucket.pop()
-            self._count -= 1
+            buf, ready, nbytes = bucket.pop()
+            self._cached_bytes -= nbytes
             if not bucket:
                 del self._free[key]
         ready.wait(platform.get_current_stream())
@@ -108,10 +121,11 @@ class PinnedMemoryPool:
     def _put(self, buf, device, ready):
         """Return one buffer together with the event guarding its last DMA read."""
         key = (tuple(buf.shape), buf.dtype, str(device))
+        nbytes = buf.untyped_storage().size()
         with self._lock:
-            if self._count < self._limit:
-                self._free.setdefault(key, []).append((buf, ready))
-                self._count += 1
+            if self._cached_bytes + nbytes <= self._max_bytes:
+                self._free.setdefault(key, []).append((buf, ready, nbytes))
+                self._cached_bytes += nbytes
 
 
 def _collect_device_storage_ptrs(tensors: Any) -> Set[int]:
