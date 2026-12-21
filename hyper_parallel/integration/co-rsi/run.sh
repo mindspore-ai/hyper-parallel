@@ -18,6 +18,7 @@ experiment_args=(
     --mbs 9
     --seq 4096
     --target-mfu-percent 20
+    --time-budget-minutes 300
     "$@"
 )
 

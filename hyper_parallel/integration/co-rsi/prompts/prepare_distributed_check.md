@@ -1,8 +1,8 @@
 ## 要求
 
-使用 `prepare_model_analysis/parallel.json` 的推荐布局和 `prepare_single_device_check/precision.json` 的单卡结果，按 `source/.agent/skills/hf-model-integration/SKILL.md` 的 S3 和 `source/.agent/skills/hf-model-precision-validation/SKILL.md` 验证分布式对齐。
+使用 `prepare_model_analysis/parallel.json` 的推荐布局和 `prepare_single_device_check/precision.json` 的单卡结果，按 `source/.agent/skills/hf-model-integration/SKILL.md` 的 S3 和 `source/.agent/skills/hf-model-precision-validation/SKILL.md` 验证分布式对齐，仅使用推荐布局，无需跨布局对照。
 
-使用种子 {{占位符:EVALUATION_SEED}} 和正式评测相同的初始权重、样本及训练配置，验证确定性重跑、重计算开关和适用的跨布局对齐，以 `source/.agent/examples/hf_text_bringup/judge_equivalence.py` 判定。推荐布局的训练记录作为后续精度参考。
+通过 `source/adapter.py` 执行训练，使用种子 {{占位符:EVALUATION_SEED}} 和正式评测相同的初始权重、样本及训练配置，以 `source/.agent/examples/hf_text_bringup/judge_equivalence.py` 判定。
 
 ## 产物
 
