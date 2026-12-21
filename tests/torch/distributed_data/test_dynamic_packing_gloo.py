@@ -38,3 +38,17 @@ def test_dynamic_packing_dp4_gloo() -> None:
         case_name="test_dynamic_packing_dp4_gloo",
         num_proc=4,
     )
+
+
+@arg_mark(
+    plat_marks=["cpu_linux"],
+    level_mark="level0",
+    card_mark="allcards",
+    essential_mark="essential",
+)
+def test_independent_vision_gloo() -> None:
+    """Feature: Independent vision and decoder placement.
+    Description: Run all switch combinations on two ranks and restore merged features.
+    Expectation: Decoder order and encoder gradients match direct local computation.
+    """
+    torchrun_case(file_name=_WORKER, case_name="test_independent_vision_gloo", num_proc=2)
