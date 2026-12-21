@@ -385,7 +385,16 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
         """Create the layer from family members selected for the training topology."""
         super().__init__()
         self.layer_idx = layer_idx
-        self.self_attn = CompressedSparseAttention2(config=config, layer_idx=layer_idx, context=context)
+        self.self_attn = CompressedSparseAttention2(
+            config=config,
+            layer_idx=layer_idx,
+            context=context,
+            main_kv_comm=options.main_kv_comm,
+            index_k_comm=options.index_k_comm,
+            indexer_load_balance=options.indexer_load_balance,
+            indexer_balance_block_size=options.indexer_balance_block_size,
+            indexer_zigzag_min_length=options.indexer_zigzag_min_length,
+        )
         self.mlp = DeepseekV41MoE(config, context=context, options=options)
         self.input_layernorm = RMSNorm(hidden_size=config.hidden_size, eps=config.rms_norm_eps, context=context)
         self.post_attention_layernorm = RMSNorm(

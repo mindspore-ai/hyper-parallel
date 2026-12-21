@@ -101,6 +101,11 @@ class DeepseekV41BuildOptions:
     use_mega_mhc: bool = False
     use_mega_gate: bool = False
     expert_dispatch_mode: str = "push"
+    main_kv_comm: str = "all_gather"
+    index_k_comm: str = "all_gather"
+    indexer_load_balance: str = "none"
+    indexer_balance_block_size: int | None = None
+    indexer_zigzag_min_length: int | None = None
 
 
 def build_config(
