@@ -778,6 +778,10 @@ class _DynamicBatchLoader(ABC):
         self.source_repeat_num = 0
         self._source_batches_since_restart = 0
         self._batch_iterator: Iterator[Mapping[str, Any]] | None = None
+        # Dynamic selection has already chosen each row. Keep caller-owned collators unchanged.
+        if isinstance(collate_fn, TextPackingCollator) and type(collate_fn).__call__ is TextPackingCollator.__call__:
+            collate_fn = copy.copy(collate_fn)
+            collate_fn.independent_rows = True
         self.batch_collate_fn = collate_fn
         self.dp_world_size = resolved_dp_world_size
 
@@ -951,11 +955,9 @@ class _DynamicBatchLoader(ABC):
         Args:
             rows: Groups of samples chosen for each packed row.
         """
-        packed_rows = []
-        for selected_samples in rows:
-            packed_rows.extend(self._batch_pipeline.finalize_selected_samples(selected_samples))
+        packed_rows = [self._batch_pipeline.pack_row(samples) for samples in rows]
         logger.debug(
-            "Dynamic loader selected: samples=%d token_budget=%d remaining_samples=%d remaining_tokens=%d",
+            "Dynamic loader selected: rows=%d token_budget=%d remaining_samples=%d remaining_tokens=%d",
             len(packed_rows), self.candidate_buffer.token_budget, len(self.candidate_buffer.buffer),
             self.candidate_buffer.buffer_token_count, enabled=True,
         )
@@ -1081,13 +1083,8 @@ class _DynamicBatchLoader(ABC):
                 drop_last=self.drop_last, factory=self._restore_stream, encode=self.encode_selected_batch,
             )
             return
-        self._elastic_streams = None
-        checkpoint_state = copy.deepcopy(dict(state_dict))
-        self.source_repeat_num = checkpoint_state.get("source_epoch", 0)
-        self._source_batches_since_restart = checkpoint_state.get("batches_in_pass", 0)
-        checkpoint_state = checkpoint_state.get("dataloader", checkpoint_state)
-        self._batches_yielded = checkpoint_state.get("batches_yielded", 0)
-        self._draining = checkpoint_state.get("draining", False)
+        saved = copy.deepcopy(dict(state_dict))
+        checkpoint_state = saved.get("dataloader", saved)
         saved_dp_world_size = checkpoint_state.get("dp_world_size", self.dp_world_size)
 
         if saved_dp_world_size != self.dp_world_size:
@@ -1104,15 +1101,18 @@ class _DynamicBatchLoader(ABC):
             self.candidate_buffer,
         )
 
-        restored_token_count = sum(sample_length for _, sample_length in restored_buffer)
+        candidates = self.candidate_buffer.with_restored_entries(
+            restored_buffer, restored_indices, checkpoint_state["buffer_token_count"], replayed=previous_save_by_idx,
+        )
 
-        if restored_token_count != checkpoint_state["buffer_token_count"]:
-            raise ValueError("buffer_token_count does not match the restored dynamic buffer")
-
+        # Commit local progress only after buffer validation and source restoration succeed.
         self.source_dataloader.load_state_dict(checkpoint_state["source_dataloader"])
-        self.candidate_buffer.buffer = restored_buffer
-        self.candidate_buffer.buffer_output_indices = restored_indices
-        self.candidate_buffer.buffer_token_count = restored_token_count
+        self.candidate_buffer = candidates
+        self._elastic_streams = None
+        self.source_repeat_num = saved.get("source_epoch", 0)
+        self._source_batches_since_restart = saved.get("batches_in_pass", 0)
+        self._batches_yielded = checkpoint_state.get("batches_yielded", 0)
+        self._draining = checkpoint_state.get("draining", False)
         self.resume_pending = True
         self._batch_iterator = None
 
@@ -1134,6 +1134,13 @@ class _DynamicBatchLoader(ABC):
 
 class TokenBatchLoader(_DynamicBatchLoader):
     """Select fully encoded samples within one token budget."""
+
+    @property
+    def planned_row_count(self) -> int | None:
+        """Return a guaranteed row count only for standard collation and full batches."""
+        if type(self.batch_collate_fn).__call__ is TextPackingCollator.__call__ and (self.drop_last or self.repeat):
+            return self.batch_size
+        return None
 
     def _build_batch_pipeline(self, dataset: Any) -> _BatchPipeline:
         """Build token-budget batching for fully encoded Dataset samples."""

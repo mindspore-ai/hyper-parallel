@@ -30,6 +30,8 @@ class Qwen35PackedRuntime(RuntimeInputAdapter):
     cu_seq_lens is the global leading-zero sample list emitted by the collator.
     """
 
+    requires_single_packed_row = True
+
     def runtime_input_fields(self) -> tuple[str, ...]:
         """Declare the metadata shared by the model's linear and full attention."""
         return ("packed_sequence_info", "cu_seq_lens_q", "cu_seq_lens_k")

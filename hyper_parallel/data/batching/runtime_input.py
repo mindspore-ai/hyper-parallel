@@ -186,7 +186,21 @@ class RuntimeInputAdapter(ABC):
     unchanged; document boundaries remain global offsets over the batch.
     """
 
+    # A single-row constraint does not authorize flattening or changing media coordinates.
+    requires_single_packed_row: bool = False
     requires_flattened_packed_batch: bool = False
+
+    def validate_packed_rows(self, rows: int) -> None:
+        """Reject known incompatible row counts before reading a training sample.
+
+        Args:
+            rows: Number of independent rows guaranteed by the batching pipeline.
+        """
+        if rows > 1 and self.requires_single_packed_row and not self.requires_flattened_packed_batch:
+            raise ValueError(
+                f"{type(self).__name__} requires one packed row, but the loader plans {rows}. "
+                "Use a single row per micro-batch or a runtime that supports multiple packed rows."
+            )
 
     def prepare_packed_batch(self, batch: Mapping[str, Any]) -> dict[str, Any]:
         """Map model-owned media coordinates before the framework flattens tokens.

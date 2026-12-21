@@ -19,7 +19,7 @@ from __future__ import annotations
 import operator
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from hyper_parallel.data.batching.packing import (
@@ -64,6 +64,33 @@ class BaseCandidateBuffer(ABC):
         self.buffer.append(buffered_sample)
         self.buffer_output_indices.append(output_index_entry)
         self.buffer_token_count += buffered_sample[1]
+
+    def with_restored_entries(
+            self,
+            entries: list[tuple[Mapping[str, Any], int]],
+            indices: list[Any],
+            expected_tokens: int,
+            *,
+            replayed: bool,
+    ) -> "BaseCandidateBuffer":
+        """Stage a candidate buffer without changing the live reader on rejection."""
+        if len(entries) != len(indices):
+            raise ValueError("Restored candidates and replay indices must have the same length")
+
+        restored = replace(self)
+        for sample, cost in entries:
+            # Index replay already computed the cost from the reconstructed sample.
+            if not replayed and self.build_buffer_entry(sample)[1] != cost:
+                raise ValueError("Saved candidate cost does not match the restored sample")
+            if not 0 < cost <= self.token_budget:
+                raise ValueError("Restored candidate cost is outside the per-row token_budget")
+            restored.buffer_token_count += cost
+
+        if restored.buffer_token_count != expected_tokens:
+            raise ValueError("buffer_token_count does not match the restored dynamic buffer")
+        restored.buffer = entries
+        restored.buffer_output_indices = indices
+        return restored
 
     def is_ready_for_micro_batch(self, batch_size: int = 1) -> bool:
         """Wait until the buffer can supply B bounded rows without a partial-batch checkpoint."""
@@ -416,11 +443,11 @@ class _BatchPipeline(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def finalize_selected_samples(
+    def pack_row(
             self,
             selected_samples: Sequence[Mapping[str, Any]],
-    ) -> Sequence[Mapping[str, Any]]:
-        """Finish selected samples before final collation."""
+    ) -> Mapping[str, Any]:
+        """Materialize exactly one mapping per selected row."""
         raise NotImplementedError
 
     def encode_batch(self, batch: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -448,14 +475,12 @@ class _TokenBatchPipeline(_BatchPipeline):
         )
         return candidate_buffer
 
-    def finalize_selected_samples(
+    def pack_row(
             self,
             selected_samples: Sequence[Mapping[str, Any]],
-    ) -> Sequence[Mapping[str, Any]]:
+    ) -> Mapping[str, Any]:
         """Pack one row using the same field and boundary rules as Omni."""
-        packed_sample = self.packer.pack_selected_samples(selected_samples)
-        packed_samples = [packed_sample]
-        return packed_samples
+        return self.packer.pack_selected_samples(selected_samples)
 
 
 @dataclass(frozen=True)
@@ -511,10 +536,10 @@ class _OmniPackingPipeline(_BatchPipeline):
         )
         return candidate_buffer
 
-    def finalize_selected_samples(
+    def pack_row(
             self,
             selected_samples: Sequence[Mapping[str, Any]],
-    ) -> Sequence[Mapping[str, Any]]:
+    ) -> Mapping[str, Any]:
         """Encode and pack one selected sample group."""
         encoded_samples = []
 
@@ -531,8 +556,7 @@ class _OmniPackingPipeline(_BatchPipeline):
         if not isinstance(packed_sample, Mapping):
             raise TypeError("SamplePacker must return one mapping")
 
-        packed_samples = [packed_sample]
-        return packed_samples
+        return packed_sample
 
     def encode_batch(self, batch: Mapping[str, Any]) -> Mapping[str, Any]:
         """Apply the composed final batch encoder."""

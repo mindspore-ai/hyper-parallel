@@ -25,6 +25,7 @@ import torch
 from hyper_parallel.trainer.runtime.timers import get_timers
 from hyper_parallel.data.batching import calculate_num_micro_batches
 from hyper_parallel.data.batching.build_collate_fn import TextPackingCollator
+from hyper_parallel.data.batching.get_batch import TextParallelBatch
 from hyper_parallel.data.text import build_chat_template
 from hyper_parallel.trainer.runtime.loss_aggregation import count_loss_token
 from hyper_parallel.trainer.runtime.logging import create_logger
@@ -197,6 +198,11 @@ class TextTrainer:
             data_config=getattr(config.dataset, "data_config", {}),
             pp_shared_data=bool(getattr(config.dataloader, "pp_shared_data", False)),
         )
+        loader = getattr(self.base, "train_dataloader", None)
+        rows = getattr(loader, "planned_row_count", None)
+        if isinstance(rows, int) and type(get_batch).__call__ is TextParallelBatch.__call__:
+            if get_batch.runtime_input_adapter is not None:
+                get_batch.runtime_input_adapter.validate_packed_rows(rows)
         monitor = getattr(self.base, "monitor", None)
         if monitor is not None and monitor.enabled and hasattr(get_batch, "statistics_callback"):
             get_batch.statistics_callback = monitor.record_component
