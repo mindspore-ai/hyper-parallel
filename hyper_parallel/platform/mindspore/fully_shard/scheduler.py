@@ -24,6 +24,7 @@ from hyper_parallel.platform.mindspore.fully_shard.hook_function import PostBack
 from hyper_parallel.platform.mindspore.fully_shard.param_group import get_comm_ctx
 from hyper_parallel.platform.mindspore.fully_shard.state import MindSporeHSDPStateV2
 from hyper_parallel.core.fully_shard.utils import FSDPMeshInfo, HSDPMeshInfo, DDPMeshInfo
+from hyper_parallel.platform.mindspore.pipeline_parallel._fsdp import PIPELINE_FORWARD
 from hyper_parallel.platform import get_platform
 
 
@@ -119,12 +120,15 @@ class MindSporeHSDPSchedulerV2(HSDPSchedulerV2):
 
     def _forward_hook(self, cell, inputs, outputs):
         """Execute forward hook."""
-        if self.scheduler_state == FSDPSchedulerState.PRE_BACKWARD:
+        pipeline_forward = PIPELINE_FORWARD.get() and not self.isolated_backward
+        if self.scheduler_state == FSDPSchedulerState.PRE_BACKWARD and not pipeline_forward:
             return
+        # An overlapping forward still needs a pre-backward hook of its own.
         self._register_backward_pre_hook(outputs)
         if HSDPSchedulerV2.root_bp_state and not self.isolated_backward:
             self._restore_forward_prefetch_after_recompute()
-            return
+            if not pipeline_forward:
+                return
         return self._hsdp_forward_hook(cell, inputs, outputs)
 
     # pylint: disable=W0212

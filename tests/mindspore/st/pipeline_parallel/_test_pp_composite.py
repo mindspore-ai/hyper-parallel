@@ -37,7 +37,7 @@ fully_shard wrapping, and grad parity logic are unchanged.
 import copy
 import os
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Optional
 
 os.environ["HYPER_PARALLEL_PLATFORM"] = "mindspore"
 
@@ -292,8 +292,9 @@ def _assert_grad_parity(case_name: str, rank: int, step: int, dp_size: int, dp_i
     full ref grad to the matching dp shard before comparison.
     """
     for fqn, stage_param in stage_param_map.items():
-        if stage_param.grad is None:
-            continue
+        assert stage_param.grad is not None, (
+            f"{case_name}, rank {rank}, step {step}, missing gradient for {fqn}"
+        )
         stage_grad = _to_numpy(stage_param.grad)
         ref_grad_full = _to_numpy(ref_param_map[fqn].grad)
         shard_size = ref_grad_full.shape[0] // dp_size
@@ -387,7 +388,9 @@ def _build_fsdp_stages(spec: PipelineSpec, base_layers: list[MLPModule], pp_idx:
 # ---------------------------------------------------------------------------
 
 
-def _assert_pp_fsdp_match_reference(spec: PipelineSpec, num_microbatches: int) -> None:
+def _assert_pp_fsdp_match_reference(
+    spec: PipelineSpec, num_microbatches: int, microbatch_reshard: Optional[bool] = None,
+) -> None:
     """Run PP+fully_shard described by ``spec`` and verify loss + grad parity against
     a full-model serial reference for ``NUM_TRAIN_STEPS`` steps."""
     D.init()
@@ -409,6 +412,9 @@ def _assert_pp_fsdp_match_reference(spec: PipelineSpec, num_microbatches: int) -
     fsdp_stages, pipeline_stages, stage_param_map = _build_fsdp_stages(
         spec, base_layers, pp_idx, pp_mesh, dp_mesh,
     )
+    if microbatch_reshard is not None:
+        for stage in pipeline_stages:
+            stage.set_fsdp_microbatch_policy(reshard_after_forward=microbatch_reshard)
     schedule = spec.schedule_factory(pipeline_stages, num_microbatches)
     # Each single-layer virtual stage (VPP / future V-shape) names its sole layer ``layers.0.*``;
     # combining params from multiple virtual stages into one optimizer would produce duplicate
@@ -489,3 +495,13 @@ def test_fully_shard_pp_1f1b():
 def test_fully_shard_pp_vpp():
     """Pipeline parallel + fully_shard under the Interleaved 1F1B (VPP) schedule."""
     _assert_pp_fsdp_match_reference(VPP_SPEC, num_microbatches=4)
+
+
+def test_fully_shard_pp_microbatch_rs() -> None:
+    """Compare per-microbatch RS with the serial full-gradient reference."""
+    _assert_pp_fsdp_match_reference(ONE_F_ONE_B_SPEC, num_microbatches=4, microbatch_reshard=False)
+
+
+def test_fully_shard_pp_microbatch_reshard() -> None:
+    """Verify parameter rematerialization and RS on two nested layers per stage."""
+    _assert_pp_fsdp_match_reference(ONE_F_ONE_B_SPEC, num_microbatches=4, microbatch_reshard=True)

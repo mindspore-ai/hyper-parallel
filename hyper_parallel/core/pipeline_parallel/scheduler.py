@@ -465,6 +465,11 @@ class PipelineScheduleRuntime(ABC):
             if isinstance(stage.submodule, HSDPModule):
                 stage.submodule.set_reshard_after_backward(False)
                 stage.submodule.set_requires_gradient_sync(False)
+                policy = getattr(stage, "fsdp_policy", None)
+                if policy is not None:
+                    if getattr(self, "_enable_dxdw_split", False):
+                        raise ValueError("Microbatch FSDP requires a unified backward")
+                    policy.prepare(self.micro_batch_num)
 
     def _inject_local_pp_swap_actions(self):
         """Annotate the local rank schedule with pipeline activation-swap actions."""
@@ -985,6 +990,19 @@ class PipelineScheduleRuntime(ABC):
         elif cur_step.type == MetaStepType.SWAP_WAIT_LOAD:
             swap_wait_load(cur_step)
 
+    def _run_custom_step(self, step, custom_fn, ctx):
+        """Keep a shared stage live until both callback threads have joined."""
+        if step.type in (MetaStepType.OVERLAP_B_F, MetaStepType.OVERLAP_F_B):
+            first, second = step.sub_steps
+            if first.stage_index == second.stage_index:
+                stage = self._stage_dict[first.stage_index]
+                policy = getattr(stage, "fsdp_policy", None)
+                if policy is not None and policy.reshard_units:
+                    with policy.shared_weights():
+                        custom_fn(step, ctx)
+                    return
+        custom_fn(step, ctx)
+
     def run_microbatches(self, arg_mbs: list, kwarg_mbs: list, losses: list) -> None:
         """Execute the schedule step by step.
 
@@ -1036,7 +1054,7 @@ class PipelineScheduleRuntime(ABC):
             if custom_fn is not None:
                 if ctx is None:
                     ctx = PipelineContext(self, arg_mbs, kwarg_mbs, losses)
-                custom_fn(cur_step, ctx)
+                self._run_custom_step(cur_step, custom_fn, ctx)
                 # Safety net: if the forward hook never fired (custom fwd path),
                 # issue the boundary ops now (gap-time order) instead of
                 # dropping them.  Idempotent.

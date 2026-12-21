@@ -350,6 +350,47 @@ class TestStateParamBookkeeping(MindSporeFullyShardUnitTest):
             self.assertEqual(reduce_scale.call_count, 2)
             local_scale.assert_not_called()
 
+    def test_pipeline_skipped_replica_grads(self):
+        """A shard unused by the last microbatch must still join one replica all-reduce."""
+        state = _make_state()
+        state.mp_policy = MixedPrecisionPolicy(apply_grad_on_fp32_main_grad=True)
+
+        def _make_param(already_reduced=False, pending=None):
+            return SimpleNamespace(
+                sharded_param=SimpleNamespace(main_grad=ms.Tensor([1., 2.], ms.float32)),
+                unsharded_accumulated_grad=pending, _unsharded_param=None, unsharded_param=None,
+                accumulated_allreduced_grad=already_reduced, dp_size=2,
+                unsharded_group_info=GroupInfo("replica", "replica-group", 2),
+                orig_dtype=ms.bfloat16,
+            )
+
+        skipped = _make_param()
+        current = _make_param(pending=ms.Tensor([3., 4.], ms.float32))
+        state.sharded_hsdp_params = [current, skipped, _make_param(already_reduced=True)]
+        with patch.object(state_mod, "AllReduceParamGroup") as group:
+            group.return_value.wait_and_apply_grads.return_value = False
+            state.reduce_skipped_replica_grads()
+            group.assert_called_once()
+            self.assertEqual(group.call_args.kwargs["hsdp_params"], [skipped])
+            self.assertEqual(group.call_args.kwargs["replicate_group"], "replica-group")
+            group.return_value.accumulate_existing_grads_to_buffer.assert_called_once()
+            group.return_value.issue_async_allreduce.assert_called_once()
+            state.delay_apply_reduce_grads()
+            group.return_value.wait_and_apply_grads.assert_called_once()
+
+    def test_pipeline_pending_grad_preserved_across_unshard(self):
+        """Preserve a late hook gradient when rematerializing an already resharded unit."""
+        state = _make_state()
+        param = MagicMock()
+        events = MagicMock()
+        param.to_accumulated_grad_if_needed = events.preserve
+        state.unshard = events.unshard
+        state.post_backward = events.reduce
+        with patch.object(state, "_collect_params_for_reduce_scatter", side_effect=[[param], []]):
+            state.reduce_pending_shards()
+            state.reduce_pending_shards()
+        self.assertEqual(events.mock_calls, [call.preserve(), call.unshard(), call.reduce()])
+
     def test_post_backward_uses_sync_reduction_on_layout_driven_sizes(self):
         """post_backward should use layout-driven sizes and waitable sync reductions before applying grads."""
         HSDPState.pre_reduce_scatter_params.clear()
@@ -394,13 +435,20 @@ class TestStateParamBookkeeping(MindSporeFullyShardUnitTest):
         state.hsdp_params = [hsdp_param]
         MindSporeHSDPStateV2.pre_all_reduce_groups.clear()
 
-        state.post_backward()
+        # This CPU scheduling test needs a real output view. The Ascend
+        # allocator uses InplaceZero, which is unavailable on MindSpore CPU.
+        def _allocate_cpu(group, _device):
+            group.fused_buffer = ops.zeros((group.compute_aligned_layout(),), group.reduce_dtype)
+
+        with patch.object(state_mod.AllReduceParamGroup, "allocate_fused_buffer", _allocate_cpu):
+            state.post_backward()
 
         hsdp_param.reduce_scatter_grad.assert_called_once()
         call_kw = hsdp_param.reduce_scatter_grad.call_args.kwargs
         self.assertTrue(call_kw.get("async_op"))
         self.assertEqual(call_kw.get("reduce_op"), ops.ReduceOp.SUM)
         self.assertIn("output_buffer", call_kw)
+        self.assertEqual(call_kw["output_buffer"].shape, (2,))
         all_reduce_grad.assert_not_called()
         self.assertEqual(len(MindSporeHSDPStateV2.pre_all_reduce_groups), 1)
 

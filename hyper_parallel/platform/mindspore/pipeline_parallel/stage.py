@@ -18,6 +18,7 @@ import contextlib
 from hyper_parallel.platform import get_platform
 from hyper_parallel.platform.mindspore.autograd_compat import enable_mindspore_backward_compat
 from hyper_parallel.platform.mindspore.pipeline_parallel.backward import forward_and_gradfn
+from hyper_parallel.platform.mindspore.pipeline_parallel._fsdp import PipelineFSDPPolicy
 
 # ``get_platform()`` is called lazily inside methods, not at module scope:
 # ``platform/mindspore/platform.py`` imports ``PipelineStageBase`` from this
@@ -66,6 +67,18 @@ class PipelineStageBase:
         # completes.  Drives the fwd-boundary P2P issue without requiring the
         # OVERLAP callback to cooperate.  ``None`` -> no-op.
         self._after_forward_chunk = None
+        self.fsdp_policy = None
+
+    def set_fsdp_microbatch_policy(self, *, reshard_after_forward: bool = False) -> None:
+        """Reduce sharded gradients every microbatch and synchronize replicas at the end.
+
+        Call after fully_shard wrapping, before constructing the schedule.
+        With reshard_after_forward=True, nested units also release gathered
+        parameters between uses. The pipeline keeps its stage root resident.
+        """
+        if not isinstance(reshard_after_forward, bool):
+            raise ValueError("reshard_after_forward must be bool")
+        self.fsdp_policy = PipelineFSDPPolicy(self.submodule, reshard_after_forward)
 
     def clear_cache(self):
         """clear cache."""
@@ -133,7 +146,9 @@ class PipelineStageBase:
             if self._trainable_params is None:
                 self._trainable_params = tuple(self.submodule.trainable_params())
             platform = get_platform()
-            with platform.recompute_handle_collector_ctx() as handles:
+            policy = getattr(self, "fsdp_policy", None)
+            forward_ctx = policy.forward() if policy is not None else contextlib.nullcontext()
+            with forward_ctx, platform.recompute_handle_collector_ctx() as handles:
                 out, grad_fn = forward_and_gradfn(
                     self.submodule,
                     *composite_args,
@@ -189,6 +204,9 @@ class PipelineStageBase:
         """Execution a backward function."""
         if not self._has_backward:
             return
+        policy = getattr(self, "fsdp_policy", None)
+        if policy is not None:
+            policy.before_backward(micro_index)
         grad_fn = self.fwd_grad_fn_cache.pop(micro_index)
         handles = self.recompute_handles.pop(micro_index, None)
         platform = get_platform()
@@ -212,6 +230,8 @@ class PipelineStageBase:
                 else:
                     sens = self._build_padded_sens(micro_index)
                 grad_fn.accumulate_grad(sens=sens)
+        if policy is not None:
+            policy.after_backward(micro_index)
         if handles:
             platform.clear_recompute_session(session_id)
         if not self.is_first_stage:
