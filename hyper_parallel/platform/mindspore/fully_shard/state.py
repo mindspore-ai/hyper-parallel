@@ -444,6 +444,38 @@ class MindSporeHSDPStateV2(HSDPState):
             if not self._should_skip_reduce_scatter_issue(hsdp_param)
         ]
 
+    def reduce_pending_shards(self) -> None:
+        """Submit any remaining microbatch gradients after the backward hooks."""
+        pending = self._collect_params_for_reduce_scatter()
+        if not pending:
+            return
+        if self.is_shard:
+            # Materializing the parameter again clears its raw .grad.
+            for param in pending:
+                param.to_accumulated_grad_if_needed()
+            self.unshard()
+        self.post_backward()
+
+    def reduce_skipped_replica_grads(self) -> None:
+        """Sync earlier shards whose parameter did not participate in the last backward."""
+        groups = defaultdict(list)
+        for param in self.sharded_hsdp_params:
+            if (param.dp_size <= 1 or param.accumulated_allreduced_grad
+                    or self._has_pending_unsharded_grad(param)):
+                continue
+            grad = (getattr(param.sharded_param, "main_grad", None)
+                    if self.mp_policy.apply_grad_on_fp32_main_grad else param.sharded_param.grad)
+            if grad is not None:
+                groups[(param.unsharded_group_info.group, grad.dtype)].append(param)
+        for (group, dtype), params in groups.items():
+            pending = AllReduceParamGroup(
+                replicate_group=group, hsdp_params=params, orig_dtypes=[p.orig_dtype for p in params],
+                reduce_dtype=dtype, reduce_op=self._resolve_reduce_op(), mp_policy=self.mp_policy,
+                replicate_world_size=params[0].dp_size,
+            )
+            pending.allocate_fused_buffer(self.device)
+            self._issue_prev_fused_allreduce([pending])
+
     def _needs_overlap_post_backward_steps(self) -> bool:
         """Whether the 4-step RS/AR overlap pipeline has pending work this hook."""
         if MindSporeHSDPStateV2.pre_all_reduce_groups:

@@ -50,3 +50,17 @@ def test_pp_plus_fully_shard_vpp():
     parallel_run([
         MindSporeCase(_TEST_FILE, "test_fully_shard_pp_vpp", 18303, 4, 4),
     ])
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1",
+          card_mark="allcards", essential_mark="essential")
+def test_pp_microbatch_fsdp() -> None:
+    """
+    Feature: MindSpore pipeline FSDP microbatch controls.
+    Description: Compare PP2 x DP2 with and without nested weight resharding.
+    Expectation: All gradient shards and the loss match serial training over multiple steps.
+    """
+    parallel_run([
+        MindSporeCase(_TEST_FILE, "test_fully_shard_pp_microbatch_rs", 18304, 4, 4),
+        MindSporeCase(_TEST_FILE, "test_fully_shard_pp_microbatch_reshard", 18305, 4, 4),
+    ])

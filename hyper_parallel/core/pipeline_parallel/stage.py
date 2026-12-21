@@ -525,6 +525,9 @@ class PipelineStage(PipelineStageBase):
         fsdp_module.set_is_last_backward(True)
         fsdp_module.set_reshard_after_backward(True)
         fsdp_module.set_requires_gradient_sync(True)
+        policy = getattr(self, "fsdp_policy", None)
+        if policy is not None:
+            policy.finish_reductions()
         for _, submodule in platform.get_cells_and_names(self.submodule):
             if not isinstance(submodule, HSDPModule):
                 continue

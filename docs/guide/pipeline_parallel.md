@@ -91,6 +91,19 @@ for stage_model in split_models:
 stage = PipelineStage(stage_model, stage_index, stage_num=pp_size)
 ```
 
+### MindSpore 每微批梯度分片
+
+默认情况下，每个虚拟 stage 在最后一个微批反向结束时归约梯度。若希望更早释放完整梯度，可在完成 `fully_shard` 包装后、构造调度器前为每个本地 stage 开启微批策略。
+
+```python
+stage.set_fsdp_microbatch_policy(reshard_after_forward=True)
+schedule = Schedule1F1B([stage], micro_batch_num=8)
+```
+
+- 默认参数 `reshard_after_forward=False` 会在每个微批反向时对分片参数执行 ReduceScatter，累积分片梯度。副本 AllReduce 延至该 stage 的最后一次反向。
+- 传入 `True` 还会让嵌套的 `fully_shard` 单元按需重新 AllGather 权重。要获得逐层释放效果，应先对层包装，再对 stage 根模块包装。根模块自身的权重沿用 stage 的驻留策略。同一虚拟 stage 同时前向和反向时，双方完成后才释放共享权重。
+- 最终梯度归约仍由调度器在最后一次反向和对应的梯度发送后发起。微批策略要求 `comm_fusion=False` 且不拆分 dx/dw。该策略增加通信量，建议同时检查显存峰值和每步耗时。
+
 ---
 
 ## 通算掩盖 (overlap_b_f)
