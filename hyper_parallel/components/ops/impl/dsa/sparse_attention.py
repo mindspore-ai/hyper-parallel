@@ -420,7 +420,7 @@ def build_sliding_window_indices(
     """Build fixed-width causal sliding-window indices."""
     if key_length is None:
         key_length = sequence_length
-    width = min(key_length, window_size)
+    width = torch.sym_min(key_length, window_size)
     query = torch.arange(
         query_offset,
         query_offset + sequence_length,

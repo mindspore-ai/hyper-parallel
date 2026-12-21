@@ -24,7 +24,7 @@ import torch
 from torch import nn
 
 from hyper_parallel.components.ops import DsaQueryLayout, dsa_indexer
-from hyper_parallel.components.ops.impl.dsa._utils import needs_symbolic_matmul_workaround
+from hyper_parallel.components.ops.impl.dsa._utils import query_chunks
 from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
 from hyper_parallel.components.quantization.quantizers.csa2 import CSA2CacheQuantizer
 from hyper_parallel.components.quantization.tensor.csa2_cache_tensor import CSA2CacheTensor
@@ -122,6 +122,12 @@ def select_candidate_block_indices(
     return top.indices.masked_fill(top.values == float("-inf"), -1).to(torch.int32)
 
 
+def _validate_minimum_key_indices(query: torch.Tensor, minimum_key_indices: torch.Tensor | None) -> None:
+    """Check that each query has one document-local lower bound when supplied."""
+    if minimum_key_indices is not None and minimum_key_indices.shape != query.shape[:2]:
+        raise ValueError("minimum_key_indices must have shape [batch, query]")
+
+
 def compressed_causal_candidates(
         query: torch.Tensor,
         key: torch.Tensor,
@@ -138,13 +144,11 @@ def compressed_causal_candidates(
     """Build compact blockwise candidate ids in bounded query chunks."""
     _, sequence_length, _, _ = query.shape
     compressed_length = key.shape[1]
-    if minimum_key_indices is not None and minimum_key_indices.shape != query.shape[:2]:
-        raise ValueError("minimum_key_indices must have shape [batch, query]")
+    _validate_minimum_key_indices(query, minimum_key_indices)
     key_fp32 = key.float().transpose(1, 2).unsqueeze(1)
     key_positions = torch.arange(compressed_length, device=query.device).view(1, 1, -1)
     candidate_chunks = []
-    for start in range(0, sequence_length, query_chunk_size):
-        end = min(start + query_chunk_size, sequence_length)
+    for start, end in query_chunks(sequence_length, query_chunk_size):
         scores = torch.matmul(query[:, start:end].float(), key_fp32).relu()
         scores = (scores * merge_weight[:, start:end].float().unsqueeze(-1)).sum(dim=2)
         if reduce_sum is not None:
@@ -201,8 +205,7 @@ def compressed_causal_topk_and_candidates(
             f"merge_weight must have shape {tuple(query.shape[:3])}, got {tuple(merge_weight.shape)}"
         )
     compressed_length = key.shape[1]
-    if minimum_key_indices is not None and minimum_key_indices.shape != query.shape[:2]:
-        raise ValueError("minimum_key_indices must have shape [batch, query]")
+    _validate_minimum_key_indices(query, minimum_key_indices)
     top_k = min(sparse_count, compressed_length)
     if top_k <= 0:
         empty_topk = torch.empty(
@@ -218,8 +221,7 @@ def compressed_causal_topk_and_candidates(
     key_positions = torch.arange(compressed_length, device=query.device).view(1, 1, -1)
     selected_chunks = []
     candidate_chunks = []
-    for start in range(0, sequence_length, query_chunk_size):
-        end = min(start + query_chunk_size, sequence_length)
+    for start, end in query_chunks(sequence_length, query_chunk_size):
         scores = torch.matmul(query[:, start:end].float(), key_fp32).relu()
         scores = (scores * merge_weight[:, start:end].float().unsqueeze(-1)).sum(dim=2)
         if reduce_sum is not None:
@@ -287,8 +289,7 @@ def compressed_candidate_topk(
             "candidate_blocks must have shape [batch, query, candidate_blocks], "
             f"got {tuple(candidate_blocks.shape)}"
         )
-    if minimum_key_indices is not None and minimum_key_indices.shape != query.shape[:2]:
-        raise ValueError("minimum_key_indices must have shape [batch, query]")
+    _validate_minimum_key_indices(query, minimum_key_indices)
 
     compressed_length = key.shape[1]
     candidate_width = candidate_blocks.shape[-1] * block_size
@@ -305,8 +306,7 @@ def compressed_candidate_topk(
     block_offsets = torch.arange(block_size, device=query.device)
     batch_indices = torch.arange(batch_size, device=query.device).view(-1, 1, 1)
     selected_chunks = []
-    for start in range(0, sequence_length, query_chunk_size):
-        end = min(start + query_chunk_size, sequence_length)
+    for start, end in query_chunks(sequence_length, query_chunk_size):
         blocks = candidate_blocks[:, start:end].long()
         block_positions = blocks.unsqueeze(-1) * block_size + block_offsets
         positions = block_positions.flatten(-2)
@@ -457,12 +457,7 @@ class CSA2Indexer(nn.Module):
         if self.owns_key:
             if latent is None:
                 raise RuntimeError("a Full Indexer requires the compressor latent")
-            detached = latent.detach()
-            if needs_symbolic_matmul_workaround(detached.shape[1]):
-                # A 3D linear can specialize the symbolic block count.
-                key = self.wk(detached.flatten(0, 1)).unflatten(0, detached.shape[:2])
-            else:
-                key = self.wk(detached)
+            key = self.wk(latent.detach())
             key = self.k_norm(key)
             compressed_length = key.shape[1]
             if key_position_embeddings is None:

@@ -19,6 +19,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import torch
+from torch._dynamo import mark_dynamic
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.utils import _pytree as pytree
 from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
@@ -141,7 +142,7 @@ class TestGraphDocumentBlocks(unittest.TestCase):
             with self.subTest(marked=marked):
                 inputs = self._inputs([0, 4, 12])
                 if marked:
-                    torch._dynamo.mark_dynamic(inputs["input_ids"], 1)
+                    mark_dynamic(inputs["input_ids"], 1)
                 prepared = self.runtime.prepare_graph_inputs(inputs)
                 leaves, spec = pytree.tree_flatten(prepared)
                 packed = pytree.tree_unflatten(leaves, spec)["packed_seq_params"]
@@ -176,7 +177,7 @@ class TestGraphDocumentBlocks(unittest.TestCase):
     def test_token_metadata_follows_marked_sequence(self) -> None:
         """A producer mark on the sequence axis propagates only to per-token packing tensors."""
         inputs = self._inputs([0, 4, 12])
-        torch._dynamo.mark_dynamic(inputs["input_ids"], 1)
+        mark_dynamic(inputs["input_ids"], 1)
         packed = self.runtime.prepare_graph_inputs(inputs)["packed_seq_params"]
         for tensor in pytree.tree_leaves(packed):
             self.assertEqual(getattr(tensor, "_dynamo_dynamic_indices", None), {1})
@@ -188,7 +189,7 @@ class TestGraphDocumentBlocks(unittest.TestCase):
                 inputs = self._inputs([0, 4, 12])
                 tokens = torch.arange(12).reshape(1, 12)
                 labels = tokens.clone()
-                torch._dynamo.mark_dynamic(tokens, axis)
+                mark_dynamic(tokens, axis)
                 inputs.update(input_ids=tokens, position_ids=tokens.clone(), labels=labels, shift_labels=labels,
                               chunk_loss_targets=tokens.clone(), chunk_loss_mask=tokens.bool())
                 prepared = self.runtime.prepare_graph_inputs(inputs)
@@ -287,6 +288,12 @@ def _attention_loss(model, *, model_inputs):
     return output.float().pow(2).mean()
 
 
+_requires_symbolic_cpu_linear = unittest.skipIf(
+    torch.__version__.startswith(("2.10.", "2.11.", "2.12.")),
+    "CPU 3D Linear specializes the symbolic query or compressed block count on PyTorch 2.10-2.12",
+)
+
+
 class TestGraphAttentionReplay(unittest.TestCase):
     """Replay one captured DSA layer while the complete-block count of the batch changes."""
 
@@ -301,7 +308,7 @@ class TestGraphAttentionReplay(unittest.TestCase):
                 msg=lambda message, name=name: f"{name} {phase} gradient: {message}",
             )
 
-    def _replay(self, ratio, topk, batches, *, indexer_loss_coeff=0.0, rtol=1e-5, atol=1e-8):
+    def _replay(self, ratio, topk, batches, *, indexer_loss_coeff=0.0, rtol=1e-5, atol=1e-8, marked_dims=None):
         """Compare loss, gradient clipping and optimizer updates while reusing one graph."""
         torch.manual_seed(0)
         eager = _attention(ratio, topk, indexer_loss_coeff)
@@ -332,6 +339,8 @@ class TestGraphAttentionReplay(unittest.TestCase):
                     }
                     loss = _attention_loss(eager, model_inputs=deepcopy(inputs))
                     loss.backward()
+                    if marked_dims is not None:
+                        mark_dynamic(inputs["input_ids"], marked_dims)
                     actual, _ = compiler.forward_backward(
                         model_inputs=runtime.prepare_graph_inputs(inputs),
                     )
@@ -368,10 +377,25 @@ class TestGraphAttentionReplay(unittest.TestCase):
         self.assertIsInstance(lengths[0], torch.SymInt)
         self.assertFalse(needs_symbolic_matmul_workaround(lengths[0]))
 
+    @_requires_symbolic_cpu_linear
+    def test_replay_changes_query_length_and_window_width(self) -> None:
+        """One joint graph handles lengths on both sides of the sliding window with Indexer KL enabled."""
+        self._replay(2, 8, [[0, 64], [0, 17, 80], [0, 19, 48], [0, 15, 64]],
+                     indexer_loss_coeff=0.001, marked_dims=[0, 1, 2], rtol=0, atol=0)
+
+    @_requires_symbolic_cpu_linear
+    def test_selective_sequence_replay(self) -> None:
+        """Selecting the token axis also covers document metadata at new sequence lengths."""
+        self._replay(2, 8, [[0, 64], [0, 17, 80], [0, 19, 48], [0, 15, 64]],
+                     indexer_loss_coeff=0.001, rtol=0, atol=0,
+                     marked_dims=1)
+
+    @_requires_symbolic_cpu_linear
     def test_replay_above_topk_threshold(self):
         """Vary the compressed bank length while the selection width stays fixed."""
         self._replay(2, 8, [[0, 64], [0, 15, 64]] * 3, indexer_loss_coeff=0.001)
 
+    @_requires_symbolic_cpu_linear
     def test_replay_crosses_topk_threshold(self):
         """Keep one graph across index_topk in both capture orders, including Indexed EOD."""
         for ratio, whole, split in ((2, [0, 64], [0, 31, 64]), (4, [0, 128], [0, 63, 128])):
@@ -379,6 +403,7 @@ class TestGraphAttentionReplay(unittest.TestCase):
                 self._replay(ratio, 32, [whole, split, whole], indexer_loss_coeff=0.001)
                 self._replay(ratio, 32, [split, whole, split], indexer_loss_coeff=0.001)
 
+    @_requires_symbolic_cpu_linear
     def test_replay_single_complete_block(self):
         """Ignore padded slots regardless of the first batch's number of blocks."""
         whole, single = [0, 64], _SINGLE_BLOCK_BOUNDS
