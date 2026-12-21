@@ -16,6 +16,7 @@
 from datetime import timedelta
 from typing import Any, Optional, Union
 import dataclasses
+import os
 from collections import OrderedDict
 
 import numpy as np
@@ -823,7 +824,11 @@ class MindSporePlatform(Platform):
             return device_handle.device_context.cpu.device_count()
         if device_type == "gpu":
             return device_handle.device_context.gpu.device_count()
-        return device_handle.device_context.ascend.device_count()
+        count = device_handle.device_context.ascend.device_count()
+        # Dryrun has a virtual Ascend device but no physical devices to enumerate.
+        if count == 0 and os.environ.get("MS_SIMULATION_LEVEL") == "1":
+            return 1
+        return count
 
     @staticmethod
     def get_rng_state(device=None, device_handle=None):

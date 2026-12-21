@@ -159,6 +159,7 @@ class MindSporeHSDPParamV2(HSDPParamV2):
     """
     MindSpore HSDP parameter.
     """
+    supports_replica_provider = True
 
     def __init__(
         self,
@@ -707,6 +708,13 @@ class MindSporeHSDPParamV2(HSDPParamV2):
         Returns:
             (unsharded_param, handle): Unsharded parameter data and communication handle.
         """
+        # A replica owner may provide the local shard on demand. Restore its
+        # storage before reset_sharded_param checks the cached view's data_ptr.
+        provider = getattr(getattr(self, "sharded_param", None), "_hsdp_shard_provider", None)
+        if provider is not None:
+            if not self._uses_all_gather_collective() or self.offload_to_cpu:
+                raise ValueError("On-demand replica storage requires a device-side, sharded all-gather.")
+            provider.materialize(self.sharded_param)
         self.reset_sharded_param()
         all_gather_input = self.all_gather_inputs[0]
 
@@ -785,6 +793,11 @@ class MindSporeHSDPParamV2(HSDPParamV2):
             return
         handle.wait()
 
+        # Prefetch can outlive the unshard call. The input remains valid until
+        # the collective completes. The independent output backs the full weight.
+        provider = getattr(getattr(self, "sharded_param", None), "_hsdp_shard_provider", None)
+        if provider is not None:
+            provider.release(self.sharded_param)
         self.init_unsharded_param()
         self.to_unsharded()
         self.prefetch_handle = None
@@ -1029,7 +1042,20 @@ class MindSporeHSDPParamV2(HSDPParamV2):
                 "cpu", non_blocking=non_blocking
             )
             need_synchronize = True
-        if sharded_grad is None:
+        reducer = getattr(self.sharded_param, "_hsdp_replica_reducer", None)
+        if reducer is not None:
+            microbatches = getattr(reducer, "microbatches", 1)
+            accumulating = isinstance(microbatches, int) and microbatches > 1
+            if ((sharded_grad is not None and not accumulating) or self.offload_to_cpu
+                    or not self.mp_policy.apply_grad_on_fp32_main_grad):
+                raise RuntimeError("A replica reducer requires a fresh, on-device FP32 main gradient.")
+            # The caller waited for reduce-scatter. The owner retains a local
+            # Tensor, other replicas release the shard before the next layer.
+            self.sharded_param.main_grad = (
+                reducer(reduced_grad, previous=sharded_grad) if accumulating else reducer(reduced_grad)
+            )
+            self.sharded_param.grad = None
+        elif sharded_grad is None:
             if self.mp_policy.apply_grad_on_fp32_main_grad:
                 self.sharded_param.main_grad = self.to_sharded_dtensor(reduced_grad)
                 self.sharded_param.grad = None

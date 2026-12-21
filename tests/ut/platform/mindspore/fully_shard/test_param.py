@@ -681,6 +681,39 @@ class TestMindSporeParam(unittest.TestCase):
         source.to.assert_called_once_with("npu", non_blocking=True)
         offloaded.to.assert_called_once_with(ms.float16)
 
+    def test_replica_storage_waits_for_prefetch(self) -> None:
+        """A second unshard must reuse the prefetched input until the collective finishes."""
+        events = []
+        provider = SimpleNamespace(
+            materialize=lambda _: events.append("materialize"),
+            release=lambda _: events.append("release"),
+        )
+        param = _new_hsdp_param_v2()
+        param.sharded_param = SimpleNamespace(_hsdp_shard_provider=provider)
+        param.sharded_state = ShardedState.SHARDED
+        param.prefetch_handle = None
+        param.offload_to_cpu = False
+        param.is_sharded = True
+        param.mesh_info = MagicMock(spec=FSDPMeshInfo)
+        param.mesh_info.shard_mesh_size = 2
+        param.mesh_info.shard_process_group = "inner"
+        param._sharded_param_data = MagicMock(device="npu:0", dtype="float16")
+        param.param_dtype = None
+        param.reset_sharded_param = lambda: events.append("reset")
+        param.all_gather_outputs = [MagicMock()]
+        param.alloc_all_gather_outputs = lambda: None
+        param.init_unsharded_param = lambda: events.append("init")
+        param.to_unsharded = lambda: None
+        handle = SimpleNamespace(wait=lambda: events.append("wait"))
+        with patch("hyper_parallel.platform.mindspore.fully_shard.param.dist.all_gather_into_tensor",
+                   return_value=handle) as gather:
+            param.unshard(async_op=True)
+            param.unshard(async_op=True)
+            gather.assert_called_once()
+            self.assertEqual(events, ["materialize", "reset"])
+            param.wait_for_unshard()
+        self.assertEqual(events, ["materialize", "reset", "wait", "release", "init"])
+
     def test_state_transition_helpers_wait_and_delegate_once(self):
         """unshard/wait/shard should update prefetch state through existing helpers."""
         hsdp_param = _new_hsdp_param_v2()
@@ -869,6 +902,30 @@ class TestMindSporeParam(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "valid unsharded all-reduce group"):
             MindSporeHSDPParamV2.all_reduce_grad(hsdp_param, grad=grad)
+
+    def test_replica_reducer_retains_the_gradient_only_on_the_owner(self) -> None:
+        """An optimizer-owned local gradient must bypass storage-layout rewrapping."""
+        for owner in (False, True):
+            param = _new_hsdp_param_v2()
+            param.mp_policy = MixedPrecisionPolicy(reduce_dtype=ms.float32, apply_grad_on_fp32_main_grad=True)
+            param.sharded_size = (2, 2)
+            grad = ms.Tensor(np.arange(4, dtype=np.float32))
+            reducer = MagicMock(side_effect=lambda tensor: tensor if owner else None)
+            param.sharded_param = SimpleNamespace(grad=None, _hsdp_replica_reducer=reducer)
+            param.offload_to_cpu = False
+            param.unsharded_accumulated_grad = None
+            param._unsharded_param = SimpleNamespace(grad=grad)
+            param.to_sharded_dtensor = MagicMock()
+            self.assertFalse(param.apply_reduced_grad(grad, ms.bfloat16))
+            reducer.assert_called_once()
+            param.to_sharded_dtensor.assert_not_called()
+            self.assertIsNone(param._unsharded_param.grad)
+            if owner:
+                self.assertEqual(param.sharded_param.main_grad.shape, (2, 2))
+                with self.assertRaisesRegex(RuntimeError, "fresh"):
+                    param.apply_reduced_grad(grad, ms.bfloat16)
+            else:
+                self.assertIsNone(param.sharded_param.main_grad)
 
     def test_apply_reduced_grad_assigns_new_sharded_dtensor_grad(self):
         """Reduced grads should be reshaped, cast, wrapped, and assigned when no grad exists."""

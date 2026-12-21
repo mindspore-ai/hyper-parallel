@@ -741,6 +741,10 @@ class AllReduceParamGroup:
         """Allocate the fused buffer with computed layout."""
         total_numel = self.compute_aligned_layout()
         normalized_device = _normalize_device(device)
+        if str(normalized_device).lower().startswith("cpu"):
+            # MindSpore 2.10 CPU does not register InplaceZero.
+            self.fused_buffer = ms.ops.zeros((total_numel,), self.reduce_dtype)
+            return
         self.fused_buffer = ms.mint.empty(
             (total_numel,), dtype=self.reduce_dtype, device=normalized_device
         )
