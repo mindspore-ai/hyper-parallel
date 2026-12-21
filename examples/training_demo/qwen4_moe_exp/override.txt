@@ -1,0 +1,2 @@
+# Apply only in an isolated Qwen4-MoE environment.
+transformers==5.27.1

@@ -135,6 +135,8 @@ _FAMILY_DIR_ALIASES = {
     # registered from ``models/kimi_k26/``.
     "kimik25": "kimi_k26",
     "qwen35moetext": "qwen3_5_moe",
+    "qwen4moe": "qwen4_moe_exp",
+    "qwen4moetext": "qwen4_moe_exp",
     # Qwen3-Omni: the HF checkpoint's ``model_type`` (qwen3_omni_moe) carries
     # the MoE suffix the family directory ``models/qwen3_omni/`` does not —
     # the family also covers Qwen2.5-Omni's thinker forward.
@@ -284,6 +286,8 @@ def register_model_adapter(spec: ModelAdapterSpec) -> None:
             f"{existing!r} vs {spec!r}"
         )
     MODEL_ADAPTER_REGISTRY[spec.model_type] = spec
+    # Task suffix removal can collapse a text and a multimodal architecture.
+    _FAMILY_ALIASES.setdefault(spec.architecture, spec.model_type)
     for alias in (
             _normalize_family_key(spec.model_type),
             _normalize_family_key(spec.architecture),
@@ -303,7 +307,7 @@ def get_model_adapter(model_type: str) -> Optional[ModelAdapterSpec]:
     """
     spec = MODEL_ADAPTER_REGISTRY.get(model_type)
     if spec is None:
-        canonical = _FAMILY_ALIASES.get(_normalize_family_key(model_type))
+        canonical = _FAMILY_ALIASES.get(model_type) or _FAMILY_ALIASES.get(_normalize_family_key(model_type))
         if canonical is not None:
             spec = MODEL_ADAPTER_REGISTRY.get(canonical)
     if spec is None:
@@ -325,7 +329,7 @@ def get_model_adapter(model_type: str) -> Optional[ModelAdapterSpec]:
                 register_model_adapter(declared)
             spec = MODEL_ADAPTER_REGISTRY.get(model_type)
         if spec is None:
-            canonical = _FAMILY_ALIASES.get(key)
+            canonical = _FAMILY_ALIASES.get(model_type) or _FAMILY_ALIASES.get(key)
             if canonical is not None:
                 spec = MODEL_ADAPTER_REGISTRY.get(canonical)
     return spec
