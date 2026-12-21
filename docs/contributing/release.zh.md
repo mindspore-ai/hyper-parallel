@@ -75,11 +75,23 @@ git push upstream vX.Y.Z
 ```bash
 # 选择 CANN 环境
 source /usr/local/Ascend/cann/set_env.sh
+# 默认 Linux 构建在 dist/ 下生成 linux_<arch> wheel。
 bash build.sh
-
-# 每个 Python ABI/host 架构一个 wheel，例如：
-# hyper_parallel-0.1.0-cp310-cp310-linux_aarch64.whl
 ```
+
+构建 PyPI 候选包时，先检出选定的发布提交，按 CPython 版本（3.10、3.11、3.12）和 Linux 架构（x86_64、aarch64）分别准备独立的构建环境。
+使用 glibc 2.34 基线，在[常规构建依赖](dev_environment.zh.md)的基础上安装以下额外工具。
+
+```bash
+python -m pip install auditwheel patchelf twine
+bash build.sh --pypi
+(cd build/pypi && sha256sum -c *.whl.sha256)
+```
+
+该模式复用原有的原生扩展编译和打包流程，再由 `auditwheel repair` 生成 `manylinux_2_34` wheel。
+若二进制依赖更新的符号，请回到目标基线环境重新编译。
+`auditwheel show` 和 `twine check --strict` 通过后，收集 `build/pypi/` 中的 wheel 和配套的 `.sha256` 文件。下次使用 `--pypi` 构建时会清理这两个文件。
+该模式保留 `dist/` 原有内容，不上传文件。
 
 正式发布由版本指定的 glibc 基线构建、全量用例和人工评审共同决定。
 

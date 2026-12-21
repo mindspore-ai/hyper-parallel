@@ -74,11 +74,25 @@ git push upstream vX.Y.Z
 ```bash
 # Select the CANN environment.
 source /usr/local/Ascend/cann/set_env.sh
+# The default Linux build writes a linux_<arch> wheel to dist/.
 bash build.sh
-
-# Build one wheel per Python ABI and host architecture, for example:
-# hyper_parallel-0.1.0-cp310-cp310-linux_aarch64.whl
 ```
+
+For PyPI, check out the selected release commit and use a separate build environment for each
+CPython version (3.10, 3.11, 3.12) and Linux architecture (x86_64, aarch64). Build against the
+glibc 2.34 baseline with the [usual build prerequisites](dev_environment.md) and the extra tools below.
+
+```bash
+python -m pip install auditwheel patchelf twine
+bash build.sh --pypi
+(cd build/pypi && sha256sum -c *.whl.sha256)
+```
+
+This mode runs the same native and wheel builds, then uses `auditwheel repair` to produce
+the `manylinux_2_34` wheel. If the binaries require newer symbols, rebuild on the target baseline.
+After `auditwheel show` and `twine check --strict` pass, collect the wheel and its matching
+`.sha256` file from `build/pypi/` before the next `--pypi` build clears them. This mode leaves `dist/` untouched
+and does not upload files.
 
 Official release acceptance combines builds against the version's specified glibc baseline, the full test suite, and human review.
 
