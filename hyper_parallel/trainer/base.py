@@ -79,6 +79,7 @@ from hyper_parallel.trainer.runtime.distributed import (
 from hyper_parallel.trainer.runtime.logging import setup_logging
 from hyper_parallel.trainer.runtime.loss_aggregation import count_loss_token
 from hyper_parallel.trainer.runtime.metrics import mean_global_loss
+from hyper_parallel.components.host_affinity.config import affinity_from_env
 from hyper_parallel.components.losses.aux_loss import aux_loss_scale_context, bind_aux_loss_scale
 from hyper_parallel.trainer.callbacks.moe_monitor_callback import MoEMonitorCallback
 from hyper_parallel.components.ops import ops
@@ -123,6 +124,7 @@ from hyper_parallel.trainer.callbacks import (
     CheckpointerCallback,
     TrainerState,
 )
+from hyper_parallel.trainer.callbacks.cpu_affinity_callback import CpuAffinityCallback
 from hyper_parallel.trainer.runtime.worker_recovery import (
     recovery_constructor,
     recovery_epoch_initialized,
@@ -372,8 +374,11 @@ class BaseTrainer(Stateful, ABC):
 
     def _setup(self):
         """Initialize logging, distributed state, and the local device."""
-        # log args
         setup_logging()
+        # Reject malformed feature lists before distributed setup or any offload allocations.
+        affinity = affinity_from_env(os.environ)
+        if "HP_AFFINITY_CONF" in os.environ:
+            logger.info("Requested host affinity cpu=%s memory_local=%s", affinity.cpu_mode, affinity.memory_local)
         timers = configure_timers(self.config.monitor.enabled)
         self.monitor = MonitorSession(self)
 
@@ -923,6 +928,11 @@ class BaseTrainer(Stateful, ABC):
                 "restore_from=None); "
                 "no checkpoint callback registered."
             )
+
+        affinity_mode = affinity_from_env(os.environ).cpu_mode
+        if affinity_mode is not None and get_device_type() == "npu":
+            self.cpu_affinity_callback = CpuAffinityCallback(self, mode=affinity_mode)
+            self._callbacks.append(self.cpu_affinity_callback)
 
     @recovery_train_initialized
     def on_train_begin(self) -> None:
@@ -1626,6 +1636,9 @@ class BaseTrainer(Stateful, ABC):
 
     def abort_profilers(self) -> None:
         """Release process-local profiling resources while preserving a training error."""
+        placement = getattr(self, "cpu_affinity_callback", None)
+        if placement is not None:
+            placement.close()
         try:
             memory_profiler.abort()
         # Cleanup must also preserve the training error if interrupted.
@@ -1641,6 +1654,9 @@ class BaseTrainer(Stateful, ABC):
 
     def destroy_distributed(self) -> None:
         """Synchronize all ranks and tear down the distributed process group."""
+        placement = getattr(self, "cpu_affinity_callback", None)
+        if placement is not None:
+            placement.close()
         graph_compiler = getattr(self, "graph_compiler", None)
         if graph_compiler is not None:
             graph_compiler.close()
