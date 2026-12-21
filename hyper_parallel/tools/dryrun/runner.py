@@ -14,7 +14,6 @@
 # ============================================================================
 """Standalone FakeTensor dry-run orchestrator for the HyperModels LLM Trainer."""
 
-import logging
 import re
 from pathlib import Path
 from typing import Any, Iterator, Optional, Tuple, Union
@@ -28,7 +27,11 @@ from hyper_parallel.distributed.mesh import (
 )
 from hyper_parallel.tools.dryrun.config import DryRunConfig, resolve_dryrun_config
 from hyper_parallel.tools.dryrun.data_adapter import DryRunDataAdapter, collect_tensor_leaves
-from hyper_parallel.tools.dryrun.memory_tracker import LogicalMemoryTracker, write_memory_snapshot
+from hyper_parallel.tools.dryrun.memory_tracker import (
+    LogicalMemoryTracker,
+    format_memory_summary,
+    write_memory_snapshot,
+)
 from hyper_parallel.tools.dryrun.ops import register_builtin_fake_ops, unsupported_operator_hint
 from hyper_parallel.tools.dryrun.patches import (
     FakeHostScalarShim,
@@ -48,10 +51,11 @@ from hyper_parallel.tools.dryrun.runtime import (
 from hyper_parallel.trainer.base import BaseTrainer
 from hyper_parallel.trainer.config import TrainerConfig, normalize_distributed_setup_overrides
 from hyper_parallel.trainer.runtime import memory_profiler as memory_profiler_module
+from hyper_parallel.trainer.runtime.logging import create_logger
 from hyper_parallel.trainer.runtime.random import set_seed
 from hyper_parallel.trainer.text_trainer import TextTrainer
 
-logger = logging.getLogger(__name__)
+logger = create_logger(__name__)
 
 
 class HyperModelsDryRunRunner:
@@ -152,16 +156,21 @@ class HyperModelsDryRunRunner:
             raise ValueError(f"Dry-run parallel sizes must be positive integers, got {invalid_sizes}")
         resolve_parallel_layout(ParallelTopologySpec.from_config(self.config), runtime.world_size)
 
-    @staticmethod
-    def _snapshot_path(dry_run: DryRunConfig, runtime: DryRunRuntime) -> Optional[str]:
-        """Resolve the rank-local snapshot output path, or ``None`` if unconfigured."""
-        if dry_run.snapshot.path is None:
+    def _snapshot_path(self, runtime: DryRunRuntime) -> Optional[str]:
+        """Resolve the rank-local snapshot path from the trainer ``memory`` config."""
+        memory = self.config.memory
+        if not isinstance(memory.enable, bool):
+            raise TypeError("memory.enable must be a bool")
+        if not isinstance(memory.save_path, str) or not memory.save_path.strip():
+            raise ValueError("memory.save_path must be a non-empty string")
+        if not isinstance(memory.dump_ranks, list) or any(
+                isinstance(rank, bool) or not isinstance(rank, int) or rank < 0
+                for rank in memory.dump_ranks
+        ):
+            raise ValueError("memory.dump_ranks must be a list of non-negative integers")
+        if not memory.enable or runtime.rank not in memory.dump_ranks:
             return None
-        return str(
-            Path(dry_run.snapshot.path).expanduser()
-            / f"rank_{runtime.rank}"
-            / "memory.pickle"
-        )
+        return str(Path(memory.save_path).expanduser() / f"rank_{runtime.rank}" / "memory.pickle")
 
     @staticmethod
     def _prewarm_standard_meshes(mesh_context: MeshContext) -> None:
@@ -356,7 +365,6 @@ class HyperModelsDryRunRunner:
         tracker = LogicalMemoryTracker(
             self._simulation_device,
             self._get_runtime().torch_device(self._simulation_device).index or 0,
-            stack_depth=self.config.dry_run.snapshot.stack_depth,
         )
         trainer = TextTrainer.__new__(TextTrainer)
         trainer.base = base
@@ -464,8 +472,17 @@ class HyperModelsDryRunRunner:
                     self._stage = "fake_step"
                     snapshot = self._execute_step(base)
 
+            self._stage = "snapshot_generation"
+            logger.info(
+                format_memory_summary(
+                    snapshot["summary"],
+                    step=base.state.global_step,
+                    global_rank=runtime.rank,
+                    tp_rank=base.mesh.tp_rank,
+                    dp_rank=base.mesh.dp_rank,
+                )
+            )
             if snapshot_path is not None:
-                self._stage = "snapshot_generation"
                 write_memory_snapshot(snapshot, snapshot_path)
                 logger.info("HyperModels Dry-run memory snapshot: %s", snapshot_path)
             return snapshot
@@ -487,7 +504,7 @@ class HyperModelsDryRunRunner:
             None, global_rank=runtime.rank, tp_rank=0, dp_rank=0,
         )
         register_builtin_fake_ops()
-        snapshot_path = self._snapshot_path(dry_run, runtime)
+        snapshot_path = self._snapshot_path(runtime)
         self._target_device = resolve_target_device(dry_run.target_device)
         self._simulation_device = select_simulation_device(self._target_device)
         fake_mode = FakeTensorMode(allow_non_fake_inputs=True)

@@ -113,11 +113,11 @@ optimizer:
   adamw_config: {adamw_lr: 1.0e-05, adamw_weight_decay: 0.01,
                  adamw_betas: [0.9, 0.999], adamw_eps: 1.0e-08}
 checkpoint: {save_ckpt: false, checkpoint_dir: outputs/dryrun/deepseek_v41/checkpoints}
+memory:
+  enable: true
+  save_path: "outputs/dryrun/deepseek_v41"
 dry_run:
   rank_id: 0
-  snapshot:
-    path: "outputs/dryrun/deepseek_v41"
-    stack_depth: 64
 
 ops:
   dsa_indexer: native

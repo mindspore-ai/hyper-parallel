@@ -6,7 +6,7 @@ weights and activations are not allocated on an accelerator.
 
 ## Package Layout
 
-- `config.py`: `DryRunConfig` and `DryRunSnapshotConfig`
+- `config.py`: `DryRunConfig`
 - `runtime.py` & `simulation.py`: worker rank identity, target/simulation device management, fake process group, and no-op stream/event simulation
 - `data_adapter.py`: CPU batch probing, FakeTensor batch mocking (`DryRunBatchMocker`), and `DryRunDataAdapter`
 - `memory_tracker.py`: `LogicalMemoryTracker` and atomic `write_memory_snapshot`
@@ -30,9 +30,10 @@ The YAML uses the normal trainer sections plus optional dry-run settings:
 ```yaml
 dry_run:
   rank_id: 3            # the only rank this launch simulates
-  snapshot:
-    path: "outputs/dry_run"
-    stack_depth: 64
+memory:
+  enable: true
+  save_path: "outputs/dry_run"
+  dump_ranks: [3]
 ```
 
 Migrating an older recipe: `dry_run.ranks` is no longer accepted — a recipe
@@ -43,19 +44,26 @@ rank instead of one launch covering all of them.
 Cluster size is taken from the launcher, so it is not configured here:
 `world_size` is what `torchrun` derives from `nnodes * nproc_per_node`. To cover
 another rank, launch the same command with a different `rank_id`; every run
-writes its own `snapshot.path/rank_{rank}/memory.pickle`, where `rank` is the
-rank this process plays — the runner asserts it equals `rank_id`, so the
-directory name and the configured rank cannot disagree.
+writes its own `<memory.save_path>/rank_{rank}/memory.pickle` when
+`memory.enable` is `true` and the rank is listed in `memory.dump_ranks`, where
+`rank` is the rank this process plays — the runner asserts it equals `rank_id`,
+so the directory name and the configured rank cannot disagree.
 
 `target_device` defaults to `npu` and can be omitted unless simulating GPU
 (`target_device: cuda`). Step count comes from the normal `training.train_iters`
 or `training.train_samples` settings.
 
-`snapshot.path` is the output root (`rank_{rank}/memory.pickle` is created
-under it automatically); setting `snapshot.path: null` keeps the snapshot in
-memory without writing a pickle. `snapshot.stack_depth` controls Python
-allocation stack depth (`0` disables stack capture to reduce overhead for very
-large models). `rank_id` must be in `[0, world_size)`; it selects the single
+Dry-run reuses the trainer `memory` section for snapshot persistence: when
+`memory.enable` is `true` and the worker rank is listed in `memory.dump_ranks`,
+a logical snapshot is written to `<memory.save_path>/rank_{rank}/memory.pickle`.
+After every simulated run the logical memory summary is logged in the real-run
+per-step format (`Memory usage step=N global_rank=R tp_rank=T dp_rank=D
+max_memory_reserved=P max_memory_allocated=P`, where `P` is the logical peak
+bytes; the logical tracker has no caching allocator, so reserved equals
+allocated), so the pickle file is not required to read memory usage.
+`memory.start_step`, `memory.end_step`, `memory.stacks`, and `memory.mem_info`
+control the real allocator profiler and do not narrow the dry-run trace.
+`rank_id` must be in `[0, world_size)`; it selects the single
 worker that executes, and the runner asserts that worker really is the configured
 rank. A `rank_id` outside the launched world size fails at startup instead of
 letting every worker exit `0` without a snapshot.
