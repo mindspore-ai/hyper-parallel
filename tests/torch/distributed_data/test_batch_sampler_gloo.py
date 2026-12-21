@@ -128,3 +128,15 @@ def test_single_distribution_dp2_cp2_tp2_gloo() -> None:
         file_name=str(Path(__file__).with_name("_test_batch_sampler_gloo.py")),
         case_name="test_single_distribution_dp2_cp2_tp2_gloo", num_proc=8,
     )
+
+
+@arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="allcards", essential_mark="essential")
+def test_text_epoch_tp2_gloo() -> None:
+    """Feature: Offline TextTrainer epoch progress with TP.
+    Description: Only the TP source owns a loader and broadcasts batches to its peer.
+    Expectation: Both ranks agree on steps, epoch boundaries and end callbacks.
+    """
+    torchrun_case(
+        file_name=str(Path(__file__).with_name("_test_text_epoch_gloo.py")),
+        case_name="test_text_epoch_tp2_gloo", num_proc=2,
+    )
