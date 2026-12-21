@@ -376,6 +376,59 @@ class TestHSDPParamV2(unittest.TestCase):
             self.assertIs(param_v2.reduce_scatter_comm_ctx.reduce_scatter_handle, mock_handle)
 
     @patch.object(DTensor, "from_local")
+    def test_reduce_scatter_allocates_from_local_gradient(self, mock_from_local: MagicMock) -> None:
+        """Allocate an independent flat output from the converted gradient on its own device."""
+        self._create_mock_dtensor(mock_from_local, self.sharded_param_data)
+        param = self._create_param_v2()
+        self._simulate_unsharded_state(param)
+        param.reduce_dtype = torch.float32
+        grad = torch.ones(self.param.shape, dtype=torch.bfloat16)
+        param._unsharded_param.grad = grad
+        numel = grad.numel() // param.shard_world_size
+
+        with patch("hyper_parallel.core.fully_shard.hsdp_param.dist.reduce_scatter_tensor") as scatter, \
+                patch.object(torch, "empty", wraps=torch.empty) as empty:
+            param.reduce_scatter_grad(async_op=True)
+
+        empty.assert_not_called()
+        output, packed = scatter.call_args.args
+        self.assertIs(param.reduce_scatter_comm_ctx.reduce_scatter_output, output)
+        self.assertEqual(output.shape, (numel,))
+        self.assertEqual(output.dtype, torch.float32)
+        self.assertEqual(output.device, grad.device)
+        self.assertTrue(output.is_contiguous())
+        self.assertNotEqual(output.data_ptr(), packed.data_ptr())
+        self.assertIs(param.reduce_scatter_output(), output)
+        scatter.return_value.wait.assert_called_once_with()
+
+    @patch.object(DTensor, "from_local")
+    def test_reduce_scatter_keeps_subclass_fallback_and_output_buffer(self, mock_from_local: MagicMock) -> None:
+        """Keep a plain output for subclasses and reuse the caller's buffer when supplied."""
+        class Gradient(torch.Tensor):
+            """A tensor whose new_empty result would also be a subclass."""
+
+        self._create_mock_dtensor(mock_from_local, self.sharded_param_data)
+        param = self._create_param_v2()
+        self._simulate_unsharded_state(param)
+        param.reduce_dtype = None
+        grad = torch.ones(self.param.shape)
+        param._unsharded_param.grad = grad.as_subclass(Gradient)
+
+        with patch("hyper_parallel.core.fully_shard.hsdp_param.dist.reduce_scatter_tensor") as scatter:
+            scatter.return_value = None
+            param.reduce_scatter_grad(async_op=False)
+            output = scatter.call_args.args[0]
+            self.assertIs(type(output), torch.Tensor)
+            self.assertEqual(output.dtype, grad.dtype)
+            self.assertEqual(output.device, grad.device)
+            param.clear_reduce_scatter_output()
+
+            param._unsharded_param.grad = grad
+            param.reduce_scatter_grad(async_op=False, output_buffer=output)
+            self.assertIs(scatter.call_args.args[0], output)
+            self.assertIs(param.reduce_scatter_output(), output)
+
+    @patch.object(DTensor, "from_local")
     def test_all_reduce_grad(self, mock_dtensor_from_local):
         """Test gradient all-reduce operation.
 
