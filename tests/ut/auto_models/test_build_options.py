@@ -55,6 +55,18 @@ class TestDeviceDiscovery(unittest.TestCase):
                 actual = build_options._cuda_is_available()
                 self.assertEqual(actual, expected, f"CUDA availability={actual}, expected={expected}")
 
+    def test_cuda_availability_without_build_probe(self) -> None:
+        """
+        Feature: CUDA device discovery on compatibility backends.
+        Description: The CUDA namespace lacks is_built but runtime availability would return True.
+        Expectation: Report no CUDA support without querying the runtime.
+        """
+        with patch.object(torch.backends, "cuda", object()), patch.object(
+            torch.cuda, "is_available", return_value=True
+        ) as available:
+            self.assertFalse(build_options._cuda_is_available())
+            available.assert_not_called()
+
     def test_selects_device_namespace_and_current_id(self) -> None:
         """Prefer CUDA, then NPU, with CPU as the fallback."""
         for cuda, npu, expected in ((True, True, "cuda"), (False, True, "npu"), (False, False, "cpu")):

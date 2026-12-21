@@ -61,7 +61,9 @@ logger = logging.getLogger(__name__)
 
 def _cuda_is_available() -> bool:
     """Ignore NPU shims that redirect CUDA availability without a CUDA build."""
-    return torch.backends.cuda.is_built() and torch.cuda.is_available()
+    cuda = getattr(torch.backends, "cuda", None)
+    is_built = getattr(cuda, "is_built", None)
+    return callable(is_built) and is_built() and torch.cuda.is_available()
 
 
 IS_CUDA_AVAILABLE = _cuda_is_available()
