@@ -43,11 +43,16 @@ def verify(check_hashes=False, full_skill=False):
             "scripts/features/parallel/script/check_rules.cjs",
             "scripts/check_offline.py",
             "scripts/features/parallel/script/check_rank_groups.cjs",
+            "scripts/features/parallel/script/check_cases.cjs",
         }
         for missing in sorted(required.difference(row["packaged"] for row in extra)):
             errors.append("完整 Skill 清单缺项：" + missing)
         rows.extend(extra)
     required_runtime = {
+        "scripts/features/parallel/script/case_study.html",
+        "scripts/features/parallel/script/case_windows.json",
+        "scripts/features/parallel/script/case_diagrams.js",
+        "scripts/features/parallel/script/case_search.js",
         "scripts/offline_checks.py",
         "scripts/agent_setup.py",
         "scripts/analysis_evidence.py",

@@ -221,7 +221,7 @@
 </div>
 <div class="operator-tooltip" data-pp="operator-tooltip" role="tooltip" hidden></div>
 <div class="rank-groups" data-pp="rank-groups" role="dialog" aria-label="通信组成员" hidden></div>
-<div data-pp="flag-menu" aria-label="时间轴标记操作" hidden><button type="button" data-pp="flag-rename">重命名</button><button type="button" data-pp="flag-delete">删除</button></div>
+<div data-pp="flag-menu" aria-label="时间轴标记操作" hidden><button type="button" data-pp="flag-rename">重命名</button><button type="button" data-pp="flag-copy" aria-keyshortcuts="C" title="复制信息（C）">复制信息</button><button type="button" data-pp="flag-delete">删除</button></div>
 <dialog data-pp="flag-editor" aria-labelledby="parallel-flag-editor-title">
  <div class="detail-title" id="parallel-flag-editor-title" data-pp="flag-editor-title"></div>
  <label class="flag-editor-name">名称 <span data-pp="flag-editor-prefix" hidden></span><input data-pp="flag-editor-name" type="text" autocomplete="off" aria-label="名称" autofocus></label>
@@ -258,6 +258,7 @@
 .pps [data-pp=copy-notice]{position:fixed;bottom:12px;left:12px;z-index:125;background:white;border:1px solid #ccd8de;padding:8px;max-width:80vw}
 </style>
 <div data-pp="copy-notice" role="status" hidden></div>
+__CASE_STUDY__
 <script type="application/json" id="pp-analysis-data">{}</script>
 <script type="application/json" id="pp-schedule-data">__DATA__</script>
 <script type="application/json" id="parallel-presentation-data">__SUMMARY__</script>
@@ -801,8 +802,12 @@ q('page-size').addEventListener('change',()=>{page=1;drawTable();});q('previous'
 for(const mode of ['overview','detail'])q(mode+'-tab').addEventListener('click',()=>{viewMode=mode;page=1;sortKey=mode==='overview'?'stage':'start_us';direction=1;for(const m of ['overview','detail'])q(m+'-tab').setAttribute('aria-selected',String(m===mode));drawTable();});
 const scroll=q('scroll'),chart=q('chart');function typing(target){return target instanceof Element&&!!target.closest('input,textarea,[contenteditable="true"]');}
 document.addEventListener('keydown',event=>{
- if(q('flag-editor').open||typing(event.target)||event.ctrlKey||event.altKey||event.metaKey||drag||flagDrag)return;
+ if(q('flag-editor').open||document.querySelector('#case-dialog[open]')||typing(event.target)||event.ctrlKey||event.altKey||event.metaKey||drag||flagDrag||event.defaultPrevented)return;
  const key=event.key.toLowerCase();
+ if(key==='c'&&flagMenuTarget){
+  if(!event.repeat&&!event.isComposing&&flagMenuTarget.interval){event.preventDefault();copyFlagInterval();}
+  return;
+ }
  if((key==='arrowleft'||key==='arrowright')&&!event.shiftKey&&!event.isComposing&&!event.defaultPrevented&&
     activeDirection&&scene?.issueRows?.length&&!event.target.closest('select,[contenteditable],[role=slider]')&&
     (root.contains(event.target)||event.target.closest('[data-direction]')||scroll.matches(':hover'))){
@@ -847,7 +852,7 @@ function fullscreen(){
 }
 q('fullscreen').addEventListener('click',()=>{cancelEscape();fullscreen();});
 document.addEventListener('keydown',event=>{
- if(q('flag-editor').open)return;
+ if(q('flag-editor').open||document.querySelector('#case-dialog[open]'))return;
  if(event.key==='Tab'&&fullscreenState){
   const items=document.querySelectorAll(':is([data-pp="assistant"],#pp-schedule) :is(button,input,select,textarea,summary,[tabindex="0"])');
   const visible=[...items].filter(item=>!item.disabled&&item.getClientRects().length&&item.getAttribute('visibility')!=='hidden');

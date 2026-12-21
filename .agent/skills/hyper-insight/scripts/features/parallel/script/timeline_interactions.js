@@ -354,10 +354,22 @@ function flagContext(event, x) {
     flagMenuReturn = event.target.closest('[data-flag-id]') || q('scroll');
     const menu = q('flag-menu');
     q('flag-delete').hidden = !marker;
+    q('flag-copy').hidden = !interval;
     menu.hidden = false;
     menu.style.left = Math.max(8, Math.min(innerWidth - menu.offsetWidth - 8, event.clientX)) + 'px';
     menu.style.top = Math.max(8, Math.min(innerHeight - menu.offsetHeight - 8, event.clientY)) + 'px';
     q('flag-rename').focus({ preventScroll: true });
+}
+
+function copyFlagInterval() {
+    const target = flagMenuTarget;
+    closeFlagMenu(true);
+    if (!target?.interval || target.step !== q('step').value) return;
+    const {start, end, name} = target.interval;
+    const lanes = scene.layouts.flatMap(row => row.laneList.map(({kind, key}) => ({rank:row.rank, kind, key})));
+    const ids = filtered.filter(event => event._start >= start && event._end <= end &&
+        eventLane(scene.rowMap.get(Number(event.rank)), event)).map(event => String(event.event_id));
+    copyEvidence(selectionText({start, end, lanes}, ids, 'Flag 区间' + (name ? ' · ' + name : '')));
 }
 
 // Adapted from MindStudio TimelineMarker.tsx SingleFlagEditElement.
@@ -388,6 +400,7 @@ function openFlagEditor() {
 }
 
 function initializeFlagTrack() {
+    q('flag-copy').addEventListener('click', copyFlagInterval);
     q('chart-content').style.setProperty('--axis-row-height', axisRowHeight + 'px');
     q('flag-picker').addEventListener('toggle', positionFlagPicker);
     window.addEventListener('resize', positionFlagPicker);
