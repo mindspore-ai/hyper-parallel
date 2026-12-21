@@ -26,6 +26,7 @@ import mindspore as ms
 import numpy as np
 from hyper_parallel.core.activation_checkpoint import SwapManager, swap_wrapper, swap_tensor_wrapper
 from hyper_parallel.core.activation_checkpoint.activation_checkpoint import CheckpointPolicy, swap
+from hyper_parallel.platform.mindspore.activation_checkpoint.activation_swap import AsyncSaveOnCpu
 from hyper_parallel.platform.mindspore.autograd_compat import enable_mindspore_backward_compat
 from mindspore import Tensor, mint, nn
 enable_mindspore_backward_compat()
@@ -691,3 +692,38 @@ def test_act_swap_tensor_function_mode():
         f"Expected NONE ({mem_none:.5f}) > SWAP_TENSOR ({mem_swap_tensor:.5f})"
     )
     print(f"Verified: NONE ({mem_none:.5f}) > SWAP_TENSOR ({mem_swap_tensor:.5f})")
+
+
+def test_shared_activation_round_trip() -> None:
+    """Compare repeated-input gradients with real offload, prefetch and allocator reuse."""
+    ms.set_context(mode=ms.PYNATIVE_MODE)
+    manager = SwapManager()
+    previous = manager.get_current_group_name()
+    rng = np.random.default_rng(42)
+    try:
+        for packed in (False, True):
+            name = f"shared_activation_{packed}"
+            manager.set_current_group_name(name)
+            for _ in range(8):
+                a, b, c = [rng.standard_normal((512, 512)).astype(np.float32) for _ in range(3)]
+                x, y, z = [Tensor(array).move_to("Ascend") for array in (a, b, c)]
+                for value in (x, y, z):
+                    value.requires_grad_(True)
+                hooks = AsyncSaveOnCpu(group_swap=packed)
+                with hooks:
+                    loss = (x * y + x * z).sum()
+                entries = hooks.storage.iter_swap_tensors()
+                manager.launch_offload(name)
+                manager.wait_offload(name)
+                assert sum(entry.val.untyped_storage().size() == 0 for entry in entries) == 2
+                # Write another allocation between eviction and prefetch.
+                overwrite = mint.full((512, 512), -77.0, dtype=ms.float32)
+                manager.launch_load(name)
+                manager.wait_load(name)
+                loss.backward()
+                np.testing.assert_array_equal(overwrite.asnumpy(), np.full_like(a, -77.0))
+                np.testing.assert_array_equal(x.asnumpy(), a)
+                for grad, expected in zip((x.grad, y.grad, z.grad), (b + c, a, a)):
+                    np.testing.assert_array_equal(grad.asnumpy(), expected)
+    finally:
+        manager.set_current_group_name(previous)
