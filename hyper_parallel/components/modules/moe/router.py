@@ -697,10 +697,8 @@ class GateModule(nn.Module):
             )
         if self.enable_expert_bias and not self.frozen_expert_bias:
             counts = self.tokens_per_expert
-            if counts.ndim == 2:
-                if image_mask is not None:
-                    indices = indices + image_mask.reshape(-1, 1).long() * self.num_experts
-                counts = counts.view(-1)
+            if counts.ndim == 2 and image_mask is not None:
+                indices = indices + image_mask.reshape(-1, 1).long() * self.num_experts
             weights = accumulate_router_load(weights, indices, token_mask, counts)
         return weights
 

@@ -36,7 +36,7 @@ import sys
 from abc import ABC
 from collections import defaultdict
 from collections.abc import Callable, Iterator
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
@@ -897,6 +897,7 @@ class BaseTrainer(Stateful, ABC):
     def _init_callbacks(self):
         """Initialize callbacks."""
         dp_cp_mesh = self.mesh.dp_cp_mesh
+        self._overlap_bias_this_microstep = False
         self.moe_monitor = MoEMonitorCallback(
             self.model,
             dp_group=dp_cp_mesh.get_group() if dp_cp_mesh is not None else None,
@@ -1190,6 +1191,19 @@ class BaseTrainer(Stateful, ABC):
                 micro_batch = runtime_adapter.prepare_graph_inputs(micro_batch)
         return micro_batch, labels
 
+    @contextmanager
+    def _bias_sync_context(self) -> Iterator[Any]:
+        """Drain a launched reduction if this forward, loss computation or backward fails."""
+        if not getattr(self, "_overlap_bias_this_microstep", False):
+            yield nullcontext()
+            return
+        self._overlap_bias_this_microstep = False
+        try:
+            yield self.moe_monitor.capture_final_loads()
+        except BaseException:
+            self.moe_monitor.discard_forward_loads()
+            raise
+
     def forward_backward_step(
             self,
             micro_batch: dict[str, torch.Tensor],
@@ -1214,7 +1228,7 @@ class BaseTrainer(Stateful, ABC):
             else nullcontext()
         )
         offload_context = getattr(self, "auto_offload_context", nullcontext())
-        with offload_context, micro_step_context, aux_loss_scale_context():
+        with offload_context, micro_step_context, aux_loss_scale_context(), self._bias_sync_context() as bias_context:
             micro_batch, labels = self._prepare_micro_batch(
                 micro_batch, loss_inputs, graph_inputs=self.graph_compiler is not None
             )
@@ -1239,7 +1253,7 @@ class BaseTrainer(Stateful, ABC):
                     if callable(self.model_fwd_context)
                     else self.model_fwd_context
                 )
-                with model_fwd_context:
+                with model_fwd_context, bias_context:
                     outputs: ModelOutput = self.model(**micro_batch, use_cache=False)
 
                 # with use_parallel_state("base"):
@@ -1383,6 +1397,12 @@ class BaseTrainer(Stateful, ABC):
             num_micro_steps,
         )
         compiler = getattr(self, "graph_compiler", None)
+        # BaseTrainer, TextTrainer and VLMTrainer all pass this boundary.
+        self._overlap_bias_this_microstep = (
+            micro_step == num_micro_steps - 1 and compiler is None
+            and getattr(getattr(self, "moe_monitor", None), "has_bound_bias", False) is True
+            and self.mesh.pp_size == 1 and not self.config.compile.enabled
+        )
         if compiler is not None:
             compiler.set_requires_replica_sync(replica_sync, new_step=micro_step == 0)
 

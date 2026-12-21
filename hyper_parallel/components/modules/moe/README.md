@@ -258,6 +258,16 @@ monitor.on_step_end()
 也可注册 optimizer post-hook，或手动调用 `sync_and_update_expert_bias(router)` 后再执行 `router.reset_global_aux_loss_tracker()`。
 三种步末调度方式只选一种。
 
+非流水线的 eager Trainer 会自动对已绑定统计组、启用偏置更新的公共 Gate 和 MegaGate 使用异步同步。
+最后一个微批前向结束时，复用该微批的原始路由计数，与之前微批已消费的计数打包相加。
+相同通信域、设备和类型的各层共用一次归约，完整正交轴优先复用 WORLD 或已有的 DP×CP 组。
+其他布局保留逐轴依赖，最后一个轴异步发起。优化器更新后才等待并写回偏置。
+图模式、流水线、未绑定的路由器和自定义统计逻辑保留步末同步。
+
+异步期间，每个统计元素保留两个 int64 值，分别用于本地快照与归约结果。
+另有临时打包、校验开销，通信可能与其他集合通信竞争资源。
+此路径要求原始前向产生的训练路由权重参与反向，写回前会核对实际反向计数。
+
 ## 共享专家的双阶段通信掩盖
 
 新专家族默认 `overlap_shared_expert=True`。开关传给 EPContext；MoonEPContext 直接继承 EPContext。
