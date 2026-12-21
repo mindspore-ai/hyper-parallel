@@ -440,7 +440,7 @@ class _StageGraphs:
     bwd_gm: fx.GraphModule
     boundaries: "_Boundaries"
     state_indices: List[int]
-    num_trainable: int
+    trainable_indices: List[int]
 
 
 @dataclass
@@ -516,6 +516,18 @@ class _SubgraphBuilder:
     env: Dict[fx.Node, fx.Node]
     foreign: Dict[fx.Node, fx.Node]
 
+    def resolve(self, value: fx.Node, consumer: str) -> fx.Node:
+        """Resolve a local node or an incoming boundary placeholder."""
+        if value in self.env:
+            return self.env[value]
+        if value in self.foreign:
+            return self.foreign[value]
+        raise ValueError(
+            f"Node '{consumer}' references '{value.name}' which lies "
+            f"outside this stage's slice — boundary detection or "
+            f"the stage plan is inconsistent"
+        )
+
 
 class PpPass(GraphPass):
     """Pipeline-parallel partitioning pass (graph-level stage split)."""
@@ -558,6 +570,7 @@ class PpPass(GraphPass):
             split,
             grad_reduction=str(kwargs.get("pp_grad_reduction", "mean")),
             num_microbatches=kwargs.get("pp_num_microbatches"),
+            grad_dtypes=kwargs.get("pp_grad_dtypes"),
         )
         return graph_module
 
@@ -690,6 +703,7 @@ class PpPass(GraphPass):
         split: _StageSplit,
         grad_reduction: str = "mean",
         num_microbatches: Optional[int] = None,
+        grad_dtypes: Optional[Dict[str, torch.dtype]] = None,
     ) -> None:
         """Build the owned virtual-stage subgraphs, prune, and install the stub.
 
@@ -703,6 +717,7 @@ class PpPass(GraphPass):
             run_ctx: This rank's PP execution context.
             split: Stage plan and per-node classification.
             grad_reduction: Microbatch combination the schedule must apply.
+            grad_dtypes: Accumulation dtype by original parameter name.
             num_microbatches: When set, the Trainer whole-step entry supplies
                 every user input once per microbatch (micro-list mode); the
                 stub then takes one placeholder per (field, microbatch).
@@ -739,6 +754,12 @@ class PpPass(GraphPass):
             user_input_ndims,
             num_microbatches=num_microbatches,
         )
+        if grad_dtypes is not None:
+            # Match each backward graph's parameter outputs before VPP reorders them.
+            sched.grad_dtypes = [
+                tuple(grad_dtypes[split.state_fqns[i]] for i in stage.trainable_indices)
+                for stage in stage_graphs
+            ]
         micro_list = num_microbatches is not None
         stub_user_inputs = len(split.user_input_phs) * (num_microbatches or 1)
         self._install_stub(
@@ -758,7 +779,7 @@ class PpPass(GraphPass):
             run_ctx.stage_idx,
             run_ctx.stage_indices,
             len(split.stage_state_fqns),
-            sum(stage.num_trainable for stage in stage_graphs),
+            sum(len(stage.trainable_indices) for stage in stage_graphs),
             len(metric_nodes),
             grad_reduction,
         )
@@ -807,7 +828,7 @@ class PpPass(GraphPass):
                     bwd_gm=bwd_gm,
                     boundaries=boundaries,
                     state_indices=stage_state_indices,
-                    num_trainable=len(stage_trainable),
+                    trainable_indices=stage_trainable,
                 )
             )
         return stage_graphs
@@ -1290,7 +1311,7 @@ class PpPass(GraphPass):
             graph, state_ph_set, stage_of_fqn, num_stages, node_stage, node_phase
         )
         self._classify_backward_nodes(
-            graph, state_ph_set, num_stages, node_stage, node_phase
+            graph, state_ph_set, num_stages, node_stage, node_phase, stage_of_fqn
         )
         user_input_stages, user_input_stage_sets = self._route_user_inputs(
             user_input_phs, node_stage, num_stages
@@ -1457,9 +1478,7 @@ class PpPass(GraphPass):
                 else:
                     node_stage[node] = stage
 
-        self._assign_floating_fwd_nodes(
-            graph, floating, num_stages, node_stage, node_phase
-        )
+        self._assign_floating_nodes(floating, num_stages, node_stage)
 
     def _resolve_fwd_stage(
         self,
@@ -1473,7 +1492,7 @@ class PpPass(GraphPass):
         Priority: module stack, then state-ph args, then max-args over
         tensor inputs, falling back to resolved scalar inputs when no
         tensor stage is known. ``None`` means root-level glue to be resolved
-        from its consumers (see ``_assign_floating_fwd_nodes``).
+        from its consumers (see ``_assign_floating_nodes``).
         """
         stage = self._stage_from_stack(node, stage_of_fqn)
         if stage is None:
@@ -1485,17 +1504,13 @@ class PpPass(GraphPass):
         return stage
 
     @staticmethod
-    def _assign_floating_fwd_nodes(
-        graph: fx.Graph,
+    def _assign_floating_nodes(
         floating: List[fx.Node],
         num_stages: int,
         node_stage: Dict[fx.Node, int],
-        node_phase: Dict[fx.Node, str],
     ) -> None:
-        """Leftover fwd glue: consumers first (reverse topo), else last."""
-        for node in reversed(list(graph.nodes)):
-            if node not in floating or node_phase[node] != _FWD:
-                continue
+        """Resolve unanchored nodes in reverse topological order once their users have stages."""
+        for node in reversed(floating):
             consumer_stages = {
                 node_stage[u]
                 for u in node.users
@@ -1512,35 +1527,44 @@ class PpPass(GraphPass):
         num_stages: int,
         node_stage: Dict[fx.Node, int],
         node_phase: Dict[fx.Node, str],
+        stage_of_fqn: Dict[str, int],
     ) -> None:
         """Assign stages to backward nodes in topological order.
 
-        A bwd node follows its earliest resolved tensor input, falling back
+        Recomputed nodes follow their original forward stage so that ragged
+        routing stays local. Other nodes follow the earliest tensor input, falling back
         to scalar inputs for shape arithmetic. Gradients
         born downstream are shipped down during the backward sweep, and
         upstream activations arrive as replayed forward outputs. Weight-
         gradient nodes that consume early activations are corrected by
         the positional anchor (the param's stage owns its grad).
         """
+        floating: List[fx.Node] = []
+        forward_stages = {
+            node.name: stage for node, stage in node_stage.items() if node_phase.get(node) == _FWD
+        }
         for node in graph.nodes:
             if node.op in ("placeholder", "output"):
                 continue
             if node_phase[node] != _BWD:
                 continue
-            stage = self._stage_from_state_arg(node, node_stage, state_ph_set)
+            original = node.meta.get("ac_recomputed_from")
+            if original is not None:
+                stage = forward_stages.get(original)
+                if stage is None:
+                    # Checkpointing can erase the original after redirecting its last user.
+                    stage = self._resolve_fwd_stage(node, node_stage, state_ph_set, stage_of_fqn)
+            else:
+                stage = self._stage_from_state_arg(node, node_stage, state_ph_set)
+                if stage is None:
+                    stage = min(_preferred_arg_stages(node, node_stage), default=None)
             if stage is None:
-                arg_stages = _preferred_arg_stages(node, node_stage)
-                if arg_stages:
-                    stage = min(arg_stages)
-            if stage is None:
-                # Dead-end bwd glue: ride with consumers if any, else last.
-                consumer_stages = {
-                    node_stage[u]
-                    for u in node.users
-                    if u.op != "output" and node_stage.get(u) is not None
-                }
-                stage = min(consumer_stages) if consumer_stages else num_stages - 1
-            node_stage[node] = stage
+                # Input-free factories such as topk backward's zeros need the scatter's stage.
+                floating.append(node)
+            else:
+                node_stage[node] = stage
+
+        self._assign_floating_nodes(floating, num_stages, node_stage)
 
     def _assign_deferred_state(
         self,
@@ -2036,7 +2060,11 @@ class PpPass(GraphPass):
                 # inputs (e.g. gradient-shape sym_size scalars).
                 if node_phase.get(arg) != _FWD and arg not in act_in_set:
                     continue
-                if arg.op == "placeholder" and arg not in stage_owned_phs:
+                if arg.op == "placeholder":
+                    if arg not in stage_owned_phs:
+                        continue
+                elif node_stage[arg] > stage_idx:
+                    # Downstream forward values arrive via grad_in during backward.
                     continue
                 seen.add(arg)
                 saved.append(arg)
@@ -2082,17 +2110,7 @@ class PpPass(GraphPass):
 
         def map_fn(a: Any) -> Any:
             """Remap a single arg: env first, then foreign placeholders."""
-            if isinstance(a, fx.Node):
-                if a in builder.env:
-                    return builder.env[a]
-                if a in builder.foreign:
-                    return builder.foreign[a]
-                raise ValueError(
-                    f"Node '{node.name}' references '{a.name}' which lies "
-                    f"outside this stage's slice — boundary detection or "
-                    f"the stage plan is inconsistent"
-                )
-            return a
+            return builder.resolve(a, node.name) if isinstance(a, fx.Node) else a
 
         new_args = fx.map_arg(node.args, map_fn)
         new_kwargs = fx.map_arg(node.kwargs, map_fn)
@@ -2281,7 +2299,8 @@ class PpPass(GraphPass):
             self._copy_node(builder, node)
 
         out_nodes = [builder.env[gn] for gn in stage_grad_nodes]
-        out_nodes.extend(builder.env[gn] for gn in boundaries.grad_out)
+        # Forward values sent upstream are replayed through saved placeholders.
+        out_nodes.extend(builder.resolve(gn, f"stage {stage_idx} grad_out") for gn in boundaries.grad_out)
         builder.g.output(tuple(out_nodes))
         return fx.GraphModule(nn.Module(), builder.g)
 
@@ -2607,7 +2626,7 @@ class PpPass(GraphPass):
             stage_idx=stage_idx,
             pp_degree=run_ctx.num_stages,
             num_state=len(split.stage_state_fqns),
-            num_trainable=stage.num_trainable,
+            num_trainable=len(stage.trainable_indices),
             num_send=len(boundaries.act_out),
             grad_send_count=len(boundaries.grad_out),
             microbatch_size=pass_config.pp_microbatch_size,
@@ -2662,7 +2681,7 @@ class PpPass(GraphPass):
             pp_degree=run_ctx.pp_degree,
             state_positions=state_positions_per_stage,
             num_states=[len(stage.state_indices) for stage in stage_graphs],
-            num_trainables=[stage.num_trainable for stage in stage_graphs],
+            num_trainables=[len(stage.trainable_indices) for stage in stage_graphs],
             num_sends=[len(stage.boundaries.act_out) for stage in stage_graphs],
             grad_send_counts=[len(stage.boundaries.grad_out) for stage in stage_graphs],
             microbatch_size=pass_config.pp_microbatch_size,

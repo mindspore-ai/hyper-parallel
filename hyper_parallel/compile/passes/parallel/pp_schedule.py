@@ -213,6 +213,7 @@ class PipelineScheduleBase(nn.Module):
             else [[stage] for stage in self.user_input_stages]
         )
         self.grad_reduction = grad_reduction
+        self.grad_dtypes: List[Tuple[torch.dtype, ...]] = []
         self.num_metric_outputs = int(num_metric_outputs)
         self.user_input_ndims = (
             list(user_input_ndims) if user_input_ndims is not None else None
@@ -519,14 +520,19 @@ class PipelineScheduleBase(nn.Module):
         grad_in = self._recv_gradient(fwd_outs)
         return self._apply_backward(state, grad_in, fwd_outs, mb_index)
 
-    @staticmethod
     def _accumulate_grads(
-        accumulated: Sequence[torch.Tensor], param_grads: Sequence[torch.Tensor]
+        self, accumulated: Sequence[torch.Tensor], param_grads: Sequence[torch.Tensor], stage_index: int = 0
     ) -> List[torch.Tensor]:
-        """Sum one microbatch's param grads into the running accumulation."""
+        """Cast each reduced shard to its optimizer-facing dtype before accumulation."""
+        if self.grad_dtypes:
+            # Consume one cast at a time to avoid a second full set of FP32 shards.
+            dtypes = self.grad_dtypes[stage_index]
+            grads = (grad.to(dtype) for grad, dtype in zip(param_grads, dtypes, strict=True))
+        else:
+            grads = iter(param_grads)
         if not accumulated:
-            return list(param_grads)
-        return [acc + grad for acc, grad in zip(accumulated, param_grads)]
+            return list(grads)
+        return [acc + grad for acc, grad in zip(accumulated, grads, strict=True)]
 
     # ------------------------------------------------------------------
     # Step outputs (loss + traced loss_dict metrics)
@@ -1550,7 +1556,7 @@ class ScheduleInterleaved1F1B(PipelineScheduleBase):
             out = self.bwd_gms[index](*state_v, *grad_in, *step.fwd_outs[key])
             trainable = self.num_trainables[index]
             step.grads[index] = self._accumulate_grads(
-                step.grads[index], out[:trainable]
+                step.grads[index], out[:trainable], stage_index=index
             )
             if self.grad_send_counts[index]:
                 step.bwd_outs[key] = tuple(out[trainable:])

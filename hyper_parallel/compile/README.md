@@ -669,13 +669,13 @@ tracer. It adds no runtime dependency on the separate MagiCompiler checkout.
     `fsdp_enabled=False` is a conflict and is rejected on both the PP and non-PP
     paths (sharded parameters would otherwise be left unsynchronized).
   Without a pp group (direct `PpPass` use), `fsdp_enabled=True` is rejected.
-- **PP + FSDP mixed precision**: the param/grad cast path still rejects
-  pipeline parallelism (`Graph FSDP mixed precision does not support PP`), so a
-  PP hybrid must use the model dtype rather than a per-parameter `mix_precision`
-  policy. Multi-rank DDP (`dp_mode="ddp"`) keeps parameters whole and has no
-  shard all-gather hooks, so a param/grad cast policy is skipped with a warning;
-  a policy that requests only module I/O casts still applies. Use
-  `dp_shard_size>1` for FSDP mixed precision.
+- **PP + FSDP mixed precision** supports `FSDP2Config.mix_precision` with
+  `fsdp_enabled=True`, `cp_size=1`, `requires_grad_sync=True` and an empty
+  `replicate_params` list. Each virtual stage casts reduced parameter gradients
+  to the parameter storage dtype before accumulating microbatches, or to FP32
+  when `optimizer.fp32_main_params=True` selects `main_grad`. Boundary gradients
+  retain their traced dtype. The PP + EP tests cover BF16 compute with FP32
+  reduction and storage, with and without full activation recomputation.
 - **Graph EP topology**: expert parameters require a `MeshContext` whose
   `fsdp_moe_mesh` has an `edp_shard` axis. `edp_replicate>1` is supported: each
   rank shards on `edp_shard` and then all-reduces the local gradient on the

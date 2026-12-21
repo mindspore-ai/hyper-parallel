@@ -81,3 +81,27 @@ def test_pipeline_ragged_ep(schedule: str, layout: str, ranks: int) -> None:
     """
     worker = str(Path(__file__).with_name("_test_ragged_graph_ep.py"))
     torchrun_case(file_name=worker, case_name=f"test_pipeline_ragged_ep[{layout}-{schedule}]", num_proc=ranks)
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1",
+          card_mark="allcards", essential_mark="essential")
+def test_pipeline_mixed_ep() -> None:
+    """
+    Feature: Graph PP with EP, 1F1B and full recomputation.
+    Description: Check BF16 compute and FP32 reduction with sharded experts.
+    Expectation: Loss, gradients and SGD updates match eager execution.
+    """
+    worker = str(Path(__file__).with_name("_test_ragged_graph_ep.py"))
+    torchrun_case(file_name=worker, case_name="test_pipeline_mixed_ep", num_proc=8)
+
+
+@arg_mark(plat_marks=["platform_ascend910b"], level_mark="level1",
+          card_mark="allcards", essential_mark="essential")
+def test_pipeline_main_grad_ep() -> None:
+    """
+    Feature: Graph PP with EP, 1F1B and full recomputation.
+    Description: Check BF16 reductions accumulated into FP32 main gradients and BF16 weight updates.
+    Expectation: Loss, gradients and SGD updates match eager execution.
+    """
+    worker = str(Path(__file__).with_name("_test_ragged_graph_ep.py"))
+    torchrun_case(file_name=worker, case_name="test_pipeline_main_grad_ep", num_proc=4)
