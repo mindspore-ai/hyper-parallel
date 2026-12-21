@@ -220,3 +220,6 @@
 
 # PyTorch has no public shutdown for a retained persistent DataLoader iterator.
 "hyper-parallel/hyper_parallel/data/distributed/metadata.py"             "protected-access"
+
+# The dry-run patches wrap existing module helpers, including private walk helpers.
+"hyper-parallel/hyper_parallel/tools/dryrun/runtime_patches.py"         "protected-access"

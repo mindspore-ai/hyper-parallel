@@ -24,9 +24,13 @@ carry no dry-run branches and keep looking up their normal helpers.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from contextlib import contextmanager
+import logging
 import os
 import sys
+
+logger = logging.getLogger(__name__)
 
 _MISSING = object()
 
@@ -81,6 +85,7 @@ def _make_dry_run_create_dataloader_context(original):
         shared_storage: bool = True,
         barrier=None,
     ):
+        """Force every dry-run rank to read its own DataLoader input."""
         tp_size = int(getattr(mesh_context, "tp_size", 1))
         if tp_source_rank is not None and tp_size > 1 and 0 <= tp_source_rank < tp_size:
             logger.info(
@@ -104,6 +109,7 @@ def _make_dry_run_broadcast(original):
     """Refuse a TP batch broadcast that would leave receivers uninitialized."""
 
     def broadcast(self, cp_local_batch, cu_seq_lens=None, *, broadcast_all_fields: bool = False):
+        """Refuse a TP batch broadcast that would leave receivers uninitialized."""
         if (self.parallel_context.tp_source_rank is not None
                 and self.parallel_context.tp_world_size > 1):
             raise RuntimeError(
@@ -233,7 +239,7 @@ def _install(patcher: _Patcher) -> None:
 
 
 @contextmanager
-def dry_run_patches():
+def dry_run_patches() -> Iterator[None]:
     """Install the dry-run replacements for the lifetime of one training run.
 
     Yields:
