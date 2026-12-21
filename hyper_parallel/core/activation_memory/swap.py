@@ -76,6 +76,18 @@ def _return_cpu_pinned_buf(buf):
     _CPU_PINNED_POOL[str(buf.dtype)].append(buf)
 
 
+def _iter_storage_tensors(value: Any) -> Iterator[Any]:
+    """Yield physical data and scale tensors without touching wrapper storage."""
+    local_tensor = value.to_local() if isinstance(value, DTensor) else value
+    provider = getattr(local_tensor, "get_storage", None)
+    if callable(provider):
+        for tensor in provider().values():
+            if tensor is not None:
+                yield tensor
+    else:
+        yield local_tensor
+
+
 def _collect_device_storage_ids(tensors: Any) -> Set[int]:
     """Collect device storage identities from a nested tensor structure.
 
@@ -87,9 +99,9 @@ def _collect_device_storage_ids(tensors: Any) -> Set[int]:
     storage_ids = set()
 
     def _collect(x):
-        local_tensor = x.to_local() if isinstance(x, DTensor) else x
-        if isinstance(local_tensor, _backend.Tensor) and str(local_tensor.device).lower() != "cpu":
-            storage_ids.add(id(local_tensor.untyped_storage()))
+        for tensor in _iter_storage_tensors(x):
+            if isinstance(tensor, _backend.Tensor) and tensor.device.type != "cpu":
+                storage_ids.add(id(tensor.untyped_storage()))
         return x
 
     _backend.tree_map(_collect, tensors)
