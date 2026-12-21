@@ -336,6 +336,22 @@ class TestAuxLossScale(unittest.TestCase):
         torch.testing.assert_close(x.grad, 2.4 * x.detach())
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
+    def test_graph_uses_functional_backward_scale(self) -> None:
+        """Inject the returned functional SUM into the local auxiliary gradient during capture."""
+        x = torch.tensor(2.0, requires_grad=True)
+        group = object()
+        module = "hyper_parallel.components.losses.aux_loss"
+        with (
+            patch(f"{module}._is_tracing_or_compiling", return_value=True),
+            patch(f"{module}.differentiable_all_reduce", return_value=torch.tensor(3.0)) as reduce,
+            aux_loss_scale_context(),
+        ):
+            out = aux_loss_auto_scale(x * 0.0, x.square(), scale_reduce_groups=(group,))
+            out.backward()
+        reduce.assert_called_once_with(torch.tensor(1.0), "sum", group)
+        torch.testing.assert_close(x.grad, torch.tensor(12.0))
+
+    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
     def test_weighting_and_checkpoint_match_explicit_loss(self) -> None:
         """
         Feature: Auxiliary-loss training lifecycle.

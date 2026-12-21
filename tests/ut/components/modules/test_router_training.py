@@ -809,6 +809,21 @@ class TestRouterTraining(unittest.TestCase):
         self.assertEqual(partial_list.get_aux_loss_coeff("aux_loss"), 0.0)
         self.assertEqual(partial_list.get_aux_loss_coeff("seq_aux_loss"), 0.05)
 
+    def test_graph_callback_uses_reduced_metrics(self) -> None:
+        """Chain functional SUM results across token groups and consume each metric once."""
+        gate = _router()
+        gate.pending_aux_metrics = {"seq_aux_loss": (torch.tensor(2.0), ("cp", "tp"))}
+        monitor = MoEMonitorCallback(gate)
+        module = "hyper_parallel.trainer.callbacks.moe_monitor_callback"
+        with (
+            patch(f"{module}._is_tracing_or_compiling", return_value=True),
+            patch(f"{module}.differentiable_all_reduce", side_effect=lambda values, *_: values * 2) as reduce,
+        ):
+            monitor.sync_aux_loss_metrics()
+            monitor.sync_aux_loss_metrics()
+        self.assertEqual([call.args[1:] for call in reduce.call_args_list], [("sum", "cp"), ("sum", "tp")])
+        torch.testing.assert_close(gate.last_aux_loss, torch.tensor(8.0))
+
     def test_callback_coalesces_metrics_by_actual_reduction_groups(self) -> None:
         """Feature: Detached auxiliary metrics across layers and loss types.
         Description: Two routers share CP and TP, while only global loss includes DP.
