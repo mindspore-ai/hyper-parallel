@@ -454,6 +454,12 @@ class CheckpointerCallback(Callback):
         optimizers = _as_list(self.trainer.optimizer) if self._save_optimizer else []
         if self._save_optimizer:
             checkpoint_state["optimizer"] = self._optimizer_state_dict(optimizers)
+        if getattr(self.trainer, "graph_compiler", None) is not None:
+            # Graph tracing dependencies are optional for eager checkpointing.
+            from hyper_parallel.compile.checkpoint_metadata import (  # pylint: disable=C0415
+                prepare_graph_checkpoint_for_save,
+            )
+            checkpoint_state = prepare_graph_checkpoint_for_save(checkpoint_state)
         if self._save_train_state:
             checkpoint_state["extra_state"] = self._collect_extra_state(state)
 

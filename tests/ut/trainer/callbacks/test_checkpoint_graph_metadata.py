@@ -21,15 +21,17 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
+from hyper_parallel.compile.checkpoint_metadata import annotate_optimizer_state_dict, prepare_graph_checkpoint_for_save
+from hyper_parallel.components.checkpoint.config import CheckpointingConfig
 from hyper_parallel.core.distributed_checkpoint.metadata import (
     CHUNK_INFO,
     ChunkInfo,
     ChunkStorageMetadata,
 )
-from hyper_parallel.core.dtensor.placement_types import StridedShard
+from hyper_parallel.core.distributed_checkpoint.standard_planner import StandardSavePlanner
+from hyper_parallel.core.dtensor.placement_types import Shard, StridedShard
 from hyper_parallel.core.optimizer.adamw import AdamW
 from hyper_parallel.core.optimizer.optimizer import ChainedOptimizer
-from hyper_parallel.compile.checkpoint_metadata import annotate_optimizer_state_dict
 from hyper_parallel.models._transformers.checkpoint_loader import CheckpointManager
 from hyper_parallel.trainer.callbacks.checkpoint_callback import CheckpointerCallback
 
@@ -106,6 +108,32 @@ class TestCheckpointGraphMetadata(unittest.TestCase):
         self.assertIs(alias._sharding_spec, layout)
         self.assertEqual(getattr(alias, CHUNK_INFO).global_shape, (4, 4))
 
+    def test_padded_tied_shards_copy_only_on_cpu(self) -> None:
+        """CPU aliases need separate storage while device shards can remain views."""
+        for device in ("cpu", "meta"):
+            with self.subTest(device=device):
+                model = nn.Linear(3, 2, bias=False, device=device)
+                model.weight_alias = model.weight
+                layout = SimpleNamespace(placements=(Shard(0, uneven_shard=True),), tensor_shape=(5, 3))
+                model.weight._sharding_spec = layout
+                info = ChunkInfo(ChunkStorageMetadata(offsets=(4, 0), sizes=(1, 3)), (5, 3))
+                setattr(model.weight, CHUNK_INFO, info)
+                callback = self._callback(model, {model.weight: layout})
+
+                saved = prepare_graph_checkpoint_for_save(callback._model_state_dict())
+
+                weight, alias = saved["weight"], saved["weight_alias"]
+                self.assertEqual(weight.shape, (1, 3))
+                self.assertEqual(alias.shape, (1, 3))
+                self.assertEqual(model.weight.shape, (2, 3))
+                if device == "cpu":
+                    self.assertNotEqual(weight.data_ptr(), alias.data_ptr())
+                    torch.testing.assert_close(weight, model.weight[:1])
+                    torch.testing.assert_close(alias, weight)
+                else:
+                    self.assertIs(weight.untyped_storage(), model.weight.untyped_storage())
+                    self.assertIs(alias.untyped_storage(), model.weight.untyped_storage())
+
     def test_optimizer_state_carries_layout_and_chunk_info(self) -> None:
         """Dense momentum tensors are annotated before DCP builds its plan."""
         model = nn.Linear(4, 4)
@@ -149,6 +177,54 @@ class TestCheckpointGraphMetadata(unittest.TestCase):
         self.assertIs(payload["state.weight.exp_avg_sq"]._sharding_spec, layout)
         self.assertFalse(hasattr(payload["state.weight.step"], "_sharding_spec"))
 
+    def test_save_empty_graph_shard_keeps_live_and_restore_storage(self) -> None:
+        """A fourth FSDP rank has one physical row and no valid rows for a length-three scale."""
+        model = nn.Module()
+        model.scale = nn.Parameter(torch.ones(1))
+        layout = SimpleNamespace(placements=(Shard(0, uneven_shard=True),), tensor_shape=(3,))
+        model.scale._sharding_spec = layout
+        info = ChunkInfo(ChunkStorageMetadata(offsets=(3,), sizes=(0,)), (3,))
+        setattr(model.scale, CHUNK_INFO, info)
+        slots = {"state.scale.exp_avg": torch.ones(1), "state.scale.exp_avg_sq": torch.full((1,), 2.0)}
+        trainer = SimpleNamespace(
+            model=model,
+            mesh=None,
+            graph_compiler=_StubCompiler({model.scale: layout}),
+            optimizer=SimpleNamespace(state_dict=lambda: slots),
+            config=SimpleNamespace(checkpoint=CheckpointingConfig(save_train_state=False)),
+        )
+        with patch("hyper_parallel.trainer.callbacks.checkpoint_callback.build_checkpointer") as build:
+            callback = CheckpointerCallback(trainer)
+            with patch("hyper_parallel.trainer.callbacks.checkpoint_callback.get_timers"):
+                callback._save_checkpoint(SimpleNamespace(global_step=10, epoch=0))
+            saved = build.return_value.save.call_args.args[1]
+
+        planner = StandardSavePlanner()
+        planner.configure_planner(saved, use_collectives=False)
+        items = planner.build_local_plan().items
+        self.assertEqual(len(items), 3)
+        for item in items:
+            self.assertEqual(item.tensor_data["chunk"], info.chunk)
+            self.assertEqual(item.tensor_data["size"], (3,))
+            self.assertEqual(planner.get_data(item).shape, (0,))
+        self.assertEqual(callback._model_state_dict()["scale"].shape, (1,))
+        self.assertEqual(model.scale.item(), 1.0)
+        self.assertEqual(slots["state.scale.exp_avg"].item(), 1.0)
+        self.assertEqual(slots["state.scale.exp_avg_sq"].item(), 2.0)
+
+    def test_save_preserves_unrelated_shape_errors(self) -> None:
+        """The planner still rejects unmarked padding and mismatches outside dim 0."""
+        for uneven, sizes in ((False, (1, 3)), (True, (1, 2)), (True, (3, 3))):
+            with self.subTest(uneven=uneven, sizes=sizes):
+                value = torch.ones(2, 3)
+                value._sharding_spec = SimpleNamespace(placements=(Shard(0, uneven_shard=uneven),))
+                value.chunk_info = ChunkInfo(ChunkStorageMetadata(offsets=(0, 0), sizes=sizes), (8, 3))
+                saved = prepare_graph_checkpoint_for_save({"weight": value})
+                planner = StandardSavePlanner()
+                planner.configure_planner(saved, use_collectives=False)
+                with self.assertRaisesRegex(ValueError, "Local tensor shape differs from chunk"):
+                    planner.build_local_plan()
+
     def test_fp32_master_weights_carry_global_chunk_metadata(self) -> None:
         """Feature: FP32 master weights retain graph checkpoint geometry.
 
@@ -171,6 +247,13 @@ class TestCheckpointGraphMetadata(unittest.TestCase):
         self.assertIs(main._sharding_spec, layout)
         self.assertEqual(main.dtype, torch.float32)
         self.assertEqual(tuple(main.shape), (2, 3))
+
+        saved = prepare_graph_checkpoint_for_save(payload)
+        shard = saved["_mixed_precision_optimizer"]["fp32_from_fp16_params"]["weight"]
+        self.assertIs(getattr(shard, CHUNK_INFO), chunk)
+        torch.testing.assert_close(shard, main[:1])
+        self.assertIs(payload["_mixed_precision_optimizer"]["fp32_from_fp16_params"]["weight"], main)
+        self.assertEqual(main.shape, (2, 3))
 
     def test_strided_optimizer_state_is_rejected(self) -> None:
         """A strided param with dense state cannot be exported and raises."""

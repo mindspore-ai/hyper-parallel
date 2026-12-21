@@ -31,6 +31,7 @@ from typing import Any, Dict, Optional, Tuple
 import torch
 import torch.distributed as dist
 from torch._prims_common import make_contiguous_strides_for
+from torch.utils._pytree import tree_map_only
 
 from hyper_parallel.core.distributed_checkpoint.metadata import (
     CHUNK_INFO,
@@ -106,6 +107,41 @@ def _copy_shard_metadata(source: Any, target: Any) -> None:
     chunk_info = getattr(source, CHUNK_INFO, None)
     if chunk_info is not None:
         setattr(target, CHUNK_INFO, chunk_info)
+
+
+def _checkpoint_shard(tensor: torch.Tensor) -> torch.Tensor:
+    """Return only the logical rows of a padded graph shard for DCP."""
+    info = getattr(tensor, CHUNK_INFO, None)
+    layout = getattr(tensor, "_sharding_spec", None)
+    if not isinstance(info, ChunkInfo) or isinstance(tensor, DTensor) or layout is None:
+        return tensor
+    sizes = info.chunk.sizes
+    if not tensor.ndim or not sizes or tensor.shape[1:] != sizes[1:]:
+        return tensor
+    if not 0 <= sizes[0] < tensor.shape[0]:
+        return tensor
+    # Pre-initialized FSDP uses an uneven placement instead of an explicit
+    # padding pair. Leave unrelated shape mismatches for the planner to reject.
+    if info.dim0_padding is None and not any(
+        placement.is_shard(0) and placement.uneven_shard for placement in layout.placements
+    ):
+        return tensor
+    shard = tensor.detach().narrow(0, 0, sizes[0])
+    # DCP copies device shards to CPU. Tied CPU views would still share storage
+    # on synchronous saves, which safetensors rejects.
+    if shard.device.type == "cpu":
+        shard = shard.clone()
+    _copy_shard_metadata(tensor, shard)
+    return shard
+
+
+def prepare_graph_checkpoint_for_save(state_dict: Dict[str, Any]) -> Dict[str, Any]:
+    """Project model and optimizer shards onto their logical checkpoint chunks.
+
+    Optimizer state can share its nested dictionaries with the live optimizer.
+    Build a separate save payload so training and restore retain padded storage.
+    """
+    return tree_map_only(torch.Tensor, _checkpoint_shard, state_dict)
 
 
 def _is_sharded_layout(layout: Any, parameter: Any) -> bool:
