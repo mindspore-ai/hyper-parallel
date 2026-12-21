@@ -17,6 +17,7 @@
 from importlib import import_module
 import argparse
 import json
+import os
 from pathlib import Path
 from workflow_support import load_json, write_json, file_state, code_key, digest, update_section
 
@@ -45,10 +46,15 @@ def timeline_section(encoded, summary, details, layers):
         ("__INTERACTION_UI__", "timeline_interactions.js"),
     ):
         section = section.replace(name, (script / filename).read_text(encoding="utf-8"))
-    assistant = "\n".join(
-        (script / name).read_text(encoding="utf-8")
-        for name in ("balance_rules.js", "timeline_assistant.js")
-    )
+    modules = ["balance_rules.js", "timeline_assistant.js"]
+    study = ""
+    if os.getenv("HYPERINSIGHT_CASES", "1") != "0":
+        modules.extend(["case_diagrams.js", "case_search.js"])
+        study = (script / "case_study.html").read_text(encoding="utf-8")
+        windows = (script / "case_windows.json").read_text(encoding="utf-8").replace("<", "\\u003c")
+        study = study.replace("__CASE_WINDOWS__", windows)
+    section = section.replace("__CASE_STUDY__", study)
+    assistant = "\n".join((script / name).read_text(encoding="utf-8") for name in modules)
     section = section.replace("__ASSISTANT_UI__", assistant)
     section = section.replace("__ASSISTANT_CHAT__", chat_bundle())
     layer_data = json.dumps(layers, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")

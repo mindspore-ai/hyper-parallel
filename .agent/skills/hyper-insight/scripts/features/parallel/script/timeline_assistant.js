@@ -3,6 +3,7 @@ const validAnalysis = reportId && analysisData.report === reportId ? analysisDat
 const issueIndex = new Map(Object.keys(directions).map(key => [key, []]));
 const issueNotes = new Map();
 let activeDirection = '', issueHits = [], indexed = false, copyTimer;
+let casePanel;
 
 function shapeKey(raw) {
     if (Array.isArray(raw)) {
@@ -183,7 +184,7 @@ function issueDetail(box) {
     }
 }
 
-function issueLanes() {
+function filteredIssueLanes(boxes, metric) {
     const groups = new Set();
     for (const [id, group] of groupMap) {
         if (!selectedGroups.has(id)) continue;
@@ -192,8 +193,8 @@ function issueLanes() {
         }
     }
     const result = [];
-    for (const box of issueIndex.get(activeDirection)) {
-        if (activeDirection === 'M2' && q('balance-kind').value && box.metric !== q('balance-kind').value) continue;
+    for (const box of boxes) {
+        if (metric && box.metric !== metric) continue;
         const row = scene.rowMap.get(box.rank);
         if (!row || box.step !== q('step').value || (box.group != null && !selectedGroups.has(String(box.group)))) continue;
         if (box.domain && (!selectedDomains.has(box.domain) || (box.kind !== 'communication' && groupMap.size &&
@@ -212,6 +213,11 @@ function issueLanes() {
             result.push({box, row, lane, start, end, top:lane.eventY-4, bottom:lane.eventY+lane.eventHeight+4});
         }
     }
+    return result;
+}
+
+function issueLanes() {
+    const result = filteredIssueLanes(issueIndex.get(activeDirection), activeDirection === 'M2' && q('balance-kind').value);
     scene.unfoldedCount = result.length;
     const priority = q('issue-view').value === 'priority';
     const rows = priority ? priorityRows(result) : result;
@@ -268,10 +274,12 @@ function navigateIssue(delta) {
 
 function drawIssues() {
     if (!scene) return;
+    casePanel?.refresh();
     q('match-nav').hidden = !activeDirection;
     if (!activeDirection) {
         scene.issues?.replaceChildren();
-        scene.issueKey = '';
+        scene.issueKey = scene.issueDirection = '';
+        scene.issueRows = [];
         issueHits = [];
         return;
     }
@@ -345,18 +353,17 @@ function chooseIssue({box,row,lane,start,end,top,bottom}, navigated=false) {
     updateResults(); selectedDetails(); highlightSelection();
 }
 
-function selectionText() {
-    const {start,end,lanes} = rangeSelection;
-    const ids = [...boxEventIds];
+function selectionText(selection = rangeSelection, ids = [...boxEventIds], subject = '') {
+    const {start,end,lanes} = selection;
     const refs = ids.length <= 24 ? ids : Array.from({length:24},(_,index) => ids[Math.round(index*(ids.length-1)/23)]);
     const scope = {report:reportId,step:q('step').value,start,end,lanes:lanes.map(lane => [lane.rank,lane.kind]),count:ids.length,refs};
-    if (rangeSelection.issue) {
-        const {direction,domain,id} = rangeSelection.issue;
+    if (selection.issue) {
+        const {direction,domain,id} = selection.issue;
         scope.direction = direction;
         scope.domain = domain;
         scope.instance = id || '';
     }
-    const label = lanes.map(lane => `Rank ${lane.rank} ${kindNames[lane.kind]} (${lane.key})`).join(', ');
+    const label = subject || lanes.map(lane => `Rank ${lane.rank} ${kindNames[lane.kind]} (${lane.key})`).join(', ');
     const location = locationText({start,end,ranks:[...new Set(lanes.map(lane => lane.rank))],label})
         .replace(/^Profiling: .*$/m, 'Profiling: ' + (reportId || '本地报告'));
     return location + '\n证据范围: ' + JSON.stringify(scope);
@@ -372,6 +379,7 @@ function showAnalysisTab(chat) {
 }
 
 function initializeAssistant() {
+    if (q('case-panel')) casePanel = initializeCaseSearch();
     q('issue-view').onchange = q('balance-kind').onchange = () => {
         if (!scene) return;
         scene.issueDirection = scene.issueKey = '';
@@ -384,6 +392,7 @@ function initializeAssistant() {
     for (const button of q('directions').querySelectorAll('button')) {
         button.disabled = false;
         button.onclick = () => {
+            casePanel?.clear();
             indexIssues();
             activeDirection = button.dataset.direction;
             q('issue-view').hidden = false;
@@ -394,6 +403,7 @@ function initializeAssistant() {
         };
     }
     q('clear-issues').onclick = () => {
+        casePanel?.clear();
         activeDirection = '';
         q('issue-view').hidden = true;
         q('balance-kind').hidden = true;
@@ -403,22 +413,25 @@ function initializeAssistant() {
         issueDetail(null); drawIssues();
     };
     q('points-tab').onclick = () => showAnalysisTab(false);
-    q('copy-range').onclick = async () => {
-        if (!zoomableSelection()) return;
-        const notice = q('copy-notice'), text = selectionText();
-        clearTimeout(copyTimer);
-        notice.hidden = false;
-        try {
-            await navigator.clipboard.writeText(text);
-            notice.textContent = '已复制';
-            copyTimer = setTimeout(() => { notice.hidden = true; },1600);
-        } catch {
-            const field = document.createElement('textarea'), close = document.createElement('button');
-            field.readOnly = true; field.value = text; close.textContent = '关闭';
-            close.onclick = () => { notice.hidden = true; };
-            notice.replaceChildren('请手动复制',field,close); field.select();
-        }
+    q('copy-range').onclick = () => {
+        if (zoomableSelection()) copyEvidence(selectionText());
     };
     if (window.requestIdleCallback) window.requestIdleCallback(indexIssues);
     new ResizeObserver(() => positionZoomButton()).observe(q('assistant-body'));
+}
+
+async function copyEvidence(text) {
+    const notice = q('copy-notice');
+    clearTimeout(copyTimer);
+    notice.hidden = false;
+    try {
+        await navigator.clipboard.writeText(text);
+        notice.textContent = '已复制';
+        copyTimer = setTimeout(() => { notice.hidden = true; },1600);
+    } catch {
+        const field = document.createElement('textarea'), close = document.createElement('button');
+        field.readOnly = true; field.value = text; close.textContent = '关闭';
+        close.onclick = () => { notice.hidden = true; };
+        notice.replaceChildren('请手动复制',field,close); field.select();
+    }
 }
