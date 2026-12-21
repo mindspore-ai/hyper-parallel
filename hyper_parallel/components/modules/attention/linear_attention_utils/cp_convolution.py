@@ -54,28 +54,37 @@ def causal_convolutions_with_halo(
             run_causal_short_conv(tensor, convolution, sequence_info=sequence_info)
             for tensor, convolution in zip(projected, convolutions)
         )
+    packed_halo = exchange_convolution_halo(projected, halo_width, cp_mesh, cp_rank, cp_size)
+    halos = torch.split(packed_halo, [tensor.shape[-1] for tensor in projected], dim=-1)
+    return tuple(
+        run_causal_short_conv(tensor, convolution, halo, sequence_info=sequence_info)
+        for tensor, halo, convolution in zip(projected, halos, convolutions)
+    )
+
+
+def exchange_convolution_halo(
+    projected: tuple[torch.Tensor, ...], halo_width: int, cp_mesh: DeviceMesh, cp_rank: int, cp_size: int,
+) -> torch.Tensor:
+    """Exchange preceding tokens once for all local projections.
+
+    Args:
+        projected: Local projections in batch, sequence, channel order.
+        halo_width: Positive number of preceding tokens required by the convolution.
+        cp_mesh: Mesh ordered along the sequence.
+        cp_rank: Local sequence rank.
+        cp_size: Number of sequence ranks.
+    """
     if projected[0].shape[1] < halo_width:
         raise ValueError(
             "Linear attention CP ShortConv requires local_seq_len >= halo width, got "
             f"{projected[0].shape[1]} < {halo_width}."
         )
 
-    channel_sizes = [tensor.shape[-1] for tensor in projected]
     packed_tail = torch.cat(
         [tensor[:, -halo_width:, :] for tensor in projected],
         dim=-1,
     ).contiguous()
-    packed_halo = _exchange_previous_rank_halo(
-        packed_tail,
-        cp_mesh,
-        cp_rank,
-        cp_size,
-    )
-    halos = torch.split(packed_halo, channel_sizes, dim=-1)
-    return tuple(
-        run_causal_short_conv(tensor, convolution, halo, sequence_info=sequence_info)
-        for tensor, halo, convolution in zip(projected, halos, convolutions)
-    )
+    return _exchange_previous_rank_halo(packed_tail, cp_mesh, cp_rank, cp_size)
 
 
 def _exchange_previous_rank_halo(

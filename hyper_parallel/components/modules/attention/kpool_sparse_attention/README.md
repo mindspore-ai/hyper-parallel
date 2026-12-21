@@ -9,8 +9,8 @@ KPool 使用 NoPE MLA；indexer 用 gate 和位置参数池化路由 K。full �
 
 `KPoolSparseAttention` 是模块族入口，支持从 `config` 构造或复用 HF `module` 的参数。
 `cp_size=1` 选择 local 成员，`cp_size>1` 选择 local-Q/global-KV 的 AllGather 成员。
-模型的默认替换由 `glm5_3_flash_spec.py` 提供。
-完整 Trainer 示例见[模型配置](../../../../models/glm5_3_flash/README.md)。
+GLM5 Next 在构建模型时接入 KPool 稀疏注意力。
+完整 Trainer 示例见[模型配置](../../../../models/glm5_next/README.md)。
 
 ```yaml
 ops:

@@ -212,6 +212,12 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
             convolved.append(output)
         return *convolved, gate, beta
 
+    def _convolve_with_halo(self, projected: tuple, info: PackedSequenceInfo | None) -> tuple:
+        """Convolve source projections before head exchange, preserving CP history."""
+        return causal_convolutions_with_halo(
+            projected, (self.q_conv1d, self.k_conv1d, self.v_conv1d),
+            self.cp_context.mesh, self.cp_rank, self.cp_size, sequence_info=info)
+
     def execute_attention_pipeline(self, hidden_states: torch.Tensor, info: PackedSequenceInfo | None) -> tuple:
         """Preserve pure-U post-exchange convolution and state-CP pre-exchange halos.
 
@@ -238,9 +244,7 @@ class CPKimiDeltaAttentionModule(KimiDeltaAttentionModule):
             return exchange_sequence_heads(output, self.cp_context.mesh, split_dim=1, concat_dim=2), output_gate
         query, key, value = projected
         if self.use_short_conv:
-            query, key, value = causal_convolutions_with_halo(
-                (query, key, value), (self.q_conv1d, self.k_conv1d, self.v_conv1d),
-                self.cp_context.mesh, self.cp_rank, self.cp_size, sequence_info=info)
+            query, key, value = self._convolve_with_halo(projected, info)
         else:
             query, key, value = (F.silu(tensor) for tensor in (query, key, value))
         gate, beta = self.project_state_gates(hidden_states)
