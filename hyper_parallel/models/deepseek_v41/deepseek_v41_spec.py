@@ -256,6 +256,9 @@ def deepseek_v41_ep_compute_fn(
         raise ValueError("DeepSeek-V4.1 validation layers must use learned routing")
     if not isinstance(fix_router, bool):
         raise ValueError("fix_router must be a boolean")
+    # This route dispatches tokens before calling the local experts. Shared experts need the original tokens.
+    if getattr(module.shared_experts, "split_forward_supported", False):
+        module.shared_experts.split_forward_supported = False
     sequence_groups = _configure_router_statistics(module.gate, mesh, tp_mesh, cp_mesh)
     ep_group = ep_mesh.get_group("ep")
     ep_size = ep_mesh["ep"].size()

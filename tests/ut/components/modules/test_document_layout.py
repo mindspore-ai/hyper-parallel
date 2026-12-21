@@ -328,7 +328,7 @@ class TestGraphAttentionReplay(unittest.TestCase):
             length = tensor.shape[0]
             lengths.append(length)
             self.assertFalse(needs_symbolic_matmul_workaround(8))
-            affected = torch.__version__.startswith(("2.10.", "2.12."))
+            affected = torch.__version__.startswith(("2.10.", "2.11.", "2.12."))
             self.assertEqual(needs_symbolic_matmul_workaround(length), affected)
             return tensor
 

@@ -266,6 +266,7 @@ class TestV41SharedExpert(unittest.TestCase):
                 reference = DeepseekV4MLP(config).to(dtype=torch.bfloat16)
                 reference.load_state_dict(module.shared_experts.state_dict())
                 shared_forward = module.shared_experts.forward
+                self.assertTrue(module.shared_experts.split_forward_supported)
                 ep_mesh = Mock()
                 ep_mesh.__getitem__ = Mock(return_value=SimpleNamespace(size=lambda: 2))
                 compute = deepseek_v41_ep_compute_fn(
@@ -273,6 +274,7 @@ class TestV41SharedExpert(unittest.TestCase):
                     ep_mesh=ep_mesh, use_grouped_gemm=grouped,
                 )
                 self.assertEqual(module.shared_experts.forward, shared_forward)
+                self.assertFalse(module.shared_experts.split_forward_supported)
                 states = torch.randn(2, 3, 16, dtype=torch.bfloat16, requires_grad=True)
                 expected_states = states.detach().clone().requires_grad_()
                 routed = torch.zeros_like(states)

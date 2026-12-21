@@ -418,7 +418,10 @@ def _resolve_backward_scale(
         return scale_state.reduced_scales[cache_key].to(device=aux_loss.device, dtype=aux_loss.dtype)
     reduced = scale_tensor.detach().clone()
     for group in scale_reduce_groups:
-        dist.all_reduce(reduced, group=group)
+        if _is_tracing_or_compiling():
+            reduced = differentiable_all_reduce(reduced, "sum", group)
+        else:
+            dist.all_reduce(reduced, group=group)
     if scale_state is not None:
         scale_state.reduced_scales[cache_key] = reduced
     return reduced
