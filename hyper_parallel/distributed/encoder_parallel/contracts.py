@@ -77,6 +77,8 @@ class EncoderParallelAdapterSpec:
     ``projector_input_indices``, ``project_blocks`` and ``feature_interval``.
     ``balance_cost=encoder_flops`` requires ``estimate_work_cost(items, encoder_cp_size)``
     returning a positive finite cost per image ID.
+    A bridge with ``global_decoder_input=True`` defers CP slicing to the decoder.
+    Transport and preflight then divide the global token length by the CP degree.
     Default execution does not require these extensions.
     The runtime uses these operations without inspecting model-specific state.
     Module replacement is selected separately by recipe ``replace_module``.

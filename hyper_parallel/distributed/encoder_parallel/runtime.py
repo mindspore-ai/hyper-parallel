@@ -260,6 +260,17 @@ class EncoderParallelPlan:
         return list(unpacked), local_anchor + rows.sum() * 0.0
 
 
+def decoder_input_layout(runtime: "EncoderParallelRuntime", batch: Mapping[str, Any]) -> DecoderSequenceLayout:
+    """Account for models that defer context slicing until after global position calculation."""
+    length = int(batch["input_ids"].shape[1])
+    mesh = runtime.mesh_context
+    if getattr(runtime.bridge, "global_decoder_input", False):
+        if length % mesh.cp_size:
+            raise ValueError(f"global sequence length {length} must be divisible by CP size {mesh.cp_size}")
+        length //= mesh.cp_size
+    return DecoderSequenceLayout.build(mesh_context=mesh, cp_local_length=length)
+
+
 class EncoderParallelRuntime:
     """Own static topology and create one plan per Omni microbatch."""
 
@@ -281,7 +292,7 @@ class EncoderParallelRuntime:
         if missing:
             raise ValueError(f"encoder bridge does not support requested execution options: missing={missing}")
         validate_encoder_execution_options(
-            {**execution_options, "loss_parallel": mesh_context.loss_parallel}, self.bridge,
+            {**execution_options, "loss_parallel": mesh_context.loss_parallel, "overlap": config.overlap}, self.bridge,
         )
         parent_size = mesh_context.cp_size * mesh_context.tp_size
         if mesh_context.pp_size != 1:
@@ -314,9 +325,7 @@ class EncoderParallelRuntime:
         Args:
             batch: Device batch with decoder tokens and optional image fields.
         """
-        layout = DecoderSequenceLayout.build(
-            mesh_context=self.mesh_context, cp_local_length=int(batch["input_ids"].shape[1])
-        )
+        layout = decoder_input_layout(self, batch)
         present = [batch.get(name) is not None for name in self.bridge.input_fields]
         if any(present) and not all(present):
             missing = [name for name in self.bridge.input_fields if batch.get(name) is None]

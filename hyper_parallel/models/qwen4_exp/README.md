@@ -25,13 +25,16 @@ hyper_parallel/models/qwen4_exp/
 │   ├── batch.py                       # Qwen4 Exp 批处理与 CP 输入约定
 │   ├── checkpoint.py                  # GDN 权重转换与 checkpoint mixin
 │   ├── decoder.py                     # 解码器层、GDN/QSA/PLE 的 CP 历史与初始化
+│   ├── encoder_parallel.py           # 图片编码器并行与特征路由
 │   ├── gated_delta_net.py             # GDN 模型族构造与 local/CP 变体
+│   ├── image_metadata.py             # 图片网格与占位符校验
 │   ├── layout.py                      # 参数布局与原生并行绑定
 │   ├── moe.py                         # 路由专家与公共 GroupedExperts/EP 对接
 │   ├── mtp.py                         # 可选单层 MTP 草稿预测
 │   ├── sequence.py                    # CP 上下文、连续切片与诊断输出恢复
 │   └── vision.py                      # 视觉整块投影（保留 5D 卷积权重）
 ├── recipe/
+│   ├── train_encoder_parallel.yaml   # 四卡图片编码器并行训练配方
 │   ├── qwen4_exp.yaml                 # 四卡 FSDP4 + CP2 + EP2 训练配方
 │   └── run.sh                         # 单卡/四卡启动脚本
 ├── validation/
@@ -191,6 +194,42 @@ python -m torch.distributed.run --standalone --nproc-per-node=4 --module scripts
 
 调整 CP/EP/FSDP 时同步覆盖 `--accelerator.cp_size`、`--accelerator.ep_size`、
 `--fsdp_config.dp_shard_size`、`--fsdp_config.edp_shard_size`。
+
+### 图片编码器并行
+
+[四卡视觉并行配方](recipe/train_encoder_parallel.yaml) 使用 TP1、PP1、CP2、EP2、FSDP4 和单样本微批。
+沿用上方直接使用 YAML 的训练命令，将配置路径改成该文件，并设置本地模型和数据路径。
+[默认训练配方](recipe/qwen4_exp.yaml) 保持原来的图片和视频处理方式。开启视觉并行后支持纯文本和图片，
+暂不支持视频、序列并行、loss 并行和通信重叠。全局序列长度必须能被 CP 度数整除。
+
+[视觉适配器](components/encoder_parallel.py) 在源端读取全局图片占位符，按图片网格校验合并后的长度。
+只发送本地 Patch，保留全局网格用于多模态位置编码。Decoder 完成 PLE 输入准备和 CP 切分后，
+将路由到本卡的图片特征写入对应区间，再进入解码层。视觉参数布局沿用模型的原生声明。
+
+| accelerator.encoder_parallel 选项 | 配方值 | 用途 |
+| --- | --- | --- |
+| encoder_cp_size | 2 | 必须整除视觉注意力头数及可用的 CP 组大小 |
+| packed_attention | true | 整批交换 Q、K、V，每张图独立计算注意力 |
+| projector_mode | sharded_dispatch | 按完整空间块分配 Merger，可切换为 leader |
+| balance_cost | encoder_flops | 用视觉 Transformer 估算计算量分桶，可切换为 attention |
+
+运行双卡测试前先确认 Linux、HCCL 和 torch_npu 环境可用。
+
+```bash
+python -m pytest -vs tests/torch/encoder_parallel/test_qwen4_exp_encoder_parallel.py -k cp2_packed_sharded
+```
+
+使用[精度指南](precision/README.md)中的准备步骤生成同一个初始权重和 COCO 批次。以下两个回放使用相同的
+八卡拓扑（DP4、CP2、EP2），每个数据副本一条样本，沿用回放脚本关闭 MTP 的设置。
+四卡训练配方另需验证开启 MTP 的完整训练。
+
+```bash
+for case in vision_base vision_parallel; do
+  python -m torch.distributed.run --standalone --nproc-per-node=8 \
+    "$T/run_precision.py" "$case" "$V/init.pt" "$V/vision" --coco "$V/coco.pt" --steps 500 || exit 1
+done
+python "$T/compare_precision.py" "$V/vision" --vision --coco --steps 500
+```
 
 ### 单机四卡
 

@@ -74,11 +74,14 @@ def main() -> None:
     parser.add_argument("directory", type=Path)
     parser.add_argument("--steps", type=int, default=100)
     parser.add_argument("--coco", action="store_true", help="Verify constant LR, supervision and output head updates")
+    parser.add_argument("--vision", action="store_true", help="Compare the matched eight-rank vision runs")
     args = parser.parse_args()
     directory = args.directory
-    curves = {name: _read(directory, name, args.steps, args.coco) for name in ("hf", "hp", "fsdp", "hybrid")}
+    pairs = (("vision_base", "vision_parallel"),) if args.vision else PAIRS
+    cases = dict.fromkeys(name for pair in pairs for name in pair)
+    curves = {name: _read(directory, name, args.steps, args.coco) for name in cases}
     rows = [{"step": item["step"], "initial_sha256": item["initial_sha256"], "batch_sha256": item["batch_sha256"],
-             "lr": item["lr"]} for item in curves["hf"]]
+             "lr": item["lr"]} for item in curves[pairs[0][0]]]
     for case, curve in curves.items():
         for row, point in zip(rows, curve, strict=True):
             row[f"{case}_loss"] = point["loss"]
@@ -87,7 +90,7 @@ def main() -> None:
                 row["tokens"] = point["tokens"]
                 row[f"{case}_head_update"] = point["head_update"]
     results = {}
-    for left, right in PAIRS:
+    for left, right in pairs:
         name = f"{left}_vs_{right}"
         results[name], paired = _compare(curves[left], curves[right])
         for row, point in zip(rows, paired, strict=True):

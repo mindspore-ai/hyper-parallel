@@ -35,6 +35,7 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import (
 
 from hyper_parallel.distributed.mesh import DistributedSetup
 from hyper_parallel.models.qwen4_exp.modeling_qwen4_exp import build_model
+from hyper_parallel.models.qwen4_exp.components.encoder_parallel import vision_attention_consistency
 from hyper_parallel.models.validation_spec import (
     DataValidationSpec,
     ModelValidationSpec,
@@ -247,7 +248,11 @@ def get_validation_spec() -> ModelValidationSpec:
             modality_parameter_patterns=("model.visual.patch_embed.proj.weight", "model.visual.merger.*"),
             labels_are_shifted=False,
         ),
-        state_invariants=(StateInvariantSpec("released_layer_roles", _roles, phase="structure"),),
+        state_invariants=(
+            StateInvariantSpec("released_layer_roles", _roles, phase="structure"),
+            StateInvariantSpec("vision_attention_replacement_consistency", vision_attention_consistency,
+                               phase="structure"),
+        ),
         parameter_probes=tuple(
             ParameterProbeSpec(match)
             for match in (

@@ -48,6 +48,10 @@ from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts impor
 )
 from hyper_parallel.data.batching.get_batch import OmniParallelBatch
 from hyper_parallel.data.parallel.dataloader_parallel import DataLoaderParallelContext
+from hyper_parallel.core.dtensor.device_mesh import init_device_mesh
+from hyper_parallel.distributed._builder.planner import ShardingPlanner
+from hyper_parallel.distributed.encoder_parallel.runtime import decoder_input_layout
+from hyper_parallel.distributed.encoder_parallel.transport import EncoderParallelBatchTransport
 from hyper_parallel.distributed.mesh import MeshContext
 from hyper_parallel.models import HyperAutoModelForImageTextToText, qwen4_exp
 from hyper_parallel.models._transformers.checkpoint_loader import CheckpointManager
@@ -71,6 +75,8 @@ from hyper_parallel.models.qwen4_exp.qwen4_exp_spec import MODEL_SPEC
 from hyper_parallel.models.qwen4_exp.validation import build_validation_model
 from hyper_parallel.models.qwen4_exp.validation.validation import _ReferenceDraft
 from hyper_parallel.trainer.config.parser import load_training_config
+from tests.ut.auto_models.models.qwen4_exp.test_encoder_parallel import single_card_runtime
+
 
 _CONFIG = Path(__file__).with_name("tiny_config.json")
 
@@ -215,6 +221,56 @@ class TestDirectModel(unittest.TestCase):
         output.loss.backward()
         self.assertTrue(torch.isfinite(output.loss))
         self.assertGreater(first.mtp.fc_hidden.weight.grad.norm().item(), 0)
+
+    def test_encoder_parallel_training(self) -> None:
+        """Compare the recipe, transport, multimodal RoPE, PLE and MTP against ordinary training."""
+        recipe = Path(qwen4_exp.__file__).parent / "recipe" / "train_encoder_parallel.yaml"
+        config = load_training_config(recipe)
+        with TemporaryDirectory() as directory:
+            tiny_config().save_pretrained(directory)
+            candidate = build_validation_model(directory, str(recipe))
+            reference = build_validation_model(directory)
+        reference.load_state_dict(candidate.state_dict(), strict=True)
+        runtime = single_card_runtime(candidate, packed_attention=True, projector_mode="sharded_dispatch",
+                                      balance_cost="encoder_flops")
+        get_batch = config.dataloader.get_batch.build(
+            mesh_context=MeshContext(), dataloader_context=DataLoaderParallelContext(), device="cpu")
+        get_batch.batch_transport = EncoderParallelBatchTransport(runtime=runtime)
+        ids = torch.tensor([[10, 502, 500, 503, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]])
+        source = dict(input_ids=ids, attention_mask=torch.ones_like(ids), labels=ids.clone(),
+                      pixel_values=torch.linspace(0, 1, 6144).reshape(4, -1),
+                      image_grid_thw=torch.tensor([[1, 2, 2]]), mm_token_type_ids=ids.eq(500).int())
+        source["labels"][:, :4] = -100
+        inputs, _ = get_batch(iter([source.copy()]))
+        self.assertNotIn("pixel_values", inputs)
+        self.assertTrue(inputs["encoder_parallel_plan"].active)
+        self.assertIn("image_grid_thw", inputs)
+        expected = reference(**source, use_cache=False)
+        actual = candidate(**inputs, use_cache=False)
+        torch.testing.assert_close(actual.logits, expected.logits)
+        torch.testing.assert_close(actual.loss, expected.loss)
+        actual.loss.backward()
+        expected.loss.backward()
+        for name, param in candidate.named_parameters():
+            with self.subTest(name=name):
+                torch.testing.assert_close(param.grad, reference.get_parameter(name).grad)
+        mesh = init_device_mesh("cpu", (1, 1, 2), mesh_dim_names=("dp", "tp", "cp"),
+                                rank_list=(0, 1), init_backend=False)
+        sharding = ShardingPlanner().plan(candidate, mesh, tp_size=1, cp_size=2)
+        self.assertIn("model.visual.blocks.0.attn", sharding.modules)
+        runtime.mesh_context.cp_size = 2
+        runtime.mesh_context.cp_rank = 1
+        layout = decoder_input_layout(runtime, source)
+        self.assertEqual((layout.global_start, layout.global_stop), (8, 16))
+        with self.assertRaisesRegex(ValueError, "divisible"):
+            decoder_input_layout(runtime, {"input_ids": ids[:, :-1]})
+        text_ids = torch.arange(16).unsqueeze(0) + 10
+        text = {"input_ids": text_ids, "attention_mask": torch.ones_like(text_ids), "labels": text_ids}
+        runtime.mesh_context.cp_size = 1
+        runtime.mesh_context.cp_rank = 0
+        text_inputs, _ = get_batch(iter([text.copy()]))
+        self.assertFalse(text_inputs["encoder_parallel_plan"].active)
+        torch.testing.assert_close(candidate(**text_inputs).logits, reference(**text).logits)
 
     def test_multimodal_hf_forward_and_gradients(self) -> None:
         """Match independent HF logits, auxiliary loss and all backbone gradients."""

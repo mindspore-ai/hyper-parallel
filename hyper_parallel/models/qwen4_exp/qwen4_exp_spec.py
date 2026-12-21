@@ -21,6 +21,7 @@ from hyper_parallel.components.modules.module_family import (
     FamilyShardingContext,
     collect_family_modules,
 )
+from hyper_parallel.distributed.encoder_parallel.contracts import EncoderParallelAdapterSpec
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.models.materialization import register_rebuildable_buffer
@@ -29,6 +30,13 @@ from hyper_parallel.models.validation_spec import ModelValidationSpec
 
 from .components.layout import native_parallel
 from .components.sequence import sequence_context
+
+
+def _encoder_parallel() -> EncoderParallelAdapterSpec:
+    """Load visual execution only when requested by the planner or trainer."""
+    from .components.encoder_parallel import get_encoder_parallel_spec  # pylint: disable=import-outside-toplevel
+
+    return get_encoder_parallel_spec()
 
 
 def _validation() -> ModelValidationSpec:
@@ -71,6 +79,7 @@ MODEL_SPEC = ModelAdapterSpec(
     architecture="Qwen4ExpForConditionalGeneration",
     model_type="qwen4_exp",
     native_parallel=native_parallel,
+    encoder_parallel=_encoder_parallel,
     sharding=_sharding,
     materialization=_materialization,
     validation=_validation,

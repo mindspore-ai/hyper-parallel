@@ -40,6 +40,7 @@ from hyper_parallel.models import HyperAutoModelForImageTextToText
 
 from .components.checkpoint import Qwen4ExpCheckpointMixin
 from .components.decoder import DecoderInitialization, Qwen4ExpTextDecoderLayer
+from .components.encoder_parallel import fuse_vision_features
 from .components.mtp import DraftInputs, Qwen4ExpMultiTokenPrediction
 from .components.sequence import gather_optional_outputs, local_slice, sequence_context
 from .components.vision import Qwen4ExpVisionPatchEmbed
@@ -108,6 +109,15 @@ class Qwen4ExpTextModel(Qwen4ExpCheckpointMixin, DecoderInitialization, hf.Qwen4
         conv_mask = attention_mask.get("linear_attention")
         ple_input_ids = self._resolve_ple_input_ids(input_ids, inputs_embeds, ple_input_ids, conv_mask)
         inputs_embeds, conv_mask = self._slice_for_cp(inputs_embeds, conv_mask)
+        # HF has resolved global multimodal positions and PLE IDs. Only local rows need fusion.
+        plan = kwargs.pop("encoder_parallel_plan", None)
+        patches = kwargs.pop("encoder_parallel_inputs", None)
+        if plan is not None and plan.active:
+            if patches is None:
+                raise ValueError("active Qwen4Exp encoder plan requires local patches")
+            plan.decoder_layout.validate_hidden(inputs_embeds)
+            records, anchor = plan.encode_and_route(patches)
+            inputs_embeds = fuse_vision_features(inputs_embeds, plan.decoder_layout.global_start, records, anchor)
         outputs = self._decode(inputs_embeds, positions, attention_mask["indexed_attention"], conv_mask,
                                ple_input_ids, return_dict=True, **kwargs)
         gather_optional_outputs(outputs, self.cp)
@@ -262,6 +272,10 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpCheckpointMixin, hf.Qwen4ExpForCo
         """Preserve the HF output contract and optionally supervise the next two tokens."""
         if cache is not None or kwargs.get("use_cache"):
             raise ValueError("Qwen4 Exp training requires use_cache=False")
+        if kwargs.get("encoder_parallel_plan") is not None and (
+            pixel_values is not None or pixel_values_videos is not None or mm_encoder_outputs is not None
+        ):
+            raise ValueError("encoder transport cannot be combined with raw or precomputed media")
         draft = None
         full_logits = isinstance(logits_to_keep, int) and logits_to_keep == 0
         if self.mtp_weight and full_logits and labels is not None and input_ids is not None and input_ids.shape[1] >= 3:

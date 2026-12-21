@@ -23,8 +23,12 @@ import torch.distributed as dist
 
 from hyper_parallel.data.parallel import TPBatchBroadcaster
 from hyper_parallel.distributed.encoder_parallel.contracts import EncoderLocalInputs
-from hyper_parallel.distributed.encoder_parallel.planning import DecoderSequenceLayout, build_segments
-from hyper_parallel.distributed.encoder_parallel.runtime import EncoderParallelPlan, EncoderParallelRuntime
+from hyper_parallel.distributed.encoder_parallel.planning import build_segments
+from hyper_parallel.distributed.encoder_parallel.runtime import (
+    EncoderParallelPlan,
+    EncoderParallelRuntime,
+    decoder_input_layout,
+)
 
 
 _METADATA_FIELD = "_encoder_transport_metadata"
@@ -61,11 +65,14 @@ class EncoderParallelBatchTransport:
                 value = batch.get(name)
                 if torch.is_tensor(value) and value.device.type != "cpu":
                     raise ValueError(f"encoder source field {name} must remain on the CPU")
+            if getattr(bridge, "global_decoder_input", False):
+                # Report invalid global lengths to every participant before planning collectives.
+                decoder_input_layout(self.runtime, batch)
             items = bridge.parse_images(batch)
             pixels = batch.get(bridge.payload_field)
             if pixels is not None:
                 dtype = pixels.dtype
-        except (ValueError, TypeError, KeyError) as exc:
+        except (ValueError, TypeError, KeyError, NotImplementedError) as exc:
             error = str(exc)
         prepared[_METADATA_FIELD] = (items, dtype, error)
         return prepared
@@ -85,9 +92,7 @@ class EncoderParallelBatchTransport:
         device_batch = broadcaster.broadcast(source, broadcast_all_fields=True)
         items, dtype, error = device_batch.pop(_METADATA_FIELD)
         self._check_source_errors(error, broadcaster.device)
-        layout = DecoderSequenceLayout.build(
-            mesh_context=self.runtime.mesh_context, cp_local_length=int(device_batch["input_ids"].shape[1]),
-        )
+        layout = decoder_input_layout(self.runtime, device_batch)
         plan = self.runtime.finalize_plan(items, layout)
         inputs = {"encoder_parallel_plan": plan}
         if plan.active:

@@ -34,9 +34,13 @@ from hyper_parallel.core.fully_shard.state_dict_utils import (
     set_model_state_dict,
 )
 from hyper_parallel.core.utils import clip_grad_norm_
+from hyper_parallel.data.parallel.dataloader_parallel import DataLoaderParallelContext
+from hyper_parallel.distributed.encoder_parallel import build_encoder_parallel_runtime
+from hyper_parallel.distributed.encoder_parallel.transport import EncoderParallelBatchTransport
 from hyper_parallel.distributed.mesh import DistributedSetup
 from hyper_parallel.models.qwen4_exp.components.checkpoint import convert_gdn_state
 from hyper_parallel.models.qwen4_exp.modeling_qwen4_exp import build_model
+from hyper_parallel.models.qwen4_exp.qwen4_exp_spec import MODEL_SPEC
 from hyper_parallel.trainer.config.parallelism import (
     normalize_distributed_setup_overrides,
 )
@@ -50,7 +54,8 @@ from hyper_parallel.trainer.runtime.random import enable_high_precision_for_bf16
 MODEL_DIR = Path(__file__).resolve().parents[2]
 RECIPE = MODEL_DIR / "recipe" / "qwen4_exp.yaml"
 CONFIG = MODEL_DIR / "validation" / "config_precision.json"
-TOPOLOGIES = {"hf": (1, 1, 1), "hp": (1, 1, 1), "fsdp": (4, 1, 1), "hybrid": (4, 2, 2)}
+TOPOLOGIES = {"hf": (1, 1, 1), "hp": (1, 1, 1), "fsdp": (4, 1, 1), "hybrid": (4, 2, 2),
+              "vision_base": (8, 2, 2), "vision_parallel": (8, 2, 2)}
 
 
 def _config():
@@ -108,7 +113,7 @@ def _coco_batch(data, step):
     }
 
 
-def _local_batch(batch, dp_size, dp_rank):
+def _local_batch(batch, dp_size, dp_rank, get_batch=None):
     local = {key: value.chunk(dp_size)[dp_rank] for key, value in batch.items()}
     if dist.get_world_size() > 1:
         fingerprints = [None] * dist.get_world_size()
@@ -123,14 +128,19 @@ def _local_batch(batch, dp_size, dp_rank):
         raise ValueError("Empty local supervision")
     # Local CE is a mean. Compensate for averaging across equally replicated DP slices.
     weight = dp_size * local_tokens / tokens
-    return {key: value.to("npu") for key, value in local.items()}, _digest(batch), tokens, weight
+    if get_batch is None:
+        inputs = {key: value.to("npu") for key, value in local.items()}
+    else:
+        inputs, _ = get_batch(iter([local]))
+    return inputs, _digest(batch), tokens, weight
 
 
 def _build(case, state):
     world, cp, ep = TOPOLOGIES[case]
     if world != dist.get_world_size():
         raise ValueError(f"Expected {world} workers")
-    recipe = load_training_config(RECIPE, [
+    recipe_path = RECIPE.with_name("train_encoder_parallel.yaml") if case == "vision_parallel" else RECIPE
+    recipe = load_training_config(recipe_path, [
         f"--accelerator.cp_size={cp}", f"--accelerator.ep_size={ep}",
         f"--fsdp_config.dp_shard_size={world}", f"--fsdp_config.edp_shard_size={world // ep}",
         "--model.mtp_loss_weight=0.0",
@@ -169,7 +179,19 @@ def _build(case, state):
                 raise ValueError(f"Missing FP32 master {name}")
             if world == 1:
                 param.main_param.copy_(state[name])
-    return model, optimizer, setup.mesh_context
+    mesh = setup.mesh_context
+    get_batch = None
+    if case in ("vision_base", "vision_parallel"):
+        # Four replay samples, each replicated over a pair of decoder CP ranks.
+        context = DataLoaderParallelContext(cp_rank=mesh.cp_rank, cp_world_size=mesh.cp_size)
+        get_batch = recipe.dataloader.get_batch.build(mesh_context=mesh, dataloader_context=context, device="npu")
+        runtime = build_encoder_parallel_runtime(
+            config=recipe.accelerator.encoder_parallel, mesh_context=mesh, model=model,
+            model_adapter_spec=MODEL_SPEC, execution_options={"micro_batch_size": 1},
+        )
+        if runtime is not None:
+            get_batch.batch_transport = EncoderParallelBatchTransport(runtime=runtime)
+    return model, optimizer, mesh, get_batch
 
 
 def _head_shard(model):
@@ -181,18 +203,23 @@ def _train(args, checkpoint):
     initialize_distributed("hccl")
     torch.manual_seed(42)
     enable_high_precision_for_bf16()
-    model, optimizer, mesh = _build(args.case, torch.load(checkpoint, map_location="cpu", weights_only=True))
+    model, optimizer, mesh, get_batch = _build(
+        args.case, torch.load(checkpoint, map_location="cpu", weights_only=True),
+    )
     weights_hash = hashlib.sha256(checkpoint.read_bytes()).hexdigest()
     print("runtime", torch.__version__, transformers.__version__, torch.npu.get_device_name(), mesh.dp_rank, flush=True)
     output = args.output / f"{args.case}.jsonl"
     data = torch.load(args.coco, map_location="cpu", weights_only=True) if args.coco else None
     for step in range(1, args.steps + 1):
         batch = _coco_batch(data, step) if data is not None else _batch(step)
-        inputs, identity, tokens, weight = _local_batch(batch, mesh.dp_size, mesh.dp_rank)
+        inputs, identity, tokens, weight = _local_batch(batch, mesh.dp_size, mesh.dp_rank, get_batch)
         if any(group["lr"] != 1e-5 for group in optimizer.param_groups):
             raise ValueError("Expected constant AdamW LR of 1e-5 for every group")
         optimizer.zero_grad()
-        inputs["pixel_values"].requires_grad_()
+        if "pixel_values" in inputs:
+            inputs["pixel_values"].requires_grad_()
+        else:
+            inputs["encoder_parallel_inputs"].patches.requires_grad_()
         loss = model(**inputs, use_cache=False).loss
         if loss.dtype != torch.float32:
             raise TypeError(f"Expected scalar FP32 loss, got {loss.dtype}")

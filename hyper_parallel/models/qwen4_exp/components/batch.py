@@ -23,7 +23,7 @@ from hyper_parallel.data.parallel import CPBatchSharder
 
 
 class Qwen4ExpParallelBatch(OmniParallelBatch):
-    """Defer CP slicing until the decoder has fused media and calculated global positions."""
+    """Keep global positions and token IDs intact until the decoder slices its embeddings."""
 
     def __init__(self, **kwargs: Any) -> None:
         """Keep token fields and unshifted labels aligned on every CP rank."""
