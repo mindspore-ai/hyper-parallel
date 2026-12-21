@@ -132,21 +132,38 @@ class EPContext:
         state["shared_called"] = True
         return state.pop("output", None)
 
+    @staticmethod
+    def _restore_shared_input(module: nn.Module, hidden: Tensor, owner_shape: torch.Size) -> Tensor:
+        """Restore the local sequence when the MoE boundary shards a replicated input."""
+        if len(owner_shape) != 3 or hidden.ndim != 2 or hidden.numel() == owner_shape.numel():
+            return hidden.reshape(owner_shape)
+
+        binding = getattr(module, "_hp_parallel_binding", None)
+        mesh = binding.mesh_binding.mesh_context if binding is not None else None
+        if mesh is None or mesh.tp_size <= 1 or mesh.sequence_parallel:
+            return hidden.reshape(owner_shape)
+
+        batch, sequence, width = owner_shape
+        local_length, remainder = divmod(sequence, mesh.tp_size)
+        if remainder == 0 and hidden.shape == (batch * local_length, width):
+            return hidden.reshape(batch, local_length, width)
+        return hidden.reshape(owner_shape)
+
     def _capture_expert_input(self, module: nn.Module, args: tuple, kwargs: dict) -> None:
         """Keep only shared shape metadata; replay uses the restored expert input tensor."""
-        del module
         state = self._shared_state.get()
         hidden = args[0] if args else kwargs.get("hidden_states")
         if state and not state["started"] and not state["shared_called"]:
             # Use the containing MoE's post-FSDP activation and gradient hooks,
             # rather than the raw tensor seen before its forward pre-hooks.
-            state["hidden"] = hidden.reshape(state["hidden"].shape)
+            state["hidden"] = self._restore_shared_input(module, hidden, state["hidden"].shape)
         recompute = get_recompute_state()
         if not self.overlap_shared_expert or recompute is None:
             return
         saved = recompute.get_resource(self, dict)
         if state:
             if not state["shared_called"] and (not state["grad_enabled"] or torch.is_grad_enabled()):
+                # Expert-only replay must reuse the local shape without applying TP a second time.
                 saved.setdefault("shape", tuple(state["hidden"].shape))
         elif recompute.is_recomputing and saved:
             saved.update(hidden=hidden.reshape(saved["shape"]), shared_called=False, started=False, grad_enabled=True)
