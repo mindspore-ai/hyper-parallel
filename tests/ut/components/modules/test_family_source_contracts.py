@@ -32,10 +32,10 @@ from examples.torch.module_family.config import SharedExpertConfig, SwiGLUMLPCon
 from hyper_parallel.components.modules import RMSNorm, OffsetRMSNorm, SharedExpert, MLP, get_family_build_info
 from hyper_parallel.components.modules.mlp import swiglu_activation, SwiGLUMLPModule
 from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
-from hyper_parallel.models.deepseek_v41.vision import (
+from hyper_parallel.models.deepseek_v41.components.vision_attention import (
     DeepseekV41VisionRMSNorm as VisionRMSNormModule,
-    DeepseekV41VisionTower,
 )
+from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41VisionTower
 from hyper_parallel.models._transformers.model_builder import validate_model_init_dtype
 from tests.common.rms_norm_reference import rms_norm_reference
 

@@ -53,7 +53,7 @@ from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts impor
 )
 from hyper_parallel.components.modules.moe.router import MegaGateModule
 from hyper_parallel.components.ops import ops
-from hyper_parallel.models.deepseek_v41.vision import DeepseekV41VisionRMSNorm
+from hyper_parallel.models.deepseek_v41.components.vision_attention import DeepseekV41VisionRMSNorm
 from tests.common.op_precision import PrecisionCase, Tolerance, assert_precision
 from tests.common.op_precision_inputs import Inputs
 from tests.common.op_precision_suite import precision_cases

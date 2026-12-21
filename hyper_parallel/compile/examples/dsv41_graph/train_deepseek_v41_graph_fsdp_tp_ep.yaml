@@ -3,6 +3,8 @@
 # fixed row length, so eager and one captured graph share the same shape contract.
 model:
   _target_: hyper_parallel.models.HyperAutoModelForCausalLM.from_pretrained
+  model_factory:
+    _target_: hyper_parallel.models.deepseek_v41.modeling_deepseek_v41.model_factory
   pretrained_model_name_or_path: ./model
   load_base_model: false
   torch_dtype: bfloat16
@@ -82,7 +84,7 @@ dataset:
       use_fast: true
       trust_remote_code: false
   data_transform:
-    _target_: hyper_parallel.models.deepseek_v41.adapter.data.text_transform.build_deepseek_v41_text_transform
+    _target_: hyper_parallel.models.deepseek_v41.data.text_transform.build_deepseek_v41_text_transform
     data_type: plaintext
     text_keys: text
     drop_ragged_tail: false
@@ -108,7 +110,7 @@ dataloader:
     source_type: online
     attention_mode: compressed
     runtime_input_adapter:
-      _target_: hyper_parallel.models.deepseek_v41.adapter.data.runtime.DeepseekV41Runtime
+      _target_: hyper_parallel.models.deepseek_v41.data.processor.DeepseekV41Runtime
       include_position_ids: false
       include_image_sequence_start: false
       # Every active model compress ratio; the graph boundary prepares
@@ -127,25 +129,12 @@ ops:
   dsa_indexer_kl: native
 
 plan_overrides:
-# Use the public mHC and Engram implementations with their declared layouts.
-- match:
-  - model.layers.*.attn_hc
-  - model.layers.*.ffn_hc
-  replace:
-    kind: module
-    implementation:
-      _target_: hyper_parallel.components.modules.PipelinedMhc
-- match: model.layers.*.engram
-  replace:
-    kind: module
-    implementation:
-      _target_: hyper_parallel.components.modules.Engram
 # The graph EP route keeps packed sequence IDs aligned and supports empty receive splits.
 - match: model.layers.*.mlp.forward
   when: ep
   replace:
     kind: method
     implementation:
-      _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.deepseek_v41_ep_compute_fn
+      _target_: hyper_parallel.models.deepseek_v41.deepseek_v41_spec.deepseek_v41_ep_compute_fn
       use_grouped_gemm: true
       fix_router: false

@@ -25,14 +25,10 @@ import torch
 import yaml
 from torch.nn import functional
 
-try:
-    from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
-    from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4Experts
-except ImportError as exc:
-    raise unittest.SkipTest(f"DeepSeek-V4 Transformers dependency unavailable: {exc}") from exc
-
+from hyper_parallel.components.modules import GroupedExperts
+from hyper_parallel.components.modules.moe.grouped_experts import GroupedExpertsConfig
 from hyper_parallel.distributed._builder.rule_resolver import _resolve_local_compute_fn
-from hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel import (
+from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import (
     _deepseek_v41_grouped_expert_forward,
     deepseek_v41_ep_compute_fn,
 )
@@ -50,15 +46,19 @@ replace:
   kind: method
   implementation:
     _target_: >-
-      hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.deepseek_v41_ep_compute_fn
+      hyper_parallel.models.deepseek_v41.deepseek_v41_spec.deepseek_v41_ep_compute_fn
     use_grouped_gemm: {use_grouped_gemm}
 """
 
 
-def _expert_config() -> DeepseekV4Config:
-    """Build an expert-only configuration independent of the native LM and aux loss."""
-    return DeepseekV4Config(  # pylint: disable=unexpected-keyword-arg
-        hidden_size=16, moe_intermediate_size=24, n_routed_experts=4, swiglu_limit=1.5,
+_GROUPED_MATMUL = "hyper_parallel.components.modules.moe.grouped_experts.grouped_experts.grouped_matmul"
+
+
+def _expert_config(limit: float = 1.5) -> GroupedExpertsConfig:
+    """Build a standalone expert family with the decoder's activation and routing semantics."""
+    return GroupedExpertsConfig(
+        num_experts=4, hidden_size=16, intermediate_size=24, num_layers=1, swiglu_limit=limit,
+        routing_weight_mode="output", activation_dtype="float32",
     )
 
 
@@ -80,45 +80,6 @@ class TestV41ClampedGroupedGemm(unittest.TestCase):
             group_start = group_end
         return torch.cat(outputs, dim=0)
 
-    def test_hf_grouped_forward_and_backward_preserve_clamp(self) -> None:
-        """
-        Feature: Native grouped expert activation clamping.
-        Description: Compare the CPU grouped-mm fallback with an explicit clamped expert oracle.
-        Expectation: Outputs and input, routing weight, and parameter gradients match the oracle.
-        """
-        torch.manual_seed(82)
-        config = _expert_config()
-        config._experts_implementation = "grouped_mm"  # pylint: disable=protected-access
-        experts = DeepseekV4Experts(config)
-        for parameter in experts.parameters():
-            torch.nn.init.normal_(parameter)
-        reference = copy.deepcopy(experts)
-        inputs = torch.randn(3, config.hidden_size, requires_grad=True)
-        expected_inputs = inputs.detach().clone().requires_grad_()
-        indices = torch.tensor([[0, 1], [1, 2], [2, 0]])  # Expert 3 is empty.
-        weights = torch.rand(3, 2, requires_grad=True)
-        expected_weights = weights.detach().clone().requires_grad_()
-        output = experts(inputs, indices, weights)
-        expected = torch.zeros_like(expected_inputs)
-        for expert_id in range(config.n_routed_experts):
-            gate, up = functional.linear(  # pylint: disable=not-callable
-                expected_inputs, reference.gate_up_proj[expert_id],
-            ).chunk(2, dim=-1)
-            intermediate = functional.silu(gate.clamp(max=config.swiglu_limit)) * up.clamp(
-                min=-config.swiglu_limit, max=config.swiglu_limit,
-            )
-            projected = functional.linear(intermediate, reference.down_proj[expert_id])  # pylint: disable=not-callable
-            route_weight = ((indices == expert_id) * expected_weights).sum(-1, keepdim=True)
-            expected = expected + projected * route_weight
-        upstream = torch.randn_like(output)
-        (output * upstream).sum().backward()
-        (expected * upstream).sum().backward()
-        torch.testing.assert_close(output, expected)
-        torch.testing.assert_close(inputs.grad, expected_inputs.grad)
-        torch.testing.assert_close(weights.grad, expected_weights.grad)
-        for actual, oracle in zip(experts.parameters(), reference.parameters()):
-            torch.testing.assert_close(actual.grad, oracle.grad)
-
     def test_grouped_forward_and_backward_match_clamped_oracle(self) -> None:
         """
         Feature: Model-owned grouped expert activation.
@@ -133,18 +94,16 @@ class TestV41ClampedGroupedGemm(unittest.TestCase):
     def _check_grouped_parity(self, dtype: torch.dtype, limit: float) -> None:
         """Compare packed projections around the official FP32 activation formula."""
         torch.manual_seed(83)
-        config = _expert_config()
-        config.swiglu_limit = limit
-        experts = DeepseekV4Experts(config).to(dtype=dtype)
+        config = _expert_config(limit)
+        experts = GroupedExperts(config=config).to(dtype=dtype)
         for parameter in experts.parameters():
             torch.nn.init.normal_(parameter)
         reference = copy.deepcopy(experts)
         counts = torch.tensor([2, 0, 3, 1])
-        inputs = torch.randn(counts.sum(), experts.hidden_dim, dtype=dtype, requires_grad=True)
+        inputs = torch.randn(counts.sum(), config.hidden_size, dtype=dtype, requires_grad=True)
         expected_inputs = inputs.detach().clone().requires_grad_()
         grouped = Mock(side_effect=self._cpu_grouped_matmul)
-        with patch("hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.grouped_matmul",
-                   grouped):
+        with patch(_GROUPED_MATMUL, grouped):
             output = _deepseek_v41_grouped_expert_forward(experts, inputs, counts)
         self.assertEqual(grouped.call_count, 2)
         self.assertEqual(output.dtype, dtype)
@@ -193,16 +152,15 @@ class TestV41ClampedGroupedGemm(unittest.TestCase):
     def _check_nonpositive_ep_parity(self, dtype: torch.dtype, limit: float, grouped: bool) -> None:
         """Compare unsorted local tokens and an empty expert through the real binder."""
         torch.manual_seed(84)
-        config = _expert_config()
-        config.swiglu_limit = limit
-        experts = DeepseekV4Experts(config).to(dtype=dtype)
+        config = _expert_config(limit)
+        experts = GroupedExperts(config=config).to(dtype=dtype)
         for parameter in experts.parameters():
             torch.nn.init.normal_(parameter)
         reference = copy.deepcopy(experts)
         parameters = dict(experts.named_parameters())
         state_keys = set(experts.state_dict())
         module = SimpleNamespace(
-            gate=Mock(), experts=experts, shared_experts=Mock(), is_hash=False,
+            gate=Mock(), experts=experts, shared_experts=Mock(), is_hash=False, num_experts=4,
             forward=lambda hidden_states, input_ids=None: hidden_states,
         )
         ep_mesh = Mock()
@@ -218,12 +176,11 @@ class TestV41ClampedGroupedGemm(unittest.TestCase):
         inputs = torch.randn(len(indices), config.hidden_size, dtype=dtype, requires_grad=True)
         reference_inputs = inputs.detach().clone().requires_grad_()
         matmul = Mock(side_effect=self._cpu_grouped_matmul)
-        with patch("hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.grouped_matmul",
-                   matmul):
+        with patch(_GROUPED_MATMUL, matmul):
             actual = experts(inputs, indices)
         self.assertEqual(matmul.call_count, 2 if grouped else 0)
         expected = torch.zeros_like(reference_inputs)
-        for expert_id in range(config.n_routed_experts):
+        for expert_id in range(config.num_experts):
             selected = (indices == expert_id).nonzero(as_tuple=True)[0]
             gate, up = functional.linear(  # pylint: disable=not-callable
                 reference_inputs[selected], reference.gate_up_proj[expert_id],
@@ -246,17 +203,16 @@ class TestV41ClampedGroupedGemm(unittest.TestCase):
         Description: Use a BF16 witness that distinguishes FP32 activation from early BF16 rounding.
         Expectation: Rounding occurs after SwiGLU and matches the exact expected value.
         """
-        config = SimpleNamespace(
-            num_local_experts=1, hidden_size=1, intermediate_size=1,
-            hidden_act="silu", swiglu_limit=10.0,
+        config = GroupedExpertsConfig(
+            num_experts=1, hidden_size=1, intermediate_size=1, num_layers=1,
+            routing_weight_mode="output", swiglu_limit=10.0,
         )
-        experts = DeepseekV4Experts(config).to(dtype=torch.bfloat16)
+        experts = GroupedExperts(config=config).to(dtype=torch.bfloat16)
         with torch.no_grad():
             experts.gate_up_proj.copy_(torch.tensor([[[2.421875], [-4.40625]]]))
             experts.down_proj.fill_(1.0)
         grouped = Mock(side_effect=self._cpu_grouped_matmul)
-        with patch("hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.grouped_matmul",
-                   grouped):
+        with patch(_GROUPED_MATMUL, grouped):
             actual = _deepseek_v41_grouped_expert_forward(
                 experts, torch.ones(1, 1, dtype=torch.bfloat16), torch.tensor([1]),
             )
@@ -272,14 +228,14 @@ class TestV41ClampedGroupedGemm(unittest.TestCase):
         Description: Enable grouped GEMM through the DeepSeek V4.1 EP factory.
         Expectation: The factory binds the model-owned clamped grouped callable.
         """
-        experts = DeepseekV4Experts(_expert_config())
+        experts = GroupedExperts(config=_expert_config())
         module = SimpleNamespace(
-            gate=Mock(), experts=experts, shared_experts=Mock(), is_hash=False,
+            gate=Mock(), experts=experts, shared_experts=Mock(), is_hash=False, num_experts=4,
             forward=lambda hidden_states, input_ids=None: hidden_states,
         )
         ep_mesh = Mock()
         ep_mesh.__getitem__ = Mock(return_value=SimpleNamespace(size=lambda: 2))
-        prefix = "hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel"
+        prefix = "hyper_parallel.models.deepseek_v41.deepseek_v41_spec"
         with patch(f"{prefix}.bind_local_expert_forward") as bind:
             compute = deepseek_v41_ep_compute_fn(
                 module=module, mesh=None, tp_mesh=None, cp_mesh=None,
@@ -304,14 +260,14 @@ class TestV41ClampedGroupedGemm(unittest.TestCase):
                 self.assertIs(spec.local_compute_fn.use_grouped_gemm, grouped)
                 self.assertIs(spec.region_dispatch, False)
                 module = SimpleNamespace(
-                    gate=Mock(), experts=DeepseekV4Experts(_expert_config()), shared_experts=Mock(), is_hash=False,
+                    gate=Mock(), experts=GroupedExperts(config=_expert_config()), shared_experts=Mock(), is_hash=False,
                     forward=lambda hidden_states, input_ids=None: hidden_states,
                 )
                 if multimodal:
                     module.forward = lambda hidden_states, input_ids=None, image_mask=None: hidden_states
                 ep_mesh = Mock()
                 ep_mesh.__getitem__ = Mock(return_value=SimpleNamespace(size=lambda: 2))
-                prefix = "hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel"
+                prefix = "hyper_parallel.models.deepseek_v41.deepseek_v41_spec"
                 with patch(f"{prefix}.bind_local_expert_forward") as bind:
                     compute = _resolve_local_compute_fn(
                         module, spec, mesh=None, mesh_dim_names=(), expert_mesh=ep_mesh,
@@ -340,27 +296,30 @@ class TestV41ClampedGroupedGemm(unittest.TestCase):
         self.assertEqual(entries_to_plan_overrides([entry], ep_size=1), {})
         self.assertIn("*.mlp", entries_to_plan_overrides([entry], ep_size=2))
 
-    def test_eager_path_retains_source_gate(self) -> None:
+    def test_eager_path_preserves_clamped_activation(self) -> None:
         """
         Feature: Eager expert activation compatibility.
         Description: Disable grouped GEMM through the DeepSeek V4.1 EP factory.
-        Expectation: The factory retains the source clamped eager activation.
+        Expectation: The bound activation agrees with the clamped reference.
         """
-        experts = DeepseekV4Experts(_expert_config())
+        experts = GroupedExperts(config=_expert_config())
         module = SimpleNamespace(
-            gate=Mock(), experts=experts, shared_experts=Mock(), is_hash=False,
+            gate=Mock(), experts=experts, shared_experts=Mock(), is_hash=False, num_experts=4,
             forward=lambda hidden_states, input_ids=None: hidden_states,
         )
         ep_mesh = Mock()
         ep_mesh.__getitem__ = Mock(return_value=SimpleNamespace(size=lambda: 2))
-        prefix = "hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel"
+        prefix = "hyper_parallel.models.deepseek_v41.deepseek_v41_spec"
         with patch(f"{prefix}.bind_local_expert_forward") as bind:
             deepseek_v41_ep_compute_fn(
                 module=module, mesh=None, tp_mesh=None, cp_mesh=None,
                 ep_mesh=ep_mesh, use_grouped_gemm=False,
             )
         self.assertFalse(hasattr(experts, "forward_expert_major"))
-        bind.assert_called_once_with(
-            module, 2, use_grouped_gemm=False,
-            apply_gate=experts._apply_gate,  # pylint: disable=protected-access
+        bind.assert_called_once()
+        gate_up = torch.tensor([[-4.0, 4.0, 4.0, -4.0]])
+        gate, up = gate_up.chunk(2, dim=-1)
+        expected = functional.silu(gate.clamp(max=experts.limit)) * up.clamp(-experts.limit, experts.limit)
+        torch.testing.assert_close(
+            bind.call_args.kwargs["apply_gate"](gate_up), expected,
         )

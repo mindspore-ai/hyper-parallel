@@ -26,7 +26,7 @@ from transformers.core_model_loading import WeightRenaming
 
 from hyper_parallel.components.checkpoint.huggingface_checkpointer import HuggingFaceCheckpointer
 from hyper_parallel.components.modules.mlp import SwiGLUMLPModule
-from hyper_parallel.models.deepseek_v41.adapter.conversion.checkpoint_mapping import (
+from hyper_parallel.models.deepseek_v41.checkpoint_mapping import (
     build_deepseek_v41_checkpoint_mapping,
 )
 

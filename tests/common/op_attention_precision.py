@@ -26,7 +26,7 @@ from hyper_parallel.components.modules.attention.grouped_query_attention.grouped
 from hyper_parallel.components.modules.attention.multi_latent_attention.multi_latent_attention import (
     MultiLatentAttentionModule,
 )
-from hyper_parallel.models.deepseek_v41.vision import DeepseekV41VisionAttention
+from hyper_parallel.models.deepseek_v41.components.vision_attention import DeepseekV41VisionAttention
 from tests.common.op_module_precision import ModulePrecisionCase
 from tests.common.op_precision_inputs import Inputs
 from tests.common.op_precision_sequence import _attention_values, _convolution, _delta_rule, _dense_attention

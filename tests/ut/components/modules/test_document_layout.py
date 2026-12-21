@@ -35,7 +35,7 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.do
 from hyper_parallel.components.ops import DsaQueryLayout, dsa_indexer, ops
 from hyper_parallel.components.ops.impl.dsa._utils import needs_symbolic_matmul_workaround
 from hyper_parallel.data.batching.runtime_input import IndexedBoundaryResolver, OnlineBoundaryResolver
-from hyper_parallel.models.deepseek_v41.adapter.data.runtime import DeepseekV41Runtime
+from hyper_parallel.models.deepseek_v41.data.processor import DeepseekV41Runtime
 
 
 _BLOCK_START_DIMS = {"model_inputs.packed_seq_params.graph_block_starts.2": [0]}

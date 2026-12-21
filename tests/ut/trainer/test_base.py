@@ -25,7 +25,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
-from hyper_parallel.models.deepseek_v41.adapter.engram.host_state import DeepseekV41HostState
+from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import DeepseekV41HostState
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
 from hyper_parallel.components.modules.linear import Linear
 from hyper_parallel.trainer.config.replacement import ReplacementTarget

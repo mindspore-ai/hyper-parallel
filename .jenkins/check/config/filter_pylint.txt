@@ -190,23 +190,6 @@
 "hyper-parallel/hyper_parallel/models/qwen3_moe/generated/" "unused-argument"
 "hyper-parallel/hyper_parallel/models/qwen3_moe/generated/" "protected-access"
 "hyper-parallel/hyper_parallel/models/qwen3_moe/generated/" "possibly-used-before-assignment"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "line-too-long"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "invalid-name"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "unused-import"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "missing-module-docstring"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "missing-class-docstring"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "missing-function-docstring"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "useless-import-alias"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "reimported"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "consider-using-from-import"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "import-outside-toplevel"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "wrong-import-position"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "wrong-import-order"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "ungrouped-imports"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "function-redefined"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "unused-argument"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "protected-access"
-"hyper-parallel/hyper_parallel/models/deepseek_v41/generated/" "possibly-used-before-assignment"
 
 # Family config adapters need Target's raw arguments: to_dict serializes live
 # objects and callables, and Target has no public raw-argument accessors.

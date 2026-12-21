@@ -16,14 +16,14 @@
 
 import copy
 import os
-from types import SimpleNamespace
 
 import torch
 import torch_npu  # pylint: disable=unused-import
 from torch.nn import functional
-from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4Experts
 
-from hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel import (
+from hyper_parallel.components.modules import GroupedExperts
+from hyper_parallel.components.modules.moe.grouped_experts import GroupedExpertsConfig
+from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import (
     _deepseek_v41_grouped_expert_forward,
 )
 
@@ -41,15 +41,15 @@ def _assert_close(actual: torch.Tensor, expected: torch.Tensor, label: str) -> N
 
 def _check_grouped_gemm_parity(device: torch.device, limit: float) -> None:
     """Check native optional clamping with real grouped projections and gradients."""
-    config = SimpleNamespace(
-        num_local_experts=4,
+    config = GroupedExpertsConfig(
+        num_experts=4, num_layers=1,
         hidden_size=64,
         intermediate_size=128,
-        hidden_act="silu",
+        routing_weight_mode="output", activation_dtype="float32",
         swiglu_limit=limit,
     )
     torch.manual_seed(91)
-    experts = DeepseekV4Experts(config)
+    experts = GroupedExperts(config=config)
     for parameter in experts.parameters():
         torch.nn.init.normal_(parameter)
     reference = copy.deepcopy(experts)

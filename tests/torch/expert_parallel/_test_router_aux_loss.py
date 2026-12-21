@@ -28,7 +28,7 @@ from hyper_parallel.core.dtensor.device_mesh import init_device_mesh
 from hyper_parallel.core.dtensor.dtensor import distribute_tensor
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.components.modules.moe.moe_utils import sync_and_update_expert_bias
-from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41TopKRouter
+from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import deepseek_v41_gate
 
 
 def test_partitioned_router_gradients() -> None:
@@ -49,7 +49,7 @@ def test_partitioned_router_gradients() -> None:
         mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("balance",))
         for num_tokens in (5, 1):
             torch.manual_seed(2026)
-            router = DeepseekV41TopKRouter(config)
+            router = deepseek_v41_gate(config=config)
             torch.nn.init.normal_(router.weight)
             with torch.no_grad():
                 router.bias.copy_(torch.tensor([10., 9., -10., -11.]))

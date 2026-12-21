@@ -7,9 +7,65 @@ model:
   config_path: @MODEL_PATH@
   engram_assets_path: @ENGRAM_PATH@
   torch_dtype: bfloat16
-  num_hidden_layers: 32
-  text_parameter_divisor: 4
-  num_routed_experts: 64
+  config:
+    vocab_size: 129280
+    hidden_size: 1280
+    num_hidden_layers: 32
+    num_attention_heads: 16
+    num_key_value_heads: 1
+    head_dim: 512
+    q_lora_rank: 320
+    o_lora_rank: 256
+    o_groups: 8
+
+    moe_intermediate_size: 576
+    n_routed_experts: 64
+    n_shared_experts: 1
+    num_experts_per_tok: 6
+    scoring_func: sqrtsoftplus
+    norm_topk_prob: true
+    routed_scaling_factor: 1.5
+    hidden_act: silu
+    swiglu_limit: 10.0
+
+    hc_mult: 4
+    hc_sinkhorn_iters: 20
+    hc_eps: 1.0e-06
+    rms_norm_eps: 1.0e-20
+    initializer_range: 0.02
+    pad_token_id: 2
+    bos_token_id: 0
+    eos_token_id: 1
+    tie_word_embeddings: false
+    attention_bias: false
+    attention_dropout: 0.0
+
+    max_position_embeddings: 1048576
+    rope_theta: 10000
+    compress_rope_theta: 160000
+    partial_rotary_factor: 0.125
+    rope_parameters:
+      rope_type: yarn
+      factor: 16
+      beta_fast: 32
+      beta_slow: 1
+      original_max_position_embeddings: 65536
+    sliding_window: 128
+
+    index_n_heads: 8
+    index_head_dim: 128
+    index_topk: 512
+    v41_compress_ratios: [0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+                          1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+    v41_kv_source_layer_ids: [2, 8, 14, 20]
+    v41_index_source_layer_ids: [2, 8, 14, 20, 24, 28]
+    v41_candidate_source_layer_id: -1
+    v41_candidate_topk_blocks: 0
+    v41_candidate_block_size: 8
+    v41_engram_layer_ids: [1, 14]
+    v41_engram_head_dim: 64
+
+    v41_vision_enabled: false
   loss_chunks: 8
   validate_placement: false
 model_init_dtype: float32
@@ -47,62 +103,13 @@ fsdp_config:
   comm_fusion: false
 
 plan_overrides:
-  - match: "model.layers.*.engram"
-    replace:
-      kind: module
-      implementation:
-        _target_: hyper_parallel.components.modules.engram.engram_family.Engram
-  - match: "model.layers.*.self_attn"
-    replace:
-      kind: module
-      implementation:
-        _target_: >-
-          hyper_parallel.components.modules.attention.compressed_sparse_attention2.CompressedSparseAttention2
-  - match: "model.layers.*.*_hc"
-    region_dispatch: false
-    params:
-      fn: {tp: replicate}
-      base: {tp: replicate}
-      scale: {tp: replicate}
-    in_src:
-      hidden_streams: {tp: replicate, cp: "shard(1)", ep: replicate}
-    in_dst:
-      hidden_streams: {tp: replicate, cp: "shard(1)", ep: replicate}
-    out_src:
-      pre: {tp: replicate, cp: "shard(1)", ep: replicate}
-      post: {tp: replicate, cp: "shard(1)", ep: replicate}
-      residual: {tp: replicate, cp: "shard(1)", ep: replicate}
-    out_dst:
-      pre: {tp: replicate, cp: "shard(1)", ep: replicate}
-      post: {tp: replicate, cp: "shard(1)", ep: replicate}
-      residual: {tp: replicate, cp: "shard(1)", ep: replicate}
-  - match: "model.layers.*.*_hc"
-    when: sequence_parallel
-    in_src:
-      hidden_streams: {tp: "shard(1)", cp: "shard(1)", ep: replicate}
-    in_dst:
-      hidden_streams: {tp: "shard(1)", cp: "shard(1)", ep: replicate}
-    out_src:
-      pre: {tp: "shard(1)", cp: "shard(1)", ep: replicate}
-      post: {tp: "shard(1)", cp: "shard(1)", ep: replicate}
-      residual: {tp: "shard(1)", cp: "shard(1)", ep: replicate}
-    out_dst:
-      pre: {tp: "shard(1)", cp: "shard(1)", ep: replicate}
-      post: {tp: "shard(1)", cp: "shard(1)", ep: replicate}
-      residual: {tp: "shard(1)", cp: "shard(1)", ep: replicate}
-  - match: "model.layers.*.engram"
-    params:
-      q_weight: {tp: replicate}
-      k_weight: {tp: replicate}
-      embed.weight: {vp: "shard(0)"}
-      wkv.weight: {tp: replicate}
   - match: "model.layers.*.mlp.forward"
     when: ep
     replace:
       kind: method
       implementation:
         _target_: >-
-          hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.deepseek_v41_ep_compute_fn
+          hyper_parallel.models.deepseek_v41.deepseek_v41_spec.deepseek_v41_ep_compute_fn
         use_grouped_gemm: false
         fix_router: true
 
@@ -137,7 +144,7 @@ dataloader:
     source_type: online
     attention_mode: compressed
     runtime_input_adapter:
-      _target_: hyper_parallel.models.deepseek_v41.adapter.data.runtime.DeepseekV41Runtime
+      _target_: hyper_parallel.models.deepseek_v41.data.processor.DeepseekV41Runtime
       include_position_ids: false
       include_image_sequence_start: false
   sampler_type: single

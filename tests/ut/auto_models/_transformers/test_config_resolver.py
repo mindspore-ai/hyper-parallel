@@ -93,7 +93,7 @@ assert MODEL_ARCH_MAPPING['DeepseekV41ForCausalLM'] == (
     'hyper_parallel.models.deepseek_v41.modeling_deepseek_v41', 'DeepseekV41ForCausalLM')
 assert get_model_adapter('deepseek_v41').architecture == 'DeepseekV41ForCausalLM'
 assert get_checkpoint_conversion_mapping('DeepseekV41ForCausalLM')
-assert 'hyper_parallel.models.deepseek_v41.adapter.registration' not in sys.modules
+assert 'hyper_parallel.models.deepseek_v41.deepseek_v41_spec' in sys.modules
 """
         result = subprocess.run(
             [sys.executable, "-c", probe], capture_output=True, text=True, timeout=180, check=False,

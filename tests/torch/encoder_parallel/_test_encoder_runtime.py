@@ -23,19 +23,12 @@ from torch import nn
 from hyper_parallel.core.dtensor.device_mesh import init_device_mesh
 from hyper_parallel.distributed.encoder_parallel.config import EncoderParallelConfig
 from hyper_parallel.distributed.encoder_parallel.runtime import EncoderParallelRuntime
-from hyper_parallel.models.deepseek_v41.adapter.distributed.encoder_parallel import (
+from hyper_parallel.models.deepseek_v41.components.vision_attention import (
     get_deepseek_v41_encoder_parallel_spec,
-    replace_vision_attention,
 )
-from hyper_parallel.models.deepseek_v41.vision import (
+from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
     DeepseekV41VisionTower,
     DeepseekV41VisionAligner,
-    DeepseekV41VisionAttention,
-)
-from hyper_parallel.models.replacement import (
-    ModuleReplacementSpec,
-    compile_module_replacements,
-    apply_module_replacements,
 )
 
 
@@ -54,11 +47,6 @@ def _build_model_and_runtime(rank):
     model.model.image_start = nn.Parameter(torch.zeros(8))
     model.model.image_end = nn.Parameter(torch.zeros(8))
     model.model.image_newline = nn.Parameter(torch.zeros(8))
-    rule = ModuleReplacementSpec(
-        match=("model.vision.blocks.*.attn",), factory=replace_vision_attention,
-        module_type=DeepseekV41VisionAttention,
-    )
-    apply_module_replacements(model, compile_module_replacements(model, (rule,)), weights_mapping=[])
     mesh = init_device_mesh(
         "cpu", (1, 2, 4), mesh_dim_names=("dp", "cp", "tp"),
         rank_list=tuple(range(8)), init_backend=True,

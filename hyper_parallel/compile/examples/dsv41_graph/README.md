@@ -104,7 +104,7 @@ keys and Indexer metadata.
    RELEASE_DIR=/path/to/DeepSeek-V4.1-Flash
    ASSETS=output/dsv41_graph/demo_assets
    mkdir -p "$ASSETS/model"
-   python -m hyper_parallel.models.deepseek_v41.tools.prepare_deepseek_v41_assets \
+   python -m hyper_parallel.models.deepseek_v41.engram_assets \
      --model-dir "$RELEASE_DIR" --output "$ASSETS/engram_d8.json" \
      --bucket-base 64 --parameter-divisor 8 --table-pad-multiple 2
    python - "$RELEASE_DIR/config.json" "$ASSETS/model/config.json" <<'PY_CONFIG'

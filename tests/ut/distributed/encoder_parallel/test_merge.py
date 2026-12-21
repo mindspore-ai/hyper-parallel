@@ -21,9 +21,9 @@ import torch
 
 from hyper_parallel.distributed.encoder_parallel.planning import DecoderSequenceLayout
 from hyper_parallel.data.batching.runtime_input import RuntimeInputContext
-from hyper_parallel.models.deepseek_v41.adapter.data.runtime import DeepseekV41Runtime
+from hyper_parallel.models.deepseek_v41.data.processor import DeepseekV41Runtime
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41Model
-from hyper_parallel.models.deepseek_v41.adapter.data.image_processor import (
+from hyper_parallel.models.deepseek_v41.data.image_processor import (
     IMAGE, IMAGE_END, IMAGE_NEW_LINE, IMAGE_START,
 )
 

@@ -26,7 +26,6 @@ from hyper_parallel.models._transformers.model_builder import (
     _prune_pipeline_parameter_contracts,
     apply_model_infrastructure,
 )
-from hyper_parallel.models.deepseek_v41.adapter.distributed.mega_mhc import DeepseekV41HyperMegaMhc
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41ForCausalLM
 from hyper_parallel.distributed.mesh import MeshContext
 from tests.common.deepseek_v41_pipeline import make_config
@@ -36,7 +35,7 @@ from tests.common.mark_utils import arg_mark
 class TestPipelinePartition(unittest.TestCase):
     """Compare a segmented model's outputs and trainable gradients with its source."""
 
-    def _check_four_stages(self, shifted: bool, vision: bool = False, dspark: bool = False) -> None:
+    def _check_four_stages(self, vision: bool = False, dspark: bool = False) -> None:
         """Compare the complete parameter and gradient sets against the source model."""
         torch.manual_seed(71)
         with tempfile.TemporaryDirectory() as directory, torch.device("cpu"):
@@ -61,14 +60,12 @@ class TestPipelinePartition(unittest.TestCase):
                 config.v41_dspark_n_routed_experts = 8
                 config.v41_dspark_top_k = 3
             reference = DeepseekV41ForCausalLM(config)
-            if shifted:
-                for layer in reference.model.layers:
-                    layer.attn_hc = DeepseekV41HyperMegaMhc(module=layer.attn_hc)
-                    layer.ffn_hc = DeepseekV41HyperMegaMhc(module=layer.ffn_hc)
             stages = [copy.deepcopy(reference) for _ in range(4)]
             for rank, model in enumerate(stages):
                 mesh = SimpleNamespace(pp_size=4, pp_rank=rank)
                 partition_model(model, mesh, PipelineConfig(split_points=[10, 22, 30]))
+                self.assertIs(model.forward.__func__, type(reference).forward)
+                self.assertIs(model.model.forward.__func__, type(reference.model).forward)
             tokens = torch.randint(1, 64, (1, 8))
             media = {}
             if vision:
@@ -123,12 +120,12 @@ class TestPipelinePartition(unittest.TestCase):
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_dspark_partition_preserves_joint_loss_and_gradients(self) -> None:
         """Keep all three drafter targets on the tail and preserve the joint objective."""
-        self._check_four_stages(False, vision=True, dspark=True)
+        self._check_four_stages(vision=True, dspark=True)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_vision_partition_preserves_outputs_and_gradients(self) -> None:
         """Keep vision parameters unique and their gradients equal across four decoder stages."""
-        self._check_four_stages(False, vision=True)
+        self._check_four_stages(vision=True)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_deepseek_shared_state_crosses_multiple_cuts(self) -> None:
@@ -136,15 +133,7 @@ class TestPipelinePartition(unittest.TestCase):
         Description: Cut the decoder into four stages with shared KV and index state.
         Expectation: Logits and gradients for all owned parameters match the unsplit model.
         """
-        self._check_four_stages(False)
-
-    @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
-    def test_shifted_mhc_across_multiple_cuts(self) -> None:
-        """Feature: DeepSeek V4.1 pipeline partitioning.
-        Description: Replace the mHC modules and run the four-stage decoder.
-        Expectation: Deferred FFN outputs and mixing coefficients preserve gradients across each cut.
-        """
-        self._check_four_stages(True)
+        self._check_four_stages()
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_invalid_split_is_rejected_before_pruning(self) -> None:

@@ -48,7 +48,7 @@ _VOCAB_SIZE = 128
 _RECIPE = "examples/dsv41_graph/train_demo_graph_muon.yaml"
 
 
-def _write_model_assets(directory: Path) -> None:
+def _write_model_assets(directory: Path) -> dict:
     """Create a reduced-width V4.1 config with SWA, compressed source, and reuse layers."""
     text_config = {
         "vocab_size": _VOCAB_SIZE,
@@ -58,7 +58,7 @@ def _write_model_assets(directory: Path) -> None:
         "num_attention_heads": 8,
         "num_key_value_heads": 1,
         "head_dim": 128,
-        "qk_rope_head_dim": 32,
+        "partial_rotary_factor": 0.25,
         "q_lora_rank": 64,
         "o_lora_rank": 64,
         "o_groups": 2,
@@ -71,7 +71,7 @@ def _write_model_assets(directory: Path) -> None:
         "tie_word_embeddings": False,
         "max_position_embeddings": 256,
         "rope_theta": 10000.0,
-        "rope_scaling": None,
+        "rope_parameters": None,
         "n_routed_experts": 8,
         "n_shared_experts": 1,
         "num_experts_per_tok": 2,
@@ -79,41 +79,27 @@ def _write_model_assets(directory: Path) -> None:
         "norm_topk_prob": True,
         "routed_scaling_factor": 1.5,
         "sliding_window": 8,
-        "compress_ratios": [0, 0, 2, 2],
+        "v41_compress_ratios": [0, 0, 2, 2],
         "compress_rope_theta": 160000.0,
-        "kv_source_layer_ids": [2],
-        "index_source_layer_ids": [2],
+        "v41_kv_source_layer_ids": [2],
+        "v41_index_source_layer_ids": [2],
         "index_n_heads": 4,
         "index_head_dim": 32,
         "index_topk": 8,
-        "hc_mult": 2,
-        "hc_sinkhorn_iters": 2,
+        "hc_mult": 4,
+        "hc_sinkhorn_iters": 20,
         "hc_eps": 1.0e-6,
-        "engram_layer_ids": [1],
-        "engram_head_dim": 8,
+        "v41_engram_layer_ids": [1],
+        "v41_engram_head_dim": 8,
     }
-    config = {
-        "model_type": "deepseek_v41",
-        "pad_token_id": 0,
-        "bos_token_id": 1,
-        "eos_token_id": 2,
-        "image_token_id": 3,
-        "text_config": text_config,
-        # The validation builder reads release metadata even for a text-only crop.
-        "vision_config": {
-            "num_hidden_layers": 1,
-            "hidden_size": 32,
-            "num_attention_heads": 4,
-            "intermediate_size": 64,
-            "patch_size": 14,
-            "rope_theta": 10000.0,
-            "downsample_ratio": 3,
-            "max_image_tokens": 64,
-            "min_pixels": 196,
-            "max_wh_ratio": None,
-        },
-    }
-    (directory / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    text_config.update(
+        pad_token_id=0, bos_token_id=1, eos_token_id=2, v41_image_token_id=3,
+        v41_candidate_source_layer_id=-1, v41_candidate_topk_blocks=0, v41_candidate_block_size=1,
+        v41_vision_enabled=False, v41_vision_num_hidden_layers=1, v41_vision_hidden_size=32,
+        v41_vision_num_attention_heads=4, v41_vision_intermediate_size=64, v41_vision_patch_size=14,
+        v41_vision_rope_theta=10000.0, v41_vision_downsample_ratio=3, v41_vision_max_image_tokens=64,
+        v41_vision_min_pixels=196, v41_vision_max_wh_ratio=None,
+    )
     assets = {
         "source_model_type": "deepseek_v41",
         "num_hidden_layers": 4,
@@ -130,6 +116,7 @@ def _write_model_assets(directory: Path) -> None:
         "pad_token_id": 0,
     }
     (directory / "engram.json").write_text(json.dumps(assets), encoding="utf-8")
+    return text_config
 
 
 def _write_packing_inputs(directory: Path) -> Path:
@@ -153,17 +140,14 @@ def _write_packing_inputs(directory: Path) -> Path:
 
 def _build_config(directory: Path, cp_size: int = 1, *, vision: bool = False) -> TrainerConfig:
     """Use the packaged recipe with a small workload for text and image training."""
-    _write_model_assets(directory)
+    model_config = _write_model_assets(directory)
     data_path = _write_packing_inputs(directory)
     recipe = files("hyper_parallel.compile").joinpath(*_RECIPE.split("/"))
     config = yaml.safe_load(recipe.read_text(encoding="utf-8"))
     # FP32 states need the Torch formula; OpSelect does not filter backends by dtype.
     config.setdefault("ops", {})["mhc_post"] = "native"
-    config["model"].update(
-        config_path=str(directory),
-        engram_assets_path=str(directory / "engram.json"),
-        num_routed_experts=8,
-    )
+    model_config["moe_aux_loss_coeff"] = config["model"]["config"]["moe_aux_loss_coeff"] if cp_size > 1 else 0.0
+    config["model"].update(config=model_config, engram_assets_path=str(directory / "engram.json"))
     config["training"]["max_steps"] = _TRAIN_STEPS
     config["dataset"]["data_path"] = str(data_path)
     config["dataset"]["model_assets"]["tokenizer"]["pretrained_model_name_or_path"] = str(directory)
@@ -173,7 +157,7 @@ def _build_config(directory: Path, cp_size: int = 1, *, vision: bool = False) ->
     if cp_size == 1:
         # Preserve the original smoke test. CP uses the recipe's BF16 and router loss.
         config["model_init_dtype"] = "float32"
-        config["model"].update(torch_dtype="float32", moe_aux_loss_coeff=0.0)
+        config["model"]["torch_dtype"] = "float32"
     else:
         config["training"].update(global_batch_size=1, enable_full_determinism=True)
         if cp_size == 2:
@@ -286,7 +270,7 @@ def _configure_images(config: dict, directory: Path) -> None:
             texts = [" ".join(words[:split]), None, " ".join(words[split:second]), None, " ".join(words[second:])]
             record = {"texts": texts, "images": [None, str(image), None, str(other), None]}
             stream.write(json.dumps(record) + "\n")
-    config["model"].update(enable_vision=True, vision_parameter_divisor=1)
+    config["model"]["config"]["v41_vision_enabled"] = True
     config["training"]["global_batch_size"] = 2
     # Keep the recipe's EP route. Torch 2.10 requires BF16 for the default grouped_mm expert path.
     config["accelerator"].update(tp_size=1, ep_size=2, sequence_parallel=False)
@@ -296,7 +280,7 @@ def _configure_images(config: dict, directory: Path) -> None:
         "params": {name: {"tp": "replicate"} for name in ("image_start", "image_end", "image_newline")},
     })
     # Distributed test bundles include the installed graph recipe but omit repository-level demos.
-    adapter = "hyper_parallel.models.deepseek_v41.adapter.data"
+    adapter = "hyper_parallel.models.deepseek_v41.data"
     config["dataset"] = {
         "_target_": "hyper_parallel.data.omni.build_dataset.build_online_omni_mapping_dataset",
         "training_mode": "pretrain",
@@ -307,7 +291,7 @@ def _configure_images(config: dict, directory: Path) -> None:
             "config_path": str(directory),
         },
         "data_transform": {
-            "_target_": f"{adapter}.transform_fn.build_deepseek_v41_omni_transform",
+            "_target_": f"{adapter}.processor.build_deepseek_v41_omni_transform",
             "sample_format": "interleaved",
             "sample_alignment_size": 2,
         },
@@ -318,7 +302,7 @@ def _configure_images(config: dict, directory: Path) -> None:
         "get_batch": {
             "_target_": "hyper_parallel.data.batching.OmniParallelBatch",
             "runtime_input_adapter": {
-                "_target_": f"{adapter}.runtime.DeepseekV41Runtime",
+                "_target_": f"{adapter}.processor.DeepseekV41Runtime",
                 "compress_ratios": [2],
             },
         },

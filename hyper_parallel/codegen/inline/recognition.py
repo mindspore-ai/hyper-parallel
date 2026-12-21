@@ -143,9 +143,12 @@ def family_from_target(target: str | None) -> str | None:
 
 
 def adapter_path_parts(target: str | None) -> bool:
-    """Whether a target lives under the ``models/<family>/adapter`` convention."""
-    parts = (target or "").split(".")
-    return len(parts) >= 4 and parts[:2] == ["hyper_parallel", "models"] and parts[3] == "adapter"
+    """Return whether the target belongs to a model-owned replacement package."""
+    parts = (target or "").replace(":", ".", 1).split(".")
+    return (
+        len(parts) >= 4 and parts[:2] == ["hyper_parallel", "models"]
+        and parts[3] in {"adapter", "components"}
+    )
 
 
 def replacement_target(factory: Any) -> ReplacementTarget | None:
