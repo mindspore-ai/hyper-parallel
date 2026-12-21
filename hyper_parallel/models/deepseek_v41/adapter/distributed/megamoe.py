@@ -27,6 +27,7 @@ from transformers.activations import ACT2FN
 
 from hyper_parallel.components.checkpoint.weight_conversion import Reshape, Transpose, WeightConverter
 from hyper_parallel.core.dtensor.dtensor import DTensor
+from hyper_parallel.models.deepseek_v41.adapter.distributed.chunk_moe import ChunkMoE
 from hyper_parallel.models.replacement import module_replacement
 
 if TYPE_CHECKING:
@@ -102,7 +103,7 @@ class DeepseekV41MegaMoeExperts(nn.Module):
             if self.expert_2d:
                 weight = weight.flatten(0, 1)
             self.register_parameter(name, nn.Parameter(weight, requires_grad=parameter.requires_grad))
-        self._executor: MegaMoeExperts | None = None
+        self._executor: MegaMoeExperts | ChunkMoE | None = None
         self.train(module.training)
 
     def reset_parameters(self) -> None:
@@ -124,17 +125,26 @@ class DeepseekV41MegaMoeExperts(nn.Module):
         """Describe the independent matrices for optimizers using flat storage."""
         return self._native_weight_shapes.copy() if self.expert_2d else {}
 
-    def configure(self, ep_group: Any, top_k: int) -> None:
+    def configure(self, ep_group: Any, top_k: int, *, chunk_moe_pieces: int = 0) -> None:
         """Bind the EP mesh and routing width after model replacement.
 
         Args:
             ep_group: Ordered EP process group, including a subgroup of the training world.
             top_k: Number of selected experts per token.
+            chunk_moe_pieces: Number of balanced benchmark segments, zero for native execution.
         """
         if self._executor is not None:
             raise RuntimeError("Cannot reconfigure an active MegaMoe expert executor")
         if self.expert_2d and self.global_experts % dist.get_world_size(ep_group):
             raise ValueError("Flat MegaMoe weights require an equal number of complete experts per EP rank")
+        if chunk_moe_pieces:
+            if self.dispatch_mode != "push" or not self.expert_2d or not self.apply_probs_before_fc2:
+                raise ValueError("Chunk MoE requires push, expert_2d and apply_probs_before_fc2")
+            if self.swiglu_limit < torch.finfo(torch.bfloat16).max:
+                raise ValueError("Chunk MoE requires unclipped SwiGLU")
+            self._executor = ChunkMoE(ep_group, top_k, self.global_experts, self.hidden_size,
+                                      self.intermediate_size, chunk_moe_pieces)
+            return
         # Multicore is optional for the default native-EP replacement provider.
         from hyper_multicore import MegaMoeExperts, SwiGLUParameters  # pylint: disable=C0415
         from hyper_multicore.experimental import MegaMoeTuningOptions  # pylint: disable=C0415
@@ -144,7 +154,9 @@ class DeepseekV41MegaMoeExperts(nn.Module):
             try:
                 from hyper_multicore import MegaMoeNumericsOptions  # pylint: disable=C0415
             except ImportError as exc:
-                raise RuntimeError("apply_probs_before_fc2 requires HyperMulticore with MegaMoeNumericsOptions") from exc
+                raise RuntimeError(
+                    "apply_probs_before_fc2 requires HyperMulticore with MegaMoeNumericsOptions"
+                ) from exc
             numerics_kwargs["numerics_options"] = MegaMoeNumericsOptions(apply_probs_before_fc2=True)
 
         self._executor = MegaMoeExperts(
@@ -159,13 +171,13 @@ class DeepseekV41MegaMoeExperts(nn.Module):
             **numerics_kwargs,
         )
 
-    def forward(self, hidden_states: torch.Tensor, top_k_index: torch.Tensor,
+    def forward(self, hidden_states: torch.Tensor, top_k_index: torch.Tensor | None,
                 top_k_weights: torch.Tensor) -> torch.Tensor:
         """Execute with the current parameters supplied by FSDP unshard hooks.
 
         Args:
             hidden_states: Token states before any EP dispatch.
-            top_k_index: Global expert IDs selected by the unchanged router.
+            top_k_index: Global expert IDs, or None for implicit balanced Chunk MoE destinations.
             top_k_weights: Differentiable router weights, including source scaling.
 
         Returns:
@@ -180,6 +192,10 @@ class DeepseekV41MegaMoeExperts(nn.Module):
             # FSDP has restored the complete EP-local experts. Keeping this as a view
             # lets autograd accumulate gradients directly in the registered flat layout.
             weights.append(weight.view(-1, rows, cols) if self.expert_2d else weight)
+        if isinstance(self._executor, ChunkMoE):
+            if top_k_index is not None:
+                raise ValueError("Chunk MoE cannot consume dynamic expert indices")
+            return self._executor(hidden_states, top_k_weights, *weights)
         return self._executor(hidden_states, top_k_index, top_k_weights, expert_weights=tuple(weights))
 
     @staticmethod
@@ -195,6 +211,10 @@ class DeepseekV41MegaMoeExperts(nn.Module):
         executors = [module._executor for module in experts]  # pylint: disable=protected-access
         if any(executor is None for executor in executors):
             raise RuntimeError("Configure every expert before sharing execution resources")
+        ChunkMoE.share_workspace([executor for executor in executors if isinstance(executor, ChunkMoE)])
+        executors = [executor for executor in executors if not isinstance(executor, ChunkMoE)]
+        if not executors:
+            return
         # Import only when explicitly sharing configured MegaMoe executors.
         from hyper_multicore import MegaMoeExperts  # pylint: disable=C0415
 

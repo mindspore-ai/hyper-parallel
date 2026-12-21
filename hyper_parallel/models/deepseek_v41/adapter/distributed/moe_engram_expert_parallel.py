@@ -427,6 +427,7 @@ def deepseek_v41_megamoe_compute_fn(
         *, module: Any, mesh: Any, tp_mesh: Any, cp_mesh: Any, ep_mesh: Any,
         fix_router: bool = False,
         selective_expert_recompute: bool = False,
+        chunk_moe_pieces: int = 0,
 ) -> Callable:
     """Bind a declaratively replaced expert module to the full EP mesh.
 
@@ -445,6 +446,8 @@ def deepseek_v41_megamoe_compute_fn(
             pure throughput runs can disable both router coefficients.
         selective_expert_recompute: Use the optional BF16 activation-only
             backend during non-reentrant replay. Requires reproducible routing.
+        chunk_moe_pieces: Benchmark-only equal-size AllToAll pipeline for the balanced
+            router. Zero keeps the original MegaMoE executor.
 
     Returns:
         The local compute callable matching the source forward signature.
@@ -458,6 +461,11 @@ def deepseek_v41_megamoe_compute_fn(
         raise TypeError("MegaMoe compute requires the DeepseekV41MegaMoeExperts module replacement")
     if not isinstance(selective_expert_recompute, bool):
         raise TypeError("selective_expert_recompute must be a bool")
+    if (isinstance(chunk_moe_pieces, bool) or not isinstance(chunk_moe_pieces, int)
+            or chunk_moe_pieces not in (0, 1, 2, 4, 8)):
+        raise ValueError("chunk_moe_pieces must be 0, 1, 2, 4 or 8")
+    if chunk_moe_pieces and (not fix_router or selective_expert_recompute):
+        raise ValueError("Chunk MoE requires fix_router=True and selective_expert_recompute=False")
     replay_backend = _load_merged_output(module.experts) if selective_expert_recompute else None
     if _swiglu_limit(module.shared_experts.limit) != module.experts.swiglu_limit:
         raise ValueError("Routed and shared experts must have the same swiglu_limit")
@@ -473,7 +481,12 @@ def deepseek_v41_megamoe_compute_fn(
     if dist.is_initialized() and dist.get_world_size(ep_group) != ep_size:
         raise ValueError("MegaMoe EP mesh and process group sizes must match")
     sequence_groups = _configure_router_statistics(module.gate, mesh, tp_mesh, cp_mesh)
-    module.experts.configure(ep_group, module.gate.top_k)
+    if chunk_moe_pieces:
+        if ep_size != 128 or tp_size != 1 or module.gate.num_experts != module.experts.global_experts:
+            raise ValueError("Chunk MoE requires EP128, TP1 and matching gate and expert counts")
+        module.experts.configure(ep_group, module.gate.top_k, chunk_moe_pieces=chunk_moe_pieces)
+    else:
+        module.experts.configure(ep_group, module.gate.top_k)
 
     def compute_fn(
             module: Any, hidden_states: torch.Tensor,
@@ -518,6 +531,11 @@ def deepseek_v41_megamoe_compute_fn(
                 router_num_sequences=router_num_sequences, sequence_partition_groups=sequence_groups,
             )
 
+        if chunk_moe_pieces:
+            # The permutation encodes exactly the balanced destinations from _resolve_router.
+            # Run the real gate once to preserve auxiliary losses and differentiable scores.
+            _, weights = router_fn(module, hidden_states)
+            return module.experts(hidden_states, None, weights) + module.shared_experts(hidden_states)
         indices, weights = _resolve_router(router_fn, fix_router=fix_router, ep_size=ep_size)(module, hidden_states)
         if replay_backend is not None:
             return _merge_checkpoint_experts(module, hidden_states, indices, weights, replay_backend)
