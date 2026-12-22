@@ -16,6 +16,7 @@
 from datetime import timedelta
 from typing import Any, Optional, Union
 import dataclasses
+import os
 from collections import OrderedDict
 
 import numpy as np
@@ -823,7 +824,11 @@ class MindSporePlatform(Platform):
             return device_handle.device_context.cpu.device_count()
         if device_type == "gpu":
             return device_handle.device_context.gpu.device_count()
-        return device_handle.device_context.ascend.device_count()
+        count = device_handle.device_context.ascend.device_count()
+        # Dryrun has a virtual Ascend device but no physical devices to enumerate.
+        if count == 0 and os.environ.get("MS_SIMULATION_LEVEL") == "1":
+            return 1
+        return count
 
     @staticmethod
     def get_rng_state(device=None, device_handle=None):
@@ -1820,10 +1825,11 @@ class MindSporePlatform(Platform):
         return swap_wrapper(module, policy_fn=policy_fn, group_swap=group_swap)
 
     @staticmethod
-    def swap_tensor_wrapper(target, tag=None, group_swap=False):
+    def swap_tensor_wrapper(target: Any, tag: Optional[str] = None, group_swap: bool = False,
+                            *, pinned_pool: Optional[Any] = None) -> Any:
         # pylint: disable=C0415
         from hyper_parallel.platform.mindspore.activation_checkpoint.activation_swap import swap_tensor_wrapper
-        return swap_tensor_wrapper(target, tag=tag, group_swap=group_swap)
+        return swap_tensor_wrapper(target, tag=tag, group_swap=group_swap, pinned_pool=pinned_pool)
 
     @staticmethod
     def get_class_activation_wrapper():
