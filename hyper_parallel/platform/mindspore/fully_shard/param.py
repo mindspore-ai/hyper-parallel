@@ -13,8 +13,9 @@
 # limitations under the License.
 # ============================================================================
 """HSDP parameter"""
+import math
 from typing import Callable, List, Optional, Tuple, Union, cast
-import itertools
+
 import mindspore as ms
 from mindspore import nn
 from mindspore.common.api import _no_grad
@@ -200,6 +201,9 @@ class MindSporeHSDPParamV2(HSDPParamV2):
         self._init_group_infos()
         self._save_backward_hooks(param)
         self.all_gather_outputs: List[ms.Tensor] = []
+        self._unpacked_buffer: Optional[ms.Tensor] = None
+        self._gather_alloc_stream = None
+        self._unpack_alloc_stream = None
         self.unsharded_accumulated_grad = None
         self._unsharded_param: Optional[Parameter] = None
         self._param_fqn: Optional[str] = None
@@ -449,14 +453,10 @@ class MindSporeHSDPParamV2(HSDPParamV2):
             self._sharded_local_tensor,
             self.shard_world_size if self.is_sharded else 1,
         )
-        unsharded_param = unpack_from_all_gather(unsharded_tensor, plan)
         if plan.pack_kind == "chunk_cat_non_dim0":
-            # Unpacking by concatenation materializes a separate full tensor.
-            # Keep the persistent parameter on the managed gather storage so
-            # reshard releases it and backward reuses the same storage identity.
-            view = unsharded_tensor.view(plan.unpacked_shape)
-            copy_without_bumping_version(view, unsharded_param)
-            unsharded_param = view
+            unsharded_param = self._unpack_into_buffer(unsharded_tensor, plan)
+        else:
+            unsharded_param = unpack_from_all_gather(unsharded_tensor, plan)
         if getattr(self, "_orig_param_is_dtensor", False):
             unsharded_param = DTensor.from_local(
                 unsharded_param,
@@ -464,6 +464,46 @@ class MindSporeHSDPParamV2(HSDPParamV2):
                 self._orig_dtensor_placements,
             )
         return unsharded_param
+
+    @staticmethod
+    def _buffer_stream(tensor):
+        return None if tensor.device.startswith("CPU") else ms.runtime.current_stream()
+
+    @staticmethod
+    def _release_buffer(tensor, owner_stream):
+        storage = tensor.untyped_storage()
+        if not storage.size():
+            return
+        if owner_stream is not None:
+            consumer = ms.runtime.current_stream()
+            if consumer != owner_stream:
+                owner_stream.wait_stream(consumer)
+        storage.resize_(0)
+
+    def _unpack_into_buffer(self, packed, plan):
+        """Write rank-major chunks directly into stable parameter storage."""
+        shape = plan.unpacked_shape
+        rows = math.prod(shape[:plan.shard_dim])
+        if rows == 1 or packed.numel() == 0:
+            # Without a row boundary the packed order is already correct.
+            return packed.view(shape)
+        if self._unpacked_buffer is None:
+            self._unpacked_buffer = ms.mint.empty_like(packed).view(shape)
+        out = self._unpacked_buffer
+        if out.shape != shape or out.dtype != packed.dtype or out.numel() != packed.numel():
+            raise RuntimeError("The unsharded parameter layout changed between all-gathers")
+        storage = out.untyped_storage()
+        if storage.size() == 0:
+            storage.resize_(out.numel() * out.itemsize)
+        self._unpack_alloc_stream = self._buffer_stream(out)
+
+        # MindSpore cat has no out argument. Fold the dimensions before the
+        # shard axis into rows and transpose only the rank and row axes.
+        width = math.prod(shape[plan.shard_dim:]) // plan.world_size
+        source = packed.view(plan.world_size, rows, width).swapaxes(0, 1)
+        copy_without_bumping_version(out.view(rows, plan.world_size, width), source)
+        self._release_buffer(packed, self._gather_alloc_stream)
+        return out
 
     def to_sharded(self) -> None:
         if not self.uses_param_shard and self._unsharded_param is not None:
@@ -546,13 +586,17 @@ class MindSporeHSDPParamV2(HSDPParamV2):
             if storage.size() != expected_size:
                 storage.resize_(expected_size)
 
+        # The communication buffer may be allocated during prefetch on a
+        # different stream from the one that consumes it during unpack.
+        placement = getattr(self, "hsdp_placement", None)
+        if self.all_gather_outputs and placement is not None and placement.dim != 0:
+            self._gather_alloc_stream = self._buffer_stream(self.all_gather_outputs[0])
+
     def free_unsharded_param(self) -> None:
-        for tensor in itertools.chain(
-            self.all_gather_outputs
-        ):
-            storage = tensor.untyped_storage()
-            if storage.size() != 0:
-                storage.resize_(0)
+        for tensor in self.all_gather_outputs:
+            self._release_buffer(tensor, self._gather_alloc_stream)
+        if self._unpacked_buffer is not None:
+            self._release_buffer(self._unpacked_buffer, self._unpack_alloc_stream)
 
     @property
     def all_gather_inputs(self) -> list[ms.Tensor]:
