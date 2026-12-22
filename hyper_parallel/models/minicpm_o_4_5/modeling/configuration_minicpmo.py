@@ -228,10 +228,13 @@ class MiniCPMOConfig(Qwen3Config):
         init_audio=True,
         init_tts=True,
         duplex_text_loss_weight=1.0,
-        duplex_yield_loss_weight=0.5,
+        duplex_yield_loss_weight=0.1,
         duplex_yield_pos_weight=20.0,
         duplex_listen_token_id=151705,
         duplex_speak_token_id=151706,
+        duplex_streaming=True,
+        duplex_chunk_size=128,
+        duplex_bptt=4,
         **kwargs,
     ):
         self.use_cache = use_cache
@@ -254,6 +257,9 @@ class MiniCPMOConfig(Qwen3Config):
         self.duplex_yield_pos_weight = duplex_yield_pos_weight
         self.duplex_listen_token_id = duplex_listen_token_id
         self.duplex_speak_token_id = duplex_speak_token_id
+        self.duplex_streaming = duplex_streaming
+        self.duplex_chunk_size = duplex_chunk_size
+        self.duplex_bptt = duplex_bptt
 
         if slice_config is None:
             self.slice_config = MiniCPMVSliceConfig(max_slice_nums=1)

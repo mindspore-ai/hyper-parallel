@@ -120,10 +120,15 @@ bash hyper_parallel/models/minicpm_o_4_5/recipes/run.sh
   时间戳映射到音频 token step；80 ms 的 `yield_labels` 重采样到 100 ms 网格（窗口内任一帧为
   `1` 则目标为 `1`，全部为 `-1` 时 mask 掉），无法覆盖的尾帧保持 masked。
 - 每个样本被序列化为 `prompt + (audio_token, output_tokens) *`；文本 token 用标准因果
-  next-token CE，每个音频 token 位置的 LLM hidden state 用现有词表的 `<|listen|>` /
-  `<|speak|>` 两行 logits 之差作为 yield 决策 logit，与重采样后的 yield 标签做带
-  `duplex_yield_pos_weight` 的 BCE。`duplex_yield_loss_weight` 控制 yield 损失权重；这些
-  值通过 `config_overrides` 进入模型配置。
+  next-token CE（支持逐 token `duplex_frame_weights` 加权），每个音频 token 位置的 LLM
+  hidden state 用现有词表的 `<|listen|>` / `<|speak|>` 两行 logits 之差作为 yield 决策
+  logit，与重采样后的 yield 标签做带 `duplex_yield_pos_weight` 的 BCE。
+- 默认按 `duplex_chunk_size: 128` 分块执行流式 forward，跨块携带
+  `_ChunkSnapshotCache` 中的 KV cache，并按 `duplex_bptt: 4` 窗口做 truncated BPTT
+  （窗口边界 detach cache 与上一步 hidden，同时保留 cache 历史值）；文本损失按
+  window mean 与 token 数加权聚合。`duplex_streaming: false` 可回退整序列单次 forward
+  便于对比。`duplex_yield_loss_weight: 0.1` 控制 yield 损失权重，这些值通过
+  `config_overrides` 进入模型配置。
 
 启动：
 
@@ -132,9 +137,14 @@ bash hyper_parallel/models/minicpm_o_4_5/recipes/run_duplex.sh
 ```
 
 将 `recipes/train_duplex.yaml` 中的 checkpoint、processor 和 `data_path` 占位符替换为本地
-路径。该配方复用单机 FSDP2（TP=CP=EP=PP=1），`max_steps: 16` 为短流程 bring-up。
+路径。该配方复用单机 FSDP2（TP=CP=EP=PP=1），并按 duplex_stream 对齐使用 FP32 初始化、
+关闭参数 offload、开启 `comm_fusion`、weight decay 0.01、warmup 1；`max_steps: 16` 为短流程
+bring-up。
 `duplex_dataset.py` 仅索引对齐样本（`timing_status=training_aligned`、非零
 `sampling_weight`），按 parquet 行组懒加载，不会一次性把整份 FLAC 音频载入内存。
+当前 p000 数据的监督族为 assistant 文本 CE 与 yield 决策 BCE（逐 token 支持
+`duplex_frame_weights`）；p000 的 `timeline_slots` 不含 audio-code 目标，因此未启用
+audio-code 监督族。
 
 ## 验证说明
 
@@ -145,6 +155,8 @@ bash hyper_parallel/models/minicpm_o_4_5/recipes/run_duplex.sh
 - `HyperAutoModelForMultimodalLM.from_config` 能构建注册的本地模型并重建派生 buffer；
 - 数据 transform 的 assistant-only label 掩码与 padding、collator 的逐样本列表和变长音频对齐。
 - 全双工 transform / collator 的 80ms→100ms 时间线、yield 重采样和 padding；
+- 全双工流式 chunk（含 KV cache/BPTT detach）前向/反向，以及与整序列 forward 的损失
+  等价性；
 - 全双工前向/反向能同时训练 LLM、音频编码器以及 `<|listen|>`/`<|speak|>` yield 控制行。
 
 未在真实 9B checkpoint 与 8 卡 Ascend NPU 上运行精度/性能对比；完整模型数值验收与

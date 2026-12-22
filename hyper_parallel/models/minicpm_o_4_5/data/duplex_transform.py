@@ -286,21 +286,24 @@ class MiniCPMODuplexTransform(OmniDataTransform):
 
     def _output_timeline(
             self, turns: Any, sample_rate: int, audio_tokens: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Convert timestamped assistant tokens into per-audio-token step targets."""
         events = self._collect_events(turns, sample_rate)
         ids: list[int] = []
         labels: list[int] = []
         steps: list[int] = []
+        frame_weights: list[float] = []
         for token_time, _, token_id, supervised in events:
             step = int(token_time / AUDIO_TOKEN_SECONDS)
             steps.append(min(max(step, 0), audio_tokens - 1))
             ids.append(token_id)
             labels.append(token_id if supervised else -100)
+            frame_weights.append(1.0 if supervised else 0.0)
         return (
             torch.tensor(ids, dtype=torch.long),
             torch.tensor(labels, dtype=torch.long),
             torch.tensor(steps, dtype=torch.long),
+            torch.tensor(frame_weights, dtype=torch.float32),
         )
 
     @staticmethod
@@ -332,7 +335,7 @@ class MiniCPMODuplexTransform(OmniDataTransform):
         if audio_tokens <= 0:
             raise ValueError("EmiliaDuplex sample produced zero audio tokens")
         prompt_ids = self._prompt_ids(sample.get("language", "zh"))
-        output_ids, output_labels, output_steps = self._output_timeline(
+        output_ids, output_labels, output_steps, frame_weights = self._output_timeline(
             sample.get("turns"), int(sample.get("sample_rate_hz") or self.sample_rate), audio_tokens,
         )
         yield_labels, yield_mask = self._yield_targets(
@@ -343,6 +346,7 @@ class MiniCPMODuplexTransform(OmniDataTransform):
             "duplex_output_ids": output_ids,
             "duplex_output_labels": output_labels,
             "duplex_output_steps": output_steps,
+            "duplex_frame_weights": frame_weights,
             "duplex_yield_labels": yield_labels,
             "duplex_yield_mask": yield_mask,
             "audio_features": audio_features,

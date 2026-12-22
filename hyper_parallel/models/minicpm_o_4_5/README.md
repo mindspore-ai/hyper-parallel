@@ -112,10 +112,15 @@ short bring-up run, not numerical acceptance.
   onto the 100 ms grid (positive if any covered frame is `1`, masked when all covered frames are
   `-1`).
 - each sample is serialized as `prompt + (audio_token, output_tokens)*`: text tokens use causal
-  next-token CE, while the LLM hidden state at every audio token scores the existing
-  `<|listen|>` / `<|speak|>` vocabulary rows and applies a pos-weighted BCE against the yield
-  target. `duplex_yield_loss_weight` / `duplex_yield_pos_weight` are passed through
-  `config_overrides`.
+  next-token CE with optional per-token `duplex_frame_weights`, while the LLM hidden state at
+  every audio token scores the existing `<|listen|>` / `<|speak|>` vocabulary rows and applies
+  a pos-weighted BCE against the yield target.
+- by default the sequence is processed in `duplex_chunk_size: 128` chunks with a persistent
+  `_ChunkSnapshotCache` KV cache and `duplex_bptt: 4` truncated-BPTT windows (cache and previous
+  hidden are detached at window boundaries while cache history values are kept). Text loss is
+  aggregated from per-window means weighted by token counts. `duplex_streaming: false` falls
+  back to the single-pass padded forward for comparison; `duplex_yield_loss_weight: 0.1`
+  controls the yield family. These knobs are passed through `config_overrides`.
 
 Launch:
 
@@ -124,9 +129,13 @@ bash hyper_parallel/models/minicpm_o_4_5/recipes/run_duplex.sh
 ```
 
 Replace the checkpoint, processor, and `data_path` placeholders in `recipes/train_duplex.yaml`
-with local paths. The recipe uses single-node FSDP2 (TP=CP=EP=PP=1); `max_steps: 16` is a short
-bring-up. `duplex_dataset.py` indexes only aligned rows (`timing_status=training_aligned`,
-non-zero `sampling_weight`) and lazily reads one parquet row group at a time.
+with local paths. The recipe uses single-node FSDP2 (TP=CP=EP=PP=1) aligned with duplex_stream:
+FP32 initialization, parameter offload disabled, `comm_fusion` enabled, weight decay 0.01 and
+warmup 1; `max_steps: 16` is a short bring-up. `duplex_dataset.py` indexes only aligned rows
+(`timing_status=training_aligned`, non-zero `sampling_weight`) and lazily reads one parquet row
+group at a time. The p000 shards supervise assistant text CE plus yield decision BCE (with
+per-token `duplex_frame_weights`); they carry no audio-code targets, so the audio-code CE
+family is not enabled.
 
 ## Validation status
 
@@ -135,6 +144,8 @@ with vision/audio/text gradient paths, `HyperAutoModelForMultimodalLM.from_confi
 derived-buffer rebuild, assistant-only label masking/padding, and collator audio alignment.
 
 - full-duplex transform/collator timeline construction, yield resampling, and padding;
+- chunked streaming forward/backward with KV cache/BPTT detachment and loss equivalence to
+  the full-sequence forward;
 - full-duplex forward/backward updating the LLM, audio encoder, and `<|listen|>`/`<|speak|>` rows.
 
 The real 9B checkpoint has not been run on an 8-device Ascend NPU; full numerical and

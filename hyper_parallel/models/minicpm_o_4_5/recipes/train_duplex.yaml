@@ -16,11 +16,14 @@ model:
   init_vision: true
   config_overrides:
     duplex_text_loss_weight: 1.0
-    duplex_yield_loss_weight: 0.5
+    duplex_yield_loss_weight: 0.1
     duplex_yield_pos_weight: 20.0
+    duplex_streaming: true
+    duplex_chunk_size: 128
+    duplex_bptt: 4
   validate_placement: false
 
-model_init_dtype: bfloat16
+model_init_dtype: float32
 
 training:
   epochs: 1
@@ -45,9 +48,10 @@ accelerator:
 
 fsdp_config:
   dp_shard_size: 8
-  enable_offload: true
+  enable_offload: false
   reshard_after_forward: true
   reshard_after_backward: true
+  comm_fusion: true
 
 mixed_precision:
   enabled: false
@@ -91,7 +95,7 @@ optimizer:
   no_decay_params: [bias, norm, ln_]
   adamw_config:
     adamw_lr: 1.0e-5
-    adamw_weight_decay: 0.0
+    adamw_weight_decay: 0.01
     adamw_betas: [0.9, 0.999]
     adamw_eps: 1.0e-8
 
@@ -99,7 +103,7 @@ lr_scheduler:
   _target_: hyper_parallel.components.optim.lr_scheduler.MultiLRScheduler
   lr_decay_style: cosine
   lr_config:
-    lr_warmup_steps: 0
+    lr_warmup_steps: 1
     min_lr: 0.0
 
 checkpoint:

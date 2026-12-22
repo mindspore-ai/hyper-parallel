@@ -124,6 +124,38 @@ from .utils import TTSStreamingGenerator
 logger = logging.getLogger(__name__)
 
 
+class _ChunkSnapshotCache:
+    """Streaming KV-cache holder with truncated-BPTT snapshot detachment.
+
+    The training stream carries ``DynamicCache`` state across 128-token chunks.
+    Every ``bptt`` chunks the cache tensors are snapshotted and detached so the
+    gradient only flows through the current window while inference still sees
+    the full streaming history.
+    """
+
+    def __init__(self):
+        self.cache = DynamicCache()
+
+    def get(self):
+        """Return the live cache for the next model call."""
+        return self.cache
+
+    def set(self, cache):
+        """Store the cache returned by the model."""
+        self.cache = cache
+
+    def detach(self):
+        """Keep cache values while cutting their autograd history."""
+        layers = []
+        for layer in getattr(self.cache, "layers", []):
+            keys = getattr(layer, "keys", None)
+            values = getattr(layer, "values", None)
+            if keys is None or values is None:
+                continue
+            layers.append((keys.detach(), values.detach()))
+        self.cache = DynamicCache(ddp_cache_data=layers) if layers else DynamicCache()
+
+
 class MiniCPMOPreTrainedModel(Qwen3PreTrainedModel):
     config_class = MiniCPMOConfig
 
@@ -856,7 +888,7 @@ class MiniCPMO(MiniCPMOPreTrainedModel):
         "audio_bounds", "spk_bounds", "image_sizes",
         "duplex_prompt_ids", "duplex_prompt_lengths", "duplex_output_ids",
         "duplex_output_labels", "duplex_output_steps", "duplex_output_lengths",
-        "duplex_yield_labels", "duplex_yield_mask",
+        "duplex_yield_labels", "duplex_yield_mask", "duplex_frame_weights",
     )
 
     def forward(self, data=None, **kwargs):
@@ -905,19 +937,8 @@ class MiniCPMO(MiniCPMOPreTrainedModel):
             ], dim=0))
         return flattened
 
-    def _forward_duplex(self, data, **kwargs):
-        """Train the time-aligned full-duplex token/yield objective.
-
-        Each sample is serialized as ``prompt + (audio_token, output_tokens)*``.
-        The LLM hidden state after every audio token predicts the per-frame
-        yield decision by scoring the existing ``<|listen|>`` /
-        ``<|speak|>`` vocabulary rows; output tokens use the normal causal
-        next-token loss. Audio embeddings come from the same Whisper
-        encoder/projector used by standard MiniCPM-o audio understanding.
-        """
-        # lizard forgive
-        del kwargs
-        device = self.llm.model.embed_tokens.weight.device
+    def _build_duplex_sample_sequences(self, data, device):
+        """Serialize each sample as prompt + interleaved (audio_token, output_tokens)."""
         embed = self.llm.model.embed_tokens
         prompt_ids = data["duplex_prompt_ids"].to(device=device, dtype=torch.long)
         out_ids = data["duplex_output_ids"].to(device=device, dtype=torch.long)
@@ -929,15 +950,14 @@ class MiniCPMO(MiniCPMOPreTrainedModel):
             prompt_lengths = torch.full((prompt_ids.shape[0],), prompt_ids.shape[1], device=device)
         if out_lengths is None:
             out_lengths = torch.full((out_ids.shape[0],), out_ids.shape[1], device=device)
+        frame_weights = data.get("duplex_frame_weights")
+        if frame_weights is not None:
+            frame_weights = frame_weights.to(device=device, dtype=torch.float32)
         audio_embeds = self._duplex_audio_embeddings(data)
         prompt_embeds = embed(prompt_ids)
         out_embeds = embed(out_ids)
         batch_size = prompt_ids.shape[0]
-        sample_embeds = []
-        sample_labels = []
-        audio_positions = []
-        audio_targets = []
-        audio_masks = []
+        samples = []
         yield_labels = data["duplex_yield_labels"].float()
         yield_mask = data["duplex_yield_mask"].bool()
         for b in range(batch_size):
@@ -948,36 +968,99 @@ class MiniCPMO(MiniCPMOPreTrainedModel):
             ta = audio_b.shape[0]
             parts = [prompt_embeds[b, :p_len]]
             labels_parts = [torch.full((p_len,), -100, dtype=torch.long, device=device)]
+            weights_parts = [torch.zeros((p_len,), dtype=torch.float32, device=device)]
             positions_b = []
             current_len = p_len
             ptr = 0
             for step in range(ta):
                 parts.append(audio_b[step:step + 1])
                 labels_parts.append(torch.full((1,), -100, dtype=torch.long, device=device))
+                weights_parts.append(torch.zeros((1,), dtype=torch.float32, device=device))
                 positions_b.append(current_len)
                 current_len += 1
                 while ptr < o_len and step_list[ptr] <= step:
                     parts.append(out_embeds[b, ptr:ptr + 1])
-                    labels_parts.append(out_labels[b, ptr:ptr + 1])
+                    label = out_labels[b, ptr:ptr + 1]
+                    labels_parts.append(label)
+                    if frame_weights is not None:
+                        weight = frame_weights[b, ptr:ptr + 1]
+                    else:
+                        weight = (label != -100).float()
+                    weights_parts.append(torch.where(label != -100, weight, torch.zeros_like(weight)))
                     current_len += 1
                     ptr += 1
             if ptr < o_len:
                 parts.append(out_embeds[b, ptr:o_len])
-                labels_parts.append(out_labels[b, ptr:o_len])
-            sample_embeds.append(torch.cat(parts, dim=0))
-            sample_labels.append(torch.cat(labels_parts, dim=0))
-            audio_positions.append(torch.tensor(positions_b, dtype=torch.long, device=device))
+                label = out_labels[b, ptr:o_len]
+                labels_parts.append(label)
+                if frame_weights is not None:
+                    weight = frame_weights[b, ptr:o_len]
+                else:
+                    weight = (label != -100).float()
+                weights_parts.append(torch.where(label != -100, weight, torch.zeros_like(weight)))
             limit = min(ta, yield_labels.shape[1])
-            audio_targets.append(yield_labels[b, :limit])
-            audio_masks.append(yield_mask[b, :limit])
+            samples.append({
+                "embeds": torch.cat(parts, dim=0),
+                "labels": torch.cat(labels_parts, dim=0),
+                "weights": torch.cat(weights_parts, dim=0),
+                "audio_positions": torch.tensor(positions_b, dtype=torch.long, device=device),
+                "audio_targets": yield_labels[b, :limit],
+                "audio_mask": yield_mask[b, :limit],
+            })
+        return samples
+
+    def _forward_duplex(self, data, **kwargs):
+        """Train the time-aligned full-duplex token/yield objective.
+
+        Each sample is serialized as ``prompt + (audio_token, output_tokens)*``.
+        The LLM hidden state after every audio token predicts the per-frame
+        yield decision by scoring the existing ``<|listen|>`` /
+        ``<|speak|>`` vocabulary rows; output tokens use the normal causal
+        next-token loss. Audio embeddings come from the same Whisper
+        encoder/projector used by standard MiniCPM-o audio understanding.
+
+        The default path streams the sequence in 128-token chunks with a
+        persistent KV cache and ``bptt=4`` truncated-BPTT windows, matching
+        the full-duplex streaming inference shape. Setting
+        ``duplex_streaming=False`` keeps the single-pass padded forward.
+        """
+        # lizard forgive
+        del kwargs
+        device = self.llm.model.embed_tokens.weight.device
+        samples = self._build_duplex_sample_sequences(data, device)
+        if bool(getattr(self.config, "duplex_streaming", True)):
+            return self._forward_duplex_stream(samples, device)
+        return self._forward_duplex_full(samples, device)
+
+    def _duplex_final_loss(self, text_loss, yield_loss, extra_metrics=None):
+        """Combine the supervised families with configurable weights."""
+        text_weight = float(getattr(self.config, "duplex_text_loss_weight", 1.0))
+        yield_weight = float(getattr(self.config, "duplex_yield_loss_weight", 0.1))
+        total_loss = text_weight * text_loss + yield_weight * yield_loss
+        metrics = {
+            "duplex_text_loss": text_loss.detach().float(),
+            "duplex_yield_loss": yield_loss.detach().float(),
+        }
+        if extra_metrics:
+            metrics.update(extra_metrics)
+        return ModelOutput(loss=total_loss, extra_metrics=metrics)
+
+    def _forward_duplex_full(self, samples, device):
+        """Single-pass padded forward retained for non-streaming comparisons."""
+        batch_size = len(samples)
+        sample_embeds = [sample["embeds"] for sample in samples]
+        sample_labels = [sample["labels"] for sample in samples]
+        sample_weights = [sample["weights"] for sample in samples]
         lengths = torch.tensor(
             [embedding.shape[0] for embedding in sample_embeds], dtype=torch.long, device=device,
         )
         max_len = int(lengths.max().item())
         inputs_embeds = torch.nn.utils.rnn.pad_sequence(sample_embeds, batch_first=True, padding_value=0.0)
         labels = torch.full((batch_size, max_len), -100, dtype=torch.long, device=device)
+        weights = torch.zeros((batch_size, max_len), dtype=torch.float32, device=device)
         for b, label_b in enumerate(sample_labels):
             labels[b, :label_b.numel()] = label_b
+            weights[b, :sample_weights[b].numel()] = sample_weights[b]
         attention_mask = (
             torch.arange(max_len, device=device).unsqueeze(0) < lengths.unsqueeze(1)
         ).long()
@@ -993,25 +1076,28 @@ class MiniCPMO(MiniCPMOPreTrainedModel):
         )
         hidden = outputs.last_hidden_state
         shift_labels = labels[:, 1:]
-        valid = shift_labels.ne(-100)
+        shift_weights = weights[:, 1:]
+        valid = shift_labels.ne(-100) & (shift_weights > 0)
         if bool(valid.any()):
             text_logits = self.llm.lm_head(hidden[:, :-1][valid])
-            text_loss = nn.functional.cross_entropy(
-                text_logits.float(), shift_labels[valid], reduction="mean",
+            per_token = nn.functional.cross_entropy(
+                text_logits.float(), shift_labels[valid], reduction="none",
             )
+            selected_weights = shift_weights[valid].float()
+            text_loss = (per_token * selected_weights).sum() / selected_weights.sum().clamp_min(1e-8)
         else:
             text_loss = hidden.sum() * 0.0
         yield_hidden_parts = []
         yield_target_parts = []
         yield_mask_parts = []
-        for b in range(batch_size):
-            positions_b = audio_positions[b]
-            n = min(positions_b.numel(), audio_targets[b].numel())
+        for b, sample in enumerate(samples):
+            positions_b = sample["audio_positions"]
+            n = min(positions_b.numel(), sample["audio_targets"].numel())
             if n == 0:
                 continue
             yield_hidden_parts.append(hidden[b, positions_b[:n]])
-            yield_target_parts.append(audio_targets[b][:n])
-            yield_mask_parts.append(audio_masks[b][:n])
+            yield_target_parts.append(sample["audio_targets"][:n])
+            yield_mask_parts.append(sample["audio_mask"][:n])
         if yield_hidden_parts:
             yield_logits = self._duplex_yield_logits(torch.cat(yield_hidden_parts, dim=0))
             yield_target = torch.cat(yield_target_parts, dim=0)
@@ -1028,16 +1114,105 @@ class MiniCPMO(MiniCPMOPreTrainedModel):
                 yield_loss = hidden.sum() * 0.0
         else:
             yield_loss = hidden.sum() * 0.0
-        text_weight = float(getattr(self.config, "duplex_text_loss_weight", 1.0))
-        yield_weight = float(getattr(self.config, "duplex_yield_loss_weight", 0.5))
-        total_loss = text_weight * text_loss + yield_weight * yield_loss
-        return ModelOutput(
-            loss=total_loss,
-            extra_metrics={
-                "duplex_text_loss": text_loss.detach().float(),
-                "duplex_yield_loss": yield_loss.detach().float(),
-            },
+        return self._duplex_final_loss(text_loss, yield_loss)
+
+    def _forward_duplex_stream(self, samples, device):
+        """Chunked streaming forward with KV-cache snapshots and BPTT windows."""
+        # lizard forgive
+        chunk_size = int(getattr(self.config, "duplex_chunk_size", 128))
+        bptt = int(getattr(self.config, "duplex_bptt", 4))
+        if chunk_size <= 0 or bptt <= 0:
+            raise ValueError("duplex_chunk_size and duplex_bptt must be positive")
+        pos_weight = torch.tensor(
+            float(getattr(self.config, "duplex_yield_pos_weight", 20.0)),
+            dtype=torch.float32, device=device,
         )
+        text_weighted_windows = []
+        text_window_weights = []
+        yield_sum = None
+        yield_count = 0
+        for sample in samples:
+            embeds = sample["embeds"]
+            labels = sample["labels"]
+            weights = sample["weights"]
+            positions = sample["audio_positions"]
+            targets = sample["audio_targets"]
+            masks = sample["audio_mask"]
+            total_len = embeds.shape[0]
+            cache = _ChunkSnapshotCache()
+            prev_hidden = None
+            window_sum = None
+            window_weight = 0.0
+            for start in range(0, total_len, chunk_size):
+                end = min(start + chunk_size, total_len)
+                chunk_embeds = embeds[start:end].unsqueeze(0)
+                attention_mask = torch.ones((1, end), dtype=torch.long, device=device)
+                position_ids = torch.arange(start, end, dtype=torch.long, device=device).unsqueeze(0)
+                outputs = self.llm.model(
+                    input_ids=None,
+                    inputs_embeds=chunk_embeds,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    past_key_values=cache.get(),
+                    use_cache=True,
+                    return_dict=True,
+                )
+                hidden = outputs.last_hidden_state
+                cache.set(outputs.past_key_values)
+                if prev_hidden is None:
+                    pred_hidden = hidden[:, :-1]
+                    chunk_targets = labels[start + 1:end]
+                    chunk_weights = weights[start + 1:end]
+                else:
+                    pred_hidden = torch.cat([prev_hidden, hidden[:, :-1]], dim=1)
+                    chunk_targets = labels[start:end]
+                    chunk_weights = weights[start:end]
+                if pred_hidden.shape[1] > 0:
+                    valid = chunk_targets.ne(-100) & (chunk_weights > 0)
+                    if bool(valid.any()):
+                        logits = self.llm.lm_head(pred_hidden[0][valid])
+                        per_token = nn.functional.cross_entropy(
+                            logits.float(), chunk_targets[valid], reduction="none",
+                        )
+                        selected = chunk_weights[valid].float()
+                        chunk_sum = (per_token * selected).sum()
+                        window_sum = chunk_sum if window_sum is None else window_sum + chunk_sum
+                        window_weight += float(selected.sum().item())
+                pos_in_chunk = (positions >= start) & (positions < end)
+                if bool(pos_in_chunk.any()):
+                    local_positions = positions[pos_in_chunk] - start
+                    hidden_for_yield = hidden[0, local_positions]
+                    target_in_chunk = targets[pos_in_chunk]
+                    mask_in_chunk = masks[pos_in_chunk] & target_in_chunk.ge(0)
+                    if bool(mask_in_chunk.any()):
+                        yield_logits = self._duplex_yield_logits(hidden_for_yield[mask_in_chunk])
+                        chunk_yield = nn.functional.binary_cross_entropy_with_logits(
+                            yield_logits.float(), target_in_chunk[mask_in_chunk].float(),
+                            pos_weight=pos_weight, reduction="sum",
+                        )
+                        yield_sum = chunk_yield if yield_sum is None else yield_sum + chunk_yield
+                        yield_count += int(mask_in_chunk.sum().item())
+                prev_hidden = hidden[:, -1:]
+                boundary = (start // chunk_size + 1) % bptt == 0 or end == total_len
+                if boundary:
+                    if window_sum is not None and window_weight > 0:
+                        window_mean = window_sum / window_weight
+                        text_weighted_windows.append(window_mean * window_weight)
+                        text_window_weights.append(window_weight)
+                    window_sum = None
+                    window_weight = 0.0
+                    if end < total_len:
+                        cache.detach()
+                        prev_hidden = prev_hidden.detach()
+        if text_window_weights:
+            text_loss = torch.stack(text_weighted_windows).sum() / sum(text_window_weights)
+        else:
+            text_loss = samples[0]["embeds"].sum() * 0.0
+        if yield_count > 0:
+            yield_loss = yield_sum / yield_count
+        else:
+            yield_loss = samples[0]["embeds"].sum() * 0.0
+        return self._duplex_final_loss(text_loss, yield_loss)
 
     def _duplex_yield_logits(self, hidden_states):
         """Score ``<|listen|>`` against ``<|speak|>`` without materializing vocab logits."""

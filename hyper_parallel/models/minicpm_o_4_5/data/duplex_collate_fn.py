@@ -95,6 +95,13 @@ class MiniCPMODuplexCollator:
             [sample["duplex_output_labels"] for sample in model_samples], -100,
         )
         output_steps = _pad_1d([sample["duplex_output_steps"] for sample in model_samples], 0)
+        frame_weights = _pad_1d([
+            sample.get(
+                "duplex_frame_weights",
+                (sample["duplex_output_labels"] != -100).float(),
+            ).float()
+            for sample in model_samples
+        ], 0.0)
         prompt_lengths = torch.tensor(
             [int(sample["duplex_prompt_ids"].numel()) for sample in model_samples], dtype=torch.long,
         )
@@ -120,6 +127,7 @@ class MiniCPMODuplexCollator:
             "duplex_output_labels": output_labels,
             "duplex_output_steps": output_steps,
             "duplex_output_lengths": output_lengths,
+            "duplex_frame_weights": frame_weights,
             "duplex_yield_labels": yield_labels,
             "duplex_yield_mask": yield_mask,
             "audio_features": audio_features,
