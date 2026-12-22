@@ -98,7 +98,8 @@ plan_overrides:
           # 32768 / CP8 = 4096 local tokens. Top-6, EFS1, two guest slots. FSDP peer reads for forward, HCCL row prefetch for backward.
           device_route_token_bound: 4096
           placement_policy: bounded
-          replica_planner: k64_peer
+          replica_planner: moonep
+          weight_transport: peer
           device_route_receive_factor: 1.3
           cache_backward_weights: true
   - match: model.layers.*.mlp.gate

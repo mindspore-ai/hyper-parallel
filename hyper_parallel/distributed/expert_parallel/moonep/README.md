@@ -48,6 +48,31 @@ gradient delivery and before `optimizer.step()`. `close_module_runtimes(model)` 
 each service through its fixed owner. Every rank must execute the same model
 schedule, and local failures terminate the distributed job.
 
+## MoonEPDevicePlanner for BF16 and MXFP8 MegaMoE
+
+Select `replica_planner: moonep` and `placement_policy: bounded` on every
+managed FSDP expert. Weight transport is independent of placement. Use
+`weight_transport: hccl` on A3 BF16. The planner sees logical experts and
+current counts. A single layer control copy supplies both the HCCL splits and
+the compact physical INT32 counts for exact BF16 Push. The initial receive
+reservation uses the configured bound and factor, rounded to 128 rows.
+An unavailable device planner or failed placement stops the run. There is no
+fallback to the balanced HP planner. BF16 does not use MXFP8 axis caches.
+
+```yaml
+execution_backend: megamoe_managed
+execution_options:
+  precision: bf16
+  placement_policy: bounded
+  replica_planner: moonep
+  weight_transport: hccl
+  device_route_token_bound: 4096
+  device_route_receive_factor: 1.3
+```
+
+The old `k64` and `k64_peer` values remain aliases for `moonep` with
+`hccl` and `peer` respectively. NF stays on the HyperParallel planner.
+
 ## Bounded placement on A5
 
 The MegaMoE example `training_config_moonep_8p_bounded.yaml` uses managed FSDP
@@ -77,7 +102,7 @@ use the same FSDP weight and gradient path. Choose at most one.
   and keeps the shortest sequence achieving its best peak. Cuts use 64-row
   boundaries. This soft target can spend more copies to reduce compute tails.
   If the result exceeds the hard cap, the original bounded planner takes over.
-* `replica_planner: k64` uses `MoonEPDevicePlanner.bind_device` from HyperMulticore
+* `replica_planner: moonep` with `weight_transport: hccl` uses `MoonEPDevicePlanner.bind_device` from HyperMulticore
   for managed MegaMoE. It accepts
   different EP sizes and Top-K values. Expert ownership must divide evenly.
   Each rank may host between one and num_experts / ep_size guest slots.
@@ -92,8 +117,8 @@ use the same FSDP weight and gradient path. Choose at most one.
   rank order, keeping each logical expert's per-source quotas. Physical
   ordering and reduction groups may differ from fused HotReplica.
 
-* `replica_planner: k64_peer` selects automatic peer access for managed
-  MegaMoE. Both K64 options require `megamoe_managed`.
+* `weight_transport: peer` selects automatic peer access for managed
+  MXFP8 MegaMoE. Both device options require `megamoe_managed`.
 
 ### FSDP peer weights on Ascend 950
 

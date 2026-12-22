@@ -64,7 +64,7 @@ class TestReplicaPrefetch(unittest.TestCase):
                 if prefetched:
                     lease.quantized_home = homes
                 executor = SimpleNamespace(home_count=2, replica_capacity=2, cache_backward_weights=True,
-                                           replica_planner="k64")
+                                           replica_planner="moonep", weight_transport="hccl")
                 plan = SimpleNamespace(any_migration=True)
 
                 def exchange(binding, placement, tensors, slots):
@@ -257,7 +257,7 @@ class TestHomePrefetch(unittest.TestCase):
             fence.assert_not_called()
 
     def test_backward_lookahead_only_reads_ready_last_manifest(self):
-        binding = SimpleNamespace(owner=SimpleNamespace(), replica_planner="k64_peer", group=None,
+        binding = SimpleNamespace(owner=SimpleNamespace(), replica_planner="moonep", weight_transport="peer", group=None,
                                   home_count=2, replica_capacity=2, experts=16, precision="mxfp8", gradient_owner=None)
         service = MoonEPExecutionService([binding], use_megamoe=True)
         state = Mock()
@@ -337,7 +337,7 @@ class TestManagedCapacity(unittest.TestCase):
             self.assertEqual((mx.initial_token_capacity, mx.initial_receive_capacity), (4096, 24576))
             executor.placement_policy = "bounded"
             executor.device_route_receive_factor = 1.3
-            executor.replica_planner = "k64"
+            executor.replica_planner = "moonep"
             managed.MegaMoeExecution(executor)
             mx = engine.call_args.kwargs["tuning_options"]
             self.assertTrue(mx.fuse_route_metadata)
@@ -346,8 +346,13 @@ class TestManagedCapacity(unittest.TestCase):
             self.assertEqual(engine.call_args.kwargs["num_experts"], 32)
             self.assertEqual(mx.device_route_receive_factor, 1.3)
             self.assertEqual(mx.initial_receive_capacity, 32000)
-            executor.placement_policy = "balanced"
             executor.precision = "bf16"
+            managed.MegaMoeExecution(executor)
+            exact = engine.call_args.kwargs["tuning_options"]
+            self.assertEqual((exact.route_mode, exact.device_route_token_bound), ("exact", None))
+            self.assertFalse(exact.fuse_route_metadata)
+            self.assertEqual((exact.initial_token_capacity, exact.initial_receive_capacity), (4096, 32000))
+            executor.placement_policy = "balanced"
             executor.device_route_token_bound = None
             executor.initial_token_capacity = 2048
             executor.initial_receive_capacity = 12288

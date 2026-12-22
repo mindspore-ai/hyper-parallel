@@ -1,6 +1,6 @@
 # Copyright 2026 Huawei Technologies Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""Capacity-constrained placement for managed MXFP8, independent of transport."""
+"""Capacity-constrained placement for managed BF16 and MXFP8, independent of transport."""
 from __future__ import annotations
 
 import math
@@ -309,8 +309,8 @@ def current_k64(executor, ids, planner, home, priority):
     counts = host[:, :n]
     if (host[:, n] < 0).any() or not np.array_equal(counts.sum(1), host[:, n]):
         raise RuntimeError("Invalid bounded MoonEP Top-K IDs or source token bound")
-    guests, _ = compact_k64(counts, host[:, n+1:end], host[:, end:], executor.device_route_receive_factor)
-    return guests, physical
+    guests, table = compact_k64(counts, host[:, n+1:end], host[:, end:], executor.device_route_receive_factor)
+    return guests, physical, table
 
 
 def device_slots(copies, quotas, rank=None, links=None):

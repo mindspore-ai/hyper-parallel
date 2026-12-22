@@ -399,7 +399,8 @@ class CollectiveExpertParameterResources:
         dual = not backward and getattr(executor, "cache_backward_weights", False)
         # The collective schedule must depend only on the shared plan, even
         # if some ranks did not get the FSDP lookahead hook for this layer.
-        if (dual and layout.fixed_slots and getattr(executor, "replica_planner", None) == "k64"
+        if (dual and layout.fixed_slots and getattr(executor, "replica_planner", None) == "moonep"
+                and executor.weight_transport == "hccl"
                 and plan.any_migration):
             if lease.quantized_home is None:
                 lease.quantized_home = self._submit_mxfp8_axis(

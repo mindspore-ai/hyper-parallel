@@ -63,6 +63,7 @@ class CollectiveExpertBinding:
         device_route_receive_factor: float | None = None,
         balance_target: float | None = None,
         replica_planner: str = "host",
+        weight_transport: str | None = None,
         defer_replica_gradients: bool | None = None,
     ) -> None:
         """绑定布局读取器；例如 EP=4 时按规划同步分发并回传 token。"""
@@ -71,24 +72,37 @@ class CollectiveExpertBinding:
         self.gradient_accumulation_fusion = gradient_accumulation_fusion
         self.initial_token_capacity = initial_token_capacity
         self.initial_receive_capacity = initial_receive_capacity
-        if device_route_token_bound is not None and (
-            precision != "mxfp8" or type(device_route_token_bound) is not int or device_route_token_bound <= 0
-        ):
-            raise ValueError("device_route_token_bound requires a positive integer and MXFP8")
+        # Legacy YAML coupled planner selection with the weight transport.
+        if replica_planner in ("k64", "k64_peer"):
+            legacy = "peer" if replica_planner == "k64_peer" else "hccl"
+            if weight_transport not in (None, legacy):
+                raise ValueError("Legacy planner and weight_transport disagree")
+            replica_planner, weight_transport = "moonep", legacy
+        if weight_transport is None:
+            weight_transport = "hccl"
+        if weight_transport not in ("hccl", "peer") or (
+                weight_transport == "peer" and (replica_planner != "moonep" or precision != "mxfp8")):
+            raise ValueError("Peer weight transport requires MoonEPDevicePlanner and MXFP8")
+        self.weight_transport = weight_transport
         if placement_policy not in ("balanced", "traffic", "selective", "bounded"):
             raise ValueError("Unsupported MoonEP placement_policy")
-        if replica_planner not in ("host", "k64", "k64_peer") or (
-                replica_planner != "host" and (placement_policy != "bounded" or balance_target is not None)):
-            raise ValueError("K64 requires bounded placement without a host balance_target")
+        if replica_planner not in ("host", "moonep") or (
+                replica_planner == "moonep" and (placement_policy != "bounded" or balance_target is not None)):
+            raise ValueError("MoonEPDevicePlanner requires bounded placement without a host balance_target")
         self.replica_planner = replica_planner
+        bf16_device = precision == "bf16" and replica_planner == "moonep"
+        if device_route_token_bound is not None and (
+                (precision != "mxfp8" and not bf16_device)
+                or type(device_route_token_bound) is not int or device_route_token_bound <= 0):
+            raise ValueError("device_route_token_bound requires a positive integer and MXFP8 or BF16 MoonEPDevicePlanner")
         if placement_policy == "bounded":
             if (type(device_route_receive_factor) not in (int, float) or not 1 <= device_route_receive_factor <= 4
                     or not device_route_token_bound or device_route_token_bound * top_k > 2**20
                     or (replica_planner == "host" and (ep_size, num_experts, replica_capacity, top_k) != (8, 16, 2, 6))
                     or ep_size < 2 or (replica_capacity is not None and not 1 <= replica_capacity <= num_experts // ep_size)
-                    or not cache_backward_weights or early_prepare or compact_ids):
-                raise ValueError("Bounded MoonEP needs MXFP8 dual cache, 1..home guest slots, "
-                                 "token bound and factor [1,4]. Host requires EP8 E16 B2 K6")
+                    or (not bf16_device and not cache_backward_weights) or early_prepare or compact_ids):
+                raise ValueError("Bounded MoonEP needs a token bound, factor [1,4], 1..home guest slots and "
+                                 "dual cache for MXFP8. Host requires EP8 E16 B2 K6")
         elif device_route_receive_factor is not None:
             raise ValueError("device_route_receive_factor requires bounded placement")
         if balance_target is not None and (
@@ -161,7 +175,7 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
             binding.prefetch_axes = use_megamoe or getattr(binding, "cache_backward_weights", False)
             if getattr(binding, "defer_replica_gradients", None) is None:
                 binding.defer_replica_gradients = use_megamoe
-        self.k64 = None
+        self.device_planner = None
         self.peer_weights = None
         self.manifest_group = None
         self.manifest_stream = None
@@ -334,7 +348,7 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
                             getattr(item, "compact_ids", False), getattr(item, "early_prepare", False),
                             getattr(item, "cache_backward_weights", False), getattr(item, "defer_replica_gradients", False),
                             getattr(item, "device_route_receive_factor", None), getattr(item, "balance_target", None),
-                            getattr(item, "replica_planner", "host"))
+                            getattr(item, "replica_planner", "host"), getattr(item, "weight_transport", "hccl"))
                            for item in self.executors)
             bounded = any(row[4] == "bounded" for row in layers)
             cached = any(row[8] for row in layers)
@@ -356,7 +370,7 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
                 from .megamoe_execution import MegaMoeExecution
 
                 for item in self.executors:
-                    if (getattr(item, "replica_planner", "host") != "k64_peer"
+                    if (getattr(item, "weight_transport", None) != "peer"
                             and (getattr(item, "placement_policy", "balanced") != "balanced"
                             or getattr(item, "compact_ids", False))) and getattr(
                                 item.owner, "expert_gradient_forward_routing", None) is not None:
@@ -368,7 +382,7 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
             error = exc
         routing = getattr(getattr(executor, "owner", None), "expert_gradient_forward_routing", None)
         axes = ()
-        if routing is not None and getattr(executor, "replica_planner", None) == "k64_peer":
+        if routing is not None and getattr(executor, "weight_transport", None) == "peer":
             axes = tuple((p.hsdp_placement.dim, tuple(p.padded_sharded_param_size))
                          for p in executor.owner.hsdp_scheduler.hsdp_state.hsdp_params)
         digest = hashlib.sha256(repr((8, layers, self.use_megamoe, routing is not None, axes)).encode()).digest()
@@ -379,7 +393,7 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
         gathered, work = gather_route_counts(record, executor.ranks, executor.group, async_op=True)
         if work is not None:
             work.wait()
-        if getattr(executor, "replica_planner", None) == "k64_peer" and executor.layer in self.fsdp_layers:
+        if getattr(executor, "weight_transport", None) == "peer" and executor.layer in self.fsdp_layers:
             # Both EFS halves must vote even when only one can use direct exchange.
             param = executor.owner.hsdp_scheduler.hsdp_state.hsdp_params[0]
             if param.shard_world_size == 2:
@@ -408,7 +422,7 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
                 links = ReplicaLinks(nodes, device)
                 for item in self.executors:
                     item.replica_links = links if links.has_candidates else None
-                self.k64 = megamoe.bind_replica_planner(executor, device, nodes)
+                self.device_planner = megamoe.bind_replica_planner(executor, device, nodes)
                 self.home_ids = torch.arange(executor.experts, dtype=torch.int32, device=device).view(
                     executor.ranks, executor.home_count)
                 self.priority = device_slot_priority(device, executor.ranks, executor.home_count,
@@ -493,13 +507,13 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
     def notify_fsdp_prefetch(self, binding: Any, owner: Any, state: Any, direction: str) -> None:
         """Admit a candidate only for a schedule with a shared compute-stream order."""
         # NF admission installs the dedicated weight group before its stream is created.
-        if (direction == "forward"
+        if (direction == "forward" and binding.precision == "mxfp8"
                 and (getattr(binding, "placement_policy", None) == "bounded" if self.use_megamoe
                      else self._routing_admitted and getattr(binding, "cache_backward_weights", False))
                 and not state.scheduler_ctx.root_bp_state and not self.policy.closed and not self.policy.poisoned
                 and binding.layer not in self.forward_prefetch and not any(k.layer == binding.layer for k in self.trace)):
             key = ExecutionKey(binding.layer, -1, self.version)
-            stream = self.resources.stream if not self.use_megamoe or self.k64 is not None else None
+            stream = self.resources.stream if not self.use_megamoe or self.device_planner is not None else None
             if stream is None:
                 state.wait_for_unshard()
                 self._forward_home(binding, key)
@@ -519,7 +533,7 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
             return
         # Start the first row transfer during backward FSDP lookahead, before
         # expert demand. Never wait for an unfinished host copy in this hook.
-        if (getattr(binding, "replica_planner", None) == "k64_peer" and self.manifest is not None
+        if (getattr(binding, "weight_transport", None) == "peer" and self.manifest is not None
                 and self.trace and self.trace[-1].layer == binding.layer
                 and (self.manifest.ready is None or self.manifest.ready.query())):
             self._prefetch_row(self.trace[-1])
@@ -586,7 +600,7 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
             with torch.npu.stream(stream):
                 publication = self.peer_weights.publish(homes[:4], staged=staged, route_fence=True)
                 published = stream.record_event()
-        slots, row, valid, order = device_k64(executor, ids, self.k64, published)
+        slots, row, valid, order = device_k64(executor, ids, self.device_planner, published)
         self.peer_slots[key] = slots.masked_fill(~valid, -2)
         needs_splits = self.peer_weights is None or self.peer_weights.mixed
         pending = HostControl(self.peer_slots[key]) if needs_splits else None
@@ -687,19 +701,25 @@ class MoonEPExecutionService(MoonEPExecutionLifecycle):
               or ids.dtype not in (torch.int32, torch.int64)):
             raise ValueError("Bounded NF requires integral Top-K IDs matching tokens and scores")
         ids = ids.reshape(-1, executor.top_k)
-        if getattr(executor, "replica_planner", None) == "k64_peer":
+        if getattr(executor, "weight_transport", None) == "peer":
             return self._bind_peer(executor, key, ids)
-        if self.k64 is not None:
-            guests, physical = current_k64(executor, ids, self.k64, self.home_ids, self.priority)
+        if executor.replica_planner == "moonep":
+            if self.device_planner is None:
+                raise RuntimeError("MoonEPDevicePlanner was not bound during routing admission")
+            guests, physical, counts = current_k64(executor, ids, self.device_planner, self.home_ids, self.priority)
         else:
             counts, order = current_counts(executor, ids)
             allocation, guests = allocate(counts, executor.device_route_receive_factor, executor.balance_target)
         replica = replica_plan(guests, executor.rank, ids.device, executor.ranks, executor.home_count)
+        if executor.precision == "bf16":
+            # BF16 Push needs explicit physical counts. Use the same compact
+            # columns as HCCL so empty guest slots cannot shift the weight rows.
+            return self.megamoe.bind_physical_ids(replica, physical, counts, executor.rank)
         # Submit W as soon as the validated guest list is available.
         lease = self.forward_prefetch.get(executor.layer)
         if lease is not None:
             self.resources.prefetch_mxfp8_axis(executor, replica, lease, backward=False)
-        if self.k64 is not None:
+        if executor.replica_planner == "moonep":
             return self.megamoe.bind_physical_ids(replica, physical)
         return bind_current(replica, executor.rank, ids, order, counts, allocation, self.megamoe)
 

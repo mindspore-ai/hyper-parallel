@@ -118,7 +118,8 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
             if placement != "bounded" and "device_route_token_bound" in self.execution_options:
                 raise ValueError("NF only uses device_route_token_bound with bounded placement")
         if execution_backend == "megamoe_managed":
-            allowed_options.update(("initial_token_capacity", "initial_receive_capacity", "early_prepare", "compact_ids"))
+            allowed_options.update(("weight_transport", "initial_token_capacity", "initial_receive_capacity",
+                                    "early_prepare", "compact_ids"))
         unsupported_options = self.execution_options.keys() - allowed_options
         if unsupported_options:
             raise ValueError(f"Unsupported managed MoonEP options: {sorted(unsupported_options)}")
@@ -321,10 +322,10 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
         if binding.ranks <= 1 or binding.replica_capacity == 0 or binding.gradient_accumulation_fusion is False:
             return
         planner = getattr(binding, "replica_planner", None)
-        if planner == "k64":
+        if planner == "moonep" and binding.weight_transport == "hccl":
             # The collective-only route has no cross-EFS guest manifest.
             return
-        if supports_direct_exchange(state.hsdp_params, expert_axis=planner == "k64_peer"):
+        if supports_direct_exchange(state.hsdp_params, expert_axis=getattr(binding, "weight_transport", None) == "peer"):
             shard_group = state.hsdp_params[0].mesh_info.shard_process_group
             self._expert_gradient_exchange = runtime.gradient_exchange_for(binding.group, shard_group, state.device)
 
@@ -496,7 +497,7 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
         """No-sync accumulates in full FP32 buffers even when the final delivery is sharded."""
         local_accumulation = (
             not state.reduce_grads and delivery.home is None
-            and getattr(self.execution_binding, "replica_planner", None) == "k64_peer"
+            and getattr(self.execution_binding, "weight_transport", None) == "peer"
             and all(p.unsharded_accumulated_grad is not None and p.unsharded_accumulated_grad.dtype == torch.float32
                     for p in params)
         )
@@ -563,7 +564,7 @@ class MoonEPGroupedExperts(GroupedExpertsModule):
         exchange = self._expert_gradient_exchange
         if exchange is not None and state.reduce_grads and delivery is not None:
             if delivery.home is not None or not can_merge_into_bucket(
-                    params, expert_axis=getattr(self.execution_binding, "replica_planner", None) == "k64_peer"):
+                    params, expert_axis=getattr(self.execution_binding, "weight_transport", None) == "peer"):
                 raise ValueError("Direct expert gradient exchange requires FP32 accumulators and regular EFS shards")
             output, sizes, completion = exchange.reduce(
                 params, self._layouts(state), delivery.replicas, delivery.plan, delivery.ready,

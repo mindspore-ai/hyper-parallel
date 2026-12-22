@@ -244,11 +244,11 @@ class MegaMoeExecution:
         }
         mx = executor.precision == "mxfp8"
         receive_factor = executor.device_route_receive_factor if policy == "bounded" else 1.0
-        if mx and executor.device_route_token_bound is not None:
+        if executor.device_route_token_bound is not None and (mx or policy == "bounded"):
             bound = executor.device_route_token_bound
             capacity_options.setdefault("initial_token_capacity", bound)
-            # Match the first fused receive reservation. Starting with mean load
-            # forces the automatic heap to grow on the very first route.
+            # BF16 keeps exact routing but can reserve the same capacity
+            # as fused MXFP8 to avoid growing the heap on the first route.
             rows = bound * executor.top_k
             if policy == "bounded":
                 rows = math.ceil(rows * receive_factor / 128) * 128
@@ -276,8 +276,16 @@ class MegaMoeExecution:
         )
 
     @staticmethod
-    def bind_physical_ids(placement: ReplicaPlan, ids):
-        """Let the device build fresh token metadata for the current W/G layout."""
+    def bind_physical_ids(placement: ReplicaPlan, ids, counts=None, rank=None):
+        """BF16 consumes explicit source quotas. MXFP8 fuses metadata into Push."""
+        if counts is not None:
+            ranks = len(placement.weight_send)
+            by_peer = counts.reshape(ranks, ranks, -1).sum(2)
+            table = torch.from_numpy(counts.astype(np.int32, copy=False))
+            return MegaMoeExecutionPlan(
+                **vars(placement), token_send=by_peer[rank].tolist(), token_recv=by_peer[:, rank].tolist(),
+                prepared=PreparedExpertInvocation(ids, table, None),
+            )
         return MegaMoeExecutionPlan(
             **vars(placement), token_send=[], token_recv=[], prepared=PreparedExpertInvocation(ids, None, None),
         )
@@ -451,7 +459,7 @@ class _ManagedWeights:
                 target.add_(contribution.mT if transposed else contribution)
             home = None
         elif (getattr(executor, "defer_replica_gradients", False) and plan.any_migration
-              and getattr(executor, "replica_planner", None) == "k64_peer"):
+              and getattr(executor, "weight_transport", None) == "peer"):
             # Let MoonEP launch the reverse exchange before converting local rows.
             owner.publish_expert_gradients(home, guest, plan, home_dtype=dtype)
             return None, None

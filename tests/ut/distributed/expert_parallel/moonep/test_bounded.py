@@ -65,7 +65,7 @@ class TestBounded(unittest.TestCase):
     def test_nf_rejects_megamoe_planners_before_runtime_setup(self):
         from hyper_parallel.distributed.expert_parallel.moonep.runtime import MoonEPExecutionService
 
-        for planner in ("k64", "k64_peer"):
+        for planner in ("moonep", "k64", "k64_peer"):
             with self.subTest(planner=planner), self.assertRaisesRegex(ValueError, "HyperParallel planner"):
                 MoonEPExecutionService([SimpleNamespace(replica_planner=planner)], use_megamoe=False)
 
@@ -337,10 +337,11 @@ class TestDeviceTopology(unittest.TestCase):
             planner = SimpleNamespace(plan=lambda *_: result)
             binding = SimpleNamespace(experts=ranks*h, rank=0, replica_capacity=g, device_route_receive_factor=1.)
             with patch.object(bounded, "_submit_packet", return_value=(packet, None)):
-                guests, physical = bounded.current_k64(binding, ids, planner, home, priority)
+                guests, physical, actual_table = bounded.current_k64(binding, ids, planner, home, priority)
                 expected, table = bounded.compact_k64(packet[:, :-1].numpy(), copies.numpy(),
                                                        result.dispatch_counts.numpy(), 1.)
                 self.assertEqual(guests, expected)
+                np.testing.assert_array_equal(actual_table, table)
                 plan = bounded.replica_plan(guests, 0, ids.device, ranks, h)
                 ref = _reference_k64(plan, 0, ids, ids.flatten().argsort(stable=True), table,
                                      SimpleNamespace(bind_physical_ids=lambda _, x: x))
@@ -417,3 +418,76 @@ class TestReplicaLinks(unittest.TestCase):
             quotas = torch.ones(4, 4, 4, dtype=torch.int32)
             quotas[:, :, 2:] = (slots >= 0).int()
             self.assertEqual(links.select(slots, quotas.flatten(1)).tolist(), list(range(4)))
+
+
+class TestMoonDeviceBF16(unittest.TestCase):
+    """The same device placement drives explicit BF16 Push counts and HCCL."""
+
+    def binding(self, **overrides):
+        options = dict(ep_group=None, ep_size=2, num_experts=4, top_k=1, replica_capacity=2,
+                       precision="bf16", device_route_token_bound=128, placement_policy="bounded",
+                       replica_planner="moonep", weight_transport="hccl", device_route_receive_factor=1.3)
+        with patch.object(torch.distributed, "get_rank", return_value=0):
+            return CollectiveExpertBinding(None, lambda: (), **{**options, **overrides})
+
+    def test_transport_aliases_and_precision_guards(self):
+        for name, expected in (("k64", "hccl"), ("k64_peer", "peer")):
+            b = self.binding(replica_planner=name, weight_transport=None, precision="mxfp8",
+                             cache_backward_weights=True)
+            self.assertEqual((b.replica_planner, b.weight_transport), ("moonep", expected))
+        for options in (dict(weight_transport="peer"), dict(cache_backward_weights=True),
+                        dict(replica_planner="host"), dict(placement_policy="balanced"),
+                        dict(replica_planner="k64_peer", weight_transport="hccl"),
+                        dict(device_route_token_bound=None), dict(device_route_receive_factor=0.9)):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self.binding(**options)
+
+    def test_bf16_explicit_counts_follow_compacted_guest_and_replay(self):
+        from hyper_parallel.distributed.expert_parallel.moonep.megamoe_execution import MegaMoeExecution
+        from hyper_parallel.distributed.expert_parallel.moonep.runtime import MoonEPExecutionService
+
+        b = self.binding()
+        b.owner = SimpleNamespace()
+        service = MoonEPExecutionService([b], use_megamoe=True)
+        service.megamoe = SimpleNamespace(validate_inputs=lambda *args: None,
+                                          bind_physical_ids=MegaMoeExecution.bind_physical_ids)
+        service.home_ids = torch.arange(4, dtype=torch.int32).view(2, 2)
+        service.priority = bounded.device_slot_priority(torch.device("cpu"), 2, 2, 2)
+        ids = torch.zeros((128, 1), dtype=torch.int32)
+        packet = torch.tensor([[128, 0, 0, 0, 128]] * 2, dtype=torch.int32)
+        # Rank 1 borrows expert 0 in slot 3. Compaction moves it to physical ID 6.
+        quotas = torch.zeros((2, 8), dtype=torch.int32)
+        quotas[0, 0] = quotas[1, 7] = 128
+        from hyper_multicore.modules.mega_moe.hot_replica import mx_fixed_route
+
+        b.owner.config = SimpleNamespace(hidden_size=5120)
+        wire = torch.nn.functional.pad(quotas, (3, 0))
+        copies = torch.tensor([[-1, -1], [-1, 0]], dtype=torch.int32)
+        with patch.object(mx_fixed_route, "device_ub_bytes", return_value=192 * 1024):
+            service.device_planner = MegaMoeExecution.bind_replica_planner(b, ids.device, (0, 0))
+        with patch.object(bounded, "_submit_packet", return_value=(packet, None)) as vote, patch.object(
+                mx_fixed_route.multicore_ops, "moonep_device_plan", return_value=(wire, copies)) as native:
+            for rank in range(2):
+                b.rank = rank
+                for _ in range(2):
+                    service._collective_forward_execution(b, rank, None, ids, ids.float())
+                plan = service.executions[rank][1]
+                self.assertEqual(plan.token_send, [128, 0] if rank == 0 else [0, 128])
+                self.assertEqual(plan.token_recv, plan.token_send)
+                self.assertEqual(plan.weight_recv, [0, 0] if rank == 0 else [1, 0])
+                self.assertEqual(plan.weight_send, [0, 1] if rank == 0 else [0, 0])
+                table = plan.prepared.counts_by_source
+                self.assertEqual(table.dtype, torch.int32)
+                self.assertEqual(table.device.type, "cpu")
+                self.assertEqual(table[1, 6].item(), 128)
+                self.assertEqual(table[1, 7].item(), 0)
+                histogram = torch.bincount(plan.prepared.virtual_ids.flatten().long(), minlength=8)
+                self.assertTrue(torch.equal(histogram, table[rank]))
+            self.assertEqual(vote.call_count, 2)
+            self.assertEqual(native.call_count, 2)
+            self.assertEqual(native.call_args.args[-4:], (1, 5120, 130, 2))
+        service.device_planner = None
+        with self.assertRaisesRegex(RuntimeError, "MoonEPDevicePlanner"):
+            service._bind_bounded(b, None, ids, ids.float())
+        service.notify_fsdp_prefetch(b, b.owner, None, "forward")
+        self.assertFalse(service.forward_prefetch)

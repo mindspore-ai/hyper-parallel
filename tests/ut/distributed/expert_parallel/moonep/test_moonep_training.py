@@ -246,7 +246,7 @@ class TestPreReduceDelivery(unittest.TestCase):
 
         _, _, _, _, owner, _, _, _ = make_delivery()
         binding = owner.execution_binding
-        binding.replica_planner = "k64_peer"
+        binding.weight_transport = "peer"
         binding.defer_replica_gradients = True
         plan = SimpleNamespace(any_migration=True, active_experts=2)
         runtime = Mock(executions={0: (binding, plan)})
@@ -321,7 +321,7 @@ class TestPreReduceDelivery(unittest.TestCase):
     def test_sharded_async_return_needs_local_fp32_accumulation(self):
         """A sharded final microbatch must use its direct exchange."""
         _, params, state, _, owner, _, _, _ = make_delivery(True)
-        owner.execution_binding.replica_planner = "k64_peer"
+        owner.execution_binding.weight_transport = "peer"
         owner.execution_binding.defer_replica_gradients = True
         owner.precision = "mxfp8"
         for param in params:
@@ -697,7 +697,7 @@ class TestRoutingAdmission(unittest.TestCase):
             service._admit_routing_configuration(binding, torch.device("cpu"))
         self.assertIsInstance(service.stages[0], MoonEPCollectiveExecution)
         self.assertIsNone(service.megamoe)
-        self.assertIsNone(service.k64)
+        self.assertIsNone(service.device_planner)
 
     def test_execution_preparation_failure_uses_startup_admission(self):
         """Report a failed local stage to peers before sending payloads."""
