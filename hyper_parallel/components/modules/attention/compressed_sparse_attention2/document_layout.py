@@ -102,8 +102,14 @@ class SharedCompressedPackedSequence:
     _restored_from_packing_tensors: bool = field(default=False, init=False, repr=False, compare=False)
     _document_prefix: torch.Tensor | None = field(default=None, init=False, repr=False, compare=False)
 
+    def _token_metadata(self) -> tuple[dict, ...]:
+        """Return the graph inputs with one entry per local token, in pytree order."""
+        return (self._prepared_starts, self._prepared_positions, self._prepared_masks,
+                self._prepared_sequences, self._prepared_minima)
+
     def prepare_graph_packing_geometry(
             self, device: torch.device, *, document_block_ratios: tuple[int, ...] = (),
+            dynamic_sequence: bool = False,
     ) -> None:
         """Prepare graph metadata independently of compression or indexing.
 
@@ -117,6 +123,10 @@ class SharedCompressedPackedSequence:
                 or self.local_query_start % self.local_query_length):
             raise ValueError("graph packing requires equal contiguous CP query shards")
         self.segment_start_mask(device)
+        if dynamic_sequence:
+            for group in self._token_metadata():
+                for tensor in group.values():
+                    mark_dynamic(tensor, 1)
         if self.local_query_length != self.global_sequence_length:
             if any(ratio > 1 for ratio in document_block_ratios):
                 raise ValueError("Graph document compression requires the complete local sequence (CP=1)")
@@ -140,7 +150,9 @@ class SharedCompressedPackedSequence:
             if starts.numel() < 2 and self.local_query_length >= ratio:
                 # A real second block can never start at zero.
                 starts = torch.nn.functional.pad(starts, (0, 2 - starts.numel()))
-            self.graph_block_starts[str(ratio)] = starts.to(device)
+            starts = starts.to(device)
+            mark_dynamic(starts, 0)
+            self.graph_block_starts[str(ratio)] = starts
         object.__setattr__(self, "_use_prepared_packing_inputs", True)
 
     def raw_halo_trim(self, raw_start: int) -> int:
@@ -455,8 +467,7 @@ class SharedCompressedPackedSequence:
         if self._use_prepared_packing_inputs:
             size = self.global_sequence_length // self.local_query_length
             rank = self.local_query_start // self.local_query_length
-            children: list[Any] = [self._prepared_starts, self._prepared_positions, self._prepared_masks,
-                                   self._prepared_sequences, self._prepared_minima, self.graph_block_starts]
+            children: list[Any] = [*self._token_metadata(), self.graph_block_starts]
             if size > 1:
                 children.append(self.cu_seq_lens)
             if rank:

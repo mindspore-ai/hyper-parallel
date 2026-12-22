@@ -101,9 +101,8 @@ class TestMuonResumeModes(unittest.TestCase):
         compiler = None
         if mode != "eager":
             optimizer.defer_parameter_binding()
-            dimensions = {"x": [0, 1], "y": [0, 1]} if mode == "selective" else None
             compiler = GraphCompiler(model, _loss, pass_config=PassConfig(fsdp_enabled=False),
-                                     dynamic=True, dynamic_arg_dims=dimensions, device=torch.device("cpu"))
+                                     dynamic=mode == "dynamic", device=torch.device("cpu"))
         scheduler = MultiLRScheduler(optimizer, "linear", 6, {"lr": 0.01, "lr_warmup_steps": 1})
         checkpoint = CheckpointingConfig(checkpoint_dir=str(directory), save_epochs=0,
                                          restore_from=str(restore) if restore else None,
@@ -130,6 +129,8 @@ class TestMuonResumeModes(unittest.TestCase):
                     loss = _loss(trainer.model, **inputs)
                     loss.backward()
                 else:
+                    for tensor in inputs.values():
+                        torch._dynamo.mark_dynamic(tensor, [0, 1])
                     loss, _ = trainer.graph_compiler.forward_backward(**inputs)
                     trainer.optimizer.bind_parameter_layouts(trainer.graph_compiler.optimizer_parameter_layouts)
                 losses.append(loss.detach().clone())
@@ -163,7 +164,7 @@ class TestMuonResumeModes(unittest.TestCase):
             in both eager and GraphCompiler. Scheduler restoration does not advance
             fresh optimizer counters, and graph logging does not claim a full restore.
         """
-        for mode in ("eager", "automatic"):
+        for mode in ("eager", "dynamic"):
             for variant in ("absent", "partial"):
                 with self.subTest(mode=mode, variant=variant), tempfile.TemporaryDirectory() as temporary:
                     root = Path(temporary)
@@ -180,7 +181,10 @@ class TestMuonResumeModes(unittest.TestCase):
                     if mode != "eager":
                         self.assertTrue(all(not leaf.state for leaf in resumed.optimizer.chained_optimizers))
                         with self.assertLogs(_CALLBACK, level="INFO") as captured:
-                            resumed.graph_compiler.compile(x=torch.ones(2, 5, 4), y=torch.zeros(2, 5, 4))
+                            x, y = torch.ones(2, 5, 4), torch.zeros(2, 5, 4)
+                            torch._dynamo.mark_dynamic(x, [0, 1])
+                            torch._dynamo.mark_dynamic(y, [0, 1])
+                            resumed.graph_compiler.compile(x=x, y=y)
                         messages = "\n".join(captured.output)
                         self.assertIn("Deferred optimizer restore hook finished", messages)
                         self.assertIn("configured restore_optimizer=True", messages)
@@ -215,7 +219,7 @@ class TestMuonResumeModes(unittest.TestCase):
         Expectation: Losses, parameters, momentum, AdamW and extra state match exactly;
             each resumed graph compiles once and restores optimizer state only once.
         """
-        for mode in ("eager", "automatic", "selective"):
+        for mode in ("eager", "dynamic", "marked"):
             for accumulation in (1, 2):
                 with self.subTest(mode=mode, accumulation=accumulation), tempfile.TemporaryDirectory() as temporary:
                     root = Path(temporary)

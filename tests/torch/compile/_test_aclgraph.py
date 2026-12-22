@@ -23,6 +23,7 @@ import torch
 import torch.distributed as dist
 import torch_npu
 from torch import nn
+from torch._dynamo import mark_dynamic
 from torch.ops import _c10d_functional
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 from torch.fx.immutable_collections import immutable_list
@@ -215,7 +216,7 @@ def test_aclgraph_training(mode):
     compiler = GraphCompiler(
         model, _loss, device=device,
         pass_config=PassConfig(fsdp_enabled=world_size > 1, aclgraph_mode=mode),
-        dynamic_arg_dims={"value": [0], "target": [0]},
+        dynamic=True,
     )
     optimizer = None
     reference_optimizer = torch.optim.SGD(reference.parameters(), lr=0.01, foreach=False)
@@ -234,6 +235,8 @@ def test_aclgraph_training(mode):
                 target = torch.randn(size, 8, generator=generator).to(device)
                 expected = _loss(reference, value, target)
                 expected.backward()
+                mark_dynamic(value, 0)
+                mark_dynamic(target, 0)
                 actual, _ = compiler.forward_backward(value=value, target=target)
                 interpreter = compiler.joint_graph.graph_module.forward.__self__
                 assert not interpreter.env, f"Expected released root outputs, got env keys={tuple(interpreter.env)}"

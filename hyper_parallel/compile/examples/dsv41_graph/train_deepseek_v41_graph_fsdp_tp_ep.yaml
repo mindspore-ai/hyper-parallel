@@ -72,8 +72,6 @@ compile:
   fsdp_allgather_prefetch: false
   fsdp_overlap_grad_reduce: false
   dynamic: true
-  # Packed rows have fixed shapes; EP receive lengths remain dynamic.
-  dynamic_arg_dims: {}
 dataset:
   model_assets:
     chat_template: null

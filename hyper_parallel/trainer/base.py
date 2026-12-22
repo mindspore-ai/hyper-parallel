@@ -841,12 +841,7 @@ class BaseTrainer(Stateful, ABC):
         batch_runtime = getattr(self, "get_batch", None)
         runtime_adapter = getattr(batch_runtime, "runtime_input_adapter", None)
         if isinstance(runtime_adapter, RuntimeInputAdapter):
-            self.graph_compiler.dynamic_arg_dims = runtime_adapter.configure_graph_inputs(
-                self.graph_compiler.dynamic_arg_dims,
-                dynamic=self.graph_compiler.dynamic,
-                model=self.model,
-                batch_runtime=batch_runtime,
-            )
+            runtime_adapter.configure_graph_inputs(self.config.compile, model=self.model, batch_runtime=batch_runtime)
 
         # PpPass removes foreign-stage modules from the live model. Align the
         # pre-compile optimizer before any update or checkpoint save so its
@@ -1168,6 +1163,10 @@ class BaseTrainer(Stateful, ABC):
             channel_loss_callback.strip_model_inputs(micro_batch)
         self.model_integration.record_batch(micro_batch, loss_inputs)
         if graph_inputs:
+            if hasattr(self, "collate_fn"):
+                mark_inputs = getattr(self.collate_fn, "mark_dynamic_inputs", None)
+                if callable(mark_inputs) and self.graph_compiler.dynamic:
+                    mark_inputs(micro_batch, labels)
             runtime_adapter = getattr(getattr(self, "get_batch", None), "runtime_input_adapter", None)
             if runtime_adapter is not None:
                 micro_batch = runtime_adapter.prepare_graph_inputs(micro_batch)

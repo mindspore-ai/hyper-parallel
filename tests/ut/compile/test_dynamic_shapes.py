@@ -26,15 +26,20 @@ import torch
 
 from hyper_parallel.compile import GraphCompiler, PassConfig
 from hyper_parallel.compile.passes.parallel.fsdp_pass import FSDPPass
-from hyper_parallel.compile.tracer.dynamic_shapes import normalize_dynamic_arg_dims
 from hyper_parallel.compile.tracer.graph_tracer import run_traced_graph, trace_model_graph
-from hyper_parallel.data.batching import RuntimeInputAdapter
+from hyper_parallel.data.batching import RuntimeInputAdapter, build_online_text_collate_fn
 from hyper_parallel.models.build_options import CompileConfig
 from hyper_parallel.trainer.base import BaseTrainer
 
 
 def _loss(model, x, y):
     return ((model(x) - y) ** 2).mean()
+
+
+def _marked(tensor, dims):
+    """Mark final input tensors before the first capture."""
+    torch._dynamo.mark_dynamic(tensor, dims)
+    return tensor
 
 
 class TestDynamicShapes(unittest.TestCase):
@@ -49,9 +54,13 @@ class TestDynamicShapes(unittest.TestCase):
     def _compiler(self, **kwargs):
         return GraphCompiler(self.model, _loss, pass_config=self.config, **kwargs)
 
-    def _assert_step(self, compiler, batch, sequence):
+    def _assert_step(self, compiler, batch, sequence, dims=None):
+        """Compare the compiled loss and gradients with eager for the given input shape."""
         x = torch.randn(batch, sequence, 4)
         y = torch.randn(batch, sequence, 3)
+        if dims is not None:
+            torch._dynamo.mark_dynamic(x, dims)
+            torch._dynamo.mark_dynamic(y, dims)
         self.model.zero_grad()
         actual, _ = compiler.forward_backward(x=x, y=y)
         expected = _loss(self.model, x, y)
@@ -66,10 +75,10 @@ class TestDynamicShapes(unittest.TestCase):
         Description: One symbolic graph computes loss and gradients for several shapes.
         Expectation: Dynamic dimensions reuse graphs and static dimensions retain guards.
         """
-        compiler = self._compiler(dynamic_arg_dims={"x": [0, 1], "y": [0, 1]})
+        compiler = self._compiler(dynamic=True)
         with patch.object(compiler, "compile", wraps=compiler.compile) as compile_spy:
             for batch, sequence in [(2, 5), (3, 7), (4, 3), (2, 9)]:
-                self._assert_step(compiler, batch, sequence)
+                self._assert_step(compiler, batch, sequence, [0, 1])
             self.assertEqual(compile_spy.call_count, 1)
         joint = compiler._joint_graph
         for value in joint.example_inputs[:2]:
@@ -78,21 +87,27 @@ class TestDynamicShapes(unittest.TestCase):
         self.assertIsInstance(joint.example_inputs[2].shape[0], torch.SymInt)
         self.assertEqual(joint.example_inputs[2].shape[2], 4)
 
-    def test_automatic_dynamic_mode(self):
-        """dynamic=True needs no manual input paths."""
+    def test_dynamic_without_marks_keeps_all_dimensions_static(self) -> None:
+        """Enabling the dynamic tracer alone does not relax any input sizes."""
         compiler = self._compiler(dynamic=True)
         self._assert_step(compiler, 2, 5)
-        self._assert_step(compiler, 3, 7)
+        for tensor in compiler._joint_graph.example_inputs:
+            for dim in tensor.shape:
+                self.assertIs(type(dim), int)
+        with self.assertRaisesRegex(ValueError, "shape guards"):
+            self._assert_step(compiler, 3, 7, [0, 1])
 
     def test_negative_dims_and_nested_inputs(self):
-        """Dictionary/list paths and negative dimension indices are supported."""
+        """Nested tensor leaves support negative dimension indices."""
         compiler = GraphCompiler(
             self.model, lambda model, batch: _loss(model, batch["items"][0], batch["target"]),
             pass_config=self.config,
-            dynamic_arg_dims={"batch.items.0": [-3, -2], "batch.target": [0, 1]},
+            dynamic=True,
         )
         for batch, sequence in [(2, 5), (3, 7)]:
             inputs = {"items": [torch.randn(batch, sequence, 4)], "target": torch.randn(batch, sequence, 3)}
+            torch._dynamo.mark_dynamic(inputs["items"][0], [-3, -2])
+            torch._dynamo.mark_dynamic(inputs["target"], [0, 1])
             actual, _ = compiler.forward_backward(batch=inputs)
             torch.testing.assert_close(actual, _loss(self.model, inputs["items"][0], inputs["target"]))
 
@@ -100,12 +115,66 @@ class TestDynamicShapes(unittest.TestCase):
         """Unrelated dimensions with equal hints do not acquire equality guards."""
         compiler = GraphCompiler(
             self.model, lambda model, x, z: model(x).mean() + model(z).mean(),
-            pass_config=self.config, dynamic_arg_dims={"x": 0, "z": 0},
+            pass_config=self.config, dynamic=True,
         )
-        compiler.forward_backward(x=torch.randn(3, 4), z=torch.randn(3, 4))
+        compiler.forward_backward(x=_marked(torch.randn(3, 4), 0), z=_marked(torch.randn(3, 4), 0))
         x, z = torch.randn(5, 4), torch.randn(7, 4)
         actual, _ = compiler.forward_backward(x=x, z=z)
         torch.testing.assert_close(actual, self.model(x).mean() + self.model(z).mean())
+
+    def test_unmarked_tensor_with_equal_size_stays_static(self) -> None:
+        """An equal sample size must not transfer a mark to an unrelated tensor."""
+        compiler = GraphCompiler(
+            self.model, lambda model, x, z: model(x).mean() + model(z).mean(),
+            pass_config=self.config, dynamic=True,
+        )
+        compiler.forward_backward(x=_marked(torch.randn(3, 4), 0), z=torch.randn(3, 4))
+        compiler.forward_backward(x=torch.randn(5, 4), z=torch.randn(3, 4))
+        with self.assertRaisesRegex(ValueError, "shape guards"):
+            compiler.forward_backward(x=torch.randn(5, 4), z=torch.randn(5, 4))
+
+    def test_online_text_replays_variable_sequence_lengths(self) -> None:
+        """Online padding marks model, dense mask and independent loss inputs before capture."""
+        def loss(model, model_inputs, labels):
+            logits = model(model_inputs["input_ids"]).mean(-1)
+            return (logits - labels).square().mean()
+
+        model = torch.nn.Embedding(16, 4)
+        base = BaseTrainer.__new__(BaseTrainer)
+        base.device = torch.device("cpu")
+        base.model_integration = Mock()
+        base.collate_fn = build_online_text_collate_fn(pad_to_length=False, max_seq_len=12)
+        base.graph_compiler = GraphCompiler(model, loss, pass_config=self.config, dynamic=True)
+        with patch.object(base.graph_compiler, "compile", wraps=base.graph_compiler.compile) as capture:
+            for length in (6, 12, 8):
+                ids = torch.arange(length)
+                batch = base.collate_fn([{"input_ids": ids, "labels": ids + 1}])
+                batch.pop("cu_seq_lens")
+                batch.update(position_ids=ids.unsqueeze(0), shift_labels=batch["labels"],
+                             attention_mask=torch.ones(1, 1, length, length, dtype=torch.bool))
+                targets = {"labels": batch["labels"].clone()}
+                inputs, labels = base._prepare_micro_batch(batch, targets, graph_inputs=True)
+                model.zero_grad()
+                actual, _ = base.graph_compiler.forward_backward(model_inputs=inputs, labels=labels)
+                expected = loss(model, inputs, labels)
+                torch.testing.assert_close(actual, expected)
+                torch.testing.assert_close(model.weight.grad, torch.autograd.grad(expected, model.weight)[0])
+            self.assertEqual(capture.call_count, 1)
+
+    def test_online_text_marks_only_dynamic_graph_with_variable_padding(self) -> None:
+        """Fixed padding, static compilation and eager execution preserve unmarked inputs."""
+        base = BaseTrainer.__new__(BaseTrainer)
+        base.device = torch.device("cpu")
+        base.model_integration = Mock()
+        for fixed, dynamic, graph in ((True, True, True), (False, False, True), (False, True, False)):
+            with self.subTest(fixed=fixed, dynamic=dynamic, graph=graph):
+                base.collate_fn = build_online_text_collate_fn(pad_to_length=fixed, max_seq_len=8)
+                base.graph_compiler = SimpleNamespace(dynamic=dynamic) if graph else None
+                inputs, labels = base._prepare_micro_batch(
+                    {"input_ids": torch.ones(2, 8)}, {"labels": torch.zeros(2, 8)}, graph_inputs=graph,
+                )
+                for tensor in (inputs["input_ids"], labels):
+                    self.assertFalse(getattr(tensor, "_dynamo_dynamic_indices", None))
 
     def test_grad_accumulation_across_shapes(self):
         """Microbatches of different sizes still accumulate gradients."""
@@ -113,7 +182,7 @@ class TestDynamicShapes(unittest.TestCase):
         expected_grads = [torch.zeros_like(parameter) for parameter in self.model.parameters()]
         for batch in (2, 5, 3):
             x, y = torch.randn(batch, 4), torch.randn(batch, 3)
-            compiler.forward_backward(x=x, y=y)
+            compiler.forward_backward(x=_marked(x, 0), y=_marked(y, 0))
             grads = torch.autograd.grad(_loss(self.model, x, y), tuple(self.model.parameters()))
             for expected, grad in zip(expected_grads, grads):
                 expected.add_(grad)
@@ -128,7 +197,7 @@ class TestDynamicShapes(unittest.TestCase):
         compiler = self._compiler(dynamic=True)
         for batch, sequence in [(2, 5), (3, 7), (4, 3)]:
             x, y = torch.randn(batch, sequence, 4), torch.randn(batch, sequence, 3)
-            actual, _ = compiler.forward_backward(x=x, y=y)
+            actual, _ = compiler.forward_backward(x=_marked(x, [0, 1]), y=_marked(y, [0, 1]))
             expected = _loss(reference, x, y)
             expected.backward()
             torch.testing.assert_close(actual, expected)
@@ -150,8 +219,8 @@ class TestDynamicShapes(unittest.TestCase):
             loss = model(x).sum()
             return loss * 2 if x.shape[0] > 3 else loss * 3
 
-        compiler = GraphCompiler(self.model, train, pass_config=self.config, dynamic_arg_dims={"x": 0})
-        compiler.forward_backward(x=torch.randn(5, 4))
+        compiler = GraphCompiler(self.model, train, pass_config=self.config, dynamic=True)
+        compiler.forward_backward(x=_marked(torch.randn(5, 4), 0))
         x = torch.randn(7, 4)
         actual, _ = compiler.forward_backward(x=x)
         torch.testing.assert_close(actual, train(self.model, x))
@@ -160,33 +229,22 @@ class TestDynamicShapes(unittest.TestCase):
             compiler.forward_backward(x=torch.randn(2, 4))
         torch.testing.assert_close(self.model.weight.grad, before)
 
-    def test_unmarked_dimension_is_static(self):
-        """Explicit mappings take precedence over automatic dimension selection."""
-        compiler = self._compiler(dynamic=True, dynamic_arg_dims={"x": 0, "y": 0})
-        self._assert_step(compiler, 2, 5)
-        self._assert_step(compiler, 3, 5)
-        with self.assertRaisesRegex(ValueError, "shape guards"):
-            self._assert_step(compiler, 3, 7)
-
     def test_producer_marks_only_symbolize_selected_input_dims(self):
-        """A marked leaf must not freeze or make unrelated dimensions dynamic."""
-        for mapping in (None, {}, {"y": 0}):
-            with self.subTest(mapping=mapping):
-                compiler = self._compiler(dynamic_arg_dims=mapping)
-                x, y = torch.randn(2, 5, 4), torch.randn(2, 5, 3)
-                torch._dynamo.mark_dynamic(x, 0)
-                if not mapping:
-                    torch._dynamo.mark_dynamic(y, 0)
-                compiler.compile(x=x, y=y)
+        """Marks enable the same selective capture with either dynamic setting."""
+        for dynamic in (False, True):
+            with self.subTest(dynamic=dynamic):
+                compiler = self._compiler(dynamic=dynamic)
+                self._assert_step(compiler, 2, 5, 0)
                 self._assert_step(compiler, 3, 5)
                 with self.assertRaisesRegex(ValueError, "shape guards"):
                     self._assert_step(compiler, 3, 7)
 
     def test_mark_dynamic_range_survives_unmarked_replay(self):
         """Both explicit bounds remain effective for unmarked inputs after tracing."""
-        compiler = self._compiler(dynamic_arg_dims={"y": 0})
+        compiler = self._compiler(dynamic=True)
         x, y = torch.randn(3, 5, 4), torch.randn(3, 5, 3)
         torch._dynamo.mark_dynamic(x, 0, min=2, max=4)
+        torch._dynamo.mark_dynamic(y, 0)
         compiler.compile(x=x, y=y)
         for batch in (2, 4):
             self._assert_step(compiler, batch, 5)
@@ -197,14 +255,14 @@ class TestDynamicShapes(unittest.TestCase):
     def test_related_sizes_are_guarded(self):
         """Broadcast-incompatible label sizes fail before graph execution."""
         compiler = self._compiler(dynamic=True)
-        self._assert_step(compiler, 2, 5)
+        self._assert_step(compiler, 2, 5, [0, 1])
         with self.assertRaisesRegex(ValueError, "shape guards"):
             compiler.forward_backward(x=torch.randn(3, 7, 4), y=torch.randn(2, 7, 3))
 
     def test_zero_one_specialization_is_guarded(self):
         """Torch's size-one specialization is reported instead of silently reused."""
         compiler = self._compiler(dynamic=True)
-        self._assert_step(compiler, 1, 5)
+        self._assert_step(compiler, 1, 5, 0)
         with self.assertRaisesRegex(ValueError, "sizes 0/1"):
             self._assert_step(compiler, 2, 5)
 
@@ -212,7 +270,7 @@ class TestDynamicShapes(unittest.TestCase):
         """Dtype, rank and captured Python constants cannot change underneath a graph."""
         compiler = GraphCompiler(self.model, lambda model, x, scale: model(x).mean() * scale,
                                  pass_config=self.config, dynamic=True)
-        compiler.forward_backward(x=torch.randn(2, 4), scale=2)
+        compiler.forward_backward(x=_marked(torch.randn(2, 4), 0), scale=2)
         for inputs in [
             {"x": torch.randn(3, 4), "scale": 3},
             {"x": torch.randn(3, 4, dtype=torch.float64), "scale": 2},
@@ -225,16 +283,16 @@ class TestDynamicShapes(unittest.TestCase):
     def test_stride_is_guarded(self):
         """Changing layout cannot invalidate traced view/reshape assumptions."""
         compiler = self._compiler(dynamic=True)
-        compiler.forward_backward(x=torch.randn(2, 4), y=torch.randn(2, 3))
+        compiler.forward_backward(x=_marked(torch.randn(2, 4), 0), y=_marked(torch.randn(2, 3), 0))
         with self.assertRaisesRegex(ValueError, "shape guards"):
             compiler.forward_backward(x=torch.randn(4, 3).t(), y=torch.randn(3, 3))
 
-    def test_alias_marks_merge_and_alias_changes_fail(self):
-        """Multiple paths to one tensor merge dimensions and retain identity guards."""
+    def test_aliases_share_marks_and_alias_changes_fail(self):
+        """Aliases share dimension marks and retain identity guards."""
         compiler = GraphCompiler(self.model, lambda model, x, z: (model(x) + model(z)).mean(),
-                                 pass_config=self.config, dynamic_arg_dims={"x": 0, "z": 1})
+                                 pass_config=self.config, dynamic=True)
         for shape in [(2, 5, 4), (3, 7, 4)]:
-            value = torch.randn(*shape)
+            value = _marked(torch.randn(*shape), [0, 1])
             actual, _ = compiler.forward_backward(x=value, z=value)
             torch.testing.assert_close(actual, (2 * self.model(value)).mean())
         with self.assertRaisesRegex(ValueError, "aliasing"):
@@ -244,6 +302,8 @@ class TestDynamicShapes(unittest.TestCase):
         """Runtime guards retain only metadata and fake tensors."""
         compiler = self._compiler(dynamic=True)
         x, y = torch.randn(2, 4), torch.randn(2, 3)
+        torch._dynamo.mark_dynamic(x, 0)
+        torch._dynamo.mark_dynamic(y, 0)
         references = weakref.ref(x), weakref.ref(y)
         compiler.compile(x=x, y=y)
         del x, y
@@ -261,19 +321,6 @@ class TestDynamicShapes(unittest.TestCase):
         self.assertIsNone(compiler._joint_graph.input_guards.shape_env)
         for dim in compiler._joint_graph.example_inputs[2].shape:
             self.assertIs(type(dim), int)
-
-    def test_invalid_mapping(self):
-        """Bad paths, non-tensors and invalid dimensions report user-facing errors."""
-        for mapping in [{"missing": 0}, {"x": 3}, {"x": -4}, {"scale": 0}]:
-            with self.subTest(mapping=mapping):
-                compiler = GraphCompiler(self.model, lambda model, x, scale: model(x).mean() * scale,
-                                         pass_config=self.config, dynamic_arg_dims=mapping)
-                with self.assertRaisesRegex(ValueError, "dynamic_arg_dims"):
-                    compiler.compile(x=torch.randn(2, 4), scale=2)
-        for mapping in [[], {"": 0}, {"x..a": 0}, {"x": True}, {"x": [1.5]}, {"x": "0"}]:
-            with self.subTest(mapping=mapping):
-                with self.assertRaisesRegex(ValueError, "dynamic_arg_dims"):
-                    normalize_dynamic_arg_dims(mapping)
 
     def test_pp_rejected_before_tracing(self):
         """Unsupported pipeline mode fails without mutating model state."""
@@ -296,13 +343,13 @@ class TestDynamicShapes(unittest.TestCase):
     def test_buffer_shapes_stay_static(self):
         """
         Feature: Symbolic graph shape contracts.
-        Description: Model buffers keep fixed dimensions even when all user dims are symbolic.
+        Description: Model buffers keep fixed dimensions even when user dims are symbolic.
         Expectation: Dynamic dimensions reuse graphs and static dimensions retain guards.
         """
         model = torch.nn.Sequential(torch.nn.Linear(4, 3))
         model.register_buffer("offset", torch.ones(3))
         joint = trace_model_graph(model, lambda m, x: (m(x) + m.offset).mean(),
-                                  {"x": torch.randn(2, 4)}, dynamic=True)
+                                  {"x": _marked(torch.randn(2, 4), 0)}, dynamic=True)
         for tensor in joint.example_inputs[:joint.graph_module.num_state_inputs]:
             for dim in tensor.shape:
                 self.assertIs(type(dim), int)
@@ -314,7 +361,7 @@ class TestDynamicShapes(unittest.TestCase):
         """Parameter sharding leaves dynamic user metadata and guards intact."""
         model = torch.nn.Linear(4, 4)
         joint = trace_model_graph(model, lambda m, x: m(x).square().mean(),
-                                  {"x": torch.randn(3, 4)}, dynamic_arg_dims={"x": 0})
+                                  {"x": _marked(torch.randn(3, 4), 0)}, dynamic=True)
         with patch("hyper_parallel.compile.passes.parallel.fsdp_pass.dist") as distributed, \
                 patch("hyper_parallel.compile.passes.parallel.fsdp_pass._resolve_process_group"):
             distributed.is_initialized.return_value = True
@@ -347,12 +394,10 @@ class TestDynamicShapes(unittest.TestCase):
         base = BaseTrainer.__new__(BaseTrainer)
         base.model_integration = Mock(spec=["record_batch"])
         runtime_adapter = Mock(spec=RuntimeInputAdapter)
-        runtime_adapter.configure_graph_inputs.side_effect = lambda dims, **_kwargs: dims
         runtime_adapter.prepare_graph_inputs.side_effect = lambda inputs: inputs
         base.get_batch = SimpleNamespace(runtime_input_adapter=runtime_adapter)
         base.config = SimpleNamespace(
-            compile=CompileConfig(enabled=True, use_joint_graph=True,
-                                  dynamic_arg_dims={"model_inputs.input_ids": [0, 1], "labels": [0, 1]}),
+            compile=CompileConfig(enabled=True, use_joint_graph=True, dynamic=True),
             accelerator=SimpleNamespace(tp_size=1, sequence_parallel=False, loss_parallel=False),
             fsdp_config=SimpleNamespace(dp_shard_size=1, edp_shard_size=1),
             training=SimpleNamespace(empty_cache_before_backward=False),
@@ -374,11 +419,14 @@ class TestDynamicShapes(unittest.TestCase):
         base.postforward = postforward
         base._build_graph_compiler()
         runtime_adapter.configure_graph_inputs.assert_called_once_with(
-            base.graph_compiler.dynamic_arg_dims, dynamic=False, model=base.model, batch_runtime=base.get_batch,
+            base.config.compile, model=base.model, batch_runtime=base.get_batch,
         )
+        self.assertTrue(base.graph_compiler.dynamic)
         with patch.object(base.graph_compiler, "compile", wraps=base.graph_compiler.compile) as compile_spy:
             for batch, sequence in [(2, 5), (3, 7)]:
                 x, y = torch.randn(batch, sequence, 4), torch.randn(batch, sequence, 3)
+                torch._dynamo.mark_dynamic(x, [0, 1])
+                torch._dynamo.mark_dynamic(y, [0, 1])
                 base.model.zero_grad()
                 actual, losses = base.forward_backward_step({"input_ids": x}, loss_inputs={"labels": y})
                 expected, _ = postforward(
@@ -428,6 +476,9 @@ class TestDynamicShapes(unittest.TestCase):
             batches = [(2, 2), (2, 0), (2, 6), (2 if mode == "static" else 3, 3)]
             for batch, count in batches:
                 x, y = torch.randn(batch, 4), torch.randn(batch, 3)
+                if mode == "dynamic":
+                    torch._dynamo.mark_dynamic(x, 0)
+                    torch._dynamo.mark_dynamic(y, 0)
                 base.current_token_counts = {"foundation_tokens": torch.tensor(count)}
                 base.step_token_counts = {}
                 base.model.zero_grad()
@@ -458,7 +509,7 @@ class TestDynamicShapes(unittest.TestCase):
         for length in (5, 7, 11):
             x, y = (torch.randint(0, 32, (1, length)) for _ in range(2))
             model.zero_grad()
-            actual, _ = compiler.forward_backward(x=x, y=y)
+            actual, _ = compiler.forward_backward(x=_marked(x, 1), y=_marked(y, 1))
             expected = causal_loss(model, x, y)
             torch.testing.assert_close(actual, expected)
             gradients = torch.autograd.grad(expected, tuple(model.parameters()))

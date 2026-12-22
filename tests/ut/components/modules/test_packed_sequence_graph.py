@@ -42,7 +42,7 @@ from hyper_parallel.trainer.runtime.model_integration import DisabledModelIntegr
 
 
 def _inputs(
-        boundaries: list[int], *, graph: bool = True,
+        boundaries: list[int], *, graph: bool = True, dynamic_sequence: bool = False,
         compress_ratios: tuple[int, ...] = (),
         cp_rank: int = 0, cp_size: int = 1,
 ) -> dict:
@@ -57,6 +57,8 @@ def _inputs(
         batch={"input_ids": ids, "cu_seq_lens": torch.tensor(boundaries, dtype=torch.int32)},
         parallel_context=SimpleNamespace(tp_rank=0, tp_world_size=1, cp_rank=cp_rank, cp_world_size=cp_size),
     )
+    if dynamic_sequence:
+        torch._dynamo.mark_dynamic(ids, 1)
     inputs = {"input_ids": ids, **result}
     return runtime.prepare_graph_inputs(inputs) if graph else inputs
 
@@ -221,7 +223,7 @@ class TestPackingOnlyGraph(unittest.TestCase):
     def test_symbolic_joint_graph_replays_lengths_boundaries_and_gradients(self) -> None:
         """Reuse one guarded graph across odd/even lengths and different document counts."""
         model = _PackingModel()
-        initial = _inputs([0, 4, 8])
+        initial = _inputs([0, 4, 8], dynamic_sequence=True)
         graph = trace_model_graph(model, _train_fn, {"model_inputs": initial}, dynamic=True)
         for boundaries in ([0, 3, 8], [0, 1, 3, 8], [0, 3, 10], [0, 3, 7], [0, 7]):
             with self.subTest(boundaries=boundaries):
@@ -286,7 +288,7 @@ class TestPackingOnlyGraph(unittest.TestCase):
         for first in batches[:2]:
             model = _RouterPackingModel()
             graph = trace_model_graph(
-                model, _train_fn, {"model_inputs": _inputs(first, **options)}, dynamic=True, dynamic_arg_dims={},
+                model, _train_fn, {"model_inputs": _inputs(first, **options)}, dynamic=True,
             )
             for boundaries in batches:
                 with self.subTest(first=first, boundaries=boundaries):
@@ -378,7 +380,7 @@ class TestCompressionGraphInputs(unittest.TestCase):
         for rank in range(2):
             options = {"compress_ratios": (1, 2), "cp_rank": rank, "cp_size": 2}
             model = _CompressionPackingModel(2)
-            captured = _inputs([0, 6, 8], **options)
+            captured = _inputs([0, 6, 8], dynamic_sequence=True, **options)
             leaves, _ = tree_flatten(captured["packed_seq_params"])
             saved = [value.clone() for value in leaves]
             graph = trace_model_graph(model, _train_fn, {"model_inputs": captured}, dynamic=True)
@@ -480,7 +482,7 @@ class TestCompressionGraphInputs(unittest.TestCase):
         model(rows)
         inputs = {"model_inputs": {"rows": rows}}
         for _ in range(2):
-            graph = trace_model_graph(model, _train_fn, inputs, dynamic_arg_dims={})
+            graph = trace_model_graph(model, _train_fn, inputs, dynamic=True)
             for batch in (rows, rows.flip(1)):
                 values, scores = (batch * model.weight).reshape(1, 5, 2, 4).chunk(2, dim=-1)
                 expected = (values * scores.softmax(2)).sum(2).square().sum()
@@ -566,7 +568,7 @@ class TestCompressionGraphInputs(unittest.TestCase):
     def test_symbolic_graph_replays_compressed_keys_across_batches(self) -> None:
         """One guarded graph serves every document count and length with DSA metadata."""
         model = _CompressionPackingModel(compress_ratio=2)
-        initial = _inputs([0, 4, 8], compress_ratios=(1, 2))
+        initial = _inputs([0, 4, 8], compress_ratios=(1, 2), dynamic_sequence=True)
         graph = trace_model_graph(model, _train_fn, {"model_inputs": initial}, dynamic=True)
         for boundaries in ([0, 2, 4, 8], [0, 4, 8], [0, 8], [0, 6, 10]):
             with self.subTest(boundaries=boundaries):

@@ -25,69 +25,6 @@ from torch._dynamo.source import LocalSource
 from torch._subclasses import FakeTensorMode
 from torch.fx.experimental import _config as symbolic_config
 from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv, StatelessSymbolicContext
-from torch.utils import _pytree as pytree
-
-
-def normalize_dynamic_arg_dims(dynamic_arg_dims: dict[str, int | list[int]] | None) -> dict[str, list[int]] | None:
-    """Validate and copy the public path-to-dimensions mapping."""
-    if dynamic_arg_dims is None:
-        return None
-    if not isinstance(dynamic_arg_dims, dict):
-        raise ValueError("dynamic_arg_dims must be a mapping of input paths to dimensions")
-    normalized = {}
-    for path, dims in dynamic_arg_dims.items():
-        if not isinstance(path, str) or not path or any(not part for part in path.split(".")):
-            raise ValueError("dynamic_arg_dims keys must be non-empty dotted input paths")
-        dims = [dims] if isinstance(dims, int) else dims
-        if not isinstance(dims, (list, tuple)) or any(
-            isinstance(dim, bool) or not isinstance(dim, int) for dim in dims
-        ):
-            raise ValueError(f"dynamic_arg_dims[{path!r}] must be an int or a list of ints")
-        normalized[path] = list(dims)
-    return normalized
-
-
-def _resolve_input(inputs: dict[str, Any], path: str) -> torch.Tensor:
-    """Follow a dotted path through dicts, sequences and attributes to a tensor."""
-    value = inputs
-    try:
-        for part in path.split("."):
-            if isinstance(value, dict):
-                value = value[part]
-            elif isinstance(value, (list, tuple)):
-                index = int(part)
-                if index < 0:
-                    raise IndexError(index)
-                value = value[index]
-            else:
-                value = getattr(value, part)
-    except (KeyError, IndexError, ValueError, AttributeError) as exc:
-        raise ValueError(f"dynamic_arg_dims input path {path!r} does not exist") from exc
-    if not isinstance(value, torch.Tensor):
-        raise ValueError(f"dynamic_arg_dims input {path!r} must be a tensor, got {type(value).__name__}")
-    return value
-
-
-def _resolve_dynamic_dims(
-    user_flat: list[Any],
-    inputs: dict[str, Any],
-    mapping: dict[str, list[int]] | None,
-) -> dict[int, set[int]]:
-    """Map registered user tensor ids to the dimensions that stay symbolic."""
-    if mapping is None:
-        return {id(value): set(range(value.ndim)) for value in user_flat if isinstance(value, torch.Tensor)}
-    tensor_ids = {id(value) for value in user_flat if isinstance(value, torch.Tensor)}
-    dynamic_dims: dict[int, set[int]] = {}
-    for path, dims in mapping.items():
-        tensor = _resolve_input(inputs, path)
-        if id(tensor) not in tensor_ids:
-            raise ValueError(f"dynamic_arg_dims input {path!r} must be a registered pytree tensor leaf")
-        selected = dynamic_dims.setdefault(id(tensor), set())
-        for dim in dims:
-            if not -tensor.ndim <= dim < tensor.ndim:
-                raise ValueError(f"dynamic_arg_dims[{path!r}] dimension {dim} is invalid for rank {tensor.ndim}")
-            selected.add(dim % tensor.ndim)
-    return dynamic_dims
 
 
 def _marked_dynamic_dims(tensor: torch.Tensor) -> set[int]:
@@ -112,23 +49,17 @@ def marked_input_context() -> AbstractContextManager:
 
 def build_symbolic_inputs(
     state_flat: list[Any],
-    inputs: dict[str, Any],
-    dynamic_arg_dims: dict[str, int | list[int]] | None,
+    user_flat: list[Any],
 ) -> tuple[FakeTensorMode, tuple[Any, ...]]:
     """Fakeify state statically and selected user dimensions symbolically.
 
     Args:
         state_flat: Flat model parameters and buffers.
-        inputs: Keyword inputs, including registered pytree containers.
-        dynamic_arg_dims: Explicit paths/dimensions; None symbolizes all user tensor dimensions.
+        user_flat: Flattened graph inputs with producer-marked dimensions.
 
     Returns:
         Fake mode and flattened state/user inputs sharing its ShapeEnv.
     """
-    mapping = normalize_dynamic_arg_dims(dynamic_arg_dims)
-    user_flat, _ = pytree.tree_flatten(inputs)
-    dynamic_dims = _resolve_dynamic_dims(user_flat, inputs, mapping)
-
     # Equal sample sizes do not imply equality across future batches.
     fake_mode = FakeTensorMode(allow_non_fake_inputs=True, shape_env=ShapeEnv(duck_shape=False))
     fake_args = [fake_mode.from_tensor(value, static_shapes=True) for value in state_flat]
@@ -138,7 +69,7 @@ def build_symbolic_inputs(
             continue
         if value.layout != torch.strided:
             raise ValueError("Dynamic graph inputs must use torch.strided layout")
-        dims = dynamic_dims.get(id(value), set()) | _marked_dynamic_dims(value)
+        dims = _marked_dynamic_dims(value)
         context = StatelessSymbolicContext(
             dynamic_sizes=[DimDynamic.DYNAMIC if dim in dims else DimDynamic.STATIC for dim in range(value.ndim)]
         )

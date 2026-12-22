@@ -20,9 +20,12 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from numbers import Integral
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
+
+if TYPE_CHECKING:
+    from hyper_parallel.models.build_options import CompileConfig
 
 
 class OnlineBoundaryResolver:
@@ -228,15 +231,16 @@ class RuntimeInputAdapter(ABC):
 
     def configure_graph_inputs(
             self,
-            dynamic_arg_dims: dict[str, list[int]] | None,
+            compile_config: CompileConfig,
             *,
-            dynamic: bool = False,
             model: torch.nn.Module | None = None,
             batch_runtime: Any = None,
-    ) -> dict[str, list[int]] | None:
-        """Configure graph-only inputs and return the dimensions to trace."""
-        del dynamic, model, batch_runtime
-        return dynamic_arg_dims
+    ) -> None:
+        """Set up model-owned graph inputs once. Treat the trainer configuration as read-only.
+
+        Adapters can mark dynamic dimensions on the final tensors in prepare_graph_inputs.
+        """
+        del compile_config, model, batch_runtime
 
     def prepare_graph_inputs(self, model_inputs: dict[str, Any]) -> dict[str, Any]:
         """Return inputs unchanged unless the model needs graph-only metadata.
