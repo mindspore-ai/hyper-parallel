@@ -90,6 +90,12 @@ class QuantizedTensor(torch.Tensor):
         """
         raise NotImplementedError("This quantized format does not implement FSDP payload geometry")
 
+    @staticmethod
+    def _payload_for_transport(name: str, value: torch.Tensor) -> torch.Tensor:
+        """Select the storage axis order carried by the byte transport."""
+        del name
+        return value
+
     def fsdp_pre_all_gather(
         self, context: "FSDPGatherContext",
     ) -> tuple[torch.Tensor, tuple]:
@@ -111,7 +117,7 @@ class QuantizedTensor(torch.Tensor):
             value = getattr(self, name)
             dtypes.append(value.dtype)
             # Pad the byte view since some devices cannot zero-fill FP8 tensors.
-            wire = value.contiguous().view(torch.uint8).view(-1)
+            wire = self._payload_for_transport(name, value).contiguous().view(torch.uint8).view(-1)
             if tuple(value.shape) != padded_shape:
                 padded = wire.new_zeros(prod(padded_shape) * value.element_size())
                 padded[:wire.numel()].copy_(wire)
