@@ -13,6 +13,8 @@ profiler:
   output_path: ./output
   level: 1
   with_stack: false
+  record_shapes: false
+  export_db: false
   data_simplification: false
   analysis:
     enable: true
@@ -33,6 +35,8 @@ profiler:
 输出位于 `<output_path>/profile/rank_<global_rank>/`。
 Trace 内包含 TP、PP、DP、EP、world size 和 sequence parallel 元数据。
 `level`（0、1、2）和 `data_simplification` 是 Ascend 选项。
+`record_shapes` 默认 `false`，启用后记录算子输入 shape，适用于 CPU、CUDA 和 Ascend。
+`export_db` 默认 `false`，仅在 Ascend 上启用额外的数据库格式导出。
 CPU/CUDA 使用 `torch.profiler`，Ascend 使用
 `torch_npu.profiler`。`memory` 只控制性能 trace 中的内存事件；allocator snapshot 使用独立的
 [`memory` 节点](memory_profiler.md)。
@@ -60,7 +64,10 @@ CPU/CUDA 使用 `torch.profiler`，Ascend 使用
 | `profiling.rank` | `profiler.rank_ids: [rank]` |
 | `profiling.with_stack` | `profiler.with_stack` |
 
-旧节点 `profiling`、`record_shapes` 和 `with_modules` 不再接受。
+旧节点 `profiling`、根节点的 `record_shapes` 和 `with_modules` 不再接受。
+输入 shape 采集使用 `profiler.record_shapes`。
+`profiler.with_flops`、`profiler.mstx` 和 `profiler.aic_metrics` 已移除；
+旧 YAML 或 CLI 覆盖中的这些字段需删除。
 
 ## DeepSeek v4.1 training demo
 

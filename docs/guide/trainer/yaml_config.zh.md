@@ -54,6 +54,19 @@ accelerator:
 
 外层字段的类型注解确定嵌套 mapping 对应的 dataclass。因此根 YAML 只接受 `TrainerConfig` 声明的字段，嵌套配置也只接受对应 dataclass 声明的字段。
 
+### Python GC 管理
+
+```yaml
+training:
+  gc_steps: 100
+```
+
+Base、Text、VLM 和 DiT Trainer 的 GC callback 默认在训练开始时关闭 Python 自动 GC，
+训练结束或发生异常后仍保持关闭，直到进程退出。模型初始化不受影响，无需额外配置开关。
+`gc_steps` 默认 `0`，表示 callback 不主动调用 `gc.collect()`；设置为正整数时，
+在完成相应次数的优化器更新后手动收集。上例在第 100、200……次更新后执行收集。
+退出清理及其他显式内存清理仍可触发收集。
+
 ### NPU 算子级在线压测
 
 通过与 `training` 并列的 [`StressDetectConfig`](../../../hyper_parallel/trainer/config/stress_detect.py)

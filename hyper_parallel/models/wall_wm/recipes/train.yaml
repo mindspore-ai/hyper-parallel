@@ -1,0 +1,148 @@
+model:
+  _target_: hyper_parallel.models.HyperAutoModelForDiT.from_config
+  model_type: wall_wm
+  config:
+    train_config_path: hyper_parallel/models/wall_wm/recipes/model.yaml
+    initialization_dtype: bfloat16
+    model_kwargs:
+      skip_text_encoder_backward_prefetch: true
+      tokenizer_path: ../../../../../../../cache/l00603389-wall-wm/tokenizer
+model_init_dtype: float32
+training:
+  train_iters: 50
+  train_samples: null
+  eval_iters: 0
+  global_batch_size: 32
+  micro_batch_size: 4
+  backend: hccl
+  init_device: meta
+  loss_aggregation: rank_average
+  max_grad_norm: 1.0
+  seed: 42
+  enable_full_determinism: false
+  gc_steps: 100
+  logging_steps: 1
+accelerator:
+  tp_size: 1
+  cp_size: 1
+  ep_size: 1
+  pp_size: 1
+  sequence_parallel: false
+  loss_parallel: false
+fsdp_config:
+  dp_shard_size: 8
+  edp_shard_size: 1
+  replicate_params: []
+  mix_precision:
+    param_dtype: bfloat16
+    reduce_dtype: bfloat16
+    cast_forward_inputs: false
+  reshard_after_forward: false
+  reshard_after_backward: false
+  requires_grad_sync: false
+  forward_prefetch_depth: 2
+  backward_prefetch_depth: 0
+  comm_fusion: true
+mixed_precision:
+  enabled: false
+activation_checkpoint:
+  mode: 'off'
+compile:
+  enabled: false
+  mode: default
+  fullgraph: false
+  dynamic: false
+  backend: null
+  options: {}
+  dynamo_cache_size_limit: 256
+dataset:
+  _target_: hyper_parallel.models.wall_wm.adapter.data.WallWMDataset
+  config_path: ../../../shishupei/wall-wm/workspace/example/post_train/data_action_minimal_npu_sft_repeat64.yml
+  data_root: ../../../shishupei/wall-wm
+  repeats: 1
+  data_config:
+    max_seq_len: 1
+  loader_options:
+    num_workers: 2
+    pin_memory: true
+    prefetch_factor: 2
+dataloader:
+  _target_: hyper_parallel.models.wall_wm.adapter.data.build_dataloader
+  collate_fn:
+    _target_: hyper_parallel.models.wall_wm.adapter.data.WallWMCollator
+  get_batch:
+    _target_: hyper_parallel.models.wall_wm.adapter.data.WallWMBatch
+    source_type: offline
+  sampler_type: cyclic
+  data_rearrange_map: null
+  data_sharding: false
+  use_background_prefetcher: false
+optimizer:
+  _target_: hyper_parallel.components.optim.AdamW
+  no_decay_params: []
+  adamw_config:
+    adamw_lr: 7.0e-05
+    adamw_weight_decay: 0.01
+    adamw_betas:
+    - 0.95
+    - 0.999
+    adamw_eps: 1.0e-08
+  fp32_main_params: false
+lr_scheduler:
+  _target_: hyper_parallel.components.optim.MultiLRScheduler
+  lr_decay_style: cosine
+  lr_config:
+    lr: 7.0e-05
+    min_lr: 1.0e-05
+    lr_warmup_steps: 0
+    lr_decay_ratio: 1.0
+checkpoint:
+  save_ckpt: false
+  checkpoint_dir: ./outputs/wall_wm/checkpoints
+  save_steps: 1
+  save_epochs: 0
+  is_async: false
+  is_peft: false
+  save_optimizer: true
+  save_train_state: true
+  save_extra_state_per_rank: true
+  restore_from: null
+  restore_optimizer: true
+  restore_train_state: true
+peft: null
+loss_fn:
+  _target_: hyper_parallel.models.wall_wm.adapter.loss.WallWMLoss
+memory:
+  enable: false
+  start_step: 1
+  end_step: 3
+  save_path: ./outputs/wall_wm/memory_snapshot
+  dump_ranks: [0]
+  stacks: all
+profiler:
+  enable: false
+  start_step: 11
+  stop_step: 13
+  warmup_steps: 0
+  memory: false
+  rank_ids:
+  - 0
+  - 1
+  - 2
+  - 3
+  - 4
+  - 5
+  - 6
+  - 7
+  output_path: ./outputs/wall_wm
+  level: 1
+  with_stack: false
+  record_shapes: false
+  export_db: false
+  data_simplification: false
+  analysis:
+    enable: true
+    async_mode: false
+ops:
+  rms_norm: torch_npu
+  rope: torch_npu

@@ -75,6 +75,15 @@ class TestConfigOverrides(unittest.TestCase):
             yaml_path.write_text(_SAMPLE_YAML.format(module=__name__), encoding="utf-8")
             return parse_training_args([str(yaml_path), *overrides])
 
+    def test_manual_gc_defaults_and_interval_override(self) -> None:
+        """Disable periodic collection by default and accept one interval setting."""
+        self.assertEqual(self._parse().training.gc_steps, 0)
+        config = self._parse("--training.gc_steps=100")
+        self.assertEqual(config.training.gc_steps, 100)
+        self.assertNotIn("disable_gc", config.to_dict()["training"])
+        with self.assertRaises(ConfigResolutionError):
+            self._parse("--training.gc_steps=invalid")
+
     def test_worker_recovery_defaults_and_overrides(self) -> None:
         """Resolve the nested recovery switch and Controller endpoint overrides."""
         config = self._parse()
@@ -273,7 +282,9 @@ class TestConfigOverrides(unittest.TestCase):
         options = (
             ("profiler", ProfilingConfig, "start_on_init", True),
             ("profiler", ProfilingConfig, "pipeline_stage_leaders", True),
+            ("profiler", ProfilingConfig, "with_flops", True),
             ("profiler", ProfilingConfig, "mstx", True),
+            ("profiler", ProfilingConfig, "aic_metrics", "PipeUtilization"),
             ("memory", MemoryConfig, "max_entries", 1000),
         )
         for section, config_type, name, value in options:
@@ -291,6 +302,12 @@ class TestConfigOverrides(unittest.TestCase):
                     )
                     with self.assertRaisesRegex(ConfigResolutionError, name):
                         parse_training_args([str(yaml_path)])
+
+    def test_sft_profiler_options_are_typed_overrides(self) -> None:
+        """Import SFT collection options explicitly, retaining inactive defaults."""
+        config = self._parse("--profiler.record_shapes=true", "--profiler.export_db=true")
+        self.assertTrue(config.profiler.record_shapes)
+        self.assertTrue(config.profiler.export_db)
 
     def test_profiler_analysis_yaml_and_override(self) -> None:
         """Resolve nested analysis options from YAML and dotted CLI overrides.

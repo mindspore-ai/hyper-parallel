@@ -20,8 +20,8 @@ import inspect
 from collections import defaultdict
 from typing import Any, Dict
 
-import torch  # pylint: disable=forbidden-backend-import
-import torch.nn.functional as F  # pylint: disable=forbidden-backend-import
+import torch
+import torch.nn.functional as F
 
 from hyper_parallel import SkipDTensorDispatch
 from hyper_parallel.core.utils import clip_grad_norm_
@@ -33,6 +33,7 @@ from hyper_parallel.trainer.config import TrainerConfig
 from hyper_parallel.trainer.runtime.device import synchronize
 from hyper_parallel.trainer.runtime.logging import create_logger
 from hyper_parallel.trainer.runtime.memory import empty_cache, print_device_mem_info
+from hyper_parallel.trainer.runtime.memory_profiler import memory_profiler
 
 logger = create_logger(__name__)
 
@@ -137,11 +138,24 @@ class DiTTrainer:
     base: BaseTrainer
 
     def __init__(self, config: TrainerConfig) -> None:
+        """Initialize training stages and the session-relative memory profiler.
+
+        Args:
+            config: Model, data, parallelism and runtime configuration.
+        """
         self.base = BaseTrainer.__new__(BaseTrainer)
         self.base.config = config
 
         self.base._setup()
+        memory_profiler.reset(
+            config.memory,
+            global_rank=self.base.global_rank,
+            tp_rank=self.base.mesh.tp_rank,
+            dp_rank=self.base.mesh.dp_rank,
+        )
         self.base._build_model()
+        if getattr(config, "loss_fn", None) is not None:
+            self.base._build_loss()
 
         self._build_model_assets()
         self._build_data_transform()
@@ -163,6 +177,9 @@ class DiTTrainer:
             getattr(config.model, "model_provider", None),
             getattr(config.model, "model_type", None),
         )
+        self.base.dit_provider = provider
+        self.base.tokenizer = None
+        self.base.model_assets = []
         build_condition = getattr(provider, "build_condition_model", None)
         if callable(build_condition):
             self.base.condition_model = build_condition(
@@ -224,7 +241,14 @@ class DiTTrainer:
 
     def preforward(self, micro_batch: dict[str, Any]) -> dict[str, Any]:
         """Move each nested microbatch value to the trainer's device."""
-        return {key: _move_nested_to_device(value, self.base.device) for key, value in micro_batch.items()}
+        micro_batch = {key: _move_nested_to_device(value, self.base.device) for key, value in micro_batch.items()}
+        provider = getattr(self.base, "dit_provider", None)
+        prepare_inputs = getattr(provider, "prepare_training_inputs", None)
+        if callable(prepare_inputs):
+            micro_batch = prepare_inputs(micro_batch, global_step=self.base.state.global_step)
+            if not isinstance(micro_batch, dict):
+                raise TypeError("DiT prepare_training_inputs must return a dictionary")
+        return micro_batch
 
     def postforward(
         self,
@@ -232,6 +256,17 @@ class DiTTrainer:
         micro_batch: dict[str, Any],
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Compute the flow-matching objective outside the upstream model."""
+        if getattr(self.base.config, "loss_fn", None) is not None:
+            loss = self.base.loss_fn(model_output=outputs, labels=None)
+            if not isinstance(loss, torch.Tensor) or loss.ndim != 0:
+                raise ValueError("Configured DiT loss_fn must return a scalar tensor")
+            scaled_loss = loss / self.base.num_micro_batches
+            metrics = {"loss": scaled_loss}
+            extra_metrics = getattr(outputs, "extra_metrics", None) or {}
+            for name, value in extra_metrics.items():
+                if name not in metrics and isinstance(value, torch.Tensor):
+                    metrics[name] = value.detach() / self.base.num_micro_batches
+            return scaled_loss, metrics
         if "training_target" not in micro_batch:
             raise ValueError("Conditioned DiT batch missing required loss field: training_target")
         prediction = getattr(outputs, "sample", None)
@@ -281,6 +316,7 @@ class DiTTrainer:
 
     def train_step(self, data_iterator: Any) -> Dict[str, float]:
         """Consume micro-batches, accumulate gradients, and apply one optimizer update."""
+        memory_profiler.step()
         config = self.base.config
         num_micro_steps = self.base.num_micro_batches
         micro_batches = [self.base.get_batch(data_iterator)]
@@ -303,7 +339,8 @@ class DiTTrainer:
         grad_norm = clip_grad_norm_(self.base.model, config.training.max_grad_norm)
         optimizers = self.base.optimizer if isinstance(self.base.optimizer, list) else [self.base.optimizer]
         for optimizer in optimizers:
-            with SkipDTensorDispatch():
+            # Adam moments must keep shard metadata for distributed checkpoint restore.
+            with SkipDTensorDispatch(no_skip={torch.zeros_like}):
                 optimizer.step()
             optimizer.zero_grad()
 
@@ -326,39 +363,55 @@ class DiTTrainer:
     def train(self) -> None:
         """Run the full training loop across epochs."""
         config = self.base.config
-        self.base.on_train_begin()
-        logger.info(
-            "Rank%s Start DiT training. Global step: %s. Train iters: %s. Start epoch: %s. Train epochs: %s.",
-            self.base.local_rank,
-            self.base.state.global_step,
-            self.base.train_iters,
-            self.base.state.epoch,
-            self.base.train_epochs,
-        )
+        try:
+            self.base.on_train_begin()
+            logger.info(
+                "Rank%s Start DiT training. Global step: %s. Train iters: %s. Start epoch: %s. Train epochs: %s.",
+                self.base.local_rank,
+                self.base.state.global_step,
+                self.base.train_iters,
+                self.base.state.epoch,
+                self.base.train_epochs,
+            )
 
-        for epoch in range(self.base.state.epoch, self.base.train_epochs):
-            train_dataloader = self.base.train_dataloader
-            if hasattr(train_dataloader, "set_epoch"):
-                train_dataloader.set_epoch(epoch)
+            for epoch in range(self.base.state.epoch, self.base.train_epochs):
+                train_dataloader = self.base.train_dataloader
+                if hasattr(train_dataloader, "set_epoch"):
+                    train_dataloader.set_epoch(epoch)
 
-            self.base.on_epoch_begin()
-            data_iterator = iter(train_dataloader)
-            start_step = self.base.state.global_step - epoch * self.base.train_steps
-            train_steps = min(self.base.train_steps, self.base.train_iters - epoch * self.base.train_steps)
-            for _ in range(start_step, train_steps):
-                try:
-                    self.train_step(data_iterator)
-                except StopIteration:
-                    logger.info("epoch:%s Dataloader finished with drop_last %s", epoch, config.dataloader.drop_last)
+                self.base.on_epoch_begin()
+                data_iterator = iter(train_dataloader)
+                start_step = self.base.state.global_step - epoch * self.base.train_steps
+                train_steps = min(self.base.train_steps, self.base.train_iters - epoch * self.base.train_steps)
+                for _ in range(start_step, train_steps):
+                    try:
+                        self.train_step(data_iterator)
+                    except StopIteration:
+                        logger.info(
+                            "epoch:%s Dataloader finished with drop_last %s", epoch, config.dataloader.drop_last
+                        )
+                        break
+
+                self.base.on_epoch_end()
+                self.base.state.epoch = epoch + 1
+                print_device_mem_info(f"VRAM usage after epoch {epoch + 1}")
+                if self.base.state.global_step >= self.base.train_iters:
                     break
 
-            self.base.on_epoch_end()
-            self.base.state.epoch = epoch + 1
-            print_device_mem_info(f"VRAM usage after epoch {epoch + 1}")
-            if self.base.state.global_step >= self.base.train_iters:
-                break
+            memory_profiler.stop()
+            self.base.on_train_end()
+        except BaseException:
+            try:
+                memory_profiler.stop()
+            # Snapshot export must preserve the training error even if interrupted.
+            except BaseException:  # pylint: disable=broad-exception-caught
+                logger.exception("Failed to save memory snapshot after training error.")
+            finally:
+                self.base.abort_profilers()
+                if getattr(self.base, "monitor", None) is not None:
+                    self.base.monitor.close()
+            raise
 
-        self.base.on_train_end()
         synchronize()
         self.base.destroy_distributed()
 

@@ -28,6 +28,28 @@ VALID = "| 0 0 | x | 3000 / 73728 |\n"
 class TestParseNpuHbm(unittest.TestCase):
     """Validate all device rows, including mixed good and bad records."""
 
+    def test_single_chip_rows_following_card_health_rows(self) -> None:
+        """Parse the two-line 910B2 format and retain high-use dies as busy evidence."""
+        text = ("| NPU Name | Health | Power(W) |\n"
+                "| Chip | Bus-Id | HBM-Usage(MB) |\n"
+                "| 0 910B2 | OK | 90 |\n| 0 | 0000:C1:00.0 | 3419 / 65536 |\n"
+                "| 1 910B2 | OK | 90 |\n| 0 | 0000:01:00.0 | 60000/ 65536 |\n"
+                "| NPU Chip | Process id | Process memory(MB) |\n")
+        self.assertEqual(PARSER.parse_hbm(text), [(3419, 65536), (60000, 65536)])
+        missing_row = text.replace("| 0 | 0000:C1:00.0 | 3419 / 65536 |\n", "")
+        with self.assertRaises(ValueError):
+            PARSER.parse_hbm(missing_row)
+
+    def test_combined_statistics_cell_uses_the_labelled_hbm_ratio(self) -> None:
+        """Host memory and utilization must not replace the labelled HBM value."""
+        text = ("| NPU Name | Health | Power(W) |\n"
+                "| Chip | Bus-Id | AICore(%) Memory-Usage(MB) HBM-Usage(MB) |\n"
+                "| 0 910B2 | OK | 90 |\n| 0 | 0000:C1:00.0 | 0 0 / 0 3419 / 65536 |\n"
+                "| 1 910B2 | OK | 90 |\n| 0 | 0000:01:00.0 | 0 0 / 0 60000/ 65536 |\n")
+        self.assertEqual(PARSER.parse_hbm(text), [(3419, 65536), (60000, 65536)])
+        with self.assertRaises(ValueError):
+            PARSER.parse_hbm(text.replace("0 / 0 60000", "60000"))
+
     def test_mixed_invalid_identity_or_hbm_fails(self) -> None:
         """One valid die cannot hide missing IDs, missing columns, or invalid HBM."""
         rows = ("| 1 - | x | N/A |", "| - 1 | x | 0 / 73728 |", "| 1 | x | 0 / 73728 |",
