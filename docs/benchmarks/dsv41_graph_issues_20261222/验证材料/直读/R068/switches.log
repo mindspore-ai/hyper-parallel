@@ -1,8 +1,0 @@
-tp=1 fusion=False balance=none: family validation OK
-tp=1 fusion=True balance=none: family validation OK
-tp=1 fusion=False balance=zigzag: family validation OK
-tp=1 fusion=True balance=zigzag: family validation OK
-tp=2 fusion=False balance=none: family validation OK
-tp=2 fusion=True balance=none: CSA2 fusion and Indexer load balancing currently require TP=1
-tp=2 fusion=False balance=zigzag: CSA2 fusion and Indexer load balancing currently require TP=1
-tp=2 fusion=True balance=zigzag: CSA2 fusion and Indexer load balancing currently require TP=1

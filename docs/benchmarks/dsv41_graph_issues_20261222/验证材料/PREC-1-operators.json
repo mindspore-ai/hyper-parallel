@@ -1,0 +1,375 @@
+{
+  "source": "r076_original_indexed_4k_controls",
+  "source_sha256": "32a393bcbb50de349eb0b0ecd06864230e20551e8e251509137e42b64f20e987",
+  "variants": {
+    "native_matmul": {
+      "exit_codes": {
+        "eager": 0,
+        "graph": 0
+      },
+      "initial_equal": 848,
+      "steps": [
+        {
+          "step": 1,
+          "inputs_equal": 8,
+          "metrics": {
+            "eager": {
+              "loss": 12.812795639038086,
+              "grad_norm": 7.625
+            },
+            "graph": {
+              "loss": 12.812795639038086,
+              "grad_norm": 7.625
+            },
+            "abs_delta": {
+              "loss": 0.0,
+              "grad_norm": 0.0
+            }
+          },
+          "comparisons": {
+            "grad": {
+              "total": 816,
+              "exact": 816,
+              "different": 0,
+              "different_shape_or_dtype": 0
+            },
+            "postclip": {
+              "total": 816,
+              "exact": 816,
+              "different": 0,
+              "different_shape_or_dtype": 0
+            },
+            "weight": {
+              "total": 848,
+              "exact": 848,
+              "different": 0,
+              "different_shape_or_dtype": 0
+            }
+          }
+        },
+        {
+          "step": 2,
+          "inputs_equal": 8,
+          "metrics": {
+            "eager": {
+              "loss": 12.637901306152344,
+              "grad_norm": 7.40625
+            },
+            "graph": {
+              "loss": 12.637901306152344,
+              "grad_norm": 7.40625
+            },
+            "abs_delta": {
+              "loss": 0.0,
+              "grad_norm": 0.0
+            }
+          },
+          "comparisons": {
+            "grad": {
+              "total": 816,
+              "exact": 816,
+              "different": 0,
+              "different_shape_or_dtype": 0
+            },
+            "postclip": {
+              "total": 816,
+              "exact": 816,
+              "different": 0,
+              "different_shape_or_dtype": 0
+            },
+            "weight": {
+              "total": 848,
+              "exact": 848,
+              "different": 0,
+              "different_shape_or_dtype": 0
+            }
+          }
+        },
+        {
+          "step": 3,
+          "inputs_equal": 8,
+          "metrics": {
+            "eager": {
+              "loss": 12.454957008361816,
+              "grad_norm": 7.1875
+            },
+            "graph": {
+              "loss": 12.454957008361816,
+              "grad_norm": 7.1875
+            },
+            "abs_delta": {
+              "loss": 0.0,
+              "grad_norm": 0.0
+            }
+          },
+          "comparisons": {
+            "grad": {
+              "total": 816,
+              "exact": 816,
+              "different": 0,
+              "different_shape_or_dtype": 0
+            },
+            "postclip": {
+              "total": 816,
+              "exact": 816,
+              "different": 0,
+              "different_shape_or_dtype": 0
+            },
+            "weight": {
+              "total": 848,
+              "exact": 848,
+              "different": 0,
+              "different_shape_or_dtype": 0
+            }
+          }
+        }
+      ]
+    },
+    "shared_2d_mm": {
+      "exit_codes": {
+        "eager": 0,
+        "graph": 0
+      },
+      "initial_equal": 848,
+      "steps": [
+        {
+          "step": 1,
+          "inputs_equal": 8,
+          "metrics": {
+            "eager": {
+              "loss": 12.812795639038086,
+              "grad_norm": 7.625
+            },
+            "graph": {
+              "loss": 12.812795639038086,
+              "grad_norm": 7.625
+            },
+            "abs_delta": {
+              "loss": 0.0,
+              "grad_norm": 0.0
+            }
+          },
+          "comparisons": {
+            "grad": {
+              "total": 816,
+              "exact": 262,
+              "different": 554,
+              "different_shape_or_dtype": 0
+            },
+            "postclip": {
+              "total": 816,
+              "exact": 264,
+              "different": 552,
+              "different_shape_or_dtype": 0
+            },
+            "weight": {
+              "total": 848,
+              "exact": 481,
+              "different": 367,
+              "different_shape_or_dtype": 0
+            }
+          }
+        },
+        {
+          "step": 2,
+          "inputs_equal": 8,
+          "metrics": {
+            "eager": {
+              "loss": 12.637901306152344,
+              "grad_norm": 7.40625
+            },
+            "graph": {
+              "loss": 12.637742042541504,
+              "grad_norm": 7.40625
+            },
+            "abs_delta": {
+              "loss": 0.00015926361083984375,
+              "grad_norm": 0.0
+            }
+          },
+          "comparisons": {
+            "grad": {
+              "total": 816,
+              "exact": 16,
+              "different": 800,
+              "different_shape_or_dtype": 0
+            },
+            "postclip": {
+              "total": 816,
+              "exact": 16,
+              "different": 800,
+              "different_shape_or_dtype": 0
+            },
+            "weight": {
+              "total": 848,
+              "exact": 269,
+              "different": 579,
+              "different_shape_or_dtype": 0
+            }
+          }
+        },
+        {
+          "step": 3,
+          "inputs_equal": 8,
+          "metrics": {
+            "eager": {
+              "loss": 12.454957008361816,
+              "grad_norm": 7.1875
+            },
+            "graph": {
+              "loss": 12.454866409301758,
+              "grad_norm": 7.1875
+            },
+            "abs_delta": {
+              "loss": 9.059906005859375e-05,
+              "grad_norm": 0.0
+            }
+          },
+          "comparisons": {
+            "grad": {
+              "total": 816,
+              "exact": 18,
+              "different": 798,
+              "different_shape_or_dtype": 0
+            },
+            "postclip": {
+              "total": 816,
+              "exact": 18,
+              "different": 798,
+              "different_shape_or_dtype": 0
+            },
+            "weight": {
+              "total": 848,
+              "exact": 268,
+              "different": 580,
+              "different_shape_or_dtype": 0
+            }
+          }
+        }
+      ]
+    },
+    "shared_bank_bmm": {
+      "exit_codes": {
+        "eager": 0,
+        "graph": 0
+      },
+      "initial_equal": 848,
+      "steps": [
+        {
+          "step": 1,
+          "inputs_equal": 8,
+          "metrics": {
+            "eager": {
+              "loss": 12.812795639038086,
+              "grad_norm": 7.625
+            },
+            "graph": {
+              "loss": 12.812795639038086,
+              "grad_norm": 7.625
+            },
+            "abs_delta": {
+              "loss": 0.0,
+              "grad_norm": 0.0
+            }
+          },
+          "comparisons": {
+            "grad": {
+              "total": 816,
+              "exact": 244,
+              "different": 572,
+              "different_shape_or_dtype": 0
+            },
+            "postclip": {
+              "total": 816,
+              "exact": 244,
+              "different": 572,
+              "different_shape_or_dtype": 0
+            },
+            "weight": {
+              "total": 848,
+              "exact": 476,
+              "different": 372,
+              "different_shape_or_dtype": 0
+            }
+          }
+        },
+        {
+          "step": 2,
+          "inputs_equal": 8,
+          "metrics": {
+            "eager": {
+              "loss": 12.637901306152344,
+              "grad_norm": 7.40625
+            },
+            "graph": {
+              "loss": 12.637212753295898,
+              "grad_norm": 7.4375
+            },
+            "abs_delta": {
+              "loss": 0.0006885528564453125,
+              "grad_norm": 0.03125
+            }
+          },
+          "comparisons": {
+            "grad": {
+              "total": 816,
+              "exact": 16,
+              "different": 800,
+              "different_shape_or_dtype": 0
+            },
+            "postclip": {
+              "total": 816,
+              "exact": 16,
+              "different": 800,
+              "different_shape_or_dtype": 0
+            },
+            "weight": {
+              "total": 848,
+              "exact": 270,
+              "different": 578,
+              "different_shape_or_dtype": 0
+            }
+          }
+        },
+        {
+          "step": 3,
+          "inputs_equal": 8,
+          "metrics": {
+            "eager": {
+              "loss": 12.454957008361816,
+              "grad_norm": 7.1875
+            },
+            "graph": {
+              "loss": 12.455201148986816,
+              "grad_norm": 7.1875
+            },
+            "abs_delta": {
+              "loss": 0.000244140625,
+              "grad_norm": 0.0
+            }
+          },
+          "comparisons": {
+            "grad": {
+              "total": 816,
+              "exact": 20,
+              "different": 796,
+              "different_shape_or_dtype": 0
+            },
+            "postclip": {
+              "total": 816,
+              "exact": 20,
+              "different": 796,
+              "different_shape_or_dtype": 0
+            },
+            "weight": {
+              "total": 848,
+              "exact": 268,
+              "different": 580,
+              "different_shape_or_dtype": 0
+            }
+          }
+        }
+      ]
+    }
+  }
+}

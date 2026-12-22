@@ -1,157 +1,4 @@
 {
-  "R066": {
-    "device": "NPU",
-    "ranks": 8,
-    "driver": "packed.py",
-    "recipe": "R066",
-    "version": "8fd79f33（由首次训练时间及分支记录推定）",
-    "runs": {
-      "eager": {
-        "steps": 3,
-        "line": 15,
-        "first_error": "",
-        "source_sha256": "151d3620283276921794f0ab5b1a652c7b64686f5d888d896f6383ee52efc3d1",
-        "exit": 0,
-        "config_sha256": "1f913100d1893409a164f05be9d4f39e94510550867aa8f07071f1fcad6e5fcc",
-        "inject_schema": "0"
-      },
-      "graph": {
-        "steps": 0,
-        "line": 5,
-        "first_error": "NotImplementedError: fused DSA operators require Python document segments, not graph packing inputs",
-        "source_sha256": "36fd2cf8cc41bdf40049e3d73430b622a0123e7410d9058bea19b815d75a4c84",
-        "exit": 1,
-        "config_sha256": "36c9e3e352500ad81660ecdb343193112a4a610d3afab8ee7c45e1cf670b173a",
-        "inject_schema": "0"
-      }
-    }
-  },
-  "R068": {
-    "device": "NPU",
-    "ranks": 8,
-    "driver": "packed.py",
-    "recipe": "R068",
-    "version": "8fd79f33（由首次训练时间及分支记录推定）",
-    "runs": {
-      "eager": {
-        "steps": 0,
-        "line": 1,
-        "first_error": "NotImplementedError: CSA2 fusion and Indexer load balancing currently require TP=1",
-        "source_sha256": "816c4477dcc89d34b0428ed394c88f3ed0fae26434a32328f9e3fe0746110801",
-        "exit": 1,
-        "config_sha256": "31218e335d6ee6d670206c18e69ce82af9facbec0d3a3568f10072a532ea66bb",
-        "inject_schema": "0"
-      },
-      "graph": {
-        "steps": 0,
-        "line": 22,
-        "first_error": "NotImplementedError: CSA2 fusion and Indexer load balancing currently require TP=1",
-        "source_sha256": "8011235ecad306a42f70dfd89ceaebb034ed8f9e6de52cbd016c9c58c869e1f5",
-        "exit": 1,
-        "config_sha256": "ee44abee6a1dde940eba816b3e149f29dadc2acbf6dc8fcf748e15d25fc43fc7",
-        "inject_schema": "0"
-      }
-    }
-  },
-  "R010": {
-    "device": "NPU",
-    "ranks": 8,
-    "driver": "packed.py",
-    "recipe": "R010",
-    "version": "8fd79f33（由首次训练时间及分支记录推定）",
-    "runs": {
-      "eager": {
-        "steps": 3,
-        "line": 18,
-        "first_error": "",
-        "source_sha256": "dd9b5e7338a0e4faad46d02c7a623694514968b563a90cad7cbb55f60bd9ab92",
-        "exit": 0,
-        "config_sha256": "0ad97ec5a9c66a524c2132e9490b4739cdde761e3d16f6000b6184c032884fff",
-        "inject_schema": "1"
-      },
-      "graph": {
-        "steps": 1,
-        "line": 20,
-        "first_error": "ValueError: model inputs have a different pytree structure than during tracing (keys, nesting, or leaf types changed).",
-        "source_sha256": "f5f7fd1ef2a594022441adebf845667fea416b05ced375edf0480d2d08ac0edd",
-        "exit": 1,
-        "config_sha256": "df062a002a20ae6d80cb1588ee5bf4cc9ba5c065674847a5bcc788e64765df10",
-        "inject_schema": "1"
-      },
-      "stable": {
-        "steps": 3,
-        "line": 21,
-        "first_error": "",
-        "source_sha256": "a02ad0ab22480a0315b778110251c5afefa4066735b26a2d3817f692a0b2215b",
-        "exit": 0,
-        "config_sha256": "d8076c1f316284ba5e68baefd4d9fdcda0f3e246933e06ec3b95a5cf96c7bee9",
-        "inject_schema": "stable"
-      }
-    }
-  },
-  "R074": {
-    "device": "NPU",
-    "ranks": 8,
-    "driver": "packed.py",
-    "recipe": "R074",
-    "version": "8fd79f33（由首次训练时间及分支记录推定）",
-    "runs": {
-      "eager": {
-        "steps": 3,
-        "line": 18,
-        "first_error": "",
-        "source_sha256": "d4a632e3f6c222c521b0c9b9bbd9da01485d335156890f573325f30412bf8621",
-        "exit": 0,
-        "config_sha256": "b0eae288a9249950ba8487d1d8d825f5f6536163ae51e1a2c040d272e005fc3e",
-        "inject_schema": "0"
-      },
-      "graph": {
-        "steps": 0,
-        "line": 2,
-        "first_error": "ValueError: dynamic_arg_dims input 'model_inputs.packed_seq_params.cu_seq_lens' must be a registered pytree tensor leaf",
-        "source_sha256": "4885c3b56b169e898f2a4658f7ff70b97a5ce7f4217608dc7e3db086a89f58dc",
-        "exit": 1,
-        "config_sha256": "2ffd963a1f3c1439a06f3836bfd72a3557f9e64c361f6c9f7424db7bef4156dd",
-        "inject_schema": "0"
-      },
-      "normal": {
-        "steps": 3,
-        "line": 21,
-        "first_error": "",
-        "source_sha256": "099d80b91b1cfec6c3045e1e38cc783f01793012f841eda5a7394259b92cc4d5",
-        "exit": 0,
-        "config_sha256": "74a5395681beedbf9a55d2b2f1b091b6f25ce39a44bf4e0294cdb47cde5e2ea8",
-        "inject_schema": "0"
-      }
-    }
-  },
-  "R076": {
-    "device": "NPU",
-    "ranks": 8,
-    "driver": "packed.py",
-    "recipe": "R076",
-    "version": "8fd79f33（由首次训练时间及分支记录推定）",
-    "runs": {
-      "eager": {
-        "steps": 3,
-        "line": 18,
-        "first_error": "",
-        "source_sha256": "8f79f145dcb731bf1e2291846937698157fc576d959ab742be8260475e08599a",
-        "exit": 0,
-        "config_sha256": "044ef76acac98932927b1e3dc900322e4ba76d19b4384a1c330f7e35f141facd",
-        "inject_schema": "0"
-      },
-      "graph": {
-        "steps": 0,
-        "line": 2,
-        "first_error": "ValueError: graph-mode DSA compression requires every packed document boundary to be a multiple of 2 (lcm of compress ratios [1, 2]); misaligned boundaries: [257, 441, 571, 597, 641, 657, 971, 1193]. Pad documents at the packing boundary (per-doc alignment) so eager and the graph share one shape policy",
-        "source_sha256": "7a1a44a32df4479ff585bcd3eb8ea57684649d995ea4ffb945308d29c7b67326",
-        "exit": 1,
-        "config_sha256": "b355566e730abfcaa414a0e091d6e42fed720bf1076da17accea59b3f79fbdbe",
-        "inject_schema": "0"
-      }
-    }
-  },
   "P076": {
     "device": "NPU",
     "ranks": 8,
@@ -172,7 +19,8 @@
         "first_error": "",
         "source_sha256": "97596896af605f90a5102f01cd999915b464eeac38c3a25fbe4ecde12426787c",
         "config_sha256": "3b20bd5cc0715c23bf04022a13bf9a35f94b327124a609406d2dd9b3b7b2e308",
-        "comparison": true
+        "comparison": true,
+        "note": "另一历史版本的十步记录，未单独隔离算子实现"
       }
     }
   },
@@ -196,7 +44,8 @@
         "first_error": "",
         "source_sha256": "4fbe0645217382afb6ebf29dc526017716a7d4b9e546ba9f5fa4295e9f512442",
         "config_sha256": "700c742ff8f93e255e50e47570b4bd80a2625bbefaf3aa1dc9bbdd88e7150371",
-        "comparison": true
+        "comparison": true,
+        "note": "参考注意力共享 KV 显式 bmm 的三步对照"
       }
     }
   },
@@ -526,55 +375,6 @@
     },
     "trace_marks": false
   },
-  "D03": {
-    "device": "NPU",
-    "ranks": 2,
-    "driver": "observe.py",
-    "recipe": "natural-reidx2",
-    "version": "dc599ea2 附近的验证工作树，含当时的配置校验改动",
-    "runs": {
-      "eager": {
-        "steps": 3,
-        "line": 12,
-        "first_error": "",
-        "source_sha256": "968fee500bc05d3e822f78727ea29c5eb9c2ffe63c095a2d3df00dd5fb8950eb",
-        "exit": 0,
-        "config_sha256": "aee3f545e4cd534a47eae7886ecccb97a9a64aa646fe040afb0e4ec662de63c7"
-      },
-      "static": {
-        "steps": 0,
-        "line": 12,
-        "first_error": "ValueError: graph-mode DSA compression requires every packed document boundary to be a multiple of 2 (lcm of compress ratios [1, 2]); misaligned boundaries: [413]. Pad documents at the packing boundary (per-doc alignment) so eager and the graph share one shape policy",
-        "source_sha256": "a6fab31041b1e851f7e8aa03049e82b137ae59a53c8e23bc721a336bc063a049",
-        "exit": 1,
-        "config_sha256": "9cb8b6c24ec79c5d3534f711735becac65849016e25d3a392d6e7f99ae38b025",
-        "comparison": true,
-        "precision": true
-      },
-      "graph": {
-        "steps": 3,
-        "line": 20,
-        "first_error": "",
-        "source_sha256": "63fbd0f8d106c20a81868e8ac4de0e77f4aa4ba00b915f42b963dae970be741c",
-        "exit": 0,
-        "config_sha256": "55d300752221108a2e13aefde728c11259905e72beb65eacd565d5fd70d6e36d",
-        "comparison": true,
-        "precision": true
-      },
-      "allfinal": {
-        "steps": 3,
-        "line": 17,
-        "first_error": "",
-        "source_sha256": "86a2a85bb23c39e6a0442da87a5c112d09eacbe17a3c3edea3f7b14399aaf837",
-        "exit": 0,
-        "config_sha256": "2e4046bc820874e90f636dd59ae3bf47e0605ff20c152fe984e670797a741834",
-        "note": "dc599ea2 加当时的实验改动，含 DSA 和 MoE 修复",
-        "comparison": true,
-        "precision": true
-      }
-    },
-    "trace_marks": false
-  },
   "F01": {
     "device": "NPU",
     "ranks": 2,
@@ -647,34 +447,6 @@
     },
     "trace_marks": false
   },
-  "V01": {
-    "device": "NPU",
-    "ranks": 4,
-    "driver": "observe.py",
-    "recipe": "fixed",
-    "version": "b3409bfb（CP=1）",
-    "runs": {
-      "eager": {
-        "steps": 3,
-        "line": 17,
-        "first_error": "",
-        "source_sha256": "5634da8e1b9fca2269743db6ebdd723039253a8782bb931881e0648816909816",
-        "exit": 0,
-        "config_sha256": "9dbc35fa12443444de4340b0525b33f695971da2a878bc7e05c63b2bd69c063c"
-      },
-      "graph": {
-        "steps": 3,
-        "line": 43,
-        "first_error": "",
-        "source_sha256": "3ee8136769c9c5b2f609a0d485d56c0b3e642c8b0f8726b3b25c8fc1c6b0f60f",
-        "exit": 0,
-        "config_sha256": "3673a886c8cb86e60ae589bf498b5d63672a2a601056ad02aaa1de794981d795",
-        "comparison": true,
-        "precision": true
-      }
-    },
-    "trace_marks": true
-  },
   "V02": {
     "device": "NPU",
     "ranks": 4,
@@ -709,132 +481,9 @@
         "note": "重试成功",
         "comparison": true,
         "precision": true
-      },
-      "selective": {
-        "steps": 3,
-        "line": 45,
-        "first_error": "",
-        "source_sha256": "204fc383b6d4e8d9c26c6790c9fb712bdea4055ef36e7528c470a88f5439ad56",
-        "exit": 0,
-        "config_sha256": "4ef1a2adff56dee9691c79abcd3b12399b69a7bb83df8b4160ddf273440ed1aa",
-        "note": "独立 Adapter 实验，未提交",
-        "comparison": true,
-        "precision": true
       }
     },
     "trace_marks": true
-  },
-  "V03": {
-    "device": "NPU",
-    "ranks": 8,
-    "driver": "observe.py",
-    "recipe": "n8-online",
-    "version": "b3409bfb（CP=1）",
-    "runs": {
-      "eager": {
-        "steps": 3,
-        "line": 30,
-        "first_error": "",
-        "source_sha256": "f337adb6bdb9872690adad7dd70daed767a0759e4fa6807d27a5632d56d3226a",
-        "exit": 0,
-        "config_sha256": "3c830dba4ae7d38d2f80a0985d4dcb0ac2f4c4ab51cc14002ca2efc6d19d0af2"
-      },
-      "graph": {
-        "steps": 3,
-        "line": 83,
-        "first_error": "",
-        "source_sha256": "d0cacb55ddaf970ce83e0879588aced5664bd70206c514a796a5b71db3702058",
-        "exit": 0,
-        "config_sha256": "a3ca5d1b3c250a58ce7072d0190692cfab5878b048922b02e030cd3c4b8d4040",
-        "comparison": true,
-        "precision": true
-      }
-    },
-    "trace_marks": true
-  },
-  "V04": {
-    "device": "NPU",
-    "ranks": 4,
-    "driver": "observe.py",
-    "recipe": "vary-align-dense-tp2-ep2",
-    "version": "dc599ea2 加当时的实验改动，含 DSA 和 MoE 修复",
-    "runs": {
-      "eager": {
-        "steps": 3,
-        "line": 18,
-        "first_error": "",
-        "source_sha256": "0918500436c7849a0b1123be86b8f5b9f9d3c3bfbb34147c0c0ff959f03dbd89",
-        "exit": 0,
-        "config_sha256": "7b9b5e7dfd968fb63fe0571414268b00326867020ae3ff942f3ec43069507462"
-      },
-      "allfinal": {
-        "steps": 3,
-        "line": 34,
-        "first_error": "",
-        "source_sha256": "7cbc06082c08023ff1e5be5feed39d08a2998c43d810a59ba94cfa2a8fb089a6",
-        "exit": 0,
-        "config_sha256": "64420453d757911b9f28eb712e74bbfcbf05a741313c3ff8e8c07469c4e3da51",
-        "comparison": true,
-        "precision": true
-      }
-    },
-    "trace_marks": false
-  },
-  "V05": {
-    "device": "NPU",
-    "ranks": 2,
-    "driver": "observe.py",
-    "recipe": "align-candidate",
-    "version": "dc599ea2 加当时的实验改动，含 DSA 和 MoE 修复",
-    "runs": {
-      "eager": {
-        "steps": 3,
-        "line": 12,
-        "first_error": "",
-        "source_sha256": "b984c7a4c48cbf36dafd5c15a64eb876cc8740a3b5982640417c5eac33b17ef6",
-        "exit": 0,
-        "config_sha256": "d4153688c7e71df85a0307a4c6aae993e237a1b2904371ce8a9ad14aa8870251"
-      },
-      "allfinal": {
-        "steps": 3,
-        "line": 20,
-        "first_error": "",
-        "source_sha256": "e16043cd024bade2caebd66022e898138020f72dce6acca380b347adacc8c140",
-        "exit": 0,
-        "config_sha256": "87d63389c97cef01403148674ef5ef22707e493d636b25f2db86894f190e046d",
-        "comparison": true,
-        "precision": true
-      }
-    },
-    "trace_marks": false
-  },
-  "V06": {
-    "device": "NPU",
-    "ranks": 2,
-    "driver": "observe.py",
-    "recipe": "vary-align-dense-candidate",
-    "version": "dc599ea2 加当时的实验改动，含 DSA 和 MoE 修复",
-    "runs": {
-      "eager": {
-        "steps": 3,
-        "line": 12,
-        "first_error": "",
-        "source_sha256": "53f2a8d81d9ca2014dc6cd66d810c0f65dbcd4594df0c1605b3ed5b3e88ac1eb",
-        "exit": 0,
-        "config_sha256": "42a8ceae4206db377a3ec9d3494b7f3dcb45535da26639de6d39a7ee9124d9b6"
-      },
-      "allfinal": {
-        "steps": 3,
-        "line": 20,
-        "first_error": "",
-        "source_sha256": "0f27038b204731c7d79d00b18cb13b9ae1a87dbebbf29c6bf6861a9cd3b357f9",
-        "exit": 0,
-        "config_sha256": "c01f6e396d149ac77050bbab7cbeb0c8b0edf659e0b57671f088c38ac0f99627",
-        "comparison": true,
-        "precision": true
-      }
-    },
-    "trace_marks": false
   },
   "S02": {
     "device": "CPU",

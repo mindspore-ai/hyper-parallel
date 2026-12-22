@@ -75,13 +75,12 @@ def _launch(args, case, mode, folder):
             CANDIDATE=str(args.repo),
             DSV_RECIPE=case["recipe"],
             DSV_TRACE_MARKS=str(int(case.get("trace_marks", False))),
-            INJECT_SCHEMA=case["runs"][mode].get("inject_schema", "0"),
             ASCEND_PROCESS_LOG_PATH=str(folder / mode / "ascend"),
         )
         env.setdefault("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True")
         command.extend(["-m", "torch.distributed.run", "--standalone", f"--nproc_per_node={case['ranks']}"])
     command.extend([str(driver), str(target)])
-    if not cpu and driver.name != "packed.py":
+    if not cpu:
         command.extend([str(folder), mode])
     print(args.case, mode, "→", folder / f"{mode}.log", flush=True)
     if args.dry_run:

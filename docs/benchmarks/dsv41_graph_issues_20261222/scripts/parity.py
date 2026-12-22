@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Compare every R076 model shard on exactly matched 4K training batches."""
+"""Compare model shards on exactly matched 4K training batches."""
 import hashlib
 import json
 import os
