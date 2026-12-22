@@ -4,6 +4,10 @@
 
 **结论**　Q076 的三步实验中，图侧将多头共享 KV 的参考注意力改为显式 `bmm` 后，首步裁剪前梯度就与 Eager 不同。保持相同的输入和初始权重，恢复 Ascend 原生 `torch.matmul` 后，三步的梯度、更新后权重、Loss 和 Grad Norm 都与 Eager 一致。该历史问题有通过的修复对照。仅开启动态 Shape 不能解释这组差异。
 
+## 当前实现
+
+本次核对的 [`b3409bfb`](https://github.com/honghaowang25/hyper-parallel/commit/b3409bfbb638e7ab807864b0f34c64f1be5ea80a) 在[参考注意力](https://github.com/honghaowang25/hyper-parallel/blob/b3409bfbb638e7ab807864b0f34c64f1be5ea80a/hyper_parallel/components/ops/impl/dsa/sparse_attention.py#L473-L481)中保留 NPU 原生 `torch.matmul`。兼容回退的条件明确排除 NPU。Q076 对应的修复路径仍在，本轮未在最新提交上重跑该 8 卡用例。
+
 ## 触发场景
 
 - 8 张 NPU，4 层裁剪模型，BF16，Muon，FSDP4＋TP2/SP＋EP2，CP=PP=1。固定 seed 42，开启确定性和全量重算。

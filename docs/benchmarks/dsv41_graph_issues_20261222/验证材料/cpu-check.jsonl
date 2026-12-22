@@ -1,0 +1,20 @@
+{"version": "committed", "head": "b3409bfbb638e7ab807864b0f34c64f1be5ea80a", "torch": "2.14.0.dev20260701+cpu"}
+{"version": "committed", "case": "test_replay_changes_query_length_and_window_width", "status": "pass"}
+{"version": "committed", "case": "S03/cross", "status": "fail", "error": "ValueError: Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the graph."}
+{"version": "committed", "case": "S03/same", "status": "pass"}
+{"version": "committed", "case": "S06/normal", "status": "pass"}
+{"version": "committed", "case": "S07/empty", "status": "fail", "error": "ValueError: Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the graph."}
+{"version": "committed", "case": "S07/tiny", "status": "fail", "error": "ValueError: Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the graph."}
+{"version": "committed", "case": "test_sequence_shorter_than_one_block", "status": "pass"}
+{"version": "committed", "case": "test_symbolic_permute_backward_keeps_token_count", "status": "pass"}
+{"version": "workspace", "head": "b3409bfbb638e7ab807864b0f34c64f1be5ea80a", "torch": "2.14.0.dev20260701+cpu"}
+{"version": "workspace", "case": "test_replay_changes_query_length_and_window_width", "status": "pass"}
+{"version": "workspace", "case": "S03/cross", "status": "fail", "error": "ValueError: Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the graph."}
+{"version": "workspace", "case": "S03/same", "status": "pass"}
+{"version": "workspace", "case": "S06/normal", "status": "pass"}
+{"version": "workspace", "case": "S07/empty", "status": "fail", "error": "ValueError: Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the graph."}
+{"version": "workspace", "case": "S07/tiny", "status": "fail", "error": "ValueError: Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the graph."}
+{"version": "workspace", "case": "test_sequence_shorter_than_one_block", "status": "pass"}
+{"version": "workspace", "case": "test_token_metadata_follows_marked_sequence", "status": "pass"}
+{"version": "workspace", "case": "test_sequence_marks_follow_token_axis_only", "status": "pass"}
+{"version": "workspace", "case": "test_selective_sequence_replay", "status": "pass"}
