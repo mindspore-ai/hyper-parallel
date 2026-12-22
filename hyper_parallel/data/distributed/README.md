@@ -694,6 +694,33 @@ The window objective remains the sum of each round's maximum rank cost, and
 its packs. Explicit Python or configured cost models override this default;
 custom models can expose `padding_cost(padding_tokens)` in their own cost units.
 
+To include token-wise matrix products in text repacking, merge this fragment into
+the existing Trainer recipe. The Trainer supplies the final model configuration.
+
+```yaml
+dataloader:
+  load_balance:
+    repack_sequences: true
+  cost_model:
+    _target_: hyper_parallel.data.distributed.TransformerTextCostModel
+```
+
+The estimator scores each independent length L as `a * L + b * L**2`. It derives
+a from Q/K/V/O projections, SwiGLU, optional top-k routed experts and router,
+and the vocabulary projection when provided. It derives b from the causal
+attention area across layers. Use this mode for full causal MHA/GQA/MQA text.
+It does not predict routing skew, tile rounding or communication. For an
+architecture-independent approximation, pass `hidden_size: 4096` under
+`cost_model` (replace 4096 with the model width). This selects the approximation
+`6 * hidden_size * L + L**2`.
+
+By default appended padding is an independent computed segment. With equal
+physical widths and row counts the linear cost is constant across ranks.
+It can change the relative gain threshold even when assignment is unchanged.
+Set `compute_padding: false` under `cost_model` only if the backend actually
+skips appended padding in both attention and token-wise kernels. This flag
+changes only the score. It neither removes padding nor relaxes packing limits.
+
 The original records remain the sampler's unit of
 selection and checkpoint progress. A runtime `SampleKey.sequence_index`
 distinguishes sequences within each record occurrence, including repeated
@@ -1203,3 +1230,71 @@ implementation uses Linux process groups to clean up nested workers.
   As with the existing distributed path, the training driver must coordinate
   shutdown if a rank fails. External checkpoint and pure-DP restrictions remain
   unchanged; native delivered-cursor checkpoint and Mesh behavior are preserved.
+
+### Global text batches with variable microbatch counts
+
+Use `GlobalTextBatchPlanner` for pure data parallel training when each rank
+can read the same indexed corpus and its document lengths. Pass one **global**
+optimizer batch in the same order on every rank, before partitioning it.
+Each occurrence represents one nonempty document with pre-shifted labels.
+For example, run the following on each of two ranks with its own `dp_rank`:
+
+```python
+from hyper_parallel.data.distributed import GlobalTextBatchPlanner
+
+lengths = [6, 6, 2, 2, 2, 2]
+indices = list(range(len(lengths)))
+dataset = [{"input_ids": [i + 1] * n, "labels": [i + 2] * n}
+           for i, n in enumerate(lengths)]
+planner = GlobalTextBatchPlanner(data_parallel_size=2, seq_len=12, pad_to_length=False)
+for batch in planner.iter_rank_batches(dataset, indices, lengths, rank=dp_rank):
+    print(batch["input_ids"].shape, batch["cu_seq_lens"])
+```
+
+Each rank independently computes the same metadata plan. First fit in
+descending length order constructs feasible rows. Splitting rows at document
+boundaries completes the last round. The existing window planner then
+balances the selected occurrences across all rank and round slots. It retains
+the reference when the estimated gain fails the threshold. The example
+starts with squared costs 72 and 16 and ends at 44 on each rank. Both rows
+contain ten tokens. With the default fixed width each receives a separate
+two-token padding segment. Only assigned documents are read, once per
+occurrence. The caller must keep lengths, dataset contents and scoring
+deterministic across ranks. Supply a custom per-document `cost_model` if
+needed. Variable widths omit appended padding from both scoring and output.
+
+Call `planner.plan(indices, lengths, step=0)` to inspect the rounds without
+reading tensors. All ranks must consume every round before one optimizer
+update. Normalize loss over the global batch's supervised tokens. The number
+of rounds can change between steps. Checkpoint the upstream global sampler at
+optimizer boundaries and replay the same inputs to reconstruct the same plan.
+The planner holds no source cursor. Keep the batch small enough for replicated
+planning (worst-case quadratic first fit).
+
+This Python entry point does not change Trainer loader selection. It requires
+one row per rank, no extra alignment, and a dataset returning only input_ids
+and labels. It rejects oversized documents and tails that cannot fill the
+chosen rounds without empty ranks. Choose a global document count divisible
+by DP size to guarantee enough occurrences for rounding. Handle incomplete
+global batches in the sampler. Streaming sources, packed input records,
+intra-step resume and changes to the parallel mesh are out of scope.
+
+To include token-wise work when planning variable-width rows, pass the
+same text configuration on every rank. The planner omits padding costs
+when the materialized row ends at the last real token.
+
+```python
+from hyper_parallel.data.distributed import GlobalTextBatchPlanner, TransformerTextCostModel
+
+planner = GlobalTextBatchPlanner(
+    data_parallel_size=2,
+    seq_len=4096,
+    pad_to_length=False,
+    cost_model=TransformerTextCostModel(model_config=text_config),
+)
+```
+
+Use `TransformerTextCostModel(hidden_size=H)` for the explicit width-only
+estimate. For fixed rows leave `compute_padding=True` when kernels process
+the appended segment. Keep the original attention-only score by omitting
+`cost_model`.
