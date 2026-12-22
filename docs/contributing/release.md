@@ -71,18 +71,67 @@ git push upstream vX.Y.Z
 
 ### 5. Build the Wheel
 
+Start from a clean checkout of the selected commit or release tag. Use a separate
+[build environment](dev_environment.md) for each supported Python and Linux architecture combination.
+Current targets cover CPython 3.10, 3.11 and 3.12 on aarch64 and x86_64.
+
 ```bash
-# Select the CANN environment.
 source /usr/local/Ascend/cann/set_env.sh
 bash build.sh
-
-# Build one wheel per Python ABI and host architecture, for example:
-# hyper_parallel-0.1.0-cp310-cp310-linux_aarch64.whl
 ```
 
-Official release acceptance combines builds against the version's specified glibc baseline, the full test suite, and human review.
+On these architectures the script uses uv to run auditwheel and patchelf in an isolated environment.
+It compiles the native extension once and places only the resulting `manylinux_2_34` wheel in `dist/`.
+If the binaries require newer symbols, rebuild on the target baseline. Each build clears previous
+HyperParallel wheels and their checksums from this directory.
 
-### 6. Validate After Release
+Archive each wheel with a matching `.sha256` file. For manual archives, run this in each build environment.
+
+```bash
+(cd dist && for whl in hyper_parallel-*.whl; do sha256sum "$whl" > "$whl.sha256"; done)
+```
+
+The build does not upload files. Release acceptance includes testing on the target glibc baseline,
+the full test suite and human review.
+
+### 6. Select and approve PyPI wheels
+
+A clean build records the full
+commit in `hyper_parallel/.commit_id` and pins the description's repository links to it.
+Archive each wheel and its matching checksum together under `unified/aarch64/` or
+`unified/x86_64/` in the same commit-specific build. The build does not transfer files.
+
+#### One-time configuration
+
+1. Protect the workflow and helper on `master`. Set up the [GitHub environment](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments) `pypi` with a required release reviewer, deployments from `master` only and administrator bypass disabled.
+2. In the [PyPI publishing settings](https://pypi.org/manage/project/hyper-parallel/settings/publishing/), register the GitHub Trusted Publisher for `mindspore-ai/hyper-parallel`, workflow `publish-pypi.yml`, environment `pypi`. No PyPI token is needed.
+
+#### Manual release
+
+In the official repository, select **Actions → Publish selected wheels to PyPI → Run workflow** on
+`master`. Pushes, tags and merges do not start this workflow. Leave `dry_run` checked for a preview.
+
+| Input | Value |
+| --- | --- |
+| `source_ref` | Full 40-character commit or tag `vVERSION`. The resolved commit must match the build directory and packaged revision. |
+| `version` | New public version from the wheels, without the `v` prefix. |
+| `build_url` | Copy the full URL of the selected build’s `unified/` directory from the [build archive](https://repo.mindspore.cn/mindspore/hyper-parallel/version/). Its relative path is `YYYYMM/YYYYMMDD/<build>_<commit>_newest/unified/`. The `_newest` suffix is optional. |
+| `wheels` | Exact filenames separated by spaces or commas, without directories or wildcards. Include every wheel intended for this version. |
+
+For example, replace `VERSION` in the following pair with the actual version.
+
+```text
+hyper_parallel-VERSION-cp311-cp311-manylinux_2_34_aarch64.whl, hyper_parallel-VERSION-cp311-cp311-manylinux_2_34_x86_64.whl
+```
+
+1. Check the preview and platform test results. The workflow checks each selected wheel and its `.sha256` without rebuilding or modifying it.
+2. Start a new run, clear `dry_run` and compare **that run's** commit, filenames and SHA-256 values with the trusted build record before approving the `pypi` deployment. A preview cannot publish. Reruns cannot publish either.
+3. Check the **verify** job for the exact published file set, digests, publisher, signatures and offline target installs. A [publish attestation](https://docs.pypi.org/attestations/producing-attestations/) identifies the publishing workflow. Keep the build record to trace the source commit.
+
+Existing versions are blocked. If an upload is interrupted, inspect PyPI before taking further action.
+A failed verification does not roll back published files.
+
+### 7. Validate After Release
 
 Run each component's declared artifact, import, and system-test checks. Activate required SDK and artifact environments before starting tests.
 

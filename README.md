@@ -9,9 +9,9 @@
   </picture>
 
 [![WeChat community](https://img.shields.io/badge/WeChat-64A519?style=flat&logo=wechat&logoColor=07C160)](#parallel-training-system-sig)
-[![HyperParallel on REDnote](https://img.shields.io/badge/REDnote-FF2442?style=flat&logo=xiaohongshu&logoColor=white)](#xiaohongshu-qrcode)
+[![HyperParallel on REDnote](https://img.shields.io/badge/REDnote-FF2442?style=flat&logo=xiaohongshu&logoColor=white)](#hyperparallel-technical-blog)
 [![Documentation](https://img.shields.io/badge/Document-0088CC?style=flat&logo=readthedocs&logoColor=white)](docs/index.md)
-[![Papers](https://img.shields.io/badge/Papers-red?style=flat&logo=arxiv&logoColor=white)](#technical-reports)
+[![Papers](https://img.shields.io/badge/Papers-red?style=flat&logo=arxiv&logoColor=white)](#-technical-reports)
   <h3>Simplify SuperPoD Programming &nbsp;·&nbsp; Unleash Parallel Computing Power</h3>
 
   <p><strong>English</strong> | <a href="README.zh.md">简体中文</a></p>
@@ -19,13 +19,13 @@
   <p>
     <a href="#-quick-start">Quick Start</a>
     &emsp;·&emsp;
-    <a href="#supported-models">Supported Models</a>
+    <a href="#-supported-models">Supported Models</a>
     &emsp;·&emsp;
     <a href="docs/index.md">Documentation</a>
     &emsp;·&emsp;
     <a href="docs/api/api_reference.md">API Reference</a>
     &emsp;·&emsp;
-    <a href="#technical-reports">Technical Reports</a>
+    <a href="#-technical-reports">Technical Reports</a>
   </p>
 </div>
 
@@ -52,7 +52,7 @@ HyperParallel provides distributed parallel acceleration for Ascend SuperPoDs. D
 ## 📣 Latest News
 
 - [Nov. 26, 2026]: [HyperParallel accelerates VeOmni training on Ascend NPUs](https://github.com/ByteDance-Seed/VeOmni)
-- [Nov. 12, 2026]: [Qwen/Qwen3-Omni-30B-A3B model support](hyper_parallel/models/qwen3_omni/recipes/train.yaml)
+- [Nov. 12, 2026]: [Qwen/Qwen3-Omni-30B-A3B model support](hyper_parallel/models/qwen3_omni/recipe/qwen3_omni_single.yaml)
 - [Oct. 15, 2026]: [DeepSeek-V4.1-Flash model support](docs/deepseek_v41_article/README.md)
 - [Oct. 9, 2026]: [moonshotai/Kimi-K2.6 model support](hyper_parallel/models/kimi_k26/README.md)
 - [Aug. 25, 2026]: [Qwen/Qwen3-30B-A3B model support](examples/training_demo/README.md#full-pretrained-model)
