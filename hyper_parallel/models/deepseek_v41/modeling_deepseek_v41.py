@@ -1894,9 +1894,10 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel, GenerationMixin):
 
     def _forward_chunked(
             self, *, chunk_loss_targets: torch.Tensor, chunk_loss_mask: torch.Tensor | None,
-            chunk_loss_chunk_size: int, chunk_loss_ignore_index: int, **inputs: Any,
+            chunk_loss_chunk_size: int, chunk_loss_ignore_index: int,
+            chunk_loss_backend: nn.Module | None = None, **inputs: Any,
     ) -> ChunkedCausalLMOutput:
-        """Pass aligned targets to the shared head without materializing full logits."""
+        """Pass aligned targets to the shared head and return loss statistics without logits."""
         if inputs.get("past_key_values") is not None or inputs.get("use_cache"):
             raise ValueError("Chunk Loss does not support KV cache")
         if inputs.pop("return_dict", True) is False:
@@ -1909,6 +1910,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel, GenerationMixin):
         result = self.lm_head(
             outputs.last_hidden_state, targets=chunk_loss_targets, loss_mask=chunk_loss_mask,
             chunk_size=chunk_loss_chunk_size, ignore_index=chunk_loss_ignore_index,
+            loss_backend=chunk_loss_backend,
         )
         result.hidden_states = outputs.hidden_states
         result.attentions = outputs.attentions

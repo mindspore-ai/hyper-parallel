@@ -17,6 +17,8 @@
 import importlib
 import sys
 import unittest
+from collections.abc import Iterator
+from contextlib import contextmanager
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -51,6 +53,50 @@ TextTrainer = _load_text_trainer()
 
 class TestTextTrainer(unittest.TestCase):
     """Verify text training streams prepared batches into callbacks."""
+
+    def test_loss_context_closed_before_distributed_teardown(self) -> None:
+        """Feature: Loss workspace lifetime.
+        Description: Run a normal epoch and a failing one with a recording context.
+        Expectation: Exit precedes teardown and receives any training exception.
+        """
+        for failure in (False, True):
+            events = []
+
+            @contextmanager
+            def workspace() -> Iterator[None]:
+                """Record the context lifecycle around one call to train."""
+                events.append("enter")
+                try:
+                    yield
+                except RuntimeError:
+                    events.append("failed")
+                    raise
+                finally:
+                    events.append("exit")
+
+            trainer = TextTrainer.__new__(TextTrainer)
+            trainer.base = SimpleNamespace(
+                local_rank=0, train_epochs=1, train_iters=1, train_dataloader=None, monitor=None,
+                state=SimpleNamespace(epoch=0, global_step=0),
+                loss_fn=SimpleNamespace(training_context=workspace),
+                abort_profilers=Mock(), destroy_distributed=lambda: events.append("destroy"),
+            )
+            trainer.on_train_begin = Mock()
+            trainer.on_epoch_begin = Mock()
+            trainer.on_epoch_end = Mock()
+            trainer.on_train_end = Mock()
+            step_error = RuntimeError("step failed") if failure else None
+            with patch.object(trainer, "_train_epoch", side_effect=step_error), patch.dict(
+                TextTrainer.on_train_begin.__globals__,
+                synchronize=Mock(), print_device_mem_info=Mock(), memory_profiler=Mock(),
+            ):
+                if failure:
+                    with self.assertRaisesRegex(RuntimeError, "step failed"):
+                        trainer.train()
+                    self.assertEqual(events, ["enter", "failed", "exit"])
+                else:
+                    trainer.train()
+                    self.assertEqual(events, ["enter", "exit", "destroy"])
 
     def test_online_balance_preserves_native_rows_and_step_limits(self) -> None:
         """Feature: Online mapping data with native sampler balancing.
@@ -260,8 +306,6 @@ class TestTextTrainer(unittest.TestCase):
             trainer.forward_backward_step(iter(()))
         base.on_micro_step_begin.assert_called_once()
         base.on_micro_step_end.assert_not_called()
-
-
 
 
 if __name__ == "__main__":

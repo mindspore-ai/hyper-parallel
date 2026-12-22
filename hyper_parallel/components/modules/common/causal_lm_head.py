@@ -69,21 +69,29 @@ class CausalLMHeadModule(nn.Linear):
         loss_mask: torch.Tensor | None = None,
         chunk_size: int = 1024,
         ignore_index: int = -100,
+        loss_backend: nn.Module | None = None,
     ) -> torch.Tensor | ChunkedCausalLMOutput:
         """Project to logits or compute summed CE from already aligned targets.
 
         Targets are pre-shifted by the data owner; this component never shifts a
-        locally sharded sequence. Chunked mode never creates full-sequence logits.
+        locally sharded sequence. By default CE is computed in bounded chunks.
+        An optional loss backend consumes hidden states, the full weight and
+        masked targets, and owns its projection memory and reduction to a sum.
         """
         if targets is None:
-            if loss_mask is not None:
-                raise ValueError("loss_mask requires aligned targets")
+            if loss_mask is not None or loss_backend is not None:
+                raise ValueError("loss_mask or loss_backend requires aligned targets")
             return F.linear(input, self.weight)  # pylint: disable=not-callable
         if loss_mask is not None:
             if loss_mask.shape != targets.shape:
                 raise ValueError("loss_mask and targets must have identical shapes")
             targets = targets.masked_fill(~loss_mask.bool(), ignore_index)
-        loss = chunked_cross_entropy(input, targets, self.weight, chunk_size=chunk_size, ignore_index=ignore_index)
+        if loss_backend is None:
+            loss = chunked_cross_entropy(input, targets, self.weight, chunk_size=chunk_size, ignore_index=ignore_index)
+        else:
+            loss = loss_backend(input, self.weight, targets, ignore_index=ignore_index)
+            if not isinstance(loss, torch.Tensor) or loss.ndim != 0 or loss.dtype != torch.float32:
+                raise TypeError("loss_backend must return a scalar FP32 loss_sum")
         return ChunkedCausalLMOutput(loss_sum=loss, valid_token_count=(targets != ignore_index).sum())
 
 

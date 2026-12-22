@@ -411,3 +411,28 @@ MPipe 将视觉特征交给第一个 decoder stage，在那里按图像位置插
 使用可训练视觉塔时，调度器在每个优化器步开始同步权重；远端 owner 回传视觉特征和重算输入，
 视觉反向和优化器更新集中在第一个 stage。两者均冻结时只回传特征。
 在模型配置中通过 `freeze_config: ["model.vision", "model.aligner"]` 可冻结两者。
+
+## 可选的 MegaLMHead 纯文本训练
+
+在 DSV4.1 纯文本训练中，使用含 `MegaLMHead` 的 HyperMulticore 和匹配的 TorchNPU。
+启用共享内存还需要构建并激活 HyperMulticore 的 SHMEM 资源。在原有 YAML 内替换 `loss_fn`，
+其余模型结构、数据与优化器保持一致。
+
+```yaml
+loss_fn:
+  _target_: hyper_parallel.models.deepseek_v41.components.mega_lm_head.MegaLMHeadLoss
+  use_shmem: true
+  max_tokens: 4096
+```
+
+`max_tokens` 是每个 rank 的微批大小与序列长度乘积的上界。8 卡、微批 1、序列 4096 时，
+在原生文本配方中设 `model.config.n_routed_experts=8`、`dataset.data_config.max_seq_len=4096`、
+`accelerator.cp_size=1`、`accelerator.ep_size=8`、`fsdp_config.dp_shard_size=8`、
+`fsdp_config.edp_shard_size=1`。该路径对每个微批执行完整投影，显存需求高于分块计算。
+对应词表 129280 的 BF16 投影区每卡约 1010 MiB，可单独设置
+`HYPER_MULTICORE_SHMEM_HEAP_SIZE=2147483648`。若已有其他 SHMEM 使用者，按总需求预算堆容量。
+
+此入口面向 BF16 动态图、已移位标签、TP1、CP1、PP1、关闭 loss parallel 和 DSpark 的训练。
+模型保留原有权重及 checkpoint 名称。训练只返回标量损失所需的输出，常规无训练标签的 forward 仍返回 logits。
+TextTrainer 在训练期间持有对称工作区，并在销毁进程组前释放。
+`use_shmem: false` 仅关闭对称工作区。恢复原来的 `loss_fn` 配置即可完整关闭 MegaLMHead。

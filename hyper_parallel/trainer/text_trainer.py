@@ -17,6 +17,7 @@
 __all__ = ["TextTrainer"]
 
 from collections import defaultdict
+from contextlib import nullcontext
 from itertools import count
 from typing import Any, Dict, Iterator, Optional
 
@@ -394,6 +395,22 @@ class TextTrainer:
     @recovery_train_loop
     def train(self) -> None:
         """Run the configured global optimizer steps by Dataset epoch."""
+        context = getattr(getattr(self.base, "loss_fn", None), "training_context", None)
+        # Pass training failures through to collective resource owners before HCCL teardown.
+        with context() if callable(context) else nullcontext():
+            train_dataloader = self._run_training_epochs()
+
+        if isinstance(getattr(train_dataloader, "source_dataloader", train_dataloader), DistributedDataLoader):
+            try:
+                train_dataloader.wait_for_prefetch()
+            finally:
+                train_dataloader.close()
+
+        synchronize()
+        self.base.destroy_distributed()
+
+    def _run_training_epochs(self) -> Any:
+        """Run the epoch loop and return the active loader for final prefetch cleanup."""
         try:
             self.on_train_begin()
             logger.info(
@@ -434,6 +451,7 @@ class TextTrainer:
 
             memory_profiler.stop()
             self.on_train_end()
+            return train_dataloader
 
         except BaseException:
             try:
@@ -446,12 +464,3 @@ class TextTrainer:
                 if getattr(self.base, "monitor", None) is not None:
                     self.base.monitor.close()
             raise
-
-        if isinstance(getattr(train_dataloader, "source_dataloader", train_dataloader), DistributedDataLoader):
-            try:
-                train_dataloader.wait_for_prefetch()
-            finally:
-                train_dataloader.close()
-
-        synchronize()
-        self.base.destroy_distributed()
