@@ -31,7 +31,7 @@ python scripts/replay.py V02 --run replay --repo "$HP_SRC" --assets "$DSV_ASSETS
 | 用例 | 历史代码或实验环境 | 复现要点 |
 | --- | --- | --- |
 | Q076、P076 | 复核目录分别对应 `8e9e60b2`、`b963293d` | 8 卡 4K，3 步与 10 步。[parity.py](./parity.py) 复用逐卡签名逻辑，Q076 另存裁剪后梯度。实际算子路径由历史源码决定，见 [PREC-1](../验证材料/PREC-1.md)。 |
-| S01、S04、M01、K01、C01、C02、F01 至 F04 | `dc599ea2` 附近的基线与实验工作树。动态实验摘要记录 torch `2.14.0.dev20260701+cpu` 和 torch_npu `2.14.0+git213ed90` | [observe.py](./observe.py) 按用例名重建当时的变长裁剪、文档边界和对照。`allbase` 为基线，`allfinal` 为当时的实验修复。C01 的 CP 修复已从后续 CP1 提交中移除。 |
+| S01、S04、M01、K01、C01、C02、F01 至 F04 | `dc599ea2` 附近的基线与实验工作树。动态实验摘要记录 torch `2.14.0.dev20260701+cpu` 和 torch_npu `2.14.0+git213ed90` | [observe.py](./observe.py) 按用例名重建当时的变长裁剪、文档边界和对照。`allbase`、`allfinal` 为历史记录中的运行名。 |
 | S05 | 开发中的模型 Adapter | 依赖实验版本，未随源码提交。可用 S05 的 `extra` 观察手工补齐路径。 |
 | V02 | [b3409bfb](https://github.com/honghaowang25/hyper-parallel/commit/b3409bfbb638e7ab807864b0f34c64f1be5ea80a) | 4 卡。V02 裁剪输入与标签，保留同一张量的别名，保留截断位置之前的真实文档起点。 |
 | S02、S03、S06、S07 | [cpu.py](./cpu.py) 使用当时的 `test_document_layout` 辅助函数。S06 使用 `b25986f5` 附近的私有 Adapter 接口 | 单进程先算 Eager 并反传，随后捕获或回放同一张图。参数 YAML 由原脚本还原，无需模型资产。S02 前组只有 Query 分块改动，后组加入符号滑窗。 |

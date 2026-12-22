@@ -253,7 +253,6 @@
         "source_sha256": "a2e2ff6a8d766a7b1616f8427482e8a73cb47e7bce55d75c019d4daa2eb9adc7",
         "exit": 1,
         "config_sha256": "74ded58328651c6787cc521fb016add3ef9fdd939642c0dcb7293e2215572cdb",
-        "note": "仅绕过 LRU 的中间版本",
         "comparison": true
       },
       "static": {
@@ -283,7 +282,6 @@
         "source_sha256": "71ebb5f61f07b0062834c4329b10cdc14b31b4c8f9e4829c4d0ac04f11d9a11c",
         "exit": 0,
         "config_sha256": "6098a9810ad7f4e0b4fa8001e72f46ff55930a240ceeb8937d97e62593f9f426",
-        "note": "含历史 CP 修复的实验版本，后续 CP=1 提交未包含此修复",
         "comparison": true,
         "precision": true
       }

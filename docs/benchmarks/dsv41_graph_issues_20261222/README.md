@@ -1,6 +1,6 @@
 # DSV4.1 整图编译新增问题与验证记录
 
-2026-12-22 复核，基准为 `compile_refactor` 的 [`b3409bfb`](https://github.com/honghaowang25/hyper-parallel/commit/b3409bfbb638e7ab807864b0f34c64f1be5ea80a)。本表仅列对话中新发现的问题及直接对照。当前状态按提交代码、工作区改动和历史实测分别判定。CP 专项本轮跳过，原记录折叠保留。
+2026-12-22 复核，基准为 `compile_refactor` 的 [`b3409bfb`](https://github.com/honghaowang25/hyper-parallel/commit/b3409bfbb638e7ab807864b0f34c64f1be5ea80a)。本表仅列对话中新发现的问题及直接对照。当前状态按提交代码、工作区改动和历史实测分别判定。CP 两项仅列触发条件、现象和复现材料。
 
 **已修复**　SHAPE-1、SHAPE-2、MOE-1 及 PREC-1 的 Q076 路径。SHAPE-6 的正常路径在提交版已覆盖。SHAPE-5、SHAPE-7 的联动标记仍在未提交的工作区中。
 
@@ -10,7 +10,7 @@
 
 ## 本轮核对范围
 
-主表核对 10 项，另核对 6 项配置、环境及边界问题。共做 18 项 CPU 检查，12 项通过，另有 3 种场景在两个版本上都触发了回放约束。未重跑 NPU 多卡训练。各行的验收材料保留当时的执行结果，不能把每个历史失败都视为当前仍未解决。
+主表共 12 项，其中 10 项核对了当前代码。另核对 6 项配置、环境及边界问题。共做 18 项 CPU 检查，12 项通过，另有 3 种场景在两个版本上都触发了回放约束。未重跑 NPU 多卡训练。各行的验收材料保留当时的执行结果，不能把每个历史失败都视为当前仍未解决。
 
 <details>
 <summary>历史归档统计及口径（含 CP）</summary>
@@ -21,7 +21,7 @@
 | 同类失败变体（补） | 0 | 3 | 3 |
 | 已分类的图侧失败运行 | **0** | **9** | **9** |
 
-**读表口径**　历史主表共 12 项，其中 2 项 CP 已折叠。括号为该项代表记录＋补充记录。上方统计仅计 NPU 图侧执行中止，包含比对脚本主动中止的 CP-INIT。CPU 单层负对照、两端跑完的精度差异、仅 Eager 失败和 HCCL 初始化故障均不计入该数字。一个问题可有多份运行记录。
+**读表口径**　括号为该项代表记录＋补充记录。上方统计仅计 NPU 图侧执行中止，包含比对脚本主动中止的 CP-INIT。CPU 单层负对照、两端跑完的精度差异、仅 Eager 失败和 HCCL 初始化故障均不计入该数字。一个问题可有多份运行记录。
 
 **证据范围**　共 57 条记录。38 条 NPU 记录含当次生效 YAML 和脱敏日志节选，另有 19 条 CPU 单层实验用脚本参数还原的 YAML 和同进程联合日志。日志链接定位到首个异常或最后完成步。`Lxxxxx` 为原日志行号。脚本、模型版本和非 YAML 输入变化见复现说明。
 
@@ -46,6 +46,8 @@
 | 编号 | 当前状态 | 问题（主＋补） | 代表配置 | 原始报错与定位 | 解决方式与适用条件 | 专项验收 |
 | --- | --- | --- | --- | --- | --- | --- |
 | MOE-1 | **已修复** | **MoE Token Permute 反向接受符号 Token 数**（1＋0） | 4 卡，FSDP2＋TP2/SP＋EP2，Online 128，全动态 | Graph 0/3。`NpuMoeTokenPermuteBackward0` 把符号数量传给需要整数的接口，报 `when unpacking SymInt, expected int`。静态图和空映射均通过。 | Token 数为 `SymInt` 且有张量版反向算子时，改调 `npu_moe_token_permute_grad`，避免 V2 接口要求具体整数。静态路径不变。<br>[反向分派](https://github.com/honghaowang25/hyper-parallel/blob/b3409bfbb638e7ab807864b0f34c64f1be5ea80a/hyper_parallel/components/ops/impl/moe_token_permute.py#L88-L119) · [CPU 模拟算子](./验证材料/cpu-check.jsonl#L9) | 历史 NPU 修复对照 3/3。提交版 CPU 模拟反向测试通过。<br>`M01` [Graph 配置](./验证材料/直读/M01/all/config.yaml) · [Graph 日志](./验证材料/直读/M01/all/train.log#L9) · [Eager 配置](./验证材料/直读/M01/eager/config.yaml) · [Eager 日志](./验证材料/直读/M01/eager/train.log#L18)<br>[反向栈帧](./验证材料/直读/M01/all/train.log#L10) · [静态](./验证材料/直读/M01/static/train.log#L32) · [空映射](./验证材料/直读/M01/graph/train.log#L34) · [修复对照](./验证材料/直读/M01/allfinal/config.yaml) · [日志](./验证材料/直读/M01/allfinal/train.log#L34) · [对比](./验证材料/直读/M01/allfinal/precision.json) |
+| CP-DYN |  | **CP 路由对符号长度求哈希时报错**（1＋2） | 2 卡，CP2，Indexed 128，`dp_shard_size=2` 或 `1`，全动态 | 捕获滑动窗口通信路由时，符号长度参与哈希计算，触发 `TypeError: unhashable type: non-nested SymInt`。 |  | `C01` [Graph 配置](./验证材料/直读/C01/allbase/config.yaml) · [Graph 日志](./验证材料/直读/C01/allbase/train.log#L25) · [Eager 配置](./验证材料/直读/C01/eager/config.yaml) · [Eager 日志](./验证材料/直读/C01/eager/train.log#L12)<br>[分片 1 配置](./验证材料/直读/C02/all/config.yaml) · [日志](./验证材料/直读/C02/all/train.log#L25) |
+| CP-INIT |  | **CP 分片下初始参数签名不一致**（1＋1） | 2 卡，CP2，Indexed 128，`dp_shard_size=1`、`edp_shard_size=2`，静态图或动态空映射 | 每个 rank 有 60 份初始参数签名与 Eager 不同，观测脚本在首次参数更新前报 `Initial weights differ`。 |  | `C02` [Graph 配置](./验证材料/直读/C02/static/config.yaml) · [Graph 日志](./验证材料/直读/C02/static/train.log#L17) · [Eager 配置](./验证材料/直读/C02/eager/config.yaml) · [Eager 日志](./验证材料/直读/C02/eager/train.log#L12)<br>[初始差异](./验证材料/直读/C02/static/precision.json) · [空映射](./验证材料/直读/C02/graph/config.yaml) · [日志](./验证材料/直读/C02/graph/train.log#L18) |
 | GRAD-1 | **未确认解决** | **区分 Indexer 的零梯度和空梯度**（1＋1） | 2 卡 FSDP，`indexer_loss_coeff=0`，静态及全动态 | 两端 3/3。每 rank 4 个 Indexer 参数在 Eager 为零梯度，图侧为 `None`。两卡三步含裁剪前后共 48 项。 | KL 系数为零时跳过 KL 分支，图侧遇到空梯度仍跳过写回。需在 FSDP 下复验非零衰减和动量，核对实际参数更新，不能直接把空梯度全部补零。<br>[KL 分支](https://github.com/honghaowang25/hyper-parallel/blob/b3409bfbb638e7ab807864b0f34c64f1be5ea80a/hyper_parallel/components/modules/attention/compressed_sparse_attention2/compressed_sparse_attention2.py#L582-L589) · [梯度写回](https://github.com/honghaowang25/hyper-parallel/blob/b3409bfbb638e7ab807864b0f34c64f1be5ea80a/hyper_parallel/compile/compiler.py#L2183-L2192) | 历史两端 3/3，零衰减下权重和指标相同。尚无多卡梯度语义已对齐的证据。<br>`K01` [Graph 配置](./验证材料/直读/K01/all/config.yaml) · [Graph 日志](./验证材料/直读/K01/all/train.log#L20) · [Eager 配置](./验证材料/直读/K01/eager/config.yaml) · [Eager 日志](./验证材料/直读/K01/eager/train.log#L12)<br>[零梯度核对](./验证材料/直读/K01/all/precision.json) · [静态对照](./验证材料/直读/K01/static/precision.json) |
 | PREC-1 | **已修复（Q076）** | **共享 KV 的显式矩阵乘法产生精度偏差**（1＋1） | 8 卡，FSDP4＋TP2/SP＋EP2，CP1，Indexed 4096，BF16，Muon，压缩率 1 和 2，块数动态 | 图侧显式 `bmm` 时，首步 Loss 和 Grad Norm 相同，但裁剪前已有 572/816 份梯度分片不同。第二步 ΔLoss 约 0.000689，ΔGrad Norm 为 0.03125。 | NPU 参考注意力使用原生 `torch.matmul`，在舍入前累加共享 KV 的梯度。显式批量乘法回退仅用于需要兼容的非 NPU 路径。P076 的独立十步偏差尚未单独归因。<br>[当前注意力实现](https://github.com/honghaowang25/hyper-parallel/blob/b3409bfbb638e7ab807864b0f34c64f1be5ea80a/hyper_parallel/components/ops/impl/dsa/sparse_attention.py#L473-L481) · [算子消融](./验证材料/PREC-1.md) | Q076 原生算子三步对照，裁剪前后梯度、权重与指标一致。<br>`Q076` [Graph 配置](./验证材料/直读/Q076/graph/config.yaml) · [Graph 日志](./验证材料/直读/Q076/graph/train.log#L6) · [Eager 配置](./验证材料/直读/Q076/eager/config.yaml) · [Eager 日志](./验证材料/直读/Q076/eager/train.log#L6)<br>[触发条件与逐步定位](./验证材料/PREC-1.md) · [三组算子对照](./验证材料/PREC-1-operators.json) · [另一版本 10 步记录](./验证材料/直读/P076/graph/compare.json) |
 
@@ -59,16 +61,6 @@
 | SETUP-4 | **融合限制仍在** | `F04`（1＋0） | Eager 启动失败，Sparse Flash MLA 拒绝当前输入组合。<br>[Eager 配置](./验证材料/直读/F04/eager/config.yaml) · [日志](./验证材料/直读/F04/eager/train.log#L25) | 可设 `ops.deepseek_sparse_attention: native`。融合路径需同时满足头分片、候选池、文档分段、TopK 和输入规格约束。原日志未隔离具体一项。<br>[MLA 约束](https://github.com/honghaowang25/hyper-parallel/blob/b3409bfbb638e7ab807864b0f34c64f1be5ea80a/hyper_parallel/components/ops/impl/dsa/sparse_attention.py#L517-L528) · [原生配置](./验证材料/直读/M01/allfinal/config.yaml#L174-L177) |
 | CHECK-1 | **仍可复现** | `S07/tiny`（1＋0） | CPU 单层，压缩率 8，4→64 时图回放失败。长度固定 4 的控制组通过。<br>[单层 YAML](./验证材料/直读/S07/tiny/config.yaml) · [Eager＋Graph 联合日志](./验证材料/直读/S07/tiny/joint.jsonl#L2) | 压缩率 8 时，长度 4 的键库为空。长度 4→64 的单图切换仍失败。可将短于一块的序列单独分桶。尚未单独隔离所有触发条件。<br>[块起点生成](https://github.com/honghaowang25/hyper-parallel/blob/b3409bfbb638e7ab807864b0f34c64f1be5ea80a/hyper_parallel/components/modules/attention/compressed_sparse_attention2/document_layout.py#L134-L143) · [变长与定长对照](./验证材料/cpu-check.jsonl#L7-L8) |
 | ENV-1 | **重试已通过** | `V02`（1＋0） | 4 卡，首次启动报 `hcclCommInitRootInfoConfig`。<br>[Eager 首次日志](./验证材料/直读/V02/first-eager.log) · [Graph 首次日志](./验证材料/直读/V02/graph/train.log#L18) · [重试](./验证材料/直读/V02/replay/config.yaml) · [日志](./验证材料/直读/V02/replay/train.log#L41) · [对比](./验证材料/直读/V02/replay/precision.json) | 同配置换设备重试后训练完成，归为通信初始化故障。没有证据表明由代码修复。<br>[换卡重试对比](./验证材料/直读/V02/replay/precision.json) |
-
-<details>
-<summary>CP 历史记录（本轮未核对）</summary>
-
-| 编号 | 历史问题（主＋补） | 代表配置 | 原始报错与定位 | 历史专项验收 |
-| --- | --- | --- | --- | --- |
-| CP-DYN | **CP 路由兼容符号长度**（1＋2） | 2 卡 CP2，全局 128，分片 2，全动态。另测分片 1 | Graph 0/3，`unhashable type: non-nested SymInt`。绕过路由 LRU 后，构造路由对象时仍会提前计算哈希。 | **Eager 3/3，历史实验版 3/3**。实验版对符号长度绕过缓存并延迟计算哈希。CP 专项修改未进入 CP1 提交。<br>`C01` [Graph 配置](./验证材料/直读/C01/allbase/config.yaml) · [Graph 日志](./验证材料/直读/C01/allbase/train.log#L25) · [Eager 配置](./验证材料/直读/C01/eager/config.yaml) · [Eager 日志](./验证材料/直读/C01/eager/train.log#L12)<br>[仅绕过 LRU](./验证材料/直读/C01/alltest/train.log#L29) · [历史修复](./验证材料/直读/C01/allfinal/config.yaml) · [日志](./验证材料/直读/C01/allfinal/train.log#L20) · [对比](./验证材料/直读/C01/allfinal/precision.json) |
-| CP-INIT | **核对 CP 不同分片下的初始参数**（1＋1） | 2 卡 CP2，`dp_shard_size=1`、`edp_shard_size=2`，静态和空映射 | 每 rank 有 60 个初始参数签名不同，观测脚本在更新前报 `Initial weights differ` 并中止。 | **待定位**。Eager 3/3。静态图也有差异，需先检查初始化和分片对应关系。分片 2 的通过记录不能代替该配置。<br>`C02` [Graph 配置](./验证材料/直读/C02/static/config.yaml) · [Graph 日志](./验证材料/直读/C02/static/train.log#L17) · [Eager 配置](./验证材料/直读/C02/eager/config.yaml) · [Eager 日志](./验证材料/直读/C02/eager/train.log#L12)<br>[初始差异](./验证材料/直读/C02/static/precision.json) · [空映射](./验证材料/直读/C02/graph/config.yaml) · [日志](./验证材料/直读/C02/graph/train.log#L18) |
-
-</details>
 
 ## 逐例定位
 
