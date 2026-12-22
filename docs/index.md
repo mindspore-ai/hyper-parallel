@@ -33,6 +33,10 @@ Documentation for the distributed parallel acceleration library optimized for As
 | [Text Prediction](./guide/predict.md) | Python Predictor, standalone CLI, static batching, and generation configuration |
 | [Model Integration Validation](./guide/trainer/model_integration_validation.md) | Adapter declarations, structural checks, module parity, numerical validation matrices, and evidence reports |
 
+## Design Archive
+
+[Feature RFCs](./design/README.md) document design decisions, implementation references, and validation boundaries.
+
 ## API Reference
 
 | Document | Description |
