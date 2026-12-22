@@ -1,0 +1,8 @@
+L00013  [rank2]: RuntimeError: when unpacking SymInt, expected int but got ((s37 + 1)//2)
+L00014  [rank2]: frame #4: at_npu::autograd::generated::NpuMoeTokenPermuteBackward0::apply(std::vector<at::Tensor, std::allocator<at::Tensor> >&&)
+L00015  [rank1]: RuntimeError: when unpacking SymInt, expected int but got ((s37 + 1)//2)
+L00016  [rank1]: frame #4: at_npu::autograd::generated::NpuMoeTokenPermuteBackward0::apply(std::vector<at::Tensor, std::allocator<at::Tensor> >&&)
+L00017  [rank3]: RuntimeError: when unpacking SymInt, expected int but got ((s37 + 1)//2)
+L00018  [rank3]: frame #4: at_npu::autograd::generated::NpuMoeTokenPermuteBackward0::apply(std::vector<at::Tensor, std::allocator<at::Tensor> >&&)
+L00019  [rank0]: RuntimeError: when unpacking SymInt, expected int but got ((s37 + 1)//2)
+L00020  [rank0]: frame #4: at_npu::autograd::generated::NpuMoeTokenPermuteBackward0::apply(std::vector<at::Tensor, std::allocator<at::Tensor> >&&)

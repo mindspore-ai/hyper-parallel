@@ -1,0 +1,31 @@
+{"version": "pr2079", "head": "855807b6f98c987036d2a2942d898f63be2a54e4", "torch": "2.14.0.dev20260701+cpu"}
+{"version": "pr2079", "case": "test_automatic_document_blocks_mark_only_starts", "result": "pass"}
+{"version": "pr2079", "case": "test_token_metadata_follows_marked_sequence", "result": "pass"}
+{"version": "pr2079", "case": "test_sequence_marks_follow_token_axis_only", "result": "pass"}
+{"version": "pr2079", "case": "token_mark", "result": "fail", "exception": "ValueError", "error": "Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the grap"}
+{"version": "pr2079", "case": "window_mark", "result": "fail", "exception": "ValueError", "error": "Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the grap"}
+{"version": "pr2079", "case": "blocks_only", "result": "pass"}
+{"version": "pr2079", "case": "unmarked", "result": "fail", "exception": "ValueError", "error": "Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the grap"}
+{"version": "pr2079", "case": "cross", "result": "fail", "exception": "ValueError", "error": "Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the grap"}
+{"version": "pr2079", "case": "two_chunks", "result": "fail", "exception": "ValueError", "error": "Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the grap"}
+{"version": "pr2079", "case": "tiny", "result": "fail", "exception": "ValueError", "error": "Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the grap"}
+{"version": "pr2079", "case": "test_sequence_shorter_than_one_block", "result": "pass"}
+{"version": "plus", "head": "855807b6f98c987036d2a2942d898f63be2a54e4", "torch": "2.14.0.dev20260701+cpu"}
+{"version": "plus", "case": "test_automatic_document_blocks_mark_only_starts", "result": "pass"}
+{"version": "plus", "case": "test_token_metadata_follows_marked_sequence", "result": "pass"}
+{"version": "plus", "case": "test_sequence_marks_follow_token_axis_only", "result": "pass"}
+{"version": "plus", "case": "token_mark", "result": "pass"}
+{"version": "plus", "case": "window_mark", "result": "pass"}
+{"version": "plus", "case": "blocks_only", "result": "pass"}
+{"version": "plus", "case": "unmarked", "result": "fail", "exception": "ValueError", "error": "Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the grap"}
+{"version": "plus", "case": "cross", "result": "fail", "exception": "ValueError", "error": "Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the grap"}
+{"version": "plus", "case": "two_chunks", "result": "pass"}
+{"version": "plus", "case": "tiny", "result": "fail", "exception": "ValueError", "error": "Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the grap"}
+{"version": "plus", "case": "test_sequence_shorter_than_one_block", "result": "pass"}
+{"version": "plus", "case": "test_symbolic_permute_backward_keeps_token_count", "result": "pass"}
+{"version": "without_window", "head": "855807b6f98c987036d2a2942d898f63be2a54e4", "torch": "2.14.0.dev20260701+cpu"}
+{"version": "without_window", "case": "window_mark", "result": "fail", "exception": "ValueError", "error": "Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the grap"}
+{"version": "without_window", "case": "token_mark", "result": "pass"}
+{"version": "plus", "head": "855807b6f98c987036d2a2942d898f63be2a54e4", "torch": "2.14.0.dev20260701+cpu"}
+{"version": "plus", "case": "stride_default", "result": "fail", "exception": "ValueError", "error": "Graph input shape/stride violates the traced shape guards. Check unmarked static dimensions, related input sizes and shape-dependent branches. Compile with representative dynamic sizes > 1; sizes 0/1 and Python shape branches may specialize the grap"}
+{"version": "plus", "case": "stride_contiguous", "result": "pass"}

@@ -6,7 +6,7 @@
 
 ## 当前实现
 
-本次核对的 [`b3409bfb`](https://github.com/honghaowang25/hyper-parallel/commit/b3409bfbb638e7ab807864b0f34c64f1be5ea80a) 在[参考注意力](https://github.com/honghaowang25/hyper-parallel/blob/b3409bfbb638e7ab807864b0f34c64f1be5ea80a/hyper_parallel/components/ops/impl/dsa/sparse_attention.py#L473-L481)中保留 NPU 原生 `torch.matmul`。兼容回退的条件明确排除 NPU。Q076 对应的修复路径仍在，本轮未在最新提交上重跑该 8 卡用例。
+本次核对的 [`d44102a9`](https://github.com/mindspore-ai/hyper-parallel/commit/d44102a92cdd2f7c6774ee14af9cdccf11ef9dcb) 与 [#2079](https://github.com/mindspore-ai/hyper-parallel/pull/2079)（[`855807b6`](https://github.com/honghaowang25/hyper-parallel/commit/855807b6f98c987036d2a2942d898f63be2a54e4)）均在 NPU 上保留 `torch.matmul`。参见 [上游参考注意力](https://github.com/mindspore-ai/hyper-parallel/blob/d44102a92cdd2f7c6774ee14af9cdccf11ef9dcb/hyper_parallel/components/ops/impl/dsa/sparse_attention.py#L473-L481) 和 [原生乘法](https://github.com/honghaowang25/hyper-parallel/blob/855807b6f98c987036d2a2942d898f63be2a54e4/hyper_parallel/components/ops/impl/dsa/sparse_attention.py#L473-L481)。Q076 对应的修复仍在，本轮未重跑 8 卡 4K。以下 YAML 采用当时接口，#2079 不再接受 `dynamic_arg_dims`。
 
 ## 触发场景
 

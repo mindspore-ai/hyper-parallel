@@ -1,0 +1,207 @@
+{
+  "pr_revision": "b8a956f148540e31e4ba999145265c25cdedc2da",
+  "eager_revision": "405e74fc with compilation off",
+  "plus": "candidate with the local b3409bfb changes (not pushed)",
+  "source_sha256": "1d050a73ae973f90be44ae23d802293cc1ff161d6e77d36b94e7970c314fc54f",
+  "method": "Exact input, parameter and gradient comparisons by shape, dtype and SHA-256 of bytes for every rank. For d-fixed compare graph versions in original layout, use verify to compare to eager after checking and trimming graph-only zero padding. Initial values, loss and norm checked on every rank.",
+  "cases": {
+    "d-fixed": {
+      "ranks": 4,
+      "steps": 3,
+      "lengths": [
+        [
+          512,
+          512,
+          512
+        ],
+        [
+          512,
+          512,
+          512
+        ],
+        [
+          512,
+          512,
+          512
+        ],
+        [
+          512,
+          512,
+          512
+        ]
+      ],
+      "failed": {},
+      "comparison": "verify vs eager",
+      "metrics": {
+        "max_abs": {
+          "loss": 0.0,
+          "grad_norm": 0.0
+        },
+        "shards": {
+          "batch": 72,
+          "initial": 424,
+          "grad": 1224,
+          "postclip": 1224,
+          "weight": 1272
+        },
+        "different": {
+          "batch": 0,
+          "initial": 0,
+          "grad": 0,
+          "postclip": 0,
+          "weight": 0
+        }
+      }
+    },
+    "d-n8-online": {
+      "ranks": 8,
+      "steps": 3,
+      "lengths": [
+        [
+          512,
+          512,
+          512
+        ],
+        [
+          512,
+          512,
+          512
+        ],
+        [
+          512,
+          512,
+          512
+        ],
+        [
+          512,
+          512,
+          512
+        ],
+        [
+          512,
+          512,
+          512
+        ],
+        [
+          512,
+          512,
+          512
+        ],
+        [
+          512,
+          512,
+          512
+        ],
+        [
+          512,
+          512,
+          512
+        ]
+      ],
+      "failed": {},
+      "comparison": "fix vs eager",
+      "metrics": {
+        "max_abs": {
+          "loss": 0.0,
+          "grad_norm": 0.0
+        },
+        "shards": {
+          "batch": 144,
+          "initial": 848,
+          "grad": 2448,
+          "postclip": 2448,
+          "weight": 2544
+        },
+        "different": {
+          "batch": 0,
+          "initial": 0,
+          "grad": 0,
+          "postclip": 0,
+          "weight": 0
+        }
+      }
+    },
+    "d-var": {
+      "ranks": 4,
+      "steps": 3,
+      "lengths": [
+        [
+          506,
+          450,
+          468
+        ],
+        [
+          506,
+          450,
+          468
+        ],
+        [
+          448,
+          512,
+          480
+        ],
+        [
+          448,
+          512,
+          480
+        ]
+      ],
+      "failed": {
+        "now": "shape guard",
+        "old": "NpuMoeTokenPermuteBackward0 expects a concrete int",
+        "fix": "NpuMoeTokenPermuteBackward0 expects a concrete int"
+      },
+      "comparison": "plus vs eager",
+      "metrics": {
+        "max_abs": {
+          "loss": 0.0,
+          "grad_norm": 0.0
+        },
+        "shards": {
+          "batch": 72,
+          "initial": 424,
+          "grad": 1224,
+          "postclip": 1224,
+          "weight": 1272
+        },
+        "different": {
+          "batch": 0,
+          "initial": 0,
+          "grad": 0,
+          "postclip": 0,
+          "weight": 0
+        }
+      },
+      "training": {
+        "eager": [
+          {
+            "loss": 11.931008792149632,
+            "grad_norm": 6.407949447631836
+          },
+          {
+            "loss": 11.909099240745569,
+            "grad_norm": 8.306809425354004
+          },
+          {
+            "loss": 11.87075236692267,
+            "grad_norm": 7.372683525085449
+          }
+        ],
+        "plus": [
+          {
+            "loss": 11.931008792149632,
+            "grad_norm": 6.407949447631836
+          },
+          {
+            "loss": 11.909099240745569,
+            "grad_norm": 8.306809425354004
+          },
+          {
+            "loss": 11.87075236692267,
+            "grad_norm": 7.372683525085449
+          }
+        ]
+      }
+    }
+  }
+}
